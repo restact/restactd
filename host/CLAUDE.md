@@ -17,7 +17,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
   CORS layers, `listen.rs` the owned accept loop (connection cap, header and send deadlines, head limit, open-file plan, probe listener; ADR-0166), `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
-  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp `socket()` filter; ADR-0177),
+  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp `socket()` filter; ADR-0177),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
   **`tests.rs`** and live under **`tests/`** (`host/tests/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
@@ -57,15 +57,15 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   headers, before the handler runs, and carries it in a `pub(crate)` field (ADR-0094 A1: a native route that could name a principal could spend any principal's credential).
   The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock (ADR-0117) are in
   **`origin_guard.rs`**: two router-wide middlewares inside the `http.server` span, parsed config on `AppState`.
-  RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
-  and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
+  RFC 9457 error mapping, the shared `404` for an unrouted path and the `/healthz` handler are in **`http_util.rs`** (the host serves no website, ADR-0194),
+  and startup wiring (runner registration, then the `RESTACT_SEED_DIRS` apply) in **`bootstrap.rs`**; **`seed.rs`** plans and applies the seed manifests (ADR-0193).
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
   wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
   in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
   and **lend** the frame's unburned fuel to the shared pool at each compose call (`refund_fuel`) and
   reclaim what is left afterwards (`reserve_fuel`), bounding a call tree to ~one budget instead of
-  ~depth× (C3, ADR-0022)), the gated `object` data
+  ~depth× while its frames return (C3, ADR-0022; a trapped child's stale reading is refunded to the pool, so then the root wall, fan-out and depth bound the tree, and `run_tree` adds the capped forfeit of `CallStack::forfeit` to the quota charge), the gated `object` data
   capability (ADR-0023 +
   ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object_checked`/`write_object_props_as`/`object_shape` — shared by the data plane
@@ -121,11 +121,12 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component content
   `hash` (the lazy-compile/store key; for a `text/javascript` verb this is the shared runner and
   `source_sha256` is the stored script — ADR-0024), `imports` (the capability manifest),
-  `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data` grants. A
-  `native` handle (ADR-0052) marks a host-implemented verb — a DEFAULT an uploaded verb at the same key
-  shadows (`Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]`; un-deploying re-exposes the native).
+  `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data`/`granted_event`/`granted_llm` effective grants plus the `declared` grants they derive from (the stored record's `granted_*` hold the declared ones; a code-only replacement and a policy write carry them forward). A
+  `native` handle (ADR-0052) marks a host-implemented verb. An upload at its exact key is refused, and one at a more specific
+  route is refused unless the native opted in (`Shadow::Allow`; `Registry::native_conflict`, checked in `handle_v1` before any store read).
+  `Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]` with the native first, so a record stored at a native's exact key is dormant until the native is not registered.
   `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
-  data plane and `object.get-at`); it ranks with `most_specific` (`(rank, is_uploaded)`), and verb resolution does not use it.
+  data plane and `object.get-at`); it ranks with `most_specific` (`(rank, is_native)`), and verb resolution does not use it.
 - **`store.rs`** — `Store` trait (a `DeploymentRecord` carries `component`, set by the host at every code write and never a deploy parameter: an isolation worker indexes such a record without reading its blob and checks the code at invoke, #1816): `MemStore` (ephemeral) and durable `FsStore` (content-addressed,
   reference-counted and pinned `blobs/` — ADR-0151 —, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
   backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
@@ -146,14 +147,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   grants if any match), with `public`/`owner` the defaults; the stored record accepts a single
   string or an array (backward-compatible). `auth.rs` = the identity
   chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
-  RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 11 on its pure-Rust `rust_crypto` backend
+  RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 12 on its pure-Rust `rust_crypto` backend
   — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
   injectable seam; the fetch runs detached on the blocking pool, and a request waits for it on the async side, holding no thread).
-  **Advisory watch:** `rust_crypto` pulls the `rsa` crate, which carries `RUSTSEC-2023-0071` (Marvin
-  Attack, no fix released). It is **ignored in `deny.toml`** because it targets RSA *private-key
-  decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so
-  it does not apply. **Remove the `RUSTSEC-2023-0071` ignore from `deny.toml` once the `rsa` crate ships
-  a fixed release** (track [RustCrypto/RSA#626](https://github.com/RustCrypto/RSA/issues/626)).
   `quota.rs` = per-tenant quotas, including the per-owner object-count cap and the per-owner storage residency cap (`RESTACT_QUOTA_STORAGE_BYTES`, bytes held), both carried by the store (`Store::object_cap`, `storage_cap`).
   The Fs store's files live in `<data-dir>/store/` (`fs_store_root` in `store.rs`, the only data-dir path a worker opens, format `restact-fsstore/2`); parent-only files (`locks/data-dir.lock`, `webhook-replay.log`, `snapshots/`, `identity.key`) stay at the data-dir root, and a data dir with the old top-level layout is refused at start.
   `datadir_lock.rs` = the one-server-per-data-directory `flock` on `<data-dir>/locks/data-dir.lock`
@@ -162,7 +158,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
   (worker subprocess; carries the full principal; serves the worker's `artifact` queries so workers hold no compile-cache key and never compile (ADR-0180); the parent re-checks the worker's events and bounds its reply, charging an over-limit reply the fuel limit). `events.rs` = the event bus: byte-bounded rings (per event, per topic, across topics), eviction by arrival with a bus-wide gap watermark. On PostgreSQL the shared `event_log` is trimmed on insert by `restact_event_append` (byte and row bounds, per-topic prune marks).
   `canonical_json.rs` = RFC 8785 (JCS) canonical JSON and `normalize_value`, the one number rule and the U+0000 string rule
-  (ADR-0136 D2: integers within ±(2^53−1), integral doubles fold, `-0` → `0`, no top-level `null`)
+  (ADR-0136 D2: integers within ±(2^53−1), integral doubles fold, `-0` → `0`, no top-level `null`, no member named `$serde_json::private::RawValue`)
   that every writer (data plane, verb tier, defaults) and the ETag, `filter=` and typed keyset order share.
   `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 amendment:
   ChaCha20-Poly1305 via `ring`, bound to plane, query and subject; `server_key` creates the key at

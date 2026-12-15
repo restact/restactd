@@ -1,4 +1,4 @@
-//! RD2 (stackumi/restactd#811, Refs stackumi/restact#40): the check-to-document table and
+//! RD2 (restact/restactd#811, Refs restact/restact#40): the check-to-document table and
 //! `--profile core`. These tests are written ahead of the implementation and do not compile
 //! until it exists (the crate has no stub pattern, so a missing API is the failure).
 //!
@@ -24,7 +24,7 @@
 //!   `Json` (#1447); an unknown profile or format value, a missing value or an unknown flag is an
 //!   `Err` that names the offending text.
 //!
-//! The headings below were generated once from the split drafts at stackumi/restact commit
+//! The headings below were generated once from the split drafts at restact/restact commit
 //! 255a0e9: every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
 //! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
@@ -68,11 +68,13 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "The simple (MOO-style) profile",
         "Ownership is fixed",
         "Execution identity",
+        "Invocation write scope",
         "Consistency",
         "Collections: Listing, Pagination, Filtering, Field Masks",
         "Asynchronous Operations",
         "Errors",
         "Discovery",
+        "Ownership marker",
         "Security Considerations",
         "IANA Considerations",
         "Guest Contract (WIT package `rest-act:plugin`)",
@@ -165,6 +167,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Which rules are fixed",
         "Discovery",
         "Codes",
+        "Verifying a delivery",
         "Scheme rules",
         "Security Considerations",
         "IANA Considerations",
@@ -199,6 +202,9 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/DELEG-CLIENT",
     "AUTHZ/DELEG-CLIENT-SUBJECT",
     "AUTHZ/DELEG-ELEVATED-DOOR",
+    "AUTHZ/DELEG-MCP-READONLY",
+    "AUTHZ/DELEG-MCP-REVOKE",
+    "AUTHZ/DELEG-MCP-WRITE",
     "AUTHZ/DELEG-ELEVATED-DOOR-POLICY",
     "AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE",
     "AUTHZ/DELEG-EVENT-ACTOR-FRAMES",
@@ -229,6 +235,7 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/JS-COMPOSE-CALLER",
     "AUTHZ/JS-OTHER-403",
     "AUTHZ/KEEP-ON-REPLACE",
+    "AUTHZ/MCP-SUBTOKEN-REFUSED",
     "AUTHZ/OBJLIST-FILTER",
     "AUTHZ/OBJLIST-PREFIX",
     "AUTHZ/NONREADER-PRECONDITION",
@@ -253,6 +260,36 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/REDEPLOY-MANAGE-403",
     "AUTHZ/REDEPLOY-NONGRANTEE-403",
     "AUTHZ/ROOT-SCOPE-DEFINE-403",
+    "OPT/WSCOPE-ROWS",
+    "OPT/WSCOPE-INSIDE",
+    "OPT/WSCOPE-SAME-ANSWER",
+    "OPT/WSCOPE-SET",
+    "OPT/WSCOPE-SETAT",
+    "OPT/WSCOPE-SETATIF",
+    "OPT/WSCOPE-REMOVE",
+    "OPT/WSCOPE-REMOVEAT",
+    "OPT/WSCOPE-SETBYTES",
+    "OPT/WSCOPE-SETBYTESAT",
+    "OPT/WSCOPE-SETSUBJECT",
+    "OPT/WSCOPE-SETSUBJECTAT",
+    "OPT/WSCOPE-CREATE",
+    "OPT/WSCOPE-SHARED",
+    "OPT/WSCOPE-PUBLISH",
+    "OPT/WSCOPE-PUT",
+    "OPT/WSCOPE-PATCH",
+    "OPT/WSCOPE-DELETE",
+    "OPT/WSCOPE-400-SYNTAX",
+    "OPT/WSCOPE-400-EMPTY",
+    "OPT/WSCOPE-400-TOO-MANY",
+    "OPT/WSCOPE-400-ADDRESSABLE",
+    "OPT/WSCOPE-400-ROUTE",
+    "OPT/WSCOPE-NONE",
+    "OPT/WSCOPE-FUNCTION",
+    "OPT/WSCOPE-COMPOSED",
+    "OPT/WSCOPE-RUNS-AS-OWN",
+    "OPT/WSCOPE-RUNS-AS-OTHER",
+    "OPT/WSCOPE-RUNS-AS-OTHER-COMPOSED",
+    "OPT/WSCOPE-ECHO",
     "AUTHZ/ROOT-SCOPE-REPLACE-403",
     "AUTHZ/RUNS-AS-OWNER",
     "AUTHZ/SUBDELIVER-DELETE",
@@ -263,6 +300,7 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/VND-EXEC",
     "AUTHZ/VND-EXEC-COMPOSE",
     "AUTHZ/VND-HIDDEN",
+    "AUTHZ/WRITE-AUTHORITY-OWNER-403",
     "COMPOSE/CALLS-COMMA",
     "COMPOSE/EDGE-KIND",
     "COMPOSE/PATTERN-RAO",
@@ -272,6 +310,9 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/ADDR-03",
     "CORE/ADDR-04",
     "CORE/ADDR-05",
+    "CORE/CALLS-SCHEME-01",
+    "CORE/PATH-UTF8-01",
+    "CORE/PATH-UTF8-02",
     "CORE/BASE-01",
     "CORE/BASE-02",
     "CORE/BASE-03",
@@ -435,7 +476,9 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-SETTER-STICKY",
     "OPT/HTTPV-STATUS-BASELINE",
     "OPT/HTTPV-STATUS-REFUSED",
+    "OPT/SECRETS-BIRTH-POLICY",
     "OPT/WEBHOOK-GITHUB",
+    "OPT/WEBHOOK-METHOD",
     "OPT/WEBHOOK-SLACK",
     "OPT/WEBHOOK-STANDARD",
     "OPT/WEBHOOK-STRIPE",
@@ -453,6 +496,9 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJPOL-READ-02",
     "OPT/OBJPOL-READ-03",
     "OPT/OBJQUERY-01",
+    "OPT/OBJQUERY-ORDER-01",
+    "OPT/OBJQUERY-ORDER-02",
+    "OPT/OBJQUERY-PREFIX-01",
     "OPT/OBJREMOVE-01",
     "OPT/OBJWRITE-RESERVED-NAME",
     "OPT/OPENAPI-01",
@@ -461,6 +507,8 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OPTS-02",
     "OPT/POL-01",
     "OPT/POL-02",
+    "OPT/PRES-KIND-01",
+    "OPT/PRES-VIEW-01",
     "OPT/PRODUCES-01",
     "OPT/PROPDEF-01",
     "OPT/PROPDEF-02",
@@ -479,8 +527,13 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/TYPED-02",
     "OPT/TYPED-03",
     "OPT/VERB-DESCRIPTION",
+    "OPT/VERB-OWNED-01",
+    "OPT/VERB-OWNED-02",
+    "OPT/VERB-OWNED-03",
+    "OPT/VERB-OWNED-04",
     "OPT/VERB-SCHEMAS-01",
     "OPT/VERB-SCHEMAS-02",
+    "OPT/VERB-SCHEMAS-03",
     "OPT/VND-01",
     "OPT/VND-02",
     "OPT/VND-03",
@@ -510,7 +563,8 @@ const RENAMED_TO: [(&str, Doc, &str); 3] = [
 fn runner_source() -> String {
     let src = include_str!("main.rs").replace("\r\n", "\n");
     match src.split_once("#[cfg(test)]\nmod tests") {
-        Some((head, _)) => head.to_string(),
+        // The write-scope group lives in its own file; its call sites register ids like any other.
+        Some((head, _)) => format!("{head}\n{}", include_str!("write_scope.rs").replace("\r\n", "\n")),
         None => panic!("the test module marker moved; update runner_source"),
     }
 }
@@ -555,17 +609,13 @@ fn args(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_string()).collect()
 }
 
+/// Table completeness, heading validity, printed labels, and document span.
 #[test]
-fn the_scan_finds_the_registered_checks() {
-    let n = registered_ids().len();
-    assert!(n > 150, "the scan found only {n} ids; the call patterns drifted");
-}
-
-/// D17: one table maps EVERY check id to its defining document; no id twice, none missing,
-/// none for a check that is not registered.
-#[test]
-fn every_registered_check_has_exactly_one_row() {
+fn check_docs_table_completeness_headings_and_labels() {
     let registered = registered_ids();
+    assert!(registered.len() > 150, "the scan found only {} ids; the call patterns drifted", registered.len());
+
+    // D17: one table maps EVERY check id to its defining document; no duplicates, missing, or orphans.
     let mut seen = std::collections::BTreeMap::<&str, usize>::new();
     for r in CHECK_DOCS {
         *seen.entry(r.id).or_default() += 1;
@@ -576,38 +626,36 @@ fn every_registered_check_has_exactly_one_row() {
     assert!(missing.is_empty(), "registered checks with no row: {missing:?}");
     let orphans: Vec<_> = seen.keys().filter(|id| !registered.contains(**id)).collect();
     assert!(orphans.is_empty(), "rows for ids no check registers: {orphans:?}");
-}
 
-/// A row's section is a heading that exists in its document at the split commit.
-#[test]
-fn no_row_names_a_section_its_document_lacks() {
+    // Every non-Restactd row's section exists in SPEC_HEADINGS; printed label derives from row.
+    assert!(SPEC_HEADINGS.iter().all(|(slug, _)| *slug != "restactd"));
     let mut bad = Vec::new();
     for r in CHECK_DOCS {
-        // Only `Restactd` rows (behaviour no draft defines yet) are exempt; their section is a token.
+        assert_eq!(check_label(r.id), format!("{} §{}", r.doc.slug(), r.section), "label of {}", r.id);
         if r.doc == Doc::Restactd {
             continue;
         }
-        let heads = SPEC_HEADINGS.iter().find(|(slug, _)| *slug == r.doc.slug()).map(|(_, h)| *h);
-        let heads = heads.unwrap_or_else(|| panic!("no heading list for document {}", r.doc.slug()));
+        let heads = SPEC_HEADINGS
+            .iter()
+            .find(|(slug, _)| *slug == r.doc.slug())
+            .map(|(_, h)| *h)
+            .unwrap_or_else(|| panic!("no heading list for document {}", r.doc.slug()));
         if !heads.contains(&r.section) {
             bad.push(format!("{} -> {} / {:?}", r.id, r.doc.slug(), r.section));
         }
     }
     assert!(bad.is_empty(), "rows whose section is not a heading of their document:\n{}", bad.join("\n"));
-}
-
-/// The report label is derived from the row: document slug, then the section title.
-#[test]
-fn the_printed_label_comes_from_the_table() {
-    for r in CHECK_DOCS {
-        assert_eq!(check_label(r.id), format!("{} §{}", r.doc.slug(), r.section), "label of {}", r.id);
-    }
     assert_eq!(check_label("CORE/DISC-01"), "core §Discovery");
+
+    // Table spans all covered documents.
+    for doc in [Doc::Core, Doc::Objects, Doc::Events, Doc::Delegation, Doc::HttpVerbs] {
+        assert!(CHECK_DOCS.iter().any(|r| r.doc == doc), "no check is defined by {}", doc.slug());
+    }
 }
 
-/// D17: only the three ids that test moving features change; every other id is unchanged.
+/// D17: only the three ids that test moving features change, and all three moved out of core.
 #[test]
-fn only_three_ids_are_renamed() {
+fn renamed_check_ids_and_core_exclusion() {
     for old in RENAMED {
         assert!(check_doc(old).is_none(), "{old} must be renamed away");
         assert!(!registered_ids().contains(old), "{old} is still registered");
@@ -615,6 +663,8 @@ fn only_three_ids_are_renamed() {
     for (new, doc, _) in RENAMED_TO {
         assert!(new.starts_with("OPT/"), "{new}: a token-gated extension check takes the OPT/ prefix");
         assert_eq!(row(new).doc, doc, "{new} belongs to {}", doc.slug());
+        assert_ne!(row(new).doc, Doc::Core, "{new} tests an extension's feature");
+        assert!(!Profile::Core.includes(new), "--profile core must not run {new}");
         assert!(registered_ids().contains(new), "{new} is not registered");
     }
     let kept: std::collections::BTreeSet<&str> = LEGACY_IDS.iter().copied().filter(|id| !RENAMED.contains(id)).collect();
@@ -625,27 +675,37 @@ fn only_three_ids_are_renamed() {
     assert!(added.is_empty(), "ids that appeared beyond the three renames: {added:?}");
 }
 
+/// Document and section mappings for core, delegation, and moved sections.
 #[test]
-fn the_renamed_checks_moved_out_of_the_core() {
-    for (new, _, _) in RENAMED_TO {
-        assert_ne!(row(new).doc, Doc::Core, "{new} tests an extension's feature");
-        assert!(!Profile::Core.includes(new), "--profile core must not run {new}");
+fn document_and_section_mappings() {
+    // Core rows that must be included in `--profile core`.
+    let core_cases: &[(&str, &str)] = &[
+        ("OPT/EVENT-RESERVED-NAMES", "Grammar"),
+        ("AUTHZ/OWNER-FIXED-OBJ", "Ownership is fixed"),
+        ("AUTHZ/OWNER-FIXED-VERB", "Ownership is fixed"),
+        ("AUTHZ/OWNER-CLIENT-SUBJECT", "Ownership is fixed"),
+        ("CORE/BASE-01", "Base URL"),
+        ("CORE/BASE-02", "Base URL"),
+        ("CORE/BASE-03", "Base URL"),
+        ("CORE/BASE-04", "Security Considerations"),
+        ("CORE/QINPUT-01", "Verb invocation (the bare verb)"),
+        ("CORE/QINPUT-02", "Verb invocation (the bare verb)"),
+        ("CORE/RESERVED-READSET-01", "Extension specifications"),
+        ("CORE/RESERVED-DELEG-AUD-01", "Extension specifications"),
+        ("CORE/LIM-01", "Resource Limits"),
+        ("CORE/LIM-02", "Resource Limits"),
+        ("CORE/LIM-04", "Resource Limits"),
+        ("CORE/LIM-05", "Resource Limits"),
+    ];
+    for (id, section) in core_cases {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::Core, *section), "{id}");
+        assert!(Profile::Core.includes(id), "--profile core must run {id}");
     }
-}
 
-/// RD-notes: the reserved event names stay in the core's Grammar section.
-#[test]
-fn event_reserved_names_is_core_grammar() {
-    let r = row("OPT/EVENT-RESERVED-NAMES");
-    assert_eq!((r.doc, r.section), (Doc::Core, "Grammar"));
-    assert!(Profile::Core.includes("OPT/EVENT-RESERVED-NAMES"));
-}
-
-/// RD-notes: the delegated-token checks map to Delegation's named sections.
-#[test]
-fn the_delegation_checks_map_to_delegation_sections() {
+    // Delegation rows (34 AUTHZ/DELEG-* + 4 recovery/subtoken rows), all excluded from core.
     let deleg: Vec<&str> = LEGACY_IDS.iter().copied().filter(|id| id.starts_with("AUTHZ/DELEG-")).collect();
-    assert_eq!(deleg.len(), 31, "the base has 31 AUTHZ/DELEG-* checks");
+    assert_eq!(deleg.len(), 34, "the base has 34 AUTHZ/DELEG-* checks");
     for id in deleg {
         let want = match id {
             "AUTHZ/DELEG-CLIENT" | "AUTHZ/DELEG-CLIENT-SUBJECT" => "Client actors",
@@ -660,26 +720,14 @@ fn the_delegation_checks_map_to_delegation_sections() {
         ("OPT/ADMIN-REOWN-01", "Operator ownership recovery"),
         ("OPT/ADMIN-REOWN-02", "Operator ownership recovery"),
         ("DISCOVERY/SUBTOKEN-EMPTY", "Path-scoped sub-tokens"),
+        ("AUTHZ/MCP-SUBTOKEN-REFUSED", "Path-scoped sub-tokens"),
     ] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::Delegation, want), "{id}");
         assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
     }
-}
 
-/// RD-notes: ownership immutability is a core rule.
-#[test]
-fn the_ownership_is_fixed_checks_stay_core() {
-    for id in ["AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT"] {
-        let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::Core, "Ownership is fixed"), "{id}");
-        assert!(Profile::Core.includes(id), "--profile core must run {id}");
-    }
-}
-
-/// Where RD-notes is silent the document is where the section lives at 255a0e9.
-#[test]
-fn sections_that_moved_follow_their_new_document() {
+    // Representative moved sections follow their new document.
     for (id, doc, section) in [
         ("CORE/DISC-01", Doc::Core, "Discovery"),
         ("CORE/ADDR-01", Doc::Core, "Addressing"),
@@ -699,21 +747,6 @@ fn sections_that_moved_follow_their_new_document() {
     }
 }
 
-/// The checks a base URL with a path prefix turns on are the core's, so `--profile core` runs them.
-#[test]
-fn the_base_url_checks_are_core_rows() {
-    for (id, section) in [
-        ("CORE/BASE-01", "Base URL"),
-        ("CORE/BASE-02", "Base URL"),
-        ("CORE/BASE-03", "Base URL"),
-        ("CORE/BASE-04", "Security Considerations"),
-    ] {
-        let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::Core, section), "{id}");
-        assert!(Profile::Core.includes(id), "--profile core must run {id}");
-    }
-}
-
 /// An extension's checks never leak into the core profile, and the core's checks all do.
 #[test]
 fn the_core_profile_selects_exactly_the_core_rows() {
@@ -730,62 +763,39 @@ fn the_core_profile_selects_exactly_the_core_rows() {
     for r in CHECK_DOCS {
         assert!(Profile::Full.includes(r.id), "the default profile runs every check; {} excluded", r.id);
     }
-    // An id the table does not know is never in the core profile (no silent default to core).
     assert!(!Profile::Core.includes("OPT/NO-SUCH-CHECK"));
 }
 
-/// Every document is used, so the table is not a single-document stub.
+/// CLI argument parsing (`--profile`, `--format`, errors) and terminal colour detection.
 #[test]
-fn the_table_spans_the_documents_the_checks_cover() {
-    for doc in [Doc::Core, Doc::Objects, Doc::Events, Doc::Delegation, Doc::HttpVerbs] {
-        assert!(CHECK_DOCS.iter().any(|r| r.doc == doc), "no check is defined by {}", doc.slug());
-    }
-}
-
-#[test]
-fn no_arguments_is_the_full_run() {
-    assert_eq!(parse_args(&[]), Ok((Profile::Full, Format::Text)));
-}
-
-#[test]
-fn profile_core_is_accepted() {
-    assert_eq!(parse_args(&args(&["--profile", "core"])), Ok((Profile::Core, Format::Text)));
-}
-
-#[test]
-fn an_unknown_profile_is_rejected_and_named() {
-    let e = parse_args(&args(&["--profile", "everything"])).expect_err("an unknown profile is a usage error");
-    assert!(e.contains("everything"), "the error names the bad profile: {e}");
-}
-
-#[test]
-fn a_profile_flag_without_a_value_is_rejected() {
-    assert!(parse_args(&args(&["--profile"])).is_err());
-}
-
-#[test]
-fn an_unknown_flag_is_rejected_and_named() {
-    let e = parse_args(&args(&["--no-such-flag"])).expect_err("an unknown flag is a usage error");
-    assert!(e.contains("--no-such-flag"), "{e}");
-}
-
-#[test]
-fn format_json_is_accepted_with_or_without_a_profile() {
-    assert_eq!(parse_args(&args(&["--format", "json"])), Ok((Profile::Full, Format::Json)));
-    assert_eq!(parse_args(&args(&["--format", "text"])), Ok((Profile::Full, Format::Text)));
-    assert_eq!(parse_args(&args(&["--format", "json", "--profile", "core"])), Ok((Profile::Core, Format::Json)));
-}
-
-#[test]
-fn an_unknown_or_missing_format_is_rejected() {
-    let e = parse_args(&args(&["--format", "xml"])).expect_err("an unknown format is a usage error");
-    assert!(e.contains("xml"), "the error names the bad format: {e}");
-    assert!(parse_args(&args(&["--format"])).is_err());
-}
-
-#[test]
-fn the_table_is_coloured_only_on_a_terminal_without_no_color() {
+fn cli_args_parsing_and_colour_policy() {
     use std::ffi::OsStr;
+
+    let ok_cases: &[(&[&str], (Profile, Format))] = &[
+        (&[], (Profile::Full, Format::Text)),
+        (&["--profile", "core"], (Profile::Core, Format::Text)),
+        (&["--format", "json"], (Profile::Full, Format::Json)),
+        (&["--format", "text"], (Profile::Full, Format::Text)),
+        (&["--format", "json", "--profile", "core"], (Profile::Core, Format::Json)),
+    ];
+    for (argv, want) in ok_cases {
+        assert_eq!(parse_args(&args(argv)), Ok(*want), "argv={argv:?}");
+    }
+
+    let err_cases: &[(&[&str], Option<&str>)] = &[
+        (&["--profile", "everything"], Some("everything")),
+        (&["--profile"], None),
+        (&["--no-such-flag"], Some("--no-such-flag")),
+        (&["--format", "xml"], Some("xml")),
+        (&["--format"], None),
+    ];
+    for (argv, must_contain) in err_cases {
+        let e = parse_args(&args(argv)).expect_err(&format!("expected error for {argv:?}"));
+        if let Some(needle) = must_contain {
+            assert!(e.contains(needle), "argv={argv:?}: expected {needle:?} in {e:?}");
+        }
+    }
+
     assert!(!colour(false, None), "a pipe gets no colour");
     assert!(colour(true, None), "a terminal gets colour");
     assert!(colour(true, Some(OsStr::new(""))), "an empty NO_COLOR is unset (no-color.org)");
@@ -795,8 +805,7 @@ fn the_table_is_coloured_only_on_a_terminal_without_no_color() {
 // ---- core tokens (#811: the tokens the core requires) -----------------------------------------
 
 /// The `Token` column of the "Core tokens" table in `registries/feature-tokens.md` at
-/// stackumi/restact commit 255a0e9. `code-management` and `verb-reference-deployment` await a
-/// maintainer's ruling; `data-plane` and `composition` are unruled. Update with that table.
+/// restact/restact commit 255a0e9.
 const SPEC_CORE_TOKENS: &[&str] = &["query-input"];
 
 fn feats(v: &[&str]) -> HashSet<String> {
@@ -804,72 +813,27 @@ fn feats(v: &[&str]) -> HashSet<String> {
 }
 
 #[test]
-fn the_core_tokens_are_the_registry_table() {
+fn core_tokens_and_token_gating() {
     assert_eq!(CORE_TOKENS, SPEC_CORE_TOKENS);
     assert_eq!(CORE_TOKENS, ["query-input"]);
-}
 
-/// (a) Under the profile a discovery document without a core token is a failure.
-#[test]
-fn the_core_profile_requires_each_core_token_to_be_advertised() {
     assert_eq!(missing_core_tokens(Profile::Core, &feats(&[])), vec!["query-input"]);
     assert_eq!(missing_core_tokens(Profile::Core, &feats(&["event-subscriptions"])), vec!["query-input"]);
     assert!(missing_core_tokens(Profile::Core, &feats(&["query-input"])).is_empty());
-}
-
-/// Without the profile nothing is required: today's gating is unchanged.
-#[test]
-fn the_default_run_requires_no_token() {
     assert!(missing_core_tokens(Profile::Full, &feats(&[])).is_empty());
-}
 
-/// (b) Under the profile a check gated on a core token runs even if unadvertised (so it fails
-/// rather than skips); every other token still gates as before; the default run is unchanged.
-#[test]
-fn a_core_token_gate_does_not_skip_under_the_profile() {
     let none = feats(&[]);
     assert!(!skips_for_token(Profile::Core, "query-input", &none), "a core-token check must run under --profile core");
     assert!(skips_for_token(Profile::Core, "event-subscriptions", &none), "a non-core token still gates under the profile");
     assert!(skips_for_token(Profile::Full, "query-input", &none), "the default run still skips an unadvertised token");
     assert!(!skips_for_token(Profile::Full, "query-input", &feats(&["query-input"])));
     assert!(!skips_for_token(Profile::Core, "event-subscriptions", &feats(&["event-subscriptions"])));
-}
-
-/// The `?input=` checks are core rules, so they belong to the core profile (Verb invocation).
-#[test]
-fn the_query_input_checks_are_core() {
-    for id in ["CORE/QINPUT-01", "CORE/QINPUT-02"] {
-        let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::Core, "Verb invocation (the bare verb)"), "{id}");
-        assert!(Profile::Core.includes(id), "{id}");
-    }
-}
-
-/// The reserved Read-Set headers and delegated `aud` value are core rules (Extension specifications).
-#[test]
-fn the_reserved_name_checks_are_core() {
-    for id in ["CORE/RESERVED-READSET-01", "CORE/RESERVED-DELEG-AUD-01"] {
-        let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::Core, "Extension specifications"), "{id}");
-        assert!(Profile::Core.includes(id), "{id}");
-    }
-}
-
-/// The compute/fuel/memory/time checks are core and labelled Limits. (CORE/LIM-02 asserts a
-/// compute budget, `429 cpu-budget`, at SHOULD: the core requires the wall-clock and memory limits
-/// and recommends a compute limit in a deterministic unit.)
-#[test]
-fn the_limit_checks_are_core_limits() {
-    for id in ["CORE/LIM-01", "CORE/LIM-02", "CORE/LIM-04", "CORE/LIM-05"] {
-        let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::Core, "Resource Limits"), "{id}");
-    }
+    assert!(skips_for_token(Profile::Full, "verb-http-handler", &none));
+    assert!(!skips_for_token(Profile::Full, "verb-http-handler", &feats(&["verb-http-handler"])));
 }
 
 // ---- restactd-defined checks (behaviour no draft defines yet) ---------------------------------
 
-/// The only checks whose behaviour no draft defines. Adding one is a deliberate edit here.
-/// The section is the feature token the check is gated on in `main.rs`.
 const RESTACTD_ROWS: [(&str, &str); 4] = [
     ("OPT/ADMIN-RESET-01", "admin-reset"),
     ("OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions"),
@@ -878,12 +842,8 @@ const RESTACTD_ROWS: [(&str, &str); 4] = [
 ];
 
 #[test]
-fn the_restactd_document_has_the_slug_restactd() {
+fn restactd_defined_rows_allowlist_and_profile_exclusion() {
     assert_eq!(Doc::Restactd.slug(), "restactd");
-}
-
-#[test]
-fn exactly_the_allowlisted_checks_are_restactd_defined() {
     let mut got: Vec<(&str, &str)> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::Restactd).map(|r| (r.id, r.section)).collect();
     got.sort_unstable();
     let mut want = RESTACTD_ROWS.to_vec();
@@ -891,30 +851,12 @@ fn exactly_the_allowlisted_checks_are_restactd_defined() {
     assert_eq!(got, want);
     for (id, token) in RESTACTD_ROWS {
         assert_eq!(check_label(id), format!("restactd §{token}"));
-    }
-}
-
-#[test]
-fn the_core_profile_excludes_restactd_rows() {
-    for (id, _) in RESTACTD_ROWS {
         assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
         assert!(Profile::Full.includes(id), "the default run still runs {id}");
     }
 }
 
-/// The heading exemption is for `Restactd` rows only: no other document has a section outside
-/// its heading list, and no heading list exists for `restactd`.
-#[test]
-fn only_restactd_rows_are_exempt_from_the_heading_rule() {
-    assert!(SPEC_HEADINGS.iter().all(|(slug, _)| *slug != "restactd"));
-    for r in CHECK_DOCS.iter().filter(|r| r.doc != Doc::Restactd) {
-        let heads = SPEC_HEADINGS.iter().find(|(slug, _)| *slug == r.doc.slug()).map(|(_, h)| *h).unwrap_or(&[]);
-        assert!(heads.contains(&r.section), "{} / {:?} needs an exact heading of {}", r.id, r.section, r.doc.slug());
-    }
-}
-
-/// The HTTP Verbs extension's checks, each with the section of `draft-byrd-restact-http-verbs-00` that
-/// states the rule it asserts.
+/// The HTTP Verbs extension's checks, each with the section of `draft-byrd-restact-http-verbs-00`.
 const HTTP_VERB_ROWS: [(&str, &str); 22] = [
     ("OPT/HTTPV-ABSENT", "Feature tokens and absent servers"),
     ("OPT/HTTPV-ASYNC", "Other entries"),
@@ -941,43 +883,23 @@ const HTTP_VERB_ROWS: [(&str, &str); 22] = [
 ];
 
 #[test]
-fn the_http_verb_checks_map_to_the_http_verbs_draft() {
+fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
     assert_eq!(Doc::HttpVerbs.slug(), "http-verbs");
+    let registered = registered_ids();
+    let src = runner_source();
+
     for (id, section) in HTTP_VERB_ROWS {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::HttpVerbs, section), "{id}");
         assert_eq!(check_label(id), format!("http-verbs §{section}"));
-    }
-}
-
-/// A check for an extension is registered, mapped to its document, and left out of the core profile, so a
-/// core-only server is never judged on it.
-#[test]
-fn the_http_verb_checks_are_registered_and_outside_the_core_profile() {
-    let registered = registered_ids();
-    for (id, _) in HTTP_VERB_ROWS {
         assert!(registered.contains(id), "{id} is in the table but no check registers it");
         assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
         assert!(Profile::Full.includes(id), "the default run runs {id}");
-    }
-    let rows: Vec<_> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::HttpVerbs).map(|r| r.id).collect();
-    for id in &rows {
-        assert!(
-            HTTP_VERB_ROWS.iter().any(|(i, _)| i == id) || WEBHOOK_ROWS.iter().any(|(i, _)| i == id),
-            "{id} is a Doc::HttpVerbs row that this list does not pin"
-        );
-    }
-}
 
-/// Each check but the absent-token one runs under the token (`Optional("verb-http-handler")`): the run site
-/// names the token, so a server that does not advertise it skips the check with the reason. The absent-token
-/// check runs while the token is NOT advertised and skips once it is.
-#[test]
-fn the_http_verb_checks_are_gated_on_the_token() {
-    let src = runner_source();
-    for (id, _) in HTTP_VERB_ROWS {
-        let at = src.find(&format!("r.run(\"{id}\"")).or_else(|| src.find(&format!("r.run_cond(\"{id}\"")));
-        let at = at.unwrap_or_else(|| panic!("no run site for {id}"));
+        let at = src
+            .find(&format!("r.run(\"{id}\""))
+            .or_else(|| src.find(&format!("r.run_cond(\"{id}\"")))
+            .unwrap_or_else(|| panic!("no run site for {id}"));
         let site = &src[at..at + 160];
         if id == "OPT/HTTPV-ABSENT" {
             assert!(site.contains("run_cond"), "{id} runs only while the token is absent: {site}");
@@ -987,14 +909,33 @@ fn the_http_verb_checks_are_gated_on_the_token() {
             assert!(site.contains("tok,") || site.contains("Optional(\"verb-http-handler\")"), "{id} is not gated on verb-http-handler: {site}");
         }
     }
-}
 
-/// The skip carries the token's name, as every gated check's does.
-#[test]
-fn a_gated_http_verb_check_skips_when_the_token_is_not_advertised() {
-    let none: HashSet<String> = HashSet::new();
-    assert!(skips_for_token(Profile::Full, "verb-http-handler", &none));
-    assert!(!skips_for_token(Profile::Full, "verb-http-handler", &feats(&["verb-http-handler"])));
+    let rows: Vec<_> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::HttpVerbs).map(|r| r.id).collect();
+    for id in &rows {
+        assert!(
+            HTTP_VERB_ROWS.iter().any(|(i, _)| i == id) || WEBHOOK_ROWS.iter().any(|(i, _)| i == id),
+            "{id} is a Doc::HttpVerbs row that this list does not pin"
+        );
+    }
+
+    // Webhook rows and gating.
+    assert!(src.contains("const WEBHOOK_TOKEN: &str = \"webhook-verification\";"));
+    assert!(src.contains("let wtok = Level::Optional(WEBHOOK_TOKEN);"));
+    for (id, section) in WEBHOOK_ROWS {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::HttpVerbs, section), "{id}");
+        assert!(registered.contains(id), "{id} is in the table but no check registers it");
+        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
+        let at = src.find(&format!("r.run(\"{id}\"")).unwrap_or_else(|| panic!("no run site for {id}"));
+        let site = &src[at..at + 120];
+        assert!(site.contains("wtok,"), "{id} is not gated on the webhook token: {site}");
+    }
+
+    // REC/IDEM-01 gating.
+    assert!(
+        src.contains("r.run(\"REC/IDEM-01\", Level::Optional(\"idempotency-key\")"),
+        "REC/IDEM-01 is not gated on idempotency-key"
+    );
 }
 
 /// An op of the probe fixture that needs more than `verb-http-handler`, with the token that grants it.
@@ -1237,34 +1178,10 @@ fn the_http_verb_discovery_check_accepts_the_worlds_the_draft_allows() {
 }
 
 /// The webhook verification checks, each with the section of the HTTP Verbs draft that states the scheme's rule.
-const WEBHOOK_ROWS: [(&str, &str); 4] = [
+const WEBHOOK_ROWS: [(&str, &str); 5] = [
+    ("OPT/WEBHOOK-METHOD", "Verifying a delivery"),
     ("OPT/WEBHOOK-GITHUB", "Scheme rules"),
     ("OPT/WEBHOOK-SLACK", "Scheme rules"),
     ("OPT/WEBHOOK-STANDARD", "Scheme rules"),
     ("OPT/WEBHOOK-STRIPE", "Scheme rules"),
 ];
-
-#[test]
-fn the_webhook_checks_map_to_the_http_verbs_draft_and_stay_outside_the_core_profile() {
-    let registered = registered_ids();
-    for (id, section) in WEBHOOK_ROWS {
-        let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::HttpVerbs, section), "{id}");
-        assert!(registered.contains(id), "{id} is in the table but no check registers it");
-        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
-    }
-}
-
-/// Each webhook check runs under `webhook-verification`, never under the HTTP-verb token alone, so a server
-/// without webhook support skips it (or fails it when the harness requires the token).
-#[test]
-fn the_webhook_checks_are_gated_on_the_webhook_token() {
-    let src = runner_source();
-    assert!(src.contains("const WEBHOOK_TOKEN: &str = \"webhook-verification\";"));
-    for (id, _) in WEBHOOK_ROWS {
-        let at = src.find(&format!("r.run(\"{id}\"")).unwrap_or_else(|| panic!("no run site for {id}"));
-        let site = &src[at..at + 120];
-        assert!(site.contains("wtok,"), "{id} is not gated on the webhook token: {site}");
-    }
-    assert!(src.contains("let wtok = Level::Optional(WEBHOOK_TOKEN);"));
-}

@@ -15,6 +15,15 @@ struct RollbackPlan {
     opts: DeployOptions,
 }
 
+/// The route a definition at `def_path` is stored under.
+fn definition_route(def_path: &str, verb: &str) -> String {
+    if def_path.is_empty() {
+        format!(":{verb}")
+    } else {
+        format!("{def_path}:{verb}")
+    }
+}
+
 /// Why a rollback has no plan: the target is not (or no longer) in the history, or something else refused.
 enum PlanRefusal {
     NotInHistory,
@@ -39,6 +48,12 @@ impl WasmtimeExecutor {
             invoker_grant: dv.invoker_grant,
             http: dv.http.clone(),
         })
+    }
+
+    /// Whether a `write` at `route` collides with a native verb (see [`crate::registry::Registry::native_conflict`]).
+    pub fn native_write_conflict(&self, route: &str, write: crate::registry::NativeWrite) -> Option<crate::registry::NativeConflict> {
+        let (op, v) = split_route(route);
+        self.ctx.registry.native_conflict(op, v, write)
     }
 
     /// The resolved verb's component bytes + content hash (the `code` property).
@@ -95,10 +110,10 @@ impl WasmtimeExecutor {
             allowed_calls: dv.allowed_calls.clone(),
             source_media_type,
             policy: dv.policy.clone(),
-            grant_compose: dv.granted_compose,
-            grant_data: dv.granted_data,
-            grant_event: dv.granted_event,
-            grant_llm: dv.granted_llm,
+            grant_compose: dv.declared.compose,
+            grant_data: dv.declared.data,
+            grant_event: dv.declared.event,
+            grant_llm: dv.declared.llm,
             produces: dv.produces.clone(),
             description: dv.description.clone(),
             requires: dv.requires.clone(),
@@ -132,7 +147,7 @@ impl WasmtimeExecutor {
             &dv,
             dv.source_media_type.clone(),
             deployed_by,
-            crate::store::StampCtx { via, rollback_of: None },
+            crate::store::StampCtx { via, rollback_of: None, authored: crate::store::Authored::Code },
         );
         Some(self.deploy_hinted(route, wasm, true, opts, hint))
     }
@@ -155,7 +170,7 @@ impl WasmtimeExecutor {
             &dv,
             media_type.to_string(),
             deployed_by,
-            crate::store::StampCtx { via, rollback_of: None },
+            crate::store::StampCtx { via, rollback_of: None, authored: crate::store::Authored::Code },
         );
         Some(self.deploy_hinted(route, source, false, opts, hint))
     }
@@ -187,7 +202,7 @@ impl WasmtimeExecutor {
             &dv,
             media_type.map_or_else(|| dv.source_media_type.clone(), str::to_string),
             None,
-            crate::store::StampCtx { via: None, rollback_of: None },
+            crate::store::StampCtx { via: None, rollback_of: None, authored: crate::store::Authored::Code },
         );
         Some(self.prepare_for_replace(route, bytes, media_type.is_none(), &opts))
     }
@@ -268,10 +283,10 @@ impl WasmtimeExecutor {
                         allowed_calls: dv.allowed_calls.clone(),
                         source_media_type: dv.source_media_type.clone(),
                         policy,
-                        grant_compose: dv.granted_compose,
-                        grant_data: dv.granted_data,
-                        grant_event: dv.granted_event,
-                        grant_llm: dv.granted_llm,
+                        grant_compose: dv.declared.compose,
+                        grant_data: dv.declared.data,
+                        grant_event: dv.declared.event,
+                        grant_llm: dv.declared.llm,
                         produces: dv.produces.clone(),
                         description: dv.description.clone(),
                         requires: dv.requires.clone(),
@@ -281,7 +296,7 @@ impl WasmtimeExecutor {
                         paused: dv.paused,
                         deployed_by,
                         http: dv.http.clone(),
-                        stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
+                        stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None, authored: crate::store::Authored::Nothing },
                     },
                     Some(bound),
                     EdgeKinds::Keep(dv.action_calls.clone()),
@@ -295,10 +310,10 @@ impl WasmtimeExecutor {
             allowed_calls: dv.allowed_calls.clone(),
             source_media_type: dv.source_media_type.clone(),
             policy,
-            grant_compose: dv.granted_compose,
-            grant_data: dv.granted_data,
-            grant_event: dv.granted_event,
-            grant_llm: dv.granted_llm,
+            grant_compose: dv.declared.compose,
+            grant_data: dv.declared.data,
+            grant_event: dv.declared.event,
+            grant_llm: dv.declared.llm,
             produces: dv.produces.clone(),
             description: dv.description.clone(),
             requires: dv.requires.clone(),
@@ -308,7 +323,7 @@ impl WasmtimeExecutor {
             paused: dv.paused,
             deployed_by,
             http: dv.http.clone(),
-            stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
+            stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None, authored: crate::store::Authored::Nothing },
         };
         // The plan found the record's own code gone. If the record is unchanged and a fresh read still shows the
         // bytes gone or failing verification, that is stored-code loss, which is ADR-0089 D7's 409 and never clears
@@ -397,17 +412,13 @@ impl WasmtimeExecutor {
     /// attribution, and the bounded history ring (ADR-0089 D3). `None` if no
     /// verb is deployed there. Never blob bytes.
     pub fn verb_history(&self, route: &str) -> Option<DeploymentRecord> {
-        // `history` is a READ, like `code`/`meta`/`policy` GET: it resolves UP
-        // the ancestor walk to the EFFECTIVE (possibly inherited) definition —
-        // it does NOT create anything, so there is no shadow-on-write concern
-        // `replace_code`/`rollback` have. Before this fix, a concrete instance
-        // path of a wildcard verb (`widgets/7:poke`, defined only at
-        // `widgets/{id}:poke`) 404'd here — an exact string match against the
-        // store — while `GET :verb/code` 200'd (it resolves via the registry
-        // first). `resolve_defining_route` is the SAME helper `code` GET's
-        // MIN-10 `Content-Location` header uses, applied here to find the
-        // record to actually read (PR #71 security review item 7).
-        let defining = self.resolve_defining_route(route)?;
+        // `history` is a read, like `code`/`meta`/`policy` GET: it resolves up the ancestor walk to the
+        // effective (possibly inherited) definition, the same one `code` GET's `Content-Location` names, so an
+        // instance path of a wildcard verb finds the record stored at the wildcard. A native is the definition at
+        // its own key and has no record: a stored record there is dormant and is not served under the native's policy.
+        let (object_path, verb) = split_route(route);
+        let (_, def_path) = self.ctx.registry.resolve_def(object_path, verb).filter(|(dv, _)| dv.native.is_none())?;
+        let defining = definition_route(&def_path, verb);
         self.store.deployment(&crate::registry::canonical_route(&defining)).ok().flatten()
     }
 
@@ -479,7 +490,11 @@ impl WasmtimeExecutor {
             None => return Some(Err(PlanRefusal::NotInHistory)),
         };
         // ADR-0109 D6 c: a rollback re-applies the TARGET version's origin.
-        let stamp = crate::store::StampCtx { via, rollback_of: Some(target.delegation.version.clone()) };
+        let stamp = crate::store::StampCtx {
+            via,
+            rollback_of: Some(target.delegation.version.clone()),
+            authored: crate::store::Authored::Code,
+        };
         if let Some(src_sha) = &target.source_sha256 {
             // Source-language verb: re-run the source-deploy path against the
             // CURRENT runner for its media type — never resurrect the prior
@@ -620,8 +635,9 @@ impl WasmtimeExecutor {
             &rec.owner,
             writer.as_deref().unwrap_or("anonymous"),
             rec.runs_as_owner || is_lifecycle_hook(verb_name),
-            &crate::store::StampCtx { via, rollback_of: None },
+            &crate::store::StampCtx { via, rollback_of: None, authored: crate::store::Authored::Nothing },
         );
+        rec.props_written_by = writer.clone();
         crate::http_verb::stamp_record(&mut rec);
         // The code is read before anything is persisted, so a verb whose code cannot be read (a fenced
         // record) refuses the write whole instead of storing declarations this node cannot index (ADR-0016).
@@ -753,13 +769,7 @@ impl WasmtimeExecutor {
     /// Used to surface the defining object on a `GET :verb/code` of an inherited verb.
     pub fn resolve_defining_route(&self, route: &str) -> Option<String> {
         let (object_path, verb) = split_route(route);
-        self.ctx.registry.resolve_def(object_path, verb).map(|(_, def_path)| {
-            if def_path.is_empty() {
-                format!(":{verb}")
-            } else {
-                format!("{def_path}:{verb}")
-            }
-        })
+        self.ctx.registry.resolve_def(object_path, verb).map(|(_, def_path)| definition_route(&def_path, verb))
     }
 
     /// What each deployed lifecycle hook's registrant may still spend, for a process-isolation

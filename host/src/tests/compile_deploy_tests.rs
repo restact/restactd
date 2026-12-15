@@ -90,7 +90,6 @@ async fn settle() {
     tokio::time::sleep(Duration::from_millis(60)).await;
 }
 
-#[tokio::test]
 async fn t1b_u9_never_more_than_the_slots_run_at_once() {
     let s = Scheduler::new(2, 30);
     let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -112,7 +111,6 @@ async fn t1b_u9_never_more_than_the_slots_run_at_once() {
     assert_eq!(peak.load(Ordering::SeqCst), 2, "two slots are used, never a third");
 }
 
-#[tokio::test]
 async fn t1b_u9_one_key_is_served_first_in_first_out() {
     let s = Scheduler::new(1, 30);
     let blocker = s.acquire(KEY_A, None).await.unwrap();
@@ -129,7 +127,6 @@ async fn t1b_u9_one_key_is_served_first_in_first_out() {
     assert_eq!(*grants.lock().unwrap(), ["a1", "a2", "a3"]);
 }
 
-#[tokio::test]
 async fn t1b_u9_keys_take_turns_round_robin() {
     let s = Scheduler::new(1, 30);
     let blocker = s.acquire("sub:z", None).await.unwrap();
@@ -146,7 +143,6 @@ async fn t1b_u9_keys_take_turns_round_robin() {
     assert_eq!(*grants.lock().unwrap(), ["A1", "B1", "A2", "B2", "A3"], "one turn each, not A's whole queue first");
 }
 
-#[tokio::test]
 async fn t1b_u9_the_ninth_waiter_of_a_key_is_429_and_the_sixty_fifth_host_wide_is_503() {
     let s = Scheduler::new(1, 30);
     let _blocker = s.acquire(KEY_A, None).await.unwrap();
@@ -175,7 +171,17 @@ async fn t1b_u9_the_ninth_waiter_of_a_key_is_429_and_the_sixty_fifth_host_wide_i
     }
 }
 
-#[tokio::test]
+#[test]
+fn t1b_u9_more_served_keys_ninth_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        t1b_u9_never_more_than_the_slots_run_at_once,
+        t1b_u9_one_key_is_served_first_in_first_out,
+        t1b_u9_keys_take_turns_round_robin,
+        t1b_u9_the_ninth_waiter_of_a_key_is_429_and_the_sixty_fifth_host_wide_is_503,
+    );
+}
+
 async fn t1b_u9_with_two_slots_one_key_runs_two_while_eight_wait() {
     let s = Scheduler::new(2, 30);
     let l1 = s.acquire(KEY_A, None).await.unwrap();
@@ -196,7 +202,6 @@ async fn t1b_u9_with_two_slots_one_key_runs_two_while_eight_wait() {
     }
 }
 
-#[tokio::test]
 async fn t1b_u9_every_anonymous_caller_shares_one_key_and_its_429_says_so() {
     let s = Scheduler::new(1, 30);
     let _blocker = s.acquire("anonymous", None).await.unwrap();
@@ -219,7 +224,6 @@ async fn t1b_u9_every_anonymous_caller_shares_one_key_and_its_429_says_so() {
     }
 }
 
-#[tokio::test]
 async fn t1b_u9_a_waiter_past_the_deadline_minus_the_cpu_limit_is_503() {
     let s = Scheduler::new(1, 1);
     let _blocker = s.acquire(KEY_A, None).await.unwrap();
@@ -231,7 +235,16 @@ async fn t1b_u9_a_waiter_past_the_deadline_minus_the_cpu_limit_is_503() {
     assert!(waited >= Duration::from_millis(300) && waited < Duration::from_millis(900), "waits until deadline - cpu limit: {waited:?}");
 }
 
-#[tokio::test]
+#[test]
+fn t1b_u9_slots_every_waiter_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        t1b_u9_with_two_slots_one_key_runs_two_while_eight_wait,
+        t1b_u9_every_anonymous_caller_shares_one_key_and_its_429_says_so,
+        t1b_u9_a_waiter_past_the_deadline_minus_the_cpu_limit_is_503,
+    );
+}
+
 async fn t1b_u9_a_free_slot_starts_at_once_whatever_the_deadline() {
     let s = Scheduler::new(1, 30);
     let start = Instant::now();
@@ -240,7 +253,6 @@ async fn t1b_u9_a_free_slot_starts_at_once_whatever_the_deadline() {
     drop(lease);
 }
 
-#[tokio::test]
 async fn t1b_u9_without_a_deadline_the_wait_is_at_most_the_cpu_limit() {
     let s = Scheduler::new(1, 1);
     let _blocker = s.acquire(KEY_A, None).await.unwrap();
@@ -250,7 +262,6 @@ async fn t1b_u9_without_a_deadline_the_wait_is_at_most_the_cpu_limit() {
     assert!(start.elapsed() >= Duration::from_millis(900) && start.elapsed() < Duration::from_millis(2500), "{:?}", start.elapsed());
 }
 
-#[tokio::test]
 async fn t1b_u9_a_dropped_waiter_leaves_its_queue() {
     let s = Scheduler::new(1, 30);
     let blocker = s.acquire(KEY_A, None).await.unwrap();
@@ -269,9 +280,18 @@ async fn t1b_u9_a_dropped_waiter_leaves_its_queue() {
     assert!(again.is_ok(), "the slot did not go to the dropped waiter");
 }
 
+#[test]
+fn t1b_u9_free_without_dropped_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        t1b_u9_a_free_slot_starts_at_once_whatever_the_deadline,
+        t1b_u9_without_a_deadline_the_wait_is_at_most_the_cpu_limit,
+        t1b_u9_a_dropped_waiter_leaves_its_queue,
+    );
+}
+
 // ------------------------------------------------------------ negative cache (U10)
 
-#[test]
 fn t1b_u10_negative_cache_keeps_refused_forever_memory_ten_minutes_and_never_cpu() {
     let mut c = NegativeCache::new();
     let t0 = Instant::now();
@@ -509,7 +529,6 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(3);
 /// `CHILD_WAIT`, so only the kill on the drop can end the child in time; it stays well under a queued deploy's 30 s.
 const SLOW_CPU: u32 = 10;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u11_the_request_deadline_kills_the_child() {
     let r = rig(RigOpts::default());
     let st = r.st.clone();
@@ -525,7 +544,6 @@ async fn t1b_u11_the_request_deadline_kills_the_child() {
     until("no child after the deadline", CHILD_WAIT, || gone(pid)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u18_a_dropped_request_leaves_no_child() {
     let r = rig(RigOpts { cpu_seconds: SLOW_CPU, ..RigOpts::default() });
     let st = r.st.clone();
@@ -537,7 +555,6 @@ async fn t1b_u18_a_dropped_request_leaves_no_child() {
     until("the child gone", CHILD_WAIT, || gone(pid)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u18_the_slot_is_not_reused_before_the_reap() {
     let r = rig(RigOpts { cpu_seconds: SLOW_CPU, ..RigOpts::default() });
     let (s1, s2) = (r.st.clone(), r.st.clone());
@@ -555,7 +572,6 @@ async fn t1b_u18_the_slot_is_not_reused_before_the_reap() {
 
 // ------------------------------------------------------------- no permit while waiting (U12)
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u12_a_waiting_deploy_holds_no_wasm_permit() {
     let r = rig(RigOpts::default());
     let (s1, s2) = (r.st.clone(), r.st.clone());
@@ -569,9 +585,18 @@ async fn t1b_u12_a_waiting_deploy_holds_no_wasm_permit() {
     b.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u11_request_dropped_slot_waiting_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u11_the_request_deadline_kills_the_child,
+        t1b_u18_a_dropped_request_leaves_no_child,
+        t1b_u18_the_slot_is_not_reused_before_the_reap,
+        t1b_u12_a_waiting_deploy_holds_no_wasm_permit,
+    );
+}
+
 // ----------------------------------------------------------- the charge and the order (U16)
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u16_a_refused_compile_is_charged_once_and_the_reply_is_400() {
     let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(TWO_CHARGES), ..RigOpts::default() });
     let body = tables(100);
@@ -587,7 +612,6 @@ async fn t1b_u16_a_refused_compile_is_charged_once_and_the_reply_is_400() {
     assert!(exceeded(&r, "alice"), "the negative-cache answer was charged once, so two charges reach the cap");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u16_the_debit_lands_before_the_response() {
     let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(50_000_000), ..RigOpts::default() });
     let reply = deploy(&r.st, "alice", &tables(100), Some(Duration::from_secs(60))).await;
@@ -595,7 +619,6 @@ async fn t1b_u16_the_debit_lands_before_the_response() {
     assert!(exceeded(&r, "alice"), "a usage read right after the 400 includes the charge");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u16_a_dropped_deploy_is_charged_once_when_its_child_ends() {
     let r = rig(RigOpts { fuel_cap: Some(TWO_CHARGES), ..RigOpts::default() });
     for i in 0..2 {
@@ -614,7 +637,6 @@ async fn t1b_u16_a_dropped_deploy_is_charged_once_when_its_child_ends() {
     until("the second charge", Duration::from_secs(3), || exceeded(&r, "alice")).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u16_an_over_quota_tenant_is_refused_before_any_compile() {
     let r = rig(RigOpts { fuel_cap: Some(1), ..RigOpts::default() });
     r.st.exec.quota_debit("alice", 10);
@@ -624,6 +646,15 @@ async fn t1b_u16_an_over_quota_tenant_is_refused_before_any_compile() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_refused_debit_dropped_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u16_a_refused_compile_is_charged_once_and_the_reply_is_400,
+        t1b_u16_the_debit_lands_before_the_response,
+        t1b_u16_a_dropped_deploy_is_charged_once_when_its_child_ends,
+        t1b_u16_an_over_quota_tenant_is_refused_before_any_compile,
+    );
+}
+
 async fn t1b_u16_free_refusals_spawn_no_child_and_are_not_charged() {
     let r = rig(RigOpts { fuel_cap: Some(50_000_000), ..RigOpts::default() });
     // A malformed precondition, and a malformed verb name (a cheap static check).
@@ -643,7 +674,6 @@ async fn t1b_u16_free_refusals_spawn_no_child_and_are_not_charged() {
     assert!(!exceeded(&r, "alice"), "a free refusal is not charged");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u16_an_admission_refusal_is_free_however_often_it_is_retried() {
     let r = rig(RigOpts { fuel_cap: Some(50_000_000), cpu_seconds: 2, ..RigOpts::default() });
     let verb = "t1b:owned:run";
@@ -732,7 +762,6 @@ pub(crate) fn cwasm_entries(dir: &Path) -> usize {
     n
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u18_a_drop_between_the_grant_and_the_spawn_spawns_nothing_and_the_slot_goes_to_the_next_waiter() {
     let gate = StageGate::new();
     gate.hold();
@@ -756,7 +785,6 @@ async fn t1b_u18_a_drop_between_the_grant_and_the_spawn_spawns_nothing_and_the_s
     until("the slot is free", Duration::from_secs(2), || r.sched.running() == 0).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u18_a_drop_before_an_ok_frames_hand_off_writes_no_cache_entry_and_returns_slot_and_charge() {
     let gate = StageGate::new();
     gate.hold();
@@ -779,6 +807,15 @@ async fn t1b_u18_a_drop_before_an_ok_frames_hand_off_writes_no_cache_entry_and_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_free_admission_drop_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u16_free_refusals_spawn_no_child_and_are_not_charged,
+        t1b_u16_an_admission_refusal_is_free_however_often_it_is_retried,
+        t1b_u18_a_drop_between_the_grant_and_the_spawn_spawns_nothing_and_the_slot_goes_to_the_next_waiter,
+        t1b_u18_a_drop_before_an_ok_frames_hand_off_writes_no_cache_entry_and_returns_slot_and_charge,
+    );
+}
+
 async fn t1b_u18_a_drop_during_the_hand_off_finishes_it_holds_the_slot_and_charges_once() {
     let gate = StageGate::new();
     gate.hold();
@@ -802,7 +839,6 @@ async fn t1b_u18_a_drop_during_the_hand_off_finishes_it_holds_the_slot_and_charg
     assert!(exceeded(&r, "alice"), "the dropped deploy was charged once, the hit once: two charges");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_charges_once() {
     let (gate, flag) = (StageGate::new(), Arc::new(AtomicBool::new(true)));
     gate.hold();
@@ -828,7 +864,6 @@ async fn t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_
     assert!(!exceeded(&r, "alice"), "the panicked compile was charged once, not twice");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u16_a_spawn_that_fails_with_eagain_is_503_free_and_returns_the_slot() {
     let r = rig(RigOpts { fuel_cap: Some(50_000_000), spawn_errno: Some(11), ..RigOpts::default() });
     let reply = deploy(&r.st, "alice", &wat_unique(76), Some(Duration::from_secs(30))).await;
@@ -847,7 +882,6 @@ async fn owned_verb(r: &Rig, verb: &str) {
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charged() {
     let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(50_000_000), ..RigOpts::default() });
     owned_verb(&r, "t1b:own1:run").await;
@@ -857,6 +891,15 @@ async fn t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charge
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u18_drop_driver_spawn_writers_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u18_a_drop_during_the_hand_off_finishes_it_holds_the_slot_and_charges_once,
+        t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_charges_once,
+        t1b_u16_a_spawn_that_fails_with_eagain_is_503_free_and_returns_the_slot,
+        t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charged,
+    );
+}
+
 async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_are_not_charged() {
     // Each of alice and bob pays one legitimate setup charge, and the cap is exactly two: one wrong charge to
     // either of them trips it.
@@ -919,7 +962,6 @@ async fn deploy_js(st: &Arc<AppState>, who: &str, verb: &str) -> Reply {
     Reply { status, headers, text: String::from_utf8_lossy(&b).into_owned() }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u16_a_source_upload_that_reaches_validation_is_charged_once() {
     let Some(r) = js_rig(RigOpts { fuel_cap: Some(100_000_000), ..RigOpts::default() }) else { return };
     let one = deploy_js(&r.st, "alice", "t1b:js1:run").await;
@@ -930,7 +972,6 @@ async fn t1b_u16_a_source_upload_that_reaches_validation_is_charged_once() {
     assert!(exceeded(&r, "alice"), "two uploads are two charges");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u16_a_source_upload_dropped_during_validation_is_charged_once_when_the_closure_ends() {
     let gate = StageGate::new();
     gate.hold();
@@ -950,7 +991,6 @@ async fn t1b_u16_a_source_upload_dropped_during_validation_is_charged_once_when_
 
 // ------------------------------------------------------- negative cache and the count (U10)
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u10_a_cached_sha_is_accepted_after_the_count_limit_is_lowered_and_spawns_no_child() {
     let dir = tempfile::tempdir().unwrap();
     let o = RigOpts { exe: counting_exe, cache: true, ..RigOpts::default() };
@@ -968,9 +1008,18 @@ async fn t1b_u10_a_cached_sha_is_accepted_after_the_count_limit_is_lowered_and_s
     assert_eq!(read_lines(&dir.path().join("COUNT")), 1, "no child for a cache hit");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_writers_source_upload_cached_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_are_not_charged,
+        t1b_u16_a_source_upload_that_reaches_validation_is_charged_once,
+        t1b_u16_a_source_upload_dropped_during_validation_is_charged_once_when_the_closure_ends,
+        t1b_u10_a_cached_sha_is_accepted_after_the_count_limit_is_lowered_and_spawns_no_child,
+    );
+}
+
 // ------------------------------------------------------------- a cache hit never blocks a worker (U20)
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u20_parked_cache_hits_leave_the_runtime_free() {
     let pause = HitPause::new();
     let r = rig(RigOpts { exe: counting_exe, cache: true, hit_pause: Some(pause.clone()), ..RigOpts::default() });
@@ -999,7 +1048,6 @@ fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String
     move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_string())
 }
 
-#[test]
 fn t1b_q7_isolation_with_the_cache_off_is_a_boot_refusal_naming_both_variables() {
     let dir = tempfile::tempdir().unwrap();
     let blocked = dir.path().join("file");
@@ -1017,13 +1065,21 @@ fn t1b_q7_isolation_with_the_cache_off_is_a_boot_refusal_naming_both_variables()
     }
 }
 
-#[test]
 fn t1b_q7_the_cache_off_without_isolation_still_boots_and_isolation_with_a_cache_still_boots() {
     assert!(CompileCacheConfig::resolve(lookup(&[("RESTACT_COMPILE_CACHE_DIR", "off")])).expect("not fatal").is_none());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("cc").to_string_lossy().into_owned();
     let on = CompileCacheConfig::resolve(lookup(&[("RESTACT_ISOLATION", "process"), ("RESTACT_COMPILE_CACHE_DIR", root.as_str())]));
     assert!(on.expect("not fatal").is_some());
+}
+
+#[test]
+fn t1b_u10_negative_isolation_cache_cases() {
+    crate::tests::test_support::run_cases!(
+        t1b_u10_negative_cache_keeps_refused_forever_memory_ten_minutes_and_never_cpu,
+        t1b_q7_isolation_with_the_cache_off_is_a_boot_refusal_naming_both_variables,
+        t1b_q7_the_cache_off_without_isolation_still_boots_and_isolation_with_a_cache_still_boots,
+    );
 }
 
 // ======================================================================= verb-property writes
@@ -1120,7 +1176,6 @@ fn fault_rig(o: RigOpts) -> (Rig, Arc<crate::tests::fault_store_tests::FaultStor
     (rig(RigOpts { store: Some(fs.clone()), ..o }), fs)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_property_write_waits_for_its_slot_holding_no_permit_no_lock_and_no_child_and_reads_no_blob() {
     for w in Write::ALL {
         let (r, fs) = fault_rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
@@ -1142,7 +1197,6 @@ async fn t1c_u17_a_property_write_waits_for_its_slot_holding_no_permit_no_lock_a
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_no_property_write_compiles_under_the_verb_key() {
     // Another writer holds the verb key. A write whose compile ran under the lock could not start its child; one
     // that plans first compiles beside the holder and waits for the key only to commit.
@@ -1173,6 +1227,14 @@ async fn t1c_u17_no_property_write_compiles_under_the_verb_key() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u20_parked_property_write_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u20_parked_cache_hits_leave_the_runtime_free,
+        t1c_u17_a_property_write_waits_for_its_slot_holding_no_permit_no_lock_and_no_child_and_reads_no_blob,
+        t1c_u17_no_property_write_compiles_under_the_verb_key,
+    );
+}
+
 async fn t1c_u17_a_policy_write_on_a_cached_verb_takes_no_slot_and_reads_no_blob() {
     let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: true, ..RigOpts::default() });
     let verb = vname();
@@ -1187,7 +1249,6 @@ async fn t1c_u17_a_policy_write_on_a_cached_verb_takes_no_slot_and_reads_no_blob
     assert_eq!(fs.blob_reads(), blobs, "the plan names the bytes by digest and the cache hit opens them: no blob read");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_registration_change_between_the_phases_reuses_the_carried_component() {
     // The test holds every wasm permit, so the write has compiled (plan phase) and waits for its permit.
     let r = rig(RigOpts { exe: probe_exe, cache: true, ..RigOpts::default() });
@@ -1210,7 +1271,6 @@ async fn t1c_u17_a_registration_change_between_the_phases_reuses_the_carried_com
     assert_eq!(spawns(&r), base + 1, "no second compile: the commit reused the carried component");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_rollback_whose_history_moved_between_the_phases_is_503_and_compiles_nothing_more() {
     let r = rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
     let verb = vname();
@@ -1234,6 +1294,14 @@ async fn t1c_u17_a_rollback_whose_history_moved_between_the_phases_is_503_and_co
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_policy_registration_rollback_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u17_a_policy_write_on_a_cached_verb_takes_no_slot_and_reads_no_blob,
+        t1c_u17_a_registration_change_between_the_phases_reuses_the_carried_component,
+        t1c_u17_a_rollback_whose_history_moved_between_the_phases_is_503_and_compiles_nothing_more,
+    );
+}
+
 async fn t1c_u17_a_policy_write_whose_stored_code_changed_between_the_phases_is_503() {
     let r = rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
     let verb = vname();
@@ -1254,7 +1322,6 @@ async fn t1c_u17_a_policy_write_whose_stored_code_changed_between_the_phases_is_
     assert_eq!(spawns(&r), compiled, "no compile under the locks");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_rollback_whose_entry_was_pruned_while_it_waited_is_the_race_503_and_free() {
     // The entry leaves the history while the write waits for its slot (here: a direct rollback makes version A
     // the live code), and the blob is unreadable when the slot is granted. The grant only says "re-check"; the
@@ -1306,7 +1373,6 @@ async fn gone_blob_is_409(cache: bool) {
 
 /// A policy write on a verb whose own code blob is gone, with the record unchanged, is D7's 409 and not the
 /// race 503: a retry cannot bring the blob back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_policy_write_on_a_verb_whose_blob_is_gone_under_an_unchanged_record_is_409() {
     let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: false, ..RigOpts::default() });
     let verb = vname();
@@ -1322,9 +1388,17 @@ async fn t1c_u17_a_policy_write_on_a_verb_whose_blob_is_gone_under_an_unchanged_
     assert_eq!(r.sched.running(), 0, "nothing is left running");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_policy_rollback_write_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u17_a_policy_write_whose_stored_code_changed_between_the_phases_is_503,
+        t1c_u17_a_rollback_whose_entry_was_pruned_while_it_waited_is_the_race_503_and_free,
+        t1c_u17_a_policy_write_on_a_verb_whose_blob_is_gone_under_an_unchanged_record_is_409,
+    );
+}
+
 /// The other side of the unchanged-record test: the plan found the code gone, but the record changed before
 /// the grant, so this is the write's race (503 with Retry-After) and not stored-code loss.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_policy_write_whose_record_changed_while_its_blob_was_gone_is_the_race_503() {
     let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: false, ..RigOpts::default() });
     let verb = vname();
@@ -1348,7 +1422,6 @@ async fn t1c_u17_a_policy_write_whose_record_changed_while_its_blob_was_gone_is_
 
 /// A store read that errors is a fault the client may retry, so it is the 503 and not D7's 409, which is for a
 /// successful read that shows the bytes gone.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_policy_write_whose_blob_read_fails_under_an_unchanged_record_is_503() {
     let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: false, ..RigOpts::default() });
     let verb = vname();
@@ -1363,7 +1436,6 @@ async fn t1c_u17_a_policy_write_whose_blob_read_fails_under_an_unchanged_record_
 }
 
 /// Bytes that fail content-address verification are bytes gone (ADR-0089 D7): the 409, with no retry invited.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_policy_write_whose_blob_fails_verification_under_an_unchanged_record_is_409() {
     let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: false, ..RigOpts::default() });
     let verb = vname();
@@ -1379,16 +1451,22 @@ async fn t1c_u17_a_policy_write_whose_blob_fails_verification_under_an_unchanged
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_policy_record_blob_fails_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u17_a_policy_write_whose_record_changed_while_its_blob_was_gone_is_the_race_503,
+        t1c_u17_a_policy_write_whose_blob_read_fails_under_an_unchanged_record_is_503,
+        t1c_u17_a_policy_write_whose_blob_fails_verification_under_an_unchanged_record_is_409,
+    );
+}
+
 async fn t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_cold_cache() {
     gone_blob_is_409(false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_warm_cache() {
     gone_blob_is_409(true).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_an_unplanned_rollback_compiles_nothing_under_the_locks_when_its_target_enters_the_history() {
     // Cache off, so a compile in the commit would be an unleased child under the verb key. The rollback names B,
     // which is no history entry when it is planned (so it has no plan); two direct writes put B into the history
@@ -1427,6 +1505,14 @@ async fn t1c_u17_an_unplanned_rollback_compiles_nothing_under_the_locks_when_its
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_rollback_whose_unplanned_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_cold_cache,
+        t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_warm_cache,
+        t1c_u17_an_unplanned_rollback_compiles_nothing_under_the_locks_when_its_target_enters_the_history,
+    );
+}
+
 async fn t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after_its_compile_is_charged_once() {
     let r = rig(RigOpts { exe: probe_exe, fuel_cap: Some(2 * 50_000_000 + 50_000_000), ..RigOpts::default() });
     let verb = vname();
@@ -1453,7 +1539,6 @@ async fn t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after
     assert!(exceeded(&r, "alice"), "setup, the refused write and this deploy are three charges, so the refused write was charged exactly once");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_dropped_code_replace_leaves_no_child() {
     let r = rig(RigOpts { exe: probe_exe, cpu_seconds: SLOW_CPU, ..RigOpts::default() });
     let verb = vname();
@@ -1470,7 +1555,6 @@ async fn t1c_u17_a_dropped_code_replace_leaves_no_child() {
     until("the child gone", CHILD_WAIT, || gone(pid)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_and_is_409() {
     // Negative: the target sha is the caller's. It selects a history entry and nothing else, so another verb's
     // cached or stored code is not reachable through it (no oracle, no compile at the caller's expense).
@@ -1495,6 +1579,14 @@ async fn t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_an
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_write_dropped_rollback_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after_its_compile_is_charged_once,
+        t1c_u17_a_dropped_code_replace_leaves_no_child,
+        t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_and_is_409,
+    );
+}
+
 async fn t1c_u20_a_policy_writes_cache_hit_never_blocks_a_runtime_worker() {
     let pause = HitPause::new();
     let r = rig(RigOpts { exe: probe_exe, cache: true, hit_pause: Some(pause.clone()), ..RigOpts::default() });
@@ -1536,7 +1628,6 @@ async fn reset(st: &Arc<AppState>) -> Reply {
     call(st, "ops", "POST", "/admin/reset", "application/json", Vec::new(), None).await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u19_the_lease_is_granted_after_the_quiesce_and_before_the_wipe() {
     let (r, fs) = reset_rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
     let (running, permits) = (Arc::new(AtomicUsize::new(99)), Arc::new(AtomicUsize::new(99)));
@@ -1555,7 +1646,6 @@ async fn t1c_u19_the_lease_is_granted_after_the_quiesce_and_before_the_wipe() {
     assert_eq!(r.st.wasm_limiter.available_permits(), 256, "and so are the permits");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u19_a_reset_waits_for_a_running_compile_then_wipes_ahead_of_a_deploy_queued_earlier() {
     let (r, fs) = reset_rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
     let dir = r.dir.path().to_path_buf();
@@ -1588,6 +1678,14 @@ async fn t1c_u19_a_reset_waits_for_a_running_compile_then_wipes_ahead_of_a_deplo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u20_policy_lease_reset_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u20_a_policy_writes_cache_hit_never_blocks_a_runtime_worker,
+        t1c_u19_the_lease_is_granted_after_the_quiesce_and_before_the_wipe,
+        t1c_u19_a_reset_waits_for_a_running_compile_then_wipes_ahead_of_a_deploy_queued_earlier,
+    );
+}
+
 async fn t1c_u19_a_reset_with_no_slot_in_one_backstop_is_503_and_changes_nothing() {
     // A 1 s CPU limit makes the backstop 3 s.
     let (r, fs) = reset_rig(RigOpts { exe: probe_exe, cpu_seconds: 1, ..RigOpts::default() });
@@ -1662,7 +1760,7 @@ struct RunnerEnv {
     _lock: tokio::sync::MutexGuard<'static, ()>,
 }
 
-/// Both runner paths pointed at the built runners and the example verbs off, serialised against other cells
+/// Both runner paths pointed at the built runners and seeding off, serialised against other cells
 /// that do the same. `None` (a SKIP) only when a runner is unbuilt and `RESTACT_REQUIRE_JS` is not `1`.
 async fn runner_env() -> Option<RunnerEnv> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -1675,11 +1773,10 @@ async fn runner_env() -> Option<RunnerEnv> {
         return None;
     }
     let lock = RUNNER_ENV.lock().await;
-    let vars = EnvGuard::set(&[("RESTACT_JS_RUNNER_WASM", Some(js.as_path())), ("RESTACT_PY_RUNNER_WASM", Some(py.as_path())), ("RESTACT_EXAMPLES", None)]);
+    let vars = EnvGuard::set(&[("RESTACT_JS_RUNNER_WASM", Some(js.as_path())), ("RESTACT_PY_RUNNER_WASM", Some(py.as_path())), ("RESTACT_SEED_DIRS", None)]);
     Some(RunnerEnv { _vars: vars, _lock: lock })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u19_the_reseed_compiles_every_builtin_under_one_lease_and_no_deploy_takes_the_slot_between_them() {
     let Some(_env) = runner_env().await else { return };
     // Neither runner is registered: both are cold, so the reseed compiles both through the child. The CPU limit
@@ -1717,7 +1814,6 @@ fn threads_exe(dir: &Path) -> PathBuf {
     exe
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u19_the_reseeds_compiles_run_at_the_parallel_thread_count_under_the_held_lease() {
     // D3 budgets the boot and reseed compiles at 4 threads; the lease the reseed holds is that budget's turn.
     // The rig's flag starts cleared, as a served host's does after boot.
@@ -1734,4 +1830,13 @@ async fn t1c_u19_the_reseeds_compiles_run_at_the_parallel_thread_count_under_the
     assert_eq!(after.status, StatusCode::CREATED, "{}", after.text);
     let last = std::fs::read_to_string(r.dir.path().join("THREADS")).unwrap_or_default().lines().last().map(str::to_string);
     assert_eq!(last.as_deref(), Some("none"), "a request's compile after the reseed is back to one thread");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u19_reset_reseed_reseeds_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u19_a_reset_with_no_slot_in_one_backstop_is_503_and_changes_nothing,
+        t1c_u19_the_reseed_compiles_every_builtin_under_one_lease_and_no_deploy_takes_the_slot_between_them,
+        t1c_u19_the_reseeds_compiles_run_at_the_parallel_thread_count_under_the_held_lease,
+    );
 }

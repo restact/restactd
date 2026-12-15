@@ -130,6 +130,8 @@ fn client_with_policy(
 /// Linux `SSL_CERT_FILE` / `SSL_CERT_DIR` replace it); a plain-http config has an empty root set,
 /// so it never loads or depends on a trust store.
 fn client_tls_config(https: bool) -> Result<rustls::ClientConfig, String> {
+    // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+    #[allow(deprecated)]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -210,6 +212,10 @@ pub const DISCOVERY_BODY_CAP: usize = 8 * 1024 * 1024;
 /// The most bytes `HostClient::execute` buffers from a 2xx body unless the caller sets its own
 /// bound with `HostCall::with_max_body`; the bridge's data paths pass `RESTACT_MCP_MAX_BLOB_BYTES`.
 pub const DEFAULT_SUCCESS_BODY_CAP: usize = 25 * 1024 * 1024;
+
+/// The request header that bounds what an invocation may write; lowercase, as an
+/// HTTP/2 peer and the mock host see it.
+pub const WRITE_SCOPE_HEADER: &str = "restact-write-scope";
 
 /// A 2xx body longer than the cap the caller set; the body was not buffered past it.
 #[derive(Debug)]
@@ -341,6 +347,9 @@ pub enum Invocation {
         content_type: Option<String>,
         /// The response's `Location` header, verbatim, when the host sent one (a `201`'s).
         location: Option<String>,
+        /// The response's `Restact-Write-Scope` header, verbatim: the host's echo of the scope it
+        /// applied.
+        write_scope: Option<String>,
     },
     Problem(Problem),
 }
@@ -618,7 +627,7 @@ impl HostClient {
     }
 
     /// `DELETE {base}/v1/<path>` — remove an object's stored data (draft §Addressing;
-    /// ADR-0030's coupled object-binding modes may cascade this to the object's bound
+    /// ADR-0030's `strict` object binding may cascade this to the object's bound
     /// verbs/shared state, entirely a host-side decision). See
     /// `put_object`'s doc comment for how this differs from
     /// `delete_code`, which removes a VERB's code, not an object's data.
@@ -868,6 +877,7 @@ impl HostClient {
             bearer: bearer.or(self.bearer.as_deref()),
             options: RequestOptions::default(),
             max_body: DEFAULT_SUCCESS_BODY_CAP,
+            write_scope: None,
         }
     }
 
@@ -905,6 +915,9 @@ impl HostClient {
         if let Some(key) = ctx.options.idempotency_key.as_deref() {
             request = request.header("Idempotency-Key", key);
         }
+        if let Some(scope) = ctx.write_scope {
+            request = request.header(WRITE_SCOPE_HEADER, scope);
+        }
 
         let mut response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
@@ -928,6 +941,11 @@ impl HostClient {
         let location = response
             .headers()
             .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let write_scope = response
+            .headers()
+            .get(WRITE_SCOPE_HEADER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         // Both reads are bounded: a success body at the caller's cap (one byte more proves it
@@ -977,6 +995,7 @@ impl HostClient {
                 bytes,
                 content_type,
                 location,
+                write_scope,
             })
         } else if status.is_redirection() {
             Ok(Invocation::Problem(Problem::redirect(
@@ -1068,6 +1087,7 @@ pub struct HostCall<'a> {
     bearer: Option<&'a str>,
     options: RequestOptions,
     max_body: usize,
+    write_scope: Option<String>,
 }
 
 /// What a private `HostClient` method needs per request: the resolved bearer plus the
@@ -1077,6 +1097,8 @@ struct CallCtx<'a> {
     options: &'a RequestOptions,
     /// The most bytes of a 2xx body to buffer.
     max_body: usize,
+    /// The `Restact-Write-Scope` value to send.
+    write_scope: Option<&'a str>,
 }
 
 impl<'a> HostCall<'a> {
@@ -1089,6 +1111,13 @@ impl<'a> HostCall<'a> {
     /// Bound the 2xx body this view buffers; a longer one fails with `BodyTooLarge`.
     pub fn with_max_body(mut self, max_body: usize) -> HostCall<'a> {
         self.max_body = max_body;
+        self
+    }
+
+    /// Send `Restact-Write-Scope: <scope>` on every request this view issues; the caller
+    /// has checked the host advertises `invocation-write-scope`.
+    pub fn with_write_scope(mut self, scope: impl Into<String>) -> HostCall<'a> {
+        self.write_scope = Some(scope.into());
         self
     }
 
@@ -1107,6 +1136,7 @@ impl<'a> HostCall<'a> {
             bearer: self.bearer,
             options: &self.options,
             max_body: self.max_body,
+            write_scope: self.write_scope.as_deref(),
         }
     }
 }
@@ -1240,6 +1270,7 @@ impl HostCall<'_> {
             bearer: self.bearer,
             options: &options,
             max_body: self.max_body,
+            write_scope: self.write_scope.as_deref(),
         };
         self.host
             .post_module_params(params, language, source, &ctx)
@@ -1290,7 +1321,7 @@ impl HostCall<'_> {
 
     /// Follow the operation a 202 started: `location` (a URI reference, resolved against
     /// `request_url`) wins, else the `name` member joined to the base as text so a path prefix
-    /// survives. `statusUrl` and `callId` never name one. The bearer goes only to the base's origin.
+    /// survives. `statusUrl` and `callId` never name one. The bearer goes only to a URL under the base.
     pub async fn follow_operation(
         &self,
         request_url: &str,
@@ -1314,8 +1345,8 @@ impl HostCall<'_> {
             }
         };
         let home = reqwest::Url::parse(&self.host.base_url)?;
-        let bearer = if url.origin() == home.origin() { self.bearer } else { None };
-        let ctx = CallCtx { bearer, options: &self.options, max_body: self.max_body };
+        let bearer = if is_under_base(&url, &home) { self.bearer } else { None };
+        let ctx = CallCtx { bearer, options: &self.options, max_body: self.max_body, write_scope: None };
         self.host.execute(self.host.client.get(url), &ctx).await
     }
 
@@ -1455,899 +1486,443 @@ pub enum BlobFetch {
     Problem(Problem),
 }
 
+/// Whether `url` lies under `base`: the same origin and a path that is the base's path prefix or
+/// inside it, whole segments only. A server-supplied reference outside it belongs to another
+/// application on the origin and must not receive the bearer. Both are parsed, so dot segments
+/// (`%2e%2e` included) are already folded. A path holding an encoded slash or backslash is never
+/// under the base: nginx and Caddy decode them before routing, so the request lands elsewhere.
+pub fn is_under_base(url: &reqwest::Url, base: &reqwest::Url) -> bool {
+    if url.origin() != base.origin() {
+        return false;
+    }
+    let prefix = base.path().trim_end_matches('/');
+    let path = url.path();
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    prefix.is_empty() || path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{mock_once, mock_router, problem_reply};
 
-    #[tokio::test]
-    async fn bearer_header_present_when_set() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, Some("s3cr3t".to_string())).unwrap();
-        host.with_bearer(None)
-            .invoke("docs:summarize", VerbKind::Function, None)
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.header("authorization"), Some("Bearer s3cr3t"));
+    fn under(url: &str, base: &str) -> bool {
+        is_under_base(&reqwest::Url::parse(url).unwrap(), &reqwest::Url::parse(base).unwrap())
     }
 
-    #[tokio::test]
-    async fn bearer_header_absent_when_not_set() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .invoke("docs:summarize", VerbKind::Function, None)
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.header("authorization"), None);
-    }
+    #[test]
+    fn is_under_base_origin_segments_and_encoding_checks() {
+        let base = "http://h:1/restact";
+        for (url, want, label) in [
+            ("http://h:1/restact", true, "equal to prefix"),
+            ("http://h:1/restact/", true, "trailing slash"),
+            ("http://h:1/restact/operations/7?x=1", true, "child with query"),
+            ("http://h:1/restactx/operations/7", false, "sibling prefix"),
+            ("http://h:1/other", false, "other path"),
+            ("http://h:1/", false, "root"),
+            ("http://h:1/restact/../other", false, "dot-dot folded"),
+            ("http://h:1/restact/%2e%2e/other", false, "encoded dot-dot"),
+            ("http://h:1/restact/%2E%2E/other", false, "uppercase encoded dot-dot"),
+            ("http://h:1/restact/.%2E/other", false, "mixed encoded dot-dot"),
+            ("http://h:2/restact/operations/7", false, "different port"),
+            ("https://h:1/restact/operations/7", false, "different scheme"),
+            ("http://g:1/restact/operations/7", false, "different host"),
+        ] {
+            assert_eq!(under(url, base), want, "{label}: {url}");
+        }
 
-    #[tokio::test]
-    async fn function_uses_get_on_the_right_path() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .invoke("docs:summarize", VerbKind::Function, None)
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "GET");
-        assert_eq!(captured.path, "/v1/docs:summarize");
-    }
-
-    #[tokio::test]
-    async fn action_uses_post_on_the_right_path() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .invoke(":bulkImport", VerbKind::Action, None)
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "POST");
-        assert_eq!(captured.path, "/v1/:bulkImport");
-    }
-
-    #[tokio::test]
-    async fn input_body_passthrough() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, None).unwrap();
-        let input = json!({"count": 3});
-        host.with_bearer(None)
-            .invoke(":bulkImport", VerbKind::Action, Some(&input))
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        let sent: Value = serde_json::from_slice(&captured.body).unwrap();
-        assert_eq!(sent, input);
-    }
-
-    #[tokio::test]
-    async fn problem_json_error_response_becomes_invocation_problem() {
-        let body: &'static [u8] = br#"{"status": 429, "restact_code": "cpu-budget"}"#;
-        let (url, _handle) =
-            mock_once(429, "content-type: application/problem+json\r\n", body).await;
-        let host = HostClient::new(&url, None).unwrap();
-        let result = host
-            .with_bearer(None)
-            .invoke("docs:summarize", VerbKind::Function, None)
-            .await
-            .unwrap();
-        match result {
-            Invocation::Problem(problem) => {
-                assert_eq!(problem.restact_code.as_deref(), Some("cpu-budget"));
+        // Encoded separators are never under base (nginx/Caddy decode %2F and %5C).
+        for b in ["http://h:1/restact", "http://h:1"] {
+            for path in [
+                "/restact/..%2Fother-app/collect",
+                "/restact/..%2fother-app/collect",
+                "/restact/%2e%2e%2fother-app/collect",
+                "/restact%2F..%2Fother-app/collect",
+                "/restact/..%5Cother-app/collect",
+                "/restact/..%5cother-app/collect",
+                "/restact/operations%2F7",
+            ] {
+                assert!(!under(&format!("http://h:1{path}"), b), "{path} under {b}");
             }
+        }
+
+        // Trailing slash on base & empty prefix.
+        assert!(under("http://h:1/restact", "http://h:1/restact/"));
+        assert!(under("http://h:1/restact/a", "http://h:1/restact/"));
+        assert!(!under("http://h:1/restactx", "http://h:1/restact/"));
+        assert!(under("http://h:1/anything/at/all", "http://h:1"));
+        assert!(under("http://h:1/", "http://h:1/"));
+        assert!(!under("http://g:1/anything", "http://h:1"));
+
+        // Scheme, host, and effective port matrix.
+        let origin = "https://host.example";
+        let cases: &[(&str, &str, bool)] = &[
+            ("https://host.example", origin, true),
+            ("https://host.example:443", origin, true),
+            ("https://host.example", "https://host.example:443", true),
+            ("https://host.example:8443", origin, false),
+            ("http://host.example:80", "http://host.example", true),
+            ("https://HOST.Example", origin, true),
+            ("https://user:pw@host.example", origin, true),
+            ("https://host.example@evil.example", origin, false),
+            ("https://host.example.", origin, false),
+            ("http://host.example", origin, false),
+            ("http://host.example:443", origin, false),
+            ("http://[::1]:8080", "http://[::1]:8080", true),
+            ("http://[::1]:9090", "http://[::1]:8080", false),
+            ("http://[::1]:8080", "http://127.0.0.1:8080", false),
+        ];
+        for (url, b, same) in cases {
+            for (prefix, path) in [("", "/x"), ("/restact", "/restact/x")] {
+                assert_eq!(under(&format!("{url}{path}"), &format!("{b}{prefix}")), *same, "{url}{path} vs {b}{prefix}");
+            }
+        }
+        assert!(reqwest::Url::parse("//other/x").is_err());
+        assert!(reqwest::Url::parse("not a url").is_err());
+    }
+
+    #[tokio::test]
+    async fn base_url_and_bearer_precedence() {
+        assert_eq!(
+            HostClient::new("http://example.test:8080/", None).unwrap().base_url(),
+            "http://example.test:8080"
+        );
+
+        let mock = mock_router(|_| crate::testing::json_reply(200, &json!({}))).await;
+        let with_env = HostClient::new(&mock.url, Some("env-token".to_string())).unwrap();
+        let anon = HostClient::new(&mock.url, None).unwrap();
+
+        with_env.with_bearer(None).invoke("docs:summarize", VerbKind::Function, None).await.unwrap();
+        with_env.with_bearer(Some("override-token")).invoke("docs:summarize", VerbKind::Function, None).await.unwrap();
+        anon.with_bearer(None).invoke("docs:summarize", VerbKind::Function, None).await.unwrap();
+
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].header("authorization"), Some("Bearer env-token"));
+        assert_eq!(reqs[1].header("authorization"), Some("Bearer override-token"));
+        assert_eq!(reqs[2].header("authorization"), None);
+    }
+
+    #[tokio::test]
+    async fn invoke_methods_bodies_and_response_shapes() {
+        let mock = mock_router(|req| match req.path.as_str() {
+            "/v1/docs:problem" => (
+                429,
+                "content-type: application/problem+json\r\n".to_string(),
+                br#"{"status": 429, "restact_code": "cpu-budget"}"#.to_vec(),
+            ),
+            "/v1/docs:text" => (200, "content-type: text/plain\r\n".to_string(), b"plain text, not json".to_vec()),
+            "/v1/docs:thumbnail" => (
+                200,
+                "content-type: image/png\r\n".to_string(),
+                b"\x89PNG\r\n\x1a\n\xff\xfe\x00".to_vec(),
+            ),
+            _ => crate::testing::json_reply(200, &json!({})),
+        })
+        .await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let call = host.with_bearer(None);
+
+        // Function GET, Action POST with JSON body.
+        call.invoke("docs:summarize", VerbKind::Function, None).await.unwrap();
+        let input = json!({"count": 3});
+        call.invoke(":bulkImport", VerbKind::Action, Some(&input)).await.unwrap();
+
+        // 429 problem+json -> Invocation::Problem.
+        match call.invoke("docs:problem", VerbKind::Function, None).await.unwrap() {
+            Invocation::Problem(p) => assert_eq!(p.restact_code.as_deref(), Some("cpu-budget")),
             Invocation::Ok { .. } => panic!("expected Invocation::Problem"),
         }
-    }
 
-    #[tokio::test]
-    async fn two_xx_non_json_is_tolerated() {
-        let body: &'static [u8] = b"plain text, not json";
-        let (url, _handle) = mock_once(200, "content-type: text/plain\r\n", body).await;
-        let host = HostClient::new(&url, None).unwrap();
-        let result = host
-            .with_bearer(None)
-            .invoke("docs:summarize", VerbKind::Function, None)
-            .await
-            .unwrap();
-        match result {
-            Invocation::Ok {
-                status,
-                body,
-                is_json,
-                ..
-            } => {
+        // 2xx non-JSON text -> tolerated with $raw.
+        match call.invoke("docs:text", VerbKind::Function, None).await.unwrap() {
+            Invocation::Ok { status, body, is_json, .. } => {
                 assert_eq!(status, 200);
                 assert_eq!(body["$raw"], "plain text, not json");
                 assert!(!is_json);
             }
             Invocation::Problem(_) => panic!("expected Invocation::Ok"),
         }
-    }
 
-    #[tokio::test]
-    async fn two_xx_binary_body_keeps_its_exact_bytes_and_content_type() {
-        let body: &'static [u8] = b"\x89PNG\r\n\x1a\n\xff\xfe\x00";
-        let (url, _handle) = mock_once(200, "content-type: image/png\r\n", body).await;
-        let host = HostClient::new(&url, None).unwrap();
-        let result = host
-            .with_bearer(None)
-            .invoke("docs:thumbnail", VerbKind::Function, None)
-            .await
-            .unwrap();
-        match result {
-            Invocation::Ok {
-                body: parsed,
-                bytes,
-                content_type,
-                is_json,
-                ..
-            } => {
-                assert!(parsed.is_null());
-                assert_eq!(bytes, body);
+        // 2xx binary -> exact bytes & content-type, null parsed body.
+        match call.invoke("docs:thumbnail", VerbKind::Function, None).await.unwrap() {
+            Invocation::Ok { body, bytes, content_type, is_json, .. } => {
+                assert!(body.is_null());
+                assert_eq!(bytes, b"\x89PNG\r\n\x1a\n\xff\xfe\x00");
                 assert_eq!(content_type.as_deref(), Some("image/png"));
                 assert!(!is_json);
             }
             Invocation::Problem(_) => panic!("expected Invocation::Ok"),
         }
+
+        let reqs = mock.requests();
+        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/v1/docs:summarize"));
+        assert_eq!((reqs[1].method.as_str(), reqs[1].path.as_str()), ("POST", "/v1/:bulkImport"));
+        assert_eq!(serde_json::from_slice::<Value>(&reqs[1].body).unwrap(), input);
     }
 
     #[tokio::test]
-    async fn discovery_failure_body_is_capped_and_a_problem_under_the_cap_keeps_its_code() {
-        // Over the cap: the kept bytes stop at the cap and the message stays short.
+    async fn discovery_failure_body_cap_and_truncation() {
+        // Over PROBLEM_BODY_CAP: kept bytes stop at cap, message stays short.
         let huge = "x".repeat(PROBLEM_BODY_CAP + 6 * 1024);
-        let (url, _handle) = mock_once(
-            500,
-            "content-type: text/plain\r\n",
-            Box::leak(huge.into_bytes().into_boxed_slice()),
-        )
-        .await;
+        let (url, _h) = mock_once(500, "content-type: text/plain\r\n", Box::leak(huge.into_bytes().into_boxed_slice())).await;
         let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
         let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
         assert_eq!(failure.body.len(), PROBLEM_BODY_CAP);
         assert_eq!(failure.body_text().chars().count(), SYNTHESIZED_DETAIL_LIMIT);
         assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
 
-        // Past the display limit but under the cap: parsed whole, code kept.
-        let problem = format!(
-            r#"{{"status":401,"restact_code":"unauthenticated","detail":"{}"}}"#,
-            "y".repeat(10 * 1024)
-        );
-        let (url, _handle) = mock_once(
-            401,
-            "content-type: application/problem+json\r\n",
-            Box::leak(problem.into_bytes().into_boxed_slice()),
-        )
-        .await;
+        // Past display limit but under cap: parsed whole, restact_code kept.
+        let problem = format!(r#"{{"status":401,"restact_code":"unauthenticated","detail":"{}"}}"#, "y".repeat(10 * 1024));
+        let (url, _h) = mock_once(401, "content-type: application/problem+json\r\n", Box::leak(problem.into_bytes().into_boxed_slice())).await;
         let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
         let failure = err.downcast_ref::<DiscoveryHttpFailure>().unwrap();
-        let parsed = crate::problem::Problem::from_http(
-            failure.status.as_u16(),
-            failure.content_type.as_deref(),
-            &failure.body,
-        );
+        let parsed = crate::problem::Problem::from_http(failure.status.as_u16(), failure.content_type.as_deref(), &failure.body);
         assert_eq!(parsed.restact_code.as_deref(), Some("unauthenticated"));
         assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
+
+        // Huge HTML error page truncated to SYNTHESIZED_DETAIL_LIMIT.
+        let huge_html = "x".repeat(SYNTHESIZED_DETAIL_LIMIT * 4);
+        let (url, _h) = mock_once(500, "content-type: text/html\r\n", Box::leak(huge_html.clone().into_bytes().into_boxed_slice())).await;
+        let msg = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err().to_string();
+        assert!(msg.contains("discovery failed") && msg.contains("HTTP 500"), "{msg}");
+        assert!(msg.len() < huge_html.len());
+        assert_eq!(msg.chars().filter(|c| *c == 'x').count(), SYNTHESIZED_DETAIL_LIMIT);
     }
 
     #[tokio::test]
-    async fn discover_failure_message_truncates_a_huge_body_to_the_synthesized_detail_limit() {
-        // A non-2xx, non-JSON discovery response (some misbehaving intermediary's huge
-        // error page) must not get relayed whole into the `anyhow::Error` message —
-        // truncated to the same `SYNTHESIZED_DETAIL_LIMIT` `problem::Problem::synthesize`
-        // uses for the analogous case on the verb-invocation path.
-        let huge_body = "x".repeat(SYNTHESIZED_DETAIL_LIMIT * 4);
-        let (url, _handle) = mock_once(
-            500,
-            "content-type: text/html\r\n",
-            Box::leak(huge_body.clone().into_bytes().into_boxed_slice()),
-        )
+    async fn object_reads_and_listings() {
+        let mock = mock_router(|req| match req.path.as_str() {
+            "/v1/docs/architecture?meta=policy" => crate::testing::json_reply(200, &json!({})),
+            "/v1/docs/architecture" => crate::testing::json_reply(200, &json!({"$version": 3, "name": "architecture"})),
+            "/v1/docs/missing" => problem_reply(404, "no such object"),
+            _ => crate::testing::json_reply(200, &json!({"objects": []})),
+        })
         .await;
-        let host = HostClient::new(&url, None).unwrap();
-        let err = host.with_bearer(None).discover().await.unwrap_err();
-        let message = err.to_string();
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let call = host.with_bearer(None);
 
-        assert!(message.contains("discovery failed"));
-        assert!(message.contains("HTTP 500"));
-        // The embedded body portion is capped at SYNTHESIZED_DETAIL_LIMIT chars, so the
-        // whole message stays well under the full huge_body length.
-        assert!(
-            message.len() < huge_body.len(),
-            "message ({} bytes) should be far shorter than the untruncated body ({} bytes)",
-            message.len(),
-            huge_body.len()
-        );
-        let embedded_xs = message.chars().filter(|c| *c == 'x').count();
-        assert_eq!(embedded_xs, SYNTHESIZED_DETAIL_LIMIT);
-    }
-
-    #[tokio::test]
-    async fn base_url_has_no_trailing_slash() {
-        let host = HostClient::new("http://example.test:8080/", None).unwrap();
-        assert_eq!(host.base_url(), "http://example.test:8080");
-    }
-
-    #[tokio::test]
-    async fn read_object_gets_path_and_query_verbatim() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .read_object("docs/architecture?meta=policy")
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "GET");
-        assert_eq!(captured.path, "/v1/docs/architecture?meta=policy");
-    }
-
-    #[tokio::test]
-    async fn read_object_reports_is_json_true_for_real_json_body() {
-        let body: &'static [u8] = br#"{"$version": 3, "name": "architecture"}"#;
-        let (url, _handle) = mock_once(200, "content-type: application/json\r\n", body).await;
-        let host = HostClient::new(&url, None).unwrap();
-        let result = host
-            .with_bearer(None)
-            .read_object("docs/architecture")
-            .await
-            .unwrap();
-        match result {
+        call.read_object("docs/architecture?meta=policy").await.unwrap();
+        match call.read_object("docs/architecture").await.unwrap() {
             Invocation::Ok { body, is_json, .. } => {
                 assert!(is_json);
-                // `$`-prefixed system fields pass through intact — never filtered.
                 assert_eq!(body["$version"], 3);
             }
-            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
+            Invocation::Problem(_) => panic!("expected Ok"),
         }
-    }
-
-    #[tokio::test]
-    async fn read_object_404_problem() {
-        let body: &'static [u8] = br#"{"status": 404, "detail": "no such object"}"#;
-        let (url, _handle) =
-            mock_once(404, "content-type: application/problem+json\r\n", body).await;
-        let host = HostClient::new(&url, None).unwrap();
-        let result = host
-            .with_bearer(None)
-            .read_object("docs/missing")
-            .await
-            .unwrap();
-        match result {
-            Invocation::Problem(problem) => {
-                assert_eq!(problem.status, Some(404));
-                assert_eq!(problem.detail.as_deref(), Some("no such object"));
+        match call.read_object("docs/missing").await.unwrap() {
+            Invocation::Problem(p) => {
+                assert_eq!(p.status, Some(404));
+                assert_eq!(p.detail.as_deref(), Some("no such object"));
             }
-            Invocation::Ok { .. } => panic!("expected Invocation::Problem"),
+            Invocation::Ok { .. } => panic!("expected Problem"),
         }
+        call.list_objects(None, None).await.unwrap();
+        call.list_objects_query(None, None, None, None, Some("ws/a b&c/")).await.unwrap();
+        call.list_objects(Some(5), Some("tok en&more")).await.unwrap();
+
+        let reqs = mock.requests();
+        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/v1/docs/architecture?meta=policy"));
+        assert_eq!((reqs[3].method.as_str(), reqs[3].path.as_str()), ("GET", "/v1"));
+        assert!(reqs[4].path.contains("prefix=ws%2Fa+b%26c%2F"), "{}", reqs[4].path);
+        assert!(reqs[5].path.starts_with("/v1?") && reqs[5].path.contains("pageSize=5") && reqs[5].path.contains("pageToken=tok+en%26more"), "{}", reqs[5].path);
     }
 
     #[tokio::test]
-    async fn list_objects_no_params_hits_bare_v1() {
-        let body: &'static [u8] = br#"{"objects":[]}"#;
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .list_objects(None, None)
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "GET");
-        assert_eq!(captured.path, "/v1");
-    }
+    async fn object_writes_deletes_and_whitespace_path_refusal() {
+        let mock = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("PUT", "/v1/library/book/forbidden") => problem_reply(403, "not the owner"),
+            ("DELETE", "/v1/library/book/missing") => problem_reply(404, "no object data"),
+            _ => (204, String::new(), Vec::new()),
+        })
+        .await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let call = host.with_bearer(None);
 
-    #[tokio::test]
-    async fn list_objects_query_encodes_prefix() {
-        let body: &'static [u8] = br#"{"objects":[]}"#;
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .list_objects_query(None, None, None, None, Some("ws/a b&c/"))
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "GET");
-        assert!(
-            captured.path.contains("prefix=ws%2Fa+b%26c%2F"),
-            "path was {}",
-            captured.path
-        );
-    }
-
-    #[tokio::test]
-    async fn list_objects_encodes_page_size_and_token() {
-        let body: &'static [u8] = br#"{"objects":[]}"#;
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;
-        let host = HostClient::new(&url, None).unwrap();
-        // The token is opaque and may contain reserved characters (`&`, space) — must
-        // come back query-encoded, not passed through raw.
-        host.with_bearer(None)
-            .list_objects(Some(5), Some("tok en&more"))
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "GET");
-        assert!(
-            captured.path.starts_with("/v1?"),
-            "path was {}",
-            captured.path
-        );
-        assert!(captured.path.contains("pageSize=5"));
-        // `.query()` uses `application/x-www-form-urlencoded` rules (space -> `+`,
-        // `&` -> `%26`) — different from percent-encoding a path segment, but still
-        // unambiguously round-trippable, which is all "properly query-encoded" requires.
-        assert!(
-            captured.path.contains("pageToken=tok+en%26more"),
-            "path was {}",
-            captured.path
-        );
-    }
-
-    #[tokio::test]
-    async fn put_code_sends_source_body_and_language_content_type() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .put_code(
-                "demo:shout",
-                "text/javascript",
-                "function shout(s){return s}",
-            )
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "PUT");
-        assert_eq!(captured.path, "/v1/demo:shout/code");
-        assert_eq!(captured.header("content-type"), Some("text/javascript"));
-        assert_eq!(captured.body, b"function shout(s){return s}");
-    }
-
-    #[tokio::test]
-    async fn post_module_sends_required_query_params_and_body() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .post_module(
-                "demo:shout",
-                "function",
-                "text/javascript",
-                "function shout(s){return s}",
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "POST");
-        assert!(
-            captured.path.starts_with("/v1/modules?"),
-            "path was {}",
-            captured.path
-        );
-        assert!(captured.path.contains("verb=demo%3Ashout"));
-        assert!(captured.path.contains("kind=function"));
-        assert!(captured.path.contains("lang=text%2Fjavascript"));
-        assert!(!captured.path.contains("calls="));
-        assert!(!captured.path.contains("produces="));
-        assert_eq!(captured.header("content-type"), Some("text/javascript"));
-        assert_eq!(captured.body, b"function shout(s){return s}");
-    }
-
-    #[tokio::test]
-    async fn post_module_includes_calls_and_produces_when_given() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .post_module(
-                "demo:shout",
-                "action",
-                "text/javascript",
-                "src",
-                Some("demo:greet,demo:wave"),
-                Some("text/plain"),
-            )
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        // Each entry is encoded and the entries join on a raw comma: the host splits before it decodes.
-        assert!(captured.path.contains("calls=demo%3Agreet,demo%3Awave"), "{}", captured.path);
-        assert!(captured.path.contains("produces=text%2Fplain"));
-    }
-
-    #[tokio::test]
-    async fn delete_code_issues_delete_on_code_path() {
-        let (url, handle) = mock_once(204, "", b"").await;
-        let host = HostClient::new(&url, None).unwrap();
-        let result = host
-            .with_bearer(None)
-            .delete_code("demo:shout")
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "DELETE");
-        assert_eq!(captured.path, "/v1/demo:shout/code");
-        match result {
-            Invocation::Ok { status, .. } => assert_eq!(status, 204),
-            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
-        }
-    }
-
-    #[tokio::test]
-    async fn delete_code_404_problem() {
-        let body: &'static [u8] = br#"{"status": 404, "detail": "no such route"}"#;
-        let (url, _handle) =
-            mock_once(404, "content-type: application/problem+json\r\n", body).await;
-        let host = HostClient::new(&url, None).unwrap();
-        let result = host
-            .with_bearer(None)
-            .delete_code("demo:missing")
-            .await
-            .unwrap();
-        match result {
-            Invocation::Problem(problem) => assert_eq!(problem.status, Some(404)),
-            Invocation::Ok { .. } => panic!("expected Invocation::Problem"),
-        }
-    }
-
-    // --- put_object / delete_object ------------------
-
-    #[tokio::test]
-    async fn put_object_sends_json_body_and_content_type() {
-        let (url, handle) = mock_once(204, "", b"").await;
-        let host = HostClient::new(&url, None).unwrap();
         let value = json!({"title": "Dune"});
-        let result = host
-            .with_bearer(None)
-            .put_object("library/book/1", &value)
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "PUT");
-        assert_eq!(captured.path, "/v1/library/book/1");
-        assert!(captured
-            .header("content-type")
-            .unwrap_or_default()
-            .starts_with("application/json"));
-        let sent: Value = serde_json::from_slice(&captured.body).unwrap();
-        assert_eq!(sent, value);
-        match result {
-            Invocation::Ok { status, .. } => assert_eq!(status, 204),
-            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
-        }
+        assert!(matches!(call.put_object("library/book/1", &value).await.unwrap(), Invocation::Ok { status: 204, .. }));
+        assert!(matches!(call.put_object("library/book/forbidden", &value).await.unwrap(), Invocation::Problem(p) if p.status == Some(403)));
+        assert!(matches!(call.delete_object("library/book/1").await.unwrap(), Invocation::Ok { status: 204, .. }));
+        assert!(matches!(call.delete_object("library/book/missing").await.unwrap(), Invocation::Problem(p) if p.status == Some(404)));
+
+        let sent_before = mock.requests().len();
+        assert!(call.delete_object(" library/book/1").await.is_err());
+        assert!(call.delete_object("library/book/1 ").await.is_err());
+        assert!(call.put_object(" library/book/1", &json!({})).await.is_err());
+        assert_eq!(mock.requests().len(), sent_before, "whitespace-padded paths send nothing");
+
+        let reqs = mock.requests();
+        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("PUT", "/v1/library/book/1"));
+        assert!(reqs[0].header("content-type").unwrap_or_default().starts_with("application/json"));
+        assert_eq!(serde_json::from_slice::<Value>(&reqs[0].body).unwrap(), value);
+        assert_eq!((reqs[2].method.as_str(), reqs[2].path.as_str()), ("DELETE", "/v1/library/book/1"));
     }
 
     #[tokio::test]
-    async fn put_object_problem_response_becomes_invocation_problem() {
-        let body: &'static [u8] = br#"{"status": 403, "detail": "not the owner"}"#;
-        let (url, _handle) =
-            mock_once(403, "content-type: application/problem+json\r\n", body).await;
-        let host = HostClient::new(&url, None).unwrap();
-        let result = host
-            .with_bearer(None)
+    async fn code_and_module_management_calls() {
+        let mock = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("DELETE", "/v1/demo:shout/code") => (204, String::new(), Vec::new()),
+            ("DELETE", "/v1/demo:missing/code") => problem_reply(404, "no such route"),
+            _ => crate::testing::json_reply(200, &json!({})),
+        })
+        .await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let call = host.with_bearer(None);
+
+        call.put_code("demo:shout", "text/javascript", "function shout(s){return s}").await.unwrap();
+        call.post_module("demo:shout", "function", "text/javascript", "function shout(s){return s}", None, None).await.unwrap();
+        call.post_module("demo:shout", "action", "text/javascript", "src", Some("demo:greet,demo:wave"), Some("text/plain")).await.unwrap();
+        assert!(matches!(call.delete_code("demo:shout").await.unwrap(), Invocation::Ok { status: 204, .. }));
+        assert!(matches!(call.delete_code("demo:missing").await.unwrap(), Invocation::Problem(p) if p.status == Some(404)));
+
+        let reqs = mock.requests();
+        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("PUT", "/v1/demo:shout/code"));
+        assert_eq!(reqs[0].header("content-type"), Some("text/javascript"));
+        assert_eq!(reqs[0].body, b"function shout(s){return s}");
+
+        assert_eq!(reqs[1].method, "POST");
+        assert!(reqs[1].path.starts_with("/v1/modules?")
+            && reqs[1].path.contains("verb=demo%3Ashout")
+            && reqs[1].path.contains("kind=function")
+            && reqs[1].path.contains("lang=text%2Fjavascript")
+            && !reqs[1].path.contains("calls=")
+            && !reqs[1].path.contains("produces="));
+        assert_eq!(reqs[1].header("content-type"), Some("text/javascript"));
+        assert_eq!(reqs[1].body, b"function shout(s){return s}");
+
+        assert!(reqs[2].path.contains("calls=demo%3Agreet,demo%3Awave") && reqs[2].path.contains("produces=text%2Fplain"), "{}", reqs[2].path);
+        assert_eq!((reqs[3].method.as_str(), reqs[3].path.as_str()), ("DELETE", "/v1/demo:shout/code"));
+    }
+
+    #[tokio::test]
+    async fn request_options_wire_headers() {
+        let mock = mock_router(|_| crate::testing::json_reply(200, &json!({}))).await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+
+        host.with_bearer(None)
+            .with_options(RequestOptions { if_match: Some("\"v1\"".into()), ..Default::default() })
             .put_object("library/book/1", &json!({"title": "Dune"}))
             .await
             .unwrap();
-        match result {
-            Invocation::Problem(problem) => assert_eq!(problem.status, Some(403)),
-            Invocation::Ok { .. } => panic!("expected Invocation::Problem"),
-        }
-    }
-
-    #[tokio::test]
-    async fn delete_object_issues_delete_on_the_object_path() {
-        let (url, handle) = mock_once(204, "", b"").await;
-        let host = HostClient::new(&url, None).unwrap();
-        let result = host
-            .with_bearer(None)
-            .delete_object("library/book/1")
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "DELETE");
-        assert_eq!(captured.path, "/v1/library/book/1");
-        match result {
-            Invocation::Ok { status, .. } => assert_eq!(status, 204),
-            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
-        }
-    }
-
-    #[tokio::test]
-    async fn put_and_delete_object_refuse_a_whitespace_padded_path_before_any_request() {
-        let (url, _handle) = mock_once(204, "", b"").await;
-        let host = HostClient::new(&url, None).unwrap();
-        let h = host.with_bearer(None);
-        assert!(h.delete_object(" library/book/1").await.is_err());
-        assert!(h.delete_object("library/book/1 ").await.is_err());
-        assert!(h.put_object(" library/book/1", &json!({})).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn delete_object_404_problem() {
-        let body: &'static [u8] = br#"{"status": 404, "detail": "no object data"}"#;
-        let (url, _handle) =
-            mock_once(404, "content-type: application/problem+json\r\n", body).await;
-        let host = HostClient::new(&url, None).unwrap();
-        let result = host
-            .with_bearer(None)
-            .delete_object("library/book/missing")
-            .await
-            .unwrap();
-        match result {
-            Invocation::Problem(problem) => assert_eq!(problem.status, Some(404)),
-            Invocation::Ok { .. } => panic!("expected Invocation::Problem"),
-        }
-    }
-
-    // --- `with_bearer` per-request override --------------------------------------
-
-    #[tokio::test]
-    async fn with_bearer_override_wins_over_the_configured_bearer() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, Some("env-token".to_string())).unwrap();
-        host.with_bearer(Some("override-token"))
-            .invoke("docs:summarize", VerbKind::Function, None)
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(
-            captured.header("authorization"),
-            Some("Bearer override-token")
-        );
-    }
-
-    #[tokio::test]
-    async fn with_bearer_none_falls_back_to_the_configured_bearer() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, Some("env-token".to_string())).unwrap();
         host.with_bearer(None)
-            .invoke("docs:summarize", VerbKind::Function, None)
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.header("authorization"), Some("Bearer env-token"));
-    }
-
-    #[tokio::test]
-    async fn with_bearer_none_and_no_configured_bearer_is_anonymous() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .invoke("docs:summarize", VerbKind::Function, None)
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.header("authorization"), None);
-    }
-
-    // --- request options (If-Match / Idempotency-Key) ------------------------------
-
-    #[tokio::test]
-    async fn if_match_option_is_sent_as_an_if_match_header_on_put_object() {
-        let (url, handle) = mock_once(204, "", b"").await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .with_options(RequestOptions {
-                if_match: Some("\"v1\"".to_string()),
-                if_none_match: None,
-                idempotency_key: None,
-            })
-            .put_object("library/book/1", &json!({"title": "Dune"}))
-            .await
-            .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.header("if-match"), Some("\"v1\""));
-        assert_eq!(captured.header("idempotency-key"), None);
-    }
-
-    #[tokio::test]
-    async fn idempotency_key_option_is_sent_as_an_idempotency_key_header_on_an_action() {
-        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, None).unwrap();
-        host.with_bearer(None)
-            .with_options(RequestOptions {
-                if_match: None,
-                if_none_match: None,
-                idempotency_key: Some("k-123".to_string()),
-            })
+            .with_options(RequestOptions { idempotency_key: Some("k-123".into()), ..Default::default() })
             .invoke("docs:publish", VerbKind::Action, None)
             .await
             .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "POST");
-        assert_eq!(captured.header("idempotency-key"), Some("k-123"));
-        assert_eq!(captured.header("if-match"), None);
-    }
-
-    /// ADR-0108 D10: create-only is `If-None-Match: *` on `POST /v1/modules`.
-    #[tokio::test]
-    async fn if_none_match_option_is_sent_as_an_if_none_match_header_on_post_modules() {
-        let (url, handle) = mock_once(201, "content-type: application/json\r\n", b"{}").await;
-        let host = HostClient::new(&url, None).unwrap();
         host.with_bearer(None)
-            .with_options(RequestOptions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            })
-            .post_module_params(
-                &[("verb".to_string(), "demo:x".to_string())],
-                "text/javascript",
-                "return 1;",
-            )
+            .with_options(RequestOptions { if_none_match: Some("*".into()), ..Default::default() })
+            .post_module_params(&[("verb".into(), "demo:x".into())], "text/javascript", "return 1;")
             .await
             .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.method, "POST");
-        assert_eq!(captured.header("if-none-match"), Some("*"));
-        assert_eq!(captured.header("if-match"), None);
-    }
-
-    #[tokio::test]
-    async fn no_options_means_neither_header_is_sent() {
-        let (url, handle) = mock_once(204, "", b"").await;
-        let host = HostClient::new(&url, None).unwrap();
         host.with_bearer(None)
             .with_options(RequestOptions::default())
             .put_object("library/book/1", &json!({"title": "Dune"}))
             .await
             .unwrap();
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.header("if-match"), None);
-        assert_eq!(captured.header("idempotency-key"), None);
+
+        let reqs = mock.requests();
+        assert_eq!((reqs[0].header("if-match"), reqs[0].header("idempotency-key")), (Some("\"v1\""), None));
+        assert_eq!((reqs[1].method.as_str(), reqs[1].header("idempotency-key"), reqs[1].header("if-match")), ("POST", Some("k-123"), None));
+        assert_eq!((reqs[2].method.as_str(), reqs[2].header("if-none-match"), reqs[2].header("if-match")), ("POST", Some("*"), None));
+        assert_eq!((reqs[3].header("if-match"), reqs[3].header("idempotency-key")), (None, None));
     }
 
     #[test]
-    fn if_match_without_conditional_requests_is_refused_naming_the_feature() {
-        let opts = RequestOptions {
-            if_match: Some("\"v1\"".to_string()),
-            if_none_match: None,
-            idempotency_key: None,
-        };
-        let err = opts
-            .check_advertised(&[], &[CONDITIONAL_REQUESTS])
-            .unwrap_err();
-        assert!(err.contains("conditional-requests"), "{err}");
-        assert!(opts
-            .check_advertised(
-                &["conditional-requests".to_string()],
-                &[CONDITIONAL_REQUESTS]
-            )
-            .is_ok());
-    }
-
-    /// The verb plane's `If-Match` and create-only need the verb plane's token, and the data
-    /// plane's token does not stand in for it (ADR-0108 D12).
-    #[test]
-    fn verb_plane_options_need_verb_conditional_requests() {
+    fn request_options_feature_gating() {
         let data_plane = vec!["conditional-requests".to_string()];
         let verb_plane = vec!["verb-conditional-requests".to_string()];
-        let if_match = RequestOptions {
-            if_match: Some("\"e\"".to_string()),
-            ..Default::default()
-        };
-        let err = if_match
-            .check_advertised(&data_plane, &[VERB_CONDITIONAL_REQUESTS])
-            .unwrap_err();
-        assert!(err.contains("verb-conditional-requests"), "{err}");
-        assert!(if_match
-            .check_advertised(&verb_plane, &[VERB_CONDITIONAL_REQUESTS])
-            .is_ok());
-        let create_only = RequestOptions {
-            if_none_match: Some("*".to_string()),
-            ..Default::default()
-        };
-        assert!(create_only
-            .check_advertised(&data_plane, &[CONDITIONAL_REQUESTS])
-            .is_err());
-        assert!(create_only
-            .check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS])
-            .is_ok());
-    }
+        let if_match = RequestOptions { if_match: Some("\"v1\"".into()), ..Default::default() };
 
-    #[test]
-    fn options_that_need_no_feature_are_never_refused() {
-        assert!(RequestOptions::default()
-            .check_advertised(&[], &[CONDITIONAL_REQUESTS])
-            .is_ok());
-        let idem = RequestOptions {
-            if_match: None,
-            if_none_match: None,
-            idempotency_key: Some("k".to_string()),
-        };
+        let err = if_match.check_advertised(&[], &[CONDITIONAL_REQUESTS]).unwrap_err();
+        assert!(err.contains("conditional-requests"), "{err}");
+        assert!(if_match.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS]).is_ok());
+
+        let err = if_match.check_advertised(&data_plane, &[VERB_CONDITIONAL_REQUESTS]).unwrap_err();
+        assert!(err.contains("verb-conditional-requests"), "{err}");
+        assert!(if_match.check_advertised(&verb_plane, &[VERB_CONDITIONAL_REQUESTS]).is_ok());
+
+        let create_only = RequestOptions { if_none_match: Some("*".into()), ..Default::default() };
+        assert!(create_only.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS]).is_err());
+        assert!(create_only.check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS]).is_ok());
+
+        assert!(RequestOptions::default().check_advertised(&[], &[CONDITIONAL_REQUESTS]).is_ok());
+        let idem = RequestOptions { idempotency_key: Some("k".into()), ..Default::default() };
         assert!(idem.check_advertised(&[], &[CONDITIONAL_REQUESTS]).is_ok());
     }
-    /// `verb_url` is the last line of defence. A caller that skipped its own
-    /// check still cannot put an unsafe route on the wire, on any verb call.
+
     #[tokio::test]
     async fn every_verb_call_refuses_an_unsafe_route_before_sending_anything() {
-        let mock =
-            crate::testing::mock_router(|_| crate::testing::json_reply(200, &json!({}))).await;
+        let mock = mock_router(|_| crate::testing::json_reply(200, &json!({}))).await;
         let host = HostClient::new(&mock.url, None).unwrap();
         let call = host.with_bearer(None);
-        for route in [
-            "a%2Fb:pol",
-            "demo/../demo:pol",
-            "demo/./demo:pol",
-            "a?b:pol",
-            "demo:pol/policy",
-        ] {
-            assert!(
-                call.put_code(route, "text/javascript", "x").await.is_err(),
-                "{route}"
-            );
+        for route in ["a%2Fb:pol", "demo/../demo:pol", "demo/./demo:pol", "a?b:pol", "demo:pol/policy"] {
+            assert!(call.put_code(route, "text/javascript", "x").await.is_err(), "{route}");
             assert!(call.delete_code(route).await.is_err(), "{route}");
             assert!(call.verb_get(route, "meta").await.is_err(), "{route}");
             assert!(call.verb_get_code(route, 100).await.is_err(), "{route}");
-            assert!(
-                call.verb_put(route, "policy", &json!({})).await.is_err(),
-                "{route}"
-            );
-            assert!(
-                call.verb_post(route, "rollback", &json!({})).await.is_err(),
-                "{route}"
-            );
-            assert!(
-                call.invoke(route, VerbKind::Function, None).await.is_err(),
-                "{route}"
-            );
+            assert!(call.verb_put(route, "policy", &json!({})).await.is_err(), "{route}");
+            assert!(call.verb_post(route, "rollback", &json!({})).await.is_err(), "{route}");
+            assert!(call.invoke(route, VerbKind::Function, None).await.is_err(), "{route}");
         }
         assert!(mock.requests().is_empty(), "{:?}", mock.requests().len());
     }
 
-    // --- put_blob / get_blob host calls ------------------------------
-
-    /// Not valid UTF-8 and holding a NUL, so a text round-trip corrupts it.
-    const PNGISH: [u8; 12] = [
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80,
-    ];
+    const PNGISH: [u8; 12] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80];
 
     #[tokio::test]
-    async fn put_blob_sends_the_raw_bytes_with_the_given_content_type() {
-        let mock = mock_router(|_| (201, String::new(), Vec::new())).await;
-        let host = HostClient::new(&mock.url, None).unwrap();
-        let result = host
-            .with_bearer(Some("tok"))
-            .put_blob("art/logo", PNGISH.to_vec(), "image/png")
-            .await
-            .unwrap();
-        let reqs = mock.requests();
-        assert_eq!(reqs.len(), 1, "exactly one request, no preamble");
-        assert_eq!(reqs[0].method, "PUT");
-        assert_eq!(reqs[0].path, "/v1/art/logo");
-        assert_eq!(reqs[0].header("content-type"), Some("image/png"));
-        assert_eq!(reqs[0].header("authorization"), Some("Bearer tok"));
-        assert_eq!(reqs[0].body, PNGISH.to_vec(), "bytes verbatim");
-        assert!(matches!(result, Invocation::Ok { status: 201, .. }));
-    }
-
-    #[tokio::test]
-    async fn put_blob_surfaces_the_hosts_413_as_a_problem() {
-        let mock = mock_router(|_| problem_reply(413, "blob exceeds the cap")).await;
-        let host = HostClient::new(&mock.url, None).unwrap();
-        match host
-            .with_bearer(None)
-            .put_blob("art/logo", PNGISH.to_vec(), "image/png")
-            .await
-            .unwrap()
-        {
-            Invocation::Problem(p) => assert_eq!(p.status, Some(413)),
-            Invocation::Ok { .. } => panic!("a 413 must be a problem"),
-        }
-    }
-
-    #[tokio::test]
-    async fn blob_calls_refuse_a_facet_or_unsafe_path_before_anything_is_sent() {
-        let mock = mock_router(|_| (204, String::new(), Vec::new())).await;
-        let host = HostClient::new(&mock.url, None).unwrap();
-        // control: a plain path is sent, so an empty request log below means "refused"
-        host.with_bearer(None)
-            .put_blob("art/ok", vec![1], "image/png")
-            .await
-            .unwrap();
-        let sent_before = mock.requests().len();
-        assert_eq!(sent_before, 1);
-        for p in [
-            " art/x",
-            "art/x ",
-            "art/x?meta=policy",
-            "art/x#frag",
-            "art/x:verb",
-            "art/x/policy?raw=1",
-            "art/%2e%2e/x",
-            "art/../x",
-            "art/./x",
-            "art/a%2Fb",
-            "art\\x",
-            "art/\nx",
-        ] {
-            let call = host.with_bearer(None);
-            assert!(
-                call.put_blob(p, vec![1], "image/png").await.is_err(),
-                "put_blob {p:?} must be refused"
-            );
-            assert!(
-                call.get_blob(p).await.is_err(),
-                "get_blob {p:?} must be refused"
-            );
-        }
-        assert_eq!(
-            mock.requests().len(),
-            sent_before,
-            "a refused path must send nothing: {:?}",
-            mock.requests()
-                .iter()
-                .map(|r| r.path.clone())
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[tokio::test]
-    async fn get_blob_returns_the_exact_bytes_content_type_and_etag() {
-        let mock = mock_router(|_| {
-            (
-                200,
-                "content-type: image/png\r\netag: \"abc123\"\r\n".to_string(),
-                PNGISH.to_vec(),
-            )
+    async fn blob_put_get_problems_and_unsafe_paths() {
+        let mock = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("PUT", "/v1/art/logo") => (201, String::new(), Vec::new()),
+            ("PUT", "/v1/art/too-big") => problem_reply(413, "blob exceeds the cap"),
+            ("GET", "/v1/art/logo") => (200, "content-type: image/png\r\netag: \"abc123\"\r\n".to_string(), PNGISH.to_vec()),
+            ("GET", "/v1/art/missing") => problem_reply(404, "no such object"),
+            _ => (204, String::new(), Vec::new()),
         })
         .await;
         let host = HostClient::new(&mock.url, None).unwrap();
-        let fetched = host
-            .with_bearer(Some("tok"))
-            .get_blob("art/logo")
-            .await
-            .unwrap();
-        let reqs = mock.requests();
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].method, "GET");
-        assert_eq!(reqs[0].path, "/v1/art/logo");
-        assert_eq!(reqs[0].header("authorization"), Some("Bearer tok"));
-        match fetched {
+
+        let put_ok = host.with_bearer(Some("tok")).put_blob("art/logo", PNGISH.to_vec(), "image/png").await.unwrap();
+        assert!(matches!(put_ok, Invocation::Ok { status: 201, .. }));
+        assert!(matches!(host.with_bearer(None).put_blob("art/too-big", PNGISH.to_vec(), "image/png").await.unwrap(), Invocation::Problem(p) if p.status == Some(413)));
+
+        match host.with_bearer(Some("tok")).get_blob("art/logo").await.unwrap() {
             BlobFetch::Ok(reply) => {
-                assert_eq!(reply.bytes, PNGISH.to_vec(), "bytes are not text-decoded");
+                assert_eq!(reply.bytes, PNGISH.to_vec());
                 assert_eq!(reply.content_type.as_deref(), Some("image/png"));
                 assert_eq!(reply.etag.as_deref(), Some("\"abc123\""));
             }
-            BlobFetch::Problem(p) => panic!("expected the blob, got {p:?}"),
+            BlobFetch::Problem(p) => panic!("expected blob, got {p:?}"),
         }
+        assert!(matches!(host.with_bearer(None).get_blob("art/missing").await.unwrap(), BlobFetch::Problem(p) if p.status == Some(404)));
+
+        let sent_before = mock.requests().len();
+        assert_eq!(sent_before, 4);
+        assert_eq!((mock.requests()[0].method.as_str(), mock.requests()[0].path.as_str(), mock.requests()[0].header("content-type"), mock.requests()[0].header("authorization")), ("PUT", "/v1/art/logo", Some("image/png"), Some("Bearer tok")));
+        assert_eq!(mock.requests()[0].body, PNGISH.to_vec());
+        assert_eq!((mock.requests()[2].method.as_str(), mock.requests()[2].path.as_str(), mock.requests()[2].header("authorization")), ("GET", "/v1/art/logo", Some("Bearer tok")));
+
+        for p in [
+            " art/x", "art/x ", "art/x?meta=policy", "art/x#frag", "art/x:verb", "art/x/policy?raw=1",
+            "art/%2e%2e/x", "art/../x", "art/./x", "art/a%2Fb", "art\\x", "art/\nx",
+        ] {
+            let call = host.with_bearer(None);
+            assert!(call.put_blob(p, vec![1], "image/png").await.is_err(), "put_blob {p:?}");
+            assert!(call.get_blob(p).await.is_err(), "get_blob {p:?}");
+        }
+        assert_eq!(mock.requests().len(), sent_before, "refused blob paths send nothing");
     }
 
-    #[tokio::test]
-    async fn get_blob_surfaces_a_404_as_a_problem() {
-        let mock = mock_router(|_| problem_reply(404, "no such object")).await;
-        let host = HostClient::new(&mock.url, None).unwrap();
-        match host
-            .with_bearer(None)
-            .get_blob("art/missing")
-            .await
-            .unwrap()
-        {
-            BlobFetch::Problem(p) => assert_eq!(p.status, Some(404)),
-            BlobFetch::Ok(_) => panic!("a 404 must be a problem"),
-        }
-    }
-
-    // ---- bounded body reads (restact#1062) ------------------------------------------------
-
-    /// The client's own request timeout in these tests; far above `PROMPT`, so a client that
-    /// keeps reading fails the test at `PROMPT` instead of at its own deadline.
     const CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
     const PROMPT: Duration = Duration::from_secs(5);
 
-    /// A raw TCP host: answers one request with `status` and `content_type`, no Content-Length,
-    /// streams `body`, then holds the connection open without closing. A client that reads to
-    /// end-of-body never returns; one that stops at its cap does. Returns the base URL and the
-    /// server task (abort it when done), and an `Arc` flag set once the first request was read,
-    /// so a test can assert the server was reached rather than pass vacuously.
     async fn hold_open_host(
         status: u16,
         content_type: &'static str,
         body: Vec<u8>,
-    ) -> (
-        String,
-        tokio::task::JoinHandle<()>,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
+    ) -> (String, tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2365,109 +1940,71 @@ mod tests {
             }
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
             let head = format!("HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\n\r\n");
-            if sock.write_all(head.as_bytes()).await.is_err() {
-                return;
-            }
+            if sock.write_all(head.as_bytes()).await.is_err() { return; }
             for piece in body.chunks(8 * 1024) {
-                if sock.write_all(piece).await.is_err() {
-                    break;
-                }
+                if sock.write_all(piece).await.is_err() { break; }
             }
             let _ = sock.flush().await;
-            // Hold the connection open: no more bytes, no close.
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
         (url, task, hit)
     }
 
-    /// A syntactically complete problem+json object a little longer than the cap, with the
-    /// code last so only an uncapped read can see it.
     fn oversize_problem_json() -> Vec<u8> {
-        format!(
-            r#"{{"status":403,"detail":"{}","restact_code":"late_code"}}"#,
-            "y".repeat(PROBLEM_BODY_CAP + 4 * 1024)
-        )
-        .into_bytes()
+        format!(r#"{{"status":403,"detail":"{}","restact_code":"late_code"}}"#, "y".repeat(PROBLEM_BODY_CAP + 4 * 1024)).into_bytes()
     }
 
     #[tokio::test]
-    async fn discovery_failure_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
-        let body = vec![b'x'; PROBLEM_BODY_CAP + 32 * 1024];
-        let (url, server, hit) = hold_open_host(500, "text/plain", body).await;
-        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
-        let outcome = tokio::time::timeout(PROMPT, host.with_bearer(None).discover()).await;
-        server.abort();
-        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
-        let err = outcome
-            .expect("discover() kept reading past the problem-body cap instead of returning")
-            .unwrap_err();
-        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
-        assert_eq!(failure.status.as_u16(), 500);
-        assert_eq!(failure.body.len(), PROBLEM_BODY_CAP);
-    }
+    async fn bounded_body_reads_stop_at_cap_on_hold_open_connections() {
+        // 1. Discovery failure stops at PROBLEM_BODY_CAP.
+        let (url, srv, hit) = hold_open_host(500, "text/plain", vec![b'x'; PROBLEM_BODY_CAP + 32 * 1024]).await;
+        let out = tokio::time::timeout(PROMPT, HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap().with_bearer(None).discover()).await;
+        srv.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst));
+        let failure = out.expect("discover failure stopped").unwrap_err();
+        let f = failure.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        assert_eq!((f.status.as_u16(), f.body.len()), (500, PROBLEM_BODY_CAP));
 
-    #[tokio::test]
-    async fn discovery_success_body_over_the_cap_is_a_too_large_error_not_an_unbounded_read() {
-        let mut body = br#"{"x":""#.to_vec();
-        body.resize(DISCOVERY_BODY_CAP + 64 * 1024, b'a');
-        let (url, server, hit) = hold_open_host(200, "application/json", body).await;
-        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
-        let outcome = tokio::time::timeout(PROMPT, host.with_bearer(None).discover()).await;
-        server.abort();
-        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
-        let err = outcome
-            .expect("discover() kept reading past the discovery-body cap instead of returning")
-            .unwrap_err();
-        assert!(err.downcast_ref::<RequestTimedOut>().is_none(), "not a timeout: {err}");
-        let too_large = err.downcast_ref::<DiscoveryTooLarge>().expect("typed DiscoveryTooLarge");
-        assert_eq!(too_large.cap, DISCOVERY_BODY_CAP);
-    }
+        // 2. Discovery success over DISCOVERY_BODY_CAP returns DiscoveryTooLarge.
+        let mut big_disc = br#"{"x":""#.to_vec();
+        big_disc.resize(DISCOVERY_BODY_CAP + 64 * 1024, b'a');
+        let (url, srv, hit) = hold_open_host(200, "application/json", big_disc).await;
+        let out = tokio::time::timeout(PROMPT, HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap().with_bearer(None).discover()).await;
+        srv.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst));
+        let err = out.expect("discover success cap").unwrap_err();
+        assert!(err.downcast_ref::<RequestTimedOut>().is_none());
+        assert_eq!(err.downcast_ref::<DiscoveryTooLarge>().expect("DiscoveryTooLarge").cap, DISCOVERY_BODY_CAP);
 
-    #[tokio::test]
-    async fn code_fetch_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
-        let (url, server, hit) =
-            hold_open_host(403, "application/problem+json", oversize_problem_json()).await;
-        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
-        let outcome = tokio::time::timeout(
-            PROMPT,
-            host.with_bearer(None).verb_get_code("demo:fn", 1024 * 1024),
-        )
-        .await;
-        server.abort();
-        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
-        match outcome.expect("verb_get_code kept reading a problem body past the cap").unwrap() {
-            CodeReply::Problem(p) => {
-                assert_eq!(p.status, Some(403));
-                // The capped prefix is not whole JSON, so the late code is never seen.
-                assert_eq!(p.restact_code, None);
-            }
-            _ => panic!("expected a problem reply"),
+        // 3. verb_get_code, get_blob_bounded, and invoke problem reads all stop at cap without seeing late_code.
+        let (url, srv, hit) = hold_open_host(403, "application/problem+json", oversize_problem_json()).await;
+        let out = tokio::time::timeout(PROMPT, HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap().with_bearer(None).verb_get_code("demo:fn", 1024 * 1024)).await;
+        srv.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst));
+        match out.expect("code problem cap").unwrap() {
+            CodeReply::Problem(p) => assert_eq!((p.status, p.restact_code), (Some(403), None)),
+            _ => panic!("expected CodeReply::Problem"),
+        }
+
+        let (url, srv, hit) = hold_open_host(403, "application/problem+json", oversize_problem_json()).await;
+        let out = tokio::time::timeout(PROMPT, HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap().with_bearer(None).get_blob_bounded("art/logo", 1024 * 1024)).await;
+        srv.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst));
+        match out.expect("blob problem cap").unwrap() {
+            BlobFetch::Problem(p) => assert_eq!((p.status, p.restact_code), (Some(403), None)),
+            BlobFetch::Ok(_) => panic!("expected BlobFetch::Problem"),
+        }
+
+        let (url, srv, hit) = hold_open_host(500, "application/problem+json", oversize_problem_json()).await;
+        let out = tokio::time::timeout(PROMPT, HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap().with_bearer(None).invoke("docs:summarize", VerbKind::Function, None)).await;
+        srv.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst));
+        match out.expect("invoke problem cap").unwrap() {
+            Invocation::Problem(p) => assert_eq!((p.status, p.restact_code), (Some(500), None)),
+            _ => panic!("expected Invocation::Problem"),
         }
     }
 
-    #[tokio::test]
-    async fn blob_fetch_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
-        let (url, server, hit) =
-            hold_open_host(403, "application/problem+json", oversize_problem_json()).await;
-        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
-        let outcome = tokio::time::timeout(
-            PROMPT,
-            host.with_bearer(None).get_blob_bounded("art/logo", 1024 * 1024),
-        )
-        .await;
-        server.abort();
-        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
-        match outcome.expect("get_blob_bounded kept reading a problem body past the cap").unwrap() {
-            BlobFetch::Problem(p) => {
-                assert_eq!(p.status, Some(403));
-                assert_eq!(p.restact_code, None);
-            }
-            BlobFetch::Ok(_) => panic!("a 403 must be a problem"),
-        }
-    }
-
-    /// `with_max_body(cap)` against a chunked body (no `Content-Length`) of `len` bytes that
-    /// ends cleanly, so the boundary is decided by the byte count alone.
     async fn invoke_with_cap(len: usize, cap: usize) -> anyhow::Result<Invocation> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2487,96 +2024,26 @@ mod tests {
             let _ = sock.write_all(b"0\r\n\r\n").await;
         });
         let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
-        let outcome = tokio::time::timeout(
-            PROMPT,
-            host.with_bearer(None)
-                .with_max_body(cap)
-                .invoke("docs:thumbnail", VerbKind::Function, None),
-        )
-        .await;
+        let outcome = tokio::time::timeout(PROMPT, host.with_bearer(None).with_max_body(cap).invoke("docs:thumbnail", VerbKind::Function, None)).await;
         server.abort();
         outcome.expect("a success body was read past the cap")
     }
 
     #[tokio::test]
-    async fn a_success_body_of_exactly_the_cap_is_returned_whole() {
+    async fn invoke_with_max_body_exact_and_over_cap() {
         match invoke_with_cap(1000, 1000).await.unwrap() {
             Invocation::Ok { bytes, .. } => assert_eq!(bytes.len(), 1000),
             Invocation::Problem(_) => panic!("expected Invocation::Ok"),
         }
-    }
-
-    #[tokio::test]
-    async fn a_success_body_one_byte_over_the_cap_is_refused() {
         let err = match invoke_with_cap(1001, 1000).await {
-            Err(err) => err,
+            Err(e) => e,
             Ok(_) => panic!("an over-cap body must be refused"),
         };
         assert_eq!(err.downcast_ref::<BodyTooLarge>().map(|e| e.cap), Some(1000));
     }
 
-    #[tokio::test]
-    async fn invoke_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
-        let (url, server, hit) =
-            hold_open_host(500, "application/problem+json", oversize_problem_json()).await;
-        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
-        let outcome = tokio::time::timeout(
-            PROMPT,
-            host.with_bearer(None).invoke("docs:summarize", VerbKind::Function, None),
-        )
-        .await;
-        server.abort();
-        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
-        match outcome.expect("invoke kept reading a problem body past the cap").unwrap() {
-            Invocation::Problem(p) => {
-                assert_eq!(p.status, Some(500));
-                assert_eq!(p.restact_code, None);
-            }
-            _ => panic!("expected a problem reply"),
-        }
-    }
-
     async fn raw_response(url: &str) -> reqwest::Response {
-        let host = HostClient::with_timeout(url, None, CLIENT_TIMEOUT).unwrap();
-        host.client.get(url).send().await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn read_capped_keeps_exactly_the_cap_at_every_boundary() {
-        let cap = 5000;
-        for len in [cap, cap + 1, 3 * cap] {
-            let (url, server, _) = hold_open_host(200, "text/plain", vec![b'z'; len]).await;
-            let mut response = raw_response(&url).await;
-            let got = tokio::time::timeout(PROMPT, read_capped(&mut response, cap)).await;
-            server.abort();
-            assert_eq!(got.expect("read_capped did not stop").unwrap().len(), cap, "len {len}");
-        }
-    }
-
-    #[tokio::test]
-    async fn read_capped_waits_for_the_rest_of_a_body_shorter_than_the_cap() {
-        let cap = 5000;
-        let (url, server, _) = hold_open_host(200, "text/plain", vec![b'z'; cap - 1]).await;
-        let mut response = raw_response(&url).await;
-        let got = tokio::time::timeout(Duration::from_secs(1), read_capped(&mut response, cap)).await;
-        server.abort();
-        assert!(got.is_err(), "one byte short of the cap must keep reading");
-    }
-
-    #[tokio::test]
-    async fn read_capped_returns_a_body_one_short_of_the_cap_whole_when_the_stream_ends() {
-        let cap = 5000;
-        let host = crate::testing::mock_router(move |_| text_reply(cap - 1)).await;
-        let mut response = raw_response(&host.url).await;
-        assert_eq!(read_capped(&mut response, cap).await.unwrap().len(), cap - 1);
-    }
-
-    #[tokio::test]
-    async fn read_capped_returns_a_short_body_whole_when_the_stream_ends() {
-        let host = crate::testing::mock_router(|_| crate::testing::json_reply(200, &json!("ok")))
-            .await;
-        let mut response = raw_response(&host.url).await;
-        assert_eq!(read_capped(&mut response, 100).await.unwrap(), b"\"ok\"");
+        HostClient::with_timeout(url, None, CLIENT_TIMEOUT).unwrap().client.get(url).send().await.unwrap()
     }
 
     fn text_reply(len: usize) -> crate::testing::Reply {
@@ -2584,9 +2051,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn code_fetch_succeeds_at_exactly_max_bytes_and_is_too_large_one_over() {
+    async fn read_capped_boundaries_wait_and_eof() {
+        let cap = 5000;
+        for len in [cap, cap + 1, 3 * cap] {
+            let (url, srv, _) = hold_open_host(200, "text/plain", vec![b'z'; len]).await;
+            let mut resp = raw_response(&url).await;
+            let got = tokio::time::timeout(PROMPT, read_capped(&mut resp, cap)).await;
+            srv.abort();
+            assert_eq!(got.expect("read_capped did not stop").unwrap().len(), cap, "len {len}");
+        }
+        // One short of cap on hold-open waits until timeout.
+        let (url, srv, _) = hold_open_host(200, "text/plain", vec![b'z'; cap - 1]).await;
+        let mut resp = raw_response(&url).await;
+        let got = tokio::time::timeout(Duration::from_secs(1), read_capped(&mut resp, cap)).await;
+        srv.abort();
+        assert!(got.is_err(), "one byte short of the cap must keep reading");
+
+        // Clean EOF returns exact shorter body.
+        let host = mock_router(move |req| {
+            if req.path == "/short" { crate::testing::json_reply(200, &json!("ok")) } else { text_reply(cap - 1) }
+        }).await;
+        let mut r1 = raw_response(&host.url).await;
+        assert_eq!(read_capped(&mut r1, cap).await.unwrap().len(), cap - 1);
+        let mut r2 = raw_response(&format!("{}/short", host.url)).await;
+        assert_eq!(read_capped(&mut r2, 100).await.unwrap(), b"\"ok\"");
+    }
+
+    #[tokio::test]
+    async fn code_and_blob_fetch_max_bytes_boundaries() {
         for (len, fits) in [(1000, true), (1001, false)] {
-            let host = crate::testing::mock_router(move |_| text_reply(len)).await;
+            let host = mock_router(move |_| text_reply(len)).await;
             let client = HostClient::with_timeout(&host.url, None, CLIENT_TIMEOUT).unwrap();
             let reply = client.with_bearer(None).verb_get_code("demo:fn", 1000).await.unwrap();
             match (fits, reply) {
@@ -2595,29 +2089,16 @@ mod tests {
                 _ => panic!("len {len}: unexpected reply"),
             }
         }
-    }
-
-    #[tokio::test]
-    async fn blob_fetch_succeeds_at_exactly_max_bytes() {
-        let host = crate::testing::mock_router(|_| text_reply(1000)).await;
+        let host = mock_router(|_| text_reply(1000)).await;
         let client = HostClient::with_timeout(&host.url, None, CLIENT_TIMEOUT).unwrap();
         match client.with_bearer(None).get_blob_bounded("art/logo", 1000).await {
             Ok(BlobFetch::Ok(blob)) => assert_eq!(blob.bytes.len(), 1000),
             _ => panic!("a body of exactly max_bytes must succeed"),
         }
-    }
-
-    /// No Content-Length (as a streaming host sends it), so the declared-length precheck cannot
-    /// refuse it: only the `max_bytes + 1` read does.
-    #[tokio::test]
-    async fn blob_fetch_one_byte_over_max_bytes_with_no_content_length_is_too_large() {
-        let (url, server, _) =
-            hold_open_host(200, "application/octet-stream", vec![b'a'; 1001]).await;
+        let (url, srv, _) = hold_open_host(200, "application/octet-stream", vec![b'a'; 1001]).await;
         let client = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
-        let outcome =
-            tokio::time::timeout(PROMPT, client.with_bearer(None).get_blob_bounded("art/logo", 1000))
-                .await;
-        server.abort();
+        let outcome = tokio::time::timeout(PROMPT, client.with_bearer(None).get_blob_bounded("art/logo", 1000)).await;
+        srv.abort();
         let err = outcome.expect("blob fetch kept reading past max_bytes").unwrap_err();
         assert!(err.downcast_ref::<BlobTooLarge>().is_some(), "{err}");
     }

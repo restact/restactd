@@ -4,7 +4,7 @@ restactd welcomes bug reports, fixes, new examples and documentation changes. Th
 
 ## Report a problem or propose a change
 
-Open an issue at [github.com/stackumi/restactd/issues](https://github.com/stackumi/restactd/issues). A bug report is most useful with the request you sent, the response you got, the response you expected, and the `GET /.well-known/restact` document of the host. For a larger change, open an issue first and describe the problem before the solution, so the design can be agreed before you write code.
+Open an issue at [github.com/restact/restactd/issues](https://github.com/restact/restactd/issues). A bug report is most useful with the request you sent, the response you got, the response you expected, and the `GET /.well-known/restact` document of the host. For a larger change, open an issue first and describe the problem before the solution, so the design can be agreed before you write code.
 
 Report a security problem privately, not in a public issue. See [`SECURITY.md`](../../SECURITY.md).
 
@@ -15,7 +15,7 @@ Report a security problem privately, not in a public issue. See [`SECURITY.md`](
 ```sh
 git clone https://github.com/<you>/restactd   # your fork
 cd restactd
-git remote add upstream https://github.com/stackumi/restactd
+git remote add upstream https://github.com/restact/restactd
 ./scripts/bootstrap.sh     # Rust toolchain, wasm target, cargo-component and friends
 make build-all             # host, example verbs, and both scripting-tier runners
 make run                   # serves http://127.0.0.1:8080
@@ -34,11 +34,11 @@ The repository has no auto-formatting, and `rustfmt.toml` turns `cargo fmt` into
 1. Fork the repository and do your work on a branch of your fork, not on its `main`.
 2. Keep a pull request to one concern. A change to behavior comes with its tests and its documentation in the same pull request.
 3. In the description, name the issue the change touches: `Closes #N` for a full fix, `Part of #N` for a partial one.
-4. CI runs on the pull request. A change that touches only Markdown pages directly in `docs/` (including `docs/README.md`), any file under a `docs/` subdirectory other than `docs/guides/rust.md` (which `make check-rust-snippets` compiles), `docs-site/`, most design records in `spec/decisions/`, or top-level Markdown and licence files skips the heavy jobs. A change to Markdown elsewhere in the tree (for example under `cli/`), to a non-Markdown file directly in `docs/`, or to a file such as `Makefile` or `Cargo.toml`, still runs them.
+4. CI runs on the pull request. A change that touches only Markdown pages directly in `docs/` (including `docs/README.md`), any file under a `docs/` subdirectory other than `docs/guides/rust.md` (which `make check-rust-snippets` compiles), `docs-site/`, most design records in `spec/decisions/`, or top-level Markdown and licence files skips the heavy jobs, when the pull request targets `main` (a pull request into any other branch runs them all). A change to Markdown elsewhere in the tree (for example under `cli/`), to a non-Markdown file directly in `docs/`, or to a file such as `Makefile` or `Cargo.toml`, still runs them.
 
 ## Licence and sign-off
 
-restactd is licensed under the [Apache License, Version 2.0](https://github.com/stackumi/restactd/blob/main/LICENSE), and a contribution is licensed under the same terms (section 5 of the licence). Every commit must carry a `Signed-off-by:` line with your name and email, certifying the [Developer Certificate of Origin 1.1](https://developercertificate.org/): that you wrote the change, or otherwise have the right to submit it under the project's licence. `git commit -s` adds the line; `git rebase --signoff $(git merge-base HEAD upstream/main)` adds it to the commits already on your branch, where `upstream` is this repository.
+restactd is licensed under the [Apache License, Version 2.0](https://github.com/restact/restactd/blob/main/LICENSE), and a contribution is licensed under the same terms (section 5 of the licence). Every commit must carry a `Signed-off-by:` line with your name and email, certifying the [Developer Certificate of Origin 1.1](https://developercertificate.org/): that you wrote the change, or otherwise have the right to submit it under the project's licence. `git commit -s` adds the line; `git rebase --signoff $(git merge-base HEAD upstream/main)` adds it to the commits already on your branch, where `upstream` is this repository.
 
 ## Tests are the source of truth
 
@@ -56,7 +56,7 @@ Both the smoke suite and the conformance suite must pass on both executor backen
 - Every optional feature is advertised in discovery and works only when advertised. A new feature gets its own token, and the host answers `501` for a verb that requires an unsupported feature. See [Feature flags in discovery](../reference/features.md).
 - The `x-restact` JSON Schema in `openapi/x-restact-extension.schema.json` is strict. Extend it with a new `$defs` entry, then run `python3 openapi/scripts/validate.py`.
 - In the process-isolation worker, only the response goes to stdout. Write diagnostics with `eprintln!`.
-- The protocol itself lives in the [Specification repository](https://github.com/stackumi/restact). A change to the wire format, to a registry, or to the meaning of a feature token is a pull request there, and it needs agreement before the implementation follows.
+- The protocol itself lives in the [Specification repository](https://github.com/restact/restact). A change to the wire format, to a registry, or to the meaning of a feature token is a pull request there, and it needs agreement before the implementation follows.
 
 ## Comments
 
@@ -78,4 +78,4 @@ Non-obvious design decisions are recorded as numbered Architecture Decision Reco
 
 ## Documentation
 
-These pages live under [`docs/`](https://github.com/stackumi/restactd/tree/main/docs) and are plain Markdown, readable on GitHub. If you change the HTTP surface, update [HTTP API](../http-api.md) and, for configuration, [Configuration](../configuration.md). The agent skills under `plugins/` carry cheat-sheets distilled from these pages; `make plugins-check` tells you when one needs a review.
+These pages live under [`docs/`](https://github.com/restact/restactd/tree/main/docs) and are plain Markdown, readable on GitHub. If you change the HTTP surface, update [HTTP API](../http-api.md) and, for configuration, [Configuration](../configuration.md). The agent skills under `plugins/` carry cheat-sheets distilled from these pages; `make plugins-check` tells you when one needs a review. A change to a page listed in `plugins/tools/distilled-sources.map` must edit one of its cheat-sheets or carry a `Plugins-Reviewed: <what you checked>` trailer on one of its commits, and this holds for every contributor.

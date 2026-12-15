@@ -353,7 +353,6 @@ pub(crate) fn stored(store: &Arc<dyn Store>, id: &str) -> Option<GrantRecord> {
 /// The grant store round-trips a record on every backend: put, list, replace by
 /// id, delete (and delete of an absent id is a no-op). Fails today because no
 /// store implements grants. Pins the stored shape the API tests rely on.
-#[test]
 fn grant_store_round_trips_a_record_on_every_backend() {
     for b in backends() {
         let n = b.name;
@@ -387,7 +386,6 @@ fn grant_store_round_trips_a_record_on_every_backend() {
 /// DELEG-GRANT-CRUD: create 201, list contains it, get, PATCH, DELETE 204,
 /// then get 404; no response carries `snapshot`/`secret_hash`/`code_challenge`
 /// and every response is `no-store` (`expect` asserts both on every call).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_crud() {
     for b in backends() {
         let n = b.name;
@@ -440,7 +438,6 @@ async fn deleg_grant_crud() {
 /// `ttl_seconds` is honoured when in range and CLAMPED (never refused) to
 /// `grantTtl.maxSeconds`; PATCH resets `expires_at` from now. Kills: the POST
 /// clamp, the PATCH clamp, PATCH not resetting from now.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch() {
     for b in backends() {
         let n = b.name;
@@ -478,7 +475,6 @@ async fn deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch() {
 /// D2: the list is the caller's own live grants, NEWEST FIRST, paginated by
 /// `pageSize`/`pageToken` returning `nextPageToken` only while more remain.
 /// Kills: wrong order, no pagination, a token that repeats or skips an item.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_list_is_newest_first_and_paginated() {
     for b in backends() {
         let n = b.name;
@@ -514,7 +510,6 @@ async fn deleg_grant_list_is_newest_first_and_paginated() {
 /// D2: a stored grant that is expired is not listed, not gettable, not
 /// patchable, not deletable (404 for all). A live control grant beside it IS
 /// served, so a blanket 404 cannot pass. Kills the expiry check on every route.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_expired_is_not_live_everywhere() {
     for b in backends() {
         let n = b.name;
@@ -539,6 +534,16 @@ async fn deleg_grant_expired_is_not_live_everywhere() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_grant_crud_honoured_list_expired_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_grant_crud,
+        deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch,
+        deleg_grant_list_is_newest_first_and_paginated,
+        deleg_grant_expired_is_not_live_everywhere,
+    );
+}
+
 // =========================================================================
 // AUTHZ/DELEG-GRANT-NOT-YOURS
 // =========================================================================
@@ -549,7 +554,6 @@ async fn deleg_grant_expired_is_not_live_everywhere() {
 /// stranger's list omits it. The ACTOR is not the subject: bob gets the same
 /// `404` (only the subject manages a grant). Kills the ownership check on each
 /// of GET, PATCH, DELETE and on list.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_not_yours() {
     for b in backends() {
         let n = b.name;
@@ -601,7 +605,6 @@ async fn deleg_grant_not_yours() {
 /// DELEG-GRANT-ANON: no credential, or a credential that does not verify, is
 /// `401` on every route; nothing is created. Kills the anonymous refusal on each
 /// route (a handler that forgets it would serve or create as "anonymous").
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_anon() {
     for b in backends() {
         let n = b.name;
@@ -636,7 +639,6 @@ async fn deleg_grant_anon() {
 /// DELEG-GRANT-SELF-ACTOR: an actor equal to the subject is `400`
 /// `invalid-input` and stores nothing. A different actor beside it succeeds
 /// (so a blanket 400 cannot pass). Kills the self-actor check.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_self_actor() {
     for b in backends() {
         let n = b.name;
@@ -663,7 +665,6 @@ async fn deleg_grant_self_actor() {
 /// nothing: a PATCH that also carries a legitimate change applies NEITHER.
 /// Kills: the POST refusal, the PATCH refusal, a null/empty special-case
 /// ("never accepted and left unenforced"), partial application.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_prefixes_refused() {
     for b in backends() {
         let n = b.name;
@@ -705,13 +706,22 @@ async fn deleg_prefixes_refused() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_grant_yours_anon_self_refused_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_grant_not_yours,
+        deleg_grant_anon,
+        deleg_grant_self_actor,
+        deleg_prefixes_refused,
+    );
+}
+
 /// D1: a STORED grant carrying `prefixes` (after a downgrade or a
 /// restore) is NOT LIVE — absent for get/list/patch/delete — while the same
 /// record without `prefixes` is served. Both a list and an empty list make it
 /// not live. Kills the liveness check's `prefixes` clause on every grants route.
 /// (The exchange and authentication legs are tested with those surfaces;
 /// firing relies on the shared actor-binding check.)
-#[tokio::test(flavor = "multi_thread")]
 async fn stored_prefixes_grant_is_not_live() {
     for b in backends() {
         let n = b.name;
@@ -751,7 +761,6 @@ async fn stored_prefixes_grant_is_not_live() {
 /// re-captures too). Nothing of the actor joins it. Observed in the store, since
 /// it is never on the wire. Kills: no capture, capture from the wrong source,
 /// merge instead of replace, no re-capture on a PATCH that changes no authority.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_snapshot_is_captured_and_recaptured() {
     for b in backends() {
         let n = b.name;
@@ -786,7 +795,6 @@ async fn deleg_snapshot_is_captured_and_recaptured() {
 /// A record with a `secret_hash` and a snapshot full of sentinels is served by
 /// GET, list and PATCH with neither key nor value present. Kills a handler that
 /// serialises the stored record wholesale.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stored_secrets_never_reach_the_wire() {
     for b in backends() {
         let n = b.name;
@@ -822,7 +830,6 @@ async fn deleg_stored_secrets_never_reach_the_wire() {
 /// D7/D2: a path-scoped sub-token is `403` `delegation-bound` on every grants
 /// route, and cannot create or change anything. Kills the sub-token refusal on
 /// each route (the sub-token's own `deny_unscoped` is not on this path).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_subtoken_caller_is_refused_on_the_grants_api() {
     for b in backends() {
         let n = b.name;
@@ -854,6 +861,16 @@ async fn deleg_subtoken_caller_is_refused_on_the_grants_api() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_prefixes_grant_captured_secrets_caller_cases() {
+    crate::tests::test_support::run_async_cases!(
+        stored_prefixes_grant_is_not_live,
+        deleg_snapshot_is_captured_and_recaptured,
+        deleg_stored_secrets_never_reach_the_wire,
+        deleg_subtoken_caller_is_refused_on_the_grants_api,
+    );
+}
+
 /// DELEG-ACTOR-NO-MINT (grants-API legs; its sub-token leg is conformance-only
 /// here): while alice's grant to bob is live, bob's OWN bearer is `403`
 /// `delegation-bound` on POST, and on PATCH of a grant bob made earlier; his GET
@@ -861,7 +878,6 @@ async fn deleg_subtoken_caller_is_refused_on_the_grants_api() {
 /// the grant is gone, expired, or carries `prefixes` (not live), its actor mints
 /// again. Kills: the actor check on POST, on PATCH, its over-reach onto
 /// GET/DELETE, and its liveness clause (revoked / expired / prefixes).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
     for b in backends() {
         let n = b.name;
@@ -924,7 +940,6 @@ async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
 /// whatever the method, and creates nothing. Kills any route registered live on
 /// the ordinary router in PR 1 (and keeps the `404` honest after the implementer
 /// wires the test constructor).
-#[tokio::test(flavor = "multi_thread")]
 async fn pr1_every_grants_route_is_404_on_the_ordinary_router() {
     for b in backends() {
         let n = b.name;
@@ -961,7 +976,6 @@ async fn pr1_every_grants_route_is_404_on_the_ordinary_router() {
 /// ordinary bearer on the same route is served. Kills a verifier that
 /// recognises delegated tokens early, or that ignores the `aud` marker and so
 /// would serve the token as alice's ordinary bearer.
-#[tokio::test(flavor = "multi_thread")]
 async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
     for b in backends() {
         let n = b.name;
@@ -1010,7 +1024,6 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
 /// store layer (deterministic): read, delete, conditional write. On every
 /// backend the conditional write reports "absent" and recreates nothing; and on
 /// a present grant it updates in place.
-#[test]
 fn b1_record_exchange_never_resurrects_a_deleted_grant_on_every_backend() {
     for b in backends() {
         let n = b.name;
@@ -1040,7 +1053,6 @@ fn b1_record_exchange_never_resurrects_a_deleted_grant_on_every_backend() {
 
 /// I1: creating a grant lazily removes the subject's EXPIRED records, bounded
 /// per write, never another subject's, never a live one, never the new one.
-#[test]
 fn i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend() {
     for b in backends() {
         let n = b.name;
@@ -1081,8 +1093,16 @@ fn i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend()
     }
 }
 
+#[test]
+fn grant_store_round_exchange_prunes_cases() {
+    crate::tests::test_support::run_cases!(
+        grant_store_round_trips_a_record_on_every_backend,
+        b1_record_exchange_never_resurrects_a_deleted_grant_on_every_backend,
+        i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend,
+    );
+}
+
 /// I1 over HTTP: a POST removes the caller's expired records.
-#[tokio::test(flavor = "multi_thread")]
 async fn i1_post_removes_expired_records_over_http() {
     for b in backends() {
         let n = b.name;
@@ -1097,11 +1117,20 @@ async fn i1_post_removes_expired_records_over_http() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_actor_live_grants_delegated_removes_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_actor_of_a_live_grant_cannot_mint_or_renew,
+        pr1_every_grants_route_is_404_on_the_ordinary_router,
+        pr1_a_delegated_token_is_401_on_the_ordinary_router,
+        i1_post_removes_expired_records_over_http,
+    );
+}
+
 /// S2: the reserved namespace holds on the ORDINARY router after percent
 /// decoding: no object may be created at `tokens/grants`, beneath it, or at
 /// `tokens/exchange`, however the path is spelled. The refusal is the same 404
 /// the dark routes give. A neighbour (`tokens/grantsx`) is NOT reserved.
-#[tokio::test(flavor = "multi_thread")]
 async fn s2_reserved_namespace_refuses_writes_on_the_ordinary_router() {
     for b in backends().into_iter().filter(|b| b.name != "postgres") {
         let n = b.name;
@@ -1129,7 +1158,6 @@ async fn s2_reserved_namespace_refuses_writes_on_the_ordinary_router() {
 }
 
 /// M1: the fallback 405 on a live route carries `no-store` too.
-#[tokio::test(flavor = "multi_thread")]
 async fn m1_fallback_405_on_live_routes_is_no_store() {
     let b = backends().into_iter().next().expect("a backend");
     let st = state_on(b.store.clone());
@@ -1143,7 +1171,6 @@ async fn m1_fallback_405_on_live_routes_is_no_store() {
 }
 
 /// M3: `GrantRecord`'s `Debug` never prints the snapshot or the secret hash.
-#[test]
 fn m3_grant_record_debug_redacts_secrets() {
     let mut r = rec("alice", "bob");
     r.secret_hash = Some("SECRETHASHVALUE".into());
@@ -1165,7 +1192,6 @@ fn m3_grant_record_debug_redacts_secrets() {
 /// a concurrent DELETE just revoked), and creation goes through
 /// `create_grant_record`. The racing interleaving itself is pinned at the store
 /// layer above; this pins that the handler uses it.
-#[test]
 fn b1_handlers_never_upsert_a_grant() {
     let src = include_str!("../grants.rs");
     assert!(!src.contains(".put_grant("), "grants.rs must not upsert: use the field-scoped updates / create_grant_record");
@@ -1184,7 +1210,6 @@ fn b1_handlers_never_upsert_a_grant() {
 /// still creates, renews and revokes its own grants. Once it has exchanged the
 /// grant it is bound (403 delegation-bound on POST and PATCH), and revocation or
 /// expiry of that grant releases it. `exchanged_at` is never on the wire.
-#[tokio::test(flavor = "multi_thread")]
 async fn e1_named_but_unexchanged_actor_is_not_bound_exchanged_is() {
     for b in backends() {
         let n = b.name;
@@ -1230,9 +1255,17 @@ async fn e1_named_but_unexchanged_actor_is_not_bound_exchanged_is() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn s2_reserved_namespace_live_unexchanged_cases() {
+    crate::tests::test_support::run_async_cases!(
+        s2_reserved_namespace_refuses_writes_on_the_ordinary_router,
+        m1_fallback_405_on_live_routes_is_no_store,
+        e1_named_but_unexchanged_actor_is_not_bound_exchanged_is,
+    );
+}
+
 /// E1 shared predicate: only a LIVE, EXCHANGED grant binds its actor. The
 /// sub-token refusal calls the same function.
-#[test]
 fn e1_the_shared_predicate_needs_live_and_exchanged() {
     for b in backends() {
         let n = b.name;
@@ -1258,9 +1291,17 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
     }
 }
 
+#[test]
+fn m3_grant_record_upsert_shared_cases() {
+    crate::tests::test_support::run_cases!(
+        m3_grant_record_debug_redacts_secrets,
+        b1_handlers_never_upsert_a_grant,
+        e1_the_shared_predicate_needs_live_and_exchanged,
+    );
+}
+
 /// E1: `exchanged_at` is set once and never cleared: a PATCH that read the grant
 /// before the exchange keeps the stored value, on every backend.
-#[test]
 fn e1_patch_never_clears_exchanged_at() {
     for b in backends() {
         let n = b.name;
@@ -1294,7 +1335,6 @@ fn e1_patch_never_clears_exchanged_at() {
 
 /// M4: the per-subject live cap is enforced inside the store's creating write
 /// (atomically), on every backend; a refused write stores nothing.
-#[test]
 fn m4_cap_is_enforced_atomically_in_the_store_on_every_backend() {
     for b in backends() {
         let n = b.name;
@@ -1329,7 +1369,6 @@ fn m4_cap_is_enforced_atomically_in_the_store_on_every_backend() {
 /// them back. `patch_grant_fields` touches only `read_only`, `expires_at`,
 /// `label` and `snapshot`, on every backend; it refuses a missing, expired or
 /// not-the-subject's grant and writes nothing.
-#[test]
 fn n3_patch_writes_only_its_own_fields_and_never_resurrects() {
     for b in backends() {
         let n = b.name;
@@ -1362,4 +1401,13 @@ fn n3_patch_writes_only_its_own_fields_and_never_resurrects() {
         assert!(b.store.patch_grant_fields(&r.id, &alice, now, &patch).unwrap().is_none(), "[{n}] revoked");
         assert!(stored(&b.store, &r.id).is_none(), "[{n}] never resurrected");
     }
+}
+
+#[test]
+fn e1_patch_clears_enforced_writes_cases() {
+    crate::tests::test_support::run_cases!(
+        e1_patch_never_clears_exchanged_at,
+        m4_cap_is_enforced_atomically_in_the_store_on_every_backend,
+        n3_patch_writes_only_its_own_fields_and_never_resurrects,
+    );
 }

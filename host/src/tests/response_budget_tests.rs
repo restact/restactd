@@ -18,7 +18,6 @@ fn budget(cap: usize) -> Arc<ResponseBudget> {
     Arc::new(ResponseBudget::new(cap))
 }
 
-#[test]
 fn charges_fill_to_exactly_the_cap_and_the_next_is_refused_untaken() {
     let b = budget(100 * KIB);
     let a = b.try_charge(60 * KIB).expect("60 KiB fits");
@@ -33,7 +32,6 @@ fn charges_fill_to_exactly_the_cap_and_the_next_is_refused_untaken() {
     assert_eq!(b.used_bytes(), 0);
 }
 
-#[test]
 fn a_charge_rounds_up_to_the_next_kib() {
     let b = budget(10 * KIB);
     let one = b.try_charge(1).expect("1 byte fits");
@@ -44,7 +42,6 @@ fn a_charge_rounds_up_to_the_next_kib() {
     assert_eq!(b.used_bytes(), 0);
 }
 
-#[test]
 fn sixteen_threads_never_see_more_than_the_cap_and_end_at_zero() {
     let cap = 256 * KIB;
     let b = budget(cap);
@@ -78,7 +75,6 @@ fn sixteen_threads_never_see_more_than_the_cap_and_end_at_zero() {
     assert_eq!(b.used_bytes(), 0, "every charge was returned");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_charge_is_served_in_order_and_a_later_small_one_cannot_jump_it() {
     let b = budget(100 * KIB);
     let held = b.try_charge(100 * KIB).expect("fill the budget");
@@ -95,7 +91,6 @@ async fn a_waiting_charge_is_served_in_order_and_a_later_small_one_cannot_jump_i
     drop(got);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn freeing_less_than_a_waiter_needs_does_not_let_a_later_try_charge_through() {
     let b = budget(100 * KIB);
     let big = b.try_charge(70 * KIB).expect("70 KiB");
@@ -117,7 +112,6 @@ async fn freeing_less_than_a_waiter_needs_does_not_let_a_later_try_charge_throug
     assert_eq!(b.used_bytes(), 0);
 }
 
-#[test]
 fn a_charge_above_the_cap_takes_the_whole_cap_and_runs_alone() {
     let b = budget(64 * KIB);
     let small = b.try_charge(KIB).expect("1 KiB");
@@ -131,7 +125,6 @@ fn a_charge_above_the_cap_takes_the_whole_cap_and_runs_alone() {
     assert_eq!(b.used_bytes(), 0, "it returns in full");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_wait_leaves_the_budget_where_it_was_and_a_later_waiter_completes() {
     let b = budget(100 * KIB);
     let held = b.try_charge(100 * KIB).expect("fill");
@@ -149,7 +142,6 @@ async fn a_cancelled_wait_leaves_the_budget_where_it_was_and_a_later_waiter_comp
     assert_eq!(b.used_bytes(), 0);
 }
 
-#[test]
 fn a_frame_keeps_its_charge_until_the_last_clone_of_its_bytes_drops() {
     let b = budget(512 * KIB);
     let charge = b.try_charge(200 * KIB).expect("200 KiB");
@@ -167,7 +159,6 @@ fn a_frame_keeps_its_charge_until_the_last_clone_of_its_bytes_drops() {
     assert_eq!(b.used_bytes(), 0, "dropping the last clone returns it");
 }
 
-#[test]
 fn the_wrapping_body_forwards_an_exact_size_hint_and_the_bytes() {
     let b = budget(512 * KIB);
     let charge = b.try_charge(200 * KIB).expect("200 KiB");
@@ -182,7 +173,6 @@ fn the_wrapping_body_forwards_an_exact_size_hint_and_the_bytes() {
     assert_eq!(b.used_bytes(), 0);
 }
 
-#[test]
 fn the_budget_parser_takes_the_default_off_a_number_in_range_and_refuses_the_rest() {
     assert_eq!(response_budget::parse(None), Ok(Some(268_435_456)));
     for off in ["off", " off ", "0", "000"] {
@@ -200,7 +190,6 @@ fn the_budget_parser_takes_the_default_off_a_number_in_range_and_refuses_the_res
     assert!(!e.contains('\u{7}') && e.contains("\\x07"), "the raw value is echoed escaped: {e:?}");
 }
 
-#[test]
 fn the_send_buffer_parser_takes_the_default_off_a_number_in_range_and_refuses_the_rest() {
     assert_eq!(response_budget::parse_send_buffer(None), Ok(Some(65_536)));
     for off in ["off", "0"] {
@@ -268,7 +257,6 @@ const STREAM_SITES: &[(&str, &str)] = &[
     ("response_budget.rs", "the response wrapper"),
 ];
 
-#[test]
 fn every_streamed_body_site_in_production_code_is_classified() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for (file, _) in STREAM_SITES {
@@ -297,7 +285,6 @@ fn every_streamed_body_site_in_production_code_is_classified() {
     );
 }
 
-#[test]
 fn the_default_budget_fits_every_in_flight_object_and_the_exemption_is_64_kib() {
     // wasm_exec::types::MAX_OBJECT_BYTES (1 MiB), which is private to that module.
     const MAX_OBJECT_BYTES: usize = 1024 * 1024;
@@ -306,7 +293,6 @@ fn the_default_budget_fits_every_in_flight_object_and_the_exemption_is_64_kib() 
 }
 
 /// hyper copies each frame into its own buffer, and drops ours at once, unless its writes are vectored.
-#[test]
 fn the_http1_builder_pins_the_queue_strategy() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server");
     let mut files = Vec::new();
@@ -317,7 +303,6 @@ fn the_http1_builder_pins_the_queue_strategy() {
     assert!(found, "no production file under src/server/ sets writev(true) on the HTTP/1 builder");
 }
 
-#[test]
 fn take_after_exhaustion_is_none_and_take_zero_takes_nothing() {
     let b = budget(10 * KIB);
     let mut c = b.try_charge(3 * KIB).expect("3 KiB");
@@ -343,4 +328,37 @@ async fn a_charged_multi_frame_body_whose_rounded_frames_exceed_the_charge_does_
         got += f.expect("frame").into_data().map(|d| d.len()).unwrap_or(0);
     }
     assert_eq!(got, 4 * (KIB + 1));
+}
+
+#[test]
+fn response_budget_charge_rounding_and_frame_cases() {
+    crate::tests::test_support::run_cases!(
+        charges_fill_to_exactly_the_cap_and_the_next_is_refused_untaken,
+        a_charge_rounds_up_to_the_next_kib,
+        sixteen_threads_never_see_more_than_the_cap_and_end_at_zero,
+        a_charge_above_the_cap_takes_the_whole_cap_and_runs_alone,
+        a_frame_keeps_its_charge_until_the_last_clone_of_its_bytes_drops,
+        the_wrapping_body_forwards_an_exact_size_hint_and_the_bytes,
+    );
+}
+
+#[test]
+fn response_budget_parsers_static_scan_and_take_cases() {
+    crate::tests::test_support::run_cases!(
+        the_budget_parser_takes_the_default_off_a_number_in_range_and_refuses_the_rest,
+        the_send_buffer_parser_takes_the_default_off_a_number_in_range_and_refuses_the_rest,
+        every_streamed_body_site_in_production_code_is_classified,
+        the_default_budget_fits_every_in_flight_object_and_the_exemption_is_64_kib,
+        the_http1_builder_pins_the_queue_strategy,
+        take_after_exhaustion_is_none_and_take_zero_takes_nothing,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn response_budget_waiter_fifo_and_cancellation_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_waiting_charge_is_served_in_order_and_a_later_small_one_cannot_jump_it,
+        freeing_less_than_a_waiter_needs_does_not_let_a_later_try_charge_through,
+        a_cancelled_wait_leaves_the_budget_where_it_was_and_a_later_waiter_completes,
+    );
 }

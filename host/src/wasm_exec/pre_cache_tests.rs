@@ -37,7 +37,6 @@ fn fill(c: &mut Cache, prefix: &str, count: usize, charge: u64, key: &Key) {
 
 // ---------- the bound ----------
 
-#[test]
 fn u1_insert_past_the_bound_evicts_the_least_recently_used_until_it_fits() {
     let mut c = open_cache();
     fill(&mut c, "s", 10, 100, &Key::Anonymous);
@@ -48,7 +47,6 @@ fn u1_insert_past_the_bound_evicts_the_least_recently_used_until_it_fits() {
     assert_eq!(c.retained_bytes(), 1000);
 }
 
-#[test]
 fn u1_a_large_insert_evicts_as_many_as_it_needs_in_recency_order() {
     let mut c = open_cache();
     fill(&mut c, "s", 10, 100, &Key::Anonymous);
@@ -57,7 +55,6 @@ fn u1_a_large_insert_evicts_as_many_as_it_needs_in_recency_order() {
     assert_eq!(c.retained_bytes(), 600 + 350);
 }
 
-#[test]
 fn u1_the_retained_total_never_exceeds_the_bound() {
     let mut c = open_cache();
     for i in 0..200u64 {
@@ -66,7 +63,6 @@ fn u1_the_retained_total_never_exceeds_the_bound() {
     }
 }
 
-#[test]
 fn u1_a_hit_refreshes_recency() {
     let mut c = open_cache();
     fill(&mut c, "s", 10, 100, &Key::Anonymous);
@@ -76,7 +72,6 @@ fn u1_a_hit_refreshes_recency() {
     assert!(c.contains("s0"));
 }
 
-#[test]
 fn u1_a_classified_hit_refreshes_recency_too() {
     let mut c = open_cache();
     fill(&mut c, "s", 10, 100, &Key::Anonymous);
@@ -85,7 +80,6 @@ fn u1_a_classified_hit_refreshes_recency_too() {
     assert_eq!(r.evicted, vec!["s1".to_string()]);
 }
 
-#[test]
 fn u1_evicted_values_are_handed_back_for_dropping_after_the_lock() {
     let mut c = open_cache();
     let first = v(7);
@@ -98,6 +92,17 @@ fn u1_evicted_values_are_handed_back_for_dropping_after_the_lock() {
 // ---------- pins ----------
 
 #[test]
+fn u1_bound_lru_and_release() {
+    crate::tests::test_support::run_cases!(
+        u1_insert_past_the_bound_evicts_the_least_recently_used_until_it_fits,
+        u1_a_large_insert_evicts_as_many_as_it_needs_in_recency_order,
+        u1_the_retained_total_never_exceeds_the_bound,
+        u1_a_hit_refreshes_recency,
+        u1_a_classified_hit_refreshes_recency_too,
+        u1_evicted_values_are_handed_back_for_dropping_after_the_lock,
+    );
+}
+
 fn u2_a_pinned_entry_is_never_evicted_and_is_outside_the_bound() {
     let mut c = auth_cache();
     c.pin("runner", v(1), 300, "text/javascript");
@@ -116,7 +121,6 @@ fn u2_a_pinned_entry_is_never_evicted_and_is_outside_the_bound() {
     assert_eq!(c.pinned_bytes(), 300);
 }
 
-#[test]
 fn u2_a_pinned_entry_is_not_charged_to_any_share() {
     let mut c = auth_cache();
     c.pin("runner", v(1), 900, "text/x-python");
@@ -129,7 +133,6 @@ fn u2_a_pinned_entry_is_not_charged_to_any_share() {
     assert!(r.evicted.is_empty());
 }
 
-#[test]
 fn u2_reset_keeps_pinned_entries_and_their_bytes() {
     let mut c = auth_cache();
     c.pin("runner", v(1), 300, "text/javascript");
@@ -141,7 +144,6 @@ fn u2_reset_keeps_pinned_entries_and_their_bytes() {
     assert_eq!(c.retained_bytes(), 0);
 }
 
-#[test]
 fn u2_inserting_a_pinned_sha_under_any_key_changes_nothing() {
     let mut c = auth_cache();
     let runner = v(1);
@@ -156,7 +158,6 @@ fn u2_inserting_a_pinned_sha_under_any_key_changes_nothing() {
     assert_eq!(c.pinned_bytes(), 300);
 }
 
-#[test]
 fn u2_a_sha_pinned_for_two_languages_stays_pinned_until_both_have_moved() {
     let mut c = auth_cache();
     c.pin("runner", v(1), 300, "text/javascript");
@@ -170,7 +171,6 @@ fn u2_a_sha_pinned_for_two_languages_stays_pinned_until_both_have_moved() {
     assert_eq!(c.pinned_bytes(), 0);
 }
 
-#[test]
 fn u2_unpinning_drops_the_entry_leaves_a_ghost_and_adds_no_retained_bytes() {
     let mut c = auth_cache();
     let runner = v(1);
@@ -186,7 +186,6 @@ fn u2_unpinning_drops_the_entry_leaves_a_ghost_and_adds_no_retained_bytes() {
 
 // ---------- shares with borrowing ----------
 
-#[test]
 fn u3_one_key_alone_may_borrow_the_whole_bound() {
     let mut c = auth_cache();
     let a = p("alice");
@@ -209,7 +208,6 @@ fn borrowed_state() -> (Cache, Key, Key) {
     (c, a, vv)
 }
 
-#[test]
 fn u3_a_key_within_its_share_takes_from_the_key_over_its_share_even_when_that_one_used_it_last() {
     let (mut c, _a, vv) = borrowed_state();
     let r = ins(&mut c, "v2", 100, &vv);
@@ -217,7 +215,6 @@ fn u3_a_key_within_its_share_takes_from_the_key_over_its_share_even_when_that_on
     assert!(c.contains("a0") && c.contains("v0") && c.contains("v1") && c.contains("v2"));
 }
 
-#[test]
 fn u3_a_key_over_its_share_evicts_only_its_own_entries() {
     let (mut c, a, _vv) = borrowed_state();
     for i in 8..20 {
@@ -229,7 +226,6 @@ fn u3_a_key_over_its_share_evicts_only_its_own_entries() {
     assert_eq!(c.key_bytes(&p("victim")), 200);
 }
 
-#[test]
 fn u3_with_nobody_over_their_share_the_global_least_recently_used_goes() {
     let mut c = auth_cache();
     // Four principals at exactly their 250 share: nobody is over it.
@@ -397,20 +393,14 @@ fn run_seed(seed: u64, auth: bool) {
 }
 
 #[test]
-fn u3_property_victims_match_the_quadratic_reference_model_under_auth() {
-    for seed in 1..=150 {
-        run_seed(seed, true);
+fn u3_property_victims_match_reference_model_auth_and_open() {
+    for auth in [true, false] {
+        for seed in 1..=150 {
+            run_seed(seed, auth);
+        }
     }
 }
 
-#[test]
-fn u3_property_victims_match_the_quadratic_reference_model_on_an_open_host() {
-    for seed in 1..=150 {
-        run_seed(seed, false);
-    }
-}
-
-#[test]
 fn u3_configuring_auth_after_entries_exist_re_files_the_keys_over_their_new_share() {
     // Open, the anonymous key's share is the whole bound; with auth it is half, so its 800 is over it.
     let (vv, mut c) = (p("victim"), open_cache());
@@ -425,24 +415,18 @@ fn u3_configuring_auth_after_entries_exist_re_files_the_keys_over_their_new_shar
 // ---------- share sizes ----------
 
 #[test]
-fn u4_under_auth_a_principal_has_a_quarter_the_anonymous_key_a_half_and_the_host_key_a_principals() {
+fn u4_share_sizes_and_scaling() {
     let c = auth_cache();
     assert_eq!(c.share(&p("alice")), 250);
     assert_eq!(c.share(&p("bob")), 250);
     assert_eq!(c.share(&Key::Anonymous), 500);
     assert_eq!(c.share(&Key::Host), 250);
-}
 
-#[test]
-fn u4_on_an_open_host_the_single_key_borrows_all_of_the_bound() {
     let mut c = open_cache();
     assert_eq!(c.share(&Key::Anonymous), 1000);
     fill(&mut c, "s", 10, 100, &Key::Anonymous);
     assert_eq!(c.key_bytes(&Key::Anonymous), 1000);
-}
 
-#[test]
-fn u4_shares_scale_with_the_bound() {
     let c = Cache::new(512 * 1024 * 1024, true);
     assert_eq!(c.share(&p("alice")), 128 * 1024 * 1024);
     assert_eq!(c.share(&Key::Anonymous), 256 * 1024 * 1024);
@@ -450,7 +434,6 @@ fn u4_shares_scale_with_the_bound() {
 
 // ---------- drop and reset ----------
 
-#[test]
 fn u5_dropping_a_sha_removes_its_entry_and_charge_and_leaves_a_ghost() {
     let mut c = auth_cache();
     let val = v(1);
@@ -465,7 +448,6 @@ fn u5_dropping_a_sha_removes_its_entry_and_charge_and_leaves_a_ghost() {
     drop(val);
 }
 
-#[test]
 fn u5_dropping_a_sha_that_was_never_loaded_leaves_nothing_behind() {
     let mut c = auth_cache();
     let released = c.drop_sha("never");
@@ -475,7 +457,6 @@ fn u5_dropping_a_sha_that_was_never_loaded_leaves_nothing_behind() {
     assert!(matches!(c.classify("never", &p("alice")), Classified::FirstUse));
 }
 
-#[test]
 fn u5_dropping_a_pinned_sha_does_nothing() {
     let mut c = auth_cache();
     c.pin("runner", v(1), 300, "text/javascript");
@@ -486,7 +467,6 @@ fn u5_dropping_a_pinned_sha_does_nothing() {
     assert_eq!(c.pinned_bytes(), 300);
 }
 
-#[test]
 fn u5_reset_removes_unpinned_entries_and_every_ghost_and_keeps_the_pins() {
     let mut c = open_cache();
     c.pin("runner", v(1), 300, "text/javascript");
@@ -510,6 +490,15 @@ fn u5_reset_removes_unpinned_entries_and_every_ghost_and_keeps_the_pins() {
 // ---------- ghosts and the weak map ----------
 
 #[test]
+fn u5_drop_and_reset() {
+    crate::tests::test_support::run_cases!(
+        u5_dropping_a_sha_removes_its_entry_and_charge_and_leaves_a_ghost,
+        u5_dropping_a_sha_that_was_never_loaded_leaves_nothing_behind,
+        u5_dropping_a_pinned_sha_does_nothing,
+        u5_reset_removes_unpinned_entries_and_every_ghost_and_keeps_the_pins,
+    );
+}
+
 fn u6_an_entry_is_a_hit_an_evicted_or_dropped_sha_a_reload_and_an_unknown_sha_a_first_use() {
     let mut c = open_cache();
     let k = Key::Anonymous;
@@ -522,7 +511,6 @@ fn u6_an_entry_is_a_hit_an_evicted_or_dropped_sha_a_reload_and_an_unknown_sha_a_
     assert!(matches!(c.classify("unknown", &k), Classified::FirstUse));
 }
 
-#[test]
 fn u6_a_ghost_carries_no_charge_and_no_key() {
     let mut c = open_cache();
     let k = Key::Anonymous;
@@ -534,7 +522,6 @@ fn u6_a_ghost_carries_no_charge_and_no_key() {
     assert_eq!(c.key_bytes(&k), 1000);
 }
 
-#[test]
 fn u6_a_value_nobody_holds_when_it_is_let_go_is_not_recorded_in_the_weak_map() {
     let mut c = open_cache();
     let _ = ins(&mut c, "x", 600, &Key::Anonymous); // the result, and so its clone, is dropped here
@@ -544,7 +531,6 @@ fn u6_a_value_nobody_holds_when_it_is_let_go_is_not_recorded_in_the_weak_map() {
     assert!(matches!(c.classify("x", &Key::Anonymous), Classified::Reload));
 }
 
-#[test]
 fn u6_a_value_a_call_still_holds_is_recorded_and_revives_as_the_same_arc_recharged() {
     let mut c = auth_cache();
     let alice = p("alice");
@@ -561,7 +547,6 @@ fn u6_a_value_a_call_still_holds_is_recorded_and_revives_as_the_same_arc_recharg
     assert!(c.retained_bytes() <= c.bound());
 }
 
-#[test]
 fn u6_a_revive_makes_room_by_the_same_order_as_any_insert() {
     let mut c = auth_cache();
     let (a, vv) = (p("alice"), p("victim"));
@@ -578,7 +563,6 @@ fn u6_a_revive_makes_room_by_the_same_order_as_any_insert() {
     assert_eq!(c.key_bytes(&vv), 400);
 }
 
-#[test]
 fn u6_a_value_dropped_by_every_holder_is_found_dead_removed_and_classifies_as_a_reload() {
     let mut c = open_cache();
     let held = v(9);
@@ -591,7 +575,6 @@ fn u6_a_value_dropped_by_every_holder_is_found_dead_removed_and_classifies_as_a_
     assert_eq!(c.weak_count(), 0, "a dead Weak found on a lookup is removed");
 }
 
-#[test]
 fn u6_two_keys_reviving_one_sha_at_once_leave_one_entry_and_one_charge() {
     for _ in 0..50 {
         let mut c = auth_cache();
@@ -636,7 +619,6 @@ fn hold_and_evict(c: &mut Cache, count: usize) -> Vec<Arc<D>> {
     held
 }
 
-#[test]
 fn u6_a_new_weak_past_the_cap_clears_the_oldest_live_one_when_none_is_dead() {
     let mut c = Cache::new(100, false);
     let held = hold_and_evict(&mut c, WEAK_CAP + 2); // x0..x1024 evicted (1025 recorded), x1025 resident
@@ -646,7 +628,6 @@ fn u6_a_new_weak_past_the_cap_clears_the_oldest_live_one_when_none_is_dead() {
     drop(held);
 }
 
-#[test]
 fn u6_a_new_weak_past_the_cap_clears_the_dead_ones_first() {
     let mut c = Cache::new(100, false);
     let mut held = hold_and_evict(&mut c, WEAK_CAP + 1); // x0..x1023 recorded, x1024 resident
@@ -660,7 +641,6 @@ fn u6_a_new_weak_past_the_cap_clears_the_dead_ones_first() {
     drop(held);
 }
 
-#[test]
 fn u6_at_the_ghost_cap_the_cache_saturates_once_and_unknown_shas_become_reloads() {
     let mut c = Cache::new(100, false);
     let k = Key::Anonymous;
@@ -679,7 +659,6 @@ fn u6_at_the_ghost_cap_the_cache_saturates_once_and_unknown_shas_become_reloads(
     assert!(matches!(c.classify("never-seen", &k), Classified::FirstUse));
 }
 
-#[test]
 fn u6_while_saturated_a_held_value_is_still_recorded_and_revives() {
     let mut c = Cache::new(100, false);
     let k = Key::Anonymous;
@@ -698,7 +677,7 @@ fn u6_while_saturated_a_held_value_is_still_recorded_and_revives() {
 // ---------- an oversized entry ----------
 
 #[test]
-fn u9_an_entry_larger_than_the_bound_is_used_for_the_call_and_not_kept() {
+fn u9_oversized_and_exact_bound_entries() {
     let mut c = open_cache();
     fill(&mut c, "s", 3, 100, &Key::Anonymous);
     let big = v(4);
@@ -711,10 +690,7 @@ fn u9_an_entry_larger_than_the_bound_is_used_for_the_call_and_not_kept() {
     for s in names(3, "s") {
         assert!(c.contains(&s));
     }
-}
 
-#[test]
-fn u9_an_entry_exactly_the_size_of_the_bound_is_kept_and_takes_everything_else() {
     let mut c = open_cache();
     fill(&mut c, "s", 3, 100, &Key::Anonymous);
     let r = ins(&mut c, "full", 1000, &Key::Anonymous);
@@ -725,7 +701,6 @@ fn u9_an_entry_exactly_the_size_of_the_bound_is_kept_and_takes_everything_else()
 
 // ---------- values handed back, keys shared ----------
 
-#[test]
 fn an_insert_over_a_cached_or_pinned_sha_hands_the_callers_value_back_unreleased_inside() {
     let mut c = auth_cache();
     let cached = v(1);
@@ -740,7 +715,6 @@ fn an_insert_over_a_cached_or_pinned_sha_hands_the_callers_value_back_unreleased
     assert!(r.released.iter().any(|a| Arc::ptr_eq(a, &mine)), "a pinned sha hands it back too");
 }
 
-#[test]
 fn a_pin_over_an_existing_sha_hands_back_what_it_lets_go() {
     let mut c = auth_cache();
     let first = v(1);
@@ -755,7 +729,6 @@ fn a_pin_over_an_existing_sha_hands_back_what_it_lets_go() {
     assert_eq!(c.retained_bytes(), 0);
 }
 
-#[test]
 fn entries_of_one_key_share_one_interned_key_across_hits() {
     let mut c = auth_cache();
     let long = p(&"s".repeat(300 * 1024));
@@ -771,7 +744,6 @@ fn entries_of_one_key_share_one_interned_key_across_hits() {
     assert_eq!(c.key_refs("a"), Some(4));
 }
 
-#[test]
 fn an_insert_that_evicts_many_hashes_the_inserting_key_a_fixed_number_of_times() {
     let mut c = open_cache();
     let long = p(&"s".repeat(300 * 1024));
@@ -783,14 +755,12 @@ fn an_insert_that_evicts_many_hashes_the_inserting_key_a_fixed_number_of_times()
     assert!(used <= 3, "eviction hashed a key {used} times for 10 victims");
 }
 
-#[test]
 fn a_pinned_sha_classifies_as_a_hit() {
     let mut c = auth_cache();
     c.pin("runner", v(1), 300, "text/javascript");
     assert!(matches!(c.classify("runner", &p("alice")), Classified::Hit(_)));
 }
 
-#[test]
 fn step_one_is_rechecked_before_each_victim() {
     let mut c = auth_cache();
     let (a, b) = (p("alice"), p("bob"));
@@ -800,4 +770,62 @@ fn step_one_is_rechecked_before_each_victim() {
     // rest come from bob, who holds 700.
     let r = ins(&mut c, "big", 300, &a);
     assert_eq!(r.evicted, vec!["a0".to_string(), "b0".to_string(), "b1".to_string()]);
+}
+
+#[test]
+fn u2_pins_outside_bound_and_unpin() {
+    crate::tests::test_support::run_cases!(
+        u2_a_pinned_entry_is_never_evicted_and_is_outside_the_bound,
+        u2_a_pinned_entry_is_not_charged_to_any_share,
+        u2_reset_keeps_pinned_entries_and_their_bytes,
+        u2_inserting_a_pinned_sha_under_any_key_changes_nothing,
+        u2_a_sha_pinned_for_two_languages_stays_pinned_until_both_have_moved,
+        u2_unpinning_drops_the_entry_leaves_a_ghost_and_adds_no_retained_bytes,
+        a_pinned_sha_classifies_as_a_hit,
+    );
+}
+
+#[test]
+fn u3_shares_borrowing_and_eviction_order() {
+    crate::tests::test_support::run_cases!(
+        u3_one_key_alone_may_borrow_the_whole_bound,
+        u3_a_key_within_its_share_takes_from_the_key_over_its_share_even_when_that_one_used_it_last,
+        u3_a_key_over_its_share_evicts_only_its_own_entries,
+        u3_with_nobody_over_their_share_the_global_least_recently_used_goes,
+        u3_configuring_auth_after_entries_exist_re_files_the_keys_over_their_new_share,
+        step_one_is_rechecked_before_each_victim,
+    );
+}
+
+#[test]
+fn u6_ghosts_and_weak_revive_basics() {
+    crate::tests::test_support::run_cases!(
+        u6_an_entry_is_a_hit_an_evicted_or_dropped_sha_a_reload_and_an_unknown_sha_a_first_use,
+        u6_a_ghost_carries_no_charge_and_no_key,
+        u6_a_value_nobody_holds_when_it_is_let_go_is_not_recorded_in_the_weak_map,
+        u6_a_value_a_call_still_holds_is_recorded_and_revives_as_the_same_arc_recharged,
+        u6_a_revive_makes_room_by_the_same_order_as_any_insert,
+        u6_a_value_dropped_by_every_holder_is_found_dead_removed_and_classifies_as_a_reload,
+    );
+}
+
+#[test]
+fn u6_weak_concurrency_caps_and_ghost_saturation() {
+    crate::tests::test_support::run_cases!(
+        u6_two_keys_reviving_one_sha_at_once_leave_one_entry_and_one_charge,
+        u6_a_new_weak_past_the_cap_clears_the_oldest_live_one_when_none_is_dead,
+        u6_a_new_weak_past_the_cap_clears_the_dead_ones_first,
+        u6_at_the_ghost_cap_the_cache_saturates_once_and_unknown_shas_become_reloads,
+        u6_while_saturated_a_held_value_is_still_recorded_and_revives,
+    );
+}
+
+#[test]
+fn release_handoff_and_interned_key_hashing() {
+    crate::tests::test_support::run_cases!(
+        an_insert_over_a_cached_or_pinned_sha_hands_the_callers_value_back_unreleased_inside,
+        a_pin_over_an_existing_sha_hands_back_what_it_lets_go,
+        entries_of_one_key_share_one_interned_key_across_hits,
+        an_insert_that_evicts_many_hashes_the_inserting_key_a_fixed_number_of_times,
+    );
 }

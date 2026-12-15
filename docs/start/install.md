@@ -4,7 +4,7 @@ The quickest route is to download a release archive, check it against its checks
 
 ## Download a release
 
-Releases are on [GitHub](https://github.com/stackumi/restactd/releases). Each one carries archives for three platforms, named by Rust target triple:
+Releases are on [GitHub](https://github.com/restact/restactd/releases). Each one carries archives for three platforms, named by Rust target triple:
 
 | Platform | Target |
 |---|---|
@@ -37,7 +37,7 @@ Download the archives you want and `checksums.txt` into one directory, then chec
 ```sh
 VERSION=0.1.0
 TARGET=x86_64-unknown-linux-gnu
-base=https://github.com/stackumi/restactd/releases/download/v$VERSION
+base=https://github.com/restact/restactd/releases/download/v$VERSION
 curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
 curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz
 curl -fLO $base/checksums.txt
@@ -47,7 +47,7 @@ sha256sum -c checksums.txt --ignore-missing
 On macOS, use `shasum -a 256 -c checksums.txt --ignore-missing`. The release workflow also records a build provenance attestation for each archive, which the GitHub CLI checks:
 
 ```sh
-gh attestation verify restactd-v$VERSION-$TARGET.tar.gz --repo stackumi/restactd --deny-self-hosted-runners
+gh attestation verify restactd-v$VERSION-$TARGET.tar.gz --repo restact/restactd --deny-self-hosted-runners
 ```
 
 ### Unpack and run
@@ -106,7 +106,7 @@ xattr -dr com.apple.quarantine restactd-v$VERSION-$TARGET restact-v$VERSION-$TAR
 
 ## Run a container image
 
-Releases publish two images to `ghcr.io/stackumi/restactd`:
+Releases publish two images to `ghcr.io/restact/restactd`:
 
 | Image | Tags | Contents |
 |---|---|---|
@@ -116,7 +116,7 @@ Releases publish two images to `ghcr.io/stackumi/restactd`:
 A release candidate gets only the exact `VERSION` and `VERSION-full` tags. Run one:
 
 ```sh
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 ghcr.io/stackumi/restactd:$VERSION
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 ghcr.io/restact/restactd:$VERSION
 ```
 
 The container listens on `0.0.0.0` inside it, so with no authentication configured it refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` is set. That is fine for trying it on your own machine. Anywhere else, set `RESTACT_JWT_SECRET` instead (see [Configuration](../configuration.md)).
@@ -126,13 +126,13 @@ The image holds the server only. To deploy and call verbs against it, unpack the
 For production, pin the image by digest rather than by tag. The digests are listed in each release's notes, and you can read one from the registry:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/stackumi/restactd:$VERSION
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_JWT_SECRET="$SECRET" ghcr.io/stackumi/restactd@sha256:<digest>
+docker buildx imagetools inspect ghcr.io/restact/restactd:$VERSION
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_JWT_SECRET="$SECRET" ghcr.io/restact/restactd@sha256:<digest>
 ```
 
 Each image carries its third-party notices at `/usr/local/share/doc/restactd/THIRD-PARTY-LICENSES.txt`.
 
-The attestation check also works on an image: `gh attestation verify oci://ghcr.io/stackumi/restactd:$VERSION --repo stackumi/restactd --deny-self-hosted-runners`. [Run with Docker](../operate/docker.md) covers volumes, host names, compose and process isolation.
+The attestation check also works on an image: `gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners`. [Run with Docker](../operate/docker.md) covers volumes, host names, compose and process isolation.
 
 ## Build from source
 
@@ -141,7 +141,7 @@ Building from source is for working on restactd itself or for a platform with no
 You need `rustup` 1.28 or later, `git`, `make`, `curl`, a C toolchain and network access. The first build compiles Wasmtime and takes several minutes.
 
 ```sh
-git clone https://github.com/stackumi/restactd
+git clone https://github.com/restact/restactd
 cd restactd
 rustup toolchain install                 # the pinned toolchain from rust-toolchain.toml
 # cargo-component builds the JavaScript runner; it compiles from source
@@ -166,18 +166,18 @@ ok
 
 The `restact` command line is a separate binary from the same checkout: `cargo build -p restact` writes `target/debug/restact`. The [quickstart](quickstart.md) uses it, and the [reference](../cli.md) lists its commands.
 
-Run `cargo run -p restactd` from the repository root. The host looks for the runners and example verbs at paths relative to the working directory.
+Run `cargo run -p restactd` from the repository root. The host looks for the runners at paths relative to the working directory.
 
 ### Optional pieces
 
-Without them the server still starts. It omits a language tier whose runner is missing: discovery does not list the language, and an upload in it returns `415`. With `RESTACT_EXAMPLES=1` it also prints a `warning:` line for each example verb it cannot find.
+Without them the server still starts. It omits a language tier whose runner is missing: discovery does not list the language, and an upload in it returns `415`. A seed bundle's `optional` entries whose module is missing are skipped (see [Seed content at startup](../seeding.md)).
 
 | You want | Run | Notes |
 |---|---|---|
 | Python verbs | `make build-py-runner` | Pure Rust; fetches `monty` from crates.io, pinned to an exact version. |
-| The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`, which the host seeds only with `RESTACT_EXAMPLES=1`. |
+| The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`, which the host seeds only when `RESTACT_SEED_DIRS` names `examples/`. |
 | Everything | `make build-all` | Host, example verbs and both runners. |
-| The browser playground | `make run` | Sets `RESTACT_EXAMPLES=1` and serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
+| The browser playground | `make run`, then `make playground` | `make run` seeds the two bundles through `RESTACT_SEED_DIRS` and admits the playground's origin; `make playground` serves the static page at `http://127.0.0.1:9160`, which calls the host on `:8080`. |
 
 `./scripts/bootstrap.sh` installs the whole toolchain in one step: the pinned Rust, the `wasm32-wasip2` target, `wasm-tools` and `cargo-component` at their pinned versions, the repository's git hooks, and the gate tools through mise (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint and zizmor). It also checks that PyYAML and jsonschema are importable. It is idempotent. You need it only if you will write Rust verbs or work on the repository; the JavaScript path above needs `cargo-component` alone.
 
@@ -206,9 +206,9 @@ lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill
 The `Dockerfile` is a multi-stage build. The builder stage compiles the host, the example verbs and both runners. The runtime stage is the distroless `cc-debian13` base, with no shell and no package manager, running as the non-root uid 65532. It contains the binary, the built verbs and the runners. You need Docker, `git` and `make`.
 
 ```sh
-git clone https://github.com/stackumi/restactd
+git clone https://github.com/restact/restactd
 cd restactd
-make docker-build      # builds ghcr.io/stackumi/restactd:dev with both scripting tiers
+make docker-build      # builds ghcr.io/restact/restactd:dev with both scripting tiers
 make docker-run        # serves http://127.0.0.1:8080 until Ctrl-C
 ```
 
@@ -218,7 +218,7 @@ Things to know about the image:
 - It persists to the `/data` volume. `make docker-run` mounts the named volume `restact-data` there, so data survives restarts.
 - It answers only to the `Host` names `localhost`, `127.0.0.1` and `[::1]` until you set `RESTACT_ALLOWED_HOSTS` to the names your clients use.
 - It has a health check that calls `/healthz` every 30 seconds.
-- `make docker-run` also turns on the built-in site and playground (`RESTACT_BUILTIN_SITE=1`) and the example content (`RESTACT_EXAMPLES=1`); the image itself seeds no example content.
+- `make docker-run` also seeds the example content (`RESTACT_SEED_DIRS`) and admits the playground's origin (`RESTACT_CORS_ALLOW_ORIGIN`); the image carries the bundles under `/app/` and seeds nothing until the variable names them.
 
 For a lighter image with no JavaScript or Python tier, use `make docker-build-core`. It builds faster and serves only compiled verbs.
 

@@ -62,7 +62,7 @@ has '^HEALTHCHECK .*CMD \["restactd", ?"healthcheck"\]$' "$TMP/final" && ok "HEA
 for k in source version revision licenses description; do
   has "org\.opencontainers\.image\.$k" "$TMP/final" && ok "OCI label $k" || bad "OCI label $k"
 done
-has 'org\.opencontainers\.image\.source[= ]+"?https://github\.com/stackumi/restactd' "$TMP/final" && ok "label source is the public repository" || bad "label source is the public repository"
+has 'org\.opencontainers\.image\.source[= ]+"?https://github\.com/restact/restactd' "$TMP/final" && ok "label source is the public repository" || bad "label source is the public repository"
 has 'org\.opencontainers\.image\.licenses="Apache-2\.0"' "$TMP/final" && ok "label licenses is Apache-2.0" || bad "label licenses is Apache-2.0"
 has '^COPY LICENSE /usr/local/share/doc/restactd/LICENSE$' "$TMP/final" && ok "the image carries the licence text" || bad "the image carries the licence text"
 has '^COPY dist/\$\{?FLAVOUR\}?/linux-\$\{?TARGETARCH\}?/THIRD-PARTY-LICENSES\.txt /usr/local/share/doc/restactd/(THIRD-PARTY-LICENSES\.txt)?$' "$TMP/final" \
@@ -181,7 +181,7 @@ push() { # push VERSION PRERELEASE : sets RC ERR; docker log in $TMP/plog
   : > "$TMP/plog"
   ERR="$(env PATH="$TMP/pbin:$PATH" FAKE_LOG="$TMP/plog" HOME="$PD/home" REGISTRY_TOKEN=t ACTOR=chris scripts/release/push-images.sh "$PD/images" "$1" "$2" 2>&1 >/dev/null)"; RC=$?
 }
-tags() { grep -E '^run ' "$TMP/plog" | grep -oE 'docker://ghcr\.io/stackumi/restactd:[^ ]+' | sed 's/.*restactd://' | sort | tr '\n' ' '; }
+tags() { grep -E '^run ' "$TMP/plog" | grep -oE 'docker://ghcr\.io/restact/restactd:[^ ]+' | sed 's/.*restactd://' | sort | tr '\n' ' '; }
 push 0.1.0 false
 good_ok=0
 [ "$RC" -eq 0 ] && good_ok=1
@@ -200,7 +200,7 @@ t="$(tags)"; want="0.1 0.1-full 0.1.0 0.1.0-full full latest "
 [ "$t" = "$want" ] && ok "final release tags: X.Y.Z, X.Y, latest; X.Y.Z-full, X.Y-full, full" || bad "final release tags" "got [$t]"
 [ "$(grep -E '^run ' "$TMP/plog" | grep -c -- 'copy --all --preserve-digests')" -eq 6 ] && ok "every push is skopeo copy --all --preserve-digests" || bad "every push is skopeo copy --all --preserve-digests"
 grep -E '^run ' "$TMP/plog" | grep -qE 'quay\.io/skopeo/stable:v[0-9]+\.[0-9]+\.[0-9]+-immutable@sha256:[0-9a-f]{64}' && ! grep -E '^run ' "$TMP/plog" | grep -vqE 'quay\.io/skopeo/stable:v[0-9]+\.[0-9]+\.[0-9]+-immutable@sha256:[0-9a-f]{64}' && ok "skopeo runs from a digest-pinned -immutable container" || bad "skopeo runs from a digest-pinned -immutable container"
-grep -E '^run ' "$TMP/plog" | grep -q 'oci-archive:/w/a-slim.tar docker://ghcr.io/stackumi/restactd:latest' && grep -E '^run ' "$TMP/plog" | grep -q 'oci-archive:/w/a-full.tar docker://ghcr.io/stackumi/restactd:full' && ok "slim tags come from a-slim.tar, full tags from a-full.tar" || bad "slim tags come from a-slim.tar, full tags from a-full.tar"
+grep -E '^run ' "$TMP/plog" | grep -q 'oci-archive:/w/a-slim.tar docker://ghcr.io/restact/restactd:latest' && grep -E '^run ' "$TMP/plog" | grep -q 'oci-archive:/w/a-full.tar docker://ghcr.io/restact/restactd:full' && ok "slim tags come from a-slim.tar, full tags from a-full.tar" || bad "slim tags come from a-slim.tar, full tags from a-full.tar"
 push 0.1.0-rc.1 true
 t="$(tags)"
 [ "$RC" -eq 0 ] && [ "$t" = "0.1.0-rc.1 0.1.0-rc.1-full " ] && ok "a release candidate gets only X.Y.Z-rc.N and X.Y.Z-rc.N-full" || bad "a release candidate gets only X.Y.Z-rc.N and X.Y.Z-rc.N-full" "rc=$RC got [$t]"

@@ -51,7 +51,7 @@ pub(crate) async fn off_gate(
 }
 
 fn not_configured() -> Response {
-    crate::site::not_found_response(ROUTE)
+    crate::http_util::not_found_response(ROUTE)
 }
 
 fn invalid(detail: impl Into<String>) -> Response {
@@ -206,7 +206,7 @@ pub(crate) async fn admin_reown(
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                format!("reown task failed: {join}"),
+                crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "reown", ROUTE, join).to_string(),
                 ROUTE,
             )
         }

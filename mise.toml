@@ -11,14 +11,14 @@
 #
 # Node is used by three things, so a checkout without it has a red `make ci`:
 #   * `make js-test` / CI's "Playground JS tests" step — `node --test
-#     site/play.test.mjs` (the esc() output-encoding / XSS regression).
+#     examples/playground/play.test.mjs` (the esc() output-encoding / XSS regressions).
 #   * `scripts/oidc-test.sh` — serves a JWKS and mints RS256 tokens over a local
 #     node process; it hard-exits 2 when node is absent.
 #   * `make test-wasm-runner` — `node --test` on the wasm-runner calibration tooling.
 #
 # Pinned to the major with the patch floating. CI reads THIS line: the
 # `.github/actions/node-toolchain` composite (actions/setup-node, restact#365) parses `node =`
-# below, and the `static`, `suites` and `wasm-runner` jobs run it, so CI and `mise install` cannot drift.
+# below, and the `static`, `suites-host`, `suites-lanes` and `wasm-runner` jobs run it, so CI and `mise install` cannot drift.
 [tools]
 node = "24"
 # pnpm for docs-site/ (matches packageManager in docs-site/package.json); `make docs-site-install` needs it.
@@ -38,7 +38,7 @@ gitleaks = "8.30.1"
 shellcheck = "0.11.0"
 cargo-deny = "0.20.2"
 # cargo-nextest (aqua backend key: the bare name is not in mise's registry) runs restactd's integration binaries in parallel (scripts/ci/host-tests.sh, #874). Pinned
-# to the version the ci.yml `suites` job installs (`tool: cargo-nextest@...`); test-bootstrap.sh fails if they differ.
+# to the version the ci.yml `suites-host` job installs (`tool: cargo-nextest@...`); test-bootstrap.sh fails if they differ.
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.148"
 actionlint = "1.7.12"
 zizmor = "1.31.1"

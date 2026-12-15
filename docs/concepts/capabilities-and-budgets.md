@@ -49,7 +49,7 @@ Beyond the per-invocation limits, operators can set per-tenant quotas on cumulat
 
 A verb in a composing world can call other verbs with `compose.invoke`. Each call must be listed in the calling verb's declared call graph (`?calls=a,b` at deploy), and the host refuses an undeclared edge before anything runs. An action may also declare a pattern like `*:audit`, which names a verb of that name on any object. A function that declares a pattern is rejected at deploy with `400 invalid-call-graph`.
 
-The whole call tree draws on a single pool. The host debits the pool at each call boundary, so a tree of depth eight does not get eight budgets. The host also bounds depth (8) and fan-out (16 calls per frame) and detects cycles. A callee gets at most the caller's authority, unless it is deployed to run as its owner. Functions chain freely, and a function may call only functions.
+The whole call tree draws on a single pool. The host debits the pool at each call boundary, so a tree of depth eight does not get eight budgets. A frame that traps is the one exception: its tenant quota is also charged for the fuel it could have burned, up to 120 fuel per nanosecond of its own run time and never more than its grant. The host also bounds depth (8) and fan-out (16 calls per frame) and detects cycles. A callee gets at most the caller's authority, unless it is deployed to run as its owner. Functions chain freely, and a function may call only functions.
 
 ## What a caller sees
 

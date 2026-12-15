@@ -52,6 +52,14 @@ pub(crate) struct DataDirLock {
     pid: u32,
 }
 
+/// Unlocks rather than only closing: a child forked before its exec holds a copy of the open file
+/// description, and the lock would outlive this handle until that copy closes.
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 impl DataDirLock {
     fn write_holder(&self, holder: &str) {
         let since = SystemTime::now()

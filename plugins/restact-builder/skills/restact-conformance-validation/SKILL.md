@@ -54,7 +54,7 @@ A check ends in one of four outcomes:
 |---|---|---|
 | **PASS** | The assertion held. | none |
 | **FAIL** | A MUST (or an advertised optional feature) was violated. | a real bug — fix it |
-| **WARN** | A `SHOULD` was not met (e.g. Idempotency-Key replay). | review; not a compliance failure |
+| **WARN** | A `SHOULD` was not met (e.g. a runaway loop not answered `429 cpu-budget`). | review; not a compliance failure |
 | **SKIP** | An optional feature the server **does not advertise**, so it wasn't tested. | expected — not a gap |
 
 The exit code is non-zero on any **FAIL**. WARN and SKIP do not fail the run.

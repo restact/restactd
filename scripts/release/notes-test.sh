@@ -3,7 +3,7 @@
 #
 # Contract pinned here:
 #   notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE [--image-slim sha256:HEX --image-full sha256:HEX]
-#            [--repo OWNER/REPO]                                 (default stackumi/restactd)
+#            [--repo OWNER/REPO]                                 (default restact/restactd)
 #   Writes the GitHub Release body (Markdown) to stdout. The CHANGELOG is the one in the tree the
 #   script lives in (<root>/CHANGELOG.md): the `## [X.Y.Z]` section for a final tag, the
 #   `## [Unreleased]` section for a candidate. FILE is the runners' SHA256SUMS (`sha256sum` format).
@@ -88,11 +88,11 @@ if printf '%s\n' "$OUT" | grep -F 'restactd-runners-v0.1.0.tar.gz' | grep -qF 'T
 hasre 'postgres' && ok "the notes say which flavour carries PostgreSQL" || bad "the notes never say which flavour carries PostgreSQL"
 want  "the verification line: sha256sum -c" "sha256sum -c"
 want  "the verification line: gh attestation verify" "gh attestation verify"
-want  "the file verification names the repository" "stackumi/restactd"
-want  "the slim image is pullable by version" "ghcr.io/stackumi/restactd:0.1.0"
-want  "the full image is pullable by version" "ghcr.io/stackumi/restactd:0.1.0-full"
-want  "the image verification uses the oci reference" "oci://ghcr.io/stackumi/restactd:0.1.0"
-want  "the -full image gets its own verify line" "gh attestation verify oci://ghcr.io/stackumi/restactd:0.1.0-full"
+want  "the file verification names the repository" "restact/restactd"
+want  "the slim image is pullable by version" "ghcr.io/restact/restactd:0.1.0"
+want  "the full image is pullable by version" "ghcr.io/restact/restactd:0.1.0-full"
+want  "the image verification uses the oci reference" "oci://ghcr.io/restact/restactd:0.1.0"
+want  "the -full image gets its own verify line" "gh attestation verify oci://ghcr.io/restact/restactd:0.1.0-full"
 want  "the verify lines refuse a self-hosted-runner attestation" "--deny-self-hosted-runners"
 n_verify="$(printf '%s\n' "$OUT" | grep -c 'gh attestation verify')"
 n_deny="$(printf '%s\n' "$OUT" | grep 'gh attestation verify' | grep -c -- '--deny-self-hosted-runners')"
@@ -116,8 +116,8 @@ notes "$R" --tag v0.1.0-rc.1 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM
 [ "$RC" -eq 0 ] && ok "a candidate tag exits 0" || bad "a candidate tag exits 0" "rc=$RC stderr=[$ERR]"
 want    "a candidate's notes come from [Unreleased]" "FIXTURE-ENTRY-UNRELEASED"
 want    "the candidate assets carry the candidate version" "restactd-v0.1.0-rc.1-x86_64-unknown-linux-gnu.tar.gz"
-want    "the candidate slim image tag" "ghcr.io/stackumi/restactd:0.1.0-rc.1"
-want    "the candidate full image tag" "ghcr.io/stackumi/restactd:0.1.0-rc.1-full"
+want    "the candidate slim image tag" "ghcr.io/restact/restactd:0.1.0-rc.1"
+want    "the candidate full image tag" "ghcr.io/restact/restactd:0.1.0-rc.1-full"
 # A candidate publishes no floating tag, so the notes must not point a reader at one.
 wantnot "a candidate never advertises :latest" "restactd:latest"
 wantnot "a candidate never advertises :0.1" "restactd:0.1 "
@@ -208,7 +208,7 @@ wantnot "--no-images has no Images section" "## Images"
 want    "--no-images keeps the archive verify line" "gh attestation verify <archive>"
 want    "--no-images keeps the runner hashes" "$JS"
 notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
-want    "without --no-images the image section is unchanged" "ghcr.io/stackumi/restactd:0.1.0-full"
+want    "without --no-images the image section is unchanged" "ghcr.io/restact/restactd:0.1.0-full"
 
 # ---- the compatibility baseline ---------------------------------------------------------------------
 REV=e4d8db703deddfa01042eb0fbcce2fdedbb1bd81
@@ -219,7 +219,7 @@ digest_of() { # the documented recipe, computed independently of notes.sh
 }
 R="$(fx_repo "$TMP" base 0.1.0 final)"
 notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
-want "the baseline names the protocol revision" "- Protocol revision: stackumi/restact@$REV"
+want "the baseline names the protocol revision" "- Protocol revision: restact/restact@$REV"
 want "the baseline names the WIT package" "- WIT package: rest-act:plugin@0.1.0"
 want "the baseline carries the WIT digest, computed independently from the fixture's wit/" "- WIT digest: sha256:$(digest_of "$R")"
 want "the baseline names the conformance version" "- Conformance: restact-conformance 0.1.0"

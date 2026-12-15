@@ -754,7 +754,8 @@ async fn an_unreadable_shared_row_is_an_internal_error_not_silence() {
 }
 
 #[tokio::test]
-async fn a_target_that_returns_quota_itself_is_an_error_that_counts() {
+async fn a_target_that_returns_quota_itself_is_an_invalid_input_error_that_counts() {
+    // Only the host attests `quota` (ADR-0147), so a verb's own one is `invalid-input`: a counted error, not a skip.
     let mut fx = Fx::new();
     let t = fx.target("refusal", false);
     *fx.probe.err.lock().unwrap() = Some(("quota".into(), "m".into()));
@@ -762,7 +763,7 @@ async fn a_target_that_returns_quota_itself_is_an_error_that_counts() {
     fx.sweep_at(1000).await;
     assert_eq!(fx.probe.runs.load(Ordering::SeqCst), 1, "the target ran");
     let v = fx.get("schedule", &id).await;
-    assert_error(&v, "quota", 1);
+    assert_error(&v, "invalid-input", 1);
 }
 
 /// `skipped` is a refusal before the target ran: the parent-side quota gate (`pre_run`) or a

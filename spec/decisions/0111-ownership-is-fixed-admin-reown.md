@@ -11,7 +11,7 @@ summary: >-
 The per-verb section of D3 and Consequence 7 spans PostgreSQL nodes and takes the anchor lock per verb: [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): the object owner write records a replay mark.
 
-Driven by [restact#254](https://github.com/stackumi/restactd/issues/254). Feature token `admin-reown`
+Driven by [restact#254](https://github.com/restact/restactd/issues/254). Feature token `admin-reown`
 (optional; advertised only when `RESTACT_ADMIN_REOWN` configures the route; the removal of transfer takes
 no token, D6). Env flag `RESTACT_ADMIN_REOWN` (off by default; `sub:` matchers only). Record shape:
 `DeploymentRecord` gains `paused: bool` (serde default `false`, skipped when `false`); an older record
@@ -515,7 +515,7 @@ sets it. A refusal is `403` to a caller who may read the object and `404` to one
 
 ## References
 
-- [restact#254](https://github.com/stackumi/restactd/issues/254).
+- [restact#254](https://github.com/restact/restactd/issues/254).
 - ADR-0030 (object binding), ADR-0031/0062 (object policy and inheritance), ADR-0033 (`set-at`),
   ADR-0034, ADR-0044, ADR-0045, ADR-0047 (`/admin/reset`, the gate template), ADR-0050 (PostgreSQL
   peers), ADR-0060, ADR-0084, ADR-0087 (secrets mount),

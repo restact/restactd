@@ -15,7 +15,7 @@
 # is the author of that series' FIRST row in the TSV). All property values are
 # JSON STRINGS, including `pages` — the REST:ACT data-plane idiom (object
 # properties round-trip as strings; a consuming verb does its own `Number(...)`
-# parse, the same idiom scripts/seed-docs.sh uses).
+# parse).
 #
 # `PUT /v1/<path>` is an upsert (draft's data-plane semantics), so re-running this
 # against an already-seeded host just rewrites the same values rather than

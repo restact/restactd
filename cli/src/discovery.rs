@@ -91,6 +91,10 @@ pub struct RouteEntry {
     /// The verb's address, e.g. `docs:summarize` or `moo/room:look` (draft §Addressing).
     pub route: String,
     pub verb: VerbDescriptor,
+    /// Entry members this model does not name, such as the per-route ownership marker a
+    /// caller reads by name.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 // `name`, `binding`, `role`, `capabilities`, `call_graph`, and `source_media_type`

@@ -26,7 +26,7 @@ gate. Two adjacent weaknesses came from the same audit:
 
 1. `PUT :verb/policy` honored `write`, so a `write`-grantee could rewrite `write` to exclude the
    owner or take over the policy. This also diverged from
-   [`spec/registries/verb-property-names.md`](https://github.com/stackumi/restact-specs/blob/main/registries/verb-property-names.md), which lists
+   [`spec/registries/verb-property-names.md`](https://github.com/restact/restact/blob/main/registries/verb-property-names.md), which lists
    the `policy` property's governing actions as `read`, `manage`, and from the draft's
    §Authorization, which defines `manage` as "changing policy/ownership".
 2. `DELETE :verb/code` honored `write`, so a `write`-grantee could delete the verb and re-`POST`
@@ -60,6 +60,10 @@ is `401 unauthorized` for an anonymous caller and `403 forbidden` otherwise; no 
   an auth host stock natives are unshadowable. An embedder that wants shadowable natives registers
   them with an open `write`. This narrows ADR-0052's shadowing on auth hosts only, because a
   shadowed route would run attacker code with each victim's authority.
+  Superseded for native keys 2026-12-08 (ADR-0052 sub-decision 2, amended): a write at a native's
+  exact key is refused whatever its `write` policy, so this path now applies to uploaded
+  registrations only; a native is overridden at a more specific route, and only when registered
+  with `Shadow::Allow`.
 
 ### D2 — Authorized non-owner replacement preserves the registration's authorization facets
 
@@ -103,7 +107,7 @@ verb profile has no stored `manage` field).
 | Operation | Governing action |
 |---|---|
 | `POST /v1/modules`, fresh exact key | none (creation; deployer becomes owner) |
-| `POST /v1/modules`, existing exact key (uploaded or native) | existing verb's `write` (+ D2 constraints for non-owner) |
+| `POST /v1/modules`, existing exact key (uploaded; a native's key is refused, ADR-0052) | existing verb's `write` (+ D2 constraints for non-owner) |
 | `PUT :verb/code` | resolved verb's `write` (+ runs-as-owner is owner-only) |
 | `PUT :verb/props` | resolved verb's `write` |
 | `DELETE :verb/code`, `PUT :verb/policy` | `manage` (owner) |

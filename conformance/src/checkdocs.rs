@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-/// A document of the specification. No check yet is defined by Connectors or Presentation. `HttpVerbs` is the HTTP Verbs extension
+/// A document of the specification. No check yet is defined by Connectors. `HttpVerbs` is the HTTP Verbs extension
 /// (`draft-byrd-restact-http-verbs-00`).
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -165,6 +165,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/DELEG-CLIENT" Delegation "Client actors";
     "AUTHZ/DELEG-CLIENT-SUBJECT" Delegation "Client actors";
     "AUTHZ/DELEG-ELEVATED-DOOR" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-MCP-READONLY" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-MCP-REVOKE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-MCP-WRITE" Delegation "Delegated tokens";
     "AUTHZ/DELEG-ELEVATED-DOOR-POLICY" Delegation "Delegated tokens";
     "AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE" Delegation "Delegated tokens";
     "AUTHZ/DELEG-EVENT-ACTOR-FRAMES" Delegation "Delegated tokens";
@@ -195,6 +198,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/JS-COMPOSE-CALLER" Core "Execution identity";
     "AUTHZ/JS-OTHER-403" Core "Execution identity";
     "AUTHZ/KEEP-ON-REPLACE" Core "Verb declaration (deployment profile)";
+    "AUTHZ/MCP-SUBTOKEN-REFUSED" Delegation "Path-scoped sub-tokens";
     "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
     "AUTHZ/NONREADER-PRECONDITION" Core "Refusing a caller who may not read";
@@ -229,6 +233,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/VND-EXEC" Core "Errors";
     "AUTHZ/VND-EXEC-COMPOSE" Core "Errors";
     "AUTHZ/VND-HIDDEN" Core "Errors";
+    "AUTHZ/WRITE-AUTHORITY-OWNER-403" Objects "Object Binding";
     "COMPOSE/CALLS-COMMA" Core "Verb declaration (deployment profile)";
     "COMPOSE/EDGE-KIND" Core "Composition";
     "COMPOSE/PATTERN-RAO" Core "Composition";
@@ -238,6 +243,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/ADDR-03" Core "Grammar";
     "CORE/ADDR-04" Core "Grammar";
     "CORE/ADDR-05" Core "Grammar";
+    "CORE/CALLS-SCHEME-01" Core "Grammar";
+    "CORE/PATH-UTF8-01" Core "Grammar";
+    "CORE/PATH-UTF8-02" Core "Grammar";
     "CORE/BASE-01" Core "Base URL";
     "CORE/BASE-02" Core "Base URL";
     "CORE/BASE-03" Core "Base URL";
@@ -369,6 +377,36 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/EVENT-PUBLISHER-VERB-SSE" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-REPLAY-AUTHZ-FLOOR" Restactd "event-subscriptions";
     "OPT/EVENT-PURE-PUBLISH" Events "Publishing events";
+    "OPT/WSCOPE-ROWS" Core "Invocation write scope";
+    "OPT/WSCOPE-INSIDE" Core "Invocation write scope";
+    "OPT/WSCOPE-SAME-ANSWER" Core "Invocation write scope";
+    "OPT/WSCOPE-SET" Core "Invocation write scope";
+    "OPT/WSCOPE-SETAT" Core "Invocation write scope";
+    "OPT/WSCOPE-SETATIF" Core "Invocation write scope";
+    "OPT/WSCOPE-REMOVE" Core "Invocation write scope";
+    "OPT/WSCOPE-REMOVEAT" Core "Invocation write scope";
+    "OPT/WSCOPE-SETBYTES" Core "Invocation write scope";
+    "OPT/WSCOPE-SETBYTESAT" Core "Invocation write scope";
+    "OPT/WSCOPE-SETSUBJECT" Core "Invocation write scope";
+    "OPT/WSCOPE-SETSUBJECTAT" Core "Invocation write scope";
+    "OPT/WSCOPE-CREATE" Core "Invocation write scope";
+    "OPT/WSCOPE-SHARED" Core "Invocation write scope";
+    "OPT/WSCOPE-PUBLISH" Core "Invocation write scope";
+    "OPT/WSCOPE-PUT" Core "Invocation write scope";
+    "OPT/WSCOPE-PATCH" Core "Invocation write scope";
+    "OPT/WSCOPE-DELETE" Core "Invocation write scope";
+    "OPT/WSCOPE-400-SYNTAX" Core "Invocation write scope";
+    "OPT/WSCOPE-400-EMPTY" Core "Invocation write scope";
+    "OPT/WSCOPE-400-TOO-MANY" Core "Invocation write scope";
+    "OPT/WSCOPE-400-ADDRESSABLE" Core "Invocation write scope";
+    "OPT/WSCOPE-400-ROUTE" Core "Invocation write scope";
+    "OPT/WSCOPE-NONE" Core "Invocation write scope";
+    "OPT/WSCOPE-FUNCTION" Core "Invocation write scope";
+    "OPT/WSCOPE-COMPOSED" Core "Invocation write scope";
+    "OPT/WSCOPE-RUNS-AS-OWN" Core "Invocation write scope";
+    "OPT/WSCOPE-RUNS-AS-OTHER" Core "Invocation write scope";
+    "OPT/WSCOPE-RUNS-AS-OTHER-COMPOSED" Core "Invocation write scope";
+    "OPT/WSCOPE-ECHO" Core "Invocation write scope";
     "OPT/EVENT-RESERVED-NAMES" Core "Grammar";
     "OPT/EVENT-SSE-GATE" Events "Delivering events to clients (SSE)";
     "OPT/FNCOND-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
@@ -400,7 +438,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
     "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
+    "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-METHOD" HttpVerbs "Verifying a delivery";
     "OPT/WEBHOOK-SLACK" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-STRIPE" HttpVerbs "Scheme rules";
@@ -419,6 +459,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJPOL-READ-02" Core "Native representation";
     "OPT/OBJPOL-READ-03" Core "Native representation";
     "OPT/OBJQUERY-01" Objects "Object collection listing";
+    "OPT/OBJQUERY-ORDER-01" Objects "Object Data Access";
+    "OPT/OBJQUERY-ORDER-02" Objects "Object Data Access";
+    "OPT/OBJQUERY-PREFIX-01" Objects "Object Data Access";
     "OPT/OBJREMOVE-01" Objects "Object Data Access";
     "OPT/OBJWRITE-RESERVED-NAME" Objects "Object Data Access";
     "OPT/OPENAPI-01" Core "Discovery";
@@ -427,6 +470,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OPTS-02" Core "Discovery";
     "OPT/POL-01" Core "Verb properties (the program itself)";
     "OPT/POL-02" Core "Verb properties (the program itself)";
+    "OPT/PRES-KIND-01" Presentation "A presentation verb";
+    "OPT/PRES-VIEW-01" Presentation "Discovery";
     "OPT/PRODUCES-01" Core "Verb declaration (deployment profile)";
     "OPT/PROPDEF-01" Objects "Declared Data Properties";
     "OPT/PROPDEF-02" Objects "Declared Data Properties";
@@ -445,8 +490,13 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/TYPED-02" Core "Native representation";
     "OPT/TYPED-03" Core "Native representation";
     "OPT/VERB-DESCRIPTION" Core "Verb declaration (deployment profile)";
+    "OPT/VERB-OWNED-01" Core "Ownership marker";
+    "OPT/VERB-OWNED-02" Core "Ownership marker";
+    "OPT/VERB-OWNED-03" Core "Ownership marker";
+    "OPT/VERB-OWNED-04" Core "Ownership marker";
     "OPT/VERB-SCHEMAS-01" Core "Verb declaration (deployment profile)";
     "OPT/VERB-SCHEMAS-02" Core "Verb declaration (deployment profile)";
+    "OPT/VERB-SCHEMAS-03" Core "Verb declaration (deployment profile)";
     "OPT/VND-01" Core "Errors";
     "OPT/VND-02" Core "Errors";
     "OPT/VND-03" Core "Errors";

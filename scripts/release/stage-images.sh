@@ -29,8 +29,8 @@ esac
 [[ "$VERSION" =~ ^[0-9A-Za-z.-]+$ ]] || die "the version is not a version"
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "the commit is not a full sha"
 # BuildKit itself is pinned: a `docker-container` builder otherwise pulls moby/buildkit:buildx-stable-1, which floats.
-# v0.34.1 (2026-10-20); the digest is the multi-platform index's. The setup-buildx step in release.yml carries the same ref.
-BUILDKIT_IMAGE=moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c
+# The digest is the multi-platform index's. The setup-buildx step in release.yml carries the same ref.
+BUILDKIT_IMAGE=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 # The -immutable tag is never overwritten upstream; a plain version tag is rebuilt daily and its old digest stops resolving.
 SKOPEO=quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281
 

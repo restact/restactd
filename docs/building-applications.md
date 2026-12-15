@@ -77,30 +77,19 @@ isolation label are process-global, so a second call after a failure keeps the f
 would make Rust print a second `Error:` line after the one the host logged.
 Both print the build line on stdout before the host's own boot output (a process-isolation worker
 never prints it). Your binary keeps every operational knob in [Configuration](configuration.md).
-Embedding only adds native verbs and routes and, opt-in, the reference host's own built-in
-static site (`HostBuilder::with_builtin_site()`).
-A default `HostBuilder` never mounts it, so `GET /` and the other site paths are free for your own
-routes.
+Embedding only adds native verbs and routes. The reference host serves no website, so `GET /` and
+every other path outside the API are free for your own routes.
 
 ### `HostBuilder`
 
-A builder collected before serving. Four chainable methods:
+A builder collected before serving. Three chainable methods:
 
 ```rust
 HostBuilder::new()
     .register_native_verb(route, spec, handler)   // a host-implemented verb
     .register_route(method, path, handler)        // a custom non-/v1 HTTP route
-    .with_builtin_site()                          // opt in to the reference host's own site
     .reserve_subject_prefix("agent:")             // keep a subject namespace for your own HS256 principals
 ```
-
-`with_builtin_site()` mounts
-the reference host's demo static site and
-its `repo_doc` fallback, which serves several top-level directories of the process's working
-directory read-only. That is a disclosure surface, not something to turn on casually off-box. It's
-idempotent, takes no argument, and there's no disabling counterpart: off is the default, so a
-plain `HostBuilder::new()` never mounts it and `GET /`/`GET /index.html`/etc. are ordinary
-custom-route territory for your own `register_route` calls.
 
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
 the same registrations the parent did). The worker receives only an allowlisted environment, so decide what to
@@ -117,7 +106,9 @@ answer refuses boot.
 A native verb is the trusted analogue of an uploaded one. It is resolved, composed,
 accessor-dispatched, run-as-caller, policy-checked, and quota'd exactly like any verb. It's just
 backed by a Rust function instead of a wasm component, and is protocol-invisible (a client cannot
-tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota. A native root's `limits.wall_clock_ms` bounds the verbs it composes, not its own host work.
+tell). It consumes no fuel (it's TCB code), is exempt from the memory and compute limits, and is bounded by wall-time + the per-tenant quota. Its descriptor in discovery, `:verb/meta` and `/openapi.json` therefore carries `maxDurationSeconds` and no `maxComputeUnits` or `maxMemoryBytes`. A native verb's `limits.wall_clock_ms` (2 s by default) is its wall like a wasm verb's, and a native root's wall bounds the verbs it composes. The calls that reach the store, the bus, another verb or outside work (`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `publish`, `compose` and `block_on`) are refused with `timeout` after the wall and take no effect; the bound `set`/`set_value`/`set_subject`/`remove` still return `Ok` and are dropped with the buffer at the verdict. A handler that returns after the wall answers `504` and commits nothing it buffered, whether it returns a success or an error. Native code cannot be stopped, so the `504` is sent when the handler returns (or at the request timeout if it never does); keep slow work inside the wall.
+
+A native verb's errors keep their code and status, with one exception: only the host's quota and deadline checks raise `quota` and `timeout`, so a native that returns either answers `422` `invalid-input` naming the code, with no `Retry-After`. A refusal the host itself raised in the same request, such as a composed call's `quota` or `timeout` or the commit's `quota`, keeps its status when the native passes it up. A native fronting a busy or slow upstream answers `unavailable` (`503`) instead.
 
 ```rust
 use restactd::{NativeCtx, NativeVerbSpec, Policy, VerbKind};
@@ -135,8 +126,8 @@ builder = builder.register_native_verb("ctr/{id}:bump", spec, handler);
 
 [`NativeVerbSpec`](../host/src/wasm_exec/native.rs) carries everything a deployed verb would:
 `kind`, `policy`, `produces`, `data_properties`, `runs_as_owner`, `limits`, `imports`, `allowed_calls`,
-and the capability grants (`granted_data` / `granted_compose` / `granted_event` / `granted_llm`, plus
-`invoker_grant` for `invoker()`). The grants are deny-by-default: a verb that
+the capability grants (`granted_data` / `granted_compose` / `granted_event` / `granted_llm`, plus
+`invoker_grant` for `invoker()`), and `shadow` (`Shadow::Deny` by default; see below). The grants are deny-by-default: a verb that
 doesn't set `granted_data` provably can't reach object data, same as an uploaded verb whose world
 doesn't import `object`.
 
@@ -161,16 +152,32 @@ identical capability cores so native and wasm behavior match:
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |
 
-Native verbs are defaults registered by the embedder. An uploaded verb at the same `(object, verb)` key
-takes precedence over the native, and removing the upload brings the native back. Precedence compares
-the route patterns first, so an upload at a more specific pattern outranks a native at a less specific
-one, and a native at a more specific pattern outranks an upload at a less specific one. This lets a
-platform ship a built-in such as `timeline:rank` that each user can replace on their own object.
+Native verbs are defaults registered by the embedder, and an upload can never write one's own route: a
+`POST /v1/modules`, `PUT :verb/code`, `DELETE :verb/code`, `PUT :verb/policy`, `PUT :verb/props` or `POST :verb/rollback`
+at the native's exact `(object, verb)` key is `403`, whatever the native's policy. Precedence compares the route patterns first, so
+an upload at a more specific pattern (a deeper one, or one of the same depth with a literal where the native has
+`{id}`) outranks the native on the paths it matches, and a native at a more specific pattern outranks an upload
+at a less specific one. That more specific upload is refused `403` by default, so a built-in cannot be displaced
+by whoever can deploy. To let each user replace a built-in such as `timeline:rank` on their own object, register
+it with `.shadow(Shadow::Allow)`:
 
-Who may upload follows the usual deploy rules: the object's owner under a coupled binding mode. At the
-native's exact key the native's own write policy also applies. A native registered with
-`Policy::default_for("anonymous")`, as the examples are, admits no named user there on an authenticated
-host.
+```rust
+use restactd::Shadow;
+
+let spec = NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")).shadow(Shadow::Allow);
+builder = builder.register_native_verb("timeline/{id}:rank", spec, handler);
+```
+
+With `Shadow::Allow` the more specific upload is admitted under every other deploy rule and wins where resolution
+says, and removing it brings the native back. The opt-in is per native verb. At a native's own route the native is
+always the definition: a record stored there before the native was registered is never resolved, listed or served,
+and no verb-management write reaches it. The properties it declared keep their access rules. It answers again if the
+host stops registering the native. An operator reset wipes it with the rest of the stored state and leaves the natives
+registered. A definition stored at a more specific route that already wins over a `Shadow::Deny` native keeps
+winning, and its owner can remove it but not replace it. List the verb names an application relies on before
+registering a native verb under one of them with the default.
+
+Who may upload a more specific route follows the usual deploy rules: under `strict` binding, the object's owner, who must also be allowed to write it.
 
 ### Custom routes
 
@@ -219,7 +226,7 @@ held against the row owner's `RESTACT_QUOTA_STORAGE_BYTES` residency cap. To cha
 hook to the hook's owner, as on the data plane. Only the in-flight-slot `quota` is retried after a
 second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SECS` is unset) and a
 storage cap do not expire, so send no `Retry-After` for them; a windowed cap resets in the number of
-seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one media type with
+seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one ASCII media type with
 `invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/v1` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns
@@ -230,8 +237,7 @@ a public WebFinger uses `Principal::anonymous`. A `register_route` path at or un
 shadow an object, so the host refuses to start and names the path. [`RouteResponse`](../host/src/custom_routes.rs)
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
-built-in route panics at startup (an operator error, surfaced loudly). The built-in site paths are free custom-route territory
-unless `with_builtin_site()` is on, in which case they collide like any other built-in.
+built-in route panics at startup (an operator error, surfaced loudly). `GET /` and the other paths outside the API are free custom-route territory.
 
 ## The enablers
 
@@ -262,10 +268,12 @@ let (rows, next) = ctx.query(
 // issue for this query and caller is InvocationError { code: "invalid-input" }.
 ```
 
+The prefix is empty or ends in `/`, as the `GET /v1` listing prefix does. Any other prefix returns an empty page with no cursor and reads nothing, from a native verb's `ctx.query` and from an uploaded verb's `object.query` alike.
+
 ACL filtering happens above the store (`Executor::query_objects`): the listing is always ⊆ what
 the caller could read, with honest keyset pagination (it over-fetches so a page is never silently
-truncated by ACL drops). On the PostgreSQL backend this is a real indexed SQL query with a
-`(order, path)` keyset, not a scan. Uploaded verbs can call `object.query` directly, or compose a
+truncated by ACL drops). On the PostgreSQL backend this is a real SQL query with a
+`(order, path)` keyset, not a scan, except for an ordering by a property whose read access depends on the object, which every store places row by row. Uploaded verbs can call `object.query` directly, or compose a
 native query verb you expose (e.g. `feed:candidates`) when the platform should control exactly what is
 queryable. The same primitive backs `GET /v1` object listing
 (`order_by`-by-path, `filter=`, `pageToken`).
@@ -275,7 +283,10 @@ queryable. The same primitive backs `GET /v1` object listing
 > work (a low-privilege query over a large store would otherwise scan everything), `query()` caps the
 > candidates it examines per call; if it hits the cap it returns a short page plus a continuation
 > cursor. So a `next` of `Some(cursor)` means "call again from here," even when fewer than `limit`
-> rows came back; only `next == None` means the collection is exhausted.
+> rows came back; only `next == None` means the collection is exhausted. The exception is an
+> ordering by a property whose read access depends on the object (an `owner` or `prop:` ACL): placing
+> the first row needs every row, so past 10,000 rows under the prefix the call fails `501`
+> `unsupported-feature` instead. Narrow the prefix, for example `tasks/<owner>/`.
 
 ### Binary / media values
 
@@ -320,7 +331,9 @@ let handler = std::sync::Arc::new(|ctx: &mut NativeCtx| {
 
 This is the general seam (`text/html`, `application/json`, `application/activity+json`, JSON:API's
 `application/vnd.api+json`, …), not an ActivityPub one-off. The mechanism is in the host; each
-representation's *document shape* is yours.
+representation's *document shape* is yours. A type the host cannot send as written (a non-ASCII
+parameter, say) is served as `application/octet-stream` and as an attachment, since nothing vouches
+for what the verb meant.
 
 ### Run as the caller
 

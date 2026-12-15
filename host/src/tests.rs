@@ -8,6 +8,9 @@ pub(crate) mod listen_hyper_cap_tests;
 pub(crate) mod listen_tests;
 #[cfg(test)]
 pub(crate) mod body_budget_http_tests;
+/// ADR-0187: the invocation write scope's parser, layers and the request's own write.
+#[cfg(test)]
+pub(crate) mod write_scope_tests;
 /// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
 #[cfg(test)]
 pub(crate) mod unread_body_keepalive_tests;
@@ -193,10 +196,17 @@ pub(crate) mod delegation_client_subject_tests;
 pub(crate) mod fault_store_tests;
 #[cfg(test)]
 pub(crate) mod fenced_record_tests;
+pub(crate) mod native_shadow_tests;
+/// A native verb's descriptor advertises its wall and no memory or compute limit.
+#[cfg(test)]
+pub(crate) mod native_limits_discovery_tests;
 #[cfg(test)]
 pub(crate) mod registry_restore_work_tests;
 #[cfg(test)]
 pub(crate) mod blocking_offload_tests;
+/// restact#1820: a failed blocking task's text never reaches a problem detail.
+#[cfg(test)]
+pub(crate) mod blocking_task_detail_1820_tests;
 #[cfg(test)]
 pub(crate) mod idem_runtime_thread_tests;
 /// Host faults answer `internal` / `unavailable`.
@@ -257,12 +267,24 @@ pub(crate) mod cron_tests;
 pub(crate) mod dot_segment_tests;
 #[cfg(test)]
 pub(crate) mod verb_alias_1482_tests;
+/// RUSTSEC-2026-0650: nested RawValue members parse without overflowing the stack.
+#[cfg(test)]
+pub(crate) mod serde_json_nesting_tests;
+/// The serde_json raw-value member name is refused on every write surface and in every strict parse.
+#[cfg(test)]
+pub(crate) mod raw_value_key_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 pub(crate) mod nul_refusal_tests;
+/// A document's value and non-empty-object counts are bounded.
+#[cfg(test)]
+pub(crate) mod json_ceiling_tests;
+/// The parsed size of an /mcp body is charged to the request's body budget.
+#[cfg(test)]
+pub(crate) mod json_parse_charge_tests;
 /// restactd#937: a U+0000 in a read-side parameter answers like Mem and Fs on every store.
 #[cfg(test)]
 pub(crate) mod nul_937_tests;
@@ -300,6 +322,9 @@ pub(crate) mod core_rules_1092_tests;
 // #1153: an unrecognised deploy parameter is refused 400 invalid-input.
 #[cfg(test)]
 pub(crate) mod strict_deploy_params_1153_tests;
+// A verb definition under a coupled binding mode needs write authority over the object, not only ownership.
+#[cfg(test)]
+pub(crate) mod binding_write_gate_1834_tests;
 
 // The HTTP-verb switches, the ceiling, the deployment record and the deploy parameters.
 #[cfg(test)]
@@ -312,6 +337,10 @@ pub(crate) mod http_verb_off_switch_tests;
 // A declared call's kind is recorded at the caller's write; the `calls` parse.
 #[cfg(test)]
 pub(crate) mod call_edge_kind_tests;
+
+// Declared grants survive a code-only replacement, a policy write and a rollback.
+#[cfg(test)]
+pub(crate) mod declared_grants_1947_tests;
 
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]
@@ -418,6 +447,9 @@ pub(crate) mod shape_wall_tests;
 pub(crate) mod wall_rig;
 
 #[cfg(test)]
+pub(crate) mod query_prefix_grammar_tests;
+
+#[cfg(test)]
 pub(crate) mod query_wall_tests;
 
 #[cfg(test)]
@@ -442,6 +474,10 @@ pub(crate) mod set_subject_tests;
 pub(crate) mod read_limiter_tests;
 pub(crate) mod sse_event_gate_tests;
 
+/// ADR-0187: the invocation write scope across the isolation worker, an async operation and an idempotent replay.
+#[cfg(test)]
+pub(crate) mod write_scope_wire_tests;
+
 /// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
 #[cfg(test)]
 pub(crate) mod frames_tests;
@@ -463,3 +499,9 @@ impl<T: crate::store::Store + ?Sized> BlobUnbounded for T {
         })
     }
 }
+// Characterisation of the upload and PUT refusals the seeding validators share (ADR-0193 D15).
+#[cfg(test)]
+pub(crate) mod write_rules_char_tests;
+// The seed apply's order, ownership, hashing and log targets (ADR-0193 D3, D7, D12).
+#[cfg(test)]
+pub(crate) mod seed_apply_tests;

@@ -98,9 +98,8 @@ fn url_with_db(url: &str, db: &str) -> String {
 async fn pg_u14_wipe_all_clears_reference_counts_and_pins() {
     let Some(base) = url("pg_u14_wipe_all_clears_reference_counts_and_pins") else { return };
     let _scope = scope(3);
-    let db = format!("u14_{}", tag("d").to_lowercase());
     let mut admin = raw(&base).await;
-    admin.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}")))).await.unwrap();
+    let db = crate::pg::test_support::create_scratch_database(&mut admin, "u14_").await.expect("create scratch database");
     let scratch = url_with_db(&base, &db);
     let outcome = async {
         let t = tag("u14");

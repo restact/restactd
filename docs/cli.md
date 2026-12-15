@@ -18,16 +18,20 @@ The examples below use a host on the default address, `http://127.0.0.1:8080`.
 | `restact context add NAME --url URL [--token-stdin] [--use] [--allow-plaintext]` | Add or update a named server. |
 | `restact context use NAME` | Make a context current. |
 | `restact context ls` | List contexts. |
-| `restact context rm NAME` | Remove a context and its stored token. |
-| `restact context show [NAME]` | Show a context (the current one by default). |
+| `restact context rm NAME` | Remove a context and its stored token. For a grant context, forget its secret locally; the grant stays live. |
+| `restact context show [NAME]` | Show a context (the current one by default). A grant context also shows its grant id, actor, read-only flag and where the secret is stored, never the secret. |
+| `restact grant create AGENT [--write] [--ttl DURATION] [--label TEXT] [--token-stdin] [--force]` | Create a grant for an agent and a context `AGENT` that uses it. |
+| `restact grant ls` | List your live grants and the local context that holds each. |
+| `restact grant rm AGENT_OR_ID [--yes]` | Revoke a grant and forget its local context. |
+| `restact grant set AGENT_OR_ID [--read-only \| --write] [--ttl DURATION] [--label TEXT]` | Change or renew a grant. |
 | `restact discover [--raw]` | Show the server's version, binding mode, features, accepted languages and verbs. `--raw` prints the discovery document. |
 | `restact deploy FILE --verb ROUTE:NAME [options]` | Deploy a verb from a `.wasm`, `.js` or `.py` file. |
 | `restact call ROUTE:VERB [options]` | Call a verb. A function is a `GET`, an action a `POST`, taken from discovery. |
 | `restact ls verbs [PREFIX]` | List the verbs the server advertises. |
 | `restact ls objects [--prefix P] [--filter K=V] [--limit N]` | List stored objects, following every page. |
 | `restact get PATH [-o FILE]` | Read an object, or a verb property such as `docs:summarize/policy`. |
-| `restact put PATH [FILE] [--content-type T] [--if-match ETAG]` | Store a file (or stdin) as an object. |
-| `restact rm PATH [--yes]` | Remove an object, or a verb when the path is `ROUTE:VERB`. |
+| `restact put PATH [FILE] [--content-type T] [--if-match ETAG] [--write-scope P]... [--write-scope-none]` | Store a file (or stdin) as an object. |
+| `restact rm PATH [--yes] [--write-scope P]... [--write-scope-none]` | Remove an object, or a verb when the path is `ROUTE:VERB`. |
 | `restact history ROUTE:VERB` | List a verb's superseded versions. |
 | `restact rollback ROUTE:VERB --to N\|HASH [--yes]` | Restore an earlier version of a verb's code. |
 | `restact events tail PATH [--after ID]` | Follow an object's event stream. |
@@ -51,6 +55,26 @@ These work on every command.
 | `-v`, `--verbose` | Log each request line and response status on stderr. The token is never logged. |
 | `--timeout SECS` | Whole-request timeout, 30 by default. For `events tail` it is the idle timeout. |
 | `--max-bytes N` | Largest body, 64 MiB by default. It caps request bodies, response bodies and the total of a listing. |
+
+### Grants
+
+A grant lets an agent act for you with less authority than you have. `restact grant create` makes a read-only grant on the server, signs `restact` in as the grant's client actor, and writes a context named `AGENT` for the agent to run on. It needs your own credential (a stored context token, `RESTACT_TOKEN` or `--token-stdin`) and a server that advertises `delegated-client-actors`; otherwise it exits 3 and creates nothing.
+
+```sh
+restact grant create agent --ttl 8h --label "docs agent"
+restact --context agent ls verbs
+restact grant ls
+restact grant set agent --write --ttl 2h
+restact grant rm agent --yes
+```
+
+- `--write` makes the grant allow changes; without it the grant is read-only. `--ttl` is a number of seconds or a number with `s`, `m`, `h` or `d`; the server clamps it to its own maximum.
+- `create` refuses an existing context name unless you pass `--force`, and refuses a name outside 1 to 64 of `A-Za-z0-9._-` (exit 2). It prints the grant id, the actor and, for a read-only grant, `read-only`. With `--json` it prints no secret.
+- `rm` revokes the grant on the server, then deletes the local secret and context. If the revoke fails it exits with the code that failure maps to (1 for a refusal or a server error, 3 for a `501`, 4 for authentication, 5 for transport, 2 for a local lock or file failure) and keeps the local state. Off a terminal it needs `--yes`.
+- `set` accepts a grant id as well as a context name. It also renews the grant's roles and scopes to yours as they are now.
+- `create` needs a host that advertises both `delegated-tokens` and `delegated-client-actors` (exit 3 otherwise). If anything fails after the host made the grant, `create` revokes it, and if that revoke fails too it prints the grant id and `restact grant rm -- ID` on stderr. A create reply whose grant id cannot go in a route exits 5 with nothing revoked, so that grant lives until it expires.
+- Every `grant` command uses your own credential, so on a grant context it exits 2 before sending anything.
+- `restact mcp` runs on a grant context and exchanges for its own token. See [`restact mcp`](#restact-mcp).
 
 ### Deploy
 
@@ -93,6 +117,8 @@ restact call greeter:hello -o greeting.txt
 ```
 
 The method comes from the server's discovery document, matched against the route the way a client would. A host lists a verb in discovery only to a caller who may read or invoke it, so a route missing from the listing may still be deployed. For such a route the command sends a credential-free `OPTIONS` and reads `Allow`: `GET` means a function and `POST` an action, and the call then goes out with your token, so a caller who may not use the verb gets the host's own 401 or 403 (exit 4). A 404 to the probe is a not-found failure (exit 1). When the probe gives no single kind (a 405, 501 or an `Allow` naming both) or discovery lists the route with conflicting kinds, the command stops with exit 2 and asks for `--get` or `--post`; either flag skips the probe. A `GET` takes no body: pass parameters with `--query K=V`. For an action, the input is `--input TEXT`, `--input-file FILE`, or `-` for stdin. `--accept TYPE` and `--idempotency-key KEY` set the matching headers (a `--header` for either alongside its flag is refused with exit 2), and `-o FILE` writes the response body to a file.
+
+`--write-scope PATH` (repeatable, at most 16) and `--write-scope-none` bound every write the call makes, anywhere in its call tree, to the object paths given (a prefix, matched by segment: `ws/1` holds `ws/1` and `ws/1/a`, not `ws/10`) or to none. They send `Restact-Write-Scope` as an RFC 9651 List of Strings (or the Token `none`), and a write outside the scope is the host's `403` (exit 4). `put` and `rm` take them too, for an object path (not a verb or a verb property). A path is taken in the plain form like every other PATH argument (a space or non-ASCII character is fine and is percent-encoded for you; `%` is refused), concrete, with no verb, `*`, `{...}`, empty or `@` segment, leading `/` or trailing `/` (a scope is already a prefix by segment, so write `ws/1`, not `ws/1/`), and at most 1024 bytes. A bad path, more than 16, or `--write-scope` with `--write-scope-none` is exit 2 and nothing is sent. A server that does not advertise `invocation-write-scope` is refused with exit 3 naming it. A scoped answer that lacks the `Restact-Write-Scope` echo, or echoes a different scope (an `Idempotency-Key` replay of a call that ran under another one), prints a `warning:` line on stderr, because the host may not have applied the scope you asked for. `--header Restact-Write-Scope=...` is refused: the option owns the field. `restact mcp` has no such option.
 
 `--header NAME=VALUE` (repeatable) sends a request header. When discovery lists the verb, only the names its `httpVerb.requestHeaders` declares are accepted (any letter case); another name is refused with exit 2, naming the declared list, and nothing is sent. `--get` and `--post` do not change that. For a verb discovery does not list, the header is sent as given. `Authorization`, `Proxy-Authorization` and `Cookie` are refused locally (exit 2): the command sends its own token. So are the framing fields `Content-Length`, `Transfer-Encoding`, `Host`, `Connection`, `TE`, `Upgrade`, `Expect` and `Trailer`, and a name given twice, since each field goes out once. `--header content-type=...` replaces the type the input implies; `--header accept` or `--header idempotency-key` together with `--accept` or `--idempotency-key` is exit 2 naming both.
 
@@ -151,7 +177,7 @@ allow-plaintext = true
 
 ## Tokens
 
-A token comes from `RESTACT_TOKEN` first, then from the stored token of the selected context. There is no `--token` flag, because command-line arguments are visible to every local user.
+A token comes from `RESTACT_TOKEN` first, then from the stored token of the selected context. A grant context is a third source: the context holds a grant secret instead of a token, and `restact` exchanges it for its own access token when a command needs one. There is no `--token` flag, because command-line arguments are visible to every local user.
 
 - An environment token goes only to a server someone chose. When nothing names one (no `--url`, `--context`, `RESTACT_URL`, `RESTACT_CONTEXT` or current context), the built-in `http://127.0.0.1:8080` gets no `RESTACT_TOKEN`: another local process may be listening there. The command runs without a token and prints one line on stderr naming `RESTACT_TOKEN` and saying to set `RESTACT_URL`. Writing `--url http://127.0.0.1:8080` or `RESTACT_URL=http://127.0.0.1:8080` is a chosen server and gets the token.
 - A stored token goes only to its own context's URL. With `--url` or `RESTACT_URL`, only `RESTACT_TOKEN` is used, so `restact --url https://other.example get x` cannot leak the current context's token.
@@ -160,6 +186,12 @@ A token comes from `RESTACT_TOKEN` first, then from the stored token of the sele
 - When a token would be sent to a URL that came from the config file, the config file must belong to you or to root and must not be writable by group or others. Otherwise whoever can edit it could redirect your token. The refusal is exit 2 and names the `chmod` to run.
 - Redirects are not followed. A `3xx` is reported with its `Location` and exits 1.
 - A token is never printed. `context show` says `token: stored`, and `-v` leaves out the `Authorization` header.
+- On a grant context the access token lasts at most 15 minutes and lives only in the running process. Each exchange returns a new grant secret and retires the old one, and `restact` saves the new one before it uses the token. A lock keeps parallel commands from exchanging the same secret, because presenting a retired secret revokes the grant. A `401` on an ordinary call triggers one new exchange and one retry.
+- Once the grant has expired or been revoked, the context is marked ended and every command on it exits 4 with `the grant for context AGENT has ended; run `restact grant create AGENT` again`, without contacting the server.
+- `RESTACT_TOKEN` set while a grant context is selected is refused (exit 2, and for `restact mcp` also `RESTACT_MCP_BEARER`), so a leftover variable cannot swap the grant for your full authority. Unset it or pick another context.
+- On Linux and other Unix systems the grant secret is a file in `~/.config/restact/grants/` (mode 0600, directory 0700), next to `config.toml`. A file the agent's shell can read can be used by the agent, so `grant create` says so on stderr. On macOS the secret is a generic password in your login Keychain (service `restact`, account the grant id), and `grants/AGENT.toml` holds no secret, so `grant create` prints no file warning. A locked or missing login Keychain, as in an ssh session, makes `grant create` and every command on the context exit 2 and say so. `grant rm` and `context rm` delete the Keychain item. The `restact` binary is unsigned, so macOS asks you to allow it again after each rebuild or upgrade. In a desktop session a command waits on that dialog until someone answers; over ssh, or when no one can answer, it exits 2. With a `HOME` that has no login Keychain (a sandbox or a container), macOS may show a "keychain cannot be found" dialog, and the command exits 2 once it is dismissed.
+- A context that has a grant file and a token in `credentials.toml` is refused (exit 2) when it is used, because the token would let an agent bypass the grant. Remove the token, or run `restact context rm`.
+- **The limit.** A grant narrows an agent only if the agent cannot read your own token. That token is in `credentials.toml` in the same directory, or in the agent's environment. Keep it out of reach: pipe it with `--token-stdin` (from a password manager, for example) instead of storing it, and run the agent's shell so it cannot read `~/.config/restact`. An agent that reads `credentials.toml` has your full authority, grant or not.
 
 To make an HS256 token for a server you operate, use `restactd token mint` (see [Authentication](guides/authentication.md)). Pipe it into the context:
 
@@ -177,10 +209,10 @@ restactd token mint --sub alice --ttl 1h | restact context add local --url http:
 |---|---|
 | 0 | Success. |
 | 1 | The server refused or failed the request (4xx or 5xx not listed below), or a 3xx was not followed. A verb that answers with an error also exits 1. |
-| 2 | Usage or local configuration error: a bad flag, a bad config file, an unsafe credentials file, a refused plaintext token, a missing `--yes`. |
+| 2 | Usage or local configuration error: a bad flag, a bad config file, an unsafe credentials or grant file, a refused plaintext token, a missing `--yes`, a `grant` command, `RESTACT_TOKEN` on a grant context (`RESTACT_MCP_BEARER` too, for `restact mcp`), a stored token beside a grant file. |
 | 3 | The server does not support what you asked: a required feature is not advertised, a `501`, or a `404`/`405` where absence is not proof (deploy, verb properties), or a source language the server does not accept. |
-| 4 | Authentication or authorization: `401` or `403`. |
-| 5 | Transport: connect, TLS, timeout, a response over `--max-bytes`, or an unreadable response. A request body over `--max-bytes` (`put`, `deploy --lib`, stdin) is a usage error, exit 2. |
+| 4 | Authentication or authorization: `401` or `403`, or a grant context whose grant has ended. |
+| 5 | Transport: connect, TLS, timeout, a response over `--max-bytes`, or an unreadable response (a grant reply whose id cannot go in a route counts as one). A request body over `--max-bytes` (`put`, `deploy --lib`, stdin) is a usage error, exit 2. |
 | 130 | Interrupted. |
 
 The server's problem document is printed on stderr, or inside the `--json` error object.
@@ -192,18 +224,18 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 | Variable | Meaning |
 |---|---|
 | `RESTACT_URL` | Server base URL, which may carry a path (`https://h.example/restact`). Below `--url` and `--context` in precedence. A target set this way gets no stored token. |
-| `RESTACT_TOKEN` | Bearer token. Beats the stored token. Not sent to the built-in default `http://127.0.0.1:8080`; set `RESTACT_URL` to send it. |
+| `RESTACT_TOKEN` | Bearer token. Beats the stored token. Not sent to the built-in default `http://127.0.0.1:8080`; set `RESTACT_URL` to send it. Refused (exit 2) when the selected context is a grant context. |
 | `RESTACT_CONTEXT` | Context name, below `--url`, `--context` and `RESTACT_URL`. |
-| `RESTACT_CONFIG` | Path of `config.toml`. `credentials.toml` sits next to it. |
+| `RESTACT_CONFIG` | Path of `config.toml`. `credentials.toml` and the `grants/` directory sit next to it. |
 | `RESTACT_MCP_*` | The bridge's settings, listed in the [bridge README](../cli/docs/mcp/README.md#configuration). |
 
 `restactd` reads none of these. The one similar name `restactd` reads is `RESTACT_MCP` (exactly that name), which switches on the server's own MCP facet and is documented in [Configuration](configuration.md). `restactd checkpoint` takes its bearer from `--token-stdin`, never from `RESTACT_TOKEN`.
 
 ## restact mcp
 
-`restact mcp` runs the MCP bridge: it serves MCP over stdio, or Streamable HTTP when `RESTACT_MCP_LISTEN` is set, and turns a REST:ACT server's verbs into MCP tools. It takes `--url` and `--context` like every other command. When `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_HOSTS` are unset, the bridge uses the selected context's URL and its stored token. Under `RESTACT_MCP_LISTEN` the context supplies the URL only, because a token there would become the identity of every client that connects without its own. A listener is reachable by every local user and process, so `RESTACT_MCP_LISTEN` with `RESTACT_MCP_FILE_ROOT` or a fallback token (`RESTACT_MCP_BEARER`) refuses to start unless `RESTACT_MCP_ALLOW_SHARED_LISTENER` is on. Every other `RESTACT_MCP_*` setting is described in the [bridge README](../cli/docs/mcp/README.md).
+`restact mcp` runs the MCP bridge: it serves MCP over stdio, or Streamable HTTP when `RESTACT_MCP_LISTEN` is set, and turns a REST:ACT server's verbs into MCP tools. It takes `--url` and `--context` like every other command. When `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_HOSTS` are unset, the bridge uses the selected context's URL and its stored token. Under `RESTACT_MCP_LISTEN` the context supplies the URL only, because a token there would become the identity of every client that connects without its own. A listener is reachable by every local user and process, so `RESTACT_MCP_LISTEN` with `RESTACT_MCP_FILE_ROOT` or a fallback token (`RESTACT_MCP_BEARER`) refuses to start unless `RESTACT_MCP_ALLOW_SHARED_LISTENER` is on. Over stdio on a grant context the bridge exchanges the grant for its own 15-minute token when it needs one and again before that token ends, and concurrent tool calls share one exchange. Once the grant has ended, each tool call is an error that names `restact grant create AGENT`, and the bridge stays up. `RESTACT_MCP_BEARER` or `RESTACT_TOKEN` set on a grant context exits 2. Under `RESTACT_MCP_LISTEN` a grant context supplies the URL only, and the bridge says on stderr that the grant is not used. `RESTACT_MCP_HOSTS` and `RESTACT_MCP_HOST_URL` read no contexts. Every other `RESTACT_MCP_*` setting is described in the [bridge README](../cli/docs/mcp/README.md).
 
-The bridge checks its configuration before it serves anything. A bad target URL, listen address, number, switch or local OpenAPI file exits 2 with nothing on stdout, and a message that never repeats a credential. The six switches (`RESTACT_MCP_ALLOW_SHARED_LISTENER`, `RESTACT_MCP_ALLOW_PLAINTEXT`, `RESTACT_MCP_ALLOW_DEPLOY`, `RESTACT_MCP_ALLOW_DATA_WRITES`, `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS`) take `1`, `true`, `on` or `yes` to turn on and `0`, `false`, `off` or `no` to turn off, in any case; any other value is an error. `RESTACT_MCP_FILE_ROOT` is not checked at startup.
+The bridge checks its configuration before it serves anything. A bad target URL, listen address, number, switch or local OpenAPI file exits 2 with nothing on stdout, and a message that never repeats a credential. The six switches (`RESTACT_MCP_ALLOW_SHARED_LISTENER`, `RESTACT_MCP_ALLOW_PLAINTEXT`, `RESTACT_MCP_ALLOW_DEPLOY`, `RESTACT_MCP_ALLOW_DATA_WRITES`, `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS`) take `1`, `true`, `on` or `yes` to turn on and `0`, `false`, `off` or `no` to turn off, in any case; any other value is an error. `RESTACT_MCP_FOREIGN_ACTIONS` takes `refuse`, `read-only` (the default) or `allow`: it limits a stateful action that is not provably the caller's own, running it with no write access or refusing it. `RESTACT_MCP_FILE_ROOT` is not checked at startup.
 
 Each log and warning line the bridge writes to stderr starts with `restact mcp:`. A bridge refusal prints `restact mcp: <reason>` and exits with the CLI's usual code, like every other command. The bridge ignores the global `--json`, `--timeout` and `--max-bytes`: stdout is the MCP wire, and `RESTACT_MCP_REQUEST_TIMEOUT_SECS` sets the request timeout.
 

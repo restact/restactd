@@ -10,7 +10,7 @@ summary: >-
 # ADR-0138 — A route that resolves to no verb answers 404 `verb-not-deployed` (restactd#737)
 
 Proposed 2026-10-30; accepted 2026-10-30. The standard change was approved on 2026-10-29
-(stackumi/restact#30), and this design was accepted as
+(restact/restact#30), and this design was accepted as
 proposed: the `featureToken` enum value falls within that approval, the token is the code's own
 string, the verb-property plane and `OPTIONS` keep `not-found`, P4 goes into the draft, and a code a
 verb returned is answered `not-found`. Driven by restactd#737. Amends [ADR-0043](0043-compose-call-patterns.md)
@@ -28,7 +28,7 @@ there can refuse the change, and treats "nothing deployed there" as consent. Tod
 answer `not-found`: an absent route (`InvokeError::NotFound`, `sub-verb not deployed`), and a
 deployed veto that refused with `not-found`, whether its own code, an object it may not read (#583)
 or a pass-up from its own call. A caller that reads every `not-found` as absence skips a deployed
-veto; stackumi's three mutators do exactly this. The message is no help: any verb can write
+veto; a downstream embedder's mutators do exactly this. The message is no help: any verb can write
 `sub-verb not deployed`, and a veto passing up its own call's message looks absent.
 
 The caller needs a code meaning "no verb ran for the route I named" that no verb can produce, with
@@ -317,8 +317,8 @@ For the restact-specs PR (draft `draft-byrd-restact-protocol-00.md` at 5f55f4d):
 
 ## Consequences
 
-- A composing verb can call an optional verb safely. stackumi's three mutators switch to the D5
-  test.
+- A composing verb can call an optional verb safely. An embedder's mutators that do so
+  switch to the D5 test.
 - An absent route's code changes for every invocation. Clients keyed on `404` see no difference;
   clients keyed on `not-found` for "no such verb" switch. The `restact` CLI prints
   `verb-not-deployed (HTTP 404): no verb deployed`.
@@ -336,7 +336,7 @@ For the restact-specs PR (draft `draft-byrd-restact-protocol-00.md` at 5f55f4d):
   `docs/guides/javascript.md`, `docs/guides/python.md`, `CHANGELOG.md`.
 - **Host `/mcp` facet**: `invoke_verb` matches HTTP (D7).
 - **`restact mcp` bridge**: forwards the host's problem, and `Problem::summary()` names the code; no
-  code change. `m2-forge.sh` accepts a `404`. `cli/src/mcp/guide/authoring-js.md` gets the rule.
+  code change. `cli/scripts/mcp/m0-core.sh` accepts a `404`. `cli/src/mcp/guide/authoring-js.md` gets the rule.
 - **`plugins/`**: `restact-http-basics/references/error-codes.md`,
   `restact-publish-verbs/references/script-verb-contract.md` (the `compose` row),
   `restact-rust-verb-sdk/references/sdk-cheatsheet.md`; then `make plugins-sync`, the re-bless
@@ -424,7 +424,7 @@ Python check `SKIP`s without its source language, as `CORE/METH-06` does:
 
 ## References
 
-restactd#737, #803, #750, #627; stackumi/restact#30; ADR-0012, ADR-0023
+restactd#737, #803, #750, #627; restact/restact#30; ADR-0012, ADR-0023
 (#583 amendment), ADR-0030, ADR-0043, ADR-0052, ADR-0092, ADR-0093, ADR-0108, ADR-0109,
 ADR-0116, ADR-0117, ADR-0130. Code: `host/src/wasm_exec.rs` (`invoke_core`, `compose_invoke_inner`,
 `invoke_error_to_ie`, `WasmtimeExecutor::invoke`, `invoke_metered`), `host/src/registry.rs`,

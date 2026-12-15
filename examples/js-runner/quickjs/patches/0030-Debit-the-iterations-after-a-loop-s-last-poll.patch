@@ -27,10 +27,10 @@ License: MIT
  1 file changed, 3 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 49298aa..d005436 100644
+index be4b75b..233d868 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -18079,6 +18079,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
+@@ -18503,6 +18503,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                                               js_dup(arrp[i]), JS_PROP_C_W_E) < 0)
                  goto exception;
          }
@@ -38,7 +38,7 @@ index 49298aa..d005436 100644
      } else {
      general_case:
          for (;;) {
-@@ -43899,6 +43900,7 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
+@@ -44575,6 +44576,7 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
                                              JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                  goto exception;
          }
@@ -46,7 +46,7 @@ index 49298aa..d005436 100644
      }
      if (JS_SetProperty(ctx, r, JS_ATOM_length, js_uint32(k)) < 0)
          goto exception;
-@@ -52151,6 +52153,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52875,6 +52877,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
          }
      }
@@ -55,5 +55,4 @@ index 49298aa..d005436 100644
         read from the array's count, for a result only the output holds (a custom exec may return one array many times) */
      for(release = 0; results->len > 0; ) {
 -- 
-2.56.0
-
+2.56.1

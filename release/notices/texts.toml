@@ -2,12 +2,12 @@
 # version it covers; check-notices fails when Cargo.lock moves off it, so a bump renews the entry. Upstream files were
 # fetched once from GitHub raw at the recorded commit.
 
-# rquickjs-core ships no licence file; rquickjs, from the same repository and commit (d7ef5eeae702), ships LICENSE and
+# rquickjs-core ships no licence file; rquickjs, from the same repository and commit (65683b3eb73a), ships LICENSE and
 # its text equals upstream's LICENSE. The sha256 is of the text cargo-about reports for rquickjs.
 [[text]]
 crate = "rquickjs-core"
-version = "0.14.0"
-alias = "rquickjs@0.14.0"
+version = "0.15.0"
+alias = "rquickjs@0.15.0"
 sha256 = "976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70"
 
 # ittapi is "GPL-2.0-only OR BSD-3-Clause" and ships no text; Intel's BSD-3-Clause file from ittapi-sys (the same

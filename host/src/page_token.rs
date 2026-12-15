@@ -10,7 +10,8 @@
 //! Token = base64url-no-pad of `0x02 || nonce(12) || ciphertext || tag(16)`. Plaintext is
 //! `rank(1) || u32be(len(order_value)) || order_value || u32be(len(path)) || path`, zero-padded to a
 //! multiple of 64. Under path order the order value IS the path, so that field is left empty.
-//! The AAD binds the plane, the prefix, the effective ordering, the predicate and the subject.
+//! The AAD binds the plane, the prefix, the effective ordering (and whether it places rows per caller), the
+//! predicate and the subject.
 //! A token a caller cannot present for exactly that binding is `PageTokenError::Refused`.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -54,6 +55,10 @@ pub(crate) struct QueryIdentity<'a> {
     pub predicate: Option<(&'a str, &'a str)>,
     /// `Principal.subject`; anonymous is `None`.
     pub subject: Option<&'a str>,
+    /// Set when the ordering places each row by what this caller may read on it (a row-dependent column):
+    /// the token's position is an effective key, so no static-order token fits it, and it is bound to
+    /// [`caller_digest`], since two credentials of one subject can read different rows.
+    pub placed: Option<[u8; 32]>,
 }
 
 /// Why a token operation failed. One fixed message per variant, nothing about which check failed.
@@ -68,6 +73,10 @@ pub enum PageTokenError {
     /// every query entry point already returns it, and a page with no rows and no token cannot
     /// be told apart from an empty one.
     StoreUnavailable,
+    /// The query would examine more objects than one call may: an ordering that needs every row before
+    /// it can place the first. The bound counts rows before the predicate, so only a narrower prefix, or path
+    /// order, avoids it.
+    ScanBound,
     /// The invocation's wall-clock limit passed while the query ran. Only a verb-tier call carries a
     /// deadline; the host maps this to `timeout`.
     DeadlinePassed,
@@ -79,6 +88,9 @@ impl std::fmt::Display for PageTokenError {
             PageTokenError::Refused => f.write_str("page token is not one this server issued for this query and caller"),
             PageTokenError::SealFailed => f.write_str("page token could not be sealed"),
             PageTokenError::StoreUnavailable => f.write_str("the object store could not be read"),
+            PageTokenError::ScanBound => {
+                f.write_str("the query examines more objects than one call may; narrow the prefix, or order by path")
+            }
             PageTokenError::DeadlinePassed => f.write_str("the invocation's wall-clock limit passed during the query"),
         }
     }
@@ -134,7 +146,42 @@ fn aad(version: u8, plane: TokenPlane, id: &QueryIdentity<'_>) -> Vec<u8> {
             lp(&mut a, s.as_bytes());
         }
     }
+    if let Some(d) = &id.placed {
+        a.push(0x01);
+        a.extend_from_slice(d);
+    }
     a
+}
+
+/// A digest of what a read ACL can match on besides the subject: roles, scopes, groups and claims. A `claim:`
+/// matcher may name any claim, so all are bound except the registered ones that change on every refresh of
+/// the same credential (`exp`, `iat`, `nbf`, `jti`, `auth_time`, `nonce`), which would end a cursor at the
+/// first token renewal.
+pub(crate) fn caller_digest(p: &crate::auth::Principal) -> [u8; 32] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut put = |tag: u8, s: &str| {
+        ctx.update(&[tag]);
+        ctx.update(&(s.len() as u32).to_be_bytes());
+        ctx.update(s.as_bytes());
+    };
+    for (tag, list) in [(1u8, &p.roles), (2, &p.scopes), (3, &p.groups)] {
+        let mut v: Vec<&String> = list.iter().collect();
+        v.sort_unstable();
+        for s in v {
+            put(tag, s);
+        }
+        put(0xff, "");
+    }
+    for (k, v) in &p.claims {
+        if matches!(k.as_str(), "exp" | "iat" | "nbf" | "jti" | "auth_time" | "nonce") {
+            continue;
+        }
+        put(4, k);
+        put(5, v);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    out
 }
 
 fn padded_len(n: usize) -> usize {

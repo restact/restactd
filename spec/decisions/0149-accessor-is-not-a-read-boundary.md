@@ -66,7 +66,7 @@ public. Finding F5 of the #975 review.
 
 ## Channel reach
 
-Per stackumi ADR-0052: the HTTP API gains the header on two responses; the `restact` CLI prints it
+The HTTP API gains the header on two responses; the `restact` CLI prints it
 and the `restact mcp` bridge returns it in `deploy_verb` and `set_verb_policy` results; the
 `plugins/` cheat-sheets state the boundary. The host `/mcp` facet cannot deploy and is unchanged.
 

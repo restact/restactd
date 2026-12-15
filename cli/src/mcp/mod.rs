@@ -14,6 +14,7 @@ mod blobs;
 mod bridge;
 mod config;
 mod forge;
+mod foreign;
 mod guide;
 mod listen;
 mod openapi;
@@ -106,8 +107,18 @@ fn check_plaintext_targets(
 async fn serve(config: config::Config) -> anyhow::Result<()> {
     // Which token each host gets, never its value, before any discovery sends it.
     for h in &config.hosts {
-        eprintln!("restact mcp: host '{}' token source: {}", h.name, h.token_source.label());
+        let source = if config.grant.is_some() { "the context's grant" } else { h.token_source.label() };
+        eprintln!("restact mcp: host '{}' token source: {source}", h.name);
     }
+    // The session is shared by every request, so concurrent calls make one exchange per token life.
+    let grant = config.grant.as_ref().map(|g| {
+        std::sync::Arc::new(restact::grant::GrantSession::new(
+            restact::grant::platform_store(&g.config_path),
+            &g.context,
+            &config.hosts[0].url,
+            g.allow_plaintext,
+        ))
+    });
     let mut hosts = Vec::with_capacity(config.hosts.len());
     let mut host_names = Vec::with_capacity(config.hosts.len());
     for host_config in &config.hosts {
@@ -139,6 +150,12 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
     // `restact-mcp:spec/openapi[/name]` resource).
     let mut docs = Vec::with_capacity(config.hosts.len());
     for (host_config, client) in config.hosts.iter().zip(hosts.iter()) {
+        // The shared document is fetched without a bearer, and nothing may leave a grant context
+        // without its own; the per-caller fetch with the grant's token still enriches schemas.
+        if grant.is_some() && host_config.openapi.is_none() {
+            docs.push(None);
+            continue;
+        }
         let doc = openapi::resolve(
             &host_config.name,
             host_config.openapi.as_deref(),
@@ -224,6 +241,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                 config.page_size,
                 docs,
                 openapi_env_configured,
+                config.foreign_actions,
             )
             .with_opt_in(
                 config.allow_verb_admin,
@@ -234,6 +252,10 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
             .with_max_blob_bytes(config.max_blob_bytes);
             let server = match config.file_root.clone() {
                 Some(root) => server.with_file_root(root),
+                None => server,
+            };
+            let server = match grant {
+                Some(session) => server.with_bearer_source(bearer::BearerSource::Grant(session)),
                 None => server,
             };
             let running = server
@@ -277,6 +299,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                 config.max_source_bytes,
                 config.max_blob_bytes,
                 config.file_root.clone(),
+                config.foreign_actions,
             )
             .await?;
         }

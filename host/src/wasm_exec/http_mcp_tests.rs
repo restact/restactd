@@ -5,7 +5,7 @@
 //! The verb is `examples/http-probe`, installed into the registry and the pre-instantiation cache as
 //! `http_edge_tests` does (its ops ride in the tool's `input`). Every cell drives `POST /mcp` through the
 //! real router, the way a client does. The process-isolation leg is not here: the facet harness is
-//! in-process only, and `scripts/http-verb-edge-test.sh` owns the worker legs.
+//! in-process only, and `scripts/http-verbs-test.sh` owns the worker legs.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::http_probe::probe_bytes;
@@ -48,6 +48,8 @@ fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
         object,
         verb,
         DeployedVerb {
+            declared: Default::default(),
+            owner_authored: false,
             sha256: SHA.to_string(),
             kind: if *kind == "action" { VerbKind::Action } else { VerbKind::Function },
             limits: Limits::default(),

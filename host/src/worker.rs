@@ -363,15 +363,22 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
         let invoke_phase = phase_timing::worker("invoke");
-        let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) = run_with_request_marks(|| delegation::with_invoke_actor(req.actor, || match (exec.restore_refusal(), &req.http_entry) {
+        // ADR-0187: the caller's bound is rebuilt from the parent's text; text that is no scope refuses the request like a
+        // failed restore does, so the verb never runs unbounded.
+        let (scope, scope_refusal) = match write_scope::from_wire(req.write_scope.as_deref()) {
+            Ok(s) => (s, None),
+            Err(_) => (None, Some(InvokeError::Internal("the request's write scope could not be read".to_string()))),
+        };
+        let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) = run_with_request_marks(|| delegation::with_invoke_actor(req.actor, || write_scope::with_invoke_write_scope(scope, || match (scope_refusal, exec.restore_refusal(), &req.http_entry) {
+            (Some(e), _, _) => (Err(e), 0, None, None, false, false),
             // A restore that could not list the deployments holds an empty registry, so every request is refused
             // before the pin or any resolution (ADR-0016).
-            (Some(e), _) => (Err(e), 0, None, None, false, true),
-            (None, None) => {
+            (None, Some(e), _) => (Err(e), 0, None, None, false, true),
+            (None, None, None) => {
                 let (r, f, p) = exec.invoke_metered(&req.root, required, &principal, input);
                 (r, f, p, None, false, false)
             }
-            (None, Some(h)) => {
+            (None, None, Some(h)) => {
                 // The pin is checked before any guest code: a record that changed since the parent resolved
                 // it runs nothing and commits nothing (ADR-0161 D13).
                 match process_exec::deployment_pin(&exec, &req.root) {
@@ -392,7 +399,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     },
                 }
             }
-        }));
+        })));
         drop(invoke_phase);
         WasmtimeExecutor::emit_code_check_reads();
         let unknown_outcome = marks.unknown_outcome;
@@ -482,6 +489,21 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::run_in_request_context;
+    use crate::write_scope::from_wire;
+
+    /// ADR-0187: the worker rebuilds the scope from the parent's text, and a text it cannot read is a refusal (the
+    /// caller asked for a bound, so the worker never runs the verb unbounded).
+    #[test]
+    fn the_worker_reads_the_scope_the_parent_sent_and_refuses_one_it_cannot_read() {
+        assert!(from_wire(None).expect("no scope is fine").is_none());
+        let s = from_wire(Some(r#""ws/1", "ws/2""#)).expect("a scope").expect("present");
+        assert!(s.contains("ws/2/x") && s.contains("ws/1") && !s.contains("ws/3") && !s.contains("ws/10"));
+        let n = from_wire(Some("none")).expect("none").expect("present");
+        assert!(!n.contains("ws/1"));
+        for bad in ["", " ", "garbage", r#""a/../b""#, r#"none, "a""#, r#""a";x=1"#, "\"\u{e9}\""] {
+            assert!(from_wire(Some(bad)).is_err(), "{bad:?} must be refused");
+        }
+    }
 
     #[test]
     fn a_mark_set_during_the_invocation_reaches_the_reply_flag() {

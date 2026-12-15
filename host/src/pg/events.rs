@@ -793,11 +793,10 @@ mod tests {
         };
         let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
         let slash = base.rfind('/').expect("database url has a database name");
-        let name = format!("evlog{}", unique_suffix());
-        let scratch_url = format!("{}/{name}{query}", &base[..slash]);
         let _budget = crate::pg::test_support::scope_for(nodes, crate::pg::test_support::MAX_EXTRA_LOCKERS);
         let mut admin = crate::pg::test_support::raw_connect(&url).await.expect("admin connection");
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut admin).await.expect("create scratch database");
+        let name = crate::pg::test_support::create_scratch_database(&mut admin, "evlog").await.expect("create scratch database");
+        let scratch_url = format!("{}/{name}{query}", &base[..slash]);
         body(scratch_url).await;
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut admin).await;
     }

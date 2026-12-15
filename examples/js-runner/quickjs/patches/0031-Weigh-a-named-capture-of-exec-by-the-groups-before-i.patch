@@ -32,10 +32,10 @@ License: MIT
  1 file changed, 14 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index d005436..2cacc1c 100644
+index 233d868..ed30fdb 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -8959,6 +8959,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9364,6 +9364,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
  #define JS_POLL_INDICES_UNITS      6 /* exec with the d flag: a capture's [start, end] array and its place in indices (3,000 to 5,300 fuel) */
  #define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
@@ -44,7 +44,7 @@ index d005436..2cacc1c 100644
  #define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built, its array and its match */
  #define JS_POLL_RELEASE_CAPTURE_UNITS 1 /* and each capture beyond the match of a result only the output holds: a string freed (100 to 300 fuel, measured 150); an undefined one costs less and is charged the same */
  #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
-@@ -51290,6 +51292,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+@@ -52015,6 +52017,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
      const char *group_name_ptr;
      JSAtom group_name;
      JSProperty props[4]; // length, index, input, groups, in that order
@@ -52,7 +52,7 @@ index d005436..2cacc1c 100644
  
      if (!re)
          return JS_EXCEPTION;
-@@ -51408,11 +51411,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+@@ -52133,11 +52136,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                  if (*group_name_ptr) {
                      /* XXX: slow, should create a shape when the regexp is
                         compiled */
@@ -73,7 +73,7 @@ index d005436..2cacc1c 100644
                  }
                  group_name_ptr += strlen(group_name_ptr) + LRE_GROUP_NAME_TRAILER_LEN;
              }
-@@ -51500,6 +51510,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+@@ -52225,6 +52235,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
              }
          }
      }
@@ -83,5 +83,4 @@ index d005436..2cacc1c 100644
      obj = JS_UNDEFINED;
  fail:
 -- 
-2.56.0
-
+2.56.1

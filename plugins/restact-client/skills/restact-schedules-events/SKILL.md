@@ -41,7 +41,7 @@ description: Automate a REST:ACT (restact) server — async operations, timers, 
 
 The `Location` header is your handle. It is a reference: on a server with a path prefix it
 reads `/restact/operations/<id>`, and the script resolves it against the base URL (a bare
-id works too). The token goes only to the base URL's own origin.
+id works too). The token goes only to a URL under the base URL (its origin and path prefix).
 
 ```sh
 scripts/watch-operation.sh <base-url> <Location-as-received> --token "$TOKEN"
@@ -50,7 +50,7 @@ scripts/watch-operation.sh <base-url> <Location-as-received> --token "$TOKEN"
 Polls until `done: true`, prints the final `{result}` or `{error}`, exits
 nonzero on error/timeout. **Operations are owner-scoped** — poll with the same
 identity that invoked, or you'll see `404`. For actions you might retry, always
-send an `Idempotency-Key` (same key → same result, no double execution).
+send an `Idempotency-Key` (same key → same result, no double execution after a lost answer; a synchronous run that ended in an error keeps no result, so a repeat runs it again).
 Full semantics + the retry pattern: `references/async-operations.md`.
 
 ## Schedules (periodic server-side work)

@@ -11,7 +11,7 @@
 set -euo pipefail
 
 B="${APP_BASE:-http://127.0.0.1:8080}"          # host base URL (no trailing /v1)
-SECRET="${RESTACT_JWT_SECRET:-replace-with-at-least-32-random-bytes}"  # MUST match the host's RESTACT_JWT_SECRET
+SECRET="${RESTACT_JWT_SECRET:?set it to the secret the host runs with}"  # MUST match the host's RESTACT_JWT_SECRET
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERBS="$ROOT/verbs"                             # directory of your *.js / *.py / *.wasm verbs
 LIB="$VERBS/_lib.js"                            # shared JS helpers, concatenated ahead of each verb

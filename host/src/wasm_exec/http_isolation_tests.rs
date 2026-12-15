@@ -919,6 +919,50 @@ fn an_over_quota_caller_gets_429_before_a_400_under_isolation() {
 
 mod webhook_account;
 
+/// A policy that names each of two `readers:` objects in several entries costs the parent one read of each
+/// per request, with the same answers on both backends (ADR-0108 D7). The parent's checks are the root
+/// pre-check and, under isolation, the gate that selects the declared header fields; the worker reads its
+/// own store handle, which the parent's fault store does not count.
+#[test]
+fn repeated_readers_entries_cost_the_parent_one_read_per_path_per_request() {
+    for be in backends() {
+        let r = Rig::tuned(be, "conditional", &Tune { fault: true, ..Tune::default() });
+        let w = world(&r, Some(decl()), &[]);
+        let alice = who("alice");
+        let (ws1, ws2) = ("irw/ws1", "irw/ws2");
+        for (path, read) in [(ws1, r#"["owner","sub:bob"]"#), (ws2, r#"["owner"]"#)] {
+            let mut a = Attrs::new();
+            a.insert("n".into(), json!("1"));
+            a.insert("$policy".into(), json!(format!(r#"{{"read":{read},"write":["owner"],"delete":["owner"]}}"#)));
+            r.exec.object_put(path, &alice, a, None).unwrap_or_else(|e| panic!("seed {path}: {e:?}"));
+        }
+        let mut execute: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            execute.extend([ws1, ws2].map(|p| format!("readers:{p}")));
+        }
+        r.put_record(&w.route, "action", &r.sha, &ALL_IMPORTS, Some(&decl()), &[], json!({"execute": execute}));
+        let fault = r.fault.clone().expect("fault store");
+
+        for (who_, want) in [("bob", 200u16), ("carol", 403), ("bob", 200)] {
+            let before = fault.get_attrs_log().len();
+            let got = crate::request::with_request(edge_ctx(&[]), || {
+                r.exec.invoke_http(&w.route, None, &who(who_), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST"))
+            });
+            let status = match got {
+                Ok(o) => o.status,
+                Err(e) => served(e).0,
+            };
+            assert_eq!(status, want, "[{be:?}] {who_}");
+            let log = fault.get_attrs_log()[before..].to_vec();
+            for p in [ws1, ws2] {
+                let n = log.iter().filter(|l| l.as_str() == p).count();
+                assert!(n <= 1, "[{be:?}] {who_}: the parent read {p} {n} times in one request: {log:?}");
+            }
+            assert!(log.iter().any(|l| l == ws1), "[{be:?}] {who_}: the counter did not see the walk: {log:?}");
+        }
+    }
+}
+
 /// The worker's reply flag comes from the request context it runs the invocation in, and an HTTP frame
 /// runs in a context of its own: a commit fault must still reach the flag (ADR-0161 D21).
 /// Kills: a worker whose HTTP arm reports `unknown_outcome` false after the commit faulted.

@@ -32,6 +32,7 @@ async fn serve(st: &Arc<AppState>, send_buf: usize) -> std::net::SocketAddr {
     let app = crate::build_router(st.clone(), Vec::new());
     let limits = ConnLimits {
         max_connections: None,
+        max_per_source: None,
         header_read: None,
         send_stall: Some(Duration::from_secs(60)),
         head_bytes: MAX_REQUEST_HEAD_BYTES,
