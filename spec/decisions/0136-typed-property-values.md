@@ -330,7 +330,7 @@ An embedder can bump to any main revision. The plan avoids that state:
 3. **#816 is one PR under ADR-0116 D3.** It carries the D1 WIT change and removes the shim. It lifts
    the refusal and admits typed defaults. It adds the `NativeCtx` siblings and updates both runners,
    the SDK, examples, conformance, docs and cheat-sheets. It also advertises the token. It brings
-   typed black-box cells on both backends (spike-smoke, `object-parity-test.sh`, `query-test.sh`,
+   typed black-box cells on both backends (spike-smoke, `cas-test.sh`, `query-test.sh`,
    `py-parity-test.sh`, conformance), and the restact#37 PR merges in step.
 
 Tests come first and pin these cases:

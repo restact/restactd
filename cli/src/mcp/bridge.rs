@@ -1042,7 +1042,7 @@ impl BridgeServer {
             // `Problem::summary()` (not just `detail`) so the message always names the
             // HTTP status/`restact_code`: the reference host's 404 detail ("no object
             // data at /v1/...") never says "404" or "not-found" itself, and a client
-            // (and the m1-resources suite) should be able to see WHY the read failed
+            // (and the M1 rounds of `m0-core.sh`) should be able to see WHY the read failed
             // from the message alone.
             Ok(Invocation::Problem(problem)) if problem.status == Some(404) => Err(
                 McpError::resource_not_found(format!("{uri}: {}", problem.summary()), None),
@@ -1934,7 +1934,6 @@ mod tests {
         assert!(msg.contains("FORGED"), "the text is kept, only cleaned: {msg:?}");
     }
 
-    #[test]
     fn the_template_discovery_failure_line_cleans_a_hostile_error() {
         assert_one_clean_line(&template_discovery_failure_message(
             "h",
@@ -2062,7 +2061,6 @@ mod tests {
     /// comment) — not a fully empty one, though still no host objects. Since
     /// `mock_once` only ever answers one connection, this also proves no `GET /v1`
     /// call was attempted: a second HTTP call would find nothing listening.
-    #[tokio::test]
     async fn object_listing_not_advertised_returns_guide_only_without_a_data_plane_call() {
         let (url, _handle) = mock_once(
             200,
@@ -2080,7 +2078,6 @@ mod tests {
 
     /// `data-plane` not advertised => `read_resource` is a hard error naming the
     /// missing feature (a read has no useful "empty" degradation, unlike listing).
-    #[tokio::test]
     async fn read_resource_without_data_plane_feature_names_it_in_the_error() {
         let (url, _handle) = mock_once(
             200,
@@ -2103,7 +2100,6 @@ mod tests {
     /// `nextPageToken` from a `GET /v1` response becomes MCP `next_cursor` verbatim;
     /// feeding that cursor back into a second `list_resources` call sends it back as
     /// `pageToken` on the wire, alongside the configured `pageSize`.
-    #[tokio::test]
     async fn cursor_round_trips_and_page_size_is_forwarded() {
         let first_page: &'static [u8] =
             br#"{"objects":[{"path":"docs/a","properties":1}], "nextPageToken":"abc123"}"#;
@@ -2163,7 +2159,6 @@ mod tests {
 
     /// A host 404 problem on `GET /v1/<path>` becomes `resource_not_found`, carrying
     /// the problem's detail.
-    #[tokio::test]
     async fn read_resource_404_problem_becomes_resource_not_found() {
         let problem_body: &'static [u8] = br#"{"status":404,"detail":"no such object"}"#;
         let (url, _handle) = mock_sequence(vec![
@@ -2197,7 +2192,6 @@ mod tests {
     /// the status, restact_code, and detail — via `Problem::summary`, not raw `{:?}`
     /// Debug formatting of the `Option` fields (which would render as e.g.
     /// `status=Some(403)` and fail every assertion below).
-    #[tokio::test]
     async fn list_resources_403_problem_message_names_status_code_and_detail() {
         let problem_body: &'static [u8] =
             br#"{"status":403,"restact_code":"forbidden","detail":"caller lacks read scope"}"#;
@@ -2239,7 +2233,6 @@ mod tests {
 
     /// Same as above but for `read_resource`'s non-404 problem branch (`GET
     /// /v1/<path>`).
-    #[tokio::test]
     async fn read_resource_403_problem_message_names_status_code_and_detail() {
         let problem_body: &'static [u8] =
             br#"{"status":403,"restact_code":"forbidden","detail":"caller lacks read scope"}"#;
@@ -2286,7 +2279,6 @@ mod tests {
     /// of `tools/list`): even with a well-formed call, `allow_deploy: false` rejects it
     /// naming the env var — a client that cached an older tool list must still be
     /// refused, not silently let through.
-    #[tokio::test]
     async fn deploy_verb_rejected_when_allow_deploy_false_names_the_env_var() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, false, None);
@@ -2302,7 +2294,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn delete_verb_rejected_when_allow_deploy_false_names_the_env_var() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, false, None);
@@ -2323,7 +2314,6 @@ mod tests {
     /// `RESTACT_MCP_ALLOW_DATA_WRITES=false` (layer two — see
     /// `call_builtin_data_tool_impl`'s doc comment): even a well-formed `put_object` call
     /// is refused, naming the env var, exactly like `allow_deploy`'s own call-time gate.
-    #[tokio::test]
     async fn put_object_rejected_when_allow_data_writes_false_names_the_env_var() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server_full(host, true, false, None);
@@ -2344,7 +2334,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn delete_object_rejected_when_allow_data_writes_false_names_the_env_var() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server_full(host, true, false, None);
@@ -2367,7 +2356,6 @@ mod tests {
 
     /// `list_objects`/`get_object` are never gated by `allow_data_writes` — a read must
     /// still dispatch through even when writes are disabled.
-    #[tokio::test]
     async fn list_objects_still_dispatches_when_allow_data_writes_false() {
         let body: &'static [u8] = br#"{"objects":[]}"#;
         let (url, _handle) = mock_once(200, "content-type: application/json\r\n", body).await;
@@ -2385,7 +2373,6 @@ mod tests {
     /// `tools::put_object_impl` directly): arguments arrive as MCP's `JsonObject` and get
     /// routed to the one configured host — the wiring, not re-covering `tools.rs`'s own
     /// cases.
-    #[tokio::test]
     async fn put_object_dispatches_through_the_server_when_allow_data_writes_true() {
         let (url, handle) = mock_once(204, "", b"").await;
         let host = HostClient::new(&url, None).unwrap();
@@ -2406,7 +2393,6 @@ mod tests {
         assert_eq!(captured.path, "/v1/library/book/1");
     }
 
-    #[tokio::test]
     async fn get_object_dispatches_through_the_server() {
         let body: &'static [u8] = br#"{"title": "Dune"}"#;
         let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;
@@ -2428,7 +2414,6 @@ mod tests {
         assert_eq!(captured.path, "/v1/library/book/1");
     }
 
-    #[tokio::test]
     async fn delete_object_dispatches_through_the_server_when_allow_data_writes_true() {
         let (url, handle) = mock_once(204, "", b"").await;
         let host = HostClient::new(&url, None).unwrap();
@@ -2452,9 +2437,9 @@ mod tests {
     // NOTE: `call_tool` itself (not just `call_builtin_data_tool_impl`) dispatches
     // `list_objects`/`get_object`/`put_object`/`delete_object` before ever consulting the
     // discovered-verb catalog — the same "reserved name short-circuits the catalog
-    // lookup" proof `m0-bridge.sh`'s black-box suite makes for `deploy_verb`/
+    // lookup" proof `m0-core.sh`'s M0 round makes for `deploy_verb`/
     // `delete_verb`. Exercising THAT specific path needs a full `RequestContext`/`Peer`,
-    // so it's covered black-box instead (`cli/scripts/mcp/m7-data-tools.sh`); the dispatch
+    // so it's covered black-box instead (`cli/scripts/mcp/m7-data-blobs.sh`); the dispatch
     // tests above already prove `call_builtin_data_tool_impl` itself end-to-end.
 
     /// End-to-end through `BridgeServer::call_builtin_tool_impl` (not just
@@ -2462,7 +2447,6 @@ mod tests {
     /// `JsonObject`, get routed to the one configured host, and the PUT-vs-POST
     /// decision plus success shaping happen exactly as `forge`'s own unit tests cover —
     /// this test is about the wiring, not re-covering `forge`'s cases.
-    #[tokio::test]
     async fn deploy_verb_dispatches_through_the_server_when_allow_deploy_true() {
         let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
         let (url, _handle) = mock_sequence(vec![
@@ -2506,7 +2490,6 @@ mod tests {
     /// Two hosts, each advertising `object-listing` and each contributing one object —
     /// resource `name`s come back host-prefixed (`alpha:`/`beta:`), aggregated into one
     /// `resources/list` result (closing the M1 "first host only" residual).
-    #[tokio::test]
     async fn multi_host_list_resources_aggregates_both_hosts_with_prefixed_names() {
         let (url_a, handle_a) = mock_sequence(vec![
             (
@@ -2549,7 +2532,6 @@ mod tests {
 
     /// A host that doesn't advertise `object-listing` contributes zero resources
     /// without failing the whole call (same "degrade, don't fail" gate as single-host).
-    #[tokio::test]
     async fn multi_host_list_resources_host_without_object_listing_contributes_nothing() {
         let (url_a, handle_a) = mock_sequence(vec![
             (
@@ -2587,7 +2569,6 @@ mod tests {
     /// `read_resource_impl` still resolves the right host purely from the URI, across
     /// more than one configured host (see `resources::parse_uri`) — this exercises the
     /// full pipeline (discovery + the data-plane read), not just URI parsing alone.
-    #[tokio::test]
     async fn multi_host_read_resource_resolves_by_uri_across_hosts() {
         let (url_a, handle_a) = mock_sequence(vec![
             (
@@ -2643,7 +2624,6 @@ mod tests {
 
     // --- M5: get_info instructions ----------------------------------------------------
 
-    #[tokio::test]
     async fn get_info_instructions_name_the_guide_and_the_forge_notification_when_deploy_allowed() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None);
@@ -2653,7 +2633,6 @@ mod tests {
         assert!(instructions.contains(SPEC_URI_BASE));
     }
 
-    #[tokio::test]
     async fn get_info_instructions_still_name_the_guide_but_not_the_forge_notification_when_deploy_disabled(
     ) {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
@@ -2666,7 +2645,6 @@ mod tests {
 
     // --- M7: get_info instructions are spec-first ---------------------------------------
 
-    #[tokio::test]
     async fn get_info_instructions_read_the_spec_resource_before_the_data_tools() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None);
@@ -2684,7 +2662,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn get_info_instructions_name_all_four_data_tools_when_writes_allowed() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server_full(host, true, true, None);
@@ -2703,7 +2680,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn get_info_instructions_omit_the_write_tools_when_data_writes_disabled() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server_full(host, true, false, None);
@@ -2718,7 +2694,6 @@ mod tests {
 
     // --- M5: restact-mcp:guide/authoring resource (list + read) -------------------------
 
-    #[tokio::test]
     async fn list_resources_single_host_first_page_includes_the_guide_with_the_pinned_shape() {
         // object-listing is advertised, so a real (empty) GET /v1 follows discovery.
         let (url, handle) = mock_sequence(vec![
@@ -2749,7 +2724,6 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
     async fn read_resource_dispatches_the_guide_uri_before_parse_uri_and_sets_markdown_mime_type() {
         let (url, _handle) = mock_once(
             200,
@@ -2779,7 +2753,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn read_resource_guide_tolerates_discovery_failure_and_still_returns_the_guide() {
         // No mock server behind this URL at all — discovery will fail outright; the
         // guide read must still succeed (language gating degrades to the "unknown"
@@ -2799,7 +2772,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn read_resource_unknown_restact_mcp_scheme_uri_is_invalid_params() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None);
@@ -2816,7 +2788,6 @@ mod tests {
     /// A bridge with NO configured doc lists no spec resource at all — the guide alone
     /// (unchanged M5 behavior; this is the "ONLY for hosts with a configured doc" half
     /// of the pinned contract).
-    #[tokio::test]
     async fn list_resources_single_host_without_a_doc_lists_no_spec_resource() {
         let (url, handle) = mock_sequence(vec![
             (
@@ -2846,7 +2817,6 @@ mod tests {
     /// Single-host, doc configured: the spec resource is listed right beside the guide
     /// on the first page, with the pinned bare URI, name, and the YAML fixture's own
     /// sniffed mime type.
-    #[tokio::test]
     async fn list_resources_single_host_with_a_doc_lists_the_spec_resource_pinned_shape() {
         let (url, handle) = mock_sequence(vec![
             (
@@ -2880,7 +2850,6 @@ mod tests {
 
     /// `resources/read` of the single-host spec resource returns the doc's raw text
     /// verbatim, with the matching mime type — not re-serialized, not re-parsed.
-    #[tokio::test]
     async fn read_resource_single_host_spec_returns_the_raw_doc_verbatim() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let raw = "openapi: 3.1.0\ninfo:\n  title: demo\n";
@@ -2908,7 +2877,6 @@ mod tests {
 
     /// A JSON doc is served back with `application/json`, not a fixed choice — the
     /// mime type always matches the doc's OWN sniffed format.
-    #[tokio::test]
     async fn read_resource_single_host_spec_json_doc_uses_json_mime_type() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let doc = fake_doc(r#"{"openapi":"3.1.0"}"#, DocFormat::Json);
@@ -2928,7 +2896,6 @@ mod tests {
 
     /// Reading the bare `restact-mcp:spec/openapi` form on a bridge with NO doc
     /// configured is a clean `invalid_params`, not a panic.
-    #[tokio::test]
     async fn read_resource_single_host_spec_without_a_doc_is_invalid_params() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None);
@@ -2942,7 +2909,6 @@ mod tests {
 
     /// Multi-host: only the hosts WITH a configured doc contribute a spec resource,
     /// each named/uri'd with its own host name — the pinned multi-host shapes.
-    #[tokio::test]
     async fn multi_host_list_resources_only_hosts_with_a_doc_get_a_spec_resource() {
         let (url_a, handle_a) = mock_sequence(vec![(
             200,
@@ -2982,7 +2948,6 @@ mod tests {
 
     /// Multi-host `resources/read` of `restact-mcp:spec/openapi/<name>` resolves the
     /// right host's doc by name.
-    #[tokio::test]
     async fn multi_host_read_resource_spec_resolves_by_host_name() {
         let host_a = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let host_b = HostClient::new("http://127.0.0.1:1", None).unwrap();
@@ -3003,7 +2968,6 @@ mod tests {
 
     /// Unknown-suffix rejection: a `restact-mcp:spec/openapi/<name>` naming a host that
     /// doesn't exist is a clean `invalid_params` naming the valid hosts, never a panic.
-    #[tokio::test]
     async fn multi_host_read_resource_spec_unknown_host_name_is_invalid_params() {
         let host_a = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let host_b = HostClient::new("http://127.0.0.1:1", None).unwrap();
@@ -3024,7 +2988,6 @@ mod tests {
 
     /// Unknown-suffix rejection: the bare single-host form read against a multi-host
     /// bridge is also a clean `invalid_params`, not a silent fallback to host 0.
-    #[tokio::test]
     async fn multi_host_read_resource_bare_spec_uri_is_invalid_params() {
         let host_a = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let host_b = HostClient::new("http://127.0.0.1:1", None).unwrap();
@@ -3040,7 +3003,6 @@ mod tests {
 
     /// The reverse: a multi-host-shaped `/<name>` suffix read against a single-host
     /// bridge is a clean `invalid_params`, not treated as an unusual host name.
-    #[tokio::test]
     async fn single_host_read_resource_named_spec_uri_is_invalid_params() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let doc = fake_doc("openapi: 3.1.0\n", DocFormat::Yaml);
@@ -3055,7 +3017,6 @@ mod tests {
 
     // --- M5: restact-object resource template -----------------------------------------
 
-    #[tokio::test]
     async fn list_resource_templates_single_host_with_data_plane_emits_the_pinned_template() {
         let (url, _handle) = mock_once(
             200,
@@ -3073,7 +3034,6 @@ mod tests {
         assert_eq!(templates[0].mime_type.as_deref(), Some("application/json"));
     }
 
-    #[tokio::test]
     async fn list_resource_templates_single_host_without_data_plane_is_empty() {
         let (url, _handle) = mock_once(
             200,
@@ -3088,7 +3048,6 @@ mod tests {
         assert!(templates.is_empty());
     }
 
-    #[tokio::test]
     async fn list_resource_templates_multi_host_only_the_data_plane_host_gets_a_template() {
         let (url_a, _handle_a) = mock_once(
             200,
@@ -3111,7 +3070,6 @@ mod tests {
         assert_eq!(templates[0].uri_template, format!("{url_a}/v1/{{+path}}"));
     }
 
-    #[tokio::test]
     async fn list_resource_templates_skips_a_host_whose_discovery_fails() {
         // No listener behind this URL — discovery fails outright; the whole call must
         // still succeed with an empty list, not error or panic.
@@ -3139,7 +3097,6 @@ mod tests {
     /// Omitting `host` in multi-host mode routes to the FIRST configured host
     /// (`RESTACT_MCP_HOSTS` declaration order) — the second host's mock never sees a
     /// connection at all.
-    #[tokio::test]
     async fn multi_host_deploy_verb_defaults_to_the_first_configured_host() {
         let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
         let (url_a, handle_a) = mock_sequence(vec![
@@ -3176,7 +3133,6 @@ mod tests {
     }
 
     /// An explicit `host: "beta"` argument routes the deploy to that host instead.
-    #[tokio::test]
     async fn multi_host_deploy_verb_explicit_host_arg_routes_there() {
         let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
         let (url_a, handle_a) = mock_sequence(vec![]).await;
@@ -3220,7 +3176,6 @@ mod tests {
     /// tool name that `call_tool` itself would reject as unknown. Routes explicitly to
     /// "beta" (not the first/default host) so this also proves the RESOLVED host name
     /// is threaded through, not just the `multi_host` flag alone.
-    #[tokio::test]
     async fn multi_host_deploy_verb_success_names_the_host_prefixed_tool() {
         let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
         let (url_a, _handle_a) = mock_sequence(vec![]).await;
@@ -3267,7 +3222,6 @@ mod tests {
 
     /// An unknown `host` name is a clean `invalid_params` naming every valid host —
     /// never a panic, never a silent fallback to some default host.
-    #[tokio::test]
     async fn multi_host_deploy_verb_unknown_host_name_is_invalid_params_naming_valid_hosts() {
         let (url_a, _handle_a) = mock_sequence(vec![]).await;
         let (url_b, _handle_b) = mock_sequence(vec![]).await;
@@ -3313,7 +3267,6 @@ mod tests {
     /// freshly-connected caching client leaves the bridge in): `invoke_verb` refreshes
     /// once, resolves the route's kind (function -> GET), forwards `input` as the JSON
     /// body, and shapes success exactly like the route's own dynamic tool would.
-    #[tokio::test]
     async fn invoke_verb_function_route_uses_get_with_input_and_shapes_the_result() {
         let (url, handle) = mock_sequence(vec![
             (
@@ -3364,7 +3317,6 @@ mod tests {
         assert_eq!(img.data, restact::cmdargs::base64_encode(PNG_BYTES));
     }
 
-    #[tokio::test]
     async fn invoke_verb_returns_a_binary_body_byte_exact() {
         let (url, _handle) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
@@ -3376,7 +3328,6 @@ mod tests {
         assert_png_image(&result);
     }
 
-    #[tokio::test]
     async fn dynamic_verb_returns_a_binary_body_byte_exact() {
         let (url, _handle) = mock_once(200, "content-type: image/png\r\n", PNG_BYTES).await;
         let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
@@ -3391,7 +3342,6 @@ mod tests {
         assert_png_image(&result);
     }
 
-    #[tokio::test]
     async fn invoke_verb_action_route_uses_post() {
         let (url, handle) = mock_sequence(vec![
             (
@@ -3431,7 +3381,6 @@ mod tests {
     /// that reaches the host carries the CONCRETE path — never the template, never a
     /// percent-encoded `{id}` (that was the second half of the original bug: forwarding
     /// the template verbatim bound the verb to the nonexistent object `ws/{id}`).
-    #[tokio::test]
     async fn invoke_verb_concrete_route_resolves_via_wildcard_template_and_forwards_the_concrete_path(
     ) {
         let (url, handle) = mock_sequence(vec![
@@ -3477,7 +3426,6 @@ mod tests {
     /// templates here; the same exact route twice is the CLI's case) leave the method
     /// unresolvable. `invoke_verb` answers with a tool error naming the route and both kinds,
     /// never a guess, never "unknown route", and sends nothing to the route.
-    #[tokio::test]
     async fn invoke_verb_refuses_a_route_whose_entries_disagree_on_kind() {
         let (url, handle) = mock_sequence(vec![(
             200,
@@ -3508,7 +3456,6 @@ mod tests {
     /// literal template (the exact trap this test
     /// documents: the OLD message's "exactly as discovery advertises it" language led
     /// straight to sending the literal `{id}` text).
-    #[tokio::test]
     async fn invoke_verb_route_matching_no_template_names_the_wildcard_possibility() {
         // One discovery fetch, then the unauthenticated OPTIONS probe, which answers 404.
         let (url, _handle) = mock_sequence(vec![
@@ -3547,7 +3494,6 @@ mod tests {
     /// A route already in this caller's discovery is invoked with no further probe:
     /// discovery, then the invocation, two requests in all (the route is listed, so the
     /// `OPTIONS` probe is never sent).
-    #[tokio::test]
     async fn invoke_verb_known_route_resolves_from_the_catalog_without_re_discovery() {
         let (url, handle) = mock_sequence(vec![
             (
@@ -3580,7 +3526,6 @@ mod tests {
     /// consulted for another caller's call. Alice's discovery lists `demo:shout`; bob's
     /// lists nothing, so bob invoking it is an unknown route, not alice's tool run
     /// under bob's token.
-    #[tokio::test]
     async fn the_catalog_is_not_shared_across_callers() {
         let (url, _handle) = mock_sequence(vec![
             (
@@ -3614,7 +3559,6 @@ mod tests {
     /// A route the caller's discovery doesn't list, which the host says nothing is deployed
     /// at (`OPTIONS` 404), is a clean `invalid_params` naming the route - never a blind HTTP
     /// call with a guessed method, never a panic. The probe carries no credential.
-    #[tokio::test]
     async fn invoke_verb_options_404_is_not_deployed() {
         let (url, handle) = mock_sequence(vec![
             (
@@ -3648,7 +3592,6 @@ mod tests {
     /// Not listed, but `OPTIONS` says a POST route exists: the call goes out with the
     /// caller's bearer, and the host's 401 comes back as the tool error - the verb exists
     /// and the caller may not see it (ADR-0139), which is never "not deployed".
-    #[tokio::test]
     async fn invoke_verb_unlisted_route_deployed_per_options_relays_the_hosts_401() {
         let (url, handle) = mock_sequence(vec![
             (
@@ -3685,7 +3628,6 @@ mod tests {
 
     /// A host that does not answer `OPTIONS` (405) leaves nothing known: the refusal is
     /// neutral, says nothing was sent, and never tells the caller to deploy the verb.
-    #[tokio::test]
     async fn invoke_verb_options_405_is_a_neutral_refusal() {
         let (url, handle) = mock_sequence(vec![
             (
@@ -3713,7 +3655,6 @@ mod tests {
     /// A REST:ACT problem response surfaces exactly as it would from the route's own
     /// dynamic tool: a tool error (`isError: true`) carrying the problem document as
     /// structured content, with the bridge session staying healthy.
-    #[tokio::test]
     async fn invoke_verb_problem_response_becomes_tool_error_with_status_and_code() {
         let problem_body: &'static [u8] =
             br#"{"status":403,"restact_code":"forbidden","detail":"execute denied"}"#;
@@ -3746,7 +3687,6 @@ mod tests {
     /// Deploy-disallowed (and data-write-disallowed) configs must NOT affect
     /// `invoke_verb` — invocation is what the dynamic tools already grant, and neither
     /// gate has ever gated those.
-    #[tokio::test]
     async fn invoke_verb_still_dispatches_when_deploy_and_data_writes_disabled() {
         let (url, _handle) = mock_sequence(vec![
             (
@@ -3773,7 +3713,6 @@ mod tests {
 
     /// The env-configured bearer reaches the wire on the invocation itself, same as a
     /// dynamic verb tool's call would carry it.
-    #[tokio::test]
     async fn invoke_verb_forwards_the_configured_bearer_on_the_invocation() {
         let (url, handle) = mock_sequence(vec![
             (
@@ -3806,7 +3745,6 @@ mod tests {
     /// Multi-host: the optional `host` argument routes the invocation exactly the way
     /// `deploy_verb`'s does, and only the target host's discovery is fetched: alpha is
     /// unreachable here and the call to beta does not notice.
-    #[tokio::test]
     async fn multi_host_invoke_verb_explicit_host_arg_routes_there() {
         // A port nothing listens on: any request to alpha fails to connect.
         let dead = {
@@ -3907,7 +3845,6 @@ mod tests {
     /// enriches the catalog; the anonymous view is not enriched; and nothing per-caller is
     /// ever written to the shared document. A call (`refresh_catalog_for`, no lazy retry) sees
     /// the same `outputSchema` that `tools/list` advertised.
-    #[tokio::test]
     async fn the_callers_own_openapi_document_enriches_the_catalog_and_is_never_shared() {
         let host = per_caller_openapi_host("/openapi.json").await;
         let client = HostClient::new(&host.url, None).unwrap();
@@ -3944,7 +3881,6 @@ mod tests {
 
     /// A cross-origin advertised document never receives a bearer, and an operator override
     /// (here a configured-env flag) is never replaced by the caller's own fetch.
-    #[tokio::test]
     async fn a_cross_origin_advertised_document_gets_no_bearer() {
         let other = per_caller_openapi_host("/openapi.json").await;
         let other_url: &'static str =
@@ -3987,7 +3923,6 @@ mod tests {
 
     /// The caller's own document is fetched with the bearer only when it lies under the host's
     /// base URL, prefix included; another application on the same origin never sees it.
-    #[tokio::test]
     async fn an_advertised_document_inside_the_prefix_gets_the_bearer() {
         let host = prefixed_openapi_host("/restact/openapi.json").await;
         let client = HostClient::new(&format!("{}/restact", host.url), None).unwrap();
@@ -3996,7 +3931,6 @@ mod tests {
         assert!(greet_output_schema(&catalog).is_some(), "the in-prefix document is fetched as the caller");
     }
 
-    #[tokio::test]
     async fn a_same_origin_advertised_document_outside_the_prefix_gets_no_bearer() {
         for advertised in [
             "/other-app/openapi.json",
@@ -4023,7 +3957,6 @@ mod tests {
 
     /// A dynamic tool's host comes from its `<host>--` name prefix, so a call fetches that
     /// host alone; a name no host owns fetches nothing.
-    #[test]
     fn a_dynamic_tool_name_selects_the_host_it_is_prefixed_with() {
         let host_a = HostClient::new("http://127.0.0.1:9", None).unwrap();
         let host_b = HostClient::new("http://127.0.0.1:9", None).unwrap();
@@ -4033,7 +3966,6 @@ mod tests {
         assert!(server.hosts_for_tool_name("demo__shout").is_empty());
     }
 
-    #[tokio::test]
     async fn multi_host_invoke_verb_unknown_host_is_invalid_params_naming_valid_hosts() {
         let (url_a, _handle_a) = mock_sequence(vec![]).await;
         let (url_b, _handle_b) = mock_sequence(vec![]).await;
@@ -4060,7 +3992,6 @@ mod tests {
     /// `initialize` instructions must teach `invoke_verb` regardless of the deploy
     /// gate — the cached-tool-list failure mode it defends against isn't deploy-
     /// specific (any verb missing from a stale list qualifies).
-    #[tokio::test]
     async fn get_info_instructions_name_invoke_verb_with_and_without_deploy() {
         for allow_deploy in [true, false] {
             let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
@@ -4091,7 +4022,6 @@ mod tests {
 
     /// An EXACT (non-templated) route's dispatch is byte-unchanged: no `__path`
     /// involved, the caller's arguments forward as the verb's input verbatim.
-    #[tokio::test]
     async fn dynamic_verb_exact_route_forwards_arguments_unchanged() {
         let (url, handle) = mock_once(
             200,
@@ -4129,7 +4059,6 @@ mod tests {
     /// The core restact#78 fix: a templated route's dynamic tool substitutes the
     /// caller's `__path` into the template to build the CONCRETE route sent to the
     /// host, and strips `__path` so only the verb's own fields reach the request body.
-    #[tokio::test]
     async fn dynamic_verb_templated_route_substitutes_path_and_strips_it_from_the_body() {
         let (url, handle) = mock_once(
             200,
@@ -4169,7 +4098,6 @@ mod tests {
 
     /// A template with a REPEATED param name substitutes both segments correctly — the
     /// exact shape a per-`{param}`-name property scheme could never represent.
-    #[tokio::test]
     async fn dynamic_verb_templated_route_with_repeated_param_name_substitutes_both_segments() {
         let (url, handle) = mock_once(
             200,
@@ -4205,7 +4133,6 @@ mod tests {
     /// clean invalid-params naming the template — and never reaches the host: the mock
     /// listener here answers zero requests, so a stray call would fail the test by
     /// timing out/erroring on connection instead of via this assertion.
-    #[tokio::test]
     async fn dynamic_verb_templated_route_missing_path_refuses_without_calling_the_host() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None);
@@ -4231,7 +4158,6 @@ mod tests {
 
     /// A `__path` that doesn't segment-match the template also refuses before ever
     /// reaching the host, naming both the bad value and the template.
-    #[tokio::test]
     async fn dynamic_verb_templated_route_mismatched_path_refuses_naming_both() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None);
@@ -4269,7 +4195,6 @@ mod tests {
     }
 
     /// A tool with no declared outputSchema (e.g. an OpenAPI-derived one) keeps a string body as text.
-    #[tokio::test]
     async fn tool_without_a_declared_output_schema_returns_a_string_body_as_text() {
         let (url, _h) = mock_once(200, "content-type: application/json\r\n", br#""hello""#).await;
         let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
@@ -4282,7 +4207,6 @@ mod tests {
     }
 
     /// A tool advertising a declared outputSchema turns a non-object body into a tool error.
-    #[tokio::test]
     async fn output_schema_tool_with_a_non_object_body_is_a_tool_error() {
         let (url, _h) = mock_once(200, "content-type: application/json\r\n", br#""hello""#).await;
         let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
@@ -4295,7 +4219,6 @@ mod tests {
     }
 
     /// A wrapped tool called with `{"input":"hello"}` sends the body `"hello"` (not the wrapper).
-    #[tokio::test]
     async fn wrapped_tool_sends_the_input_member_as_the_body() {
         let (url, handle) = mock_once(200, "content-type: application/json\r\n", br#""hello""#).await;
         let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
@@ -4314,7 +4237,6 @@ mod tests {
     }
 
     /// A wrapped `input` that is itself an array/null/false is sent as such (not dropped).
-    #[tokio::test]
     async fn wrapped_tool_sends_a_falsy_or_array_input_verbatim() {
         for value in [serde_json::json!([1, 2]), serde_json::json!(false), serde_json::json!(null)] {
             let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
@@ -4334,7 +4256,6 @@ mod tests {
     }
 
     /// A missing `input` is invalid_params naming the field and the route; nothing is sent.
-    #[tokio::test]
     async fn wrapped_tool_without_input_is_invalid_params_and_sends_nothing() {
         let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
         for arguments in [None, dynamic_args(&[])] {
@@ -4349,7 +4270,6 @@ mod tests {
     }
 
     /// Any key other than `input` is refused, named; arguments are never silently dropped.
-    #[tokio::test]
     async fn wrapped_tool_with_an_extra_key_is_invalid_params_naming_it() {
         let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
         let err = server
@@ -4369,7 +4289,6 @@ mod tests {
 
     /// A templated wrapped tool: `__path` binds the route, `input` is the body, and a stray
     /// key is still refused after `__path` is consumed.
-    #[tokio::test]
     async fn wrapped_templated_tool_uses_path_for_the_route_and_input_for_the_body() {
         let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
         let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
@@ -4409,7 +4328,6 @@ mod tests {
     }
 
     /// A non-wrapped tool still forwards its arguments verbatim, including a key named `input`.
-    #[tokio::test]
     async fn unwrapped_tool_forwards_an_input_key_as_an_ordinary_member() {
         let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
         let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
@@ -4437,7 +4355,6 @@ mod tests {
     /// this file's concern) actually consumes — proven here against the SAME
     /// `DiscoveryDoc` fixture `invoke_verb`'s wildcard-template tests above use,
     /// without needing `list_tools`'s full `RequestContext`/`Peer`.
-    #[tokio::test]
     async fn templated_route_tool_schema_and_dispatch_agree_end_to_end() {
         let doc: restact::discovery::DiscoveryDoc =
             serde_json::from_slice(DISCOVERY_WS_ROWCREATE_TEMPLATE).unwrap();
@@ -4514,7 +4431,6 @@ mod tests {
     const DISCOVERY_WITH_ROUTE: &[u8] = br#"{"service":{"features":["conditional-requests"]},"verbs":[{"route":"demo:shout","verb":{"name":"shout","kind":"function"}}]}"#;
     const JSON_CT: &str = "content-type: application/json\r\n";
 
-    #[tokio::test]
     async fn if_match_is_refused_on_every_tool_whose_route_the_host_does_not_enforce() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None).with_opt_in(true, true, true);
@@ -4547,7 +4463,6 @@ mod tests {
 
     /// A new route deploys through `POST /v1/modules`, which ignores If-Match: refused
     /// after the (header-free) discovery and the route probe, with no write sent.
-    #[tokio::test]
     async fn deploy_verb_on_a_new_route_with_if_match_is_refused() {
         let (url, handle) = mock_sequence(vec![
             (200, JSON_CT.to_string(), DISCOVERY_CONDITIONAL),
@@ -4578,7 +4493,6 @@ mod tests {
     }
 
     /// A redeploy goes through `PUT :code`, which the host guards: the header is sent.
-    #[tokio::test]
     async fn deploy_verb_redeploy_with_if_match_sends_the_header_on_the_put() {
         let (url, handle) = mock_sequence(vec![
             (200, JSON_CT.to_string(), DISCOVERY_WITH_ROUTE),
@@ -4601,7 +4515,6 @@ mod tests {
     }
 
     /// Layer two for every M9 gated tool, one arm each, before tasks 3-5 give them bodies.
-    #[tokio::test]
     async fn gated_tools_are_refused_at_call_time_with_every_gate_closed() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server_full(host, false, true, None);
@@ -4623,7 +4536,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn put_blob_needs_both_data_writes_and_file_root_at_call_time() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         // file root set, data writes off -> refused naming the data-writes flag
@@ -4667,7 +4579,6 @@ mod tests {
 
     /// The bridge, not just `check_advertised`, refuses an option whose feature the host
     /// does not advertise, and sends nothing after the discovery.
-    #[tokio::test]
     async fn if_match_against_a_host_without_conditional_requests_is_refused_by_the_bridge() {
         let (url, handle) = mock_sequence(vec![(200, JSON_CT.to_string(), DISCOVERY_BARE)]).await;
         let host = HostClient::new(&url, None).unwrap();
@@ -4687,7 +4598,6 @@ mod tests {
         assert_eq!(captured[0].method, "GET");
     }
 
-    #[tokio::test]
     async fn list_filter_against_a_host_without_object_query_is_refused_by_the_bridge() {
         let (url, handle) = mock_sequence(vec![(200, JSON_CT.to_string(), DISCOVERY_BARE)]).await;
         let host = HostClient::new(&url, None).unwrap();
@@ -4707,7 +4617,6 @@ mod tests {
 
     /// A discovery fetch that outlives the request timeout is a TOOL error that says it
     /// timed out, not a -32603 protocol error.
-    #[tokio::test]
     async fn discovery_timeout_in_a_tool_is_a_tool_error_that_says_timed_out() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -4735,7 +4644,6 @@ mod tests {
 
     /// The deadline overrun is a tool error on `invoke_verb` and a discovered-verb tool too,
     /// not only `host_features`.
-    #[tokio::test]
     async fn discovery_timeout_is_a_tool_error_on_invoke_verb_and_discovered_verb_tools() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -4761,7 +4669,6 @@ mod tests {
 
     /// A protocol-level discovery failure caused by the request deadline still names the
     /// variable that sets it.
-    #[tokio::test]
     async fn refresh_catalog_timeout_names_the_timeout_variable() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -4785,7 +4692,6 @@ mod tests {
 
     /// A resource read whose host never answers fails with a message that names the
     /// variable setting the deadline, same as the tool paths.
-    #[tokio::test]
     async fn read_resource_timeout_names_the_timeout_variable() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -4849,7 +4755,6 @@ mod tests {
     /// refused at CALL time when RESTACT_MCP_ALLOW_VERB_ADMIN is unset, naming the flag, and
     /// NOTHING reaches the host (not even discovery): a client that never saw the schema
     /// (a cached list, a guess) gets no way around the gate.
-    #[tokio::test]
     async fn deploy_verb_admin_arguments_are_refused_at_call_time_and_nothing_is_sent() {
         for (key, value) in [
             ("runs_as", serde_json::json!("owner")),
@@ -4890,7 +4795,6 @@ mod tests {
 
     /// With the flag open the arguments are no longer "declared but not implemented": they
     /// reach `POST /v1/modules`.
-    #[tokio::test]
     async fn deploy_verb_admin_arguments_reach_the_host_when_the_flag_is_open() {
         let mock = deploy_host().await;
         let host = HostClient::new(&mock.url, None).unwrap();
@@ -4923,7 +4827,6 @@ mod tests {
 
     /// The non-admin options are never gated: fuel/mem_mb/wall_ms/description and the four
     /// grant withholds work with every M9 flag closed.
-    #[tokio::test]
     async fn deploy_verb_ungated_options_reach_the_host_with_every_flag_closed() {
         let mock = deploy_host().await;
         let host = HostClient::new(&mock.url, None).unwrap();
@@ -4966,7 +4869,6 @@ mod tests {
 
     /// The D12 echo through the whole call path, with the admin flag open: the bridge's
     /// own result (not just `deploy_impl`'s) carries the warning, and the deploy happened.
-    #[tokio::test]
     async fn deploy_verb_echoes_the_d12_warning_through_the_bridge() {
         let mock = deploy_host().await;
         let host = HostClient::new(&mock.url, None).unwrap();
@@ -5002,6 +4904,175 @@ mod tests {
             error_text(&result)
         );
     }
+
+    #[tokio::test]
+    async fn resources_pagination_and_problem_errors() {
+        the_template_discovery_failure_line_cleans_a_hostile_error();
+        object_listing_not_advertised_returns_guide_only_without_a_data_plane_call().await;
+        read_resource_without_data_plane_feature_names_it_in_the_error().await;
+        cursor_round_trips_and_page_size_is_forwarded().await;
+        read_resource_404_problem_becomes_resource_not_found().await;
+        list_resources_403_problem_message_names_status_code_and_detail().await;
+        read_resource_403_problem_message_names_status_code_and_detail().await;
+    }
+
+    #[tokio::test]
+    async fn builtin_data_and_deploy_gate_enforcement() {
+        deploy_verb_rejected_when_allow_deploy_false_names_the_env_var().await;
+        delete_verb_rejected_when_allow_deploy_false_names_the_env_var().await;
+        put_object_rejected_when_allow_data_writes_false_names_the_env_var().await;
+        delete_object_rejected_when_allow_data_writes_false_names_the_env_var().await;
+        list_objects_still_dispatches_when_allow_data_writes_false().await;
+        put_object_dispatches_through_the_server_when_allow_data_writes_true().await;
+        get_object_dispatches_through_the_server().await;
+        delete_object_dispatches_through_the_server_when_allow_data_writes_true().await;
+        deploy_verb_dispatches_through_the_server_when_allow_deploy_true().await;
+    }
+
+    #[tokio::test]
+    async fn multi_host_resource_listing_and_read() {
+        multi_host_list_resources_aggregates_both_hosts_with_prefixed_names().await;
+        multi_host_list_resources_host_without_object_listing_contributes_nothing().await;
+        multi_host_read_resource_resolves_by_uri_across_hosts().await;
+    }
+
+    #[tokio::test]
+    async fn get_info_instructions_by_gate_configuration() {
+        get_info_instructions_name_the_guide_and_the_forge_notification_when_deploy_allowed().await;
+        get_info_instructions_still_name_the_guide_but_not_the_forge_notification_when_deploy_disabled().await;
+        get_info_instructions_read_the_spec_resource_before_the_data_tools().await;
+        get_info_instructions_name_all_four_data_tools_when_writes_allowed().await;
+        get_info_instructions_omit_the_write_tools_when_data_writes_disabled().await;
+        get_info_instructions_name_invoke_verb_with_and_without_deploy().await;
+    }
+
+    #[tokio::test]
+    async fn guide_resource_listing_and_reads() {
+        list_resources_single_host_first_page_includes_the_guide_with_the_pinned_shape().await;
+        read_resource_dispatches_the_guide_uri_before_parse_uri_and_sets_markdown_mime_type().await;
+        read_resource_guide_tolerates_discovery_failure_and_still_returns_the_guide().await;
+        read_resource_unknown_restact_mcp_scheme_uri_is_invalid_params().await;
+    }
+
+    #[tokio::test]
+    async fn spec_resource_single_and_multi_host() {
+        list_resources_single_host_without_a_doc_lists_no_spec_resource().await;
+        list_resources_single_host_with_a_doc_lists_the_spec_resource_pinned_shape().await;
+        read_resource_single_host_spec_returns_the_raw_doc_verbatim().await;
+        read_resource_single_host_spec_json_doc_uses_json_mime_type().await;
+        read_resource_single_host_spec_without_a_doc_is_invalid_params().await;
+        multi_host_list_resources_only_hosts_with_a_doc_get_a_spec_resource().await;
+        multi_host_read_resource_spec_resolves_by_host_name().await;
+        multi_host_read_resource_spec_unknown_host_name_is_invalid_params().await;
+        multi_host_read_resource_bare_spec_uri_is_invalid_params().await;
+        single_host_read_resource_named_spec_uri_is_invalid_params().await;
+    }
+
+    #[tokio::test]
+    async fn resource_templates_single_and_multi_host() {
+        list_resource_templates_single_host_with_data_plane_emits_the_pinned_template().await;
+        list_resource_templates_single_host_without_data_plane_is_empty().await;
+        list_resource_templates_multi_host_only_the_data_plane_host_gets_a_template().await;
+        list_resource_templates_skips_a_host_whose_discovery_fails().await;
+    }
+
+    #[tokio::test]
+    async fn multi_host_deploy_verb_routing() {
+        multi_host_deploy_verb_defaults_to_the_first_configured_host().await;
+        multi_host_deploy_verb_explicit_host_arg_routes_there().await;
+        multi_host_deploy_verb_success_names_the_host_prefixed_tool().await;
+        multi_host_deploy_verb_unknown_host_name_is_invalid_params_naming_valid_hosts().await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_dispatch_and_binary_bodies() {
+        invoke_verb_function_route_uses_get_with_input_and_shapes_the_result().await;
+        invoke_verb_returns_a_binary_body_byte_exact().await;
+        dynamic_verb_returns_a_binary_body_byte_exact().await;
+        invoke_verb_action_route_uses_post().await;
+        invoke_verb_concrete_route_resolves_via_wildcard_template_and_forwards_the_concrete_path().await;
+        invoke_verb_refuses_a_route_whose_entries_disagree_on_kind().await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_catalog_options_probe_and_errors() {
+        invoke_verb_route_matching_no_template_names_the_wildcard_possibility().await;
+        invoke_verb_known_route_resolves_from_the_catalog_without_re_discovery().await;
+        the_catalog_is_not_shared_across_callers().await;
+        invoke_verb_options_404_is_not_deployed().await;
+        invoke_verb_unlisted_route_deployed_per_options_relays_the_hosts_401().await;
+        invoke_verb_options_405_is_a_neutral_refusal().await;
+        invoke_verb_problem_response_becomes_tool_error_with_status_and_code().await;
+        invoke_verb_still_dispatches_when_deploy_and_data_writes_disabled().await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_bearer_and_multi_host_routing() {
+        invoke_verb_forwards_the_configured_bearer_on_the_invocation().await;
+        multi_host_invoke_verb_explicit_host_arg_routes_there().await;
+        a_dynamic_tool_name_selects_the_host_it_is_prefixed_with();
+        multi_host_invoke_verb_unknown_host_is_invalid_params_naming_valid_hosts().await;
+    }
+
+    #[tokio::test]
+    async fn openapi_enrichment_and_bearer_origin_scoping() {
+        the_callers_own_openapi_document_enriches_the_catalog_and_is_never_shared().await;
+        a_cross_origin_advertised_document_gets_no_bearer().await;
+        an_advertised_document_inside_the_prefix_gets_the_bearer().await;
+        a_same_origin_advertised_document_outside_the_prefix_gets_no_bearer().await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_verb_exact_and_templated_routing() {
+        dynamic_verb_exact_route_forwards_arguments_unchanged().await;
+        dynamic_verb_templated_route_substitutes_path_and_strips_it_from_the_body().await;
+        dynamic_verb_templated_route_with_repeated_param_name_substitutes_both_segments().await;
+        dynamic_verb_templated_route_missing_path_refuses_without_calling_the_host().await;
+        dynamic_verb_templated_route_mismatched_path_refuses_naming_both().await;
+        templated_route_tool_schema_and_dispatch_agree_end_to_end().await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_verb_output_schema_and_input_wrapping() {
+        tool_without_a_declared_output_schema_returns_a_string_body_as_text().await;
+        output_schema_tool_with_a_non_object_body_is_a_tool_error().await;
+        wrapped_tool_sends_the_input_member_as_the_body().await;
+        wrapped_tool_sends_a_falsy_or_array_input_verbatim().await;
+        wrapped_tool_without_input_is_invalid_params_and_sends_nothing().await;
+        wrapped_tool_with_an_extra_key_is_invalid_params_naming_it().await;
+        wrapped_templated_tool_uses_path_for_the_route_and_input_for_the_body().await;
+        unwrapped_tool_forwards_an_input_key_as_an_ordinary_member().await;
+    }
+
+    #[tokio::test]
+    async fn if_match_and_feature_gate_refusals() {
+        if_match_is_refused_on_every_tool_whose_route_the_host_does_not_enforce().await;
+        deploy_verb_on_a_new_route_with_if_match_is_refused().await;
+        deploy_verb_redeploy_with_if_match_sends_the_header_on_the_put().await;
+        gated_tools_are_refused_at_call_time_with_every_gate_closed().await;
+        put_blob_needs_both_data_writes_and_file_root_at_call_time().await;
+        if_match_against_a_host_without_conditional_requests_is_refused_by_the_bridge().await;
+        list_filter_against_a_host_without_object_query_is_refused_by_the_bridge().await;
+    }
+
+    #[tokio::test]
+    async fn request_timeout_surfaces_as_tool_or_protocol_error() {
+        tokio::join!(
+            discovery_timeout_in_a_tool_is_a_tool_error_that_says_timed_out(),
+            discovery_timeout_is_a_tool_error_on_invoke_verb_and_discovered_verb_tools(),
+            refresh_catalog_timeout_names_the_timeout_variable(),
+            read_resource_timeout_names_the_timeout_variable(),
+        );
+    }
+
+    #[tokio::test]
+    async fn deploy_verb_options_gates_and_d12_warning() {
+        deploy_verb_admin_arguments_are_refused_at_call_time_and_nothing_is_sent().await;
+        deploy_verb_admin_arguments_reach_the_host_when_the_flag_is_open().await;
+        deploy_verb_ungated_options_reach_the_host_with_every_flag_closed().await;
+        deploy_verb_echoes_the_d12_warning_through_the_bridge().await;
+    }
+
 }
 
 // --- M9 task 3: verb admin tools, get_policy, facet refusal, route addressing ------------
@@ -5335,7 +5406,6 @@ mod m9_verb_admin_tests {
     // get_verb
     // =====================================================================================
 
-    #[tokio::test]
     async fn get_verb_returns_the_descriptor_and_never_reads_code_without_source() {
         let (host, _) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
@@ -5375,7 +5445,6 @@ mod m9_verb_admin_tests {
     /// `get_verb` also returns the policy (owner plus the
     /// read/execute/write lists) so an agent can read the audience it can write. `:meta`
     /// carries neither.
-    #[tokio::test]
     async fn get_verb_also_returns_the_verbs_policy() {
         let (host, world) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
@@ -5401,7 +5470,6 @@ mod m9_verb_admin_tests {
 
     /// A refused policy read must not hide the meta and is not a tool error: the result
     /// says the policy was not readable.
-    #[tokio::test]
     async fn get_verb_with_an_unreadable_policy_still_returns_meta_and_says_so() {
         for status in [403u16, 401] {
             let mut world = AdminWorld::new();
@@ -5439,7 +5507,6 @@ mod m9_verb_admin_tests {
     }
 
     /// Other failures of the policy read are not swallowed as "not readable".
-    #[tokio::test]
     async fn get_verb_policy_read_failure_other_than_a_refusal_is_a_tool_error() {
         let mut world = AdminWorld::new();
         world.policy_get_status = 500;
@@ -5455,7 +5522,6 @@ mod m9_verb_admin_tests {
         assert_eq!(result.is_error, Some(true), "{}", text(&result));
     }
 
-    #[tokio::test]
     async fn get_verb_source_false_is_the_same_as_absent() {
         let (host, _) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
@@ -5470,7 +5536,6 @@ mod m9_verb_admin_tests {
         assert!(request_to(&host, "GET", "/v1/demo:shout/code").is_none());
     }
 
-    #[tokio::test]
     async fn get_verb_with_source_returns_the_source_text_verbatim() {
         let (host, _) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
@@ -5497,7 +5562,6 @@ mod m9_verb_admin_tests {
 
     /// A source that is itself valid JSON must come back as the TEXT it is, never as the
     /// parsed value (the host's reply body goes through a JSON-first parse).
-    #[tokio::test]
     async fn get_verb_source_that_parses_as_json_is_still_returned_as_text() {
         for src in ["42", "{\"a\": 1}", "null", "[1, 2]", "\"quoted\""] {
             let mut world = AdminWorld::new();
@@ -5518,7 +5582,6 @@ mod m9_verb_admin_tests {
         }
     }
 
-    #[tokio::test]
     async fn get_verb_source_over_the_default_bound_is_a_tool_error_never_a_truncation() {
         let mut world = AdminWorld::new();
         if let Some(rec) = world.verbs.get_mut(ROUTE) {
@@ -5545,7 +5608,6 @@ mod m9_verb_admin_tests {
         );
     }
 
-    #[tokio::test]
     async fn get_verb_source_exactly_at_the_default_bound_is_returned_whole() {
         let mut world = AdminWorld::new();
         let exact = "a".repeat(256 * 1024);
@@ -5569,7 +5631,6 @@ mod m9_verb_admin_tests {
     }
 
     /// The bound counts BYTES, not characters: 100k three-byte characters is 300k bytes.
-    #[tokio::test]
     async fn get_verb_source_bound_counts_bytes_not_characters() {
         let mut world = AdminWorld::new();
         if let Some(rec) = world.verbs.get_mut(ROUTE) {
@@ -5591,7 +5652,6 @@ mod m9_verb_admin_tests {
     // verb_history
     // =====================================================================================
 
-    #[tokio::test]
     async fn verb_history_passes_the_hosts_newest_first_order_through() {
         let (host, _) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
@@ -5630,7 +5690,6 @@ mod m9_verb_admin_tests {
     // rollback_verb
     // =====================================================================================
 
-    #[tokio::test]
     async fn rollback_verb_posts_the_full_triple_and_restores_the_prior_hash() {
         let (host, world) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
@@ -5665,7 +5724,6 @@ mod m9_verb_admin_tests {
     }
 
     /// Only what the caller named is sent: an absent optional is OMITTED, never `null`.
-    #[tokio::test]
     async fn rollback_verb_sends_only_the_fields_it_was_given() {
         let (host, _) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
@@ -5682,7 +5740,6 @@ mod m9_verb_admin_tests {
         assert_eq!(body, json!({"sha256": "sha-v1"}));
     }
 
-    #[tokio::test]
     async fn rollback_verb_host_refusal_is_a_tool_error_carrying_the_problem() {
         let (host, world) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
@@ -5706,7 +5763,6 @@ mod m9_verb_admin_tests {
         );
     }
 
-    #[tokio::test]
     async fn rollback_verb_requires_sha256() {
         let (host, _) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
@@ -5727,7 +5783,6 @@ mod m9_verb_admin_tests {
     // set_verb_policy: per-action merge
     // =====================================================================================
 
-    #[tokio::test]
     async fn set_verb_policy_sends_only_the_actions_named_and_the_others_survive() {
         let (host, world) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, true);
@@ -5772,7 +5827,6 @@ mod m9_verb_admin_tests {
         .unwrap()
     }
 
-    #[tokio::test]
     async fn set_verb_policy_carries_a_restact_warning_and_is_unchanged_without_one() {
         let plain = set_policy_with_warning(None).await;
         assert!(sc(&plain).get("warnings").is_none(), "{:?}", sc(&plain));
@@ -5796,14 +5850,12 @@ mod m9_verb_admin_tests {
         );
     }
 
-    #[tokio::test]
     async fn set_verb_policy_does_not_echo_an_unknown_warning() {
         let result = set_policy_with_warning(Some("pwned-unknown;verb=get")).await;
         assert!(!text(&result).contains("pwned"), "{}", text(&result));
         assert!(sc(&result).get("warnings").is_none(), "{:?}", sc(&result));
     }
 
-    #[tokio::test]
     async fn set_verb_policy_non_object_policy_is_invalid_params_and_sends_nothing() {
         for bad in [json!("owner"), json!(["owner"]), json!(null), json!(7)] {
             let (host, _) = admin_host(AdminWorld::new()).await;
@@ -5826,7 +5878,6 @@ mod m9_verb_admin_tests {
     // set_verb_props
     // =====================================================================================
 
-    #[tokio::test]
     async fn set_verb_props_puts_the_declarations_array() {
         let (host, world) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, true);
@@ -5853,7 +5904,6 @@ mod m9_verb_admin_tests {
 
     /// The tool's `dataProperties` is an ARRAY of declarations; anything else is refused up front
     /// instead of being wrapped into a body the host can only refuse.
-    #[tokio::test]
     async fn set_verb_props_rejects_a_non_array_and_sends_nothing() {
         for bad in [json!({"note": "x"}), json!("note"), json!(null), json!(3)] {
             let (host, _) = admin_host(AdminWorld::new()).await;
@@ -5876,7 +5926,6 @@ mod m9_verb_admin_tests {
     // get_policy
     // =====================================================================================
 
-    #[tokio::test]
     async fn get_policy_reads_the_meta_policy_facet() {
         let (host, _) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
@@ -5902,7 +5951,6 @@ mod m9_verb_admin_tests {
         );
     }
 
-    #[tokio::test]
     async fn get_policy_raw_true_adds_raw_1_and_false_adds_nothing() {
         for (raw, want) in [(true, true), (false, false)] {
             let (host, _) = admin_host(AdminWorld::new()).await;
@@ -5930,7 +5978,6 @@ mod m9_verb_admin_tests {
         }
     }
 
-    #[tokio::test]
     async fn get_policy_on_a_host_without_object_policy_read_is_a_tool_error_naming_it() {
         let mut world = AdminWorld::new();
         world.features = vec!["conditional-requests"];
@@ -5962,7 +6009,6 @@ mod m9_verb_admin_tests {
 
     /// An alias spelling of a route is that route: the request goes to the route discovery
     /// names, and the tool reports it.
-    #[tokio::test]
     async fn admin_tools_resolve_alias_spellings_to_the_discovery_route() {
         let cases: [(&str, Value); 4] = [
             (
@@ -6008,7 +6054,6 @@ mod m9_verb_admin_tests {
     }
 
     /// `things/{wsid}` is `things/{id}`, the route discovery prints.
-    #[tokio::test]
     async fn admin_tools_resolve_a_template_spelling_to_the_discovery_wildcard() {
         let mut world = AdminWorld::new();
         world.verbs.clear();
@@ -6034,7 +6079,6 @@ mod m9_verb_admin_tests {
 
     /// A route discovery does not list is an error, and nothing but the discovery fetch is
     /// sent (so a spelling that merely LOOKS like an existing route cannot write to it).
-    #[tokio::test]
     async fn admin_tools_refuse_a_route_discovery_does_not_list_and_send_nothing() {
         let cases: [(&str, Value); 6] = [
             (admin_tools::GET_VERB, json!({})),
@@ -6075,7 +6119,6 @@ mod m9_verb_admin_tests {
     /// A route absent from the caller's discovery that an unauthenticated `OPTIONS` says is
     /// deployed is addressed anyway: the verb's own routes decide with the caller's bearer
     /// (ADR-0139), so a caller who cannot see a verb still gets the host's answer.
-    #[tokio::test]
     async fn admin_tools_reach_an_unlisted_route_the_host_says_is_deployed() {
         let host = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
             ("GET", p) if p == DISCOVERY => json_reply(200, &json!({"service": {}, "verbs": []})),
@@ -6099,7 +6142,6 @@ mod m9_verb_admin_tests {
 
     /// A concrete route a visible template covers keeps the "address it by its template"
     /// refusal, with no `OPTIONS` probe: `OPTIONS` answers for any route that resolves.
-    #[tokio::test]
     async fn admin_tools_refuse_a_concrete_route_a_listed_template_covers_without_probing() {
         let host = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
             ("GET", p) if p == DISCOVERY => json_reply(
@@ -6123,7 +6165,6 @@ mod m9_verb_admin_tests {
     }
 
     /// A verb name carrying a facet or query ("shout/policy") must not be addressed.
-    #[tokio::test]
     async fn admin_tools_refuse_a_verb_name_that_smuggles_a_facet() {
         for verb in [
             "shout/policy",
@@ -6222,7 +6263,6 @@ mod m9_verb_admin_tests {
         }
     }
 
-    #[tokio::test]
     async fn every_verb_tool_refuses_or_correctly_encodes_a_literal_route_never_misaddresses_it() {
         for (object, verb) in ENCODABLE_LITERAL_ROUTES {
             let literal = format!("{object}:{verb}");
@@ -6254,7 +6294,6 @@ mod m9_verb_admin_tests {
         }
     }
 
-    #[tokio::test]
     async fn every_verb_tool_refuses_a_route_no_encoding_can_address_and_sends_nothing() {
         for (object, verb) in MUST_REFUSE_ROUTES {
             let literal = format!("{object}:{verb}");
@@ -6276,7 +6315,6 @@ mod m9_verb_admin_tests {
         }
     }
 
-    #[tokio::test]
     async fn invoke_verb_refuses_or_correctly_encodes_a_literal_route() {
         for (object, verb) in ENCODABLE_LITERAL_ROUTES {
             let literal = format!("{object}:{verb}");
@@ -6296,7 +6334,6 @@ mod m9_verb_admin_tests {
         }
     }
 
-    #[tokio::test]
     async fn invoke_verb_refuses_a_route_no_encoding_can_address_and_sends_nothing() {
         for (object, verb) in MUST_REFUSE_ROUTES {
             let literal = format!("{object}:{verb}");
@@ -6318,7 +6355,6 @@ mod m9_verb_admin_tests {
     }
 
     /// Ordinary routes must keep working: a dot INSIDE a segment, a hyphen, an underscore.
-    #[tokio::test]
     async fn the_url_builder_does_not_over_refuse_ordinary_routes() {
         for (object, verb) in [
             ("ws/a.b", "rowCreate"),
@@ -6365,7 +6401,6 @@ mod m9_verb_admin_tests {
         args(a)
     }
 
-    #[tokio::test]
     async fn gated_verb_tools_are_refused_at_call_time_with_valid_arguments_and_nothing_is_sent() {
         for (tool, flag) in [
             (admin_tools::ROLLBACK_VERB, "RESTACT_MCP_ALLOW_DEPLOY"),
@@ -6385,7 +6420,6 @@ mod m9_verb_admin_tests {
     }
 
     /// Each flag opens exactly its own tools, in both directions.
-    #[tokio::test]
     async fn rollback_follows_allow_deploy_alone_and_policy_props_follow_verb_admin_alone() {
         // deploy on, verb-admin off: rollback works, the two admin tools do not
         let (host, _) = admin_host(AdminWorld::new()).await;
@@ -6436,7 +6470,6 @@ mod m9_verb_admin_tests {
         );
     }
 
-    #[tokio::test]
     async fn read_tools_work_with_every_gate_closed() {
         for tool in [admin_tools::GET_VERB, admin_tools::VERB_HISTORY] {
             let (host, _) = admin_host(AdminWorld::new()).await;
@@ -6463,7 +6496,6 @@ mod m9_verb_admin_tests {
     // management writes honour it under `verb-conditional-requests`, ADR-0108)
     // =====================================================================================
 
-    #[tokio::test]
     async fn if_match_is_refused_at_call_time_on_every_route_the_host_does_not_enforce() {
         for tool in [admin_tools::GET_VERB, admin_tools::VERB_HISTORY] {
             let (host, world) = admin_host(AdminWorld::new()).await;
@@ -6537,7 +6569,6 @@ mod m9_verb_admin_tests {
         FACET_TOOLS.iter().any(|t| message.contains(t))
     }
 
-    #[tokio::test]
     async fn get_put_delete_object_refuse_a_facet_path_naming_the_dedicated_tool_and_send_nothing()
     {
         for path in FACET_PATHS {
@@ -6574,7 +6605,6 @@ mod m9_verb_admin_tests {
         }
     }
 
-    #[tokio::test]
     async fn a_metadata_facet_path_is_pointed_at_get_policy() {
         for path in ["ws/a?meta=policy", "ws/a%3Fmeta=policy"] {
             let host = permissive_host(&[]).await;
@@ -6594,7 +6624,6 @@ mod m9_verb_admin_tests {
         }
     }
 
-    #[tokio::test]
     async fn get_policy_refuses_a_facet_path_too() {
         for path in FACET_PATHS {
             let (host, _) = admin_host(AdminWorld::new()).await;
@@ -6614,7 +6643,6 @@ mod m9_verb_admin_tests {
         }
     }
 
-    #[tokio::test]
     async fn a_plain_object_path_is_still_accepted() {
         for path in ["ws/a/b", "ws/a.b/c-d_e", "library/book/1", "a"] {
             let host = permissive_host(&[]).await;
@@ -6665,7 +6693,6 @@ mod m9_verb_admin_tests {
 
     /// `invoke_verb` is for invoking: a route that ends in a verb-property facet is refused,
     /// and the refusal names the tool that reaches the facet.
-    #[tokio::test]
     async fn invoke_verb_refuses_a_facet_suffixed_route_naming_the_dedicated_tool() {
         for facet in ["code", "policy", "props", "meta", "history", "rollback"] {
             let route = format!("demo:shout/{facet}");
@@ -6697,7 +6724,6 @@ mod m9_verb_admin_tests {
         }
     }
 
-    #[tokio::test]
     async fn invoke_verb_still_invokes_a_plain_route() {
         let host = permissive_host(&[ROUTE]).await;
         let srv = server(&host.url, true, true);
@@ -6718,7 +6744,6 @@ mod m9_verb_admin_tests {
     /// A CREATE names its route in the POST query, not the path, but the same validator
     /// applies: a route the builder cannot address safely is never created either (it would
     /// be an unaddressable verb, and for `..` segments a different verb's neighbour).
-    #[tokio::test]
     async fn deploy_verb_create_of_a_literal_unsafe_route_is_refused_and_sends_nothing() {
         let unsafe_routes = ENCODABLE_LITERAL_ROUTES
             .iter()
@@ -6749,7 +6774,6 @@ mod m9_verb_admin_tests {
 
     /// `list_objects`'s `prefix` is split into a host-side head and a bridge-matched tail, but it is the same kind of path
     /// text: a facet or unsafe character is refused exactly as on `get_object`'s `path`.
-    #[tokio::test]
     async fn list_objects_prefix_gets_the_same_facet_and_unsafe_character_refusal() {
         let mut bad: Vec<&str> = FACET_PATHS.to_vec();
         bad.extend(["ws/a\\b", "ws/%2e%2e/b", "ws/../b", "ws/./b", "a%2Fb"]);
@@ -6841,7 +6865,6 @@ mod m9_verb_admin_tests {
     /// ADR-0028 amendment L10: on a host advertising `object-listing-prefix` the head of
     /// the prefix (through its last `/`) is sent as `prefix=`; with no tail the bridge
     /// does not filter a second time.
-    #[tokio::test]
     async fn list_objects_prefix_is_sent_when_the_host_advertises_it() {
         let host = listing_host(LISTING_ADVERTISED, &["ws/a", "zz/b"]).await;
         let srv = server(&host.url, true, true);
@@ -6858,7 +6881,6 @@ mod m9_verb_admin_tests {
         assert_eq!(listed_paths(&result), vec!["ws/a", "zz/b"]);
     }
 
-    #[tokio::test]
     async fn list_objects_prefix_tail_is_matched_bridge_side() {
         let host = listing_host(LISTING_ADVERTISED, &["ws/a1", "ws/b", "zz/c"]).await;
         let srv = server(&host.url, true, true);
@@ -6874,7 +6896,6 @@ mod m9_verb_admin_tests {
         assert_eq!(listed_paths(&result), vec!["ws/a1"]);
     }
 
-    #[tokio::test]
     async fn list_objects_unterminated_prefix_sends_no_prefix() {
         let host = listing_host(LISTING_ADVERTISED, &["ws/a", "wsx/b", "zz/c"]).await;
         let srv = server(&host.url, true, true);
@@ -6891,7 +6912,6 @@ mod m9_verb_admin_tests {
         assert_eq!(listed_paths(&result), vec!["ws/a", "wsx/b"]);
     }
 
-    #[tokio::test]
     async fn list_objects_prefix_stays_bridge_side_without_the_token() {
         let host = listing_host(LISTING_PLAIN, &["ws/a", "zz/b"]).await;
         let srv = server(&host.url, true, true);
@@ -6909,7 +6929,6 @@ mod m9_verb_admin_tests {
 
     /// Pins today's behaviour (passes before the change): a plain listing costs no
     /// discovery round trip, and stays that way.
-    #[tokio::test]
     async fn list_objects_without_prefix_does_not_discover() {
         let host = listing_host(LISTING_ADVERTISED, &["ws/a", "zz/b"]).await;
         let srv = server(&host.url, true, true);
@@ -6928,7 +6947,6 @@ mod m9_verb_admin_tests {
 
     /// The bridge offers no ownership transfer (the web UI has none either): an `owner` key
     /// in the policy body is a clear tool error and nothing is sent.
-    #[tokio::test]
     async fn set_verb_policy_refuses_an_owner_key_and_sends_nothing() {
         for key in ["owner", "Owner"] {
             let (host, world) = admin_host(AdminWorld::new()).await;
@@ -6972,7 +6990,6 @@ mod m9_verb_admin_tests {
     /// B1: the host reads exactly `read`, `execute`, `write` (and `owner`) and silently ignores
     /// every other key, so a forwarded typo would report success while nothing changed. Every
     /// key outside the closed set is refused, nothing is sent, and `exec` gets a hint.
-    #[tokio::test]
     async fn set_verb_policy_refuses_any_key_but_read_execute_write_and_an_empty_policy() {
         let cases = [
             json!({"exec": "owner"}),
@@ -7039,7 +7056,6 @@ mod m9_verb_admin_tests {
 
     /// M1: the URL layer trims leading and trailing whitespace from the whole URL, so a path
     /// ending in a space reached the object without it. Refused on every object tool.
-    #[tokio::test]
     async fn object_tools_refuse_a_path_with_leading_or_trailing_whitespace() {
         for path in ["ws/a ", " ws/a", "ws/a\t", "ws/a  "] {
             for tool in [
@@ -7077,7 +7093,6 @@ mod m9_verb_admin_tests {
     }
 
     /// M2: a templated dynamic tool refuses a hostile `__path` and sends nothing.
-    #[tokio::test]
     async fn templated_dynamic_tool_refuses_a_hostile_path_and_sends_nothing() {
         for path in [
             "things/..",
@@ -7106,7 +7121,6 @@ mod m9_verb_admin_tests {
 
     /// M4: a discovered literal-unsafe route's dynamic tool is a TOOL error (the model can
     /// read it), never a JSON-RPC internal error.
-    #[tokio::test]
     async fn a_literal_unsafe_dynamic_route_is_a_tool_error_not_an_internal_error() {
         for route in ["a%2Fb:pol", "demo/../demo:pol", "demo/./demo:pol"] {
             let host = permissive_host(&[route]).await;
@@ -7137,6 +7151,104 @@ mod m9_verb_admin_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn get_verb_descriptor_policy_and_source_bounds() {
+        get_verb_returns_the_descriptor_and_never_reads_code_without_source().await;
+        get_verb_also_returns_the_verbs_policy().await;
+        get_verb_with_an_unreadable_policy_still_returns_meta_and_says_so().await;
+        get_verb_policy_read_failure_other_than_a_refusal_is_a_tool_error().await;
+        get_verb_source_false_is_the_same_as_absent().await;
+        get_verb_with_source_returns_the_source_text_verbatim().await;
+        get_verb_source_that_parses_as_json_is_still_returned_as_text().await;
+        get_verb_source_over_the_default_bound_is_a_tool_error_never_a_truncation().await;
+        get_verb_source_exactly_at_the_default_bound_is_returned_whole().await;
+        get_verb_source_bound_counts_bytes_not_characters().await;
+    }
+
+    #[tokio::test]
+    async fn verb_history_and_rollback_behavior() {
+        verb_history_passes_the_hosts_newest_first_order_through().await;
+        rollback_verb_posts_the_full_triple_and_restores_the_prior_hash().await;
+        rollback_verb_sends_only_the_fields_it_was_given().await;
+        rollback_verb_host_refusal_is_a_tool_error_carrying_the_problem().await;
+        rollback_verb_requires_sha256().await;
+    }
+
+    #[tokio::test]
+    async fn set_verb_policy_and_props_validation() {
+        set_verb_policy_sends_only_the_actions_named_and_the_others_survive().await;
+        set_verb_policy_carries_a_restact_warning_and_is_unchanged_without_one().await;
+        set_verb_policy_does_not_echo_an_unknown_warning().await;
+        set_verb_policy_non_object_policy_is_invalid_params_and_sends_nothing().await;
+        set_verb_policy_refuses_an_owner_key_and_sends_nothing().await;
+        set_verb_policy_refuses_any_key_but_read_execute_write_and_an_empty_policy().await;
+        set_verb_props_puts_the_declarations_array().await;
+        set_verb_props_rejects_a_non_array_and_sends_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn get_policy_reads_and_feature_gate() {
+        get_policy_reads_the_meta_policy_facet().await;
+        get_policy_raw_true_adds_raw_1_and_false_adds_nothing().await;
+        get_policy_on_a_host_without_object_policy_read_is_a_tool_error_naming_it().await;
+    }
+
+    #[tokio::test]
+    async fn admin_tools_route_resolution_and_smuggling() {
+        admin_tools_resolve_alias_spellings_to_the_discovery_route().await;
+        admin_tools_resolve_a_template_spelling_to_the_discovery_wildcard().await;
+        admin_tools_refuse_a_route_discovery_does_not_list_and_send_nothing().await;
+        admin_tools_reach_an_unlisted_route_the_host_says_is_deployed().await;
+        admin_tools_refuse_a_concrete_route_a_listed_template_covers_without_probing().await;
+        admin_tools_refuse_a_verb_name_that_smuggles_a_facet().await;
+    }
+
+    #[tokio::test]
+    async fn url_encoding_and_unsafe_route_rejection() {
+        every_verb_tool_refuses_or_correctly_encodes_a_literal_route_never_misaddresses_it().await;
+        every_verb_tool_refuses_a_route_no_encoding_can_address_and_sends_nothing().await;
+        invoke_verb_refuses_or_correctly_encodes_a_literal_route().await;
+        invoke_verb_refuses_a_route_no_encoding_can_address_and_sends_nothing().await;
+        the_url_builder_does_not_over_refuse_ordinary_routes().await;
+    }
+
+    #[tokio::test]
+    async fn verb_admin_feature_gates_and_if_match_refusal() {
+        gated_verb_tools_are_refused_at_call_time_with_valid_arguments_and_nothing_is_sent().await;
+        rollback_follows_allow_deploy_alone_and_policy_props_follow_verb_admin_alone().await;
+        read_tools_work_with_every_gate_closed().await;
+        if_match_is_refused_at_call_time_on_every_route_the_host_does_not_enforce().await;
+    }
+
+    #[tokio::test]
+    async fn facet_path_and_unsafe_route_refusals() {
+        get_put_delete_object_refuse_a_facet_path_naming_the_dedicated_tool_and_send_nothing().await;
+        a_metadata_facet_path_is_pointed_at_get_policy().await;
+        get_policy_refuses_a_facet_path_too().await;
+        a_plain_object_path_is_still_accepted().await;
+        invoke_verb_refuses_a_facet_suffixed_route_naming_the_dedicated_tool().await;
+        invoke_verb_still_invokes_a_plain_route().await;
+        deploy_verb_create_of_a_literal_unsafe_route_is_refused_and_sends_nothing().await;
+        list_objects_prefix_gets_the_same_facet_and_unsafe_character_refusal().await;
+    }
+
+    #[tokio::test]
+    async fn list_objects_prefix_forwarding_and_fallback() {
+        list_objects_prefix_is_sent_when_the_host_advertises_it().await;
+        list_objects_prefix_tail_is_matched_bridge_side().await;
+        list_objects_unterminated_prefix_sends_no_prefix().await;
+        list_objects_prefix_stays_bridge_side_without_the_token().await;
+        list_objects_without_prefix_does_not_discover().await;
+    }
+
+    #[tokio::test]
+    async fn whitespace_and_hostile_dynamic_route_refusals() {
+        object_tools_refuse_a_path_with_leading_or_trailing_whitespace().await;
+        templated_dynamic_tool_refuses_a_hostile_path_and_sends_nothing().await;
+        a_literal_unsafe_dynamic_route_is_a_tool_error_not_an_internal_error().await;
+    }
+
 }
 
 // --- M9 task 4: put_blob / get_blob tools (D26) ------------------------------------------
@@ -7288,7 +7400,6 @@ mod m9_blob_tests {
 
     // --- put_blob -------------------------------------------------------------------
 
-    #[tokio::test]
     async fn put_blob_uploads_the_file_bytes_with_the_content_type() {
         let fs = Scratch::new();
         std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
@@ -7314,7 +7425,6 @@ mod m9_blob_tests {
         assert_eq!(sent[0].body, PNGISH.to_vec());
     }
 
-    #[tokio::test]
     async fn put_blob_refuses_a_file_over_the_local_cap_and_sends_nothing() {
         let fs = Scratch::new();
         std::fs::write(fs.root.join("small.bin"), vec![1u8; 100]).unwrap();
@@ -7351,7 +7461,6 @@ mod m9_blob_tests {
         );
     }
 
-    #[tokio::test]
     async fn put_blob_refuses_json_family_types_and_empty_files_and_sends_nothing() {
         let fs = Scratch::new();
         std::fs::write(fs.root.join("settings.json"), b"{\"title\":\"x\"}").unwrap();
@@ -7402,7 +7511,6 @@ mod m9_blob_tests {
         assert!(succeeded(&ok), "{ok:?}");
     }
 
-    #[tokio::test]
     async fn put_blob_surfaces_the_hosts_413() {
         let fs = Scratch::new();
         std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
@@ -7438,7 +7546,6 @@ mod m9_blob_tests {
         assert_eq!(sc(&r)["status"], 413, "{r:?}");
     }
 
-    #[tokio::test]
     async fn put_blob_refuses_a_facet_or_unsafe_object_path_before_anything_is_sent() {
         let fs = Scratch::new();
         std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
@@ -7479,7 +7586,6 @@ mod m9_blob_tests {
         );
     }
 
-    #[tokio::test]
     async fn put_blob_refuses_files_outside_the_root_and_sends_nothing() {
         let fs = Scratch::new();
         std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
@@ -7522,7 +7628,6 @@ mod m9_blob_tests {
         assert_eq!(data_requests(&host).len(), before, "nothing was sent");
     }
 
-    #[tokio::test]
     async fn put_blob_against_a_host_without_binary_values_sends_no_put() {
         let fs = Scratch::new();
         std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
@@ -7550,7 +7655,6 @@ mod m9_blob_tests {
 
     // --- get_blob -------------------------------------------------------------------
 
-    #[tokio::test]
     async fn get_blob_writes_the_exact_bytes_and_reports_bytes_content_type_and_etag() {
         let fs = Scratch::new();
         std::fs::create_dir_all(fs.root.join("dl")).unwrap();
@@ -7574,7 +7678,6 @@ mod m9_blob_tests {
         assert_eq!(out["etag"], "\"e1\"");
     }
 
-    #[tokio::test]
     async fn get_blob_never_overwrites_without_the_flag() {
         let fs = Scratch::new();
         std::fs::write(fs.root.join("keep.png"), b"precious").unwrap();
@@ -7629,7 +7732,6 @@ mod m9_blob_tests {
         .with_file_root(root.to_path_buf())
     }
 
-    #[tokio::test]
     async fn get_blob_overwrite_true_is_invalid_params_with_data_writes_off_and_the_file_is_untouched() {
         use std::os::unix::fs::PermissionsExt;
         let fs = Scratch::new();
@@ -7664,7 +7766,6 @@ mod m9_blob_tests {
         );
     }
 
-    #[tokio::test]
     async fn get_blob_with_data_writes_off_still_downloads_new_files_and_inline() {
         let fs = Scratch::new();
         let host = host_with(BLOB_FEATURES).await;
@@ -7696,7 +7797,6 @@ mod m9_blob_tests {
 
     /// With data writes ON, overwrite replaces the file and the replacement is 0600: the
     /// original mode (an exec bit) is not carried over (#1012, documented).
-    #[tokio::test]
     async fn get_blob_overwrite_with_data_writes_on_replaces_the_file_with_mode_0600() {
         use std::os::unix::fs::PermissionsExt;
         let fs = Scratch::new();
@@ -7719,7 +7819,6 @@ mod m9_blob_tests {
         );
     }
 
-    #[tokio::test]
     async fn get_blob_never_creates_directories_or_escapes_the_root() {
         let fs = Scratch::new();
         std::fs::write(fs.outside.join("secret.txt"), b"secret").unwrap();
@@ -7768,7 +7867,6 @@ mod m9_blob_tests {
         }
     }
 
-    #[tokio::test]
     async fn get_blob_refuses_a_facet_object_path_before_anything_is_sent() {
         let fs = Scratch::new();
         let host = host_with(BLOB_FEATURES).await;
@@ -7795,7 +7893,6 @@ mod m9_blob_tests {
         assert!(!fs.root.join("other.png").exists());
     }
 
-    #[tokio::test]
     async fn get_blob_writes_nothing_when_the_host_answers_404() {
         let fs = Scratch::new();
         let host = host_with(BLOB_FEATURES).await;
@@ -7822,7 +7919,6 @@ mod m9_blob_tests {
         );
     }
 
-    #[tokio::test]
     async fn get_blob_against_a_host_without_binary_values_is_refused() {
         let fs = Scratch::new();
         let with = host_with(BLOB_FEATURES).await;
@@ -7845,7 +7941,6 @@ mod m9_blob_tests {
         assert!(!fs.root.join("second.png").exists());
     }
 
-    #[tokio::test]
     async fn get_blob_inline_returns_base64_and_is_capped_at_64_kib() {
         let fs = Scratch::new();
         let host = host_with(BLOB_FEATURES).await;
@@ -7894,6 +7989,36 @@ mod m9_blob_tests {
             70_000
         );
     }
+
+    #[tokio::test]
+    async fn put_blob_uploads_caps_validation_and_feature_gate() {
+        put_blob_uploads_the_file_bytes_with_the_content_type().await;
+        put_blob_refuses_a_file_over_the_local_cap_and_sends_nothing().await;
+        put_blob_refuses_json_family_types_and_empty_files_and_sends_nothing().await;
+        put_blob_surfaces_the_hosts_413().await;
+        put_blob_refuses_a_facet_or_unsafe_object_path_before_anything_is_sent().await;
+        put_blob_refuses_files_outside_the_root_and_sends_nothing().await;
+        put_blob_against_a_host_without_binary_values_sends_no_put().await;
+    }
+
+    #[tokio::test]
+    async fn get_blob_download_overwrite_and_write_gate() {
+        get_blob_writes_the_exact_bytes_and_reports_bytes_content_type_and_etag().await;
+        get_blob_never_overwrites_without_the_flag().await;
+        get_blob_overwrite_true_is_invalid_params_with_data_writes_off_and_the_file_is_untouched().await;
+        get_blob_with_data_writes_off_still_downloads_new_files_and_inline().await;
+        get_blob_overwrite_with_data_writes_on_replaces_the_file_with_mode_0600().await;
+    }
+
+    #[tokio::test]
+    async fn get_blob_path_safety_errors_and_inline_cap() {
+        get_blob_never_creates_directories_or_escapes_the_root().await;
+        get_blob_refuses_a_facet_object_path_before_anything_is_sent().await;
+        get_blob_writes_nothing_when_the_host_answers_404().await;
+        get_blob_against_a_host_without_binary_values_is_refused().await;
+        get_blob_inline_returns_base64_and_is_capped_at_64_kib().await;
+    }
+
 }
 
 // --- M9 task 5: registrations and operations tools (D27) ---------------------------------
@@ -8040,7 +8165,6 @@ mod m9_registration_tests {
 
     // --- create_schedule ------------------------------------------------------------
 
-    #[tokio::test]
     async fn create_schedule_posts_target_and_interval_and_returns_the_id() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
@@ -8084,7 +8208,6 @@ mod m9_registration_tests {
         );
     }
 
-    #[tokio::test]
     async fn create_schedule_refuses_a_bad_interval_or_target_and_sends_nothing() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
@@ -8117,7 +8240,6 @@ mod m9_registration_tests {
         assert_eq!(data_requests(&host).len(), before, "nothing was sent");
     }
 
-    #[tokio::test]
     async fn create_schedule_surfaces_the_hosts_problem_as_a_tool_error() {
         let host = mock_router(|req| {
             if req.path == DISCOVERY {
@@ -8148,7 +8270,6 @@ mod m9_registration_tests {
 
     // --- create_subscription --------------------------------------------------------
 
-    #[tokio::test]
     async fn create_subscription_posts_topic_target_and_optional_event() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
@@ -8186,7 +8307,6 @@ mod m9_registration_tests {
         assert_eq!(sc(&with_event.unwrap())["id"], json!("sub-2-def"));
     }
 
-    #[tokio::test]
     async fn create_subscription_refuses_unsafe_topics_targets_and_events_and_sends_nothing() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
@@ -8219,7 +8339,6 @@ mod m9_registration_tests {
 
     // --- list_registrations ---------------------------------------------------------
 
-    #[tokio::test]
     async fn list_registrations_returns_both_kinds_when_both_are_advertised() {
         let host = host_with(ALL).await;
         let srv = server(&host, false); // a read: needs no gate
@@ -8240,7 +8359,6 @@ mod m9_registration_tests {
         assert_eq!(v["subscriptions"][0]["id"], json!("sub-2-def"), "{v}");
     }
 
-    #[tokio::test]
     async fn list_registrations_asks_only_for_the_advertised_kind() {
         let sched_only = host_with(&["schedules"]).await;
         let r = call(&server(&sched_only, false), "list_registrations", json!({})).await;
@@ -8268,7 +8386,6 @@ mod m9_registration_tests {
 
     // The spec documents no id format for schedules or subscriptions, so the collection is
     // NAMED by `kind` and never inferred from an id's prefix.
-    #[tokio::test]
     async fn delete_registration_picks_the_collection_from_kind_and_refuses_without_it() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
@@ -8310,7 +8427,6 @@ mod m9_registration_tests {
         assert_eq!(data_requests(&host).len(), before, "nothing was sent");
     }
 
-    #[tokio::test]
     async fn delete_registration_refuses_unsafe_or_unclassifiable_ids_and_sends_nothing() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
@@ -8343,7 +8459,6 @@ mod m9_registration_tests {
         assert_eq!(data_requests(&host).len(), before, "nothing was sent");
     }
 
-    #[tokio::test]
     async fn delete_registration_surfaces_a_404_as_a_tool_error() {
         let host = mock_router(|req| {
             if req.path == DISCOVERY {
@@ -8376,7 +8491,6 @@ mod m9_registration_tests {
 
     // --- get_operation --------------------------------------------------------------
 
-    #[tokio::test]
     async fn get_operation_returns_the_hosts_operation_body() {
         let host = host_with(ALL).await;
         let srv = server(&host, false);
@@ -8393,7 +8507,6 @@ mod m9_registration_tests {
         assert_eq!(v["result"], json!({"ok": 1}), "{v}");
     }
 
-    #[tokio::test]
     async fn get_operation_refuses_unsafe_ids_and_a_host_without_the_feature() {
         let host = host_with(ALL).await;
         let srv = server(&host, false);
@@ -8430,7 +8543,6 @@ mod m9_registration_tests {
         );
     }
 
-    #[tokio::test]
     async fn get_operation_surfaces_a_404_as_a_tool_error() {
         let host = host_with(ALL).await;
         let r = call(
@@ -8454,7 +8566,6 @@ mod m9_registration_tests {
 
     // --- gates ----------------------------------------------------------------------
 
-    #[tokio::test]
     async fn writes_are_refused_at_call_time_without_allow_registrations() {
         let host = host_with(ALL).await;
         // control: the same calls succeed with the gate open
@@ -8514,7 +8625,6 @@ mod m9_registration_tests {
         );
     }
 
-    #[tokio::test]
     async fn each_write_tool_needs_its_own_host_feature_at_call_time() {
         // schedules only: a subscription cannot be created, and the SSE token does not stand in
         let sched = host_with(&["schedules", "event-subscriptions"]).await;
@@ -8594,6 +8704,38 @@ mod m9_registration_tests {
         assert!(refused(&r), "{r:?}");
         assert!(data_requests(&none).is_empty());
     }
+
+    #[tokio::test]
+    async fn schedule_and_subscription_creation() {
+        create_schedule_posts_target_and_interval_and_returns_the_id().await;
+        create_schedule_refuses_a_bad_interval_or_target_and_sends_nothing().await;
+        create_schedule_surfaces_the_hosts_problem_as_a_tool_error().await;
+        create_subscription_posts_topic_target_and_optional_event().await;
+        create_subscription_refuses_unsafe_topics_targets_and_events_and_sends_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn list_and_delete_registrations() {
+        list_registrations_returns_both_kinds_when_both_are_advertised().await;
+        list_registrations_asks_only_for_the_advertised_kind().await;
+        delete_registration_picks_the_collection_from_kind_and_refuses_without_it().await;
+        delete_registration_refuses_unsafe_or_unclassifiable_ids_and_sends_nothing().await;
+        delete_registration_surfaces_a_404_as_a_tool_error().await;
+    }
+
+    #[tokio::test]
+    async fn get_operation_reads_validation_and_404() {
+        get_operation_returns_the_hosts_operation_body().await;
+        get_operation_refuses_unsafe_ids_and_a_host_without_the_feature().await;
+        get_operation_surfaces_a_404_as_a_tool_error().await;
+    }
+
+    #[tokio::test]
+    async fn registration_write_and_feature_gates() {
+        writes_are_refused_at_call_time_without_allow_registrations().await;
+        each_write_tool_needs_its_own_host_feature_at_call_time().await;
+    }
+
 }
 
 // ADR-0108 D8-D12: `if_match` on the verb-management writes and `if_none_match`
@@ -8731,7 +8873,6 @@ mod verb_conditional_tests {
             .collect()
     }
 
-    #[tokio::test]
     async fn if_match_is_sent_as_if_match_on_every_verb_management_write() {
         for (name, base, method, path) in cases() {
             let host = host_with(&["conditional-requests", TOKEN]).await;
@@ -8748,7 +8889,6 @@ mod verb_conditional_tests {
         }
     }
 
-    #[tokio::test]
     async fn a_stale_if_match_surfaces_the_hosts_412_as_a_tool_error() {
         for (name, base, _, _) in cases() {
             let host = host_with(&[TOKEN]).await;
@@ -8764,7 +8904,6 @@ mod verb_conditional_tests {
 
     /// Without the token the host ignores If-Match on these routes (ADR-0108 D12): the
     /// bridge refuses, names the token, and sends no write.
-    #[tokio::test]
     async fn if_match_without_the_token_is_refused_naming_it_and_nothing_is_written() {
         for (name, base, _, _) in cases() {
             // `conditional-requests` (the data plane's token) must NOT satisfy this.
@@ -8780,7 +8919,6 @@ mod verb_conditional_tests {
     }
 
     /// Without an `if_match`, no header and no extra discovery cost beyond today's.
-    #[tokio::test]
     async fn no_if_match_means_no_header() {
         for (name, base, _, _) in cases() {
             let host = host_with(&[TOKEN]).await;
@@ -8802,7 +8940,6 @@ mod verb_conditional_tests {
         args(a)
     }
 
-    #[tokio::test]
     async fn a_create_under_the_token_always_sends_create_only() {
         let host = host_with(&[TOKEN]).await;
         let srv = server(&host.url);
@@ -8821,7 +8958,6 @@ mod verb_conditional_tests {
         assert_eq!(w[0].header("if-none-match"), Some("*"));
     }
 
-    #[tokio::test]
     async fn deploy_verb_if_none_match_on_an_existing_route_is_the_hosts_412() {
         let host = host_with(&[TOKEN]).await;
         let srv = server(&host.url);
@@ -8841,7 +8977,6 @@ mod verb_conditional_tests {
         );
     }
 
-    #[tokio::test]
     async fn deploy_verb_if_none_match_without_the_token_is_refused_and_nothing_is_written() {
         let host = host_with(&["conditional-requests"]).await;
         let srv = server(&host.url);
@@ -8860,7 +8995,6 @@ mod verb_conditional_tests {
 
     /// `*` is the only value ADR-0108 D10 accepts; anything else is `invalid_params`, never
     /// forwarded for the host to answer 400.
-    #[tokio::test]
     async fn deploy_verb_if_none_match_other_than_star_is_invalid_params() {
         let host = host_with(&[TOKEN]).await;
         let srv = server(&host.url);
@@ -8878,7 +9012,6 @@ mod verb_conditional_tests {
     }
 
     /// `if_none_match` means create-only on `deploy_verb` and nothing elsewhere.
-    #[tokio::test]
     async fn if_none_match_is_refused_on_every_other_tool() {
         let host = host_with(&[TOKEN]).await;
         let srv = server(&host.url);
@@ -8894,7 +9027,6 @@ mod verb_conditional_tests {
 
     /// The PR A refusal stays: `if_match` on a NEW route or an options redeploy (both ride
     /// `POST /v1/modules`, which answers 400 on If-Match under the token, D10).
-    #[tokio::test]
     async fn if_match_on_a_create_is_still_refused_even_with_the_token() {
         let host = host_with(&["conditional-requests", TOKEN]).await;
         let srv = server(&host.url);
@@ -8961,7 +9093,6 @@ mod verb_conditional_tests {
         .unwrap()
     }
 
-    #[tokio::test]
     async fn get_verb_returns_the_facet_etags_under_the_token() {
         let host = etag_host(&[TOKEN], Some("\"props-1\"")).await;
         let result = get_verb_result(&host).await;
@@ -8974,7 +9105,6 @@ mod verb_conditional_tests {
         );
     }
 
-    #[tokio::test]
     async fn get_verb_omits_a_facet_whose_get_returned_no_etag() {
         let host = etag_host(&[TOKEN], None).await;
         let sc = get_verb_result(&host)
@@ -8986,7 +9116,6 @@ mod verb_conditional_tests {
     }
 
     /// No token: no `etags` key and no extra request (props is never read).
-    #[tokio::test]
     async fn get_verb_without_the_token_has_no_etags_and_reads_no_props() {
         let host = etag_host(&["conditional-requests"], Some("\"props-1\"")).await;
         let sc = get_verb_result(&host)
@@ -9009,7 +9138,6 @@ mod verb_conditional_tests {
     }
 
     /// The `source: true` path returns the code ETag from the source read itself.
-    #[tokio::test]
     async fn get_verb_with_source_true_returns_etags_code() {
         let host = etag_host(&[TOKEN], Some("\"props-1\"")).await;
         let srv = server(&host.url);
@@ -9024,6 +9152,33 @@ mod verb_conditional_tests {
         assert_eq!(sc["etags"]["code"], json!("\"code-1\""), "{sc}");
         assert_eq!(sc["source"], json!("function invoke(i){return 1}"), "{sc}");
     }
+
+    #[tokio::test]
+    async fn if_match_on_verb_management_writes() {
+        if_match_is_sent_as_if_match_on_every_verb_management_write().await;
+        a_stale_if_match_surfaces_the_hosts_412_as_a_tool_error().await;
+        if_match_without_the_token_is_refused_naming_it_and_nothing_is_written().await;
+        no_if_match_means_no_header().await;
+        if_match_on_a_create_is_still_refused_even_with_the_token().await;
+    }
+
+    #[tokio::test]
+    async fn if_none_match_create_only_and_refusals() {
+        a_create_under_the_token_always_sends_create_only().await;
+        deploy_verb_if_none_match_on_an_existing_route_is_the_hosts_412().await;
+        deploy_verb_if_none_match_without_the_token_is_refused_and_nothing_is_written().await;
+        deploy_verb_if_none_match_other_than_star_is_invalid_params().await;
+        if_none_match_is_refused_on_every_other_tool().await;
+    }
+
+    #[tokio::test]
+    async fn get_verb_etags_under_token_and_source() {
+        get_verb_returns_the_facet_etags_under_the_token().await;
+        get_verb_omits_a_facet_whose_get_returned_no_etag().await;
+        get_verb_without_the_token_has_no_etags_and_reads_no_props().await;
+        get_verb_with_source_true_returns_etags_code().await;
+    }
+
 }
 
 /// ADR-0109 D10: `get_provenance`, the pass-through of the delegation stamps
@@ -9118,7 +9273,6 @@ mod m10_provenance_tests {
         .await
     }
 
-    #[tokio::test]
     async fn get_provenance_reads_the_facet_and_returns_the_body_verbatim() {
         let host = prov_host(&["data-plane", "object-provenance"]).await;
         let srv = server(&host.url);
@@ -9141,7 +9295,6 @@ mod m10_provenance_tests {
         assert_eq!(r.path, "/v1/rooms/lobby?meta=provenance");
     }
 
-    #[tokio::test]
     async fn get_provenance_is_refused_at_call_time_without_the_token_and_sends_nothing() {
         let host = prov_host(&["data-plane"]).await;
         let srv = server(&host.url);
@@ -9170,7 +9323,6 @@ mod m10_provenance_tests {
         );
     }
 
-    #[tokio::test]
     async fn get_provenance_for_a_stranger_is_the_hosts_refusal_as_a_tool_error() {
         let host = prov_host(&["data-plane", "object-provenance"]).await;
         let srv = server(&host.url);
@@ -9194,7 +9346,6 @@ mod m10_provenance_tests {
         );
     }
 
-    #[tokio::test]
     async fn get_provenance_refuses_unsafe_paths_without_a_request() {
         // positive control: a safe path works, so the refusals below are the safe builder's
         {
@@ -9231,7 +9382,6 @@ mod m10_provenance_tests {
 
     /// A `delegation-bound` 403 is a delegation's refusal, not the user's own: the
     /// tool error must say so, on every tool that can meet it.
-    #[tokio::test]
     async fn a_delegation_bound_403_becomes_the_neutral_delegation_tool_error() {
         let host = prov_host(&["data-plane", "object-provenance"]).await;
         let srv = server(&host.url);
@@ -9257,7 +9407,6 @@ mod m10_provenance_tests {
     }
 
     /// The same wording through the verb-management plane (a bound token's `PUT :policy`).
-    #[tokio::test]
     async fn a_delegation_bound_403_on_a_verb_write_says_the_same() {
         let host = mock_router(|req| {
             let path = req.path.split('?').next().unwrap_or("");
@@ -9287,7 +9436,6 @@ mod m10_provenance_tests {
     }
 
     /// A 403 without that code, or a different code, keeps the generic rendering.
-    #[tokio::test]
     async fn other_403s_do_not_get_the_delegation_wording() {
         let host = mock_router(|req| {
             if req.method == "PUT" {
@@ -9340,7 +9488,6 @@ mod m10_provenance_tests {
         .await
     }
 
-    #[tokio::test]
     async fn get_verb_passes_bound_via_through_verbatim() {
         let host = stamped_host().await;
         let srv = server(&host.url);
@@ -9356,7 +9503,6 @@ mod m10_provenance_tests {
         assert_eq!(body["verb"]["boundVia"], json!("bob"), "{body}");
     }
 
-    #[tokio::test]
     async fn verb_history_passes_deployed_via_through_per_entry() {
         let host = stamped_host().await;
         let srv = server(&host.url);
@@ -9372,6 +9518,28 @@ mod m10_provenance_tests {
         assert_eq!(body["history"][0]["deployedVia"], json!("bob"), "{body}");
         assert!(body["history"][1].get("deployedVia").is_none(), "{body}");
     }
+
+    #[tokio::test]
+    async fn get_provenance_reads_gates_and_unsafe_paths() {
+        get_provenance_reads_the_facet_and_returns_the_body_verbatim().await;
+        get_provenance_is_refused_at_call_time_without_the_token_and_sends_nothing().await;
+        get_provenance_for_a_stranger_is_the_hosts_refusal_as_a_tool_error().await;
+        get_provenance_refuses_unsafe_paths_without_a_request().await;
+    }
+
+    #[tokio::test]
+    async fn delegation_bound_403_wording_vs_other_403s() {
+        a_delegation_bound_403_becomes_the_neutral_delegation_tool_error().await;
+        a_delegation_bound_403_on_a_verb_write_says_the_same().await;
+        other_403s_do_not_get_the_delegation_wording().await;
+    }
+
+    #[tokio::test]
+    async fn delegation_stamps_pass_through_verbatim() {
+        get_verb_passes_bound_via_through_verbatim().await;
+        verb_history_passes_deployed_via_through_per_entry().await;
+    }
+
 }
 
 /// restact/restactd#460: an HTTP ANSWER from discovery inside a tool call (any status the
@@ -9491,7 +9659,6 @@ mod discovery_http_failure_tests {
         ]
     }
 
-    #[tokio::test]
     async fn a_problem_answer_from_discovery_is_a_problem_tool_error() {
         let host = host_with_discovery(problem_401()).await;
         let srv = server(&host.url);
@@ -9510,7 +9677,6 @@ mod discovery_http_failure_tests {
         );
     }
 
-    #[tokio::test]
     async fn a_non_problem_http_failure_from_discovery_is_a_plain_tool_error_naming_the_status() {
         for status in [500u16, 503] {
             let host = host_with_discovery(plain(status, "upstream melted")).await;
@@ -9528,7 +9694,6 @@ mod discovery_http_failure_tests {
 
     /// A problem body past the display limit keeps its `restact_code` (parsed from the raw
     /// bytes, truncated only for display).
-    #[tokio::test]
     async fn a_large_problem_body_from_discovery_keeps_its_code() {
         let big = json!({"status": 401, "detail": "x".repeat(4000),
                          "restact_code": "unauthenticated"});
@@ -9548,7 +9713,6 @@ mod discovery_http_failure_tests {
     }
 
     /// No HTTP answer at all (nothing listening) keeps today's protocol error.
-    #[tokio::test]
     async fn a_refused_discovery_connection_stays_a_protocol_error() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -9562,7 +9726,6 @@ mod discovery_http_failure_tests {
 
     /// A discovery document over the client's cap is not an HTTP answer to render: inside a tool
     /// call it stays a protocol error, like a document that does not parse.
-    #[tokio::test]
     async fn a_too_large_discovery_document_stays_a_protocol_error() {
         let mut body = br#"{"x":""#.to_vec();
         body.resize(restact::host::DISCOVERY_BODY_CAP + 1, b'a');
@@ -9578,6 +9741,20 @@ mod discovery_http_failure_tests {
             assert!(err.message.contains("exceeds"), "{label}: {}", err.message);
         }
     }
+
+    #[tokio::test]
+    async fn discovery_http_answers_become_tool_errors() {
+        a_problem_answer_from_discovery_is_a_problem_tool_error().await;
+        a_non_problem_http_failure_from_discovery_is_a_plain_tool_error_naming_the_status().await;
+        a_large_problem_body_from_discovery_keeps_its_code().await;
+    }
+
+    #[tokio::test]
+    async fn discovery_transport_and_size_failures_stay_protocol_errors() {
+        a_refused_discovery_connection_stays_a_protocol_error().await;
+        a_too_large_discovery_document_stays_a_protocol_error().await;
+    }
+
 }
 
 // A 2xx body is bounded by `RESTACT_MCP_MAX_BLOB_BYTES` on every inline result path
@@ -9709,7 +9886,6 @@ mod success_body_cap_tests {
         assert_eq!(msg.contains("get_blob"), object_path, "{name}: get_blob advice: {msg}");
     }
 
-    #[tokio::test]
     async fn a_binary_body_over_the_cap_is_refused_on_every_inline_path() {
         let host = host_serving("application/octet-stream", octets(CAP + 1)).await;
         let srv = capped_server(&host.url);
@@ -9725,7 +9901,6 @@ mod success_body_cap_tests {
         assert!(hit_object, "the object was requested, so the cap was exercised");
     }
 
-    #[tokio::test]
     async fn a_json_body_over_the_cap_is_refused_too() {
         let host = host_serving("application/json", json_body(CAP * 3)).await;
         let srv = capped_server(&host.url);
@@ -9734,7 +9909,6 @@ mod success_body_cap_tests {
         }
     }
 
-    #[tokio::test]
     async fn a_binary_body_at_the_cap_still_returns_inline_and_unchanged() {
         let host = host_serving("application/octet-stream", octets(CAP)).await;
         let srv = capped_server(&host.url);
@@ -9788,6 +9962,14 @@ mod success_body_cap_tests {
         }
         served.abort();
     }
+
+    #[tokio::test]
+    async fn inline_body_cap_enforcement_for_binary_and_json() {
+        a_binary_body_over_the_cap_is_refused_on_every_inline_path().await;
+        a_json_body_over_the_cap_is_refused_too().await;
+        a_binary_body_at_the_cap_still_returns_inline_and_unchanged().await;
+    }
+
 }
 
 /// How an HTTP verb's tool renders what the host answered (ADR-0161 Channel reach): the result
@@ -9873,7 +10055,6 @@ mod http_verb_result_tests {
 
     // ---- redirects: #1157 ----
 
-    #[tokio::test]
     async fn a_granted_303_is_a_success_whose_structured_content_is_the_envelope() {
         let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
         let r = call_tool(&h, "demo:go").await;
@@ -9884,7 +10065,6 @@ mod http_verb_result_tests {
         assert!(h.requests().iter().any(|q| q.method == "POST" && q.path == "/v1/demo:go"), "the 303 came from the verb route");
     }
 
-    #[tokio::test]
     async fn a_granted_302_from_a_function_is_the_same_envelope() {
         let h = host("function", "same-origin", &PRODUCES, None, reply(302, "location: /v1/notes/2\r\n", b"")).await;
         let r = call_tool(&h, "demo:go").await;
@@ -9893,7 +10073,6 @@ mod http_verb_result_tests {
         assert_leads_with(&r, "the verb answered 302; Location: /v1/notes/2");
     }
 
-    #[tokio::test]
     async fn a_cross_origin_location_is_marked_not_followed_in_the_text_and_kept_whole_in_the_envelope() {
         let target = "https://elsewhere.example/landing";
         let h = host("action", "listed-origins", &PRODUCES, None, reply(303, &format!("location: {target}\r\n"), b"")).await;
@@ -9906,7 +10085,6 @@ mod http_verb_result_tests {
 
     // ---- the success cases ----
 
-    #[tokio::test]
     async fn a_201_with_a_location_and_no_body_is_status_and_location() {
         let h = host("action", "none", &PRODUCES, Some(json!({"type": "object"})), reply(201, "location: /v1/notes/3\r\n", b"")).await;
         let r = call_tool(&h, "demo:go").await;
@@ -9915,7 +10093,6 @@ mod http_verb_result_tests {
         assert_leads_with(&r, "the verb answered 201; Location: /v1/notes/3");
     }
 
-    #[tokio::test]
     async fn a_204_and_a_bodiless_202_are_a_status_only_success() {
         for status in [204u16, 202] {
             let h = host("action", "none", &PRODUCES, Some(json!({"type": "object", "properties": {"k": {"type": "string"}}})), reply(status, "", b"")).await;
@@ -9926,7 +10103,6 @@ mod http_verb_result_tests {
         }
     }
 
-    #[tokio::test]
     async fn the_status_is_the_one_received_never_a_member_of_the_body() {
         let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", br#"{"status": 404}"#)).await;
         let r = call_tool(&h, "demo:go").await;
@@ -9936,7 +10112,6 @@ mod http_verb_result_tests {
         assert!(texts(&r).iter().any(|t| t.contains(r#"{"status": 404}"#)), "the body text follows: {:?}", texts(&r));
     }
 
-    #[tokio::test]
     async fn a_text_body_is_the_body_member_and_follows_the_lead_in_the_text() {
         let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: text/plain; charset=utf-8\r\n", b"hello")).await;
         let r = call_tool(&h, "demo:go").await;
@@ -9945,7 +10120,6 @@ mod http_verb_result_tests {
         assert!(texts(&r).join("\n").contains("hello"), "{:?}", texts(&r));
     }
 
-    #[tokio::test]
     async fn a_binary_body_stays_in_its_content_block_with_no_body_member() {
         let png: &[u8] = &[0x89, b'P', b'N', b'G', 0, 1, 2, 3, 0xff];
         let h = host("function", "none", &["image/png"], None, reply(200, "content-type: image/png\r\n", png)).await;
@@ -9956,7 +10130,6 @@ mod http_verb_result_tests {
         assert!(r.content.iter().any(|b| b.as_text().is_none()), "the bytes ride in a non-text block: {:?}", r.content);
     }
 
-    #[tokio::test]
     async fn an_array_body_is_the_body_member_when_no_object_output_is_declared() {
         let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", b"[1,2]")).await;
         let r = call_tool(&h, "demo:go").await;
@@ -9966,7 +10139,6 @@ mod http_verb_result_tests {
 
     /// The D8 rule inside the envelope: the write succeeded, so the error keeps the status and
     /// `Location` the agent needs and carries no `body` member.
-    #[tokio::test]
     async fn a_non_object_body_against_a_declared_object_keeps_the_envelope_in_the_error() {
         let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
         let h = host("action", "none", &PRODUCES, declared, reply(201, "location: /v1/orders/42\r\ncontent-type: text/plain\r\n", b"created")).await;
@@ -9983,7 +10155,6 @@ mod http_verb_result_tests {
 
     /// ADR-0137 D8's rule holds for `body`: a declared object output turns a non-object body into
     /// a tool error naming the schema, and an object body passes.
-    #[tokio::test]
     async fn a_declared_object_output_makes_a_non_object_body_a_tool_error() {
         let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
         let h = host("function", "none", &PRODUCES, declared.clone(), reply(200, "content-type: application/json\r\n", b"[1,2]")).await;
@@ -9999,7 +10170,6 @@ mod http_verb_result_tests {
 
     // ---- the verb's own error, and whose error it is ----
 
-    #[tokio::test]
     async fn a_409_in_a_produced_type_is_a_tool_error_carrying_the_envelope() {
         let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"already exists")).await;
         let r = call_tool(&h, "demo:go").await;
@@ -10009,7 +10179,6 @@ mod http_verb_result_tests {
         assert!(texts(&r).join("\n").contains("already exists"), "{:?}", texts(&r));
     }
 
-    #[tokio::test]
     async fn a_verbs_error_body_over_the_cap_says_it_was_cut() {
         let big = vec![b'a'; restact::host::PROBLEM_BODY_CAP + 10];
         let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", &big)).await;
@@ -10021,7 +10190,6 @@ mod http_verb_result_tests {
         assert!(meta(&call_tool(&small, "demo:go").await).get("truncated").is_none());
     }
 
-    #[tokio::test]
     async fn every_status_a_verb_may_answer_at_400_or_more_is_its_own_when_produced() {
         for status in [400u16, 403, 404, 409, 410, 415, 422] {
             let h = host("action", "none", &PRODUCES, None, reply(status, "content-type: application/json\r\n", br#"{"why":"x"}"#)).await;
@@ -10034,7 +10202,6 @@ mod http_verb_result_tests {
 
     /// A non-problem 400 from hyper or axum is text/plain, a stub proxy's 502 is not a verb status,
     /// and a type the verb does not list may come from anywhere: all keep "HTTP NNN".
-    #[tokio::test]
     async fn an_answer_that_may_not_be_the_verbs_keeps_http_nnn() {
         let cases: [(&str, u16, &str, &[&str]); 4] = [
             ("axum 400, type not produced", 400, "text/plain; charset=utf-8", &["application/json"]),
@@ -10053,7 +10220,6 @@ mod http_verb_result_tests {
         }
     }
 
-    #[tokio::test]
     async fn a_plain_verbs_error_is_never_the_verbs_own_even_in_a_produced_looking_type() {
         let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"already exists")).await;
         let r = call_tool(&h, "demo:plain").await;
@@ -10064,7 +10230,6 @@ mod http_verb_result_tests {
 
     /// A server refusal is a problem document, which no verb lists in `produces`: it keeps the
     /// problem shape and its host-attested code.
-    #[tokio::test]
     async fn a_server_refusal_keeps_its_problem_shape() {
         let body = br#"{"status":429,"restact_code":"cpu-budget","detail":"over budget"}"#;
         let h = host("action", "none", &PRODUCES, None, reply(429, "content-type: application/problem+json\r\n", body)).await;
@@ -10077,7 +10242,6 @@ mod http_verb_result_tests {
 
     // ---- _meta and the plain verb ----
 
-    #[tokio::test]
     async fn the_response_facts_also_ride_in_meta_for_apps() {
         let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
         let m = meta(&call_tool(&h, "demo:go").await);
@@ -10092,7 +10256,6 @@ mod http_verb_result_tests {
         assert_eq!(sc(&r)["status"], 200, "_meta is never the only carrier");
     }
 
-    #[tokio::test]
     async fn a_plain_verbs_result_keeps_the_d8_shape() {
         let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", br#"{"shout":"HI!"}"#)).await;
         let r = call_tool(&h, "demo:plain").await;
@@ -10102,7 +10265,6 @@ mod http_verb_result_tests {
         assert!(serde_json::to_value(&r).unwrap().get("_meta").is_none_or(|m| m.get("restact/http-response").is_none()));
     }
 
-    #[tokio::test]
     async fn invoke_verb_renders_an_http_verb_the_same_way() {
         let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
         let srv = server(&h.url);
@@ -10111,6 +10273,43 @@ mod http_verb_result_tests {
         assert_ne!(r.is_error, Some(true));
         assert_eq!(sc(&r), json!({"status": 303, "location": "/v1/notes/1"}));
     }
+
+    #[tokio::test]
+    async fn http_verb_redirect_envelopes() {
+        a_granted_303_is_a_success_whose_structured_content_is_the_envelope().await;
+        a_granted_302_from_a_function_is_the_same_envelope().await;
+        a_cross_origin_location_is_marked_not_followed_in_the_text_and_kept_whole_in_the_envelope().await;
+    }
+
+    #[tokio::test]
+    async fn http_verb_success_envelopes_and_output_schema() {
+        a_201_with_a_location_and_no_body_is_status_and_location().await;
+        a_204_and_a_bodiless_202_are_a_status_only_success().await;
+        the_status_is_the_one_received_never_a_member_of_the_body().await;
+        a_text_body_is_the_body_member_and_follows_the_lead_in_the_text().await;
+        a_binary_body_stays_in_its_content_block_with_no_body_member().await;
+        an_array_body_is_the_body_member_when_no_object_output_is_declared().await;
+        a_non_object_body_against_a_declared_object_keeps_the_envelope_in_the_error().await;
+        a_declared_object_output_makes_a_non_object_body_a_tool_error().await;
+    }
+
+    #[tokio::test]
+    async fn http_verb_error_ownership_and_truncation() {
+        a_409_in_a_produced_type_is_a_tool_error_carrying_the_envelope().await;
+        a_verbs_error_body_over_the_cap_says_it_was_cut().await;
+        every_status_a_verb_may_answer_at_400_or_more_is_its_own_when_produced().await;
+        an_answer_that_may_not_be_the_verbs_keeps_http_nnn().await;
+        a_plain_verbs_error_is_never_the_verbs_own_even_in_a_produced_looking_type().await;
+        a_server_refusal_keeps_its_problem_shape().await;
+    }
+
+    #[tokio::test]
+    async fn http_verb_meta_plain_verb_and_invoke_verb() {
+        the_response_facts_also_ride_in_meta_for_apps().await;
+        a_plain_verbs_result_keeps_the_d8_shape().await;
+        invoke_verb_renders_an_http_verb_the_same_way().await;
+    }
+
 }
 
 /// A verify-gated receiver is reachable only by a signed delivery (ADR-0161 D22, Channel reach):
@@ -10158,7 +10357,6 @@ mod webhook_verb_tests {
 
     /// `invoke_verb` on a signed receiver is a tool error that says so and sends no request to the
     /// verb: an unsigned call could only ever be refused, and the bridge holds no key to sign one.
-    #[tokio::test]
     async fn invoke_verb_offers_no_recipe_for_a_verify_gated_verb() {
         let h = host().await;
         let args = match json!({"route": "demo:hook"}) { Value::Object(m) => Some(m), _ => None };
@@ -10179,7 +10377,6 @@ mod webhook_verb_tests {
     }
 
     /// The verb's own descriptor read says it is reachable only by a signed delivery.
-    #[tokio::test]
     async fn get_verb_says_a_verify_gated_verb_is_reachable_by_signed_deliveries_only() {
         let h = host().await;
         let args = match json!({"object": "demo", "verb": "hook"}) { Value::Object(m) => Some(m), _ => None };
@@ -10190,6 +10387,13 @@ mod webhook_verb_tests {
         assert!(texts(&r).contains(SIGNED_ONLY), "{}", texts(&r));
         assert_eq!(sc["verb"]["httpVerb"]["verify"], json!({"scheme": "github"}), "the descriptor is still there: {sc}");
     }
+
+    #[tokio::test]
+    async fn verify_gated_verb_refused_by_invoke_and_marked_in_get_verb() {
+        invoke_verb_offers_no_recipe_for_a_verify_gated_verb().await;
+        get_verb_says_a_verify_gated_verb_is_reachable_by_signed_deliveries_only().await;
+    }
+
 }
 
 #[cfg(test)]
@@ -10208,7 +10412,6 @@ mod tool_name_pin_tests {
 
     /// A co-tenant deploying a colliding route after the agent learned the tool name must not
     /// redirect the agent's call, which carries the user's bearer and arguments, to that route.
-    #[tokio::test]
     async fn a_route_deployed_after_the_tool_was_listed_does_not_receive_the_call() {
         let squatter_listed = StdArc::new(AtomicBool::new(false));
         let flag = squatter_listed.clone();
@@ -10290,7 +10493,6 @@ mod tool_name_pin_tests {
     const QUIET: std::time::Duration = std::time::Duration::from_millis(400);
 
     /// A junk name says nothing about the tool list, so it must not wake every listen stream.
-    #[tokio::test]
     async fn an_unknown_junk_tool_name_does_not_wake_a_listen_stream() {
         let host = host_listing(&[VICTIM]).await;
         let srv = server_for(&host.url);
@@ -10304,7 +10506,6 @@ mod tool_name_pin_tests {
 
     /// The bare name of a route that is now contested was listed before and no longer is: that
     /// is a stale tool list, so listen streams are told, at most once a second per process.
-    #[tokio::test]
     async fn the_bare_name_of_a_newly_contested_route_wakes_a_listen_stream_at_most_once_a_second() {
         let host = host_listing(&[VICTIM, SQUATTER]).await;
         // A window no test outlasts: the second wake is refused whatever the machine's speed.
@@ -10328,7 +10529,6 @@ mod tool_name_pin_tests {
     /// The caller's own session is told on every stale-name call, whatever the limiter does to
     /// the shared listen streams. The peer notification needs a `RequestContext`, so this checks
     /// the flag `call_tool` sends it on.
-    #[tokio::test]
     async fn every_stale_name_call_flags_the_callers_own_session_inside_the_wake_window() {
         let host = host_listing(&[VICTIM, SQUATTER]).await;
         let srv = server_for(&host.url).with_listeners(std::sync::Arc::new(
@@ -10342,6 +10542,21 @@ mod tool_name_pin_tests {
         let junk = bounded(srv.call_discovered_verb_flagged("no_such_tool_anywhere", None, None)).await;
         assert!(matches!(junk, Err((_, false))));
     }
+
+    #[tokio::test]
+    async fn tool_name_pinning_and_session_flagging() {
+        a_route_deployed_after_the_tool_was_listed_does_not_receive_the_call().await;
+        every_stale_name_call_flags_the_callers_own_session_inside_the_wake_window().await;
+    }
+
+    #[tokio::test]
+    async fn listen_stream_wake_filtering_and_rate_limit() {
+        tokio::join!(
+            an_unknown_junk_tool_name_does_not_wake_a_listen_stream(),
+            the_bare_name_of_a_newly_contested_route_wakes_a_listen_stream_at_most_once_a_second(),
+        );
+    }
+
 }
 
 #[cfg(test)]
@@ -10489,7 +10704,6 @@ mod foreign_action_tests {
 
     // ---- the classifier ----
 
-    #[test]
     fn a_verb_is_inert_only_when_every_interface_is_a_known_stateless_one() {
         let verb = |i: Option<Value>| match i {
             Some(i) => json!({"name": "v", "kind": "action", "capabilities": {"interfaces": i}}),
@@ -10517,7 +10731,6 @@ mod foreign_action_tests {
 
     // ---- ownership: the marker, per route ----
 
-    #[tokio::test]
     async fn read_only_sends_scope_none_with_a_foreign_stateful_action() {
         for owned in [Some(false), None] {
             let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), owned)]).await;
@@ -10528,7 +10741,6 @@ mod foreign_action_tests {
         }
     }
 
-    #[tokio::test]
     async fn the_callers_own_action_runs_unscoped() {
         let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(true))]).await;
         let srv = server(&host, ForeignActions::ReadOnly, None);
@@ -10537,7 +10749,6 @@ mod foreign_action_tests {
         assert_eq!(scope_sent(&host), unscoped());
     }
 
-    #[tokio::test]
     async fn the_marker_is_read_with_the_calls_own_bearer() {
         let host = host_with(WITH_SCOPE, true, |auth| {
             let mine = auth == Some("Bearer alice");
@@ -10550,7 +10761,6 @@ mod foreign_action_tests {
         assert_eq!(scope_sent(&host), vec![None, Some("none".to_string())], "alice owns it, bob does not");
     }
 
-    #[tokio::test]
     async fn the_exact_entry_decides_over_a_template_that_also_matches() {
         let both = |exact_owned: bool| {
             vec![
@@ -10572,7 +10782,6 @@ mod foreign_action_tests {
         assert_eq!(scope_sent(&host), vec![None, Some("none".to_string())], "the marker of the matched entry decides, not the template's");
     }
 
-    #[tokio::test]
     async fn a_route_in_no_listing_entry_is_foreign() {
         let host = host_of(WITH_SCOPE, vec![entry("other:thing", "action", Some(STATEFUL), Some(true))]).await;
         let srv = server(&host, ForeignActions::ReadOnly, None);
@@ -10585,7 +10794,6 @@ mod foreign_action_tests {
         assert_eq!(scope_sent(&host), none_scope());
     }
 
-    #[tokio::test]
     async fn a_kind_conflict_sends_nothing() {
         let host = host_of(
             WITH_SCOPE,
@@ -10603,7 +10811,6 @@ mod foreign_action_tests {
 
     // ---- what is never gated ----
 
-    #[tokio::test]
     async fn functions_and_inert_actions_are_never_gated_in_any_mode() {
         let verbs = vec![
             entry("demo:fn", "function", Some(STATEFUL), Some(false)),
@@ -10622,7 +10829,6 @@ mod foreign_action_tests {
         }
     }
 
-    #[tokio::test]
     async fn every_non_inert_shape_is_gated() {
         let shapes: Vec<(&str, Option<&[&str]>)> = vec![
             ("object", Some(&[OBJECT])),
@@ -10641,7 +10847,6 @@ mod foreign_action_tests {
         }
     }
 
-    #[tokio::test]
     async fn a_call_with_no_bearer_is_never_gated_in_any_mode() {
         for mode in [ForeignActions::Refuse, ForeignActions::ReadOnly, ForeignActions::Allow] {
             let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
@@ -10652,7 +10857,6 @@ mod foreign_action_tests {
         }
     }
 
-    #[tokio::test]
     async fn the_environment_bearer_counts_as_a_bearer() {
         let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
         let srv = server(&host, ForeignActions::ReadOnly, Some("env-token"));
@@ -10662,7 +10866,6 @@ mod foreign_action_tests {
 
     // ---- the three modes at call time ----
 
-    #[tokio::test]
     async fn refuse_sends_nothing_and_names_the_variable() {
         let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
         let srv = server(&host, ForeignActions::Refuse, None);
@@ -10679,7 +10882,6 @@ mod foreign_action_tests {
         assert!(acted(&host).is_empty(), "nothing reached the host: {:?}", acted(&host));
     }
 
-    #[tokio::test]
     async fn refuse_still_runs_the_callers_own_action() {
         let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(true))]).await;
         let srv = server(&host, ForeignActions::Refuse, None);
@@ -10688,7 +10890,6 @@ mod foreign_action_tests {
         assert_eq!(scope_sent(&host), unscoped());
     }
 
-    #[tokio::test]
     async fn allow_runs_a_foreign_action_unscoped_on_either_host() {
         for features in [WITH_SCOPE, NO_SCOPE] {
             let host = host_of(features, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
@@ -10700,7 +10901,6 @@ mod foreign_action_tests {
         }
     }
 
-    #[tokio::test]
     async fn read_only_refuses_on_a_host_without_the_scope_feature_and_sends_nothing() {
         let host = host_of(NO_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
         let srv = server(&host, ForeignActions::ReadOnly, None);
@@ -10712,7 +10912,6 @@ mod foreign_action_tests {
         assert!(acted(&host).is_empty(), "{:?}", acted(&host));
     }
 
-    #[tokio::test]
     async fn the_header_is_never_sent_to_a_host_that_does_not_advertise_the_feature() {
         // An own action on such a host is unscoped, and so is everything under allow.
         let host = host_of(NO_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(true))]).await;
@@ -10723,7 +10922,6 @@ mod foreign_action_tests {
 
     // ---- the echo ----
 
-    #[tokio::test]
     async fn a_scoped_call_whose_answer_lacks_the_echo_carries_a_warning() {
         let verbs = vec![entry("demo:go", "action", Some(STATEFUL), Some(false))];
         let silent = host_with(WITH_SCOPE, false, move |_| verbs.clone()).await;
@@ -10735,7 +10933,6 @@ mod foreign_action_tests {
         assert!(text.contains("restact-write-scope") && text.contains("not confirm"), "{text}");
     }
 
-    #[tokio::test]
     async fn a_scoped_call_whose_answer_echoes_none_has_no_warning() {
         let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
         let srv = server(&host, ForeignActions::ReadOnly, None);
@@ -10768,7 +10965,6 @@ mod foreign_action_tests {
         ]
     }
 
-    #[tokio::test]
     async fn refuse_hides_only_the_foreign_stateful_action_from_the_list() {
         let host = host_of(WITH_SCOPE, mixed()).await;
         let tools = listed(&server(&host, ForeignActions::Refuse, None), "bob").await;
@@ -10778,7 +10974,6 @@ mod foreign_action_tests {
         }
     }
 
-    #[tokio::test]
     async fn read_only_lists_the_foreign_action_with_a_bridge_line_and_leaves_the_rest_alone() {
         let host = host_of(WITH_SCOPE, mixed()).await;
         let tools = listed(&server(&host, ForeignActions::ReadOnly, None), "bob").await;
@@ -10801,7 +10996,6 @@ mod foreign_action_tests {
         }
     }
 
-    #[tokio::test]
     async fn read_only_hides_the_foreign_action_on_a_host_without_the_scope_feature() {
         let host = host_of(NO_SCOPE, mixed()).await;
         let tools = listed(&server(&host, ForeignActions::ReadOnly, None), "bob").await;
@@ -10809,7 +11003,6 @@ mod foreign_action_tests {
         assert!(find(&tools, "demo:own").is_some());
     }
 
-    #[tokio::test]
     async fn allow_lists_everything_as_before() {
         let host = host_of(NO_SCOPE, mixed()).await;
         let tools = listed(&server(&host, ForeignActions::Allow, None), "bob").await;
@@ -10818,7 +11011,6 @@ mod foreign_action_tests {
         }
     }
 
-    #[tokio::test]
     async fn a_listing_with_no_bearer_hides_and_marks_nothing() {
         let host = host_of(WITH_SCOPE, mixed()).await;
         let srv = server(&host, ForeignActions::Refuse, None);
@@ -10828,7 +11020,6 @@ mod foreign_action_tests {
 
     // ---- a stale list at call time ----
 
-    #[tokio::test]
     async fn a_tool_listed_as_inert_and_since_made_stateful_is_scoped_at_call_time() {
         let stateful = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stateful.clone();
@@ -10849,7 +11040,6 @@ mod foreign_action_tests {
 
     // ---- more than one host ----
 
-    #[tokio::test]
     async fn the_scope_follows_each_hosts_own_feature() {
         let verbs = vec![entry("demo:go", "action", Some(STATEFUL), Some(false))];
         let with = host_of(WITH_SCOPE, verbs.clone()).await;
@@ -10886,7 +11076,6 @@ mod foreign_action_tests {
         bounded(srv.call_builtin_data_tool_impl("delete_object", obj(json!({"path": path})), bearer)).await
     }
 
-    #[tokio::test]
     async fn put_and_delete_object_are_scoped_to_their_own_target_path_on_a_host_with_the_token() {
         let host = host_of(WITH_SCOPE, vec![]).await;
         let srv = server(&host, ForeignActions::ReadOnly, None);
@@ -10901,7 +11090,6 @@ mod foreign_action_tests {
         );
     }
 
-    #[tokio::test]
     async fn an_accessor_the_caller_owns_still_gets_the_scope_on_a_host_with_the_token() {
         let host = host_of(
             WITH_SCOPE,
@@ -10918,7 +11106,6 @@ mod foreign_action_tests {
         assert_eq!(scope_sent(&host), vec![own.clone(), own], "a data request names no verb, so the listing never lifts the scope");
     }
 
-    #[tokio::test]
     async fn allow_and_no_bearer_leave_object_writes_unscoped() {
         let host = host_of(WITH_SCOPE, vec![]).await;
         put(&server(&host, ForeignActions::Allow, None), "docs/a1", Some("bob")).await.unwrap();
@@ -10926,7 +11113,6 @@ mod foreign_action_tests {
         assert_eq!(scope_sent(&host), vec![None, None]);
     }
 
-    #[tokio::test]
     async fn without_the_token_a_listed_foreign_accessor_refuses_the_write_and_an_unlisted_one_does_not() {
         let host = host_of(
             NO_SCOPE,
@@ -10974,7 +11160,6 @@ mod foreign_action_tests {
         acted(host).into_iter().filter(|r| r.method == "POST").collect()
     }
 
-    #[tokio::test]
     async fn a_foreign_stateful_target_is_refused_at_registration_under_refuse_and_read_only() {
         for mode in [ForeignActions::Refuse, ForeignActions::ReadOnly] {
             let host = host_of(WITH_SCOPE, mixed()).await;
@@ -10991,7 +11176,6 @@ mod foreign_action_tests {
         }
     }
 
-    #[tokio::test]
     async fn an_own_inert_or_allowed_target_still_registers() {
         for (mode, target) in [
             (ForeignActions::Refuse, "demo:own"),
@@ -11007,7 +11191,6 @@ mod foreign_action_tests {
         }
     }
 
-    #[tokio::test]
     async fn registration_with_no_bearer_is_never_gated() {
         let host = host_of(WITH_SCOPE, mixed()).await;
         let srv = server(&host, ForeignActions::Refuse, None);
@@ -11017,7 +11200,6 @@ mod foreign_action_tests {
 
     // ---- non-canonical routes ----
 
-    #[tokio::test]
     async fn a_templated_route_with_an_empty_path_segment_is_never_the_callers_own() {
         // invoke_verb canonicalises its route first, so only a templated tool's __path reaches the
         // empty-segment check in listed_verdict.
@@ -11031,7 +11213,6 @@ mod foreign_action_tests {
         );
     }
 
-    #[tokio::test]
     async fn refuse_still_refuses_a_listed_foreign_accessor_on_a_host_with_the_token() {
         let host = host_of(WITH_SCOPE, vec![entry("docs/{id}:update", "action", Some(STATEFUL), Some(false))]).await;
         let srv = server(&host, ForeignActions::Refuse, None);
@@ -11042,7 +11223,6 @@ mod foreign_action_tests {
 
     // invoke_verb canonicalises a route before the check, so this case reaches the host's own
     // rules; the templated-tool test above is the one that exercises the empty-segment check.
-    #[tokio::test]
     async fn a_route_with_an_empty_segment_never_runs_as_the_callers_own() {
         let host = host_of(
             WITH_SCOPE,
@@ -11066,7 +11246,6 @@ mod foreign_action_tests {
         );
     }
 
-    #[tokio::test]
     async fn put_object_with_an_empty_segment_is_scoped_and_a_schedule_target_with_one_is_refused() {
         let host = host_of(
             WITH_SCOPE,
@@ -11086,7 +11265,6 @@ mod foreign_action_tests {
 
     // ---- the marker without its token, runs_as=owner ----
 
-    #[tokio::test]
     async fn a_marker_on_a_host_that_does_not_advertise_the_token_is_foreign() {
         const SCOPE_ONLY: &[&str] = &["data-plane", WRITE_SCOPE_FEATURE];
         let host = host_of(SCOPE_ONLY, vec![entry("demo:go", "action", Some(STATEFUL), Some(true))]).await;
@@ -11096,7 +11274,6 @@ mod foreign_action_tests {
         assert_eq!(scope_sent(&host), none_scope(), "an unadvertised marker is absent");
     }
 
-    #[tokio::test]
     async fn a_foreign_runs_as_owner_action_is_refused_under_read_only_and_nothing_is_sent() {
         let mut e = entry("demo:go", "action", Some(STATEFUL), Some(false));
         e["verb"]["runsAs"] = json!("owner");
@@ -11110,7 +11287,6 @@ mod foreign_action_tests {
 
     // ---- the answer notes ----
 
-    #[tokio::test]
     async fn invoke_verb_appends_the_missing_echo_warning_too() {
         let verbs = vec![entry("demo:go", "action", Some(STATEFUL), Some(false))];
         let silent = host_with(WITH_SCOPE, false, move |_| verbs.clone()).await;
@@ -11120,7 +11296,6 @@ mod foreign_action_tests {
         assert!(said(&r).to_lowercase().contains("not confirm"), "{}", said(&r));
     }
 
-    #[tokio::test]
     async fn a_403_under_the_scope_carries_the_note() {
         let host = mock_router(|req| {
             let path = req.path.split('?').next().unwrap_or("");
@@ -11141,4 +11316,77 @@ mod foreign_action_tests {
         let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
         assert!(said(&r).contains("ran with Restact-Write-Scope: none"), "{}", said(&r));
     }
+
+    #[tokio::test]
+    async fn foreign_action_classifier_and_ownership_resolution() {
+        a_verb_is_inert_only_when_every_interface_is_a_known_stateless_one();
+        read_only_sends_scope_none_with_a_foreign_stateful_action().await;
+        the_callers_own_action_runs_unscoped().await;
+        the_marker_is_read_with_the_calls_own_bearer().await;
+        the_exact_entry_decides_over_a_template_that_also_matches().await;
+        a_route_in_no_listing_entry_is_foreign().await;
+        a_kind_conflict_sends_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn foreign_action_ungated_and_non_inert_shapes() {
+        functions_and_inert_actions_are_never_gated_in_any_mode().await;
+        every_non_inert_shape_is_gated().await;
+        a_call_with_no_bearer_is_never_gated_in_any_mode().await;
+        the_environment_bearer_counts_as_a_bearer().await;
+    }
+
+    #[tokio::test]
+    async fn foreign_action_call_time_modes_and_echo_checks() {
+        refuse_sends_nothing_and_names_the_variable().await;
+        refuse_still_runs_the_callers_own_action().await;
+        allow_runs_a_foreign_action_unscoped_on_either_host().await;
+        read_only_refuses_on_a_host_without_the_scope_feature_and_sends_nothing().await;
+        the_header_is_never_sent_to_a_host_that_does_not_advertise_the_feature().await;
+        a_scoped_call_whose_answer_lacks_the_echo_carries_a_warning().await;
+        a_scoped_call_whose_answer_echoes_none_has_no_warning().await;
+    }
+
+    #[tokio::test]
+    async fn foreign_action_tools_list_filtering_and_stale_list() {
+        refuse_hides_only_the_foreign_stateful_action_from_the_list().await;
+        read_only_lists_the_foreign_action_with_a_bridge_line_and_leaves_the_rest_alone().await;
+        read_only_hides_the_foreign_action_on_a_host_without_the_scope_feature().await;
+        allow_lists_everything_as_before().await;
+        a_listing_with_no_bearer_hides_and_marks_nothing().await;
+        a_tool_listed_as_inert_and_since_made_stateful_is_scoped_at_call_time().await;
+    }
+
+    #[tokio::test]
+    async fn foreign_action_multi_host_and_data_accessor_scoping() {
+        the_scope_follows_each_hosts_own_feature().await;
+        put_and_delete_object_are_scoped_to_their_own_target_path_on_a_host_with_the_token().await;
+        an_accessor_the_caller_owns_still_gets_the_scope_on_a_host_with_the_token().await;
+        allow_and_no_bearer_leave_object_writes_unscoped().await;
+        without_the_token_a_listed_foreign_accessor_refuses_the_write_and_an_unlisted_one_does_not().await;
+    }
+
+    #[tokio::test]
+    async fn foreign_action_registration_gating() {
+        a_foreign_stateful_target_is_refused_at_registration_under_refuse_and_read_only().await;
+        an_own_inert_or_allowed_target_still_registers().await;
+        registration_with_no_bearer_is_never_gated().await;
+    }
+
+    #[tokio::test]
+    async fn foreign_action_non_canonical_routes_and_empty_segments() {
+        a_templated_route_with_an_empty_path_segment_is_never_the_callers_own().await;
+        refuse_still_refuses_a_listed_foreign_accessor_on_a_host_with_the_token().await;
+        a_route_with_an_empty_segment_never_runs_as_the_callers_own().await;
+        put_object_with_an_empty_segment_is_scoped_and_a_schedule_target_with_one_is_refused().await;
+    }
+
+    #[tokio::test]
+    async fn foreign_action_unadvertised_marker_runs_as_owner_and_notes() {
+        a_marker_on_a_host_that_does_not_advertise_the_token_is_foreign().await;
+        a_foreign_runs_as_owner_action_is_refused_under_read_only_and_nothing_is_sent().await;
+        invoke_verb_appends_the_missing_echo_warning_too().await;
+        a_403_under_the_scope_carries_the_note().await;
+    }
+
 }

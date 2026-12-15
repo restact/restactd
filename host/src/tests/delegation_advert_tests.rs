@@ -187,7 +187,6 @@ fn features(doc: &Value) -> Vec<String> {
 /// and `serviceConfig.delegation` carries the reference values. Red today: no
 /// token, no `delegation` member. Kills: an advertisement keyed on nothing, a
 /// wrong reference value, a `delegation` member that is absent while advertised.
-#[tokio::test(flavor = "multi_thread")]
 async fn d12_signing_and_switch_on_advertises_both_tokens_and_the_delegation_config() {
     for b in backends() {
         let n = b.name;
@@ -234,7 +233,6 @@ async fn d12_signing_and_switch_on_advertises_both_tokens_and_the_delegation_con
 
 /// D12: no signing, no advertisement and no `delegation` member (the same
 /// live-state rule as `path-scoped-tokens`). The control half is green today.
-#[tokio::test(flavor = "multi_thread")]
 async fn d12_without_signing_nothing_is_advertised() {
     for b in backends() {
         let n = b.name;
@@ -269,7 +267,6 @@ async fn d12_without_signing_nothing_is_advertised() {
 /// advertised, no `delegation` member. The state-with-signing control
 /// (`path-scoped-tokens` present) is green today; the on-state above is the
 /// positive half that is red.
-#[tokio::test(flavor = "multi_thread")]
 async fn d12_switched_off_advertises_nothing() {
     for b in backends() {
         let n = b.name;
@@ -296,7 +293,6 @@ async fn d12_switched_off_advertises_nothing() {
 /// in any configuration, and `delegated-client-actors` never appears without
 /// `delegated-tokens`. Green-today for the absence; the pairing assertion makes
 /// it red until the tokens exist.
-#[tokio::test(flavor = "multi_thread")]
 async fn d12_delegated_prefixes_is_never_advertised_and_client_actors_need_the_base_token() {
     for b in backends() {
         let n = b.name;
@@ -333,7 +329,6 @@ async fn d12_delegated_prefixes_is_never_advertised_and_client_actors_need_the_b
 /// Red today: the on-state does not advertise `identity-actor`.
 /// Kills: an advertisement keyed on its own condition (e.g. always on, or keyed on the
 /// runner / WIT presence), or on signing alone, or on the switch alone.
-#[tokio::test(flavor = "multi_thread")]
 async fn d12_identity_actor_is_advertised_only_alongside_delegated_tokens() {
     for b in backends() {
         let n = b.name;
@@ -363,7 +358,6 @@ async fn d12_identity_actor_is_advertised_only_alongside_delegated_tokens() {
 /// ADR-0188 D1: `mcp-delegated-tokens` is advertised exactly when the MCP facet is mounted AND
 /// delegation is live, and the strict schema's `features` enum declares it. Kills: an always-on
 /// token, one keyed on the facet or on delegation alone, or one missing from the schema.
-#[tokio::test(flavor = "multi_thread")]
 async fn mcp_delegated_tokens_is_advertised_only_with_the_facet_and_live_delegation() {
     for b in backends() {
         let n = b.name;
@@ -415,7 +409,6 @@ fn mcp_delegated_tokens_is_declared_in_the_schema_features_enum() {
 
 /// The advertisement reaches clients through the real discovery document: the on node
 /// lists `identity-actor`, the off and no-secret nodes do not. Red today (on node).
-#[tokio::test(flavor = "multi_thread")]
 async fn d12_identity_actor_reaches_the_discovery_documents() {
     for b in backends() {
         let n = b.name;
@@ -434,7 +427,6 @@ async fn d12_identity_actor_reaches_the_discovery_documents() {
 /// enum. The schema already declares them (PR 1); this keeps the implementer from
 /// emitting a mis-named member. Red today only through the missing `delegation`
 /// (asserted present first).
-#[tokio::test(flavor = "multi_thread")]
 async fn d12_the_on_state_document_is_declared_in_the_x_restact_schema() {
     let b = &backends()[0];
     let doc = crate::discovery::service_config_json(&on(&b.store));
@@ -472,7 +464,6 @@ async fn d12_the_on_state_document_is_declared_in_the_x_restact_schema() {
 
 /// The advertisement reaches clients through the real routes: `/.well-known/restact`
 /// and the OpenAPI document's `info.x-restact` (one source). Red today.
-#[tokio::test(flavor = "multi_thread")]
 async fn d12_discovery_and_openapi_over_http_carry_the_advertisement() {
     for b in backends() {
         let n = b.name;
@@ -581,7 +572,6 @@ async fn stock_mounts_grants_exchange_and_redeem_when_advertised() {
 /// subject (GET and HEAD of alice's owner-only object), the actor's own bearer
 /// cannot read it. Red today: the stock router answers every delegated token 401.
 /// The ordinary-bearer control is green.
-#[tokio::test(flavor = "multi_thread")]
 async fn stock_recognises_delegated_tokens_when_advertised() {
     for b in backends() {
         let n = b.name;
@@ -623,7 +613,6 @@ async fn stock_recognises_delegated_tokens_when_advertised() {
 /// A delegated token that carries a real grant but no `exp` is refused `401`: the exchange always
 /// sets one, so the host never issued it, and dropping `exp` must not buy an unbounded credential.
 /// The real token is the positive control, so the refusal is the missing claim and nothing else.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_delegated_token_without_exp_is_401_even_with_a_real_grant() {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -654,7 +643,6 @@ async fn a_delegated_token_without_exp_is_401_even_with_a_real_grant() {
 /// in the SAME store (so the `401` is the recognition switch, not the grant).
 /// Green today for the 404s and the 401; the positive controls (the on-state
 /// serves the very same token, then the off-state refuses it) make it red.
-#[tokio::test(flavor = "multi_thread")]
 async fn stock_switched_off_is_404_and_401_while_the_on_state_serves_the_same_token() {
     for b in backends() {
         let n = b.name;
@@ -723,7 +711,6 @@ async fn stock_switched_off_is_404_and_401_while_the_on_state_serves_the_same_to
 /// routers built from ONE state keep independent recognition, whichever was built
 /// last. Red today: `delegation_recognised` is a shared atomic, so the last
 /// router built wins for both.
-#[tokio::test(flavor = "multi_thread")]
 async fn m8_two_routers_from_one_state_keep_independent_recognition() {
     for b in backends() {
         let n = b.name;
@@ -778,7 +765,6 @@ async fn m8_two_routers_from_one_state_keep_independent_recognition() {
 /// ordinary bearer reaches the handler (a no-credential GET does on the no-signing
 /// router, so three handler runs in all); on a RECOGNISING router a revoked
 /// delegated token is still refused 403 (D7, M2) and the handler never runs.
-#[tokio::test(flavor = "multi_thread")]
 async fn n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     for b in backends() {
@@ -885,7 +871,6 @@ async fn n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off() 
 /// server with connect info, which is what makes the per-source limit real on
 /// the stock host. Red today only through the mounting; the same request through
 /// the test router is the green control.
-#[tokio::test(flavor = "multi_thread")]
 async fn m5_the_exchange_without_connect_info_is_served_not_refused_at_mount() {
     for b in backends() {
         let n = b.name;
@@ -929,7 +914,6 @@ fn event_payloads(bus: &crate::events::EventBus, topic: &str) -> Vec<Value> {
 /// events with NO `actor` member at all. Red today: no `actor` on any delegated
 /// event. Kills: an `actor` on ordinary writes; an `actor` that is the grant id
 /// or the subject; a renamed event.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_traces_a_delegated_data_plane_write_publishes_actor_beside_subject() {
     for b in backends() {
         let n = b.name;
@@ -1009,7 +993,6 @@ async fn deleg_traces_a_delegated_data_plane_write_publishes_actor_beside_subjec
 /// write's own headers/body) carries the grant id. PIN of existing behaviour
 /// (green today through the recognising test router): it must stay so when the
 /// edge is mounted.
-#[tokio::test(flavor = "multi_thread")]
 async fn control_deleg_traces_a_delegated_create_is_owned_by_the_subject() {
     for b in backends() {
         let n = b.name;
@@ -1265,4 +1248,39 @@ async fn control_pg_a_revoke_on_one_node_is_seen_by_the_other_on_the_test_router
     );
     let gone = send(crate::grants::test_router(&b), "GET", &uri, Some(&dt), None).await;
     assert_eq!(gone.status, StatusCode::UNAUTHORIZED, "{}", gone.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d12_delegation_advertisement_and_schema_cases() {
+    crate::tests::test_support::run_async_cases!(
+        d12_signing_and_switch_on_advertises_both_tokens_and_the_delegation_config,
+        d12_without_signing_nothing_is_advertised,
+        d12_switched_off_advertises_nothing,
+        d12_delegated_prefixes_is_never_advertised_and_client_actors_need_the_base_token,
+        d12_identity_actor_is_advertised_only_alongside_delegated_tokens,
+        mcp_delegated_tokens_is_advertised_only_with_the_facet_and_live_delegation,
+        d12_identity_actor_reaches_the_discovery_documents,
+        d12_the_on_state_document_is_declared_in_the_x_restact_schema,
+        d12_discovery_and_openapi_over_http_carry_the_advertisement,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stock_delegation_mounting_and_recognition_cases() {
+    crate::tests::test_support::run_async_cases!(
+        stock_recognises_delegated_tokens_when_advertised,
+        a_delegated_token_without_exp_is_401_even_with_a_real_grant,
+        stock_switched_off_is_404_and_401_while_the_on_state_serves_the_same_token,
+        m8_two_routers_from_one_state_keep_independent_recognition,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegation_custom_route_exchange_and_trace_cases() {
+    crate::tests::test_support::run_async_cases!(
+        n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off,
+        m5_the_exchange_without_connect_info_is_served_not_refused_at_mount,
+        deleg_traces_a_delegated_data_plane_write_publishes_actor_beside_subject,
+        control_deleg_traces_a_delegated_create_is_owned_by_the_subject,
+    );
 }

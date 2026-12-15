@@ -123,7 +123,10 @@ running instance first.
 | `./scripts/spike-smoke.sh` | The security spine end-to-end (~290 assertions): invocation, limits, routing/taxonomy, the upload allow-list, composition, auth, idempotency, async ops, discovery/OPTIONS, data properties. Fast, local. |
 | `./scripts/conformance-test.sh` | The full [conformance suite](../conformance/), run against **both** the in-process and process-isolation backends. |
 | `./scripts/auth-test.sh` | HS256 bearer auth, `public`/`owner` policy matchers, runs-as-caller. |
-| `./scripts/persistence-test.sh` | An uploaded verb + its module survive a host restart (durable store). |
+| `./scripts/checkpoint-test.sh` | The durable store: an uploaded verb + its module survive a host restart, checkpoints and clean-reset, both backends. |
+| `./scripts/cas-test.sh` | The object plane, both backends: CAS (`If-Match`, `obj.setAtIf`), `obj.path()`, atomic-invocation, property removal, object-capability parity, policy inheritance, governed creation, the refusal-detail identity scrub. |
+| `./scripts/verb-contract-test.sh` | The verb boundary, both backends (needs both runners): attested host codes, invocation write scope, the http switch off after a restart, fenced records, the object path cap, queued JS promise work, the playground CORS preset. |
+| `./scripts/http-verbs-test.sh` | HTTP-shaped verbs, both backends: header ceiling, composition, the SDK world, `Idempotency-Key` claim fate (needs the py runner). |
 | `./scripts/quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed. |
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
 | `./scripts/egress-test.sh` | The mediated outbound call (feature `mediated-egress`): the boot-time configuration checks, a credentialed round trip, and that the secret never reaches the caller, the logs or stored objects. |
@@ -295,7 +298,12 @@ The `suites-lanes` job runs every black-box suite through one script,
 runs cover the same list. `make check-lanes` (a static gate) fails when a `scripts/*-test.sh` suite is
 missing or listed twice, a fixed-port or shared-binary suite (the `restact mcp` suites, `cli-test.sh`,
 `plugins-e2e.sh`) is outside lane C, or the lane port blocks overlap. A new suite goes into the manifest
-or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
+or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`, and needs a line in
+[`scripts/ci/suite-floors.txt`](../scripts/ci/suite-floors.txt): `make check-lanes` also runs
+`scripts/ci/check-suite-floors.sh`, which fails when a suite holds fewer assertion sites (or fewer
+`RESTACT_ISOLATION=process` legs) than its floor, has no floor, or a floor names a deleted suite.
+`check-suite-floors.sh --update` raises floors and adds the new suite's, `--update --prune` drops a deleted suite's line, and
+lowering one is a hand edit that shows in review. The counting lexer is `scripts/ci/suite-sites.py` ([scripts/README.md](../scripts/README.md#assertion-floors)).
 
 | Setting | Meaning |
 |---|---|

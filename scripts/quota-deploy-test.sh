@@ -269,18 +269,13 @@ control_no_quota() { # with no quota configured a failing deploy is never quota-
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 
+# Deploy quota accounting runs parent-side before/around validation; no worker IPC difference.
 say "Failed deploys are debited: in-process backend"
 matrix "deploy-inproc"
-say "Failed deploys are debited: process isolation"
-matrix "deploy-iso" RESTACT_ISOLATION=process
-grep -q 'per-request worker process' "$LOG" && ok "[deploy-iso] worker isolation enabled" || bad "[deploy-iso] isolation not enabled (see $LOG)"
 say "No auth configured: anonymous refusals are free"
 noauth_anonymous "noauth-inproc"
-noauth_anonymous "noauth-iso" RESTACT_ISOLATION=process
 say "No quota configured: in-process backend"
 control_no_quota "noquota-inproc"
-say "No quota configured: process isolation"
-control_no_quota "noquota-iso" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"

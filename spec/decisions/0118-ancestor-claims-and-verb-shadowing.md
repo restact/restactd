@@ -773,7 +773,7 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   `plugins/README.md`.
 - restact-mcp: the `host_features` flag (D5), `kind_for_route` in D8 order, the operator signal kept
   out of its forwarded header set (D1), and an error hint for `ancestor-claim` if the bridge maps
-  codes to hints. One assertion in `mcp/scripts/m7-data-tools.sh`: `put_object` above a foreign
+  codes to hints. One assertion in `cli/scripts/mcp/m7-data-blobs.sh`: `put_object` above a foreign
   object returns a tool result with `isError: true`, never a JSON-RPC error, and both its first
   text line and `structuredContent.detail` contain "not retryable".
 
@@ -900,8 +900,8 @@ that touches storage runs Mem, Fs and PostgreSQL.
    rollback (closes restact#371), the definition walk, the orphan rule, the boot posture line and
    the operator-log lines. Tests: unit tests per creating site; `object-binding-test.sh` on both
    backends (accessors, hooks, declarations on a claimed ancestor, ownerless descendants, `%`/`_`
-   names, D1 to D4 cells); `policy-inheritance` and `governed-creation` anchor-squat cells; a
-   discovery token test; the conformance check; and `m7-data-tools.sh`'s assertion.
+   names, D1 to D4 cells); `cas-test.sh` anchor-squat cells; a
+   discovery token test; the conformance check; and `m7-data-blobs.sh`'s assertion.
 4. **Step 1c, the anchored definitions** (D6): the coupled-`DELETE` cascade
    (store-listed definitions anchored at X) and the plain reown's selection of deployments anchored
    at its path. Tests: the F2 sequence. Closes restact#373.

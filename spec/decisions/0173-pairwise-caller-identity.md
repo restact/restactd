@@ -514,7 +514,7 @@ the setting:
   that echo `subject()` change value. Native verb outputs that echo `subject()` change value too (the demo `sys:objects`).
 - **`restact mcp` bridge:** no code change; it builds tools from discovery. Its embedded authoring guide
   (`cli/src/mcp/guide/authoring-js.md`, compiled into the bridge) describes `caller.subject()` and gains
-  `subjectKind`/`setSubject`. Its `m11-context` suite reads `subject()` to prove which token was sent.
+  `subjectKind`/`setSubject`. Its M11 section in `m10-auth-delegation.sh` reads `subject()` to prove which token was sent.
 - **`plugins/` skills:** the script-verb contract and discovery cheat-sheets, the `whoami` templates, the policy
   cheat-sheet's `prop:` pattern (use `setSubject`), the vendored x-restact schema copies and the embed-host skill's `NativeCtx` rows.
 

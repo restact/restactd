@@ -31,7 +31,7 @@ with a notice to the user, and never in an environment variable the agent's tool
 The host side is done, and ADR-0188 lets the `/mcp` facet admit delegated tokens. The bridge already sends
 whatever bearer it is handed. What is missing is a client that gets and refreshes one: nothing under `cli/src`
 calls the grants API, redeem or the exchange. Today an agent user either gives the agent their own full token or
-scripts the exchange with `curl` (as `cli/scripts/mcp/m10-provenance.sh` does). A token handed over in a file
+scripts the exchange with `curl` (as `cli/scripts/mcp/m10-auth-delegation.sh` does). A token handed over in a file
 or a variable dies within 15 minutes and is readable by the agent's tools meanwhile (ADR-0109 honest limit 8).
 
 ADR-0128 D3 names two credential sources, `RESTACT_TOKEN` and the context's stored token, and says the client
@@ -207,10 +207,10 @@ would hand every local process the grant for up to 30 days.
   a read works and a write is refused under a read-only grant (exit 4); a `--write` grant writes and provenance
   shows `client:`; 20 parallel `restact --context agent get` runs leave the grant live; after `grant rm` the
   next call fails locally; a host with delegation off gives exit 3.
-- **Black-box bridge:** `cli/scripts/mcp/m17-delegated.sh` in `make mcp-black-box`. On a grant context the
+- **Black-box bridge:** `cli/scripts/mcp/m10-auth-delegation.sh` (its M17 section) in `make mcp-black-box`. On a grant context the
   bridge lists verbs, runs a function and gets `delegation-bound` for an action under read-only; a parallel CLI
   exchange rotates the secret while the bridge runs and the bridge keeps working; after `grant rm` the next tool
-  call gets the ended message. `m10-provenance.sh` then drops its hand-written exchange.
+  call gets the ended message. its M10 section then drops its hand-written exchange.
 - **plugins-e2e:** one leg that drives the bootstrap bridge with `RESTACT_CONTEXT` naming a grant context.
 - **macOS:** Keychain tests behind `cfg(target_os = "macos")`, run by hand on a Mac before release.
 - **Conformance:** none. This is client behaviour; `AUTHZ/DELEG-CLIENT` and `AUTHZ/DELEG-CLIENT-SUBJECT`
@@ -295,7 +295,7 @@ Four PRs, each opened with test-engineer's failing tests, then the implementer, 
    dependency, joins the `cli` feature for SHA-256 and random bytes. Two implementer dispatches: the library, then
    the commands.
 2. **Bridge** (mcp-engineer): `cli/src/mcp/target.rs`, `mod.rs` and the token source at the bridge's entry
-   points, with `m17-delegated.sh`.
+   points, with the M17 section of `m10-auth-delegation.sh`.
 3. **macOS Keychain store**, checked by hand on a Mac.
 4. **Docs and plugins** (docs-keeper): D11's list. The `restact-pins.env` bump follows the next release.
 

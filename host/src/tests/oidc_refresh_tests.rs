@@ -154,7 +154,6 @@ async fn settle() {
     tokio::time::sleep(Duration::from_millis(400)).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn r1_a_cold_cache_classifies_anonymous_then_heals_with_one_fetch() {
     let key = OidcKey::generate();
     let server = serve(&key.jwks);
@@ -166,7 +165,6 @@ async fn r1_a_cold_cache_classifies_anonymous_then_heals_with_one_fetch() {
     assert_eq!(server.hits.load(Ordering::SeqCst), 1, "one fetch heals the cache");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn r2_a_stale_cache_heals_the_same_way() {
     let key = OidcKey::generate();
     let server = serve(&key.jwks);
@@ -179,7 +177,6 @@ async fn r2_a_stale_cache_heals_the_same_way() {
     assert_eq!(server.hits.load(Ordering::SeqCst), 2, "the warm-up and one refresh");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn r3_a_rotated_kid_heals_and_the_old_key_keeps_classifying() {
     let (old, new) = (OidcKey::generate_with_kid("old-1"), OidcKey::generate_with_kid("new-2"));
     let server = serve(&old.jwks);
@@ -194,7 +191,6 @@ async fn r3_a_rotated_kid_heals_and_the_old_key_keeps_classifying() {
     assert_eq!(server.hits.load(Ordering::SeqCst), 2);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn r4_a_flood_of_bogus_kids_costs_one_fetch_per_throttle_window() {
     let key = OidcKey::generate();
     let server = serve(&key.jwks);
@@ -234,7 +230,6 @@ async fn status(app: &Router, tok: Option<&str>) -> StatusCode {
     tokio::time::timeout(Duration::from_secs(1), app.clone().oneshot(b.body(Body::empty()).unwrap())).await.expect("answered at once").unwrap().status()
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn r5_an_oidc_caller_is_refused_only_until_the_refresh_lands_while_the_share_is_full() {
     let key = OidcKey::generate();
     let server = serve(&key.jwks);
@@ -272,7 +267,6 @@ async fn r5_an_oidc_caller_is_refused_only_until_the_refresh_lands_while_the_sha
 
 /// The identity chain that follows a classification on a cold cache joins the refresh in flight; it is
 /// never refused for a key that is about to land.
-#[tokio::test(flavor = "multi_thread")]
 async fn r6_the_chain_waits_for_a_refresh_the_classifier_started() {
     let key = OidcKey::generate();
     let server = serve(&key.jwks);
@@ -300,7 +294,6 @@ impl JwksProvider for PanicsOnce {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn r7_a_panicking_refresh_does_not_stop_later_refreshes() {
     let key = OidcKey::generate();
     let provider = Arc::new(PanicsOnce { calls: AtomicUsize::new(0) });
@@ -324,7 +317,6 @@ async fn r7_a_panicking_refresh_does_not_stop_later_refreshes() {
 }
 
 /// A held key is served while a refresh stalls, even past its TTL: the chain waits only for a key it lacks.
-#[tokio::test(flavor = "multi_thread")]
 async fn r8_the_chain_serves_a_held_key_while_a_refresh_stalls() {
     let key = OidcKey::generate();
     let server = serve(&key.jwks);
@@ -341,7 +333,6 @@ async fn r8_the_chain_serves_a_held_key_while_a_refresh_stalls() {
 }
 
 /// The classifier never joins a fetch: every call returns at once while one stalls.
-#[tokio::test(flavor = "multi_thread")]
 async fn r9_the_classifier_stays_prompt_while_a_fetch_stalls() {
     let key = OidcKey::generate();
     let server = serve(&key.jwks);
@@ -371,7 +362,6 @@ impl JwksProvider for Stalls {
 }
 
 /// Misses during a stalled lookup start one detached refresh, not one blocked thread per miss.
-#[tokio::test(flavor = "multi_thread")]
 async fn r10_concurrent_misses_during_a_stalled_fetch_start_one_refresh() {
     let key = OidcKey::generate();
     let provider = Arc::new(Stalls { calls: AtomicUsize::new(0) });
@@ -472,7 +462,6 @@ async fn claim_with_chain(st: &Arc<AppState>, server: &JwksServer, tok: &str) ->
     claimer
 }
 
-#[test]
 fn t1_waiting_on_a_fetch_holds_no_blocking_thread() {
     constrained("t1", async {
         let key = OidcKey::generate();
@@ -494,7 +483,6 @@ fn t1_waiting_on_a_fetch_holds_no_blocking_thread() {
     });
 }
 
-#[test]
 fn t2_a_dropped_request_stops_waiting_and_the_fetch_stays_held() {
     constrained("t2", async {
         let key = OidcKey::generate();
@@ -518,7 +506,6 @@ fn t2_a_dropped_request_stops_waiting_and_the_fetch_stays_held() {
 }
 
 /// The fetch belongs to nobody: a claimer that goes away does not cancel it, and its keys land.
-#[test]
 fn t3_a_fetch_outlives_the_request_that_started_it() {
     constrained("t3", async {
         let key = OidcKey::generate();
@@ -535,7 +522,6 @@ fn t3_a_fetch_outlives_the_request_that_started_it() {
     });
 }
 
-#[test]
 fn t4_past_the_waiter_cap_the_chain_answers_503_and_never_falls_through() {
     constrained("t4", async {
         let key = OidcKey::generate();
@@ -578,7 +564,6 @@ fn t4_past_the_waiter_cap_the_chain_answers_503_and_never_falls_through() {
     });
 }
 
-#[test]
 fn t5_every_waiter_ends_at_the_fetch_deadline() {
     constrained("t5", async {
         let key = OidcKey::generate();
@@ -600,7 +585,6 @@ fn t5_every_waiter_ends_at_the_fetch_deadline() {
 }
 
 /// Once the fetch settles, a waiter is answered by what the fetch returned, as before.
-#[tokio::test(flavor = "multi_thread")]
 async fn t6_after_the_fetch_settles_the_waiter_is_answered_by_its_result() {
     let key = OidcKey::generate();
     let other = OidcKey::generate_with_kid("other-kid-1");
@@ -639,7 +623,6 @@ async fn t6_after_the_fetch_settles_the_waiter_is_answered_by_its_result() {
 
 /// The classifier's detached refresh takes a blocking thread only to fetch, never to wait on another
 /// caller's fetch.
-#[test]
 fn t7_a_refresh_never_waits_on_a_fetch_in_flight() {
     constrained("t7", async {
         let key = OidcKey::generate();
@@ -665,7 +648,6 @@ fn t7_a_refresh_never_waits_on_a_fetch_in_flight() {
 
 /// A waiter whose fetch never settles ends at the fetch's own deadline: the claim is held unrun, so
 /// no timeout of the HTTP client can settle it first.
-#[test]
 fn t8_a_waiter_ends_at_its_own_deadline_when_the_fetch_never_settles() {
     constrained("t8", async {
         let key = OidcKey::generate();
@@ -683,4 +665,40 @@ fn t8_a_waiter_ends_at_its_own_deadline_when_the_fetch_never_settles() {
         assert_eq!(provider.fetch_waiters(), 0, "the answered waiter still holds its place");
         drop(claim);
     });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_to_r5_oidc_cache_healing_and_throttle_cases() {
+    crate::tests::test_support::run_async_cases!(
+        r1_a_cold_cache_classifies_anonymous_then_heals_with_one_fetch,
+        r2_a_stale_cache_heals_the_same_way,
+        r3_a_rotated_kid_heals_and_the_old_key_keeps_classifying,
+        r4_a_flood_of_bogus_kids_costs_one_fetch_per_throttle_window,
+        r5_an_oidc_caller_is_refused_only_until_the_refresh_lands_while_the_share_is_full,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r6_to_r10_and_t6_oidc_stalled_refresh_and_settle_cases() {
+    crate::tests::test_support::run_async_cases!(
+        r6_the_chain_waits_for_a_refresh_the_classifier_started,
+        r7_a_panicking_refresh_does_not_stop_later_refreshes,
+        r8_the_chain_serves_a_held_key_while_a_refresh_stalls,
+        r9_the_classifier_stays_prompt_while_a_fetch_stalls,
+        r10_concurrent_misses_during_a_stalled_fetch_start_one_refresh,
+        t6_after_the_fetch_settles_the_waiter_is_answered_by_its_result,
+    );
+}
+
+#[test]
+fn t1_to_t5_and_t7_t8_oidc_blocking_thread_and_waiter_deadline_cases() {
+    crate::tests::test_support::run_cases!(
+        t1_waiting_on_a_fetch_holds_no_blocking_thread,
+        t2_a_dropped_request_stops_waiting_and_the_fetch_stays_held,
+        t3_a_fetch_outlives_the_request_that_started_it,
+        t4_past_the_waiter_cap_the_chain_answers_503_and_never_falls_through,
+        t5_every_waiter_ends_at_the_fetch_deadline,
+        t7_a_refresh_never_waits_on_a_fetch_in_flight,
+        t8_a_waiter_ends_at_its_own_deadline_when_the_fetch_never_settles,
+    );
 }
