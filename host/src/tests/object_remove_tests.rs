@@ -452,9 +452,25 @@ impl Fx {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        self.held_verb(who, "run", path, ops, during).await
+    }
+
+    /// [`Self::held`] for the action `verb`.
+    async fn held_verb<F, Fut>(
+        &self,
+        who: &str,
+        verb: &str,
+        path: &str,
+        ops: &str,
+        during: F,
+    ) -> (Result<Vec<String>, InvokeError>, Vec<String>)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let park = self.fault.park_next_get_attrs(&self.gate());
         let exec = self.exec.clone();
-        let (route, pr, input) = (format!("{path}:run"), principal(who), ops.as_bytes().to_vec());
+        let (route, pr, input) = (format!("{path}:{verb}"), principal(who), ops.as_bytes().to_vec());
         let layer = CaptureLayer::new();
         let l2 = layer.clone();
         let th = std::thread::spawn(move || {
@@ -2437,8 +2453,8 @@ async fn ga_native_get_at_on_the_bound_path_keeps_the_callers_read_gate() {
             fx.seed_with_policy(&hidden, json!({"note":"secret"}), HIDDEN).await;
             // Without the read grant both reads refuse the same way before anything is buffered.
             let blind = fx.run("bob", "run", &hidden, &format!("get note\ngetat {hidden} note"));
-            if blind[0] != blind[1] {
-                bad.push(format!("[{n}] unbuffered, get={:?} but get-at(self)={:?}", blind[0], blind[1]));
+            if blind != ["<none>", "<none>"] {
+                bad.push(format!("[{n}] unbuffered, a non-reader: wanted [<none>, <none>], got {blind:?}"));
             }
             let ops = format!("set note x\nget note\ngetat {hidden} note");
             let out = fx.run("bob", "run", &hidden, &ops);
@@ -2546,5 +2562,170 @@ fn ga_get_at_on_the_bound_path_cases() {
         ga_js_get_at_on_the_bound_path_reads_the_buffer,
         ga_py_get_at_on_the_bound_path_reads_the_buffer,
         ga_wasm_get_at_on_the_bound_path_reads_the_buffer,
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// restactd#1273 and ADR-0061: get-at(self) is a fresh read for the names this call did not write, so a
+// compare-and-swap loop on obj.path() sees committed values
+// ---------------------------------------------------------------------------------------------
+
+/// A JavaScript verb for the compare-and-swap cells. `casinc n` is one read-modify-write of the bound object's
+/// `n` through `obj.path()`; `comp route|ops` composes `route` with `ops` (`;` is a newline).
+const CAS_JS: &str = r#"function invoke(i){
+  function R(f){ try { var v=f(); return (v===undefined||v===null)?"<none>":String(v); }
+    catch(e){ var p=String(e&&e.message).split("\x01"); return "ERR:"+(p[2]||"untagged"); } }
+  var out=[];
+  i.split("\n").forEach(function(l){
+    if(!l.trim()) return;
+    var w=l.split(" ");
+    out.push(R(function(){
+      switch(w[0]){
+        case "set": obj.set(w[1],w[2]); return "ok";
+        case "get": return obj.get(w[1]);
+        case "setat": obj.setAt(w[1],w[2],w[3]); return "ok";
+        case "getat": return obj.getAt(w[1],w[2]);
+        case "getself": return obj.getAt(obj.path(),w[1]);
+        case "casinc": {
+          var p=obj.path(), v=obj.getAt(p,w[1]);
+          var n=String(Number(v===null||v===undefined?0:v)+1);
+          obj.setAtIf(p,w[1],n,v===null||v===undefined?undefined:v);
+          return n;
+        }
+        case "comp": return compose(w[1],w.slice(2).join(" ").split(";").join("\n")).split("\n").join(",");
+      }
+      return "ERR:unknown";
+    }));
+  });
+  return out.join("\n");
+}"#;
+
+impl Fx {
+    /// Deploy [`CAS_JS`] as `<root>/{id}:cas`, composing any `:cas` (bob deploys, so it runs as its caller).
+    async fn deploy_cas_js(&self) {
+        let q = format!(
+            "verb={}/{{id}}:cas&kind=action&exec=public&object=allow&compose=allow&calls=*:cas&lang=text/javascript&wall_ms=30000",
+            self.root
+        );
+        let r = self.call("POST", &format!("modules?{q}"), Some(&self.bob), Some("text/javascript"), CAS_JS).await;
+        assert_eq!(r.status, StatusCode::CREATED, "deploy cas: {}", r.body);
+    }
+}
+
+/// Two compare-and-swap increments of the bound object in one call both land, and a foreign commit between the
+/// snapshot and the read is the value the swap compares against. Default level only: `set-at-if` is refused under
+/// atomic-invocation.
+async fn ga_js_cas_on_the_bound_path_reads_committed_values() {
+    let Some(runner) = have_runner() else { return };
+    let mut bad = Vec::new();
+    for b in backends() {
+        let n = format!("js {}", b.name);
+        let fx = Fx::new(b.store.clone(), false, Some(&runner)).await;
+        fx.deploy_cas_js().await;
+        let get = |p: &str| fx.stored(p).and_then(|m| m.get("n").cloned()).unwrap_or(Value::Null);
+
+        let o = fx.p("cas-two");
+        fx.seed(&o, json!({"n":"5"})).await;
+        let got = fx.run("bob", "cas", &o, "casinc n\ncasinc n\ngetself n");
+        if got != ["6", "7", "7"] || get(&o) != json!("7") {
+            bad.push(format!("[{n}] two increments on self: got {got:?}, stored {}", get(&o)));
+        }
+
+        // A name this call wrote answers from its buffer; the swap then compares against the store.
+        let o = fx.p("cas-after-set");
+        fx.seed(&o, json!({"n":"5"})).await;
+        let got = fx.run("bob", "cas", &o, "set w mine\ngetself w\ncasinc n\ngetself n");
+        if got != ["ok", "mine", "6", "6"] {
+            bad.push(format!("[{n}] a CAS beside a buffered write: got {got:?}"));
+        }
+
+        // A foreign commit after the snapshot: the read sees it, so the swap succeeds on its first try.
+        let o = fx.p("cas-raced");
+        fx.seed(&o, json!({"n":"5"})).await;
+        let ops = format!("{}\ncasinc n\ngetself n", fx.gate_line());
+        let (res, _) = fx.held_verb("bob", "cas", &o, &ops, || async { fx.seed(&o, json!({"n":"6"})).await }).await;
+        let got = res.unwrap_or_else(|e| panic!("held cas: {e:?}"));
+        if got != ["1", "7", "7"] || get(&o) != json!("7") {
+            bad.push(format!("[{n}] a CAS after a foreign commit: got {got:?}, stored {}", get(&o)));
+        }
+    }
+    ga_fail(bad, "js cas");
+}
+
+/// A foreign commit between the snapshot and get-at(self) is visible for a name this call did not write, at both
+/// consistency levels; a name it did write keeps the buffered value.
+async fn ga_js_get_at_on_the_bound_path_reads_foreign_commits() {
+    let Some(runner) = have_runner() else { return };
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("js {} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, Some(&runner)).await;
+            fx.deploy_cas_js().await;
+            let o = fx.p("raced");
+            fx.seed(&o, json!({"n":"5","w":"old"})).await;
+            let ops = format!("set w mine\n{}\ngetself n\ngetself w\nget n", fx.gate_line());
+            let (res, _) = fx
+                .held_verb("bob", "cas", &o, &ops, || async { fx.seed(&o, json!({"n":"6","w":"foreign"})).await })
+                .await;
+            let got = res.unwrap_or_else(|e| panic!("held read: {e:?}"));
+            // `get` answers from the snapshot, which is what the bound view is; get-at(self) reads past it.
+            if got != ["ok", "1", "6", "mine", "5"] {
+                bad.push(format!("[{n}] get-at(self) after a foreign commit: got {got:?}"));
+            }
+        }
+    }
+    ga_fail(bad, "js foreign commit");
+}
+
+/// A composed child's committed write to the bound object is visible to the parent's get-at(self) for a name the
+/// parent did not write.
+async fn ga_js_get_at_on_the_bound_path_reads_a_composed_childs_commit() {
+    let Some(runner) = have_runner() else { return };
+    let mut bad = Vec::new();
+    for b in backends() {
+        let n = format!("js {}", b.name);
+        let fx = Fx::new(b.store.clone(), false, Some(&runner)).await;
+        fx.deploy_cas_js().await;
+        let (o, kid) = (fx.p("parent"), fx.p("kid"));
+        fx.seed(&o, json!({"n":"5","w":"old"})).await;
+        fx.seed(&kid, json!({"x":"1"})).await;
+        let ops =
+            format!("set w mine\ncomp {kid}:cas setat {o} n 9;setat {o} w theirs\ngetself n\ngetself w\ncasinc n");
+        let got = fx.run("bob", "cas", &o, &ops);
+        if got != ["ok", "ok,ok", "9", "mine", "10"] {
+            bad.push(format!("[{n}] a composed child's commit to the bound object: got {got:?}"));
+        }
+    }
+    ga_fail(bad, "js composed child");
+}
+
+/// An inheriting child reads its holder fresh through get-at(self): the holder's value changed by this call's own
+/// foreign write is the value read. Default level, where a foreign write commits at the call.
+async fn ga_native_get_at_on_the_bound_path_reads_a_changed_holder() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        let n = format!("native {}", b.name);
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let (parent, child) = (fx.p("hold"), fx.p("hold/kid"));
+        fx.seed(&parent, json!({"inh":"pv"})).await;
+        fx.seed(&child, json!({"a":"1"})).await;
+        let got =
+            fx.run("bob", "run", &child, &format!("getat {child} inh\nsetat {parent} inh pv2\ngetat {child} inh"));
+        if got != ["pv", "ok", "pv2"] {
+            bad.push(format!("[{n}] get-at(self) of an inherited member after the holder changed: got {got:?}"));
+        }
+    }
+    ga_fail(bad, "native holder");
+}
+
+#[test]
+fn ga_get_at_on_the_bound_path_is_fresh_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        ga_js_cas_on_the_bound_path_reads_committed_values,
+        ga_js_get_at_on_the_bound_path_reads_foreign_commits,
+        ga_js_get_at_on_the_bound_path_reads_a_composed_childs_commit,
+        ga_native_get_at_on_the_bound_path_reads_a_changed_holder,
     );
 }

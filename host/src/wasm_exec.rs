@@ -3495,14 +3495,12 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
-        // The verb's OWN bound object is read through the bound `get` (buffer, `inherit` rule, read gate),
-        // as `set-at` of it routes to `set` (same literal comparison), so the two views of one key
-        // cannot differ at either consistency level or under isolation. An unaddressable path never matches,
-        // so it still reads the store's refusal.
+        // The bound object's own path: this call's writes over a fresh store read (ADR-0080 amendment). An
+        // unaddressable path never matches, so it still reads the store's refusal.
         if self.data.as_ref().is_some_and(|d| !d.object_path.is_empty() && d.object_path == path)
             && is_addressable_object_path(&path)
         {
-            return self.get_value(name);
+            return self.get_at_bound(&path, name);
         }
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
@@ -3513,6 +3511,24 @@ impl HostState {
             }
         }
         self.ctx.object_get_at_checked(&path, &name, &self.principal)
+    }
+
+    /// `get-at` of the bound path: names this call wrote or removed come from its buffer, the rest from a fresh
+    /// store read, so a `set-at-if` loop on `path()` sees committed values (ADR-0080 amendment). Until the store
+    /// holds an object this call created, `get`'s existence rule decides the unwritten names (restact#539).
+    fn get_at_bound(
+        &mut self,
+        path: &str,
+        name: String,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        let Some(d) = self.data.as_ref() else { return Ok(None) };
+        if d.wrote_instance.contains(&name) || d.wrote_shared.contains(&name) {
+            return self.get_value(name);
+        }
+        if d.pending_create && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty() {
+            return self.get_value(name);
+        }
+        self.ctx.object_get_at_checked(path, &name, &self.principal)
     }
 
     /// A host call that starts after the frame's wall takes no effect: it is refused before it touches the

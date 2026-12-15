@@ -531,6 +531,8 @@ GA_JS='function invoke(i){ var me=obj.path(), g=function(v){ return (v===null||v
   if(i==="absent"){ return g(obj.get("note"))+"|"+g(obj.getAt(me,"note")); }
   if(i==="other"){ obj.set("note","bound"); return g(obj.getAt("ga/other","note")); }
   if(i==="aclset"){ try { obj.set("note","x"); } catch(e){} return g(obj.get("note"))+"|"+g(obj.getAt(me,"note")); }
+  if(i==="cas2"){ var inc=function(){ var v=obj.getAt(me,"n"), nx=String(Number(v)+1); obj.setAtIf(me,"n",nx,v); return nx; };
+    var a=inc(), b=inc(); return a+"|"+b+"|"+g(obj.getAt(me,"n")); }
   return "?"; }'
 GA_PY='def g(v):
     if v is None:
@@ -558,6 +560,12 @@ def invoke(i):
         except Exception as e:
             pass
         return g(obj.get("note")) + "|" + g(obj.get_at(me, "note"))
+    if i == "cas2":
+        a = str(int(obj.get_at(me, "n")) + 1)
+        obj.set_at_if(me, "n", a, obj.get_at(me, "n"))
+        b = str(int(obj.get_at(me, "n")) + 1)
+        obj.set_at_if(me, "n", b, obj.get_at(me, "n"))
+        return a + "|" + b + "|" + g(obj.get_at(me, "n"))
     return "?"'
 
 corrupt_store() {
@@ -620,7 +628,8 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
 
 
   # restactd#1273: get-at(self) is the bound get's view: the invocation's own buffered writes, the same gates.
-  local ga_lang ga_src ga_t ga_v ga_r
+  local ga_lang ga_src ga_t ga_v ga_r ga_cas=1
+  case "$p" in */atomic-invocation) ga_cas=0 ;; esac
   code "[$p] seed ga/other" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"note":"theirs","$policy":{"read":["public"],"write":["owner"]}}' "$B/v1/ga/other"
   for ga_lang in js py; do
     if [ "$ga_lang" = js ]; then ga_t=text/javascript; ga_src="$GA_JS"; ga_v=ga
@@ -635,6 +644,15 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
     nbody "[$p] $ga_lang: and the removal committed" '"note"' "${AH[@]}" "$B/v1/$ga_v/st"
     exact "[$p] $ga_lang: an object never written reads the same through get and get-at(self)" 'none|none' "${AH[@]}" -X POST --data absent "$B/v1/$ga_v/never:probe"
     code  "[$p] $ga_lang: and the read created nothing" 404 "${AH[@]}" "$B/v1/$ga_v/never"
+    # ADR-0061: the comparand is what get-at returns, so two swaps on self in one call both land.
+    code "[$p] seed $ga_v/ctr" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":"5"}' "$B/v1/$ga_v/ctr"
+    if [ "$ga_cas" = 1 ]; then
+      exact "[$p] $ga_lang: two set-at-if swaps on self in one call both land" '6|7|7' "${AH[@]}" -X POST --data cas2 "$B/v1/$ga_v/ctr:probe"
+      body  "[$p] $ga_lang: and the second value is stored" '"n":"7"' "${AH[@]}" "$B/v1/$ga_v/ctr"
+    else
+      code "[$p] $ga_lang: set-at-if on self is refused under atomic-invocation" 501 "${AH[@]}" -X POST --data cas2 "$B/v1/$ga_v/ctr:probe"
+      body "[$p] $ga_lang: and the refused swap stored nothing" '"n":"5"' "${AH[@]}" "$B/v1/$ga_v/ctr"
+    fi
     exact "[$p] $ga_lang: get-at of a different path reads the store, not the bound buffer" 'theirs' "${AH[@]}" -X POST --data other "$B/v1/$ga_v/fresh3:probe"
     # C1: a caller who may write but not read gets the bound get's answer, whatever it buffered.
     code "[$p] seed $ga_v/hid (owner-read, public-write)" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"note":"secret","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/v1/$ga_v/hid"

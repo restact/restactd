@@ -190,9 +190,13 @@ cas-test`, part of `make suites`) on both executor backends. There is no conform
 exercising the binding requires deploying a verb, and the conformance suite cannot assume a
 scripting tier.
 
-## Amendment (2026-12-15, restactd#1273): get-at of the bound path is the bound get
+## Amendment (2026-12-15, restactd#1273): get-at of the bound path layers this call's writes over a fresh read
 
-`get-at` of the path `path()` returns reads as `get` does: this invocation's buffered writes and removals, the
-`inherit` rule for an object that does not exist yet (restact#539) and the same read gate, so a caller who may not
-read the object gets from it what `get` gives. The path is compared literally, as `set-at` compares it to route a
-write of the bound object to `set`; any other spelling reads the store. A `get-at` of any other path is unchanged.
+`get-at` of the path `path()` answers a name this invocation wrote or removed (`set`, `set-at`, `remove`,
+`remove-at` and `set-bytes` of the bound object) from its own buffer, through the read gate the bound `get` applies,
+so a caller who may not read the object gets from it what `get` gives. Every other name is a fresh read of the stored
+object, exactly as a `get-at` of any other path, so a compare-and-swap retry loop on `path()` re-reads what other
+writers, a composed child or this call's own `set-at-if` committed (ADR-0061: the comparand is what `get-at` returns).
+When this call created the bound object and the store does not hold it yet, the bound `get`'s existence rule
+(restact#539) decides the names it did not write. The path is compared literally, as `set-at` compares it to route a
+write of the bound object to `set`; any other path reads the store.
