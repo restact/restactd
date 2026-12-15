@@ -957,6 +957,14 @@ docs-site: docs-site-sync docs-site-browser ## Build the docs site into docs-sit
 docs-site-dev: docs-site-sync docs-site-browser ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191)
 	cd docs-site && pnpm run dev --host 127.0.0.1 --port $(strip $(DOCS_SITE_PORT))
 
+# The full-size diagram files are written by a build step, so only a build serves them; `astro dev`
+# answers those links from its page renders (docs-site/src/plugins/diagram-files.mjs).
+.PHONY: docs-site-preview
+docs-site-preview: ## Build the site with the Docker C4 diagrams, then serve dist on DOCS_SITE_PORT (default 9191, loopback)
+	@test "$(strip $(C4_EXPORT))" = run || { echo "docs-site-preview serves real diagrams: drop C4_EXPORT=skip" >&2; exit 1; }
+	$(MAKE) docs-site
+	cd docs-site && pnpm run preview --host 127.0.0.1 --port $(strip $(DOCS_SITE_PORT))
+
 .PHONY: docs-site-check
 docs-site-check: ## The docs gate: C4 drift + validate + export, sync, build, selftests, theme contrast, image/anchor/raw-HTML guards, leak scan and structure check of dist (Docker; refuses C4_EXPORT=skip)
 	@test "$(strip $(C4_EXPORT))" = run || { echo "docs-site-check never runs on placeholders: drop C4_EXPORT=skip" >&2; exit 1; }

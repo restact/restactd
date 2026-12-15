@@ -35,7 +35,7 @@ curl 'localhost:8080/v1/greeter:hello?input=Ada'        # Hello, Ada!
 
 <CardGrid>
   <Card title="Get started" icon="rocket">
-    Install restactd, deploy your first verb, then build a small multi-user app. [Install](/start/install/), then the [quickstart](/start/quickstart/).
+    Install restactd from a release archive, a container image or source, deploy your first verb, then build a small multi-user app. [Install](/start/install/), then the [quickstart](/start/quickstart/).
   </Card>
   <Card title="Concepts" icon="open-book">
     Objects, verbs, capabilities, budgets, identity and discovery, explained once. [The model in one page](/concepts/overview/).
@@ -44,10 +44,13 @@ curl 'localhost:8080/v1/greeter:hello?input=Ada'        # Hello, Ada!
     Write verbs in JavaScript, Python or Rust, store data, compose verbs and add authentication. [Write verbs in JavaScript](/guides/javascript/).
   </Card>
   <Card title="Operate" icon="setting">
-    Run restactd in Docker, choose a store, watch it, and check it against a production checklist. [Production checklist](/operate/production/).
+    Run restactd in Docker, choose a store, watch it, and check it against a production checklist. [Production checklist](/operate/production/), [Docker](/operate/docker/) and [storage](/operate/storage/).
+  </Card>
+  <Card title="Security" icon="approve-check">
+    What the sandbox guarantees and what it does not cover. [Security model](/architecture/security-model/), [limits](/project/limits/), [reporting a vulnerability](/architecture/security-model/#reporting-a-vulnerability).
   </Card>
   <Card title="Reference" icon="list-format">
-    Every route, environment variable, feature flag, WIT interface and error code. [HTTP API](/reference/http-api/).
+    Every route, environment variable, feature flag, WIT interface and error code. [HTTP API](/reference/http-api/), [configuration](/reference/configuration/), [CLI](/reference/cli/), [errors](/reference/errors/), [features](/reference/features/), [WIT](/reference/wit/) and [conformance](/reference/conformance/).
   </Card>
   <Card title="Architecture" icon="puzzle">
     How the host, the sandbox executor and the capability layer fit together, drawn as C4 diagrams generated from the source. [Overview](/architecture/overview/).

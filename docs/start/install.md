@@ -239,4 +239,4 @@ Look for `text/javascript` in the `languages` line (`service.acceptedSourceLangu
 
 ## Next
 
-Follow the [Quickstart](quickstart.md) to deploy a verb. Every environment variable is listed in [Configuration](../configuration.md).
+Follow the [Quickstart](quickstart.md) to deploy a verb. Every environment variable is listed in [Configuration](../configuration.md). To run a host for other people, follow the [production checklist](../operate/production.md) and read the [security model](../architecture/security-model.md).

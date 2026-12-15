@@ -2,7 +2,7 @@
 
 Work through this list before a restactd host takes traffic from anyone you do not control. Each item says what to set and links to the page that explains it. The full variable list is in the [configuration reference](../configuration.md).
 
-A host with no authentication configured is intentionally open: every caller is the same `anonymous` principal and owns every verb and object, so anyone can replace or delete anything. That is fine on localhost and wrong anywhere else.
+A host with no authentication configured is intentionally open: every caller is the same `anonymous` principal and owns every verb and object, so anyone can replace or delete anything. That is fine on localhost and wrong anywhere else. What the sandbox guarantees and what it does not cover are in the [security model](../architecture/security-model.md) and [Limits](../project/limits.md); read them first.
 
 ## Version
 
@@ -69,5 +69,7 @@ Give the filter the same view of the request as the host: forward `Content-Type`
 
 ## Related
 
-- [Security model](../architecture/security-model.md)
+- [Security model](../architecture/security-model.md) and [Limits](../project/limits.md)
+- [Install](../start/install.md), [Docker](docker.md) and [Storage](storage.md)
+- [Reporting a vulnerability](../../SECURITY.md)
 - [Troubleshooting](troubleshooting.md)

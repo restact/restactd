@@ -30,8 +30,12 @@
  * `viewBox` instead, which is what "full size" means for a vector the reader can then zoom. Nothing
  * else is touched: the drawing's own corrections and backdrop already travel inside the `<svg>`.
  *
- * In `astro dev` this hook does not run, so the links 404 there; `pnpm run build && pnpm run
- * preview` shows them working.
+ * IN `astro dev` the build hook does not run. The dev-only middleware below answers the same URLs
+ * instead: a click or a download sends the page it came from as the Referer, so the middleware
+ * fetches that page from the dev server itself and lifts the file out of it with the function
+ * above. A request with no usable Referer (a pasted URL) gets a plain-text 404 that names
+ * `make docs-site-preview`. Only the Referer's path is used, and the fetch always goes to the
+ * dev server's own loopback address, so the header cannot point it elsewhere.
  */
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -108,11 +112,57 @@ const htmlFiles = (dir) =>
     .filter((d) => d.isFile() && d.name.endsWith('.html'))
     .map((d) => path.join(d.parentPath, d.name));
 
+/** @param {string} base @param {() => string} address @returns {(req: any, res: any, next: () => void) => void} */
+const devMiddleware = (base, address) => (req, res, next) => {
+  // Vite may or may not have stripped the base from the URL by the time a setup middleware sees it.
+  const tail = `/${DIAGRAM_DIR}/`;
+  const url = String(req.url ?? '').split('?')[0];
+  if (!url.startsWith(tail) && !url.startsWith(base.replace(/\/$/, '') + tail)) return next();
+  const name = url.slice(url.lastIndexOf('/') + 1);
+  const fail = (/** @type {string} */ why) => {
+    res.statusCode = 404;
+    res.setHeader('content-type', 'text/plain; charset=utf-8');
+    res.end(`${why}\nThe full-size diagram files are written by a build. Run \`make docs-site-preview\` to see them.\n`);
+  };
+  if (!NAME_RE.test(name)) return fail('Not a diagram file name.');
+  let page;
+  try {
+    const ref = new URL(String(req.headers.referer ?? ''));
+    page = `${ref.pathname}${ref.search}`;
+  } catch {
+    return fail('No page to read this diagram from.');
+  }
+  const a = address();
+  if (!a) return fail('The dev server has no address yet.');
+  fetch(`http://${a}${page}`)
+    .then((r) => (r.ok ? r.text() : ''))
+    .then((html) => {
+      const hit = diagramFilesFromHtml(html).find(([n]) => n === name);
+      if (!hit) return fail('The page that linked here does not carry this diagram.');
+      res.statusCode = 200;
+      res.setHeader('content-type', 'image/svg+xml');
+      res.end(hit[1]);
+    })
+    .catch(() => fail('Could not read the page that linked here.'));
+};
+
 /** @returns {import('astro').AstroIntegration} */
 export default function diagramFiles() {
+  let base = '/';
   return {
     name: 'restactd:diagram-files',
     hooks: {
+      'astro:config:setup': ({ config }) => {
+        base = config.base;
+      },
+      'astro:server:setup': ({ server }) => {
+        server.middlewares.use(
+          devMiddleware(base, () => {
+            const a = server.httpServer?.address();
+            return a && typeof a === 'object' ? `127.0.0.1:${a.port}` : '';
+          }),
+        );
+      },
       'astro:build:generated': ({ dir, logger }) => {
         const root = fileURLToPath(dir);
         const out = path.join(root, DIAGRAM_DIR);
