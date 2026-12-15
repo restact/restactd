@@ -130,15 +130,16 @@ Two tag rulesets cover `refs/tags/v*`: only the maintainers can create a `v*` ta
 A maintainer publishes the crates to crates.io by hand; the release workflow does not. Do it after `publish` has created the GitHub release, from a clean checkout of the tag, logged in with `cargo login`:
 
 ```sh
-make package-check                                     # and make sdk-package-check when the SDK is published
-cargo publish -p restact-cwasm
-cargo publish -p restactd
-cargo publish -p restact
-cargo publish -p restact-conformance
-cargo publish --manifest-path sdk/rust/Cargo.toml      # only when the SDK's version changed
+make package-check sdk-package-check                  # sdk-package-check only when the SDK is published
+cargo publish --workspace --dry-run --locked           # packages and builds each crate; uploads nothing
+cargo publish -p restact-cwasm --locked
+cargo publish -p restactd --locked
+cargo publish -p restact --locked
+cargo publish -p restact-conformance --locked
+cargo publish --manifest-path sdk/rust/Cargo.toml --locked   # only when the SDK's version changed
 ```
 
-`restactd` depends on `restact-cwasm` at the exact lockstep version, so `restact-cwasm` goes first: crates.io refuses `restactd` until that version is on the index. The other three depend on none of the five and can go in any order. A published version cannot be replaced, only yanked.
+`restactd` depends on `restact-cwasm` at the exact lockstep version, so `restact-cwasm` goes first: crates.io refuses `restactd` until that version is on the index. The other three depend on none of the five and can go in any order. The dry run resolves `restact-cwasm` from its own overlay, so it passes before that crate is on the index. A published version cannot be replaced, only yanked.
 
 A prerelease (`X.Y.Z-rc.N`) is published the same way. Cargo selects a prerelease only when the requirement names it: `restactd = "0.1.0-rc.1"` or `cargo install restact --locked --version 0.1.0-rc.1`. A requirement such as `"0.1"`, or a bare `cargo install restact`, skips it.
 
