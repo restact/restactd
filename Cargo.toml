@@ -15,7 +15,7 @@ version = "0.0.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/restact/restactd"
-rust-version = "1.99"
+rust-version = "1.100"
 
 # Exact requirements on the lockstep crates, so a published crate can only build against the
 # same release of its siblings. bump-version.sh keeps them equal to the workspace version.
