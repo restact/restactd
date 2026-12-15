@@ -244,6 +244,24 @@ fn a_host_name_bind_is_refused_after_the_bind() {
     }
 }
 
+/// `0` is not a socket-address literal, so the early check skips it, and the resolver turns it into `0.0.0.0`: the one
+/// name that reaches the after-the-bind Host-allowlist check (ADR-0117 D2) on any machine, whatever its host name.
+/// Authentication is on, so only the allowlist refusal can stop it.
+fn a_name_resolving_to_a_non_loopback_address_needs_an_allowlist_after_the_bind() {
+    let resolved: Vec<_> = ("0", 0).to_socket_addrs().expect("the resolver reads the numeric name `0`").collect();
+    assert_eq!(resolved.len(), 1, "`0` resolves to one address: {resolved:?}");
+    assert!(resolved[0].ip().is_unspecified() && !resolved[0].ip().is_loopback(), "`0` is a non-loopback address: {resolved:?}");
+    for b in BACKENDS {
+        let env = [("RESTACT_BIND", "0:0"), ("RESTACT_JWT_SECRET", SECRET)];
+        let err = refused(b, &env, "a name bind with authentication and no allowlist");
+        assert!(err.contains("set RESTACT_ALLOWED_HOSTS") && err.contains("is not a loopback address"), "{b:?}: {err}");
+        assert!(!err.contains(OVERRIDE), "{b:?}: the allowlist refusal, not the authentication one: {err}");
+        let mut ok = env.to_vec();
+        ok.push(("RESTACT_ALLOWED_HOSTS", "localhost"));
+        serves(b, &ok, "a name bind with an allowlist");
+    }
+}
+
 #[test]
 fn unauth_bind_998_batch_01() {
     batch!(
@@ -269,5 +287,6 @@ fn unauth_bind_998_batch_03() {
     batch!(
         an_empty_jwt_secret_gets_its_own_refusal_not_the_override,
         a_host_name_bind_is_refused_after_the_bind,
+        a_name_resolving_to_a_non_loopback_address_needs_an_allowlist_after_the_bind,
     );
 }

@@ -723,6 +723,39 @@ fn an_http_action_below_a_plain_action_may_not_compose_an_action_or_a_star_edge(
     }
 }
 
+/// A function frame whose record carries a `*:` pattern (a stored record can: deploy refuses one, a restore does not)
+/// reaches an action with no exact edge recorded as a function call, so the edge check cannot refuse it: the
+/// function-purity rule itself does, with its own detail, and the action does not run. Controls: the same frame
+/// runs a function through the pattern, and an action frame runs the action.
+/// Kills: a function frame that composes an action whenever the edge check does not catch it.
+#[test]
+fn a_function_frame_reaching_an_action_through_a_pattern_is_refused_by_the_purity_rule() {
+    for (level, atomic) in levels() {
+        let e = rig(atomic);
+        let act = counting(&e, "fp/act:go", VerbKind::Action);
+        let fun = counting(&e, "fp/fun:go", VerbKind::Function);
+        seed(&e, "fp/f", None);
+        seed(&e, "fp/a", None);
+        put(&e, "fp/f", "run", VerbKind::Function, None, &["*:go"]);
+        put(&e, "fp/a", "run", VerbKind::Action, None, &["*:go"]);
+        let w = world_with(&e, false, &["fp/f:run", "fp/a:run"]);
+        let run = |caller: &str, inner: Value| {
+            let ops = [compose(caller, &json!([inner]).to_string())];
+            String::from_utf8(run_plain(&e, &w.route, &ops).unwrap_or_else(|er| panic!("[{level}] the root composes {caller}: {er:?}"))).unwrap()
+        };
+        let t = run("fp/f:run", compose("fp/act:go", ""));
+        assert!(t.contains("ERR:forbidden-side-effect:"), "[{level}] the action is refused: {t}");
+        assert!(t.contains("a function may not invoke the action 'fp/act:go'"), "[{level}] with the purity rule's detail: {t}");
+        assert_eq!(act.load(Ordering::SeqCst), 0, "[{level}] the action did not run");
+        let t = run("fp/f:run", compose("fp/fun:go", ""));
+        assert!(t.ends_with("ran") && !t.contains("ERR:"), "[{level}] control: the function runs through the pattern: {t}");
+        assert_eq!(fun.load(Ordering::SeqCst), 1, "[{level}] control");
+        let t = run("fp/a:run", compose("fp/act:go", ""));
+        assert!(t.ends_with("ran") && !t.contains("ERR:"), "[{level}] control: an action frame runs the action: {t}");
+        assert_eq!(act.load(Ordering::SeqCst), 1, "[{level}] control");
+    }
+}
+
 /// The refusal is decided on the record the call runs: handed an action record beneath an HTTP frame, the
 /// resolved-record path refuses it with D7's detail and the action does not run; without the HTTP flag the
 /// same record runs.
