@@ -95,7 +95,8 @@ fn err_binders(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut take = |at: usize, open: usize| {
         let name: String = line[at + open..].chars().take_while(|c| is_ident(*c)).collect();
-        if !name.is_empty() && name != "_" && line[at + open + name.len()..].starts_with(')') {
+        // `None` (as in `Err(None)`) is a pattern, not a binding.
+        if !name.is_empty() && name != "_" && name != "None" && line[at + open + name.len()..].starts_with(')') {
             out.push(name);
         }
     };
@@ -229,16 +230,55 @@ fn format_literal(lines: &[String], at: usize) -> Option<String> {
     None
 }
 
+/// The `format!(` call that starts on line `k`, read to its closing parenthesis across lines (at most 16) with
+/// whitespace squashed, so the text is the same whether the arguments sit on one line or one per line.
+fn format_call(lines: &[String], k: usize) -> String {
+    let from = lines[k].find("format!(").unwrap_or(0);
+    let mut depth: i32 = 0;
+    let mut text = String::new();
+    for (n, l) in lines[k..lines.len().min(k + 16)].iter().enumerate() {
+        let l = if n == 0 { &l[from..] } else { l.as_str() };
+        text.push_str(l);
+        text.push(' ');
+        depth += l.matches('(').count() as i32 - l.matches(')').count() as i32;
+        if depth <= 0 {
+            break;
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ").replace("( ", "(").replace(" )", ")")
+}
+
+/// Whether line `k` is an argument of a carrier call that opens on a line above (one argument per line).
+fn in_carrier_call(lines: &[String], k: usize) -> bool {
+    let mut depth: i32 = 0;
+    for j in (k.saturating_sub(8)..k).rev() {
+        let l = &lines[j];
+        depth += l.matches('(').count() as i32 - l.matches(')').count() as i32;
+        if depth > 0 {
+            if !is_log(l) && CARRIERS.iter().any(|c| l.contains(c)) {
+                return true;
+            }
+            depth -= 1;
+        }
+    }
+    false
+}
+
 /// Whether `line` hands the failure `x` to a client or a stored error: formatted, stringified or passed to a carrier.
 fn leaks(lines: &[String], k: usize, x: &str) -> bool {
     let line = &lines[k];
     if is_log(line) {
         return false;
     }
-    let span: String = lines[k..lines.len().min(k + 4)].join("\n");
-    let formatted = line.contains("format!(")
-        && (span.contains(&format!("{{{x}}}")) || span.contains(&format!("{{{x}:")) || has_word(&span, x, ")") && span.contains(&format!(", {x})")) || span.contains(&format!(", {x},")));
-    formatted || has_word(line, x, ".to_string()") || (has_word(line, x, ")") || has_word(line, x, ",")) && CARRIERS.iter().any(|c| line.contains(c))
+    let formatted = line.contains("format!(") && {
+        let call = format_call(lines, k);
+        // A format! that wraps the logging macro is the fix, however its lines break.
+        !is_log(&call)
+            && (call.contains(&format!("{{{x}}}")) || call.contains(&format!("{{{x}:")) || has_word(&call, x, ")") && call.contains(&format!(", {x})")) || call.contains(&format!(", {x},")))
+    };
+    formatted
+        || has_word(line, x, ".to_string()")
+        || (has_word(line, x, ")") || has_word(line, x, ",")) && (CARRIERS.iter().any(|c| line.contains(c)) || in_carrier_call(lines, k))
 }
 
 /// Every `file:line` that turns a failed blocking task into response text.
@@ -408,6 +448,21 @@ fn task_failed_never_names_an_exported_body_target() {
     assert_eq!(one, vec![("a.rs:1".to_string(), "TARGET_SSE".to_string())], "the extractor reads a target across lines");
 }
 
+fn the_scan_reads_the_same_whether_the_calls_break_across_lines() {
+    // rustfmt puts a long call's arguments one per line; neither the fix nor the violation depends on that.
+    let fixed = "async fn f() {\n    match tokio::task::spawn_blocking(g).await {\n        Err(join) => {\n            return Err(problem(\n                S,\n                \"internal\",\n                format!(\n                    \"the reset changed nothing; {}\",\n                    crate::http_util::task_failed!(T, \"seed plan\", ROUTE, join)\n                ),\n                ROUTE,\n            ))\n        }\n    }\n}\n";
+    assert!(offending_sites("a.rs", fixed).is_empty(), "a format! that wraps task_failed! over several lines is the fix");
+    let leak = "async fn f() {\n    match tokio::task::spawn_blocking(g).await {\n        Err(join) => {\n            return Err(problem(\n                S,\n                \"internal\",\n                format!(\n                    \"the reset changed nothing; {}; {}\",\n                    ROUTE,\n                    other,\n                    join\n                ),\n                ROUTE,\n            ))\n        }\n    }\n}\n";
+    assert_eq!(offending_sites("a.rs", leak).len(), 1, "an argument far down a format!'s lines is still the failure");
+    let leak_inline = "async fn f() {\n    match tokio::task::spawn_blocking(g).await {\n        Err(join) => {\n            return Err(problem(\n                S,\n                \"internal\",\n                format!(\n                    \"scan {join}\"\n                ),\n                ROUTE,\n            ))\n        }\n    }\n}\n";
+    assert_eq!(offending_sites("a.rs", leak_inline).len(), 1, "an inline interpolation in a split format! is a site");
+    let arg_line = "async fn f() {\n    match tokio::task::spawn_blocking(g).await {\n        Err(j) => {\n            return Err(io::Error::other(\n                j,\n            ))\n        }\n    }\n}\n";
+    assert_eq!(offending_sites("a.rs", arg_line).len(), 1, "the failure on its own argument line of a carrier is a site");
+    // `Err(None)` is a pattern, not a name bound to the failure, and an arm far below the await is not its.
+    let none_arm = "async fn f() {\n    let ran = tokio::task::spawn_blocking(g).await;\n    match ran {\n        Ok(Ok(())) => Ok(()),\n        Err(_) => Err(None),\n    }\n    match ping.await {\n        Err(None) => problem(S, \"unavailable\", \"readiness check failed\".into(), \"\"),\n    }\n}\n";
+    assert!(offending_sites("a.rs", none_arm).is_empty(), "Err(None) binds nothing");
+}
+
 fn the_scan_closes_the_gaps_a_second_review_found() {
     // io::Error::new carries the failure into a stored error.
     let new_error = "async fn f() {\n    let r = tokio::task::spawn_blocking(g)\n        .await\n        .map_err(|e| io::Error::new(io::ErrorKind::Other, e));\n}\n";
@@ -447,5 +502,6 @@ fn blocking_task_detail_1820_batch_01() {
 fn blocking_task_detail_1820_batch_02() {
     batch!(
         the_scan_closes_the_gaps_a_second_review_found,
+        the_scan_reads_the_same_whether_the_calls_break_across_lines,
     );
 }

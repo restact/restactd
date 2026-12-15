@@ -28,7 +28,7 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     ("wasm_exec.rs", "", ".or_insert_with(|| principal.label().to_string().into())", 2, "$owner stamp on create"),
     ("wasm_exec.rs", "", "insert(\"$owner\".to_string(), self.principal.label().into())", 4, "$owner stamp on create"),
     ("wasm_exec.rs", "", "let stamp = d.pending_create.then(", 1, "$owner stamp on create"),
-    ("wasm_exec.rs", "", "let tenant = entry.map_or_else(", 1, "quota/cost account key"),
+    ("wasm_exec.rs", "", "entry.map_or_else(|| CostAccount::principal(principal.label())", 1, "quota/cost account key"),
     ("wasm_exec.rs", "", "CostAccount::principal(invoker.label())", 1, "quota/cost account key"),
     ("wasm_exec.rs", "", "let who = crate::egress::escape_field(principal.label());", 2, "operator warn line (tracing) only, never returned"),
     ("wasm_exec/ancestry.rs", "", "let who = principal.label();", 1, "operator log line only (tracing), never returned"),
