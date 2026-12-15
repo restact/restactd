@@ -25,7 +25,9 @@ impl fmt::Display for InheritedFdsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InheritedFdsError::CloseRange(e) => write!(f, "close_range(CLOSE_RANGE_CLOEXEC) failed: {e}"),
-            InheritedFdsError::WalkDir(dir, e) => write!(f, "cannot list the inherited descriptors ({}): {e}", dir.display()),
+            InheritedFdsError::WalkDir(dir, e) => {
+                write!(f, "cannot list the inherited descriptors ({}): {e}", dir.display())
+            }
             InheritedFdsError::Mark(fd, e) => write!(f, "cannot mark descriptor {fd} close-on-exec: {e}"),
         }
     }
@@ -34,7 +36,9 @@ impl fmt::Display for InheritedFdsError {
 impl std::error::Error for InheritedFdsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            InheritedFdsError::CloseRange(e) | InheritedFdsError::WalkDir(_, e) | InheritedFdsError::Mark(_, e) => Some(e),
+            InheritedFdsError::CloseRange(e) | InheritedFdsError::WalkDir(_, e) | InheritedFdsError::Mark(_, e) => {
+                Some(e)
+            }
         }
     }
 }
@@ -87,7 +91,10 @@ fn kernel_close_range() -> io::Result<()> {
 fn walk(dir: &Path) -> Result<(), InheritedFdsError> {
     let walk_err = |e: io::Error| InheritedFdsError::WalkDir(dir.to_path_buf(), e);
     if dir.as_os_str().is_empty() {
-        return Err(walk_err(io::Error::new(io::ErrorKind::Unsupported, "no descriptor directory is known for this platform")));
+        return Err(walk_err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no descriptor directory is known for this platform",
+        )));
     }
     let mut listed = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(walk_err)? {
@@ -125,7 +132,10 @@ fn sys(op: Op) -> io::Result<()> {
     let r = unsafe {
         match op {
             #[cfg(target_os = "linux")]
-            Op::CloseRange => libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, !0 as libc::c_uint, libc::CLOSE_RANGE_CLOEXEC) as libc::c_int,
+            Op::CloseRange => {
+                libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, !0 as libc::c_uint, libc::CLOSE_RANGE_CLOEXEC)
+                    as libc::c_int
+            }
             Op::Mark(fd) => {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags < 0 {

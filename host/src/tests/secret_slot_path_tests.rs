@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 
+use crate::app_state::AppState;
 use crate::tests::ancestry_guard_tests::{exists, state, state_with_backend, tag, Cfg};
 use crate::tests::anchored_definitions_tests::raw;
-use crate::app_state::AppState;
 use crate::tests::grants_tests::{backends, token};
 
 async fn put(st: &Arc<AppState>, who: &str, uri_tail: &str, body: &str) -> (StatusCode, String) {
@@ -19,13 +19,8 @@ async fn put(st: &Arc<AppState>, who: &str, uri_tail: &str, body: &str) -> (Stat
 
 #[tokio::test]
 async fn an_unnameable_slot_path_is_refused_400_and_creates_nothing() {
-    let cases: [(&str, &str); 5] = [
-        ("caf%C3%A9", "caf\u{e9}"),
-        ("git%09hub", "git\thub"),
-        ("a%3Fb", "a?b"),
-        ("a%23b", "a#b"),
-        ("a%25b", "a%b"),
-    ];
+    let cases: [(&str, &str); 5] =
+        [("caf%C3%A9", "caf\u{e9}"), ("git%09hub", "git\thub"), ("a%3Fb", "a?b"), ("a%23b", "a#b"), ("a%25b", "a%b")];
     for b in backends() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);

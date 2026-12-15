@@ -231,10 +231,7 @@ mod tests {
         assert!(doc.service.has_feature("openapi-document"));
         assert_eq!(
             doc.service.accepted_source_languages,
-            vec![
-                "application/wasm".to_string(),
-                "text/javascript".to_string()
-            ]
+            vec!["application/wasm".to_string(), "text/javascript".to_string()]
         );
         assert!(doc.service.default_capabilities.is_some());
         assert_eq!(doc.verbs.len(), 2);
@@ -243,10 +240,7 @@ mod tests {
         assert_eq!(summarize.route, "docs:summarize");
         assert_eq!(summarize.verb.kind, VerbKind::Function);
         assert_eq!(summarize.verb.produces.as_deref(), Some("text/plain"));
-        assert_eq!(
-            summarize.verb.description.as_deref(),
-            Some("Summarize a doc.")
-        );
+        assert_eq!(summarize.verb.description.as_deref(), Some("Summarize a doc."));
 
         let bulk_import = &doc.verbs[1];
         assert_eq!(bulk_import.route, ":bulkImport");
@@ -290,22 +284,14 @@ mod tests {
 
     #[test]
     fn parses_real_host_discovery_document() {
-        let doc: DiscoveryDoc =
-            serde_json::from_str(REAL_FIXTURE).expect("real discovery doc must parse");
+        let doc: DiscoveryDoc = serde_json::from_str(REAL_FIXTURE).expect("real discovery doc must parse");
 
         assert!(doc.service.has_feature("query-input"));
-        assert!(doc
-            .service
-            .accepted_source_languages
-            .iter()
-            .any(|lang| lang == "text/javascript"));
+        assert!(doc.service.accepted_source_languages.iter().any(|lang| lang == "text/javascript"));
         assert!(!doc.verbs.is_empty());
 
-        let greet = doc
-            .verbs
-            .iter()
-            .find(|entry| entry.route == "demo:greet")
-            .expect("demo:greet route must be present");
+        let greet =
+            doc.verbs.iter().find(|entry| entry.route == "demo:greet").expect("demo:greet route must be present");
         assert_eq!(greet.verb.kind, VerbKind::Function);
     }
 

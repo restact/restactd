@@ -22,7 +22,6 @@
 //! own host on its own ephemeral port, so parallel threads would also be
 //! safe, but this file pins `--test-threads=1` to match its B.4 sibling).
 
-
 use crate::private_tempdir;
 
 use std::io::Read;
@@ -49,8 +48,7 @@ fn js_runner_path() -> Option<PathBuf> {
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let default =
-        manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if default.exists() {
         Some(default)
     } else {
@@ -198,7 +196,8 @@ impl HostProc {
 
     fn deploy_js(&self, route: &str, kind: &str, calls: Option<&str>, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let mut req = http().post(&url)
+        let mut req = http()
+            .post(&url)
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
@@ -249,10 +248,7 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
     let host = HostProc::start(&runner, &[]);
 
     assert_eq!(host.deploy_js("stderr:inner", "action", None, COMPOSED_INNER), 201);
-    assert_eq!(
-        host.deploy_js("stderr:outer", "action", Some("stderr:inner"), COMPOSED_OUTER),
-        201
-    );
+    assert_eq!(host.deploy_js("stderr:outer", "action", Some("stderr:inner"), COMPOSED_OUTER), 201);
     assert_eq!(host.post_route("stderr:outer", "hi"), 200);
 
     assert_eq!(host.deploy_js("stderr:logger", "action", None, LOG_PASSTHROUGH), 201);
@@ -264,22 +260,14 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
     // The B.4 baseline shape: exactly one boot line, at least the one guest
     // log line the `stderr:logger` invocation produced.
     let telemetry_lines = lines_starting_with(&stderr, "telemetry:");
-    assert_eq!(
-        telemetry_lines.len(),
-        1,
-        "exactly one telemetry: boot line expected; full stderr:\n{stderr}"
-    );
+    assert_eq!(telemetry_lines.len(), 1, "exactly one telemetry: boot line expected; full stderr:\n{stderr}");
     // ADR-0119: exactly one compile-cache root line, of the boot shape. A request-path line such
     // as `compile cache: could not serialize a component: ..` must not pass for it.
     // ADR-0172 D8: with the cache on, the boot pass adds its one info line beside it.
     let all_cache_lines = lines_starting_with(&stderr, "compile cache: ");
     let (pass_lines, cache_lines): (Vec<&str>, Vec<&str>) =
         all_cache_lines.iter().copied().partition(|l| l.contains(" entries, ") && l.contains(" bytes of a "));
-    assert_eq!(
-        cache_lines.len(),
-        1,
-        "exactly one compile cache: boot line expected; full stderr:\n{stderr}"
-    );
+    assert_eq!(cache_lines.len(), 1, "exactly one compile cache: boot line expected; full stderr:\n{stderr}");
     let rest = cache_lines[0].strip_prefix("compile cache: ").unwrap_or_default();
     assert!(
         rest.starts_with("off") || (rest.starts_with('/') && !rest.contains(": ")),
@@ -297,18 +285,15 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
                 && r.split_once(" bytes of a ").is_some_and(|(b, r)| {
                     b.parse::<u64>().is_ok()
                         && r.split_once("-byte cap (").is_some_and(|(c, r)| {
-                            c.parse::<u64>().is_ok() && r.strip_suffix(" bytes pinned)").is_some_and(|p| p.parse::<u64>().is_ok())
+                            c.parse::<u64>().is_ok()
+                                && r.strip_suffix(" bytes pinned)").is_some_and(|p| p.parse::<u64>().is_ok())
                         })
                 })
         });
         assert!(ok, "the boot pass line is `N entries, B bytes of a C-byte cap (P bytes pinned)`: {:?}", pass_lines[0]);
     }
     let guest_lines = lines_starting_with(&stderr, "[guest stderr:logger log");
-    assert_eq!(
-        guest_lines.len(),
-        1,
-        "exactly one guest-log line for stderr:logger expected; full stderr:\n{stderr}"
-    );
+    assert_eq!(guest_lines.len(), 1, "exactly one guest-log line for stderr:logger expected; full stderr:\n{stderr}");
     assert_eq!(
         guest_lines[0], "[guest stderr:logger log info] hello from B.5's stderr gate",
         "the guest-log grammar must be byte-identical to B.4's; full stderr:\n{stderr}"
@@ -371,8 +356,7 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
 /// to the B.4 baseline", but the assertions below only check the exactly-
 /// one-`telemetry:`-line count and the absence of `restact.` anywhere, not
 /// an actual byte-for-byte comparison against a captured B.4 baseline.
-fn adr0100_b5_process_isolation_request_prints_exactly_one_telemetry_line_and_never_leaks_restact_dot(
-) {
+fn adr0100_b5_process_isolation_request_prints_exactly_one_telemetry_line_and_never_leaks_restact_dot() {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[("RESTACT_ISOLATION", "process")]);
 
@@ -423,18 +407,13 @@ fn adr0100_b5b_access_log_and_guest_log_lines_stay_byte_exact_under_a_live_span_
     let guest_lines = lines_starting_with(&stderr, "[guest stderr:accesslogger log");
     assert_eq!(guest_lines.len(), 1, "full stderr:\n{stderr}");
     assert_eq!(
-        guest_lines[0],
-        "[guest stderr:accesslogger log info] byte-exact check",
+        guest_lines[0], "[guest stderr:accesslogger log info] byte-exact check",
         "the guest-log grammar must stay byte-identical even with the access log ALSO active; \
          full stderr:\n{stderr}"
     );
 
     let access_lines = lines_starting_with(&stderr, "access method=GET path=/v1 subject=");
-    assert_eq!(
-        access_lines.len(),
-        1,
-        "expected exactly one GET /v1 access line; full stderr:\n{stderr}"
-    );
+    assert_eq!(access_lines.len(), 1, "expected exactly one GET /v1 access line; full stderr:\n{stderr}");
     assert_eq!(
         access_lines[0], "access method=GET path=/v1 subject=anonymous status=200",
         "the access-log grammar must be byte-identical to B.4's pre-span-tree baseline — no span \

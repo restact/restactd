@@ -29,8 +29,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::store::Store;
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -212,7 +212,14 @@ async fn at_and_dollar_members_get_the_same_refusal() {
         ] {
             let a = fx.put(&path, at).await;
             let d = fx.put(&path, dollar).await;
-            assert_eq!((a.status, a.body.contains("invalid-input")), (d.status, d.body.contains("invalid-input")), "[{}] {at} vs {dollar}: {} / {}", be.name, a.body, d.body);
+            assert_eq!(
+                (a.status, a.body.contains("invalid-input")),
+                (d.status, d.body.contains("invalid-input")),
+                "[{}] {at} vs {dollar}: {} / {}",
+                be.name,
+                a.body,
+                d.body
+            );
             assert!(is_invalid_input(&d), "[{}] control `{dollar}` must be refused: {} {}", be.name, d.status, d.body);
         }
     }
@@ -257,9 +264,21 @@ async fn props_declaration_named_at_is_refused_like_dollar() {
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] {body}: {}", be.name, r.body);
         }
         let listed = fx.get(&uri).await.body;
-        assert!(!listed.contains('@') && !listed.contains("\"ok\""), "[{}] a refused document left declarations: {listed}", be.name);
+        assert!(
+            !listed.contains('@') && !listed.contains("\"ok\""),
+            "[{}] a refused document left declarations: {listed}",
+            be.name
+        );
         // Control: an ordinary declaration (and a non-leading `@`) is accepted.
-        let r = fx.call("PUT", &uri, Some(&fx.alice), Some("application/json"), r#"{"dataProperties":[{"name":"ok"},{"name":"a@b"}]}"#).await;
+        let r = fx
+            .call(
+                "PUT",
+                &uri,
+                Some(&fx.alice),
+                Some("application/json"),
+                r#"{"dataProperties":[{"name":"ok"},{"name":"a@b"}]}"#,
+            )
+            .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.body);
     }
 }
@@ -306,7 +325,11 @@ async fn a_stored_at_named_declaration_is_inert() {
 async fn assert_inert(fx: &Fx, tag: String) {
     let props = fx.get(&format!("/v1/{}/{{id}}:legacy/props", fx.root)).await;
     assert_eq!(props.status, StatusCode::OK, "{tag}: {}", props.body);
-    assert!(!props.body.contains("@d") && !props.body.contains("$d"), "{tag}: GET props lists a reserved declaration: {}", props.body);
+    assert!(
+        !props.body.contains("@d") && !props.body.contains("$d"),
+        "{tag}: GET props lists a reserved declaration: {}",
+        props.body
+    );
     let got = fx.get(&format!("/v1/{}", fx.p("1"))).await;
     assert_eq!(got.status, StatusCode::OK, "{tag}: {}", got.body);
     assert!(
@@ -328,7 +351,11 @@ async fn seeded(fx: &Fx) -> String {
     let path = fx.p("obj");
     fx.must_put(&path, r#"{"a":"1"}"#).await;
     fx.seed(&path, "@x", AT_SECRET);
-    assert_eq!(fx.stored(&path).and_then(|m| m.str_of("@x").map(String::from)).as_deref(), Some(AT_SECRET), "seed did not land");
+    assert_eq!(
+        fx.stored(&path).and_then(|m| m.str_of("@x").map(String::from)).as_deref(),
+        Some(AT_SECRET),
+        "seed did not land"
+    );
     path
 }
 
@@ -342,7 +369,12 @@ async fn object_get_hides_an_at_attribute() {
         assert_eq!(r.status, StatusCode::OK, "[{}] {}", be.name, r.body);
         let got: Value = serde_json::from_str(&r.body).expect("json");
         assert_eq!(got["a"], "1", "[{}] control: {got}", be.name);
-        assert!(got.get("@x").is_none() && !r.body.contains(AT_SECRET), "[{}] the representation shows an @ attribute: {}", be.name, r.body);
+        assert!(
+            got.get("@x").is_none() && !r.body.contains(AT_SECRET),
+            "[{}] the representation shows an @ attribute: {}",
+            be.name,
+            r.body
+        );
         // The same holds for a read mask naming it.
         let masked = fx.get(&format!("/v1/{path}?read_mask=a,@x")).await;
         assert_eq!(masked.status, StatusCode::OK, "[{}] {}", be.name, masked.body);
@@ -361,7 +393,10 @@ async fn listing_does_not_count_filter_or_project_an_at_attribute() {
         let r = fx.get(&uri).await;
         assert_eq!(r.status, StatusCode::OK, "[{}] {}", be.name, r.body);
         let listing: Value = serde_json::from_str(&r.body).expect("json");
-        let entry = listing["objects"].as_array().and_then(|a| a.iter().find(|o| o["path"] == path.as_str())).unwrap_or_else(|| panic!("[{}] {path} not listed: {}", be.name, r.body));
+        let entry = listing["objects"]
+            .as_array()
+            .and_then(|a| a.iter().find(|o| o["path"] == path.as_str()))
+            .unwrap_or_else(|| panic!("[{}] {path} not listed: {}", be.name, r.body));
         assert_eq!(entry["properties"], 1, "[{}] the count includes the @ attribute: {}", be.name, r.body);
 
         let r = fx.get(&format!("{uri}&filter=@x%3D{AT_SECRET}")).await;
@@ -397,7 +432,12 @@ async fn verb_get_get_at_and_query_hide_an_at_attribute() {
         let r = fx.call("POST", &format!("/v1/{path}:peek"), Some(&fx.alice), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "[{}] {}", be.name, r.body);
         // The intercept fired: the probe really read the ordinary member of the same object.
-        assert!(r.body.contains(r#"\"gok\":\"1\""#) || r.body.contains(r#""gok":"1""#), "[{}] the probe did not run as expected: {}", be.name, r.body);
+        assert!(
+            r.body.contains(r#"\"gok\":\"1\""#) || r.body.contains(r#""gok":"1""#),
+            "[{}] the probe did not run as expected: {}",
+            be.name,
+            r.body
+        );
         assert!(!r.body.contains(AT_SECRET), "[{}] a verb read an @ attribute: {}", be.name, r.body);
     }
 }
@@ -418,17 +458,29 @@ async fn engine_reads_hide_an_at_attribute() {
             sub_scope: None,
         };
         let ctx = fx.exec.ctx();
-        assert_eq!(ctx.object_get_at(&path, "a", &alice).as_ref().and_then(|v| v.as_str()), Some("1"), "[{}] control", be.name);
+        assert_eq!(
+            ctx.object_get_at(&path, "a", &alice).as_ref().and_then(|v| v.as_str()),
+            Some("1"),
+            "[{}] control",
+            be.name
+        );
         assert_eq!(ctx.object_get_at(&path, "@x", &alice), None, "[{}] get-at returned an @ attribute", be.name);
 
         let prefix = format!("{}/", fx.root);
         let (rows, _) = ctx.verb_query(&prefix, None, false, None, 0, None, &alice, None).expect("query");
-        let row = rows.iter().find(|o| o.path == path).unwrap_or_else(|| panic!("[{}] {path} not in the page", be.name));
-        assert!(!row.readable.contains_key("@x"), "[{}] a queried row carries the @ attribute: {:?}", be.name, row.readable);
+        let row =
+            rows.iter().find(|o| o.path == path).unwrap_or_else(|| panic!("[{}] {path} not in the page", be.name));
+        assert!(
+            !row.readable.contains_key("@x"),
+            "[{}] a queried row carries the @ attribute: {:?}",
+            be.name,
+            row.readable
+        );
 
         let (rows, _) = ctx.verb_query(&prefix, Some("@x"), false, None, 0, None, &alice, None).expect("query");
         assert!(rows.is_empty(), "[{}] an @ column ordered a page: {} rows", be.name, rows.len());
-        let (rows, _) = ctx.verb_query(&prefix, None, false, Some(("@x", AT_SECRET)), 0, None, &alice, None).expect("query");
+        let (rows, _) =
+            ctx.verb_query(&prefix, None, false, Some(("@x", AT_SECRET)), 0, None, &alice, None).expect("query");
         assert!(rows.iter().all(|o| o.path != path), "[{}] a predicate matched an @ attribute", be.name);
     }
 }
@@ -460,4 +512,3 @@ async fn refusals_call_both_prefixes_a_reserved_namespace() {
         }
     }
 }
-

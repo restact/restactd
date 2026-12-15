@@ -8,13 +8,19 @@ use std::sync::Arc;
 use super::{test_support, PgBackend};
 use crate::pg::shared::PgSharedState;
 use crate::shared_state::SharedState;
+use crate::tests::webhook_replay_tests::{
+    audit_lines, cfg, fill_counts_unexpired_only, fill_gauge_and_warning, github_retention_runs_from_acceptance, id,
+    owner, run_shared_cases, Rig,
+};
 use crate::webhook_replay::*;
-use crate::tests::webhook_replay_tests::{audit_lines, cfg, github_retention_runs_from_acceptance, fill_counts_unexpired_only, fill_gauge_and_warning, id, owner, run_shared_cases, Rig};
 
 pub(crate) fn url(what: &str) -> Option<String> {
     let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
     if url.is_none() {
-        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
         eprintln!("SKIP {what}: RESTACT_DATABASE_URL unset");
     }
     url
@@ -30,7 +36,8 @@ where
     let mut all = test_support::reserve(nodes * test_support::POOLS_WEIGHT + 4);
     let drop_unit = all.split(1);
     let _lockers = test_support::scope(all);
-    let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
+    let (base, query) =
+        url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
     let slash = base.rfind('/').expect("database url has a database name");
     let mut admin = test_support::raw_connect(&url).await.expect("admin connection");
     let name = test_support::create_scratch_database(&mut admin, "pgwr").await.expect("create scratch database");
@@ -58,7 +65,9 @@ impl Drop for DropScratch {
             let _scope = unit.map(test_support::scope);
             rt.block_on(async {
                 if let Ok(mut c) = test_support::raw_connect(&url).await {
-                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut c).await;
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")))
+                        .execute(&mut c)
+                        .await;
                 }
             });
         })
@@ -119,19 +128,25 @@ fn db_now(b: &Arc<PgBackend>) -> u64 {
 
 /// Seconds until the row's `lapse_at`, by the database's clock.
 fn lapse_in(b: &Arc<PgBackend>, n: u8) -> f64 {
-    scalar_f64(b, "SELECT extract(epoch FROM (lapse_at - now()))::float8 FROM webhook_replay WHERE id = $1", Some(id(n).to_vec()))
+    scalar_f64(
+        b,
+        "SELECT extract(epoch FROM (lapse_at - now()))::float8 FROM webhook_replay WHERE id = $1",
+        Some(id(n).to_vec()),
+    )
 }
 
 /// Move the row's lapse to `secs` from the database's now (negative: already lapsed).
 fn set_lapse(b: &Arc<PgBackend>, n: u8, secs: i64) {
     let pool = b.pool();
     b.block(async move {
-        sqlx::query("UPDATE webhook_replay SET lapse_at = now() + make_interval(secs => $2::bigint::float8) WHERE id = $1")
-            .bind(id(n).to_vec())
-            .bind(secs)
-            .execute(&pool)
-            .await
-            .map_err(io::Error::other)?;
+        sqlx::query(
+            "UPDATE webhook_replay SET lapse_at = now() + make_interval(secs => $2::bigint::float8) WHERE id = $1",
+        )
+        .bind(id(n).to_vec())
+        .bind(secs)
+        .execute(&pool)
+        .await
+        .map_err(io::Error::other)?;
         Ok(())
     })
     .expect("set lapse");
@@ -306,7 +321,11 @@ async fn pg_a_lost_start_does_not_run_and_answers_as_the_claim_would() {
         set_lapse(&b1, 1, -1);
         let tb = won(c.webhook_claim(&id(1), &owner(0), ret(&b1)), "B re-claims the lapsed claim");
 
-        assert_eq!(a.webhook_start(&id(1), &ta), WebhookStart::InFlight, "B holds a pending claim: A must not run, the answer is 409");
+        assert_eq!(
+            a.webhook_start(&id(1), &ta),
+            WebhookStart::InFlight,
+            "B holds a pending claim: A must not run, the answer is 409"
+        );
         let (state, holder) = row(&b1, 1).unwrap();
         assert_eq!((state.as_str(), holder), ("pending", tb.as_bytes().to_vec()), "A's start changed nothing");
         assert_eq!(c.webhook_start(&id(1), &tb), WebhookStart::Run, "the current holder starts");
@@ -326,7 +345,11 @@ async fn pg_a_start_by_the_still_current_holder_runs_after_the_lease() {
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         set_lapse(&b, 1, -1);
         assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Run);
-        assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::InFlight, "the re-stamp renewed the lease");
+        assert_eq!(
+            g.webhook_claim(&id(1), &owner(0), ret(&b)),
+            WebhookClaim::InFlight,
+            "the re-stamp renewed the lease"
+        );
     })
     .await;
 }
@@ -342,7 +365,10 @@ async fn pg_a_lost_holders_accept_and_release_write_a_claim_lost_line() {
         let tb = won(c.webhook_claim(&id(1), &owner(0), ret(&b1)), "B re-claims");
 
         let layer = crate::telemetry::test_capture::CaptureLayer::new();
-        let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer.clone()));
+        let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::registry(),
+            layer.clone(),
+        ));
         assert!(!a.webhook_accept(&id(1), &ta), "the lost holder's accept updates no row");
         assert_eq!(audit_lines(&layer, "claim-lost").len(), 1, "an accept that updated no row is audited");
         assert!(!a.webhook_release(&id(1), &ta), "the lost holder's release updates no row");
@@ -365,7 +391,11 @@ async fn pg_a_github_row_is_retained_72_hours_from_the_database_now() {
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), Retention::For(72 * 3600)), "claim");
         assert!(g.webhook_accept(&id(1), &t));
-        let left = scalar_i64(&b, "SELECT retain_until - extract(epoch FROM now())::bigint FROM webhook_replay WHERE id = $1", Some(id(1).to_vec()));
+        let left = scalar_i64(
+            &b,
+            "SELECT retain_until - extract(epoch FROM now())::bigint FROM webhook_replay WHERE id = $1",
+            Some(id(1).to_vec()),
+        );
         assert!((72 * 3600 - 5..=72 * 3600 + 5).contains(&left), "retain_until is now() + 72 h in SQL, got {left}");
     })
     .await;
@@ -383,11 +413,13 @@ async fn pg_the_prune_removes_an_expired_row_whatever_the_leaders_cutoff() {
         }
         let pool = b.pool();
         b.block(async move {
-            sqlx::query("UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10 WHERE id = $1")
-                .bind(id(1).to_vec())
-                .execute(&pool)
-                .await
-                .map_err(io::Error::other)?;
+            sqlx::query(
+                "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10 WHERE id = $1",
+            )
+            .bind(id(1).to_vec())
+            .execute(&pool)
+            .await
+            .map_err(io::Error::other)?;
             Ok(())
         })
         .unwrap();
@@ -441,7 +473,10 @@ async fn pg_reset_keeps_the_guard() {
         g.idem_commit("ck", b"x".to_vec());
         g.reset();
         assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::Accepted);
-        assert!(matches!(g.idem_claim("ck"), crate::shared_state::IdemOutcome::Claimed), "the idempotency cache was cleared");
+        assert!(
+            matches!(g.idem_claim("ck"), crate::shared_state::IdemOutcome::Claimed),
+            "the idempotency cache was cleared"
+        );
     })
     .await;
 }
@@ -518,11 +553,17 @@ async fn pg_a_takeover_is_refused_at_a_full_cap() {
             let t = won(g.webhook_claim(&id(n), &owner(0), ret(&b)), "claim");
             assert!(g.webhook_accept(&id(n), &t));
         }
-        exec(&b, "INSERT INTO webhook_replay (id, owner, holder, state, retain_until, claimed_at, lapse_at) \
+        exec(
+            &b,
+            "INSERT INTO webhook_replay (id, owner, holder, state, retain_until, claimed_at, lapse_at) \
                   SELECT decode(repeat('03', 32), 'hex'), owner, holder, state, retain_until, claimed_at, lapse_at \
-                  FROM webhook_replay WHERE id = decode(repeat('01', 32), 'hex') LIMIT 1");
-        exec(&b, "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10 \
-                  WHERE id = decode(repeat('01', 32), 'hex')");
+                  FROM webhook_replay WHERE id = decode(repeat('01', 32), 'hex') LIMIT 1",
+        );
+        exec(
+            &b,
+            "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10 \
+                  WHERE id = decode(repeat('01', 32), 'hex')",
+        );
         let before = row(&b, 1);
         assert_eq!(
             g.webhook_claim(&id(1), &owner(0), ret(&b)),
@@ -542,7 +583,11 @@ async fn pg_a_database_error_fails_closed() {
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         exec(&b, "ALTER TABLE webhook_replay RENAME TO webhook_replay_away");
-        assert_eq!(g.webhook_claim(&id(2), &owner(0), ret(&b)), WebhookClaim::InFlight, "a claim that cannot be recorded is refused");
+        assert_eq!(
+            g.webhook_claim(&id(2), &owner(0), ret(&b)),
+            WebhookClaim::InFlight,
+            "a claim that cannot be recorded is refused"
+        );
         assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::InFlight, "a start that cannot be recorded does not run");
         exec(&b, "ALTER TABLE webhook_replay_away RENAME TO webhook_replay");
         assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Run, "the guard recovers with the table");

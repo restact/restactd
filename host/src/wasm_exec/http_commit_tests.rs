@@ -54,9 +54,11 @@ fn levels() -> [(&'static str, bool); 3] {
 pub(crate) fn rig_on(store: Arc<dyn crate::store::Store>, atomic: bool) -> Arc<WasmtimeExecutor> {
     let mut e = WasmtimeExecutor::new(store).expect("executor");
     e.set_atomic_invocation(atomic);
-    let (component, _census) = crate::compile_cache::load_component(None, &e.ctx.engine, &gated_probe_bytes()).expect("the probe is a component");
+    let (component, _census) = crate::compile_cache::load_component(None, &e.ctx.engine, &gated_probe_bytes())
+        .expect("the probe is a component");
     let ip = e.ctx.linker.instantiate_pre(&component).expect("the host defines every import the probe uses");
-    let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
+    let pre: VerbPre =
+        Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
     e.ctx.pre_cache.lock_safe().insert(SHA, pre, 0, &super::pre_cache::Key::Host);
     Arc::new(e)
 }
@@ -80,6 +82,7 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
         object,
         verb,
         DeployedVerb {
+            call_owners: Default::default(),
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,
@@ -98,7 +101,11 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
             .collect(),
             allowed_calls: calls.iter().map(|s| s.to_string()).collect(),
             // What a deploy records: every edge of an action caller whose target is not a deployed function is an action call.
-            action_calls: if kind == VerbKind::Action { calls.iter().map(|s| s.to_string()).collect() } else { Default::default() },
+            action_calls: if kind == VerbKind::Action {
+                calls.iter().map(|s| s.to_string()).collect()
+            } else {
+                Default::default()
+            },
             policy: Policy::owner_only("alice"),
             granted_compose: true,
             granted_data: true,
@@ -179,7 +186,8 @@ pub(crate) fn hook_guest(marker: &str) -> Vec<u8> {
 
 /// An `onChange` hook on `object` that records that it fired on `marker`.
 fn hook(e: &WasmtimeExecutor, object: &str, marker: &str) {
-    let (component, _census) = crate::compile_cache::load_component(None, &e.ctx.engine, &hook_guest(marker)).expect("hook compiles");
+    let (component, _census) =
+        crate::compile_cache::load_component(None, &e.ctx.engine, &hook_guest(marker)).expect("hook compiles");
     let ip = e.ctx.linker.instantiate_pre(&component).expect("the host defines the hook's import");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("world"));
     let sha = format!("http-commit-test:hook:{object}");
@@ -188,6 +196,7 @@ fn hook(e: &WasmtimeExecutor, object: &str, marker: &str) {
         object,
         "onChange",
         DeployedVerb {
+            call_owners: Default::default(),
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,
@@ -413,7 +422,9 @@ fn the_probe_has_the_ops_the_commit_cells_use() {
         remove("value"),
         body("done"),
     ];
-    let out = String::from_utf8(run_plain(&e, &w.route, &ops).unwrap_or_else(|er| panic!("a probe op is missing: {er:?}"))).unwrap();
+    let out =
+        String::from_utf8(run_plain(&e, &w.route, &ops).unwrap_or_else(|er| panic!("a probe op is missing: {er:?}")))
+            .unwrap();
     assert_eq!(out, "done", "no op failed: {out}");
     assert!(names(&e, &w.topic).contains(&"note".to_string()), "publish published");
     assert_eq!(value_of(&e, &w.foreign).as_deref(), Some("v3"), "set-at-if compared and wrote at the per-key level");
@@ -439,8 +450,14 @@ fn a_409_discards_the_writes_the_hooks_and_the_events_at_every_level() {
         let after = seen(&e, &w);
         assert_eq!(after.bound.as_deref(), Some("v0"), "[{level}] the bound write was discarded: {after:?}");
         assert_eq!(after.foreign.as_deref(), Some("v0"), "[{level}] the foreign write was discarded: {after:?}");
-        assert!(!after.bound_hook_fired && !after.foreign_hook_fired, "[{level}] no hook fired for a discarded write: {after:?}");
-        assert!(!after.topic_events.contains(&"note".to_string()), "[{level}] the buffered event was dropped: {after:?}");
+        assert!(
+            !after.bound_hook_fired && !after.foreign_hook_fired,
+            "[{level}] no hook fired for a discarded write: {after:?}"
+        );
+        assert!(
+            !after.topic_events.contains(&"note".to_string()),
+            "[{level}] the buffered event was dropped: {after:?}"
+        );
         assert_eq!(after, before, "[{level}] nothing observable changed: {after:?}");
     }
 }
@@ -459,8 +476,14 @@ fn a_201_persists_both_writes_fires_the_hooks_and_publishes_the_event_after_the_
         assert_eq!(s.bound.as_deref(), Some("v1"), "[{level}] {s:?}");
         assert_eq!(s.foreign.as_deref(), Some("v2"), "[{level}] {s:?}");
         assert!(s.bound_hook_fired && s.foreign_hook_fired, "[{level}] both hooks fired after the commit: {s:?}");
-        assert_eq!(s.topic_events.iter().filter(|n| *n == "note").count(), 1, "[{level}] the event was published once: {s:?}");
-        let seq_of = |topic: &str, name: &str| e.event_bus().subscribe(topic, 0).0.into_iter().filter(|ev| ev.name == name).map(|ev| ev.seq).max();
+        assert_eq!(
+            s.topic_events.iter().filter(|n| *n == "note").count(),
+            1,
+            "[{level}] the event was published once: {s:?}"
+        );
+        let seq_of = |topic: &str, name: &str| {
+            e.event_bus().subscribe(topic, 0).0.into_iter().filter(|ev| ev.name == name).map(|ev| ev.seq).max()
+        };
         let note = seq_of(&w.topic, "note").expect("the verb's event");
         let bound_change = seq_of(&w.bound, "onChange").expect("the bound write's lifecycle event");
         let foreign_change = seq_of(&w.foreign, "onChange").expect("the foreign write's lifecycle event");
@@ -483,7 +506,11 @@ fn the_commit_predicate_turns_on_a_status_of_400() {
             let o = ok(run_http(&e, &w.route, &writes(&w, Some(code))));
             assert_eq!(o.status, code, "[{level}]");
             let s = seen(&e, &w);
-            assert_eq!((s.bound.as_deref(), s.foreign.as_deref()), (Some("v0"), Some("v0")), "[{level}] {code} discards: {s:?}");
+            assert_eq!(
+                (s.bound.as_deref(), s.foreign.as_deref()),
+                (Some("v0"), Some("v0")),
+                "[{level}] {code} discards: {s:?}"
+            );
             assert!(!s.topic_events.contains(&"note".to_string()), "[{level}] {code} drops the event: {s:?}");
         }
         for code in [200u16, 201, 202] {
@@ -491,7 +518,11 @@ fn the_commit_predicate_turns_on_a_status_of_400() {
             let o = ok(run_http(&e, &w.route, &writes(&w, Some(code))));
             assert_eq!(o.status, code, "[{level}]");
             let s = seen(&e, &w);
-            assert_eq!((s.bound.as_deref(), s.foreign.as_deref()), (Some("v1"), Some("v2")), "[{level}] {code} commits: {s:?}");
+            assert_eq!(
+                (s.bound.as_deref(), s.foreign.as_deref()),
+                (Some("v1"), Some("v2")),
+                "[{level}] {code} commits: {s:?}"
+            );
             assert!(s.topic_events.contains(&"note".to_string()), "[{level}] {code} publishes the event: {s:?}");
         }
         // No status set at all is a 200.
@@ -507,7 +538,10 @@ fn the_commit_predicate_turns_on_a_status_of_400() {
 fn a_trap_or_an_error_return_discards_an_http_frames_writes_and_events_at_every_level() {
     for (level, atomic) in levels() {
         let e = rig(atomic);
-        for (what, tail) in [("trap", json!({"op": "trap"})), ("error", json!({"op": "fail", "code": "invalid-input", "message": "no"}))] {
+        for (what, tail) in [
+            ("trap", json!({"op": "trap"})),
+            ("error", json!({"op": "fail", "code": "invalid-input", "message": "no"})),
+        ] {
             let w = world(&e);
             let before = seen(&e, &w);
             let mut ops = writes(&w, Some(201));
@@ -527,11 +561,26 @@ fn an_event_is_checked_at_the_call_and_the_buffer_keeps_call_order() {
     for (level, atomic) in levels() {
         let e = rig(atomic);
         let w = world(&e);
-        let ops = vec![publish(&w.topic, "first"), publish(&w.topic, "gap"), publish(&w.topic, "second"), status(201), body("ok")];
+        let ops = vec![
+            publish(&w.topic, "first"),
+            publish(&w.topic, "gap"),
+            publish(&w.topic, "second"),
+            status(201),
+            body("ok"),
+        ];
         let o = ok(run_http(&e, &w.route, &ops));
-        assert!(text(&o).contains("ERR:forbidden"), "[{level}] the reserved name was refused at the call: {}", text(&o));
-        let got: Vec<String> = names(&e, &w.topic).into_iter().filter(|n| n == "first" || n == "second" || n == "gap").collect();
-        assert_eq!(got, ["first", "second"], "[{level}] the refused event never reached the bus; the others kept their order");
+        assert!(
+            text(&o).contains("ERR:forbidden"),
+            "[{level}] the reserved name was refused at the call: {}",
+            text(&o)
+        );
+        let got: Vec<String> =
+            names(&e, &w.topic).into_iter().filter(|n| n == "first" || n == "second" || n == "gap").collect();
+        assert_eq!(
+            got,
+            ["first", "second"],
+            "[{level}] the refused event never reached the bus; the others kept their order"
+        );
     }
 }
 
@@ -553,14 +602,25 @@ fn a_foreign_write_of_an_http_frame_is_not_visible_to_a_concurrent_reader_before
         let (e_reader, w_reader) = (e.clone(), &w);
         let mid = parked_read(&e, &g, move |e| run_http(e, &route, &ops), || seen(&e_reader, w_reader));
         let (mid, out) = mid;
-        assert_eq!(mid.foreign.as_deref(), Some("v0"), "[{level}] the foreign write is not visible before the frame returns: {mid:?}");
+        assert_eq!(
+            mid.foreign.as_deref(),
+            Some("v0"),
+            "[{level}] the foreign write is not visible before the frame returns: {mid:?}"
+        );
         assert_eq!(mid.bound.as_deref(), Some("v0"), "[{level}] nor the bound one: {mid:?}");
         assert!(!mid.topic_events.contains(&"note".to_string()), "[{level}] nor the event: {mid:?}");
         assert!(!mid.foreign_hook_fired && !mid.bound_hook_fired, "[{level}] nor a hook: {mid:?}");
         assert_eq!(ok(out).status, 201, "[{level}]");
         let end = seen(&e, &w);
-        assert_eq!((end.bound.as_deref(), end.foreign.as_deref()), (Some("v1"), Some("v2")), "[{level}] after it returns, both are: {end:?}");
-        assert!(end.topic_events.contains(&"note".to_string()) && end.foreign_hook_fired, "[{level}] and so are the event and the hook: {end:?}");
+        assert_eq!(
+            (end.bound.as_deref(), end.foreign.as_deref()),
+            (Some("v1"), Some("v2")),
+            "[{level}] after it returns, both are: {end:?}"
+        );
+        assert!(
+            end.topic_events.contains(&"note".to_string()) && end.foreign_hook_fired,
+            "[{level}] and so are the event and the hook: {end:?}"
+        );
     }
 }
 
@@ -597,9 +657,16 @@ fn a_plain_verb_keeps_its_levels_commit_behaviour() {
             assert_eq!(mid.foreign.as_deref(), Some("v0"), "[{level}] buffered until the return: {mid:?}");
         } else {
             assert_eq!(mid.foreign.as_deref(), Some("v2"), "[{level}] committed at the call: {mid:?}");
-            assert_eq!(mid.foreign_events.iter().filter(|n| *n == "onChange").count(), 1, "[{level}] and its lifecycle event is out: {mid:?}");
+            assert_eq!(
+                mid.foreign_events.iter().filter(|n| *n == "onChange").count(),
+                1,
+                "[{level}] and its lifecycle event is out: {mid:?}"
+            );
         }
-        assert!(mid.topic_events.contains(&"note".to_string()), "[{level}] a plain verb's event is published at the call: {mid:?}");
+        assert!(
+            mid.topic_events.contains(&"note".to_string()),
+            "[{level}] a plain verb's event is published at the call: {mid:?}"
+        );
         assert_eq!(mid.bound.as_deref(), Some("v0"), "[{level}] the bound write waits for the return: {mid:?}");
         let end = seen(&e, &w);
         assert_eq!((end.bound.as_deref(), end.foreign.as_deref()), (Some("v1"), Some("v2")), "[{level}] {end:?}");
@@ -611,7 +678,12 @@ fn a_plain_verb_keeps_its_levels_commit_behaviour() {
         ops.push(json!({"op": "trap"}));
         assert!(run_plain(&e, &w.route, &ops).is_err(), "[{level}] the trap surfaces");
         let after = seen(&e, &w);
-        assert_eq!(after.foreign.as_deref(), Some(if atomic { "v0" } else { "v2" }), "[{level}] a trap leaves the foreign write {}: {after:?}", if atomic { "discarded" } else { "committed" });
+        assert_eq!(
+            after.foreign.as_deref(),
+            Some(if atomic { "v0" } else { "v2" }),
+            "[{level}] a trap leaves the foreign write {}: {after:?}",
+            if atomic { "discarded" } else { "committed" }
+        );
         assert_eq!(after.bound.as_deref(), Some("v0"), "[{level}] and never the bound one: {after:?}");
     }
 }
@@ -651,7 +723,9 @@ fn an_http_frame_may_not_compose_an_action_and_a_plain_action_may() {
         assert_eq!(act.load(Ordering::SeqCst), 0, "[{level}] the action did not run: {t}");
         assert!(t.contains("ERR:forbidden-side-effect:"), "[{level}] refused as a call to an action: {t}");
         assert!(
-            t.contains("an HTTP verb may call only functions in this version") && t.contains("cm/act:go") && t.contains("is an action"),
+            t.contains("an HTTP verb may call only functions in this version")
+                && t.contains("cm/act:go")
+                && t.contains("is an action"),
             "[{level}] the detail is D7's and names the callee: {t}"
         );
         assert!(t.ends_with("ran"), "[{level}] control: the function ran: {t}");
@@ -659,7 +733,11 @@ fn an_http_frame_may_not_compose_an_action_and_a_plain_action_may() {
 
         let plain = world_with(&e, false, &["cm/act:go"]);
         let out = String::from_utf8(run_plain(&e, &plain.route, &[compose("cm/act:go", "")]).unwrap()).unwrap();
-        assert_eq!((out.as_str(), act.load(Ordering::SeqCst)), ("ran", 1), "[{level}] control: a plain action may call the action");
+        assert_eq!(
+            (out.as_str(), act.load(Ordering::SeqCst)),
+            ("ran", 1),
+            "[{level}] control: a plain action may call the action"
+        );
     }
 }
 
@@ -674,20 +752,33 @@ fn an_http_frame_may_not_compose_through_a_star_pattern() {
         let w = world_with(&e, true, &["*:peek"]);
         let o = ok(run_http(&e, &w.route, &[compose("st/fun:peek", ""), body("|")]));
         let t = text(&o);
-        assert!(t.contains("ERR:forbidden-side-effect:"), "[{level}] the pattern edge is refused as a side effect: {t}");
         assert!(
-            t.contains("an HTTP verb may call only functions in this version") && t.contains("st/fun:peek") && t.contains("'*:' pattern"),
+            t.contains("ERR:forbidden-side-effect:"),
+            "[{level}] the pattern edge is refused as a side effect: {t}"
+        );
+        assert!(
+            t.contains("an HTTP verb may call only functions in this version")
+                && t.contains("st/fun:peek")
+                && t.contains("'*:' pattern"),
             "[{level}] the detail is D7's and names the callee and the pattern: {t}"
         );
         assert_eq!(fun.load(Ordering::SeqCst), 0, "[{level}] the callee did not run");
 
         let exact = world_with(&e, true, &["st/fun:peek"]);
         let o = ok(run_http(&e, &exact.route, &[compose("st/fun:peek", "")]));
-        assert_eq!((text(&o).as_str(), fun.load(Ordering::SeqCst)), ("ran", 1), "[{level}] control: an exact edge to a function is admitted");
+        assert_eq!(
+            (text(&o).as_str(), fun.load(Ordering::SeqCst)),
+            ("ran", 1),
+            "[{level}] control: an exact edge to a function is admitted"
+        );
 
         let plain = world_with(&e, false, &["*:peek"]);
         let out = String::from_utf8(run_plain(&e, &plain.route, &[compose("st/fun:peek", "")]).unwrap()).unwrap();
-        assert_eq!((out.as_str(), fun.load(Ordering::SeqCst)), ("ran", 2), "[{level}] control: a plain verb may use the pattern");
+        assert_eq!(
+            (out.as_str(), fun.load(Ordering::SeqCst)),
+            ("ran", 2),
+            "[{level}] control: a plain verb may use the pattern"
+        );
     }
 }
 
@@ -706,18 +797,67 @@ fn an_http_action_below_a_plain_action_may_not_compose_an_action_or_a_star_edge(
         let w = world_with(&e, false, &["rv/h:run"]);
         let run = |inner: Value| {
             let ops = [compose("rv/h:run", &json!([inner]).to_string())];
-            String::from_utf8(run_plain(&e, &w.route, &ops).unwrap_or_else(|er| panic!("[{level}] the plain action composes the HTTP action: {er:?}"))).unwrap()
+            String::from_utf8(
+                run_plain(&e, &w.route, &ops)
+                    .unwrap_or_else(|er| panic!("[{level}] the plain action composes the HTTP action: {er:?}")),
+            )
+            .unwrap()
         };
         let t = run(compose("rv/act:go", ""));
         assert!(t.contains("ERR:forbidden-side-effect:"), "[{level}] the action is refused: {t}");
         assert!(
-            t.contains("an HTTP verb may call only functions in this version") && t.contains("rv/act:go") && t.contains("is an action"),
+            t.contains("an HTTP verb may call only functions in this version")
+                && t.contains("rv/act:go")
+                && t.contains("is an action"),
             "[{level}] the detail is D7's: {t}"
         );
         assert_eq!(act.load(Ordering::SeqCst), 0, "[{level}] the action did not run");
         let t = run(compose("rv/fun:peek", ""));
-        assert!(t.contains("ERR:forbidden-side-effect:") && t.contains("'*:' pattern"), "[{level}] the pattern edge is refused: {t}");
+        assert!(
+            t.contains("ERR:forbidden-side-effect:") && t.contains("'*:' pattern"),
+            "[{level}] the pattern edge is refused: {t}"
+        );
         assert_eq!(fun.load(Ordering::SeqCst), 0, "[{level}] the function did not run");
+    }
+}
+
+/// A `*:` pattern on a function record records no exact edge, so only the purity rule refuses the action (ADR-0043).
+/// Kills: a function frame that composes an action whenever the edge check does not catch it.
+#[test]
+fn a_function_frame_reaching_an_action_through_a_pattern_is_refused_by_the_purity_rule() {
+    for (level, atomic) in levels() {
+        let e = rig(atomic);
+        let act = counting(&e, "fp/act:go", VerbKind::Action);
+        let fun = counting(&e, "fp/fun:go", VerbKind::Function);
+        seed(&e, "fp/f", None);
+        seed(&e, "fp/a", None);
+        put(&e, "fp/f", "run", VerbKind::Function, None, &["*:go"]);
+        put(&e, "fp/a", "run", VerbKind::Action, None, &["*:go"]);
+        let w = world_with(&e, false, &["fp/f:run", "fp/a:run"]);
+        let run = |caller: &str, inner: Value| {
+            let ops = [compose(caller, &json!([inner]).to_string())];
+            String::from_utf8(
+                run_plain(&e, &w.route, &ops)
+                    .unwrap_or_else(|er| panic!("[{level}] the root composes {caller}: {er:?}")),
+            )
+            .unwrap()
+        };
+        let t = run("fp/f:run", compose("fp/act:go", ""));
+        assert!(t.contains("ERR:forbidden-side-effect:"), "[{level}] the action is refused: {t}");
+        assert!(
+            t.contains("a function may not invoke the action 'fp/act:go'"),
+            "[{level}] with the purity rule's detail: {t}"
+        );
+        assert_eq!(act.load(Ordering::SeqCst), 0, "[{level}] the action did not run");
+        let t = run("fp/f:run", compose("fp/fun:go", ""));
+        assert!(
+            t.ends_with("ran") && !t.contains("ERR:"),
+            "[{level}] control: the function runs through the pattern: {t}"
+        );
+        assert_eq!(fun.load(Ordering::SeqCst), 1, "[{level}] control");
+        let t = run("fp/a:run", compose("fp/act:go", ""));
+        assert!(t.ends_with("ran") && !t.contains("ERR:"), "[{level}] control: an action frame runs the action: {t}");
+        assert_eq!(act.load(Ordering::SeqCst), 1, "[{level}] control");
     }
 }
 
@@ -745,14 +885,25 @@ fn the_http_compose_refusal_is_decided_on_the_resolved_record() {
             &p,
             &None,
             &None,
-            CallerCtx { caps: CapSet::all(), kind: Some(VerbKind::Action), edge: None, under_http, owner_chain: false, lent: false, hook_root: false },
+            CallerCtx {
+                caps: CapSet::all(),
+                kind: Some(VerbKind::Action),
+                edge: None,
+                under_http,
+                owner_chain: false,
+                lent: false,
+                hook_root: false,
+                pinned_owner: None,
+            },
             resolved,
             None,
         )
     };
     match call(true) {
         Err(InvokeError::FunctionSideEffect(d)) => assert!(
-            d.contains("an HTTP verb may call only functions in this version") && d.contains("rv/act:go") && d.contains("is an action"),
+            d.contains("an HTTP verb may call only functions in this version")
+                && d.contains("rv/act:go")
+                && d.contains("is an action"),
             "D7's detail: {d}"
         ),
         other => panic!("an action beneath an HTTP frame must be refused: {other:?}"),
@@ -817,8 +968,14 @@ fn set_at_if_in_an_http_frame_is_refused_without_a_compare_or_a_write() {
         let parts: Vec<&str> = t.split('|').collect();
         assert_eq!(parts.len(), 3, "[{level}] {t}");
         for p in &parts {
-            assert!(p.starts_with("ERR:unsupported-consistency:"), "[{level}] every attempt is refused as unsupported: {t}");
-            assert!(p.contains("HTTP verb") && p.contains("set-at-if"), "[{level}] the detail names the HTTP frame: {p}");
+            assert!(
+                p.starts_with("ERR:unsupported-consistency:"),
+                "[{level}] every attempt is refused as unsupported: {t}"
+            );
+            assert!(
+                p.contains("HTTP verb") && p.contains("set-at-if"),
+                "[{level}] the detail names the HTTP frame: {p}"
+            );
         }
         assert!(!t.contains("precondition-failed"), "[{level}] never compared: {t}");
         assert_eq!(value_of(&e, &w.foreign).as_deref(), Some("v0"), "[{level}] the foreign object was not written");
@@ -828,8 +985,19 @@ fn set_at_if_in_an_http_frame_is_refused_without_a_compare_or_a_write() {
     for (level, atomic) in levels().into_iter().filter(|l| !l.1) {
         let e = rig(atomic);
         let w = world_with(&e, false, &[]);
-        let out = String::from_utf8(run_plain(&e, &w.route, &[set_at_if(&w.foreign, "v3", Some("nope")), body("|"), set_at_if(&w.foreign, "v3", Some("v0"))]).unwrap()).unwrap();
-        assert!(out.starts_with("ERR:precondition-failed:"), "[{level}] control: a mismatch is a failed precondition: {out}");
+        let out = String::from_utf8(
+            run_plain(
+                &e,
+                &w.route,
+                &[set_at_if(&w.foreign, "v3", Some("nope")), body("|"), set_at_if(&w.foreign, "v3", Some("v0"))],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            out.starts_with("ERR:precondition-failed:"),
+            "[{level}] control: a mismatch is a failed precondition: {out}"
+        );
         assert_eq!(value_of(&e, &w.foreign).as_deref(), Some("v3"), "[{level}] control: a match writes");
     }
 }
@@ -849,7 +1017,10 @@ fn set_at_if_from_a_function_an_http_verb_composes_writes_nothing() {
         let child_ops = serde_json::to_string(&[set_at_if(&w.foreign, "v9", Some("v0"))]).unwrap();
         let o = ok(run_http(&e, &w.route, &[compose("ch/child:get", &child_ops)]));
         let t = text(&o);
-        assert!(t.starts_with("ERR:forbidden-side-effect:"), "[{level}] refused as a function's write, never compared: {t}");
+        assert!(
+            t.starts_with("ERR:forbidden-side-effect:"),
+            "[{level}] refused as a function's write, never compared: {t}"
+        );
         assert!(!t.contains("precondition-failed"), "[{level}] {t}");
         assert_eq!(value_of(&e, &w.foreign).as_deref(), Some("v0"), "[{level}] nothing was written");
     }
@@ -865,7 +1036,13 @@ fn remove_and_remove_at_are_discarded_on_a_4xx_and_applied_on_a_2xx() {
         let e = rig(atomic);
         for (code, removed) in [(409u16, false), (201, true)] {
             let w = world(&e);
-            let ops = vec![remove("value"), remove_at(&w.foreign, "value"), publish(&w.topic, "note"), status(code), body("done")];
+            let ops = vec![
+                remove("value"),
+                remove_at(&w.foreign, "value"),
+                publish(&w.topic, "note"),
+                status(code),
+                body("done"),
+            ];
             let o = ok(run_http(&e, &w.route, &ops));
             assert_eq!(o.status, code, "[{level}]");
             assert!(!text(&o).contains("ERR:") && text(&o) == "done", "[{level}] neither call failed: {}", text(&o));
@@ -929,7 +1106,13 @@ fn floor_run(e: &Arc<WasmtimeExecutor>, change: fn(&WasmtimeExecutor, &str), cod
     let bus = e.event_bus();
     let (_, mut rx_topic) = bus.subscribe(&w.topic, 0);
     let (_, mut rx_other) = bus.subscribe(&other, 0);
-    let ops = vec![publish(&w.topic, "note"), publish(&other, "note"), compose("gate/x:wait", ""), status(code), body("done")];
+    let ops = vec![
+        publish(&w.topic, "note"),
+        publish(&other, "note"),
+        compose("gate/x:wait", ""),
+        status(code),
+        body("done"),
+    ];
     let route = w.route.clone();
     let topic = w.topic.clone();
     let e2 = e.clone();
@@ -958,10 +1141,28 @@ fn an_event_buffered_before_a_policy_or_owner_change_is_dropped_with_a_gap() {
         let e = rig(atomic);
         for (what, change) in [("$policy", policy_change as fn(&WasmtimeExecutor, &str)), ("$owner", owner_change)] {
             let r = floor_run(&e, change, 201);
-            assert_eq!(r.topic_live, [(0, "gap".to_string())], "[{level}] {what}: the subscriber gets one seq-0 gap and no event: {:?}", r.topic_live);
-            assert!(r.topic_retained.is_empty(), "[{level}] {what}: nothing is retained, the gap included: {:?}", r.topic_retained);
-            assert_eq!(r.other_retained, ["note"], "[{level}] {what}: control: the topic no change touched keeps its event");
-            assert_eq!(r.other_live.iter().map(|f| f.1.as_str()).collect::<Vec<_>>(), ["note"], "[{level}] {what}: and its subscriber gets no gap: {:?}", r.other_live);
+            assert_eq!(
+                r.topic_live,
+                [(0, "gap".to_string())],
+                "[{level}] {what}: the subscriber gets one seq-0 gap and no event: {:?}",
+                r.topic_live
+            );
+            assert!(
+                r.topic_retained.is_empty(),
+                "[{level}] {what}: nothing is retained, the gap included: {:?}",
+                r.topic_retained
+            );
+            assert_eq!(
+                r.other_retained,
+                ["note"],
+                "[{level}] {what}: control: the topic no change touched keeps its event"
+            );
+            assert_eq!(
+                r.other_live.iter().map(|f| f.1.as_str()).collect::<Vec<_>>(),
+                ["note"],
+                "[{level}] {what}: and its subscriber gets no gap: {:?}",
+                r.other_live
+            );
         }
     }
 }
@@ -1031,9 +1232,14 @@ fn a_frame_that_cannot_reserve_its_mark_withholds_marked_topics_and_keeps_unmark
         t.log.lock().unwrap().clear();
         let ops = vec![publish(&w.topic, "note"), publish(&plain, "note"), status(201), body("done")];
         assert_eq!(ok(run_http(&e, &w.route, &ops)).status, 201);
-        let notes: Vec<String> = t.log.lock().unwrap().iter().filter(|(_, n)| n == "note").map(|(topic, _)| topic.clone()).collect();
+        let notes: Vec<String> =
+            t.log.lock().unwrap().iter().filter(|(_, n)| n == "note").map(|(topic, _)| topic.clone()).collect();
         assert!(notes.contains(&plain), "reserve={reserve:?}: an unmarked topic's event goes out: {notes:?}");
-        assert_eq!(notes.contains(&w.topic), marked_delivered, "reserve={reserve:?}: the marked topic's event: {notes:?}");
+        assert_eq!(
+            notes.contains(&w.topic),
+            marked_delivered,
+            "reserve={reserve:?}: the marked topic's event: {notes:?}"
+        );
     }
 }
 

@@ -28,11 +28,7 @@ pub struct CliError {
 /// The one-line error for a problem answer. The title is one line; the detail may span lines but
 /// is cleaned of bidi and format characters, as every server-supplied string is.
 pub fn problem_message(problem: &Problem) -> String {
-    let head = problem
-        .restact_code
-        .as_deref()
-        .or(problem.title.as_deref())
-        .unwrap_or("unknown");
+    let head = problem.restact_code.as_deref().or(problem.title.as_deref()).unwrap_or("unknown");
     format!(
         "{} (HTTP {}): {}",
         sanitize_line(head),
@@ -43,14 +39,7 @@ pub fn problem_message(problem: &Problem) -> String {
 
 impl CliError {
     pub fn new(exit: u8, message: impl Into<String>) -> CliError {
-        CliError {
-            exit,
-            status: None,
-            problem: None,
-            message: message.into(),
-            reported: false,
-            answer: None,
-        }
+        CliError { exit, status: None, problem: None, message: message.into(), reported: false, answer: None }
     }
 
     pub fn usage(message: impl Into<String>) -> CliError {
@@ -78,9 +67,7 @@ impl CliError {
 
 /// The failure for a 3xx answer the command does not follow.
 pub fn redirect_error(status: u16, location: Option<&str>) -> CliError {
-    let to = location
-        .map(|l| format!(" to {}", sanitize_line(l)))
-        .unwrap_or_default();
+    let to = location.map(|l| format!(" to {}", sanitize_line(l))).unwrap_or_default();
     let mut e = CliError::new(
         exit::for_http_status(status),
         format!("the server answered {status} and redirects{to}; restact does not follow redirects"),
@@ -177,10 +164,7 @@ impl Client {
     }
 
     /// Send the grant's exchanged token instead of a stored one.
-    pub fn with_grant(
-        mut self,
-        grant: restact::grant::GrantSession<restact::grant::PlatformStore>,
-    ) -> Client {
+    pub fn with_grant(mut self, grant: restact::grant::GrantSession<restact::grant::PlatformStore>) -> Client {
         self.grant = Some(grant);
         self
     }
@@ -197,12 +181,7 @@ impl Client {
     /// A new token after a 401. The caller retries once and a second 401 is final.
     async fn renewed_bearer(&self, e: &CliError) -> Option<Result<String, CliError>> {
         let g = self.grant.as_ref().filter(|_| e.status == Some(401))?;
-        Some(
-            g.refresh()
-                .await
-                .map(|t| t.value.expose().to_string())
-                .map_err(CliError::from),
-        )
+        Some(g.refresh().await.map(|t| t.value.expose().to_string()).map_err(CliError::from))
     }
 
     pub fn base(&self) -> &str {
@@ -227,19 +206,13 @@ impl Client {
         }
     }
 
-    async fn send(
-        &self,
-        method: &str,
-        path: &str,
-        opts: &Opts,
-        bearer: Option<&str>,
-    ) -> Result<Reply, CliError> {
+    async fn send(&self, method: &str, path: &str, opts: &Opts, bearer: Option<&str>) -> Result<Reply, CliError> {
         let url = format!("{}{path}", self.base);
         if self.verbose {
             eprintln!("> {method} {}", restact::output::sanitize(&url));
         }
-        let method = reqwest::Method::from_bytes(method.as_bytes())
-            .map_err(|_| CliError::usage("invalid HTTP method"))?;
+        let method =
+            reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| CliError::usage("invalid HTTP method"))?;
         let redirect_ok = opts.redirect_ok;
         let mut req = self.http.request(method, &url);
         for (k, v) in &opts.headers {
@@ -266,12 +239,8 @@ impl Client {
         if self.verbose {
             eprintln!("> OPTIONS {}", restact::output::sanitize(&url));
         }
-        let resp = self
-            .http
-            .request(reqwest::Method::OPTIONS, &url)
-            .send()
-            .await
-            .map_err(|e| self.transport_error(&e))?;
+        let resp =
+            self.http.request(reqwest::Method::OPTIONS, &url).send().await.map_err(|e| self.transport_error(&e))?;
         if self.verbose {
             eprintln!("< {}", resp.status().as_u16());
         }
@@ -297,15 +266,9 @@ impl Client {
         what: &str,
     ) -> Result<reqwest::Response, CliError> {
         let bearer = self.current_bearer().await?;
-        match self
-            .open_stream_with(path, headers, idle, &accept, what, bearer.as_deref())
-            .await
-        {
+        match self.open_stream_with(path, headers, idle, &accept, what, bearer.as_deref()).await {
             Err(e) => match self.renewed_bearer(&e).await {
-                Some(fresh) => {
-                    self.open_stream_with(path, headers, idle, &accept, what, Some(&fresh?))
-                        .await
-                }
+                Some(fresh) => self.open_stream_with(path, headers, idle, &accept, what, Some(&fresh?)).await,
                 None => Err(e),
             },
             ok => ok,
@@ -334,12 +297,7 @@ impl Client {
         }
         let resp = match tokio::time::timeout(idle, req.send()).await {
             Ok(r) => r.map_err(|e| self.transport_error(&e))?,
-            Err(_) => {
-                return Err(CliError::transport(format!(
-                    "cannot reach {}: the request timed out",
-                    self.base
-                )))
-            }
+            Err(_) => return Err(CliError::transport(format!("cannot reach {}: the request timed out", self.base))),
         };
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
@@ -359,11 +317,7 @@ impl Client {
                 exit::FAILED,
                 format!(
                     "the server answered {status} with {}, not {what}",
-                    if ct.is_empty() {
-                        "no Content-Type".to_string()
-                    } else {
-                        sanitize_line(&ct)
-                    }
+                    if ct.is_empty() { "no Content-Type".to_string() } else { sanitize_line(&ct) }
                 ),
             );
             e.status = Some(status);
@@ -373,10 +327,7 @@ impl Client {
         match tokio::time::timeout(idle, self.finish(resp, false)).await {
             Ok(Err(e)) => Err(e),
             Ok(Ok(_)) => Err(CliError::new(exit::FAILED, "unexpected answer")),
-            Err(_) => Err(CliError::transport(format!(
-                "cannot reach {}: the request timed out",
-                self.base
-            ))),
+            Err(_) => Err(CliError::transport(format!("cannot reach {}: the request timed out", self.base))),
         }
     }
 
@@ -386,31 +337,15 @@ impl Client {
         if self.verbose {
             eprintln!("< {status}");
         }
-        let location = resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let etag = resp
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        let location =
+            resp.headers().get(reqwest::header::LOCATION).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+        let content_type =
+            resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
         let warnings = restact::warning::parse_restact_warnings(
-            resp.headers()
-                .get_all("restact-warning")
-                .iter()
-                .filter_map(|v| v.to_str().ok()),
+            resp.headers().get_all("restact-warning").iter().filter_map(|v| v.to_str().ok()),
         );
-        let write_scope = resp
-            .headers()
-            .get("restact-write-scope")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        let write_scope = resp.headers().get("restact-write-scope").and_then(|v| v.to_str().ok()).map(str::to_string);
         if resp.content_length().is_some_and(|n| n > self.max_bytes) {
             return Err(self.too_large());
         }
@@ -423,15 +358,7 @@ impl Client {
         }
         let located = redirect_ok && matches!(status, 302 | 303) && location.is_some();
         if (200..300).contains(&status) || located {
-            return Ok(Reply {
-                status,
-                content_type,
-                etag,
-                location,
-                warnings,
-                write_scope,
-                body,
-            });
+            return Ok(Reply { status, content_type, etag, location, warnings, write_scope, body });
         }
         if (300..400).contains(&status) {
             return Err(redirect_error(status, location.as_deref()));
@@ -446,10 +373,7 @@ impl Client {
     }
 
     fn too_large(&self) -> CliError {
-        CliError::transport(format!(
-            "the response is larger than --max-bytes ({} bytes)",
-            self.max_bytes
-        ))
+        CliError::transport(format!("the response is larger than --max-bytes ({} bytes)", self.max_bytes))
     }
 
     fn transport_error(&self, e: &reqwest::Error) -> CliError {

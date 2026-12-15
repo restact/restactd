@@ -21,8 +21,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, SubjectForm, VerbKind};
 use sha2::Sha256;
 
-use crate::shared_compile_cache;
 use crate::bound_port;
+use crate::shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 const SECRET: &str = "real-accessors-secret-0123456789abcdef";
@@ -123,7 +123,10 @@ fn drain(mut s: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>
 fn req(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
     for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -160,7 +163,10 @@ fn spawn_child() -> (std::process::Child, Log, Log, u16, Vec<std::thread::JoinHa
 }
 
 fn hdr(t: &str) -> Vec<(String, String)> {
-    vec![("Authorization".to_string(), format!("Bearer {t}")), ("Content-Type".to_string(), "application/json".to_string())]
+    vec![
+        ("Authorization".to_string(), format!("Bearer {t}")),
+        ("Content-Type".to_string(), "application/json".to_string()),
+    ]
 }
 
 fn call(port: u16, m: &str, path: &str, t: Option<&str>, body: &str) -> (u16, String) {
@@ -224,14 +230,28 @@ fn set_subject_names_the_caller_for_a_prop_matcher() {
     let (alice, bob, carol) = (format!("alice{u}"), format!("bob{u}"), format!("carol{u}"));
     let (at, bt, ct) = (mint(&alice), mint_consenting(&bob), mint(&carol));
     let obj = "/v1/natset/x";
-    let (s, b) = call(port, "PUT", obj, Some(&at), r#"{"seed":"1","$policy":{"read":["owner","prop:owner_ref"],"write":["public"],"delete":["owner"]}}"#);
+    let (s, b) = call(
+        port,
+        "PUT",
+        obj,
+        Some(&at),
+        r#"{"seed":"1","$policy":{"read":["owner","prop:owner_ref"],"write":["public"],"delete":["owner"]}}"#,
+    );
     assert!(s == 200 || s == 201 || s == 204, "create: {s} {b}");
     // Control: bob is not admitted before the property names him.
     assert_ne!(call(port, "GET", obj, Some(&bt), "").0, 200, "control: bob does not read before owner_ref names him");
     let (s, b) = call(port, "POST", "/v1/natset/x:name", Some(&bt), "{}");
     assert_eq!(s, 200, "bob runs natset/x:name: {b}");
-    assert_eq!(call(port, "GET", obj, Some(&bt), "").0, 200, "prop:owner_ref now admits bob (the real subject is stored)");
-    assert_ne!(call(port, "GET", obj, Some(&ct), "").0, 200, "control: carol, whom owner_ref does not name, stays refused");
+    assert_eq!(
+        call(port, "GET", obj, Some(&bt), "").0,
+        200,
+        "prop:owner_ref now admits bob (the real subject is stored)"
+    );
+    assert_ne!(
+        call(port, "GET", obj, Some(&ct), "").0,
+        200,
+        "control: carol, whom owner_ref does not name, stays refused"
+    );
     // Anonymous has no subject to name: refused as `set` of that value would be (ADR-0173 D7).
     let (s, b) = call(port, "POST", "/v1/natset/x:name", None, "{}");
     assert_eq!(s, 403, "anonymous set_subject is forbidden: {b}");
@@ -259,7 +279,11 @@ fn set_subject_without_the_consent_scope_is_refused_and_stores_nothing() {
         let (s, b) = call(port, "POST", verb, Some(&ct), "{}");
         assert_eq!(s, 403, "{verb} without identity:disclose must be refused: {b}");
         assert!(b.contains("identity:disclose"), "the refusal names the consent scope: {b}");
-        assert_ne!(call(port, "GET", path, Some(&ct), "").0, 200, "nothing stored: carol is still not admitted on {path}");
+        assert_ne!(
+            call(port, "GET", path, Some(&ct), "").0,
+            200,
+            "nothing stored: carol is still not admitted on {path}"
+        );
         let (s, b) = call(port, "GET", path, Some(&at), "");
         assert_eq!(s, 200, "owner reads {path}: {b}");
         assert!(!b.contains("owner_ref"), "no owner_ref was written on {path}: {b}");
@@ -274,9 +298,7 @@ fn set_subject_without_the_consent_scope_is_refused_and_stores_nothing() {
 
 #[test]
 fn native_identity_real_accessors_batch_01() {
-    batch!(
-        the_real_accessors_answer_the_real_identity_and_the_defaults_do_not,
-    );
+    batch!(the_real_accessors_answer_the_real_identity_and_the_defaults_do_not,);
 }
 
 #[test]

@@ -12,9 +12,7 @@
 
 use crate::canonical_json::{canonical_json, normalize_value};
 use crate::page_token::{PageTokenKey, QueryIdentity, TokenPlane};
-use crate::store::{
-    object_policy_from_attrs, Cursor, FsStore, MemStore, Query, Store,
-};
+use crate::store::{object_policy_from_attrs, Cursor, FsStore, MemStore, Query, Store};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -114,7 +112,9 @@ fn jcs_sorts_keys_by_utf16_code_units() {
 }
 
 fn jcs_nested_sort_and_no_whitespace() {
-    let v: Value = serde_json::from_str(r#" { "b" : [ 3 , { "z":1, "a" : [ ] } ] , "a" : { "y" : null , "x" : true } } "#).unwrap();
+    let v: Value =
+        serde_json::from_str(r#" { "b" : [ 3 , { "z":1, "a" : [ ] } ] , "a" : { "y" : null , "x" : true } } "#)
+            .unwrap();
     assert_eq!(cj(&v), r#"{"a":{"x":true,"y":null},"b":[3,{"a":[],"z":1}]}"#);
 }
 
@@ -206,10 +206,7 @@ fn canonical_bytes_distinguish_a_typed_value_from_its_string_and_follow_jcs_key_
     assert_ne!(crate::canonical_json::canonical_json_map(&a), crate::canonical_json::canonical_json_map(&b));
     // D2: the one documented exception. UTF-16 order puts U+10000 before U+E000.
     let c: Attrs = BTreeMap::from([("\u{e000}".to_string(), json!("b")), ("\u{10000}".to_string(), json!("a"))]);
-    assert_eq!(
-        crate::canonical_json::canonical_json_map(&c),
-        "{\"\u{10000}\":\"a\",\"\u{e000}\":\"b\"}".as_bytes()
-    );
+    assert_eq!(crate::canonical_json::canonical_json_map(&c), "{\"\u{10000}\":\"a\",\"\u{e000}\":\"b\"}".as_bytes());
 }
 
 // ---- 3-5. stores: Mem, Fs (and PostgreSQL, gated) ------------------------------------------
@@ -229,13 +226,21 @@ fn check_round_trip(s: &dyn Store, p: &str) {
     ]);
     s.put_attrs(p, &m).unwrap();
     assert_eq!(s.get_attrs(p).unwrap(), m, "typed values round trip");
-    let strings: Attrs = typed(&BTreeMap::from([("$owner".to_string(), "alice".to_string()), ("k".to_string(), "v".to_string())]));
+    let strings: Attrs =
+        typed(&BTreeMap::from([("$owner".to_string(), "alice".to_string()), ("k".to_string(), "v".to_string())]));
     s.put_attrs(&format!("{p}/legacy"), &strings).unwrap();
     assert_eq!(s.get_attrs(&format!("{p}/legacy")).unwrap(), strings, "an all-string object reads back as strings");
     assert!(s.get_attrs(&format!("{p}/legacy")).unwrap().values().all(Value::is_string));
 }
 
-fn q(prefix: &str, order: Option<&str>, desc: bool, pred: Option<(&str, &str)>, limit: usize, cursor: Option<Cursor>) -> Query {
+fn q(
+    prefix: &str,
+    order: Option<&str>,
+    desc: bool,
+    pred: Option<(&str, &str)>,
+    limit: usize,
+    cursor: Option<Cursor>,
+) -> Query {
     Query {
         prefix: prefix.to_string(),
         order_by: order.map(String::from),
@@ -345,7 +350,11 @@ fn each_local_store(f: impl Fn(&dyn Store, &str)) {
 fn local_stores_typed_round_trip_filter_order_and_reopen() {
     each_local_store(check_round_trip);
     let dir = tempfile::tempdir().unwrap();
-    let m: Attrs = BTreeMap::from([("n".to_string(), json!(7)), ("o".to_string(), json!({"a": [null]})), ("s".to_string(), json!("x"))]);
+    let m: Attrs = BTreeMap::from([
+        ("n".to_string(), json!(7)),
+        ("o".to_string(), json!({"a": [null]})),
+        ("s".to_string(), json!("x")),
+    ]);
     FsStore::open(dir.path()).unwrap().put_attrs("r/1", &m).unwrap();
     assert_eq!(FsStore::open(dir.path()).unwrap().get_attrs("r/1").unwrap(), m);
     each_local_store(|s, p| check_filter(s, &format!("{p}f/")));
@@ -367,7 +376,10 @@ mod pg {
 
     fn with_pg(name: &str, f: impl Fn(&dyn Store, &str)) {
         let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
-            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG set without RESTACT_DATABASE_URL");
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG set without RESTACT_DATABASE_URL"
+            );
             eprintln!("SKIP {name}: RESTACT_DATABASE_URL unset");
             return;
         };
@@ -390,7 +402,14 @@ mod pg {
 // ---- 6. page-token compatibility -----------------------------------------------------------
 
 fn id() -> QueryIdentity<'static> {
-    QueryIdentity { prefix: "p/", order_by: Some("m"), descending: false, predicate: None, subject: Some("alice"), placed: None }
+    QueryIdentity {
+        prefix: "p/",
+        order_by: Some("m"),
+        descending: false,
+        predicate: None,
+        subject: Some("alice"),
+        placed: None,
+    }
 }
 
 fn lp(out: &mut Vec<u8>, b: &[u8]) {
@@ -428,7 +447,10 @@ fn mint_v1(key: &[u8; 32], order_value: &str, path: &str) -> String {
 fn a_v1_page_token_still_resumes_with_a_string_order_value() {
     let key = PageTokenKey::from_bytes(&[5; 32]);
     let tok = mint_v1(&[5; 32], "some-string", "p/9");
-    assert_eq!(key.open(TokenPlane::Listing, &id(), &tok).expect("a v1 token resumes"), Cursor::new("some-string", "p/9"));
+    assert_eq!(
+        key.open(TokenPlane::Listing, &id(), &tok).expect("a v1 token resumes"),
+        Cursor::new("some-string", "p/9")
+    );
     // The version byte is bound: relabelling a v1 token as v2 is refused.
     let mut raw = URL_SAFE_NO_PAD.decode(&tok).unwrap();
     raw[0] = 0x02;
@@ -502,9 +524,16 @@ fn property_value_boundary_follows_d1() {
 }
 
 fn a_non_string_default_is_admitted_and_normalized() {
-    let ps = crate::management::parse_props_body(br#"{"dataProperties":[{"name":"c","default":0},{"name":"d","default":5.0},{"name":"e","default":{"a":[1]}}]}"#).unwrap();
-    assert_eq!(ps.iter().map(|p| p.default.clone().unwrap()).collect::<Vec<_>>(), [json!(0), json!(5), json!({"a": [1]})]);
-    assert!(crate::management::parse_props_body(br#"{"dataProperties":[{"name":"c","default":9007199254740992}]}"#).is_err());
+    let ps = crate::management::parse_props_body(
+        br#"{"dataProperties":[{"name":"c","default":0},{"name":"d","default":5.0},{"name":"e","default":{"a":[1]}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ps.iter().map(|p| p.default.clone().unwrap()).collect::<Vec<_>>(),
+        [json!(0), json!(5), json!({"a": [1]})]
+    );
+    assert!(crate::management::parse_props_body(br#"{"dataProperties":[{"name":"c","default":9007199254740992}]}"#)
+        .is_err());
 }
 
 // ---- depth bound (review fix) --------------------------------------------------------------
@@ -514,7 +543,11 @@ fn nest(arr: bool, depth: usize) -> Value {
     for _ in 1..depth {
         v = if arr { json!([v]) } else { json!({ "k": v }) };
     }
-    if arr { json!([v]) } else { json!({ "k": v }) }
+    if arr {
+        json!([v])
+    } else {
+        json!({ "k": v })
+    }
 }
 
 fn normalize_value_bounds_depth_at_64() {

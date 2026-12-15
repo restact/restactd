@@ -60,7 +60,6 @@
 //! port that must refuse connections is `closed_port()`.
 #![allow(dead_code)]
 
-
 use std::io::Read;
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
@@ -149,9 +148,7 @@ pub fn wait_for_bound_port(
         }
         if let Ok(Some(st)) = child.try_wait() {
             let err = String::from_utf8_lossy(&stderr_log.lock().expect("stderr mutex")).into_owned();
-            panic!(
-                "restactd exited ({st}) before printing its boot line; stdout:\n{text}\nstderr:\n{err}"
-            );
+            panic!("restactd exited ({st}) before printing its boot line; stdout:\n{text}\nstderr:\n{err}");
         }
         if Instant::now() > deadline {
             // Kill and reap this child (by its own pid, never by name) before panicking, so a
@@ -170,14 +167,24 @@ pub fn wait_for_bound_port(
 
 /// [`wait_for_bound_port`] for a child whose stderr goes straight to a log file (a test reads that file back,
 /// so a drain thread must not sit between the child and the file): the file's text joins the panic.
-pub fn wait_for_bound_port_logged(child: &mut Child, stdout_log: &Arc<Mutex<Vec<u8>>>, stderr_path: &std::path::Path, timeout: Duration) -> u16 {
+pub fn wait_for_bound_port_logged(
+    child: &mut Child,
+    stdout_log: &Arc<Mutex<Vec<u8>>>,
+    stderr_path: &std::path::Path,
+    timeout: Duration,
+) -> u16 {
     let none = Arc::new(Mutex::new(Vec::new()));
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait_for_bound_port(child, stdout_log, &none, timeout))).unwrap_or_else(|cause| {
-        let _ = child.kill();
-        let _ = child.wait();
-        let why = cause.downcast_ref::<String>().cloned().or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-        panic!("{why}\nstderr log:\n{}", std::fs::read_to_string(stderr_path).unwrap_or_default())
-    })
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait_for_bound_port(child, stdout_log, &none, timeout)))
+        .unwrap_or_else(|cause| {
+            let _ = child.kill();
+            let _ = child.wait();
+            let why = cause
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            panic!("{why}\nstderr log:\n{}", std::fs::read_to_string(stderr_path).unwrap_or_default())
+        })
 }
 
 /// Drain a child's piped stream into a shared buffer so the child never blocks on a full pipe.
@@ -259,10 +266,7 @@ impl BoundHost {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let port = boot_line
-            .rsplit(':')
-            .next()
-            .and_then(|tail| tail.parse::<u16>().ok());
+        let port = boot_line.rsplit(':').next().and_then(|tail| tail.parse::<u16>().ok());
         Self {
             child,
             bind_literal: bind_literal.to_string(),

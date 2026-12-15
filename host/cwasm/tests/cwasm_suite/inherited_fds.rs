@@ -48,7 +48,11 @@ struct FakeFdDir(PathBuf);
 
 impl FakeFdDir {
     fn with(numbers: &[i32]) -> Self {
-        let dir = std::env::temp_dir().join(format!("restact-cwasm-fds-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!(
+            "restact-cwasm-fds-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for n in numbers {
@@ -160,11 +164,10 @@ fn real_proc_walk_marks_descriptors_from_three_up() {
 #[test]
 fn production_entry_point_marks_every_descriptor_from_three_up() {
     let exe = std::env::current_exe().unwrap();
-    let name = format!("{}::production_entry_point_child", module_path!().split_once("::").map_or("", |(_, rest)| rest));
-    let out = std::process::Command::new(exe)
-        .args(["--exact", &name, "--ignored", "--test-threads=1"])
-        .output()
-        .unwrap();
+    let name =
+        format!("{}::production_entry_point_child", module_path!().split_once("::").map_or("", |(_, rest)| rest));
+    let out =
+        std::process::Command::new(exe).args(["--exact", &name, "--ignored", "--test-threads=1"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "the child run failed:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("1 passed"), "the child must run exactly the one test, got:\n{stdout}");
@@ -184,6 +187,9 @@ fn production_entry_point_child() {
     for fd in [&a, &b] {
         assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC), "an inherited descriptor stayed inheritable");
     }
-    assert_eq!(std_before, [fcntl_getfd(stdin()).unwrap(), fcntl_getfd(stdout()).unwrap(), fcntl_getfd(stderr()).unwrap()]);
+    assert_eq!(
+        std_before,
+        [fcntl_getfd(stdin()).unwrap(), fcntl_getfd(stdout()).unwrap(), fcntl_getfd(stderr()).unwrap()]
+    );
     mark_inherited_fds_cloexec().expect("idempotent: a second call (the embedder's run) succeeds");
 }

@@ -46,8 +46,21 @@ fn p1_max_connections_parse() {
     assert_eq!(parse_max_connections(Some(&max.to_string())), Ok(Some(max)));
     let above = (max as u64 + 1).to_string();
     for raw in [
-        "", "  ", "-1", "+5", "1.0", "1e3", "0x10", "1_000", "1k", "OFF", "Off", "18446744073709551616", &above,
-        "\x1b[31m", "7\nx",
+        "",
+        "  ",
+        "-1",
+        "+5",
+        "1.0",
+        "1e3",
+        "0x10",
+        "1_000",
+        "1k",
+        "OFF",
+        "Off",
+        "18446744073709551616",
+        &above,
+        "\x1b[31m",
+        "7\nx",
     ] {
         let e = parse_max_connections(Some(raw)).expect_err(raw);
         assert!(e.contains(VAR) && e.ends_with("refusing to start"), "{raw:?}: {e}");
@@ -78,9 +91,8 @@ fn p3_nofile_plan() {
     let p = nofile_plan(Some(4096), Some(524_288), 1024, 1024);
     assert_eq!((p.raise_to, p.effective_cap), (None, 1024));
     // Short of `needed` even after the raise: the cap clamps and the warning says EMFILE can still come first.
-    let floor_warning = |w: &[String], nums: &[&str]| {
-        w.iter().any(|w| nums.iter().all(|n| w.contains(n)) && w.contains("EMFILE"))
-    };
+    let floor_warning =
+        |w: &[String], nums: &[&str]| w.iter().any(|w| nums.iter().all(|n| w.contains(n)) && w.contains("EMFILE"));
     let p = nofile_plan(Some(256), Some(512), 1024, 1024);
     assert_eq!((p.raise_to, p.effective_cap), (Some(512), 256));
     assert!(floor_warning(&p.warnings, &["1024", "256", "512"]), "{:?}", p.warnings);
@@ -176,8 +188,16 @@ fn p8_probe_bind_parse() {
         assert_eq!(parse_probe_bind(Some(ok), main), Ok(Some(ok.parse().unwrap())), "{ok}");
     }
     for bad in [
-        "0.0.0.0:8081", "[::]:8081", "10.0.0.1:8081", "[::ffff:127.0.0.1]:8081", "localhost:8081", "127.0.0.1:0",
-        "127.0.0.1", "", "OFF", "junk",
+        "0.0.0.0:8081",
+        "[::]:8081",
+        "10.0.0.1:8081",
+        "[::ffff:127.0.0.1]:8081",
+        "localhost:8081",
+        "127.0.0.1:0",
+        "127.0.0.1",
+        "",
+        "OFF",
+        "junk",
     ] {
         let e = parse_probe_bind(Some(bad), main).expect_err(bad);
         assert!(e.contains(VAR) && e.contains("loopback") && e.ends_with("refusing to start"), "{bad:?}: {e}");
@@ -303,10 +323,7 @@ fn router(h: Arc<Hooks>) -> Router {
     async fn big(State(h): State<Arc<Hooks>>) -> impl axum::response::IntoResponse {
         h.big_entered.fetch_add(1, Ordering::SeqCst);
         let chunks = (0..BIG_LEN / 65_536).map(|_| Ok::<Bytes, Infallible>(Bytes::from(vec![b'x'; 65_536])));
-        (
-            [(axum::http::header::CONTENT_LENGTH, BIG_LEN.to_string())],
-            Body::from_stream(tokio_stream::iter(chunks)),
-        )
+        ([(axum::http::header::CONTENT_LENGTH, BIG_LEN.to_string())], Body::from_stream(tokio_stream::iter(chunks)))
     }
     async fn gate(State(h): State<Arc<Hooks>>) -> String {
         h.gate_entered.fetch_add(1, Ordering::SeqCst);
@@ -962,15 +979,9 @@ async fn spawn_two(main: Side, probe: Side) -> Two {
     let (probe_addr, probe_stats, probe_hooks, probe_fut) = probe_part;
     let (sig, calls) = (signal.clone(), on_stop_calls.clone());
     let handle = tokio::spawn(async move {
-        serve_listeners(
-            main_fut,
-            Some(probe_fut),
-            stop_tx,
-            async move { sig.notified().await },
-            move || {
-                calls.fetch_add(1, Ordering::SeqCst);
-            },
-        )
+        serve_listeners(main_fut, Some(probe_fut), stop_tx, async move { sig.notified().await }, move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+        })
         .await
     });
     Two { main_addr, probe_addr, main_hooks, probe_hooks, main_stats, probe_stats, signal, on_stop_calls, handle }
@@ -1086,7 +1097,8 @@ fn p9_send_buffer_read_back_expects_the_doubled_value_and_warns_when_clamped() {
     use crate::server::listen::probe_send_buffer;
     let (got, warning) = probe_send_buffer(65_536).expect("probe");
     assert_eq!((got, warning), (131_072, None));
-    let Some(max) = std::fs::read_to_string("/proc/sys/net/core/wmem_max").ok().and_then(|s| s.trim().parse::<usize>().ok())
+    let Some(max) =
+        std::fs::read_to_string("/proc/sys/net/core/wmem_max").ok().and_then(|s| s.trim().parse::<usize>().ok())
     else {
         return;
     };
@@ -1114,8 +1126,16 @@ fn s1_per_source_parse() {
     }
     assert_eq!(parse_max_connections_per_source(Some("4"), Some(1024)), Ok(Some(4)));
     assert_eq!(parse_max_connections_per_source(Some(" 64 "), Some(1024)), Ok(Some(64)));
-    assert_eq!(parse_max_connections_per_source(Some("1024"), Some(1024)), Ok(Some(1024)), "equal to the cap is allowed");
-    assert_eq!(parse_max_connections_per_source(Some("5000"), None), Ok(Some(5000)), "any positive value with the cap off");
+    assert_eq!(
+        parse_max_connections_per_source(Some("1024"), Some(1024)),
+        Ok(Some(1024)),
+        "equal to the cap is allowed"
+    );
+    assert_eq!(
+        parse_max_connections_per_source(Some("5000"), None),
+        Ok(Some(5000)),
+        "any positive value with the cap off"
+    );
     for raw in ["", "  ", "-1", "+5", "1.0", "1e3", "0x10", "1k", "OFF", "18446744073709551616", "\x1b[31m", "7\nx"] {
         let e = parse_max_connections_per_source(Some(raw), Some(1024)).expect_err(raw);
         assert!(e.contains(SOURCE_VAR) && e.ends_with("refusing to start"), "{raw:?}: {e}");
@@ -1247,7 +1267,8 @@ async fn s6_a_refused_source_holds_no_global_slot() {
         assert!(read_until_closed(&mut over, REAL_BOUND).await.is_empty());
     }
     poll_until("four refusals", REAL_BOUND, || srv.stats.refused() == 4).await;
-    let (Some(b1), Some(b2)) = (connect_from("127.0.0.2", srv.addr).await, connect_from("127.0.0.2", srv.addr).await) else {
+    let (Some(b1), Some(b2)) = (connect_from("127.0.0.2", srv.addr).await, connect_from("127.0.0.2", srv.addr).await)
+    else {
         eprintln!("skipped: 127.0.0.2 cannot be bound here");
         return;
     };

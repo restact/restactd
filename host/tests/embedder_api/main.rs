@@ -14,7 +14,6 @@ pub(crate) mod private_tempdir;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 
-
 mod adr0108_born_private_policy;
 mod adr0121_builder_seam;
 mod boot_error_returned_844;

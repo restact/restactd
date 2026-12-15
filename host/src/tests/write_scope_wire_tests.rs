@@ -64,7 +64,10 @@ impl World {
     async fn build(cfg: Cfg) -> Option<World> {
         let wasm = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PROBE_REL)).ok();
         let Some(wasm) = wasm else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe_sdk.wasm");
+            crate::tests::require_artifact::missing(
+                crate::tests::require_artifact::Artifact::Demo,
+                "obj_probe_sdk.wasm",
+            );
             return None;
         };
         let (store, dir): (Arc<dyn Store>, Option<tempfile::TempDir>) = if cfg.process {
@@ -84,7 +87,8 @@ impl World {
                 return None;
             };
             let d = dir.as_ref().expect("dir").path();
-            let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(d.to_str().expect("utf8").to_string())).expect("process executor");
+            let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(d.to_str().expect("utf8").to_string()))
+                .expect("process executor");
             pe.with_test_compile_child();
             if cfg.patching {
                 let (exe, out) = crate::tests::worker_no_cache_key_tests::patching_worker(d, &host);
@@ -105,10 +109,23 @@ impl World {
         let st = Arc::new(st);
         // The deploy gate grants `request`/`response` only to a host that advertises `verb-http-handler`.
         crate::discovery::refresh_advertised_features(&st);
-        let w = World { st, alice: token(&uniq("alice")), bob: token(&uniq("bob")), route: format!("{tag}-x:act"), p: tag, patch, _dir: dir };
+        let w = World {
+            st,
+            alice: token(&uniq("alice")),
+            bob: token(&uniq("bob")),
+            route: format!("{tag}-x:act"),
+            p: tag,
+            patch,
+            _dir: dir,
+        };
         let q = format!("modules?verb={}&kind=action&exec=public&object=allow&wall_ms=30000", w.route);
         let r = w.send("POST", &format!("/v1/{q}"), Some(&w.bob), &[("content-type", "application/wasm")], wasm).await;
-        assert_eq!(r.status, StatusCode::CREATED, "deploy obj-probe-sdk: rebuild it with scripts/build-examples.sh ({})", r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::CREATED,
+            "deploy obj-probe-sdk: rebuild it with scripts/build-examples.sh ({})",
+            r.text
+        );
         Some(w)
     }
 
@@ -120,7 +137,10 @@ impl World {
         for (k, v) in headers {
             b = b.header(*k, *v);
         }
-        let resp = crate::grants::test_router(&self.st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+        let resp = crate::grants::test_router(&self.st)
+            .oneshot(b.body(Body::from(body)).expect("request"))
+            .await
+            .expect("response");
         let (parts, body) = resp.into_parts();
         let bytes = axum::body::to_bytes(body, usize::MAX).await.expect("body");
         Out { status: parts.status, headers: parts.headers, text: String::from_utf8_lossy(&bytes).to_string() }
@@ -135,14 +155,23 @@ impl World {
         };
         let route = format!("{}-h:act", self.p);
         let q = format!("modules?verb={route}&kind=action&exec=public&http=true&object=allow&wall_ms=30000");
-        let r = self.send("POST", &format!("/v1/{q}"), Some(&self.bob), &[("content-type", "application/wasm")], wasm).await;
-        assert_eq!(r.status, StatusCode::CREATED, "deploy http-probe: rebuild it with scripts/build-examples.sh ({})", r.text);
+        let r = self
+            .send("POST", &format!("/v1/{q}"), Some(&self.bob), &[("content-type", "application/wasm")], wasm)
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::CREATED,
+            "deploy http-probe: rebuild it with scripts/build-examples.sh ({})",
+            r.text
+        );
         Some(route)
     }
 
     /// Alice sets the property `value` of her object `hv` through bob's HTTP verb.
     async fn http_call(&self, route: &str, v: &str, extra: &[(&str, &str)]) -> Out {
-        let ops = json!([{"op":"set-at","path":self.path("hv"),"value":v},{"op":"body","value":"ran"}]).to_string().into_bytes();
+        let ops = json!([{"op":"set-at","path":self.path("hv"),"value":v},{"op":"body","value":"ran"}])
+            .to_string()
+            .into_bytes();
         let mut h = vec![("content-type", "application/json")];
         h.extend_from_slice(extra);
         self.send("POST", &format!("/v1/{route}"), Some(&self.alice), &h, ops).await
@@ -159,7 +188,15 @@ impl World {
         } else {
             json!({"k":"orig"})
         };
-        let r = self.send("PUT", &format!("/v1/{}", self.path(rest)), Some(who), &[("content-type", "application/json")], body.to_string().into_bytes()).await;
+        let r = self
+            .send(
+                "PUT",
+                &format!("/v1/{}", self.path(rest)),
+                Some(who),
+                &[("content-type", "application/json")],
+                body.to_string().into_bytes(),
+            )
+            .await;
         assert!(r.status.is_success(), "seed {rest}: {} {}", r.status, r.text);
     }
 
@@ -167,12 +204,22 @@ impl World {
     async fn setat(&self, rest: &str, k: &str, v: &str, extra: &[(&str, &str)]) -> Out {
         let mut h = vec![("content-type", "text/plain")];
         h.extend_from_slice(extra);
-        self.send("POST", &format!("/v1/{}", self.route), Some(&self.alice), &h, format!("setat {} {k} {v}", self.path(rest)).into_bytes()).await
+        self.send(
+            "POST",
+            &format!("/v1/{}", self.route),
+            Some(&self.alice),
+            &h,
+            format!("setat {} {k} {v}", self.path(rest)).into_bytes(),
+        )
+        .await
     }
 
     async fn k_of(&self, who: &str, rest: &str) -> String {
         let r = self.send("GET", &format!("/v1/{}", self.path(rest)), Some(who), &[], Vec::new()).await;
-        serde_json::from_str::<Value>(&r.text).ok().and_then(|v| v["k"].as_str().map(str::to_string)).unwrap_or_else(|| format!("<{} {}>", r.status, r.text))
+        serde_json::from_str::<Value>(&r.text)
+            .ok()
+            .and_then(|v| v["k"].as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("<{} {}>", r.status, r.text))
     }
 
     /// Poll an operation (its `Location`) until done; the final body.
@@ -219,14 +266,24 @@ async fn write_scope_wire_a_scoped_invoke_is_bounded_in_process_and_in_a_worker(
         assert_eq!(w.k_of(&w.bob, "b-open").await, "ctl", "[{leg}] control: it landed");
 
         let elsewhere = q("elsewhere/x");
-        for (target, scope) in [("b-open", elsewhere.clone()), ("a-own", elsewhere.clone()), ("a-own2", q(&w.path("a-own"))), ("a-new", elsewhere.clone()), ("a-own", "none".to_string())] {
+        for (target, scope) in [
+            ("b-open", elsewhere.clone()),
+            ("a-own", elsewhere.clone()),
+            ("a-own2", q(&w.path("a-own"))),
+            ("a-new", elsewhere.clone()),
+            ("a-own", "none".to_string()),
+        ] {
             let r = w.setat(target, "k", "changed", &[("Restact-Write-Scope", &scope)]).await;
             assert!(r.forbidden(), "[{leg}] {target} under {scope}: wanted 403 forbidden, got {} {}", r.status, r.text);
             assert_eq!(r.echo().as_deref(), Some(scope.as_str()), "[{leg}] the refusal echoes the scope");
         }
         assert_eq!(w.k_of(&w.bob, "b-open").await, "ctl", "[{leg}] the open object is unchanged");
         assert_eq!(w.k_of(&w.alice, "a-own").await, "orig", "[{leg}] the caller's own object is unchanged");
-        assert_eq!(w.k_of(&w.alice, "a-own2").await, "orig", "[{leg}] the object past the segment boundary is unchanged");
+        assert_eq!(
+            w.k_of(&w.alice, "a-own2").await,
+            "orig",
+            "[{leg}] the object past the segment boundary is unchanged"
+        );
         let r = w.send("GET", &format!("/v1/{}", w.path("a-new")), Some(&w.alice), &[], Vec::new()).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{leg}] the refused creation left no object");
 
@@ -237,7 +294,12 @@ async fn write_scope_wire_a_scoped_invoke_is_bounded_in_process_and_in_a_worker(
         assert_eq!(w.k_of(&w.alice, "a-own").await, "inside", "[{leg}] and lands");
         let beneath = q(&w.p);
         let r = w.setat("a-own2", "k", "beneath", &[("Restact-Write-Scope", &beneath)]).await;
-        assert_eq!(r.status, StatusCode::OK, "[{leg}] a scope naming an ancestor admits what is beneath it: {}", r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "[{leg}] a scope naming an ancestor admits what is beneath it: {}",
+            r.text
+        );
         assert_eq!(w.k_of(&w.alice, "a-own2").await, "beneath", "[{leg}] and it lands");
     }
 }
@@ -253,8 +315,14 @@ async fn write_scope_wire_the_worker_enforces_the_scope_on_its_request_frame() {
     let inside = q(&w.path("a-own"));
     let r = w.setat("a-own", "k", "one", &[("Restact-Write-Scope", &inside)]).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    let sent: Value = serde_json::from_slice(&std::fs::read(out.join("request.json")).expect("the proxy recorded the request")).expect("JSON");
-    assert_eq!(sent["write_scope"].as_str(), Some(inside.as_str()), "a scoped request's frame carries the scope: {sent}");
+    let sent: Value =
+        serde_json::from_slice(&std::fs::read(out.join("request.json")).expect("the proxy recorded the request"))
+            .expect("JSON");
+    assert_eq!(
+        sent["write_scope"].as_str(),
+        Some(inside.as_str()),
+        "a scoped request's frame carries the scope: {sent}"
+    );
 
     let r = w.setat("a-own", "k", "two", &[]).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
@@ -286,7 +354,13 @@ async fn write_scope_wire_a_worker_given_an_unparsable_scope_runs_nothing() {
     for bad in ["garbage", "", "\"a/../b\"", "none, \"a\""] {
         patch(json!({"write_scope": bad}));
         let r = w.setat("a-own", "k", "never", &[]).await;
-        assert_eq!((r.status.as_u16(), r.text.contains("\"restact_code\":\"internal\"")), (500, true), "{bad:?}: a scope the worker cannot read is refused: {} {}", r.status, r.text);
+        assert_eq!(
+            (r.status.as_u16(), r.text.contains("\"restact_code\":\"internal\"")),
+            (500, true),
+            "{bad:?}: a scope the worker cannot read is refused: {} {}",
+            r.status,
+            r.text
+        );
         assert_eq!(w.k_of(&w.alice, "a-own").await, "control", "{bad:?}: the verb did not run");
     }
 }
@@ -346,12 +420,20 @@ async fn write_scope_wire_a_replay_carries_the_scope_the_original_ran_under() {
         let r = w.setat("idem", "k", "1", &[key("k-scoped"), ("Restact-Write-Scope", &s1)]).await;
         assert_eq!(r.status, StatusCode::OK, "[{leg}] {}", r.text);
         assert_eq!(r.echo().as_deref(), Some(s1.as_str()));
-        for (what, extra) in [("a different scope", vec![("Restact-Write-Scope", "\"other/x\"")]), ("no scope", vec![]), ("none", vec![("Restact-Write-Scope", "none")])] {
+        for (what, extra) in [
+            ("a different scope", vec![("Restact-Write-Scope", "\"other/x\"")]),
+            ("no scope", vec![]),
+            ("none", vec![("Restact-Write-Scope", "none")]),
+        ] {
             let mut h = vec![key("k-scoped")];
             h.extend(extra);
             let r = w.setat("idem", "k", "1", &h).await;
             assert_eq!(r.status, StatusCode::OK, "[{leg}] the replay with {what}: {}", r.text);
-            assert_eq!(r.echo().as_deref(), Some(s1.as_str()), "[{leg}] the replay with {what} carries the original's scope");
+            assert_eq!(
+                r.echo().as_deref(),
+                Some(s1.as_str()),
+                "[{leg}] the replay with {what} carries the original's scope"
+            );
         }
 
         // An unscoped original, replayed under a scope: no field.
@@ -371,12 +453,15 @@ async fn write_scope_wire_a_replay_carries_the_scope_the_original_ran_under() {
         let loc = r.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()).expect("Location").to_string();
         let r2 = w.setat("idem", "k", "3", &[prefer, key("k-async"), ("Restact-Write-Scope", &other)]).await;
         assert_eq!(r2.status, StatusCode::ACCEPTED, "[{leg}] {}", r2.text);
-        assert_eq!(r2.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()), Some(loc.as_str()), "[{leg}] the replay is the original's operation");
+        assert_eq!(
+            r2.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some(loc.as_str()),
+            "[{leg}] the replay is the original's operation"
+        );
         assert_eq!(r2.echo().as_deref(), Some(s1.as_str()), "[{leg}] the replayed 202 carries the original's scope");
         w.await_op(&loc).await;
     }
 }
-
 
 /// The HTTP-verb commit sites store the scope too: a keyed, scoped HTTP-verb action's replay, whatever scope it carries,
 /// answers the original's; an unscoped original's replay carries none.
@@ -389,7 +474,10 @@ async fn write_scope_wire_an_http_verb_replay_carries_the_scope_the_original_ran
         // The probe runs these ops as alice: it sets the property `value` of alice's own object.
         let value = || async {
             let r = w.send("GET", &format!("/v1/{}", w.path("hv")), Some(&w.alice), &[], Vec::new()).await;
-            serde_json::from_str::<Value>(&r.text).ok().and_then(|v| v["value"].as_str().map(str::to_string)).unwrap_or_default()
+            serde_json::from_str::<Value>(&r.text)
+                .ok()
+                .and_then(|v| v["value"].as_str().map(str::to_string))
+                .unwrap_or_default()
         };
         let s1 = q(&w.path("hv"));
 
@@ -397,13 +485,21 @@ async fn write_scope_wire_an_http_verb_replay_carries_the_scope_the_original_ran
         assert_eq!(r.status, StatusCode::OK, "[{leg}] {}", r.text);
         assert_eq!(r.echo().as_deref(), Some(s1.as_str()), "[{leg}] control: the original echoes its scope");
         assert_eq!(value().await, "1", "[{leg}] control: the in-scope write landed");
-        for (what, extra) in [("a different scope", vec![("Restact-Write-Scope", "\"other/x\"")]), ("no scope", vec![]), ("none", vec![("Restact-Write-Scope", "none")])] {
+        for (what, extra) in [
+            ("a different scope", vec![("Restact-Write-Scope", "\"other/x\"")]),
+            ("no scope", vec![]),
+            ("none", vec![("Restact-Write-Scope", "none")]),
+        ] {
             let mut h = vec![("Idempotency-Key", "h-scoped")];
             h.extend(extra);
             let r = w.http_call(&route, "9", &h).await;
             assert_eq!(r.status, StatusCode::OK, "[{leg}] the replay with {what}: {}", r.text);
             assert!(r.text.contains("ran"), "[{leg}] the replay is the stored response: {}", r.text);
-            assert_eq!(r.echo().as_deref(), Some(s1.as_str()), "[{leg}] the HTTP-verb replay with {what} carries the original's scope");
+            assert_eq!(
+                r.echo().as_deref(),
+                Some(s1.as_str()),
+                "[{leg}] the HTTP-verb replay with {what} carries the original's scope"
+            );
         }
         assert_eq!(value().await, "1", "[{leg}] the replays ran nothing");
 
@@ -411,7 +507,8 @@ async fn write_scope_wire_an_http_verb_replay_carries_the_scope_the_original_ran
         let r = w.http_call(&route, "2", &[("Idempotency-Key", "h-plain")]).await;
         assert_eq!(r.status, StatusCode::OK, "[{leg}] {}", r.text);
         assert_eq!(r.echo(), None);
-        let r = w.http_call(&route, "9", &[("Idempotency-Key", "h-plain"), ("Restact-Write-Scope", "\"other/x\"")]).await;
+        let r =
+            w.http_call(&route, "9", &[("Idempotency-Key", "h-plain"), ("Restact-Write-Scope", "\"other/x\"")]).await;
         assert_eq!(r.status, StatusCode::OK, "[{leg}] {}", r.text);
         assert_eq!(r.echo(), None, "[{leg}] an unscoped HTTP-verb original's replay carries no scope");
     }

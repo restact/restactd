@@ -9,7 +9,12 @@ fn a_verb_on_the_shipped_runner_has_no_absorber_global() {
     let Some(sh) = shared() else { return };
     let r = run(sh, "function invoke(i) { return typeof __absorb + ',' + typeof __AbsorbCtor + ',' + typeof __stopped + ',' + typeof log; }", &Opts::default());
     let answer = r.returned.as_deref().map(String::from_utf8_lossy);
-    assert_eq!(answer.as_deref(), Some("undefined,undefined,undefined,function"), "want the test globals undefined and log defined ({:?})", r.outcome);
+    assert_eq!(
+        answer.as_deref(),
+        Some("undefined,undefined,undefined,function"),
+        "want the test globals undefined and log defined ({:?})",
+        r.outcome
+    );
     for call in ["__absorb(function () {});", "new __AbsorbCtor(function () {});", "__stopped();"] {
         let r = run(sh, &format!("function invoke(i) {{ {call} return 'ran'; }}"), &Opts::default());
         assert!(r.returned.is_none(), "calling {call} must fail as an unknown name ({:?})", r.outcome);

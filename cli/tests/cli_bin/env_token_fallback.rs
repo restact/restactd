@@ -4,10 +4,11 @@
 //! line on stderr (never stdout) names the held-back variable and `RESTACT_URL`, and the command
 //! otherwise runs anonymously.
 //!
-//! The fallback address is fixed, so the red rows bind a recording sink on 127.0.0.1:8080
-//! themselves. When something else holds the port they print a skip line and pass without
-//! asserting; run on a machine where 8080 is free (the same test also covers the control rows,
-//! which use a free port and always run). With `CI` set a held port is a failure, never a skip.
+//! The fallback address is fixed, so the red rows share one recording sink on 127.0.0.1:8080,
+//! bound once per test binary and reset by each row. It is never re-bound: a child forked by a
+//! concurrent test keeps a dropped listener open until it execs, which fails the next bind.
+//! When something else holds the port the rows print a skip line and pass without asserting;
+//! the control rows use a free port and always run. With `CI` set a held port is a failure.
 //!
 //! The `restact mcp` bridge shares the rule, and a bridge that would forward each HTTP client's
 //! own bearer (`RESTACT_MCP_LISTEN`) refuses to start with no host chosen.
@@ -16,7 +17,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ static PORT_8080: Mutex<()> = Mutex::new(());
 struct Sink {
     port: u16,
     heads: Arc<Mutex<Vec<String>>>,
+    discovery: Arc<Mutex<Option<&'static str>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -46,7 +48,8 @@ impl Sink {
         let port = listener.local_addr().unwrap().port();
         let heads = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (h, s) = (heads.clone(), stop.clone());
+        let discovery = Arc::new(Mutex::new(discovery));
+        let (h, s, d) = (heads.clone(), stop.clone(), discovery.clone());
         let thread = std::thread::spawn(move || {
             while !s.load(std::sync::atomic::Ordering::SeqCst) {
                 match listener.accept() {
@@ -62,12 +65,10 @@ impl Sink {
                             }
                         }
                         let head_text = String::from_utf8_lossy(&buf).into_owned();
-                        let is_discovery = head_text
-                            .lines()
-                            .next()
-                            .is_some_and(|l| l.contains("/.well-known/restact"));
+                        let is_discovery = head_text.lines().next().is_some_and(|l| l.contains("/.well-known/restact"));
                         h.lock().unwrap().push(head_text);
-                        let (status, body): (&str, &[u8]) = match (discovery, is_discovery) {
+                        let served = *d.lock().unwrap();
+                        let (status, body): (&str, &[u8]) = match (served, is_discovery) {
                             (Some(d), true) => ("200 OK", d.as_bytes()),
                             _ => ("404 Not Found", b"{}"),
                         };
@@ -82,7 +83,7 @@ impl Sink {
                 }
             }
         });
-        Some(Sink { port, heads, stop, thread: Some(thread) })
+        Some(Sink { port, heads, discovery, stop, thread: Some(thread) })
     }
 
     fn heads(&self) -> Vec<String> {
@@ -100,9 +101,7 @@ impl Drop for Sink {
 }
 
 fn has_authorization(heads: &[String]) -> bool {
-    heads
-        .iter()
-        .any(|h| h.to_ascii_lowercase().contains("\r\nauthorization:") || h.contains(ENV_TOKEN))
+    heads.iter().any(|h| h.to_ascii_lowercase().contains("\r\nauthorization:") || h.contains(ENV_TOKEN))
 }
 
 fn discover(envs: &[(&str, &str)]) -> (String, String) {
@@ -155,8 +154,13 @@ fn with_fallback_sink(f: impl FnOnce(&Sink)) {
 
 fn with_fallback_sink_discovery(discovery: Option<&'static str>, f: impl FnOnce(&Sink)) {
     let _g = PORT_8080.lock().unwrap_or_else(|e| e.into_inner());
-    match Sink::bind_with("127.0.0.1:8080", discovery) {
-        Some(sink) => f(&sink),
+    static FALLBACK: OnceLock<Option<Sink>> = OnceLock::new();
+    match FALLBACK.get_or_init(|| Sink::bind_with("127.0.0.1:8080", None)) {
+        Some(sink) => {
+            *sink.discovery.lock().unwrap() = discovery;
+            sink.heads.lock().unwrap().clear();
+            f(sink)
+        }
         None if std::env::var("CI").is_ok_and(|v| !v.is_empty()) => {
             panic!("127.0.0.1:8080 is held by another process; in CI the fallback must be observable")
         }
@@ -311,10 +315,7 @@ fn bridge_fallback_holds_back_env_tokens_and_allows_chosen_host() {
             let before = sink.heads().len();
             let (lines, stderr) = run_bridge(&[(var, ENV_TOKEN)]);
             let heads = sink.heads();
-            assert!(
-                heads.len() > before,
-                "{var}: the fallback sink was not contacted (stderr: {stderr})"
-            );
+            assert!(heads.len() > before, "{var}: the fallback sink was not contacted (stderr: {stderr})");
             assert!(!has_authorization(&heads[before..]), "{var} reached the fallback: {:?}", &heads[before..]);
             assert!(!stderr.contains(ENV_TOKEN), "{var}: the token value must never be printed: {stderr}");
             let hint = stderr
@@ -344,7 +345,11 @@ fn free_port() -> u16 {
 }
 
 #[cfg(feature = "mcp")]
-fn run_listening(args: &[&str], envs: &[(&str, &str)], setup: impl Fn(&std::path::Path)) -> (Option<i32>, String, String) {
+fn run_listening(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    setup: impl Fn(&std::path::Path),
+) -> (Option<i32>, String, String) {
     let mut attempts = 1;
     loop {
         let r = run_listening_once(args, envs, &setup);
@@ -390,11 +395,7 @@ fn run_listening_once(
     }
     let _ = child.kill();
     let out = child.wait_with_output().unwrap();
-    (
-        code,
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    (code, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
 #[cfg(feature = "mcp")]
@@ -405,8 +406,9 @@ fn listen_without_chosen_host_is_refused() {
     assert_eq!(code, Some(2), "no bearer: wanted exit 2; stderr: {stderr}");
     assert!(stdout.is_empty(), "no bearer: nothing may reach stdout: {stdout}");
     assert!(
-        stderr.lines().any(|l| l.starts_with("restact mcp: ")
-            && (l.contains("RESTACT_URL") || l.contains("RESTACT_MCP_HOST_URL"))),
+        stderr.lines().any(
+            |l| l.starts_with("restact mcp: ") && (l.contains("RESTACT_URL") || l.contains("RESTACT_MCP_HOST_URL"))
+        ),
         "no bearer: a `restact mcp:` refusal naming RESTACT_URL: {stderr}"
     );
 

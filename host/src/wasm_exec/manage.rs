@@ -51,7 +51,11 @@ impl WasmtimeExecutor {
     }
 
     /// Whether a `write` at `route` collides with a native verb (see [`crate::registry::Registry::native_conflict`]).
-    pub fn native_write_conflict(&self, route: &str, write: crate::registry::NativeWrite) -> Option<crate::registry::NativeConflict> {
+    pub fn native_write_conflict(
+        &self,
+        route: &str,
+        write: crate::registry::NativeWrite,
+    ) -> Option<crate::registry::NativeConflict> {
         let (op, v) = split_route(route);
         self.ctx.registry.native_conflict(op, v, write)
     }
@@ -60,7 +64,8 @@ impl WasmtimeExecutor {
     pub fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
-        let bytes = crate::store::read_blob(&*self.store, &dv.sha256, crate::store::BlobClass::Component).ok().flatten()?;
+        let bytes =
+            crate::store::read_blob(&*self.store, &dv.sha256, crate::store::BlobClass::Component).ok().flatten()?;
         Some((bytes, dv.sha256.clone()))
     }
 
@@ -257,9 +262,7 @@ impl WasmtimeExecutor {
         // ADR-0111 D1: ownership is fixed; a policy replacement never changes
         // the verb's owner.
         if policy.owner != dv.policy.owner {
-            return Some(Err(DeployError::Conflict(
-                "a verb's owner cannot be changed (ownership is fixed)".into(),
-            )));
+            return Some(Err(DeployError::Conflict("a verb's owner cannot be changed (ownership is fixed)".into())));
         }
         // A source-backed verb's `sha256` is the SHARED runner — re-`deploy`ing
         // that blob as code would orphan the source and break invocation (the
@@ -296,10 +299,14 @@ impl WasmtimeExecutor {
                         paused: dv.paused,
                         deployed_by,
                         http: dv.http.clone(),
-                        stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None, authored: crate::store::Authored::Nothing },
+                        stamp: crate::store::StampCtx {
+                            via: via.clone(),
+                            rollback_of: None,
+                            authored: crate::store::Authored::Nothing,
+                        },
                     },
                     Some(bound),
-                    EdgeKinds::Keep(dv.action_calls.clone()),
+                    EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone()),
                 )
                 .map(|_| ()),
             );
@@ -323,7 +330,11 @@ impl WasmtimeExecutor {
             paused: dv.paused,
             deployed_by,
             http: dv.http.clone(),
-            stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None, authored: crate::store::Authored::Nothing },
+            stamp: crate::store::StampCtx {
+                via: via.clone(),
+                rollback_of: None,
+                authored: crate::store::Authored::Nothing,
+            },
         };
         // The plan found the record's own code gone. If the record is unchanged and a fresh read still shows the
         // bytes gone or failing verification, that is stored-code loss, which is ADR-0089 D7's 409 and never clears
@@ -346,7 +357,16 @@ impl WasmtimeExecutor {
                 Ok(p) => p,
                 Err(e) => return Some(Err(e)),
             };
-            return Some(self.commit_deploy_stored(route, &dv.sha256, prepared, opts, EdgeKinds::Keep(dv.action_calls.clone())).map(|_| ()));
+            return Some(
+                self.commit_deploy_stored(
+                    route,
+                    &dv.sha256,
+                    prepared,
+                    opts,
+                    EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone()),
+                )
+                .map(|_| ()),
+            );
         }
         let bytes = match crate::store::read_blob(&*self.store, &dv.sha256, crate::store::BlobClass::Component) {
             Ok(Some(b)) => b,
@@ -356,7 +376,16 @@ impl WasmtimeExecutor {
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
         };
-        Some(self.commit_deploy_with(route, &bytes, prepared, opts, EdgeKinds::Keep(dv.action_calls.clone())).map(|_| ()))
+        Some(
+            self.commit_deploy_with(
+                route,
+                &bytes,
+                prepared,
+                opts,
+                EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone()),
+            )
+            .map(|_| ()),
+        )
     }
 
     /// The digest of the stored code a policy write on `route` would re-validate, for the plan to compile or
@@ -443,7 +472,14 @@ impl WasmtimeExecutor {
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let planned = hint.as_ref().is_some_and(PreparedReplace::planned);
-        let plan = match self.rollback_plan(route, target_sha256, target_source_sha256, target_source_media_type, deployed_by, via)? {
+        let plan = match self.rollback_plan(
+            route,
+            target_sha256,
+            target_source_sha256,
+            target_source_media_type,
+            deployed_by,
+            via,
+        )? {
             Ok(p) => p,
             // A planned rollback whose target left the history lost a race with another write; the retry
             // plans again. Without a plan this is the caller's stale echo, a 409 as ever.
@@ -517,15 +553,15 @@ impl WasmtimeExecutor {
                     )))));
                 }
             };
-            let media_type =
-                target.source_media_type.clone().unwrap_or_else(|| dv.source_media_type.clone());
+            let media_type = target.source_media_type.clone().unwrap_or_else(|| dv.source_media_type.clone());
             let opts = Self::replace_options(&dv, media_type, deployed_by, stamp);
             Some(Ok(RollbackPlan { bytes: source, want_wasm: false, opts }))
         } else {
             // Wasm verb: rebind `code` to the prior blob. `read_blob` re-verifies
             // the content address on read, so a corrupted/missing blob fails
             // loud here rather than silently no-op'ing (ADR-0089 D7).
-            let bytes = match crate::store::read_blob(&*self.store, &target.sha256, crate::store::BlobClass::Component) {
+            let bytes = match crate::store::read_blob(&*self.store, &target.sha256, crate::store::BlobClass::Component)
+            {
                 Ok(Some(b)) => b,
                 _ => {
                     // See the source branch above: 409/`conflict`, not 500.
@@ -577,10 +613,7 @@ impl WasmtimeExecutor {
     /// Read a verb's declared data properties (the `props` property).
     pub fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
         let (op, v) = split_route(route);
-        self.ctx
-            .registry
-            .resolve(op, v)
-            .map(|dv| dv.data_properties.iter().map(PropertyDefRecord::from_def).collect())
+        self.ctx.registry.resolve(op, v).map(|dv| dv.data_properties.iter().map(PropertyDefRecord::from_def).collect())
     }
 
     /// Replace a verb's declared data properties (the `props` property), keeping
@@ -616,7 +649,9 @@ impl WasmtimeExecutor {
                 Ok(c) => conflict = c,
                 Err(e) => {
                     tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the stored declarations could not be read: {e}");
-                    return Some(Err(DeployError::Unavailable("the verb declarations could not be read from the store; retry".into())));
+                    return Some(Err(DeployError::Unavailable(
+                        "the verb declarations could not be read from the store; retry".into(),
+                    )));
                 }
             }
         }
@@ -644,7 +679,9 @@ impl WasmtimeExecutor {
         let bytes = match crate::store::read_blob(&*self.store, &rec.sha256, crate::store::BlobClass::Component) {
             Ok(Some(b)) => b,
             Ok(None) => return Some(Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into()))),
-            Err(e) if crate::store::is_blob_integrity_fault(&e) => return Some(Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into()))),
+            Err(e) if crate::store::is_blob_integrity_fault(&e) => {
+                return Some(Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into())))
+            }
             Err(e) => {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the verb's code could not be read: {e}");
                 return Some(Err(DeployError::Unavailable(STORE_FAULT_DETAIL.into())));
@@ -798,7 +835,12 @@ impl WasmtimeExecutor {
                 let last = LAST_WARNED_SECS.load(std::sync::atomic::Ordering::Relaxed);
                 if (last == 0 || now.saturating_sub(last) >= 60)
                     && LAST_WARNED_SECS
-                        .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                        .compare_exchange(
+                            last,
+                            now,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
                         .is_ok()
                 {
                     tracing::warn!(
@@ -904,11 +946,9 @@ mod remove_tests {
     /// byte-for-byte unchanged on disk — the store write happens FIRST, so
     /// the registry is never touched when it refuses.
     #[test]
-    fn remove_refused_by_a_corrupt_manifest_errors_and_leaves_the_verb_served_and_the_file_untouched(
-    ) {
+    fn remove_refused_by_a_corrupt_manifest_errors_and_leaves_the_verb_served_and_the_file_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn VerbStore> =
-            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+        let store: Arc<dyn VerbStore> = Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
         let exec = WasmtimeExecutor::new(store).expect("executor");
         exec.deploy("thing:poke", &tiny_component(), opts()).expect("deploy");
         assert!(exec.resolve_kind("thing:poke").is_some(), "sanity: verb is served pre-refusal");
@@ -930,11 +970,7 @@ mod remove_tests {
              survive a store refusal, never desync from disk"
         );
         let after = fs::read(&manifest_path).expect("read manifest after refused remove");
-        assert_eq!(
-            after,
-            b"not json at all",
-            "a refused remove() must never touch the (corrupted) manifest file"
-        );
+        assert_eq!(after, b"not json at all", "a refused remove() must never touch the (corrupted) manifest file");
         // Not the corruption bytes captured for its own sake — just documents
         // that `before` (the pre-corruption, valid manifest) is distinct from
         // what's on disk now, so the byte-unchanged assertion above is
@@ -949,8 +985,7 @@ mod remove_tests {
     #[test]
     fn remove_of_an_undeployed_route_is_none_even_against_a_corrupt_manifest() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn VerbStore> =
-            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+        let store: Arc<dyn VerbStore> = Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
         let exec = WasmtimeExecutor::new(store).expect("executor");
         let manifest_path = dir.path().join("deployments.json");
         fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");

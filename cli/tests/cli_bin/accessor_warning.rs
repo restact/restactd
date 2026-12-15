@@ -40,18 +40,11 @@ async fn host(warning: Option<String>) -> MockHost {
         if req.path.starts_with("/.well-known/restact") {
             return json_reply(200, &serde_json::from_str(DISCOVERY).unwrap());
         }
-        let header = warning
-            .as_ref()
-            .map(|w| format!("restact-warning: {w}\r\n"))
-            .unwrap_or_default();
+        let header = warning.as_ref().map(|w| format!("restact-warning: {w}\r\n")).unwrap_or_default();
         if req.method == "PUT" {
             (204, header, Vec::new())
         } else {
-            (
-                201,
-                format!("content-type: application/json\r\n{header}"),
-                b"{}".to_vec(),
-            )
+            (201, format!("content-type: application/json\r\n{header}"), b"{}".to_vec())
         }
     })
     .await
@@ -86,19 +79,11 @@ fn put_policy(work: &Work, url: &str, extra: &[&str]) -> Output {
 }
 
 fn warning_lines(out: &Output) -> Vec<String> {
-    String::from_utf8_lossy(&out.stderr)
-        .lines()
-        .filter(|l| l.starts_with("warning:"))
-        .map(str::to_string)
-        .collect()
+    String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.starts_with("warning:")).map(str::to_string).collect()
 }
 
 fn ok(out: &Output) {
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
 
 fn json_out(out: &Output) -> Value {
@@ -203,11 +188,7 @@ async fn hostile_header_values_are_never_echoed() {
         let h = host(Some(value)).await;
         for out in [deploy(&w, &h.url, &[]), put_policy(&w, &h.url, &[]), deploy(&w, &h.url, &["--json"])] {
             ok(&out);
-            let all = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             assert!(!all.contains(needle), "{name}: server text echoed: {all}");
             for line in warning_lines(&out) {
                 assert!(line.len() < 400, "{name}: unbounded warning line ({} bytes)", line.len());

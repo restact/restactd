@@ -244,17 +244,22 @@ process, so the checks are the same code on both backends. Text the worker canno
 (a typed `internal` reply, with no store-fault tag): the verb never runs unbounded. No environment variable is involved,
 so the worker allowlist is untouched.
 
-## Lent authority under isolation (ADR-0196)
+## Lent authority under isolation (ADR-0196, ADR-0197)
 
 A schedule or subscription firing lends its registrant's authority to its target, so the root frame of a firing is
 lent in a worker as in process. `WireRequest.firing` carries that fact: `wire_request` fills it from the thread-local
 `delegation::in_firing`, which `registrations::fire` sets around its one `Executor::invoke`, and it is omitted when
 false, so any other request is byte-identical to one sent before the rule. `run_worker` re-establishes it with
 `with_firing` around its invoke, and `tree_origin` reads it at the two invoke entries and hands the origin to
-`run_tree` for the root frame. A hook tree needs no member: its
-origin is passed by `fire_hook`, which runs in the process that made the write. The check reads
+`run_tree` for the root frame. `WireRequest.firing_target_owner` carries the owner pinned at the registration's create
+(`RegistrationRecord.target_owner`) the same way: `wire_request` fills it from `delegation::firing_target_owner`, which
+`registrations::fire` sets around the invoke, it is omitted when absent, and `run_worker` re-establishes it with
+`with_firing_target_owner`; `run_tree` puts it on the root frame's `CallerCtx.pinned_owner`. A hook tree needs no member: its
+origin is passed by `fire_hook`, which runs in the process that made the write. The writer check reads
 `DeployedVerb.code_writer`, derived from the stored record's `code_full_authority` and `code_written_delegated`
-members when the registry indexes it, in the parent and in every worker; the store keeps both in the record's JSON.
+members when the registry indexes it, in the parent and in every worker; the reach check before it reads
+`DeployedVerb.call_owners`, from the record's `call_owners` map, which a worker indexes the same way. The store keeps
+all of them in the record's JSON.
 No environment variable is involved.
 
 ## Identity under isolation (ADR-0173)

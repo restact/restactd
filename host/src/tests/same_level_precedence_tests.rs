@@ -14,9 +14,9 @@
 
 use axum::http::StatusCode;
 
+use crate::policy::ObjectBinding;
 use crate::tests::anchored_definitions_tests::{enc, have_runner, raw, Node};
 use crate::tests::grants_tests::backends;
-use crate::policy::ObjectBinding;
 use crate::wasm_exec::VerbKind;
 
 /// The leftmost-literal pattern (a function) and the crossed one (an action).
@@ -116,8 +116,10 @@ async fn a_crossed_pair_of_hooks_fires_the_leftmost_literal_one_in_every_cell() 
                 let n = &n;
                 let src = hook(label);
                 async move {
-                    let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000&exec=public");
-                    raw(&n.st, "POST", &format!("/v1/modules?{q}"), Some(n.tok("bob")), Some("text/javascript"), &src).await
+                    let q =
+                        format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000&exec=public");
+                    raw(&n.st, "POST", &format!("/v1/modules?{q}"), Some(n.tok("bob")), Some("text/javascript"), &src)
+                        .await
                 }
             };
             let l = n.p("ws/1/{id}:onCreate");

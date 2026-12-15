@@ -86,14 +86,23 @@ impl Fx {
         let fault = FaultStore::new(Arc::new(MemStore::new()));
         let dynstore: Arc<dyn Store> = fault.clone();
         let exec = crate::wasm_exec::WasmtimeExecutor::new(dynstore.clone()).expect("executor");
-        let st = crate::tests::http_tests::mk_state(Arc::new(exec), authed.then(|| SECRET.to_vec()), Default::default());
+        let st =
+            crate::tests::http_tests::mk_state(Arc::new(exec), authed.then(|| SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = dynstore;
         st.principal_inflight = Arc::new(PrincipalInflight::new(cap, anon));
         st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(global));
         st.mcp_enabled = true;
         let fx = Fx { st: Arc::new(st), fault };
-        let put = send(&fx.st, "PUT", &format!("/v1/{OBJ}"), authed.then_some("alice"), Some("application/json"), br#"{"a":1}"#.to_vec()).await;
+        let put = send(
+            &fx.st,
+            "PUT",
+            &format!("/v1/{OBJ}"),
+            authed.then_some("alice"),
+            Some("application/json"),
+            br#"{"a":1}"#.to_vec(),
+        )
+        .await;
         assert!(put.status.is_success(), "seed write: {} {}", put.status, put.body);
         fx
     }
@@ -102,7 +111,8 @@ impl Fx {
     /// is parked, holding whatever slot and permit the host gave it.
     async fn hold(&self, method: &str, who: Option<&str>) -> (tokio::task::JoinHandle<Resp>, Hold) {
         let park = self.fault.park_next_get_attrs(OBJ);
-        let (st, uri, who, method) = (self.st.clone(), format!("/v1/{OBJ}"), who.map(str::to_string), method.to_string());
+        let (st, uri, who, method) =
+            (self.st.clone(), format!("/v1/{OBJ}"), who.map(str::to_string), method.to_string());
         let h = tokio::spawn(async move { send(&st, &method, &uri, who.as_deref(), None, Vec::new()).await });
         let p = park.clone();
         let reached = tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(10))).await.unwrap();
@@ -155,7 +165,12 @@ async fn anonymous_get_past_the_share_is_refused_at_once() {
     assert!(t.elapsed() < Duration::from_secs(1), "the refusal is immediate, not queued: {:?}", t.elapsed());
 
     let alice = fx.get(Some("alice")).await;
-    assert_eq!(alice.status, StatusCode::OK, "an authenticated GET is not charged to the anonymous share: {}", alice.body);
+    assert_eq!(
+        alice.status,
+        StatusCode::OK,
+        "an authenticated GET is not charged to the anonymous share: {}",
+        alice.body
+    );
     finish_ok(h, hold, "the first anonymous GET").await;
 }
 
@@ -166,7 +181,12 @@ async fn anonymous_head_past_the_share_is_refused_at_once() {
 
     let t = Instant::now();
     let second = send(&fx.st, "HEAD", &format!("/v1/{OBJ}"), None, None, Vec::new()).await;
-    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS, "the second anonymous HEAD: expected 429, got {}", second.status);
+    assert_eq!(
+        second.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the second anonymous HEAD: expected 429, got {}",
+        second.status
+    );
     assert_eq!(second.retry_after.as_deref(), Some("1"), "Retry-After");
     assert!(t.elapsed() < Duration::from_secs(1), "the refusal is immediate: {:?}", t.elapsed());
 
@@ -200,7 +220,15 @@ async fn an_anonymous_read_flood_cannot_starve_an_invocation() {
     let Some(wasm) = clock() else { return };
     // Two permits: if anonymous reads were admitted past their share they would hold both.
     let fx = Fx::new(true, 2, Some(2), Some(1)).await;
-    let up = send(&fx.st, "POST", "/v1/modules?verb=rs:sleep&kind=action&exec=public&wall_ms=30000", Some("alice"), Some("application/wasm"), wasm).await;
+    let up = send(
+        &fx.st,
+        "POST",
+        "/v1/modules?verb=rs:sleep&kind=action&exec=public&wall_ms=30000",
+        Some("alice"),
+        Some("application/wasm"),
+        wasm,
+    )
+    .await;
     assert_eq!(up.status, StatusCode::CREATED, "deploy: {}", up.body);
 
     let (h1, hold1) = fx.hold("GET", None).await;
@@ -214,8 +242,13 @@ async fn an_anonymous_read_flood_cannot_starve_an_invocation() {
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
     let t = Instant::now();
-    let inv = tokio::time::timeout(Duration::from_secs(4), send(&fx.st, "POST", "/v1/rs:sleep", Some("alice"), None, b"sleep:10".to_vec())).await;
-    let inv = inv.unwrap_or_else(|_| panic!("the authenticated invocation starved: the anonymous reads hold every wasm permit"));
+    let inv = tokio::time::timeout(
+        Duration::from_secs(4),
+        send(&fx.st, "POST", "/v1/rs:sleep", Some("alice"), None, b"sleep:10".to_vec()),
+    )
+    .await;
+    let inv = inv
+        .unwrap_or_else(|_| panic!("the authenticated invocation starved: the anonymous reads hold every wasm permit"));
     assert_eq!((inv.status, inv.body.as_str()), (StatusCode::OK, "slept:10"), "invocation: {}", inv.body);
     assert!(t.elapsed() < Duration::from_secs(2), "the invocation answers promptly: {:?}", t.elapsed());
 
@@ -238,12 +271,20 @@ async fn facet_get_object_is_held_to_the_anonymous_share() {
     let (h, hold) = fx.hold("GET", None).await;
 
     let resp = fx.facet_get(None).await;
-    assert_eq!(resp["result"]["isError"], json!(true), "an anonymous get_object past the share is a tool error: {resp}");
+    assert_eq!(
+        resp["result"]["isError"],
+        json!(true),
+        "an anonymous get_object past the share is a tool error: {resp}"
+    );
     assert_eq!(resp["result"]["structuredContent"]["status"], json!(429), "{resp}");
     assert_eq!(resp["result"]["structuredContent"]["restact_code"], json!("quota"), "{resp}");
 
     let alice = fx.facet_get(Some("alice")).await;
-    assert_eq!(alice["result"]["isError"], json!(false), "an authenticated get_object is not charged to the share: {alice}");
+    assert_eq!(
+        alice["result"]["isError"],
+        json!(false),
+        "an authenticated get_object is not charged to the share: {alice}"
+    );
     finish_ok(h, hold, "the held anonymous GET").await;
 }
 
@@ -258,7 +299,10 @@ async fn a_parked_facet_read_holds_the_anonymous_share_until_it_ends() {
     let p = park.clone();
     let reached = tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(10))).await.unwrap();
     let hold = Hold(park);
-    assert!(reached, "the facet read never reached its parked store read: the hold did not fire, so the cell is vacuous");
+    assert!(
+        reached,
+        "the facet read never reached its parked store read: the hold did not fire, so the cell is vacuous"
+    );
 
     let blocked = fx.get(None).await;
     assert_quota_429(&blocked, "an anonymous GET while an anonymous facet get_object holds the share");

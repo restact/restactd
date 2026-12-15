@@ -16,16 +16,9 @@ const DISCOVERY: &str = include_str!("../fixtures/discovery-real.json");
 async fn host() -> MockHost {
     mock_router(|req| {
         if req.path.starts_with("/.well-known/restact") {
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY.as_bytes().to_vec(),
-            )
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY.as_bytes().to_vec())
         } else if req.path.starts_with("/openapi.json") {
-            json_reply(
-                200,
-                &json!({"openapi": "3.1.0", "info": {"title": "t", "version": "1"}, "paths": {}}),
-            )
+            json_reply(200, &json!({"openapi": "3.1.0", "info": {"title": "t", "version": "1"}, "paths": {}}))
         } else {
             json_reply(404, &json!({}))
         }

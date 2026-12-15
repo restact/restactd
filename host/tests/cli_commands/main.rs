@@ -8,7 +8,6 @@ pub(crate) mod bound_port;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
 
-
 mod cli_478_version_help;
 mod cli_healthcheck;
 mod cli_token_mint;

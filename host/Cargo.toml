@@ -12,8 +12,6 @@ categories = ["web-programming::http-server", "wasm"]
 # The published crate carries the source, the WIT it binds (host/wit, a byte-identical copy of the
 # canonical wit/, scripts/check-host-wit.sh) and the sqlx migrations (under src/); no tests/.
 include = ["src/**", "build/**", "build.rs", "wit/**", "Cargo.toml", "/README.md"]
-# publish = false stays until the flip-day change that publishes the crates.
-publish = false
 
 [package.metadata.docs.rs]
 features = ["postgres", "otel", "openbao"]

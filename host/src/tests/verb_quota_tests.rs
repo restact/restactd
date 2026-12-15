@@ -28,12 +28,12 @@ use axum::http::{header, HeaderMap, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::tests::anchored_definitions_tests::have_runner;
 use crate::app_state::AppState;
+use crate::store::{FsStore, MemStore, Store};
+use crate::tests::anchored_definitions_tests::have_runner;
 use crate::tests::grants_tests::{token, SECRET};
 use crate::tests::http_tests::mk_state;
 use crate::tests::link_at_deploy_tests::verb_component;
-use crate::store::{FsStore, MemStore, Store};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const JS_A: &str = "function invoke(i){ return 'a'; }";
@@ -51,7 +51,12 @@ fn state(store: Arc<dyn Store>, cap: Option<u64>, runner: Option<&str>) -> Arc<A
 }
 
 /// [`state`], with `setup` run on the executor before it is shared (to register a native verb).
-fn state_with(store: Arc<dyn Store>, cap: Option<u64>, runner: Option<&str>, setup: impl FnOnce(&WasmtimeExecutor)) -> Arc<AppState> {
+fn state_with(
+    store: Arc<dyn Store>,
+    cap: Option<u64>,
+    runner: Option<&str>,
+    setup: impl FnOnce(&WasmtimeExecutor),
+) -> Arc<AppState> {
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     exec.set_verb_cap(cap);
     setup(&exec);
@@ -72,15 +77,25 @@ struct R {
     json: Value,
 }
 
-async fn call(st: &Arc<AppState>, method: &str, uri: &str, who: &str, ctype: Option<&str>, extra: &[(&str, &str)], body: Vec<u8>) -> R {
-    let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
+async fn call(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    who: &str,
+    ctype: Option<&str>,
+    extra: &[(&str, &str)],
+    body: Vec<u8>,
+) -> R {
+    let mut b =
+        Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
     if let Some(c) = ctype {
         b = b.header(header::CONTENT_TYPE, c);
     }
     for (k, v) in extra {
         b = b.header(*k, *v);
     }
-    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let resp =
+        crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
     let status = resp.status();
     let headers = resp.headers().clone();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
@@ -98,7 +113,16 @@ async fn deploy_wasm(st: &Arc<AppState>, who: &str, route: &str, variant: bool, 
 
 /// `POST /v1/modules` with no `exec` override (a non-owner replace of a native route refuses `exec`).
 async fn upload_plain(st: &Arc<AppState>, who: &str, route: &str) -> R {
-    call(st, "POST", &format!("/v1/modules?verb={route}&kind=action"), who, Some("application/wasm"), &[], verb_component("")).await
+    call(
+        st,
+        "POST",
+        &format!("/v1/modules?verb={route}&kind=action"),
+        who,
+        Some("application/wasm"),
+        &[],
+        verb_component(""),
+    )
+    .await
 }
 
 async fn deploy_js(st: &Arc<AppState>, who: &str, route: &str, src: &str, extra: &[(&str, &str)]) -> R {
@@ -130,7 +154,11 @@ fn assert_verb_quota(st: &Arc<AppState>, r: &R, route: &str, ctx: &str) {
     assert_eq!(r.json["restact_code"], "quota", "{ctx}: {}", r.text);
     let detail = r.json["detail"].as_str().unwrap_or("");
     assert!(detail.contains("verb"), "{ctx}: the detail names the verbs dimension: {detail:?}");
-    assert!(r.headers.get(header::RETRY_AFTER).is_none(), "{ctx}: waiting does not help, so no Retry-After: {:?}", r.headers);
+    assert!(
+        r.headers.get(header::RETRY_AFTER).is_none(),
+        "{ctx}: waiting does not help, so no Retry-After: {:?}",
+        r.headers
+    );
     assert!(st.exec.verb_registration_at(route).is_none(), "{ctx}: a refused create stores nothing at {route}");
 }
 
@@ -154,7 +182,10 @@ async fn vq_a_creation_past_the_cap_is_refused_429_quota_with_no_retry_after_and
         let r = deploy_wasm(&st, "alice", "q:a3", false, &[]).await;
         assert_verb_quota(&st, &r, "q:a3", &format!("[{n}] 3rd create at cap 2"));
         // The intercept fired for the right reason: the first two really are registered.
-        assert!(st.exec.verb_registration_at("q:a1").is_some() && st.exec.verb_registration_at("q:a2").is_some(), "[{n}] the first two exist");
+        assert!(
+            st.exec.verb_registration_at("q:a1").is_some() && st.exec.verb_registration_at("q:a2").is_some(),
+            "[{n}] the first two exist"
+        );
     }
 }
 
@@ -167,7 +198,10 @@ async fn vq_a_cap_of_zero_refuses_the_first_creation_and_no_cap_never_refuses() 
     for (n, store, _d) in stores() {
         let st = state(store, None, None);
         for i in 0..6 {
-            assert_created(&deploy_wasm(&st, "alice", &format!("q:u{i}"), false, &[]).await, &format!("[{n}] no cap, create {i}"));
+            assert_created(
+                &deploy_wasm(&st, "alice", &format!("q:u{i}"), false, &[]).await,
+                &format!("[{n}] no cap, create {i}"),
+            );
         }
     }
 }
@@ -211,12 +245,16 @@ async fn vq_at_the_cap_a_replace_a_rollback_and_policy_and_props_writes_are_not_
                 rb[k] = entry[k].clone();
             }
         }
-        let r = call(&st, "POST", "/v1/q:a1/rollback", "alice", Some("application/json"), &[], rb.to_string().into_bytes()).await;
+        let r =
+            call(&st, "POST", "/v1/q:a1/rollback", "alice", Some("application/json"), &[], rb.to_string().into_bytes())
+                .await;
         assert_ok(&r, &format!("[{n}] rollback at the cap"));
 
         let pol = get(&st, "alice", "/v1/q:a1/policy").await;
         assert_eq!(pol.status, StatusCode::OK, "[{n}] setup: read the policy: {}", pol.text);
-        let r = call(&st, "PUT", "/v1/q:a1/policy", "alice", Some("application/json"), &[], pol.text.clone().into_bytes()).await;
+        let r =
+            call(&st, "PUT", "/v1/q:a1/policy", "alice", Some("application/json"), &[], pol.text.clone().into_bytes())
+                .await;
         assert_ok(&r, &format!("[{n}] policy write at the cap"));
         let r = call(
             &st,
@@ -252,7 +290,10 @@ async fn vq_deleting_a_verb_frees_a_slot_for_a_creation() {
 async fn vq_the_create_only_post_with_if_none_match_is_checked_too() {
     for (n, store, _d) in stores() {
         let st = state(store, Some(1), None);
-        assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[("if-none-match", "*")]).await, &format!("[{n}] 1st create-only"));
+        assert_created(
+            &deploy_wasm(&st, "alice", "q:a1", false, &[("if-none-match", "*")]).await,
+            &format!("[{n}] 1st create-only"),
+        );
         let r = deploy_wasm(&st, "alice", "q:a2", false, &[("if-none-match", "*")]).await;
         assert_verb_quota(&st, &r, "q:a2", &format!("[{n}] create-only at the cap"));
     }
@@ -270,7 +311,10 @@ async fn vq_script_source_creation_is_checked_and_script_and_wasm_verbs_count_to
         assert_verb_quota(&st, &r, "q:a2", &format!("[{n}] a wasm create past a mixed cap"));
         // Script replaces at the cap: both entries, never refused.
         assert_ok(&deploy_js(&st, "alice", "q:j1", JS_B, &[]).await, &format!("[{n}] script redeploy at the cap"));
-        assert_ok(&put_code_js(&st, "alice", "q:j1", JS_A).await, &format!("[{n}] PUT :verb/code source replace at the cap"));
+        assert_ok(
+            &put_code_js(&st, "alice", "q:j1", JS_A).await,
+            &format!("[{n}] PUT :verb/code source replace at the cap"),
+        );
         let r = deploy_js(&st, "bob", "q:bj1", JS_A, &[]).await;
         assert_created(&r, &format!("[{n}] bob's script create is unaffected"));
     }
@@ -282,10 +326,16 @@ async fn vq_put_code_at_a_wildcard_instance_path_creates_a_registration_and_is_c
     for (n, store, _d) in stores() {
         // Control, uncapped: the shadow write really creates a registration at the concrete route.
         let free = state(store.clone(), None, None);
-        assert_created(&deploy_wasm(&free, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] control: wildcard definition"));
+        assert_created(
+            &deploy_wasm(&free, "alice", "cap/{id}:v", false, &[]).await,
+            &format!("[{n}] control: wildcard definition"),
+        );
         let r = put_code_wasm(&free, "alice", "cap/7:v", true).await;
         assert_ok(&r, &format!("[{n}] control: the instance-path replace"));
-        assert!(free.exec.verb_registration_at("cap/7:v").is_some(), "[{n}] control: it shadow-wrote a registration at the concrete route");
+        assert!(
+            free.exec.verb_registration_at("cap/7:v").is_some(),
+            "[{n}] control: it shadow-wrote a registration at the concrete route"
+        );
     }
     for (n, store, _d) in stores() {
         let st = state(store, Some(2), None);
@@ -294,7 +344,10 @@ async fn vq_put_code_at_a_wildcard_instance_path_creates_a_registration_and_is_c
         let r = put_code_wasm(&st, "alice", "cap/7:v", true).await;
         assert_verb_quota(&st, &r, "cap/7:v", &format!("[{n}] a shadow-write creation at the cap"));
         // The definition itself is still replaceable at the cap.
-        assert_ok(&put_code_wasm(&st, "alice", "cap/{id}:v", true).await, &format!("[{n}] replace of the definition at the cap"));
+        assert_ok(
+            &put_code_wasm(&st, "alice", "cap/{id}:v", true).await,
+            &format!("[{n}] replace of the definition at the cap"),
+        );
     }
 }
 
@@ -308,8 +361,22 @@ async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is
         assert_created(&deploy_wasm(&st, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] definition"));
         assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] 2nd"));
         let pol = get(&st, "alice", "/v1/cap/7:v/policy").await;
-        assert_eq!(pol.status, StatusCode::OK, "[{n}] setup: the instance path resolves the definition's policy: {}", pol.text);
-        let r = call(&st, "PUT", "/v1/cap/7:v/policy", "alice", Some("application/json"), &[], pol.text.clone().into_bytes()).await;
+        assert_eq!(
+            pol.status,
+            StatusCode::OK,
+            "[{n}] setup: the instance path resolves the definition's policy: {}",
+            pol.text
+        );
+        let r = call(
+            &st,
+            "PUT",
+            "/v1/cap/7:v/policy",
+            "alice",
+            Some("application/json"),
+            &[],
+            pol.text.clone().into_bytes(),
+        )
+        .await;
         assert_verb_quota(&st, &r, "cap/7:v", &format!("[{n}] a policy shadow-write creation at the cap"));
         let r = call(
             &st,
@@ -325,7 +392,9 @@ async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is
         assert_eq!(r.json["restact_code"], "not-found", "[{n}] {}", r.text);
         // A policy write on an existing route at the cap still succeeds.
         let own = get(&st, "alice", "/v1/q:a1/policy").await;
-        let r = call(&st, "PUT", "/v1/q:a1/policy", "alice", Some("application/json"), &[], own.text.clone().into_bytes()).await;
+        let r =
+            call(&st, "PUT", "/v1/q:a1/policy", "alice", Some("application/json"), &[], own.text.clone().into_bytes())
+                .await;
         assert_ok(&r, &format!("[{n}] policy write on an existing route at the cap"));
     }
 }
@@ -340,19 +409,29 @@ async fn vq_a_shadow_upload_over_a_native_is_a_creation_charged_to_the_uploader(
         let handler: NativeHandler = Arc::new(|_ctx: &mut NativeCtx| Ok(Vec::new()));
         let mut pol = Policy::default_for("carol");
         pol.write = vec![Subject::Public];
-        exec.register_native_verb("nat/{id}:go", NativeVerbSpec::new(VerbKind::Action, pol).shadow(crate::Shadow::Allow), handler);
+        exec.register_native_verb(
+            "nat/{id}:go",
+            NativeVerbSpec::new(VerbKind::Action, pol).shadow(crate::Shadow::Allow),
+            handler,
+        );
     };
     for (n, store, _d) in stores() {
         let free = state_with(store, None, None, reg);
         let r = upload_plain(&free, "alice", "nat/%7Bid%7D:go").await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] the native's own key is refused: {}", r.text);
-        assert_created(&upload_plain(&free, "alice", "nat/7:go").await, &format!("[{n}] control: a more specific route is admitted"));
+        assert_created(
+            &upload_plain(&free, "alice", "nat/7:go").await,
+            &format!("[{n}] control: a more specific route is admitted"),
+        );
     }
     for (n, store, _d) in stores() {
         // Carol is at her cap: it does not matter to alice's upload.
         let st = state_with(store, Some(1), None, reg);
         assert_created(&deploy_wasm(&st, "carol", "q:c1", false, &[]).await, &format!("[{n}] carol 1"));
-        assert_created(&upload_plain(&st, "alice", "nat/7:go").await, &format!("[{n}] carol at her cap, alice under hers"));
+        assert_created(
+            &upload_plain(&st, "alice", "nat/7:go").await,
+            &format!("[{n}] carol at her cap, alice under hers"),
+        );
     }
     for (n, store, _d) in stores() {
         // Alice is at her cap: her upload is refused, whoever owns the native.
@@ -373,12 +452,26 @@ async fn vq_a_grantees_shadow_write_is_charged_to_the_definitions_owner() {
         let pol = get(&st, "alice", "/v1/cap/%7Bid%7D:v/policy").await;
         let mut body = pol.json.clone();
         body["write"] = json!(["owner", "sub:bob"]);
-        let r = call(&st, "PUT", "/v1/cap/%7Bid%7D:v/policy", "alice", Some("application/json"), &[], body.to_string().into_bytes()).await;
+        let r = call(
+            &st,
+            "PUT",
+            "/v1/cap/%7Bid%7D:v/policy",
+            "alice",
+            Some("application/json"),
+            &[],
+            body.to_string().into_bytes(),
+        )
+        .await;
         assert_ok(&r, &format!("[{n}] setup: bob may write"));
         // Bob is under his own cap (0 records); alice (the owner) holds 1 and then 2.
         assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice 2nd"));
         let r = put_code_wasm(&st, "bob", "cap/7:v", true).await;
-        assert_verb_quota(&st, &r, "cap/7:v", &format!("[{n}] bob's shadow-write is charged to alice, who is at the cap"));
+        assert_verb_quota(
+            &st,
+            &r,
+            "cap/7:v",
+            &format!("[{n}] bob's shadow-write is charged to alice, who is at the cap"),
+        );
     }
     for (n, store, _d) in stores() {
         // The reverse: alice has room, bob is at his own cap; bob's shadow-write is allowed.
@@ -387,7 +480,19 @@ async fn vq_a_grantees_shadow_write_is_charged_to_the_definitions_owner() {
         let pol = get(&st, "alice", "/v1/cap/%7Bid%7D:v/policy").await;
         let mut body = pol.json.clone();
         body["write"] = json!(["owner", "sub:bob"]);
-        assert_ok(&call(&st, "PUT", "/v1/cap/%7Bid%7D:v/policy", "alice", Some("application/json"), &[], body.to_string().into_bytes()).await, &format!("[{n}] setup"));
+        assert_ok(
+            &call(
+                &st,
+                "PUT",
+                "/v1/cap/%7Bid%7D:v/policy",
+                "alice",
+                Some("application/json"),
+                &[],
+                body.to_string().into_bytes(),
+            )
+            .await,
+            &format!("[{n}] setup"),
+        );
         assert_created(&deploy_wasm(&st, "bob", "q:b1", false, &[]).await, &format!("[{n}] bob 1"));
         assert_created(&deploy_wasm(&st, "bob", "q:b2", false, &[]).await, &format!("[{n}] bob 2"));
         let r = put_code_wasm(&st, "bob", "cap/7:v", true).await;
@@ -407,7 +512,19 @@ async fn vq_a_grantee_who_would_get_403_gets_403_not_429_when_the_owner_is_at_th
         let pol = get(&st, "alice", "/v1/cap/%7Bid%7D:ro/policy").await;
         let mut body = pol.json.clone();
         body["write"] = json!(["owner", "sub:bob"]);
-        assert_ok(&call(&st, "PUT", "/v1/cap/%7Bid%7D:ro/policy", "alice", Some("application/json"), &[], body.to_string().into_bytes()).await, &format!("[{n}] setup"));
+        assert_ok(
+            &call(
+                &st,
+                "PUT",
+                "/v1/cap/%7Bid%7D:ro/policy",
+                "alice",
+                Some("application/json"),
+                &[],
+                body.to_string().into_bytes(),
+            )
+            .await,
+            &format!("[{n}] setup"),
+        );
         assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice at the cap"));
         let r = put_code_wasm(&st, "bob", "cap/7:ro", true).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] the 403 comes first: {}", r.text);
@@ -437,9 +554,13 @@ async fn vq_seed_deploys_are_exempt_so_a_tiny_cap_still_boots_with_seeded_conten
     std::fs::write(dir.path().join("restact-seed.json"), manifest.to_string()).expect("write manifest");
     for (n, store, _d) in stores() {
         let st = state(store, Some(1), None);
-        let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&st), &[dir.path().to_path_buf()]).expect("the bundle plans");
+        let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&st), &[dir.path().to_path_buf()])
+            .expect("the bundle plans");
         crate::seed::apply(&st, &plan).expect("a cap of 1 must not stop the seed deploys");
-        assert!(st.exec.verb_registration_at("demo:run").is_some() && st.exec.verb_registration_at("demo:other").is_some(), "[{n}] both demo verbs deployed past a cap of 1");
+        assert!(
+            st.exec.verb_registration_at("demo:run").is_some() && st.exec.verb_registration_at("demo:other").is_some(),
+            "[{n}] both demo verbs deployed past a cap of 1"
+        );
         // The intercept is live in the same state: the cap binds the HTTP plane (alice 1 ok, 2nd refused).
         assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice 1 after boot"));
         let r = deploy_wasm(&st, "alice", "q:a2", false, &[]).await;

@@ -169,7 +169,9 @@ fn share(raw: Option<&str>, budget: usize) -> Result<Option<usize>, String> {
 }
 
 fn u1_the_share_defaults_to_half_the_budget_clamped_to_the_floor() {
-    for (budget, want) in [(268_435_456, 134_217_728), (30_000_000, 15_000_000), (20_971_520, 12_582_912), (12_582_912, 12_582_912)] {
+    for (budget, want) in
+        [(268_435_456, 134_217_728), (30_000_000, 15_000_000), (20_971_520, 12_582_912), (12_582_912, 12_582_912)]
+    {
         assert_eq!(share(None, budget), Ok(Some(want)), "budget {budget}");
     }
 }
@@ -182,7 +184,8 @@ fn u2_the_share_is_off_for_off_or_zeros_and_otherwise_a_whole_number() {
 }
 
 fn u3_a_malformed_or_under_floor_share_refuses_naming_the_variable() {
-    let bad = ["", " ", "-1", "+5", "1e9", "128MiB", "0x10", "OFF", "12582911", "99999999999999999999999", "12\u{1b}[31m"];
+    let bad =
+        ["", " ", "-1", "+5", "1e9", "128MiB", "0x10", "OFF", "12582911", "99999999999999999999999", "12\u{1b}[31m"];
     for raw in bad {
         let e = share(Some(raw), 268_435_456).expect_err(raw);
         assert!(e.contains(SHARE_VAR), "{raw:?}: {e}");

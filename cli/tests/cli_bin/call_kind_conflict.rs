@@ -62,32 +62,18 @@ fn data_requests(h: &MockHost) -> Vec<String> {
 #[tokio::test]
 async fn exact_routes_that_disagree_on_kind_refuse_in_either_listing_order() {
     for order in [["function", "action"], ["action", "function"]] {
-        let h = host(vec![
-            verb("demo:shout", order[0]),
-            verb("demo:shout", order[1]),
-        ])
-        .await;
+        let h = host(vec![verb("demo:shout", order[0]), verb("demo:shout", order[1])]).await;
         let url = h.url.clone();
-        let (code, _out, err) = tokio::task::spawn_blocking(move || call(&url, &[]))
-            .await
-            .unwrap();
+        let (code, _out, err) = tokio::task::spawn_blocking(move || call(&url, &[])).await.unwrap();
         assert_eq!(code, Some(2), "{order:?}: wanted exit 2; stderr: {err}");
-        assert!(
-            err.contains("demo:shout"),
-            "{order:?}: the refusal must name the route: {err}"
-        );
-        assert!(
-            err.contains("--get") && err.contains("--post"),
-            "{order:?}: the refusal must name the flags: {err}"
-        );
+        assert!(err.contains("demo:shout"), "{order:?}: the refusal must name the route: {err}");
+        assert!(err.contains("--get") && err.contains("--post"), "{order:?}: the refusal must name the flags: {err}");
         assert!(
             err.contains("function") && err.contains("action"),
             "{order:?}: the refusal must name both entries' kinds: {err}"
         );
         assert!(
-            h.requests()
-                .iter()
-                .any(|r| r.path.starts_with("/.well-known/restact")),
+            h.requests().iter().any(|r| r.path.starts_with("/.well-known/restact")),
             "{order:?}: discovery was never fetched, so the refusal came from somewhere else"
         );
         assert!(
@@ -100,30 +86,18 @@ async fn exact_routes_that_disagree_on_kind_refuse_in_either_listing_order() {
 
 #[tokio::test]
 async fn an_explicit_flag_still_resolves_a_kind_conflict() {
-    let h = host(vec![
-        verb("demo:shout", "function"),
-        verb("demo:shout", "action"),
-    ])
-    .await;
+    let h = host(vec![verb("demo:shout", "function"), verb("demo:shout", "action")]).await;
     let url = h.url.clone();
-    let (code, _o, err) = tokio::task::spawn_blocking(move || call(&url, &["--post"]))
-        .await
-        .unwrap();
+    let (code, _o, err) = tokio::task::spawn_blocking(move || call(&url, &["--post"])).await.unwrap();
     assert_eq!(code, Some(0), "stderr: {err}");
     assert_eq!(data_requests(&h), vec!["POST /v1/demo:shout".to_string()]);
 }
 
 #[tokio::test]
 async fn exact_routes_that_agree_on_kind_still_resolve() {
-    let h = host(vec![
-        verb("demo:shout", "action"),
-        verb("demo:shout", "action"),
-    ])
-    .await;
+    let h = host(vec![verb("demo:shout", "action"), verb("demo:shout", "action")]).await;
     let url = h.url.clone();
-    let (code, _o, err) = tokio::task::spawn_blocking(move || call(&url, &[]))
-        .await
-        .unwrap();
+    let (code, _o, err) = tokio::task::spawn_blocking(move || call(&url, &[])).await.unwrap();
     assert_eq!(code, Some(0), "stderr: {err}");
     assert_eq!(data_requests(&h), vec!["POST /v1/demo:shout".to_string()]);
 }

@@ -134,7 +134,11 @@ impl Proc {
                 drained::finish(&mut self.stderr_reader, &self.stderr, "stderr");
                 return (st.code(), self.both());
             }
-            assert!(Instant::now() < end, "{what}: restactd did not refuse in 20s (the trigger no longer fires):\n{}", self.both());
+            assert!(
+                Instant::now() < end,
+                "{what}: restactd did not refuse in 20s (the trigger no longer fires):\n{}",
+                self.both()
+            );
             std::thread::sleep(Duration::from_millis(30));
         }
     }
@@ -179,7 +183,11 @@ fn no_boot_mode_prints_a_design_record_id() {
     let (_sd3, secrets_url3) = secrets_file(0o600, 0o700);
 
     let cases: Vec<BootCase> = vec![
-        BootCase { name: "stock", env: vec![], expect: &["object binding:", "accessor dispatch:", "lifecycle hooks:", "mcp facet:", "schedules:"] },
+        BootCase {
+            name: "stock",
+            env: vec![],
+            expect: &["object binding:", "accessor dispatch:", "lifecycle hooks:", "mcp facet:", "schedules:"],
+        },
         BootCase {
             name: "auth, implicit binding warning",
             env: vec![s("RESTACT_JWT_SECRET", SECRET), s("RESTACT_OBJECT_BINDING", "implicit")],
@@ -217,7 +225,11 @@ fn no_boot_mode_prints_a_design_record_id() {
             env: vec![s("RESTACT_JWT_SECRET", SECRET), s("RESTACT_POLICY_INHERITANCE", "1")],
             expect: &["ancestor-creation guard: on"],
         },
-        BootCase { name: "operator openapi base", env: vec![s("RESTACT_OPENAPI_SPEC", &spec)], expect: &["openapi: merging operator base spec"] },
+        BootCase {
+            name: "operator openapi base",
+            env: vec![s("RESTACT_OPENAPI_SPEC", &spec)],
+            expect: &["openapi: merging operator base spec"],
+        },
         BootCase {
             name: "secrets file backend",
             env: vec![s("RESTACT_SECRETS_URL", &secrets_url), s("RESTACT_SECRETS_MOUNT", MOUNT)],
@@ -253,7 +265,8 @@ fn no_boot_mode_prints_a_design_record_id() {
     let mut failures = Vec::new();
     for c in cases {
         let data = private_tempdir::private_tempdir();
-        let mut env: Vec<(&str, &str)> = vec![("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())];
+        let mut env: Vec<(&str, &str)> =
+            vec![("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())];
         env.extend(c.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         let mut p = Proc::spawn(&env);
         let out = p.stopped_output(c.expect);
@@ -308,7 +321,11 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
             env: vec![s("RESTACT_ALLOWED_HOSTS", "*,example.com")],
             expect: "cannot be combined",
         },
-        Refusal { name: "non-loopback bind without an allowlist", env: vec![s("RESTACT_BIND", "0.0.0.0:0")], expect: "RESTACT_ALLOWED_HOSTS" },
+        Refusal {
+            name: "non-loopback bind without an allowlist",
+            env: vec![s("RESTACT_BIND", "0.0.0.0:0")],
+            expect: "RESTACT_ALLOWED_HOSTS",
+        },
         Refusal {
             name: "non-loopback bind with no authentication",
             env: vec![s("RESTACT_BIND", "0.0.0.0:0"), s("RESTACT_ALLOWED_HOSTS", "localhost")],
@@ -326,7 +343,11 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
         },
         Refusal {
             name: "egress allow without a connector prefix",
-            env: vec![s("RESTACT_EGRESS_ALLOW", "example.com:443"), s("RESTACT_SECRETS_URL", &ok_secrets), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+            env: vec![
+                s("RESTACT_EGRESS_ALLOW", "example.com:443"),
+                s("RESTACT_SECRETS_URL", &ok_secrets),
+                s("RESTACT_SECRETS_MOUNT", MOUNT),
+            ],
             expect: "RESTACT_EGRESS_CONNECTOR_PREFIX",
         },
         Refusal {
@@ -349,7 +370,11 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
             ],
             expect: "RESTACT_EGRESS_ALLOW_LOOPBACK",
         },
-        Refusal { name: "secrets url without a mount", env: vec![s("RESTACT_SECRETS_URL", &ok_secrets)], expect: "RESTACT_SECRETS_URL" },
+        Refusal {
+            name: "secrets url without a mount",
+            env: vec![s("RESTACT_SECRETS_URL", &ok_secrets)],
+            expect: "RESTACT_SECRETS_URL",
+        },
         Refusal {
             name: "secrets url with an unknown scheme",
             env: vec![s("RESTACT_SECRETS_URL", "ftp://vault.internal/secret"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
@@ -397,7 +422,8 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
     let mut failures = Vec::new();
     for r in rows {
         let data = private_tempdir::private_tempdir();
-        let mut env: Vec<(&str, &str)> = vec![("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())];
+        let mut env: Vec<(&str, &str)> =
+            vec![("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())];
         env.extend(r.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         let mut p = Proc::spawn(&env);
         let (code, out) = p.exit(r.name);
@@ -582,9 +608,7 @@ fn public_text_425_batch_01() {
 #[cfg(unix)]
 #[test]
 fn public_text_425_batch_02() {
-    batch!(
-        problem_bodies_carry_no_design_record_id,
-    );
+    batch!(problem_bodies_carry_no_design_record_id,);
 }
 
 #[test]

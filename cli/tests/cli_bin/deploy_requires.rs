@@ -57,11 +57,8 @@ fn run(work: &Work, url: &str, args: &[&str]) -> Output {
 
 /// The decoded query pairs of the one `POST /v1/modules` the run sent.
 fn deploy_query(h: &MockHost) -> Vec<(String, String)> {
-    let posts: Vec<_> = h
-        .requests()
-        .into_iter()
-        .filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules"))
-        .collect();
+    let posts: Vec<_> =
+        h.requests().into_iter().filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules")).collect();
     assert_eq!(posts.len(), 1, "one deploy POST expected: {posts:?}");
     let q = posts[0].path.split_once('?').map_or("", |(_, q)| q);
     q.split('&')
@@ -91,10 +88,7 @@ fn decode(s: &str) -> String {
 }
 
 fn requires_of(q: &[(String, String)]) -> Vec<&str> {
-    q.iter()
-        .filter(|(k, _)| k == "requires")
-        .map(|(_, v)| v.as_str())
-        .collect()
+    q.iter().filter(|(k, _)| k == "requires").map(|(_, v)| v.as_str()).collect()
 }
 
 async fn deploy_with(tag: &str, extra: &[&str]) -> (Output, Vec<(String, String)>) {
@@ -151,11 +145,7 @@ async fn requires_is_refused_with_update_because_put_code_carries_no_declaration
     let w = Work::new("update");
     let src = w.file("v.js", b"function invoke(i) { return {}; }");
     let h = host().await;
-    let out = run(
-        &w,
-        &h.url,
-        &["deploy", "--update", "--verb", "e2e:v", "--requires", "verb-schemas", &src],
-    );
+    let out = run(&w, &h.url, &["deploy", "--update", "--verb", "e2e:v", "--requires", "verb-schemas", &src]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{err}");
     // A usage refusal from the update-with-options rule, not clap rejecting an unknown flag.

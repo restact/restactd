@@ -268,7 +268,7 @@ fn naive_month_starts() -> Vec<(i64, u32, i64)> {
 fn gregorian_calendar_month_starts_and_leap_days_1600_to_2500() {
     let starts = naive_month_starts();
     assert_eq!(starts[0].2, -11_676_096_000); // 1600-01-01 00:00:00 UTC
-    // Days before the epoch, and the non-leap centuries 1700, 1800, 1900, 2100, 2200 and 2300.
+                                              // Days before the epoch, and the non-leap centuries 1700, 1800, 1900, 2100, 2200 and 2300.
     let e = ok("0 0 1 * *");
     let mut t = starts[0].2 - 1;
     for &(y, m, want) in &starts {

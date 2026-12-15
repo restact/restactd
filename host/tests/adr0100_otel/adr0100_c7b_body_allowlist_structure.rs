@@ -216,8 +216,7 @@ fn facade_const_value(facade: &str, name: &str) -> Option<String> {
 /// `#[cfg(test)] mod … {}` blocks stripped per file).
 fn production_sources() -> Vec<(String, String)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        let mut entries: Vec<_> =
-            std::fs::read_dir(dir).expect("read_dir").map(|e| e.expect("entry").path()).collect();
+        let mut entries: Vec<_> = std::fs::read_dir(dir).expect("read_dir").map(|e| e.expect("entry").path()).collect();
         entries.sort();
         for p in entries {
             if p.is_dir() {
@@ -247,9 +246,7 @@ fn production_sources() -> Vec<(String, String)> {
 fn ident_at(code: &str, i: usize, name: &str) -> bool {
     let b = code.as_bytes();
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    code[i..].starts_with(name)
-        && (i == 0 || !is_id(b[i - 1]))
-        && b.get(i + name.len()).is_none_or(|c| !is_id(*c))
+    code[i..].starts_with(name) && (i == 0 || !is_id(b[i - 1])) && b.get(i + name.len()).is_none_or(|c| !is_id(*c))
 }
 
 /// Pin 5: the list exists, its entries are declared `TARGET_*` consts,
@@ -268,8 +265,8 @@ fn c7b_pin5_export_body_targets_are_declared_target_consts() {
     }
     let mut seen = std::collections::HashSet::new();
     for e in &entries {
-        let is_ident = e.starts_with("TARGET_")
-            && e.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        let is_ident =
+            e.starts_with("TARGET_") && e.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
         if !is_ident {
             failures.push(format!(
                 "entry {e:?} is not a bare `TARGET_*` const identifier (a string literal, path or expression \
@@ -357,11 +354,8 @@ fn c7b_pin5_every_facade_str_const_is_a_plain_literal() {
             continue;
         }
         let rhs = after_colon[eq + 1..].trim();
-        let literal_body = if rhs.starts_with('"') && rhs.ends_with("\";") {
-            Some(&rhs[1..rhs.len() - 2])
-        } else {
-            None
-        };
+        let literal_body =
+            if rhs.starts_with('"') && rhs.ends_with("\";") { Some(&rhs[1..rhs.len() - 2]) } else { None };
         let is_plain_literal = literal_body.is_some_and(|b| !b.contains('"') && !b.contains('\\'));
         if !is_plain_literal {
             failures.push(format!(

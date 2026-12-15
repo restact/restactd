@@ -13,8 +13,8 @@
 //! Process isolation is not covered: the parking store is a parent-process fixture that a
 //! worker process cannot see.
 
-use std::sync::Arc;
 use crate::store::AttrsExt;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -22,9 +22,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
+use crate::store::Store;
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq};
-use crate::store::Store;
 use crate::wasm_exec::WasmtimeExecutor;
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -45,7 +45,14 @@ fn have_runner() -> Option<String> {
     None
 }
 
-async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ctype: Option<&str>, body: &str) -> (StatusCode, String) {
+async fn raw(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: &str,
+    ctype: Option<&str>,
+    body: &str,
+) -> (StatusCode, String) {
     let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {tok}"));
     if let Some(c) = ctype {
         b = b.header(header::CONTENT_TYPE, c);
@@ -82,16 +89,31 @@ impl Fx {
         Fx::new_with(store, runner, atomic, None).await
     }
 
-    async fn new_with(store: Arc<dyn Store>, runner: &str, atomic: bool, coord: Option<Arc<dyn crate::coordinator::Coordinator>>) -> Fx {
+    async fn new_with(
+        store: Arc<dyn Store>,
+        runner: &str,
+        atomic: bool,
+        coord: Option<Arc<dyn crate::coordinator::Coordinator>>,
+    ) -> Fx {
         let fault = FaultStore::new(store);
         let dynstore: Arc<dyn Store> = fault.clone();
         let mut exec = match coord {
-            Some(c) => WasmtimeExecutor::with_backends(dynstore.clone(), c, Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Worker).expect("executor"),
+            Some(c) => WasmtimeExecutor::with_backends(
+                dynstore.clone(),
+                c,
+                Arc::new(crate::quota::Quotas::from_env()),
+                crate::wasm_exec::StoreRole::Worker,
+            )
+            .expect("executor"),
             None => WasmtimeExecutor::new(dynstore.clone()).expect("executor"),
         };
         exec.set_atomic_invocation(atomic);
         let exec = Arc::new(exec);
-        let st = crate::tests::http_tests::mk_state(exec.clone(), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(
+            exec.clone(),
+            Some(crate::tests::grants_tests::SECRET.to_vec()),
+            Default::default(),
+        );
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = dynstore;
         let st = Arc::new(st);
@@ -124,12 +146,26 @@ impl Fx {
 
     async fn setup(&self) {
         let open = r#"{"$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#;
-        assert_eq!(self.put(&self.alice, &self.gate(), r#"{"x":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await, StatusCode::CREATED);
+        assert_eq!(
+            self.put(
+                &self.alice,
+                &self.gate(),
+                r#"{"x":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#
+            )
+            .await,
+            StatusCode::CREATED
+        );
         assert_eq!(self.put(&self.alice, &self.hits(), open).await, StatusCode::CREATED);
         let r = &self.root;
         let g = self.gate();
         // Each verb reads the gate mid-run: the store parks that read.
-        self.deploy(&self.alice, &format!("{r}/{{id}}:go"), &format!(r#"function invoke(i){{ obj.set("k","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#), None).await;
+        self.deploy(
+            &self.alice,
+            &format!("{r}/{{id}}:go"),
+            &format!(r#"function invoke(i){{ obj.set("k","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#),
+            None,
+        )
+        .await;
         self.deploy(
             &self.alice,
             &format!("{r}/{{id}}:once"),
@@ -170,7 +206,8 @@ impl Fx {
     /// count so later counts are deltas of the verb's commit alone.
     async fn seed(&self, name: &str, write: &str) -> String {
         let path = format!("{}/{name}", self.root);
-        let body = json!({"k":"v0","$policy":{"read":["public"],"write":["owner", write],"delete":["owner"]}}).to_string();
+        let body =
+            json!({"k":"v0","$policy":{"read":["public"],"write":["owner", write],"delete":["owner"]}}).to_string();
         assert_eq!(self.put(&self.alice, &path, &body).await, StatusCode::CREATED);
         path
     }
@@ -205,7 +242,10 @@ impl Fx {
             .count();
         let (_, h) = raw(&self.st, "GET", &format!("/v1/{}", self.hits()), &self.alice, None, "").await;
         let key = format!("h_{}", path.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
-        let hook_runs = serde_json::from_str::<Value>(&h).ok().and_then(|v| v[&key].as_str().and_then(|n| n.parse().ok())).unwrap_or(0);
+        let hook_runs = serde_json::from_str::<Value>(&h)
+            .ok()
+            .and_then(|v| v[&key].as_str().and_then(|n| n.parse().ok()))
+            .unwrap_or(0);
         Seen { body, provenance: serde_json::from_str(&p).expect("provenance json"), events, hook_runs }
     }
 
@@ -220,7 +260,8 @@ impl Fx {
         let (st, bob, uri) = (self.st.clone(), self.bob.clone(), format!("/v1/{path}:{verb}"));
         let call = tokio::spawn(async move { raw(&st, "POST", &uri, &bob, None, "").await });
         let p = park.clone();
-        let reached = tokio::task::spawn_blocking(move || p.wait_reached(std::time::Duration::from_secs(60))).await.unwrap();
+        let reached =
+            tokio::task::spawn_blocking(move || p.wait_reached(std::time::Duration::from_secs(60))).await.unwrap();
         assert!(reached, "the verb never reached its gate read: the hold did not fire, so the case is vacuous");
         during().await;
         let before = self.seen(path).await;
@@ -237,13 +278,19 @@ fn assert_no_trace(case: &str, before: &Seen, after: &Seen) {
         bad.push(format!("{case}: the stored object must be unchanged"));
     }
     if after.provenance != before.provenance {
-        bad.push(format!("{case}: a dropped write records no provenance (subject and time unchanged): {} -> {}", before.provenance, after.provenance));
+        bad.push(format!(
+            "{case}: a dropped write records no provenance (subject and time unchanged): {} -> {}",
+            before.provenance, after.provenance
+        ));
     }
     if after.events != before.events {
         bad.push(format!("{case}: a dropped write publishes no change event ({} -> {})", before.events, after.events));
     }
     if after.hook_runs != before.hook_runs {
-        bad.push(format!("{case}: a dropped write fires no onChange hook ({} -> {} runs)", before.hook_runs, after.hook_runs));
+        bad.push(format!(
+            "{case}: a dropped write fires no onChange hook ({} -> {} runs)",
+            before.hook_runs, after.hook_runs
+        ));
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
@@ -258,7 +305,11 @@ fn assert_dropped_status(case: &str, status: StatusCode) {
 /// The live control: an admitted write is stamped by its writer, published and hooked.
 fn assert_traced(case: &str, before: &Seen, after: &Seen, member: &str, who: &str) {
     assert_ne!(after.body, before.body, "{case}: control: the admitted write must change the object");
-    assert_eq!(after.provenance["updated"]["subject"], who, "{case}: control: admitted write stamps its writer: {}", after.provenance);
+    assert_eq!(
+        after.provenance["updated"]["subject"], who,
+        "{case}: control: admitted write stamps its writer: {}",
+        after.provenance
+    );
     assert_eq!(after.events, before.events + 1, "{case}: control: an admitted write publishes one change event");
     assert_eq!(after.hook_runs, before.hook_runs + 1, "{case}: control: an admitted write fires the onChange hook");
     assert!(after.body.contains(&format!("\"{member}\":\"by-{who}\"")), "{case}: control: {}", after.body);
@@ -352,7 +403,11 @@ async fn creating_commit(fx: &Fx, verb: &str, name: &str, body: &str) -> (Status
         tokio::task::spawn_blocking(move || p.wait_reached(std::time::Duration::from_secs(60))).await.unwrap(),
         "the verb never reached its gate read: the hold did not fire, so the case is vacuous"
     );
-    assert_eq!(raw(&fx.st, "DELETE", &format!("/v1/{path}"), &fx.alice, None, "").await.0, StatusCode::NO_CONTENT, "delete mid-run");
+    assert_eq!(
+        raw(&fx.st, "DELETE", &format!("/v1/{path}"), &fx.alice, None, "").await.0,
+        StatusCode::NO_CONTENT,
+        "delete mid-run"
+    );
     assert_eq!(fx.status_of(&path).await, StatusCode::NOT_FOUND, "setup: the object is gone while the verb runs");
     let (e0, h0) = fx.activity(&path);
     park.release();
@@ -363,7 +418,10 @@ async fn creating_commit(fx: &Fx, verb: &str, name: &str, body: &str) -> (Status
 
 async fn creating_write(atomic: bool) {
     let Some(runner) = have_runner() else { return };
-    let seed = || json!({"assignee":"bob","k":"v0","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}).to_string();
+    let seed = || {
+        json!({"assignee":"bob","k":"v0","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}})
+            .to_string()
+    };
     for b in backends() {
         let case = format!("creating-write atomic={atomic} backend={}", b.name);
         let fx = Fx::new(b.store.clone(), &runner, atomic).await;
@@ -373,9 +431,17 @@ async fn creating_write(atomic: bool) {
         if atomic {
             // atomic mode commits through its own path; the control proves the write is live
             // there too, so the dropped case below is not vacuous
-            assert_eq!((status, exists), (StatusCode::OK, StatusCode::OK), "{case}: control: an admitted creating write creates (events {events}, hooks {hooks})");
+            assert_eq!(
+                (status, exists),
+                (StatusCode::OK, StatusCode::OK),
+                "{case}: control: an admitted creating write creates (events {events}, hooks {hooks})"
+            );
         } else {
-            assert_eq!((status, exists, events, hooks), (StatusCode::OK, StatusCode::OK, 1, 1), "{case}: control: an admitted creating write creates, publishes and fires");
+            assert_eq!(
+                (status, exists, events, hooks),
+                (StatusCode::OK, StatusCode::OK, 1, 1),
+                "{case}: control: an admitted creating write creates, publishes and fires"
+            );
         }
         // Rule: the only member's ACL (`prop:assignee`) no longer holds at commit.
         let (status, exists, events, hooks) = creating_commit(&fx, "assign", "drop", &seed()).await;
@@ -432,23 +498,54 @@ enum Fault {
 impl Fx {
     async fn deploy_fault_verbs(&self) {
         let (r, g) = (&self.root, self.gate());
-        self.deploy(&self.alice, &format!("{r}/{{id}}:shr"), &format!(r#"function invoke(i){{ obj.set("cnt","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#), Some(r#"{"dataProperties":[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}"#)).await;
+        self.deploy(
+            &self.alice,
+            &format!("{r}/{{id}}:shr"),
+            &format!(r#"function invoke(i){{ obj.set("cnt","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#),
+            Some(
+                r#"{"dataProperties":[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}"#,
+            ),
+        )
+        .await;
         // `fgn` buffers the foreign write and then parks (atomic consistency commits it on return).
         // `fgw` parks first: a conditional-consistency `set-at` writes through at the call, so the
         // fault must be armed during the hold, before the write runs.
-        self.deploy(&self.alice, &format!("{r}/{{id}}:fgn"), &format!(r#"function invoke(i){{ obj.setAt("{r}/foreign","k","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#), None).await;
-        self.deploy(&self.alice, &format!("{r}/{{id}}:fgw"), &format!(r#"function invoke(i){{ obj.getAt("{g}","x"); obj.setAt("{r}/foreign","k","by-bob"); return "ok"; }}"#), None).await;
+        self.deploy(
+            &self.alice,
+            &format!("{r}/{{id}}:fgn"),
+            &format!(
+                r#"function invoke(i){{ obj.setAt("{r}/foreign","k","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#
+            ),
+            None,
+        )
+        .await;
+        self.deploy(
+            &self.alice,
+            &format!("{r}/{{id}}:fgw"),
+            &format!(
+                r#"function invoke(i){{ obj.getAt("{g}","x"); obj.setAt("{r}/foreign","k","by-bob"); return "ok"; }}"#
+            ),
+            None,
+        )
+        .await;
     }
 
     /// Hold `verb` on `path` inside its invocation; `arm` injects the fault once it is held;
     /// the fault is healed before the final observation. Returns what an observer saw of
     /// `watch` before the release and after, plus the invocation's status and body.
-    async fn held_fault(&self, verb: &str, path: &str, watch: &str, arm: impl FnOnce(&FaultStore)) -> (Seen, Seen, StatusCode, String) {
+    async fn held_fault(
+        &self,
+        verb: &str,
+        path: &str,
+        watch: &str,
+        arm: impl FnOnce(&FaultStore),
+    ) -> (Seen, Seen, StatusCode, String) {
         let park = self.fault.park_next_get_attrs(&self.gate());
         let (st, bob, uri) = (self.st.clone(), self.bob.clone(), format!("/v1/{path}:{verb}"));
         let call = tokio::spawn(async move { raw(&st, "POST", &uri, &bob, None, "").await });
         let p = park.clone();
-        let reached = tokio::task::spawn_blocking(move || p.wait_reached(std::time::Duration::from_secs(60))).await.unwrap();
+        let reached =
+            tokio::task::spawn_blocking(move || p.wait_reached(std::time::Duration::from_secs(60))).await.unwrap();
         assert!(reached, "the verb never reached its gate read: the hold did not fire, so the case is vacuous");
         let before = self.seen(watch).await;
         let injected0 = self.fault.injected();
@@ -483,9 +580,15 @@ async fn commit_fault(fault: Fault, atomic: bool) {
         assert_eq!(status, StatusCode::OK, "{case}: control status: {body}");
         match fault {
             Fault::BoundPut | Fault::BoundReload => assert_traced(&case, &before, &after, "k", "bob"),
-            Fault::SharedPut | Fault::SharedReload => assert_eq!(shared_cnt().as_deref(), Some("by-bob"), "{case}: control: the shared write lands"),
+            Fault::SharedPut | Fault::SharedReload => {
+                assert_eq!(shared_cnt().as_deref(), Some("by-bob"), "{case}: control: the shared write lands")
+            }
             Fault::ForeignPut | Fault::ForeignReload => {
-                assert!(after.body.contains("\"k\":\"by-bob\""), "{case}: control: the foreign write lands: {}", after.body);
+                assert!(
+                    after.body.contains("\"k\":\"by-bob\""),
+                    "{case}: control: the foreign write lands: {}",
+                    after.body
+                );
             }
         }
         // Reset the shared scope to a sentinel the verb would not write, so a write that lands
@@ -511,7 +614,11 @@ async fn commit_fault(fault: Fault, atomic: bool) {
         if matches!(fault, Fault::SharedPut | Fault::SharedReload) {
             assert_eq!(shared_cnt(), shared_before, "{case}: the shared value is unchanged");
         }
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: a store failure at commit must answer 503, observed {status}: {body}");
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{case}: a store failure at commit must answer 503, observed {status}: {body}"
+        );
         assert!(body.contains("unavailable"), "{case}: the problem code is `unavailable`: {body}");
     }
 }
@@ -557,7 +664,9 @@ fn native_commit_fault(atomic: bool) -> Result<Vec<u8>, crate::wasm_exec::Invoke
     let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
     spec.granted_data = true;
     exec.register_native_verb("nat947/{id}:go", spec, handler);
-    let call = |exec: &WasmtimeExecutor| exec.invoke("nat947/{id}:go", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
+    let call = |exec: &WasmtimeExecutor| {
+        exec.invoke("nat947/{id}:go", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new())
+    };
     // Live control: unfaulted, the write lands.
     call(&exec).expect("control: the native verb runs");
     assert_eq!(store.get_attrs("nat947/target").unwrap().str_of("k"), Some("v1"), "control: the native write lands");
@@ -572,7 +681,6 @@ fn native_commit_fault(atomic: bool) -> Result<Vec<u8>, crate::wasm_exec::Invoke
     r
 }
 
-
 fn is_unavailable(e: &crate::wasm_exec::InvokeError) -> bool {
     use crate::wasm_exec::InvokeError::*;
     matches!(e, Unavailable(_))
@@ -584,7 +692,8 @@ fn r947_native_verb_put_failure_at_commit_answers_unavailable() {
     // the caller as a guest error; its HTTP shape is what matters.
     let ok = match native_commit_fault(false) {
         Err(e) => {
-            let guest_unavailable = matches!(&e, crate::wasm_exec::InvokeError::Guest { code, .. } if code == "unavailable");
+            let guest_unavailable =
+                matches!(&e, crate::wasm_exec::InvokeError::Guest { code, .. } if code == "unavailable");
             guest_unavailable && crate::http_util::invoke_error_parts(e).0 == StatusCode::SERVICE_UNAVAILABLE
         }
         Ok(_) => false,
@@ -597,7 +706,9 @@ fn r947_native_verb_put_failure_at_commit_answers_unavailable() {
 fn r947_atomic_native_verb_put_failure_at_commit_answers_unavailable() {
     match native_commit_fault(true) {
         Err(e) if is_unavailable(&e) => {}
-        other => panic!("atomic: a store failure at commit must fail the native verb with `unavailable`, observed {other:?}"),
+        other => {
+            panic!("atomic: a store failure at commit must fail the native verb with `unavailable`, observed {other:?}")
+        }
     }
 }
 
@@ -609,7 +720,8 @@ fn r947_unavailable_survives_the_worker_reply_encoding() {
     use crate::wasm_exec::InvokeError;
     let (status, code, detail) = invoke_error_parts(InvokeError::Unavailable("store down".into()));
     assert_eq!((status, code.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
-    let (s2, c2, d2) = invoke_error_parts(InvokeError::Remote { status: status.as_u16(), code, detail, over_limit: false });
+    let (s2, c2, d2) =
+        invoke_error_parts(InvokeError::Remote { status: status.as_u16(), code, detail, over_limit: false });
     assert_eq!((s2, c2.as_str(), d2.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable", "store down"));
 }
 
@@ -625,7 +737,11 @@ impl crate::coordinator::Coordinator for LockFailCoordinator {
     fn stripe_of(&self, key: &str) -> usize {
         self.0.stripe_of(key)
     }
-    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
+    fn with_locks(
+        &self,
+        keys: &[&str],
+        body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>,
+    ) -> Result<(), crate::wasm_exec::InvokeError> {
         // Mode 0 delegates, 1 refuses every lock, 2 refuses only the verb's shared-scope key (so the
         // bound step before it succeeds).
         let mode = self.1.load(std::sync::atomic::Ordering::SeqCst);
@@ -651,8 +767,17 @@ impl crate::coordinator::Coordinator for LockFailCoordinator {
 fn lock_failure_at_commit(atomic: bool) {
     use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
     let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
-    let coord = Arc::new(LockFailCoordinator(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"), Arc::new(std::sync::atomic::AtomicU8::new(1))));
-    let mut exec = WasmtimeExecutor::with_backends(store.clone(), coord, Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Worker).expect("executor");
+    let coord = Arc::new(LockFailCoordinator(
+        crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"),
+        Arc::new(std::sync::atomic::AtomicU8::new(1)),
+    ));
+    let mut exec = WasmtimeExecutor::with_backends(
+        store.clone(),
+        coord,
+        Arc::new(crate::quota::Quotas::from_env()),
+        crate::wasm_exec::StoreRole::Worker,
+    )
+    .expect("executor");
     exec.set_atomic_invocation(atomic);
     let handler: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
         ctx.set("k", "v1")?;
@@ -662,7 +787,10 @@ fn lock_failure_at_commit(atomic: bool) {
     spec.granted_data = true;
     exec.register_native_verb("nat947l/{id}:go", spec, handler);
     let r = exec.invoke("nat947l/a:go", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
-    assert!(matches!(r, Err(crate::wasm_exec::InvokeError::Unavailable(_))), "atomic={atomic}: a lock that cannot be taken must fail the call as `unavailable`, observed {r:?}");
+    assert!(
+        matches!(r, Err(crate::wasm_exec::InvokeError::Unavailable(_))),
+        "atomic={atomic}: a lock that cannot be taken must fail the call as `unavailable`, observed {r:?}"
+    );
     assert!(store.get_attrs("nat947l/a").map(|a| a.is_empty()).unwrap_or(true), "atomic={atomic}: nothing was stored");
 }
 
@@ -683,7 +811,10 @@ async fn r947_shared_scope_lock_failure_at_commit_answers_unavailable() {
     let Some(runner) = have_runner() else { return };
     let mem: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
     let armed = Arc::new(std::sync::atomic::AtomicU8::new(0));
-    let coord = Arc::new(LockFailCoordinator(crate::coordinator::InProcessCoordinator::new(mem.clone()).expect("coordinator"), armed.clone()));
+    let coord = Arc::new(LockFailCoordinator(
+        crate::coordinator::InProcessCoordinator::new(mem.clone()).expect("coordinator"),
+        armed.clone(),
+    ));
     let fx = Fx::new_with(mem, &runner, false, Some(coord)).await;
     fx.deploy_fault_verbs().await;
     let obj = fx.seed("bnd", "sub:bob").await;
@@ -692,5 +823,8 @@ async fn r947_shared_scope_lock_failure_at_commit_answers_unavailable() {
     armed.store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "a shared-scope lock failure must answer 503: {body}");
     let shared_key = format!("@shared/{}/{{id}}", fx.root);
-    assert!(fx.st.store.get_attrs(&shared_key).map(|a| a.str_of("cnt").is_none()).unwrap_or(true), "the shared write did not land");
+    assert!(
+        fx.st.store.get_attrs(&shared_key).map(|a| a.str_of("cnt").is_none()).unwrap_or(true),
+        "the shared write did not land"
+    );
 }

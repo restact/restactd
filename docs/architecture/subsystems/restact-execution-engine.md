@@ -28,6 +28,7 @@ sources:
   - path: spec/decisions/0024-js-scripting-embed-interpret.md
   - path: spec/decisions/0052-native-verbs-and-embedding-api.md
   - path: spec/decisions/0196-lent-authority-runs-only-owner-written-code.md
+  - path: spec/decisions/0197-lent-authority-reaches-only-owners-its-lender-chose.md
   - path: host/src/identity.rs
   - path: host/src/write_scope.rs
 ---
@@ -44,7 +45,7 @@ later capability additively in its own file (`wit/object.wit`, `wit/identity.wit
 The engine's entry points are `invoke_core` (the single route-resolution step, `resolve_route_def`,
 which answers `verb-not-deployed` when no verb is deployed at the route, then `invoke_core_resolved`,
 then a per-frame rewrite: an error from a verb that ran is never `verb-not-deployed`, it is answered
-`not-found`, and a host-reserved code a verb may not raise survives only if the host minted it in this tree, else it is `invalid-input` naming the code; ADR-0147), `invoke_core_resolved` (execute-policy check against the real caller, the required-features refusal (`501 unsupported-feature` for a verb requiring a token the server does not advertise, from the set the host gives the executor), the lent-authority writer check (a frame below a switch, a hook's root or a firing refuses a non-native verb whose code its owner did not write with full authority, ADR-0196), the `runs_as=owner`
+`not-found`, and a host-reserved code a verb may not raise survives only if the host minted it in this tree, else it is `invalid-input` naming the code; ADR-0147), `invoke_core_resolved` (execute-policy check against the real caller, the required-features refusal (`501 unsupported-feature` for a verb requiring a token the server does not advertise, from the set the host gives the executor), the lent-authority reach check (a lent frame refuses a non-switching, non-native verb whose owner is neither the lender nor the owner pinned for the edge, from `DeploymentRecord.call_owners` or `RegistrationRecord.target_owner`, ADR-0197) and the writer check after it (a frame below a switch, a hook's root or a firing refuses a non-native verb whose code its owner did not write with full authority, ADR-0196), the `runs_as=owner`
 switch AFTER those checks (a scoped tree, ADR-0187, is refused first at the head of that branch when the verb's owner is not the scoping caller: `forbidden`, decided from the record before the delegation stamp is read), limits, then dispatch — component or native) and `run_tree`
 (one composition tree under one shared fuel budget, and the tree's record of the codes the host minted: `TreeScope` makes it the thread's current record so `ie` can note every error the host hands a guest, and the root judges its result against it). A root (a request or a lifecycle hook) enters `run_tree` with the definition it resolved and checked, and `run_tree` calls `invoke_core_resolved` with it, so a root's run never re-resolves its route; only composed sub-invocations resolve through `invoke_core`. `build_linker` wraps `compose.invoke` by hand
 rather than through bindgen so the host can read the calling frame's live fuel and boundary-debit the

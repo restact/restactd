@@ -39,10 +39,7 @@ async fn any_path_server() -> MockHost {
 async fn follow_under(host: &MockHost, base_path: &str, location: &str) -> anyhow::Result<Invocation> {
     let client = HostClient::new(&format!("{}{base_path}", host.url), Some("tok".into())).unwrap();
     let request_url = format!("{}{base_path}/v1/conf:run", host.url);
-    client
-        .with_bearer(Some("tok"))
-        .follow_operation(&request_url, Some(location), &json!({"done": false}))
-        .await
+    client.with_bearer(Some("tok")).follow_operation(&request_url, Some(location), &json!({"done": false})).await
 }
 
 #[tokio::test]
@@ -122,11 +119,9 @@ async fn hostile_operation_names_refused_or_strip_bearer() {
     let host = any_path_server().await;
     let client = HostClient::new(&format!("{}/restact", host.url), Some("tok".into())).unwrap();
     let request_url = format!("{}/restact/v1/conf:run", host.url);
-    for name in [
-        "operations/..%2F..%2Fother-app/x",
-        "operations/..%2f..%2fother-app/x",
-        "operations/..%5C..%5Cother-app/x",
-    ] {
+    for name in
+        ["operations/..%2F..%2Fother-app/x", "operations/..%2f..%2fother-app/x", "operations/..%5C..%5Cother-app/x"]
+    {
         let _ = client
             .with_bearer(Some("tok"))
             .follow_operation(&request_url, None, &json!({"name": name, "done": false}))

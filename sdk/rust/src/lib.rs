@@ -139,8 +139,8 @@ const _: () = {
 // exported `invoke` becomes a `Guest` trait; the world-used `Payload`/
 // `InvocationError` sit at the bindings root; `LogLevel` lives in the `types`
 // interface module (the `plugin` world doesn't `use` it — `host` does).
-pub use bindings::{Guest as InvokeGuest, InvocationError, Payload};
 pub use bindings::rest_act::plugin::types::LogLevel;
+pub use bindings::{Guest as InvokeGuest, InvocationError, Payload};
 
 /// A structured verb error. Maps to an HTTP status + RFC 9457 Problem Details at
 /// the host. Alias of the generated `InvocationError`; the [`ErrorExt`]
@@ -323,7 +323,9 @@ pub mod object {
         /// null is `invalid-input` (a property is never null).
         fn try_from(v: serde_json::Value) -> Result<Self, Error> {
             match v {
-                serde_json::Value::Null => Err(<Error as crate::ErrorExt>::invalid_input("a property value may not be null")),
+                serde_json::Value::Null => {
+                    Err(<Error as crate::ErrorExt>::invalid_input("a property value may not be null"))
+                }
                 serde_json::Value::String(s) => Ok(PropertyValue::Text(s)),
                 other => Ok(PropertyValue::Json(crate::canonical::canonical(&other))),
             }
@@ -338,9 +340,13 @@ pub mod object {
             match p {
                 PropertyValue::Text(s) => Ok(serde_json::Value::String(s)),
                 PropertyValue::Json(t) => match serde_json::from_str::<serde_json::Value>(&t) {
-                    Ok(serde_json::Value::Null) => Err(<Error as crate::ErrorExt>::invalid_input("json property value is null")),
+                    Ok(serde_json::Value::Null) => {
+                        Err(<Error as crate::ErrorExt>::invalid_input("json property value is null"))
+                    }
                     Ok(v) => Ok(v),
-                    Err(e) => Err(<Error as crate::ErrorExt>::invalid_input(format!("malformed json property value: {e}"))),
+                    Err(e) => {
+                        Err(<Error as crate::ErrorExt>::invalid_input(format!("malformed json property value: {e}")))
+                    }
                 },
             }
         }

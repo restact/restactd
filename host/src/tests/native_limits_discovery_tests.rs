@@ -46,7 +46,10 @@ async fn get_json(st: &Arc<crate::app_state::AppState>, uri: &str) -> Value {
 fn check(what: &str, native: &Value, upload: &Value) {
     assert_eq!(native["maxDurationSeconds"], 1.5, "{what}: a native verb advertises its wall: {native}");
     for k in EXEMPT {
-        assert!(native.get(k).is_none(), "{what}: a native verb is exempt from the limit and must not advertise {k}: {native}");
+        assert!(
+            native.get(k).is_none(),
+            "{what}: a native verb is exempt from the limit and must not advertise {k}: {native}"
+        );
         assert!(upload.get(k).is_some(), "{what}: an uploaded verb keeps {k}: {upload}");
     }
     assert_eq!(upload["maxDurationSeconds"], 1.5, "{what}: the uploaded control: {upload}");
@@ -57,7 +60,12 @@ async fn the_discovery_document_omits_exempt_limits_for_a_native_only() {
     let st = state();
     let doc = get_json(&st, "/.well-known/restact").await;
     let cap = |route: &str| {
-        let e = doc["verbs"].as_array().unwrap().iter().find(|e| e["route"] == route).unwrap_or_else(|| panic!("{route} is not listed"));
+        let e = doc["verbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["route"] == route)
+            .unwrap_or_else(|| panic!("{route} is not listed"));
         e["verb"]["capabilities"].clone()
     };
     check("discovery", &cap("nlim:native"), &cap("nlim:upload"));
@@ -81,8 +89,18 @@ async fn the_openapi_document_omits_exempt_limits_for_a_native_only() {
     let st = state();
     let doc = get_json(&st, "/openapi.json").await;
     let cap = |route: &str| {
-        let (_, item) = doc["paths"].as_object().unwrap().iter().find(|(p, _)| p.ends_with(route)).unwrap_or_else(|| panic!("{route} is not in /openapi.json"));
-        let op = item.as_object().unwrap().values().find(|o| o.get("x-restact-verb").is_some()).unwrap_or_else(|| panic!("{route}: no x-restact-verb"));
+        let (_, item) = doc["paths"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p.ends_with(route))
+            .unwrap_or_else(|| panic!("{route} is not in /openapi.json"));
+        let op = item
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|o| o.get("x-restact-verb").is_some())
+            .unwrap_or_else(|| panic!("{route}: no x-restact-verb"));
         op["x-restact-verb"]["capabilities"].clone()
     };
     check("openapi", &cap("nlim:native"), &cap("nlim:upload"));

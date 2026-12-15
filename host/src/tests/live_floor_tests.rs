@@ -110,7 +110,12 @@ pub(crate) fn frames(text: &str) -> Vec<(String, String)> {
     text.split("\n\n")
         .filter_map(|b| {
             let ev = b.lines().find_map(|l| l.strip_prefix("event:")).map(|s| s.trim().to_string())?;
-            let data = b.lines().filter_map(|l| l.strip_prefix("data:")).map(|s| s.trim_start()).collect::<Vec<_>>().join("\n");
+            let data = b
+                .lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .map(|s| s.trim_start())
+                .collect::<Vec<_>>()
+                .join("\n");
             Some((ev, data))
         })
         .collect()
@@ -180,7 +185,11 @@ async fn t1_a_regrant_while_the_gate_waits_withholds_what_was_published_in_betwe
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob"], false)).await;
         drop(held);
         fx.publish(&o, "AFTER-t1");
-        assert!(bob.until("AFTER-t1", Duration::from_secs(10)).await, "[{n}] control: the event after the re-grant arrives: {}", bob.text());
+        assert!(
+            bob.until("AFTER-t1", Duration::from_secs(10)).await,
+            "[{n}] control: the event after the re-grant arrives: {}",
+            bob.text()
+        );
         let text = bob.text();
         assert_withheld_with_one_gap(n, &text, "SECRET-t1");
         assert!(text.contains("event: onChange"), "[{n}] control: the re-grant's own onChange arrives: {text}");
@@ -201,9 +210,16 @@ async fn t1b_a_harmless_edit_before_the_gate_withholds_the_run_with_one_gap() {
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob", "sub:carol"], false)).await;
         bob.start();
         fx.publish(&o, "AFTER-t1b");
-        assert!(bob.until("AFTER-t1b", Duration::from_secs(10)).await, "[{n}] control: the event after the edit arrives: {}", bob.text());
+        assert!(
+            bob.until("AFTER-t1b", Duration::from_secs(10)).await,
+            "[{n}] control: the event after the edit arrives: {}",
+            bob.text()
+        );
         let text = bob.text();
-        assert!(!text.contains("E1-t1b") && !text.contains("E2-t1b"), "[{n}] ADR-0158: events published before the edit reached a gate that ran after it: {text}");
+        assert!(
+            !text.contains("E1-t1b") && !text.contains("E2-t1b"),
+            "[{n}] ADR-0158: events published before the edit reached a gate that ran after it: {text}"
+        );
         assert_withheld_with_one_gap(n, &text, "E1-t1b");
         let fs = frames(&text);
         let gap_at = fs.iter().position(|(e, _)| e == "gap").expect("a gap");
@@ -226,7 +242,11 @@ async fn t3_a_prop_matcher_property_set_away_and_back_withholds_what_was_publish
         fx.must_put(&fx.alice, &o, &team_obj("bob")).await;
         bob.start();
         fx.publish(&o, "AFTER-t3");
-        assert!(bob.until("AFTER-t3", Duration::from_secs(10)).await, "[{n}] control: the event after the re-grant arrives: {}", bob.text());
+        assert!(
+            bob.until("AFTER-t3", Duration::from_secs(10)).await,
+            "[{n}] control: the event after the re-grant arrives: {}",
+            bob.text()
+        );
         assert_withheld_with_one_gap(n, &bob.text(), "SECRET-t3");
     }
 }
@@ -250,7 +270,11 @@ async fn t4_an_ancestor_regrant_withholds_a_childs_events_published_in_between()
         fx.must_put(&fx.alice, &a, &obj(&["owner", "sub:bob"], true)).await;
         drop(held);
         fx.publish(&c, "AFTER-t4");
-        assert!(bob.until("AFTER-t4", Duration::from_secs(10)).await, "[{n}] control: the event after the re-grant arrives: {}", bob.text());
+        assert!(
+            bob.until("AFTER-t4", Duration::from_secs(10)).await,
+            "[{n}] control: the event after the re-grant arrives: {}",
+            bob.text()
+        );
         assert_withheld_with_one_gap(n, &bob.text(), "SECRET-t4");
     }
 }
@@ -272,10 +296,20 @@ async fn t2_a_subtree_stream_withholds_a_regranted_childs_events_and_sends_no_ga
         fx.must_put(&fx.alice, &c, &obj(&["owner", "sub:bob"], false)).await;
         bob.start();
         fx.publish(&c, "AFTER-t2");
-        assert!(bob.until("AFTER-t2", Duration::from_secs(10)).await, "[{n}] control: the event after the re-grant arrives: {}", bob.text());
+        assert!(
+            bob.until("AFTER-t2", Duration::from_secs(10)).await,
+            "[{n}] control: the event after the re-grant arrives: {}",
+            bob.text()
+        );
         let text = bob.text();
-        assert!(!text.contains("SECRET-t2"), "[{n}] ADR-0158: a subtree stream delivered an event published before the re-grant: {text}");
-        assert!(gap_frames(&text).is_empty(), "[{n}] ADR-0083: a subtree stream carries no gap for a withheld descendant event: {text}");
+        assert!(
+            !text.contains("SECRET-t2"),
+            "[{n}] ADR-0158: a subtree stream delivered an event published before the re-grant: {text}"
+        );
+        assert!(
+            gap_frames(&text).is_empty(),
+            "[{n}] ADR-0083: a subtree stream carries no gap for a withheld descendant event: {text}"
+        );
     }
 }
 
@@ -291,11 +325,23 @@ async fn t5_a_stream_that_keeps_up_loses_nothing_across_a_harmless_edit() {
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob"], false)).await;
         let bob = Live::open_reading(&fx, &fx.bob, &format!("/v1/{o}")).await;
         fx.publish(&o, "E-t5");
-        assert!(bob.until("E-t5", Duration::from_secs(10)).await, "[{n}] the first event arrives promptly: {}", bob.text());
+        assert!(
+            bob.until("E-t5", Duration::from_secs(10)).await,
+            "[{n}] the first event arrives promptly: {}",
+            bob.text()
+        );
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob", "sub:carol"], false)).await;
-        assert!(bob.until("event: onChange", Duration::from_secs(10)).await, "[{n}] the edit's onChange arrives: {}", bob.text());
+        assert!(
+            bob.until("event: onChange", Duration::from_secs(10)).await,
+            "[{n}] the edit's onChange arrives: {}",
+            bob.text()
+        );
         fx.publish(&o, "AFTER-t5");
-        assert!(bob.until("AFTER-t5", Duration::from_secs(10)).await, "[{n}] the event after the edit arrives: {}", bob.text());
+        assert!(
+            bob.until("AFTER-t5", Duration::from_secs(10)).await,
+            "[{n}] the event after the edit arrives: {}",
+            bob.text()
+        );
         let text = bob.text();
         assert_eq!(text.matches("E-t5").count(), 1, "[{n}] the first event arrives once: {text}");
         assert!(gap_frames(&text).is_empty(), "[{n}] no gap for a stream that was never behind a change: {text}");
@@ -319,21 +365,42 @@ fn floor_verdicts(fx: &Fx, fault: &FaultStore, n: &str) {
     let t = fx.p("g1");
     futures_executor_block(fx.must_put(&fx.alice, &t, &obj(&["owner", "sub:bob"], false)));
     let at = fx.publish(&t, "AT");
-    let at_ev = Event { seq: at, topic: t.clone(), name: "note".into(), data: r#"{"m":"AT"}"#.into(), ..Default::default() };
+    let at_ev =
+        Event { seq: at, topic: t.clone(), name: "note".into(), data: r#"{"m":"AT"}"#.into(), ..Default::default() };
     futures_executor_block(fx.must_put(&fx.alice, &t, &obj(&["owner", "sub:bob", "sub:dave"], false)));
     assert_eq!(fx.mark(&t).expect("the edit stamps a mark").1, at, "[{n}] setup: the mark is the event's own seq");
     let after = fx.publish(&t, "AFTER");
-    let after_ev = Event { seq: after, topic: t.clone(), name: "note".into(), data: r#"{"m":"AFTER"}"#.into(), ..Default::default() };
-    assert_eq!(gate(fx, &at_ev, "bob"), Err("below-floor"), "[{n}] ADR-0158 D7: an event at the floor is withheld from a reader though it was never drained");
+    let after_ev = Event {
+        seq: after,
+        topic: t.clone(),
+        name: "note".into(),
+        data: r#"{"m":"AFTER"}"#.into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        gate(fx, &at_ev, "bob"),
+        Err("below-floor"),
+        "[{n}] ADR-0158 D7: an event at the floor is withheld from a reader though it was never drained"
+    );
     assert_eq!(gate(fx, &at_ev, "alice"), Err("below-floor"), "[{n}] ...and from the owner");
-    assert_eq!(gate(fx, &at_ev, "carol"), Err("not-readable"), "[{n}] a non-reader is told not-readable, never of a floor");
+    assert_eq!(
+        gate(fx, &at_ev, "carol"),
+        Err("not-readable"),
+        "[{n}] a non-reader is told not-readable, never of a floor"
+    );
     assert_eq!(gate(fx, &after_ev, "bob"), Ok(()), "[{n}] an event above the floor is admitted");
 
     // No mark governs the topic: nothing is withheld.
     let u = fx.p("g2");
     futures_executor_block(fx.must_put(&fx.alice, &u, r#"{"k":"v"}"#));
     assert!(fx.mark(&u).is_none(), "[{n}] setup: the object carries no mark");
-    let ev = Event { seq: fx.publish(&u, "U"), topic: u.clone(), name: "note".into(), data: "{}".into(), ..Default::default() };
+    let ev = Event {
+        seq: fx.publish(&u, "U"),
+        topic: u.clone(),
+        name: "note".into(),
+        data: "{}".into(),
+        ..Default::default()
+    };
     assert_eq!(gate(fx, &ev, "alice"), Ok(()), "[{n}] an unmarked topic never withholds");
 
     // A failed floor read fails closed, for a reader only.
@@ -341,8 +408,18 @@ fn floor_verdicts(fx: &Fx, fault: &FaultStore, n: &str) {
     let c = fx.p("g3/c");
     futures_executor_block(fx.must_put(&fx.alice, &a, &obj(&["owner", "sub:bob"], true)));
     futures_executor_block(fx.must_put(&fx.alice, &c, r#"{"k":"v"}"#));
-    let ev = Event { seq: fx.publish(&c, "F"), topic: c.clone(), name: "note".into(), data: "{}".into(), ..Default::default() };
-    assert_eq!(gate(fx, &ev, "bob"), Ok(()), "[{n}] control: above the anchor's mark and with no fault the reader is admitted");
+    let ev = Event {
+        seq: fx.publish(&c, "F"),
+        topic: c.clone(),
+        name: "note".into(),
+        data: "{}".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        gate(fx, &ev, "bob"),
+        Ok(()),
+        "[{n}] control: above the anchor's mark and with no fault the reader is admitted"
+    );
     fault.fail_get_attrs(&crate::replay_floor::tombstone_key(&a));
     assert_eq!(gate(fx, &ev, "bob"), Err("below-floor"), "[{n}] ADR-0158 D7: a failed floor read withholds");
     assert_eq!(gate(fx, &ev, "carol"), Err("not-readable"), "[{n}] ...and a non-reader is still told not-readable");
@@ -369,12 +446,14 @@ async fn t6_the_gate_holds_a_node_published_event_to_the_floor() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t9_a_process_executor_gate_gives_the_same_verdicts() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let fs: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+    let fs: Arc<dyn crate::store::Store> =
+        Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let fault = FaultStore::new(fs);
     let mut inner = crate::wasm_exec::WasmtimeExecutor::new(fault.clone()).expect("executor");
     inner.set_policy_inheritance(true);
     let bus = inner.event_bus();
-    let pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");
+    let pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+        .expect("process executor");
     let fx = Fx::over(fault.clone(), Arc::new(pe), bus, true);
     floor_verdicts(&fx, &fault, "fs isolation");
 }
@@ -391,6 +470,7 @@ async fn t7_a_subscription_skips_an_event_a_regrant_overtook() {
         let mut fx = Fx::on(b.store.clone(), false);
         let regs = Arc::new(crate::registrations::RegState::new(b.store.clone(), true, 1, 1000, 1000, 0));
         let rec = crate::store::RegistrationRecord {
+            target_owner: None,
             id: format!("t7-{n}"),
             kind: "subscription".into(),
             owner: "bob".into(),
@@ -417,7 +497,11 @@ async fn t7_a_subscription_skips_an_event_a_regrant_overtook() {
         let layer = crate::telemetry::test_capture::CaptureLayer::new();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
         tracing::callsite::rebuild_interest_cache();
-        assert_eq!(crate::registrations::deliver_event(&fx.st, &secret).await, 0, "[{n}] ADR-0158: the event published before the re-grant is skipped");
+        assert_eq!(
+            crate::registrations::deliver_event(&fx.st, &secret).await,
+            0,
+            "[{n}] ADR-0158: the event published before the re-grant is skipped"
+        );
         let lines: Vec<String> = layer
             .events()
             .iter()
@@ -429,7 +513,11 @@ async fn t7_a_subscription_skips_an_event_a_regrant_overtook() {
             "[{n}] the skip is logged as not-readable: {lines:?}"
         );
         let after = fx.st.event_bus.publish(&o, "note", r#"{"m":"AFTER-t7"}"#);
-        assert_eq!(crate::registrations::deliver_event(&fx.st, &after).await, 1, "[{n}] control: an event published after the re-grant is delivered");
+        assert_eq!(
+            crate::registrations::deliver_event(&fx.st, &after).await,
+            1,
+            "[{n}] control: an event published after the re-grant is delivered"
+        );
         fx.st.regs.firings_idle().await;
     }
 }
@@ -450,7 +538,8 @@ async fn a_subscriber_narrowed_out_between_the_open_check_and_the_snapshot_gets_
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob"], false)).await;
 
         let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (hook_fx, hook_o, hook_fired, rt) = (fx.clone(), o.clone(), fired.clone(), tokio::runtime::Handle::current());
+        let (hook_fx, hook_o, hook_fired, rt) =
+            (fx.clone(), o.clone(), fired.clone(), tokio::runtime::Handle::current());
         fs.after_next_get_attrs(
             &o,
             Box::new(move || {
@@ -467,7 +556,10 @@ async fn a_subscriber_narrowed_out_between_the_open_check_and_the_snapshot_gets_
             .body(Body::empty())
             .unwrap();
         let resp = crate::grants::test_router(&fx.st).oneshot(req).await.unwrap();
-        assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "[{n}] setup: the hook narrowed and wrote inside the open");
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "[{n}] setup: the hook narrowed and wrote inside the open"
+        );
         let status = resp.status();
         let mut body = resp.into_body().into_data_stream();
         let mut text = String::new();

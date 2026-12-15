@@ -91,8 +91,16 @@ async fn the_late_gate_refuses_an_unreadable_subscriber_as_not_readable() {
     let floor = revoke_bob(&fx, &topic).await;
     assert!(floor > 0, "setup: the narrowing's mark is above zero");
     let gate = |ev: &Event, who: &str| crate::registrations::event_read_gate(&*fx.st.exec, ev, &principal(who));
-    assert_eq!(gate(&late(&topic, floor, "L"), "alice"), Err(crate::registrations::BELOW_FLOOR), "control: a reader is held to the floor");
-    assert_eq!(gate(&late(&topic, floor, "L"), "bob"), Err("not-readable"), "a subscriber who cannot read the topic is not told of a floor");
+    assert_eq!(
+        gate(&late(&topic, floor, "L"), "alice"),
+        Err(crate::registrations::BELOW_FLOOR),
+        "control: a reader is held to the floor"
+    );
+    assert_eq!(
+        gate(&late(&topic, floor, "L"), "bob"),
+        Err("not-readable"),
+        "a subscriber who cannot read the topic is not told of a floor"
+    );
     assert_eq!(gate(&late(&topic, floor + 1, "L"), "alice"), Ok(()), "control: above the floor a reader is admitted");
     assert_eq!(gate(&late(&topic, floor + 1, "L"), "bob"), Err("not-readable"), "and bob still is not");
 }
@@ -111,10 +119,17 @@ async fn a_late_event_below_the_floor_sends_a_revoked_exact_subscriber_nothing()
     let _ = quiet(&mut alice).await;
     fx.st.event_bus.publish_local(late(&topic, floor, "LATE-SECRET"));
     let a = quiet(&mut alice).await;
-    assert_eq!(gaps(&a), 1, "control: the reader is told of the withheld event with one gap (the late event reached the stream): {a:?}");
+    assert_eq!(
+        gaps(&a),
+        1,
+        "control: the reader is told of the withheld event with one gap (the late event reached the stream): {a:?}"
+    );
     assert!(!a.contains("LATE-SECRET"), "the late event itself is withheld from the reader: {a:?}");
     let b = quiet(&mut bob).await;
-    assert!(!b.contains("event:"), "a subscriber revoked since the stream opened learns nothing from a late event: {b:?}");
+    assert!(
+        !b.contains("event:"),
+        "a subscriber revoked since the stream opened learns nothing from a late event: {b:?}"
+    );
 }
 
 /// The isolation path's gap is held to the same rule: it reaches the subscribers who may read the topic.
@@ -190,10 +205,12 @@ async fn an_isolated_verbs_plan_reaches_neither_the_new_reader_nor_a_revoked_one
     let script = dir.path().join("stub-worker.sh");
     std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", reply.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+    let store: Arc<dyn crate::store::Store> =
+        Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
     let bus = inner.event_bus();
-    let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");
+    let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+        .expect("process executor");
     pe.set_confinement(None);
     pe.set_exe(script);
     let pe = Arc::new(pe);
@@ -214,7 +231,10 @@ async fn an_isolated_verbs_plan_reaches_neither_the_new_reader_nor_a_revoked_one
     let mut attrs = store.get_attrs(&topic).expect("attrs");
     attrs.insert("team".to_string(), "carol".into());
     let epoch = bus.replay_mark().expect("mark").0;
-    attrs.insert(crate::replay_floor::ATTR.to_string(), format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into());
+    attrs.insert(
+        crate::replay_floor::ATTR.to_string(),
+        format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
+    );
     store.put_attrs(&topic, &attrs).expect("the worker's commit");
     let body = serde_json::json!({
         "ok": true, "output_b64": "", "consumed_fuel": 0,
@@ -232,7 +252,10 @@ async fn an_isolated_verbs_plan_reaches_neither_the_new_reader_nor_a_revoked_one
     fx.publish(&topic, "CTRL-after");
 
     let c = quiet(&mut carol_s).await;
-    assert!(c.contains("CTRL-after"), "control: carol's stream is live and readable now (the run finished and a later publish arrived): {c:?}");
+    assert!(
+        c.contains("CTRL-after"),
+        "control: carol's stream is live and readable now (the run finished and a later publish arrived): {c:?}"
+    );
     assert!(!c.contains("PLAN-FOR-BOB"), "carol was shown an event published while the topic was bob's: {c:?}");
     assert!(!c.contains("RUN-ONCHANGE"), "carol was shown the run's own onChange: {c:?}");
     assert_eq!(gaps(&c), 1, "carol, who can read the topic now, is told of the dropped run with one gap: {c:?}");

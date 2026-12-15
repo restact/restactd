@@ -39,12 +39,16 @@ pub(crate) fn listed(record: &crate::store::Attrs) -> Result<Vec<(String, String
         Some(serde_json::Value::String(raw)) => raw,
         Some(_) => return Err("`verifiers` is not a string"),
     };
-    let serde_json::Value::Array(items) = serde_json::from_str::<serde_json::Value>(raw).map_err(|_| "`verifiers` is not JSON")? else {
+    let serde_json::Value::Array(items) =
+        serde_json::from_str::<serde_json::Value>(raw).map_err(|_| "`verifiers` is not JSON")?
+    else {
         return Err("`verifiers` is not a JSON array of {route, owner} objects");
     };
     let mut out = Vec::new();
     for item in &items {
-        let entry = item.as_object().and_then(|o| Some((o.get("route")?.as_str()?.to_string(), o.get("owner")?.as_str()?.to_string())));
+        let entry = item
+            .as_object()
+            .and_then(|o| Some((o.get("route")?.as_str()?.to_string(), o.get("owner")?.as_str()?.to_string())));
         match entry {
             Some(e) => out.push(e),
             None => return Err("`verifiers` is not a JSON array of {route, owner} objects"),
@@ -69,11 +73,20 @@ pub(crate) fn check_secret(
     let reference = v.secret.as_str();
     let canonical = reference.split('/').all(|seg| !seg.is_empty());
     if !canonical || !mount.is_some_and(|m| crate::secrets::mount_matches(m, reference)) {
-        return refuse(crate::egress::SECRET_NOT_MOUNT, format!("{} is not a canonical path under the configured secrets mount; rule secret-not-mount", shown(reference)));
+        return refuse(
+            crate::egress::SECRET_NOT_MOUNT,
+            format!(
+                "{} is not a canonical path under the configured secrets mount; rule secret-not-mount",
+                shown(reference)
+            ),
+        );
     }
     let reference_shown = shown(reference);
     let Some(record) = read(reference) else {
-        return refuse(crate::egress::SECRET_DENIED, format!("no secret reference readable at {reference_shown} for this principal; rule secret-denied"));
+        return refuse(
+            crate::egress::SECRET_DENIED,
+            format!("no secret reference readable at {reference_shown} for this principal; rule secret-denied"),
+        );
     };
     let json = |s: &str| serde_json::to_string(s).unwrap_or_default();
     let entry = format!(r#"{{"route":{},"owner":{}}}"#, json(route), json(owner));

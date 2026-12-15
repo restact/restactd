@@ -7,9 +7,9 @@
 
 use std::collections::HashSet;
 
-use rmcp::model::{CallToolResult, ContentBlock};
 use restact::discovery::VerbKind;
 use restact::route::{resolve_route_entry, CatalogEntry, RouteMatch};
+use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
 
 use crate::mcp::tools::HostDiscovery;
@@ -93,16 +93,13 @@ impl Route {
 }
 
 fn composes(capabilities: Option<&Value>, call_graph: Option<&Value>) -> bool {
-    let imports = capabilities
-        .and_then(|c| c.get("interfaces"))
-        .and_then(Value::as_array)
-        .is_some_and(|i| {
-            i.iter().any(|x| {
-                x.as_str()
-                    .and_then(|s| s.strip_prefix(INTERFACE_PREFIX))
-                    .is_some_and(|s| s.split('@').next() == Some("compose"))
-            })
-        });
+    let imports = capabilities.and_then(|c| c.get("interfaces")).and_then(Value::as_array).is_some_and(|i| {
+        i.iter().any(|x| {
+            x.as_str()
+                .and_then(|s| s.strip_prefix(INTERFACE_PREFIX))
+                .is_some_and(|s| s.split('@').next() == Some("compose"))
+        })
+    });
     let graph = match call_graph {
         None | Some(Value::Null) => false,
         Some(Value::Array(a)) => !a.is_empty(),
@@ -198,8 +195,7 @@ impl ForeignIndex {
                 return None;
             }
         }
-        let RouteMatch::Entry(entry) = resolve_route_entry(self.routes.iter().map(|r| &r.entry), host, route)
-        else {
+        let RouteMatch::Entry(entry) = resolve_route_entry(self.routes.iter().map(|r| &r.entry), host, route) else {
             return None;
         };
         let r = self.routes.iter().find(|r| std::ptr::eq(&r.entry, entry))?;
@@ -329,10 +325,7 @@ pub fn decide_object_write(
         return Decision::Run;
     }
     let scope = index.has_scope(host);
-    let foreign = matches!(
-        index.listed_verdict(host, &format!("{path}:{accessor}")),
-        Some(Verdict::Foreign { .. })
-    );
+    let foreign = matches!(index.listed_verdict(host, &format!("{path}:{accessor}")), Some(Verdict::Foreign { .. }));
     if scope && !(foreign && mode == ForeignActions::Refuse) {
         return Decision::Scoped(path_scope(path));
     }
@@ -432,7 +425,9 @@ mod classifier_tests {
 
     #[test]
     fn the_marker_counts_only_as_the_json_value_true() {
-        for owned in [json!("true"), json!(1), json!(null), json!("yes"), json!([true]), json!({"a": true}), json!(false)] {
+        for owned in
+            [json!("true"), json!(1), json!(null), json!("yes"), json!([true]), json!({"a": true}), json!(false)]
+        {
             let i = index(vec![entry("demo:go", owned.clone())]);
             assert_eq!(i.verdict(0, "demo:go", None), FOREIGN, "{owned}");
         }

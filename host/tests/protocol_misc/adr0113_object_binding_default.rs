@@ -28,7 +28,8 @@ fn discovery_mode(host: &HostProc) -> String {
     let body = ureq::get(&format!("{}/.well-known/restact", host.base))
         .call()
         .expect("discovery")
-        .into_body().read_to_string()
+        .into_body()
+        .read_to_string()
         .expect("discovery body");
     let v: serde_json::Value = serde_json::from_str(&body).expect("discovery json");
     find_key(&v, "objectBinding").expect("objectBinding advertised in discovery")
@@ -113,7 +114,8 @@ fn explicit_auto_create_refuses_boot_and_names_strict() {
         vec![("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "auto-create")],
     ] {
         let (stderr, status) = c7a_host::spawn_expect_exit(&env, std::time::Duration::from_secs(30));
-        let status = status.unwrap_or_else(|| panic!("the host must exit by itself, not keep serving: {env:?}\n{stderr}"));
+        let status =
+            status.unwrap_or_else(|| panic!("the host must exit by itself, not keep serving: {env:?}\n{stderr}"));
         assert!(!status.success(), "{env:?}: exit must be non-zero: {status:?}\n{stderr}");
         assert!(
             stderr.contains("RESTACT_OBJECT_BINDING=auto-create") && stderr.contains("strict"),
@@ -162,7 +164,8 @@ fn anonymous_host_binding_resolution_is_unchanged() {
     let w = binding_warnings(&host.stderr_text());
     assert_eq!(
         w,
-        vec!["warning: RESTACT_OBJECT_BINDING='bogus' is not recognized (expected implicit|strict); using implicit".to_string()]
+        vec!["warning: RESTACT_OBJECT_BINDING='bogus' is not recognized (expected implicit|strict); using implicit"
+            .to_string()]
     );
 }
 
@@ -189,7 +192,10 @@ fn the_implicit_warning_is_not_repeated_by_worker_processes() {
         ("RESTACT_ISOLATION", "process"),
     ]);
     let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"alice","exp":{}}}"#, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400));
+    let p = URL_SAFE_NO_PAD.encode(format!(
+        r#"{{"sub":"alice","exp":{}}}"#,
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400
+    ));
     let mut mac = <Hmac<Sha256>>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     let token = format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()));
@@ -245,7 +251,5 @@ fn adr0113_object_binding_default_batch_03() {
 
 #[test]
 fn adr0113_object_binding_default_batch_04() {
-    batch!(
-        the_implicit_warning_is_not_repeated_by_worker_processes,
-    );
+    batch!(the_implicit_warning_is_not_repeated_by_worker_processes,);
 }

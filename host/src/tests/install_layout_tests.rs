@@ -89,12 +89,7 @@ fn case14_an_env_pin_overrides_nothing_here_but_still_gates_the_file() {
         return;
     }
     let st = state();
-    let registered = bootstrap_tier(
-        &st,
-        Tier::Js,
-        &RunnerChoice::Default(js_runner_path()),
-        &Pin::Env("0".repeat(64)),
-    );
+    let registered = bootstrap_tier(&st, Tier::Js, &RunnerChoice::Default(js_runner_path()), &Pin::Env("0".repeat(64)));
     assert!(!registered);
     assert!(!st.exec.script_languages().iter().any(|l| l == JS_MEDIA));
 }

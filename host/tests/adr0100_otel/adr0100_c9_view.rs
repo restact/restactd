@@ -52,9 +52,7 @@ fn kind_of(name: &str) -> Kind {
 }
 
 fn routes() -> Vec<Vec<(String, String)>> {
-    (0..DISTINCT)
-        .map(|i| vec![(ROUTE.to_string(), format!("c9ws/{{id}}:verb{i:04}"))])
-        .collect()
+    (0..DISTINCT).map(|i| vec![(ROUTE.to_string(), format!("c9ws/{{id}}:verb{i:04}"))]).collect()
 }
 
 fn of<'a>(points: &'a [Point], instrument: &str) -> Vec<&'a Point> {
@@ -148,7 +146,11 @@ fn c9_pin2_viewed_instruments_keep_exactly_their_allowed_keys() {
     let ctl = of(&points, "c9.unviewed.histogram");
     assert_eq!(ctl.len(), 1, "control: one point on the unviewed instrument");
     for (k, _) in EXTRAS {
-        assert!(ctl[0].attrs.contains_key(*k), "control: unviewed instrument keeps extra key {k:?}: {:?}", ctl[0].attrs);
+        assert!(
+            ctl[0].attrs.contains_key(*k),
+            "control: unviewed instrument keeps extra key {k:?}: {:?}",
+            ctl[0].attrs
+        );
     }
 
     let mut failures = Vec::new();

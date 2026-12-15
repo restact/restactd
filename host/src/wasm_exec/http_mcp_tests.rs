@@ -38,59 +38,64 @@ fn host_with_probes(routes: &[(&str, &str)]) -> Arc<AppState> {
 fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
     let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-    let (component, _census) = crate::compile_cache::load_component(None, &exec.ctx.engine, &probe_bytes()).expect("the probe is a component");
+    let (component, _census) =
+        crate::compile_cache::load_component(None, &exec.ctx.engine, &probe_bytes()).expect("the probe is a component");
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the host defines every import the probe uses");
-    let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
+    let pre: VerbPre =
+        Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
     exec.ctx.pre_cache.lock_safe().insert(SHA, pre, 0, &super::pre_cache::Key::Host);
     for (route, kind) in routes {
-    let (object, verb) = route.split_once(':').expect("object:verb");
-    exec.ctx.registry.insert(
-        object,
-        verb,
-        DeployedVerb {
-            declared: Default::default(),
-            owner_authored: false,
-            code_writer: crate::registry::CodeWriter::NotOwner,
-            sha256: SHA.to_string(),
-            kind: if *kind == "action" { VerbKind::Action } else { VerbKind::Function },
-            limits: Limits::default(),
-            imports: [
-                "rest-act:plugin/request@0.1.0",
-                "rest-act:plugin/response@0.1.0",
-                "rest-act:plugin/object@0.1.0",
-                "rest-act:plugin/compose@0.1.0",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-            allowed_calls: Default::default(),
-            action_calls: Default::default(),
-            policy: Policy::default_for("alice"),
-            granted_compose: true,
-            granted_data: true,
-            granted_event: false,
-            granted_llm: false,
-            source_media_type: "application/wasm".into(),
-            source_sha256: None,
-            produces: if http { None } else { Some("application/json".to_string()) },
-            description: None,
-            requires: Vec::new(),
-            http: http.then(|| HttpDecl {
-                request_headers: vec!["accept".to_string()],
-                produces: ["application/json", "text/plain", "image/png", "audio/mpeg", "application/octet-stream"].map(String::from).to_vec(),
-                redirects: Redirects::SameOrigin,
-                verify: None,
-            }),
-            schemas: Default::default(),
-            data_properties: vec![],
-            runs_as_owner: false,
-            invoker_grant: false,
-            elevated: None,
-            paused: false,
-            code_fault: None,
-            native: None,
-        },
-    );
+        let (object, verb) = route.split_once(':').expect("object:verb");
+        exec.ctx.registry.insert(
+            object,
+            verb,
+            DeployedVerb {
+                call_owners: Default::default(),
+                declared: Default::default(),
+                owner_authored: false,
+                code_writer: crate::registry::CodeWriter::NotOwner,
+                sha256: SHA.to_string(),
+                kind: if *kind == "action" { VerbKind::Action } else { VerbKind::Function },
+                limits: Limits::default(),
+                imports: [
+                    "rest-act:plugin/request@0.1.0",
+                    "rest-act:plugin/response@0.1.0",
+                    "rest-act:plugin/object@0.1.0",
+                    "rest-act:plugin/compose@0.1.0",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+                allowed_calls: Default::default(),
+                action_calls: Default::default(),
+                policy: Policy::default_for("alice"),
+                granted_compose: true,
+                granted_data: true,
+                granted_event: false,
+                granted_llm: false,
+                source_media_type: "application/wasm".into(),
+                source_sha256: None,
+                produces: if http { None } else { Some("application/json".to_string()) },
+                description: None,
+                requires: Vec::new(),
+                http: http.then(|| HttpDecl {
+                    request_headers: vec!["accept".to_string()],
+                    produces: ["application/json", "text/plain", "image/png", "audio/mpeg", "application/octet-stream"]
+                        .map(String::from)
+                        .to_vec(),
+                    redirects: Redirects::SameOrigin,
+                    verify: None,
+                }),
+                schemas: Default::default(),
+                data_properties: vec![],
+                runs_as_owner: false,
+                invoker_grant: false,
+                elevated: None,
+                paused: false,
+                code_fault: None,
+                native: None,
+            },
+        );
     }
     let exec = Arc::new(exec);
     let st = crate::tests::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default());
@@ -125,7 +130,8 @@ async fn invoke_verb(st: &Arc<AppState>, route: &str, ops: &[Value]) -> Value {
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-    let v: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("a JSON-RPC answer: {e}: {}", String::from_utf8_lossy(&bytes)));
+    let v: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("a JSON-RPC answer: {e}: {}", String::from_utf8_lossy(&bytes)));
     assert!(v.get("error").is_none(), "a tool result, not a protocol error: {v}");
     v["result"].clone()
 }
@@ -195,7 +201,12 @@ async fn a_text_answer_carries_its_body_as_a_string_in_the_envelope() {
 async fn a_409_answer_is_a_tool_error_with_the_envelope_and_the_lead_sentence() {
     let route = format!("{}/m:clash", uniq("t10"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_status(409), op_ctype("application/json"), op_body(r#"{"restact_code":"conflict"}"#)]).await;
+    let r = invoke_verb(
+        &st,
+        &route,
+        &[op_status(409), op_ctype("application/json"), op_body(r#"{"restact_code":"conflict"}"#)],
+    )
+    .await;
     assert_eq!(r["isError"], true, "{r}");
     assert_eq!(text_of(&r, 0), LEAD_409, "{r}");
     assert_eq!(text_of(&r, 1), r#"{"restact_code":"conflict"}"#, "the verb's body follows as text: {r}");
@@ -234,7 +245,10 @@ async fn a_verb_reading_accept_through_the_facet_sees_none_of_the_mcp_requests()
     assert_eq!(r["isError"], false, "{r}");
     let t = r["structuredContent"]["body"].as_str().unwrap_or_else(|| panic!("a text body in the envelope: {r}"));
     assert!(t.starts_with("accept=["), "the verb ran and answered: {r}");
-    assert!(!t.contains("event-stream") && !t.contains("application/json"), "the MCP request's Accept reached the verb: {t}");
+    assert!(
+        !t.contains("event-stream") && !t.contains("application/json"),
+        "the MCP request's Accept reached the verb: {t}"
+    );
 }
 
 /// The control for the cell above: the same verb called over plain HTTP, sent an `Accept`, reads it, so
@@ -347,7 +361,12 @@ async fn a_303_with_a_body_carries_location_and_body_in_the_envelope() {
     let r = invoke_verb(
         &st,
         &route,
-        &[op_status(303), op_header("Location", "/things/7"), op_ctype("application/json"), op_body(r#"{"moved":true}"#)],
+        &[
+            op_status(303),
+            op_header("Location", "/things/7"),
+            op_ctype("application/json"),
+            op_body(r#"{"moved":true}"#),
+        ],
     )
     .await;
     assert_eq!(r["isError"], false, "{r}");
@@ -390,7 +409,11 @@ async fn a_non_utf8_image_answer_is_an_image_item_with_the_exact_bytes() {
     assert!(text_of(&r, 0).starts_with("the verb answered 200"), "{r}");
     assert_eq!(r["content"][1]["type"], "image", "{r}");
     assert_eq!(r["content"][1]["mimeType"], "image/png", "{r}");
-    assert_eq!(r["content"][1]["data"], b64(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe]), "{r}");
+    assert_eq!(
+        r["content"][1]["data"],
+        b64(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe]),
+        "{r}"
+    );
     assert_eq!(r["_meta"]["restact/http-response"]["contentType"], "image/png", "{r}");
 }
 

@@ -23,8 +23,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::store::{FsStore, Store};
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -117,7 +117,12 @@ impl Fx {
     }
     async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body).await;
-        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.body);
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "setup PUT {path}: {} {}",
+            r.status,
+            r.body
+        );
     }
     async fn get(&self, who: Option<&str>, path: &str) -> Resp {
         self.call("GET", path, who, None, "").await
@@ -150,7 +155,15 @@ impl Fx {
     /// `<root>/<id>` object.
     async fn declare(&self, props: &str) {
         let q = format!("verb={}/{{id}}:decl&kind=action&exec=public&lang=text/javascript&wall_ms=30000", self.root);
-        let r = self.call("POST", &format!("modules?{q}"), Some(&self.alice), Some("text/javascript"), r#"function invoke(i){ return "ok"; }"#).await;
+        let r = self
+            .call(
+                "POST",
+                &format!("modules?{q}"),
+                Some(&self.alice),
+                Some("text/javascript"),
+                r#"function invoke(i){ return "ok"; }"#,
+            )
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy the declaring verb: {}", r.body);
         let r = self.put(&self.alice, &format!("{}/{{id}}:decl/props", self.root), props).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "declare props: {}", r.body);
@@ -159,12 +172,20 @@ impl Fx {
     /// `onChange` and `onCreate` hooks (bob's), each counting its runs per object on `<root>/hits`.
     async fn hooks(&self) {
         let hits = self.p("hits");
-        self.must_put(&self.alice, &hits, r#"{"x":"1","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#).await;
+        self.must_put(
+            &self.alice,
+            &hits,
+            r#"{"x":"1","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
+        )
+        .await;
         for (hook, prefix) in [("onChange", "h_"), ("onCreate", "c_")] {
             let src = format!(
                 r#"function invoke(i){{ var e={{}}; try{{e=JSON.parse(i);}}catch(x){{}} var k="{prefix}"+String(e.object||"direct").replace(/[^A-Za-z0-9]/g,"_"); var n=Number(obj.getAt("{hits}",k)||"0")+1; obj.setAt("{hits}",k,String(n)); return "ran"; }}"#
             );
-            let q = format!("verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000", self.root);
+            let q = format!(
+                "verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000",
+                self.root
+            );
             let r = self.call("POST", &format!("modules?{q}"), Some(&self.bob), Some("text/javascript"), &src).await;
             assert_eq!(r.status, StatusCode::CREATED, "deploy {hook}: {}", r.body);
         }
@@ -175,9 +196,14 @@ impl Fx {
     async fn trace(&self, path: &str) -> Trace {
         let (replay, _rx) = self.exec.event_bus().subscribe(path, 0);
         let count = |name: &str| {
-            replay.iter().filter_map(|e| serde_json::from_str::<Value>(&e.data).ok()).filter(|p| p["event"].as_str() == Some(name)).count()
+            replay
+                .iter()
+                .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
+                .filter(|p| p["event"].as_str() == Some(name))
+                .count()
         };
-        let hits: Value = serde_json::from_str(&self.get(Some(&self.alice), &self.p("hits")).await.body).unwrap_or(Value::Null);
+        let hits: Value =
+            serde_json::from_str(&self.get(Some(&self.alice), &self.p("hits")).await.body).unwrap_or(Value::Null);
         let key = path.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         let n = |p: &str| hits[format!("{p}{key}")].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         Trace {
@@ -220,7 +246,8 @@ async fn pn_discovery_advertises_put_null_removes() {
 /// The x-restact schema's `featureToken` enum must carry every token the host advertises.
 #[test]
 fn pn_schema_declares_put_null_removes() {
-    let schema: Value = serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
     let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
     assert!(tokens.iter().any(|t| t == "put-null-removes"), "featureToken lacks put-null-removes");
 }
@@ -355,7 +382,12 @@ async fn pn_a_refused_removal_refuses_the_whole_put() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
         let o = fx.p("acl");
-        fx.must_put(&fx.alice, &o, r#"{"locked":"x","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &o,
+            r#"{"locked":"x","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
+        )
+        .await;
         fx.declare(r#"{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]}"#).await;
         // Control: the declared ACL refuses a set of `locked`, and an undeclared member is free.
         let set = fx.put(&fx.bob, &o, r#"{"locked":"z"}"#).await;
@@ -405,7 +437,8 @@ async fn pn_a_set_final_property_cannot_be_removed_and_an_unset_one_is_a_no_op()
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
-        fx.declare(r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#).await;
+        fx.declare(r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#)
+            .await;
         let set_obj = fx.p("final-set");
         fx.must_put(&fx.alice, &set_obj, r#"{"once":"v","k":"old"}"#).await;
         // Control: a second set is the 409.
@@ -461,19 +494,38 @@ async fn pn_a_non_reader_null_put_is_answered_as_at_a_free_path() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, true, None).await;
         let ws = fx.p("ws");
-        fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &ws,
+            r#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#,
+        )
+        .await;
         let (hidden, free) = (format!("{ws}/priv"), format!("{ws}/ghost"));
         fx.must_put(&fx.alice, &hidden, r#"{"k":"v"}"#).await;
         assert_eq!(fx.get(Some(&fx.bob), &hidden).await.status, StatusCode::NOT_FOUND, "[{n}] bob cannot read it");
         for body in [r#"{"k":null}"#, r#"{"other":null}"#, r#"{"k":null,"x":"1"}"#] {
             let at_free = fx.answer(&fx.bob, &free, body).await;
-            assert_ne!(at_free.status, StatusCode::NO_CONTENT, "[{n}] {body}: free-path baseline is a refusal: {}", at_free.body);
-            assert_ne!(at_free.status, StatusCode::BAD_REQUEST, "[{n}] {body}: baseline must be the creation answer, not the null refusal: {}", at_free.body);
+            assert_ne!(
+                at_free.status,
+                StatusCode::NO_CONTENT,
+                "[{n}] {body}: free-path baseline is a refusal: {}",
+                at_free.body
+            );
+            assert_ne!(
+                at_free.status,
+                StatusCode::BAD_REQUEST,
+                "[{n}] {body}: baseline must be the creation answer, not the null refusal: {}",
+                at_free.body
+            );
             let at_hidden = fx.answer(&fx.bob, &hidden, body).await;
             assert_eq!(at_hidden, at_free, "[{n}] {body}");
         }
         assert_eq!(fx.members(&hidden).await, json!({"k":"v"}), "[{n}] unchanged");
-        assert_eq!(fx.get(Some(&fx.alice), &free).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created at the free path");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &free).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] nothing was created at the free path"
+        );
     }
 }
 
@@ -514,7 +566,12 @@ async fn pn_policy_null_on_a_governed_descendant_is_refused_beside_a_write_bob_m
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, false, None).await;
         let t2 = fx.p("t2");
-        fx.must_put(&fx.alice, &t2, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &t2,
+            r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#,
+        )
+        .await;
         let d = format!("{t2}/d");
         fx.must_put(&fx.bob, &d, r#"{"k":"v"}"#).await;
         assert!(!fx.stored(&d).expect("stored").contains_key("$policy"), "[{n}] control: d has no policy of its own");
@@ -537,7 +594,12 @@ async fn pn_a_declared_write_acl_refuses_a_removal_at_a_free_path() {
         fx.declare(r#"{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]}"#).await;
         let (a, c, d) = (fx.p("free-a"), fx.p("free-b"), fx.p("free-c"));
         let set = fx.put(&fx.bob, &a, r#"{"locked":"z"}"#).await;
-        assert_eq!(set.status, StatusCode::FORBIDDEN, "[{n}] control: the declared ACL refuses a set at a free path: {}", set.body);
+        assert_eq!(
+            set.status,
+            StatusCode::FORBIDDEN,
+            "[{n}] control: the declared ACL refuses a set at a free path: {}",
+            set.body
+        );
         let rm = fx.put(&fx.bob, &c, r#"{"locked":null}"#).await;
         assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
         assert_eq!(fx.get(Some(&fx.alice), &c).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created");
@@ -553,7 +615,12 @@ async fn pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, true, None).await;
         let top = fx.root.clone();
-        fx.must_put(&fx.alice, &top, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &top,
+            r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+        )
+        .await;
         let rm = fx.put(&fx.alice, &top, r#"{"$policy":null}"#).await;
         assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
         assert!(fx.stored(&top).expect("stored").contains_key("$policy"), "[{n}] the anchor policy stands");
@@ -581,9 +648,23 @@ async fn pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_def
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
         let q = format!("verb={}:decl&kind=action&exec=public&lang=text/javascript&wall_ms=30000", fx.root);
-        let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("text/javascript"), r#"function invoke(i){ return "ok"; }"#).await;
+        let r = fx
+            .call(
+                "POST",
+                &format!("modules?{q}"),
+                Some(&fx.alice),
+                Some("text/javascript"),
+                r#"function invoke(i){ return "ok"; }"#,
+            )
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy: {}", r.body);
-        let r = fx.put(&fx.alice, &format!("{}:decl/props", fx.root), r#"{"dataProperties":[{"name":"theme","inherit":true,"default":"D"}]}"#).await;
+        let r = fx
+            .put(
+                &fx.alice,
+                &format!("{}:decl/props", fx.root),
+                r#"{"dataProperties":[{"name":"theme","inherit":true,"default":"D"}]}"#,
+            )
+            .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] declare: {}", r.body);
         fx.must_put(&fx.alice, &fx.root, r#"{"theme":"blue"}"#).await;
         let c = fx.p("c1");
@@ -642,7 +723,12 @@ async fn pn_policy_null_on_a_governed_descendant_needs_the_anchor_owner() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, false, None).await;
         let ws = fx.p("ws");
-        fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &ws,
+            r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#,
+        )
+        .await;
         let d = format!("{ws}/d");
         fx.must_put(&fx.bob, &d, r#"{"k":"v"}"#).await;
         // The anchor owner gives `d` a policy of its own that still admits bob to write.
@@ -678,21 +764,45 @@ async fn pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descend
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, false, None).await;
         let ws = fx.p("ws");
-        fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &ws,
+            r#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#,
+        )
+        .await;
         let (plain, own) = (format!("{ws}/plain"), format!("{ws}/own"));
         fx.must_put(&fx.alice, &plain, r#"{"k":"v"}"#).await;
         fx.must_put(&fx.alice, &own, &format!(r#"{{"k":"v","$policy":{OWNER_ONLY}}}"#)).await;
-        assert_eq!(fx.get(None, &plain).await.status, StatusCode::NOT_FOUND, "[{n}] control: the anchor governs `plain`");
-        let rewrite = fx.put(&fx.bob, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await;
-        assert_eq!(rewrite.status, StatusCode::FORBIDDEN, "[{n}] control: a writer who is not the owner: {}", rewrite.body);
+        assert_eq!(
+            fx.get(None, &plain).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] control: the anchor governs `plain`"
+        );
+        let rewrite = fx
+            .put(&fx.bob, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#)
+            .await;
+        assert_eq!(
+            rewrite.status,
+            StatusCode::FORBIDDEN,
+            "[{n}] control: a writer who is not the owner: {}",
+            rewrite.body
+        );
         let rm = fx.put(&fx.bob, &ws, r#"{"$policy":null}"#).await;
         assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
         assert!(fx.stored(&ws).expect("stored").contains_key("$policy"), "[{n}] the anchor policy stands");
         assert_eq!(fx.get(None, &plain).await.status, StatusCode::NOT_FOUND, "[{n}] still governed");
         let ok = fx.put(&fx.alice, &ws, r#"{"$policy":null}"#).await;
         assert_eq!(ok.status, StatusCode::NO_CONTENT, "[{n}] its own owner may: {}", ok.body);
-        assert_eq!(fx.get(None, &plain).await.status, StatusCode::OK, "[{n}] `plain` is no longer governed: default read applies");
-        assert_eq!(fx.get(None, &own).await.status, StatusCode::NOT_FOUND, "[{n}] a descendant with its own policy keeps it");
+        assert_eq!(
+            fx.get(None, &plain).await.status,
+            StatusCode::OK,
+            "[{n}] `plain` is no longer governed: default read applies"
+        );
+        assert_eq!(
+            fx.get(None, &own).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] a descendant with its own policy keeps it"
+        );
     }
 }
 
@@ -706,14 +816,23 @@ async fn pn_policy_null_where_governed_creation_needs_a_policy_is_refused() {
         // Control: a creation at a free, anchorless path without its own policy is refused.
         let free = fx.p("free-nopol");
         let baseline = fx.answer(&fx.alice, &free, r#"{"k":"v"}"#).await;
-        assert_eq!(baseline.status, StatusCode::FORBIDDEN, "[{n}] control: the governed-creation refusal: {}", baseline.body);
+        assert_eq!(
+            baseline.status,
+            StatusCode::FORBIDDEN,
+            "[{n}] control: the governed-creation refusal: {}",
+            baseline.body
+        );
         let rm = fx.put(&fx.alice, &solo, r#"{"$policy":null}"#).await;
         assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
         assert!(fx.stored(&solo).expect("stored").contains_key("$policy"), "[{n}] the policy stands");
         // A `$policy: null` is not a policy of its own on a creating write.
         let f1 = fx.p("free-null-mixed");
         let a = fx.answer(&fx.alice, &f1, r#"{"k":"v","$policy":null}"#).await;
-        assert_eq!(a, Answer { status: baseline.status, body: baseline.body.clone() }, "[{n}] answered as the same write without a $policy");
+        assert_eq!(
+            a,
+            Answer { status: baseline.status, body: baseline.body.clone() },
+            "[{n}] answered as the same write without a $policy"
+        );
         assert_eq!(fx.get(Some(&fx.alice), &f1).await.status, StatusCode::NOT_FOUND, "[{n}] nothing created");
         // A lone `$policy: null` at a free path is `PUT {}`, and gets PUT {}'s answer.
         let f2 = fx.p("free-null-only");
@@ -815,8 +934,16 @@ async fn pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is
         assert_eq!(fx.put(&fx.bob, &x, r#"{"nope":null}"#).await.status, StatusCode::NO_CONTENT, "[{n}]");
         assert_eq!(fx.put(&fx.bob, &y, "{}").await.status, StatusCode::NO_CONTENT, "[{n}]");
         let (ax, ay) = (fx.trace(&x).await, fx.trace(&y).await);
-        assert_eq!(ax.change_events - bx.change_events, ay.change_events - by.change_events, "[{n}] same events as PUT {{}}");
-        assert_eq!(ax.change_hooks - bx.change_hooks, ay.change_hooks - by.change_hooks, "[{n}] same hooks as PUT {{}}");
+        assert_eq!(
+            ax.change_events - bx.change_events,
+            ay.change_events - by.change_events,
+            "[{n}] same events as PUT {{}}"
+        );
+        assert_eq!(
+            ax.change_hooks - bx.change_hooks,
+            ay.change_hooks - by.change_hooks,
+            "[{n}] same hooks as PUT {{}}"
+        );
         assert_eq!(ax.updated["subject"], ay.updated["subject"], "[{n}] same stamp as PUT {{}}");
         // Refused (bob has no write on z): no stamp, event or hook.
         assert_eq!(fx.put(&fx.bob, &z, r#"{"nope":null}"#).await.status, StatusCode::FORBIDDEN, "[{n}]");
@@ -986,19 +1113,36 @@ async fn pn_a_bounded_credential_gets_the_same_answer_at_a_free_path_and_an_exis
         fx.must_put(&fx.alice, &inside, r#"{"root":"1"}"#).await;
         fx.must_put(&fx.alice, &format!("{inside}/exists"), r#"{"k":"v"}"#).await;
         fx.must_put(&fx.alice, &format!("{outside}/exists"), r#"{"k":"v"}"#).await;
-        let m = fx.call("POST", "tokens/sub", Some(&fx.alice), Some("application/json"), &json!({"prefix": inside}).to_string()).await;
+        let m = fx
+            .call(
+                "POST",
+                "tokens/sub",
+                Some(&fx.alice),
+                Some("application/json"),
+                &json!({"prefix": inside}).to_string(),
+            )
+            .await;
         assert_eq!(m.status, StatusCode::OK, "[{n}] mint: {}", m.body);
         let sub = serde_json::from_str::<Value>(&m.body).unwrap()["token"].as_str().expect("token").to_string();
         for (zone, dir) in [("inside", &inside), ("outside", &outside)] {
             for body in [r#"{"k":null}"#, r#"{"nope":null}"#, r#"{"$policy":null}"#] {
                 let existing = fx.answer(&sub, &format!("{dir}/exists"), body).await;
                 let free = fx.answer(&sub, &format!("{dir}/free"), body).await;
-                assert_eq!(existing.status, StatusCode::FORBIDDEN, "[{n}] {zone} {body}: a read-only credential is refused: {}", existing.body);
+                assert_eq!(
+                    existing.status,
+                    StatusCode::FORBIDDEN,
+                    "[{n}] {zone} {body}: a read-only credential is refused: {}",
+                    existing.body
+                );
                 assert_eq!(existing, free, "[{n}] {zone} {body}: existing and free answers must be equal");
             }
         }
         assert_eq!(fx.members(&format!("{inside}/exists")).await, json!({"k":"v"}), "[{n}] nothing removed");
-        assert_eq!(fx.get(Some(&fx.alice), &format!("{inside}/free")).await.status, StatusCode::NOT_FOUND, "[{n}] nothing created");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &format!("{inside}/free")).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] nothing created"
+        );
     }
 }
 

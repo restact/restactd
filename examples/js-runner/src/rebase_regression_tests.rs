@@ -54,14 +54,12 @@ mod native_frame_error_runs_no_script {
         })
     }
 
-    const PREPARE: &str = "Error.prepareStackTrace = function(){ globalThis.cb = (globalThis.cb | 0) + 1; return ''; };";
-    const LIMIT: &str =
-        "Error.stackTraceLimit = { valueOf(){ globalThis.cb = (globalThis.cb | 0) + 1; return 5; } };";
+    const PREPARE: &str =
+        "Error.prepareStackTrace = function(){ globalThis.cb = (globalThis.cb | 0) + 1; return ''; };";
+    const LIMIT: &str = "Error.stackTraceLimit = { valueOf(){ globalThis.cb = (globalThis.cb | 0) + 1; return 5; } };";
 
-    const TRIGGERS: [(&str, &str); 2] = [
-        ("String.prototype.concat on a flat receiver", "''.concat(s, s)"),
-        ("the interpreter's addition", "s + s"),
-    ];
+    const TRIGGERS: [(&str, &str); 2] =
+        [("String.prototype.concat on a flat receiver", "''.concat(s, s)"), ("the interpreter's addition", "s + s")];
 
     #[test]
     fn a_prepare_stack_trace_hook_is_not_called_while_string_too_long_is_raised() {
@@ -90,9 +88,8 @@ mod native_frame_error_runs_no_script {
     /// Control, green throughout: an error the script makes itself still builds its trace through the hook.
     #[test]
     fn a_script_made_error_still_calls_the_hook() {
-        let script = format!(
-            "{PREPARE}\nfunction invoke(i){{ new Error('mine').stack; return String(globalThis.cb | 0); }}"
-        );
+        let script =
+            format!("{PREPARE}\nfunction invoke(i){{ new Error('mine').stack; return String(globalThis.cb | 0); }}");
         assert_eq!(ok(&script, "script-made error"), "1");
     }
 }
@@ -181,7 +178,8 @@ mod iterator_drop {
     /// Control: a short chain of drops answers.
     #[test]
     fn a_short_chain_of_drop_helpers_still_steps() {
-        let script = "function invoke(i){ var it = [1, 2, 3, 4, 5].values(); for (var k = 0; k < 3; k++) it = it.drop(1); \
+        let script =
+            "function invoke(i){ var it = [1, 2, 3, 4, 5].values(); for (var k = 0; k < 3; k++) it = it.drop(1); \
             return String(it.next().value) + String(it.next().done); }";
         assert_eq!(answer(script, BIG_HEAP, None), "ok:4false");
     }

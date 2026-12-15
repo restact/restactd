@@ -14,7 +14,6 @@ pub(crate) mod require_artifact;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 
-
 mod ancestry_worker_env;
 mod compile_child_exe_1386;
 #[cfg(target_os = "linux")]

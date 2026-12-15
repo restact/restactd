@@ -19,8 +19,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::auth::Principal;
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::{on_object_delete, registrant_principal, WasmtimeExecutor};
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -93,7 +93,8 @@ impl Rig {
         let tag = uniq("c").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
         let rig = Rig { st, exec, tag, bob: token("bob") };
         // bob's `onDelete` hook over every child of the root.
-        let q = format!("verb={}/{{id}}:onDelete&kind=action&object=allow&lang=text/javascript&wall_ms=30000", rig.root());
+        let q =
+            format!("verb={}/{{id}}:onDelete&kind=action&object=allow&lang=text/javascript&wall_ms=30000", rig.root());
         let (status, text) = rig.http("POST", &format!("/v1/modules?{q}"), &rig.bob, &marker(&rig.tag)).await;
         assert_eq!(status, StatusCode::CREATED, "deploy the hook: {text}");
         rig
@@ -183,7 +184,10 @@ async fn hook_fires_on_the_carried_set_when_the_anchor_tightens_after_the_delete
         let child = rig.seed_child("tightened");
         let admitted = rig.delete_then(&child, || rig.set_anchor(&["sub:alice"]));
         assert!(admitted, "the event's carried set admits bob: he could read it at the delete");
-        assert!(rig.fired(&child).await, "the hook must decide on the carried set, not on the anchor as it is after the delete");
+        assert!(
+            rig.fired(&child).await,
+            "the hook must decide on the carried set, not on the anchor as it is after the delete"
+        );
     });
 }
 
@@ -249,7 +253,10 @@ fn object_delete_locked_hands_back_the_read_set_and_not_the_object() {
 #[tokio::test]
 async fn an_over_cap_set_withholds_the_event_but_the_hook_still_fires_for_an_admitted_registrant() {
     each_backend!(rig, {
-        let mut read: Vec<String> = (0..).map(|i| format!("sub:filler-reader-{i:06}")).take(crate::events::max_event_data_bytes() / 16).collect();
+        let mut read: Vec<String> = (0..)
+            .map(|i| format!("sub:filler-reader-{i:06}"))
+            .take(crate::events::max_event_data_bytes() / 16)
+            .collect();
         read.push("sub:alice".into());
         read.push("sub:bob".into());
         let refs: Vec<&str> = read.iter().map(String::as_str).collect();
@@ -259,7 +266,10 @@ async fn an_over_cap_set_withholds_the_event_but_the_hook_still_fires_for_an_adm
         rig.exec.object_delete(&child, &alice(), false, None).expect("the delete succeeds");
         let ev = rx.try_recv().expect("the onDelete is still published");
         let carried = ev.pre_delete_read.as_deref().expect("a set rides the event");
-        assert!(!carried.admits(&registrant_principal("bob")), "the event carries the empty set, so no subscriber sees it");
+        assert!(
+            !carried.admits(&registrant_principal("bob")),
+            "the event carries the empty set, so no subscriber sees it"
+        );
         assert!(rig.fired(&child).await, "the hook decides on the full set, which admits bob");
     });
 }

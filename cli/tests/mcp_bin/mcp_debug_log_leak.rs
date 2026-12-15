@@ -71,18 +71,14 @@ fn session_output(rust_log: &str) -> (Vec<String>, String) {
         }
     };
 
-    send(
-        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+    send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
         "protocolVersion":"2025-03-26","capabilities":{},
-        "clientInfo":{"name":"leak-test","version":"0"}}}),
-    );
+        "clientInfo":{"name":"leak-test","version":"0"}}}));
     read_response(1);
     send(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-    send(
-        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+    send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
         "name":"invoke_verb",
-        "arguments":{"route":"tasks:addTask","input":{"title":ARG_SENTINEL}}}}),
-    );
+        "arguments":{"route":"tasks:addTask","input":{"title":ARG_SENTINEL}}}}));
     // The host is unreachable, so this is a tool error — the arguments were still
     // parsed and passed through every layer that might log them.
     read_response(2);
@@ -106,28 +102,15 @@ fn dependencies_emit_nothing_below_info() {
     // `trace` is the most permissive filter a subscriber could be asked for, so a
     // DEBUG or TRACE line from a dependency target can appear here.
     let (stray, err) = session_output("trace");
-    assert!(
-        stray.is_empty(),
-        "non-JSON line(s) on stdout (the MCP wire carries only JSON-RPC):\n{}",
-        stray.join("\n")
-    );
-    assert!(
-        !err.contains(ARG_SENTINEL),
-        "tool-call argument leaked to stderr:\n{err}"
-    );
-    assert!(
-        !err.contains(BEARER_SENTINEL),
-        "bearer leaked to stderr:\n{err}"
-    );
+    assert!(stray.is_empty(), "non-JSON line(s) on stdout (the MCP wire carries only JSON-RPC):\n{}", stray.join("\n"));
+    assert!(!err.contains(ARG_SENTINEL), "tool-call argument leaked to stderr:\n{err}");
+    assert!(!err.contains(BEARER_SENTINEL), "bearer leaked to stderr:\n{err}");
     for line in err.lines() {
         // fmt output is `LEVEL target: message` (possibly ANSI-coloured); a DEBUG/TRACE
         // line from any target that is not ours is the leak surface itself, whatever it
         // carries.
         if line.contains("DEBUG") || line.contains("TRACE") {
-            assert!(
-                line.contains("restact-mcp"),
-                "non-crate target logged below INFO: {line}"
-            );
+            assert!(line.contains("restact-mcp"), "non-crate target logged below INFO: {line}");
         }
     }
 }

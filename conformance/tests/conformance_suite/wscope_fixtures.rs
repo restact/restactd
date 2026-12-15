@@ -41,10 +41,21 @@ fn run(base: &str, root: &std::path::Path, env: &[(&str, &std::path::Path)]) -> 
     let exe = bin.join("restact-conformance");
     std::fs::copy(env!("CARGO_BIN_EXE_restact-conformance"), &exe).unwrap();
     let mut cmd = std::process::Command::new(&exe);
-    for k in ["RESTACT_FIX_OBJPROBE", EVENT_VAR, "RESTACT_FIX_BYTES", "RESTACT_FIX_DEMO", "RESTACT_FIX_WC", "RESTACT_FIX_NET", "RESTACT_FIX_COUNTER"] {
+    for k in [
+        "RESTACT_FIX_OBJPROBE",
+        EVENT_VAR,
+        "RESTACT_FIX_BYTES",
+        "RESTACT_FIX_DEMO",
+        "RESTACT_FIX_WC",
+        "RESTACT_FIX_NET",
+        "RESTACT_FIX_COUNTER",
+    ] {
         cmd.env_remove(k);
     }
-    cmd.env("RESTACT_BASE_URL", base).env("RESTACT_CONFORMANCE_NO_SETUP", "1").env("RESTACT_TOKEN_ALICE", "a").env("RESTACT_TOKEN_BOB", "b");
+    cmd.env("RESTACT_BASE_URL", base)
+        .env("RESTACT_CONFORMANCE_NO_SETUP", "1")
+        .env("RESTACT_TOKEN_ALICE", "a")
+        .env("RESTACT_TOKEN_BOB", "b");
     cmd.current_dir(root);
     for (k, v) in env {
         cmd.env(k, v);
@@ -89,13 +100,25 @@ fn wscope_probe_fixture_resolution_env_override_and_event_skip() {
     // Installed fixtures: base probe for normal cells, event probe only for publish.
     {
         let root = tempfile::tempdir().unwrap();
-        installed(root.path(), &[("obj_probe_wscope_sdk.wasm", BASE), ("obj_probe_sdk.wasm", EVENT), ("bytes_sdk.wasm", b"\0asm-bytes")]);
+        installed(
+            root.path(),
+            &[("obj_probe_wscope_sdk.wasm", BASE), ("obj_probe_sdk.wasm", EVENT), ("bytes_sdk.wasm", b"\0asm-bytes")],
+        );
         let (srv, log) = host();
         let rep = run(&srv.base, root.path(), &[]);
         assert_deployed_something(&log, &rep);
-        assert_eq!(verbs_with(&log, EVENT), ["wspub:act"], "only the publish cell may deploy the event probe\n{}", rep.dump());
+        assert_eq!(
+            verbs_with(&log, EVENT),
+            ["wspub:act"],
+            "only the publish cell may deploy the event probe\n{}",
+            rep.dump()
+        );
         let base = verbs_with(&log, BASE);
-        assert!(base.contains(&"wsrow:act".to_string()), "the rows cell must deploy the base probe: {base:?}\n{}", rep.dump());
+        assert!(
+            base.contains(&"wsrow:act".to_string()),
+            "the rows cell must deploy the base probe: {base:?}\n{}",
+            rep.dump()
+        );
         assert!(!base.contains(&"wspub:act".to_string()), "the publish cell deployed the base probe: {base:?}");
     }
 
@@ -124,8 +147,15 @@ fn wscope_probe_fixture_resolution_env_override_and_event_skip() {
         let rep = run(&srv.base, root.path(), &[("RESTACT_FIX_OBJPROBE", &base_p)]);
         assert_deployed_something(&log, &rep);
         assert_eq!(rep.tag("OPT/WSCOPE-PUBLISH"), "SKIP", "{}", rep.dump());
-        assert!(rep.detail("OPT/WSCOPE-PUBLISH").contains(EVENT_VAR), "the skip must name {EVENT_VAR}: {}", rep.detail("OPT/WSCOPE-PUBLISH"));
-        assert!(!log.lock().unwrap().iter().any(|(n, _)| n == "wspub:act"), "the publish cell deployed without its probe");
+        assert!(
+            rep.detail("OPT/WSCOPE-PUBLISH").contains(EVENT_VAR),
+            "the skip must name {EVENT_VAR}: {}",
+            rep.detail("OPT/WSCOPE-PUBLISH")
+        );
+        assert!(
+            !log.lock().unwrap().iter().any(|(n, _)| n == "wspub:act"),
+            "the publish cell deployed without its probe"
+        );
         for (id, (tag, detail)) in &rep.verdicts {
             if id.starts_with("OPT/WSCOPE-") && id != "OPT/WSCOPE-PUBLISH" {
                 assert!(!(tag == "SKIP" && detail.contains(EVENT_VAR)), "{id} reads {EVENT_VAR}: {detail}");

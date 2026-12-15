@@ -2,10 +2,12 @@
 //! `RESTACT_ALLOW_UNAUTHENTICATED_BIND` turns the refusal off. Black-box against the real
 //! `restactd` binary, in-process and with process isolation.
 //!
-//! The Host allowlist (`RESTACT_ALLOWED_HOSTS`) is set in every case, so the older refusal for a
-//! non-loopback bind without an allowlist never fires first. Every case binds port 0, so no case
-//! needs a fixed port. An IP literal is refused by the early check, before bootstrap; a host name
-//! only by the check after the bind, which one case drives through this machine's host name. Run with `cargo test -p restactd --test boot_config -- unauth_bind_998::`.
+//! The Host allowlist (`RESTACT_ALLOWED_HOSTS`) is set in every case but the one that tests the
+//! allowlist refusal after the bind, so elsewhere that older refusal never fires first. Every case
+//! binds port 0, so no case needs a fixed port. An IP literal is refused by the early check, before
+//! bootstrap; a host name only by the checks after the bind, which the cases drive through this
+//! machine's host name and through `0`, which resolves to `0.0.0.0` everywhere. Run with
+//! `cargo test -p restactd --test boot_config -- unauth_bind_998::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -66,7 +68,8 @@ fn spawn(backend: Backend, env: &[(&str, &str)]) -> Proc {
     for (k, v) in env {
         c.env(k, v);
     }
-    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
+    let mut child =
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
     let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     Proc { child, stdout, stderr, stdout_reader, stderr_reader, _data: data }
@@ -101,8 +104,12 @@ fn open(bind: &'static str) -> Vec<(&'static str, &'static str)> {
 fn refused(backend: Backend, env: &[(&str, &str)], why: &str) -> String {
     let mut p = spawn(backend, env);
     match settle(&mut p) {
-        Outcome::Exited(code) => assert_eq!(code, Some(1), "{backend:?} {why}: exit {code:?}\nstderr: {}", text(&p.stderr)),
-        Outcome::Serving => panic!("{backend:?} {why}: booted and served\nstdout: {}\nstderr: {}", text(&p.stdout), text(&p.stderr)),
+        Outcome::Exited(code) => {
+            assert_eq!(code, Some(1), "{backend:?} {why}: exit {code:?}\nstderr: {}", text(&p.stderr))
+        }
+        Outcome::Serving => {
+            panic!("{backend:?} {why}: booted and served\nstdout: {}\nstderr: {}", text(&p.stdout), text(&p.stderr))
+        }
     }
     assert!(!text(&p.stdout).contains("REST:ACT host on"), "{backend:?} {why}: printed the boot line before refusing");
     text(&p.stderr)
@@ -129,7 +136,10 @@ fn an_unauthenticated_non_loopback_bind_is_refused_and_names_the_override() {
         for bind in ["0.0.0.0:0", "[::]:0"] {
             let err = refused(b, &open(bind), &format!("{bind} with no authentication"));
             assert!(err.contains(OVERRIDE), "{b:?} {bind}: the refusal must name {OVERRIDE}\nstderr: {err}");
-            assert!(err.contains("RESTACT_JWT_SECRET"), "{b:?} {bind}: the refusal must say how to turn authentication on\nstderr: {err}");
+            assert!(
+                err.contains("RESTACT_JWT_SECRET"),
+                "{b:?} {bind}: the refusal must say how to turn authentication on\nstderr: {err}"
+            );
             assert_eq!(err.matches(OVERRIDE).count(), 1, "{b:?} {bind}: one refusal line, not two\nstderr: {err}");
         }
     }
@@ -195,7 +205,10 @@ fn a_loopback_bind_with_no_authentication_is_unchanged() {
     for b in BACKENDS {
         for bind in ["127.0.0.1:0", "[::1]:0"] {
             let err = serves(b, &[("RESTACT_BIND", bind)], &format!("{bind} with no authentication"));
-            assert!(!err.contains(OVERRIDE), "{b:?} {bind}: a loopback host must not mention the override\nstderr: {err}");
+            assert!(
+                !err.contains(OVERRIDE),
+                "{b:?} {bind}: a loopback host must not mention the override\nstderr: {err}"
+            );
         }
     }
 }
@@ -205,7 +218,10 @@ fn a_partial_oidc_set_gets_its_own_refusal_not_the_override() {
     env.push(("RESTACT_OIDC_JWKS_URL", "http://127.0.0.1:9/jwks"));
     let err = refused(Backend::InProcess, &env, "a partial OIDC set");
     assert!(err.contains("missing RESTACT_OIDC_ISSUER"), "the OIDC refusal must win\nstderr: {err}");
-    assert!(!err.contains(OVERRIDE), "a partial OIDC set is a configuration error, not an unauthenticated bind\nstderr: {err}");
+    assert!(
+        !err.contains(OVERRIDE),
+        "a partial OIDC set is a configuration error, not an unauthenticated bind\nstderr: {err}"
+    );
 }
 
 fn an_empty_jwt_secret_gets_its_own_refusal_not_the_override() {
@@ -214,7 +230,10 @@ fn an_empty_jwt_secret_gets_its_own_refusal_not_the_override() {
     env.push(("RESTACT_JWT_SECRET", ""));
     let err = refused(Backend::InProcess, &env, "an empty JWT secret");
     assert!(err.contains("RESTACT_JWT_SECRET"), "{err}");
-    assert!(!err.contains(OVERRIDE), "an empty secret is a configuration error, not an unauthenticated bind\nstderr: {err}");
+    assert!(
+        !err.contains(OVERRIDE),
+        "an empty secret is a configuration error, not an unauthenticated bind\nstderr: {err}"
+    );
 }
 
 /// This machine's host name, when it resolves to exactly one address and that address is not
@@ -244,6 +263,27 @@ fn a_host_name_bind_is_refused_after_the_bind() {
     }
 }
 
+/// `0` is not a socket-address literal, so the early check skips it, and the resolver turns it into `0.0.0.0`: the one
+/// name that reaches the after-the-bind Host-allowlist check (ADR-0117 D2) on any machine, whatever its host name.
+/// Authentication is on, so only the allowlist refusal can stop it.
+fn a_name_resolving_to_a_non_loopback_address_needs_an_allowlist_after_the_bind() {
+    let resolved: Vec<_> = ("0", 0).to_socket_addrs().expect("the resolver reads the numeric name `0`").collect();
+    assert_eq!(resolved.len(), 1, "`0` resolves to one address: {resolved:?}");
+    assert!(
+        resolved[0].ip().is_unspecified() && !resolved[0].ip().is_loopback(),
+        "`0` is a non-loopback address: {resolved:?}"
+    );
+    for b in BACKENDS {
+        let env = [("RESTACT_BIND", "0:0"), ("RESTACT_JWT_SECRET", SECRET)];
+        let err = refused(b, &env, "a name bind with authentication and no allowlist");
+        assert!(err.contains("set RESTACT_ALLOWED_HOSTS") && err.contains("is not a loopback address"), "{b:?}: {err}");
+        assert!(!err.contains(OVERRIDE), "{b:?}: the allowlist refusal, not the authentication one: {err}");
+        let mut ok = env.to_vec();
+        ok.push(("RESTACT_ALLOWED_HOSTS", "localhost"));
+        serves(b, &ok, "a name bind with an allowlist");
+    }
+}
+
 #[test]
 fn unauth_bind_998_batch_01() {
     batch!(
@@ -269,5 +309,6 @@ fn unauth_bind_998_batch_03() {
     batch!(
         an_empty_jwt_secret_gets_its_own_refusal_not_the_override,
         a_host_name_bind_is_refused_after_the_bind,
+        a_name_resolving_to_a_non_loopback_address_needs_an_allowlist_after_the_bind,
     );
 }

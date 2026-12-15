@@ -67,9 +67,7 @@ pub(crate) fn if_match_tokens(name: &str) -> Option<&'static [&'static str]> {
         crate::mcp::tools::PUT_OBJECT_TOOL_NAME | crate::mcp::tools::DELETE_OBJECT_TOOL_NAME => {
             Some(&[CONDITIONAL_REQUESTS])
         }
-        crate::mcp::tools::DEPLOY_VERB_TOOL_NAME => {
-            Some(&[CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS])
-        }
+        crate::mcp::tools::DEPLOY_VERB_TOOL_NAME => Some(&[CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS]),
         crate::mcp::tools::DELETE_VERB_TOOL_NAME | ROLLBACK_VERB | SET_VERB_POLICY | SET_VERB_PROPS => {
             Some(&[VERB_CONDITIONAL_REQUESTS])
         }
@@ -97,18 +95,13 @@ fn option_unsupported(option: &str, header: &str, what: &str) -> CallToolResult 
 }
 
 fn given(arguments: Option<&JsonObject>, key: &str) -> bool {
-    arguments
-        .and_then(|args| args.get(key))
-        .is_some_and(|v| !v.is_null())
+    arguments.and_then(|args| args.get(key)).is_some_and(|v| !v.is_null())
 }
 
 /// `Some(tool error)` when `arguments` carry `if_match` and `name` has no route that
 /// enforces it, or carry `if_none_match` and `name` is not `deploy_verb` (create-only is
 /// `POST /v1/modules`'s alone). Checked at call time by every built-in dispatcher.
-pub(crate) fn if_match_refusal(
-    name: &str,
-    arguments: Option<&JsonObject>,
-) -> Option<CallToolResult> {
+pub(crate) fn if_match_refusal(name: &str, arguments: Option<&JsonObject>) -> Option<CallToolResult> {
     if given(arguments, "if_match") && if_match_tokens(name).is_none() {
         return Some(if_match_unenforced(&format!("'{name}'")));
     }
@@ -142,9 +135,7 @@ pub(crate) fn refusal(name: &str, gates: &Gates) -> Option<String> {
         }
         PUT_BLOB => {
             if !gates.allow_data_writes {
-                return Some(format!(
-                    "'{name}' is disabled: RESTACT_MCP_ALLOW_DATA_WRITES=false"
-                ));
+                return Some(format!("'{name}' is disabled: RESTACT_MCP_ALLOW_DATA_WRITES=false"));
             }
             (gates.file_root, "RESTACT_MCP_FILE_ROOT")
         }
@@ -156,19 +147,14 @@ pub(crate) fn refusal(name: &str, gates: &Gates) -> Option<String> {
 
 /// The call-time refusal for `deploy_verb`'s admin-only arguments: naming one without
 /// `RESTACT_MCP_ALLOW_VERB_ADMIN` is `invalid_params`, whatever `tools/list` showed.
-pub(crate) fn check_deploy_args(
-    arguments: Option<&JsonObject>,
-    gates: &Gates,
-) -> Result<(), McpError> {
+pub(crate) fn check_deploy_args(arguments: Option<&JsonObject>, gates: &Gates) -> Result<(), McpError> {
     let Some(arguments) = arguments else {
         return Ok(());
     };
     for key in VERB_ADMIN_DEPLOY_ARGS {
         if arguments.contains_key(key) && !gates.allow_verb_admin {
             return Err(McpError::invalid_params(
-                format!(
-                    "deploy_verb argument '{key}' is disabled: RESTACT_MCP_ALLOW_VERB_ADMIN is not set"
-                ),
+                format!("deploy_verb argument '{key}' is disabled: RESTACT_MCP_ALLOW_VERB_ADMIN is not set"),
                 None,
             ));
         }
@@ -186,16 +172,11 @@ pub(crate) fn check_deploy_args(
 /// The call-time refusal for `get_blob`'s `overwrite: true`: replacing an existing file is
 /// a local write, so it needs `RESTACT_MCP_ALLOW_DATA_WRITES` like `put_blob`. Naming it
 /// without the switch is `invalid_params`, whatever `tools/list` showed; `false` or absent is fine.
-pub(crate) fn check_get_blob_args(
-    arguments: Option<&JsonObject>,
-    gates: &Gates,
-) -> Result<(), McpError> {
+pub(crate) fn check_get_blob_args(arguments: Option<&JsonObject>, gates: &Gates) -> Result<(), McpError> {
     // Anything but an absent, null or `false` overwrite counts as asking for it, so the gate
     // never depends on how strictly the arguments are typed later.
-    let asked = !matches!(
-        arguments.and_then(|a| a.get("overwrite")),
-        None | Some(Value::Null) | Some(Value::Bool(false))
-    );
+    let asked =
+        !matches!(arguments.and_then(|a| a.get("overwrite")), None | Some(Value::Null) | Some(Value::Bool(false)));
     if asked && !gates.allow_data_writes {
         return Err(McpError::invalid_params(
             "get_blob argument 'overwrite' is disabled: RESTACT_MCP_ALLOW_DATA_WRITES=false",
@@ -208,12 +189,7 @@ pub(crate) fn check_get_blob_args(
 /// Which gated tools the catalog lists. `any_host` answers "does at least one host
 /// advertise this feature token" (the registration tools need the host's own feature as
 /// well as the flag).
-pub(crate) fn tools_for(
-    gates: &Gates,
-    docs: &[&DiscoveryDoc],
-    multi_host: bool,
-    host_names: &[&str],
-) -> Vec<Tool> {
+pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool, host_names: &[&str]) -> Vec<Tool> {
     let any_host = |token: &str| docs.iter().any(|d| d.service.has_feature(token));
     let mut out = vec![
         read_tool(
@@ -470,25 +446,18 @@ pub(crate) fn tools_for(
         let mut get_props = vec![
             ("path", string("The object's path.")),
             ("file", string("A file path under RESTACT_MCP_FILE_ROOT.")),
-            (
-                "inline",
-                boolean("Return the bytes as base64 (at most 64 KiB) instead of writing the file."),
-            ),
+            ("inline", boolean("Return the bytes as base64 (at most 64 KiB) instead of writing the file.")),
         ];
         let description = if gates.allow_data_writes {
-            get_props.insert(2, ("overwrite", boolean("Replace an existing regular file (the replacement is written with mode 0600).")));
+            get_props.insert(
+                2,
+                ("overwrite", boolean("Replace an existing regular file (the replacement is written with mode 0600).")),
+            );
             "Downloads an object's binary value to a file under RESTACT_MCP_FILE_ROOT (never overwrites unless overwrite is true, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file."
         } else {
             "Downloads an object's binary value to a new file under RESTACT_MCP_FILE_ROOT (never replaces an existing file, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file."
         };
-        out.push(write_tool(
-            GET_BLOB,
-            description,
-            props(&get_props),
-            &["path", "file"],
-            multi_host,
-            host_names,
-        ));
+        out.push(write_tool(GET_BLOB, description, props(&get_props), &["path", "file"], multi_host, host_names));
     }
     out
 }
@@ -499,9 +468,7 @@ pub(crate) fn not_implemented(name: &str) -> CallToolResult {
         "title": "not implemented",
         "detail": format!("'{name}' is declared but not implemented in this build yet"),
     }));
-    result.content = vec![ContentBlock::text(format!(
-        "'{name}' is declared but not implemented in this build yet"
-    ))];
+    result.content = vec![ContentBlock::text(format!("'{name}' is declared but not implemented in this build yet"))];
     result
 }
 
@@ -525,20 +492,14 @@ trait WithIfMatch {
 impl WithIfMatch for Props {
     fn with_if_match(mut self, enabled: bool, what: &str, facet: &str, key: &str) -> Props {
         if enabled {
-            self.insert(
-                "if_match".to_string(),
-                crate::mcp::tools::verb_if_match_property(what, facet, key),
-            );
+            self.insert("if_match".to_string(), crate::mcp::tools::verb_if_match_property(what, facet, key));
         }
         self
     }
 }
 
 fn props(entries: &[(&str, Value)]) -> Props {
-    entries
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), v.clone()))
-        .collect()
+    entries.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
 }
 
 fn string(description: &str) -> Value {
@@ -612,15 +573,7 @@ fn write_tool(
     multi_host: bool,
     host_names: &[&str],
 ) -> Tool {
-    tool(
-        name,
-        description,
-        properties,
-        required,
-        multi_host,
-        host_names,
-        ToolAnnotations::new().open_world(false),
-    )
+    tool(name, description, properties, required, multi_host, host_names, ToolAnnotations::new().open_world(false))
 }
 
 #[cfg(test)]
@@ -633,11 +586,7 @@ mod get_blob_overwrite_gate_tests {
     }
 
     fn gates(allow_data_writes: bool) -> Gates {
-        Gates {
-            allow_data_writes,
-            file_root: true,
-            ..Gates::default()
-        }
+        Gates { allow_data_writes, file_root: true, ..Gates::default() }
     }
 
     /// get_blob stays callable with data writes off: it needs only the file root.
@@ -646,9 +595,7 @@ mod get_blob_overwrite_gate_tests {
         assert_eq!(refusal(GET_BLOB, &gates(false)), None);
         assert_eq!(refusal(GET_BLOB, &gates(true)), None);
         // put_blob stays refused, naming the switch (unchanged).
-        assert!(refusal(PUT_BLOB, &gates(false))
-            .unwrap()
-            .contains("RESTACT_MCP_ALLOW_DATA_WRITES"));
+        assert!(refusal(PUT_BLOB, &gates(false)).unwrap().contains("RESTACT_MCP_ALLOW_DATA_WRITES"));
     }
 
     #[test]
@@ -657,11 +604,7 @@ mod get_blob_overwrite_gate_tests {
         let err = check_get_blob_args(Some(&a), &gates(false))
             .expect_err("overwrite:true must be refused with data writes off");
         assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(
-            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
-            "{}",
-            err.message
-        );
+        assert!(err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"), "{}", err.message);
         assert!(err.message.contains("overwrite"), "{}", err.message);
     }
 
@@ -717,7 +660,11 @@ mod verify_admin_gate_tests {
         let a = args(json!({"object": "demo", "verb": "hook", "verify": "none"}));
         let err = check_deploy_args(Some(&a), &gates(false)).expect_err("refused without verb admin");
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("verify") && err.message.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"), "{}", err.message);
+        assert!(
+            err.message.contains("verify") && err.message.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"),
+            "{}",
+            err.message
+        );
         check_deploy_args(Some(&a), &gates(true)).expect("allowed with verb admin");
     }
 

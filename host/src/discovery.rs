@@ -37,10 +37,7 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
     };
     let (st, pr) = (state.clone(), principal.clone());
     let verbs: Vec<serde_json::Value> = match crate::invoke::run_blocking_read(permit, move || {
-        visible_descriptors(&st, &pr)
-            .iter()
-            .map(|vi| verb_entry_json(vi, &pr))
-            .collect()
+        visible_descriptors(&st, &pr).iter().map(|vi| verb_entry_json(vi, &pr)).collect()
     })
     .await
     {
@@ -48,7 +45,12 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
         Err(j) => {
             return with_identity_headers(
                 &state,
-                problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "discovery", j).to_string(), ""),
+                problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "discovery", j).to_string(),
+                    "",
+                ),
                 false,
             )
         }
@@ -59,14 +61,17 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
     }));
     let mut resp = with_identity_headers(&state, body.into_response(), principal.subject.is_some());
     // The list is per caller and carries ownership bits, so a shared cache must revalidate it.
-    resp.headers_mut().entry(axum::http::header::CACHE_CONTROL).or_insert(axum::http::HeaderValue::from_static("no-cache"));
+    resp.headers_mut()
+        .entry(axum::http::header::CACHE_CONTROL)
+        .or_insert(axum::http::HeaderValue::from_static("no-cache"));
     resp
 }
 
 /// One discovery `verbs` entry, shared with the `/mcp` facet's `list_verbs` (ADR-0191). The marker is the
 /// entry's, never the descriptor's; it names no principal (ADR-0173) and is false for the anonymous principal.
 pub(crate) fn verb_entry_json(vi: &crate::registry::VerbInfo, principal: &Principal) -> serde_json::Value {
-    let owned = vi.owner_authored && principal.subject.as_deref().is_some_and(|s| s != "anonymous" && s == vi.policy.owner);
+    let owned =
+        vi.owner_authored && principal.subject.as_deref().is_some_and(|s| s != "anonymous" && s == vi.policy.owner);
     serde_json::json!({ "route": vi.route, "ownedByCaller": owned, "verb": verb_descriptor_redacted(vi) })
 }
 
@@ -658,11 +663,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // A server-provided (native) verb is exempt from the memory and compute limits, so its descriptor carries
 // the wall alone; `defaultCapabilities` describes deployed verbs and keeps all three.
 fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits, native: bool) -> serde_json::Value {
-    let network_access = if interfaces.iter().any(|i| i.starts_with("rest-act:plugin/llm")) {
-        "outbound"
-    } else {
-        "none"
-    };
+    let network_access =
+        if interfaces.iter().any(|i| i.starts_with("rest-act:plugin/llm")) { "outbound" } else { "none" };
     let mut caps = serde_json::json!({
         "world": world,
         "interfaces": interfaces,
@@ -871,8 +873,8 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
             .data_properties
             .iter()
             .map(|p| {
-                let mut v = serde_json::to_value(store::PropertyDefRecord::from_def(p))
-                    .unwrap_or(serde_json::Value::Null);
+                let mut v =
+                    serde_json::to_value(store::PropertyDefRecord::from_def(p)).unwrap_or(serde_json::Value::Null);
                 // M16: in the unauthenticated document, strip the property `default`
                 // (may carry a secret) and the read/write `acl` tokens (recon).
                 if redact {
@@ -925,13 +927,11 @@ mod tests {
     /// value-level types are the schema's own job (and the plugins job's).
     #[test]
     fn every_discovery_field_is_declared_in_the_x_restact_schema() {
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../openapi/x-restact-extension.schema.json"
-        ))
-        .expect("the x-restact schema parses");
-        let declared = schema["$defs"]["serviceConfig"]["properties"]
-            .as_object()
-            .expect("$defs.serviceConfig.properties");
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../openapi/x-restact-extension.schema.json"))
+                .expect("the x-restact schema parses");
+        let declared =
+            schema["$defs"]["serviceConfig"]["properties"].as_object().expect("$defs.serviceConfig.properties");
         assert_eq!(
             schema["$defs"]["serviceConfig"]["additionalProperties"],
             serde_json::json!(false),
@@ -944,10 +944,7 @@ mod tests {
         let states = [
             ("default (anonymous, no egress)", fresh_state()),
             ("HS256 secret (path-scoped-tokens)", jwt_state()),
-            (
-                "mediated egress configured",
-                crate::tests::http_tests::fresh_state_egress_configured(),
-            ),
+            ("mediated egress configured", crate::tests::http_tests::fresh_state_egress_configured()),
         ];
         let mut undeclared: Vec<String> = Vec::new();
         for (label, state) in states {
@@ -976,13 +973,10 @@ mod tests {
     /// SAME way `every_discovery_field_…` catches a `serviceConfig` drift.
     #[test]
     fn every_verb_descriptor_field_is_declared_in_the_x_restact_schema() {
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../openapi/x-restact-extension.schema.json"
-        ))
-        .expect("the x-restact schema parses");
-        let declared = schema["$defs"]["verb"]["properties"]
-            .as_object()
-            .expect("$defs.verb.properties");
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../openapi/x-restact-extension.schema.json"))
+                .expect("the x-restact schema parses");
+        let declared = schema["$defs"]["verb"]["properties"].as_object().expect("$defs.verb.properties");
         assert_eq!(
             schema["$defs"]["verb"]["additionalProperties"],
             serde_json::json!(false),
@@ -1047,10 +1041,8 @@ mod tests {
             .expect("features")
             .iter()
             .any(|f| f == "verb-schemas"));
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../openapi/x-restact-extension.schema.json"
-        ))
-        .expect("schema");
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../openapi/x-restact-extension.schema.json")).expect("schema");
         let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
         assert!(tokens.iter().any(|t| t == "verb-schemas"), "featureToken lacks verb-schemas");
     }
@@ -1063,10 +1055,8 @@ mod tests {
         use axum::body::Body;
         use axum::http::{header, Request};
         use tower::ServiceExt;
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../openapi/x-restact-extension.schema.json"
-        ))
-        .expect("schema");
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../openapi/x-restact-extension.schema.json")).expect("schema");
         let declared = schema["$defs"]["verb"]["properties"].as_object().expect("$defs.verb.properties");
         let state = fresh_state();
         let req = Request::builder()
@@ -1169,7 +1159,8 @@ mod tests {
     /// advertises `llm-connector`" — no verb-deployed state can move it).
     #[test]
     fn llm_connector_token_advertised_iff_the_feature_exists() {
-        let wasm = crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
+        let wasm =
+            crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
 
         // Unconfigured: no token, AND a component declaring `llm` is refused
         // at upload (D8's last sentence) — the same predicate that withholds
@@ -1308,15 +1299,8 @@ mod tests {
         assert_eq!(svc["openapi"], "/openapi.json");
         // The companion feature token is advertised, and unconditionally (the
         // reference host always serves `/openapi.json`).
-        let feats: Vec<&str> = svc["features"]
-            .as_array()
-            .expect("features array")
-            .iter()
-            .filter_map(|f| f.as_str())
-            .collect();
-        assert!(
-            feats.contains(&"openapi-document"),
-            "features must advertise openapi-document, got {feats:?}"
-        );
+        let feats: Vec<&str> =
+            svc["features"].as_array().expect("features array").iter().filter_map(|f| f.as_str()).collect();
+        assert!(feats.contains(&"openapi-document"), "features must advertise openapi-document, got {feats:?}");
     }
 }

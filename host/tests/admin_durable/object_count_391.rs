@@ -135,7 +135,8 @@ fn worker(cap: Option<&str>) -> std::process::Output {
     if let Some(v) = cap {
         c.env("RESTACT_QUOTA_OBJECTS", v);
     }
-    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn worker");
+    let mut child =
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn worker");
     // A worker that refuses at start exits before it reads its request, so a broken pipe is not a failure; the
     // exit status and stderr below decide the cell.
     if let Err(e) = child.stdin.take().expect("stdin").write_all(b"not a request") {

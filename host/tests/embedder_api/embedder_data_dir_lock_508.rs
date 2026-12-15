@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use restactd::HostBuilder;
 
-use crate::shared_compile_cache;
 use crate::drained;
 use crate::private_tempdir;
+use crate::shared_compile_cache;
 
 /// The child half: not a test unless `EMBED_LOCK_CHILD=1`.
 #[test]
@@ -73,11 +73,7 @@ fn embedder_with_a_data_dir_takes_the_lock_and_a_second_instance_is_refused() {
     let mut a = spawn_child(d.path());
     let deadline = Instant::now() + Duration::from_secs(90);
     while !txt(&a.out).contains("REST:ACT host on http://") {
-        assert!(
-            a.child.try_wait().unwrap().is_none(),
-            "first embedder exited:\n{}",
-            txt(&a.err)
-        );
+        assert!(a.child.try_wait().unwrap().is_none(), "first embedder exited:\n{}", txt(&a.err));
         assert!(Instant::now() < deadline, "first embedder never booted");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -92,32 +88,19 @@ fn embedder_with_a_data_dir_takes_the_lock_and_a_second_instance_is_refused() {
             !txt(&b.out).contains("REST:ACT host on http://"),
             "a second embedder BOOTED on the same data directory; expected exit 1 with a busy line"
         );
-        assert!(
-            Instant::now() < deadline,
-            "second embedder neither booted nor exited"
-        );
+        assert!(Instant::now() < deadline, "second embedder neither booted nor exited");
         std::thread::sleep(Duration::from_millis(50));
     };
     drop(b.first_compile.take());
     drained::finish(&mut b.out_reader, &b.out, "stdout");
     drained::finish(&mut b.err_reader, &b.err, "stderr");
     let err = txt(&b.err);
-    assert_eq!(
-        status.code(),
-        Some(1),
-        "second embedder: expected exit 1; stderr:\n{err}"
-    );
+    assert_eq!(status.code(), Some(1), "second embedder: expected exit 1; stderr:\n{err}");
     assert!(err.contains("is in use"), "busy line expected: {err}");
-    assert!(
-        err.contains(&a.child.id().to_string()),
-        "busy line names pid {}: {err}",
-        a.child.id()
-    );
+    assert!(err.contains(&a.child.id().to_string()), "busy line names pid {}: {err}", a.child.id());
 }
 
 #[test]
 fn embedder_data_dir_lock_508_batch_01() {
-    batch!(
-        embedder_with_a_data_dir_takes_the_lock_and_a_second_instance_is_refused,
-    );
+    batch!(embedder_with_a_data_dir_takes_the_lock_and_a_second_instance_is_refused,);
 }

@@ -26,7 +26,8 @@ type Log = Arc<Mutex<Vec<u8>>>;
 const SECRET: &str = "sub-token-switch-test-secret-0123456789";
 
 fn runner_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
 }
 
 fn spawn(data: &std::path::Path, switch: Option<&str>) -> (Child, shared_compile_cache::FirstCompile) {
@@ -150,7 +151,8 @@ fn off_unmounts_the_mint_and_withholds_the_token() {
         let (s, b) = mint(h.port, &bearer("alice"), "ws/1");
         assert_eq!(s, 404, "{v}: POST /v1/tokens/sub must be unmounted: {b}");
         // Negative: not even an authorised owner can reach a mint.
-        let (s2, b2) = http(h.port, "POST", "/v1/tokens/sub", Some(&bearer("admin")), r#"{"prefix":"ws/1","ttl_seconds":60}"#);
+        let (s2, b2) =
+            http(h.port, "POST", "/v1/tokens/sub", Some(&bearer("admin")), r#"{"prefix":"ws/1","ttl_seconds":60}"#);
         assert_eq!(s2, 404, "{v}: {b2}");
     }
 }
@@ -203,7 +205,11 @@ fn off_gates_minting_only_an_issued_sub_token_still_verifies_and_stays_confined(
         let (ms, mb) = mint(h.port, &owner, "ws/1");
         assert_eq!(ms, 200, "mint while on: {mb}");
         let v: serde_json::Value = serde_json::from_str(&mb).expect("mint JSON");
-        let tok = v["token"].as_str().or_else(|| v["access_token"].as_str()).unwrap_or_else(|| panic!("token member in {mb}")).to_string();
+        let tok = v["token"]
+            .as_str()
+            .or_else(|| v["access_token"].as_str())
+            .unwrap_or_else(|| panic!("token member in {mb}"))
+            .to_string();
         let (gs, gb) = http(h.port, "GET", "/v1/ws/1", Some(&tok), "");
         assert_eq!(gs, 200, "control: the sub-token reads its prefix while on: {gb}");
         tok

@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use restact::config::{
-    check_credentials_mode, check_plaintext, config_path, resolve_target, resolve_token, ConfigFile,
-    Credentials, TargetInputs, TokenSource, DEFAULT_URL,
+    check_credentials_mode, check_plaintext, config_path, resolve_target, resolve_token, ConfigFile, Credentials,
+    TargetInputs, TokenSource, DEFAULT_URL,
 };
 use restact::exit;
 use restact::output::sanitize;
@@ -33,8 +33,12 @@ token = "prod-token"
 token = "lab-token"
 "#;
 
-fn cfg() -> ConfigFile { ConfigFile::parse(CONFIG).unwrap() }
-fn creds() -> Credentials { Credentials::parse(CREDS).unwrap() }
+fn cfg() -> ConfigFile {
+    ConfigFile::parse(CONFIG).unwrap()
+}
+fn creds() -> Credentials {
+    Credentials::parse(CREDS).unwrap()
+}
 fn inputs<'a>() -> TargetInputs<'a> {
     TargetInputs { url_flag: None, context_flag: None, env_url: None, env_context: None }
 }
@@ -88,7 +92,10 @@ fn config_path_and_target_precedence() {
     assert_eq!(config_path(Some("/etc/x/c.toml"), Some("/xdg"), Some("/home/u")), Some(PathBuf::from("/etc/x/c.toml")));
     assert_eq!(config_path(None, Some("/xdg"), Some("/home/u")), Some(PathBuf::from("/xdg/restact/config.toml")));
     assert_eq!(config_path(None, None, Some("/home/u")), Some(PathBuf::from("/home/u/.config/restact/config.toml")));
-    assert_eq!(config_path(Some(""), Some(""), Some("/home/u")), Some(PathBuf::from("/home/u/.config/restact/config.toml")));
+    assert_eq!(
+        config_path(Some(""), Some(""), Some("/home/u")),
+        Some(PathBuf::from("/home/u/.config/restact/config.toml"))
+    );
     assert_eq!(config_path(None, None, None), None);
 
     let c = cfg();
@@ -115,7 +122,11 @@ fn config_path_and_target_precedence() {
 
     i.env_context = None;
     let t = resolve_target(&i, &c).unwrap();
-    assert_eq!((t.url.as_str(), t.context.as_deref()), ("https://prod.example.com", Some("prod")), "current-context fifth");
+    assert_eq!(
+        (t.url.as_str(), t.context.as_deref()),
+        ("https://prod.example.com", Some("prod")),
+        "current-context fifth"
+    );
 
     let mut blank = inputs();
     blank.env_url = Some("");
@@ -199,14 +210,22 @@ fn plaintext_refusal_and_loopback_classification() {
         assert!(e.contains("allow-plaintext"), "{u}: {e}");
     }
     for u in [
-        "http://localhost:8080", "http://LOCALHOST:8080", "http://127.0.0.1:8080",
-        "http://127.0.0.2:1", "http://127.255.255.254", "http://[::1]:8080",
+        "http://localhost:8080",
+        "http://LOCALHOST:8080",
+        "http://127.0.0.1:8080",
+        "http://127.0.0.2:1",
+        "http://127.255.255.254",
+        "http://[::1]:8080",
     ] {
         check_plaintext(u, true, false, true).unwrap_or_else(|e| panic!("{u}: {e}"));
     }
     for u in [
-        "http://localhost.evil.com", "http://127.0.0.1.evil.com", "http://127.0.0.1@evil.com",
-        "http://evil.com#@127.0.0.1", "http://evil.com/?h=127.0.0.1", "http://0.0.0.0:8080",
+        "http://localhost.evil.com",
+        "http://127.0.0.1.evil.com",
+        "http://127.0.0.1@evil.com",
+        "http://evil.com#@127.0.0.1",
+        "http://evil.com/?h=127.0.0.1",
+        "http://0.0.0.0:8080",
     ] {
         assert!(check_plaintext(u, true, false, true).is_err(), "{u}");
     }
@@ -242,8 +261,13 @@ fn exit_codes_and_output_sanitizing() {
     assert_eq!(sanitize(clean), clean);
     let nasty = "a\x1b[31mred\x1b[0m\x1b]0;title\x07 b\x00\x08\x0b\x0c\r\x7f c\u{9b}31m \u{85} \u{80}\u{9f} d";
     let out = sanitize(nasty);
-    assert!(!out.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || ('\u{7f}'..='\u{9f}').contains(&c)), "{out:?}");
+    assert!(
+        !out.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || ('\u{7f}'..='\u{9f}').contains(&c)),
+        "{out:?}"
+    );
     assert!(!out.contains('\x1b'));
-    for keep in ["a", "red", "b", "c", "d"] { assert!(out.contains(keep), "{keep} in {out:?}"); }
+    for keep in ["a", "red", "b", "c", "d"] {
+        assert!(out.contains(keep), "{keep} in {out:?}");
+    }
     assert!(!sanitize("safe\rEVIL").contains('\r'));
 }

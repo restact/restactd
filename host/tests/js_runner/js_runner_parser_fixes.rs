@@ -15,11 +15,7 @@ fn answer(script: &str, input: &str) -> Option<String> {
     let opts = Opts { fuel: 40_000_000_000, input: input.as_bytes().to_vec(), ..Opts::default() };
     Some(match run(sh, script, &opts).outcome {
         Outcome::Returned(dump) => {
-            let bytes: Vec<u8> = dump
-                .split("U8(")
-                .skip(1)
-                .filter_map(|p| p.split(')').next()?.parse().ok())
-                .collect();
+            let bytes: Vec<u8> = dump.split("U8(").skip(1).filter_map(|p| p.split(')').next()?.parse().ok()).collect();
             if dump.contains("List(") {
                 String::from_utf8_lossy(&bytes).into_owned()
             } else {
@@ -109,7 +105,9 @@ fn a_pattern_key_without_a_colon_is_refused_as_a_syntax_error() {
 }
 
 fn a_pattern_with_string_numeric_computed_and_keyword_keys_still_compiles() {
-    let Some(got) = compile_answer(r#"var { "a": a, 0: b, [1 + 1]: c, if: d, e, f = 6, ...rest } = {};"#) else { return };
+    let Some(got) = compile_answer(r#"var { "a": a, 0: b, [1 + 1]: c, if: d, e, f = 6, ...rest } = {};"#) else {
+        return;
+    };
     assert_eq!(got, "accepted");
 }
 

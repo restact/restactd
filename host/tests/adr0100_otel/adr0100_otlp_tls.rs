@@ -127,9 +127,9 @@ fn https_endpoint_with_an_empty_trust_store_is_refused_naming_the_store() {
     let stub = OtlpStub::start_tls();
     let (_d, empty) = empty_store();
     let [f, d] = store_env(&empty);
-    let (stderr, status) =
-        spawn_expect_exit(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), f, d], REFUSAL_WAIT);
-    let status = status.unwrap_or_else(|| panic!("the host booted with https:// and an empty store; stderr:\n{stderr}"));
+    let (stderr, status) = spawn_expect_exit(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), f, d], REFUSAL_WAIT);
+    let status =
+        status.unwrap_or_else(|| panic!("the host booted with https:// and an empty store; stderr:\n{stderr}"));
     assert!(!status.success(), "must exit non-zero; stderr:\n{stderr}");
     let fatals = fatal_lines(&stderr).join("\n");
     for want in ["trust store", "ca-certificates", "SSL_CERT_FILE"] {
@@ -211,10 +211,8 @@ fn unsupported_otlp_certificate_variables_are_refused_naming_the_variable() {
 /// Control for N2: an EMPTY certificate variable is not a configuration.
 fn empty_otlp_certificate_variable_does_not_refuse() {
     let stub = OtlpStub::start();
-    let host = HostProc::start(&[
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
-        ("OTEL_EXPORTER_OTLP_CERTIFICATE", ""),
-    ]);
+    let host =
+        HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), ("OTEL_EXPORTER_OTLP_CERTIFICATE", "")]);
     host.drive_traffic("emptycert");
     assert!(stub.wait_for(EXPORT_WAIT, |r| has_span_named(r, "http.server")), "{}", stub.summary());
 }
@@ -234,14 +232,8 @@ fn malformed_https_endpoint_is_not_blamed_on_the_trust_store() {
     // Each is `https://` followed by something no HTTP client can parse as an
     // authority. (The refusal gates earlier in boot -- userinfo, `?`/`#`, scheme
     // -- do not catch these; they reach the exporter build.)
-    for bad in [
-        "https://exa mple.com",
-        "https://[::1",
-        "https://:notaport",
-        "https://",
-    ] {
-        let (stderr, status) =
-            spawn_expect_exit(&[("OTEL_EXPORTER_OTLP_ENDPOINT", bad)], REFUSAL_WAIT);
+    for bad in ["https://exa mple.com", "https://[::1", "https://:notaport", "https://"] {
+        let (stderr, status) = spawn_expect_exit(&[("OTEL_EXPORTER_OTLP_ENDPOINT", bad)], REFUSAL_WAIT);
         let fatals = fatal_lines(&stderr).join("\n");
         match status {
             // A value the builder accepts lazily (it only fails at send time) is
@@ -260,9 +252,7 @@ fn malformed_https_endpoint_is_not_blamed_on_the_trust_store() {
         }
         for blame in ["trust store", "ca-certificates", "SSL_CERT_FILE"] {
             if fatals.contains(blame) {
-                failures.push(format!(
-                    "{bad:?}: fatal blames the trust store ({blame:?}):\n{fatals}"
-                ));
+                failures.push(format!("{bad:?}: fatal blames the trust store ({blame:?}):\n{fatals}"));
             }
         }
         failures.push(String::new()); // marks "this case refused" -- see the filter below
@@ -299,8 +289,7 @@ fn http_client_gives_up_on_a_black_hole_collector_within_the_export_timeout() {
     std::thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
         let accepted = Instant::now();
-        conn.set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
+        conn.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
         let mut buf = [0u8; 4096];
         let deadline = accepted + Duration::from_secs(25);
         loop {
@@ -310,11 +299,7 @@ fn http_client_gives_up_on_a_black_hole_collector_within_the_export_timeout() {
                     return;
                 }
                 Ok(_) => {} // the request itself; never answer it
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
                 Err(_) => {
                     let _ = waiter_tx.send(Some(accepted.elapsed()));
                     return;

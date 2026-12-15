@@ -157,7 +157,9 @@ fn status_accessor_and_non_accessor_rules() {
     }
 
     // Accessor redirect refusal says accessors cannot redirect.
-    for (name, kind, s) in [("update", Action, 303), ("update", Action, 302), ("get", Function, 302), ("get", Function, 303)] {
+    for (name, kind, s) in
+        [("update", Action, 303), ("update", Action, 302), ("get", Function, 302), ("get", Function, 303)]
+    {
         let e = refused(check_status(kind, Some(name), SameOrigin, s));
         assert!(e.detail.contains("accessor"), "{name} {s}: {}", e.detail);
         assert!(e.detail.contains(&s.to_string()), "{}", e.detail);
@@ -190,7 +192,8 @@ fn status_accessor_and_non_accessor_rules() {
 #[test]
 fn header_field_allowlist_characters_duplicates_and_totals() {
     // The four allowed names pass case-insensitively.
-    for n in ["Content-Disposition", "content-disposition", "Cache-Control", "CONTENT-LANGUAGE", "Location", "lOcAtIoN"] {
+    for n in ["Content-Disposition", "content-disposition", "Cache-Control", "CONTENT-LANGUAGE", "Location", "lOcAtIoN"]
+    {
         check_header_field(n, "x").unwrap_or_else(|r| panic!("{n}: {}", r.detail));
     }
 
@@ -500,7 +503,9 @@ fn cache_control_and_content_language_rules() {
     assert_eq!(validate_header(&rules(Function, NoGrant), "Cache-Control", " No-Store ").unwrap(), "No-Store");
 
     // Language tags pass, including private-use and grandfathered.
-    for v in ["en", "en-US", "en, fr-CA", "zh-Hant-TW", "de-DE-1996", "x-klingon", "i-klingon", "en, x-private-use", "X-Foo"] {
+    for v in
+        ["en", "en-US", "en, fr-CA", "zh-Hant-TW", "de-DE-1996", "x-klingon", "i-klingon", "en, x-private-use", "X-Foo"]
+    {
         check_content_language(v).unwrap_or_else(|r| panic!("{v}: {}", r.detail));
     }
     // Malformed language lists are refused.
@@ -536,7 +541,11 @@ fn location_grammar_hazards_and_vectors() {
                     assert!(ok, "{value:?} under {grant:?} was accepted");
                     assert!(!out.is_empty() && out.len() <= 2048, "{value:?}: {out:?}");
                     assert!(!out.contains('\\') && !out.bytes().any(|b| b < 0x20 || b == 0x7f), "{out:?}");
-                    assert_eq!(sent(&out, grant, &[PARTNER]), out, "{value:?} under {grant:?}: the sent value re-checks to itself");
+                    assert_eq!(
+                        sent(&out, grant, &[PARTNER]),
+                        out,
+                        "{value:?} under {grant:?}: the sent value re-checks to itself"
+                    );
                 }
                 Err(r) => assert!(!ok, "{value:?} under {grant:?}: {}", r.detail),
             }
@@ -754,7 +763,11 @@ fn location_network_path_refusal_and_generated_dot_segment_sweep() {
             if let Ok(out) = check_location(&value, grant, &[PARTNER]) {
                 accepted += 1;
                 assert!(out.starts_with('/') && !out.starts_with("//"), "{value:?} -> {out:?}");
-                assert_eq!(check_location(&out, grant, &[PARTNER]).as_deref(), Ok(out.as_str()), "{value:?} -> {out:?}");
+                assert_eq!(
+                    check_location(&out, grant, &[PARTNER]).as_deref(),
+                    Ok(out.as_str()),
+                    "{value:?} -> {out:?}"
+                );
             }
         }
         if parts.len() < 4 {

@@ -84,7 +84,10 @@ async fn a_subtree_subscriber_learns_no_count_of_descendant_events_it_cannot_rea
         bob.quiet().await;
         assert_uncounted_gaps(n, &bob.text(), "SECRET-lag2");
         let fs = frames(&bob.text());
-        assert!(fs.iter().all(|(e, _)| e == "gap"), "[{n}] a subtree stream shows nothing of the unreadable events but the gap: {fs:?}");
+        assert!(
+            fs.iter().all(|(e, _)| e == "gap"),
+            "[{n}] a subtree stream shows nothing of the unreadable events but the gap: {fs:?}"
+        );
     }
 }
 
@@ -104,7 +107,10 @@ async fn a_trim_gap_carries_no_count_on_either_stream() {
         exact.start();
         subtree.start();
         for (what, live) in [("exact", &exact), ("subtree", &subtree)] {
-            assert!(live.until("event: gap", std::time::Duration::from_secs(10)).await, "[{n}] control: the {what} stream is told of the trim gap");
+            assert!(
+                live.until("event: gap", std::time::Duration::from_secs(10)).await,
+                "[{n}] control: the {what} stream is told of the trim gap"
+            );
             let text = live.quiet().await;
             assert!(!text.contains("missed"), "[{n}] the {what} stream's trim gap names a count: {text}");
             assert_uncounted_gaps(&format!("{n} {what}"), &text, "no-such-secret");

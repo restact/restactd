@@ -83,7 +83,10 @@ fn assert_quota(r: &Resp, what: &str) {
     assert!(r.body.contains("\"restact_code\":\"quota\""), "{what}: {}", r.body);
     assert!(r.body.contains(BODY_DETAIL), "{what}: {}", r.body);
     assert_eq!(
-        r.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|s| s.starts_with("application/problem+json")),
+        r.headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.starts_with("application/problem+json")),
         Some(true),
         "{what}: content type"
     );
@@ -113,7 +116,11 @@ async fn r1_an_anonymous_body_over_the_share_is_refused_with_429_part_way() {
     let _held = hold_anonymous(&b, 20 * KIB);
     let r = call(&st, post("/v1/x:act", &[], streamed(8 * KIB))).await;
     assert_quota(&r, "an anonymous 8 KiB body with 4 KiB of share free");
-    assert_eq!(settled(&b, 20 * KIB, 20 * KIB).await, (20 * KIB, 20 * KIB), "the refused request returns what it charged");
+    assert_eq!(
+        settled(&b, 20 * KIB, 20 * KIB).await,
+        (20 * KIB, 20 * KIB),
+        "the refused request returns what it charged"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -147,7 +154,12 @@ async fn r4_a_declared_length_over_the_shares_room_is_refused_before_the_body_is
         flag.store(true, Ordering::SeqCst);
         f
     }));
-    let rq = Request::builder().method("POST").uri("/v1/x:act").header(header::CONTENT_LENGTH, 8 * KIB).body(body).expect("request");
+    let rq = Request::builder()
+        .method("POST")
+        .uri("/v1/x:act")
+        .header(header::CONTENT_LENGTH, 8 * KIB)
+        .body(body)
+        .expect("request");
     let r = call(&st, rq).await;
     assert_quota(&r, "a declared 8 KiB body with 4 KiB of share free");
     assert!(!polled.load(Ordering::SeqCst), "the body must not be polled (no 100 Continue, nothing read)");
@@ -171,7 +183,12 @@ async fn r6_an_open_host_has_no_share() {
     let st = state(false, false);
     let b = budget(&st);
     let r = call(&st, post("/v1/x:act", &[], streamed(40 * KIB))).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "everyone is anonymous on an open host, so there is no share: {}", r.body);
+    assert_eq!(
+        r.status,
+        StatusCode::NOT_FOUND,
+        "everyone is anonymous on an open host, so there is no share: {}",
+        r.body
+    );
     assert_eq!(settled(&b, 0, 0).await, (0, 0));
 }
 
@@ -234,7 +251,12 @@ async fn r10_the_layer_never_answers_401_and_bodiless_requests_are_not_refused()
     let r = call(&st, post("/v1/x:act", &[("authorization", "Bearer junk")], streamed(KIB))).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "with room, a bad credential is the handler's 401: {}", r.body);
     let _held = hold_anonymous(&b, SHARE);
-    let rq = Request::builder().method("GET").uri("/v1/x").header("authorization", "Bearer junk").body(Body::empty()).expect("request");
+    let rq = Request::builder()
+        .method("GET")
+        .uri("/v1/x")
+        .header("authorization", "Bearer junk")
+        .body(Body::empty())
+        .expect("request");
     let r = call(&st, rq).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "a bodiless request never meets the share: {}", r.body);
 }

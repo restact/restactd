@@ -2,16 +2,16 @@
 //! run loop with a recording verb mover, each `reown_verb_record` outcome, and the validation
 //! reason text the HTTP door repeats.
 
-use std::cell::RefCell;
 use crate::store::AttrsExt;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::coordinator::InProcessCoordinator;
 use crate::executors::ReownVerbOutcome;
-use crate::tests::fault_store_tests::FaultStore;
 use crate::reown::*;
 use crate::store::{DeploymentRecord, MemStore, Store};
+use crate::tests::fault_store_tests::FaultStore;
 use crate::wasm_exec::DeployError;
 
 fn rec(route: &str, owner: &str, runs_as: bool, invoker: bool) -> DeploymentRecord {
@@ -108,14 +108,36 @@ fn move_object_owner_moves_stamps_and_skips_a_changed_owner() {
     put_obj(store.as_ref(), "a", Some("bob"));
     put_obj(store.as_ref(), "b", Some("carol"));
     put_obj(store.as_ref(), "c", None);
-    assert_eq!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "restactd:reown", &crate::replay_floor::MarkSource::None), Ok(true));
+    assert_eq!(
+        move_object_owner(
+            store.as_ref(),
+            &co,
+            "a",
+            "bob",
+            "alice",
+            "restactd:reown",
+            &crate::replay_floor::MarkSource::None
+        ),
+        Ok(true)
+    );
     assert_eq!(owner(store.as_ref(), "a"), "alice");
     let prov = store.get_attrs("a").unwrap().str_of("$provenance").map(String::from).unwrap_or_default();
     assert!(prov.contains("restactd:reown") && !prov.contains("actor"), "{prov}");
-    assert_eq!(move_object_owner(store.as_ref(), &co, "b", "bob", "alice", "op", &crate::replay_floor::MarkSource::None), Ok(false), "owner is not from");
+    assert_eq!(
+        move_object_owner(store.as_ref(), &co, "b", "bob", "alice", "op", &crate::replay_floor::MarkSource::None),
+        Ok(false),
+        "owner is not from"
+    );
     assert_eq!(owner(store.as_ref(), "b"), "carol");
-    assert_eq!(move_object_owner(store.as_ref(), &co, "c", "anonymous", "alice", "op", &crate::replay_floor::MarkSource::None), Ok(true), "ownerless is anonymous");
-    assert_eq!(move_object_owner(store.as_ref(), &co, "missing", "bob", "alice", "op", &crate::replay_floor::MarkSource::None), Ok(false));
+    assert_eq!(
+        move_object_owner(store.as_ref(), &co, "c", "anonymous", "alice", "op", &crate::replay_floor::MarkSource::None),
+        Ok(true),
+        "ownerless is anonymous"
+    );
+    assert_eq!(
+        move_object_owner(store.as_ref(), &co, "missing", "bob", "alice", "op", &crate::replay_floor::MarkSource::None),
+        Ok(false)
+    );
 }
 
 fn move_object_owner_reports_a_failed_write() {
@@ -125,7 +147,8 @@ fn move_object_owner_reports_a_failed_write() {
     let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
     put_obj(store.as_ref(), "a", Some("bob"));
     fault.fail_put_attrs("a");
-    assert!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op", &crate::replay_floor::MarkSource::None).is_err());
+    assert!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op", &crate::replay_floor::MarkSource::None)
+        .is_err());
     fault.heal();
     assert_eq!(owner(store.as_ref(), "a"), "bob");
 }
@@ -173,7 +196,13 @@ fn seeded() -> (Arc<dyn Store>, InProcessCoordinator) {
     for (r, o) in [("ws/a:z", "bob"), ("ws/a:b", "bob"), ("ws/a:c", "carol"), ("ws/ab:v", "bob")] {
         put_verb(store.as_ref(), r, o, false, false);
     }
-    for (p, o) in [("ws/a/y", Some("bob")), ("ws/a", Some("bob")), ("ws/a/s/k", Some("bob")), ("ws/a/x", Some("carol")), ("ws/ab", Some("bob"))] {
+    for (p, o) in [
+        ("ws/a/y", Some("bob")),
+        ("ws/a", Some("bob")),
+        ("ws/a/s/k", Some("bob")),
+        ("ws/a/x", Some("carol")),
+        ("ws/ab", Some("bob")),
+    ] {
         put_obj(store.as_ref(), p, o);
     }
     let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
@@ -183,7 +212,15 @@ fn seeded() -> (Arc<dyn Store>, InProcessCoordinator) {
 fn run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit() {
     let (store, co) = seeded();
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: Some("ws/{ws}/s/{n}"), updated_by: "restactd:reown", lock_anchors: false, mark: crate::replay_floor::MarkSource::None };
+    let env = Env {
+        store: store.as_ref(),
+        coordinator: &co,
+        verbs: &mover,
+        secrets_mount: Some("ws/{ws}/s/{n}"),
+        updated_by: "restactd:reown",
+        lock_anchors: false,
+        mark: crate::replay_floor::MarkSource::None,
+    };
     let r = req("bob", "alice", "ws/a", true, false);
     let mut prog = Progress::default();
     let mut seen: Vec<String> = vec![];
@@ -213,11 +250,23 @@ fn run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit() {
 fn a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover() {
     let (store, co) = seeded();
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: Some("ws/{ws}/s/{n}"), updated_by: "op", lock_anchors: false, mark: crate::replay_floor::MarkSource::None };
+    let env = Env {
+        store: store.as_ref(),
+        coordinator: &co,
+        verbs: &mover,
+        secrets_mount: Some("ws/{ws}/s/{n}"),
+        updated_by: "op",
+        lock_anchors: false,
+        mark: crate::replay_floor::MarkSource::None,
+    };
     let r = req("bob", "alice", "ws/a", true, true);
     let mut prog = Progress::default();
     let mut n = 0;
-    run(&env, &r, &mut prog, &mut |_| { n += 1; Ok(()) }).expect("run");
+    run(&env, &r, &mut prog, &mut |_| {
+        n += 1;
+        Ok(())
+    })
+    .expect("run");
     assert_eq!((n, prog.verbs.len(), prog.objects, prog.secret_slots), (4, 2, 2, 1));
     assert!(mover.calls.borrow().is_empty());
     assert_eq!(owner(store.as_ref(), "ws/a"), "bob");
@@ -237,7 +286,15 @@ fn a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so() {
     let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
     fault.fail_put_attrs("ws/a/2");
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: false, mark: crate::replay_floor::MarkSource::None };
+    let env = Env {
+        store: store.as_ref(),
+        coordinator: &co,
+        verbs: &mover,
+        secrets_mount: None,
+        updated_by: "op",
+        lock_anchors: false,
+        mark: crate::replay_floor::MarkSource::None,
+    };
     let r = req("bob", "alice", "ws/a", true, false);
     let mut prog = Progress::default();
     let err = run(&env, &r, &mut prog, &mut |_| Ok(())).expect_err("stops");
@@ -264,13 +321,25 @@ fn the_audit_message_escapes_every_field() {
 fn an_on_item_error_stops_the_run_after_the_committed_item() {
     let (store, co) = seeded();
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: false, mark: crate::replay_floor::MarkSource::None };
+    let env = Env {
+        store: store.as_ref(),
+        coordinator: &co,
+        verbs: &mover,
+        secrets_mount: None,
+        updated_by: "op",
+        lock_anchors: false,
+        mark: crate::replay_floor::MarkSource::None,
+    };
     let r = req("bob", "alice", "ws/a", true, false);
     let mut prog = Progress::default();
     let mut n = 0;
     let err = run(&env, &r, &mut prog, &mut |_| {
         n += 1;
-        if n == 2 { Err("the sink is full".to_string()) } else { Ok(()) }
+        if n == 2 {
+            Err("the sink is full".to_string())
+        } else {
+            Ok(())
+        }
     })
     .expect_err("stops");
     assert_eq!(err, "the sink is full");
@@ -282,7 +351,15 @@ fn an_on_item_error_on_the_first_object_stops_a_dry_run_and_a_real_move() {
     for dry in [true, false] {
         let (store, co) = seeded();
         let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-        let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: false, mark: crate::replay_floor::MarkSource::None };
+        let env = Env {
+            store: store.as_ref(),
+            coordinator: &co,
+            verbs: &mover,
+            secrets_mount: None,
+            updated_by: "op",
+            lock_anchors: false,
+            mark: crate::replay_floor::MarkSource::None,
+        };
         let r = req("bob", "alice", "ws/a", true, dry);
         let mut prog = Progress::default();
         let mut objects_offered = 0;
@@ -310,7 +387,10 @@ fn move_object_owner_moves_the_count_past_the_cap() {
     let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
     put_obj(store.as_ref(), "a", Some("bob"));
     put_obj(store.as_ref(), "b", Some("alice"));
-    assert_eq!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op", &crate::replay_floor::MarkSource::None), Ok(true));
+    assert_eq!(
+        move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op", &crate::replay_floor::MarkSource::None),
+        Ok(true)
+    );
     assert_eq!(store.owner_object_count("alice").expect("count"), 2);
     assert_eq!(store.owner_object_count("bob").expect("count"), 0);
 }
@@ -330,7 +410,15 @@ fn run_while_anchor_held(lock_anchors: bool, until_done: bool) -> (String, Strin
     put_verb(store.as_ref(), "ws/a:z", "bob", false, false);
     let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors, mark: crate::replay_floor::MarkSource::None };
+    let env = Env {
+        store: store.as_ref(),
+        coordinator: &co,
+        verbs: &mover,
+        secrets_mount: None,
+        updated_by: "op",
+        lock_anchors,
+        mark: crate::replay_floor::MarkSource::None,
+    };
     let (held_tx, held_rx) = channel::<()>();
     let (done_tx, done_rx) = channel::<()>();
     let (seen_tx, seen_rx) = channel::<(String, bool)>();
@@ -382,12 +470,31 @@ fn move_object_owner_stops_when_the_durable_log_cannot_be_read() {
     put_obj(store.as_ref(), "a", Some("bob"));
     let _log = crate::events::EventBus::with_store(store.clone());
     fault.fail_get_attrs("@events/log");
-    let r = move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op", &crate::replay_floor::MarkSource::Durable(store.as_ref()));
+    let r = move_object_owner(
+        store.as_ref(),
+        &co,
+        "a",
+        "bob",
+        "alice",
+        "op",
+        &crate::replay_floor::MarkSource::Durable(store.as_ref()),
+    );
     assert!(r.is_err(), "a faulting log must stop the move, got {r:?}");
     fault.heal();
     assert_eq!(owner(store.as_ref(), "a"), "bob");
     // Healed, the move records the log's epoch.
-    assert_eq!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op", &crate::replay_floor::MarkSource::Durable(store.as_ref())), Ok(true));
+    assert_eq!(
+        move_object_owner(
+            store.as_ref(),
+            &co,
+            "a",
+            "bob",
+            "alice",
+            "op",
+            &crate::replay_floor::MarkSource::Durable(store.as_ref())
+        ),
+        Ok(true)
+    );
     assert!(store.get_attrs("a").unwrap().contains_key("$replay-floor"));
 }
 

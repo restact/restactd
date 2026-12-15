@@ -29,7 +29,10 @@ fn bare_server(doc: Value) -> stub::Stub {
     serve(move |req: &Req| {
         if req.path() == "/.well-known/restact" {
             Reply::json(200, doc.clone())
-        } else if req.path().split('/').any(|seg| matches!(stub::percent_decode(seg).split(':').next(), Some(".") | Some("..")))
+        } else if req
+            .path()
+            .split('/')
+            .any(|seg| matches!(stub::percent_decode(seg).split(':').next(), Some(".") | Some("..")))
             || (req.path().starts_with("/v1/") && stub::percent_decode(req.path()).contains('\u{FFFD}'))
         {
             // A dot segment, or a path that is not UTF-8 once decoded, is a client error with a problem body.
@@ -87,7 +90,11 @@ fn disc_03_discovery_verbs_array_contract() {
         ("missing route fails", discovery_doc(json!([{"verb": {"name": "b", "kind": "function"}}])), "FAIL"),
         ("missing verb fails", discovery_doc(json!([{"route": "a:b"}])), "FAIL"),
         ("missing verb.name fails", discovery_doc(json!([{"route": "a:b", "verb": {"kind": "function"}}])), "FAIL"),
-        ("well-formed entry passes", discovery_doc(json!([{"route": "a:b", "verb": {"name": "b", "kind": "function"}}])), "PASS"),
+        (
+            "well-formed entry passes",
+            discovery_doc(json!([{"route": "a:b", "verb": {"name": "b", "kind": "function"}}])),
+            "PASS",
+        ),
     ];
     for (label, doc, want) in cases {
         let srv = bare_server(doc.clone());
@@ -102,7 +109,11 @@ fn disc_03_discovery_verbs_array_contract() {
 /// deployed SKIPs; none FAILs.
 fn assert_no_fail(rep: &stub::Report) {
     let failed: Vec<String> = rep.verdicts.iter().filter(|(_, (t, _))| t == "FAIL").map(|(id, _)| id.clone()).collect();
-    assert!(failed.is_empty(), "checks that cannot run without the fixtures must SKIP, not FAIL: {failed:?}\n{}", rep.dump());
+    assert!(
+        failed.is_empty(),
+        "checks that cannot run without the fixtures must SKIP, not FAIL: {failed:?}\n{}",
+        rep.dump()
+    );
 }
 
 #[test]
@@ -113,7 +124,11 @@ fn missing_and_unreadable_fixtures_skip_without_blocking_other_checks() {
     let rep = run_conformance(&srv.base, &[]);
     assert_ne!(rep.code, Some(2), "a missing fixture must not abort the run: {}", rep.dump());
     assert_eq!(rep.tag("CORE/METH-05"), "SKIP", "a check that needs the demo fixture reports SKIP: {}", rep.dump());
-    assert!(rep.detail("CORE/METH-05").contains("RESTACT_FIX_DEMO"), "the skip names the missing fixture variable: {}", rep.dump());
+    assert!(
+        rep.detail("CORE/METH-05").contains("RESTACT_FIX_DEMO"),
+        "the skip names the missing fixture variable: {}",
+        rep.dump()
+    );
     assert_eq!(rep.tag("CORE/DISC-01"), "PASS", "the rest of the suite still runs: {}", rep.dump());
     assert_no_fail(&rep);
     for id in ["CORE/ADDR-01", "CORE/ADDR-02", "CORE/ADDR-03", "CORE/ADDR-04", "CORE/ADDR-05", "CORE/ERR-01"] {
@@ -365,7 +380,9 @@ fn run_installed(base: &str, root: &std::path::Path, env: &[(&str, &str)]) -> st
     let exe = bin.join("restact-conformance");
     std::fs::copy(env!("CARGO_BIN_EXE_restact-conformance"), &exe).unwrap();
     let mut cmd = std::process::Command::new(&exe);
-    for k in ["RESTACT_FIX_DEMO", "RESTACT_FIX_WC", "RESTACT_FIX_NET", "RESTACT_FIX_COUNTER", "RESTACT_CONFORMANCE_NO_SETUP"] {
+    for k in
+        ["RESTACT_FIX_DEMO", "RESTACT_FIX_WC", "RESTACT_FIX_NET", "RESTACT_FIX_COUNTER", "RESTACT_CONFORMANCE_NO_SETUP"]
+    {
         cmd.env_remove(k);
     }
     cmd.env("RESTACT_BASE_URL", base).current_dir(root);
@@ -454,7 +471,17 @@ fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset()
     let exe = bin.join("restact-conformance");
     std::fs::copy(env!("CARGO_BIN_EXE_restact-conformance"), &exe).unwrap();
     let mut cmd = std::process::Command::new(&exe);
-    for k in ["RESTACT_FIX_OBJPROBE", "RESTACT_FIX_OBJPROBE_EVENT", "RESTACT_FIX_BYTES", "RESTACT_FIX_HTTP", "RESTACT_FIX_DEMO", "RESTACT_FIX_WC", "RESTACT_FIX_NET", "RESTACT_FIX_COUNTER", "RESTACT_CONFORMANCE_NO_SETUP"] {
+    for k in [
+        "RESTACT_FIX_OBJPROBE",
+        "RESTACT_FIX_OBJPROBE_EVENT",
+        "RESTACT_FIX_BYTES",
+        "RESTACT_FIX_HTTP",
+        "RESTACT_FIX_DEMO",
+        "RESTACT_FIX_WC",
+        "RESTACT_FIX_NET",
+        "RESTACT_FIX_COUNTER",
+        "RESTACT_CONFORMANCE_NO_SETUP",
+    ] {
         cmd.env_remove(k);
     }
     cmd.env("RESTACT_BASE_URL", &srv.base)
@@ -472,13 +499,33 @@ fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset()
         out = cmd.output();
     }
     let rep = stub::report_from(out.unwrap());
-    assert!(rep.verdicts.keys().any(|id| id.starts_with("OPT/WSCOPE-")), "the intercept did not fire: no write-scope cell ran\n{}", rep.dump());
-    let body_of = |verb: &str| deploys.lock().unwrap().iter().find(|(v, _)| v == verb).map(|(_, b)| String::from_utf8_lossy(b).into_owned());
-    assert_eq!(body_of("wsrow:act").as_deref(), Some("\0asm-obj_probe_wscope_sdk.wasm"), "the rows cell must deploy the base probe\n{}", rep.dump());
-    assert_eq!(body_of("wspub:act").as_deref(), Some("\0asm-obj_probe_sdk.wasm"), "the publish cell must deploy the event probe\n{}", rep.dump());
+    assert!(
+        rep.verdicts.keys().any(|id| id.starts_with("OPT/WSCOPE-")),
+        "the intercept did not fire: no write-scope cell ran\n{}",
+        rep.dump()
+    );
+    let body_of = |verb: &str| {
+        deploys.lock().unwrap().iter().find(|(v, _)| v == verb).map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+    };
+    assert_eq!(
+        body_of("wsrow:act").as_deref(),
+        Some("\0asm-obj_probe_wscope_sdk.wasm"),
+        "the rows cell must deploy the base probe\n{}",
+        rep.dump()
+    );
+    assert_eq!(
+        body_of("wspub:act").as_deref(),
+        Some("\0asm-obj_probe_sdk.wasm"),
+        "the publish cell must deploy the event probe\n{}",
+        rep.dump()
+    );
     for var in ["RESTACT_FIX_OBJPROBE_EVENT", "RESTACT_FIX_OBJPROBE", "RESTACT_FIX_BYTES"] {
         let needle = format!("fixture path env {var} is not set");
-        assert!(!rep.stderr.contains(&needle) && !rep.stdout.contains(&needle), "{var} was not found beside the binary\n{}", rep.dump());
+        assert!(
+            !rep.stderr.contains(&needle) && !rep.stdout.contains(&needle),
+            "{var} was not found beside the binary\n{}",
+            rep.dump()
+        );
     }
 }
 
@@ -516,7 +563,10 @@ fn slow_addr_server() -> stub::Stub {
 }
 
 fn verdict_lines(rep: &stub::Report) -> Vec<&str> {
-    rep.stdout.lines().filter(|l| ["  PASS ", "  FAIL ", "  SKIP ", "  WARN "].iter().any(|p| l.starts_with(p))).collect()
+    rep.stdout
+        .lines()
+        .filter(|l| ["  PASS ", "  FAIL ", "  SKIP ", "  WARN "].iter().any(|p| l.starts_with(p)))
+        .collect()
 }
 
 fn summary_line(rep: &stub::Report) -> &str {
@@ -555,7 +605,10 @@ fn timing_default_format_opt_in_elapsed_footer_and_summary_invariance() {
     let skip = pl.iter().find(|l| l.starts_with("  SKIP AUTHZ/CASCADE-FAILCLOSED")).copied().unwrap_or("MISSING");
     assert_eq!(
         skip,
-        format!("  SKIP {:<13} {:<22} (no auth tokens (set RESTACT_TOKEN_ALICE/BOB))", "AUTHZ/CASCADE-FAILCLOSED", "objects §Object Binding"),
+        format!(
+            "  SKIP {:<13} {:<22} (no auth tokens (set RESTACT_TOKEN_ALICE/BOB))",
+            "AUTHZ/CASCADE-FAILCLOSED", "objects §Object Binding"
+        ),
         "{}",
         plain.dump()
     );
@@ -565,9 +618,15 @@ fn timing_default_format_opt_in_elapsed_footer_and_summary_invariance() {
     let words: Vec<&str> = sum.split(", ").collect();
     let ok = words.len() == 4
         && words.iter().zip(shape).all(|(w, name)| {
-            w.strip_suffix(name).and_then(|n| n.strip_suffix(' ')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            w.strip_suffix(name)
+                .and_then(|n| n.strip_suffix(' '))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         });
-    assert!(ok, "summary must match `^\\d+ passed, \\d+ failed, \\d+ warned, \\d+ skipped$`: {sum:?}\n{}", plain.dump());
+    assert!(
+        ok,
+        "summary must match `^\\d+ passed, \\d+ failed, \\d+ warned, \\d+ skipped$`: {sum:?}\n{}",
+        plain.dump()
+    );
 
     // Opt-in appends elapsed to every check line.
     let tl = verdict_lines(&timed);
@@ -584,7 +643,10 @@ fn timing_default_format_opt_in_elapsed_footer_and_summary_invariance() {
     // Slowest-10 footer follows summary line, sorted slowest first with CORE/ADDR-01 at the top.
     let lines: Vec<&str> = timed.stdout.lines().collect();
     let sum_pos = lines.iter().position(|l| l.contains(" passed, ") && l.ends_with(" skipped")).expect("summary line");
-    let hdr = lines.iter().position(|l| *l == "slowest 10 checks:").unwrap_or_else(|| panic!("no `slowest 10 checks:` footer\n{}", timed.dump()));
+    let hdr = lines
+        .iter()
+        .position(|l| *l == "slowest 10 checks:")
+        .unwrap_or_else(|| panic!("no `slowest 10 checks:` footer\n{}", timed.dump()));
     assert!(hdr > sum_pos, "the footer follows the summary line");
     let rows: Vec<(u64, &str)> = lines[hdr + 1..]
         .iter()
@@ -625,7 +687,9 @@ fn profile_core_default_labels_missing_token_and_unknown_profile() {
         assert!(default.verdicts.contains_key(id), "the default run must list {id}: {}", default.dump());
     }
     assert_eq!(default.tag("OPT/EVENT-PUBLISH"), "SKIP", "{}", default.dump());
-    let line = |id: &str| default.stdout.lines().find(|l| l.split_whitespace().nth(1) == Some(id)).map(str::to_string).unwrap_or_default();
+    let line = |id: &str| {
+        default.stdout.lines().find(|l| l.split_whitespace().nth(1) == Some(id)).map(str::to_string).unwrap_or_default()
+    };
     assert!(line("CORE/DISC-03").contains(" core §Discovery"), "{}", default.dump());
     assert!(line("OPT/OBJLIST-01").contains(" objects §Object collection listing"), "{}", default.dump());
     assert!(line("OPT/EVENT-PUBLISH").contains(" events §"), "{}", default.dump());
@@ -642,7 +706,9 @@ fn profile_core_default_labels_missing_token_and_unknown_profile() {
     for id in ["OPT/EVENT-PUBLISH", "OPT/OBJLIST-01"] {
         assert!(!core.verdicts.contains_key(id), "{id} must not be listed under --profile core: {}", core.dump());
     }
-    for l in core.stdout.lines().filter(|l| matches!(l.split_whitespace().next(), Some("PASS" | "FAIL" | "SKIP" | "WARN"))) {
+    for l in
+        core.stdout.lines().filter(|l| matches!(l.split_whitespace().next(), Some("PASS" | "FAIL" | "SKIP" | "WARN")))
+    {
         // Every printed label names the core as the defining document.
         assert!(l.contains(" core §"), "a result line outside the core: {l}");
     }
@@ -684,10 +750,14 @@ fn a_prefixed_base_is_requested_under_the_prefix_once_by_the_async_and_openapi_c
                     "verbs": []
                 }),
             ),
-            ("POST", "/restact/v1/conf:run") => Reply::located(202, "/restact/operations/1", json!({"name": "operations/1", "done": false})),
+            ("POST", "/restact/v1/conf:run") => {
+                Reply::located(202, "/restact/operations/1", json!({"name": "operations/1", "done": false}))
+            }
             ("GET", "/restact/operations/1") => Reply::json(200, json!({"done": true, "output": "polled"})),
             ("DELETE", "/restact/operations/1") => Reply::json(200, json!({})),
-            ("GET", "/restact/openapi.json") => Reply::json(200, json!({"openapi": "3.1.0", "info": {"x-restact": {}}, "paths": {}})),
+            ("GET", "/restact/openapi.json") => {
+                Reply::json(200, json!({"openapi": "3.1.0", "info": {"x-restact": {}}, "paths": {}}))
+            }
             _ => Reply::json(404, json!({"title": "not found"})),
         }
     });
@@ -705,7 +775,10 @@ fn a_prefixed_base_is_requested_under_the_prefix_once_by_the_async_and_openapi_c
     }
     for t in seen.iter() {
         let target = t.split_once(' ').unwrap().1;
-        assert!(target.starts_with("/restact/") && !target.starts_with("/restact/restact"), "request left or doubled the prefix: {t}");
+        assert!(
+            target.starts_with("/restact/") && !target.starts_with("/restact/restact"),
+            "request left or doubled the prefix: {t}"
+        );
     }
 }
 
@@ -733,7 +806,8 @@ fn output_formatting_no_colour_on_pipe_and_json_matches_text() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut seen = std::collections::HashMap::new();
     for line in stdout.lines() {
-        let v: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("not a JSON line ({e}): {line:?}\n{stdout}"));
+        let v: Value =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("not a JSON line ({e}): {line:?}\n{stdout}"));
         let id = v["id"].as_str().unwrap_or_else(|| panic!("no string id: {line}")).to_string();
         let result = v["result"].as_str().unwrap_or_else(|| panic!("no string result: {line}")).to_string();
         assert!(["PASS", "FAIL", "WARN", "SKIP"].contains(&result.as_str()), "{line}");
@@ -773,8 +847,12 @@ fn script_compose_server(composition: bool) -> stub::Stub {
     serve(move |req: &Req| match req.path() {
         "/.well-known/restact" => Reply::json(200, doc.clone()),
         "/v1/modules" => Reply::json(201, json!({})),
-        "/v1/jsx-nc:go" | "/v1/pyx-nc:go" if composition => Reply::json(403, json!({"title": "forbidden", "restact_code": "not-declared"})),
-        "/v1/jsx-nc:go" | "/v1/pyx-nc:go" => Reply::json(501, json!({"title": "unsupported", "restact_code": "unsupported-feature"})),
+        "/v1/jsx-nc:go" | "/v1/pyx-nc:go" if composition => {
+            Reply::json(403, json!({"title": "forbidden", "restact_code": "not-declared"}))
+        }
+        "/v1/jsx-nc:go" | "/v1/pyx-nc:go" => {
+            Reply::json(501, json!({"title": "unsupported", "restact_code": "unsupported-feature"}))
+        }
         _ => Reply::json(404, json!({"title": "not found"})),
     })
 }
@@ -847,7 +925,9 @@ fn chain_server(composition: bool, seen: Seen) -> stub::Stub {
         match (req.method.as_str(), req.path()) {
             (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
             ("POST", "/v1/modules") => Reply::json(201, json!({})),
-            ("POST", "/v1/jschain:outer" | "/v1/pychain:outer") if req.header("authorization") == Some("Bearer bob-tok") => {
+            ("POST", "/v1/jschain:outer" | "/v1/pychain:outer")
+                if req.header("authorization") == Some("Bearer bob-tok") =>
+            {
                 Reply::json(403, json!({"title": "forbidden", "restact_code": "forbidden"}))
             }
             ("POST", "/v1/jschain:outer" | "/v1/pychain:outer") => Reply::json(200, json!("inner")),
@@ -952,7 +1032,8 @@ fn identity_server(real: bool, composition: bool, langs: &[&str], seen: Seen) ->
                     return Reply::json(501, json!({"title": "unsupported", "restact_code": "unsupported-feature"}));
                 }
                 let subject = caller.map(|c| read(&owner, c.0));
-                let actor = caller.and_then(|c| c.1).map(|a| if real { a.to_string() } else { "delegated".to_string() });
+                let actor =
+                    caller.and_then(|c| c.1).map(|a| if real { a.to_string() } else { "delegated".to_string() });
                 let probe = json!({"s": subject, "a": actor});
                 match verb {
                     "hop" => {
@@ -963,7 +1044,9 @@ fn identity_server(real: bool, composition: bool, langs: &[&str], seen: Seen) ->
                     "run" if obj.ends_with('h') => Reply::json(200, json!({"o": probe, "i": probe.to_string()})),
                     "run" => Reply::json(200, probe),
                     "s" => Reply::json(200, json!(subject.unwrap_or_else(|| "anon".to_string()))),
-                    _ => Reply::json(200, json!({"s": subject, "k": if real { "real" } else { "pairwise" }, "c": null})),
+                    _ => {
+                        Reply::json(200, json!({"s": subject, "k": if real { "real" } else { "pairwise" }, "c": null}))
+                    }
                 }
             }
             _ => Reply::json(404, json!({"title": "not found"})),
@@ -993,7 +1076,10 @@ const LEGS: [Leg; 4] = [
 
 /// An invocation, not a deploy: a deploy's `verb=` query names the same route.
 fn posted(seen: &Seen, needle: &str) -> bool {
-    seen.lock().unwrap().iter().any(|l| l.starts_with("POST /v1/") && !l.starts_with("POST /v1/modules") && l.contains(needle))
+    seen.lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.starts_with("POST /v1/") && !l.starts_with("POST /v1/modules") && l.contains(needle))
 }
 
 #[test]
@@ -1039,7 +1125,10 @@ fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub
         ("POST", "/v1/modules") => {
             deploys.lock().unwrap().push(req.target.clone());
             if !runs_as_owner && req.target.contains("runs_as") {
-                Reply::json(400, json!({"title": "bad request", "restact_code": "invalid-input", "detail": "unrecognized parameter runs_as"}))
+                Reply::json(
+                    400,
+                    json!({"title": "bad request", "restact_code": "invalid-input", "detail": "unrecognized parameter runs_as"}),
+                )
             } else {
                 Reply::json(201, json!({}))
             }
@@ -1049,7 +1138,9 @@ fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub
             403,
             json!({"title": "forbidden", "restact_code": "signature-invalid", "detail": "this route accepts only signed deliveries: missing-header"}),
         ),
-        (_, p) if p.ends_with(":recv") => Reply::json(405, json!({"title": "method not allowed"})).with_header("allow", "POST"),
+        (_, p) if p.ends_with(":recv") => {
+            Reply::json(405, json!({"title": "method not allowed"})).with_header("allow", "POST")
+        }
         _ => Reply::json(404, json!({"title": "not found"})),
     })
 }
@@ -1125,7 +1216,10 @@ fn webhook_stub(mode: WhMode) -> (stub::Stub, WhLog) {
     let mut doc = discovery_doc(json!([]));
     doc["service"]["features"] = json!(["verb-http-handler", "webhook-verification", "runs-as-owner"]);
     let refuse = |why: &str| {
-        Reply::json(403, json!({"title": "forbidden", "restact_code": "signature-invalid", "detail": format!("this route accepts only signed deliveries: {why}")}))
+        Reply::json(
+            403,
+            json!({"title": "forbidden", "restact_code": "signature-invalid", "detail": format!("this route accepts only signed deliveries: {why}")}),
+        )
     };
     let srv = serve(move |req: &Req| {
         log2.lock().unwrap().push((req.method.clone(), req.target.clone(), req.body.clone()));
@@ -1144,7 +1238,9 @@ fn webhook_stub(mode: WhMode) -> (stub::Stub, WhLog) {
                 secrets.lock().unwrap().insert(p.to_string(), v["value"].as_str().unwrap_or("").to_string());
                 Reply::json(201, json!({}))
             }
-            (_, p) if deleted && p.ends_with("/code") && mode == WhMode::VerbDeleteFails => Reply::json(500, json!({"title": "boom"})),
+            (_, p) if deleted && p.ends_with("/code") && mode == WhMode::VerbDeleteFails => {
+                Reply::json(500, json!({"title": "boom"}))
+            }
             (_, p) if deleted && (p.ends_with("/code") || p.starts_with("/v1/confsecrets/")) => Reply::empty(204),
             ("POST", p) if p.ends_with(":recv") && mode == WhMode::Verify && p.contains("confwh-github") => {
                 let Some(sig) = req.header("x-hub-signature-256") else { return refuse("missing-header") };
@@ -1161,10 +1257,16 @@ fn webhook_stub(mode: WhMode) -> (stub::Stub, WhLog) {
                 }
                 seen.push(sig.to_string());
                 let ops: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-                Reply { content_type: "text/plain", body: ops[0]["value"].as_str().unwrap_or("").to_string(), ..Reply::empty(200) }
+                Reply {
+                    content_type: "text/plain",
+                    body: ops[0]["value"].as_str().unwrap_or("").to_string(),
+                    ..Reply::empty(200)
+                }
             }
             ("POST", p) if p.ends_with(":recv") => refuse("missing-header"),
-            (_, p) if p.ends_with(":recv") => Reply::json(405, json!({"title": "method not allowed"})).with_header("allow", "POST"),
+            (_, p) if p.ends_with(":recv") => {
+                Reply::json(405, json!({"title": "method not allowed"})).with_header("allow", "POST")
+            }
             _ => Reply::json(404, json!({"title": "not found"})),
         }
     });
@@ -1255,7 +1357,11 @@ fn webhook_keys_and_standard_message_ids_are_random_and_unleaked() {
         let std_key = wh_keys(&entries).into_iter().find(|(n, _)| n == "confwh-standardwebhooks").unwrap().1;
         let std_raw = secret_key_bytes(&std_key);
         assert_eq!(std_raw.len(), 32, "the standard-webhooks key is not 32 bytes: {std_key}");
-        let run_ids: Vec<String> = entries.iter().filter(|(m, ..)| m == "HDR").map(|(_, _, b)| String::from_utf8_lossy(b).into_owned()).collect();
+        let run_ids: Vec<String> = entries
+            .iter()
+            .filter(|(m, ..)| m == "HDR")
+            .map(|(_, _, b)| String::from_utf8_lossy(b).into_owned())
+            .collect();
         assert!(!run_ids.is_empty(), "no delivery carried a webhook-id");
         for id in &run_ids {
             for needle in [hex_of(&std_raw), hex_of(&std_raw[..8]), std_key.trim_start_matches("whsec_").to_string()] {
@@ -1292,7 +1398,13 @@ fn webhook_keys_and_standard_message_ids_are_random_and_unleaked() {
             let name = t.trim_start_matches("/v1/").split(':').next().unwrap().to_string();
             let key = &keys.iter().find(|(n, _)| *n == name).unwrap().1;
             let raw = secret_key_bytes(key);
-            for needle in [key.clone(), key.trim_start_matches("whsec_").to_string(), hex_of(&raw), hex_of(&raw[..8]), hex_of(&raw[..4])] {
+            for needle in [
+                key.clone(),
+                key.trim_start_matches("whsec_").to_string(),
+                hex_of(&raw),
+                hex_of(&raw[..8]),
+                hex_of(&raw[..4]),
+            ] {
                 if !needle.is_empty() {
                     assert!(!text.contains(&needle), "{name}: a delivery body carries key material: {text}");
                 }
@@ -1306,7 +1418,10 @@ fn webhook_keys_and_standard_message_ids_are_random_and_unleaked() {
                 for num in [nanos.parse::<u128>().unwrap(), pid.parse::<u128>().unwrap()] {
                     for needle in [num.to_string(), format!("{num:x}")].into_iter().filter(|n| n.len() >= 7) {
                         for hay in [key.as_str(), hex_of(&raw).as_str()] {
-                            assert!(!hay.contains(&needle), "{name}: the key carries the marker's pid or timestamp {needle}: {hay}");
+                            assert!(
+                                !hay.contains(&needle),
+                                "{name}: the key carries the marker's pid or timestamp {needle}: {hay}"
+                            );
                         }
                     }
                 }
@@ -1353,7 +1468,8 @@ fn webhook_teardown_on_fail_pass_and_refused_deploy() {
         let entries = wh_entries(&log);
         for (id, name) in WH_CHECKS {
             assert_ne!(r.tag(id), "PASS", "{id}: {}", r.dump());
-            let put = wh_pos(&entries, "PUT", &format!("/v1/confsecrets/{name}")).unwrap_or_else(|| panic!("{id}: no secret write"));
+            let put = wh_pos(&entries, "PUT", &format!("/v1/confsecrets/{name}"))
+                .unwrap_or_else(|| panic!("{id}: no secret write"));
             assert!(
                 wh_pos(&entries, "DELETE", &format!("/v1/confsecrets/{name}")).is_some_and(|i| i > put),
                 "{id}: the secret {name} written before the refused deploy was left in the mount"
@@ -1372,7 +1488,10 @@ fn webhook_teardown_failure_fails_passing_check_without_masking_failing_check() 
         assert!(secret > verb, "the secret delete must follow the failed verb delete");
         assert_eq!(r.tag("OPT/WEBHOOK-METHOD"), "FAIL", "a leftover public receiver must not pass: {}", r.dump());
         let d = r.detail("OPT/WEBHOOK-METHOD").to_ascii_lowercase();
-        assert!(d.contains("teardown") || d.contains("delet") || d.contains("clean"), "the failure does not name the teardown: {d}");
+        assert!(
+            d.contains("teardown") || d.contains("delet") || d.contains("clean"),
+            "the failure does not name the teardown: {d}"
+        );
     }
 
     // Failing check keeps its own failure reason.
@@ -1382,7 +1501,11 @@ fn webhook_teardown_failure_fails_passing_check_without_masking_failing_check() 
         let (verb, secret) = assert_torn_down(&wh_entries(&log), "confwh-github", "OPT/WEBHOOK-GITHUB");
         assert!(secret > verb, "the secret delete must follow the failed verb delete");
         assert_eq!(r.tag("OPT/WEBHOOK-GITHUB"), "FAIL", "{}", r.dump());
-        assert!(r.detail("OPT/WEBHOOK-GITHUB").contains("a signature made with another key"), "the check's own verdict was masked: {}", r.dump());
+        assert!(
+            r.detail("OPT/WEBHOOK-GITHUB").contains("a signature made with another key"),
+            "the check's own verdict was masked: {}",
+            r.dump()
+        );
     }
 }
 
@@ -1400,7 +1523,11 @@ struct PatchState {
 /// `bare-path-accessor-dispatch` token and `accessor_verbs` the `active-properties` token. `accessor_status` is the status of the `:update` accessor deploy (a refusal
 /// is 400 invalid-input as restact-js answers, other deploys always land). The stub reads the scope from the order of
 /// the PATCHes on `wspatch/o1`: the first is outside the scope (403, object untouched), the next is inside it.
-fn patch_server(dispatches_accessors: bool, accessor_verbs: bool, accessor_status: u16) -> (stub::Stub, Arc<Mutex<PatchState>>) {
+fn patch_server(
+    dispatches_accessors: bool,
+    accessor_verbs: bool,
+    accessor_status: u16,
+) -> (stub::Stub, Arc<Mutex<PatchState>>) {
     let state = Arc::new(Mutex::new(PatchState::default()));
     let s = state.clone();
     let mut doc = discovery_doc(json!([]));
@@ -1475,7 +1602,16 @@ fn wscope_patch_accessor_deploy_matrix() {
     let env = patch_cell_env(dir.path());
     #[allow(clippy::type_complexity, reason = "a table row; a named struct would only repeat the column list")]
     let cases: &[(&str, bool, bool, u16, &str, Option<&str>, usize, Option<usize>)] = &[
-        ("missing bare-path-accessor-dispatch", false, true, 400, "SKIP", Some("bare-path-accessor-dispatch"), 0, Some(0)),
+        (
+            "missing bare-path-accessor-dispatch",
+            false,
+            true,
+            400,
+            "SKIP",
+            Some("bare-path-accessor-dispatch"),
+            0,
+            Some(0),
+        ),
         ("missing active-properties", true, false, 200, "SKIP", Some("active-properties"), 0, Some(0)),
         ("refused accessor deploy fails", true, true, 400, "FAIL", None, 1, None),
         ("accepted accessor deploy passes", true, true, 200, "PASS", None, 1, Some(3)),
@@ -1526,13 +1662,34 @@ fn wscope_run(srv: &stub::Stub, only: &str) -> stub::Report {
 fn wscope_set_bytes_and_shared_feature_gating_matrix() {
     #[allow(clippy::type_complexity, reason = "a table row; a named struct would only repeat the column list")]
     let skip_cases: &[(&str, &[&str], u16, &str, &[&str], &str)] = &[
-        ("set-bytes without object-binary-write", &[], 404, "OPT/WSCOPE-SETBYTES", &["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"], "object-binary-write"),
+        (
+            "set-bytes without object-binary-write",
+            &[],
+            404,
+            "OPT/WSCOPE-SETBYTES",
+            &["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"],
+            "object-binary-write",
+        ),
         // The fixture also reads bytes, so the set-bytes cells skip without `object-binary` too.
-        ("set-bytes without object-binary", &["object-binary-write"], 404, "OPT/WSCOPE-SETBYTES", &["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"], "object-binary"),
+        (
+            "set-bytes without object-binary",
+            &["object-binary-write"],
+            404,
+            "OPT/WSCOPE-SETBYTES",
+            &["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"],
+            "object-binary",
+        ),
         ("shared without data-properties", &[], 404, "OPT/WSCOPE-SHARED", &["OPT/WSCOPE-SHARED"], "data-properties"),
         // As `OPT/DATAPLANE-04` does: a server that declares data properties in its own configuration need not
         // expose `props`, so the cell that declares through it does not apply.
-        ("shared without exposed props", &["data-properties"], 404, "OPT/WSCOPE-SHARED", &["OPT/WSCOPE-SHARED"], "props"),
+        (
+            "shared without exposed props",
+            &["data-properties"],
+            404,
+            "OPT/WSCOPE-SHARED",
+            &["OPT/WSCOPE-SHARED"],
+            "props",
+        ),
     ];
     for &(label, extra, props, only, ids, needle) in skip_cases {
         let srv = wscope_server(extra, props);

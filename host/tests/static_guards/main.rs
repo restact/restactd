@@ -12,7 +12,6 @@ pub(crate) mod private_tempdir;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 
-
 mod adr0108_d7_readers_sites;
 mod adr0119_compile_cache_static;
 mod blocking_task_detail_1820;

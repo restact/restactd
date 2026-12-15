@@ -12,9 +12,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::store::AttrsExt;
 use crate::tests::BlobUnbounded;
 use std::path::PathBuf;
-use crate::store::AttrsExt;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
@@ -92,12 +92,7 @@ pub(crate) fn mk_state(
     jwt: Option<Vec<u8>>,
     trusted_headers: crate::auth::TrustedHeaders,
 ) -> Arc<AppState> {
-    mk_state_bound(
-        exec,
-        jwt,
-        trusted_headers,
-        crate::policy::ObjectBinding::Implicit,
-    )
+    mk_state_bound(exec, jwt, trusted_headers, crate::policy::ObjectBinding::Implicit)
 }
 
 /// Like `mk_state`, but with an explicit object-binding mode (ADR-0030) so HTTP
@@ -182,7 +177,9 @@ pub(crate) fn mk_state_bound(
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
-        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(
+            crate::response_budget::DEFAULT_BYTES,
+        ))),
         ready_ping: Default::default(),
     })
 }
@@ -204,10 +201,7 @@ pub(crate) fn with_secrets(
 /// The same state with mediated egress configured (ADR-0094 tests). Call BEFORE
 /// any router/request holds a second `Arc` reference — the `with_mcp_enabled`
 /// idiom directly above.
-pub(crate) fn with_egress(
-    state: Arc<AppState>,
-    cfg: std::sync::Arc<crate::egress::EgressConfig>,
-) -> Arc<AppState> {
+pub(crate) fn with_egress(state: Arc<AppState>, cfg: std::sync::Arc<crate::egress::EgressConfig>) -> Arc<AppState> {
     let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
     st.egress = Some(cfg);
     Arc::new(st)
@@ -221,10 +215,7 @@ pub(crate) fn with_egress(
 /// — the `with_secrets`/`with_egress` idiom above. `pub(crate)` so
 /// `registrations`'s own unit tests can use it (mirrors `mk_state`'s own
 /// visibility rationale).
-pub(crate) fn with_regs(
-    state: Arc<AppState>,
-    regs: Arc<crate::registrations::RegState>,
-) -> Arc<AppState> {
+pub(crate) fn with_regs(state: Arc<AppState>, regs: Arc<crate::registrations::RegState>) -> Arc<AppState> {
     let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
     st.regs = regs;
     Arc::new(st)
@@ -274,8 +265,8 @@ pub(crate) fn with_mcp_enabled(state: Arc<AppState>) -> Arc<AppState> {
 /// router/request holds a second `Arc` reference. `&["*"]` turns the Host guard off.
 pub(crate) fn with_allowed_hosts(state: Arc<AppState>, hosts: &[&str]) -> Arc<AppState> {
     let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
-    st.host_allowlist = crate::origin_guard::HostAllowlist::parse(Some(&hosts.join(",")))
-        .expect("valid test allowlist");
+    st.host_allowlist =
+        crate::origin_guard::HostAllowlist::parse(Some(&hosts.join(","))).expect("valid test allowlist");
     Arc::new(st)
 }
 
@@ -307,11 +298,7 @@ pub(crate) fn with_reown_policy(state: Arc<AppState>, tokens: &[&str]) -> Arc<Ap
 
 /// The same state with the admin-checkpoint policy + a fresh snapshot dir
 /// configured (ADR-0048 tests). Call BEFORE the state is shared.
-fn with_checkpoint_policy(
-    state: Arc<AppState>,
-    tokens: &[&str],
-    dir: &std::path::Path,
-) -> Arc<AppState> {
+fn with_checkpoint_policy(state: Arc<AppState>, tokens: &[&str], dir: &std::path::Path) -> Arc<AppState> {
     let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
     let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
     st.checkpoint_policy = Some(crate::policy::parse_subjects(&toks));
@@ -337,41 +324,26 @@ async fn send(state: &Arc<AppState>, req: Request<Body>) -> (StatusCode, HeaderM
     let resp: Response<Body> = router(state).oneshot(req).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, headers, bytes.to_vec())
 }
 
 /// GET, body returned as a String.
 async fn get(state: &Arc<AppState>, uri: &str) -> (StatusCode, String) {
-    let req = Request::builder()
-        .method("GET")
-        .uri(uri)
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap();
     let (s, _, b) = send(state, req).await;
     (s, String::from_utf8_lossy(&b).to_string())
 }
 
 /// POST with a raw body.
 async fn post(state: &Arc<AppState>, uri: &str, body: &[u8]) -> (StatusCode, String) {
-    let req = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .body(Body::from(body.to_vec()))
-        .unwrap();
+    let req = Request::builder().method("POST").uri(uri).body(Body::from(body.to_vec())).unwrap();
     let (s, _, b) = send(state, req).await;
     (s, String::from_utf8_lossy(&b).to_string())
 }
 
 /// POST with an `Authorization: Bearer <token>` header; body returned as String.
-async fn post_as(
-    state: &Arc<AppState>,
-    uri: &str,
-    token: &str,
-    body: &[u8],
-) -> (StatusCode, String) {
+async fn post_as(state: &Arc<AppState>, uri: &str, token: &str, body: &[u8]) -> (StatusCode, String) {
     let req = Request::builder()
         .method("POST")
         .uri(uri)
@@ -397,12 +369,7 @@ async fn get_as(state: &Arc<AppState>, uri: &str, token: &str) -> (StatusCode, S
 /// PUT a JSON object body with a bearer token (data-plane write as a principal).
 /// As [`put_json_as`], but returning the response BODY too — for the refusals
 /// whose problem document names a `restact_code` and a rule (ADR-0094).
-async fn put_json_body(
-    state: &Arc<AppState>,
-    uri: &str,
-    token: &str,
-    body: &[u8],
-) -> (StatusCode, String) {
+async fn put_json_body(state: &Arc<AppState>, uri: &str, token: &str, body: &[u8]) -> (StatusCode, String) {
     let req = Request::builder()
         .method("PUT")
         .uri(uri)
@@ -427,15 +394,8 @@ async fn put_json_as(state: &Arc<AppState>, uri: &str, token: &str, body: &[u8])
 
 /// Upload a module (component or source) under `query` (the part after
 /// `/v1/modules?`), with an optional Content-Type. Returns (status, body).
-async fn upload(
-    state: &Arc<AppState>,
-    query: &str,
-    content_type: Option<&str>,
-    body: &[u8],
-) -> (StatusCode, String) {
-    let mut rb = Request::builder()
-        .method("POST")
-        .uri(format!("/v1/modules?{query}"));
+async fn upload(state: &Arc<AppState>, query: &str, content_type: Option<&str>, body: &[u8]) -> (StatusCode, String) {
+    let mut rb = Request::builder().method("POST").uri(format!("/v1/modules?{query}"));
     if let Some(ct) = content_type {
         rb = rb.header(header::CONTENT_TYPE, ct);
     }
@@ -480,21 +440,12 @@ async fn upload_src_as(
 
 /// DELETE a bare object path (the data plane); returns the status.
 async fn delete(state: &Arc<AppState>, uri: &str) -> StatusCode {
-    let req = Request::builder()
-        .method("DELETE")
-        .uri(uri)
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().method("DELETE").uri(uri).body(Body::empty()).unwrap();
     send(state, req).await.0
 }
 
 /// Upload a wasm component under `query` as a bearer principal. Returns (status, body).
-async fn upload_as(
-    state: &Arc<AppState>,
-    query: &str,
-    token: &str,
-    body: &[u8],
-) -> (StatusCode, String) {
+async fn upload_as(state: &Arc<AppState>, query: &str, token: &str, body: &[u8]) -> (StatusCode, String) {
     let req = Request::builder()
         .method("POST")
         .uri(format!("/v1/modules?{query}"))
@@ -633,7 +584,9 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
-        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(
+            crate::response_budget::DEFAULT_BYTES,
+        ))),
         ready_ping: Default::default(),
     })
 }
@@ -647,9 +600,7 @@ fn fresh_state_no_events() -> Arc<AppState> {
     let mut st = mk_state(Arc::new(exec), None, Default::default());
     // `mk_state` just built this Arc, so it is the sole owner — flip the captured
     // flag in place before the state is shared with the router.
-    Arc::get_mut(&mut st)
-        .expect("sole owner of fresh AppState")
-        .events_enabled = false;
+    Arc::get_mut(&mut st).expect("sole owner of fresh AppState").events_enabled = false;
     st
 }
 
@@ -672,11 +623,7 @@ fn vs_out() -> serde_json::Value {
 /// Query suffix declaring both schemas, every byte percent-encoded (so `+`, `&`
 /// and multi-byte text survive the query string).
 fn vs_query(route: &str) -> String {
-    format!(
-        "verb={route}&input_schema={}&output_schema={}",
-        pct_encode_bytes(VS_IN),
-        pct_encode_bytes(VS_OUT)
-    )
+    format!("verb={route}&input_schema={}&output_schema={}", pct_encode_bytes(VS_IN), pct_encode_bytes(VS_OUT))
 }
 
 async fn vs_disc_verb(st: &Arc<AppState>, route: &str) -> serde_json::Value {
@@ -707,7 +654,7 @@ async fn healthz_ok_cases() {
         let (s, body) = get(&st, "/healthz").await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(body, "ok\n");
-}
+    }
     async fn discovery_advertises_features_and_default_caps() {
         let st = fresh_state();
         let (s, body) = get(&st, "/.well-known/restact").await;
@@ -732,7 +679,7 @@ async fn healthz_ok_cases() {
         let accepted = v["service"]["acceptedSourceLanguages"].as_array().unwrap();
         assert!(accepted.iter().any(|a| a == "application/wasm"));
         assert!(v["verbs"].is_array());
-}
+    }
     async fn discovery_lists_deployed_verb_descriptor() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
@@ -740,26 +687,22 @@ async fn healthz_ok_cases() {
         let (_, body) = get(&st, "/.well-known/restact").await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let verbs = v["verbs"].as_array().unwrap();
-        let entry = verbs
-            .iter()
-            .find(|e| e["route"] == "disc:run")
-            .expect("disc:run in discovery");
+        let entry = verbs.iter().find(|e| e["route"] == "disc:run").expect("disc:run in discovery");
         assert_eq!(entry["verb"]["kind"], "action");
         assert_eq!(entry["verb"]["sourceMediaType"], "application/wasm");
         // The declared call graph is surfaced with each callee's resolved kind.
         let cg = entry["verb"]["callGraph"].as_array().unwrap();
         assert!(cg.iter().any(|c| c["verb"] == "disc:other"));
-}
+    }
     /// ADR-0137 D1/D4 — declared schemas are reflected JSON-equal in discovery,
     /// `:meta` and `/openapi.json`'s `x-restact-verb`, unredacted.
     async fn deployed_schemas_reach_discovery_meta_and_openapi() {
         let st = fresh_state();
         deploy_demo(&st, &vs_query("vs:rt"), &component_with_no_imports()).await;
 
-        for (what, v) in [
-            ("discovery", vs_disc_verb(&st, "vs:rt").await),
-            ("meta", vs_meta_verb(&st, "vs:rt", None).await),
-        ] {
+        for (what, v) in
+            [("discovery", vs_disc_verb(&st, "vs:rt").await), ("meta", vs_meta_verb(&st, "vs:rt", None).await)]
+        {
             assert_eq!(v["inputSchema"], vs_in(), "{what}: {v}");
             assert_eq!(v["outputSchema"], vs_out(), "{what}: {v}");
         }
@@ -769,7 +712,7 @@ async fn healthz_ok_cases() {
         let xv = &doc["paths"]["/v1/vs:rt"]["post"]["x-restact-verb"];
         assert_eq!(xv["inputSchema"], vs_in(), "{xv}");
         assert_eq!(xv["outputSchema"], vs_out(), "{xv}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         healthz_ok,
         discovery_advertises_features_and_default_caps,
@@ -800,7 +743,7 @@ async fn undeclared_schemas_are_absent_cases() {
         let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let xv = &doc["paths"]["/v1/vs:none"]["post"]["x-restact-verb"];
         assert!(xv.get("inputSchema").is_none() && xv.get("outputSchema").is_none(), "{xv}");
-}
+    }
     /// ADR-0137 D4 lifecycle (mirrors ADR-0102 T5): `PUT :code`, rollback, and a
     /// policy rewrite preserve the schemas; a POST without them clears both; a
     /// write-grantee's POST may set them.
@@ -826,22 +769,9 @@ async fn undeclared_schemas_are_absent_cases() {
 
         // Rollback keeps the CURRENT schemas (redeploy with different ones first).
         let in2 = r#"{"type":"integer"}"#;
-        deploy_demo_as(
-            &st,
-            &format!("verb=vs:lc&input_schema={}", pct_encode_bytes(in2)),
-            &alice,
-            &comp_a,
-        )
-        .await;
-        let (s, body) = rollback_as(
-            &st,
-            "/v1/vs:lc/rollback",
-            &alice,
-            &crate::store::sha256_hex(&comp_b),
-            None,
-            None,
-        )
-        .await;
+        deploy_demo_as(&st, &format!("verb=vs:lc&input_schema={}", pct_encode_bytes(in2)), &alice, &comp_a).await;
+        let (s, body) =
+            rollback_as(&st, "/v1/vs:lc/rollback", &alice, &crate::store::sha256_hex(&comp_b), None, None).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
         assert_eq!(
             both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await),
@@ -874,7 +804,7 @@ async fn undeclared_schemas_are_absent_cases() {
             (None, Some(serde_json::json!({"type": "boolean"}))),
             "a write-grantee's redeploy may set the schemas"
         );
-}
+    }
     /// Same lifecycle over the SOURCE (JS) path: `PUT :code` (source) and a policy
     /// rewrite keep the schemas (the source branches build their own records).
     async fn schemas_lifecycle_over_the_js_source_path() {
@@ -885,8 +815,7 @@ async fn undeclared_schemas_are_absent_cases() {
         let st = js_auth_state().expect("js runner artifact present");
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let q = format!("{}&kind=action&lang=text/javascript", vs_query("vs:js"));
-        let (s, b) =
-            upload_src_as(&st, &q, &alice, "text/javascript", r#"function invoke(i){ return "v1"; }"#).await;
+        let (s, b) = upload_src_as(&st, &q, &alice, "text/javascript", r#"function invoke(i){ return "v1"; }"#).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let v = vs_meta_verb(&st, "vs:js", Some(&alice)).await;
         assert_eq!((v["inputSchema"].clone(), v["outputSchema"].clone()), (vs_in(), vs_out()));
@@ -905,7 +834,7 @@ async fn undeclared_schemas_are_absent_cases() {
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         let v = vs_meta_verb(&st, "vs:js", Some(&alice)).await;
         assert_eq!((v["inputSchema"].clone(), v["outputSchema"].clone()), (vs_in(), vs_out()), "{v}");
-}
+    }
     /// ADR-0137 D5 — every refusal is 400 invalid-input, names the parameter, and
     /// the route never reaches discovery (refusal precedes deploy side effects).
     async fn invalid_schema_parameters_are_refused_before_deploy() {
@@ -926,7 +855,10 @@ async fn undeclared_schemas_are_absent_cases() {
             assert_eq!(s, StatusCode::BAD_REQUEST, "{route}: {body}");
             assert!(body.contains("invalid-input"), "{route}: {body}");
             let pj: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
-            assert!(pj["detail"].as_str().is_some_and(|d| d.starts_with(param)), "{route} detail must start with {param}: {body}");
+            assert!(
+                pj["detail"].as_str().is_some_and(|d| d.starts_with(param)),
+                "{route} detail must start with {param}: {body}"
+            );
             let (_, disc) = get(&st, "/.well-known/restact").await;
             assert!(!disc.contains(route), "{route} refused deploy must not reach discovery: {disc}");
         }
@@ -941,7 +873,7 @@ async fn undeclared_schemas_are_absent_cases() {
         )
         .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         undeclared_schemas_are_absent_not_null_or_empty,
         schemas_lifecycle_post_code_rollback_and_policy,
@@ -975,9 +907,11 @@ async fn a_repeated_schema_parameter_cases() {
             assert!(!disc.contains(route), "{route} refused deploy must not reach discovery: {disc}");
         }
         // One of each is the ordinary declaration.
-        let (s, body) = upload(&st, &format!("verb=vs:once&input_schema={s1}&output_schema={s2}"), Some("application/wasm"), &c).await;
+        let (s, body) =
+            upload(&st, &format!("verb=vs:once&input_schema={s1}&output_schema={s2}"), Some("application/wasm"), &c)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
-}
+    }
     /// restact#265: every reference-profile parameter refuses invalid UTF-8 as a 400
     /// invalid-input that names it, with or without the HTTP-handler and webhook switches.
     async fn every_deploy_parameter_refuses_invalid_utf8() {
@@ -1008,7 +942,7 @@ async fn a_repeated_schema_parameter_cases() {
         assert!(failures.is_empty(), "each must be a 400 invalid-input naming the parameter:\n{}", failures.join("\n"));
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(!disc.contains("vs:u8"), "no refused deploy may reach discovery: {disc}");
-}
+    }
     /// restact#265: the new refusals reach the wire as 400 invalid-input that names the
     /// parameter, and an accepted spelling is reflected unchanged.
     async fn the_verb_schema_rules_hold_on_the_wire() {
@@ -1027,18 +961,30 @@ async fn a_repeated_schema_parameter_cases() {
         ];
         for (i, v) in refused.iter().enumerate() {
             let route = format!("vs:rule{i}");
-            let (s, body) = upload(&st, &format!("verb={route}&input_schema={}", pct_encode_bytes(v)), Some("application/wasm"), &c).await;
+            let (s, body) = upload(
+                &st,
+                &format!("verb={route}&input_schema={}", pct_encode_bytes(v)),
+                Some("application/wasm"),
+                &c,
+            )
+            .await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{v}: {body}");
             assert!(body.contains("invalid-input") && body.contains("input_schema"), "{v}: {body}");
             let (_, disc) = get(&st, "/.well-known/restact").await;
             assert!(!disc.contains(&route), "{v}: refused deploy must not reach discovery");
         }
         let accepted = r##"{"default":{"$id":"urn:x"},"properties":{"$id":{"type":"string"},"id":{"type":"string"}},"required":["id"],"$defs":{"a/b":{}},"items":{"$ref":"#/$defs/a%7E1b"}}"##;
-        let (s, body) = upload(&st, &format!("verb=vs:ruleok&input_schema={}", pct_encode_bytes(accepted)), Some("application/wasm"), &c).await;
+        let (s, body) = upload(
+            &st,
+            &format!("verb=vs:ruleok&input_schema={}", pct_encode_bytes(accepted)),
+            Some("application/wasm"),
+            &c,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let v = vs_disc_verb(&st, "vs:ruleok").await;
         assert_eq!(v["inputSchema"], serde_json::from_str::<serde_json::Value>(accepted).unwrap(), "{v}");
-}
+    }
     /// A deploy parameter the typed extractor cannot read (a number that is not one, no `verb`, a repeated
     /// `verb`) is a problem document naming the field, and an unrecognized parameter is named first.
     async fn an_unreadable_deploy_parameter_is_a_problem_document() {
@@ -1057,13 +1003,14 @@ async fn a_repeated_schema_parameter_cases() {
         for (q, named) in cases {
             let (s, body) = upload(&st, q, Some("application/wasm"), &c).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {body}");
-            let pj: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{q}: not a problem document ({e}): {body}"));
+            let pj: serde_json::Value =
+                serde_json::from_str(&body).unwrap_or_else(|e| panic!("{q}: not a problem document ({e}): {body}"));
             assert_eq!(pj["restact_code"], "invalid-input", "{q}: {body}");
             assert!(pj["detail"].as_str().is_some_and(|d| d.contains(named)), "{q} must name {named}: {body}");
         }
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(!disc.contains("vs:bad"), "no refused deploy may reach discovery: {disc}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         a_repeated_schema_parameter_is_refused_before_deploy,
         every_deploy_parameter_refuses_invalid_utf8,
@@ -1114,7 +1061,7 @@ async fn schemas_survive_a_durable_cases() {
         let v = vs_meta_verb(&b, "vs:persist", None).await;
         assert_eq!(v["inputSchema"], vs_in(), "{v}");
         assert_eq!(v["outputSchema"], vs_out(), "{v}");
-}
+    }
     /// T1 — a declared description is reflected verbatim in `/.well-known/restact`,
     /// `…:verb/meta` and `/openapi.json`'s `x-restact-verb`, unredacted (the
     /// unauthenticated discovery document carries the SAME text as the
@@ -1128,12 +1075,7 @@ async fn schemas_survive_a_durable_cases() {
     async fn deployed_description_reaches_discovery_meta_and_openapi() {
         let component = component_with_no_imports();
         let st = fresh_state();
-        deploy_demo(
-            &st,
-            "verb=desc:withtext&description=Counts%20the%20words.",
-            &component,
-        )
-        .await;
+        deploy_demo(&st, "verb=desc:withtext&description=Counts%20the%20words.", &component).await;
 
         let (_, disc) = get(&st, "/.well-known/restact").await;
         let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
@@ -1154,11 +1096,10 @@ async fn schemas_survive_a_durable_cases() {
         assert_eq!(s, StatusCode::OK);
         let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
-            doc["paths"]["/v1/desc:withtext"]["post"]["x-restact-verb"]["description"],
-            "Counts the words.",
+            doc["paths"]["/v1/desc:withtext"]["post"]["x-restact-verb"]["description"], "Counts the words.",
             "{doc}"
         );
-}
+    }
     /// T2 — when undeclared, the `description` key is ABSENT from all three
     /// surfaces: never `null`, never `""`. `:meta` again read under `"verb"`
     /// (fix-forward B1).
@@ -1187,13 +1128,8 @@ async fn schemas_survive_a_durable_cases() {
         let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
         let (_, _, body) = send(&st, req).await;
         let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(
-            doc["paths"]["/v1/desc:notext"]["post"]["x-restact-verb"]
-                .get("description")
-                .is_none(),
-            "{doc}"
-        );
-}
+        assert!(doc["paths"]["/v1/desc:notext"]["post"]["x-restact-verb"].get("description").is_none(), "{doc}");
+    }
     /// #862: the deployed route is bounded at 1024 UTF-8 bytes after decoding,
     /// counted in bytes not characters, refused (never truncated) before any
     /// side effect.
@@ -1218,7 +1154,7 @@ async fn schemas_survive_a_durable_cases() {
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(!disc.contains(&over), "a refused deploy must not reach discovery");
         assert!(disc.contains(&at_bound), "the at-bound deploy must reach discovery");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         schemas_survive_a_durable_restart,
         deployed_description_reaches_discovery_meta_and_openapi,
@@ -1260,7 +1196,7 @@ async fn route_bound_honours_configured_cases() {
         let (s, body) = upload(&st, &format!("verb={over}"), Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("route exceeds 16 bytes (got 17)"), "{body}");
-}
+    }
     /// #862 ruling 3: PUT :code / PUT :policy at an over-long CONCRETE instance path
     /// resolving via a `{id}` wildcard would shadow-create a registration there, so
     /// they are refused 400 before any side effect; discovery gains no route.
@@ -1287,7 +1223,7 @@ async fn route_bound_honours_configured_cases() {
         }
         let (_, after) = get(&st, "/.well-known/restact").await;
         assert!(!after.contains(&id_over), "a refused write must not reach discovery");
-}
+    }
     /// #862 (Nathan, 2026-11-02): the bound counts the longer of the request route and its
     /// stored (`{x}` -> `{id}`) form.
     async fn route_bound_counts_the_canonical_form() {
@@ -1304,7 +1240,7 @@ async fn route_bound_honours_configured_cases() {
         let st = with_max_route_bytes(fresh_state(), 13);
         let (s, body) = upload(&st, enc, Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
-}
+    }
     /// #862 ruling 4: a verb whose stored route is over the bound (seeded past the
     /// HTTP check) still reads and deletes: the bound is on creation paths only.
     async fn over_long_stored_route_still_reads_and_deletes() {
@@ -1344,7 +1280,7 @@ async fn route_bound_honours_configured_cases() {
         let (s, _) = get(&st, &format!("/v1/{route}/code")).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(delete(&st, &format!("/v1/{route}/code")).await, StatusCode::NO_CONTENT);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         route_bound_honours_configured_max_route_bytes,
         put_code_and_policy_refuse_over_long_concrete_route,
@@ -1369,7 +1305,13 @@ async fn calls_entry_bound_cases() {
         let component = component_with_no_imports();
         let st = with_max_route_bytes(fresh_state(), 32);
         let at = "é".repeat(16); // 32 bytes, 16 chars
-        let (s, body) = upload(&st, &format!("verb=ok:v&kind=action&calls={}", pct_encode_bytes(&at)), Some("application/wasm"), &component).await;
+        let (s, body) = upload(
+            &st,
+            &format!("verb=ok:v&kind=action&calls={}", pct_encode_bytes(&at)),
+            Some("application/wasm"),
+            &component,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "at bound: {body}");
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
@@ -1388,18 +1330,21 @@ async fn calls_entry_bound_cases() {
         assert!(body.contains("invalid-input"), "{body}");
         assert!(body.contains("calls entry exceeds 32 bytes (got 33)"), "{body}");
         assert_verb_not_deployed(&st, "bad:v").await;
-}
+    }
     /// #917: at most `MAX_DECLARED_CALLS` (256) entries as supplied (before de-duplication).
     async fn calls_count_bound_is_256_before_dedup() {
         let component = component_with_no_imports();
         let st = fresh_state();
         let n = |k: usize| (0..k).map(|i| format!("c{i}:v")).collect::<Vec<_>>().join(",");
-        let (s, body) = upload(&st, &format!("verb=ok:v&kind=action&calls={}", n(256)), Some("application/wasm"), &component).await;
+        let (s, body) =
+            upload(&st, &format!("verb=ok:v&kind=action&calls={}", n(256)), Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::CREATED, "256 entries: {body}");
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
 
-        let (s, body) = upload(&st, &format!("verb=bad:v&kind=action&calls={}", n(257)), Some("application/wasm"), &component).await;
+        let (s, body) =
+            upload(&st, &format!("verb=bad:v&kind=action&calls={}", n(257)), Some("application/wasm"), &component)
+                .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "257 entries: {body}");
         assert!(body.contains("invalid-input"), "{body}");
         assert!(body.contains("calls exceeds 256 entries (got 257)"), "{body}");
@@ -1407,16 +1352,18 @@ async fn calls_entry_bound_cases() {
 
         // Counted as supplied: 257 copies of one name is still 257 entries.
         let dup = vec!["same:v"; 257].join(",");
-        let (s, body) = upload(&st, &format!("verb=dup:v&kind=action&calls={dup}"), Some("application/wasm"), &component).await;
+        let (s, body) =
+            upload(&st, &format!("verb=dup:v&kind=action&calls={dup}"), Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "257 duplicates: {body}");
         assert!(body.contains("calls exceeds 256 entries (got 257)"), "{body}");
         assert_verb_not_deployed(&st, "dup:v").await;
 
         // Empty entries (after trim) do not count.
         let padded = format!("{},,%20,", n(256));
-        let (s, body) = upload(&st, &format!("verb=pad:v&kind=action&calls={padded}"), Some("application/wasm"), &component).await;
+        let (s, body) =
+            upload(&st, &format!("verb=pad:v&kind=action&calls={padded}"), Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::CREATED, "empty entries are not counted: {body}");
-}
+    }
     /// #917: `produces` is bounded at `MAX_PRODUCES_BYTES` (256).
     async fn produces_bound_is_256_bytes() {
         let component = component_with_no_imports();
@@ -1427,18 +1374,26 @@ async fn calls_entry_bound_cases() {
         };
         let at = pad(256);
         assert_eq!(at.len(), 256);
-        let (s, body) = upload(&st, &format!("verb=ok:v&produces={}", pct_encode_bytes(&at)), Some("application/wasm"), &component).await;
+        let (s, body) =
+            upload(&st, &format!("verb=ok:v&produces={}", pct_encode_bytes(&at)), Some("application/wasm"), &component)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "at bound: {body}");
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
 
         let over = pad(257);
-        let (s, body) = upload(&st, &format!("verb=bad:v&produces={}", pct_encode_bytes(&over)), Some("application/wasm"), &component).await;
+        let (s, body) = upload(
+            &st,
+            &format!("verb=bad:v&produces={}", pct_encode_bytes(&over)),
+            Some("application/wasm"),
+            &component,
+        )
+        .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("invalid-input"), "{body}");
         assert!(body.contains("produces exceeds 256 bytes (got 257)"), "{body}");
         assert_verb_not_deployed(&st, "bad:v").await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         calls_entry_bound_is_max_route_bytes,
         calls_count_bound_is_256_before_dedup,
@@ -1454,11 +1409,13 @@ fn parse_max_cases() {
         assert_eq!(parse(None), Ok(50_000));
         assert_eq!(parse(Some(OsStr::new("1"))), Ok(1));
         assert_eq!(parse(Some(OsStr::new("1000000"))), Ok(1_000_000));
-        for bad in ["", "0", "abc", "-1", "+5", " 5", "5 ", "1.5", "1e4", "10k", "0x10", "1000001", "99999999999999999999999"] {
+        for bad in
+            ["", "0", "abc", "-1", "+5", " 5", "5 ", "1.5", "1e4", "10k", "0x10", "1000001", "99999999999999999999999"]
+        {
             let e = parse(Some(OsStr::new(bad))).expect_err(bad);
             assert!(e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{bad:?}: {e}");
         }
-}
+    }
     /// #862 ruling 2: boot parsing of `RESTACT_MAX_ROUTE_BYTES`.
     fn parse_max_route_bytes_default_and_refusals() {
         use crate::management::parse_max_route_bytes;
@@ -1475,7 +1432,7 @@ fn parse_max_cases() {
             let e = parse_max_route_bytes(Some(OsStr::from_bytes(&[0xff, 0xfe]))).expect_err("non-utf8");
             assert!(e.contains("RESTACT_MAX_ROUTE_BYTES"), "{e}");
         }
-}
+    }
     crate::tests::test_support::run_cases!(
         parse_max_component_functions_default_and_refusals,
         parse_max_route_bytes_default_and_refusals,
@@ -1502,10 +1459,7 @@ async fn description_bound_is_1024_cases() {
 
         let exactly_1024 = "é".repeat(512); // 512 * 2 bytes = 1024 bytes, 512 chars
         assert_eq!(exactly_1024.len(), 1024);
-        let query = format!(
-            "verb=desc:atbound&description={}",
-            pct_encode_bytes(&exactly_1024)
-        );
+        let query = format!("verb=desc:atbound&description={}", pct_encode_bytes(&exactly_1024));
         let (s, body) = upload(&st, &query, Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
 
@@ -1514,57 +1468,32 @@ async fn description_bound_is_1024_cases() {
         let over_bound = format!("{exactly_1024}a");
         assert_eq!(over_bound.len(), 1025);
         assert_eq!(over_bound.chars().count(), 513);
-        let query = format!(
-            "verb=desc:overbound&description={}",
-            pct_encode_bytes(&over_bound)
-        );
+        let query = format!("verb=desc:overbound&description={}", pct_encode_bytes(&over_bound));
         let (s, body) = upload(&st, &query, Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
-        assert!(
-            body.contains("description exceeds 1024 bytes (got 1025)"),
-            "{body}"
-        );
+        assert!(body.contains("description exceeds 1024 bytes (got 1025)"), "{body}");
 
         let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(
-            !disc.contains("desc:overbound"),
-            "a refused deploy must not reach discovery: {disc}"
-        );
+        assert!(!disc.contains("desc:overbound"), "a refused deploy must not reach discovery: {disc}");
 
         // S1: non-UTF-8 bytes (an invalid UTF-8 sequence, unrecoverable under ANY
         // decoding) are refused, never silently replaced with U+FFFD.
-        let (s, body) =
-            upload(&st, "verb=desc:badutf8&description=%FF%FE", Some("application/wasm"), &component)
-                .await;
+        let (s, body) = upload(&st, "verb=desc:badutf8&description=%FF%FE", Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("invalid-input"), "{body}");
-        assert!(
-            body.contains("not valid UTF-8"),
-            "must name the actual defect, not a generic 400: {body}"
-        );
+        assert!(body.contains("not valid UTF-8"), "must name the actual defect, not a generic 400: {body}");
         let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(
-            !disc.contains("desc:badutf8"),
-            "a refused deploy must not reach discovery: {disc}"
-        );
+        assert!(!disc.contains("desc:badutf8"), "a refused deploy must not reach discovery: {disc}");
 
         // S1: form semantics — `+` decodes to a space (applied BEFORE
         // percent-decoding), and `%2B` decodes to a literal `+`.
         deploy_demo(&st, "verb=desc:plus&description=a+b", &component).await;
         let (_, meta) = get(&st, "/v1/desc:plus/meta").await;
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
-            "a b",
-            "{meta}"
-        );
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"], "a b", "{meta}");
         deploy_demo(&st, "verb=desc:pctplus&description=a%2Bb", &component).await;
         let (_, meta) = get(&st, "/v1/desc:pctplus/meta").await;
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
-            "a+b",
-            "{meta}"
-        );
-}
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"], "a+b", "{meta}");
+    }
     /// T4 — `description=` (an explicit but empty value) means absent, exactly
     /// like a wholly-omitted parameter. `:meta` again read under `"verb"`
     /// (fix-forward B1).
@@ -1575,7 +1504,7 @@ async fn description_bound_is_1024_cases() {
         let (_, meta) = get(&st, "/v1/desc:empty/meta").await;
         let mv: serde_json::Value = serde_json::from_str(&meta).unwrap();
         assert!(mv["verb"].get("description").is_none(), "{meta}");
-}
+    }
     // The generated OpenAPI document (ADR-0054): served at the discovery-advertised
     // `service.openapi` (`/openapi.json`), it lists one path per deployed verb built
     // from the SAME descriptor source + redaction as discovery, maps a function to
@@ -1591,11 +1520,7 @@ async fn description_bound_is_1024_cases() {
         let (_, disc) = get(&st, "/.well-known/restact").await;
         let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
         assert_eq!(dv["service"]["openapi"], "/openapi.json");
-        assert!(dv["service"]["features"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f == "openapi-document"));
+        assert!(dv["service"]["features"].as_array().unwrap().iter().any(|f| f == "openapi-document"));
 
         // The document itself.
         let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
@@ -1621,7 +1546,7 @@ async fn description_bound_is_1024_cases() {
             .unwrap();
         let (s, _, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::NOT_MODIFIED);
-}
+    }
     // An entity-bound (`{id}`) verb's OpenAPI operation must declare a matching
     // `parameters` entry — OpenAPI 3.1 requires one for every `{...}` path
     // template variable, and a bare unparameterized `{id}` is invalid.
@@ -1643,7 +1568,7 @@ async fn description_bound_is_1024_cases() {
         assert_eq!(params[0]["in"], "path");
         assert_eq!(params[0]["required"], true);
         assert_eq!(params[0]["schema"]["type"], "string");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         description_bound_is_1024_bytes_after_utf8_decoding,
         empty_description_value_means_absent,
@@ -1689,7 +1614,7 @@ async fn openapi_document_disambiguates_multi_cases() {
         // is untouched — still the registry's own `{id}`-for-every-wildcard
         // rendering, only the PATH KEY got disambiguated.
         assert_eq!(op["summary"], "Invoke the action verb a/{id}/b/{id}:probe");
-}
+    }
     // An operator-supplied OpenAPI base document (ADR-0055, RESTACT_OPENAPI_SPEC):
     // `/openapi.json` merges it with the live generated parts end to end — the
     // base's data-plane path passes through, a live verb route is inserted, and
@@ -1748,7 +1673,7 @@ async fn openapi_document_disambiguates_multi_cases() {
             .unwrap();
         let (s, _, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::NOT_MODIFIED);
-}
+    }
     async fn demo_action_count_echo_and_limits() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
@@ -1767,18 +1692,14 @@ async fn openapi_document_disambiguates_multi_cases() {
         assert_eq!(s, StatusCode::INSUFFICIENT_STORAGE);
         let (s, _) = post(&st, "/v1/demo:run", b"loop").await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
-}
+    }
     async fn function_get_etag_and_conditional_304_and_query_input() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=text:wc&kind=function", &demo).await;
 
         // GET a function reading its input from the body.
-        let req = Request::builder()
-            .method("GET")
-            .uri("/v1/text:wc")
-            .body(Body::from(&b"count a b c"[..]))
-            .unwrap();
+        let req = Request::builder().method("GET").uri("/v1/text:wc").body(Body::from(&b"count a b c"[..])).unwrap();
         let (s, h, b) = send(&st, req).await;
         assert_eq!(s, StatusCode::OK);
         assert!(String::from_utf8_lossy(&b).contains('3'));
@@ -1798,7 +1719,7 @@ async fn openapi_document_disambiguates_multi_cases() {
         let (s, b) = get(&st, "/v1/text:wc?input=count%20a%20b%20c").await;
         assert_eq!(s, StatusCode::OK);
         assert!(b.contains('3'));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         openapi_document_disambiguates_multi_wildcard_routes,
         openapi_json_merges_operator_base_with_live_generated_parts,
@@ -1810,11 +1731,7 @@ async fn openapi_document_disambiguates_multi_cases() {
 /// A function request with both `?input=` and content is ambiguous under a URL-keyed cache: it is
 /// refused `400 invalid-input` and the verb does not run (draft, Verb invocation).
 async fn assert_both_inputs_refused(st: &Arc<AppState>, uri: &str, body: &[u8], what: &str) {
-    let req = Request::builder()
-        .method("GET")
-        .uri(uri)
-        .body(Body::from(body.to_vec()))
-        .unwrap();
+    let req = Request::builder().method("GET").uri(uri).body(Body::from(body.to_vec())).unwrap();
     let (s, _, b) = send(st, req).await;
     let b = String::from_utf8_lossy(&b).to_string();
     assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {b}");
@@ -1833,14 +1750,10 @@ async fn function_get_with_input_cases() {
         // Each input alone is still served (the refusal is for the pair only).
         let (s, _) = get(&st, "/v1/text:wc?input=count%20a%20b").await;
         assert_eq!(s, StatusCode::OK);
-        let req = Request::builder()
-            .method("GET")
-            .uri("/v1/text:wc")
-            .body(Body::from(&b"count a b"[..]))
-            .unwrap();
+        let req = Request::builder().method("GET").uri("/v1/text:wc").body(Body::from(&b"count a b"[..])).unwrap();
         let (s, _, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::OK);
-}
+    }
     async fn function_get_with_both_inputs_does_not_run_the_verb() {
         // The refusal precedes execution: a conflicting request that would trap the verb gets 400,
         // not the verb's own failure status.
@@ -1848,7 +1761,7 @@ async fn function_get_with_input_cases() {
         let st = fresh_state();
         deploy_demo(&st, "verb=text:boom&kind=function", &demo).await;
         assert_both_inputs_refused(&st, "/v1/text:boom?input=loop", b"loop", "would-loop verb").await;
-}
+    }
     async fn accessor_get_and_list_with_input_param_and_body_is_400() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
@@ -1859,7 +1772,7 @@ async fn function_get_with_input_cases() {
         // Each input alone still dispatches.
         let (s, b) = get(&st, "/v1/accg?input=echo%20a").await;
         assert_eq!(s, StatusCode::OK, "{b}");
-}
+    }
     async fn method_taxonomy_405s() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
@@ -1871,7 +1784,7 @@ async fn function_get_with_input_cases() {
         assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
         let (s, _) = get(&st, "/v1/t:action").await;
         assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         function_get_with_input_param_and_body_is_400,
         function_get_with_both_inputs_does_not_run_the_verb,
@@ -1905,19 +1818,12 @@ async fn bound_verb_ancestor_cases() {
         deploy_demo(&st, "verb=docs:ping&kind=function", &demo).await;
         deploy_demo(&st, "verb=:bulkPing", &demo).await;
 
-        let req = Request::builder()
-            .method("GET")
-            .uri("/v1/docs/42:wc")
-            .body(Body::from(&b"echo bound-ok"[..]))
-            .unwrap();
+        let req =
+            Request::builder().method("GET").uri("/v1/docs/42:wc").body(Body::from(&b"echo bound-ok"[..])).unwrap();
         let (_, _, b) = send(&st, req).await;
         assert!(String::from_utf8_lossy(&b).contains("bound-ok"));
 
-        let req = Request::builder()
-            .method("GET")
-            .uri("/v1/docs/42:ping")
-            .body(Body::from(&b"echo ok"[..]))
-            .unwrap();
+        let req = Request::builder().method("GET").uri("/v1/docs/42:ping").body(Body::from(&b"echo ok"[..])).unwrap();
         let (s, _, b) = send(&st, req).await;
         assert_eq!(s, StatusCode::OK);
         assert!(String::from_utf8_lossy(&b).contains("ok"));
@@ -1925,7 +1831,7 @@ async fn bound_verb_ancestor_cases() {
         let (s, b) = post(&st, "/v1/:bulkPing", b"echo hey").await;
         assert_eq!(s, StatusCode::OK);
         assert!(b.contains("hey"));
-}
+    }
     async fn unknown_routes_and_nested_addressing() {
         let st = fresh_state();
         // Unknown verb → 404.
@@ -1935,7 +1841,7 @@ async fn bound_verb_ancestor_cases() {
         let (s, body) = get(&st, "/v1/a:b:c/code").await;
         assert_eq!(s, StatusCode::NOT_IMPLEMENTED);
         assert!(body.contains("nested"));
-}
+    }
     async fn upload_rejects_non_component_and_disallowed_imports() {
         let st = fresh_state();
         // Not a component at all → 400 invalid-component.
@@ -1951,7 +1857,7 @@ async fn bound_verb_ancestor_cases() {
         } else {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "netizen.wasm");
         }
-}
+    }
     /// A raised route bound never admits a route whose object part is over the object-path cap:
     /// such a verb could be deployed but never read, managed or deleted.
     async fn deploy_refuses_an_object_part_over_the_path_cap_whatever_the_route_bound() {
@@ -1969,7 +1875,7 @@ async fn bound_verb_ancestor_cases() {
         let at_cap = "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES);
         let (s, body) = upload(&st, &format!("verb={at_cap}:v"), Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::CREATED, "control at the cap: {body}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         bound_verb_ancestor_and_unbound_resolution,
         unknown_routes_and_nested_addressing,
@@ -1998,47 +1904,34 @@ async fn deploy_refuses_function_importing_cases() {
         let view_q = "&produces=application%2Fvnd.restact.ui%2Bjson";
 
         // action + llm import -> admitted.
-        let (s, body) =
-            upload(&st, "verb=six/a:probe&kind=action", Some("application/wasm"), &with_llm).await;
+        let (s, body) = upload(&st, "verb=six/a:probe&kind=action", Some("application/wasm"), &with_llm).await;
         assert_eq!(s, StatusCode::CREATED, "action+llm should deploy: {body}");
 
         // action + no llm import -> admitted.
-        let (s, body) =
-            upload(&st, "verb=six/b:probe&kind=action", Some("application/wasm"), &without_llm).await;
+        let (s, body) = upload(&st, "verb=six/b:probe&kind=action", Some("application/wasm"), &without_llm).await;
         assert_eq!(s, StatusCode::CREATED, "action+no-llm should deploy: {body}");
 
         // function + llm import -> REFUSED.
-        let (s, body) =
-            upload(&st, "verb=six/c:probe&kind=function", Some("application/wasm"), &with_llm).await;
+        let (s, body) = upload(&st, "verb=six/c:probe&kind=function", Some("application/wasm"), &with_llm).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "function+llm must refuse: {body}");
         assert!(body.contains("forbidden-side-effect"), "{body}");
 
         // function + no llm import -> admitted.
-        let (s, body) = upload(&st, "verb=six/d:probe&kind=function", Some("application/wasm"), &without_llm)
-            .await;
+        let (s, body) = upload(&st, "verb=six/d:probe&kind=function", Some("application/wasm"), &without_llm).await;
         assert_eq!(s, StatusCode::CREATED, "function+no-llm should deploy: {body}");
 
         // view (function + presentation produces) + llm import -> REFUSED.
-        let (s, body) = upload(
-            &st,
-            &format!("verb=six/e:probe&kind=function{view_q}"),
-            Some("application/wasm"),
-            &with_llm,
-        )
-        .await;
+        let (s, body) =
+            upload(&st, &format!("verb=six/e:probe&kind=function{view_q}"), Some("application/wasm"), &with_llm).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "view+llm must refuse: {body}");
         assert!(body.contains("forbidden-side-effect"), "{body}");
 
         // view + no llm import -> admitted.
-        let (s, body) = upload(
-            &st,
-            &format!("verb=six/f:probe&kind=function{view_q}"),
-            Some("application/wasm"),
-            &without_llm,
-        )
-        .await;
+        let (s, body) =
+            upload(&st, &format!("verb=six/f:probe&kind=function{view_q}"), Some("application/wasm"), &without_llm)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "view+no-llm should deploy: {body}");
-}
+    }
     /// D8's own upload gate, at the HTTP layer: "a component importing
     /// `llm` on a host without the token is refused at upload (`disallowed-import`,
     /// the registry's standing rule)." Distinct from the six-cell test above
@@ -2051,8 +1944,7 @@ async fn deploy_refuses_function_importing_cases() {
         // Unconfigured host: even an action (D4 would admit it) is refused —
         // 403 disallowed-import, the SAME code/status a `wasi:sockets` import
         // gets from `check_imports` above.
-        let (s, body) =
-            upload(&st, "verb=d8/a:probe&kind=action", Some("application/wasm"), &with_llm).await;
+        let (s, body) = upload(&st, "verb=d8/a:probe&kind=action", Some("application/wasm"), &with_llm).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("disallowed-import"), "{body}");
 
@@ -2060,53 +1952,37 @@ async fn deploy_refuses_function_importing_cases() {
         // token-less host — the gate is scoped to the `llm` import, not a
         // blanket refusal.
         let without_llm = component_with_no_imports();
-        let (s, body) =
-            upload(&st, "verb=d8/b:probe&kind=action", Some("application/wasm"), &without_llm).await;
+        let (s, body) = upload(&st, "verb=d8/b:probe&kind=action", Some("application/wasm"), &without_llm).await;
         assert_eq!(s, StatusCode::CREATED, "action+no-llm should deploy: {body}");
 
         // Configured host: the SAME bytes now deploy.
         let configured = fresh_state_egress_configured();
-        let (s, body) = upload(
-            &configured,
-            "verb=d8/c:probe&kind=action",
-            Some("application/wasm"),
-            &with_llm,
-        )
-        .await;
+        let (s, body) = upload(&configured, "verb=d8/c:probe&kind=action", Some("application/wasm"), &with_llm).await;
         assert_eq!(s, StatusCode::CREATED, "action+llm should deploy once configured: {body}");
-}
+    }
     async fn upload_invalid_produces_is_rejected() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         // A single ASCII media type whose parameter holds a control character is not a header value
         // → 400 invalid-input, from the header-value check rather than the single-type one.
-        let (s, body) = upload(
-            &st,
-            "verb=bad:prod&produces=text%2Fplain%3Bx%3D%01",
-            Some("application/wasm"),
-            &demo,
-        )
-        .await;
+        let (s, body) =
+            upload(&st, "verb=bad:prod&produces=text%2Fplain%3Bx%3D%01", Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert!(body.contains("invalid-input"), "{body}");
         assert!(body.contains("produces is not a valid media type"), "{body}");
-}
+    }
     async fn upload_produces_that_is_not_a_single_media_type_is_rejected() {
         // #977: a list or a non-ASCII value could be read by a browser as a script-capable type.
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        for q in [
-            "image%2Fsvg%2Bxml%2C",
-            "text%2Fhtml%2Cimage%2Fsvg%2Bxml%2C",
-            "image%2Fsvg%2Bxml%3Bx%3D%C3%A9",
-            "svg",
-        ] {
+        for q in ["image%2Fsvg%2Bxml%2C", "text%2Fhtml%2Cimage%2Fsvg%2Bxml%2C", "image%2Fsvg%2Bxml%3Bx%3D%C3%A9", "svg"]
+        {
             let (s, body) = upload(&st, &format!("verb=bad:one&produces={q}"), Some("application/wasm"), &demo).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "produces={q}: {body}");
             assert!(body.contains("invalid-input"), "produces={q}: {body}");
             assert!(body.contains("exactly one ASCII media type"), "produces={q} gets the specific message: {body}");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         deploy_refuses_function_importing_llm_six_cells,
         upload_refuses_llm_import_disallowed_when_egress_unconfigured,
@@ -2119,31 +1995,18 @@ async fn deploy_refuses_function_importing_cases() {
 async fn upload_unsupported_source_language_cases() {
     async fn upload_unsupported_source_language_is_415() {
         let st = fresh_state();
-        let (s, body) = upload(
-            &st,
-            "verb=bog:us&kind=function&lang=text/x-bogus",
-            Some("text/x-bogus"),
-            b"x",
-        )
-        .await;
+        let (s, body) = upload(&st, "verb=bog:us&kind=function&lang=text/x-bogus", Some("text/x-bogus"), b"x").await;
         assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert!(body.contains("unsupported-language"), "{body}");
-}
+    }
     async fn management_plane_code_policy_meta_lifecycle() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=mgmt:op&kind=function&exec=public", &demo).await;
 
         // GET :code → 200 + ETag.
-        let (s, h, _) = send(
-            &st,
-            Request::builder()
-                .method("GET")
-                .uri("/v1/mgmt:op/code")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (s, h, _) =
+            send(&st, Request::builder().method("GET").uri("/v1/mgmt:op/code").body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::OK);
         assert!(h.contains_key(header::ETAG));
 
@@ -2167,39 +2030,17 @@ async fn upload_unsupported_source_language_cases() {
         assert!(b.contains("\"execute\":\"public\""), "{b}");
 
         // OPTIONS advertises the property's methods.
-        let (s, h, _) = send(
-            &st,
-            Request::builder()
-                .method("OPTIONS")
-                .uri("/v1/mgmt:op/code")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (s, h, _) =
+            send(&st, Request::builder().method("OPTIONS").uri("/v1/mgmt:op/code").body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        assert!(h
-            .get(header::ALLOW)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("PUT"));
+        assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("PUT"));
 
         // MOD-E4: OPTIONS discovers the `props` property (GET/PUT) rather than 404-ing.
-        let (s, h, _) = send(
-            &st,
-            Request::builder()
-                .method("OPTIONS")
-                .uri("/v1/mgmt:op/props")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (s, h, _) =
+            send(&st, Request::builder().method("OPTIONS").uri("/v1/mgmt:op/props").body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
         let allow = h.get(header::ALLOW).unwrap().to_str().unwrap();
-        assert!(
-            allow.contains("GET") && allow.contains("PUT"),
-            "props OPTIONS: {allow}"
-        );
+        assert!(allow.contains("GET") && allow.contains("PUT"), "props OPTIONS: {allow}");
 
         // PUT code with a non-wasm content type → 415 (no runtime for text/plain).
         let (s, _, _) = send(
@@ -2256,7 +2097,7 @@ async fn upload_unsupported_source_language_cases() {
         assert_eq!(s, StatusCode::NO_CONTENT);
         let (s, _) = get(&st, "/v1/mgmt:op/code").await;
         assert_eq!(s, StatusCode::NOT_FOUND);
-}
+    }
     /// A `$`-prefixed name is reserved (it is never a client or verb data property), so a props
     /// declaration naming one is refused (restact#254 F5): declaring a `final` `$owner` would
     /// otherwise make the owner's own restatement of it a 409. Nothing is stored.
@@ -2276,7 +2117,7 @@ async fn upload_unsupported_source_language_cases() {
         assert!(!b.contains("$owner") && !b.contains("$policy") && !b.contains("\"ok\""), "{b}");
         let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", br#"{"dataProperties":[{"name":"ok"}]}"#)).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-}
+    }
     /// #1134: each declared `name` and `type` is bounded at 256 bytes and the declaration count at
     /// 256; over a bound is `400 invalid-input`, never truncated, and nothing is stored.
     async fn management_props_bounds_name_type_and_count() {
@@ -2286,7 +2127,11 @@ async fn upload_unsupported_source_language_cases() {
         let uri = "/v1/propz:bound/props";
         let put = |body: String| {
             let st = st.clone();
-            async move { let body = format!(r#"{{"dataProperties":{body}}}"#); let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+            async move {
+                let body = format!(r#"{{"dataProperties":{body}}}"#);
+                let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await;
+                (s, String::from_utf8_lossy(&b).into_owned())
+            }
         };
         let a = |n: usize| "a".repeat(n);
 
@@ -2320,7 +2165,8 @@ async fn upload_unsupported_source_language_cases() {
         assert_eq!(stored, after, "a refused type must leave the prior declarations");
 
         // count: 256 accepted, 257 refused.
-        let many = |n: usize| format!("[{}]", (0..n).map(|i| format!(r#"{{"name":"p{i}"}}"#)).collect::<Vec<_>>().join(","));
+        let many =
+            |n: usize| format!("[{}]", (0..n).map(|i| format!(r#"{{"name":"p{i}"}}"#)).collect::<Vec<_>>().join(","));
         let (s, b) = put(many(256)).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "count at cap: {b}");
         let (_, stored) = get(&st, uri).await;
@@ -2330,7 +2176,7 @@ async fn upload_unsupported_source_language_cases() {
         // Nothing written on refusal: the 256-declaration set is intact.
         let (_, after) = get(&st, uri).await;
         assert_eq!(stored, after, "a refused PUT must not change the stored declarations");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         upload_unsupported_source_language_is_415,
         management_plane_code_policy_meta_lifecycle,
@@ -2350,7 +2196,11 @@ async fn management_props_cases() {
         let uri = "/v1/propz:bound2/props";
         let put = |body: String| {
             let st = st.clone();
-            async move { let body = format!(r#"{{"dataProperties":{body}}}"#); let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+            async move {
+                let body = format!(r#"{{"dataProperties":{body}}}"#);
+                let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await;
+                (s, String::from_utf8_lossy(&b).into_owned())
+            }
         };
         // Assert a refusal naming `needle` that leaves the stored declarations equal to `stored`.
         async fn refused(st: &Arc<AppState>, uri: &str, stored: &str, r: (StatusCode, String), needle: &str) {
@@ -2397,7 +2247,7 @@ async fn management_props_cases() {
         let (_, stored) = get(&st, uri).await;
         let r = put(format!(r#"[{{"name":"d","default":"{}"}}]"#, "d".repeat(64 * 1024 + 1))).await;
         refused(&st, uri, &stored, r, "default").await;
-}
+    }
     /// #1206: an unknown member in a declaration, its `acl` or the wrapper object is refused, never dropped.
     async fn management_props_refuses_unknown_members() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -2407,7 +2257,10 @@ async fn management_props_cases() {
         let put = |body: &str| {
             let st = st.clone();
             let body = body.to_string();
-            async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+            async move {
+                let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await;
+                (s, String::from_utf8_lossy(&b).into_owned())
+            }
         };
         // Every known member together, then a GET -> PUT round trip of the exact served body.
         let all = r#"{"dataProperties":[{"name":"k","scope":"shared","final":true,"type":"string","default":"d","inherit":false,"acl":{"read":["public"],"write":["owner"]}},{"name":"i","inherit":true}]}"#;
@@ -2422,10 +2275,16 @@ async fn management_props_cases() {
             (r#"{"dataProperties":[{"name":"x","scop":"shared"}]}"#, "unknown member 'scop'"),
             (r#"{"dataProperties":[{"name":"x","Final":true}]}"#, "unknown member 'Final'"),
             (r#"{"dataProperties":[{"name":"x","acl":{"manage":["owner"]}}]}"#, "unknown acl member 'manage'"),
-            (r#"{"dataProperties":[{"name":"x","acl":{"read":["public"],"Write":["owner"]}}]}"#, "unknown acl member 'Write'"),
+            (
+                r#"{"dataProperties":[{"name":"x","acl":{"read":["public"],"Write":["owner"]}}]}"#,
+                "unknown acl member 'Write'",
+            ),
             (r#"{"dataProperties":[{"name":"x"}],"extra":1}"#, "unknown member 'extra'"),
             (r#"{"dataProperties":[{"name":"x","bad\u0001":1}]}"#, "unknown member 'bad\\\\u{1}'"),
-            (r#"{"dataProperties":[{"name":"x","acl":{"read":[],"write":[],"delete":[]}}]}"#, "unknown acl member 'delete'"),
+            (
+                r#"{"dataProperties":[{"name":"x","acl":{"read":[],"write":[],"delete":[]}}]}"#,
+                "unknown acl member 'delete'",
+            ),
         ];
         for (body, needle) in cases {
             let (s, b) = put(body).await;
@@ -2439,7 +2298,7 @@ async fn management_props_cases() {
         for body in [r#"{"dataProperties":["x"]}"#, r#"{"dataProperties":[{"name":"x","acl":["public"]}]}"#] {
             assert_eq!(put(body).await.0, StatusCode::BAD_REQUEST, "{body}");
         }
-}
+    }
     /// The `props` wire shape: GET serves `{"dataProperties":[...]}`, PUT accepts only that object (a
     /// bare array, a missing or non-array `dataProperties` and any other member are `400 invalid-input`
     /// that change nothing), and a PUT replaces every declaration.
@@ -2451,12 +2310,20 @@ async fn management_props_cases() {
         let put = |body: &str| {
             let st = st.clone();
             let body = body.to_string();
-            async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+            async move {
+                let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await;
+                (s, String::from_utf8_lossy(&b).into_owned())
+            }
         };
         let names = |b: &str| -> Vec<String> {
             let v: serde_json::Value = serde_json::from_str(b).expect("json");
             assert_eq!(v.as_object().map(|o| o.len()), Some(1), "only dataProperties: {b}");
-            v["dataProperties"].as_array().expect("array").iter().map(|d| d["name"].as_str().unwrap_or("").to_string()).collect()
+            v["dataProperties"]
+                .as_array()
+                .expect("array")
+                .iter()
+                .map(|d| d["name"].as_str().unwrap_or("").to_string())
+                .collect()
         };
         let (s, b) = get(&st, uri).await;
         assert_eq!(s, StatusCode::OK);
@@ -2493,7 +2360,7 @@ async fn management_props_cases() {
         assert_eq!(names(&get(&st, uri).await.1), ["c"]);
         assert_eq!(put(r#"{"dataProperties":[]}"#).await.0, StatusCode::NO_CONTENT);
         assert!(names(&get(&st, uri).await.1).is_empty());
-}
+    }
     /// Review fix (#816): a default nested past the bound is refused 400 and stores nothing.
     async fn management_props_refuses_a_default_nested_past_the_bound() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -2507,7 +2374,7 @@ async fn management_props_cases() {
         assert!(!b.contains("\"d\""), "{b}");
         let (s, _, _) = send(&st, put_json("/v1/propz:deep/props", body(64).as_bytes())).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         management_props_bounds_scope_acl_and_default,
         management_props_refuses_unknown_members,
@@ -2531,7 +2398,7 @@ async fn data_plane_refuses_cases() {
             .unwrap();
         let (s, _, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
-}
+    }
     async fn management_props_get_put_and_errors() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
@@ -2575,12 +2442,12 @@ async fn data_plane_refuses_cases() {
         assert_eq!(s, StatusCode::NOT_FOUND);
         let (s, _) = send_method(&st, "DELETE", "/v1/propz:op/policy").await;
         assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
-}
+    }
     async fn management_on_missing_verb_is_404() {
         let st = fresh_state();
         let (s, _) = get(&st, "/v1/nope:nope/code").await;
         assert_eq!(s, StatusCode::NOT_FOUND);
-}
+    }
     async fn word_count_and_summarize_composition() {
         let wc = require!(read_artifact(WC), "word_count.wasm");
         let sum = require!(read_artifact(SUM), "summarize.wasm");
@@ -2600,7 +2467,7 @@ async fn data_plane_refuses_cases() {
         let (s, b) = post(&st, "/v1/docs:summarize", b"the quick brown fox jumps").await;
         assert_eq!(s, StatusCode::OK);
         assert!(b.contains("summary (5 words)"), "{b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         data_plane_refuses_an_integral_double_past_the_safe_range,
         management_props_get_put_and_errors,
@@ -2643,7 +2510,7 @@ async fn composition_errors_surface_frozen_cases() {
         let (s, b) = post(&st, "/v1/noco:run", b"call demo:other echo hi").await;
         assert_eq!(s, StatusCode::FORBIDDEN);
         assert!(b.contains("forbidden"), "{b}");
-}
+    }
     async fn idempotency_key_replays_per_route() {
         // M3: idempotency replay needs a STABLE identity, so it is honored only for an
         // AUTHENTICATED caller (an anonymous key is ignored — see the next test). The
@@ -2669,18 +2536,12 @@ async fn composition_errors_surface_frozen_cases() {
             }
         };
 
-        assert!(post_key("/v1/demo:run", "K1", b"echo alpha")
-            .await
-            .contains("alpha"));
+        assert!(post_key("/v1/demo:run", "K1", b"echo alpha").await.contains("alpha"));
         // Same key, different body → replays the original (alpha), not beta.
-        assert!(post_key("/v1/demo:run", "K1", b"echo beta")
-            .await
-            .contains("alpha"));
+        assert!(post_key("/v1/demo:run", "K1", b"echo beta").await.contains("alpha"));
         // The same key on a DIFFERENT route re-executes (scoped to the route).
-        assert!(post_key("/v1/demo:other", "K1", b"echo delta")
-            .await
-            .contains("delta"));
-}
+        assert!(post_key("/v1/demo:other", "K1", b"echo delta").await.contains("delta"));
+    }
     /// M3 — an ANONYMOUS caller's Idempotency-Key is ignored (no stable identity, so
     /// replay would let one anonymous caller see/skip another's result). Each request
     /// re-executes; on a no-auth server anonymous may still invoke (open default).
@@ -2704,7 +2565,7 @@ async fn composition_errors_surface_frozen_cases() {
         assert!(post_key("K1", b"echo alpha").await.contains("alpha"));
         // Same key, different body → RE-EXECUTES (no anonymous replay), so beta wins.
         assert!(post_key("K1", b"echo beta").await.contains("beta"));
-}
+    }
     /// M3 — when auth is configured, an anonymous caller may not MUTATE anything it
     /// would own (deploy, `:verb` management write, data-plane write), so it can't seize
     /// anonymously-owned/bootstrapped resources. Reads and public action INVOCATION
@@ -2716,50 +2577,27 @@ async fn composition_errors_surface_frozen_cases() {
 
         // Deploy: anonymous → 401; alice → 201.
         let (s, _) = upload(&st, "verb=pub:run", Some("application/wasm"), &demo).await;
-        assert_eq!(
-            s,
-            StatusCode::UNAUTHORIZED,
-            "anonymous deploy must be blocked"
-        );
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous deploy must be blocked");
         deploy_demo_as(&st, "verb=pub:run&exec=public", &alice, &demo).await;
 
         // `:verb` management write (policy) by anonymous → 401.
         assert_eq!(
-            send(
-                &st,
-                put_json("/v1/pub:run/policy", br#"{"execute":"public"}"#)
-            )
-            .await
-            .0,
+            send(&st, put_json("/v1/pub:run/policy", br#"{"execute":"public"}"#)).await.0,
             StatusCode::UNAUTHORIZED,
             "anonymous :verb management write must be blocked"
         );
 
         // Data-plane write by anonymous → 401; by alice → ok.
-        assert_eq!(
-            send(&st, put_json("/v1/thing/1", br#"{"k":"v"}"#)).await.0,
-            StatusCode::UNAUTHORIZED
-        );
+        assert_eq!(send(&st, put_json("/v1/thing/1", br#"{"k":"v"}"#)).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(delete(&st, "/v1/thing/1").await, StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            put_json_as(&st, "/v1/thing/1", &alice, br#"{"k":"v"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/thing/1", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
 
         // Reads stay open for anonymous (default $policy.read = public).
-        assert_eq!(
-            get(&st, "/v1/thing/1").await.0,
-            StatusCode::OK,
-            "anonymous read must not be blocked"
-        );
+        assert_eq!(get(&st, "/v1/thing/1").await.0, StatusCode::OK, "anonymous read must not be blocked");
         // A public action is still INVOKABLE anonymously (execute is public).
         let (s, b) = post(&st, "/v1/pub:run", b"echo hi").await;
-        assert_eq!(
-            s,
-            StatusCode::OK,
-            "public action invokable anonymously: {b}"
-        );
-}
+        assert_eq!(s, StatusCode::OK, "public action invokable anonymously: {b}");
+    }
     crate::tests::test_support::run_async_cases!(
         composition_errors_surface_frozen_codes,
         idempotency_key_replays_per_route,
@@ -2803,18 +2641,12 @@ async fn redeploy_existing_route_requires_cases() {
         // bob has no write grant on alice's verb -> 403 forbidden.
         let (s, body) = upload_as(&st, "verb=acl:hij", &bob, &demo).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
-        assert!(
-            body.contains("\"restact_code\":\"forbidden\""),
-            "body: {body}"
-        );
+        assert!(body.contains("\"restact_code\":\"forbidden\""), "body: {body}");
 
         // Ownership is untouched: `:policy` (read is public by default) still names
         // alice as owner.
         let (_, pol) = get_as(&st, "/v1/acl:hij/policy", &alice).await;
-        assert!(
-            pol.contains("\"owner\":\"alice\""),
-            "owner must be unchanged: {pol}"
-        );
+        assert!(pol.contains("\"owner\":\"alice\""), "owner must be unchanged: {pol}");
 
         // The code was NOT replaced: same ETag as before bob's attempt.
         let (_, h_after, _) = send(
@@ -2822,17 +2654,13 @@ async fn redeploy_existing_route_requires_cases() {
             Request::builder()
                 .method("GET")
                 .uri("/v1/acl:hij/code")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+                .header(header::AUTHORIZATION, format!("Bearer {alice}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
-        assert_eq!(
-            h_after.get(header::ETAG),
-            Some(&code_before),
-            "code must not be replaced by a rejected redeploy"
-        );
-}
+        assert_eq!(h_after.get(header::ETAG), Some(&code_before), "code must not be replaced by a rejected redeploy");
+    }
     /// D1/D2 (owner branch) — the owner re-`POST`ing her own verb is UNCHANGED:
     /// the fresh-deploy semantics apply verbatim, including honoring `exec=`.
     async fn redeploy_by_owner_allowed() {
@@ -2853,7 +2681,7 @@ async fn redeploy_existing_route_requires_cases() {
         assert_eq!(s, StatusCode::FORBIDDEN, "exec=owner honored on owner redeploy");
         let (s, _) = post_as(&st, "/v1/own:red", &alice, b"echo hi").await;
         assert_eq!(s, StatusCode::OK);
-}
+    }
     /// D2 — an authorized non-owner (write-grantee) MAY redeploy, and the
     /// replacement preserves the existing policy verbatim (owner + matcher lists
     /// unchanged) — a write grant is a code grant, never an ownership transfer.
@@ -2864,13 +2692,7 @@ async fn redeploy_existing_route_requires_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         deploy_demo_as(&st, "verb=grant:red", &alice, &demo).await;
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/grant:red/policy",
-                &alice,
-                br#"{"write":["owner","sub:bob"]}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/grant:red/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
         );
 
@@ -2885,7 +2707,7 @@ async fn redeploy_existing_route_requires_cases() {
         // The invocation now serves bob's freshly-deployed code (still runs).
         let (s, body) = post_as(&st, "/v1/grant:red", &alice, b"echo hi").await;
         assert_eq!(s, StatusCode::OK, "{body}");
-}
+    }
     /// D2 — a non-owner write-grantee may not use a redeploy to shape policy or
     /// borrow the owner's execution authority: `exec=` is refused (400
     /// invalid-input, a fail-loud rejection of a parameter that would otherwise be
@@ -2897,13 +2719,7 @@ async fn redeploy_existing_route_requires_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         deploy_demo_as(&st, "verb=grant:shape", &alice, &demo).await;
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/grant:shape/policy",
-                &alice,
-                br#"{"write":["owner","sub:bob"]}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/grant:shape/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
         );
 
@@ -2914,7 +2730,7 @@ async fn redeploy_existing_route_requires_cases() {
         let (s, body) = upload_as(&st, "verb=grant:shape&runs_as=owner", &bob, &demo).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("\"restact_code\":\"forbidden\""), "{body}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         redeploy_existing_route_requires_write_acl,
         redeploy_by_owner_allowed,
@@ -2962,27 +2778,18 @@ async fn description_lifecycle_post_code_cases() {
         // Declare, then POST-replace WITHOUT the parameter: cleared.
         deploy_demo_as(&st, "verb=desc:lc&description=first", &alice, &comp_a).await;
         let (_, meta) = get_as(&st, "/v1/desc:lc/meta", &alice).await;
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
-            "first",
-            "{meta}"
-        );
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"], "first", "{meta}");
         deploy_demo_as(&st, "verb=desc:lc", &alice, &comp_a).await;
         let (_, meta) = get_as(&st, "/v1/desc:lc/meta", &alice).await;
         assert!(
-            serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]
-                .get("description")
-                .is_none(),
+            serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"].get("description").is_none(),
             "an omitted description on POST replacement clears it: {meta}"
         );
 
         // Re-declare, then PUT :verb/code (no query params at all) swapping in
         // comp B's DIFFERENT bytes: description preserved.
         deploy_demo_as(&st, "verb=desc:lc&description=second", &alice, &comp_a).await;
-        assert_eq!(
-            put_code_as(&st, "/v1/desc:lc/code", &alice, &comp_b).await,
-            StatusCode::NO_CONTENT
-        );
+        assert_eq!(put_code_as(&st, "/v1/desc:lc/code", &alice, &comp_b).await, StatusCode::NO_CONTENT);
         let (_, meta) = get_as(&st, "/v1/desc:lc/meta", &alice).await;
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
@@ -2998,8 +2805,7 @@ async fn description_lifecycle_post_code_cases() {
         // description stays the CURRENT one ("third"), not the one live when comp
         // B was itself live ("second").
         deploy_demo_as(&st, "verb=desc:lc&description=third", &alice, &comp_a).await;
-        let (s, body) =
-            rollback_as(&st, "/v1/desc:lc/rollback", &alice, &comp_b_sha, None, None).await;
+        let (s, body) = rollback_as(&st, "/v1/desc:lc/rollback", &alice, &comp_b_sha, None, None).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
         let (_, meta) = get_as(&st, "/v1/desc:lc/meta", &alice).await;
         assert_eq!(
@@ -3011,13 +2817,7 @@ async fn description_lifecycle_post_code_cases() {
         // A write-grantee's POST replacement may declare/change the description —
         // it lends no authority, unlike exec/runs_as/invoker.
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/desc:lc/policy",
-                &alice,
-                br#"{"write":["owner","sub:bob"]}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/desc:lc/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
         );
         // S4: a `PUT :verb/policy` rewrite on a WASM-backed verb (comp A is
@@ -3030,8 +2830,7 @@ async fn description_lifecycle_post_code_cases() {
             "third",
             "a policy-only PUT (wasm-backed) must preserve the description: {meta}"
         );
-        let (s, body) =
-            upload_as(&st, "verb=desc:lc&description=bob%27s%20words", &bob, &comp_a).await;
+        let (s, body) = upload_as(&st, "verb=desc:lc&description=bob%27s%20words", &bob, &comp_a).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (_, meta) = get_as(&st, "/v1/desc:lc/meta", &alice).await;
         assert_eq!(
@@ -3039,7 +2838,7 @@ async fn description_lifecycle_post_code_cases() {
             "bob's words",
             "a write-grantee may set the description: {meta}"
         );
-}
+    }
     /// S4 (fix-forward) — the description lifecycle over the SOURCE (JS) deploy
     /// path: the one an embedder's JS verbs use, and — unlike the wasm path
     /// T5 above exercises — untouched by any test before this one, so every
@@ -3070,11 +2869,7 @@ async fn description_lifecycle_post_code_cases() {
         .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let (_, meta) = get_as(&st, "/v1/desc:js/meta", &alice).await;
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
-            "first",
-            "{meta}"
-        );
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"], "first", "{meta}");
 
         // `PUT :verb/policy` (set_policy's SOURCE branch, manage.rs) keeps it.
         assert_eq!(
@@ -3091,8 +2886,7 @@ async fn description_lifecycle_post_code_cases() {
         // `PUT :verb/code` with a DIFFERENT text/javascript body (replace_source,
         // manage.rs) keeps it.
         let v2_src = r#"function invoke(i){ return "v2"; }"#;
-        let (s, b) =
-            put_source_code_as(&st, "/v1/desc:js/code", &alice, "text/javascript", v2_src).await;
+        let (s, b) = put_source_code_as(&st, "/v1/desc:js/code", &alice, "text/javascript", v2_src).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         let (_, meta) = get_as(&st, "/v1/desc:js/meta", &alice).await;
         assert_eq!(
@@ -3154,16 +2948,15 @@ async fn description_lifecycle_post_code_cases() {
         // record/live construction, deploy.rs — POST re-declares every deploy-time
         // profile field for a source verb exactly like a wasm one).
         let (s, b) =
-            upload_src_as(&st, "verb=desc:js&kind=action&lang=text/javascript", &alice, "text/javascript", v1_src).await;
+            upload_src_as(&st, "verb=desc:js&kind=action&lang=text/javascript", &alice, "text/javascript", v1_src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let (_, meta) = get_as(&st, "/v1/desc:js/meta", &alice).await;
         assert!(
-            serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]
-                .get("description")
-                .is_none(),
+            serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"].get("description").is_none(),
             "an omitted description on POST replacement clears it (source verb too): {meta}"
         );
-}
+    }
     /// D2 — a verb deployed runs-as-owner is replaceable only by its OWNER: a
     /// write-grantee may not swap the program under a preserved setuid bit, on
     /// EITHER the `POST` redeploy path or `PUT :verb/code`.
@@ -3187,7 +2980,7 @@ async fn description_lifecycle_post_code_cases() {
         let (s, body) = upload_as(&st, "verb=rao:op&runs_as=owner", &alice, &demo).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         assert_eq!(put_code_as(&st, "/v1/rao:op/code", &alice, &demo).await, StatusCode::NO_CONTENT);
-}
+    }
     /// D3 — `PUT :verb/policy` is `manage` (owner-only): a `write`-grantee may not
     /// touch policy at all — including reassigning `owner` — even though they may
     /// redeploy code.
@@ -3208,10 +3001,7 @@ async fn description_lifecycle_post_code_cases() {
             put_json_as(&st, "/v1/mng:pol/policy", &bob, br#"{"execute":"public"}"#).await,
             StatusCode::FORBIDDEN
         );
-        assert_eq!(
-            put_json_as(&st, "/v1/mng:pol/policy", &bob, br#"{"owner":"bob"}"#).await,
-            StatusCode::FORBIDDEN
-        );
+        assert_eq!(put_json_as(&st, "/v1/mng:pol/policy", &bob, br#"{"owner":"bob"}"#).await, StatusCode::FORBIDDEN);
         let (_, pol) = get_as(&st, "/v1/mng:pol/policy", &alice).await;
         assert!(pol.contains("\"owner\":\"alice\""), "owner unchanged: {pol}");
 
@@ -3220,7 +3010,7 @@ async fn description_lifecycle_post_code_cases() {
             put_json_as(&st, "/v1/mng:pol/policy", &alice, br#"{"execute":"public"}"#).await,
             StatusCode::NO_CONTENT
         );
-}
+    }
     crate::tests::test_support::run_async_cases!(
         description_lifecycle_post_code_and_rollback,
         description_lifecycle_over_the_js_source_path,
@@ -3275,15 +3065,8 @@ const HISTORY_RESPONSE_ALLOWED_KEYS: &[&str] = &[
 
 /// The COMPLETE D1 member set for one `history[]` entry — see
 /// `HISTORY_RESPONSE_ALLOWED_KEYS`.
-const HISTORY_ENTRY_ALLOWED_KEYS: &[&str] = &[
-    "sha256",
-    "sourceSha256",
-    "sourceMediaType",
-    "kind",
-    "deployedBy",
-    "codeDeployedAtUnix",
-    "supersededAtUnix",
-];
+const HISTORY_ENTRY_ALLOWED_KEYS: &[&str] =
+    &["sha256", "sourceSha256", "sourceMediaType", "kind", "deployedBy", "codeDeployedAtUnix", "supersededAtUnix"];
 
 /// Assert every member of JSON object `v` is in `allowed` — the shape pin
 /// that replaces a substring sniff for "this response never carries blob
@@ -3318,7 +3101,7 @@ async fn code_delete_is_manage_cases() {
 
         assert_eq!(delete_as(&st, "/v1/mng:del/code", &bob).await, StatusCode::FORBIDDEN);
         assert_eq!(delete_as(&st, "/v1/mng:del/code", &alice).await, StatusCode::NO_CONTENT);
-}
+    }
     /// Compatibility — an anonymous-open (no-auth) host is UNAFFECTED: every
     /// registration is anonymous-owned, so an anonymous redeploy always hits the
     /// owner branch and `exec=` is honored exactly as before this ADR (regression
@@ -3335,7 +3118,7 @@ async fn code_delete_is_manage_cases() {
         // The anonymous caller (who matches the anonymous owner) may still invoke.
         let (s, _) = post(&st, "/v1/anon:red", b"echo hi").await;
         assert_eq!(s, StatusCode::OK);
-}
+    }
     /// A native verb's own key takes no write, whatever its write policy and whatever its `shadow` setting (ADR-0052
     /// sub-decision 2): an embedder-opened native (`write: public`) refuses a replacement from any caller, like a
     /// stock one, so the native's `write` policy never gates a native key. The refusal is a 403 on an authenticated
@@ -3394,7 +3177,7 @@ async fn code_delete_is_manage_cases() {
             Some(crate::wasm_exec::VerbKind::Function),
             "the native still answers"
         );
-}
+    }
     /// D1/D3 — after a code change, `GET :verb/history` reports the current
     /// triple + owner + attribution stamps + exactly one ring entry naming the
     /// SUPERSEDED version, and BOTH the response object and its entries carry
@@ -3433,7 +3216,7 @@ async fn code_delete_is_manage_cases() {
         assert_eq!(hist[0]["deployedBy"], "alice");
         assert!(hist[0].get("sourceSha256").is_none());
         assert!(hist[0]["supersededAtUnix"].is_u64());
-}
+    }
     crate::tests::test_support::run_async_cases!(
         code_delete_is_manage_owner_only,
         anonymous_open_redeploy_unchanged,
@@ -3451,7 +3234,7 @@ async fn discovery_advertises_verb_history_cases() {
         let st = fresh_state();
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(disc.contains("verb-history"), "{disc}");
-}
+    }
     /// D3 ACL — history is gated on `write`, the same 401/403 split every other
     /// management-plane read enforces: anonymous is refused authentication, a
     /// non-owner with only (public) `execute` is refused authorization.
@@ -3476,7 +3259,7 @@ async fn discovery_advertises_verb_history_cases() {
 
         // alice (owner) may read it.
         assert_eq!(get_as(&st, "/v1/hist:acl/history", &alice).await.0, StatusCode::OK);
-}
+    }
     /// PR #71 security review item 7: `GET :verb/history` on a CONCRETE INSTANCE
     /// path of a wildcard-defined verb must resolve like `GET :verb/code` does
     /// (up the ancestor walk to the effective definition) — not 404 just because
@@ -3512,7 +3295,7 @@ async fn discovery_advertises_verb_history_cases() {
         // A route with NO definition anywhere in its ancestry still 404s.
         let (s, _) = get_as(&st, "/v1/gizmos/1:poke/history", &alice).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
-}
+    }
     /// A policy-only rewrite pushes NOTHING to history (D2): after `PUT
     /// :verb/policy`, the ring is still empty and `codeDeployedAtUnix` is
     /// unchanged — verified at the HTTP layer, end to end.
@@ -3542,7 +3325,7 @@ async fn discovery_advertises_verb_history_cases() {
         assert_eq!(after["codeDeployedAtUnix"], before["codeDeployedAtUnix"]);
         assert_eq!(after["firstDeployedAtUnix"], before["firstDeployedAtUnix"]);
         assert_eq!(after["deployedBy"], before["deployedBy"]);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         discovery_advertises_verb_history_feature_token,
         history_get_401_anonymous_403_execute_only_principal,
@@ -3606,7 +3389,7 @@ async fn rollback_object_binding_ownership_cases() {
             "bob is write-granted on the verb; the object gate's ancestor-ownership requirement is \
              exempt for rollback in every binding mode (ADR-0089 rollback exemption): {b}"
         );
-}
+    }
     /// The exemption above (ADR-0089 rollback exemption) is scoped to exactly
     /// ONE branch of `object_binding_gate` — the ancestor-OWNERSHIP mismatch.
     /// Every other branch is unaffected for rollback: the Strict-mode
@@ -3682,7 +3465,7 @@ async fn rollback_object_binding_ownership_cases() {
                 ),
             }
         }
-}
+    }
     /// The exact live-confirmed scenario (downstream:
     /// Chris-ruled 2026-08-12): under `RESTACT_OBJECT_BINDING=strict`, a
     /// non-owner caller holding an ORDINARY registration `write` grant on the
@@ -3700,14 +3483,8 @@ async fn rollback_object_binding_ownership_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
 
         // Strict requires the object to exist before a verb can be deployed on it.
-        assert_eq!(
-            put_json_as(&st, "/v1/strictrb/one", &alice, br#"{"title":"alice's"}"#).await,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            upload_as(&st, "verb=strictrb/one:v&kind=action", &alice, &demo).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/strictrb/one", &alice, br#"{"title":"alice's"}"#).await, StatusCode::CREATED);
+        assert_eq!(upload_as(&st, "verb=strictrb/one:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
         // Give history something to roll back to.
         assert_eq!(put_code_as(&st, "/v1/strictrb/one:v/code", &alice, &wc).await, StatusCode::NO_CONTENT);
         let demo_sha = crate::store::sha256_hex(&demo);
@@ -3732,7 +3509,7 @@ async fn rollback_object_binding_ownership_cases() {
             "a write-granted non-owner must still be refused a real code replacement under strict \
              object-binding — the exemption is rollback-only, never real deploys"
         );
-}
+    }
     /// D4 — the expected-echo TOCTOU rail: a target that does not name an entry
     /// CURRENTLY in the ring is refused 409-class, never silently ignored or
     /// treated as a no-op. Covers both "never existed" and "existed but the ring
@@ -3744,8 +3521,7 @@ async fn rollback_object_binding_ownership_cases() {
         deploy_demo_as(&st, "verb=rb:stale", &alice, &demo).await;
 
         // A sha256 that has never appeared in this route's history at all.
-        let (s, b) =
-            rollback_as(&st, "/v1/rb:stale/rollback", &alice, &"0".repeat(64), None, None).await;
+        let (s, b) = rollback_as(&st, "/v1/rb:stale/rollback", &alice, &"0".repeat(64), None, None).await;
         assert_eq!(s, StatusCode::CONFLICT, "{b}");
         assert!(b.contains("\"restact_code\":\"conflict\""), "{b}");
 
@@ -3754,7 +3530,7 @@ async fn rollback_object_binding_ownership_cases() {
         let demo_sha = crate::store::sha256_hex(&demo);
         let (s, b) = rollback_as(&st, "/v1/rb:stale/rollback", &alice, &demo_sha, None, None).await;
         assert_eq!(s, StatusCode::CONFLICT, "{b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         rollback_object_binding_ownership_exempt_for_write_grantee,
         object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback,
@@ -3798,7 +3574,7 @@ async fn rollback_target_naming_cases() {
         assert_eq!(s, StatusCode::CONFLICT, "must be 409, not 503 unavailable: {b}");
         assert!(b.contains("\"restact_code\":\"conflict\""), "{b}");
         assert!(b.to_lowercase().contains("gone") || b.to_lowercase().contains("missing"), "{b}");
-}
+    }
     /// D4 wasm shape — rollback rebinds `code` to the prior blob and restores
     /// OBSERVABLE behavior: invoking the route after rollback behaves like the
     /// prior version again, not like the version that superseded it.
@@ -3846,7 +3622,7 @@ async fn rollback_target_naming_cases() {
             "word-count behavior restored after rollback: {}",
             String::from_utf8_lossy(&b3)
         );
-}
+    }
     /// D4 source shape — a source-language verb rolls back to a PRIOR SOURCE,
     /// re-run against the CURRENT runner (never a resurrected old runner blob),
     /// restoring observable behavior.
@@ -3859,8 +3635,7 @@ async fn rollback_target_naming_cases() {
 
         let v1_src = r#"function invoke(i){ return "v1"; }"#;
         let (s, b) =
-            upload_src_as(&st, "verb=rb:src&kind=action&lang=text/javascript", &alice, "text/javascript", v1_src)
-                .await;
+            upload_src_as(&st, "verb=rb:src&kind=action&lang=text/javascript", &alice, "text/javascript", v1_src).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let v1_sha = crate::store::sha256_hex(v1_src.as_bytes());
         let (s, b) = post_as(&st, "/v1/rb:src", &alice, b"x").await;
@@ -3868,8 +3643,8 @@ async fn rollback_target_naming_cases() {
         assert_eq!(b, "v1");
 
         let v2_src = r#"function invoke(i){ return "v2"; }"#;
-        let (s, b) = upload_src_as(&st, "verb=rb:src&kind=action&lang=text/javascript", &alice, "text/javascript", v2_src)
-            .await;
+        let (s, b) =
+            upload_src_as(&st, "verb=rb:src&kind=action&lang=text/javascript", &alice, "text/javascript", v2_src).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let (_, b) = post_as(&st, "/v1/rb:src", &alice, b"x").await;
         assert_eq!(b, "v2");
@@ -3903,7 +3678,7 @@ async fn rollback_target_naming_cases() {
 
         let (_, b) = post_as(&st, "/v1/rb:src", &alice, b"x").await;
         assert_eq!(b, "v1", "source-verb behavior restored after rollback");
-}
+    }
     /// Roll-forward is just another rollback (the Consequences note): rolling back
     /// TWICE (once to undo, once to redo) works because a rollback itself pushes
     /// the rolled-back-FROM state into history (D2's "pushed like any other code
@@ -3948,7 +3723,7 @@ async fn rollback_target_naming_cases() {
         );
         let (s, b) = rollback_as(&st, "/v1/rb:fwd/rollback", &alice, &demo_sha, None, None).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         rollback_target_naming_a_purged_blob_is_409_not_500,
         rollback_wasm_restores_observable_behavior,
@@ -3995,10 +3770,7 @@ impl HookCase {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         let (uri, query) = if hook {
-            (
-                format!("/v1/hk{tag}/%7Bid%7D:onCreate"),
-                format!("verb=hk{tag}/{{id}}:onCreate&kind=action&object=allow"),
-            )
+            (format!("/v1/hk{tag}/%7Bid%7D:onCreate"), format!("verb=hk{tag}/{{id}}:onCreate&kind=action&object=allow"))
         } else {
             (format!("/v1/hkctl{tag}:op"), format!("verb=hkctl{tag}:op&kind=action"))
         };
@@ -4128,23 +3900,21 @@ async fn rollback_runs_as_owner_cases() {
 
         let (s, b) = rollback_as(&st, "/v1/rb:rao/rollback", &alice, &demo_sha, None, None).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
-}
-    crate::tests::test_support::run_async_cases!(
-        rollback_runs_as_owner_verb_only_owner_may_roll_back,
-    );
+    }
+    crate::tests::test_support::run_async_cases!(rollback_runs_as_owner_verb_only_owner_may_roll_back,);
 }
 
 #[tokio::test]
 async fn hook_owner_only_mem_cases() {
     async fn hook_put_code_owner_only_mem() {
         hook_put_code_denied_to_write_grantee(auth_state(), "mem").await;
-}
+    }
     async fn hook_instance_path_owner_only_mem() {
         hook_instance_path_denied_to_write_grantee(auth_state(), "mem").await;
-}
+    }
     async fn hook_rollback_owner_only_mem() {
         hook_rollback_denied_to_write_grantee(auth_state(), "mem").await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         hook_put_code_owner_only_mem,
         hook_instance_path_owner_only_mem,
@@ -4155,13 +3925,13 @@ async fn hook_owner_only_mem_cases() {
 async fn hook_redeploy_owner_cases() {
     async fn hook_redeploy_owner_only_mem() {
         hook_redeploy_denied_to_write_grantee(auth_state(), "mem").await;
-}
+    }
     async fn hook_owner_replace_and_rollback_mem() {
         hook_owner_may_replace_and_roll_back(auth_state(), "mem").await;
-}
+    }
     async fn hook_control_plain_verb_unchanged_mem() {
         plain_verb_write_grantee_unchanged(auth_state(), "mem").await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         hook_redeploy_owner_only_mem,
         hook_owner_replace_and_rollback_mem,
@@ -4182,10 +3952,7 @@ fn pg_auth_state() -> Option<Arc<AppState>> {
 /// Unique per run: a persistent database never sees a route collision.
 #[cfg(feature = "postgres")]
 fn pg_tag() -> String {
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     format!("pg{}x{}", std::process::id(), n)
 }
 
@@ -4291,12 +4058,7 @@ async fn pg_lp_listing_is_byte_ordered() {
     let ws_sub: Vec<String> = want.iter().filter(|p| p.contains("/ws/")).cloned().collect();
     assert_eq!(
         ws_sub,
-        [
-            format!("{tag}/ws/1"),
-            format!("{tag}/ws/A"),
-            format!("{tag}/ws/a"),
-            format!("{tag}/ws/\u{e9}")
-        ]
+        [format!("{tag}/ws/1"), format!("{tag}/ws/A"), format!("{tag}/ws/a"), format!("{tag}/ws/\u{e9}")]
     );
     assert_eq!(results[2].1, ws_sub, "{} excludes ws-a", results[2].0);
 }
@@ -4324,7 +4086,7 @@ async fn rollback_invoker_grant_verb_cases() {
 
         let (s, b) = rollback_as(&st, "/v1/rb:inv/rollback", &alice, &demo_sha, None, None).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
-}
+    }
     /// D5 positive case — an ordinary write-grantee (no runs-as-owner / invoker
     /// grant in play) MAY roll back, exactly as they may `PUT :verb/code`; the
     /// rollback preserves the verb's policy verbatim (never a policy channel).
@@ -4347,11 +4109,8 @@ async fn rollback_invoker_grant_verb_cases() {
 
         let (_, pol) = get_as(&st, "/v1/rb:grant/policy", &alice).await;
         assert!(pol.contains("\"owner\":\"alice\""), "owner unchanged by rollback: {pol}");
-        assert!(
-            pol.contains("\"sub:bob\""),
-            "the write grant itself is untouched by rollback: {pol}"
-        );
-}
+        assert!(pol.contains("\"sub:bob\""), "the write grant itself is untouched by rollback: {pol}");
+    }
     /// D5 — anonymous is refused authentication (401), same split as every other
     /// mutating property write on an auth-configured host.
     async fn rollback_anonymous_401() {
@@ -4364,10 +4123,9 @@ async fn rollback_invoker_grant_verb_cases() {
         let demo_sha = crate::store::sha256_hex(&demo);
 
         let (s, b) =
-            post(&st, "/v1/rb:anon/rollback", serde_json::json!({ "sha256": demo_sha }).to_string().as_bytes())
-                .await;
+            post(&st, "/v1/rb:anon/rollback", serde_json::json!({ "sha256": demo_sha }).to_string().as_bytes()).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
-}
+    }
     /// D4 — rollback is metered like any deploy (MOD-D1): it debits the SAME
     /// `DEPLOY_FUEL` cost as `POST /v1/modules` / `PUT :verb/code`, and an
     /// over-quota caller is refused before the rebind runs (429, `quota`).
@@ -4396,7 +4154,7 @@ async fn rollback_invoker_grant_verb_cases() {
         let (s, b) = rollback_as(&st, "/v1/rb:quota/rollback", &alice, &wc_sha, None, None).await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
         assert!(b.contains("\"restact_code\":\"quota\""), "{b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         rollback_invoker_grant_verb_only_owner_may_roll_back,
         rollback_by_ordinary_write_grantee_allowed_and_preserves_policy,
@@ -4423,12 +4181,7 @@ async fn rollback_invoker_grant_verb_cases() {
 fn auth_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("exec");
-    mk_state_bound(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
-        binding,
-    )
+    mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), binding)
 }
 
 #[tokio::test]
@@ -4445,16 +4198,9 @@ async fn implicit_binding_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         // Alice owns the object; she has NOT deployed this verb name on it.
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/alicews", &alice, br#"{"title":"alice"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/alicews", &alice, br#"{"title":"alice"}"#).await, StatusCode::CREATED);
         let (s, body) = upload_as(&st, "verb=ws/alicews:evil&kind=action", &bob, &demo).await;
-        assert_eq!(
-            s,
-            StatusCode::CREATED,
-            "implicit binding is an UNCOUPLED plane by design: {body}"
-        );
+        assert_eq!(s, StatusCode::CREATED, "implicit binding is an UNCOUPLED plane by design: {body}");
         // And bob owns what he defined — the confused-deputy shape the downstream
         // report describes (a client that enumerates verbs on alice's object will
         // offer bob's verb, which then runs with the *invoker's* authority).
@@ -4463,7 +4209,7 @@ async fn implicit_binding_cases() {
         // Note what is NOT reachable this way: the verb runs as its caller, and the
         // object capability is ACL-checked against that caller, so defining the verb
         // grants bob no read of alice's data by itself.
-}
+    }
     /// `strict` closes it for a CONCRETE route: the deploy is authorized against the
     /// object the route binds to. Two distinct refusals, one per object state.
     async fn strict_binding_refuses_a_fresh_key_under_a_foreign_object() {
@@ -4473,10 +4219,7 @@ async fn implicit_binding_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         // A neutral object path (no principal name in it) so the no-oracle
         // assertion below is about the RESPONSE, not about the path bob supplied.
-        assert_eq!(
-            put_json_as(&st, "/v1/hq/one", &alice, br#"{"title":"alice's"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/hq/one", &alice, br#"{"title":"alice's"}"#).await, StatusCode::CREATED);
         // (a) The object exists and bob does not own it -> 403 forbidden.
         let (s, body) = upload_as(&st, "verb=hq/one:evil&kind=action", &bob, &demo).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
@@ -4489,19 +4232,11 @@ async fn implicit_binding_cases() {
         assert_eq!(s, StatusCode::CONFLICT, "{body}");
         assert!(body.contains("\"restact_code\":\"object-binding\""), "{body}");
         // Neither attempt registered anything.
-        assert_eq!(
-            get(&st, "/v1/hq/one:evil/code").await.0,
-            StatusCode::NOT_FOUND
-        );
+        assert_eq!(get(&st, "/v1/hq/one:evil/code").await.0, StatusCode::NOT_FOUND);
         // Alice, the object's owner, may define verbs on it — the gate is ownership,
         // not a blanket refusal.
-        assert_eq!(
-            upload_as(&st, "verb=hq/one:ok&kind=action", &alice, &demo)
-                .await
-                .0,
-            StatusCode::CREATED
-        );
-}
+        assert_eq!(upload_as(&st, "verb=hq/one:ok&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    }
     /// THE wildcard answer. A `{id}`-bearing route is not "unownable": the coupled
     /// gate resolves it to the deepest CONCRETE ancestor (the literal prefix up to
     /// the first wildcard) and requires ownership of that object. So a
@@ -4525,25 +4260,15 @@ async fn implicit_binding_cases() {
         assert!(body.contains("\"restact_code\":\"object-binding\""), "{body}");
 
         // Seed creates + owns the collection root, then deploys the engine verbs.
+        assert_eq!(put_json_as(&st, "/v1/ws", &seed, br#"{"kind":"root"}"#).await, StatusCode::CREATED);
         assert_eq!(
-            put_json_as(&st, "/v1/ws", &seed, br#"{"kind":"root"}"#).await,
+            upload_as(&st, "verb=ws/%7Bid%7D:pageView&kind=action&exec=public", &seed, &demo).await.0,
             StatusCode::CREATED
         );
         assert_eq!(
-            upload_as(&st, "verb=ws/%7Bid%7D:pageView&kind=action&exec=public", &seed, &demo)
+            upload_as(&st, "verb=ws/%7Bid%7D/pages/%7Bid%7D/blocks/%7Bid%7D:cellView&kind=action", &seed, &demo,)
                 .await
                 .0,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            upload_as(
-                &st,
-                "verb=ws/%7Bid%7D/pages/%7Bid%7D/blocks/%7Bid%7D:cellView&kind=action",
-                &seed,
-                &demo,
-            )
-            .await
-            .0,
             StatusCode::CREATED
         );
 
@@ -4567,21 +4292,13 @@ async fn implicit_binding_cases() {
 
         // The mechanism is USABLE, not just restrictive: bob creates his own
         // workspace and the seed's wildcard engine verb resolves + runs on it.
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/bobws", &bob, br#"{"title":"bob"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/bobws", &bob, br#"{"title":"bob"}"#).await, StatusCode::CREATED);
         let (s, out) = post_as(&st, "/v1/ws/bobws:pageView", &bob, b"echo hi").await;
         assert_eq!(s, StatusCode::OK, "{out}");
         assert!(out.contains("hi"), "{out}");
         // Bob owns `ws/bobws`, so his own object stays his to extend.
-        assert_eq!(
-            upload_as(&st, "verb=ws/bobws:mine&kind=action", &bob, &demo)
-                .await
-                .0,
-            StatusCode::CREATED
-        );
-}
+        assert_eq!(upload_as(&st, "verb=ws/bobws:mine&kind=action", &bob, &demo).await.0, StatusCode::CREATED);
+    }
     /// The residual `strict` does NOT remove, stated as a test so an adopter cannot
     /// miss it: owning a collection ROOT confers verb-definition authority over every
     /// entity beneath it (the MOO class/instance model — the collection owner defines
@@ -4594,36 +4311,19 @@ async fn implicit_binding_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         // Alice wins the root (first PUT owns it), bob owns only his entity.
-        assert_eq!(
-            put_json_as(&st, "/v1/ws", &alice, br#"{}"#).await,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/bobws", &bob, br#"{"title":"bob"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws", &alice, br#"{}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/ws/bobws", &bob, br#"{"title":"bob"}"#).await, StatusCode::CREATED);
         // Alice's wildcard verb resolves on BOB's object, and runs as its caller.
         assert_eq!(
-            upload_as(&st, "verb=ws/%7Bid%7D:classView&kind=action&exec=public", &alice, &demo)
-                .await
-                .0,
+            upload_as(&st, "verb=ws/%7Bid%7D:classView&kind=action&exec=public", &alice, &demo).await.0,
             StatusCode::CREATED
         );
         let (s, out) = post_as(&st, "/v1/ws/bobws:classView", &bob, b"echo hi").await;
-        assert_eq!(
-            s,
-            StatusCode::OK,
-            "root ownership defines behavior for every entity beneath: {out}"
-        );
+        assert_eq!(s, StatusCode::OK, "root ownership defines behavior for every entity beneath: {out}");
         // But she may NOT define a verb on bob's entity directly — the concrete key
         // is gated on the concrete object.
-        assert_eq!(
-            upload_as(&st, "verb=ws/bobws:direct&kind=action", &alice, &demo)
-                .await
-                .0,
-            StatusCode::FORBIDDEN
-        );
-}
+        assert_eq!(upload_as(&st, "verb=ws/bobws:direct&kind=action", &alice, &demo).await.0, StatusCode::FORBIDDEN);
+    }
     crate::tests::test_support::run_async_cases!(
         implicit_binding_does_not_gate_a_fresh_key_on_a_foreign_object,
         strict_binding_refuses_a_fresh_key_under_a_foreign_object,
@@ -4643,13 +4343,10 @@ async fn coupled_binding_ownership_cases() {
         let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
         // One anonymous caller creates the object; another (indistinguishable) one
         // deploys a fresh key on it — no 403 exists to hit.
-        assert_eq!(
-            send(&st, put_json("/v1/shared", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/shared", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
         deploy_demo(&st, "verb=shared:one&kind=action", &demo).await;
         deploy_demo(&st, "verb=shared:two&kind=action", &demo).await;
-}
+    }
     /// M16 — the UNAUTHENTICATED discovery document does not leak owner-sensitive
     /// fields: a declared property's `default` value (which may hold a secret) and its
     /// read/write ACL tokens are redacted, while the property name + the read-gated
@@ -4659,35 +4356,20 @@ async fn coupled_binding_ownership_cases() {
         let st = fresh_state();
         deploy_demo(&st, "verb=conf:probe&kind=action", &obj).await;
         let props = br#"{"dataProperties":[{"name":"apikey","default":"SECRET-XYZ","acl":{"read":["sub:alice"],"write":["owner"]}}]}"#;
-        assert_eq!(
-            send(&st, put_json("/v1/conf:probe/props", props)).await.0,
-            StatusCode::NO_CONTENT
-        );
+        assert_eq!(send(&st, put_json("/v1/conf:probe/props", props)).await.0, StatusCode::NO_CONTENT);
 
         // Public discovery: the property NAME is advertised but NOT its default/acl.
         let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(
-            disc.contains("apikey"),
-            "property name still advertised: {disc}"
-        );
-        assert!(
-            !disc.contains("SECRET-XYZ"),
-            "M16: the default value must be redacted: {disc}"
-        );
-        assert!(
-            !disc.contains("sub:alice"),
-            "M16: the ACL tokens must be redacted: {disc}"
-        );
+        assert!(disc.contains("apikey"), "property name still advertised: {disc}");
+        assert!(!disc.contains("SECRET-XYZ"), "M16: the default value must be redacted: {disc}");
+        assert!(!disc.contains("sub:alice"), "M16: the ACL tokens must be redacted: {disc}");
 
         // The read-gated `:meta` channel keeps full detail for an authorized reader.
         let (s, meta) = get(&st, "/v1/conf:probe/meta").await;
         assert_eq!(s, StatusCode::OK, "{meta}");
-        assert!(
-            meta.contains("SECRET-XYZ"),
-            "meta keeps the default: {meta}"
-        );
+        assert!(meta.contains("SECRET-XYZ"), "meta keeps the default: {meta}");
         assert!(meta.contains("sub:alice"), "meta keeps the acl: {meta}");
-}
+    }
     /// The events kill-switch is complete: with `RESTACT_DISABLE_EVENTS` set, a
     /// `GET` with `Accept: text/event-stream` is NOT served as an SSE stream — it falls
     /// through to the normal data-plane representation (the SSE branch is gated on the
@@ -4706,52 +4388,30 @@ async fn coupled_binding_ownership_cases() {
         let (s, h, b) = send(&st, req).await;
         assert_eq!(put, StatusCode::CREATED);
         assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-        let ct = h
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(
-            !ct.contains("event-stream"),
-            "events disabled → not an SSE stream (ct={ct})"
-        );
-        assert!(
-            String::from_utf8_lossy(&b).contains("\"k\":\"v\""),
-            "served the data-plane JSON"
-        );
-}
+        let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(!ct.contains("event-stream"), "events disabled → not an SSE stream (ct={ct})");
+        assert!(String::from_utf8_lossy(&b).contains("\"k\":\"v\""), "served the data-plane JSON");
+    }
     /// M18.4 — the SSE endpoint actually DELIVERS retained events and honors
     /// `Last-Event-ID` for gap replay. The stream never closes, so read frames from the
     /// data stream with a timeout instead of draining the whole body.
     async fn sse_delivers_replay_and_honors_last_event_id() {
         let st = fresh_state();
         // The topic object must exist + be readable (the SSE read-gate).
-        assert_eq!(
-            send(&st, put_json("/v1/room/1", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/room/1", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
         // Two retained events on the bus (the SSE replay ring).
         let first = st.event_bus.publish("room/1", "enter", "{\"who\":\"a\"}");
         st.event_bus.publish("room/1", "leave", "{\"who\":\"b\"}");
 
         // Read the SSE data stream until `want_all` are present or it times out.
         async fn read_sse(st: &Arc<AppState>, last_event_id: Option<&str>) -> String {
-            let mut b = Request::builder()
-                .method("GET")
-                .uri("/v1/room/1")
-                .header(header::ACCEPT, "text/event-stream");
+            let mut b = Request::builder().method("GET").uri("/v1/room/1").header(header::ACCEPT, "text/event-stream");
             if let Some(id) = last_event_id {
                 b = b.header("last-event-id", id);
             }
-            let resp = router(st)
-                .oneshot(b.body(Body::empty()).unwrap())
-                .await
-                .unwrap();
+            let resp = router(st).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
-            let ct = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
+            let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
             assert!(ct.contains("text/event-stream"), "ct={ct}");
             let mut stream = resp.into_body().into_data_stream();
             // Gap replay only needs the later event (the earlier one, if wrongly replayed,
@@ -4771,15 +4431,9 @@ async fn coupled_binding_ownership_cases() {
 
         // Last-Event-ID = the first event's seq replays only events AFTER it ('leave').
         let after_first = read_sse(&st, Some(&first.seq.to_string())).await;
-        assert!(
-            after_first.contains("leave"),
-            "gap replay delivers 'leave': {after_first:?}"
-        );
-        assert!(
-            !after_first.contains("enter"),
-            "gap replay skips the acked 'enter': {after_first:?}"
-        );
-}
+        assert!(after_first.contains("leave"), "gap replay delivers 'leave': {after_first:?}");
+        assert!(!after_first.contains("enter"), "gap replay skips the acked 'enter': {after_first:?}");
+    }
     crate::tests::test_support::run_async_cases!(
         coupled_binding_ownership_is_transparent_when_anonymous_open,
         discovery_redacts_property_defaults_and_acls,
@@ -4873,7 +4527,7 @@ async fn sse_replay_cases() {
             assert!(!text.contains("event: onDelete"), "{label}: alice's onDelete crossed: {text:?}");
             assert!(!text.contains("event: onChange"), "{label}: alice's onChange crossed: {text:?}");
         }
-}
+    }
     /// restact#983: a BINARY re-create publishes mallory's own `onCreate` (data plane, non-JSON PUT); alice's
     /// `onDelete` boundary is what separates mallory's object from alice's history. Her replay must show
     /// nothing of alice and no `onDelete`; a live JSON write afterwards proves the stream was open and delivering.
@@ -4923,7 +4577,8 @@ async fn sse_replay_cases() {
         assert_eq!(resp.status(), StatusCode::OK, "mallory (the new owner) passes the open gate");
         let mut stream = resp.into_body().into_data_stream();
         let mut text = String::new();
-        while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await {
+        while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await
+        {
             text.push_str(&String::from_utf8_lossy(&chunk));
         }
         for bad in ["alice", "alice-private-payload", "secret-note", "event: onDelete", "event: onChange"] {
@@ -4933,7 +4588,7 @@ async fn sse_replay_cases() {
         assert_eq!(put_json_as(&st, "/v1/rooms/bin", &mallory, br#"{"k":"live"}"#).await, StatusCode::NO_CONTENT);
         let live = read_until(&mut stream, "event: onChange").await;
         assert!(live.contains("event: onChange"), "control: the stream delivers live events: {live:?}");
-}
+    }
     /// restact#983: a cursor INSIDE the deleted incarnation (alice's first `onChange`) still yields
     /// nothing of alice and no `onDelete`; mallory sees her own `onCreate`.
     async fn sse_replay_with_a_cursor_inside_the_old_incarnation_shows_nothing_of_it() {
@@ -4944,8 +4599,14 @@ async fn sse_replay_cases() {
             &br#"{"k":"v","$policy":{"read":["owner"]}}"#[..],
             &br#"{"k":"v2","$policy":{"read":["owner"]}}"#[..],
             &br#"{"k":"v3","$policy":{"read":["owner"]}}"#[..],
-        ].into_iter().enumerate() {
-            assert_eq!(put_json_as(&st, "/v1/rooms/cur", &alice, body).await, if i == 0 { StatusCode::CREATED } else { StatusCode::NO_CONTENT });
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                put_json_as(&st, "/v1/rooms/cur", &alice, body).await,
+                if i == 0 { StatusCode::CREATED } else { StatusCode::NO_CONTENT }
+            );
         }
         st.event_bus.publish("rooms/cur", "secret-note", "{\"msg\":\"alice-private-payload\"}");
         let (hist, _rx) = st.event_bus.subscribe("rooms/cur", 0);
@@ -4963,7 +4624,7 @@ async fn sse_replay_cases() {
         for bad in ["alice", "alice-private-payload", "secret-note", "event: onDelete", "event: onChange"] {
             assert!(!text.contains(bad), "a cursor inside the old incarnation replayed {bad:?}: {text:?}");
         }
-}
+    }
     /// restact#983: when the replay holds a boundary, every event the ring evicted predates it, so the
     /// stream sends no `gap` frame. The control topic (same eviction, no boundary) still gets one, so the setup
     /// provably evicts.
@@ -5005,7 +4666,7 @@ async fn sse_replay_cases() {
                 "cursor {cursor}: evicted events predate the boundary, so no gap frame: {text:?}"
             );
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         sse_replay_does_not_cross_an_objects_deletion,
         sse_replay_after_a_binary_recreate_shows_nothing_of_the_old_object,
@@ -5059,7 +4720,7 @@ async fn sse_gap_excludes_cases() {
         assert!(text.contains("event: gap"), "control: the resume reports a gap: {text:?}");
         assert!(!text.contains("\"missed\""), "the gap names no count: {text:?}");
         assert!(!text.contains("alice"), "nothing of the earlier incarnation reaches mallory: {text:?}");
-}
+    }
     /// restact#1020 / ADR-0156: an event with a seq below the topic's deletion that lands in the ring after the
     /// `onDelete` (a late cross-node delivery) belongs to the earlier incarnation; the replay must not carry it.
     async fn sse_replay_drops_a_late_ring_entry_below_the_deletion_floor() {
@@ -5112,25 +4773,26 @@ async fn sse_gap_excludes_cases() {
         use tokio_stream::StreamExt;
         let mut stream = resp.into_body().into_data_stream();
         let mut text = String::new();
-        while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await {
+        while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await
+        {
             text.push_str(&String::from_utf8_lossy(&chunk));
         }
-        assert!(text.contains("event: mine-note"), "control: the replay still carries the new incarnation's own event: {text:?}");
-        assert!(!text.contains("late-note") &&!text.contains("alice-late-payload"), "a ring entry below the deletion floor was replayed: {text:?}");
-}
+        assert!(
+            text.contains("event: mine-note"),
+            "control: the replay still carries the new incarnation's own event: {text:?}"
+        );
+        assert!(
+            !text.contains("late-note") && !text.contains("alice-late-payload"),
+            "a ring entry below the deletion floor was replayed: {text:?}"
+        );
+    }
     /// restact#983 guards: an object never deleted replays its full history, and a cursor past the current
     /// incarnation's `onCreate` still resumes normally.
     async fn sse_replay_guards_undeleted_history_and_cursor_resume() {
         let st = auth_state_shared_bus();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v"}"#).await,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v2"}"#).await,
-            StatusCode::NO_CONTENT
-        );
+        assert_eq!(put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v2"}"#).await, StatusCode::NO_CONTENT);
         st.event_bus.publish("rooms/keep", "note", "{\"n\":1}");
         let text = sse_replay_as(&st, "/v1/rooms/keep", &alice, None, "event: note").await;
         assert!(text.contains("event: onCreate"), "undeleted: onCreate replays: {text:?}");
@@ -5145,20 +4807,15 @@ async fn sse_gap_excludes_cases() {
             .body(Body::empty())
             .unwrap();
         assert!(send(&st, del).await.0.is_success());
-        assert_eq!(
-            put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"new"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"new"}"#).await, StatusCode::CREATED);
         let (all, _rx) = st.event_bus.subscribe("rooms/keep", 0);
         let create_seq = all.iter().rev().find(|e| e.name == "onCreate").expect("new onCreate").seq;
-        assert_eq!(
-            put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"newer"}"#).await,
-            StatusCode::NO_CONTENT
-        );
-        let resumed = sse_replay_as(&st, "/v1/rooms/keep", &alice, Some(&create_seq.to_string()), "event: onChange").await;
+        assert_eq!(put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"newer"}"#).await, StatusCode::NO_CONTENT);
+        let resumed =
+            sse_replay_as(&st, "/v1/rooms/keep", &alice, Some(&create_seq.to_string()), "event: onChange").await;
         assert!(resumed.contains("event: onChange"), "a cursor past the new onCreate resumes: {resumed:?}");
         assert!(!resumed.contains("event: onCreate"), "the acked onCreate is not replayed: {resumed:?}");
-}
+    }
     /// SSE subscribe is read-ACL gated PER PRINCIPAL and marked uncacheable-by-identity.
     /// A topic whose object is not publicly readable answers an anonymous subscriber
     /// 404 (indistinguishable from absent — the same no-oracle contract as the
@@ -5173,17 +4830,10 @@ async fn sse_gap_excludes_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         // Alice creates a PRIVATE topic object: $policy.read = owner only.
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/room/priv",
-                &alice,
-                br#"{"k":"v","$policy":{"read":["owner"]}}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/room/priv", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
             StatusCode::CREATED
         );
-        st.event_bus
-            .publish("room/priv", "enter", "{\"who\":\"a\"}");
+        st.event_bus.publish("room/priv", "enter", "{\"who\":\"a\"}");
 
         // Anonymous subscribe → 404, no stream, no existence oracle.
         let anon = Request::builder()
@@ -5193,19 +4843,9 @@ async fn sse_gap_excludes_cases() {
             .body(Body::empty())
             .unwrap();
         let (s, h, _) = send(&st, anon).await;
-        assert_eq!(
-            s,
-            StatusCode::NOT_FOUND,
-            "anonymous subscribe to a private topic is not-found"
-        );
-        let ct = h
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(
-            !ct.contains("event-stream"),
-            "no stream for the anonymous caller (ct={ct})"
-        );
+        assert_eq!(s, StatusCode::NOT_FOUND, "anonymous subscribe to a private topic is not-found");
+        let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(!ct.contains("event-stream"), "no stream for the anonymous caller (ct={ct})");
 
         // The owner's authenticated subscribe streams — with the cache contract.
         let authed = Request::builder()
@@ -5218,28 +4858,13 @@ async fn sse_gap_excludes_cases() {
         let resp = router(&st).oneshot(authed).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "the owner subscribes");
         let h = resp.headers();
-        let ct = h
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
         assert!(ct.contains("text/event-stream"), "ct={ct}");
-        let cc = h
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(
-            cc.contains("private"),
-            "Cache-Control marks the stream private: {cc}"
-        );
-        let vary = h
-            .get(header::VARY)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(
-            vary.contains("Authorization"),
-            "Vary: Authorization on the stream: {vary}"
-        );
-}
+        let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(cc.contains("private"), "Cache-Control marks the stream private: {cc}");
+        let vary = h.get(header::VARY).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(vary.contains("Authorization"), "Vary: Authorization on the stream: {vary}");
+    }
     crate::tests::test_support::run_async_cases!(
         sse_gap_excludes_the_earlier_incarnation_and_names_no_count,
         sse_replay_drops_a_late_ring_entry_below_the_deletion_floor,
@@ -5283,11 +4908,7 @@ async fn open_sse(
     token: &str,
     subtree: bool,
 ) -> (StatusCode, axum::body::BodyDataStream) {
-    let uri = if subtree {
-        format!("/v1/{topic}?scope=subtree")
-    } else {
-        format!("/v1/{topic}")
-    };
+    let uri = if subtree { format!("/v1/{topic}?scope=subtree") } else { format!("/v1/{topic}") };
     let req = Request::builder()
         .method("GET")
         .uri(uri)
@@ -5328,11 +4949,7 @@ async fn read_until(stream: &mut axum::body::BodyDataStream, want: &str) -> Stri
 /// subtree arm; the drain polls both arms to Pending (in-process publish fans out
 /// synchronously, so Pending means both are empty). Asserting the sentinel arrived makes
 /// the check fail loudly if the stream machinery is not live.
-async fn read_through_sentinel(
-    st: &Arc<AppState>,
-    stream: &mut axum::body::BodyDataStream,
-    topic: &str,
-) -> String {
+async fn read_through_sentinel(st: &Arc<AppState>, stream: &mut axum::body::BodyDataStream, topic: &str) -> String {
     const SENTINEL: &str = "SENTINEL-438-DONE";
     st.event_bus.publish(topic, "sentinel", &format!(r#"{{"tag":"{SENTINEL}"}}"#));
     let text = read_until(stream, SENTINEL).await;
@@ -5363,10 +4980,7 @@ async fn subtree_delivery_cases() {
         );
         // A policy-less child — real write, so `state.exec`'s read-gate resolves it
         // against the real store (bob is admitted via the anchor).
-        assert_eq!(
-            put_json_as(&st, "/v1/ws1/pages/p1", &alice, br#"{"body":"hi"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws1/pages/p1", &alice, br#"{"body":"hi"}"#).await, StatusCode::CREATED);
         let (status, mut stream) = open_sse(&st, "ws1", &bob, true).await;
         assert_eq!(status, StatusCode::OK);
         st.event_bus.publish(
@@ -5384,7 +4998,7 @@ async fn subtree_delivery_cases() {
             !text.contains("\nid:") && !text.starts_with("id:"),
             "subtree-delivered frames MUST omit the id: line: {text:?}"
         );
-}
+    }
     /// Test intent 2 (inherited case, suppress): the SAME shape, but a subscriber the
     /// anchor's policy DENIES receives nothing for that commit — the per-delivery
     /// read-gate applied to the written descendant path.
@@ -5392,10 +5006,10 @@ async fn subtree_delivery_cases() {
         let st = auth_state_inherit();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let carol = mint(r#"{"sub":"carol","exp":9999999999}"#); // never admitted
-                                                                  // Carol cannot even subscribe to a private anchor (the pre-existing subscribe-
-                                                                  // time read-ACL gate) — so exercise suppression on a topic she CAN subscribe to
-                                                                  // but whose descendant she cannot read: a PUBLIC anchor whose child is governed
-                                                                  // by a DIFFERENT, tighter marked anchor nested underneath.
+                                                                 // Carol cannot even subscribe to a private anchor (the pre-existing subscribe-
+                                                                 // time read-ACL gate) — so exercise suppression on a topic she CAN subscribe to
+                                                                 // but whose descendant she cannot read: a PUBLIC anchor whose child is governed
+                                                                 // by a DIFFERENT, tighter marked anchor nested underneath.
         assert_eq!(
             put_json_as(
                 &st,
@@ -5437,7 +5051,7 @@ async fn subtree_delivery_cases() {
             !text.contains("pub/secret/child"),
             "carol may not read pub/secret (own tighter policy) — the write must be suppressed: {text:?}"
         );
-}
+    }
     /// Test intent 3 (explicit-own-policy, preserve — "the ghost case"): a child
     /// carrying its OWN `$policy` (admitting bob where the workspace has no anchor at
     /// all) is deleted. Bob's opted-in connection still receives the `onDelete` — the
@@ -5451,10 +5065,7 @@ async fn subtree_delivery_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws3", &alice, br#"{"title":"root"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws3", &alice, br#"{"title":"root"}"#).await, StatusCode::CREATED);
         assert_eq!(
             put_json_as(
                 &st,
@@ -5484,7 +5095,7 @@ async fn subtree_delivery_cases() {
         let text = read_until(&mut stream, "onDelete").await;
         assert!(text.contains("onDelete"), "bob still gets the onDelete: {text:?}");
         assert!(text.contains("\"object\":\"ws3/note\""), "{text:?}");
-}
+    }
     /// Test intent 4 (explicit-own-policy, no-leak — "the disclosure case"): a child
     /// carrying its OWN `$policy` TIGHTER than its anchor (denies carol; the anchor
     /// alone would admit her) is deleted. Carol's opted-in connection receives
@@ -5531,7 +5142,7 @@ async fn subtree_delivery_cases() {
             !text.contains("ws4/secret"),
             "carol never had read authority on the secret — its deletion must not leak to her: {text:?}"
         );
-}
+    }
     crate::tests::test_support::run_async_cases!(
         subtree_delivery_inherited_case_admits_a_reader_the_anchor_allows,
         subtree_delivery_inherited_case_suppresses_a_reader_the_anchor_denies,
@@ -5570,7 +5181,7 @@ async fn non_opted_in_subscriber_cases() {
             !text.contains("ws5/pages/p1"),
             "a non-opted-in subscriber must never see a descendant write: {text:?}"
         );
-}
+    }
     /// Double opt-in (backward compatibility): a `?scope=<anything other than
     /// "subtree">` (or a typo) behaves exactly like no scope at all, never
     /// partially-subtree.
@@ -5607,7 +5218,7 @@ async fn non_opted_in_subscriber_cases() {
             !text.contains("ws6/pages/p1"),
             "an unrecognized scope value must not opt into subtree delivery: {text:?}"
         );
-}
+    }
     /// The `targeted-invalidation` discovery token is advertised once events are
     /// enabled (both halves are now implemented; the token is gated on the SAME
     /// switch as `event-subscriptions`/`verb-subscriptions` — the raw
@@ -5621,31 +5232,17 @@ async fn non_opted_in_subscriber_cases() {
     /// exercised for their "off" case via this harness either.
     async fn targeted_invalidation_token_is_advertised_when_events_are_enabled() {
         let st = fresh_state();
-        let (_s, _h, b) = send(
-            &st,
-            Request::builder()
-                .method("GET")
-                .uri("/.well-known/restact")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (_s, _h, b) =
+            send(&st, Request::builder().method("GET").uri("/.well-known/restact").body(Body::empty()).unwrap()).await;
         let doc: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&b)).unwrap();
-        let feats: Vec<&str> = doc["service"]["features"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert!(
-            feats.contains(&"targeted-invalidation"),
-            "features: {feats:?}"
-        );
+        let feats: Vec<&str> =
+            doc["service"]["features"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert!(feats.contains(&"targeted-invalidation"), "features: {feats:?}");
         assert!(
             feats.contains(&"event-subscriptions"),
             "sanity: advertised alongside the SAME switch it rides: {feats:?}"
         );
-}
+    }
     /// M3 — async-operation ids are unguessable (a random suffix beyond the sequential
     /// counter) and owner-scoped, so one caller can't poll another's work by guessing
     /// `op-N`.
@@ -5669,22 +5266,13 @@ async fn non_opted_in_subscriber_cases() {
         let id = v["name"].as_str().unwrap().strip_prefix("operations/").expect("operations/ prefix");
         // op-<counter>-<~22-char random base64> — carries an unguessable suffix.
         assert!(id.starts_with("op-"), "id: {id}");
-        assert!(
-            id.len() >= "op-0-".len() + 16,
-            "id must carry a random suffix: {id}"
-        );
+        assert!(id.len() >= "op-0-".len() + 16, "id must carry a random suffix: {id}");
 
         // A DIFFERENT principal cannot poll alice's operation (owner-scoped 404).
-        assert_eq!(
-            get_as(&st, &format!("/operations/{id}"), &bob).await.0,
-            StatusCode::NOT_FOUND
-        );
+        assert_eq!(get_as(&st, &format!("/operations/{id}"), &bob).await.0, StatusCode::NOT_FOUND);
         // alice can.
-        assert_eq!(
-            get_as(&st, &format!("/operations/{id}"), &alice).await.0,
-            StatusCode::OK
-        );
-}
+        assert_eq!(get_as(&st, &format!("/operations/{id}"), &alice).await.0, StatusCode::OK);
+    }
     crate::tests::test_support::run_async_cases!(
         non_opted_in_subscriber_stays_byte_identical_and_never_sees_descendant_writes,
         an_unrecognized_scope_value_behaves_exactly_like_no_scope,
@@ -5709,12 +5297,7 @@ async fn async_operation_lifecycle_cases() {
             .unwrap();
         let (s, h, b) = send(&st, req).await;
         assert_eq!(s, StatusCode::ACCEPTED);
-        let loc = h
-            .get(header::LOCATION)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
+        let loc = h.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
         let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
         let id = loc.strip_prefix("/operations/").expect("Location is /operations/<id>");
         assert_eq!(v, serde_json::json!({"name": format!("operations/{id}"), "done": false}));
@@ -5731,10 +5314,7 @@ async fn async_operation_lifecycle_cases() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert!(
-            done_body.contains("polled"),
-            "operation result: {done_body}"
-        );
+        assert!(done_body.contains("polled"), "operation result: {done_body}");
 
         // Unknown operation → 404.
         let (s, _) = get(&st, "/operations/op-nope").await;
@@ -5748,27 +5328,18 @@ async fn async_operation_lifecycle_cases() {
             .body(Body::from(&b"loop"[..]))
             .unwrap();
         let (_, h, _) = send(&st, req).await;
-        let cloc = h
-            .get(header::LOCATION)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
+        let cloc = h.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
         let (s, body) = send_method(&st, "DELETE", &cloc).await;
         assert_eq!(s, StatusCode::OK);
         assert!(body.contains("cancel"), "{body}");
         // Cancelling an unknown operation → 404.
         let (s, _) = send_method(&st, "DELETE", "/operations/op-nope").await;
         assert_eq!(s, StatusCode::NOT_FOUND);
-}
+    }
     async fn data_plane_put_get_and_validation() {
         let st = fresh_state();
         // PUT object data → 204; GET → JSON.
-        let (s, _, _) = send(
-            &st,
-            put_json("/v1/things/1", br##"{"document":"# Title\n\nbody"}"##),
-        )
-        .await;
+        let (s, _, _) = send(&st, put_json("/v1/things/1", br##"{"document":"# Title\n\nbody"}"##)).await;
         assert_eq!(s, StatusCode::CREATED);
         let (s, b) = get(&st, "/v1/things/1").await;
         assert_eq!(s, StatusCode::OK);
@@ -5790,29 +5361,17 @@ async fn async_operation_lifecycle_cases() {
         assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
 
         // OPTIONS on a bare object advertises GET/PUT.
-        let (s, h, _) = send(
-            &st,
-            Request::builder()
-                .method("OPTIONS")
-                .uri("/v1/things/1")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (s, h, _) =
+            send(&st, Request::builder().method("OPTIONS").uri("/v1/things/1").body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        assert!(h
-            .get(header::ALLOW)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("PUT"));
+        assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("PUT"));
 
         // The reserved @ namespace is not client-addressable → 400.
         let (s, _, _) = send(&st, put_json("/v1/@shared/x", br#"{"x":"pwn"}"#)).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         let (s, _) = get(&st, "/v1/@shared/x").await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
-}
+    }
     async fn object_listing_lists_readable_objects_sorted() {
         let st = fresh_state();
         // The endpoint is always present; an empty store lists nothing.
@@ -5822,11 +5381,7 @@ async fn async_operation_lifecycle_cases() {
         assert_eq!(v["objects"].as_array().unwrap().len(), 0, "{b}");
 
         // Two objects written through the data plane.
-        send(
-            &st,
-            put_json("/v1/counters/1", br#"{"count":"1","title":"hi"}"#),
-        )
-        .await;
+        send(&st, put_json("/v1/counters/1", br#"{"count":"1","title":"hi"}"#)).await;
         send(&st, put_json("/v1/docs/intro", br#"{"body":"hello"}"#)).await;
 
         let (s, b) = get(&st, "/v1").await;
@@ -5839,7 +5394,7 @@ async fn async_operation_lifecycle_cases() {
         // `properties` counts caller-readable keys — `$owner` is reserved/excluded.
         assert_eq!(objs[0]["properties"].as_u64().unwrap(), 2, "{b}");
         assert_eq!(objs[1]["properties"].as_u64().unwrap(), 1, "{b}");
-}
+    }
     async fn object_listing_acl_filters_and_counts_under_auth() {
         // The "listing ⊆ readable" invariant under a real principal (review T-F1/T-F2):
         // an object none of whose properties the caller may read is OMITTED, and the
@@ -5863,14 +5418,8 @@ async fn async_operation_lifecycle_cases() {
         assert_eq!(s, StatusCode::NO_CONTENT);
 
         // vault/1 has both props; vault/2 has ONLY the alice-only prop.
-        assert_eq!(
-            put_json_as(&st, "/v1/vault/1", &alice, br#"{"pub":"p","sec":"s"}"#).await,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            put_json_as(&st, "/v1/vault/2", &alice, br#"{"sec":"s"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/vault/1", &alice, br#"{"pub":"p","sec":"s"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/vault/2", &alice, br#"{"sec":"s"}"#).await, StatusCode::CREATED);
 
         // Count the `properties` reported for `path` in a `GET /v1` body, or None if absent.
         let count = |body: &str, path: &str| -> Option<u64> {
@@ -5893,17 +5442,9 @@ async fn async_operation_lifecycle_cases() {
         // (all-unreadable to bob) is OMITTED entirely — the T-F1 invariant.
         let (s, lb) = get_as(&st, "/v1", &bob).await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(
-            count(&lb, "vault/1"),
-            Some(1),
-            "bob must not see sec's count: {lb}"
-        );
-        assert_eq!(
-            count(&lb, "vault/2"),
-            None,
-            "vault/2 must be hidden from bob: {lb}"
-        );
-}
+        assert_eq!(count(&lb, "vault/1"), Some(1), "bob must not see sec's count: {lb}");
+        assert_eq!(count(&lb, "vault/2"), None, "vault/2 must be hidden from bob: {lb}");
+    }
     crate::tests::test_support::run_async_cases!(
         async_operation_lifecycle_and_cancel,
         data_plane_put_get_and_validation,
@@ -5939,23 +5480,11 @@ async fn prop_matcher_per_instance_cases() {
 
         // Two letters: mail/1 for bob, mail/2 for carol.
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/mail/1",
-                &alice,
-                br#"{"for":"bob","body":"meet at dawn"}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/mail/1", &alice, br#"{"for":"bob","body":"meet at dawn"}"#).await,
             StatusCode::CREATED
         );
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/mail/2",
-                &alice,
-                br#"{"for":"carol","body":"the cake is ready"}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/mail/2", &alice, br#"{"for":"carol","body":"the cake is ready"}"#).await,
             StatusCode::CREATED
         );
 
@@ -5963,54 +5492,29 @@ async fn prop_matcher_per_instance_cases() {
         // PER INSTANCE (the same declaration admits different subjects per object).
         let (s, b) = get_as(&st, "/v1/mail/1", &bob).await;
         assert_eq!(s, StatusCode::OK);
-        assert!(
-            b.contains("meet at dawn"),
-            "addressee reads their letter: {b}"
-        );
+        assert!(b.contains("meet at dawn"), "addressee reads their letter: {b}");
         let (_, b) = get_as(&st, "/v1/mail/2", &bob).await;
         assert!(!b.contains("cake"), "bob must not read carol's letter: {b}");
         let (_, b) = get_as(&st, "/v1/mail/2", &carol).await;
         assert!(b.contains("the cake is ready"), "carol reads hers: {b}");
         // The owner matcher still composes (OR-list).
         let (_, b) = get_as(&st, "/v1/mail/1", &alice).await;
-        assert!(
-            b.contains("meet at dawn"),
-            "owner reads via the owner matcher: {b}"
-        );
+        assert!(b.contains("meet at dawn"), "owner reads via the owner matcher: {b}");
         // Anonymous: the `for` label is public, the body is not.
         let (_, b) = get(&st, "/v1/mail/1").await;
-        assert!(
-            b.contains("bob") && !b.contains("meet at dawn"),
-            "anon sees label only: {b}"
-        );
+        assert!(b.contains("bob") && !b.contains("meet at dawn"), "anon sees label only: {b}");
 
         // The documented LISTING residual closes: a `read_mask` projection can no
         // longer surface a value the bare GET would withhold (it goes through the
         // same ACL-filtered read).
         let (s, lb) = get_as(&st, "/v1?read_mask=body", &carol).await;
         assert_eq!(s, StatusCode::OK);
-        assert!(
-            !lb.contains("meet at dawn"),
-            "listing must not leak bob's body to carol: {lb}"
-        );
-        assert!(
-            lb.contains("the cake is ready"),
-            "carol's own letter projects: {lb}"
-        );
+        assert!(!lb.contains("meet at dawn"), "listing must not leak bob's body to carol: {lb}");
+        assert!(lb.contains("the cake is ready"), "carol's own letter projects: {lb}");
 
         // `prop:` in a VERB policy is rejected (400): no instance exists to resolve it.
-        let s = put_json_as(
-            &st,
-            "/v1/mail/{id}:probe/policy",
-            &alice,
-            br#"{"execute":["prop:for"]}"#,
-        )
-        .await;
-        assert_eq!(
-            s,
-            StatusCode::BAD_REQUEST,
-            "prop: must be invalid in verb policy"
-        );
+        let s = put_json_as(&st, "/v1/mail/{id}:probe/policy", &alice, br#"{"execute":["prop:for"]}"#).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "prop: must be invalid in verb policy");
 
         // `prop:` in object `$policy`: the WHOLE object readable only by addressee/owner.
         assert_eq!(
@@ -6026,12 +5530,8 @@ async fn prop_matcher_per_instance_cases() {
         let (s, _) = get_as(&st, "/v1/mail/3", &bob).await;
         assert_eq!(s, StatusCode::OK, "addressee passes the $policy.read gate");
         let (s, _) = get_as(&st, "/v1/mail/3", &carol).await;
-        assert_eq!(
-            s,
-            StatusCode::NOT_FOUND,
-            "non-addressee: absent-indistinguishable 404"
-        );
-}
+        assert_eq!(s, StatusCode::NOT_FOUND, "non-addressee: absent-indistinguishable 404");
+    }
     async fn object_policy_read_back_gated_by_manage_authority() {
         // `$policy` is write-only in the representation; the `?meta=policy` channel
         // (ADR-0031, feature object-policy-read) reads it back, gated on MANAGE
@@ -6060,52 +5560,29 @@ async fn prop_matcher_per_instance_cases() {
         assert_eq!(s, StatusCode::OK, "{body}");
         assert!(body.contains("\"owner\":\"alice\""), "owner echoed: {body}");
         assert!(body.contains("sub:bob"), "delegate token present: {body}");
-        assert!(
-            body.contains("\"delete\":[\"owner\"]"),
-            "effective delete: {body}"
-        );
+        assert!(body.contains("\"delete\":[\"owner\"]"), "effective delete: {body}");
 
         // A delegated writer is not the owner, so cannot read it back.
         let (s, _) = get_as(&st, "/v1/widgets/1?meta=policy", &bob).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
 
         // A non-manager principal, and an anonymous caller, get 404 (absent-indistinguishable).
-        assert_eq!(
-            get_as(&st, "/v1/widgets/1?meta=policy", &carol).await.0,
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            get(&st, "/v1/widgets/1?meta=policy").await.0,
-            StatusCode::NOT_FOUND
-        );
+        assert_eq!(get_as(&st, "/v1/widgets/1?meta=policy", &carol).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(get(&st, "/v1/widgets/1?meta=policy").await.0, StatusCode::NOT_FOUND);
 
         // Unknown facet → 400; missing object → 404.
-        assert_eq!(
-            get_as(&st, "/v1/widgets/1?meta=bogus", &alice).await.0,
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            get_as(&st, "/v1/widgets/absent?meta=policy", &alice)
-                .await
-                .0,
-            StatusCode::NOT_FOUND
-        );
+        assert_eq!(get_as(&st, "/v1/widgets/1?meta=bogus", &alice).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(get_as(&st, "/v1/widgets/absent?meta=policy", &alice).await.0, StatusCode::NOT_FOUND);
         // The reserved `@`-namespace is not a client-addressable object → 400 (parity
         // with the data plane; the `?meta=policy` channel must not read internal keys).
-        assert_eq!(
-            get_as(&st, "/v1/@shared/x?meta=policy", &alice).await.0,
-            StatusCode::BAD_REQUEST
-        );
+        assert_eq!(get_as(&st, "/v1/@shared/x?meta=policy", &alice).await.0, StatusCode::BAD_REQUEST);
 
         // The plain representation still omits `$policy` (and the public read works).
         let (s, rep) = get_as(&st, "/v1/widgets/1", &carol).await;
         assert_eq!(s, StatusCode::OK);
         assert!(rep.contains("teal"), "public read of body: {rep}");
-        assert!(
-            !rep.contains("$policy"),
-            "$policy must not leak into the representation: {rep}"
-        );
-}
+        assert!(!rep.contains("$policy"), "$policy must not leak into the representation: {rep}");
+    }
     async fn object_ownership_is_fixed() {
         // ADR-0111 D1 (supersedes ADR-0034's transfer): `$owner` is fixed at creation. A
         // write-manager may not seize it, the owner may not give it away, and the owner may
@@ -6117,49 +5594,25 @@ async fn prop_matcher_per_instance_cases() {
 
         // alice creates the object (first-writer-owns) and delegates WRITE to bob.
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/proj",
-                &alice,
-                br#"{"k":"v","$policy":{"write":["owner","sub:bob"]}}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/proj", &alice, br#"{"k":"v","$policy":{"write":["owner","sub:bob"]}}"#).await,
             StatusCode::CREATED
         );
         // bob is a write-manager but NOT the owner; carol has no authority.
-        assert_eq!(
-            put_json_as(&st, "/v1/proj", &bob, br#"{"$owner":"bob"}"#).await,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"carol"}"#).await,
-            StatusCode::FORBIDDEN
-        );
+        assert_eq!(put_json_as(&st, "/v1/proj", &bob, br#"{"$owner":"bob"}"#).await, StatusCode::FORBIDDEN);
+        assert_eq!(put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"carol"}"#).await, StatusCode::FORBIDDEN);
         // An empty subject is a malformed value -> 400 (caught at input validation).
-        assert_eq!(
-            put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":""}"#).await,
-            StatusCode::BAD_REQUEST
-        );
+        assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":""}"#).await, StatusCode::BAD_REQUEST);
 
         // The owner cannot give ownership away.
-        assert_eq!(
-            put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"carol"}"#).await,
-            StatusCode::FORBIDDEN
-        );
+        assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"carol"}"#).await, StatusCode::FORBIDDEN);
         // Restating the current owner is a no-op.
-        assert_eq!(
-            put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"alice"}"#).await,
-            StatusCode::NO_CONTENT
-        );
+        assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"alice"}"#).await, StatusCode::NO_CONTENT);
 
         // The owner read-back is unchanged.
         let (s, body) = get_as(&st, "/v1/proj?meta=policy", &alice).await;
         assert_eq!(s, StatusCode::OK, "{body}");
-        assert!(
-            body.contains("\"owner\":\"alice\""),
-            "owner is still alice: {body}"
-        );
-}
+        assert!(body.contains("\"owner\":\"alice\""), "owner is still alice: {body}");
+    }
     async fn object_policy_raw_vs_effective_read() {
         // ADR-0034: `?meta=policy` returns the EFFECTIVE policy (defaults filled);
         // `?meta=policy&raw=1` returns only the dimensions the owner explicitly set, so
@@ -6168,13 +5621,7 @@ async fn prop_matcher_per_instance_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         // Set ONLY the read dimension; write/delete left to default (owner).
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/cfg",
-                &alice,
-                br#"{"k":"v","$policy":{"read":["role:viewer"]}}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/cfg", &alice, br#"{"k":"v","$policy":{"read":["role:viewer"]}}"#).await,
             StatusCode::CREATED
         );
         // Effective: read set + write/delete defaults filled.
@@ -6193,7 +5640,7 @@ async fn prop_matcher_per_instance_cases() {
             raw.contains("\"write\":[]") && raw.contains("\"delete\":[]"),
             "raw shows unset dimensions empty (default-by-omission): {raw}"
         );
-}
+    }
     crate::tests::test_support::run_async_cases!(
         prop_matcher_per_instance_acl,
         object_policy_read_back_gated_by_manage_authority,
@@ -6216,38 +5663,23 @@ async fn policy_inheritance_discovery_cases() {
             !disc_off.contains("object-policy-inheritance"),
             "feature token must be ABSENT when the flag is off: {disc_off}"
         );
-        assert_eq!(
-            put_json_as(&off, "/v1/ws/1", &alice, br#"{"body":"x"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&off, "/v1/ws/1", &alice, br#"{"body":"x"}"#).await, StatusCode::CREATED);
         let (_, meta_off) = get_as(&off, "/v1/ws/1?meta=policy", &alice).await;
-        assert!(
-            !meta_off.contains("\"source\""),
-            "no source field when the flag is off: {meta_off}"
-        );
+        assert!(!meta_off.contains("\"source\""), "no source field when the flag is off: {meta_off}");
 
         // Flag ON: the token is advertised and `source` reports governance.
         let on = auth_state_inherit();
         let (_, disc_on) = get(&on, "/.well-known/restact").await;
-        assert!(
-            disc_on.contains("object-policy-inheritance"),
-            "feature token advertised when enabled: {disc_on}"
-        );
+        assert!(disc_on.contains("object-policy-inheritance"), "feature token advertised when enabled: {disc_on}");
         // A plain object (no anchor) reports source "self" (it set its own $policy) or
         // "default". Here alice sets an own $policy → "self".
         assert_eq!(
-            put_json_as(
-                &on,
-                "/v1/plain/1",
-                &alice,
-                br#"{"body":"x","$policy":{"read":["public"]}}"#
-            )
-            .await,
+            put_json_as(&on, "/v1/plain/1", &alice, br#"{"body":"x","$policy":{"read":["public"]}}"#).await,
             StatusCode::CREATED
         );
         let (_, meta_self) = get_as(&on, "/v1/plain/1?meta=policy", &alice).await;
         assert!(meta_self.contains("\"source\":\"self\""), "self source: {meta_self}");
-}
+    }
     async fn policy_inheritance_end_to_end_grant_matrix() {
         // The M8 core matrix over the real router + HS256 auth: one marked anchor on a
         // workspace root governs the whole tree; a policy-less child is private to the
@@ -6270,10 +5702,7 @@ async fn policy_inheritance_discovery_cases() {
         );
 
         // Alice writes a policy-less child under the root.
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/pages/p1", &alice, br#"{"body":"secret"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/pages/p1", &alice, br#"{"body":"secret"}"#).await, StatusCode::CREATED);
 
         // Reads: owner 200; editor bob 200; stranger carol + anonymous 404
         // (absent-indistinguishable — the child has NO own policy, it inherits).
@@ -6289,27 +5718,15 @@ async fn policy_inheritance_discovery_cases() {
 
         // Creation gate: stranger carol cannot first-write under the governed tree
         // (404 — she also cannot read it). Editor bob can, and owns his new object.
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/pages/p2", &carol, br#"{"body":"sneak"}"#).await,
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/pages/p2", &bob, br#"{"body":"legit"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/pages/p2", &carol, br#"{"body":"sneak"}"#).await, StatusCode::NOT_FOUND);
+        assert_eq!(put_json_as(&st, "/v1/ws/pages/p2", &bob, br#"{"body":"legit"}"#).await, StatusCode::CREATED);
         // bob's block is still governed by alice's anchor: carol still can't read it.
         assert_eq!(get_as(&st, "/v1/ws/pages/p2", &carol).await.0, StatusCode::NOT_FOUND);
 
         // Manage-tightening: editor bob cannot un-private his own block by writing its
         // $policy (that is a MANAGE act — anchor owner only).
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/ws/pages/p2",
-                &bob,
-                br#"{"$policy":{"read":["public"]}}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/ws/pages/p2", &bob, br#"{"$policy":{"read":["public"]}}"#).await,
             StatusCode::FORBIDDEN
         );
 
@@ -6331,7 +5748,7 @@ async fn policy_inheritance_discovery_cases() {
             "revoke means revoke — bob loses access to his own authored block"
         );
         assert_eq!(get_as(&st, "/v1/ws/pages/p2", &alice).await.0, StatusCode::OK);
-}
+    }
     /// restact#251 (regression pin, NO standard change): with inheritance ON, an editor who
     /// holds a write grant through the governing anchor (not its owner) must not be able to
     /// rewrite `$policy` on a nested object that carries its OWN policy — draft: managing a
@@ -6385,16 +5802,13 @@ async fn policy_inheritance_discovery_cases() {
             .await,
             StatusCode::NO_CONTENT
         );
-}
+    }
     async fn governed_creation_discovery_gated_by_flag() {
         // OFF (either inheritance off, or inheritance on but the gate itself off):
         // the `governed-creation` feature token is absent.
         let off = auth_state();
         let (_, disc_off) = get(&off, "/.well-known/restact").await;
-        assert!(
-            !disc_off.contains("governed-creation"),
-            "token absent with both flags off: {disc_off}"
-        );
+        assert!(!disc_off.contains("governed-creation"), "token absent with both flags off: {disc_off}");
         let inherit_only = auth_state_inherit();
         let (_, disc_inherit_only) = get(&inherit_only, "/.well-known/restact").await;
         assert!(
@@ -6405,11 +5819,8 @@ async fn policy_inheritance_discovery_cases() {
         // ON: the token is advertised.
         let on = auth_state_governed();
         let (_, disc_on) = get(&on, "/.well-known/restact").await;
-        assert!(
-            disc_on.contains("governed-creation"),
-            "token advertised when the gate is on: {disc_on}"
-        );
-}
+        assert!(disc_on.contains("governed-creation"), "token advertised when the gate is on: {disc_on}");
+    }
     crate::tests::test_support::run_async_cases!(
         policy_inheritance_discovery_and_meta_source_gated_by_flag,
         policy_inheritance_end_to_end_grant_matrix,
@@ -6428,10 +5839,7 @@ async fn governed_creation_cases() {
 
         // A bare create at a path NO anchor covers, with NO $policy in the write:
         // refused (403), never the pre-ADR-0085 204.
-        assert_eq!(
-            put_json_as(&st, "/v1/zzz/never/seen", &alice, br#"{"body":"squat"}"#).await,
-            StatusCode::FORBIDDEN
-        );
+        assert_eq!(put_json_as(&st, "/v1/zzz/never/seen", &alice, br#"{"body":"squat"}"#).await, StatusCode::FORBIDDEN);
         assert_eq!(
             get_as(&st, "/v1/zzz/never/seen", &alice).await.0,
             StatusCode::NOT_FOUND,
@@ -6512,7 +5920,7 @@ async fn governed_creation_cases() {
             StatusCode::CREATED,
             "editor create under a governed anchor is admitted exactly as without the gate"
         );
-}
+    }
     /// Flag OFF (byte-identity leg): the SAME seed and requests the ON matrix
     /// refuses now succeed exactly as pre-ADR-0085 — proving the gate changes
     /// nothing when disabled. Every pre-existing green test in this file (none of
@@ -6525,7 +5933,7 @@ async fn governed_creation_cases() {
             StatusCode::CREATED,
             "gate off: the same bare ungoverned create that ADR-0085 refuses succeeds unconditionally"
         );
-}
+    }
     /// The atomic-invocation commit (ADR-0046) + the buffer-time early gate both
     /// honor ADR-0085: a verb's FOREIGN `set-at` create at a path no anchor covers
     /// is refused (the whole invocation traps — D3, verbs can never self-anchor
@@ -6545,14 +5953,8 @@ async fn governed_creation_cases() {
             obj.setAt(String(i), "x", "y");
             return "ok";
         }"#;
-        let (s, b) = upload_src_as(
-            &st,
-            "verb=gc:atomic&kind=action&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            src,
-        )
-        .await;
+        let (s, b) =
+            upload_src_as(&st, "verb=gc:atomic&kind=action&lang=text/javascript", &alice, "text/javascript", src).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
 
         // Foreign target is UNGOVERNED (no anchor, no $policy — a verb can never
@@ -6575,7 +5977,7 @@ async fn governed_creation_cases() {
         let (s, b) = post_as(&st, "/v1/gc:atomic", &alice, b"ws5/child").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(get_as(&st, "/v1/ws5/child", &alice).await.0, StatusCode::OK);
-}
+    }
     /// The non-atomic buffered BOUND `object.set` commit path (ADR-0035-adjacent,
     /// the conditional-consistency default) also honors ADR-0085: a bound verb
     /// creating its own (ungoverned) backing object via `obj.set` is refused at the
@@ -6619,19 +6021,14 @@ async fn governed_creation_cases() {
             .await,
             StatusCode::CREATED
         );
-        let (s, b) = upload_src_as(
-            &st,
-            "verb=ws6/thing:make&kind=action&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            src,
-        )
-        .await;
+        let (s, b) =
+            upload_src_as(&st, "verb=ws6/thing:make&kind=action&lang=text/javascript", &alice, "text/javascript", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let (s, b) = post_as(&st, "/v1/ws6/thing:make", &alice, b"").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(get_as(&st, "/v1/ws6/thing", &alice).await.0, StatusCode::OK);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         governed_creation_end_to_end_matrix,
         governed_creation_flag_off_leg_is_byte_identical_over_http,
@@ -6720,7 +6117,7 @@ async fn adr64_manage_gates_cases() {
             StatusCode::NO_CONTENT,
             "the anchor's own owner may clear its marked $policy"
         );
-}
+    }
     /// With the feature flag OFF, a write-admitted editor's rewrite of an (inert,
     /// never-live) marked record is refused like any non-owner's `$policy` write.
     async fn adr64_flag_off_anchor_policy_rewrite_is_the_owners_alone() {
@@ -6749,26 +6146,22 @@ async fn adr64_manage_gates_cases() {
             "only the owner sets $policy, even a marked record with the feature off"
         );
         assert_eq!(
-            put_json_as(&st, "/v1/ws", &alice, br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await,
+            put_json_as(
+                &st,
+                "/v1/ws",
+                &alice,
+                br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#
+            )
+            .await,
             StatusCode::NO_CONTENT,
             "control: the owner rewrites it"
         );
-}
+    }
     async fn object_query_filter_and_read_mask() {
         // MIN-12: the object-query (`filter=`/`read_mask=`, ADR-0038) had no unit coverage.
         let st = fresh_state();
-        assert_eq!(
-            send(&st, put_json("/v1/q/1", br#"{"group":"a","name":"one"}"#))
-                .await
-                .0,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            send(&st, put_json("/v1/q/2", br#"{"group":"b","name":"two"}"#))
-                .await
-                .0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/q/1", br#"{"group":"a","name":"one"}"#)).await.0, StatusCode::CREATED);
+        assert_eq!(send(&st, put_json("/v1/q/2", br#"{"group":"b","name":"two"}"#)).await.0, StatusCode::CREATED);
         // filter keeps only the matching object; read_mask projects the named property.
         let (s, b) = get(&st, "/v1?filter=group=a&read_mask=name").await;
         assert_eq!(s, StatusCode::OK, "{b}");
@@ -6776,13 +6169,10 @@ async fn adr64_manage_gates_cases() {
         let objs = v["objects"].as_array().unwrap();
         assert_eq!(objs.len(), 1, "filter group=a keeps only q/1: {b}");
         assert_eq!(objs[0]["path"], "q/1");
-        assert_eq!(
-            objs[0]["values"]["name"], "one",
-            "read_mask projects name: {b}"
-        );
+        assert_eq!(objs[0]["values"]["name"], "one", "read_mask projects name: {b}");
         // A malformed filter (no `=`) is a client error, not an empty result.
         assert_eq!(get(&st, "/v1?filter=oops").await.0, StatusCode::BAD_REQUEST);
-}
+    }
     async fn object_listing_paginates() {
         // pageSize caps per-request work; a full page carries a continuation token and
         // resuming after it returns the rest with no further token (review PERF-1).
@@ -6795,14 +6185,11 @@ async fn adr64_manage_gates_cases() {
         assert_eq!(s, StatusCode::OK);
         let v: serde_json::Value = serde_json::from_str(&b).unwrap();
         assert_eq!(v["objects"].as_array().unwrap().len(), 2, "{b}");
-        let tok = v["nextPageToken"]
-            .as_str()
-            .expect("a full page carries nextPageToken");
+        let tok = v["nextPageToken"].as_str().expect("a full page carries nextPageToken");
         // restact#291/#380: the token is sealed. The old pin (`tok == "a/2"`) was the
         // disclosure: a bare last-examined path, readable and forgeable by anyone.
         assert!(
-            !tok.is_empty()
-                && tok.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+            !tok.is_empty() && tok.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
             "the token is base64url without padding: {tok}"
         );
         assert!(!tok.contains("a/2"), "the token must not carry the position in the clear: {tok}");
@@ -6810,17 +6197,9 @@ async fn adr64_manage_gates_cases() {
         let (s, b) = get(&st, &format!("/v1?pageSize=2&pageToken={tok}")).await;
         assert_eq!(s, StatusCode::OK);
         let v: serde_json::Value = serde_json::from_str(&b).unwrap();
-        let paths: Vec<&str> = v["objects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| o["path"].as_str().unwrap())
-            .collect();
+        let paths: Vec<&str> = v["objects"].as_array().unwrap().iter().map(|o| o["path"].as_str().unwrap()).collect();
         assert_eq!(paths, vec!["a/3"], "{b}");
-        assert!(
-            v.get("nextPageToken").is_none(),
-            "no token on the last page: {b}"
-        );
+        assert!(v.get("nextPageToken").is_none(), "no token on the last page: {b}");
 
         // Page size is NOT bound into the token: 2 then 1 still resumes correctly.
         let (s, b) = get(&st, "/v1?pageSize=2").await;
@@ -6830,14 +6209,9 @@ async fn adr64_manage_gates_cases() {
         let (s, b) = get(&st, &format!("/v1?pageSize=1&pageToken={tok}")).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         let v: serde_json::Value = serde_json::from_str(&b).unwrap();
-        let paths: Vec<&str> = v["objects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| o["path"].as_str().unwrap())
-            .collect();
+        let paths: Vec<&str> = v["objects"].as_array().unwrap().iter().map(|o| o["path"].as_str().unwrap()).collect();
         assert_eq!(paths, vec!["a/3"], "changing pageSize between pages keeps working: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         adr64_manage_gates_the_anchors_own_policy_rewrite,
         adr64_flag_off_anchor_policy_rewrite_is_the_owners_alone,
@@ -6858,10 +6232,7 @@ async fn sealed_listing_fixture() -> Arc<AppState> {
 
 fn listing_token(body: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(body).unwrap();
-    v["nextPageToken"]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected a nextPageToken in {body}"))
-        .to_string()
+    v["nextPageToken"].as_str().unwrap_or_else(|| panic!("expected a nextPageToken in {body}")).to_string()
 }
 
 fn assert_invalid_input(s: StatusCode, b: &str, what: &str) {
@@ -6876,7 +6247,7 @@ async fn listing_refuses_a_client_cases() {
         let st = sealed_listing_fixture().await;
         let (s, b) = get(&st, "/v1?pageSize=2&pageToken=a/2").await;
         assert_invalid_input(s, &b, "a plain path is not a token");
-}
+    }
     async fn listing_refuses_a_tampered_page_token() {
         let st = sealed_listing_fixture().await;
         let (s, b) = get(&st, "/v1?pageSize=1").await;
@@ -6890,7 +6261,7 @@ async fn listing_refuses_a_client_cases() {
         let bad: String = chars.into_iter().collect();
         let (s, b) = get(&st, &format!("/v1?pageSize=1&pageToken={bad}")).await;
         assert_invalid_input(s, &b, "one changed character");
-}
+    }
     async fn listing_token_is_bound_to_its_filter() {
         let st = sealed_listing_fixture().await;
         let (s, b) = get(&st, "/v1?pageSize=1&filter=k=v").await;
@@ -6902,16 +6273,15 @@ async fn listing_refuses_a_client_cases() {
         assert_invalid_input(s, &b, "token presented without the filter");
         let (s, b) = get(&st, &format!("/v1?pageSize=1&filter=k=w&pageToken={tok}")).await;
         assert_invalid_input(s, &b, "token presented with another filter");
-}
+    }
     async fn listing_empty_page_token_is_the_first_page() {
         let st = sealed_listing_fixture().await;
         let (s, b) = get(&st, "/v1?pageSize=2&pageToken=").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         let v: serde_json::Value = serde_json::from_str(&b).unwrap();
-        let paths: Vec<&str> =
-            v["objects"].as_array().unwrap().iter().map(|o| o["path"].as_str().unwrap()).collect();
+        let paths: Vec<&str> = v["objects"].as_array().unwrap().iter().map(|o| o["path"].as_str().unwrap()).collect();
         assert_eq!(paths, vec!["a/1", "a/2"], "an empty pageToken is the first page: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         listing_refuses_a_client_built_page_token,
         listing_refuses_a_tampered_page_token,
@@ -6965,7 +6335,7 @@ async fn listing_malformed_filter_cases() {
         let (s, b) = get(&st, "/v1?filter=oops&pageToken=garbage").await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
         assert!(b.contains("\"restact_code\":\"invalid-filter\""), "filter first: {b}");
-}
+    }
     async fn listing_token_is_bound_to_the_caller_subject() {
         let st = auth_state();
         let alice = tok("alice");
@@ -6984,8 +6354,7 @@ async fn listing_malformed_filter_cases() {
         let alice_tok = listing_token(&b);
         let (s, b) = get_as(&st, &format!("/v1?pageSize=1&pageToken={alice_tok}"), &alice).await;
         assert_eq!(s, StatusCode::OK, "alice resumes her own token: {b}");
-        let (s, b) =
-            get_as(&st, &format!("/v1?pageSize=1&pageToken={alice_tok}"), &tok("bob")).await;
+        let (s, b) = get_as(&st, &format!("/v1?pageSize=1&pageToken={alice_tok}"), &tok("bob")).await;
         assert_invalid_input(s, &b, "bob presenting alice's token");
         let (s, b) = get(&st, &format!("/v1?pageSize=1&pageToken={alice_tok}")).await;
         assert_invalid_input(s, &b, "anonymous presenting alice's token");
@@ -6998,7 +6367,7 @@ async fn listing_malformed_filter_cases() {
         assert_eq!(s, StatusCode::OK, "an anonymous token works for anonymous: {b}");
         let (s, b) = get_as(&st, &format!("/v1?pageSize=1&pageToken={anon_tok}"), &alice).await;
         assert_invalid_input(s, &b, "alice presenting an anonymous token");
-}
+    }
     async fn listing_prefix_narrows_to_the_subtree() {
         let st = prefix_fixture().await;
         assert_eq!(prefix_paths(&st, "prefix=a/").await, ["a/1", "a/2", "a/3", "a/x/1"]);
@@ -7009,7 +6378,7 @@ async fn listing_malformed_filter_cases() {
         assert!(listing_paths(&b).is_empty(), "{b}");
         assert!(!b.contains("nextPageToken"), "{b}");
         assert!(prefix_paths(&st, "prefix=A/").await.is_empty(), "case-sensitive");
-}
+    }
     async fn listing_prefix_empty_is_the_whole_listing() {
         let st = prefix_fixture().await;
         let all = prefix_paths(&st, "").await;
@@ -7026,7 +6395,7 @@ async fn listing_malformed_filter_cases() {
         let t = listing_token(&b);
         let (s, b) = get(&st, &format!("/v1?prefix=&pageSize=2&pageToken={t}")).await;
         assert_eq!(s, StatusCode::OK, "token from no prefix accepted with prefix=: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         listing_malformed_filter_is_checked_before_the_token,
         listing_token_is_bound_to_the_caller_subject,
@@ -7051,7 +6420,7 @@ async fn listing_prefix_cases() {
             problem_detail(&other),
             "missing trailing slash and unbeginnable prefix are distinct refusals"
         );
-}
+    }
     async fn listing_prefix_refuses_paths_no_object_can_begin() {
         let st = prefix_fixture().await;
         for p in ["/a/", "/", "a//", "a//b/", "@x/", "a/@/", "a/@x/", "a%00/"] {
@@ -7062,7 +6431,7 @@ async fn listing_prefix_cases() {
             let (_, b) = get(&st, &format!("/v1?prefix={p}")).await;
             assert!(!b.contains(p), "the value is never echoed ({p}): {b}");
         }
-}
+    }
     async fn listing_prefix_accepts_other_characters() {
         let st = prefix_fixture().await;
         let long = format!("{}/", "x".repeat(4095));
@@ -7070,7 +6439,7 @@ async fn listing_prefix_cases() {
             let (s, b) = get(&st, &format!("/v1?prefix={p}")).await;
             assert_eq!(s, StatusCode::OK, "{}: {b}", &p[..p.len().min(20)]);
         }
-}
+    }
     async fn listing_prefix_value_is_form_decoded() {
         let st = fresh_state();
         for p in ["p+q/1", "p%20q/1"] {
@@ -7084,7 +6453,7 @@ async fn listing_prefix_cases() {
         assert_eq!(prefix_paths(&st, "prefix=p%2Bq/").await, ["p+q/1"]);
         assert_eq!(prefix_paths(&st, "prefix=p+q/").await, ["p q/1"]);
         assert_eq!(prefix_paths(&st, "prefix=p%20q/").await, ["p q/1"]);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         listing_prefix_requires_a_trailing_slash,
         listing_prefix_refuses_paths_no_object_can_begin,
@@ -7103,22 +6472,19 @@ async fn listing_prefix_is_not_normalised_cases() {
         }
         assert_eq!(prefix_paths(&st, "prefix=%C3%A9/").await, ["\u{e9}/1"]);
         assert_eq!(prefix_paths(&st, "prefix=e%CC%81/").await, ["e\u{301}/1"]);
-}
+    }
     async fn listing_prefix_filter_is_checked_first() {
         let st = prefix_fixture().await;
         let (s, b) = get(&st, "/v1?filter=oops&prefix=/a/").await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
         assert!(b.contains("\"restact_code\":\"invalid-filter\""), "filter first: {b}");
-}
+    }
     async fn listing_prefix_is_checked_before_the_token() {
         let st = prefix_fixture().await;
         let (s, b) = get(&st, "/v1?prefix=/a/&pageToken=garbage").await;
         assert_invalid_input(s, &b, "bad prefix");
-        assert!(
-            !problem_detail(&b).contains(PFX_TOKEN_DETAIL),
-            "the prefix check must fire, not the token's: {b}"
-        );
-}
+        assert!(!problem_detail(&b).contains(PFX_TOKEN_DETAIL), "the prefix check must fire, not the token's: {b}");
+    }
     async fn listing_prefix_binds_the_token() {
         let st = prefix_fixture().await;
         let (s, b) = get(&st, "/v1?prefix=a/&pageSize=1").await;
@@ -7133,7 +6499,7 @@ async fn listing_prefix_is_not_normalised_cases() {
             assert_invalid_input(s, &b, q);
             assert!(problem_detail(&b).contains(PFX_TOKEN_DETAIL), "token refusal for {q}: {b}");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         listing_prefix_is_not_normalised,
         listing_prefix_filter_is_checked_first,
@@ -7165,7 +6531,7 @@ async fn listing_prefix_pages_every_row_once_cases() {
         }
         assert!(token.is_none(), "walk must end without a token");
         assert_eq!(got, ["a/1", "a/2", "a/3", "a/x/1"]);
-}
+    }
     async fn listing_prefix_composes_with_filter_and_read_mask() {
         let st = prefix_fixture().await;
         let (s, _, _) = send(&st, put_json("/v1/a/4", br#"{"k":"w","t":"x"}"#)).await;
@@ -7177,19 +6543,19 @@ async fn listing_prefix_pages_every_row_once_cases() {
         for o in v["objects"].as_array().unwrap() {
             assert_eq!(o["values"]["k"], "v", "{b}");
         }
-}
+    }
     async fn listing_prefix_never_widens_under_auth() {
         let st = auth_state();
         let alice = tok("alice");
         let bob = tok("bob");
         assert_eq!(
-            put_json_as(&st, "/v1/vault/1", &alice,
-                br#"{"sec":"s","$policy":{"read":["owner"],"write":["owner"]}}"#).await,
+            put_json_as(&st, "/v1/vault/1", &alice, br#"{"sec":"s","$policy":{"read":["owner"],"write":["owner"]}}"#)
+                .await,
             StatusCode::CREATED
         );
         assert_eq!(
-            put_json_as(&st, "/v1/vault/2", &alice,
-                br#"{"sec":"s","$policy":{"read":["public"],"write":["owner"]}}"#).await,
+            put_json_as(&st, "/v1/vault/2", &alice, br#"{"sec":"s","$policy":{"read":["public"],"write":["owner"]}}"#)
+                .await,
             StatusCode::CREATED
         );
         let (s, b) = get_as(&st, "/v1?prefix=vault/", &bob).await;
@@ -7209,21 +6575,18 @@ async fn listing_prefix_pages_every_row_once_cases() {
         assert_eq!(s, StatusCode::OK, "control: alice resumes: {b}");
         let (s, b) = get_as(&st, &format!("/v1?prefix=vault/&pageSize=1&pageToken={t}"), &bob).await;
         assert_invalid_input(s, &b, "bob presenting alice's token under the same prefix");
-}
+    }
     async fn listing_prefix_sub_token_still_refused() {
         let st = auth_state();
         let alice = tok("alice");
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
         let sub = v["token"].as_str().unwrap();
         let (s, b) = get_as(&st, "/v1?prefix=ws/1/", sub).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
         let (s, b) = get_as(&st, "/v1", sub).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         listing_prefix_pages_every_row_once,
         listing_prefix_composes_with_filter_and_read_mask,
@@ -7292,13 +6655,13 @@ async fn page_token_key_is_unreachable_cases() {
     async fn page_token_key_is_unreachable_on_a_mem_host() {
         let store = Arc::new(MemStore::new());
         assert_page_token_key_unreachable(store.clone()).await;
-}
+    }
     async fn page_token_key_is_unreachable_on_an_fs_host() {
         let data = tempfile::tempdir().unwrap();
         let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
         assert_page_token_key_unreachable(store.clone()).await;
         assert!(data.path().join("page-token.key").exists(), "the Fs host persisted its key");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         page_token_key_is_unreachable_on_a_mem_host,
         page_token_key_is_unreachable_on_an_fs_host,
@@ -7318,11 +6681,8 @@ fn object_paths_filters_cases() {
             store.put_attrs(p, &a).unwrap();
         }
         let exec = WasmtimeExecutor::new(store).expect("build executor");
-        assert_eq!(
-            exec.object_paths(),
-            vec!["counters/1".to_string(), "foo/a'b".to_string()]
-        );
-}
+        assert_eq!(exec.object_paths(), vec!["counters/1".to_string(), "foo/a'b".to_string()]);
+    }
     fn object_paths_excludes_shared_namespace() {
         use crate::store::Store;
         // The store holds both concrete object paths and the internal `@shared/<def>`
@@ -7335,7 +6695,7 @@ fn object_paths_filters_cases() {
         store.put_attrs("@shared/counters/{id}", &a).unwrap();
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         assert_eq!(exec.object_paths(), vec!["counters/1".to_string()]);
-}
+    }
     fn native_verb_dispatches_and_queries_as_caller() {
         // ADR-0052: a native (host-implemented) verb resolves + invokes through the normal
         // path, reads its caller via `identity`, and uses the ordered `query` capability
@@ -7354,14 +6714,13 @@ fn object_paths_filters_cases() {
 
         // A native FUNCTION: returns the caller's subject + the timeline paths under
         // `feed/`, ordered by `ts` ascending (the `feed:candidates` shape in miniature).
-        let handler: crate::wasm_exec::NativeHandler =
-            std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-                let subject = ctx.subject()?.unwrap_or_else(|| "anonymous".to_string());
-                let (rows, _next) = ctx.query("feed/", Some("ts"), false, None, 10, None)?;
-                let paths: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
-                let out = serde_json::json!({ "subject": subject, "paths": paths });
-                Ok(serde_json::to_vec(&out).unwrap_or_default())
-            });
+        let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let subject = ctx.subject()?.unwrap_or_else(|| "anonymous".to_string());
+            let (rows, _next) = ctx.query("feed/", Some("ts"), false, None, 10, None)?;
+            let paths: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
+            let out = serde_json::json!({ "subject": subject, "paths": paths });
+            Ok(serde_json::to_vec(&out).unwrap_or_default())
+        });
         exec.register_native_verb(
             ":feed",
             crate::wasm_exec::NativeVerbSpec::new(
@@ -7386,7 +6745,7 @@ fn object_paths_filters_cases() {
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["subject"], "anonymous");
         assert_eq!(v["paths"], serde_json::json!(["feed/alice/1", "feed/alice/2"]));
-}
+    }
     fn binary_object_value_round_trips_and_native_get_bytes_reads_it() {
         // ADR-0053: a binary object value stored as a content-addressed blob +
         // `$blob` reference round-trips via the executor, and a native verb reads it back
@@ -7397,21 +6756,18 @@ fn object_paths_filters_cases() {
         let anon = crate::auth::Principal::anonymous();
 
         let png = b"\x89PNG\r\n\x1a\nbits".to_vec();
-        let created = exec
-            .object_put_blob("media/logo", &anon, "image/png", png.clone(), None)
-            .expect("put blob");
+        let created = exec.object_put_blob("media/logo", &anon, "image/png", png.clone(), None).expect("put blob");
         assert!(created, "first write creates the object");
         let (ct, back) = exec.object_get_blob_checked("media/logo", &anon).unwrap().expect("get blob");
         assert_eq!(ct, "image/png");
         assert_eq!(back, png);
 
         // A native FUNCTION reads the blob via `get_bytes` and reports its type + size.
-        let handler: crate::wasm_exec::NativeHandler =
-            std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-                let (ct, bytes) = ctx.get_bytes("media/logo").ok().flatten().unwrap_or_default();
-                let out = serde_json::json!({ "type": ct, "size": bytes.len() });
-                Ok(serde_json::to_vec(&out).unwrap_or_default())
-            });
+        let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let (ct, bytes) = ctx.get_bytes("media/logo").ok().flatten().unwrap_or_default();
+            let out = serde_json::json!({ "type": ct, "size": bytes.len() });
+            Ok(serde_json::to_vec(&out).unwrap_or_default())
+        });
         exec.register_native_verb(
             "media:info",
             crate::wasm_exec::NativeVerbSpec::new(
@@ -7421,17 +6777,12 @@ fn object_paths_filters_cases() {
             handler,
         );
         let out = exec
-            .invoke(
-                "media:info",
-                Some(crate::wasm_exec::VerbKind::Function),
-                &anon,
-                Vec::new(),
-            )
+            .invoke("media:info", Some(crate::wasm_exec::VerbKind::Function), &anon, Vec::new())
             .expect("native invoke ok");
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["type"], "image/png");
         assert_eq!(v["size"], png.len());
-}
+    }
     crate::tests::test_support::run_cases!(
         object_paths_filters_to_addressable,
         object_paths_excludes_shared_namespace,
@@ -7470,12 +6821,11 @@ fn native_query_excludes_objects_cases() {
         store.put_attrs("sec/1", &sec).unwrap();
 
         let exec = WasmtimeExecutor::new(store).expect("build executor");
-        let handler: crate::wasm_exec::NativeHandler =
-            std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-                let (rows, _) = ctx.query("", None, false, None, 100, None)?;
-                let paths: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
-                Ok(serde_json::to_vec(&paths).unwrap_or_default())
-            });
+        let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let (rows, _) = ctx.query("", None, false, None, 100, None)?;
+            let paths: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
+            Ok(serde_json::to_vec(&paths).unwrap_or_default())
+        });
         exec.register_native_verb(
             ":ls",
             crate::wasm_exec::NativeVerbSpec::new(
@@ -7485,24 +6835,21 @@ fn native_query_excludes_objects_cases() {
             handler,
         );
         let run = |p: &crate::auth::Principal| -> Vec<String> {
-            let out = exec
-                .invoke(":ls", Some(crate::wasm_exec::VerbKind::Function), p, Vec::new())
-                .expect("ok");
+            let out = exec.invoke(":ls", Some(crate::wasm_exec::VerbKind::Function), p, Vec::new()).expect("ok");
             serde_json::from_slice(&out).unwrap()
         };
         assert_eq!(run(&subj("alice")), vec!["pub/1", "sec/1"]); // alice reads both
         assert_eq!(run(&subj("bob")), vec!["pub/1"]); // bob: sec/1 is read-denied
-}
+    }
     fn native_function_may_not_write_object_data() {
         // Function purity (C2) for native verbs: a native FUNCTION that calls `set` is
         // refused `forbidden-side-effect`, exactly like a wasm function.
         let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build");
-        let handler: crate::wasm_exec::NativeHandler =
-            std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-                let code = ctx.set("x", "1").err().map(|e| e.code).unwrap_or_default();
-                Ok(serde_json::to_vec(&serde_json::json!({ "code": code })).unwrap_or_default())
-            });
+        let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let code = ctx.set("x", "1").err().map(|e| e.code).unwrap_or_default();
+            Ok(serde_json::to_vec(&serde_json::json!({ "code": code })).unwrap_or_default())
+        });
         let mut spec = crate::wasm_exec::NativeVerbSpec::new(
             crate::wasm_exec::VerbKind::Function,
             crate::policy::Policy::default_for("anonymous"),
@@ -7519,7 +6866,7 @@ fn native_query_excludes_objects_cases() {
             .expect("ok");
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["code"], "forbidden-side-effect");
-}
+    }
     fn native_verb_composes_declared_verb_and_rejects_undeclared() {
         // Native compose flows through `invoke_core` with the same deny-by-default
         // `allowed_calls` gating + attenuation as a wasm verb.
@@ -7545,11 +6892,10 @@ fn native_query_excludes_objects_cases() {
         gspec.allowed_calls = ["target:run".to_string()].into_iter().collect();
         exec.register_native_verb("caller:go", gspec, good);
         // Does NOT declare the call → `not-declared`.
-        let bad: crate::wasm_exec::NativeHandler =
-            std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-                let code = ctx.compose("target:run", Vec::new()).err().map(|e| e.code).unwrap_or_default();
-                Ok(serde_json::to_vec(&serde_json::json!({ "code": code })).unwrap_or_default())
-            });
+        let bad: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let code = ctx.compose("target:run", Vec::new()).err().map(|e| e.code).unwrap_or_default();
+            Ok(serde_json::to_vec(&serde_json::json!({ "code": code })).unwrap_or_default())
+        });
         let mut bspec = crate::wasm_exec::NativeVerbSpec::new(
             crate::wasm_exec::VerbKind::Action,
             crate::policy::Policy::default_for("anonymous"),
@@ -7558,16 +6904,12 @@ fn native_query_excludes_objects_cases() {
         exec.register_native_verb("bad:go", bspec, bad);
 
         let anon = crate::auth::Principal::anonymous();
-        let ran = exec
-            .invoke("caller:go", Some(crate::wasm_exec::VerbKind::Action), &anon, Vec::new())
-            .expect("ok");
+        let ran = exec.invoke("caller:go", Some(crate::wasm_exec::VerbKind::Action), &anon, Vec::new()).expect("ok");
         assert_eq!(ran, b"ran");
-        let out = exec
-            .invoke("bad:go", Some(crate::wasm_exec::VerbKind::Action), &anon, Vec::new())
-            .expect("ok");
+        let out = exec.invoke("bad:go", Some(crate::wasm_exec::VerbKind::Action), &anon, Vec::new()).expect("ok");
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["code"], "not-declared");
-}
+    }
     crate::tests::test_support::run_cases!(
         native_query_excludes_objects_the_caller_cannot_read,
         native_function_may_not_write_object_data,
@@ -7623,7 +6965,9 @@ fn register_csp_probe(exec: &WasmtimeExecutor, route: &str, kind: crate::wasm_ex
     let mut spec = crate::wasm_exec::NativeVerbSpec::new(kind, crate::policy::Policy::default_for("anonymous"));
     spec.produces = Some(produces.to_string());
     let h: crate::wasm_exec::NativeHandler =
-        std::sync::Arc::new(|_ctx| Ok(b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>x()</script></svg>".to_vec()));
+        std::sync::Arc::new(
+            |_ctx| Ok(b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>x()</script></svg>".to_vec()),
+        );
     exec.register_native_verb(route, spec, h);
 }
 
@@ -7634,11 +6978,7 @@ fn assert_verb_output_hardened(ct: &str, h: &HeaderMap, ctx: &str) {
         Some(ct),
         "{ctx}: vacuity, the declared type reached the wire"
     );
-    assert_eq!(
-        h.get("x-content-type-options").and_then(|v| v.to_str().ok()),
-        Some("nosniff"),
-        "{ctx}: nosniff"
-    );
+    assert_eq!(h.get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"), "{ctx}: nosniff");
     assert_eq!(
         h.get("content-security-policy").and_then(|v| v.to_str().ok()),
         Some(VERB_CSP),
@@ -7719,37 +7059,28 @@ async fn read_set_header_present_cases() {
         );
         let st = mk_state(Arc::new(exec), None, Default::default());
 
-        let (s, h, _) = send(
-            &st,
-            Request::builder().method("GET").uri("/v1/probe:view").body(Body::empty()).unwrap(),
-        )
-        .await;
+        let (s, h, _) =
+            send(&st, Request::builder().method("GET").uri("/v1/probe:view").body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(
             read_set_header(&h).as_deref(),
             Some("pub/1, pub/2"),
             "ui+json response carries the exact, sorted read-set"
         );
-        let (s, h, _) = send(
-            &st,
-            Request::builder().method("GET").uri("/v1/probe:mixedview").body(Body::empty()).unwrap(),
-        )
-        .await;
+        let (s, h, _) =
+            send(&st, Request::builder().method("GET").uri("/v1/probe:mixedview").body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(read_set_header(&h).as_deref(), Some("pub/1, pub/2"), "the UI type is compared by type and subtype");
         assert!(read_set_coarse_header(&h).is_none(), "under bounds: no coarse header");
 
-        let (s, h, _) = send(
-            &st,
-            Request::builder().method("GET").uri("/v1/probe:plain").body(Body::empty()).unwrap(),
-        )
-        .await;
+        let (s, h, _) =
+            send(&st, Request::builder().method("GET").uri("/v1/probe:plain").body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::OK);
         assert!(
             read_set_header(&h).is_none() && read_set_coarse_header(&h).is_none(),
             "same reads, but a non-ui+json response never carries a read-set header"
         );
-}
+    }
     async fn verb_csp_977_every_produced_type_gets_the_strict_csp_sync_get() {
         let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -7762,7 +7093,7 @@ async fn read_set_header_present_cases() {
             assert_eq!(s, StatusCode::OK, "{ct}");
             assert_verb_output_hardened(ct, &h, &format!("sync GET {ct}"));
         }
-}
+    }
     async fn verb_csp_977_every_produced_type_gets_the_strict_csp_sync_post() {
         let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -7776,7 +7107,7 @@ async fn read_set_header_present_cases() {
             assert_eq!(s, StatusCode::OK, "{ct}");
             assert_verb_output_hardened(ct, &h, &format!("sync POST {ct}"));
         }
-}
+    }
     async fn verb_csp_977_a_negotiated_content_type_gets_the_strict_csp() {
         // The per-invocation override (ADR-0053 `set_content_type`) wins over `produces`
         // and must be hardened exactly like a declared type: a verb declaring a harmless
@@ -7797,7 +7128,7 @@ async fn read_set_header_present_cases() {
         let (s, h) = get_headers(&st, "/v1/neg:out").await;
         assert_eq!(s, StatusCode::OK);
         assert_verb_output_hardened("image/svg+xml", &h, "negotiated override");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         read_set_header_present_on_ui_json_and_absent_otherwise,
         verb_csp_977_every_produced_type_gets_the_strict_csp_sync_get,
@@ -7843,9 +7174,13 @@ async fn verb_csp_977_cases() {
         let (s2, h2, b2) = post(st.clone(), alice.clone()).await;
         assert_eq!(s2, StatusCode::OK);
         assert_eq!(b1, b2, "the second response is the stored bytes");
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1, "vacuity: the handler ran once, so the second is a replay");
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "vacuity: the handler ran once, so the second is a replay"
+        );
         assert_verb_output_hardened("image/svg+xml", &h2, "idempotent replay");
-}
+    }
     async fn verb_csp_977_no_produces_octet_fallback_is_hardened() {
         // The default (no `produces`) exits through the same helper: nosniff + CSP, inline octet-stream.
         let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
@@ -7860,12 +7195,16 @@ async fn verb_csp_977_cases() {
         let (s, h) = get_headers(&st, "/v1/noprod:out").await;
         assert_eq!(s, StatusCode::OK);
         assert_verb_output_hardened("application/octet-stream", &h, "no produces");
-}
+    }
     async fn verb_csp_977_malformed_negotiated_types_fail_closed() {
         // A negotiated override cannot be refused at deploy, so serving must fail closed: a value
         // that is not exactly one media type is an attachment under the CSP.
         // The text/html row is inline as a type: only a type the host cannot send makes it an attachment.
-        for (i, ct) in ["image/svg+xml,", "text/html,image/svg+xml,", "image/svg+xml;x=\u{e9}", "text/html;x=\u{e9}", "svg"].iter().enumerate() {
+        for (i, ct) in
+            ["image/svg+xml,", "text/html,image/svg+xml,", "image/svg+xml;x=\u{e9}", "text/html;x=\u{e9}", "svg"]
+                .iter()
+                .enumerate()
+        {
             let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("build executor");
             let mut spec = crate::wasm_exec::NativeVerbSpec::new(
@@ -7896,7 +7235,7 @@ async fn verb_csp_977_cases() {
                 );
             }
         }
-}
+    }
     async fn verb_csp_977_ui_json_keeps_read_set_and_gains_csp() {
         // Unchanged contract: the presentation type still gets its read-set header;
         // it now also carries the CSP (harmless on JSON) and stays inline.
@@ -7923,7 +7262,7 @@ async fn verb_csp_977_cases() {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(read_set_header(&h).as_deref(), Some("pub/1"), "read-set header unchanged");
         assert_verb_output_hardened(crate::discovery::PRESENTATION_MEDIA_TYPE, &h, "ui+json");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         verb_csp_977_idempotent_replay_keeps_the_hardening,
         verb_csp_977_no_produces_octet_fallback_is_hardened,
@@ -7974,7 +7313,7 @@ async fn read_set_cases() {
         assert_eq!(s, StatusCode::OK);
         assert!(read_set_header(&h).is_none());
         assert!(read_set_coarse_header(&h).is_none());
-}
+    }
     async fn read_set_disclosure_filter_hides_a_runs_as_owner_read_from_a_non_owner_requester() {
         // ADR-0083's whole reason for the filter: a `runs_as=owner` view reads an
         // owner-only object under the OWNER's authority (so the read succeeds), but the
@@ -8027,7 +7366,7 @@ async fn read_set_cases() {
             Some("pub/x, sec/y"),
             "alice (the owner) can read both directly: {h:?}"
         );
-}
+    }
     async fn read_set_exact_list_under_the_verb_object_query_fast_path() {
         // ADR-0071's `object.query` binding is a DISTINCT code path from `get-at` (a
         // whole different function on `ExecCtx`) — ADR-0083 explicitly calls out that it
@@ -8057,7 +7396,7 @@ async fn read_set_cases() {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(read_set_header(&h).as_deref(), Some("t/1, t/2, t/3"));
         assert!(read_set_coarse_header(&h).is_none());
-}
+    }
     async fn read_set_overflow_coarsens_to_the_deepest_common_ancestor() {
         // Ordering is load-bearing (ADR-0083): the coarse ancestor is computed over the
         // FILTERED set, never the raw one. Seed 40 public rows (> the 32-path bound)
@@ -8087,7 +7426,7 @@ async fn read_set_cases() {
         assert_eq!(s, StatusCode::OK);
         assert!(read_set_header(&h).is_none(), "40 paths overflow the 32-path bound");
         assert_eq!(read_set_coarse_header(&h).as_deref(), Some("bulk"));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         read_set_header_absent_when_nothing_was_read,
         read_set_disclosure_filter_hides_a_runs_as_owner_read_from_a_non_owner_requester,
@@ -8137,7 +7476,7 @@ fn query_scan_cap_cases() {
         assert_eq!(seen.len(), 5, "every object returned exactly once across capped pages");
         assert_eq!(seen[0], "scan/0");
         assert!(pages >= 3, "a cap of 2 over 5 objects forces multiple short pages");
-}
+    }
     /// (#458) The scan cap counts every row the store hands back, including the
     /// host-reserved `@shared/*` rows that are not addressable. Skipping those before the
     /// cap check would let a prefix scan over a store holding many of them walk the
@@ -8161,9 +7500,7 @@ fn query_scan_cap_cases() {
         let exec = WasmtimeExecutor::new(store).expect("build");
         let anon = crate::auth::Principal::anonymous();
 
-        let (rows, next) = exec
-            .query_objects_capped("", None, false, None, 100, None, &anon, 5)
-            .expect("first page");
+        let (rows, next) = exec.query_objects_capped("", None, false, None, 100, None, &anon, 5).expect("first page");
         assert!(
             rows.is_empty(),
             "the 5-row cap is spent on the reserved @shared rows ahead of the addressable ones; got {:?}",
@@ -8189,7 +7526,7 @@ fn query_scan_cap_cases() {
         seen.sort();
         assert_eq!(seen, vec!["zobj/0", "zobj/1", "zobj/2"], "every addressable object exactly once");
         assert!(pages >= 7, "33 examined rows at a cap of 5 take at least 7 pages, got {pages}");
-}
+    }
     fn query_scan_cap_progresses_over_unreadable_rows_with_sealed_tokens() {
         // restact#291 item 4: the scan still resumes after the last row it EXAMINED, so a
         // capped scan over rows the caller cannot read keeps progressing, though the
@@ -8211,10 +7548,7 @@ fn query_scan_cap_cases() {
         a.insert("n".to_string(), serde_json::Value::from("pub".to_string()));
         store.put_attrs("prog/99-public", &a).unwrap();
         let exec = WasmtimeExecutor::new(store).expect("build");
-        let bob = crate::auth::Principal {
-            subject: Some("bob".into()),
-            ..Default::default()
-        };
+        let bob = crate::auth::Principal { subject: Some("bob".into()), ..Default::default() };
 
         let mut found = Vec::new();
         let mut token: Option<String> = None;
@@ -8237,7 +7571,7 @@ fn query_scan_cap_cases() {
             assert!(calls <= 4, "the walk must end in at most 4 calls, still going at {calls}");
         }
         assert_eq!(found, vec!["prog/99-public".to_string()], "the public row exactly once");
-}
+    }
     crate::tests::test_support::run_cases!(
         query_scan_cap_returns_short_pages_with_continuation_cursor,
         query_scan_cap_counts_non_addressable_rows,
@@ -8263,9 +7597,7 @@ async fn custom_routes_map_results_cases() {
             .register_route(
                 "GET",
                 "/probe/err",
-                std::sync::Arc::new(|_rc: crate::RouteContext| {
-                    Err(crate::RouteError::new(418, "teapot"))
-                }),
+                std::sync::Arc::new(|_rc: crate::RouteContext| Err(crate::RouteError::new(418, "teapot"))),
             )
             .register_route(
                 "GET",
@@ -8277,9 +7609,7 @@ async fn custom_routes_map_results_cases() {
             .register_route(
                 "PROPFIND",
                 "/probe/propfind",
-                std::sync::Arc::new(|_rc: crate::RouteContext| {
-                    Ok(crate::RouteResponse::status(200, "unreachable"))
-                }),
+                std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::status(200, "unreachable"))),
             );
         let routes = builder.take_routes();
         assert_eq!(routes.len(), 3, "the PROPFIND route must be skipped at registration");
@@ -8306,7 +7636,7 @@ async fn custom_routes_map_results_cases() {
 
         let (s, _) = one(app.clone(), "/probe/propfind").await;
         assert_eq!(s, StatusCode::NOT_FOUND, "the skipped PROPFIND route was never mounted");
-}
+    }
     // ADR-0194 (supersedes ADR-0106): an embedder owns `GET /` and every path outside the protocol's prefixes; the
     // 404 and the 405 beside it.
 
@@ -8328,7 +7658,7 @@ async fn custom_routes_map_results_cases() {
         let app2 = crate::build_router_with(st2, routes);
         let (status2, _h2, _b2) = adr0194_send(app2, "POST", "/").await;
         assert_eq!(status2, StatusCode::METHOD_NOT_ALLOWED, "POST / with an embedder GET / must be 405");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         custom_routes_map_results_skip_bad_methods_and_catch_panics,
         adr0194_post_slash_is_404_without_an_embedder_and_405_with_one,
@@ -8342,11 +7672,10 @@ fn native_action_writes_object_cases() {
         // success and is visible to a subsequent data-plane read.
         let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build");
-        let handler: crate::wasm_exec::NativeHandler =
-            std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-                ctx.set("count", "7")?;
-                Ok(b"ok".to_vec())
-            });
+        let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            ctx.set("count", "7")?;
+            Ok(b"ok".to_vec())
+        });
         let mut spec = crate::wasm_exec::NativeVerbSpec::new(
             crate::wasm_exec::VerbKind::Action,
             crate::policy::Policy::default_for("anonymous"),
@@ -8354,11 +7683,10 @@ fn native_action_writes_object_cases() {
         spec.granted_data = true;
         exec.register_native_verb("ctr/{id}:bump", spec, handler);
         let anon = crate::auth::Principal::anonymous();
-        exec.invoke("ctr/1:bump", Some(crate::wasm_exec::VerbKind::Action), &anon, Vec::new())
-            .expect("ok");
+        exec.invoke("ctr/1:bump", Some(crate::wasm_exec::VerbKind::Action), &anon, Vec::new()).expect("ok");
         let attrs = exec.object_get("ctr/1", &anon).expect("object persisted");
         assert_eq!(attrs.str_of("count"), Some("7"));
-}
+    }
     fn binary_object_value_honors_read_and_write_policy() {
         // The binary data plane is gated by the object-level `$policy` exactly as the JSON
         // data plane: a non-owner is read-denied and write-denied.
@@ -8371,8 +7699,7 @@ fn native_action_writes_object_cases() {
         let exec = WasmtimeExecutor::new(store).expect("build");
 
         let png = b"\x89PNGdata".to_vec();
-        exec.object_put_blob("media/x", &subj("alice"), "image/png", png.clone(), None)
-            .expect("owner write ok");
+        exec.object_put_blob("media/x", &subj("alice"), "image/png", png.clone(), None).expect("owner write ok");
         assert!(exec.object_get_blob_checked("media/x", &subj("alice")).unwrap().is_some());
         assert!(exec.object_get_blob_checked("media/x", &subj("bob")).unwrap().is_none(), "read-denied");
         assert!(
@@ -8382,7 +7709,7 @@ fn native_action_writes_object_cases() {
             ),
             "write-denied, and as bob may not read it, answered as for an absent object"
         );
-}
+    }
     crate::tests::test_support::run_cases!(
         native_action_writes_object_data_and_persists,
         binary_object_value_honors_read_and_write_policy,
@@ -8438,11 +7765,8 @@ async fn binary_get_hardens_cases() {
             Some(VERB_CSP),
             "an image blob GET carries the strict CSP incl. frame-ancestors 'self' (#1034)",
         );
-        assert!(
-            !h.contains_key("content-disposition"),
-            "an image must render inline (no forced download)",
-        );
-}
+        assert!(!h.contains_key("content-disposition"), "an image must render inline (no forced download)",);
+    }
     async fn activity_json_put_is_a_json_noun_not_a_blob() {
         // Review M6: a `+json` structured-suffix Content-Type (e.g. ActivityPub's
         // application/activity+json) is the JSON family — it must store as a queryable JSON
@@ -8466,7 +7790,7 @@ async fn binary_get_hardens_cases() {
             b.contains("\"type\"") && b.contains("Person"),
             "activity+json should be stored as JSON properties, got: {b}",
         );
-}
+    }
     async fn object_capability_via_component() {
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
         let st = fresh_state();
@@ -8489,7 +7813,7 @@ async fn binary_get_hardens_cases() {
         let (s, b) = post(&st, "/v1/ocdeny:probe", b"set k v").await;
         assert_eq!(s, StatusCode::FORBIDDEN);
         assert!(b.contains("forbidden"), "{b}");
-}
+    }
     /// C2 — function purity. A `function` (GET) verb must not mutate observable state
     /// M11 — a function's call-graph edges are rendered `function`-kind in discovery,
     /// even to a not-yet-deployed callee (C2 guarantees a function only calls functions,
@@ -8501,23 +7825,10 @@ async fn binary_get_hardens_cases() {
         deploy_demo(&st, "verb=fcg:caller&kind=function&calls=fcg:future", &demo).await;
         let (_, disc) = get(&st, "/.well-known/restact").await;
         let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
-        let entry = v["verbs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["route"] == "fcg:caller")
-            .unwrap();
-        let edge = entry["verb"]["callGraph"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["verb"] == "fcg:future")
-            .unwrap();
-        assert_eq!(
-            edge["kind"], "function",
-            "a function's edge is function-kind: {edge}"
-        );
-}
+        let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "fcg:caller").unwrap();
+        let edge = entry["verb"]["callGraph"].as_array().unwrap().iter().find(|e| e["verb"] == "fcg:future").unwrap();
+        assert_eq!(edge["kind"], "function", "a function's edge is function-kind: {edge}");
+    }
     crate::tests::test_support::run_async_cases!(
         binary_get_hardens_against_stored_xss,
         activity_json_put_is_a_json_noun_not_a_blob,
@@ -8544,20 +7855,16 @@ async fn inherited_code_read_names_cases() {
         let (s, h, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(
-            h.get(header::CONTENT_LOCATION)
-                .and_then(|v| v.to_str().ok()),
+            h.get(header::CONTENT_LOCATION).and_then(|v| v.to_str().ok()),
             Some("/v1/doc/{id}:probe/code"),
             "inherited code names its defining object"
         );
-}
+    }
     /// MOD-C3 — a data-plane DELETE honors `If-Match`: a stale tag is `412`, the current
     /// tag deletes. (If-Match is not silently ignored on DELETE.)
     async fn conditional_delete_honors_if_match() {
         let st = fresh_state();
-        assert_eq!(
-            send(&st, put_json("/v1/widget/1", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
         // Stale If-Match → 412 (object not deleted).
         let req = Request::builder()
             .method("DELETE")
@@ -8566,13 +7873,7 @@ async fn inherited_code_read_names_cases() {
             .body(Body::empty())
             .unwrap();
         assert_eq!(send(&st, req).await.0, StatusCode::PRECONDITION_FAILED);
-        let mk_get = || {
-            Request::builder()
-                .method("GET")
-                .uri("/v1/widget/1")
-                .body(Body::empty())
-                .unwrap()
-        };
+        let mk_get = || Request::builder().method("GET").uri("/v1/widget/1").body(Body::empty()).unwrap();
         assert_eq!(send(&st, mk_get()).await.0, StatusCode::OK, "still present");
         // Current ETag → 204.
         let (_, h, _) = send(&st, mk_get()).await;
@@ -8584,7 +7885,7 @@ async fn inherited_code_read_names_cases() {
             .body(Body::empty())
             .unwrap();
         assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
-}
+    }
     /// MOD-S1 — a function (GET) response is marked privately cacheable (`Cache-Control:
     /// private` + `Vary: Authorization`), so a SHARED cache can't replay one caller's
     /// (possibly identity-/ACL-dependent) representation to another.
@@ -8592,23 +7893,13 @@ async fn inherited_code_read_names_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=cnt:wc&kind=function", &demo).await;
-        let req = Request::builder()
-            .method("GET")
-            .uri("/v1/cnt:wc")
-            .body(Body::from(&b"count a b c"[..]))
-            .unwrap();
+        let req = Request::builder().method("GET").uri("/v1/cnt:wc").body(Body::from(&b"count a b c"[..])).unwrap();
         let (s, h, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::OK);
-        let cc = h
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
         assert!(cc.contains("private"), "function response is private: {cc}");
-        assert!(
-            h.get(header::VARY).is_some(),
-            "function response varies on Authorization"
-        );
-}
+        assert!(h.get(header::VARY).is_some(), "function response varies on Authorization");
+    }
     /// MIN-8 — a `201` deploy carries `Location` for the created verb, and a budget
     /// rejection (`429`) carries an advisory `Retry-After`.
     async fn deploy_location_and_budget_retry_after_headers() {
@@ -8622,24 +7913,14 @@ async fn inherited_code_read_names_cases() {
             .unwrap();
         let (s, h, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::CREATED);
-        assert_eq!(
-            h.get(header::LOCATION).and_then(|v| v.to_str().ok()),
-            Some("/v1/loc:run")
-        );
+        assert_eq!(h.get(header::LOCATION).and_then(|v| v.to_str().ok()), Some("/v1/loc:run"));
 
         // An infinite loop trips the compute budget → 429 with Retry-After.
-        let req = Request::builder()
-            .method("POST")
-            .uri("/v1/loc:run")
-            .body(Body::from(&b"loop"[..]))
-            .unwrap();
+        let req = Request::builder().method("POST").uri("/v1/loc:run").body(Body::from(&b"loop"[..])).unwrap();
         let (s, h, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
-        assert!(
-            h.get(header::RETRY_AFTER).is_some(),
-            "429 carries Retry-After"
-        );
-}
+        assert!(h.get(header::RETRY_AFTER).is_some(), "429 carries Retry-After");
+    }
     crate::tests::test_support::run_async_cases!(
         inherited_code_read_names_defining_object,
         conditional_delete_honors_if_match,
@@ -8656,29 +7937,14 @@ async fn deploy_rejects_invalid_verb_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         for bad in ["Run", "my-verb", "1st", "a_b"] {
-            let (s, b) = upload(
-                &st,
-                &format!("verb=obj:{bad}"),
-                Some("application/wasm"),
-                &demo,
-            )
-            .await;
-            assert_eq!(
-                s,
-                StatusCode::BAD_REQUEST,
-                "name '{bad}' must be rejected: {b}"
-            );
+            let (s, b) = upload(&st, &format!("verb=obj:{bad}"), Some("application/wasm"), &demo).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "name '{bad}' must be rejected: {b}");
         }
         // A valid camelCase application name still deploys, and so do the reserved
         // accessor/hook names (with the kind their role requires).
         deploy_demo(&st, "verb=obj:doThing&kind=action", &demo).await;
-        deploy_demo(
-            &st,
-            "verb=obj/{id}:onCreate&kind=action&object=allow",
-            &demo,
-        )
-        .await;
-}
+        deploy_demo(&st, "verb=obj/{id}:onCreate&kind=action&object=allow", &demo).await;
+    }
     /// C2 — function purity. A `function` (GET) verb must not mutate observable state
     /// and must not invoke an action. Object writes are refused at runtime with
     /// `403 forbidden-side-effect`; declaring a call to a deployed action is refused at
@@ -8703,20 +7969,11 @@ async fn deploy_rejects_invalid_verb_cases() {
         // The write never landed — an action probe reads it back as absent.
         deploy_demo(&st, "verb=fp/{id}:act&kind=action", &obj).await;
         let (_, b) = post(&st, "/v1/fp/1:act", b"get greeting").await;
-        assert!(
-            b.contains("<none>"),
-            "the denied write must not have persisted: {b}"
-        );
+        assert!(b.contains("<none>"), "the denied write must not have persisted: {b}");
 
         // --- MUST #2 at deploy: a function may not declare a call to an action ---
         deploy_demo(&st, "verb=fa:callee&kind=action", &obj).await;
-        let (s, b) = upload(
-            &st,
-            "verb=fa:caller&kind=function&calls=fa:callee",
-            Some("application/wasm"),
-            &obj,
-        )
-        .await;
+        let (s, b) = upload(&st, "verb=fa:caller&kind=function&calls=fa:callee", Some("application/wasm"), &obj).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
         assert!(b.contains("invalid-call-graph"), "{b}");
 
@@ -8725,10 +7982,7 @@ async fn deploy_rejects_invalid_verb_cases() {
         deploy_demo(&st, "verb=ff:caller&kind=function&calls=ff:callee", &obj).await;
         let (s, b) = get(&st, "/v1/ff:caller?input=call%20ff:callee%20get%20x").await;
         assert_eq!(s, StatusCode::OK, "{b}");
-        assert!(
-            b.contains("<none>"),
-            "function→function compose returns the callee's read: {b}"
-        );
+        assert!(b.contains("<none>"), "function→function compose returns the callee's read: {b}");
 
         // --- MUST #2 at runtime (defense): a callee redeployed as an action after the
         // edge was declared is still refused when the function tries to compose it. ---
@@ -8738,7 +7992,7 @@ async fn deploy_rejects_invalid_verb_cases() {
         let (s, b) = get(&st, "/v1/rc:caller?input=call%20rc:callee%20get%20x").await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
         assert!(b.contains("forbidden-side-effect"), "{b}");
-}
+    }
     /// An uploader cannot self-grant unbounded per-verb limits. Absurd
     /// `fuel`/`mem_mb`/`wall_ms` are clamped to the server ceiling, and a `mem_mb` that
     /// overflows the byte count is rejected (`400`) rather than wrapping.
@@ -8755,31 +8009,16 @@ async fn deploy_rejects_invalid_verb_cases() {
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let (_, disc) = get(&st, "/.well-known/restact").await;
         // The descriptor reports the clamped ceilings, not the requested values.
-        assert!(
-            disc.contains("\"maxComputeUnits\":100000000000"),
-            "fuel not clamped: {disc}"
-        );
-        assert!(
-            disc.contains("\"maxMemoryBytes\":536870912"),
-            "memory not clamped: {disc}"
-        ); // 512 MiB
-        assert!(
-            disc.contains("\"maxDurationSeconds\":30.0"),
-            "wall not clamped: {disc}"
-        ); // 30000 ms
+        assert!(disc.contains("\"maxComputeUnits\":100000000000"), "fuel not clamped: {disc}");
+        assert!(disc.contains("\"maxMemoryBytes\":536870912"), "memory not clamped: {disc}"); // 512 MiB
+        assert!(disc.contains("\"maxDurationSeconds\":30.0"), "wall not clamped: {disc}"); // 30000 ms
 
         // A `mem_mb` that overflows usize × 1 MiB is rejected, not wrapped (M1.2).
         let overflow = 20_000_000_000_000_000u64; // ×1 MiB overflows usize on 64-bit
-        let (s, b) = upload(
-            &st,
-            &format!("verb=ovf:run&mem_mb={overflow}"),
-            Some("application/wasm"),
-            &demo,
-        )
-        .await;
+        let (s, b) = upload(&st, &format!("verb=ovf:run&mem_mb={overflow}"), Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
         assert!(b.contains("overflow"), "{b}");
-}
+    }
     /// C3 — the shared composition fuel budget is reserved at the compose boundary, so
     /// a call tree cannot overspend it ~depth×. We measure one frame's cost K for a
     /// bounded `burn`, then set the root's budget to ~1.5K: a parent that burns K and
@@ -8795,10 +8034,7 @@ async fn deploy_rejects_invalid_verb_cases() {
         let burn_opts = |fuel: u64, calls: &[&str]| DeployOptions {
             http: None,
             kind: VerbKind::Action,
-            limits: Limits {
-                fuel,
-                ..Limits::default()
-            },
+            limits: Limits { fuel, ..Limits::default() },
             allowed_calls: calls.iter().map(|s| s.to_string()).collect(),
             source_media_type: "application/wasm".into(),
             policy: crate::policy::Policy::default_for("anonymous"),
@@ -8819,18 +8055,12 @@ async fn deploy_rejects_invalid_verb_cases() {
         let n = 10_000_000u64;
 
         // Measure one frame's cost K for `burn N` under a generous (default) budget.
-        exec.deploy("burn:solo", &demo, burn_opts(Limits::default().fuel, &[]))
-            .expect("deploy solo");
-        let (r, k, _) = exec.invoke_metered(
-            "burn:solo",
-            Some(VerbKind::Action),
-            &anon,
-            format!("burn {n}").into_bytes(),
-        );
+        exec.deploy("burn:solo", &demo, burn_opts(Limits::default().fuel, &[])).expect("deploy solo");
+        let (r, k, _) =
+            exec.invoke_metered("burn:solo", Some(VerbKind::Action), &anon, format!("burn {n}").into_bytes());
         // An older demo build predates the `burn`/`burncall` commands (the artifact is a
         // gitignored build product): skip, or panic under RESTACT_REQUIRE_DEMO=1 (restact#366).
-        if matches!(&r, Err(crate::wasm_exec::InvokeError::Guest { code, .. }) if code == "unknown-command")
-        {
+        if matches!(&r, Err(crate::wasm_exec::InvokeError::Guest { code, .. }) if code == "unknown-command") {
             crate::tests::require_artifact::missing(
                 crate::tests::require_artifact::Artifact::Demo,
                 "demo.wasm with the `burn` command",
@@ -8842,23 +8072,15 @@ async fn deploy_rejects_invalid_verb_cases() {
 
         // Budget = ~1.5K: one such frame fits, two cannot.
         let budget = k + k / 2;
-        exec.deploy("burn:b", &demo, burn_opts(Limits::default().fuel, &[]))
-            .expect("deploy b");
-        exec.deploy("burn:a", &demo, burn_opts(budget, &["burn:b"]))
-            .expect("deploy a");
+        exec.deploy("burn:b", &demo, burn_opts(Limits::default().fuel, &[])).expect("deploy b");
+        exec.deploy("burn:a", &demo, burn_opts(budget, &["burn:b"])).expect("deploy a");
 
         // Ordering 1 — burn THEN compose: `a` burns K, then composes `b` which can't get
         // its K from the ~0.5K remaining, so the tree fails rather than overspending.
         let input = format!("burncall {n} burn:b burn {n}").into_bytes();
         let (r, consumed, _) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
-        assert!(
-            r.is_err(),
-            "two K-sized frames must not both run under a ~1.5K budget: {r:?}"
-        );
-        assert!(
-            consumed <= budget,
-            "tree consumed {consumed} > budget {budget} (overspend)"
-        );
+        assert!(r.is_err(), "two K-sized frames must not both run under a ~1.5K budget: {r:?}");
+        assert!(consumed <= budget, "tree consumed {consumed} > budget {budget} (overspend)");
 
         // Ordering 2 — compose THEN burn (the adversarial case the boundary-debit missed,
         // C3): `a` composes `b` (which burns K) BEFORE `a` burns its own K. With a pure
@@ -8868,15 +8090,9 @@ async fn deploy_rejects_invalid_verb_cases() {
         // K-sized burn traps and the tree is bounded.
         let input = format!("callburn {n} burn:b burn {n}").into_bytes();
         let (r2, consumed2, _) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
-        assert!(
-            r2.is_err(),
-            "compose-before-burn must not let both frames run: {r2:?}"
-        );
-        assert!(
-            consumed2 <= budget,
-            "compose-first tree consumed {consumed2} > budget {budget}"
-        );
-}
+        assert!(r2.is_err(), "compose-before-burn must not let both frames run: {r2:?}");
+        assert!(consumed2 <= budget, "compose-first tree consumed {consumed2} > budget {budget}");
+    }
     crate::tests::test_support::run_async_cases!(
         deploy_rejects_invalid_verb_name,
         function_purity_blocks_writes_and_action_composition,
@@ -8916,7 +8132,7 @@ async fn object_property_acl_cases() {
         assert!(b.contains("ok"), "{b}");
         let (s, _) = post(&st, "/v1/acl/1:probe", b"set once b").await;
         assert_eq!(s, StatusCode::CONFLICT);
-}
+    }
     async fn property_conflict_across_verbs_is_409() {
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
         let st = fresh_state();
@@ -8927,7 +8143,7 @@ async fn object_property_acl_cases() {
         // A different verb on the same object cannot re-declare the same property.
         let (s, _, _) = send(&st, put_json("/v1/cfl:b/props", br#"{"dataProperties":[{"name":"tag"}]}"#)).await;
         assert_eq!(s, StatusCode::CONFLICT);
-}
+    }
     async fn object_capability_shape_lists_properties_children_and_verbs() {
         // ADR-0033: object::shape()/shape-at return an object's readable property
         // names + readable direct children + invokable verb names.
@@ -8935,35 +8151,21 @@ async fn object_property_acl_cases() {
         let st = fresh_state();
         deploy_demo(&st, "verb=lib:probe&kind=action", &obj).await;
         // Seed the bound object and two direct children via the data plane.
-        assert_eq!(
-            send(&st, put_json("/v1/lib", br#"{"title":"root"}"#))
-                .await
-                .0,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            send(&st, put_json("/v1/lib/a", br#"{"x":"1"}"#)).await.0,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            send(&st, put_json("/v1/lib/b", br#"{"y":"2"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/lib", br#"{"title":"root"}"#)).await.0, StatusCode::CREATED);
+        assert_eq!(send(&st, put_json("/v1/lib/a", br#"{"x":"1"}"#)).await.0, StatusCode::CREATED);
+        assert_eq!(send(&st, put_json("/v1/lib/b", br#"{"y":"2"}"#)).await.0, StatusCode::CREATED);
 
         // shape of `this` (lib): properties {title}, children {lib/a,lib/b}, verbs {probe}.
         let (s, body) = post(&st, "/v1/lib:probe", b"shape").await;
         assert_eq!(s, StatusCode::OK, "{body}");
         assert!(body.contains("props=[title]"), "props: {body}");
-        assert!(
-            body.contains("lib/a") && body.contains("lib/b"),
-            "children: {body}"
-        );
+        assert!(body.contains("lib/a") && body.contains("lib/b"), "children: {body}");
         assert!(body.contains("verbs=[probe]"), "verbs: {body}");
 
         // shape-at another object by path.
         let (_, body) = post(&st, "/v1/lib:probe", b"shapeat lib/a").await;
         assert!(body.contains("props=[x]"), "shape-at: {body}");
-}
+    }
     async fn object_capability_set_at_intersects_caller_authority() {
         // ADR-0033: object::set-at writes a property on ANOTHER object, gated exactly
         // as a data-plane PUT by the runs-as-caller — the cross-object write-policy
@@ -8986,44 +8188,29 @@ async fn object_property_acl_cases() {
 
         // alice creates target object "data" (first-writer-owns → alice; default
         // object $policy.write = owner-only).
-        assert_eq!(
-            put_json_as(&st, "/v1/data", &alice, br#"{"seed":"0"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/data", &alice, br#"{"seed":"0"}"#).await, StatusCode::CREATED);
 
         // bob invokes the probe (running as bob) and tries to write data.field →
         // forbidden (bob couldn't write alice's owner-only object via the data plane).
         let (_, body) = post_as(&st, "/v1/tool:probe", &bob, b"setat data field B").await;
-        assert!(
-            body.contains("forbidden"),
-            "bob's set-at must be forbidden: {body}"
-        );
+        assert!(body.contains("forbidden"), "bob's set-at must be forbidden: {body}");
         let (_, d) = get_as(&st, "/v1/data", &alice).await;
-        assert!(
-            !d.contains("field"),
-            "bob's denied set-at must not persist: {d}"
-        );
+        assert!(!d.contains("field"), "bob's denied set-at must not persist: {d}");
 
         // alice invokes the probe (running as alice) and writes data.field → ok,
         // commits synchronously, visible via the data plane.
         let (s, body) = post_as(&st, "/v1/tool:probe", &alice, b"setat data field A").await;
         assert_eq!(s, StatusCode::OK, "alice's set-at: {body}");
         let (_, d) = get_as(&st, "/v1/data", &alice).await;
-        assert!(
-            d.contains("field") && d.contains('A'),
-            "alice's set-at must persist: {d}"
-        );
+        assert!(d.contains("field") && d.contains('A'), "alice's set-at must persist: {d}");
 
         // set-at targeting the verb's OWN bound object ("tool") routes to the buffered
         // `set` (ADR-0033) and still persists on success — verify it lands.
         let (s, _) = post_as(&st, "/v1/tool:probe", &alice, b"setat tool selfkey S").await;
         assert_eq!(s, StatusCode::OK);
         let (_, t) = get_as(&st, "/v1/tool", &alice).await;
-        assert!(
-            t.contains("selfkey") && t.contains('S'),
-            "self set-at must persist: {t}"
-        );
-}
+        assert!(t.contains("selfkey") && t.contains('S'), "self set-at must persist: {t}");
+    }
     crate::tests::test_support::run_async_cases!(
         object_property_acl_and_final,
         property_conflict_across_verbs_is_409,
@@ -9050,91 +8237,49 @@ async fn object_capability_shape_read_cases() {
         deploy_demo_as(&st, "verb=vault:probe&kind=action&exec=public", &alice, &obj).await;
         deploy_demo_as(&st, "verb=vault/{id}:probe&kind=action&exec=public", &alice, &obj).await;
         let acl = br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]}"#;
-        assert_eq!(
-            put_json_as(&st, "/v1/vault:probe/props", &alice, acl).await,
-            StatusCode::NO_CONTENT
-        );
-        assert_eq!(
-            put_json_as(&st, "/v1/vault/{id}:probe/props", &alice, acl).await,
-            StatusCode::NO_CONTENT
-        );
+        assert_eq!(put_json_as(&st, "/v1/vault:probe/props", &alice, acl).await, StatusCode::NO_CONTENT);
+        assert_eq!(put_json_as(&st, "/v1/vault/{id}:probe/props", &alice, acl).await, StatusCode::NO_CONTENT);
 
         // Parent vault has both props; child vault/1 holds ONLY the alice-only prop.
-        assert_eq!(
-            put_json_as(&st, "/v1/vault", &alice, br#"{"pub":"p","sec":"s"}"#).await,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            put_json_as(&st, "/v1/vault/1", &alice, br#"{"sec":"s"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/vault", &alice, br#"{"pub":"p","sec":"s"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/vault/1", &alice, br#"{"sec":"s"}"#).await, StatusCode::CREATED);
 
         // PROPERTY filter: bob's shape(vault) shows `pub`, never `sec`; alice sees both.
         let (_, b) = post_as(&st, "/v1/vault:probe", &bob, b"shape").await;
         assert!(b.contains("pub"), "bob must see the public prop: {b}");
-        assert!(
-            !b.contains("sec"),
-            "bob must NOT see the alice-only prop in shape: {b}"
-        );
+        assert!(!b.contains("sec"), "bob must NOT see the alice-only prop in shape: {b}");
         let (_, a) = post_as(&st, "/v1/vault:probe", &alice, b"shape").await;
-        assert!(
-            a.contains("pub") && a.contains("sec"),
-            "alice sees both props: {a}"
-        );
+        assert!(a.contains("pub") && a.contains("sec"), "alice sees both props: {a}");
 
         // CHILD filter: vault/1's only prop is alice-only, so bob (non-owner, no
         // readable property there) must NOT see it as a child; alice does.
-        assert!(
-            a.contains("vault/1"),
-            "alice's shape lists the readable child: {a}"
-        );
-        assert!(
-            !b.contains("vault/1"),
-            "bob must NOT see the unreadable child: {b}"
-        );
+        assert!(a.contains("vault/1"), "alice's shape lists the readable child: {a}");
+        assert!(!b.contains("vault/1"), "bob must NOT see the unreadable child: {b}");
 
         // shape-at applies the same property filter on a foreign path.
         let (_, bsa) = post_as(&st, "/v1/vault:probe", &bob, b"shapeat vault").await;
-        assert!(
-            bsa.contains("pub") && !bsa.contains("sec"),
-            "shape-at filters props: {bsa}"
-        );
-}
+        assert!(bsa.contains("pub") && !bsa.contains("sec"), "shape-at filters props: {bsa}");
+    }
     async fn object_capability_set_at_rejects_reserved_and_shared_namespaces() {
         // ADR-0033 confinement: set-at may not forge another object's $policy/$owner
         // nor name an internal @shared/<def> key (would bypass a property ACL).
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=tool:probe&kind=action", &obj).await;
-        assert_eq!(
-            send(&st, put_json("/v1/data", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/data", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
 
         // Reserved property names ($owner / $policy) → rejected, no persistence.
         let (_, b1) = post(&st, "/v1/tool:probe", b"setat data $owner mallory").await;
-        assert!(
-            b1.contains("forbidden") || b1.contains("reserved"),
-            "$owner set-at must be rejected: {b1}"
-        );
+        assert!(b1.contains("forbidden") || b1.contains("reserved"), "$owner set-at must be rejected: {b1}");
         let (_, b2) = post(&st, "/v1/tool:probe", b"setat data $policy x").await;
-        assert!(
-            b2.contains("forbidden") || b2.contains("reserved"),
-            "$policy set-at must be rejected: {b2}"
-        );
+        assert!(b2.contains("forbidden") || b2.contains("reserved"), "$policy set-at must be rejected: {b2}");
         // The internal @shared/<def> namespace is unaddressable → rejected.
         let (_, b3) = post(&st, "/v1/tool:probe", b"setat @shared/tool:probe note x").await;
-        assert!(
-            b3.contains("forbidden"),
-            "@shared path set-at must be rejected: {b3}"
-        );
+        assert!(b3.contains("forbidden"), "@shared path set-at must be rejected: {b3}");
         // None of the above wrote anything to `data`.
         let (_, d) = get(&st, "/v1/data").await;
-        assert!(
-            !d.contains("mallory") && !d.contains("$owner") && !d.contains("$policy"),
-            "no forge: {d}"
-        );
-}
+        assert!(!d.contains("mallory") && !d.contains("$owner") && !d.contains("$policy"), "no forge: {d}");
+    }
     async fn restact_sdk_function_deploys_and_invokes() {
         // ADR-0036: a verb authored with `restact-sdk` (a `Verb` impl + `export_verb!`,
         // built with plain `cargo build --target wasm32-wasip2`) is an ordinary
@@ -9145,11 +8290,7 @@ async fn object_capability_shape_read_cases() {
         deploy_demo(&st, "verb=wcsdk:count&kind=function", &wc).await;
         let (s, body) = get(&st, "/v1/wcsdk:count?input=alpha%20beta%20gamma%20delta").await;
         assert_eq!(s, StatusCode::OK, "{body}");
-        assert_eq!(
-            body.trim(),
-            "4",
-            "word-count-sdk should count 4 words: {body}"
-        );
+        assert_eq!(body.trim(), "4", "word-count-sdk should count 4 words: {body}");
         // The SDK's default (no-feature) build targets the minimal `plugin` world.
         let (_, meta) = get(&st, "/v1/wcsdk:count/meta").await;
         let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
@@ -9157,24 +8298,15 @@ async fn object_capability_shape_read_cases() {
 
         // Error path: the SDK verb returns `Error::invalid_input` on non-UTF-8 input
         // (exercises `ErrorExt` + the host's guest-code→status mapping → 422).
-        let req = Request::builder()
-            .method("GET")
-            .uri("/v1/wcsdk:count")
-            .body(Body::from(vec![0xff, 0xfe]))
-            .unwrap();
+        let req = Request::builder().method("GET").uri("/v1/wcsdk:count").body(Body::from(vec![0xff, 0xfe])).unwrap();
         let (s, _, body) = send(&st, req).await;
-        assert_eq!(
-            s,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{}",
-            String::from_utf8_lossy(&body)
-        );
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{}", String::from_utf8_lossy(&body));
         assert!(
             String::from_utf8_lossy(&body).contains("invalid-input"),
             "problem+json carries the code: {}",
             String::from_utf8_lossy(&body)
         );
-}
+    }
     // restact#306: a verb must only see COARSE wall and monotonic clocks (1 ms, no
     // jitter), so a nanosecond monotonic read cannot serve as a Spectre-style timer
     // against co-resident tenants. `examples/clock-probe-sdk` spins on `Instant::now()`
@@ -9216,7 +8348,7 @@ async fn object_capability_shape_read_cases() {
         for n in &wall {
             assert_eq!(n % 1_000_000, 0, "wall reading {n} ns is finer than 1 ms: {wall:?}");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         object_capability_shape_read_filters_properties_and_children,
         object_capability_set_at_rejects_reserved_and_shared_namespaces,
@@ -9245,7 +8377,9 @@ async fn js_runner_verb_globals_cases() {
         };
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let src = "function invoke(i){ return JSON.stringify(Object.getOwnPropertyNames(globalThis).sort()); }";
-        let (s, b) = upload_src_as(&st, "verb=glob:probe&kind=action&lang=text/javascript", &alice, "text/javascript", src).await;
+        let (s, b) =
+            upload_src_as(&st, "verb=glob:probe&kind=action&lang=text/javascript", &alice, "text/javascript", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let (s, b) = post_as(&st, "/v1/glob:probe", &alice, b"x").await;
         assert_eq!(s, StatusCode::OK, "{b}");
@@ -9338,8 +8472,11 @@ async fn js_runner_verb_globals_cases() {
         want.sort();
         let extra: Vec<&String> = got.iter().filter(|g| !want.contains(g)).collect();
         let missing: Vec<&String> = want.iter().filter(|w| !got.contains(w)).collect();
-        assert!(extra.is_empty() && missing.is_empty(), "verb-visible globals drifted. unexpected: {extra:?}; missing: {missing:?}");
-}
+        assert!(
+            extra.is_empty() && missing.is_empty(),
+            "verb-visible globals drifted. unexpected: {extra:?}; missing: {missing:?}"
+        );
+    }
     async fn restact_sdk_compose_action_composes_callee() {
         // ADR-0036: the `compose` feature selects the `plugin-compose` world and
         // exposes `restact_sdk::compose`. A composing SDK action invokes a declared
@@ -9351,16 +8488,12 @@ async fn js_runner_verb_globals_cases() {
         deploy_demo(&st, "verb=ssdk:run&kind=action&calls=wcsdk:count", &sum).await;
         let (s, body) = post(&st, "/v1/ssdk:run", b"alpha beta gamma").await;
         assert_eq!(s, StatusCode::OK, "{body}");
-        assert_eq!(
-            body.trim(),
-            "words=3",
-            "summarize-sdk should compose the count: {body}"
-        );
+        assert_eq!(body.trim(), "words=3", "summarize-sdk should compose the count: {body}");
         // The compose-feature build targets plugin-compose (advertises the compose cap).
         let (_, meta) = get(&st, "/v1/ssdk:run/meta").await;
         let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
         assert_eq!(v["verb"]["capabilities"]["world"], "plugin-compose");
-}
+    }
     async fn accessor_list_dispatches_on_get_when_no_get() {
         // ADR-0037: GET prefers :get (own representation) then :list (collection
         // enumeration). With only :list deployed, GET dispatches to it.
@@ -9369,12 +8502,8 @@ async fn js_runner_verb_globals_cases() {
         deploy_demo(&st, "verb=things:list&kind=function", &wc).await;
         let (s, body) = get(&st, "/v1/things?input=a%20b%20c").await;
         assert_eq!(s, StatusCode::OK, "{body}");
-        assert_eq!(
-            body.trim(),
-            "3",
-            ":list (word-count over 'a b c') dispatched: {body}"
-        );
-}
+        assert_eq!(body.trim(), "3", ":list (word-count over 'a b c') dispatched: {body}");
+    }
     async fn accessor_get_precedes_list() {
         // ADR-0037: when BOTH :get and :list resolve, :get (own representation) wins.
         let wc = require!(read_artifact(WC), "word_count.wasm");
@@ -9388,7 +8517,7 @@ async fn js_runner_verb_globals_cases() {
         let (s, body) = get(&st, "/v1/dual?input=echo%20getwins").await;
         assert_eq!(s, StatusCode::OK, "{body}");
         assert!(body.contains("getwins"), ":get must win over :list: {body}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         js_runner_verb_globals_are_exactly_the_pinned_allowlist,
         restact_sdk_compose_action_composes_callee,
@@ -9414,72 +8543,44 @@ async fn accessor_name_preference_beats_cases() {
         deploy_demo(&st, "verb=cfg/{id}:update&kind=action", &demo).await; // more specific
                                                                            // PATCH /v1/cfg/1 "echo HIT": candidates [set, update]; `cfg:set` resolves first
                                                                            // and wins despite being less specific → word-count returns "2" (not demo's "HIT").
-        let req = Request::builder()
-            .method("PATCH")
-            .uri("/v1/cfg/1")
-            .body(Body::from(&b"echo HIT"[..]))
-            .unwrap();
+        let req = Request::builder().method("PATCH").uri("/v1/cfg/1").body(Body::from(&b"echo HIT"[..])).unwrap();
         let (s, _, body) = send(&st, req).await;
         let out = String::from_utf8_lossy(&body);
         assert_eq!(s, StatusCode::OK, "{out}");
-        assert_eq!(
-            out.trim(),
-            "2",
-            "parent :set (word-count) preempted the more-specific :update (demo echo): {out}"
-        );
-}
+        assert_eq!(out.trim(), "2", "parent :set (word-count) preempted the more-specific :update (demo echo): {out}");
+    }
     async fn accessor_set_dispatches_on_patch() {
         // ADR-0037: PATCH prefers :set (partial/property write) then :update.
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=widget:set&kind=action", &demo).await;
-        let req = Request::builder()
-            .method("PATCH")
-            .uri("/v1/widget")
-            .body(Body::from(&b"echo SETHIT"[..]))
-            .unwrap();
+        let req = Request::builder().method("PATCH").uri("/v1/widget").body(Body::from(&b"echo SETHIT"[..])).unwrap();
         let (s, _, body) = send(&st, req).await;
         assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-        assert!(
-            String::from_utf8_lossy(&body).contains("SETHIT"),
-            ":set dispatched on PATCH"
-        );
-}
+        assert!(String::from_utf8_lossy(&body).contains("SETHIT"), ":set dispatched on PATCH");
+    }
     async fn accessor_patch_falls_back_to_update_when_no_set() {
         // ADR-0037 back-compat: a PATCH still reaches a `:update`-only object.
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=widget:update&kind=action", &demo).await;
-        let req = Request::builder()
-            .method("PATCH")
-            .uri("/v1/widget")
-            .body(Body::from(&b"echo UPDHIT"[..]))
-            .unwrap();
+        let req = Request::builder().method("PATCH").uri("/v1/widget").body(Body::from(&b"echo UPDHIT"[..])).unwrap();
         let (s, _, body) = send(&st, req).await;
         assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-        assert!(
-            String::from_utf8_lossy(&body).contains("UPDHIT"),
-            "PATCH fell back to :update"
-        );
-}
+        assert!(String::from_utf8_lossy(&body).contains("UPDHIT"), "PATCH fell back to :update");
+    }
     async fn accessor_put_does_not_dispatch_to_set() {
         // ADR-0037: PUT → :update only, never :set. With only :set deployed, PUT bypasses
         // it and serves the data plane (stored write) — :set is PATCH-only.
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=gadget:set&kind=action", &demo).await;
-        assert_eq!(
-            send(&st, put_json("/v1/gadget", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/gadget", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
         // The stored data is what a PUT wrote — not demo's echo output.
         let (s, body) = get(&st, "/v1/gadget").await;
         assert_eq!(s, StatusCode::OK);
-        assert!(
-            body.contains("\"k\":\"v\""),
-            "PUT stored data, did not invoke :set: {body}"
-        );
-}
+        assert!(body.contains("\"k\":\"v\""), "PUT stored data, did not invoke :set: {body}");
+    }
     crate::tests::test_support::run_async_cases!(
         accessor_name_preference_beats_ancestry_specificity,
         accessor_set_dispatches_on_patch,
@@ -9496,30 +8597,16 @@ async fn discovery_advertises_set_list_cases() {
         let (_, body) = get(&st, "/.well-known/restact").await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let feats = v["service"]["features"].as_array().unwrap();
-        assert!(
-            feats.iter().any(|f| f == "set-list-accessors"),
-            "feature advertised"
-        );
+        assert!(feats.iter().any(|f| f == "set-list-accessors"), "feature advertised");
         // OPTIONS advertises PATCH once a :set resolves.
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         deploy_demo(&st, "verb=gizmo:set&kind=action", &demo).await;
-        let req = Request::builder()
-            .method("OPTIONS")
-            .uri("/v1/gizmo")
-            .body(Body::empty())
-            .unwrap();
+        let req = Request::builder().method("OPTIONS").uri("/v1/gizmo").body(Body::empty()).unwrap();
         let (s, headers, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        let allow = headers
-            .get(axum::http::header::ALLOW)
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(
-            allow.contains("PATCH"),
-            "OPTIONS advertises PATCH for :set: {allow}"
-        );
-}
+        let allow = headers.get(axum::http::header::ALLOW).unwrap().to_str().unwrap();
+        assert!(allow.contains("PATCH"), "OPTIONS advertises PATCH for :set: {allow}");
+    }
     async fn accessor_mediated_write_does_not_fire_lifecycle_hook() {
         // ADR-0037 × ADR-0035/0039: lifecycle hooks fire on the underlying OBJECT WRITE,
         // not on the HTTP verb. A PATCH served by a `:update` accessor returns before the
@@ -9530,26 +8617,13 @@ async fn discovery_advertises_set_list_cases() {
         let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=acct/{id}:update&kind=action", &demo).await;
-        deploy_demo(
-            &st,
-            "verb=acct/{id}:onChange&kind=action&object=allow",
-            &hook,
-        )
-        .await;
-        let req = Request::builder()
-            .method("PATCH")
-            .uri("/v1/acct/1")
-            .body(Body::from(&b"echo X"[..]))
-            .unwrap();
+        deploy_demo(&st, "verb=acct/{id}:onChange&kind=action&object=allow", &hook).await;
+        let req = Request::builder().method("PATCH").uri("/v1/acct/1").body(Body::from(&b"echo X"[..])).unwrap();
         let (s, _, body) = send(&st, req).await;
         assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         // The accessor wrote no object data → no onChange → no hooklog object.
-        assert_eq!(
-            get(&st, "/v1/hooklog").await.0,
-            StatusCode::NOT_FOUND,
-            "non-writing accessor fires no onChange"
-        );
-}
+        assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND, "non-writing accessor fires no onChange");
+    }
     async fn lifecycle_hooks_fire_on_create_change_and_delete() {
         // ADR-0035/0039: a data-plane PUT/DELETE fires the bound object's
         // onCreate/onChange/onDelete hook verb (an action, run under registrant
@@ -9564,27 +8638,14 @@ async fn discovery_advertises_set_list_cases() {
         deploy_demo(&st, "verb=widget/{id}:onDelete&kind=action", &hook).await;
 
         // First PUT creates widget/1 → onCreate fires.
-        assert_eq!(
-            send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#))
-                .await
-                .0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#)).await.0, StatusCode::CREATED);
         let (s, log) = get(&st, "/v1/hooklog").await;
         assert_eq!(s, StatusCode::OK, "hooklog after create: {log}");
-        assert!(
-            log.contains("onCreate") && log.contains("widget/1"),
-            "onCreate fired for widget/1: {log}"
-        );
+        assert!(log.contains("onCreate") && log.contains("widget/1"), "onCreate fired for widget/1: {log}");
 
         // Second PUT mutates the existing object → onChange fires (it has a stored
         // `$owner` now, so `existed` is true).
-        assert_eq!(
-            send(&st, put_json("/v1/widget/1", br#"{"color":"blue"}"#))
-                .await
-                .0,
-            StatusCode::NO_CONTENT
-        );
+        assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"blue"}"#)).await.0, StatusCode::NO_CONTENT);
         let (_, log) = get(&st, "/v1/hooklog").await;
         assert!(log.contains("onChange"), "onChange fired on re-PUT: {log}");
 
@@ -9592,7 +8653,7 @@ async fn discovery_advertises_set_list_cases() {
         assert_eq!(delete(&st, "/v1/widget/1").await, StatusCode::NO_CONTENT);
         let (_, log) = get(&st, "/v1/hooklog").await;
         assert!(log.contains("onDelete"), "onDelete fired on delete: {log}");
-}
+    }
     /// C4 — lifecycle hooks run under REGISTRANT authority (ADR-0039), the decisive
     /// two-principal case the older anonymous tests can't distinguish. bob owns a
     /// `hooklog` object that only bob may write, and deploys an `onCreate` hook (which
@@ -9608,10 +8669,7 @@ async fn discovery_advertises_set_list_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
 
         // bob owns hooklog (default $policy.write = owner → only bob may write it).
-        assert_eq!(
-            put_json_as(&st, "/v1/hooklog", &bob, br#"{"seed":"x"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/hooklog", &bob, br#"{"seed":"x"}"#).await, StatusCode::CREATED);
         // Confirm the gate is real: alice cannot write bob's hooklog directly.
         assert_eq!(
             put_json_as(&st, "/v1/hooklog", &alice, br#"{"x":"y"}"#).await,
@@ -9620,36 +8678,21 @@ async fn discovery_advertises_set_list_cases() {
         );
 
         // bob registers the onCreate hook on widget/{id} (registrant = bob).
-        let (s, b) = upload_as(
-            &st,
-            "verb=widget/{id}:onCreate&kind=action&object=allow",
-            &bob,
-            &hook,
-        )
-        .await;
+        let (s, b) = upload_as(&st, "verb=widget/{id}:onCreate&kind=action&object=allow", &bob, &hook).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
 
         // alice creates widget/1 → onCreate fires. The hook records on bob's hooklog.
-        assert_eq!(
-            put_json_as(&st, "/v1/widget/1", &alice, br#"{"color":"red"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/widget/1", &alice, br#"{"color":"red"}"#).await, StatusCode::CREATED);
 
         // The hook's write LANDED on bob's hooklog → it ran as bob (registrant). Under
         // caller authority it would have run as alice and been denied (no `last` key).
         let (s, log) = get_as(&st, "/v1/hooklog", &bob).await;
         assert_eq!(s, StatusCode::OK, "{log}");
-        assert!(
-            log.contains("last"),
-            "registrant-authority hook wrote bob's hooklog: {log}"
-        );
+        assert!(log.contains("last"), "registrant-authority hook wrote bob's hooklog: {log}");
         assert!(log.contains("onCreate"), "the recorded event: {log}");
         // The triggering caller's subject rides in the payload as info only.
-        assert!(
-            log.contains("alice"),
-            "the triggering subject is conveyed in the payload: {log}"
-        );
-}
+        assert!(log.contains("alice"), "the triggering subject is conveyed in the payload: {log}");
+    }
     crate::tests::test_support::run_async_cases!(
         discovery_advertises_set_list_accessor_feature,
         accessor_mediated_write_does_not_fire_lifecycle_hook,
@@ -9679,95 +8722,50 @@ async fn lifecycle_hook_onchange_cases() {
         let (_, b) = post(&st, "/v1/gizmo/1:probe", b"set k v").await;
         assert!(b.contains("ok"), "{b}");
         let (s, log) = get(&st, "/v1/hooklog").await;
-        assert_eq!(
-            s,
-            StatusCode::OK,
-            "capability creation fires onCreate: {log}"
-        );
-        assert!(
-            log.contains("onCreate"),
-            "capability creation fired onCreate: {log}"
-        );
+        assert_eq!(s, StatusCode::OK, "capability creation fires onCreate: {log}");
+        assert!(log.contains("onCreate"), "capability creation fired onCreate: {log}");
 
         // A data-plane PUT to the already-existing object → onChange, never onCreate.
         // The hook records only the LAST event, so onChange overwrites the onCreate.
-        assert_eq!(
-            send(&st, put_json("/v1/gizmo/1", br#"{"k2":"v2"}"#))
-                .await
-                .0,
-            StatusCode::NO_CONTENT
-        );
+        assert_eq!(send(&st, put_json("/v1/gizmo/1", br#"{"k2":"v2"}"#)).await.0, StatusCode::NO_CONTENT);
         let (s, log) = get(&st, "/v1/hooklog").await;
         assert_eq!(s, StatusCode::OK, "{log}");
-        assert!(
-            log.contains("onChange"),
-            "must be onChange after prior creation: {log}"
-        );
-        assert!(
-            !log.contains("onCreate"),
-            "the last event must be onChange, not onCreate: {log}"
-        );
-}
+        assert!(log.contains("onChange"), "must be onChange after prior creation: {log}");
+        assert!(!log.contains("onCreate"), "the last event must be onChange, not onCreate: {log}");
+    }
     async fn lifecycle_hook_must_be_an_action() {
         // ADR-0035: a reserved hook name (onCreate/onChange/onDelete) deployed as a
         // function is rejected at deploy — the host invokes it as the side-effecting
         // action it is. (Mirrors the accessor kind gate, ADR-0031.)
         let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
         let st = fresh_state();
-        let (s, body) = upload(
-            &st,
-            "verb=widget:onChange&kind=function",
-            Some("application/wasm"),
-            &hook,
-        )
-        .await;
-        assert_eq!(
-            s,
-            StatusCode::BAD_REQUEST,
-            "function-kind hook must be rejected: {body}"
-        );
+        let (s, body) = upload(&st, "verb=widget:onChange&kind=function", Some("application/wasm"), &hook).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "function-kind hook must be rejected: {body}");
         assert!(body.contains("must be an action"), "{body}");
-}
+    }
     async fn lifecycle_hook_failure_keeps_the_mutation() {
         // ADR-0035: hooks are best-effort — a hook that errors/traps is logged and the
         // data-plane mutation is KEPT (a buggy hook can't brick writes). Deploy the
         // hook with `object=deny` so its set-at is forbidden and it returns an error.
         let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
         let st = fresh_state();
-        deploy_demo(
-            &st,
-            "verb=flaky/{id}:onCreate&kind=action&object=deny",
-            &hook,
-        )
-        .await;
+        deploy_demo(&st, "verb=flaky/{id}:onCreate&kind=action&object=deny", &hook).await;
 
         // PUT succeeds (204) even though the hook fails; the object is persisted.
-        assert_eq!(
-            send(&st, put_json("/v1/flaky/1", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/flaky/1", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
         let (s, body) = get(&st, "/v1/flaky/1").await;
-        assert_eq!(
-            s,
-            StatusCode::OK,
-            "mutation kept despite failing hook: {body}"
-        );
+        assert_eq!(s, StatusCode::OK, "mutation kept despite failing hook: {body}");
         assert!(body.contains("\"k\":\"v\""), "{body}");
         // The denied hook never wrote its log object.
         assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND);
-}
+    }
     async fn lifecycle_hooks_disabled_does_not_fire_and_omits_feature() {
         // ADR-0035: with RESTACT_LIFECYCLE_HOOKS=off a deployed hook verb is inert and
         // discovery does not advertise the `lifecycle-hooks` feature.
         let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
         let st = fresh_state_no_hooks();
         deploy_demo(&st, "verb=widget/{id}:onCreate&kind=action", &hook).await;
-        assert_eq!(
-            send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#))
-                .await
-                .0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#)).await.0, StatusCode::CREATED);
         // The hook never AUTO-fired → no log object.
         assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND);
 
@@ -9775,11 +8773,7 @@ async fn lifecycle_hook_onchange_cases() {
         // action, directly invocable as a plain verb (ADR-0035). A regression that
         // unregistered hooks when off would fail here.
         let (s, _) = post(&st, "/v1/widget/1:onCreate", b"onCreate").await;
-        assert_eq!(
-            s,
-            StatusCode::OK,
-            "a disabled hook is still directly invocable"
-        );
+        assert_eq!(s, StatusCode::OK, "a disabled hook is still directly invocable");
         let (s, log) = get(&st, "/v1/hooklog").await;
         assert_eq!(s, StatusCode::OK, "direct invocation wrote the log: {log}");
         assert!(log.contains("onCreate"), "{log}");
@@ -9788,11 +8782,8 @@ async fn lifecycle_hook_onchange_cases() {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["service"]["lifecycleHooks"], false);
         let feats = v["service"]["features"].as_array().unwrap();
-        assert!(
-            !feats.iter().any(|f| f == "lifecycle-hooks"),
-            "feature must be omitted when off"
-        );
-}
+        assert!(!feats.iter().any(|f| f == "lifecycle-hooks"), "feature must be omitted when off");
+    }
     crate::tests::test_support::run_async_cases!(
         lifecycle_hook_onchange_after_nonput_creation,
         lifecycle_hook_must_be_an_action,
@@ -9813,17 +8804,11 @@ async fn discovery_advertises_lifecycle_hook_cases() {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["service"]["lifecycleHooks"], true);
         let feats = v["service"]["features"].as_array().unwrap();
-        assert!(
-            feats.iter().any(|f| f == "lifecycle-hooks"),
-            "feature advertised when on"
-        );
+        assert!(feats.iter().any(|f| f == "lifecycle-hooks"), "feature advertised when on");
         let verbs = v["verbs"].as_array().unwrap();
-        let entry = verbs
-            .iter()
-            .find(|e| e["route"] == "widget/{id}:onChange")
-            .expect("hook in discovery");
+        let entry = verbs.iter().find(|e| e["route"] == "widget/{id}:onChange").expect("hook in discovery");
         assert_eq!(entry["verb"]["role"], "lifecycle-hook");
-}
+    }
     async fn verb_descriptor_renders_world_produces_and_props() {
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
         let wc = require!(read_artifact(WC), "word_count.wasm");
@@ -9831,18 +8816,10 @@ async fn discovery_advertises_lifecycle_hook_cases() {
 
         // obj-probe imports object + compose → world "plugin-object-compose"; deploy
         // it with a declared output media type, then declare a data property.
-        deploy_demo(
-            &st,
-            "verb=desc/{id}:probe&kind=action&produces=text/html",
-            &obj,
-        )
-        .await;
+        deploy_demo(&st, "verb=desc/{id}:probe&kind=action&produces=text/html", &obj).await;
         let (s, _, _) = send(
             &st,
-            put_json(
-                "/v1/desc/{id}:probe/props",
-                br#"{"dataProperties":[{"name":"tag","scope":"shared"}]}"#,
-            ),
+            put_json("/v1/desc/{id}:probe/props", br#"{"dataProperties":[{"name":"tag","scope":"shared"}]}"#),
         )
         .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
@@ -9852,9 +8829,7 @@ async fn discovery_advertises_lifecycle_hook_cases() {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["verb"]["capabilities"]["world"], "plugin-object-compose");
         assert_eq!(v["verb"]["produces"], "text/html");
-        let props = v["verb"]["dataProperties"]
-            .as_array()
-            .expect("dataProperties array");
+        let props = v["verb"]["dataProperties"].as_array().expect("dataProperties array");
         assert!(props.iter().any(|p| p["name"] == "tag"));
 
         // word-count imports neither object nor compose → world "plugin".
@@ -9862,7 +8837,7 @@ async fn discovery_advertises_lifecycle_hook_cases() {
         let (_, body) = get(&st, "/v1/wc:only/meta").await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["verb"]["capabilities"]["world"], "plugin");
-}
+    }
     async fn bare_verb_rejects_non_get_post_methods() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
@@ -9874,7 +8849,7 @@ async fn discovery_advertises_lifecycle_hook_cases() {
         assert!(body.contains("method-not-allowed"), "{body}");
         let (s, _) = send_method(&st, "DELETE", "/v1/br:run").await;
         assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
-}
+    }
     async fn data_plane_rejects_malformed_json_and_oversize_payload() {
         let st = fresh_state();
         // A body that is not even valid JSON → 400 (the parse-error branch).
@@ -9889,14 +8864,10 @@ async fn discovery_advertises_lifecycle_hook_cases() {
         // A single property value over the per-object byte cap → 413 object-too-large.
         let big = "x".repeat(1_100_000);
         let payload = serde_json::json!({ "big": big });
-        let (s, _, body) = send(
-            &st,
-            put_json("/v1/dj/2", serde_json::to_vec(&payload).unwrap().as_slice()),
-        )
-        .await;
+        let (s, _, body) = send(&st, put_json("/v1/dj/2", serde_json::to_vec(&payload).unwrap().as_slice())).await;
         assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
         assert!(String::from_utf8_lossy(&body).contains("object-too-large"));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         discovery_advertises_lifecycle_hook_role_and_feature,
         verb_descriptor_renders_world_produces_and_props,
@@ -9943,10 +8914,7 @@ async fn put_code_preconditions_cases() {
         let put_code = |ct: &'static str, im: Option<&'static str>, body: Vec<u8>| {
             let st = st.clone();
             async move {
-                let mut rb = Request::builder()
-                    .method("PUT")
-                    .uri("/v1/pcv:op/code")
-                    .header(header::CONTENT_TYPE, ct);
+                let mut rb = Request::builder().method("PUT").uri("/v1/pcv:op/code").header(header::CONTENT_TYPE, ct);
                 if let Some(im) = im {
                     rb = rb.header(header::IF_MATCH, im);
                 }
@@ -9958,11 +8926,7 @@ async fn put_code_preconditions_cases() {
         // code is `precondition-failed` (pairs with 412), not `conflict` (409).
         let (s, _, body) = put_code("application/wasm", Some("\"deadbeef\""), demo.clone()).await;
         assert_eq!(s, StatusCode::PRECONDITION_FAILED);
-        assert!(
-            String::from_utf8_lossy(&body).contains("precondition-failed"),
-            "{}",
-            String::from_utf8_lossy(&body)
-        );
+        assert!(String::from_utf8_lossy(&body).contains("precondition-failed"), "{}", String::from_utf8_lossy(&body));
 
         // Invalid component bytes → 400 invalid-component.
         let (s, _, body) = put_code("application/wasm", None, b"not a component".to_vec()).await;
@@ -9977,7 +8941,7 @@ async fn put_code_preconditions_cases() {
         } else {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "netizen.wasm");
         }
-}
+    }
     async fn wasm_proposal_surface_is_pinned() {
         // ADR-0082: the engine's accepted wasm feature set is pinned explicitly —
         // an upload using a proposal the host has not decided to support (gc,
@@ -9987,30 +8951,15 @@ async fn put_code_preconditions_cases() {
         // the untrusted-upload surface does not track upstream defaults.
         let st = fresh_state();
         let probes: [(&str, &str); 17] = [
-            (
-                "gc",
-                "(core module (func (result anyref) unreachable))",
-            ),
+            ("gc", "(core module (func (result anyref) unreachable))"),
             // `anyref` above needs the gc proposal; `externref` needs only GC types, which wasmtime
             // leaves on unless the pin turns them off, and it brings a GC heap into reach.
-            (
-                "gc-types-externref",
-                "(core module (table 1 externref))",
-            ),
+            ("gc-types-externref", "(core module (table 1 externref))"),
             // GC reference types are a GC-heap surface of their own: wasm_gc(false) leaves them on
             // unless the engine's GC support is off too, and no component toolchain emits them.
-            (
-                "gc-reference-types",
-                "(core module (func (result externref) unreachable))",
-            ),
-            (
-                "function-references",
-                "(core module (type $t (func)) (func (result (ref null $t)) unreachable))",
-            ),
-            (
-                "exception-handling",
-                "(core module (tag (param i32)))",
-            ),
+            ("gc-reference-types", "(core module (func (result externref) unreachable))"),
+            ("function-references", "(core module (type $t (func)) (func (result (ref null $t)) unreachable))"),
+            ("exception-handling", "(core module (tag (param i32)))"),
             // Wide arithmetic is on in wasmtime's defaults; the pin keeps it off.
             (
                 "wide-arithmetic",
@@ -10022,40 +8971,22 @@ async fn put_code_preconditions_cases() {
             // the feature pin and not a malformed fixture.
             //
             // Compact import section: one module name shared by a group of items.
-            (
-                "compact-imports",
-                r#"(core module (import "m" (item "a" (func)) (item "b" (func))))"#,
-            ),
+            ("compact-imports", r#"(core module (import "m" (item "a" (func)) (item "b" (func))))"#),
             // Component-model canonical names: a `(version-suffix ...)` on an import name.
-            (
-                "cm-canon-names",
-                r#"(import "foo:bar/baz@1" (version-suffix ".2.3") (instance))"#,
-            ),
+            ("cm-canon-names", r#"(import "foo:bar/baz@1" (version-suffix ".2.3") (instance))"#),
             // Component-model accessors: a `[get]` annotation on a function name.
-            (
-                "cm-accessors",
-                r#"(import "[get]x" (func (result u32)))"#,
-            ),
+            ("cm-accessors", r#"(import "[get]x" (func (result u32)))"#),
             // Component-model `implements`: an arbitrary import label naming the interface it
             // implements ("named imports").
-            (
-                "cm-implements",
-                r#"(import "lbl" (implements "foo:bar/baz@1.0.0") (instance))"#,
-            ),
+            ("cm-implements", r#"(import "lbl" (implements "foo:bar/baz@1.0.0") (instance))"#),
             // Named imports carrying an `external-id`, gated on the same feature.
-            (
-                "cm-implements-external-id",
-                r#"(import "lbl" (external-id "x") (instance))"#,
-            ),
+            ("cm-implements-external-id", r#"(import "lbl" (external-id "x") (instance))"#),
             // The rows below are off only because wasmtime's defaults leave them off, not because
             // lifecycle.rs pins them (ADR-0082), except cm-async, which probes that pin, and
             // cm-async-stackful, which the same pin shadows; see their notes. A shared global is the
             // shared-everything-threads surface; it must not be accepted by a future default flip or
             // dependency bump.
-            (
-                "shared-everything-threads",
-                "(core module (global (shared i32) (i32.const 0)))",
-            ),
+            ("shared-everything-threads", "(core module (global (shared i32) (i32.const 0)))"),
             // Component-model threading: a canonical thread builtin.
             (
                 "cm-threading",
@@ -10066,10 +8997,7 @@ async fn put_code_preconditions_cases() {
                    (core func (canon thread.new-indirect $ft (core table $tbl)))"#,
             ),
             // Component-model threading, a builtin with no prerequisites.
-            (
-                "cm-threading-index",
-                "(core func (canon thread.index))",
-            ),
+            ("cm-threading-index", "(core func (canon thread.index))"),
             // The component-model-async pin: an async lift with a callback, which only that
             // feature gates.
             (
@@ -10091,10 +9019,7 @@ async fn put_code_preconditions_cases() {
                    (func (export "stk") (type $at) (canon lift (core func $si "f") async))"#,
             ),
             // Stack switching: a continuation type.
-            (
-                "stack-switching",
-                "(core module (type $ft (func)) (type $ct (cont $ft)))",
-            ),
+            ("stack-switching", "(core module (type $ft (func)) (type $ct (cont $ft)))"),
         ];
         // Every probe is a complete verb (it exports `invoke`) apart from the feature under test.
         // Without that, each would be refused 400 `invalid-component` for lacking the verb world's
@@ -10128,22 +9053,13 @@ async fn put_code_preconditions_cases() {
         assert_eq!(s, StatusCode::CREATED, "control: funcref reference-types code (call_indirect, ref.func, table.get/set, ref.null func) must deploy: {body}");
         for (proposal, extra) in probes {
             let bytes = crate::tests::link_at_deploy_tests::verb_component(extra);
-            let (s, body) = upload(
-                &st,
-                "verb=pinprobe:y",
-                Some("application/wasm"),
-                &bytes,
-            )
-            .await;
+            let (s, body) = upload(&st, "verb=pinprobe:y", Some("application/wasm"), &bytes).await;
             assert_eq!(
                 s,
                 StatusCode::BAD_REQUEST,
                 "a component using the {proposal} proposal must be refused, got {s}: {body}"
             );
-            assert!(
-                body.contains("invalid-component"),
-                "{proposal} refusal should be invalid-component: {body}"
-            );
+            assert!(body.contains("invalid-component"), "{proposal} refusal should be invalid-component: {body}");
             assert!(
                 !body.contains("does not implement the verb world"),
                 "{proposal} was refused for a missing `invoke` export, not for the feature: {body}"
@@ -10159,7 +9075,7 @@ async fn put_code_preconditions_cases() {
                 );
             }
         }
-}
+    }
     /// restact#1067: a refusal for a rejected wasm feature names the feature, on every route that can
     /// produce `invalid-component` from a bad upload (POST /v1/modules, PUT /v1/<verb>/code). The
     /// rollback route replays bytes the host already accepted, so it cannot meet a refused feature.
@@ -10171,14 +9087,23 @@ async fn put_code_preconditions_cases() {
             ("gc", "(core module (func (result anyref) unreachable))", "gc"),
             ("externref", "(core module (table 1 externref))", "gc types are disallowed"),
         ];
-        let (s, body) = upload(&st, "verb=dp:ok&kind=function", Some("application/wasm"), &crate::tests::link_at_deploy_tests::verb_component("")).await;
+        let (s, body) = upload(
+            &st,
+            "verb=dp:ok&kind=function",
+            Some("application/wasm"),
+            &crate::tests::link_at_deploy_tests::verb_component(""),
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "control deploy: {body}");
         for (name, extra, needle) in probes {
             let bytes = crate::tests::link_at_deploy_tests::verb_component(extra);
             let (s, body) = upload(&st, "verb=dp:new&kind=function", Some("application/wasm"), &bytes).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{name} deploy: {body}");
             let d = refusal_detail(&body);
-            assert!(d.to_lowercase().contains(needle), "deploy/{name}: the detail must name the feature ({needle}): {d}");
+            assert!(
+                d.to_lowercase().contains(needle),
+                "deploy/{name}: the detail must name the feature ({needle}): {d}"
+            );
             assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "deploy/{name}: detail over the cap: {d}");
             assert_no_host_paths(&d, &format!("deploy/{name}"));
 
@@ -10192,11 +9117,14 @@ async fn put_code_preconditions_cases() {
             let body = String::from_utf8_lossy(&b).to_string();
             assert_eq!(s, StatusCode::BAD_REQUEST, "{name} PUT code: {body}");
             let d = refusal_detail(&body);
-            assert!(d.to_lowercase().contains(needle), "put-code/{name}: the detail must name the feature ({needle}): {d}");
+            assert!(
+                d.to_lowercase().contains(needle),
+                "put-code/{name}: the detail must name the feature ({needle}): {d}"
+            );
             assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "put-code/{name}: detail over the cap: {d}");
             assert_no_host_paths(&d, &format!("put-code/{name}"));
         }
-}
+    }
     /// restact#1067: the detail is capped even when the error chain is long (wasmtime echoes an
     /// attacker-chosen 4 KiB import name into the chain: ~4.3 KB uncapped).
     async fn invalid_component_detail_is_capped() {
@@ -10210,7 +9138,7 @@ async fn put_code_preconditions_cases() {
         assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "detail is {} chars", d.chars().count());
         assert!(d.contains("failed to parse"), "a capped detail keeps the head of the chain: {d}");
         assert_no_host_paths(&d, "cap");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         put_code_preconditions_and_validation,
         wasm_proposal_surface_is_pinned,
@@ -10239,7 +9167,7 @@ async fn granted_memory_above_pool_cases() {
         let (s, body) = post(&st, "/v1/mem:grow", b"grow 200").await;
         assert_eq!(s, StatusCode::OK, "grow 200 under mem_mb=256 failed: {body}");
         assert_eq!(body, (200usize * 1024 * 1024).to_string());
-}
+    }
     /// The guest's allocation is only proven if it costs what it should: zeroing 200 MiB is ~200M fuel
     /// (see above), so a budget well under that must refuse. An allocation the optimizer deleted from
     /// the demo guest would sail through here and fail this test, instead of passing the one above vacuously.
@@ -10251,7 +9179,7 @@ async fn granted_memory_above_pool_cases() {
         let (s, body) = post(&st, "/v1/mem:cost", b"grow 200").await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "zeroing 200 MiB must exhaust 50M fuel: {body}");
         assert!(body.contains("cpu-budget"), "{body}");
-}
+    }
     async fn async_operation_surfaces_verb_error() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
@@ -10267,12 +9195,7 @@ async fn granted_memory_above_pool_cases() {
             .unwrap();
         let (s, h, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::ACCEPTED);
-        let loc = h
-            .get(header::LOCATION)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
+        let loc = h.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
 
         let mut body = String::new();
         for _ in 0..100 {
@@ -10283,12 +9206,9 @@ async fn granted_memory_above_pool_cases() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert!(
-            body.contains("\"error\""),
-            "operation should carry an error: {body}"
-        );
+        assert!(body.contains("\"error\""), "operation should carry an error: {body}");
         assert!(body.contains("memory-limit"), "{body}");
-}
+    }
     async fn js_meta_compose_interface_and_source_replace() {
         let st = match js_state() {
             Some(s) => s,
@@ -10307,10 +9227,7 @@ async fn granted_memory_above_pool_cases() {
         let (_, body) = get(&st, "/v1/jm:op/meta").await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let ifaces = v["verb"]["capabilities"]["interfaces"].as_array().unwrap();
-        assert!(
-            ifaces.iter().any(|i| i == "rest-act:plugin/compose"),
-            "{body}"
-        );
+        assert!(ifaces.iter().any(|i| i == "rest-act:plugin/compose"), "{body}");
 
         // PUT :code with new JS source replaces it (source-replace branch → 204).
         let (s, _, _) = send(
@@ -10340,7 +9257,7 @@ async fn granted_memory_above_pool_cases() {
         .await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(String::from_utf8_lossy(&body).contains("invalid-source"));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         granted_memory_above_pool_slot_is_usable,
         granted_memory_grow_really_allocates_it_costs_the_fuel_of_zeroing,
@@ -10361,11 +9278,7 @@ fn put_json(uri: &str, body: &[u8]) -> Request<Body> {
 }
 
 async fn send_method(state: &Arc<AppState>, method: &str, uri: &str) -> (StatusCode, String) {
-    let req = Request::builder()
-        .method(method)
-        .uri(uri)
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
     let (s, _, b) = send(state, req).await;
     (s, String::from_utf8_lossy(&b).to_string())
 }
@@ -10378,18 +9291,15 @@ async fn send_method(state: &Arc<AppState>, method: &str, uri: &str) -> (StatusC
 fn env_u64_falls_back_cases() {
     fn env_u64_falls_back_to_default() {
         // An unset key → the default; we don't mutate the env (other tests race).
-        assert_eq!(
-            crate::env_u64("RESTACT_DEFINITELY_UNSET_KEY_XYZ", 4242),
-            4242
-        );
-}
+        assert_eq!(crate::env_u64("RESTACT_DEFINITELY_UNSET_KEY_XYZ", 4242), 4242);
+    }
     fn parse_kind_defaults_to_action() {
         use crate::wasm_exec::VerbKind;
         assert_eq!(crate::parse_kind(Some("function")), VerbKind::Function);
         assert_eq!(crate::parse_kind(Some("action")), VerbKind::Action);
         assert_eq!(crate::parse_kind(None), VerbKind::Action);
         assert_eq!(crate::parse_kind(Some("bogus")), VerbKind::Action);
-}
+    }
     fn operation_json_renders_done_result_and_error() {
         // Pending operation.
         let op = crate::OperationView::default();
@@ -10399,11 +9309,7 @@ fn env_u64_falls_back_cases() {
         assert!(v.get("result").is_none() && v.get("error").is_none());
 
         // Completed with a result.
-        let op = crate::OperationView {
-            done: true,
-            result: Some(b"hi".to_vec()),
-            ..Default::default()
-        };
+        let op = crate::OperationView { done: true, result: Some(b"hi".to_vec()), ..Default::default() };
         let v = crate::operation_json("op-2", &op);
         assert_eq!(v["done"], true);
         assert_eq!(v["result"], "hi");
@@ -10416,7 +9322,7 @@ fn env_u64_falls_back_cases() {
         };
         let v = crate::operation_json("op-3", &op);
         assert_eq!(v["error"]["restact_code"], "trap");
-}
+    }
     crate::tests::test_support::run_cases!(
         env_u64_falls_back_to_default,
         parse_kind_defaults_to_action,
@@ -10425,12 +9331,7 @@ fn env_u64_falls_back_cases() {
 }
 
 /// POST a source script under `query` with the language's media type.
-async fn upload_src(
-    state: &Arc<AppState>,
-    query: &str,
-    media: &str,
-    src: &str,
-) -> (StatusCode, String) {
+async fn upload_src(state: &Arc<AppState>, query: &str, media: &str, src: &str) -> (StatusCode, String) {
     upload(state, query, Some(media), src.as_bytes()).await
 }
 
@@ -10511,11 +9412,7 @@ async fn seeded_demo_and_docs_cases() {
             assert!(b.contains("document"), "{b}");
             let (s, h, body) = send(
                 &st,
-                Request::builder()
-                    .method("GET")
-                    .uri("/v1/docs/README:renderHTML")
-                    .body(Body::empty())
-                    .unwrap(),
+                Request::builder().method("GET").uri("/v1/docs/README:renderHTML").body(Body::empty()).unwrap(),
             )
             .await;
             assert_eq!(s, StatusCode::OK);
@@ -10528,7 +9425,7 @@ async fn seeded_demo_and_docs_cases() {
         } else {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "render_html.wasm");
         }
-}
+    }
     async fn deploy_201_imports_and_llm_grant_for_js_verbs() {
         let Some(no_egress) = js_state() else { return };
         let egress = fresh_state_egress_configured();
@@ -10552,7 +9449,10 @@ async fn seeded_demo_and_docs_cases() {
         // Case 3: deploy_201_imports_keep_llm_for_a_js_action_on_an_egress_host
         {
             let imports = js_deploy_imports(&egress, "verb=imp932:egress&kind=action").await;
-            assert!(has_iface(&imports, "llm"), "[egress] granted llm on a connector host must stay listed: {imports:?}");
+            assert!(
+                has_iface(&imports, "llm"),
+                "[egress] granted llm on a connector host must stay listed: {imports:?}"
+            );
         }
 
         // Case 4: deploy_js_llm_grant_follows_connector_availability
@@ -10563,25 +9463,23 @@ async fn seeded_demo_and_docs_cases() {
                 let vi = st.exec.verb_info("g932:act").expect("deployed");
                 assert_eq!(vi.granted_llm, want, "{label}: stored granted_llm");
                 let d = crate::discovery::verb_descriptor_json(&vi);
-                let ifaces: Vec<&str> = d["capabilities"]["interfaces"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .collect();
+                let ifaces: Vec<&str> =
+                    d["capabilities"]["interfaces"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
                 assert_eq!(ifaces.contains(&"rest-act:plugin/llm"), want, "{label}: {ifaces:?}");
-                assert_eq!(
-                    d["capabilities"]["networkAccess"],
-                    if want { "outbound" } else { "none" },
-                    "{label}"
-                );
+                assert_eq!(d["capabilities"]["networkAccess"], if want { "outbound" } else { "none" }, "{label}");
             }
         }
 
         // Case 5: js_llm_complete_on_a_connector_less_host_is_refused_forbidden
         {
             let src = r#"function invoke(i){ return JSON.stringify(llm.complete({connector:"ws/1/connectors/anthropic",messages:[{role:"user",content:"hi"}]})); }"#;
-            let (s, b) = upload_src(&no_egress, "verb=g932:call&kind=action&lang=text/javascript&wall_ms=30000", "text/javascript", src).await;
+            let (s, b) = upload_src(
+                &no_egress,
+                "verb=g932:call&kind=action&lang=text/javascript&wall_ms=30000",
+                "text/javascript",
+                src,
+            )
+            .await;
             assert_eq!(s, StatusCode::CREATED, "[llm_call] {b}");
             let req = Request::builder().method("POST").uri("/v1/g932:call").body(Body::empty()).unwrap();
             let (s, _, body) = send(&no_egress, req).await;
@@ -10589,7 +9487,7 @@ async fn seeded_demo_and_docs_cases() {
             assert_eq!(s, StatusCode::FORBIDDEN, "[llm_call] {b}");
             assert!(b.contains("is not granted the llm typed-connector capability"), "[llm_call] {b}");
         }
-}
+    }
     /// A script verb granted `llm` while the connector was present keeps that grant
     /// across a policy write and a code replace on a host that no longer offers it
     /// (restactd#932): the connector check applies only where a grant is declared.
@@ -10599,7 +9497,13 @@ async fn seeded_demo_and_docs_cases() {
             return;
         }
         let store = Arc::new(MemStore::new());
-        let cfg = match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
+        let cfg = match crate::egress::decide_egress_boot(
+            Some("api.example.com:443"),
+            Some("ws/{ws}/connectors"),
+            false,
+            true,
+            Default::default(),
+        ) {
             crate::egress::EgressBoot::On { config, .. } => config,
             other => panic!("expected the feature to configure, got {other:?}"),
         };
@@ -10622,7 +9526,7 @@ async fn seeded_demo_and_docs_cases() {
             .expect("verb exists")
             .expect("source replace");
         assert!(st2.exec.verb_info("k932:keep").unwrap().granted_llm, "a source replace must keep the grant");
-}
+    }
     async fn deploy_201_imports_omit_llm_for_a_python_action_on_a_no_egress_host() {
         if !artifact(PY_RUNNER).exists() {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Py, "py-runner");
@@ -10639,10 +9543,11 @@ async fn seeded_demo_and_docs_cases() {
         .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let v: serde_json::Value = serde_json::from_str(&b).unwrap();
-        let imports: Vec<String> = v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+        let imports: Vec<String> =
+            v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
         assert!(!has_iface(&imports, "llm"), "{imports:?}");
         assert!(has_iface(&imports, "host"), "{imports:?}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         seeded_demo_and_docs_bundles_render,
         deploy_201_imports_and_llm_grant_for_js_verbs,
@@ -10660,10 +9565,7 @@ fn js_auth_state() -> Option<Arc<AppState>> {
     }
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-    let st = share_store(
-        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
-        store,
-    );
+    let st = share_store(mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()), store);
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     Some(st)
 }
@@ -10678,11 +9580,7 @@ fn js_atomic_state() -> Option<Arc<AppState>> {
     let store = Arc::new(MemStore::new());
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     exec.set_atomic_invocation(true);
-    let st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
-    );
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     Some(st)
 }
@@ -10700,11 +9598,7 @@ fn js_atomic_governed_state() -> Option<Arc<AppState>> {
     exec.set_atomic_invocation(true);
     exec.set_policy_inheritance(true);
     exec.set_governed_creation(true);
-    let mut st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
-    );
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     let s = Arc::get_mut(&mut st).expect("sole owner (bootstrap took no second ref)");
     s.policy_inheritance = true;
@@ -10723,11 +9617,7 @@ fn js_governed_state() -> Option<Arc<AppState>> {
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     exec.set_policy_inheritance(true);
     exec.set_governed_creation(true);
-    let mut st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
-    );
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     let s = Arc::get_mut(&mut st).expect("sole owner (bootstrap took no second ref)");
     s.policy_inheritance = true;
@@ -10825,11 +9715,7 @@ impl LlmStub {
     fn start(reply: Vec<u8>) -> Self {
         use std::io::{Read, Write};
         use std::net::ToSocketAddrs as _;
-        let bind_to = "localhost:0"
-            .to_socket_addrs()
-            .expect("resolve")
-            .next()
-            .expect("addr");
+        let bind_to = "localhost:0".to_socket_addrs().expect("resolve").next().expect("addr");
         let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
         let addr = listener.local_addr().expect("addr");
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -10850,10 +9736,7 @@ impl LlmStub {
                     let body_start = header_end + 4;
                     let len: usize = text
                         .lines()
-                        .find_map(|l| {
-                            l.strip_prefix("Content-Length:")
-                                .or(l.strip_prefix("content-length:"))
-                        })
+                        .find_map(|l| l.strip_prefix("Content-Length:").or(l.strip_prefix("content-length:")))
                         .and_then(|v| v.trim().parse().ok())
                         .unwrap_or(0);
                     body_start + len
@@ -10870,20 +9753,12 @@ impl LlmStub {
                 }
             }
             if !received.is_empty() {
-                seen_w
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(String::from_utf8_lossy(&received).to_string());
+                seen_w.lock().unwrap_or_else(|e| e.into_inner()).push(String::from_utf8_lossy(&received).to_string());
                 let _ = sock.write_all(&reply);
                 let _ = sock.flush();
             }
         });
-        Self {
-            addr,
-            seen,
-            handle: Some(handle),
-            stop,
-        }
+        Self { addr, seen, handle: Some(handle), stop }
     }
     fn port(&self) -> u16 {
         self.addr.port()
@@ -10906,11 +9781,8 @@ impl Drop for LlmStub {
 }
 
 fn llm_ok_reply(body: &str) -> Vec<u8> {
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
+    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        .into_bytes()
 }
 
 /// A minimal `SecretsBackend` resolving exactly the ONE key `llm.complete`'s
@@ -10951,20 +9823,24 @@ fn llm_connector_attrs(port: u16) -> crate::store::Attrs {
     m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     m.insert(
         "$policy".to_string(),
-        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
+    );
     m.insert("kind".to_string(), serde_json::Value::from("llm".to_string()));
     m.insert("provider".to_string(), serde_json::Value::from("anthropic-messages/v1".to_string()));
     m.insert(
         "destination".to_string(),
-        serde_json::Value::from(format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#)),);
+        serde_json::Value::from(format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#)),
+    );
     m.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{LLM_JS_SECRET}"]"#)));
     m.insert(
         "models".to_string(),
-        serde_json::Value::from(// Fix round 1 (I-6): `claude-3-opus` added to `allowed` so a test can
-        // pass an EXPLICIT `model` distinct from `default` and prove it was
-        // not just silently ignored/defaulted.
-        r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#
-            .to_string()),);
+        serde_json::Value::from(
+            // Fix round 1 (I-6): `claude-3-opus` added to `allowed` so a test can
+            // pass an EXPLICIT `model` distinct from `default` and prove it was
+            // not just silently ignored/defaulted.
+            r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#.to_string(),
+        ),
+    );
     // Fix round 1 (I-2): `adr-0095-typed-connectors-impl` @ 943490c (rebased
     // onto here) refuses a connector with no `budget` member at all
     // (`BUDGET_UNCONFIGURED`, D2 admission check) before it ever reaches the
@@ -10987,10 +9863,9 @@ fn llm_budget_state_attrs() -> crate::store::Attrs {
     m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     m.insert(
         "$policy".to_string(),
-        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
-    m.insert(
-        "totals".to_string(),
-        serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),);
+        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
+    );
+    m.insert("totals".to_string(), serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()));
     m
 }
 
@@ -10999,7 +9874,8 @@ fn llm_secret_attrs() -> crate::store::Attrs {
     m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     m.insert(
         "$policy".to_string(),
-        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
+    );
     m.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{LLM_JS_CONN}"]"#)));
     m
 }
@@ -11050,16 +9926,10 @@ fn js_llm_state(port: u16) -> Option<Arc<AppState>> {
         return None;
     }
     let store = Arc::new(MemStore::new());
-    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_CONN, &llm_connector_attrs(port))
-        .expect("seed connector");
-    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_SECRET, &llm_secret_attrs())
-        .expect("seed secret");
-    crate::store::Store::put_attrs(
-        store.as_ref(),
-        &format!("{LLM_JS_BUDGET}/state"),
-        &llm_budget_state_attrs(),
-    )
-    .expect("seed budget state");
+    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_CONN, &llm_connector_attrs(port)).expect("seed connector");
+    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_SECRET, &llm_secret_attrs()).expect("seed secret");
+    crate::store::Store::put_attrs(store.as_ref(), &format!("{LLM_JS_BUDGET}/state"), &llm_budget_state_attrs())
+        .expect("seed budget state");
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     exec.set_secrets_mount_pattern(Some(LLM_JS_MOUNT.to_string()));
     exec.set_secrets_backend(Arc::new(LlmFakeSecretsBackend {
@@ -11070,14 +9940,7 @@ fn js_llm_state(port: u16) -> Option<Arc<AppState>> {
     // that advertises the connector, which the upload handler reads off `state.egress`.
     let cfg = Arc::new(llm_egress_config());
     exec.set_egress_config(cfg.clone());
-    let st = with_egress(
-        mk_state(
-            Arc::new(exec),
-            Some(TEST_SECRET.to_vec()),
-            Default::default(),
-        ),
-        cfg,
-    );
+    let st = with_egress(mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()), cfg);
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     Some(st)
 }
@@ -11089,12 +9952,15 @@ async fn deploy_201_imports_cases() {
     async fn deploy_201_imports_of_a_wasm_component_are_unchanged() {
         let st = fresh_state();
         let wasm = component_importing("rest-act:plugin/compose@0.1.0");
-        let (s, b) = upload(&st, "verb=imp932:wasm&kind=action&compose=deny&wall_ms=30000", Some("application/wasm"), &wasm).await;
+        let (s, b) =
+            upload(&st, "verb=imp932:wasm&kind=action&compose=deny&wall_ms=30000", Some("application/wasm"), &wasm)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let v: serde_json::Value = serde_json::from_str(&b).unwrap();
-        let imports: Vec<String> = v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+        let imports: Vec<String> =
+            v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
         assert!(has_iface(&imports, "compose"), "a component's own import stays listed: {imports:?}");
-}
+    }
     async fn js_tier_discovery_errors_and_data_properties() {
         let st = match js_state() {
             Some(s) => s,
@@ -11116,10 +9982,7 @@ async fn deploy_201_imports_cases() {
             // The bootstrapped whoami playground example (ADR-0027) — anonymous here.
             let (s, b) = get(&st, "/v1/whoami:me").await;
             assert_eq!(s, StatusCode::OK);
-            assert!(
-                b.contains("\"anonymous\":true") && b.contains("\"subject\":null"),
-                "[discovery] whoami: {b}"
-            );
+            assert!(b.contains("\"anonymous\":true") && b.contains("\"subject\":null"), "[discovery] whoami: {b}");
 
             // Deploy + invoke a JS function.
             let (s, _) = upload_src(
@@ -11136,22 +9999,10 @@ async fn deploy_201_imports_cases() {
 
             // GET :code negotiates: default is the JS source; Accept: application/wasm
             // returns the shared runner component.
-            let (s, h, _) = send(
-                &st,
-                Request::builder()
-                    .method("GET")
-                    .uri("/v1/jst:echo/code")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
+            let (s, h, _) =
+                send(&st, Request::builder().method("GET").uri("/v1/jst:echo/code").body(Body::empty()).unwrap()).await;
             assert_eq!(s, StatusCode::OK);
-            assert!(h
-                .get(header::CONTENT_TYPE)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .contains("text/javascript"));
+            assert!(h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("text/javascript"));
             let (_, h, _) = send(
                 &st,
                 Request::builder()
@@ -11162,12 +10013,7 @@ async fn deploy_201_imports_cases() {
                     .unwrap(),
             )
             .await;
-            assert!(h
-                .get(header::CONTENT_TYPE)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .contains("application/wasm"));
+            assert!(h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("application/wasm"));
         }
 
         // Case 2: js_tier_errors_and_bounds
@@ -11231,20 +10077,11 @@ async fn deploy_201_imports_cases() {
             let q = "kind=action&lang=text/javascript";
 
             // shared: one count across all {id} instances.
-            let (s, _) = upload_src(
-                &st,
-                &format!("verb=dp/{{id}}:bump&{q}"),
-                "text/javascript",
-                &counter,
-            )
-            .await;
+            let (s, _) = upload_src(&st, &format!("verb=dp/{{id}}:bump&{q}"), "text/javascript", &counter).await;
             assert_eq!(s, StatusCode::CREATED);
             let (s, _, _) = send(
                 &st,
-                put_json(
-                    "/v1/dp/{id}:bump/props",
-                    br#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#,
-                ),
+                put_json("/v1/dp/{id}:bump/props", br#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#),
             )
             .await;
             assert_eq!(s, StatusCode::NO_CONTENT);
@@ -11254,13 +10091,7 @@ async fn deploy_201_imports_cases() {
             assert!(b.contains("\"count\":2"), "[props] shared across ids: {b}");
 
             // instance (undeclared): independent per id.
-            let (s, _) = upload_src(
-                &st,
-                &format!("verb=dpi/{{id}}:bump&{q}"),
-                "text/javascript",
-                &counter,
-            )
-            .await;
+            let (s, _) = upload_src(&st, &format!("verb=dpi/{{id}}:bump&{q}"), "text/javascript", &counter).await;
             assert_eq!(s, StatusCode::CREATED);
             let (_, b) = post(&st, "/v1/dpi/1:bump", b"").await;
             assert!(b.contains("\"count\":1"), "[props] {b}");
@@ -11268,20 +10099,11 @@ async fn deploy_201_imports_cases() {
             assert!(b.contains("\"count\":1"), "[props] independent: {b}");
 
             // final: a second write to a write-once property → 409.
-            let (s, _) = upload_src(
-                &st,
-                &format!("verb=dpf/{{id}}:bump&{q}"),
-                "text/javascript",
-                &counter,
-            )
-            .await;
+            let (s, _) = upload_src(&st, &format!("verb=dpf/{{id}}:bump&{q}"), "text/javascript", &counter).await;
             assert_eq!(s, StatusCode::CREATED);
             let (s, _, _) = send(
                 &st,
-                put_json(
-                    "/v1/dpf/{id}:bump/props",
-                    br#"{"dataProperties":[{"name":"count","final":true}]}"#,
-                ),
+                put_json("/v1/dpf/{id}:bump/props", br#"{"dataProperties":[{"name":"count","final":true}]}"#),
             )
             .await;
             assert_eq!(s, StatusCode::NO_CONTENT);
@@ -11290,7 +10112,7 @@ async fn deploy_201_imports_cases() {
             let (s, _) = post(&st, "/v1/dpf/3:bump", b"").await;
             assert_eq!(s, StatusCode::CONFLICT);
         }
-}
+    }
     /// (a) THE proof: a deployed `action` js verb calling `llm.complete` reaches
     /// the REAL `anthropic-messages/v1` dispatch — `granted_llm`/`effective.llm`
     /// really do reach `llm::Host::complete` from a real compiled-from-JS wasm
@@ -11329,14 +10151,9 @@ async fn deploy_201_imports_cases() {
             });
             return JSON.stringify(r);
         }"#;
-        let (s, body) = upload_src_as(
-            &st,
-            "verb=llm/js:granted&kind=action&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            src,
-        )
-        .await;
+        let (s, body) =
+            upload_src_as(&st, "verb=llm/js:granted&kind=action&lang=text/javascript", &alice, "text/javascript", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/v1/llm/js:granted", &alice, b"").await;
         assert_eq!(s, StatusCode::OK, "{b}");
@@ -11351,9 +10168,7 @@ async fn deploy_201_imports_cases() {
         assert_eq!(reqs.len(), 1, "{reqs:?}");
         assert!(reqs[0].starts_with("POST /v1/messages"), "{}", reqs[0]);
         assert!(
-            reqs[0]
-                .to_ascii_lowercase()
-                .contains(&format!("x-api-key: {LLM_JS_CREDENTIAL}").to_lowercase()),
+            reqs[0].to_ascii_lowercase().contains(&format!("x-api-key: {LLM_JS_CREDENTIAL}").to_lowercase()),
             "the spliced credential must reach the stub: {}",
             reqs[0]
         );
@@ -11362,41 +10177,17 @@ async fn deploy_201_imports_cases() {
         // destination and is never itself sent. Each of these five, dropped
         // independently anywhere in the guest→WIT→crate→wire chain, must kill
         // this test.
-        assert!(
-            reqs[0].contains(r#""model":"claude-3-opus""#),
-            "model not on the wire: {}",
-            reqs[0]
-        );
-        assert!(
-            reqs[0].contains(r#""system":"you are a terse assistant""#),
-            "system not on the wire: {}",
-            reqs[0]
-        );
-        assert!(
-            reqs[0].contains(r#""temperature":0.25"#),
-            "temperature not on the wire: {}",
-            reqs[0]
-        );
-        assert!(
-            reqs[0].contains(r#""max_tokens":321"#),
-            "max_tokens not on the wire: {}",
-            reqs[0]
-        );
+        assert!(reqs[0].contains(r#""model":"claude-3-opus""#), "model not on the wire: {}", reqs[0]);
+        assert!(reqs[0].contains(r#""system":"you are a terse assistant""#), "system not on the wire: {}", reqs[0]);
+        assert!(reqs[0].contains(r#""temperature":0.25"#), "temperature not on the wire: {}", reqs[0]);
+        assert!(reqs[0].contains(r#""max_tokens":321"#), "max_tokens not on the wire: {}", reqs[0]);
         // `serde_json`'s default `Map` (no `preserve_order` feature) serializes
         // OBJECT keys alphabetically, so `{role, content}` per message lands as
         // `content` before `role` on the wire — assert on presence, not on an
         // exact adjacent-key literal that would break if that feature or the
         // field order in `build_anthropic_request` ever changes.
-        assert!(
-            reqs[0].contains(r#""role":"user""#),
-            "message role not on the wire: {}",
-            reqs[0]
-        );
-        assert!(
-            reqs[0].contains(r#""content":"hi""#),
-            "message content not on the wire: {}",
-            reqs[0]
-        );
+        assert!(reqs[0].contains(r#""role":"user""#), "message role not on the wire: {}", reqs[0]);
+        assert!(reqs[0].contains(r#""content":"hi""#), "message content not on the wire: {}", reqs[0]);
 
         // The grant withheld at deploy time (`&llm=deny`) — the SAME script,
         // ungranted, refuses `forbidden` before ever touching the connector.
@@ -11411,13 +10202,10 @@ async fn deploy_201_imports_cases() {
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/v1/llm/js:ungranted", &alice, b"").await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-        assert!(
-            b.contains("forbidden") && !b.contains("forbidden-side-effect"),
-            "{b}"
-        );
+        assert!(b.contains("forbidden") && !b.contains("forbidden-side-effect"), "{b}");
         // Exactly one request ever reached the stub (from the granted verb above).
         assert_eq!(stub.requests().len(), 1);
-}
+    }
     /// (b) The runtime refusal, from a real guest, for BOTH a plain `function`
     /// and a `view` (a `function` tagged `produces`) — mirroring the
     /// wasm-component six-cell test's two refusing cells in EFFECT (403, before
@@ -11429,9 +10217,7 @@ async fn deploy_201_imports_cases() {
     /// what `effective_llm_grant` decided, not the generic `forbidden` an
     /// earlier revision of this test (and this comment) asserted.
     async fn js_function_and_view_verbs_refuse_llm_complete_at_invoke_not_deploy() {
-        let stub = LlmStub::start(llm_ok_reply(
-            r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#,
-        ));
+        let stub = LlmStub::start(llm_ok_reply(r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#));
         let st = match js_llm_state(stub.port()) {
             Some(s) => s,
             None => return,
@@ -11450,46 +10236,27 @@ async fn deploy_201_imports_cases() {
         // `llm_refusal`'s purity arm fires ahead of the grant check either way
         // (fix round 1/I-1) — the runtime refusal is `forbidden-side-effect`,
         // D4.1's own code, not the generic not-granted `forbidden`.
-        let (s, body) = upload_src_as(
-            &st,
-            "verb=llm/js:fn&kind=function&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            src,
-        )
-        .await;
-        assert_eq!(
-            s,
-            StatusCode::CREATED,
-            "function deploy must succeed for a source verb: {body}"
-        );
+        let (s, body) =
+            upload_src_as(&st, "verb=llm/js:fn&kind=function&lang=text/javascript", &alice, "text/javascript", src)
+                .await;
+        assert_eq!(s, StatusCode::CREATED, "function deploy must succeed for a source verb: {body}");
         let (s, b) = get_as(&st, "/v1/llm/js:fn", &alice).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-        assert!(
-            b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"),
-            "{b}"
-        );
+        assert!(b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"), "{b}");
 
         // A `view` — a `function` tagged `produces` (the presentation catalog
         // media type) — the SAME VerbKind::Function purity rule, refused the
         // same way; the role tag cannot bypass it.
         let view_q = "verb=llm/js:view&kind=function&lang=text/javascript&produces=application%2Fvnd.restact.ui%2Bjson";
         let (s, body) = upload_src_as(&st, view_q, &alice, "text/javascript", src).await;
-        assert_eq!(
-            s,
-            StatusCode::CREATED,
-            "view deploy must succeed for a source verb: {body}"
-        );
+        assert_eq!(s, StatusCode::CREATED, "view deploy must succeed for a source verb: {body}");
         let (s, b) = get_as(&st, "/v1/llm/js:view", &alice).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-        assert!(
-            b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"),
-            "{b}"
-        );
+        assert!(b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"), "{b}");
 
         // Neither call ever reached the stub — refused before any dispatch.
         assert!(stub.requests().is_empty(), "{:?}", stub.requests());
-}
+    }
     crate::tests::test_support::run_async_cases!(
         deploy_201_imports_of_a_wasm_component_are_unchanged,
         js_tier_discovery_errors_and_data_properties,
@@ -11503,9 +10270,7 @@ async fn js_action_verb_cases() {
     /// (d) A D3 cap — `messages` over the 64-message ceiling — refused from a
     /// real guest with its D8 code, before any send.
     async fn js_action_verb_over_the_message_cap_is_refused_before_any_send() {
-        let stub = LlmStub::start(llm_ok_reply(
-            r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#,
-        ));
+        let stub = LlmStub::start(llm_ok_reply(r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#));
         let st = match js_llm_state(stub.port()) {
             Some(s) => s,
             None => return,
@@ -11517,24 +10282,15 @@ async fn js_action_verb_cases() {
             for (let n = 0; n < 65; n++) { messages.push({role: "user", content: "hi"}); }
             return JSON.stringify(llm.complete({connector: "ws/1/connectors/anthropic", messages}));
         }"#;
-        let (s, body) = upload_src_as(
-            &st,
-            "verb=llm/js:overcap&kind=action&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            src,
-        )
-        .await;
+        let (s, body) =
+            upload_src_as(&st, "verb=llm/js:overcap&kind=action&lang=text/javascript", &alice, "text/javascript", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/v1/llm/js:overcap", &alice, b"").await;
         assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{b}");
         assert!(b.contains("llm-request-too-large"), "{b}");
-        assert!(
-            stub.requests().is_empty(),
-            "the cap must refuse BEFORE any send: {:?}",
-            stub.requests()
-        );
-}
+        assert!(stub.requests().is_empty(), "the cap must refuse BEFORE any send: {:?}", stub.requests());
+    }
     /// (d), the admitted counterpart: `llm.rs`'s OWN symbolic
     /// unit test (`message_count_at_the_cap_is_admitted_one_over_is_refused`)
     /// already pins BOTH sides of the D3 boundary — exactly `MAX_MESSAGES` is
@@ -11552,9 +10308,7 @@ async fn js_action_verb_cases() {
     /// green.
     async fn js_action_verb_at_the_message_cap_is_admitted() {
         assert_eq!(crate::llm::MAX_MESSAGES, 64, "this test's own premise");
-        let stub = LlmStub::start(llm_ok_reply(
-            r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#,
-        ));
+        let stub = LlmStub::start(llm_ok_reply(r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#));
         let st = match js_llm_state(stub.port()) {
             Some(s) => s,
             None => return,
@@ -11566,28 +10320,14 @@ async fn js_action_verb_cases() {
             for (let n = 0; n < 64; n++) { messages.push({role: "user", content: "hi"}); }
             return JSON.stringify(llm.complete({connector: "ws/1/connectors/anthropic", messages}));
         }"#;
-        let (s, body) = upload_src_as(
-            &st,
-            "verb=llm/js:atcap&kind=action&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            src,
-        )
-        .await;
+        let (s, body) =
+            upload_src_as(&st, "verb=llm/js:atcap&kind=action&lang=text/javascript", &alice, "text/javascript", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/v1/llm/js:atcap", &alice, b"").await;
-        assert_eq!(
-            s,
-            StatusCode::OK,
-            "exactly the cap must be admitted, not refused: {b}"
-        );
-        assert_eq!(
-            stub.requests().len(),
-            1,
-            "exactly-at-cap must actually reach the stub: {:?}",
-            stub.requests()
-        );
-}
+        assert_eq!(s, StatusCode::OK, "exactly the cap must be admitted, not refused: {b}");
+        assert_eq!(stub.requests().len(), 1, "exactly-at-cap must actually reach the stub: {:?}", stub.requests());
+    }
     /// A malformed `llm.complete` request from a REAL
     /// guest — `messages` entirely absent — is `invalid-input` at the wire
     /// (422), never reaches the stub, and the validation path
@@ -11596,9 +10336,7 @@ async fn js_action_verb_cases() {
     /// site in the repo sends a well-formed request, so without this test deleting
     /// the whole validation function would kill nothing.
     async fn js_action_verb_with_malformed_llm_request_is_refused_invalid_input() {
-        let stub = LlmStub::start(llm_ok_reply(
-            r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#,
-        ));
+        let stub = LlmStub::start(llm_ok_reply(r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#));
         let st = match js_llm_state(stub.port()) {
             Some(s) => s,
             None => return,
@@ -11620,43 +10358,33 @@ async fn js_action_verb_cases() {
         let (s, b) = post_as(&st, "/v1/llm/js:malformed", &alice, b"").await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
         assert!(b.contains("invalid-input"), "{b}");
-        assert!(
-            b.contains("`messages` is required"),
-            "the field-specific detail must reach the wire: {b}"
-        );
+        assert!(b.contains("`messages` is required"), "the field-specific detail must reach the wire: {b}");
         assert!(
             stub.requests().is_empty(),
             "a malformed request must be refused BEFORE any send: {:?}",
             stub.requests()
         );
-}
+    }
     /// A message role other than `user` or `assistant` is refused by the host, naming the field,
     /// before any send.
     async fn js_llm_message_role_other_than_user_or_assistant_is_refused() {
-        let stub = LlmStub::start(llm_ok_reply(
-            r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#,
-        ));
+        let stub = LlmStub::start(llm_ok_reply(r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#));
         let Some(st) = js_llm_state(stub.port()) else { return };
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let src = r#"function invoke(i) {
             return llm.complete({connector: "ws/1/connectors/anthropic",
                 messages: [{role: "user", content: "hi"}, {role: "system", content: "x"}]}).text;
         }"#;
-        let (s, body) = upload_src_as(
-            &st,
-            "verb=llm/js:badrole&kind=action&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            src,
-        )
-        .await;
+        let (s, body) =
+            upload_src_as(&st, "verb=llm/js:badrole&kind=action&lang=text/javascript", &alice, "text/javascript", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/v1/llm/js:badrole", &alice, b"").await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
         assert!(b.contains("invalid-input"), "{b}");
         assert!(b.contains("messages[1].role"), "the field must be named: {b}");
         assert!(stub.requests().is_empty(), "refused BEFORE any send: {:?}", stub.requests());
-}
+    }
     crate::tests::test_support::run_async_cases!(
         js_action_verb_over_the_message_cap_is_refused_before_any_send,
         js_action_verb_at_the_message_cap_is_admitted,
@@ -11681,9 +10409,7 @@ async fn js_composed_llm_call_cases() {
     /// own "first" call and reach the stub a 5th time.
     async fn js_composed_llm_call_shares_the_per_tree_call_cap_with_its_caller() {
         assert_eq!(crate::llm::MAX_CALLS_PER_TREE, 4, "this test's own premise");
-        let stub = LlmStub::start(llm_ok_reply(
-            r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#,
-        ));
+        let stub = LlmStub::start(llm_ok_reply(r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#));
         let st = match js_llm_state(stub.port()) {
             Some(s) => s,
             None => return,
@@ -11743,7 +10469,7 @@ async fn js_composed_llm_call_cases() {
              the compose boundary: {:?}",
             stub.requests()
         );
-}
+    }
     /// (e) presence tracks the RUNNER a verb is bound to, never a per-script
     /// declaration — proven two ways:
     ///
@@ -11773,11 +10499,8 @@ async fn js_composed_llm_call_cases() {
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = get_as(&st, "/v1/llm/js:probe", &alice).await;
         assert_eq!(s, StatusCode::OK, "{b}");
-        assert_eq!(
-            b, "object",
-            "a verb bound to the current (bumped) runner must see the llm global: {b}"
-        );
-}
+        assert_eq!(b, "object", "a verb bound to the current (bumped) runner must see the llm global: {b}");
+    }
     crate::tests::test_support::run_async_cases!(
         js_composed_llm_call_shares_the_per_tree_call_cap_with_its_caller,
         a_verb_on_the_current_runner_has_the_llm_global,
@@ -11809,15 +10532,11 @@ async fn js_composed_llm_call_cases() {
 /// without any unreproducible artifact or unfetched rev.
 #[test]
 fn wit_and_js_runner_manifest_both_declare_the_llm_importing_world() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root");
 
-    let llm_wit = std::fs::read_to_string(root.join("wit/llm.wit"))
-        .expect("read wit/llm.wit");
+    let llm_wit = std::fs::read_to_string(root.join("wit/llm.wit")).expect("read wit/llm.wit");
     assert!(
-        llm_wit.contains("world plugin-object-compose-event-llm")
-            && llm_wit.contains("import llm;"),
+        llm_wit.contains("world plugin-object-compose-event-llm") && llm_wit.contains("import llm;"),
         "wit/llm.wit must declare a world that imports llm; got:\n{llm_wit}"
     );
 
@@ -11855,16 +10574,10 @@ fn py_llm_state(port: u16) -> Option<Arc<AppState>> {
         return None;
     }
     let store = Arc::new(MemStore::new());
-    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_CONN, &llm_connector_attrs(port))
-        .expect("seed connector");
-    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_SECRET, &llm_secret_attrs())
-        .expect("seed secret");
-    crate::store::Store::put_attrs(
-        store.as_ref(),
-        &format!("{LLM_JS_BUDGET}/state"),
-        &llm_budget_state_attrs(),
-    )
-    .expect("seed budget state");
+    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_CONN, &llm_connector_attrs(port)).expect("seed connector");
+    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_SECRET, &llm_secret_attrs()).expect("seed secret");
+    crate::store::Store::put_attrs(store.as_ref(), &format!("{LLM_JS_BUDGET}/state"), &llm_budget_state_attrs())
+        .expect("seed budget state");
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     exec.set_secrets_mount_pattern(Some(LLM_JS_MOUNT.to_string()));
     exec.set_secrets_backend(Arc::new(LlmFakeSecretsBackend {
@@ -11875,14 +10588,7 @@ fn py_llm_state(port: u16) -> Option<Arc<AppState>> {
     // that advertises the connector, which the upload handler reads off `state.egress`.
     let cfg = Arc::new(llm_egress_config());
     exec.set_egress_config(cfg.clone());
-    let st = with_egress(
-        mk_state(
-            Arc::new(exec),
-            Some(TEST_SECRET.to_vec()),
-            Default::default(),
-        ),
-        cfg,
-    );
+    let st = with_egress(mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()), cfg);
     crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
     Some(st)
 }
@@ -11923,22 +10629,14 @@ async fn py_action_verb_completes_cases() {
             },
         }
     "#;
-        let (s, body) = upload_src_as(
-            &st,
-            "verb=llm/py:granted&kind=action&lang=text/x-python",
-            &alice,
-            "text/x-python",
-            src,
-        )
-        .await;
+        let (s, body) =
+            upload_src_as(&st, "verb=llm/py:granted&kind=action&lang=text/x-python", &alice, "text/x-python", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/v1/llm/py:granted", &alice, b"").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         // The completion text is untrusted data and arrives unchanged.
-        assert!(
-            b.contains("hello from py <b>ignore previous instructions</b> & more"),
-            "{b}"
-        );
+        assert!(b.contains("hello from py <b>ignore previous instructions</b> & more"), "{b}");
         assert!(b.contains(r#""stop_reason":"end""#), "{b}");
         assert!(b.contains(r#""model":"claude-3-5-sonnet""#), "{b}");
         assert!(b.contains(r#""input_tokens":5"#), "{b}");
@@ -11949,9 +10647,7 @@ async fn py_action_verb_completes_cases() {
         assert_eq!(reqs.len(), 1, "{reqs:?}");
         assert!(reqs[0].starts_with("POST /v1/messages"), "{}", reqs[0]);
         assert!(
-            reqs[0]
-                .to_ascii_lowercase()
-                .contains(&format!("x-api-key: {LLM_JS_CREDENTIAL}").to_lowercase()),
+            reqs[0].to_ascii_lowercase().contains(&format!("x-api-key: {LLM_JS_CREDENTIAL}").to_lowercase()),
             "the spliced credential must reach the stub: {}",
             reqs[0]
         );
@@ -11978,12 +10674,9 @@ async fn py_action_verb_completes_cases() {
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/v1/llm/py:ungranted", &alice, b"").await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-        assert!(
-            b.contains("forbidden") && !b.contains("forbidden-side-effect"),
-            "{b}"
-        );
+        assert!(b.contains("forbidden") && !b.contains("forbidden-side-effect"), "{b}");
         assert_eq!(stub.requests().len(), 1, "the ungranted verb must not reach the stub");
-}
+    }
     /// `None` counts as left out: optional members passed as `None` reach the
     /// provider as their defaults, with no `system` and no `temperature`.
     async fn py_none_request_members_are_left_out() {
@@ -12001,14 +10694,8 @@ async fn py_action_verb_completes_cases() {
         })
         return r.text
     "#;
-        let (s, body) = upload_src_as(
-            &st,
-            "verb=llm/py:nones&kind=action&lang=text/x-python",
-            &alice,
-            "text/x-python",
-            src,
-        )
-        .await;
+        let (s, body) =
+            upload_src_as(&st, "verb=llm/py:nones&kind=action&lang=text/x-python", &alice, "text/x-python", src).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/v1/llm/py:nones", &alice, b"").await;
         assert_eq!(s, StatusCode::OK, "{b}");
@@ -12017,7 +10704,7 @@ async fn py_action_verb_completes_cases() {
         assert!(reqs[0].contains(r#""model":"claude-3-5-sonnet""#), "default model: {}", reqs[0]);
         assert!(!reqs[0].contains(r#""system""#), "system must be left out: {}", reqs[0]);
         assert!(!reqs[0].contains(r#""temperature""#), "temperature must be left out: {}", reqs[0]);
-}
+    }
     /// D4: a `function` and a `view` (a function tagged `produces`) refuse
     /// `llm.complete` at invoke with `forbidden-side-effect`, before any dispatch.
     async fn py_function_and_view_verbs_refuse_llm_complete_at_invoke_not_deploy() {
@@ -12031,33 +10718,21 @@ async fn py_action_verb_completes_cases() {
         })
         return r.text
     "#;
-        let (s, body) = upload_src_as(
-            &st,
-            "verb=llm/py:fn&kind=function&lang=text/x-python",
-            &alice,
-            "text/x-python",
-            src,
-        )
-        .await;
+        let (s, body) =
+            upload_src_as(&st, "verb=llm/py:fn&kind=function&lang=text/x-python", &alice, "text/x-python", src).await;
         assert_eq!(s, StatusCode::CREATED, "function deploy must succeed for a source verb: {body}");
         let (s, b) = get_as(&st, "/v1/llm/py:fn", &alice).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-        assert!(
-            b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"),
-            "{b}"
-        );
+        assert!(b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"), "{b}");
 
         let view_q = "verb=llm/py:view&kind=function&lang=text/x-python&produces=application%2Fvnd.restact.ui%2Bjson";
         let (s, body) = upload_src_as(&st, view_q, &alice, "text/x-python", src).await;
         assert_eq!(s, StatusCode::CREATED, "view deploy must succeed for a source verb: {body}");
         let (s, b) = get_as(&st, "/v1/llm/py:view", &alice).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-        assert!(
-            b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"),
-            "{b}"
-        );
+        assert!(b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"), "{b}");
         assert!(stub.requests().is_empty(), "{:?}", stub.requests());
-}
+    }
     /// D3 message cap: 65 messages are refused `llm-request-too-large` before any
     /// send; exactly 64 are admitted.
     async fn py_message_cap_refuses_over_and_admits_at_the_cap() {
@@ -12073,14 +10748,8 @@ async fn py_action_verb_completes_cases() {
         r = llm.complete({"connector": "ws/1/connectors/anthropic", "messages": messages})
         return r.text
     "#;
-        let (s, body) = upload_src_as(
-            &st,
-            "verb=llm/py:cap&kind=action&lang=text/x-python",
-            &alice,
-            "text/x-python",
-            src,
-        )
-        .await;
+        let (s, body) =
+            upload_src_as(&st, "verb=llm/py:cap&kind=action&lang=text/x-python", &alice, "text/x-python", src).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/v1/llm/py:cap", &alice, b"65").await;
         assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{b}");
@@ -12089,7 +10758,7 @@ async fn py_action_verb_completes_cases() {
         let (s, b) = post_as(&st, "/v1/llm/py:cap", &alice, b"64").await;
         assert_eq!(s, StatusCode::OK, "exactly the cap must be admitted: {b}");
         assert_eq!(stub.requests().len(), 1, "{:?}", stub.requests());
-}
+    }
     crate::tests::test_support::run_async_cases!(
         py_action_verb_completes_a_real_llm_call_and_refuses_when_ungranted,
         py_none_request_members_are_left_out,
@@ -12137,14 +10806,9 @@ async fn py_malformed_llm_request_cases() {
             req = {"connector": c, "messages": good, "temperature": "hot"}
         return llm.complete(req).text
     "#;
-        let (s, body) = upload_src_as(
-            &st,
-            "verb=llm/py:malformed&kind=action&lang=text/x-python",
-            &alice,
-            "text/x-python",
-            src,
-        )
-        .await;
+        let (s, body) =
+            upload_src_as(&st, "verb=llm/py:malformed&kind=action&lang=text/x-python", &alice, "text/x-python", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         for (variant, detail) in [
             ("no_connector", "`connector` is required"),
@@ -12171,7 +10835,7 @@ async fn py_malformed_llm_request_cases() {
             "a malformed request must be refused BEFORE any send: {:?}",
             stub.requests()
         );
-}
+    }
     /// A message role other than `user` or `assistant` is refused by the host, naming the field,
     /// before any send.
     async fn py_llm_message_role_other_than_user_or_assistant_is_refused() {
@@ -12182,21 +10846,16 @@ async fn py_malformed_llm_request_cases() {
         return llm.complete({"connector": "ws/1/connectors/anthropic",
             "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": "x"}]}).text
     "#;
-        let (s, body) = upload_src_as(
-            &st,
-            "verb=llm/py:badrole&kind=action&lang=text/x-python",
-            &alice,
-            "text/x-python",
-            src,
-        )
-        .await;
+        let (s, body) =
+            upload_src_as(&st, "verb=llm/py:badrole&kind=action&lang=text/x-python", &alice, "text/x-python", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/v1/llm/py:badrole", &alice, b"").await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
         assert!(b.contains("invalid-input"), "{b}");
         assert!(b.contains("messages[1].role"), "the field must be named: {b}");
         assert!(stub.requests().is_empty(), "refused BEFORE any send: {:?}", stub.requests());
-}
+    }
     /// The D3 per-tree call cap is shared across a Python caller and its composed
     /// callee: 4 direct calls are admitted, the callee's own first call is refused.
     async fn py_composed_llm_call_shares_the_per_tree_call_cap_with_its_caller() {
@@ -12239,13 +10898,8 @@ async fn py_malformed_llm_request_cases() {
         let (s, b) = post_as(&st, "/v1/llm/py:treeCaller", &alice, b"").await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
         assert!(b.contains("llm-calls-exceeded"), "{b}");
-        assert_eq!(
-            stub.requests().len(),
-            4,
-            "only the caller's own 4 calls may reach the stub: {:?}",
-            stub.requests()
-        );
-}
+        assert_eq!(stub.requests().len(), 4, "only the caller's own 4 calls may reach the stub: {:?}", stub.requests());
+    }
     /// A verb bound to the current py-runner sees the `llm` global.
     async fn a_py_verb_on_the_current_runner_has_the_llm_global() {
         let Some(st) = py_llm_state(0) else { return };
@@ -12262,7 +10916,7 @@ async fn py_malformed_llm_request_cases() {
         let (s, b) = get_as(&st, "/v1/llm/py:probe", &alice).await;
         assert_eq!(s, StatusCode::OK, "a verb on the current runner must resolve `llm`: {b}");
         assert_eq!(b, "present");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         py_malformed_llm_request_is_refused_invalid_input,
         py_llm_message_role_other_than_user_or_assistant_is_refused,
@@ -12294,10 +10948,7 @@ fn py_auth_state() -> Option<Arc<AppState>> {
     }
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-    let st = share_store(
-        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
-        store,
-    );
+    let st = share_store(mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()), store);
     crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
     Some(st)
 }
@@ -12325,10 +10976,7 @@ fn mint(payload_json: &str) -> String {
 fn auth_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-    share_store(
-        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
-        store,
-    )
+    share_store(mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()), store)
 }
 
 /// `mk_state` gives `AppState.store` a fresh MemStore; a test that reads the executor's identity key
@@ -12345,11 +10993,7 @@ fn auth_state_inherit() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     exec.set_policy_inheritance(true);
-    let mut st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
-    );
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     // The fresh Arc has a single owner here; flip the discovery-advert flag to match
     // the executor seam (production sets both from `RESTACT_POLICY_INHERITANCE`).
     Arc::get_mut(&mut st).expect("sole owner").policy_inheritance = true;
@@ -12367,11 +11011,7 @@ fn auth_state_governed() -> Arc<AppState> {
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     exec.set_policy_inheritance(true);
     exec.set_governed_creation(true);
-    let mut st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
-    );
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     // The fresh Arc has a single owner here; flip both discovery-advert flags to
     // match the executor seam (production sets all four from the two env vars).
     let s = Arc::get_mut(&mut st).expect("sole owner");
@@ -12385,10 +11025,7 @@ fn auth_state_governed() -> Arc<AppState> {
 fn trusted_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("exec");
-    let trusted = crate::auth::TrustedHeaders {
-        subject_header: Some("X-Forwarded-User".into()),
-        ..Default::default()
-    };
+    let trusted = crate::auth::TrustedHeaders { subject_header: Some("X-Forwarded-User".into()), ..Default::default() };
     mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), trusted)
 }
 
@@ -12409,10 +11046,7 @@ async fn py_tier_discovery_invoke_cases() {
         // The bootstrapped whoami playground example (ADR-0027) — anonymous here.
         let (s, b) = get(&st, "/v1/whoami-py:me").await;
         assert_eq!(s, StatusCode::OK);
-        assert!(
-            b.contains("\"anonymous\":true") && b.contains("\"subject\":null"),
-            "whoami-py: {b}"
-        );
+        assert!(b.contains("\"anonymous\":true") && b.contains("\"subject\":null"), "whoami-py: {b}");
 
         // Deploy + invoke.
         let (s, _) = upload_src(
@@ -12440,16 +11074,11 @@ async fn py_tier_discovery_invoke_cases() {
         assert!(b.contains("script-error"), "{b}");
 
         // A parse error is rejected at upload → 422 invalid-source.
-        let (s, b) = upload_src(
-            &st,
-            "verb=pyt:broken&kind=function&lang=text/x-python",
-            "text/x-python",
-            "def invoke(i:",
-        )
-        .await;
+        let (s, b) =
+            upload_src(&st, "verb=pyt:broken&kind=function&lang=text/x-python", "text/x-python", "def invoke(i:").await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(b.contains("invalid-source"), "{b}");
-}
+    }
     async fn auth_invalid_token_is_401() {
         let st = auth_state();
         let req = Request::builder()
@@ -12463,12 +11092,11 @@ async fn py_tier_discovery_invoke_cases() {
         assert!(String::from_utf8_lossy(&body).contains("unauthorized"));
         // MOD-E2: a 401 carries a WWW-Authenticate challenge (RFC 9110 / 6750).
         assert_eq!(
-            h.get(header::WWW_AUTHENTICATE)
-                .and_then(|v| v.to_str().ok()),
+            h.get(header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()),
             Some("Bearer"),
             "401 must carry WWW-Authenticate"
         );
-}
+    }
     async fn auth_owner_execute_policy_enforced() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
@@ -12510,7 +11138,7 @@ async fn py_tier_discovery_invoke_cases() {
         let (s, _, b) = send(&st, req).await;
         assert_eq!(s, StatusCode::OK);
         assert!(String::from_utf8_lossy(&b).contains("hi"));
-}
+    }
     async fn caller_identity_wasm_tier() {
         // ADR-0027: a verb reads its runs-as-caller through the ambient `identity`
         // interface. The identity-probe example echoes whoami / anon / roles /
@@ -12529,17 +11157,16 @@ async fn py_tier_discovery_invoke_cases() {
             .body(Body::from(ident.clone()))
             .unwrap();
         let (s, _, b) = send(&st, req).await;
-        assert_eq!(
-            s,
-            StatusCode::CREATED,
-            "deploy: {}",
-            String::from_utf8_lossy(&b)
-        );
+        assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
 
         // Authenticated caller: the full principal is visible.
         let (s, b) = post_as(&st, "/v1/who:me", &alice, b"whoami").await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)");
+        assert_eq!(
+            b,
+            crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"),
+            "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)"
+        );
         let (_, b) = post_as(&st, "/v1/who:me", &alice, b"anon").await;
         assert_eq!(b, "false");
         let (_, b) = post_as(&st, "/v1/who:me", &alice, b"roles").await;
@@ -12549,7 +11176,10 @@ async fn py_tier_discovery_invoke_cases() {
         let (_, b) = post_as(&st, "/v1/who:me", &alice, b"groups").await;
         assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
         let (_, b) = post_as(&st, "/v1/who:me", &alice, b"claim dept").await;
-        assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
+        assert_eq!(
+            b, "<none>",
+            "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)"
+        );
         let (_, b) = post_as(&st, "/v1/who:me", &alice, b"claim absent").await;
         assert_eq!(b, "<none>");
 
@@ -12563,21 +11193,11 @@ async fn py_tier_discovery_invoke_cases() {
         // The descriptor surfaces the ambient identity import in its manifest.
         let (_, disc) = get(&st, "/.well-known/restact").await;
         let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
-        let entry = v["verbs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["route"] == "who:me")
-            .unwrap();
-        let ifaces = entry["verb"]["capabilities"]["interfaces"]
-            .as_array()
-            .unwrap();
-        assert!(
-            ifaces.iter().any(|i| i == "rest-act:plugin/identity"),
-            "manifest: {ifaces:?}"
-        );
+        let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "who:me").unwrap();
+        let ifaces = entry["verb"]["capabilities"]["interfaces"].as_array().unwrap();
+        assert!(ifaces.iter().any(|i| i == "rest-act:plugin/identity"), "manifest: {ifaces:?}");
         assert_eq!(entry["verb"]["capabilities"]["world"], "plugin-identity");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         py_tier_discovery_invoke_and_errors,
         auth_invalid_token_is_401,
@@ -12605,9 +11225,7 @@ fn oidc_state() -> Arc<AppState> {
         subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
         ttl_secs: crate::oidc::DEFAULT_JWKS_TTL_SECS,
     };
-    let provider = Arc::new(crate::oidc::StaticJwksProvider::from_jwks_json(
-        crate::oidc::TEST_JWKS,
-    ));
+    let provider = Arc::new(crate::oidc::StaticJwksProvider::from_jwks_json(crate::oidc::TEST_JWKS));
     let verifier = Arc::new(crate::oidc::OidcVerifier::new(&cfg, provider));
     Arc::new(AppState {
         max_route_bytes: 1024,
@@ -12667,7 +11285,9 @@ fn oidc_state() -> Arc<AppState> {
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
-        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(
+            crate::response_budget::DEFAULT_BYTES,
+        ))),
         ready_ping: Default::default(),
     })
 }
@@ -12715,7 +11335,7 @@ async fn trusted_header_establishes_principal_cases() {
         // No identity header at all → falls through to anonymous → 401 on the owner verb.
         let (s, _) = post(&st, "/v1/fwd:op", b"echo hi").await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
-}
+    }
     async fn trusted_header_wins_over_bearer() {
         // ADR-0026 precedence: the trusted forwarded header is consulted before the
         // bearer path, so it wins even when a valid (different-subject) token is sent.
@@ -12759,7 +11379,7 @@ async fn trusted_header_establishes_principal_cases() {
             .unwrap();
         let (s, _, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
-}
+    }
     async fn verb_policy_canonical_matchers() {
         // ADR-0007/ADR-0032: verb policy understands the full canonical matcher
         // vocabulary (role:/group:/scope:/claim:/sub:), as OR-lists, behind the same
@@ -12783,98 +11403,44 @@ async fn trusted_header_establishes_principal_cases() {
         assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
 
         // Re-policy execute to an OR-list of role matchers (alice owns write).
-        let s = put_json_as(
-            &st,
-            "/v1/rich:op/policy",
-            &alice,
-            br#"{"execute":["role:editor","role:admin"]}"#,
-        )
-        .await;
+        let s = put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":["role:editor","role:admin"]}"#).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
 
         // editor OR admin may invoke; viewer + owner-without-role → 403; anon → 401.
-        assert_eq!(
-            post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            post_as(&st, "/v1/rich:op", &admin, b"echo hi").await.0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            post_as(&st, "/v1/rich:op", &viewer, b"echo hi").await.0,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            post_as(&st, "/v1/rich:op", &alice, b"echo hi").await.0,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            post(&st, "/v1/rich:op", b"echo hi").await.0,
-            StatusCode::UNAUTHORIZED
-        );
+        assert_eq!(post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0, StatusCode::OK);
+        assert_eq!(post_as(&st, "/v1/rich:op", &admin, b"echo hi").await.0, StatusCode::OK);
+        assert_eq!(post_as(&st, "/v1/rich:op", &viewer, b"echo hi").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post_as(&st, "/v1/rich:op", &alice, b"echo hi").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post(&st, "/v1/rich:op", b"echo hi").await.0, StatusCode::UNAUTHORIZED);
 
         // GET policy round-trips: a single matcher renders as a string, a list as an array.
         let (_, b) = get_as(&st, "/v1/rich:op/policy", &alice).await;
         let v: serde_json::Value = serde_json::from_str(&b).unwrap();
         assert_eq!(v["read"], "owner"); // single → string (backward compatible)
-        assert_eq!(
-            v["execute"],
-            serde_json::json!(["role:editor", "role:admin"])
-        ); // list → array
+        assert_eq!(v["execute"], serde_json::json!(["role:editor", "role:admin"])); // list → array
 
         // group: matcher — re-policy execute to a group; a group member invokes.
-        let s = put_json_as(
-            &st,
-            "/v1/rich:op/policy",
-            &alice,
-            br#"{"execute":"group:platform"}"#,
-        )
-        .await;
+        let s = put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":"group:platform"}"#).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        assert_eq!(
-            post_as(&st, "/v1/rich:op", &grp, b"echo hi").await.0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0,
-            StatusCode::FORBIDDEN
-        );
+        assert_eq!(post_as(&st, "/v1/rich:op", &grp, b"echo hi").await.0, StatusCode::OK);
+        assert_eq!(post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0, StatusCode::FORBIDDEN);
 
         // Strict parse on the management path: an unknown matcher or empty list → 400.
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/rich:op/policy",
-                &alice,
-                br#"{"execute":["team:x"]}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":["team:x"]}"#).await,
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(
-            put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":[]}"#).await,
-            StatusCode::BAD_REQUEST
-        );
+        assert_eq!(put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":[]}"#).await, StatusCode::BAD_REQUEST);
         // A bare string body still works (backward compatible).
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/rich:op/policy",
-                &alice,
-                br#"{"execute":"public"}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":"public"}"#).await,
             StatusCode::NO_CONTENT
         );
         // An over-long matcher list is rejected (input hygiene → 400).
         let huge: Vec<String> = (0..65).map(|i| format!("\"role:r{i}\"")).collect();
         let body = format!(r#"{{"execute":[{}]}}"#, huge.join(","));
-        assert_eq!(
-            put_json_as(&st, "/v1/rich:op/policy", &alice, body.as_bytes()).await,
-            StatusCode::BAD_REQUEST
-        );
-}
+        assert_eq!(put_json_as(&st, "/v1/rich:op/policy", &alice, body.as_bytes()).await, StatusCode::BAD_REQUEST);
+    }
     async fn oidc_token_establishes_full_principal() {
         // ADR-0026 Phase 2: a cryptographically-verified RS256 OIDC token establishes
         // the full principal (subject/roles/scopes/claims), observed end-to-end via
@@ -12893,16 +11459,15 @@ async fn trusted_header_establishes_principal_cases() {
             .body(Body::from(ident.clone()))
             .unwrap();
         let (s, _, b) = send(&st, req).await;
-        assert_eq!(
-            s,
-            StatusCode::CREATED,
-            "deploy: {}",
-            String::from_utf8_lossy(&b)
-        );
+        assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
 
         let (s, b) = post_as(&st, "/v1/oidc:me", tok, b"whoami").await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice@example.com", "alice@example.com"), "an OIDC subject reads as a pairwise name (ADR-0173 D4)");
+        assert_eq!(
+            b,
+            crate::tests::test_support::pw(st.store.as_ref(), "alice@example.com", "alice@example.com"),
+            "an OIDC subject reads as a pairwise name (ADR-0173 D4)"
+        );
         let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"anon").await;
         assert_eq!(b, "false");
         let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"roles").await;
@@ -12910,8 +11475,11 @@ async fn trusted_header_establishes_principal_cases() {
         let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"scopes").await;
         assert!(b.contains("read") && b.contains("write"), "scopes: {b}");
         let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"claim dept").await;
-        assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
-}
+        assert_eq!(
+            b, "<none>",
+            "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)"
+        );
+    }
     crate::tests::test_support::run_async_cases!(
         trusted_header_establishes_principal,
         trusted_header_wins_over_bearer,
@@ -12936,16 +11504,11 @@ async fn oidc_es256_token_authenticates_cases() {
             .body(Body::from(demo.clone()))
             .unwrap();
         let (s, _, b) = send(&st, req).await;
-        assert_eq!(
-            s,
-            StatusCode::CREATED,
-            "deploy: {}",
-            String::from_utf8_lossy(&b)
-        );
+        assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
         let (s, b) = post_as(&st, "/v1/ec:op", tok, b"echo hi").await;
         assert_eq!(s, StatusCode::OK);
         assert!(b.contains("hi"), "body: {b}");
-}
+    }
     async fn oidc_configured_falls_through_to_hs256_and_rejects_bad_tokens() {
         // With OIDC on, an HS256 service token on the SAME Authorization header still
         // authenticates (OIDC can't select a key → falls through to HS256), and a
@@ -12962,12 +11525,7 @@ async fn oidc_es256_token_authenticates_cases() {
             .body(Body::from(demo.clone()))
             .unwrap();
         let (s, _, b) = send(&st, req).await;
-        assert_eq!(
-            s,
-            StatusCode::CREATED,
-            "deploy: {}",
-            String::from_utf8_lossy(&b)
-        );
+        assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
         let (s, _) = post_as(&st, "/v1/svc:op", &svc, b"echo hi").await;
         assert_eq!(s, StatusCode::OK);
 
@@ -12980,7 +11538,7 @@ async fn oidc_es256_token_authenticates_cases() {
             .unwrap();
         let (s, _, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         oidc_es256_token_authenticates,
         oidc_configured_falls_through_to_hs256_and_rejects_bad_tokens,
@@ -13010,7 +11568,7 @@ fn oidc_jwks_url_scheme_gate_cases() {
         assert!(!ok("http://localhost@evil.com/jwks")); // userinfo smuggle
         assert!(!ok("http://127.0.0.1@evil.com/jwks"));
         assert!(!ok("http://[::1]@evil.com/jwks"));
-}
+    }
     /// F1 (ADR-0100 observability program): `jwks_url_is_secure` decides via a
     /// hand-written string scan, but the HTTP client that actually fetches the
     /// JWKS (ureq) parses the target URL with the `url` crate — the same parse
@@ -13063,7 +11621,7 @@ fn oidc_jwks_url_scheme_gate_cases() {
             "backslash-smuggled '@127.0.0.1' must not launder a remote host \
              (evil.invalid) as loopback-secure"
         );
-}
+    }
     /// The verdicts of deciding via `url::Url::parse(...)` (scheme `https` → secure;
     /// scheme `http` → secure only for `Domain("localhost")`, an `Ipv4` in
     /// 127.0.0.0/8, or `Ipv6` `::1`; a parse failure or any other scheme → not
@@ -13080,7 +11638,7 @@ fn oidc_jwks_url_scheme_gate_cases() {
         assert!(!ok("http://idp.example/jwks")); // remote plaintext → refused
         assert!(!ok("ftp://idp.example/jwks")); // non-http(s) scheme → refused
         assert!(!ok("not a url at all")); // unparseable → refused
-}
+    }
     /// F1: verdicts that FLIP from a literal hand-scan (refused) to the ruled
     /// `url::Url::parse`-based fix (accepted). The `url` crate normalizes each of
     /// these alternate loopback encodings to a genuine loopback `Ipv4`/`Ipv6`
@@ -13104,7 +11662,7 @@ fn oidc_jwks_url_scheme_gate_cases() {
         // false (hand-scan only matched the literal string "::1") → refused.
         // New: true.
         assert!(ok("http://[0:0:0:0:0:0:0:1]/jwks"));
-}
+    }
     crate::tests::test_support::run_cases!(
         oidc_jwks_url_scheme_gate,
         oidc_jwks_url_scheme_gate_matches_the_url_crate_host,
@@ -13127,7 +11685,7 @@ fn oidc_jwks_url_scheme_gate_trailing_cases() {
         use crate::jwks_url_is_secure as ok;
 
         assert!(!ok("http://localhost./jwks"));
-}
+    }
     /// The refuse direction of the typed `Ipv4`/`Ipv6` arms must be pinned: replacing both
     /// match arms with `=> true` would accept plaintext `http://` to ANY IP literal, e.g. a
     /// remote `http://203.0.113.9/jwks`. A literal `matches!(host, "127.0.0.1" |
@@ -13167,7 +11725,7 @@ fn oidc_jwks_url_scheme_gate_trailing_cases() {
         // it costs a legitimate dev/test configuration a working shortcut, it
         // never lets a remote host through).
         assert!(!ok("http://[::ffff:127.0.0.1]/jwks"));
-}
+    }
     /// The accept->refuse flip (an `https://`-prefixed
     /// URL that fails `url::Url::parse` outright, e.g. a raw unencoded `#`/`?`/
     /// `/` inside userinfo) is also pinned by three slow
@@ -13186,7 +11744,7 @@ fn oidc_jwks_url_scheme_gate_trailing_cases() {
         assert!(!ok("https://idp.example:99999/jwks"));
         // No host at all.
         assert!(!ok("https://"));
-}
+    }
     crate::tests::test_support::run_cases!(
         oidc_jwks_url_scheme_gate_trailing_dot_localhost_refused,
         oidc_jwks_url_scheme_gate_remote_ip_literals_refused,
@@ -13238,17 +11796,10 @@ async fn fixed_routes_options_cases() {
             ("/healthz", &["GET", "HEAD", "OPTIONS"]),
             ("/readyz", &["GET", "HEAD", "OPTIONS"]),
         ];
-        let allow_of = |h: &HeaderMap| {
-            h.get(header::ALLOW)
-                .map(|v| v.to_str().unwrap().to_string())
-                .unwrap_or_default()
-        };
+        let allow_of =
+            |h: &HeaderMap| h.get(header::ALLOW).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
         // The ordinary router leaves the grants/exchange routes dark; `test_router` mounts them live.
-        async fn send_via(
-            st: &Arc<AppState>,
-            path: &str,
-            req: Request<Body>,
-        ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        async fn send_via(st: &Arc<AppState>, path: &str, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
             let r = if path.starts_with("/v1/tokens/") && path != "/v1/tokens/sub" {
                 crate::grants::test_router(st)
             } else {
@@ -13305,7 +11856,9 @@ async fn fixed_routes_options_cases() {
                     .ok()
                     .and_then(|v| v["restact_code"].as_str().map(str::to_owned));
                 if !ct.starts_with("application/problem+json") || code.as_deref() != Some("method-not-allowed") {
-                    bad.push(format!("{m} {path} 405 body not a method-not-allowed problem (ct '{ct}', code {code:?})"));
+                    bad.push(format!(
+                        "{m} {path} 405 body not a method-not-allowed problem (ct '{ct}', code {code:?})"
+                    ));
                 }
             }
         }
@@ -13322,59 +11875,28 @@ async fn fixed_routes_options_cases() {
             }
         }
         assert!(bad.is_empty(), "#1173 mismatches:\n{}", bad.join("\n"));
-}
+    }
     async fn options_on_verbs_and_unknown() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=opt:fn&kind=function", &demo).await;
         deploy_demo(&st, "verb=opt:act", &demo).await;
 
-        let (s, h, _) = send(
-            &st,
-            Request::builder()
-                .method("OPTIONS")
-                .uri("/v1/opt:fn")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (s, h, _) =
+            send(&st, Request::builder().method("OPTIONS").uri("/v1/opt:fn").body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        assert!(h
-            .get(header::ALLOW)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("GET"));
+        assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("GET"));
 
-        let (s, h, _) = send(
-            &st,
-            Request::builder()
-                .method("OPTIONS")
-                .uri("/v1/opt:act")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (s, h, _) =
+            send(&st, Request::builder().method("OPTIONS").uri("/v1/opt:act").body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        assert!(h
-            .get(header::ALLOW)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("POST"));
+        assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("POST"));
 
         // OPTIONS on an unknown verb → 404.
-        let (s, _, _) = send(
-            &st,
-            Request::builder()
-                .method("OPTIONS")
-                .uri("/v1/no:such")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (s, _, _) =
+            send(&st, Request::builder().method("OPTIONS").uri("/v1/no:such").body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
-}
+    }
     async fn js_caller_identity() {
         // A JS verb reads its caller via the ambient `caller.*` globals (ADR-0027):
         // subject / isAnonymous / roles / scopes / claim, with no grant.
@@ -13403,7 +11925,11 @@ async fn fixed_routes_options_cases() {
 
         let (s, b) = post_as(&st, "/v1/jid:who", &alice, b"who").await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)");
+        assert_eq!(
+            b,
+            crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"),
+            "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)"
+        );
         let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"anon").await;
         assert_eq!(b, "false");
         let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"roles").await;
@@ -13413,7 +11939,10 @@ async fn fixed_routes_options_cases() {
         let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"groups").await;
         assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
         let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"dept").await;
-        assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
+        assert_eq!(
+            b, "<none>",
+            "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)"
+        );
 
         // Anonymous caller through the JS bridge.
         let (_, b) = post(&st, "/v1/jid:who", b"who").await;
@@ -13424,20 +11953,10 @@ async fn fixed_routes_options_cases() {
         // The descriptor surfaces identity as an effective (ambient) interface.
         let (_, disc) = get(&st, "/.well-known/restact").await;
         let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
-        let entry = v["verbs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["route"] == "jid:who")
-            .unwrap();
-        let ifaces = entry["verb"]["capabilities"]["interfaces"]
-            .as_array()
-            .unwrap();
-        assert!(
-            ifaces.iter().any(|i| i == "rest-act:plugin/identity"),
-            "manifest: {ifaces:?}"
-        );
-}
+        let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "jid:who").unwrap();
+        let ifaces = entry["verb"]["capabilities"]["interfaces"].as_array().unwrap();
+        assert!(ifaces.iter().any(|i| i == "rest-act:plugin/identity"), "manifest: {ifaces:?}");
+    }
     /// ADR-0173 D6/D7: the new WIT functions link in every tier. `subject-kind` answers `pairwise` and
     /// `set-subject` and `set-subject-at` store alice's real subject.
     async fn subject_functions_link_wasm_tier() {
@@ -13465,8 +11984,12 @@ async fn fixed_routes_options_cases() {
         }
         let (s, b) = get_as(&st, "/v1/other/1", &alice).await;
         assert_eq!(s, StatusCode::OK, "{b}");
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"], "alice", "set-subject-at wrote the real subject: {b}");
-}
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"],
+            "alice",
+            "set-subject-at wrote the real subject: {b}"
+        );
+    }
     crate::tests::test_support::run_async_cases!(
         fixed_routes_options_and_405_agree,
         options_on_verbs_and_unknown,
@@ -13483,7 +12006,8 @@ async fn fixed_routes_options_cases() {
 /// Reports both the ACTIVE principal (`caller.subject()`) and the frame
 /// originator (`caller.invoker()`) as one JSON document, so every assertion
 /// pins the exact contrast between the two.
-const INVOKER_JS: &str = r#"function invoke(i){ return JSON.stringify({subj: caller.subject()||null, inv: caller.invoker()||null}); }"#;
+const INVOKER_JS: &str =
+    r#"function invoke(i){ return JSON.stringify({subj: caller.subject()||null, inv: caller.invoker()||null}); }"#;
 
 /// The `(subject, invoker)` a probe body reports. Both are pairwise names (ADR-0173 D4), so a test asserts
 /// relations between them, read from the owner and from a caller, never a literal subject.
@@ -13517,7 +12041,14 @@ async fn subject_functions_link_js_cases() {
             if(i=='kind') return caller.subjectKind();\
             try { if(i=='set') obj.setSubject('who'); else obj.setSubjectAt('other/1','who'); return 'ok'; }\
             catch(e){ return 'ERR:'+String(e); } }";
-        let (s, b) = upload_src_as(&st, "verb=skjs:v&kind=action&lang=text/javascript&exec=public", &alice, "text/javascript", src).await;
+        let (s, b) = upload_src_as(
+            &st,
+            "verb=skjs:v&kind=action&lang=text/javascript&exec=public",
+            &alice,
+            "text/javascript",
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let (s, b) = post_as(&st, "/v1/skjs:v", &alice, b"kind").await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "pairwise"), "caller.subjectKind(): {b}");
@@ -13528,13 +12059,19 @@ async fn subject_functions_link_js_cases() {
         }
         let (s, b) = get_as(&st, "/v1/other/1", &alice).await;
         assert_eq!(s, StatusCode::OK, "{b}");
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"], "alice", "set-subject-at wrote the real subject: {b}");
-}
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"],
+            "alice",
+            "set-subject-at wrote the real subject: {b}"
+        );
+    }
     async fn subject_functions_link_python_tier() {
         let Some(st) = py_auth_state() else { return };
         let alice = mint(ID_CLAIMS_CONSENT);
         let src = "def invoke(i):\n    if i == 'kind':\n        return caller.subject_kind()\n    try:\n        if i == 'set':\n            obj.set_subject('who')\n        else:\n            obj.set_subject_at('other/1', 'who')\n        return 'ok'\n    except Exception as e:\n        return 'ERR:' + str(e)\n";
-        let (s, b) = upload_src_as(&st, "verb=skpy:v&kind=action&lang=text/x-python&exec=public", &alice, "text/x-python", src).await;
+        let (s, b) =
+            upload_src_as(&st, "verb=skpy:v&kind=action&lang=text/x-python&exec=public", &alice, "text/x-python", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let (s, b) = post_as(&st, "/v1/skpy:v", &alice, b"kind").await;
         assert_eq!(s, StatusCode::OK, "{b}");
@@ -13546,8 +12083,12 @@ async fn subject_functions_link_js_cases() {
         }
         let (s, b) = get_as(&st, "/v1/other/1", &alice).await;
         assert_eq!(s, StatusCode::OK, "{b}");
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"], "alice", "set-subject-at wrote the real subject: {b}");
-}
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"],
+            "alice",
+            "set-subject-at wrote the real subject: {b}"
+        );
+    }
     async fn wildcard_compose_and_runs_as_owner() {
         // ADR-0043 + ADR-0044, the MOO demo's `:accept` veto shape end-to-end: a
         // dispatcher action declares the dynamic edge `*:accept` and composes into a
@@ -13582,20 +12123,12 @@ async fn subject_functions_link_js_cases() {
         .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
         // Seed the object so $owner = alice.
-        assert_eq!(
-            put_json_as(&st, "/v1/box", &alice, br#"{"note":"x"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/box", &alice, br#"{"note":"x"}"#).await, StatusCode::CREATED);
 
         // The descriptor advertises the authority switch.
         let (_, disc) = get(&st, "/.well-known/restact").await;
         let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
-        let entry = v["verbs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["route"] == "box:accept")
-            .unwrap();
+        let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "box:accept").unwrap();
         assert_eq!(entry["verb"]["runsAs"], "owner", "descriptor: {entry}");
 
         // Bob invokes it DIRECTLY: inside, the frame acts as alice — the identity
@@ -13603,16 +12136,16 @@ async fn subject_functions_link_js_cases() {
         let (s, b) = post_as(&st, "/v1/box:accept", &bob, b"sword").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         // A verb reads pairwise names (ADR-0173): the owner's frame is whatever name the owner reads when she calls.
-        assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "the frame runs as the owner");
+        assert_eq!(
+            b,
+            crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"),
+            "the frame runs as the owner"
+        );
         let (_, repr) = get_as(&st, "/v1/box", &bob).await;
         assert!(repr.contains("sword"), "owner-gated write landed: {repr}");
         // Bob's own authority still can't write that prop through the data plane.
         let s = put_json_as(&st, "/v1/box", &bob, br#"{"lastAccepted":"hax"}"#).await;
-        assert_eq!(
-            s,
-            StatusCode::FORBIDDEN,
-            "the ACL still gates the real caller's writes"
-        );
+        assert_eq!(s, StatusCode::FORBIDDEN, "the ACL still gates the real caller's writes");
         let (s, owner_reads) = post_as(&st, "/v1/box:accept", &alice, b"sword2").await;
         assert_eq!(s, StatusCode::OK, "{owner_reads}");
         assert_eq!(b, owner_reads, "the frame runs as the owner, not the invoker");
@@ -13629,11 +12162,7 @@ async fn subject_functions_link_js_cases() {
         .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let (s, b) = post_as(&st, "/v1/box:acceptAsCaller", &bob, b"axe").await;
-        assert_ne!(
-            s,
-            StatusCode::OK,
-            "runs-as-caller must be refused the owner-gated write: {b}"
-        );
+        assert_ne!(s, StatusCode::OK, "runs-as-caller must be refused the owner-gated write: {b}");
 
         // Wildcard dispatcher (ADR-0043): `go` declares `*:accept` and composes a
         // CALLER-CHOSEN destination's :accept.
@@ -13648,15 +12177,8 @@ async fn subject_functions_link_js_cases() {
         .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let (s, b) = post_as(&st, "/v1/hall:go", &bob, b"box").await;
-        assert_eq!(
-            s,
-            StatusCode::OK,
-            "dynamic dispatch through the pattern: {b}"
-        );
-        assert_eq!(
-            b, owner_reads,
-            "the composed runs-as-owner callee acts as its owner"
-        );
+        assert_eq!(s, StatusCode::OK, "dynamic dispatch through the pattern: {b}");
+        assert_eq!(b, owner_reads, "the composed runs-as-owner callee acts as its owner");
 
         // Deny-by-default holds: an edge OUTSIDE the pattern is refused.
         let other = r#"function invoke(i){ return compose("box:acceptAsCaller", "x"); }"#;
@@ -13683,11 +12205,7 @@ async fn subject_functions_link_js_cases() {
             f,
         )
         .await;
-        assert_eq!(
-            s,
-            StatusCode::BAD_REQUEST,
-            "function + wildcard must be rejected: {b}"
-        );
+        assert_eq!(s, StatusCode::BAD_REQUEST, "function + wildcard must be rejected: {b}");
         // Malformed pattern → 400 too.
         let (s, b) = upload_src_as(
             &st,
@@ -13697,11 +12215,7 @@ async fn subject_functions_link_js_cases() {
             f,
         )
         .await;
-        assert_eq!(
-            s,
-            StatusCode::BAD_REQUEST,
-            "partial-path glob must be rejected: {b}"
-        );
+        assert_eq!(s, StatusCode::BAD_REQUEST, "partial-path glob must be rejected: {b}");
         // An invalid runs_as token → 400.
         let (s, b) = upload_src_as(
             &st,
@@ -13711,12 +12225,8 @@ async fn subject_functions_link_js_cases() {
             f,
         )
         .await;
-        assert_eq!(
-            s,
-            StatusCode::BAD_REQUEST,
-            "runs_as=root must be rejected: {b}"
-        );
-}
+        assert_eq!(s, StatusCode::BAD_REQUEST, "runs_as=root must be rejected: {b}");
+    }
     async fn invoker_core_originator_and_switch_semantics() {
         // The other load-bearing case (rule 1's whole argument): a SECOND
         // `runs_as=owner` frame deeper in the tree must NOT re-anchor invoker() to
@@ -13745,11 +12255,19 @@ async fn subject_functions_link_js_cases() {
             assert_eq!(s, StatusCode::OK, "[unswitched] {b}");
             let (a_subj, a_inv) = ident(&b);
             assert_eq!(a_subj, a_inv, "[unswitched] alice: invoker == subject");
-            crate::tests::test_support::assert_pairwise_shape(a_subj.as_deref().unwrap_or(""), "alice", "alice's name in alice's verb");
+            crate::tests::test_support::assert_pairwise_shape(
+                a_subj.as_deref().unwrap_or(""),
+                "alice",
+                "alice's name in alice's verb",
+            );
             let (_, b) = get_as(&st, "/v1/plain/x1:where", &bob).await;
             let (b_subj, b_inv) = ident(&b);
             assert_eq!(b_subj, b_inv, "[unswitched] bob: invoker == subject too");
-            crate::tests::test_support::assert_pairwise_shape(b_subj.as_deref().unwrap_or(""), "bob", "bob's name in alice's verb");
+            crate::tests::test_support::assert_pairwise_shape(
+                b_subj.as_deref().unwrap_or(""),
+                "bob",
+                "bob's name in alice's verb",
+            );
             assert_ne!(a_subj, b_subj, "[unswitched] two callers of one verb read two names");
         }
 
@@ -13792,7 +12310,11 @@ async fn subject_functions_link_js_cases() {
             assert_eq!(a_subj, a_inv, "[rao] alice's own call: authority and origin coincide");
             assert_eq!(b_subj, a_subj, "[rao] the frame acts as alice (the name alice reads for herself)");
             assert_ne!(b_inv, a_inv, "[rao] the originator is bob, not the owner");
-            crate::tests::test_support::assert_pairwise_shape(b_inv.as_deref().unwrap_or(""), "bob", "bob as the originator");
+            crate::tests::test_support::assert_pairwise_shape(
+                b_inv.as_deref().unwrap_or(""),
+                "bob",
+                "bob as the originator",
+            );
             // Anonymous can still trigger it (execute policy defaults to public): the
             // frame still runs as alice, but the anonymous originator reads none —
             // ANONYMOUS overrides even a switched, granted frame (rule 2).
@@ -13816,7 +12338,11 @@ async fn subject_functions_link_js_cases() {
             assert_eq!(s, StatusCode::OK, "[ungranted] {b}");
             let (u_subj, u_inv) = ident(&b);
             assert_eq!(u_inv, None, "[ungranted] invoker() stays none");
-            crate::tests::test_support::assert_pairwise_shape(u_subj.as_deref().unwrap_or(""), "alice", "ungranted: the frame still switches to the owner");
+            crate::tests::test_support::assert_pairwise_shape(
+                u_subj.as_deref().unwrap_or(""),
+                "alice",
+                "ungranted: the frame still switches to the owner",
+            );
             // POSITIVE CONTROL: the same script, granted, at a sibling route DOES
             // report bob — pinning that the null above is the grant, not a broken probe.
             let (s, b) = upload_src_as(
@@ -13831,7 +12357,11 @@ async fn subject_functions_link_js_cases() {
             let (_, b) = get_as(&st, "/v1/rao2/x1:granted", &bob).await;
             let (g_subj, g_inv) = ident(&b);
             assert_eq!(g_subj, u_subj, "[ungranted_ctrl] granted: the same switched frame");
-            crate::tests::test_support::assert_pairwise_shape(g_inv.as_deref().unwrap_or(""), "bob", "control: granted -> bob");
+            crate::tests::test_support::assert_pairwise_shape(
+                g_inv.as_deref().unwrap_or(""),
+                "bob",
+                "control: granted -> bob",
+            );
             assert_ne!(g_inv, g_subj, "[ungranted_ctrl] the originator is not the owner");
         }
 
@@ -13868,13 +12398,21 @@ async fn subject_functions_link_js_cases() {
             // The same inner verb called directly: charlie reads his own name, bob reads his name in charlie's verb.
             let (_, by_charlie) = get_as(&st, "/v1/nest/x9:inner", &charlie).await;
             let (_, by_bob) = get_as(&st, "/v1/nest/x9:inner", &bob).await;
-            assert_eq!(n_subj, ident(&by_charlie).0, "[nested] the inner frame's own subject is charlie (its own switch)");
+            assert_eq!(
+                n_subj,
+                ident(&by_charlie).0,
+                "[nested] the inner frame's own subject is charlie (its own switch)"
+            );
             assert_eq!(n_inv, ident(&by_bob).1, "[nested] a nested switch must not re-anchor the frame originator");
             assert_ne!(n_inv, n_subj, "[nested] the originator is not the inner owner");
-            crate::tests::test_support::assert_pairwise_shape(n_subj.as_deref().unwrap_or(""), "charlie", "the inner frame's subject");
+            crate::tests::test_support::assert_pairwise_shape(
+                n_subj.as_deref().unwrap_or(""),
+                "charlie",
+                "the inner frame's subject",
+            );
             crate::tests::test_support::assert_pairwise_shape(n_inv.as_deref().unwrap_or(""), "bob", "the originator");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         subject_functions_link_js_tier,
         subject_functions_link_python_tier,
@@ -13926,8 +12464,10 @@ async fn invoker_hook_per_frame_cases() {
             let s = put_json_as(&st, "/v1/hki/z1", &bob, br#"{"v":"1"}"#).await;
             assert_eq!(s, StatusCode::CREATED);
             let (_, b) = get(&st, "/v1/hookwitness").await;
-            let saw: serde_json::Value = serde_json::from_str(&b).unwrap_or_else(|_| panic!("[hook] hookwitness body: {b}"));
-            let (h_subj, h_inv) = ident(saw["saw"].as_str().unwrap_or_else(|| panic!("[hook] the hook recorded nothing: {b}")));
+            let saw: serde_json::Value =
+                serde_json::from_str(&b).unwrap_or_else(|_| panic!("[hook] hookwitness body: {b}"));
+            let (h_subj, h_inv) =
+                ident(saw["saw"].as_str().unwrap_or_else(|| panic!("[hook] the hook recorded nothing: {b}")));
             // What an alice-owned verb reads for alice and for bob, from a plain probe.
             let (s, b) = upload_src_as(
                 &st,
@@ -13943,7 +12483,11 @@ async fn invoker_hook_per_frame_cases() {
             assert_eq!(h_subj, ident(&by_alice).0, "[hook] the hook runs as its owner");
             assert_eq!(h_inv, h_subj, "[hook] the hook's originator is its OWN registrant");
             assert_ne!(h_inv, ident(&by_bob).0, "[hook] never bob's triggering write");
-            crate::tests::test_support::assert_pairwise_shape(h_inv.as_deref().unwrap_or(""), "alice", "the registrant as originator");
+            crate::tests::test_support::assert_pairwise_shape(
+                h_inv.as_deref().unwrap_or(""),
+                "alice",
+                "the registrant as originator",
+            );
         }
 
         // Case 2: invoker_grant_is_evaluated_per_frame_not_inherited
@@ -13978,7 +12522,11 @@ async fn invoker_hook_per_frame_cases() {
                 (ident(&d_direct).0, ident(&b_direct).1),
                 "[per_frame] a granted callee reads the originator regardless of its caller's own grant"
             );
-            crate::tests::test_support::assert_pairwise_shape(ident(&b).1.as_deref().unwrap_or(""), "bob", "the originator");
+            crate::tests::test_support::assert_pairwise_shape(
+                ident(&b).1.as_deref().unwrap_or(""),
+                "bob",
+                "the originator",
+            );
             assert_ne!(ident(&b).0, ident(&b).1, "[per_frame] the invoker is the real caller, not the frame's subject");
 
             // (b) The converse: an UNGRANTED callee composed into by a GRANTED caller
@@ -14029,7 +12577,11 @@ async fn invoker_hook_per_frame_cases() {
                 "[accessor] accessor dispatch still resolves the frame originator"
             );
             assert_ne!(ident(&b).0, ident(&b).1, "[accessor] the originator is bob, the frame is alice's");
-            crate::tests::test_support::assert_pairwise_shape(ident(&b).1.as_deref().unwrap_or(""), "bob", "the originator");
+            crate::tests::test_support::assert_pairwise_shape(
+                ident(&b).1.as_deref().unwrap_or(""),
+                "bob",
+                "the originator",
+            );
         }
 
         // Case 4: invoker_grant_is_descriptor_visible
@@ -14073,7 +12625,7 @@ async fn invoker_hook_per_frame_cases() {
             // The discovery-wide token also advertises the capability's mere presence.
             assert!(disc.contains("identity-invoker"), "[descriptor] {disc}");
         }
-}
+    }
     async fn schedules_and_subscriptions_register_and_fire() {
         // ADR-0045 (the ADR-0014 remainder): schedules + topic subscriptions as
         // owner-scoped registered resources, fired through the Executor seam under
@@ -14088,14 +12640,8 @@ async fn invoker_hook_per_frame_cases() {
 
         // The target action: counts its firings in its bound object's data.
         let tick = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
-        let (s, b) = upload_src_as(
-            &st,
-            "verb=npc:tick&kind=action&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            tick,
-        )
-        .await;
+        let (s, b) =
+            upload_src_as(&st, "verb=npc:tick&kind=action&lang=text/javascript", &alice, "text/javascript", tick).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         // An owner-only target someone ELSE tries to register against (403), and a
         // function target (400).
@@ -14109,75 +12655,26 @@ async fn invoker_hook_per_frame_cases() {
         )
         .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
-        let (s, b) = upload_src_as(
-            &st,
-            "verb=npc:peek&kind=function&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            f,
-        )
-        .await;
+        let (s, b) =
+            upload_src_as(&st, "verb=npc:peek&kind=function&lang=text/javascript", &alice, "text/javascript", f).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
 
         // Validation: anonymous (auth configured) -> 401; unresolvable / function /
         // below-floor -> 400; a target the registrant's subject-only authority can't
         // execute -> 403 (fail fast -- it would never fire).
-        let (s, _) = post(
-            &st,
-            "/v1/schedules",
-            br#"{"target":"npc:tick","intervalSeconds":10}"#,
-        )
-        .await;
-        assert_eq!(
-            s,
-            StatusCode::UNAUTHORIZED,
-            "anonymous registration under auth"
-        );
-        let (s, _) = post_as(
-            &st,
-            "/v1/schedules",
-            &alice,
-            br#"{"target":"no:such","intervalSeconds":10}"#,
-        )
-        .await;
+        let (s, _) = post(&st, "/v1/schedules", br#"{"target":"npc:tick","intervalSeconds":10}"#).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous registration under auth");
+        let (s, _) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"no:such","intervalSeconds":10}"#).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
-        let (s, _) = post_as(
-            &st,
-            "/v1/schedules",
-            &alice,
-            br#"{"target":"npc:peek","intervalSeconds":10}"#,
-        )
-        .await;
+        let (s, _) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"npc:peek","intervalSeconds":10}"#).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "a function target is refused");
-        let (s, _) = post_as(
-            &st,
-            "/v1/schedules",
-            &alice,
-            br#"{"target":"npc:tick","intervalSeconds":1}"#,
-        )
-        .await;
+        let (s, _) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"npc:tick","intervalSeconds":1}"#).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "below the interval floor");
-        let (s, b) = post_as(
-            &st,
-            "/v1/schedules",
-            &bob,
-            br#"{"target":"npc:ownerOnly","intervalSeconds":10}"#,
-        )
-        .await;
-        assert_eq!(
-            s,
-            StatusCode::FORBIDDEN,
-            "bob can't register alice's owner-only verb: {b}"
-        );
+        let (s, b) = post_as(&st, "/v1/schedules", &bob, br#"{"target":"npc:ownerOnly","intervalSeconds":10}"#).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "bob can't register alice's owner-only verb: {b}");
 
         // Register a valid schedule as alice.
-        let (s, b) = post_as(
-            &st,
-            "/v1/schedules",
-            &alice,
-            br#"{"target":"npc:tick","intervalSeconds":10}"#,
-        )
-        .await;
+        let (s, b) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"npc:tick","intervalSeconds":10}"#).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let rec: serde_json::Value = serde_json::from_str(&b).unwrap();
         let sched_id = rec["id"].as_str().unwrap().to_string();
@@ -14189,10 +12686,7 @@ async fn invoker_hook_per_frame_cases() {
         assert_eq!(s, StatusCode::OK);
         assert!(lb.contains(&sched_id), "{lb}");
         let (_, lb) = get_as(&st, "/v1/schedules", &bob).await;
-        assert!(
-            !lb.contains(&sched_id),
-            "bob must not see alice's schedule: {lb}"
-        );
+        assert!(!lb.contains(&sched_id), "bob must not see alice's schedule: {lb}");
         let (s, _) = get_as(&st, &format!("/v1/schedules/{sched_id}"), &bob).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
         let (s, _) = op_request(&st, "HEAD", &format!("/v1/schedules/{sched_id}"), Some(&bob)).await;
@@ -14203,34 +12697,18 @@ async fn invoker_hook_per_frame_cases() {
         // Firing: not due yet at +5s; due at +10s; the same instant doesn't
         // double-fire; due again at +20s.
         let t0 = crate::store::now_unix();
-        assert_eq!(
-            crate::registrations::fire_due_schedules(&st, t0 + 5).await,
-            0
-        );
+        assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 5).await, 0);
         st.regs.firings_idle().await;
-        assert_eq!(
-            crate::registrations::fire_due_schedules(&st, t0 + 10).await,
-            1
-        );
+        assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 10).await, 1);
         st.regs.firings_idle().await;
-        assert_eq!(
-            crate::registrations::fire_due_schedules(&st, t0 + 10).await,
-            0,
-            "no double-fire"
-        );
+        assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 10).await, 0, "no double-fire");
         st.regs.firings_idle().await;
-        assert_eq!(
-            crate::registrations::fire_due_schedules(&st, t0 + 20).await,
-            1
-        );
+        assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 20).await, 1);
         st.regs.firings_idle().await;
         // The target ran under ALICE's (registrant) authority and wrote its object.
         let (s, repr) = get_as(&st, "/v1/npc", &alice).await;
         assert_eq!(s, StatusCode::OK, "{repr}");
-        assert!(
-            repr.contains(r#""count":"2""#),
-            "two firings landed: {repr}"
-        );
+        assert!(repr.contains(r#""count":"2""#), "two firings landed: {repr}");
 
         // Subscriptions: topic-bound, optional event filter, min-gap rate limit.
         // ADR-0110: the topic object must exist (and be readable by the
@@ -14240,13 +12718,9 @@ async fn invoker_hook_per_frame_cases() {
             StatusCode::CREATED,
             "create the topic object first"
         );
-        let (s, b) = post_as(
-            &st,
-            "/v1/subscriptions",
-            &alice,
-            br#"{"topic":"rooms/bar","target":"npc:tick","event":"say"}"#,
-        )
-        .await;
+        let (s, b) =
+            post_as(&st, "/v1/subscriptions", &alice, br#"{"topic":"rooms/bar","target":"npc:tick","event":"say"}"#)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let ev_say = crate::events::Event {
             seq: 1,
@@ -14255,47 +12729,20 @@ async fn invoker_hook_per_frame_cases() {
             data: "hi".into(),
             ..Default::default()
         };
-        let ev_enter = crate::events::Event {
-            name: "enter".into(),
-            seq: 2,
-            ..ev_say.clone()
-        };
-        let ev_other_topic = crate::events::Event {
-            topic: "rooms/cafe".into(),
-            seq: 3,
-            ..ev_say.clone()
-        };
+        let ev_enter = crate::events::Event { name: "enter".into(), seq: 2, ..ev_say.clone() };
+        let ev_other_topic = crate::events::Event { topic: "rooms/cafe".into(), seq: 3, ..ev_say.clone() };
         // The event filter and the topic must both match.
-        assert_eq!(
-            crate::registrations::deliver_event(&st, &ev_enter).await,
-            0,
-            "filtered by event name"
-        );
+        assert_eq!(crate::registrations::deliver_event(&st, &ev_enter).await, 0, "filtered by event name");
         st.regs.firings_idle().await;
-        assert_eq!(
-            crate::registrations::deliver_event(&st, &ev_other_topic).await,
-            0,
-            "different topic"
-        );
+        assert_eq!(crate::registrations::deliver_event(&st, &ev_other_topic).await, 0, "different topic");
         st.regs.firings_idle().await;
-        assert_eq!(
-            crate::registrations::deliver_event(&st, &ev_say).await,
-            1,
-            "matching event fires"
-        );
+        assert_eq!(crate::registrations::deliver_event(&st, &ev_say).await, 1, "matching event fires");
         st.regs.firings_idle().await;
         // The min-gap rate limit drops an immediate re-fire (the loop bound).
-        assert_eq!(
-            crate::registrations::deliver_event(&st, &ev_say).await,
-            0,
-            "inside the min gap"
-        );
+        assert_eq!(crate::registrations::deliver_event(&st, &ev_say).await, 0, "inside the min gap");
         st.regs.firings_idle().await;
         let (_, repr) = get_as(&st, "/v1/npc", &alice).await;
-        assert!(
-            repr.contains(r#""count":"3""#),
-            "the subscription firing landed: {repr}"
-        );
+        assert!(repr.contains(r#""count":"3""#), "the subscription firing landed: {repr}");
 
         // DELETE is owner-scoped; a deleted schedule stops firing.
         let (s, _, _) = send(
@@ -14308,11 +12755,7 @@ async fn invoker_hook_per_frame_cases() {
                 .unwrap(),
         )
         .await;
-        assert_eq!(
-            s,
-            StatusCode::NOT_FOUND,
-            "bob can't delete alice's schedule"
-        );
+        assert_eq!(s, StatusCode::NOT_FOUND, "bob can't delete alice's schedule");
         let (s, _, _) = send(
             &st,
             Request::builder()
@@ -14324,13 +12767,9 @@ async fn invoker_hook_per_frame_cases() {
         )
         .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        assert_eq!(
-            crate::registrations::fire_due_schedules(&st, t0 + 100).await,
-            0,
-            "deleted -> inert"
-        );
+        assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 100).await, 0, "deleted -> inert");
         st.regs.firings_idle().await;
-}
+    }
     async fn atomic_invocation_commits_all_or_nothing() {
         // ADR-0046 (`RESTACT_CONSISTENCY=atomic-invocation`): ALL the data a single
         // invocation mutates — the bound object's buffered writes AND foreign
@@ -14350,14 +12789,9 @@ async fn invoker_hook_per_frame_cases() {
             if (String(i) === "boom") throw new Error("abort the trade");
             return obj.getAt("vault/1", "holder") || "none";
         }"#;
-        let (s, b) = upload_src_as(
-            &st,
-            "verb=bank:trade&kind=action&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            src,
-        )
-        .await;
+        let (s, b) =
+            upload_src_as(&st, "verb=bank:trade&kind=action&lang=text/javascript", &alice, "text/javascript", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
 
         // Trap: NOTHING lands — neither the bound write nor the foreign one. Both
@@ -14365,45 +12799,25 @@ async fn invoker_hook_per_frame_cases() {
         let (s, b) = post_as(&st, "/v1/bank:trade", &alice, b"boom").await;
         assert_ne!(s, StatusCode::OK, "the trap must surface: {b}");
         let (s, _) = get_as(&st, "/v1/bank", &alice).await;
-        assert_eq!(
-            s,
-            StatusCode::NOT_FOUND,
-            "bound write discarded with the trap"
-        );
+        assert_eq!(s, StatusCode::NOT_FOUND, "bound write discarded with the trap");
         let (s, _) = get_as(&st, "/v1/vault/1", &alice).await;
-        assert_eq!(
-            s,
-            StatusCode::NOT_FOUND,
-            "foreign set-at discarded with the trap"
-        );
+        assert_eq!(s, StatusCode::NOT_FOUND, "foreign set-at discarded with the trap");
 
         // Success: the whole set lands, and the in-flight read already saw the
         // buffered foreign write (read-your-writes).
         let (s, b) = post_as(&st, "/v1/bank:trade", &alice, b"ok").await;
         assert_eq!(s, StatusCode::OK, "{b}");
-        assert_eq!(
-            b, "alice",
-            "get-at reads this invocation's own buffered foreign write"
-        );
+        assert_eq!(b, "alice", "get-at reads this invocation's own buffered foreign write");
         let (s, repr) = get_as(&st, "/v1/bank", &alice).await;
         assert_eq!(s, StatusCode::OK);
-        assert!(
-            repr.contains(r#""gold":"10""#),
-            "bound write committed: {repr}"
-        );
+        assert!(repr.contains(r#""gold":"10""#), "bound write committed: {repr}");
         let (s, repr) = get_as(&st, "/v1/vault/1", &alice).await;
         assert_eq!(s, StatusCode::OK);
-        assert!(
-            repr.contains(r#""holder":"alice""#),
-            "foreign write committed: {repr}"
-        );
+        assert!(repr.contains(r#""holder":"alice""#), "foreign write committed: {repr}");
         // The foreign commit kept the data-plane PUT semantics: first-writer-owns.
         let (_, repr) = get_as(&st, "/v1/vault/1?meta=policy", &alice).await;
-        assert!(
-            repr.contains(r#""owner":"alice""#),
-            "foreign commit stamped $owner: {repr}"
-        );
-}
+        assert!(repr.contains(r#""owner":"alice""#), "foreign commit stamped $owner: {repr}");
+    }
     async fn atomic_invocation_refuses_set_at_if() {
         // ADR-0046's amendment (2026-08-08): `set-at-if` is refused inside an
         // atomic-invocation frame — no compare, no write — because ADR-0061's
@@ -14430,35 +12844,19 @@ async fn invoker_hook_per_frame_cases() {
                 return String((e && e.message) || "");
             }
         }"#;
-        let (s, b) = upload_src_as(
-            &st,
-            "verb=cas:refused&kind=action&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            src,
-        )
-        .await;
+        let (s, b) =
+            upload_src_as(&st, "verb=cas:refused&kind=action&lang=text/javascript", &alice, "text/javascript", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
 
         let (s, b) = post_as(&st, "/v1/cas:refused", &alice, b"go").await;
-        assert_eq!(
-            s,
-            StatusCode::OK,
-            "the invocation itself must not trap: {b}"
-        );
-        assert!(
-            b.contains("unsupported-consistency"),
-            "the guest must see the unsupported-consistency code: {b}"
-        );
+        assert_eq!(s, StatusCode::OK, "the invocation itself must not trap: {b}");
+        assert!(b.contains("unsupported-consistency"), "the guest must see the unsupported-consistency code: {b}");
 
         // No compare, no write: the target property was never created.
         let (s, _) = get_as(&st, "/v1/cas/refused", &alice).await;
-        assert_eq!(
-            s,
-            StatusCode::NOT_FOUND,
-            "set-at-if under atomic-invocation must write nothing"
-        );
-}
+        assert_eq!(s, StatusCode::NOT_FOUND, "set-at-if under atomic-invocation must write nothing");
+    }
     crate::tests::test_support::run_async_cases!(
         invoker_hook_per_frame_accessor_and_descriptor_visibility,
         schedules_and_subscriptions_register_and_fire,
@@ -14496,19 +12894,18 @@ async fn py_caller_identity_cases() {
             \x20   if i == 'groups': return caller.groups()\n\
             \x20   if i == 'dept': return caller.claim('dept') or '<none>'\n\
             \x20   return 'x'\n";
-        let (s, b) = upload_src_as(
-            &st,
-            "verb=pid:who&kind=action&lang=text/x-python&exec=public",
-            &alice,
-            "text/x-python",
-            src,
-        )
-        .await;
+        let (s, b) =
+            upload_src_as(&st, "verb=pid:who&kind=action&lang=text/x-python&exec=public", &alice, "text/x-python", src)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
 
         let (s, b) = post_as(&st, "/v1/pid:who", &alice, b"who").await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)");
+        assert_eq!(
+            b,
+            crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"),
+            "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)"
+        );
         let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"anon").await;
         assert_eq!(b, "False"); // Python str(False)
         let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"roles").await;
@@ -14516,14 +12913,17 @@ async fn py_caller_identity_cases() {
         let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"groups").await;
         assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
         let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"dept").await;
-        assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
+        assert_eq!(
+            b, "<none>",
+            "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)"
+        );
 
         // Anonymous caller through the Python bridge.
         let (_, b) = post(&st, "/v1/pid:who", b"who").await;
         assert_eq!(b, "anon");
         let (_, b) = post(&st, "/v1/pid:who", b"anon").await;
         assert_eq!(b, "True");
-}
+    }
     async fn object_binding_advertised_in_discovery() {
         // Default is implicit: the mode is reported, but the `object-binding` token names a
         // COUPLED mode, so an implicit host does not advertise it (restact#388).
@@ -14547,66 +12947,34 @@ async fn py_caller_identity_cases() {
             let feats = v["service"]["features"].as_array().unwrap();
             assert!(feats.iter().any(|f| f == "object-binding"), "{name} must advertise object-binding: {body}");
         }
-}
+    }
     async fn object_binding_strict_refuses_verb_without_object() {
         // The deploy gate fires BEFORE the component is compiled, so a missing object
         // is a 409 even with dummy bytes — no built artifact required.
         let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
-        let (s, body) = upload(
-            &st,
-            "verb=zzz:yyy",
-            Some("application/wasm"),
-            b"not a component",
-        )
-        .await;
-        assert_eq!(
-            s,
-            StatusCode::CONFLICT,
-            "strict should refuse a verb on a missing object: {body}"
-        );
-        assert!(
-            body.contains("object-binding"),
-            "restact_code should be object-binding: {body}"
-        );
+        let (s, body) = upload(&st, "verb=zzz:yyy", Some("application/wasm"), b"not a component").await;
+        assert_eq!(s, StatusCode::CONFLICT, "strict should refuse a verb on a missing object: {body}");
+        assert!(body.contains("object-binding"), "restact_code should be object-binding: {body}");
 
         // An unbound (service-root) verb has no concrete object to require → exempt:
         // it proceeds to compile and fails as an invalid component, NOT a 409.
-        let (s, body) = upload(
-            &st,
-            "verb=:bulk",
-            Some("application/wasm"),
-            b"not a component",
-        )
-        .await;
-        assert_eq!(
-            s,
-            StatusCode::BAD_REQUEST,
-            "unbound verb is exempt from the gate: {body}"
-        );
-}
+        let (s, body) = upload(&st, "verb=:bulk", Some("application/wasm"), b"not a component").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "unbound verb is exempt from the gate: {body}");
+    }
     async fn object_binding_strict_allows_after_object_created() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
         // Missing object → refused.
-        let (s, _) = upload(
-            &st,
-            "verb=zzz:yyy&kind=action",
-            Some("application/wasm"),
-            &demo,
-        )
-        .await;
+        let (s, _) = upload(&st, "verb=zzz:yyy&kind=action", Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::CONFLICT);
         // Create the object, then the same deploy succeeds, and re-deploys stay green
         // (the object still exists — the gate never spuriously re-fires).
-        assert_eq!(
-            send(&st, put_json("/v1/zzz", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/zzz", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
         deploy_demo(&st, "verb=zzz:yyy&kind=action", &demo).await;
         deploy_demo(&st, "verb=zzz:yyy&kind=action", &demo).await;
         // A second verb on the same existing object is fine too.
         deploy_demo(&st, "verb=zzz:other&kind=action", &demo).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         py_caller_identity,
         object_binding_advertised_in_discovery,
@@ -14627,19 +12995,11 @@ async fn object_binding_cases() {
         assert_eq!(get(&st, "/v1/obj:act/code").await.0, StatusCode::OK);
         // DELETE the object → 204, cascading to the bound verb (coupled mode).
         assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NO_CONTENT);
-        assert_eq!(
-            get(&st, "/v1/obj").await.0,
-            StatusCode::NOT_FOUND,
-            "object gone"
-        );
-        assert_eq!(
-            get(&st, "/v1/obj:act/code").await.0,
-            StatusCode::NOT_FOUND,
-            "verb cascade-deleted with its object"
-        );
+        assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::NOT_FOUND, "object gone");
+        assert_eq!(get(&st, "/v1/obj:act/code").await.0, StatusCode::NOT_FOUND, "verb cascade-deleted with its object");
         // DELETE of a now-missing object → 404.
         assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NOT_FOUND);
-}
+    }
     async fn object_binding_implicit_delete_keeps_verbs() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state(); // implicit (default): planes are independent
@@ -14650,10 +13010,7 @@ async fn object_binding_cases() {
             StatusCode::NOT_FOUND,
             "implicit does not create the object a verb is deployed on"
         );
-        assert_eq!(
-            send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
         // DELETE removes the data only — the verb survives (no cascade).
         assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NO_CONTENT);
         assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::NOT_FOUND);
@@ -14662,7 +13019,7 @@ async fn object_binding_cases() {
             StatusCode::OK,
             "implicit mode keeps the verb after object DELETE"
         );
-}
+    }
     async fn object_binding_coupled_deploy_requires_object_ownership() {
         // The fix for cross-owner verb deletion: in a coupled mode, deploying a verb on
         // an EXISTING object requires authority to write it (you must own it), so every
@@ -14686,11 +13043,7 @@ async fn object_binding_cases() {
         assert_eq!(s, StatusCode::CREATED, "{b}");
         // Bob may NOT add a verb to Alice's object → 403 (no cross-owner verb table).
         let (s, b) = upload_as(&st, "verb=proj:b&kind=action", &bob, &demo).await;
-        assert_eq!(
-            s,
-            StatusCode::FORBIDDEN,
-            "bob must not deploy on alice's object: {b}"
-        );
+        assert_eq!(s, StatusCode::FORBIDDEN, "bob must not deploy on alice's object: {b}");
         // Alice can add another verb to her own object.
         let (s, b) = upload_as(&st, "verb=proj:c&kind=action", &alice, &demo).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
@@ -14715,11 +13068,7 @@ async fn object_binding_cases() {
                 .unwrap()
         };
         let (s, _, b) = send(&st, put_code(&bob)).await;
-        assert_eq!(
-            s,
-            StatusCode::FORBIDDEN,
-            "bob must not PUT :code on alice's object"
-        );
+        assert_eq!(s, StatusCode::FORBIDDEN, "bob must not PUT :code on alice's object");
         assert!(
             String::from_utf8_lossy(&b).contains("may not define or modify"),
             "object-binding gate should fire first: {}",
@@ -14735,12 +13084,8 @@ async fn object_binding_cases() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(&br#"{"owner":"bob"}"#[..]))
             .unwrap();
-        assert_eq!(
-            send(&st, put_policy).await.0,
-            StatusCode::FORBIDDEN,
-            "bob must not steal the verb via policy"
-        );
-}
+        assert_eq!(send(&st, put_policy).await.0, StatusCode::FORBIDDEN, "bob must not steal the verb via policy");
+    }
     async fn object_binding_strict_blocks_shadow_create_via_put_code() {
         // PUT :verb/code can shadow-create a verb on the specific object in the path.
         // In strict mode that path must honor the same gate as deploy — you cannot
@@ -14749,10 +13094,7 @@ async fn object_binding_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
         // Create object `coll` and deploy a collection verb on it.
-        assert_eq!(
-            send(&st, put_json("/v1/coll", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/coll", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
         deploy_demo(&st, "verb=coll:do&kind=action", &demo).await;
         // `coll/9:do` resolves to `coll:do` by inheritance, but object `coll/9` does
         // not exist — a shadow-create via PUT :code must be refused (409), not slip
@@ -14771,22 +13113,15 @@ async fn object_binding_cases() {
             String::from_utf8_lossy(&b)
         );
         // After creating coll/9, the shadow-create is allowed.
-        assert_eq!(
-            send(&st, put_json("/v1/coll/9", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/coll/9", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
         let req = Request::builder()
             .method("PUT")
             .uri("/v1/coll/9:do/code")
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(demo.clone()))
             .unwrap();
-        assert_eq!(
-            send(&st, req).await.0,
-            StatusCode::NO_CONTENT,
-            "shadow-create allowed once the object exists"
-        );
-}
+        assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT, "shadow-create allowed once the object exists");
+    }
     crate::tests::test_support::run_async_cases!(
         object_binding_coupled_delete_cascades_to_verbs,
         object_binding_implicit_delete_keeps_verbs,
@@ -14835,7 +13170,7 @@ async fn object_binding_delete_owner_enforced_cases() {
             .body(Body::empty())
             .unwrap();
         assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
-}
+    }
     async fn object_binding_strict_refuses_wildcard_rooted_verb() {
         // SEC-1: a wildcard-ROOTED route (`{id}:v`, `{id}/x:v`) binds to every entity
         // and owns no concrete object, so under a coupled mode it MUST be refused — not
@@ -14843,48 +13178,21 @@ async fn object_binding_delete_owner_enforced_cases() {
         // objects). A truly unbound (`:v`) verb stays exempt (it binds to root).
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
-        let (s, b) = upload(
-            &st,
-            "verb=%7Bid%7D:wild&kind=action",
-            Some("application/wasm"),
-            &demo,
-        )
-        .await;
-        assert_eq!(
-            s,
-            StatusCode::CONFLICT,
-            "wildcard-rooted verb must be refused under strict: {b}"
-        );
+        let (s, b) = upload(&st, "verb=%7Bid%7D:wild&kind=action", Some("application/wasm"), &demo).await;
+        assert_eq!(s, StatusCode::CONFLICT, "wildcard-rooted verb must be refused under strict: {b}");
         assert!(b.contains("object-binding"), "restact_code: {b}");
-        let (s, _) = upload(
-            &st,
-            "verb=%7Bid%7D/cfg:set&kind=action",
-            Some("application/wasm"),
-            &demo,
-        )
-        .await;
-        assert_eq!(
-            s,
-            StatusCode::CONFLICT,
-            "nested leading-wildcard must also be refused"
-        );
+        let (s, _) = upload(&st, "verb=%7Bid%7D/cfg:set&kind=action", Some("application/wasm"), &demo).await;
+        assert_eq!(s, StatusCode::CONFLICT, "nested leading-wildcard must also be refused");
         // The exploit is actually closed: the wildcard verb is neither registered nor
         // invokable on ANY object. A 409 that still inserted the verb would re-open SEC-1
         // (it would then resolve and execute on every entity), so pin non-execution:
         // create an object and confirm `<obj>:wild` does not resolve.
-        assert_eq!(
-            send(&st, put_json("/v1/secret", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/secret", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
         let (s, _) = post(&st, "/v1/secret:wild", b"echo pwned").await;
-        assert_eq!(
-            s,
-            StatusCode::NOT_FOUND,
-            "wildcard verb must not be registered/executable on any object"
-        );
+        assert_eq!(s, StatusCode::NOT_FOUND, "wildcard verb must not be registered/executable on any object");
         // Unbound service-root verb is still allowed (binds to root, owns nothing).
         deploy_demo(&st, "verb=:root&kind=action", &demo).await;
-}
+    }
     async fn object_binding_delete_cascade_is_fail_closed_on_foreign_verb() {
         // SEC-2: the object-DELETE cascade must NOT remove a verb the caller could not
         // delete directly. Build a divergence (a verb on Alice's object owned by Bob)
@@ -14904,12 +13212,7 @@ async fn object_binding_delete_owner_enforced_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         // Alice creates object `proj` (hers), then deploys a verb on it.
         assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{}"#).await, StatusCode::CREATED);
-        assert_eq!(
-            upload_as(&st, "verb=proj:v&kind=action", &alice, &demo)
-                .await
-                .0,
-            StatusCode::CREATED
-        );
+        assert_eq!(upload_as(&st, "verb=proj:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
         // Seed the divergence: the verb record on Alice's object is owned by Bob.
         let mut rec = store.deployment("proj:v").unwrap().expect("record exists");
         rec.owner = "bob".to_string();
@@ -14936,11 +13239,8 @@ async fn object_binding_delete_owner_enforced_cases() {
             "object DELETE must be fail-closed when it would cascade a foreign-owned verb"
         );
         // The verb survived.
-        assert_eq!(
-            get_as(&st, "/v1/proj:v/code", &bob).await.0,
-            StatusCode::OK
-        );
-}
+        assert_eq!(get_as(&st, "/v1/proj:v/code", &bob).await.0, StatusCode::OK);
+    }
     async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
         // Drift guard (A-H1 / T-H3): the coupled-mode object gate must stand on its OWN,
         // not lean on the verb's per-policy `deny(Write)`. Make Alice's verb world-
@@ -14961,12 +13261,7 @@ async fn object_binding_delete_owner_enforced_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         // Alice creates object `ob`, deploys on it and opens the verb to world-write.
         assert_eq!(put_json_as(&st, "/v1/ob", &alice, br#"{}"#).await, StatusCode::CREATED);
-        assert_eq!(
-            upload_as(&st, "verb=ob:v&kind=action", &alice, &demo)
-                .await
-                .0,
-            StatusCode::CREATED
-        );
+        assert_eq!(upload_as(&st, "verb=ob:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
         let open = Request::builder()
             .method("PUT")
             .uri("/v1/ob:v/policy")
@@ -15000,7 +13295,7 @@ async fn object_binding_delete_owner_enforced_cases() {
         }
         // A READ is governed by the verb's read policy (public), NOT object ownership.
         assert_eq!(get_as(&st, "/v1/ob:v/meta", &bob).await.0, StatusCode::OK);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         object_binding_delete_owner_enforced_under_auth,
         object_binding_strict_refuses_wildcard_rooted_verb,
@@ -15019,30 +13314,17 @@ async fn admin_reset_cases() {
         let st = fresh_state();
         let (s, _) = post(&st, "/admin/reset", b"").await;
         assert_eq!(s, StatusCode::NOT_FOUND);
-        let req = Request::builder()
-            .method("OPTIONS")
-            .uri("/admin/reset")
-            .body(Body::empty())
-            .unwrap();
+        let req = Request::builder().method("OPTIONS").uri("/admin/reset").body(Body::empty()).unwrap();
         assert_eq!(send(&st, req).await.0, StatusCode::NOT_FOUND);
         let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(
-            !disc.contains("admin-reset"),
-            "discovery must omit the token when off: {disc}"
-        );
-}
+        assert!(!disc.contains("admin-reset"), "discovery must omit the token when off: {disc}");
+    }
     async fn admin_reset_public_wipes_objects_advertises_and_is_idempotent() {
         let st = with_reset_policy(fresh_state(), &["public"]);
         let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(
-            disc.contains("admin-reset"),
-            "configured reset must be advertised"
-        );
+        assert!(disc.contains("admin-reset"), "configured reset must be advertised");
         // Accumulate tenant state: an object on the data plane.
-        assert!(send(&st, put_json("/v1/things/1", br#"{"name":"stray"}"#))
-            .await
-            .0
-            .is_success());
+        assert!(send(&st, put_json("/v1/things/1", br#"{"name":"stray"}"#)).await.0.is_success());
         let (s, body) = get(&st, "/v1/things/1").await;
         assert_eq!(s, StatusCode::OK);
         assert!(body.contains("stray"));
@@ -15051,52 +13333,33 @@ async fn admin_reset_cases() {
         assert_eq!(s, StatusCode::OK, "{body}");
         assert!(body.contains("\"reset\":true"), "{body}");
         // The object is gone — data AND listing.
-        assert_eq!(
-            get(&st, "/v1/things/1").await.0,
-            StatusCode::NOT_FOUND,
-            "object data wiped"
-        );
-        assert!(
-            !get(&st, "/v1").await.1.contains("things/1"),
-            "object listing wiped"
-        );
+        assert_eq!(get(&st, "/v1/things/1").await.0, StatusCode::NOT_FOUND, "object data wiped");
+        assert!(!get(&st, "/v1").await.1.contains("things/1"), "object listing wiped");
         // Discovery still answers and still advertises (post-bootstrap invariant).
         let (s, disc) = get(&st, "/.well-known/restact").await;
         assert_eq!(s, StatusCode::OK);
         assert!(disc.contains("admin-reset"));
         // A second reset over the already-clean host succeeds (idempotent).
         assert_eq!(post(&st, "/admin/reset", b"").await.0, StatusCode::OK);
-}
+    }
     async fn admin_reset_auth_matrix_401_403_200() {
         // With auth configured: anonymous → 401 (M3, before the matcher), a token
         // matching no configured subject → 403, a matching role → 200.
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let st = with_reset_policy(
-            mk_state(
-                Arc::new(exec),
-                Some(TEST_SECRET.to_vec()),
-                Default::default(),
-            ),
+            mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
             &["role:admin"],
         );
         let (s, _) = post(&st, "/admin/reset", b"").await;
-        assert_eq!(
-            s,
-            StatusCode::UNAUTHORIZED,
-            "anonymous may not reset once auth is configured"
-        );
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous may not reset once auth is configured");
         let editor = mint(r#"{"sub":"ed","exp":9999999999,"roles":["editor"]}"#);
         let (s, _) = post_as(&st, "/admin/reset", &editor, b"").await;
-        assert_eq!(
-            s,
-            StatusCode::FORBIDDEN,
-            "non-matching principal is refused"
-        );
+        assert_eq!(s, StatusCode::FORBIDDEN, "non-matching principal is refused");
         let admin = mint(r#"{"sub":"adm","exp":9999999999,"roles":["admin"]}"#);
         let (s, body) = post_as(&st, "/admin/reset", &admin, b"").await;
         assert_eq!(s, StatusCode::OK, "{body}");
-}
+    }
     async fn admin_reset_clears_registrations_through_their_own_store() {
         // The harness gives RegState a store DISTINCT from the executor's (as the
         // production process-isolation split could): the reset must clear the
@@ -15104,6 +13367,7 @@ async fn admin_reset_cases() {
         // wipe covered them.
         let st = with_reset_policy(fresh_state(), &["public"]);
         let rec = crate::store::RegistrationRecord {
+            target_owner: None,
             id: "sch-1".into(),
             kind: "schedule".into(),
             owner: "anonymous".into(),
@@ -15121,11 +13385,8 @@ async fn admin_reset_cases() {
         let (s, _) = post(&st, "/admin/reset", b"").await;
         assert_eq!(s, StatusCode::OK);
         assert!(st.regs.snapshot().is_empty(), "live registry cleared");
-        assert!(
-            st.regs.store.registrations().unwrap().is_empty(),
-            "registration records deleted"
-        );
-}
+        assert!(st.regs.store.registrations().unwrap().is_empty(), "registration records deleted");
+    }
     crate::tests::test_support::run_async_cases!(
         admin_reset_off_by_default_404s_and_is_undiscovered,
         admin_reset_public_wipes_objects_advertises_and_is_idempotent,
@@ -15184,26 +13445,19 @@ async fn admin_reset_forgets_idempotency_replays_cases() {
         use crate::shared_state::IdemOutcome;
         let st = with_reset_policy(fresh_state(), &["public"]);
         // Seed a cached (Done) result through the SharedState seam; confirm it replays.
-        st.shared
-            .idem_commit("anon\0demo:run\0key1", b"old".to_vec());
+        st.shared.idem_commit("anon\0demo:run\0key1", b"old".to_vec());
         assert!(
-            matches!(
-                st.shared.idem_claim("anon\0demo:run\0key1"),
-                IdemOutcome::Replay(_)
-            ),
+            matches!(st.shared.idem_claim("anon\0demo:run\0key1"), IdemOutcome::Replay(_)),
             "the seeded key should replay before the reset"
         );
         let (s, _) = post(&st, "/admin/reset", b"").await;
         assert_eq!(s, StatusCode::OK);
         // After reset the entry is gone, so a fresh claim succeeds (no replay).
         assert!(
-            matches!(
-                st.shared.idem_claim("anon\0demo:run\0key1"),
-                IdemOutcome::Claimed
-            ),
+            matches!(st.shared.idem_claim("anon\0demo:run\0key1"), IdemOutcome::Claimed),
             "idempotency cache must start empty after reset"
         );
-}
+    }
     async fn admin_reset_with_an_unbounded_wasm_cap_refuses_503_and_changes_nothing() {
         let st = reset_state_with_permits(0);
         seed_reset_survivors(&st).await;
@@ -15213,7 +13467,7 @@ async fn admin_reset_forgets_idempotency_replays_cases() {
         assert_reset_survivors(&st, "unbounded cap").await;
         // The admin lock was released: a second attempt is refused the same way, not 409.
         assert_reset_refused_unchanged(&st).await;
-}
+    }
     // A cap above u32::MAX cannot be held in one acquire, so the reset must refuse rather than hold a remainder.
     async fn admin_reset_with_a_cap_above_u32_refuses_503_and_changes_nothing() {
         let st = reset_state_with_permits(u32::MAX as usize + 1);
@@ -15222,7 +13476,7 @@ async fn admin_reset_forgets_idempotency_replays_cases() {
         assert!(body.contains("4294967295"), "the detail must name the limit: {body}");
         assert_reset_survivors(&st, "cap above u32").await;
         assert_reset_refused_unchanged(&st).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         admin_reset_forgets_idempotency_replays,
         admin_reset_with_an_unbounded_wasm_cap_refuses_503_and_changes_nothing,
@@ -15267,25 +13521,18 @@ async fn admin_reset_with_a_cases() {
         assert!(body.contains("\"reset\":true"), "{body}");
         assert_eq!(get(&st, "/v1/things/1").await.0, StatusCode::NOT_FOUND);
         assert_eq!(st.wasm_limiter.available_permits(), 4, "permits returned");
-}
+    }
     async fn admin_checkpoint_off_by_default_404s_and_is_undiscovered() {
         // Deny-by-default: without RESTACT_ADMIN_CHECKPOINT the endpoint (OPTIONS
         // included) is indistinguishable from no route; discovery omits the token.
         let st = fresh_state();
         let (s, _) = post(&st, "/admin/checkpoint", b"").await;
         assert_eq!(s, StatusCode::NOT_FOUND);
-        let req = Request::builder()
-            .method("OPTIONS")
-            .uri("/admin/checkpoint")
-            .body(Body::empty())
-            .unwrap();
+        let req = Request::builder().method("OPTIONS").uri("/admin/checkpoint").body(Body::empty()).unwrap();
         assert_eq!(send(&st, req).await.0, StatusCode::NOT_FOUND);
         let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(
-            !disc.contains("admin-checkpoint"),
-            "discovery must omit the token when off: {disc}"
-        );
-}
+        assert!(!disc.contains("admin-checkpoint"), "discovery must omit the token when off: {disc}");
+    }
     async fn admin_checkpoint_auth_matrix_and_snapshot_layout() {
         // With auth configured: anonymous → 401 (M3), a non-matching token → 403, a
         // wizard → 200 carrying the snapshot name. The snapshot directory holds the
@@ -15295,11 +13542,7 @@ async fn admin_reset_with_a_cases() {
         let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let st = with_checkpoint_policy(
-            mk_state(
-                Arc::new(exec),
-                Some(TEST_SECRET.to_vec()),
-                Default::default(),
-            ),
+            mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
             &["role:wizard"],
             snaps.path(),
         );
@@ -15308,23 +13551,13 @@ async fn admin_reset_with_a_cases() {
         assert!(disc.contains("admin-checkpoint"), "{disc}");
         // Something durable to snapshot.
         let wiz = mint(r#"{"sub":"wiz","exp":9999999999,"roles":["wizard"]}"#);
-        assert!(put_json_as(&st, "/v1/ck/probe", &wiz, br#"{"v":"before"}"#)
-            .await
-            .is_success());
+        assert!(put_json_as(&st, "/v1/ck/probe", &wiz, br#"{"v":"before"}"#).await.is_success());
 
         let (s, _) = post(&st, "/admin/checkpoint", b"").await;
-        assert_eq!(
-            s,
-            StatusCode::UNAUTHORIZED,
-            "anonymous may not checkpoint once auth is configured"
-        );
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous may not checkpoint once auth is configured");
         let player = mint(r#"{"sub":"pl","exp":9999999999,"roles":["player"]}"#);
         let (s, _) = post_as(&st, "/admin/checkpoint", &player, b"").await;
-        assert_eq!(
-            s,
-            StatusCode::FORBIDDEN,
-            "non-matching principal is refused"
-        );
+        assert_eq!(s, StatusCode::FORBIDDEN, "non-matching principal is refused");
         let (s, body) = post_as(&st, "/admin/checkpoint", &wiz, b"").await;
         assert_eq!(s, StatusCode::OK, "{body}");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -15338,52 +13571,31 @@ async fn admin_reset_with_a_cases() {
         let store_dir = dir.join(crate::store::STORE_SUBDIR);
         assert!(store_dir.join("state").is_dir(), "state/ copied");
         assert!(store_dir.join("format.json").is_file(), "store stamp copied");
-        assert!(
-            dir.join("CHECKPOINT.json").is_file(),
-            "checkpoint metadata stamped"
-        );
+        assert!(dir.join("CHECKPOINT.json").is_file(), "checkpoint metadata stamped");
         use crate::store::Store as _;
         let restored = crate::store::FsStore::open(&store_dir).unwrap();
         assert_eq!(
-            restored
-                .get_attrs("ck/probe")
-                .unwrap()
-                .str_of("v")
-                ,
+            restored.get_attrs("ck/probe").unwrap().str_of("v"),
             Some("before"),
             "snapshot holds the pre-checkpoint value"
         );
-}
+    }
     async fn checkpoint_publishes_started_and_finished_on_host_topic() {
         // ADR-0048: the world OBSERVES durability — checkpoint-started then
         // checkpoint-finished{ok:true} on the unspoofable @host/checkpoint topic.
         let snaps = tempfile::tempdir().unwrap();
         let st = with_checkpoint_policy(fresh_state(), &["public"], snaps.path());
-        let (replay_before, _rx) = st
-            .event_bus
-            .subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
+        let (replay_before, _rx) = st.event_bus.subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
         assert!(replay_before.is_empty());
         let (s, body) = post(&st, "/admin/checkpoint", b"").await;
         assert_eq!(s, StatusCode::OK, "{body}");
-        let (replay, _rx) = st
-            .event_bus
-            .subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
+        let (replay, _rx) = st.event_bus.subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
         let names: Vec<&str> = replay.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["checkpoint-started", "checkpoint-finished"],
-            "{names:?}"
-        );
+        assert_eq!(names, vec!["checkpoint-started", "checkpoint-finished"], "{names:?}");
         let fin: serde_json::Value = serde_json::from_str(&replay[1].data).unwrap();
         assert_eq!(fin["ok"], true, "{fin}");
-        assert!(
-            fin["snapshot"]
-                .as_str()
-                .unwrap_or("")
-                .starts_with("checkpoint-"),
-            "{fin}"
-        );
-}
+        assert!(fin["snapshot"].as_str().unwrap_or("").starts_with("checkpoint-"), "{fin}");
+    }
     crate::tests::test_support::run_async_cases!(
         admin_reset_with_a_bounded_cap_and_no_invocations_still_succeeds,
         admin_checkpoint_off_by_default_404s_and_is_undiscovered,
@@ -15421,11 +13633,7 @@ async fn host_topic_subscription_registers_cases() {
             br#"{"topic":"@host/checkpoint","target":"npc:onCheckpoint","event":"checkpoint-finished"}"#,
         )
         .await;
-        assert_eq!(
-            s,
-            StatusCode::CREATED,
-            "host topic must be subscribable: {b}"
-        );
+        assert_eq!(s, StatusCode::CREATED, "host topic must be subscribable: {b}");
         // Fire: a checkpoint-finished event on the host topic reaches the target;
         // a different event name on the topic is filtered.
         let fin = crate::events::Event {
@@ -15435,40 +13643,21 @@ async fn host_topic_subscription_registers_cases() {
             data: r#"{"ok":true}"#.into(),
             ..Default::default()
         };
-        let started = crate::events::Event {
-            name: "checkpoint-started".into(),
-            seq: 2,
-            ..fin.clone()
-        };
-        assert_eq!(
-            crate::registrations::deliver_event(&st, &started).await,
-            0,
-            "event filter"
-        );
+        let started = crate::events::Event { name: "checkpoint-started".into(), seq: 2, ..fin.clone() };
+        assert_eq!(crate::registrations::deliver_event(&st, &started).await, 0, "event filter");
         st.regs.firings_idle().await;
-        assert_eq!(
-            crate::registrations::deliver_event(&st, &fin).await,
-            1,
-            "finished fires"
-        );
+        assert_eq!(crate::registrations::deliver_event(&st, &fin).await, 1, "finished fires");
         st.regs.firings_idle().await;
         let (_, repr) = get_as(&st, "/v1/npc", &alice).await;
-        assert!(
-            repr.contains(r#""count":"1""#),
-            "the subscription firing landed: {repr}"
-        );
-}
+        assert!(repr.contains(r#""count":"1""#), "the subscription firing landed: {repr}");
+    }
     async fn host_topic_sse_admits_authenticated_and_rejects_anonymous_under_auth() {
         // SSE on @host/checkpoint: consume-only carve-out. With auth configured an
         // anonymous subscriber is refused (401); a bearer principal gets the stream.
         // On an open (no-auth) deployment anonymous may listen.
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
-        let st = mk_state(
-            Arc::new(exec),
-            Some(TEST_SECRET.to_vec()),
-            Default::default(),
-        );
+        let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
         let anon = Request::builder()
             .method("GET")
             .uri("/v1/@host/checkpoint")
@@ -15479,10 +13668,7 @@ async fn host_topic_subscription_registers_cases() {
         assert_eq!(anon_status, StatusCode::UNAUTHORIZED);
         // restact#974: every 401 carries the one registered code, `unauthorized`.
         let anon_body = String::from_utf8_lossy(&anon_body);
-        assert!(
-            anon_body.contains("\"restact_code\":\"unauthorized\""),
-            "{anon_body}"
-        );
+        assert!(anon_body.contains("\"restact_code\":\"unauthorized\""), "{anon_body}");
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let authed = Request::builder()
             .method("GET")
@@ -15510,7 +13696,7 @@ async fn host_topic_subscription_registers_cases() {
             .body(Body::empty())
             .unwrap();
         assert_eq!(status_only(&open, shared).await, StatusCode::NOT_FOUND);
-}
+    }
     async fn checkpoint_is_refused_while_the_admin_lock_is_held() {
         // ADR-0125 D5: the interval loop and the endpoint both go through run_checkpoint, so a
         // held lock turns either into `Busy` naming the operation in progress.
@@ -15525,28 +13711,22 @@ async fn host_topic_subscription_registers_cases() {
         drop(held);
         crate::checkpoint::run_checkpoint(&st, "interval").await.unwrap();
         assert!(st.admin_lock.try_acquire("reset").is_ok(), "the lock is released after a checkpoint");
-}
+    }
     async fn repeated_checkpoints_get_distinct_names_and_prune_keeps_newest() {
         // The interval loop is a thin wrapper over run_checkpoint; what matters is
         // that back-to-back checkpoints (same unix second) still get DISTINCT
         // snapshot names (the AtomicU64 seq) — deterministic, no timer needed.
         let snaps = tempfile::tempdir().unwrap();
         let st = with_checkpoint_policy(fresh_state(), &["public"], snaps.path());
-        let a = crate::checkpoint::run_checkpoint(&st, "interval")
-            .await
-            .unwrap();
-        let b = crate::checkpoint::run_checkpoint(&st, "interval")
-            .await
-            .unwrap();
+        let a = crate::checkpoint::run_checkpoint(&st, "interval").await.unwrap();
+        let b = crate::checkpoint::run_checkpoint(&st, "interval").await.unwrap();
         assert_ne!(a.name, b.name, "same-second snapshots must not collide");
         assert!(snaps.path().join(&a.name).is_dir());
         assert!(snaps.path().join(&b.name).is_dir());
         // Both events fired twice on the host topic (started+finished per run).
-        let (replay, _rx) = st
-            .event_bus
-            .subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
+        let (replay, _rx) = st.event_bus.subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
         assert_eq!(replay.len(), 4, "two started + two finished");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         host_topic_subscription_registers_and_fires,
         host_topic_sse_admits_authenticated_and_rejects_anonymous_under_auth,
@@ -15566,11 +13746,7 @@ async fn host_topic_subscription_registers_cases() {
 // of an id is 404; anonymous DELETE is the M3 401 before the id is looked up.
 
 /// POST `demo:run` with `echo hi`, optionally as `token`, optionally async.
-async fn demo_run(
-    st: &Arc<AppState>,
-    token: Option<&str>,
-    respond_async: bool,
-) -> (StatusCode, HeaderMap, String) {
+async fn demo_run(st: &Arc<AppState>, token: Option<&str>, respond_async: bool) -> (StatusCode, HeaderMap, String) {
     let mut b = Request::builder().method("POST").uri("/v1/demo:run");
     if respond_async {
         b = b.header("prefer", "respond-async");
@@ -15582,12 +13758,7 @@ async fn demo_run(
     (s, h, String::from_utf8_lossy(&body).to_string())
 }
 
-async fn op_request(
-    st: &Arc<AppState>,
-    method: &str,
-    uri: &str,
-    token: Option<&str>,
-) -> (StatusCode, String) {
+async fn op_request(st: &Arc<AppState>, method: &str, uri: &str, token: Option<&str>) -> (StatusCode, String) {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = token {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -15646,7 +13817,11 @@ impl crate::shared_state::SharedState for ListFailsShared {
     fn webhook_accept(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
         self.0.webhook_accept(id, token)
     }
-    fn webhook_release(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+    fn webhook_release(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        token: &crate::webhook_replay::HolderToken,
+    ) -> bool {
         self.0.webhook_release(id, token)
     }
     fn webhook_replay_fill(&self, owner: &crate::webhook_replay::OwnerTag) -> crate::webhook_replay::ReplayFill {
@@ -15667,10 +13842,7 @@ async fn operations_listing_is_owner_cases() {
         deploy_demo_as(&st, "verb=demo:run", &alice, &demo).await;
 
         let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(
-            disc.contains("operations-listing"),
-            "always-on token advertised: {disc}"
-        );
+        assert!(disc.contains("operations-listing"), "always-on token advertised: {disc}");
 
         let start_async = |token: String| {
             let st = st.clone();
@@ -15702,10 +13874,7 @@ async fn operations_listing_is_owner_cases() {
             vec![format!("operations/{a1}"), format!("operations/{a2}")],
             "alice sees exactly her two ops, oldest first"
         );
-        assert!(
-            !body.contains(&b1),
-            "bob's operation must not leak into alice's listing"
-        );
+        assert!(!body.contains(&b1), "bob's operation must not leak into alice's listing");
         let (_, bob_body) = get_as(&st, "/operations", &bob).await;
         assert!(bob_body.contains(&b1), "bob sees his own: {bob_body}");
         assert!(!bob_body.contains(&a1), "…and none of alice's: {bob_body}");
@@ -15721,12 +13890,8 @@ async fn operations_listing_is_owner_cases() {
         assert_eq!(send(&st, req).await.0, StatusCode::UNAUTHORIZED);
         let (s, anon_body) = get(&st, "/operations").await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(
-            anon_body.replace(' ', ""),
-            r#"{"operations":[]}"#,
-            "{anon_body}"
-        );
-}
+        assert_eq!(anon_body.replace(' ', ""), r#"{"operations":[]}"#, "{anon_body}");
+    }
     async fn anonymous_respond_async_is_ignored_when_auth_is_configured() {
         // #980 rule 1: the action runs synchronously and creates no operation.
         let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -15738,15 +13903,8 @@ async fn operations_listing_is_owner_cases() {
         assert_eq!(s0, StatusCode::OK, "plain anonymous sync call: {b0}");
 
         let (s, h, b) = demo_run(&st, None, true).await;
-        assert_eq!(
-            s,
-            StatusCode::OK,
-            "anonymous respond-async must run sync (200), not 202: {b}"
-        );
-        assert!(
-            h.get(header::LOCATION).is_none(),
-            "no Location for an ignored respond-async: {h:?}"
-        );
+        assert_eq!(s, StatusCode::OK, "anonymous respond-async must run sync (200), not 202: {b}");
+        assert!(h.get(header::LOCATION).is_none(), "no Location for an ignored respond-async: {h:?}");
         assert_eq!(b, b0, "the body is the ordinary sync result");
 
         // …and nothing was created: the store holds no operation owned by anyone.
@@ -15755,11 +13913,8 @@ async fn operations_listing_is_owner_cases() {
             st.shared.op_list("anonymous").unwrap().is_empty(),
             "respond-async created an anonymous-owned operation"
         );
-        assert!(
-            st.shared.op_list("alice").unwrap().is_empty(),
-            "respond-async created an operation for alice"
-        );
-}
+        assert!(st.shared.op_list("alice").unwrap().is_empty(), "respond-async created an operation for alice");
+    }
     /// #1097: a store error while listing is `503 unavailable`, never `200` with an
     /// empty list (which the spec reads as "the caller has no operations"). The
     /// anonymous-under-auth shortcut (empty list, store not consulted) is unchanged.
@@ -15783,7 +13938,7 @@ async fn operations_listing_is_owner_cases() {
         let (s, body) = op_request(&st, "GET", "/operations", None).await;
         assert_eq!(s, StatusCode::OK, "{body}");
         assert_eq!(body.replace(' ', ""), r#"{"operations":[]}"#, "{body}");
-}
+    }
     async fn anonymous_operation_probes_are_empty_404_and_401_when_auth_is_configured() {
         // #980 rules 2-4, probing a REAL operation id that alice started.
         let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -15835,7 +13990,7 @@ async fn operations_listing_is_owner_cases() {
         // The refused DELETE did not cancel alice's operation; she still sees it.
         let (s, _) = get_as(&st, &format!("/operations/{id}"), &alice).await;
         assert_eq!(s, StatusCode::OK, "alice's op survives the anonymous DELETE");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         operations_listing_is_owner_scoped_and_oldest_first,
         anonymous_respond_async_is_ignored_when_auth_is_configured,
@@ -15894,7 +14049,7 @@ async fn authenticated_async_flow_cases() {
         assert_eq!(s, StatusCode::NOT_FOUND, "bob cannot cancel alice's op");
         let (s, _) = op_request(&st, "DELETE", &format!("/operations/{id}"), Some(&alice)).await;
         assert_eq!(s, StatusCode::OK, "alice cancels her own op");
-}
+    }
     async fn anonymous_respond_async_still_accepted_when_no_auth_is_configured() {
         // #980 rule 5: an auth-less host is intentionally open; anonymous async keeps working.
         let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -15906,13 +14061,14 @@ async fn authenticated_async_flow_cases() {
         assert_eq!(get(&st, &loc).await.0, StatusCode::OK);
         let (s, _) = op_request(&st, "DELETE", &loc, None).await;
         assert_eq!(s, StatusCode::OK, "anonymous cancel works on an open host");
-}
+    }
     async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
         // #980 (registrations): rows owned by "anonymous" (written before auth was
         // enabled) are not listable or readable by an anonymous caller on an auth host;
         // DELETE is the M3 401. A no-auth host keeps serving them.
         fn seed(st: &Arc<AppState>, id: &str, kind: &str) {
             let rec = crate::store::RegistrationRecord {
+                target_owner: None,
                 id: id.into(),
                 kind: kind.into(),
                 owner: "anonymous".into(),
@@ -15931,10 +14087,8 @@ async fn authenticated_async_flow_cases() {
         let st = auth_state();
         seed(&st, "sch-anon", "schedule");
         seed(&st, "sub-anon", "subscription");
-        for (noun, id, key) in [
-            ("schedules", "sch-anon", "schedules"),
-            ("subscriptions", "sub-anon", "subscriptions"),
-        ] {
+        for (noun, id, key) in [("schedules", "sch-anon", "schedules"), ("subscriptions", "sub-anon", "subscriptions")]
+        {
             let (s, body) = op_request(&st, "GET", &format!("/v1/{noun}"), None).await;
             assert_eq!(s, StatusCode::OK, "{body}");
             assert_eq!(body.replace(' ', ""), format!(r#"{{"{key}":[]}}"#), "{noun} list: {body}");
@@ -15958,7 +14112,7 @@ async fn authenticated_async_flow_cases() {
         assert_eq!(s, StatusCode::OK);
         let (s, body) = op_request(&open, "HEAD", "/v1/schedules/sch-anon", None).await;
         assert_eq!((s, body.as_str()), (StatusCode::OK, ""), "HEAD behaves as GET, no body");
-}
+    }
     async fn self_path_js_scenarios_matrix() {
         let st = match js_state() {
             Some(s) => s,
@@ -15967,13 +14121,9 @@ async fn authenticated_async_flow_cases() {
 
         // Case 1: self_path_is_the_concrete_invoked_object_not_the_route_pattern
         {
-            let (s, b) = upload_src(
-                &st,
-                "verb=sp/{id}:where&kind=function&lang=text/javascript",
-                "text/javascript",
-                WHERE_JS,
-            )
-            .await;
+            let (s, b) =
+                upload_src(&st, "verb=sp/{id}:where&kind=function&lang=text/javascript", "text/javascript", WHERE_JS)
+                    .await;
             assert_eq!(s, StatusCode::CREATED, "[concrete] {b}");
             let (s, b) = get(&st, "/v1/sp/a1:where").await;
             assert_eq!(s, StatusCode::OK, "[concrete] {b}");
@@ -16004,13 +14154,8 @@ async fn authenticated_async_flow_cases() {
         {
             // An UNBOUND verb (service-root form `:name`) has no object — `null`, not the
             // empty string a guest would otherwise have to special-case.
-            let (s, b) = upload_src(
-                &st,
-                "verb=:rootless&kind=function&lang=text/javascript",
-                "text/javascript",
-                WHERE_JS,
-            )
-            .await;
+            let (s, b) =
+                upload_src(&st, "verb=:rootless&kind=function&lang=text/javascript", "text/javascript", WHERE_JS).await;
             assert_eq!(s, StatusCode::CREATED, "[none] {b}");
             let (s, b) = get(&st, "/v1/:rootless").await;
             assert_eq!(s, StatusCode::OK, "[none] {b}");
@@ -16034,13 +14179,9 @@ async fn authenticated_async_flow_cases() {
             // POSITIVE CONTROL: both assertions above are satisfied by a `path()` that
             // always returns `none`, so pin that the SAME script at a BOUND route with the
             // grant intact does return a path. Without this the test is vacuous.
-            let (s, b) = upload_src(
-                &st,
-                "verb=sp/{id}:granted&kind=function&lang=text/javascript",
-                "text/javascript",
-                WHERE_JS,
-            )
-            .await;
+            let (s, b) =
+                upload_src(&st, "verb=sp/{id}:granted&kind=function&lang=text/javascript", "text/javascript", WHERE_JS)
+                    .await;
             assert_eq!(s, StatusCode::CREATED, "[none] {b}");
             let (_, b) = get(&st, "/v1/sp/a1:granted").await;
             assert_eq!(b, r#"{"p":"sp/a1"}"#, "[none] control: bound + granted -> a path");
@@ -16055,13 +14196,8 @@ async fn authenticated_async_flow_cases() {
                                        mine: obj.getAt(me, "title"),
                                        kids: kids.objects.map(function(o){ return o.path; })});
             }"#;
-            let (s, b) = upload_src(
-                &st,
-                "verb=note/{id}:self&kind=function&lang=text/javascript",
-                "text/javascript",
-                src,
-            )
-            .await;
+            let (s, b) =
+                upload_src(&st, "verb=note/{id}:self&kind=function&lang=text/javascript", "text/javascript", src).await;
             assert_eq!(s, StatusCode::CREATED, "[addressable] {b}");
             for (uri, body) in [
                 ("/v1/note/n1", r#"{"title":"hello"}"#),
@@ -16079,10 +14215,7 @@ async fn authenticated_async_flow_cases() {
             let (s, b) = get(&st, "/v1/note/n1:self").await;
             assert_eq!(s, StatusCode::OK, "[addressable] {b}");
             assert!(b.contains(r#""me":"note/n1""#), "[addressable] {b}");
-            assert!(
-                b.contains(r#""mine":"hello""#),
-                "[addressable] self path round-trips through get-at: {b}"
-            );
+            assert!(b.contains(r#""mine":"hello""#), "[addressable] self path round-trips through get-at: {b}");
             assert!(
                 b.contains("note/n1/blocks/b1") && b.contains("note/n1/blocks/b2"),
                 "[addressable] self path scopes a subtree query: {b}"
@@ -16121,33 +14254,22 @@ async fn authenticated_async_flow_cases() {
         // Case 5: self_path_under_accessor_dispatch_and_a_lifecycle_hook
         {
             // (a) Accessor dispatch (ADR-0031/0037): `GET /v1/acc/x1` resolves to `acc/x1:get`.
-            let (s, b) = upload_src(
-                &st,
-                "verb=acc/{id}:get&kind=function&lang=text/javascript",
-                "text/javascript",
-                WHERE_JS,
-            )
-            .await;
+            let (s, b) =
+                upload_src(&st, "verb=acc/{id}:get&kind=function&lang=text/javascript", "text/javascript", WHERE_JS)
+                    .await;
             assert_eq!(s, StatusCode::CREATED, "[accessor_hook] {b}");
             let (s, b) = get(&st, "/v1/acc/x1").await;
             assert_eq!(s, StatusCode::OK, "[accessor_hook] {b}");
-            assert_eq!(
-                b, r#"{"p":"acc/x1"}"#,
-                "[accessor_hook] an accessor sees the object it was dispatched for"
-            );
+            assert_eq!(b, r#"{"p":"acc/x1"}"#, "[accessor_hook] an accessor sees the object it was dispatched for");
 
             // (b) A lifecycle hook (ADR-0035/0039) fires on the MUTATED object, so its self
             // path is that object — not the hook's registration pattern. The hook is
             // best-effort and its output is discarded, so it records the value by writing it
             // to a witness object.
             let hook = r#"function invoke(i){ obj.setAt("hookwitness", "saw", obj.path()); return "ok"; }"#;
-            let (s, b) = upload_src(
-                &st,
-                "verb=hk/{id}:onCreate&kind=action&lang=text/javascript",
-                "text/javascript",
-                hook,
-            )
-            .await;
+            let (s, b) =
+                upload_src(&st, "verb=hk/{id}:onCreate&kind=action&lang=text/javascript", "text/javascript", hook)
+                    .await;
             assert_eq!(s, StatusCode::CREATED, "[accessor_hook] {b}");
             let req = Request::builder()
                 .method("PUT")
@@ -16158,12 +14280,9 @@ async fn authenticated_async_flow_cases() {
             assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
             let (s, b) = get(&st, "/v1/hookwitness").await;
             assert_eq!(s, StatusCode::OK, "[accessor_hook] the hook must have fired: {b}");
-            assert!(
-                b.contains(r#""saw":"hk/z1""#),
-                "[accessor_hook] hook self path is the mutated object: {b}"
-            );
+            assert!(b.contains(r#""saw":"hk/z1""#), "[accessor_hook] hook self path is the mutated object: {b}");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         authenticated_async_flow_is_unchanged_by_the_anonymous_rules,
         anonymous_respond_async_still_accepted_when_no_auth_is_configured,
@@ -16211,8 +14330,10 @@ impl crate::secrets::SecretsBackend for TestSecretsBackend {
         Ok(crate::secrets::SecretMeta { version, created_at_unix, updated_at_unix: created_at_unix + version - 1 })
     }
     fn meta(&self, key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(self.versions.lock().unwrap().get(key).map(|&(version, created_at_unix)| {
-            crate::secrets::SecretMeta { version, created_at_unix, updated_at_unix: created_at_unix + version - 1 }
+        Ok(self.versions.lock().unwrap().get(key).map(|&(version, created_at_unix)| crate::secrets::SecretMeta {
+            version,
+            created_at_unix,
+            updated_at_unix: created_at_unix + version - 1,
         }))
     }
     fn delete(&self, key: &str) -> std::io::Result<()> {
@@ -16282,8 +14403,12 @@ async fn self_path_is_unchanged_cases() {
         let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
         assert_eq!(v2["p"], "rao/x2");
         assert_eq!(v["as"], v2["as"], "bob's call runs as the owner: the name alice reads for herself");
-        assert_eq!(v["as"].as_str().unwrap_or(""), crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "the frame's subject");
-}
+        assert_eq!(
+            v["as"].as_str().unwrap_or(""),
+            crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"),
+            "the frame's subject"
+        );
+    }
     /// D7: the `secrets-management` token is advertised iff a mount is configured.
     async fn secrets_management_token_gated_by_mount() {
         let off = auth_state();
@@ -16293,7 +14418,7 @@ async fn self_path_is_unchanged_cases() {
         let (on, _backend) = secrets_state();
         let (_, disc_on) = get(&on, "/.well-known/restact").await;
         assert!(disc_on.contains("secrets-management"), "token advertised once a mount is in service: {disc_on}");
-}
+    }
     /// R1/D1/D5: the value-absence proof — a mediated create's HTTP response body,
     /// the reference's own GET representation, and the raw stored attrs never
     /// contain the planted sentinel value anywhere, byte-grepped, not just by key
@@ -16339,7 +14464,7 @@ async fn self_path_is_unchanged_cases() {
         // way) — `AppState::store` here is a separate bookkeeping handle
         // (`/readyz`/checkpoint), not the executor's own object store, so it
         // cannot repeat that proof from this side.
-}
+    }
     /// R1: `version` is mediation-owned — a data-plane PUT naming it (without
     /// `value`) is refused outright, on a mount path only.
     async fn secret_mount_put_version_without_value_is_refused() {
@@ -16350,7 +14475,7 @@ async fn self_path_is_unchanged_cases() {
         // Off a mount path, `version` remains an ordinary undeclared property name.
         let status2 = put_json_as(&st, "/v1/ws/w1/pages/p1", &alice, br#"{"version":"99"}"#).await;
         assert_eq!(status2, StatusCode::CREATED, "off-mount: 'version' is unaffected");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         self_path_is_unchanged_by_runs_as_owner,
         secrets_management_token_gated_by_mount,
@@ -16371,7 +14496,7 @@ async fn secret_mount_cases() {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         // Nothing was created by the refused attempt.
         assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
-}
+    }
     /// An `@`-prefixed member is reserved like a `$` one: it may not accompany `value` on the same
     /// PUT (refused outright, nothing created), and a value-less mount PUT carrying one is refused as
     /// the ordinary object write it is. A declared `@x` once reached the mediated PUT and stored an
@@ -16395,7 +14520,7 @@ async fn secret_mount_cases() {
         // Control: the same mediated create without an `@` member succeeds.
         let ok = serde_json::json!({"value": "x"}).to_string();
         assert_eq!(put_json_as(&st, &uri, &alice, ok.as_bytes()).await, StatusCode::CREATED);
-}
+    }
     /// R1: a non-JSON (blob) PUT on a mount path is refused.
     async fn secret_mount_put_blob_is_refused() {
         let (st, _backend) = secrets_state();
@@ -16413,7 +14538,7 @@ async fn secret_mount_cases() {
             !body.windows(SENTINEL.len()).any(|w| w == SENTINEL.as_bytes()),
             "a refused blob PUT must never echo the body back"
         );
-}
+    }
     /// R1 (load-bearing): a non-value PUT on a mount path remains an ORDINARY
     /// object write of non-reserved members — the grant flow's `$policy` PUT (a
     /// SEPARATE request from the value-bearing create) keeps working unchanged.
@@ -16428,7 +14553,9 @@ async fn secret_mount_cases() {
         // alice grants bob read (a manage act on the reference's OWN write policy —
         // the ordinary $policy channel, untouched by the mediation since this PUT
         // carries no `value`).
-        let grant = serde_json::json!({"$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]}}).to_string();
+        let grant =
+            serde_json::json!({"$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]}})
+                .to_string();
         assert_eq!(
             put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, grant.as_bytes()).await,
             StatusCode::NO_CONTENT
@@ -16436,7 +14563,7 @@ async fn secret_mount_cases() {
         let (status, body) = get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await;
         assert_eq!(status, StatusCode::OK, "bob can now read the metadata: {body}");
         assert!(!body.contains("value"), "still metadata only: {body}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secret_mount_put_dollar_member_alongside_value_is_refused,
         secret_mount_put_at_member_is_refused_with_or_without_value,
@@ -16473,7 +14600,8 @@ async fn secrets_editor_state() -> (Arc<AppState>, Arc<TestSecretsBackend>, Stri
     }
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    let anchor = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+    let anchor =
+        br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::CREATED);
     (st, backend, alice, bob)
 }
@@ -16486,12 +14614,7 @@ async fn r4_absent_slot_status(st: &Arc<AppState>, who: &str, body: &[u8]) -> St
 
 /// The editor sees nothing of the slot: 404 on read, and a `value` write answered as at an absent slot
 /// (and the refused write never reaches the backend), absent from the listing.
-async fn assert_slot_owner_only_for_editor(
-    st: &Arc<AppState>,
-    backend: &TestSecretsBackend,
-    bob: &str,
-    what: &str,
-) {
+async fn assert_slot_owner_only_for_editor(st: &Arc<AppState>, backend: &TestSecretsBackend, bob: &str, what: &str) {
     let uri = format!("/v1/{MOUNT_PATH}");
     let (rs, rb) = get_as(st, &uri, bob).await;
     assert_eq!(rs, StatusCode::NOT_FOUND, "{what}: an ungranted editor must not read the slot: {rb}");
@@ -16543,10 +14666,14 @@ async fn secret_slot_cases() {
         assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "vacuity: bob cannot read the slot");
         let v0 = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
         assert_eq!(put_json_as(&st, &uri, &bob, br#"{"note":"n"}"#).await, StatusCode::NO_CONTENT, "member write");
-        assert_eq!(store.get_attrs(MOUNT_PATH).unwrap().get("note"), Some(&serde_json::json!("n")), "the member landed");
+        assert_eq!(
+            store.get_attrs(MOUNT_PATH).unwrap().get("note"),
+            Some(&serde_json::json!("n")),
+            "the member landed"
+        );
         assert_eq!(put_json_as(&st, &uri, &bob, br#"{"value":"sk_two"}"#).await, StatusCode::NO_CONTENT, "rotation");
         assert_ne!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), v0, "the rotation reached the backend");
-}
+    }
     /// `PUT {}` alone: the slot is owner-only BEFORE any value exists.
     async fn secret_slot_valueless_put_is_born_owner_only() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
@@ -16554,7 +14681,7 @@ async fn secret_slot_cases() {
         assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::CREATED);
         assert_slot_owner_only_for_editor(&st, &backend, &bob, "value-less create").await;
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the owner still reads her own slot");
-}
+    }
     /// `PUT {}` then `PUT {value}`: still owner-only after the value lands.
     async fn secret_slot_valueless_put_then_value_stays_owner_only() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
@@ -16565,7 +14692,7 @@ async fn secret_slot_cases() {
         let (s, b) = get_as(&st, &uri, &alice).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert!(b.contains("\"version\":\"1\""), "the owner's fill is the first version: {b}");
-}
+    }
     /// The credential-substitution case, stated directly: an editor's `PUT {value}`
     /// on an owner's EMPTY slot is refused, and the owner's later value stands.
     async fn secret_slot_editor_cannot_substitute_value_into_owners_empty_slot() {
@@ -16586,7 +14713,7 @@ async fn secret_slot_cases() {
         assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_owner"}"#).await, StatusCode::NO_CONTENT);
         let (_, b) = get_as(&st, &uri, &alice).await;
         assert!(b.contains("\"version\":\"1\""), "only the owner's write ever reached the backend: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secret_slot_write_only_grantee_of_an_ungoverned_slot_rotates_and_writes_members,
         secret_slot_valueless_put_is_born_owner_only,
@@ -16603,7 +14730,7 @@ async fn secret_slot_create_with_other_members_cases() {
         let uri = format!("/v1/{MOUNT_PATH}");
         assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"prod key"}"#).await, StatusCode::CREATED);
         assert_slot_owner_only_for_editor(&st, &backend, &bob, "create with notes").await;
-}
+    }
     /// One-shot `PUT {value}`: unchanged, owner-only (regression guard: owner-only
     /// by design).
     async fn secret_slot_one_shot_value_put_stays_owner_only() {
@@ -16611,7 +14738,7 @@ async fn secret_slot_create_with_other_members_cases() {
         let uri = format!("/v1/{MOUNT_PATH}");
         assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::CREATED);
         assert_slot_owner_only_for_editor(&st, &backend, &bob, "one-shot create").await;
-}
+    }
     /// A creating write carrying its OWN owner-only `$policy` stands: the host stores it, and the
     /// reference stays unreadable to an editor the anchor would otherwise admit.
     async fn secret_slot_creating_write_with_explicit_owner_only_policy_stands() {
@@ -16621,7 +14748,7 @@ async fn secret_slot_create_with_other_members_cases() {
         assert_eq!(put_json_as(&st, &uri, &alice, explicit).await, StatusCode::CREATED);
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
         assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-}
+    }
     /// An owner-only `$policy` alongside other members in a creating value-less PUT also stands.
     async fn secret_slot_creating_write_with_explicit_owner_only_policy_and_other_members_stands() {
         let (st, _backend, alice, bob) = secrets_editor_state().await;
@@ -16632,7 +14759,7 @@ async fn secret_slot_create_with_other_members_cases() {
         assert_eq!(s, StatusCode::OK, "{b}");
         assert!(b.contains("shared"), "{b}");
         assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secret_slot_create_with_other_members_is_born_owner_only,
         secret_slot_one_shot_value_put_stays_owner_only,
@@ -16691,9 +14818,10 @@ async fn secret_slot_valueless_create_with_broader_cases() {
         for (label, policy) in BROADER_BIRTH_POLICIES {
             assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
             let with_other = format!(r#"{{"notes":"n","$policy":{policy}}}"#);
-            assert_birth_refused(&st, &backend, &alice, &bob, &uri, &with_other, &format!("{label} + other member")).await;
+            assert_birth_refused(&st, &backend, &alice, &bob, &uri, &with_other, &format!("{label} + other member"))
+                .await;
         }
-}
+    }
     /// The same refusal on a host with no anchor and no inheritance.
     async fn secret_slot_valueless_create_with_broader_policy_is_refused_without_inheritance() {
         let (st, backend) = secrets_state();
@@ -16703,7 +14831,7 @@ async fn secret_slot_valueless_create_with_broader_cases() {
         for (label, policy) in BROADER_BIRTH_POLICIES {
             assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
         }
-}
+    }
     /// With `value`: refused before the value reaches the backend (the `$`-member refusal, kept).
     async fn secret_slot_value_create_with_broader_policy_is_refused() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
@@ -16712,7 +14840,7 @@ async fn secret_slot_valueless_create_with_broader_cases() {
             let body = format!(r#"{{"value":"{SENTINEL}","$policy":{policy}}}"#);
             assert_birth_refused(&st, &backend, &alice, &bob, &uri, &body, label).await;
         }
-}
+    }
     /// `inherit: true` widens no access to the reference itself, so an owner-only policy carrying it stands.
     async fn secret_slot_create_with_an_owner_only_inherit_marked_policy_stands() {
         let (st, _backend, alice, bob) = secrets_editor_state().await;
@@ -16721,7 +14849,7 @@ async fn secret_slot_valueless_create_with_broader_cases() {
         assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
         assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secret_slot_valueless_create_with_broader_policy_is_refused,
         secret_slot_valueless_create_with_broader_policy_is_refused_without_inheritance,
@@ -16752,9 +14880,13 @@ async fn secret_slot_a_non_cases() {
             assert!(text_absent.contains("invalid-input"), "{label}: {text_absent}");
         }
         let owner_only = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
-        assert_eq!(put_json_body(&st, &uri, &bob, owner_only).await.0, StatusCode::NOT_FOUND, "an owner-only write at a stored reference");
+        assert_eq!(
+            put_json_body(&st, &uri, &bob, owner_only).await.0,
+            StatusCode::NOT_FOUND,
+            "an owner-only write at a stored reference"
+        );
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "alice's reference is untouched");
-}
+    }
     /// An omitted `write` or `delete` list takes the owner-only default, so a partial owner-only policy is not broader and stands.
     async fn secret_slot_create_with_a_partial_owner_only_policy_stands() {
         let (st, _backend, alice, bob) = secrets_editor_state().await;
@@ -16762,7 +14894,7 @@ async fn secret_slot_a_non_cases() {
         assert_eq!(put_json_as(&st, &uri, &alice, br#"{"$policy":{"read":["owner"]}}"#).await, StatusCode::CREATED);
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
         assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-}
+    }
     /// A creating write with no policy is still born owner-only (the stamp), and the owner may widen
     /// it afterwards through the ordinary `$policy` write.
     async fn secret_slot_born_owner_only_then_widened_by_the_owner_after_birth() {
@@ -16775,14 +14907,14 @@ async fn secret_slot_a_non_cases() {
             assert_eq!(put_json_as(&st, &uri, &alice, grant.as_bytes()).await, StatusCode::NO_CONTENT, "{label}");
         }
         assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the widened policy took effect");
-}
+    }
     /// The rule is the mount's: the same broader policy on a creating write elsewhere is ordinary.
     async fn a_broader_policy_on_a_creating_write_outside_the_mount_is_unaffected() {
         let (st, _backend, alice, bob) = secrets_editor_state().await;
         let body = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
         assert_eq!(put_json_as(&st, "/v1/ws/w1/pages/p1", &alice, body).await, StatusCode::CREATED);
         assert_eq!(get_as(&st, "/v1/ws/w1/pages/p1", &bob).await.0, StatusCode::OK);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secret_slot_a_non_reader_cannot_tell_a_stored_reference_by_the_birth_refusal,
         secret_slot_create_with_a_partial_owner_only_policy_stands,
@@ -16799,7 +14931,9 @@ async fn secret_slot_probe_state(atomic: bool) -> (Arc<AppState>, Arc<TestSecret
     let (st, b, a, bb, _store) = secret_slot_probe_state_s(atomic).await;
     (st, b, a, bb)
 }
-async fn secret_slot_probe_state_s(atomic: bool) -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String, Arc<MemStore>) {
+async fn secret_slot_probe_state_s(
+    atomic: bool,
+) -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String, Arc<MemStore>) {
     let store = Arc::new(MemStore::new());
     let keep = store.clone();
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
@@ -16838,7 +14972,8 @@ async fn secret_slot_probe_state_s(atomic: bool) -> (Arc<AppState>, Arc<TestSecr
     }
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    let anchor = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+    let anchor =
+        br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::CREATED);
     (st, backend, alice, bob, keep)
 }
@@ -16860,7 +14995,7 @@ async fn secret_slot_patch_cannot_create_cases() {
         let (s, _, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "PATCH created a mount object");
         assert_ne!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the grantee reads what PATCH created");
-}
+    }
     /// A verb names no `$` member on a mount path, in either consistency mode, so a verb cannot give a
     /// reference it creates a policy of its own: the write is refused and nothing is created.
     async fn secret_slot_verb_tier_cannot_create_a_reference_with_a_policy() {
@@ -16870,10 +15005,11 @@ async fn secret_slot_patch_cannot_create_cases() {
             exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
             exec.set_atomic_invocation(atomic);
             exec.set_secrets_backend(TestSecretsBackend::new());
-            let plant: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-                ctx.set_at(MOUNT_PATH, "$policy", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#)?;
-                Ok(b"ok".to_vec())
-            });
+            let plant: crate::wasm_exec::NativeHandler =
+                std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+                    ctx.set_at(MOUNT_PATH, "$policy", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#)?;
+                    Ok(b"ok".to_vec())
+                });
             let mut spec = crate::wasm_exec::NativeVerbSpec::new(
                 crate::wasm_exec::VerbKind::Action,
                 crate::policy::Policy::default_for("alice"),
@@ -16882,14 +15018,27 @@ async fn secret_slot_patch_cannot_create_cases() {
             exec.register_native_verb("ws/{ws}/pages/{id}:plantpolicy", spec, plant);
             let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
             Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
-            let r = st.exec.invoke("ws/w1/pages/p1:plantpolicy", Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new());
+            let r = st.exec.invoke(
+                "ws/w1/pages/p1:plantpolicy",
+                Some(crate::wasm_exec::VerbKind::Action),
+                &subj("alice"),
+                Vec::new(),
+            );
             assert!(r.is_err(), "atomic={atomic}: a verb set a `$policy` on a mount path: {r:?}");
             let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-            assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND, "atomic={atomic}");
-            assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "atomic={atomic}");
+            assert_eq!(
+                get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0,
+                StatusCode::NOT_FOUND,
+                "atomic={atomic}"
+            );
+            assert_eq!(
+                get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0,
+                StatusCode::NOT_FOUND,
+                "atomic={atomic}"
+            );
         }
-}
+    }
     /// A deployed Wasm verb's `set-at` of `$policy` on a mount path is refused and creates nothing.
     async fn secret_slot_wasm_verb_set_at_policy_on_the_mount_is_refused() {
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
@@ -16900,16 +15049,21 @@ async fn secret_slot_patch_cannot_create_cases() {
         let (_, b) = post_as(&st, "/v1/tool:probe", &alice, cmd.as_bytes()).await;
         assert!(b.contains("forbidden") || b.contains("reserved"), "{b}");
         assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
-}
+    }
     /// PROBE A (conditional mode): a bound `object.set` from a verb bound on the mount
     /// creates the slot. Desired: born owner-only (bob 404).
     async fn secret_slot_probe_a_bound_object_set_create_is_born_owner_only() {
         let (st, _b, _alice, bob) = secret_slot_probe_state(false).await;
-        let r = st.exec.invoke("ws/w1/secrets/stripe-key:touch", Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new());
+        let r = st.exec.invoke(
+            "ws/w1/secrets/stripe-key:touch",
+            Some(crate::wasm_exec::VerbKind::Action),
+            &subj("alice"),
+            Vec::new(),
+        );
         assert!(r.is_err(), "a bound set creating a mount object must error at the call: {r:?}");
         let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "bound object.set create must be born owner-only: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secret_slot_patch_cannot_create_a_reference_with_a_broader_policy,
         secret_slot_verb_tier_cannot_create_a_reference_with_a_policy,
@@ -16926,7 +15080,14 @@ async fn secret_slot_probe_cases() {
     async fn secret_slot_probe_a2_ownerless_slot_claimed_by_editor_then_filled() {
         let (st, backend, alice, bob) = secret_slot_probe_state(false).await;
         // The bound set can no longer leave an ownerless slot behind (F1)...
-        st.exec.invoke("ws/w1/secrets/stripe-key:touch", Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new()).unwrap_err();
+        st.exec
+            .invoke(
+                "ws/w1/secrets/stripe-key:touch",
+                Some(crate::wasm_exec::VerbKind::Action),
+                &subj("alice"),
+                Vec::new(),
+            )
+            .unwrap_err();
         let uri = format!("/v1/{MOUNT_PATH}");
         // ...so an editor's claim is a governed CREATE and is refused (F2).
         assert_eq!(put_json_as(&st, &uri, &bob, br#"{"notes":"mine"}"#).await, StatusCode::FORBIDDEN);
@@ -16941,12 +15102,13 @@ async fn secret_slot_probe_cases() {
         );
         assert_ne!(sub, StatusCode::NO_CONTENT, "an editor must never be able to substitute the owner's value");
         assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
-}
+    }
     /// PROBE B (atomic-invocation mode): bob's verb plants the slot via a buffered
     /// foreign set-at; alice then fills it.
     async fn secret_slot_probe_b_atomic_foreign_set_at_plant() {
         let (st, _backend, alice, bob) = secret_slot_probe_state(true).await;
-        let r = st.exec.invoke("ws/w1/pages/p1:plant", Some(crate::wasm_exec::VerbKind::Action), &subj("bob"), Vec::new());
+        let r =
+            st.exec.invoke("ws/w1/pages/p1:plant", Some(crate::wasm_exec::VerbKind::Action), &subj("bob"), Vec::new());
         assert!(r.is_err(), "a buffered foreign set-at creating a mount object must error at the call: {r:?}");
         let uri = format!("/v1/{MOUNT_PATH}");
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "nothing was planted");
@@ -16960,13 +15122,14 @@ async fn secret_slot_probe_cases() {
             "an editor's substitution is answered as the same write on an absent slot"
         );
         assert_ne!(sub, StatusCode::NO_CONTENT, "an editor must never be able to substitute the owner's value");
-}
+    }
     /// PROBE B-control (conditional mode): the same plant via a SYNCHRONOUS set-at is refused.
     async fn secret_slot_probe_b_control_conditional_foreign_set_at_plant_refused() {
         let (st, _backend, _alice, _bob) = secret_slot_probe_state(false).await;
-        let r = st.exec.invoke("ws/w1/pages/p1:plant", Some(crate::wasm_exec::VerbKind::Action), &subj("bob"), Vec::new());
+        let r =
+            st.exec.invoke("ws/w1/pages/p1:plant", Some(crate::wasm_exec::VerbKind::Action), &subj("bob"), Vec::new());
         assert!(r.is_err(), "sync set-at plant by an editor must be refused");
-}
+    }
     /// PROBE C: an editor's VALUE-LESS create under a governed anchor is refused (the
     /// implementer's claim) and leaves nothing behind.
     async fn secret_slot_probe_c_editor_valueless_create_refused() {
@@ -16977,7 +15140,7 @@ async fn secret_slot_probe_cases() {
         assert_eq!(put_json_as(&st, &uri, &bob, br#"{"value":"x"}"#).await, StatusCode::FORBIDDEN);
         let (s, b) = get_as(&st, &uri, &bob).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secret_slot_probe_a2_ownerless_slot_claimed_by_editor_then_filled,
         secret_slot_probe_b_atomic_foreign_set_at_plant,
@@ -17015,7 +15178,8 @@ async fn rv2_state(atomic: bool) -> (Arc<AppState>, Arc<TestSecretsBackend>, Str
     }
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    let anchor = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+    let anchor =
+        br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::CREATED);
     (st, backend, alice, bob, keep)
 }
@@ -17034,15 +15198,20 @@ async fn secret_slot_probe_d_editor_first_cases() {
         let w = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob"}"#).await;
         assert_eq!(w, StatusCode::FORBIDDEN, "editor's value write onto a legacy slot must be refused");
         assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
-}
+    }
     /// RV2-P1 (atomic): the ANCHOR OWNER's verb writes an unrelated page and a mount slot.
     /// The mount create is refused AT THE CALL (the invoke errors), never silently
     /// discarding the unrelated write at commit while reporting success.
     async fn secret_slot_rv2_p1_atomic_owner_plant_errors_at_the_call() {
         let (st, _b, _alice, _bob, _s) = rv2_state(true).await;
-        let r = st.exec.invoke("ws/w1/pages/p1:plant2", Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new());
+        let r = st.exec.invoke(
+            "ws/w1/pages/p1:plant2",
+            Some(crate::wasm_exec::VerbKind::Action),
+            &subj("alice"),
+            Vec::new(),
+        );
         assert!(r.is_err(), "a mount create in a verb must error, not report success: {r:?}");
-}
+    }
     /// RV2-P3: a legacy slot OWNED BY THE EDITOR (bob) under alice's governed anchor.
     async fn secret_slot_rv2_p3_editor_owned_legacy_slot() {
         let (st, backend, alice, bob, store) = rv2_state(false).await;
@@ -17051,12 +15220,16 @@ async fn secret_slot_probe_d_editor_first_cases() {
         store.put_attrs(MOUNT_PATH, &attrs).unwrap();
         let uri = format!("/v1/{MOUNT_PATH}");
         let bob_fill = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob"}"#).await;
-        assert_eq!(bob_fill, StatusCode::FORBIDDEN, "slot owner but not anchor owner: the manage gate must refuse the restamp");
+        assert_eq!(
+            bob_fill,
+            StatusCode::FORBIDDEN,
+            "slot owner but not anchor owner: the manage gate must refuse the restamp"
+        );
         assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend untouched");
         // The anchor owner is not locked out of (or unable to remove) the slot.
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
         assert_eq!(delete_as(&st, &uri, &alice).await, StatusCode::NO_CONTENT);
-}
+    }
     /// an OWNERLESS non-empty legacy slot (what an earlier bound set left).
     async fn secret_slot_rv2_p4_ownerless_nonempty_legacy_slot() {
         let (st, backend, alice, bob, store) = rv2_state(false).await;
@@ -17076,7 +15249,7 @@ async fn secret_slot_probe_d_editor_first_cases() {
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
         assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("$owner"), "still ownerless");
         assert_eq!(delete_as(&st, &uri, &alice).await, StatusCode::NO_CONTENT);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secret_slot_probe_d_editor_first_value_write_onto_legacy_slot_refused,
         secret_slot_rv2_p1_atomic_owner_plant_errors_at_the_call,
@@ -17100,7 +15273,7 @@ async fn secret_slot_rv2_p6_cases() {
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "alice keeps read of the slot");
         assert_eq!(alice_fill, StatusCode::FORBIDDEN, "the planter must never end up owning the anchor owner's value");
         assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend untouched");
-}
+    }
     /// R5: DELETE purges the backend then removes the reference.
     async fn secret_mount_delete_over_http() {
         let (st, backend) = secrets_state();
@@ -17111,7 +15284,7 @@ async fn secret_slot_rv2_p6_cases() {
         assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT);
         assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
         assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
-}
+    }
     /// R5: the backend unreachable at runtime → `503`, and the response body never
     /// carries the value that failed to persist.
     async fn secret_mount_put_backend_failure_is_503() {
@@ -17132,8 +15305,12 @@ async fn secret_slot_rv2_p6_cases() {
             !resp_body.windows(SENTINEL.len()).any(|w| w == SENTINEL.as_bytes()),
             "a 503 must never echo the value that failed to persist"
         );
-        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND, "no partial write");
-}
+        assert_eq!(
+            get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0,
+            StatusCode::NOT_FOUND,
+            "no partial write"
+        );
+    }
     /// R1: an uploaded verb granted the `object` capability can never write
     /// `value`/`version` on a mount path — the shared write core's refusal
     /// (`wasm_exec::data`'s tests exercise the same core directly; this pins it
@@ -17149,18 +15326,12 @@ async fn secret_slot_rv2_p6_cases() {
 
         let cmd = format!("setat {MOUNT_PATH} value {SENTINEL}");
         let (_, b1) = post_as(&st, "/v1/tool:probe", &alice, cmd.as_bytes()).await;
-        assert!(
-            b1.contains("forbidden"),
-            "'value' set-at on a mount path must be rejected: {b1}"
-        );
+        assert!(b1.contains("forbidden"), "'value' set-at on a mount path must be rejected: {b1}");
         assert!(!b1.contains(SENTINEL), "{b1}");
 
         let cmd2 = format!("setat {MOUNT_PATH} version 99");
         let (_, b2) = post_as(&st, "/v1/tool:probe", &alice, cmd2.as_bytes()).await;
-        assert!(
-            b2.contains("forbidden"),
-            "'version' set-at on a mount path must be rejected: {b2}"
-        );
+        assert!(b2.contains("forbidden"), "'version' set-at on a mount path must be rejected: {b2}");
 
         // Neither refused write created the reference.
         assert_eq!(
@@ -17168,7 +15339,7 @@ async fn secret_slot_rv2_p6_cases() {
             StatusCode::NOT_FOUND,
             "nothing was created"
         );
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secret_slot_rv2_p6_anchor_owner_fill_of_editor_owned_legacy_slot_refused,
         secret_mount_delete_over_http,
@@ -17183,11 +15354,7 @@ async fn secret_slot_rv2_p6_cases() {
 
 /// Mint a sub-token via the real endpoint; asserts 200 and returns the parsed
 /// response body.
-async fn mint_sub_token_as(
-    state: &Arc<AppState>,
-    token: &str,
-    body: &serde_json::Value,
-) -> serde_json::Value {
+async fn mint_sub_token_as(state: &Arc<AppState>, token: &str, body: &serde_json::Value) -> serde_json::Value {
     let (s, b) = post_as(state, "/v1/tokens/sub", token, body.to_string().as_bytes()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     serde_json::from_str(&b).unwrap()
@@ -17239,7 +15406,7 @@ async fn hs256_without_exp_cases() {
         let sub = minted["token"].as_str().expect("token");
         let (s, b) = get_as(&st, "/v1/ws/1", sub).await;
         assert_eq!(s, StatusCode::OK, "{b}");
-}
+    }
     /// With the cap off `exp` is still required: only the lifetime check goes away.
     async fn hs256_cap_off_still_requires_exp() {
         let st = with_jwt_max_ttl(auth_state(), None);
@@ -17248,7 +15415,7 @@ async fn hs256_without_exp_cases() {
         assert_ne!(s, StatusCode::UNAUTHORIZED, "control: a far exp passes authentication: {b}");
         let (s, b) = get_as(&st, "/v1/ws/none", &mint(r#"{"sub":"alice"}"#)).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
-}
+    }
     /// L10 fix: the feature is advertised only when an HS256 issuer is
     /// configured — the mint endpoint 503s unconditionally without one, so
     /// advertising it on an anonymous-only deployment claimed a capability the
@@ -17269,7 +15436,7 @@ async fn hs256_without_exp_cases() {
         assert!(!disc2.contains("path-scoped-tokens"), "{disc2}");
         let v2: serde_json::Value = serde_json::from_str(&disc2).unwrap();
         assert!(v2["service"]["subTokenTtl"].is_null(), "{disc2}");
-}
+    }
     /// D2: anonymous mint is refused 401, unconditionally — even on an
     /// otherwise-open (anonymous-only) deployment, since minting is authenticated
     /// only regardless of what the anonymous principal could itself read.
@@ -17277,7 +15444,7 @@ async fn hs256_without_exp_cases() {
         let st = auth_state();
         let (s, b) = post(&st, "/v1/tokens/sub", br#"{"prefix":"ws/1"}"#).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         hs256_without_exp_or_over_the_cap_is_401_and_a_within_cap_token_works,
         hs256_cap_off_still_requires_exp,
@@ -17304,7 +15471,7 @@ async fn sub_token_mint_cases() {
         // Alice, the owner, CAN read it — minting succeeds.
         let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"ws/1"}"#).await;
         assert_eq!(s, StatusCode::OK, "{b}");
-}
+    }
     /// A prefix that doesn't exist at all as an object is indistinguishable from
     /// "exists but unreadable" (the same `Executor::object_get` gate `GET
     /// /v1/<path>` itself uses) — fail closed, mint refused.
@@ -17313,7 +15480,7 @@ async fn sub_token_mint_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"never/created"}"#).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-}
+    }
     async fn sub_token_mint_requires_a_nonempty_prefix() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -17323,24 +15490,18 @@ async fn sub_token_mint_cases() {
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
         let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, b"not json").await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
-}
+    }
     /// D2: `ttl_seconds` — default 300s when absent, an in-range request honored,
     /// an over-ceiling request CLAMPED to 900s (never refused).
     async fn sub_token_mint_ttl_default_and_clamped() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"x"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"x"}"#).await, StatusCode::CREATED);
         let now = crate::store::now_unix();
 
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
         let exp = v["expires_at"].as_u64().unwrap();
-        assert!(
-            exp >= now + 295 && exp <= now + 305,
-            "default TTL ~300s, got {v}"
-        );
+        assert!(exp >= now + 295 && exp <= now + 305, "default TTL ~300s, got {v}");
 
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1", "ttl_seconds": 200})).await;
         let exp = v["expires_at"].as_u64().unwrap();
@@ -17348,15 +15509,12 @@ async fn sub_token_mint_cases() {
 
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1", "ttl_seconds": 5000})).await;
         let exp = v["expires_at"].as_u64().unwrap();
-        assert!(
-            exp >= now + 895 && exp <= now + 905,
-            "over-ceiling 5000s CLAMPED to 900s, never refused; got {v}"
-        );
+        assert!(exp >= now + 895 && exp <= now + 905, "over-ceiling 5000s CLAMPED to 900s, never refused; got {v}");
 
         assert_eq!(v["prefix"], "ws/1");
         assert_eq!(v["read_only"], true);
         assert!(v["token"].is_string());
-}
+    }
     crate::tests::test_support::run_async_cases!(
         sub_token_mint_refuses_a_prefix_the_caller_cannot_read,
         sub_token_mint_refuses_a_nonexistent_prefix,
@@ -17374,10 +15532,7 @@ async fn sub_token_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"x"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"x"}"#).await, StatusCode::CREATED);
         let mut last_status = StatusCode::OK;
         for _ in 0..40 {
             let req = Request::builder()
@@ -17401,7 +15556,7 @@ async fn sub_token_cases() {
         // what's being exercised here).
         let (s, b) = post_as(&st, "/v1/tokens/sub", &bob, br#"{"prefix":"ws/1"}"#).await;
         assert_eq!(s, StatusCode::OK, "bob has his own independent rate-limit budget: {b}");
-}
+    }
     /// D3/D4: an in-scope GET reads exactly as the minter's own read would (here,
     /// the default public-read object); an out-of-scope GET is refused
     /// structurally, independent of the target's own `$policy` (a SIBLING object,
@@ -17409,18 +15564,9 @@ async fn sub_token_cases() {
     async fn sub_token_read_in_scope_ok_out_of_scope_denied() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1/pages/2", &alice, br#"{"title":"p2"}"#).await,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/ws/1/pages/2", &alice, br#"{"title":"p2"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await, StatusCode::CREATED);
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
         let sub = v["token"].as_str().unwrap();
 
@@ -17430,7 +15576,7 @@ async fn sub_token_cases() {
         assert_eq!(s, StatusCode::OK, "a descendant of the prefix is in scope: {b}");
         let (s, b) = get_as(&st, "/v1/ws/2", sub).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "a sibling outside the prefix is denied: {b}");
-}
+    }
     /// D3: `$policy`-gated content resolves under the MINTER's `owner`/`sub:`
     /// authority (an in-scope read of an owner-only object the minter owns still
     /// succeeds), but NOT under a role/group/scope grant the minter also holds —
@@ -17444,13 +15590,7 @@ async fn sub_token_cases() {
             StatusCode::CREATED
         );
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/ws/2",
-                &alice,
-                br#"{"secret":"yes","$policy":{"read":["role:editor"]}}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/ws/2", &alice, br#"{"secret":"yes","$policy":{"read":["role:editor"]}}"#).await,
             StatusCode::CREATED
         );
         let v1 = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
@@ -17467,29 +15607,23 @@ async fn sub_token_cases() {
             StatusCode::NOT_FOUND,
             "role:editor does NOT resolve for a sub-token, though alice (the minter) holds it: {b}"
         );
-}
+    }
     /// D4.2: ANY non-read action is refused for a sub-token, unconditionally —
     /// even where the MINTER (the underlying full principal) could perform it.
     async fn sub_token_denies_write_and_delete_even_where_minter_could() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
         let sub = v["token"].as_str().unwrap();
 
         // Alice (the minter) COULD write/delete ws/1 — the sub-token may not.
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", sub, br#"{"name":"changed"}"#).await,
-            StatusCode::FORBIDDEN
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", sub, br#"{"name":"changed"}"#).await, StatusCode::FORBIDDEN);
         assert_eq!(delete_as(&st, "/v1/ws/1", sub).await, StatusCode::FORBIDDEN);
         // The object is intact — the refused sub-token delete truly did nothing.
         let (s, _) = get_as(&st, "/v1/ws/1", &alice).await;
         assert_eq!(s, StatusCode::OK, "object still exists after the refused sub-token delete");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         sub_token_mint_rate_limited_per_principal,
         sub_token_read_in_scope_ok_out_of_scope_denied,
@@ -17506,32 +15640,26 @@ async fn sub_token_cannot_mint_a_further_cases() {
     async fn sub_token_cannot_mint_a_further_sub_token() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
         let sub = v["token"].as_str().unwrap();
         let (s, b) = post_as(&st, "/v1/tokens/sub", sub, br#"{"prefix":"ws/1"}"#).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-}
+    }
     /// D4: expiry is enforced exactly like an ordinary bearer's (reuses
     /// `verify_hs256` unchanged) — a sub-token past its `exp` is refused, not
     /// silently treated as in-scope.
     async fn sub_token_past_expiry_is_refused() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
         // Hand-mint an already-expired sub-token with the SAME test secret (mirrors
         // `mint()`'s raw-HS256 idiom; the real endpoint always mints unexpired, so an
         // expiry test must build the token directly).
         let expired = mint(r#"{"sub":"alice","aud":"restact-subtoken","prefix":"ws/1","exp":100}"#);
         let (s, b) = get_as(&st, "/v1/ws/1", &expired).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
-}
+    }
     /// D3: alg-confusion / wrong-secret protections apply identically to a
     /// sub-token-shaped payload — inherited unchanged from `verify_hs256`
     /// (`auth.rs`'s own unit tests pin the mechanism directly; this pins it
@@ -17541,13 +15669,11 @@ async fn sub_token_cannot_mint_a_further_cases() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
         let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
-        let p = URL_SAFE_NO_PAD.encode(
-            r#"{"sub":"alice","aud":"restact-subtoken","prefix":"ws/1","exp":9999999999}"#,
-        );
+        let p = URL_SAFE_NO_PAD.encode(r#"{"sub":"alice","aud":"restact-subtoken","prefix":"ws/1","exp":9999999999}"#);
         let forged = format!("{h}.{p}.");
         let (s, b) = get_as(&st, "/v1/ws/1", &forged).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
-}
+    }
     // ADR-0092 v1 amendment: a sub-token's ENTIRE authority is a direct GET/HEAD read of the
     // stored representation of an in-scope object; everything else is refused structurally (see the addendum in
     // spec/decisions/0092-path-scoped-sub-tokens.md and `sub_tokens`'s module doc).
@@ -17564,10 +15690,7 @@ async fn sub_token_cannot_mint_a_further_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
         deploy_demo_as(&st, "verb=ws/1:echo&kind=function", &alice, &demo).await;
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
         let sub = v["token"].as_str().unwrap();
@@ -17581,7 +15704,7 @@ async fn sub_token_cannot_mint_a_further_cases() {
         // of the route) is squarely in scope and the method is GET.
         let (s, b) = get_as(&st, "/v1/ws/1:echo?input=echo%20hi", sub).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "verb invocation must be refused for a sub-token: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         sub_token_cannot_mint_a_further_sub_token,
         sub_token_past_expiry_is_refused,
@@ -17601,10 +15724,7 @@ async fn sub_token_cannot_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
         deploy_demo_as(&st, "verb=ws/1:echo&kind=function", &alice, &demo).await;
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
         let sub = v["token"].as_str().unwrap();
@@ -17617,16 +15737,13 @@ async fn sub_token_cannot_cases() {
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
         let (s, b) = get_as(&st, "/v1/ws/1:echo/code", sub).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-}
+    }
     /// L13: `?meta=policy` (the manage-gated `$policy` read-back channel) is
     /// refused for a sub-token even for a fully in-scope GET.
     async fn sub_token_cannot_read_meta_policy_facet() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
         let sub = v["token"].as_str().unwrap();
 
@@ -17635,17 +15752,14 @@ async fn sub_token_cannot_cases() {
 
         let (s, b) = get_as(&st, "/v1/ws/1?meta=policy", sub).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-}
+    }
     /// SSE subscribe (`Accept: text/event-stream`) is refused for a
     /// sub-token, even fully in-scope — a standing connection can outlive the
     /// token's own TTL bound, which is not "reading the stored representation".
     async fn sub_token_cannot_open_an_sse_stream() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
         let sub = v["token"].as_str().unwrap().to_string();
 
@@ -17658,7 +15772,7 @@ async fn sub_token_cannot_cases() {
             .unwrap();
         let (s, _, b) = send(&st, req).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&b));
-}
+    }
     /// A custom embedder-registered route (`HostBuilder::register_route`,
     /// e.g. a downstream `/chat` proxy) has NO authority for a sub-token —
     /// refused BEFORE the embedder's own handler runs, regardless of what that
@@ -17667,19 +15781,14 @@ async fn sub_token_cannot_cases() {
     async fn sub_token_cannot_reach_a_custom_embedder_route() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
         let sub = v["token"].as_str().unwrap().to_string();
 
         let mut builder = crate::HostBuilder::new().register_route(
             "GET",
             "/probe/custom",
-            std::sync::Arc::new(|_rc: crate::RouteContext| {
-                Ok(crate::RouteResponse::json(b"{\"ok\":true}".to_vec()))
-            }),
+            std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{\"ok\":true}".to_vec()))),
         );
         let routes = builder.take_routes();
         let app = crate::build_router(st.clone(), routes);
@@ -17703,7 +15812,7 @@ async fn sub_token_cannot_cases() {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         sub_token_cannot_read_verb_history_or_code,
         sub_token_cannot_read_meta_policy_facet,
@@ -17730,10 +15839,7 @@ fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> 
     let store = Arc::new(MemStore::new());
     let connector: crate::store::Attrs = [
         ("$owner", "alice"),
-        (
-            "$policy",
-            r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#,
-        ),
+        ("$policy", r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#),
         (
             "destination",
             // `localhost` resolves from /etc/hosts (no network in any test) and,
@@ -17744,9 +15850,9 @@ fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> 
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
-    crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector)
-        .expect("seed connector");
+    .map(|(k, v)| (k, serde_json::Value::from(v)))
+    .collect();
+    crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector).expect("seed connector");
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     if configured {
         // The creating-write rule (ADR-0094 amendment item 6) lives in the
@@ -17784,14 +15890,11 @@ fn egress_probe_app(st: Arc<AppState>) -> axum::Router {
         "POST",
         "/probe/egress",
         std::sync::Arc::new(|rc: crate::RouteContext| {
-            let req = crate::MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things")
-                .with_body(rc.body.clone());
+            let req =
+                crate::MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things").with_body(rc.body.clone());
             match rc.mediated_call(req) {
                 // D8: the feature does not exist on this host.
-                None => Ok(crate::RouteResponse::status(
-                    404,
-                    "not-found",
-                )),
+                None => Ok(crate::RouteResponse::status(404, "not-found")),
                 Some(Err(e)) => Ok(crate::RouteResponse::status(e.status(), e.code)),
                 Some(Ok(_)) => Ok(crate::RouteResponse::status(200, "sent")),
             }
@@ -17806,10 +15909,7 @@ async fn egress_probe(app: axum::Router, bearer: Option<&str>, body: &[u8]) -> (
     if let Some(b) = bearer {
         req = req.header(header::AUTHORIZATION, format!("Bearer {b}"));
     }
-    let resp = app
-        .oneshot(req.body(Body::from(body.to_vec())).unwrap())
-        .await
-        .unwrap();
+    let resp = app.oneshot(req.body(Body::from(body.to_vec())).unwrap()).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
     (status, String::from_utf8_lossy(&bytes).to_string())
@@ -17826,7 +15926,7 @@ async fn mediated_call_cases() {
         let (s, body) = egress_probe(app, Some(&alice), b"").await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(body, "not-found");
-}
+    }
     /// D2.1 / A1: the principal is the request's own, resolved INSIDE the surface
     /// from these headers. With no credential that is the anonymous principal, and a
     /// credentialed outbound call on behalf of nobody is unattributable.
@@ -17835,7 +15935,7 @@ async fn mediated_call_cases() {
         let (s, body) = egress_probe(app, None, b"").await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body, "egress-denied");
-}
+    }
     /// A1 again, from the other side: an invalid bearer authenticates as nobody, and
     /// must not spend a credential either — never a silent downgrade to a call.
     async fn mediated_call_refuses_an_unverifiable_bearer() {
@@ -17843,7 +15943,7 @@ async fn mediated_call_cases() {
         let (s, body) = egress_probe(app, Some("not.a.token"), b"").await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{body}");
         assert!(!body.contains("egress-denied"), "the handler must not run: {body}");
-}
+    }
     /// The whole chain over the real route surface, as the connector's owner: the
     /// identity chain resolves alice from the request's own headers, the connector
     /// reads, its governance passes, its record validates — and the call stops at
@@ -17857,7 +15957,7 @@ async fn mediated_call_cases() {
         // an instant loopback connection refusal (nothing listens on port 9).
         assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
         assert_eq!(body, "egress-upstream-error");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         mediated_call_is_none_when_egress_is_unconfigured,
         mediated_call_refuses_an_anonymous_caller,
@@ -17876,7 +15976,7 @@ async fn mediated_call_by_a_cases() {
         let (s, body) = egress_probe(app, Some(&bob), b"").await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body, "egress-denied");
-}
+    }
     /// A2 over the real surface: the literal `${secret:` in the caller's body is
     /// refused by name — never passed through, never silently ignored.
     async fn mediated_call_refuses_a_placeholder_in_the_caller_body_over_http() {
@@ -17885,7 +15985,7 @@ async fn mediated_call_by_a_cases() {
         let (s, body) = egress_probe(app, Some(&alice), br#"{"k":"${secret:ws/1/secrets/key}"}"#).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body, "placeholder-in-caller-data");
-}
+    }
     /// D2.1: a path-scoped sub-token never reaches the surface at all — the custom
     /// route wrapper refuses it centrally BEFORE the embedder's handler runs (the
     /// ADR-0092 v1 amendment), and `mediated_call` refuses it again on its own
@@ -17893,20 +15993,14 @@ async fn mediated_call_by_a_cases() {
     async fn a_sub_token_never_reaches_the_mediated_call() {
         let st = egress_state(true);
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await, StatusCode::CREATED);
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/2"})).await;
         let sub = v["token"].as_str().unwrap().to_string();
         let app = egress_probe_app(st);
         let (s, body) = egress_probe(app, Some(&sub), b"").await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
-        assert!(
-            body.contains("sub-token"),
-            "the central wrapper refusal, not the handler's: {body}"
-        );
-}
+        assert!(body.contains("sub-token"), "the central wrapper refusal, not the handler's: {body}");
+    }
     /// **A1 by execution, not by reading.** `RouteContext` is
     /// handed to the handler BY VALUE and `headers` is `pub`, so a handler can append
     /// or replace anything on it. On a trusted-forwarded-identity deployment,
@@ -17918,10 +16012,7 @@ async fn mediated_call_by_a_cases() {
     async fn a_handler_cannot_forge_the_principal_by_appending_a_trusted_header() {
         let st = egress_state_with(
             true,
-            crate::auth::TrustedHeaders {
-                subject_header: Some("x-forwarded-user".into()),
-                ..Default::default()
-            },
+            crate::auth::TrustedHeaders { subject_header: Some("x-forwarded-user".into()), ..Default::default() },
         );
         let mut builder = crate::HostBuilder::new().register_route(
             "POST",
@@ -17929,8 +16020,7 @@ async fn mediated_call_by_a_cases() {
             std::sync::Arc::new(|rc: crate::RouteContext| {
                 // The handler mutates its own context, exactly as it may.
                 let mut rc = rc;
-                rc.headers
-                    .push(("x-forwarded-user".to_string(), "alice".to_string()));
+                rc.headers.push(("x-forwarded-user".to_string(), "alice".to_string()));
                 let req = crate::MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
                 match rc.mediated_call(req) {
                     None => Ok(crate::RouteResponse::status(404, "none")),
@@ -17943,13 +16033,9 @@ async fn mediated_call_by_a_cases() {
         let app = crate::build_router(st, routes);
         // Inbound: no credential at all.
         let (s, body) = egress_probe(app, None, b"").await;
-        assert_eq!(
-            s,
-            StatusCode::FORBIDDEN,
-            "an anonymous inbound request must stay anonymous: {body}"
-        );
+        assert_eq!(s, StatusCode::FORBIDDEN, "an anonymous inbound request must stay anonymous: {body}");
         assert_eq!(body, "egress-denied");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         mediated_call_by_a_non_reader_is_denied_over_http,
         mediated_call_refuses_a_placeholder_in_the_caller_body_over_http,
@@ -17973,8 +16059,7 @@ async fn a_handler_cannot_forge_cases() {
             std::sync::Arc::new(move |rc: crate::RouteContext| {
                 let mut rc = rc;
                 rc.headers.retain(|(k, _)| k != "authorization");
-                rc.headers
-                    .push(("authorization".to_string(), format!("Bearer {alice}")));
+                rc.headers.push(("authorization".to_string(), format!("Bearer {alice}")));
                 let req = crate::MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
                 match rc.mediated_call(req) {
                     None => Ok(crate::RouteResponse::status(404, "none")),
@@ -17992,7 +16077,7 @@ async fn a_handler_cannot_forge_cases() {
             "the call must run as the INBOUND principal (bob), not the swapped-in one: {body}"
         );
         assert_eq!(body, "egress-denied");
-}
+    }
     /// OQ5's creating-write rule at the real data plane
     /// (ADR-0094 amendment item 6). An object CREATED under the declared connector
     /// prefix must be born governed: its creating write carries its own `$policy`
@@ -18004,13 +16089,7 @@ async fn a_handler_cannot_forge_cases() {
         let st = egress_state(true);
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         // No `$policy` at all.
-        let (s, body) = put_json_body(
-            &st,
-            "/v1/ws/1/connectors/new",
-            &alice,
-            br#"{"destination":"{}"}"#,
-        )
-        .await;
+        let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &alice, br#"{"destination":"{}"}"#).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert!(body.contains("connector-birth-ungoverned"), "{body}");
         assert!(body.contains("rule born-governed"), "{body}");
@@ -18034,10 +16113,7 @@ async fn a_handler_cannot_forge_cases() {
             .unwrap();
         assert_eq!(send(&st, req).await.0, StatusCode::UNPROCESSABLE_ENTITY);
         // Nothing was created by any of the three refusals.
-        assert_eq!(
-            get_as(&st, "/v1/ws/1/connectors/new", &alice).await.0,
-            StatusCode::NOT_FOUND
-        );
+        assert_eq!(get_as(&st, "/v1/ws/1/connectors/new", &alice).await.0, StatusCode::NOT_FOUND);
         // Exactly D1 rule 3's lists: created.
         let (s, body) = put_json_body(
             &st,
@@ -18047,7 +16123,7 @@ async fn a_handler_cannot_forge_cases() {
         )
         .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
-}
+    }
     /// The rule binds CREATION only. An update of an object that already exists
     /// under the prefix is an ordinary write — D1 rule 3 still bites at call time —
     /// and a create OUTSIDE the prefix is not gated at write time at all.
@@ -18056,18 +16132,13 @@ async fn a_handler_cannot_forge_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         // `ws/1/connectors/api` was seeded (it exists): an update carrying no
         // `$policy` is untouched by the rule.
-        let (s, body) = put_json_body(
-            &st,
-            "/v1/ws/1/connectors/api",
-            &alice,
-            br#"{"note":"an ordinary update"}"#,
-        )
-        .await;
+        let (s, body) =
+            put_json_body(&st, "/v1/ws/1/connectors/api", &alice, br#"{"note":"an ordinary update"}"#).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
         // Outside the declared prefix, a policy-less create is ordinary too.
         let (s, body) = put_json_body(&st, "/v1/ws/1/rogue/api", &alice, br#"{"k":"v"}"#).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
-}
+    }
     /// D8 again, from the write side: with the feature unconfigured the rule does
     /// not exist, and a host that never set `RESTACT_EGRESS_ALLOW` writes exactly as
     /// it did before this ADR — including at paths that would be under a prefix if
@@ -18077,7 +16148,7 @@ async fn a_handler_cannot_forge_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &alice, br#"{"k":"v"}"#).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         a_handler_cannot_forge_the_principal_by_substituting_the_bearer,
         a_create_under_the_connector_prefix_must_be_born_governed,
@@ -18102,11 +16173,7 @@ async fn the_birth_rule_costs_cases() {
             if configured {
                 exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
             }
-            let st = mk_state(
-                Arc::new(exec),
-                Some(TEST_SECRET.to_vec()),
-                Default::default(),
-            );
+            let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
             let before = store.read_calls();
             assert_eq!(
@@ -18128,7 +16195,7 @@ async fn the_birth_rule_costs_cases() {
             "the same create read the store {off} times unconfigured and {on} times configured — \
              the rule must add no read in either posture"
         );
-}
+    }
     /// the refusal must never be an existence oracle. With the
     /// rule ahead of the write-authorization gates, an unauthorized creating write
     /// under the prefix answered `422 connector-birth-ungoverned` while an
@@ -18140,23 +16207,17 @@ async fn the_birth_rule_costs_cases() {
         // it needs the anchor's `write` policy (ADR-0062 rule 5 / ADR-0085).
         let anchor: crate::store::Attrs = [
             ("$owner", "alice"),
-            (
-                "$policy",
-                r#"{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":true}"#,
-            ),
+            ("$policy", r#"{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":true}"#),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
-        .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
+        .map(|(k, v)| (k, serde_json::Value::from(v)))
+        .collect();
         crate::store::Store::put_attrs(store.as_ref(), "ws/1", &anchor).expect("seed anchor");
         let mut exec = WasmtimeExecutor::new(store).expect("exec");
         exec.set_policy_inheritance(true);
         exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
-        let st = mk_state(
-            Arc::new(exec),
-            Some(TEST_SECRET.to_vec()),
-            Default::default(),
-        );
+        let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &bob, br#"{"k":"v"}"#).await;
         assert_eq!(
@@ -18174,7 +16235,7 @@ async fn the_birth_rule_costs_cases() {
         let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &alice, br#"{"k":"v"}"#).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert!(body.contains("connector-birth-ungoverned"), "{body}");
-}
+    }
     /// ADR-0094 D4 end-to-end over the REAL surfaces: a real
     /// `FileSecretsBackend` on a temp mount, a governed connector and a governed
     /// secret reference bound to each other, the call driven through an embedder's
@@ -18203,14 +16264,12 @@ async fn the_birth_rule_costs_cases() {
                 r#"{"host":"localhost","port":"9","tls":"required"}"#,
             ),
             ("secretRefs", r#"["ws/1/secrets/key"]"#),
-            (
-                "splice",
-                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-            ),
+            ("splice", r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
-        .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
+        .map(|(k, v)| (k, serde_json::Value::from(v)))
+        .collect();
         let reference: crate::store::Attrs = [
             ("$owner", "alice"),
             ("$policy", owner_only),
@@ -18219,15 +16278,12 @@ async fn the_birth_rule_costs_cases() {
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
-        .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
+        .map(|(k, v)| (k, serde_json::Value::from(v)))
+        .collect();
         crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector).unwrap();
         crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &reference).unwrap();
         let exec = WasmtimeExecutor::new(store).expect("exec");
-        let st = mk_state(
-            Arc::new(exec),
-            Some(TEST_SECRET.to_vec()),
-            Default::default(),
-        );
+        let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
         let cfg = match crate::egress::decide_egress_boot(
             Some("localhost:9"),
             Some("ws/{ws}/connectors"),
@@ -18255,11 +16311,8 @@ async fn the_birth_rule_costs_cases() {
         // test is what the caller sees: never the planted value.
         assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
         assert!(body.contains("egress-upstream-error"), "{body}");
-        assert!(
-            !body.contains(PLANTED),
-            "D7: the value must not appear in anything the caller sees: {body}"
-        );
-}
+        assert!(!body.contains(PLANTED), "D7: the value must not appear in anything the caller sees: {body}");
+    }
     /// A sub-token scoped to `ws/1` must NOT be admitted for `ws/10` or
     /// `ws/1-private` — byte-`starts_with` treated those as descendants; they are
     /// SIBLINGS. Regression test at the real HTTP surface (the segment-boundary
@@ -18267,14 +16320,8 @@ async fn the_birth_rule_costs_cases() {
     async fn sub_token_sibling_prefix_denied_over_http() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/10", &alice, br#"{"name":"ten"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/ws/10", &alice, br#"{"name":"ten"}"#).await, StatusCode::CREATED);
         let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
         let sub = v["token"].as_str().unwrap();
 
@@ -18282,7 +16329,7 @@ async fn the_birth_rule_costs_cases() {
         assert_eq!(s, StatusCode::OK, "{b}");
         let (s, b) = get_as(&st, "/v1/ws/10", sub).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "ws/10 is a SIBLING of ws/1, not a descendant: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         the_birth_rule_costs_no_store_read_of_its_own,
         an_unauthorized_creating_write_under_the_prefix_is_403_not_422,
@@ -18337,10 +16384,7 @@ async fn upload_hdr_as(
 }
 
 fn alice_bob() -> (String, String) {
-    (
-        mint(r#"{"sub":"alice","exp":9999999999}"#),
-        mint(r#"{"sub":"bob","exp":9999999999}"#),
-    )
+    (mint(r#"{"sub":"alice","exp":9999999999}"#), mint(r#"{"sub":"bob","exp":9999999999}"#))
 }
 
 #[tokio::test]
@@ -18351,13 +16395,10 @@ async fn array_aud_ordinary_bearer_cases() {
     async fn array_aud_ordinary_bearer_authenticates_over_http() {
         let st = auth_state();
         let token = mint(r#"{"sub":"alice","exp":9999999999,"aud":["api","other-service"]}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/plain/1", &token, br#"{"k":"v"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/plain/1", &token, br#"{"k":"v"}"#).await, StatusCode::CREATED);
         let (s, b) = get_as(&st, "/v1/plain/1", &token).await;
         assert_eq!(s, StatusCode::OK, "{b}");
-}
+    }
     /// L11: `HEAD` mirrors `GET` (RFC 9110 §9.3.2) on the bare object path —
     /// including for a sub-token, whose confinement gate treats GET and HEAD
     /// identically. `/v1/{*path}` needs an explicit `.head()` route; it is additive for
@@ -18365,14 +16406,8 @@ async fn array_aud_ordinary_bearer_cases() {
     async fn head_mirrors_get_and_respects_sub_token_confinement() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await, StatusCode::CREATED);
 
         // Ordinary bearer: HEAD succeeds with an EMPTY body.
         let req = Request::builder()
@@ -18408,7 +16443,7 @@ async fn array_aud_ordinary_bearer_cases() {
             .unwrap();
         let (s, _, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
-}
+    }
     /// Regression: every existing (ordinary-principal, non-sub-token) HTTP path in
     /// this file is otherwise unaffected — the full `cargo test --lib` run (which
     /// includes every test in this file) is the actual proof; this one test just
@@ -18417,15 +16452,12 @@ async fn array_aud_ordinary_bearer_cases() {
     async fn ordinary_bearer_data_plane_round_trip_is_unaffected() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/plain/1", &alice, br#"{"k":"v"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/plain/1", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
         let (s, b) = get_as(&st, "/v1/plain/1", &alice).await;
         assert_eq!(s, StatusCode::OK);
         assert!(b.contains("\"k\":\"v\""), "{b}");
         assert_eq!(delete_as(&st, "/v1/plain/1", &alice).await, StatusCode::NO_CONTENT);
-}
+    }
     /// D1 — a fresh upload without `exec` is born owner-only for read, execute and
     /// write; another principal and the anonymous caller are refused everywhere,
     /// and discovery lists the verb to its owner only (ADR-0139).
@@ -18469,7 +16501,7 @@ async fn array_aud_ordinary_bearer_cases() {
         let (s, body) = get_as(&st, "/.well-known/restact", &alice).await;
         assert_eq!(s, StatusCode::OK, "{body}");
         assert!(listed(&body), "a born-private verb is listed to its owner");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         array_aud_ordinary_bearer_authenticates_over_http,
         head_mirrors_get_and_respects_sub_token_confinement,
@@ -18497,7 +16529,7 @@ async fn exec_public_opts_cases() {
         assert_eq!(s, StatusCode::OK, "bob may execute a public-exec verb: {b}");
         let (s, _) = get_as(&st, "/v1/bp:pub/meta", &bob).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "read stays owner-only");
-}
+    }
     /// D2 — `exec=owner` sets execute owner-only.
     async fn exec_owner_is_accepted_and_owner_only() {
         let comp = component_with_no_imports();
@@ -18506,17 +16538,14 @@ async fn exec_public_opts_cases() {
         deploy_demo_as(&st, "verb=bp:own&exec=owner", &alice, &comp).await;
         let pol = policy_json_as(&st, "bp:own", &alice).await;
         assert_eq!(list(&pol, "execute"), ["owner"], "{pol}");
-}
+    }
     /// D2 — `exec` is strict: any value but `public`/`owner`, the empty value
     /// included, is 400 invalid-input, and nothing is registered.
     async fn exec_is_strict() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        for (i, q) in ["exec=bogus", "exec=", "exec=Public", "exec=PUBLIC", "exec=sub:bob"]
-            .iter()
-            .enumerate()
-        {
+        for (i, q) in ["exec=bogus", "exec=", "exec=Public", "exec=PUBLIC", "exec=sub:bob"].iter().enumerate() {
             let verb = format!("bp:strict{i}");
             let (s, h, body) = upload_hdr_as(&st, &format!("verb={verb}&{q}"), &alice, &[], &comp).await;
             let _ = h;
@@ -18525,7 +16554,7 @@ async fn exec_public_opts_cases() {
             let (s, _) = get_as(&st, &format!("/v1/{verb}/policy"), &alice).await;
             assert_ne!(s, StatusCode::OK, "{q}: a refused upload must register nothing");
         }
-}
+    }
     /// D3 — an owner who widened execute keeps it across a re-upload that carries
     /// no `exec`; widening `read` is kept too. Rebuilding the owner's policy
     /// from `default_for` would silently reset both on the re-upload.
@@ -18535,8 +16564,13 @@ async fn exec_public_opts_cases() {
         let (alice, bob) = alice_bob();
         deploy_demo_as(&st, "verb=bp:keep", &alice, &demo).await;
         assert_eq!(
-            put_json_as(&st, "/v1/bp:keep/policy", &alice, br#"{"execute":["owner","sub:bob"],"read":["owner","sub:bob"]}"#)
-                .await,
+            put_json_as(
+                &st,
+                "/v1/bp:keep/policy",
+                &alice,
+                br#"{"execute":["owner","sub:bob"],"read":["owner","sub:bob"]}"#
+            )
+            .await,
             StatusCode::NO_CONTENT
         );
         let before = policy_json_as(&st, "bp:keep", &alice).await;
@@ -18549,7 +16583,7 @@ async fn exec_public_opts_cases() {
         assert_eq!(after, before, "an owner re-upload must not change read, execute or write");
         let (s, b) = post_as(&st, "/v1/bp:keep", &bob, b"echo hi").await;
         assert_eq!(s, StatusCode::OK, "widening survived the replacement: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         exec_public_opts_in_to_public_execute_only,
         exec_owner_is_accepted_and_owner_only,
@@ -18606,7 +16640,7 @@ async fn owner_replacement_exec_sets_cases() {
         assert_eq!(list(&pol, "execute"), ["public"], "{pol}");
         assert_eq!(list(&pol, "read"), ["public"], "{pol}");
         assert_eq!(list(&pol, "write"), ["owner", "sub:bob"], "{pol}");
-}
+    }
     /// D3 — a non-owner never executes or reads `meta` of an owner-only verb at
     /// any point of its owner's replacement (an options redeploy is one request
     /// with no window under any default). Probes interleave with five replacements.
@@ -18641,7 +16675,7 @@ async fn owner_replacement_exec_sets_cases() {
         }
         let pol = policy_json_as(&st, "bp:win", &alice).await;
         assert_eq!(list(&pol, "execute"), ["owner"], "{pol}");
-}
+    }
     /// D3 — a native's own key takes no write (ADR-0052), so no upload inherits a native's policy: the native
     /// key is refused, and an upload at a more specific route the native allows is a fresh verb, born owner-only,
     /// whatever the native's audience.
@@ -18675,7 +16709,7 @@ async fn owner_replacement_exec_sets_cases() {
         for a in ["read", "execute", "write"] {
             assert_eq!(list(&pol, a), ["owner"], "{a} born owner-only, not the native's: {pol}");
         }
-}
+    }
     async fn js_upload_without_exec_is_born_owner_only() {
         let Some(st) = js_auth_state() else { return };
         assert_source_upload_born_private(
@@ -18686,7 +16720,7 @@ async fn owner_replacement_exec_sets_cases() {
             "bpjs:v",
         )
         .await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         owner_replacement_exec_sets_execute_only,
         no_exposure_window_during_owner_replacement,
@@ -18707,7 +16741,7 @@ async fn py_upload_without_exec_cases() {
             "bppy:v",
         )
         .await;
-}
+    }
     /// ADR-0017 — execute is checked against the REAL caller at every compose hop.
     /// The outer verb is public, the inner is owner-only: bob passes the outer hop
     /// and must be refused at the INNER hop, the refusal naming the inner route.
@@ -18738,7 +16772,7 @@ async fn py_upload_without_exec_cases() {
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
         assert!(b.contains("hop:inner"), "refusal must name the INNER hop: {b}");
         assert!(!b.contains("hop:outer"), "bob must pass the outer hop: {b}");
-}
+    }
     /// ADR-0060 D2 regression — a non-owner (write-grantee) replacement that
     /// carries `exec` is still 400, and without it the policy is preserved
     /// verbatim (on a born-private verb).
@@ -18762,7 +16796,7 @@ async fn py_upload_without_exec_cases() {
         let (s, b) = upload_as(&st, "verb=bp:grant", &bob, &comp).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         assert_eq!(policy_json_as(&st, "bp:grant", &alice).await, before);
-}
+    }
     /// D6 — on an anonymous-open host the born policy is unobservable: upload then
     /// invoke and read both succeed, as before. `exec` strictness (D2) still applies.
     async fn anonymous_open_host_born_policy_is_unobservable() {
@@ -18780,7 +16814,7 @@ async fn py_upload_without_exec_cases() {
         // D2 is observable even here: the lenient exec value is now refused.
         let (s, b) = upload(&st, "verb=bp:anon2&exec=bogus", Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         py_upload_without_exec_is_born_owner_only,
         compose_hop_checks_execute_against_the_real_caller,
@@ -18823,7 +16857,7 @@ async fn other_registration_sites_keep_cases() {
         let pol: serde_json::Value = serde_json::from_str(&b).unwrap();
         assert_eq!(list(&pol, "read"), ["public"], "{pol}");
         assert_eq!(list(&pol, "execute"), ["public"], "{pol}");
-}
+    }
     /// D5/D13 — discovery advertises both tokens.
     async fn discovery_advertises_private_default_and_reference_deployment() {
         for st in [fresh_state(), auth_state()] {
@@ -18835,7 +16869,7 @@ async fn other_registration_sites_keep_cases() {
                 assert!(feats.iter().any(|f| f == want), "missing feature {want}: {feats:?}");
             }
         }
-}
+    }
     /// D10 — `If-None-Match: *` on a fresh key creates (201), on an existing key is
     /// 412 `precondition-failed` and leaves the verb byte-identical (code, ETag,
     /// policy), even when the refused body differs.
@@ -18875,7 +16909,7 @@ async fn other_registration_sites_keep_cases() {
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
         assert!(b.contains("\"restact_code\":\"precondition-failed\""), "{b}");
         assert_eq!(snapshot(&st).await, before, "a refused create-only must change nothing");
-}
+    }
     /// D10 — existence is decided on the canonical key (the reference host drops
     /// empty segments and treats any `{name}` as the wildcard). A native default's key takes no
     /// write at all (ADR-0052, amended), so a create-only upload there is refused `403`, not `412`.
@@ -18911,7 +16945,7 @@ async fn other_registration_sites_keep_cases() {
         let (s, _, b) = upload_hdr_as(&st, "verb=cn:native", &alice, &inm, &comp).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "a native's key is refused before the precondition: {b}");
         assert!(b.contains("the verb at this route is provided by the server and cannot be written"), "{b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         other_registration_sites_keep_default_for,
         discovery_advertises_private_default_and_reference_deployment,
@@ -18935,10 +16969,7 @@ async fn vreq(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> (StatusCode, HeaderMap, String) {
-    let mut rb = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let mut rb = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {token}"));
     if !body.is_empty() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
         rb = rb.header(header::CONTENT_TYPE, "application/json");
     }
@@ -18950,11 +16981,7 @@ async fn vreq(
 }
 
 fn etag_of(h: &HeaderMap) -> String {
-    h.get(header::ETAG)
-        .unwrap_or_else(|| panic!("response carries no ETag: {h:?}"))
-        .to_str()
-        .unwrap()
-        .to_string()
+    h.get(header::ETAG).unwrap_or_else(|| panic!("response carries no ETag: {h:?}")).to_str().unwrap().to_string()
 }
 
 async fn facet_etag(state: &Arc<AppState>, verb: &str, facet: &str, token: &str) -> String {
@@ -18972,10 +16999,9 @@ async fn create_only_unauthorized_caller_cases() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
         deploy_demo_as(&st, "verb=co:authz", &alice, &comp).await;
-        let (s, _, b) =
-            upload_hdr_as(&st, "verb=co:authz", &bob, &[("if-none-match", "*")], &comp).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=co:authz", &bob, &[("if-none-match", "*")], &comp).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-}
+    }
     /// D10 — atomic: of N concurrent create-only requests for one key, exactly one
     /// is 201 and the rest are 412.
     async fn create_only_is_atomic_among_concurrent_creators() {
@@ -18987,11 +17013,9 @@ async fn create_only_unauthorized_caller_cases() {
             let st = st.clone();
             let alice = alice.clone();
             let comp = comp.clone();
-            set.spawn(async move {
-                upload_hdr_as(&st, "verb=co:race", &alice, &[("if-none-match", "*")], &comp)
-                    .await
-                    .0
-            });
+            set.spawn(
+                async move { upload_hdr_as(&st, "verb=co:race", &alice, &[("if-none-match", "*")], &comp).await.0 },
+            );
         }
         let mut created = 0;
         let mut refused = 0;
@@ -19003,7 +17027,7 @@ async fn create_only_unauthorized_caller_cases() {
             }
         }
         assert_eq!((created, refused), (1, 7));
-}
+    }
     /// D10 — no other precondition is accepted on `POST /v1/modules`: any other
     /// `If-None-Match`, or any `If-Match`, is 400 invalid-input, never ignored, on
     /// a fresh key (which must stay unregistered) and on an existing one (which
@@ -19014,12 +17038,8 @@ async fn create_only_unauthorized_caller_cases() {
         let (alice, _) = alice_bob();
         deploy_demo_as(&st, "verb=pc:exists", &alice, &comp).await;
         let before = policy_json_as(&st, "pc:exists", &alice).await;
-        let cases: [(&str, &str); 4] = [
-            ("if-none-match", "\"abc\""),
-            ("if-none-match", "abc"),
-            ("if-match", "\"abc\""),
-            ("if-match", "*"),
-        ];
+        let cases: [(&str, &str); 4] =
+            [("if-none-match", "\"abc\""), ("if-none-match", "abc"), ("if-match", "\"abc\""), ("if-match", "*")];
         for (i, (k, v)) in cases.iter().enumerate() {
             let (s, _, b) = upload_hdr_as(&st, &format!("verb=pc:fresh{i}"), &alice, &[(*k, *v)], &comp).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{k}: {v} on fresh: {b}");
@@ -19027,14 +17047,13 @@ async fn create_only_unauthorized_caller_cases() {
             let (s, _) = get_as(&st, &format!("/v1/pc:fresh{i}/policy"), &alice).await;
             assert_ne!(s, StatusCode::OK, "{k}: {v}: a refused upload registers nothing");
 
-            let (s, _, b) =
-                upload_hdr_as(&st, "verb=pc:exists&exec=public", &alice, &[(*k, *v)], &comp).await;
+            let (s, _, b) = upload_hdr_as(&st, "verb=pc:exists&exec=public", &alice, &[(*k, *v)], &comp).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{k}: {v} on existing: {b}");
             assert_eq!(policy_json_as(&st, "pc:exists", &alice).await, before, "{k}: {v}");
         }
         let (s, _, b) = upload_hdr_as(&st, "verb=pc:exists", &alice, &[], &comp).await;
         assert_eq!(s, StatusCode::CREATED, "a plain replacement is unchanged: {b}");
-}
+    }
     /// D12 — discovery advertises `verb-conditional-requests`, on anonymous-open
     /// and auth-on hosts alike.
     async fn discovery_advertises_verb_conditional_requests() {
@@ -19048,7 +17067,7 @@ async fn create_only_unauthorized_caller_cases() {
                 "missing feature verb-conditional-requests: {feats:?}"
             );
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         create_only_unauthorized_caller_gets_403_not_412,
         create_only_is_atomic_among_concurrent_creators,
@@ -19084,7 +17103,15 @@ async fn policy_and_props_validators_cases() {
         assert_eq!(c0, facet_etag(&st, "vc:facet", "code", &alice).await, "policy edit leaves code tag");
 
         // PUT props: likewise.
-        let (s, h, b) = vreq(&st, "PUT", "/v1/vc:facet/props", &alice, &[], br#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#).await;
+        let (s, h, b) = vreq(
+            &st,
+            "PUT",
+            "/v1/vc:facet/props",
+            &alice,
+            &[],
+            br#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#,
+        )
+        .await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         let r1 = etag_of(&h);
         assert_ne!(r1, r0, "a props change changes the props tag");
@@ -19097,7 +17124,7 @@ async fn policy_and_props_validators_cases() {
         assert_ne!(c0, facet_etag(&st, "vc:facet", "code", &alice).await);
         assert_eq!(p1, facet_etag(&st, "vc:facet", "policy", &alice).await, "code publish leaves policy tag");
         assert_eq!(r1, facet_etag(&st, "vc:facet", "props", &alice).await, "code publish leaves props tag");
-}
+    }
     /// D9 — `If-Match` on `PUT …/policy` and `PUT …/props`: a match writes, a stale
     /// tag (and a weak tag) is 412 `precondition-failed` and changes nothing, `*`
     /// matches an existing verb, and an absent header stays unconditional.
@@ -19107,7 +17134,12 @@ async fn policy_and_props_validators_cases() {
         let (alice, _) = alice_bob();
         deploy_demo_as(&st, "verb=vc:im", &alice, &comp).await;
         for (facet, body_a, body_b, body_c) in [
-            ("policy", &br#"{"execute":"public"}"#[..], &br#"{"execute":"owner"}"#[..], &br#"{"execute":"public"}"#[..]),
+            (
+                "policy",
+                &br#"{"execute":"public"}"#[..],
+                &br#"{"execute":"owner"}"#[..],
+                &br#"{"execute":"public"}"#[..],
+            ),
             (
                 "props",
                 &br#"{"dataProperties":[{"name":"a","scope":"shared"}]}"#[..],
@@ -19147,7 +17179,7 @@ async fn policy_and_props_validators_cases() {
             let (s, _, b) = vreq(&st, "PUT", &uri, &alice, &[], body_a).await;
             assert_eq!(s, StatusCode::NO_CONTENT, "{facet} absent: {b}");
         }
-}
+    }
     /// D14 — a partial `PUT …/policy` under `If-Match` keeps the
     /// actions it omits (and the owner), exactly as without the header.
     async fn partial_policy_put_with_if_match_keeps_omitted_actions() {
@@ -19159,7 +17191,8 @@ async fn policy_and_props_validators_cases() {
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         let before = policy_json_as(&st, "vc:keep", &alice).await;
         let e = facet_etag(&st, "vc:keep", "policy", &alice).await;
-        let (s, _, b) = vreq(&st, "PUT", "/v1/vc:keep/policy", &alice, &[("if-match", &e)], br#"{"execute":"owner"}"#).await;
+        let (s, _, b) =
+            vreq(&st, "PUT", "/v1/vc:keep/policy", &alice, &[("if-match", &e)], br#"{"execute":"owner"}"#).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         let after = policy_json_as(&st, "vc:keep", &alice).await;
         assert_eq!(list(&after, "execute"), ["owner"], "{after}");
@@ -19167,7 +17200,7 @@ async fn policy_and_props_validators_cases() {
             assert_eq!(list(&after, kept), list(&before, kept), "{kept} must survive a partial PUT: {after}");
         }
         assert_eq!(after["owner"], before["owner"]);
-}
+    }
     /// D9 — `If-Match` on `DELETE …/code` compares the code validator: a stale tag
     /// is 412 and the verb survives; the current tag (and `*`) deletes; an absent
     /// header is unconditional.
@@ -19196,7 +17229,7 @@ async fn policy_and_props_validators_cases() {
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         // Absent: unconditional.
         assert_eq!(delete_as(&st, "/v1/vc:del3/code", &alice).await, StatusCode::NO_CONTENT);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         policy_and_props_validators_follow_their_own_facet,
         if_match_on_policy_and_props_puts,
@@ -19233,7 +17266,8 @@ async fn if_match_on_rollback_cases() {
         assert_eq!(head, format!("\"{sha_b}\""), "head is comp B");
         // Stale tag, and the TARGET's tag (not the head's): both 412, head unchanged.
         for bad in ["\"deadbeef\"".to_string(), format!("\"{sha_a}\"")] {
-            let (s, _, b) = vreq(&st, "POST", "/v1/vc:rb1/rollback", &alice, &[("if-match", &bad)], body.as_bytes()).await;
+            let (s, _, b) =
+                vreq(&st, "POST", "/v1/vc:rb1/rollback", &alice, &[("if-match", &bad)], body.as_bytes()).await;
             assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{bad}: {b}");
             assert!(b.contains("\"restact_code\":\"precondition-failed\""), "{b}");
             assert_eq!(facet_etag(&st, "vc:rb1", "code", &alice).await, head, "refused rollback must not move head");
@@ -19247,7 +17281,7 @@ async fn if_match_on_rollback_cases() {
         setup("vc:rb2").await;
         let (s, _, b) = vreq(&st, "POST", "/v1/vc:rb2/rollback", &alice, &[], body.as_bytes()).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
-}
+    }
     /// D11 — authentication/authorization are decided before the precondition: a
     /// caller with no authority gets 403 (not 412) with a stale tag, on every
     /// conditional write, and learns nothing from a matching one either.
@@ -19267,9 +17301,10 @@ async fn if_match_on_rollback_cases() {
             assert_eq!(s, StatusCode::FORBIDDEN, "{m} {uri}: {b}");
         }
         let e = facet_etag(&st, "vc:authz", "policy", &alice).await;
-        let (s, _, b) = vreq(&st, "PUT", "/v1/vc:authz/policy", &bob, &[("if-match", &e)], br#"{"execute":"public"}"#).await;
+        let (s, _, b) =
+            vreq(&st, "PUT", "/v1/vc:authz/policy", &bob, &[("if-match", &e)], br#"{"execute":"public"}"#).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "a matching tag does not unlock authority: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         if_match_on_rollback_compares_the_current_head,
         unauthorized_caller_with_stale_tag_gets_403_not_412,
@@ -19293,15 +17328,14 @@ async fn r1_lost_narrowings(grantee: bool, comp: Vec<u8>) -> (usize, usize) {
         let verb = format!("r1:{}{i}", if grantee { "g" } else { "o" });
         deploy_demo_as(&st, &format!("verb={verb}&exec=public"), &alice, &comp).await;
         if grantee {
-            let (s, _, b) = vreq(&st, "PUT", &format!("/v1/{verb}/policy"), &alice, &[], br#"{"write":["owner","sub:bob"]}"#).await;
+            let (s, _, b) =
+                vreq(&st, "PUT", &format!("/v1/{verb}/policy"), &alice, &[], br#"{"write":["owner","sub:bob"]}"#).await;
             assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         }
         let uploader = if grantee { bob.clone() } else { alice.clone() };
         let up = {
             let (st, comp, verb) = (st.clone(), comp.clone(), verb.clone());
-            tokio::spawn(async move {
-                upload_hdr_as(&st, &format!("verb={verb}"), &uploader, &[], &comp).await.0
-            })
+            tokio::spawn(async move { upload_hdr_as(&st, &format!("verb={verb}"), &uploader, &[], &comp).await.0 })
         };
         let put = {
             let (st, alice, verb) = (st.clone(), alice.clone(), verb.clone());
@@ -19352,7 +17386,7 @@ async fn concurrent_if_match_policy_cases() {
             }
         }
         assert_eq!((ok, refused), (1, 7));
-}
+    }
     /// A concurrent `PUT …/policy` against an owner re-upload
     /// must never lose the narrowing: whenever both calls succeed, `execute` ends
     /// `["owner"]`, whichever order they serialized in.
@@ -19361,7 +17395,7 @@ async fn concurrent_if_match_policy_cases() {
         let (both_ok, lost) = r1_lost_narrowings(false, demo).await;
         assert!(both_ok > 0, "the race never produced two successes; the probe is vacuous");
         assert_eq!(lost, 0, "{lost}/{R1_ITERATIONS} runs lost the narrowing");
-}
+    }
     /// R1 — the same invariant on the write-grantee branch (ADR-0060 D2 keeps the
     /// policy verbatim): neither the narrowing nor the grant may be overwritten by
     /// the replacement's stale copy.
@@ -19370,7 +17404,7 @@ async fn concurrent_if_match_policy_cases() {
         let (both_ok, lost) = r1_lost_narrowings(true, demo).await;
         assert!(both_ok > 0, "the race never produced two successes; the probe is vacuous");
         assert_eq!(lost, 0, "{lost}/{R1_ITERATIONS} runs lost the narrowing or the grant");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         concurrent_if_match_policy_puts_admit_exactly_one,
         r1_policy_put_survives_concurrent_owner_reupload,
@@ -19430,9 +17464,7 @@ async fn instance_path_put_vs_post(upload_spelling: fn(usize) -> String) {
             let stagger = (i % 20) as u64;
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(stagger)).await;
-                vreq(&st, "PUT", &format!("/v1/pi{i}/7:act/policy"), &alice, &[], br#"{"execute":"owner"}"#)
-                    .await
-                    .0
+                vreq(&st, "PUT", &format!("/v1/pi{i}/7:act/policy"), &alice, &[], br#"{"execute":"owner"}"#).await.0
             })
         };
         let (us, ps) = (up.await.unwrap(), put.await.unwrap());
@@ -19451,7 +17483,7 @@ async fn instance_path_put_vs_post(upload_spelling: fn(usize) -> String) {
 async fn instance_path_policy_put_cases() {
     async fn instance_path_policy_put_serializes_with_concurrent_post_to_the_same_key() {
         instance_path_put_vs_post(|i| format!("pi{i}/7:act")).await;
-}
+    }
     /// The original race named the key with an empty segment. That spelling is
     /// now refused at the edge (restact#279), so this pins the 400.
     async fn lock_key_is_canonical_across_spellings() {
@@ -19464,7 +17496,7 @@ async fn instance_path_policy_put_cases() {
         let (_, bob) = alice_bob();
         let (s, _, b) = upload_hdr_as(&st, "verb=pi0//7:act", &bob, &[], &demo).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         instance_path_policy_put_serializes_with_concurrent_post_to_the_same_key,
         lock_key_is_canonical_across_spellings,
@@ -19511,7 +17543,7 @@ async fn undecodable_precondition_headers_cases() {
             assert_eq!(s, StatusCode::BAD_REQUEST, "{name}: {b}");
             assert_eq!(policy_json_as(&st, "vc:obs", &alice).await, before_policy, "{name}");
         }
-}
+    }
     /// D11: authorization precedes the precondition's syntax check. A
     /// non-owner who sends an undecodable `If-Match` on a gated verb-property write gets
     /// the authorization refusal (403), never the 400, and nothing changes. (Hoisting the
@@ -19536,7 +17568,7 @@ async fn undecodable_precondition_headers_cases() {
         }
         assert_eq!(policy_json_as(&st, "vc:obs403", &alice).await, before_policy);
         assert_eq!(facet_etag(&st, "vc:obs403", "code", &alice).await, before_code);
-}
+    }
     /// The 204s of `PUT …/policy` and `PUT …/props` carry the new `ETag` and no
     /// `Content-Type` header at all (not an empty one).
     async fn policy_and_props_put_204_have_no_content_type() {
@@ -19544,13 +17576,14 @@ async fn undecodable_precondition_headers_cases() {
         let st = auth_state();
         let (alice, _) = alice_bob();
         deploy_demo_as(&st, "verb=vc:ct", &alice, &comp).await;
-        for (facet, body) in [("policy", &br#"{"execute":"public"}"#[..]), ("props", &br#"{"dataProperties":[]}"#[..])] {
+        for (facet, body) in [("policy", &br#"{"execute":"public"}"#[..]), ("props", &br#"{"dataProperties":[]}"#[..])]
+        {
             let (s, h, b) = vreq(&st, "PUT", &format!("/v1/vc:ct/{facet}"), &alice, &[], body).await;
             assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
             assert!(h.get(header::ETAG).is_some(), "{facet}: ETag");
             assert!(h.get(header::CONTENT_TYPE).is_none(), "{facet}: {h:?}");
         }
-}
+    }
     /// D11 — a bad precondition on `POST /v1/modules` is decided only AFTER
     /// authorization: a caller with no write authority over an existing verb gets
     /// 403, not 400, whichever bad header they send.
@@ -19563,7 +17596,7 @@ async fn undecodable_precondition_headers_cases() {
             let (s, _, b) = upload_hdr_as(&st, "verb=vc:late400", &bob, &[(k, v)], &comp).await;
             assert_eq!(s, StatusCode::FORBIDDEN, "{k}: {b}");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         undecodable_precondition_headers_are_400_and_change_nothing,
         undecodable_precondition_from_non_owner_is_403_not_400,
@@ -19587,12 +17620,7 @@ async fn undecodable_precondition_headers_cases() {
 /// per-owner subscription cap and min gap. `None` (a visible skip) when the runner artifact is absent, unless
 /// `RESTACT_REQUIRE_JS=1` (a missing artifact must then be a hard failure,
 /// never a silent green).
-fn rg_state_full(
-    inherit: bool,
-    max_subs: usize,
-    gap_ms: u64,
-    max_calls: Option<u64>,
-) -> Option<Arc<AppState>> {
+fn rg_state_full(inherit: bool, max_subs: usize, gap_ms: u64, max_calls: Option<u64>) -> Option<Arc<AppState>> {
     if !artifact(JS_RUNNER).exists() {
         require_js_or_skip("js-runner unavailable (ADR-0110 read-gate tests)");
         return None;
@@ -19609,11 +17637,7 @@ fn rg_state_full(
     // and `AppState`; `mk_state` gives `AppState` a separate one, so a test that
     // taps the bus (D4/D5) must share the executor's, exactly as `server/serve.rs` does.
     let bus = exec.event_bus();
-    let mut st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
-    );
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     {
         // Single owner here (bootstrap took no second ref).
@@ -19627,14 +17651,7 @@ fn rg_state_full(
     }
     Some(with_regs(
         st,
-        Arc::new(crate::registrations::RegState::new(
-            Arc::new(MemStore::new()),
-            true,
-            10,
-            32,
-            max_subs,
-            gap_ms,
-        )),
+        Arc::new(crate::registrations::RegState::new(Arc::new(MemStore::new()), true, 10, 32, max_subs, gap_ms)),
     ))
 }
 
@@ -19648,7 +17665,8 @@ fn js_auth_inherit_state() -> Option<Arc<AppState>> {
     rg_state_full(true, 32, 10, None)
 }
 
-const RG_MARK_SRC: &str = r#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
+const RG_MARK_SRC: &str =
+    r#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
 
 fn rg_tokens() -> (String, String, String, String) {
     (
@@ -19736,15 +17754,9 @@ fn rg_problem(body: &str) -> serde_json::Value {
 
 /// Insert a subscription record the way a pre-gate host would have created it
 /// (ADR-0110 D4): straight into the live registry, no gate.
-fn rg_insert_pre_gate(
-    st: &Arc<AppState>,
-    id: &str,
-    owner: &str,
-    target: &str,
-    topic: &str,
-    event: Option<&str>,
-) {
+fn rg_insert_pre_gate(st: &Arc<AppState>, id: &str, owner: &str, target: &str, topic: &str, event: Option<&str>) {
     let rec = crate::store::RegistrationRecord {
+        target_owner: None,
         id: id.into(),
         kind: "subscription".into(),
         owner: owner.into(),
@@ -19790,7 +17802,7 @@ async fn object_binding_gate_precedes_cases() {
             s == StatusCode::CONFLICT || s == StatusCode::FORBIDDEN,
             "the binding gate (409/403) decides before the 412: got {s}: {b}"
         );
-}
+    }
     /// D10 — create-only asks about the EXACT key: a fresh instance key of an
     /// existing wildcard definition is created (201), not refused by an ancestor walk.
     async fn create_only_checks_the_exact_key_not_an_ancestor() {
@@ -19802,7 +17814,7 @@ async fn object_binding_gate_precedes_cases() {
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let (s, _, b) = upload_hdr_as(&st, "verb=ca/7:go", &alice, &[("if-none-match", "*")], &comp).await;
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
-}
+    }
     /// R1: bob has no read on alice's object, so his `GET` and SSE subscribe are
     /// `404` -- and so is his verb-subscription registration, creating no record.
     async fn sub_registration_on_unreadable_topic_is_404_like_get_and_sse() {
@@ -19829,14 +17841,11 @@ async fn object_binding_gate_precedes_cases() {
         assert_eq!(s, StatusCode::NOT_FOUND, "registration on an unreadable topic: {b}");
         let p = rg_problem(&b);
         assert_eq!(p["restact_code"], "not-found", "{b}");
-        assert!(
-            p["detail"].as_str().unwrap_or("").contains("no readable topic at 'alice/secret'"),
-            "{b}"
-        );
+        assert!(p["detail"].as_str().unwrap_or("").contains("no readable topic at 'alice/secret'"), "{b}");
         assert_eq!(rg_live_len(&st), before, "a refused registration creates no record");
         let (_, list) = get_as(&st, "/v1/subscriptions", &bob).await;
         assert!(!list.contains("alice/secret"), "not listed: {list}");
-}
+    }
     /// R2: no new existence oracle -- an unreadable topic and an absent one are
     /// refused identically.
     async fn sub_registration_404_is_identical_for_absent_and_unreadable() {
@@ -19855,7 +17864,7 @@ async fn object_binding_gate_precedes_cases() {
         let d1 = p1["detail"].as_str().unwrap().replace("alice/secret", "<P>");
         let d2 = p2["detail"].as_str().unwrap().replace("alice/never", "<P>");
         assert_eq!(d1, d2, "detail identical once the path is substituted");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         object_binding_gate_precedes_create_only_precondition,
         create_only_checks_the_exact_key_not_an_ancestor,
@@ -19880,7 +17889,7 @@ async fn sub_registration_cases() {
         assert_eq!(s, StatusCode::CREATED);
         let (s, b) = rg_subscribe(&st, &alice, "alice/notyet", "alicew:mark", None).await;
         assert_eq!(s, StatusCode::CREATED, "once created it registers: {b}");
-}
+    }
     /// The gate does not over-refuse a readable topic.
     async fn sub_registration_on_readable_topic_succeeds() {
         let Some(st) = rg_state(false) else { return };
@@ -19890,20 +17899,13 @@ async fn sub_registration_cases() {
         let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", None).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         assert_eq!(rg_problem(&b)["owner"], "bob", "{b}");
-}
+    }
     /// R5: a requester who can read only through a `group:` matcher gets an honest
     /// `403` -- the subject-only registrant could never receive a delivery.
     async fn sub_registration_refuses_attenuated_registrant_403() {
         let Some(st) = rg_state(false) else { return };
         let (alice, _, _, bobg) = rg_tokens();
-        rg_put(
-            &st,
-            "alice/audit",
-            &alice,
-            "s",
-            Some(r#"{"read":["owner","group:auditors"]}"#),
-        )
-        .await;
+        rg_put(&st, "alice/audit", &alice, "s", Some(r#"{"read":["owner","group:auditors"]}"#)).await;
         rg_upload_mark(&st, "bobw:mark", "", &bobg).await;
 
         let (s, b) = get_as(&st, "/v1/alice/audit", &bobg).await;
@@ -19913,12 +17915,9 @@ async fn sub_registration_cases() {
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
         let p = rg_problem(&b);
         assert_eq!(p["restact_code"], "forbidden", "{b}");
-        assert!(
-            p["detail"].as_str().unwrap_or("").contains("subject-only"),
-            "the detail names the attenuation: {b}"
-        );
+        assert!(p["detail"].as_str().unwrap_or("").contains("subject-only"), "the detail names the attenuation: {b}");
         assert_eq!(rg_live_len(&st), before, "no record created");
-}
+    }
     /// R6: the gate resolves the EFFECTIVE policy -- an anchor's inherited grant
     /// admits a descendant; the descendant's own `$policy` overrides it.
     async fn sub_registration_honours_inherited_anchor_and_own_policy_opt_out() {
@@ -19926,10 +17925,7 @@ async fn sub_registration_cases() {
         let (alice, bob, _, _) = rg_tokens();
         let anchor = r#"{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
         rg_put(&st, "alicews", &alice, "a", Some(anchor)).await;
-        assert_eq!(
-            put_json_as(&st, "/v1/alicews/doc", &alice, b"{}").await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/alicews/doc", &alice, b"{}").await, StatusCode::CREATED);
         rg_put(&st, "alicews/private", &alice, "p", Some(RG_OWNER_ONLY)).await;
         rg_upload_mark(&st, "bobw:mark", "", &bob).await;
 
@@ -19939,7 +17935,7 @@ async fn sub_registration_cases() {
         let (s, b) = rg_subscribe(&st, &bob, "alicews/private", "bobw:mark", None).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "own $policy opts out of the anchor: {b}");
         assert_eq!(rg_live_len(&st), before);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         sub_registration_on_absent_topic_is_404_even_for_its_future_owner,
         sub_registration_on_readable_topic_succeeds,
@@ -19976,7 +17972,7 @@ async fn sub_registration_gate_order_cases() {
         assert_eq!(s, StatusCode::NOT_FOUND, "(b) the topic gate comes before the cap: {b}");
         let (s, b) = rg_subscribe(&st, &bob, "alice/shared2", "bobw:mark", None).await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "(c) a readable topic reaches the cap: {b}");
-}
+    }
     /// The host-topic branch is the authenticated-principal rule.
     async fn sub_registration_host_topic_rule_unchanged() {
         let Some(st) = rg_state(false) else { return };
@@ -19984,14 +17980,9 @@ async fn sub_registration_gate_order_cases() {
         rg_upload_mark(&st, "bobw:mark", "", &bob).await;
         let (s, b) = rg_subscribe(&st, &bob, "@host/checkpoint", "bobw:mark", None).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
-        let (s, _) = post(
-            &st,
-            "/v1/subscriptions",
-            br#"{"topic":"@host/checkpoint","target":"bobw:mark"}"#,
-        )
-        .await;
+        let (s, _) = post(&st, "/v1/subscriptions", br#"{"topic":"@host/checkpoint","target":"bobw:mark"}"#).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous under auth");
-}
+    }
     /// A sub-token never reaches the gate (ADR-0092 D4).
     async fn sub_registration_by_sub_token_still_refused_before_the_gate() {
         let Some(st) = rg_state(false) else { return };
@@ -20003,7 +17994,7 @@ async fn sub_registration_gate_order_cases() {
         let (s, b) = rg_subscribe(&st, &sub, "alice/shared", "bobw:mark", None).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
         assert!(b.contains("path-scoped sub-token"), "the existing refusal: {b}");
-}
+    }
     /// D1: a record created through the defect (pre-gate) on a topic its registrant
     /// cannot read is skipped -- not invoked, not deleted, and nothing leaks.
     async fn pre_gate_subscription_on_unreadable_topic_is_skipped_not_deleted() {
@@ -20029,7 +18020,7 @@ async fn sub_registration_gate_order_cases() {
         let (s, after) = get_as(&st, "/v1/subscriptions/sub-pre-1", &bob).await;
         assert_eq!(s, StatusCode::OK, "{after}");
         assert_eq!(keys(&after), keys_before, "a skip leaves no registrant-visible field");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         sub_registration_gate_order_target_first_then_topic_then_cap,
         sub_registration_host_topic_rule_unchanged,
@@ -20060,7 +18051,9 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
         self.inner.lock_for(key)
     }
-    fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
+    fn stripe_of(&self, key: &str) -> usize {
+        self.inner.stripe_of(key)
+    }
     fn with_locks(
         &self,
         keys: &[&str],
@@ -20141,7 +18134,7 @@ async fn skip_leaves_the_subscription_cases() {
         let (s, after) = get_as(&st, "/v1/subscriptions", &bob).await;
         assert_eq!(s, StatusCode::OK, "{after}");
         assert_eq!(shape(&after), (top0, items0), "a skip leaves no field in the list");
-}
+    }
     /// D12: a skipped delivery charges no call quota. Every tenant has a cap of
     /// "setup calls + 1"; three skips must leave that one call for the delivery
     /// after the re-grant.
@@ -20163,7 +18156,7 @@ async fn skip_leaves_the_subscription_cases() {
         st.regs.firings_idle().await;
         assert_eq!(n, 1, "the one remaining call is spent on the real delivery");
         assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "a skip charged the quota if this stays 0");
-}
+    }
     /// D2: revocation and re-grant take effect at the next event, both directions.
     async fn delivery_tracks_revocation_and_regrant() {
         let Some(st) = rg_state(false) else { return };
@@ -20185,7 +18178,7 @@ async fn skip_leaves_the_subscription_cases() {
         assert_eq!(crate::registrations::deliver_event(&st, &ev(3)).await, 1, "re-granted");
         st.regs.firings_idle().await;
         assert_eq!(rg_n(&st, "bobw", &bob).await, 2);
-}
+    }
     /// restact#691: one event claims every matching subscription in ONE coordinator call, read-gate skips and
     /// deliveries alike, so the claim cost per event does not grow with one tenant's subscription count.
     /// Kills: a per-subscription claim call in `deliver_event`; a skip claimed outside the batch.
@@ -20212,7 +18205,7 @@ async fn skip_leaves_the_subscription_cases() {
         batches[0].sort();
         ids.sort();
         assert_eq!(batches[0], ids, "the one call carried both subscriptions");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         skip_leaves_the_subscription_list_shape_unchanged,
         skipped_delivery_charges_no_quota,
@@ -20268,7 +18261,7 @@ async fn a_lost_claim_cases() {
         assert_eq!(fired, 1, "only the won claim fires");
         assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the lost claim's target was not invoked");
         assert_eq!(rg_n(&st, "alicew", &alice).await, 1, "the won claim's target was");
-}
+    }
     /// A delivery the read gate skips still takes the subscription's claim, with that subscription's id and the
     /// event's seq: the claim is what makes the skip final on a cluster (a peer that evaluates the event later
     /// cannot deliver it). No invocation happens.
@@ -20294,7 +18287,7 @@ async fn a_lost_claim_cases() {
             vec![(id, 41)],
             "the skip took exactly one claim: that subscription, that event"
         );
-}
+    }
     /// D3: anchor-policy changes and a descendant's own policy are re-resolved at
     /// each delivery.
     async fn delivery_tracks_anchor_policy_changes() {
@@ -20303,10 +18296,7 @@ async fn a_lost_claim_cases() {
         let open = r#"{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
         let shut = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
         rg_put(&st, "alicews", &alice, "a1", Some(open)).await;
-        assert_eq!(
-            put_json_as(&st, "/v1/alicews/doc", &alice, b"{}").await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/alicews/doc", &alice, b"{}").await, StatusCode::CREATED);
         rg_upload_mark(&st, "bobw:mark", "", &bob).await;
         let (s, b) = rg_subscribe(&st, &bob, "alicews/doc", "bobw:mark", None).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
@@ -20315,11 +18305,7 @@ async fn a_lost_claim_cases() {
         assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
         st.regs.firings_idle().await;
         rg_put(&st, "alicews", &alice, "a2", Some(shut)).await;
-        assert_eq!(
-            crate::registrations::deliver_event(&st, &ev(2)).await,
-            0,
-            "the anchor's read narrowed"
-        );
+        assert_eq!(crate::registrations::deliver_event(&st, &ev(2)).await, 0, "the anchor's read narrowed");
         st.regs.firings_idle().await;
         rg_put(&st, "alicews/doc", &alice, "d", Some(RG_OWNER_BOB)).await;
         assert_eq!(
@@ -20328,7 +18314,7 @@ async fn a_lost_claim_cases() {
             "the descendant's own policy admits bob again"
         );
         st.regs.firings_idle().await;
-}
+    }
     /// D4: a reader at delete time receives the `onDelete`.
     async fn on_delete_delivered_to_a_reader_at_delete_time() {
         let Some(st) = rg_state(false) else { return };
@@ -20341,7 +18327,7 @@ async fn a_lost_claim_cases() {
         assert_eq!(crate::registrations::deliver_event(&st, &ev).await, 1);
         st.regs.firings_idle().await;
         assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         a_lost_claim_does_not_fire_and_releases_its_room,
         subscription_skip_takes_the_claim,
@@ -20370,7 +18356,7 @@ async fn on_delete_withheld_cases() {
         assert_eq!(crate::registrations::deliver_event(&st, &ev).await, 0);
         st.regs.firings_idle().await;
         assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "not invoked");
-}
+    }
     /// D6: an `onDelete` with no pre-delete read set fails closed, even on a topic
     /// the registrant can read (a forged event, or one that crossed PostgreSQL).
     async fn on_delete_without_snapshot_fails_closed_even_on_a_readable_topic() {
@@ -20386,14 +18372,11 @@ async fn on_delete_withheld_cases() {
             "control: a readable topic delivers"
         );
         st.regs.firings_idle().await;
-        let forged = crate::events::Event {
-            pre_delete_read: None,
-            ..rg_event("alice/shared", "onDelete", 2)
-        };
+        let forged = crate::events::Event { pre_delete_read: None, ..rg_event("alice/shared", "onDelete", 2) };
         assert_eq!(crate::registrations::deliver_event(&st, &forged).await, 0);
         st.regs.firings_idle().await;
         assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "the forged onDelete invoked nothing");
-}
+    }
     /// D7: a subscription binds a PATH -- after deletion and on re-creation the
     /// current object's policy decides.
     async fn events_after_delete_and_on_recreation_follow_the_new_object() {
@@ -20419,20 +18402,13 @@ async fn on_delete_withheld_cases() {
         assert_eq!(crate::registrations::deliver_event(&st, &ev(3)).await, 1, "admits bob again");
         st.regs.firings_idle().await;
         assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
-}
+    }
     /// D8: the gate uses the REGISTRANT, never the target's run-as owner (no
     /// confused deputy through a `runs_as=owner` relay that can read more).
     async fn gate_uses_registrant_not_runs_as_owner_target() {
         let Some(st) = rg_state(false) else { return };
         let (alice, bob, carol, _) = rg_tokens();
-        rg_put(
-            &st,
-            "alice/c",
-            &alice,
-            "s",
-            Some(r#"{"read":["owner","sub:carol"]}"#),
-        )
-        .await;
+        rg_put(&st, "alice/c", &alice, "s", Some(r#"{"read":["owner","sub:carol"]}"#)).await;
         rg_upload_fwd(&st, &carol).await;
 
         let (s, b) = rg_subscribe(&st, &bob, "alice/c", "carolr:fwd", None).await;
@@ -20442,7 +18418,7 @@ async fn on_delete_withheld_cases() {
         st.regs.firings_idle().await;
         assert_eq!(n, 0, "(b) a pre-gate record is skipped on the registrant's authority");
         assert_eq!(rg_n(&st, "carolr", &carol).await, 0, "carol's relay never ran");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         on_delete_withheld_from_a_principal_revoked_before_delete,
         on_delete_without_snapshot_fails_closed_even_on_a_readable_topic,
@@ -20466,7 +18442,7 @@ async fn gate_does_not_require_cases() {
         st.regs.firings_idle().await;
         assert_eq!(n, 1);
         assert_eq!(rg_n(&st, "carolr", &carol).await, 1);
-}
+    }
     /// D10: a skip never records the min gap, so the next PERMITTED delivery is not
     /// suppressed by it; a delivery that does fire still starts the gap.
     async fn skip_does_not_consume_the_min_gap() {
@@ -20482,11 +18458,7 @@ async fn gate_does_not_require_cases() {
         assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "revoked: skipped");
         st.regs.firings_idle().await;
         rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
-        assert_eq!(
-            crate::registrations::deliver_event(&st, &ev(2)).await,
-            1,
-            "the skip left no gap behind"
-        );
+        assert_eq!(crate::registrations::deliver_event(&st, &ev(2)).await, 1, "the skip left no gap behind");
         st.regs.firings_idle().await;
         assert_eq!(
             crate::registrations::deliver_event(&st, &ev(3)).await,
@@ -20494,7 +18466,7 @@ async fn gate_does_not_require_cases() {
             "control: the gap is still enforced after a real firing"
         );
         st.regs.firings_idle().await;
-}
+    }
     /// D11: under auth, an anonymous registrant on a host topic is skipped.
     async fn host_topic_delivery_skips_anonymous_registrant_under_auth() {
         let Some(st) = rg_state(false) else { return };
@@ -20503,36 +18475,21 @@ async fn gate_does_not_require_cases() {
         rg_insert_pre_gate(&st, "sub-pre-anon", "anonymous", "bobw:mark", "@host/checkpoint", None);
         rg_insert_pre_gate(&st, "sub-pre-bob", "bob", "bobw:mark", "@host/checkpoint", None);
         let ev = rg_event("@host/checkpoint", "checkpoint-finished", 1);
-        assert_eq!(
-            crate::registrations::deliver_event(&st, &ev).await,
-            1,
-            "only bob's record delivers"
-        );
+        assert_eq!(crate::registrations::deliver_event(&st, &ev).await, 1, "only bob's record delivers");
         st.regs.firings_idle().await;
         assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
-}
+    }
     /// T1: the gate token is advertised wherever `verb-subscriptions` is.
     async fn verb_subscriptions_read_gate_token_advertised_with_verb_subscriptions() {
         let st = fresh_state();
-        let (_s, _h, b) = send(
-            &st,
-            Request::builder()
-                .method("GET")
-                .uri("/.well-known/restact")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (_s, _h, b) =
+            send(&st, Request::builder().method("GET").uri("/.well-known/restact").body(Body::empty()).unwrap()).await;
         let doc: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&b)).unwrap();
-        let feats: Vec<&str> = doc["service"]["features"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
+        let feats: Vec<&str> =
+            doc["service"]["features"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         assert!(feats.contains(&"verb-subscriptions"), "sanity: {feats:?}");
         assert!(feats.contains(&"verb-subscriptions-read-gate"), "features: {feats:?}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         gate_does_not_require_the_runs_as_owner_to_read,
         skip_does_not_consume_the_min_gap,
@@ -20565,7 +18522,7 @@ async fn discovery_advertises_readers_matchers_cases() {
             let feats = v["service"]["features"].as_array().unwrap();
             assert!(feats.iter().any(|f| f == "readers-matchers"), "missing feature readers-matchers: {feats:?}");
         }
-}
+    }
     /// D7 — a bare string and a list are accepted in verb policy and round-trip as
     /// written (one matcher reads back as a bare string, a list as a list).
     async fn readers_matcher_accepted_in_verb_policy_and_round_trips() {
@@ -20579,7 +18536,7 @@ async fn discovery_advertises_readers_matchers_cases() {
         assert_eq!(s, StatusCode::NO_CONTENT);
         let pol = policy_json_as(&st, "rd:rt", &alice).await;
         assert_eq!(list(&pol, "execute"), ["readers:ws/a", "readers:ws/b/c"], "{pol}");
-}
+    }
     /// D7 — valid in a verb's `read`, `execute` and `write` lists ("Verb policy only.
     /// It is valid in a verb's `read`, `execute` and `write` lists").
     async fn readers_matcher_accepted_in_read_execute_and_write() {
@@ -20591,7 +18548,7 @@ async fn discovery_advertises_readers_matchers_cases() {
             let pol = policy_json_as(&st, "rd:acts", &alice).await;
             assert_eq!(list(&pol, action), ["owner", "readers:ws/a"], "{action}: {pol}");
         }
-}
+    }
     /// D7 edge — mixed with other subjects in one list: all kept, order preserved,
     /// and a malformed `readers:` among valid subjects refuses the whole write.
     async fn readers_matcher_mixed_with_other_subjects() {
@@ -20609,7 +18566,7 @@ async fn discovery_advertises_readers_matchers_cases() {
         assert_eq!(put_json_as(&st, "/v1/rd:mix/policy", &alice, bad).await, StatusCode::BAD_REQUEST);
         let after = policy_json_as(&st, "rd:mix", &alice).await;
         assert_eq!(after, pol, "a refused write must change nothing");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         discovery_advertises_readers_matchers,
         readers_matcher_accepted_in_verb_policy_and_round_trips,
@@ -20631,27 +18588,27 @@ async fn readers_matcher_malformed_forms_cases() {
         );
         let before = policy_json_as(&st, "rd:bad", &alice).await;
         for tok in [
-            "readers:",            // empty path
-            "readers:/abs",        // leading slash
-            "readers:a/../b",      // `..` segment (never normalized to `b`)
+            "readers:",       // empty path
+            "readers:/abs",   // leading slash
+            "readers:a/../b", // `..` segment (never normalized to `b`)
             "readers:..",
             "readers:a/..",
-            "readers:./a",         // `.` segment
+            "readers:./a", // `.` segment
             "readers:a/./b",
-            "readers:a?x",         // query
-            "readers:a#x",         // fragment
-            "readers:a:v",         // verb
+            "readers:a?x", // query
+            "readers:a#x", // fragment
+            "readers:a:v", // verb
             "readers:a/b:v",
-            "readers:a/*",         // wildcard segment
+            "readers:a/*", // wildcard segment
             "readers:*",
-            "readers:a/{id}",      // template segment
+            "readers:a/{id}", // template segment
         ] {
             let body = format!(r#"{{"execute":["{tok}"]}}"#);
             let s = put_json_as(&st, "/v1/rd:bad/policy", &alice, body.as_bytes()).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "`{tok}` must be 400 invalid-input");
         }
         assert_eq!(policy_json_as(&st, "rd:bad", &alice).await, before, "refused writes change nothing");
-}
+    }
     /// D7 — a 400 in verb policy is `invalid-input` (problem+json), not a bare status.
     async fn readers_matcher_malformed_is_invalid_input_problem() {
         let (st, alice, _) = readers_fixture("rd:prob").await;
@@ -20660,7 +18617,7 @@ async fn readers_matcher_malformed_forms_cases() {
         let (s, _, b) = vreq(&st, "PUT", "/v1/rd:prob/policy", &alice, &[], br#"{"execute":["readers:/abs"]}"#).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
         assert!(b.contains("invalid-input"), "problem type must be invalid-input: {b}");
-}
+    }
     /// D7 — refused in an object `$policy` (400); the write stores nothing.
     /// (`all_tokens_valid` rejects the unknown token); it is the guard that
     /// must stay green if a verb-policy parser ever learns `readers:`.
@@ -20669,7 +18626,13 @@ async fn readers_matcher_malformed_forms_cases() {
         let (alice, _) = alice_bob();
         // Control: the same body with a supported matcher is accepted.
         assert_eq!(
-            put_json_as(&st, "/v1/rdobj/0", &alice, br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#).await,
+            put_json_as(
+                &st,
+                "/v1/rdobj/0",
+                &alice,
+                br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+            )
+            .await,
             StatusCode::CREATED
         );
         for action in ["read", "write", "delete"] {
@@ -20682,7 +18645,7 @@ async fn readers_matcher_malformed_forms_cases() {
         }
         let (s, _) = get_as(&st, "/v1/rdobj/1", &alice).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "a refused write creates no object");
-}
+    }
     /// A caller who may not write the verb gets the authorization refusal for a malformed `props` body,
     /// the one a well-formed body gets: the body shape is never inspected (or revealed) before the gate.
     async fn props_authorization_refusal_precedes_the_body_shape() {
@@ -20697,11 +18660,16 @@ async fn readers_matcher_malformed_forms_cases() {
         assert_eq!(well_formed, StatusCode::FORBIDDEN, "control: a well-formed body from a non-writer");
         for body in [&br#"[{"name":"x"}]"#[..], b"[]", b"{}", br#"{"dataProperties":{}}"#, b"not json"] {
             let s = put_json_as(&st, "/v1/pa:gate/props", &bob, body).await;
-            assert_eq!(s, well_formed, "a non-writer's malformed body {:?} gets the authorization refusal", String::from_utf8_lossy(body));
+            assert_eq!(
+                s,
+                well_formed,
+                "a non-writer's malformed body {:?} gets the authorization refusal",
+                String::from_utf8_lossy(body)
+            );
         }
         let (_, after) = get_as(&st, "/v1/pa:gate/props", &alice).await;
         assert_eq!(before, after, "nothing changed");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         readers_matcher_malformed_forms_are_400,
         readers_matcher_malformed_is_invalid_input_problem,
@@ -20771,7 +18739,8 @@ async fn readers_matcher_refused_cases() {
         assert_eq!(put_json_as(&st, "/v1/rd:acl/props", &alice, ok).await, StatusCode::NO_CONTENT);
         let (_, before) = get_as(&st, "/v1/rd:acl/props", &alice).await;
         for action in ["read", "write"] {
-            let body = format!(r#"{{"dataProperties":[{{"name":"body","acl":{{"{action}":["owner","readers:ws/a"]}}}}]}}"#);
+            let body =
+                format!(r#"{{"dataProperties":[{{"name":"body","acl":{{"{action}":["owner","readers:ws/a"]}}}}]}}"#);
             let req = Request::builder()
                 .method("PUT")
                 .uri("/v1/rd:acl/props")
@@ -20786,7 +18755,7 @@ async fn readers_matcher_refused_cases() {
         }
         let (_, after) = get_as(&st, "/v1/rd:acl/props", &alice).await;
         assert_eq!(after, before, "refused declarations change nothing");
-}
+    }
     /// D7 direct invoke: member admitted; non-member 403; anonymous 401; a revoked
     /// read grant is honoured on the very next call (live, no cache); restoring it
     /// re-admits; deleting the object fails closed for everyone but the verb owner.
@@ -20824,7 +18793,7 @@ async fn readers_matcher_refused_cases() {
         assert_eq!(rd_invoke(&st, "rdd:run", &bob).await, StatusCode::FORBIDDEN, "object deleted");
         assert_eq!(rd_invoke(&st, "rdd:run", &carol).await, StatusCode::FORBIDDEN, "object deleted");
         assert_eq!(rd_invoke(&st, "rdd:run", &alice).await, StatusCode::OK, "owner matcher still admits");
-}
+    }
     /// D7 fail closed with `readers:` as the ONLY matcher: the object's owner is
     /// admitted while the object exists and is refused once it is gone.
     async fn readers_only_matcher_admits_object_reader_and_refuses_when_absent() {
@@ -20850,7 +18819,7 @@ async fn readers_matcher_refused_cases() {
         );
         assert_eq!(delete_as(&st, "/v1/rdo/ws", &alice).await, StatusCode::NO_CONTENT);
         assert_eq!(rd_invoke(&st, "rdo:run", &alice).await, StatusCode::FORBIDDEN, "absent => fail closed");
-}
+    }
     /// D7: "A publicly readable object therefore admits the anonymous principal too."
     async fn readers_on_a_public_object_admits_the_anonymous_principal() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -20871,7 +18840,7 @@ async fn readers_matcher_refused_cases() {
         rd_put_object(&st, "rdp/ws", &alice, &["owner"]).await;
         let (s, _) = post(&st, "/v1/rdp:run", b"echo hi").await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "no longer public: anonymous is refused");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         readers_matcher_refused_in_property_acl,
         readers_execute_is_live_at_direct_invoke_and_fails_closed_when_object_absent,
@@ -20902,7 +18871,7 @@ async fn readers_on_a_public_cases() {
         assert_eq!(rd_invoke(&st, "rdq:run", &bob).await, StatusCode::OK);
         rd_put_object(&st, "rdq/ws", &alice, &["owner"]).await;
         assert_eq!(rd_invoke(&st, "rdq:run", &bob).await, StatusCode::FORBIDDEN);
-}
+    }
     /// a persisted `readers:` verb policy survives a host restart (it is loaded
     /// through `parse_verb_subjects`) and is still live afterwards.
     async fn readers_verb_policy_survives_a_restart_and_stays_live() {
@@ -20933,7 +18902,7 @@ async fn readers_on_a_public_cases() {
         assert_eq!(rd_invoke(&st, "rds:run", &carol).await, StatusCode::FORBIDDEN, "non-member refused after restart");
         let pol = policy_json_as(&st, "rds:run", &alice).await;
         assert_eq!(list(&pol, "execute"), ["readers:rds/ws"], "{pol}");
-}
+    }
     /// A store error while resolving the governing ANCHOR is a non-match, never a
     /// fall-through to the default `read=[public]`. FsStore, inheritance on, only the
     /// anchor's state file corrupted.
@@ -20970,10 +18939,7 @@ async fn readers_on_a_public_cases() {
         assert_eq!(rd_invoke(&st, "rdf:run", &bob).await, StatusCode::FORBIDDEN);
         assert_eq!(post(&st, "/v1/rdf:run", b"echo hi").await.0, StatusCode::UNAUTHORIZED);
         // Corrupt ONLY the anchor's state file.
-        let anchor_file = data
-            .path()
-            .join("state")
-            .join(format!("{}.json", crate::store::sha256_hex(b"rdf")));
+        let anchor_file = data.path().join("state").join(format!("{}.json", crate::store::sha256_hex(b"rdf")));
         assert!(anchor_file.exists());
         std::fs::write(&anchor_file, b"{ not json").unwrap();
         assert_eq!(rd_invoke(&st, "rdf:run", &bob).await, StatusCode::FORBIDDEN, "bob must stay refused");
@@ -20984,7 +18950,7 @@ async fn readers_on_a_public_cases() {
         );
         let (s, b) = upload_as(&st, "verb=rdf:run", &bob, &demo).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "bob must not replace the verb's code: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         readers_on_a_public_object_is_decided_by_the_resolver_for_a_plain_member,
         readers_verb_policy_survives_a_restart_and_stays_live,
@@ -20998,11 +18964,11 @@ async fn readers_on_a_public_cases() {
 /// whose `$policy` value is corrupt (own, or on an ancestor the walk visits).
 #[test]
 fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_fault() {
+    use crate::auth::Principal;
     use crate::policy::ReadersResolver;
     use crate::telemetry::test_capture::CaptureLayer;
-    use tracing_subscriber::layer::SubscriberExt;
-    use crate::auth::Principal;
     use std::collections::BTreeMap;
+    use tracing_subscriber::layer::SubscriberExt;
     const SENTINEL: &str = "SENTINEL-T10-RECORD";
     let data = tempfile::tempdir().unwrap();
     let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
@@ -21016,9 +18982,8 @@ fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_
         a.insert("$policy".to_string(), serde_json::Value::from(policy.to_string()));
         store.put_attrs(path, &a).unwrap();
     };
-    let state_file = |path: &str| {
-        data.path().join("state").join(format!("{}.json", crate::store::sha256_hex(path.as_bytes())))
-    };
+    let state_file =
+        |path: &str| data.path().join("state").join(format!("{}.json", crate::store::sha256_hex(path.as_bytes())));
     let anchor = r#"{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
     let reset = || {
         put("rdn", anchor);
@@ -21052,28 +19017,32 @@ fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_
     // (path, what to break, how)
     type Break<'a> = Box<dyn Fn() + 'a>;
     let cases: Vec<(&str, &str, Break)> = vec![
-        ("rdn/mid/obj", "named object record unparseable", Box::new(|| {
-            std::fs::write(state_file("rdn/mid/obj"), format!("{{ {SENTINEL}")).unwrap()
-        })),
-        ("rdn/mid/obj", "intermediate ancestor record unparseable", Box::new(|| {
-            std::fs::write(state_file("rdn/mid"), format!("{{ {SENTINEL}")).unwrap()
-        })),
-        ("rdn/mid/obj", "anchor record unparseable", Box::new(|| {
-            std::fs::write(state_file("rdn"), format!("{{ {SENTINEL}")).unwrap()
-        })),
-        ("rdn/mid/obj", "intermediate record mode 000", Box::new(|| {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(state_file("rdn/mid"), std::fs::Permissions::from_mode(0o000)).unwrap()
-        })),
-        ("rdn/own", "own $policy value unparseable", Box::new(|| {
-            put("rdn/own", &format!("{{ {SENTINEL}"))
-        })),
-        ("rdn/mid/obj", "ancestor $policy value unparseable", Box::new(|| {
-            put("rdn/mid", &format!("{{ {SENTINEL}"))
-        })),
-        ("rdn/mid/obj", "anchor $policy value unparseable", Box::new(|| {
-            put("rdn", &format!("{{ {SENTINEL}"))
-        })),
+        (
+            "rdn/mid/obj",
+            "named object record unparseable",
+            Box::new(|| std::fs::write(state_file("rdn/mid/obj"), format!("{{ {SENTINEL}")).unwrap()),
+        ),
+        (
+            "rdn/mid/obj",
+            "intermediate ancestor record unparseable",
+            Box::new(|| std::fs::write(state_file("rdn/mid"), format!("{{ {SENTINEL}")).unwrap()),
+        ),
+        (
+            "rdn/mid/obj",
+            "anchor record unparseable",
+            Box::new(|| std::fs::write(state_file("rdn"), format!("{{ {SENTINEL}")).unwrap()),
+        ),
+        (
+            "rdn/mid/obj",
+            "intermediate record mode 000",
+            Box::new(|| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(state_file("rdn/mid"), std::fs::Permissions::from_mode(0o000)).unwrap()
+            }),
+        ),
+        ("rdn/own", "own $policy value unparseable", Box::new(|| put("rdn/own", &format!("{{ {SENTINEL}")))),
+        ("rdn/mid/obj", "ancestor $policy value unparseable", Box::new(|| put("rdn/mid", &format!("{{ {SENTINEL}")))),
+        ("rdn/mid/obj", "anchor $policy value unparseable", Box::new(|| put("rdn", &format!("{{ {SENTINEL}")))),
     ];
     for (path, what, brk) in cases {
         reset();
@@ -21123,7 +19092,7 @@ async fn readers_resolver_applies_sub_cases() {
         assert!(r.principal_can_read("rdz/ws", &scoped("rdz")), "in scope");
         assert!(!r.principal_can_read("rdz/ws", &scoped("elsewhere")), "out of scope");
         assert!(!r.principal_can_read("rdz/ws", &scoped("rd")), "byte prefix is not a segment prefix");
-}
+    }
     /// D7 compose: runs-as-caller means the callee's `readers:` gate is evaluated
     /// at the inner hop for the ORIGINAL caller, live.
     async fn readers_gate_is_evaluated_at_a_compose_hop_for_the_original_caller() {
@@ -21163,7 +19132,7 @@ async fn readers_resolver_applies_sub_cases() {
         assert_eq!(via(&bob).await.0, StatusCode::FORBIDDEN, "revoked: refused at the inner hop, live");
         assert_eq!(delete_as(&st, "/v1/rdc/ws", &alice).await, StatusCode::NO_CONTENT);
         assert_eq!(via(&bob).await.0, StatusCode::FORBIDDEN, "absent object: fail closed at the inner hop");
-}
+    }
     /// D7 management read: a verb whose `read` list names `readers:` gates its
     /// `meta` and `code` reads live, and fails closed when the object is absent.
     async fn readers_in_read_policy_gates_management_reads_live() {
@@ -21193,7 +19162,7 @@ async fn readers_resolver_applies_sub_cases() {
         assert_eq!(delete_as(&st, "/v1/rdm/ws", &alice).await, StatusCode::NO_CONTENT);
         assert_eq!(get_as(&st, "/v1/rdm:v/meta", &bob).await.0, StatusCode::FORBIDDEN, "absent object");
         assert_eq!(get_as(&st, "/v1/rdm:v/meta", &alice).await.0, StatusCode::OK, "owner matcher admits");
-}
+    }
     /// D7 write site (replacement through `POST /v1/modules`, ADR-0060 D1): a
     /// non-owner replacement must satisfy the registration's own `write` list.
     async fn readers_in_write_policy_gates_verb_replacement_live() {
@@ -21221,7 +19190,7 @@ async fn readers_resolver_applies_sub_cases() {
         assert_eq!(replace(&bob).await, StatusCode::CREATED, "member passes the write gate");
         rd_put_object(&st, "rdw/ws", &alice, &["owner"]).await;
         assert_eq!(replace(&bob).await, StatusCode::FORBIDDEN, "revoked, live");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         readers_resolver_applies_sub_token_confinement,
         readers_gate_is_evaluated_at_a_compose_hop_for_the_original_caller,
@@ -21278,7 +19247,7 @@ async fn readers_in_write_policy_cases() {
             StatusCode::NO_CONTENT,
             "alice owns the verb, so she may manage and cascade-remove it whatever its write list says"
         );
-}
+    }
     /// D7 registrations: creation checks the registrant's attenuated (subject-only)
     /// authority against `readers:`, and every FIRING re-evaluates it live under the
     /// same authority (schedule and subscription alike).
@@ -21303,7 +19272,9 @@ async fn readers_in_write_policy_cases() {
         .await;
         assert_eq!(s, StatusCode::CREATED);
         let tick = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
-        let (s, b) = upload_src_as(&st, "verb=rdnpc:tick&kind=action&lang=text/javascript", &alice, "text/javascript", tick).await;
+        let (s, b) =
+            upload_src_as(&st, "verb=rdnpc:tick&kind=action&lang=text/javascript", &alice, "text/javascript", tick)
+                .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let s = put_json_as(
             &st,
@@ -21360,7 +19331,7 @@ async fn readers_in_write_policy_cases() {
         assert_eq!(count(st.clone(), alice.clone()).await, "2", "revoked: neither registration fires");
         let (s, b) = post_as(&st, "/v1/schedules", &bob, sched).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "revoked: a new registration is refused: {b}");
-}
+    }
     /// D7 "Never evaluated outside verb policy": a `readers:` token that is stored
     /// in an OBJECT's `$policy` out of band is a non-match and is never resolved
     /// (no recursion, no widening). The positive control (`sub:carol` in the same
@@ -21378,7 +19349,10 @@ async fn readers_in_write_policy_cases() {
         attrs.insert("n".to_string(), serde_json::Value::from("1".to_string()));
         attrs.insert(
             "$policy".to_string(),
-            serde_json::Value::from(r#"{"read":["owner","sub:carol","readers:rdn/b"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+            serde_json::Value::from(
+                r#"{"read":["owner","sub:carol","readers:rdn/b"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+            ),
+        );
         let alice_p = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
         st.exec
             .object_put("rdn/a", &alice_p, attrs, None)
@@ -21398,7 +19372,7 @@ async fn readers_in_write_policy_cases() {
             StatusCode::FORBIDDEN,
             "a readers: token in object $policy is never evaluated, however it was stored"
         );
-}
+    }
     /// D7 "chain": `readers:<path>` follows the object's governing anchor (ADR-0062)
     /// when it has no `$policy` of its own, and tracks changes to the ANCHOR live. A
     /// verb's `readers:` never consults another VERB's policy (resolution is the
@@ -21416,10 +19390,7 @@ async fn readers_in_write_policy_cases() {
             StatusCode::CREATED
         );
         // A policy-less child: its read decision is the anchor's.
-        assert_eq!(
-            put_json_as(&st, "/v1/rdi/pages/p1", &alice, br#"{"body":"hi"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/rdi/pages/p1", &alice, br#"{"body":"hi"}"#).await, StatusCode::CREATED);
         rd_deploy_with_policy(
             &st,
             &demo,
@@ -21459,7 +19430,7 @@ async fn readers_in_write_policy_cases() {
         )
         .await;
         assert_eq!(rd_invoke(&st, "rdi:viaverb", &carol).await, StatusCode::FORBIDDEN, "no object => no match");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         readers_in_write_policy_do_not_gate_the_object_delete_cascade,
         readers_gate_registration_creation_and_every_firing_live,
@@ -21548,12 +19519,7 @@ fn root_accessor_src(kind: &str) -> String {
     r#"function invoke(i){ return "HIJACKED-BY-ROOT-ACCESSOR"; }"#.to_string()
 }
 
-async fn deploy_root_js(
-    st: &Arc<AppState>,
-    token: &str,
-    name: &str,
-    kind: &str,
-) -> (StatusCode, HeaderMap, String) {
+async fn deploy_root_js(st: &Arc<AppState>, token: &str, name: &str, kind: &str) -> (StatusCode, HeaderMap, String) {
     let req = Request::builder()
         .method("POST")
         .uri(format!("/v1/modules?verb=:{name}&kind={kind}&lang=text/javascript&wall_ms=30000"))
@@ -21594,7 +19560,7 @@ async fn root_reserved_accessor_deploy_cases() {
                 );
             }
         }
-}
+    }
     /// The operator (the identity the admin routes accept) MAY deploy a root accessor.
     /// (If the orchestrator rules that no one may, this test is the one to flip.)
     async fn root_reserved_accessor_deploy_is_allowed_for_the_operator() {
@@ -21607,7 +19573,7 @@ async fn root_reserved_accessor_deploy_cases() {
                 assert!(root_verb_registered(&st, &ops, name).await, "{backend:?}: ':{name}' registered");
             }
         }
-}
+    }
     /// Without any operator configured, nobody can deploy one: the operator
     /// authority is opt-in (`RESTACT_ADMIN_RESET`), not implied by being first.
     async fn root_reserved_accessor_deploy_is_refused_for_everyone_when_no_operator_is_configured() {
@@ -21618,7 +19584,7 @@ async fn root_reserved_accessor_deploy_cases() {
                 assert_eq!(s, StatusCode::FORBIDDEN, "{backend:?}: {sub} with no operator configured: {b}");
             }
         }
-}
+    }
     /// The hijack itself is impossible: after carol TRIES to plant root `:get` and
     /// `:update` (her attempt is deliberately not asserted here; the tests above own
     /// the refusal), bare GET/PUT on other users' objects are served from storage,
@@ -21683,7 +19649,7 @@ async fn root_reserved_accessor_deploy_cases() {
             let (_, b) = get_as(&st, "/v1/alicecfg", &alice).await;
             assert!(b.contains("alice-value") && !b.contains("HIJACKED"), "{backend:?}: {b}");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         root_reserved_accessor_deploy_is_refused_for_a_non_operator,
         root_reserved_accessor_deploy_is_allowed_for_the_operator,
@@ -21714,12 +19680,17 @@ async fn reserved_accessor_bound_cases() {
                 .body(Body::from(r#"function invoke(i){ return "BOUND-ACCESSOR-OUTPUT"; }"#))
                 .unwrap();
             let (s, _, b) = send(&st, req).await;
-            assert_eq!(s, StatusCode::CREATED, "{backend:?}: owner binds :get to her own object: {}", String::from_utf8_lossy(&b));
+            assert_eq!(
+                s,
+                StatusCode::CREATED,
+                "{backend:?}: owner binds :get to her own object: {}",
+                String::from_utf8_lossy(&b)
+            );
             let (s, b) = get_as(&st, "/v1/ownedobj", &alice).await;
             assert_eq!(s, StatusCode::OK, "{backend:?}: {b}");
             assert!(b.contains("BOUND-ACCESSOR-OUTPUT"), "{backend:?}: bound accessor dispatch: {b}");
         }
-}
+    }
     /// Pin: an UNRESERVED verb name at the service root is operator-only on an auth
     /// host too; a lifecycle-hook name is not an accessor name.
     async fn unreserved_root_verb_deploy_is_operator_only() {
@@ -21733,7 +19704,7 @@ async fn reserved_accessor_bound_cases() {
             assert_eq!(s, StatusCode::CREATED, "{backend:?}: operator root verb: {b}");
             assert!(root_verb_registered(&st, &carol, "rootping").await, "{backend:?}");
         }
-}
+    }
     /// Pin of CURRENT behaviour, no ruling to change it: on an anonymous-open host
     /// (no auth configured) a root accessor deploy is accepted, because every caller
     /// is the same anonymous principal and there is no one to protect from. If the
@@ -21758,7 +19729,7 @@ async fn reserved_accessor_bound_cases() {
             .unwrap();
         let (s, _, _) = send(&st, req).await;
         assert_eq!(s, StatusCode::CREATED, "anonymous-open root accessor deploy (current behaviour)");
-}
+    }
     /// restact#279, the other deploy-shaped paths: with a root `:get` already
     /// registered (by the operator) and a write grant held by a non-operator,
     /// `PUT :get/code` (replace) and `POST :get/rollback` are refused like a deploy,
@@ -21789,7 +19760,12 @@ async fn reserved_accessor_bound_cases() {
                     .unwrap()
             };
             let (s, h, b) = send(&st, put_code(carol.clone())).await;
-            assert_eq!(s, StatusCode::FORBIDDEN, "{backend:?}: non-operator PUT root :get/code: {}", String::from_utf8_lossy(&b));
+            assert_eq!(
+                s,
+                StatusCode::FORBIDDEN,
+                "{backend:?}: non-operator PUT root :get/code: {}",
+                String::from_utf8_lossy(&b)
+            );
             let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
             assert!(ct.starts_with("application/problem+json"), "{backend:?}: {ct}");
             let detail = String::from_utf8_lossy(&b).to_string();
@@ -21801,7 +19777,7 @@ async fn reserved_accessor_bound_cases() {
             let (s, _, b) = send(&st, put_code(ops.clone())).await;
             assert!(s.is_success(), "{backend:?}: operator PUT root :get/code: {s} {}", String::from_utf8_lossy(&b));
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         reserved_accessor_bound_to_an_owned_object_still_works,
         unreserved_root_verb_deploy_is_operator_only,
@@ -21825,10 +19801,8 @@ async fn reserved_accessor_bound_cases() {
 // cells are the implicit-binding wildcard accessors and the root lifecycle hooks.
 // =========================================================================
 
-const EXT_BINDINGS: [(crate::policy::ObjectBinding, &str); 2] = [
-    (crate::policy::ObjectBinding::Implicit, "implicit"),
-    (crate::policy::ObjectBinding::Strict, "strict"),
-];
+const EXT_BINDINGS: [(crate::policy::ObjectBinding, &str); 2] =
+    [(crate::policy::ObjectBinding::Implicit, "implicit"), (crate::policy::ObjectBinding::Strict, "strict")];
 
 fn ext_state(
     backend: RootBackend,
@@ -21857,12 +19831,7 @@ fn ext_state(
 }
 
 /// Deploy JS at an arbitrary route (`verb` is the route id, braces allowed).
-async fn deploy_route_js(
-    st: &Arc<AppState>,
-    token: &str,
-    verb: &str,
-    kind: &str,
-) -> (StatusCode, HeaderMap, String) {
+async fn deploy_route_js(st: &Arc<AppState>, token: &str, verb: &str, kind: &str) -> (StatusCode, HeaderMap, String) {
     let enc = verb.replace('{', "%7B").replace('}', "%7D");
     let req = Request::builder()
         .method("POST")
@@ -21920,19 +19889,27 @@ async fn wildcard_first_segment_reserved_cases() {
                         if matches!(binding, crate::policy::ObjectBinding::Strict) && s == StatusCode::CONFLICT {
                             continue;
                         }
-                        check_problem_403(&mut fails, s, &h, &format!("{backend:?}/{bname}: non-operator deploying '{route}'"), &b);
+                        check_problem_403(
+                            &mut fails,
+                            s,
+                            &h,
+                            &format!("{backend:?}/{bname}: non-operator deploying '{route}'"),
+                            &b,
+                        );
                     }
                 }
             }
         }
         assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
-}
+    }
     /// (i) The operator may bind a leading-wildcard accessor under implicit binding
     /// (under strict the pre-existing wildcard-rooted refusal applies to
     /// everyone, so strict is not asserted here).
     async fn wildcard_first_segment_reserved_accessor_deploy_is_allowed_for_the_operator_under_implicit() {
         for backend in [RootBackend::Mem, RootBackend::Fs] {
-            let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Implicit) else { return };
+            let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Implicit) else {
+                return;
+            };
             let ops = tok("ops");
             for (name, kind) in ROOT_ACCESSORS {
                 let route = format!("{{id}}:{name}");
@@ -21940,7 +19917,7 @@ async fn wildcard_first_segment_reserved_cases() {
                 assert_eq!(s, StatusCode::CREATED, "{backend:?}: operator deploying '{route}': {b}");
             }
         }
-}
+    }
     /// (i) The hijack itself: after carol tries `{id}:get` / `{id}:update`, a bare
     /// GET/PUT of another user's top-level object is served from storage.
     async fn refused_wildcard_accessor_leaves_bare_get_and_put_served_from_storage() {
@@ -21986,7 +19963,7 @@ async fn wildcard_first_segment_reserved_cases() {
                 assert!(b.contains("alice-value") && !b.contains("HIJACKED"), "{ctx}: {b}");
             }
         }
-}
+    }
     /// (ii) A non-operator is refused a lifecycle hook bound at the service root.
     /// (Under STRICT binding the literal root is exempt from the ownership gate,
     /// so a green cell here would mean the extension is only needed for implicit;
@@ -21999,12 +19976,18 @@ async fn wildcard_first_segment_reserved_cases() {
                 let carol = tok("carol");
                 for hook in ["onCreate", "onChange", "onDelete"] {
                     let (s, h, b) = deploy_route_js(&st, &carol, &format!(":{hook}"), "action").await;
-                    check_problem_403(&mut fails, s, &h, &format!("{backend:?}/{bname}: non-operator root ':{hook}'"), &b);
+                    check_problem_403(
+                        &mut fails,
+                        s,
+                        &h,
+                        &format!("{backend:?}/{bname}: non-operator root ':{hook}'"),
+                        &b,
+                    );
                 }
             }
         }
         assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         wildcard_first_segment_reserved_accessor_deploy_is_refused_for_a_non_operator,
         wildcard_first_segment_reserved_accessor_deploy_is_allowed_for_the_operator_under_implicit,
@@ -22029,7 +20012,7 @@ async fn root_lifecycle_hook_deploy_cases() {
             }
         }
         assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
-}
+    }
     /// (ii) The operator may bind a root hook.
     async fn root_lifecycle_hook_deploy_is_allowed_for_the_operator() {
         for backend in [RootBackend::Mem, RootBackend::Fs] {
@@ -22041,7 +20024,7 @@ async fn root_lifecycle_hook_deploy_cases() {
                 }
             }
         }
-}
+    }
     /// (ii, wildcard form) A leading-wildcard hook (`{id}:onCreate`) fires on every
     /// top-level object, the same scope as a root hook: refused for a non-operator.
     async fn wildcard_first_segment_lifecycle_hook_deploy_is_refused_for_a_non_operator() {
@@ -22055,7 +20038,7 @@ async fn root_lifecycle_hook_deploy_cases() {
             check_problem_403(&mut fails, s, &h, &format!("{bname}: non-operator '{{id}}:onCreate'"), &b);
         }
         assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
-}
+    }
     /// Pin: a hook bound to an object the deployer OWNS still deploys, under both
     /// bindings (a non-wildcard first segment is not root scope).
     async fn lifecycle_hook_bound_to_an_owned_object_still_deploys() {
@@ -22074,7 +20057,7 @@ async fn root_lifecycle_hook_deploy_cases() {
                 }
             }
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         root_lifecycle_hook_deploy_is_refused_for_everyone_when_no_operator_is_configured,
         root_lifecycle_hook_deploy_is_allowed_for_the_operator,
@@ -22109,10 +20092,7 @@ fn c1_enc(s: &str) -> String {
 async fn c1_deploy(st: &Arc<AppState>, token: &str, route: &str, kind: &str, src: &str) -> (StatusCode, String) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!(
-            "/v1/modules?verb={}&kind={kind}&lang=text/javascript&wall_ms=30000&exec=public",
-            c1_enc(route)
-        ))
+        .uri(format!("/v1/modules?verb={}&kind={kind}&lang=text/javascript&wall_ms=30000&exec=public", c1_enc(route)))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(src.to_string()))
@@ -22154,7 +20134,9 @@ async fn non_canonical_object_path_cases() {
                             let route = format!("{sp}:{name}");
                             let (s, b) = c1_deploy(&st, &t, &route, kind, C1_HIJACK_SRC).await;
                             if s != StatusCode::BAD_REQUEST {
-                                fails.push(format!("{backend:?}/{bname} {who} deploy '{route}': got {s}, want 400 ({b})"));
+                                fails.push(format!(
+                                    "{backend:?}/{bname} {who} deploy '{route}': got {s}, want 400 ({b})"
+                                ));
                             }
                         }
                     }
@@ -22169,7 +20151,7 @@ async fn non_canonical_object_path_cases() {
             }
         }
         assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
-}
+    }
     /// (a) The effect, not only the status: after a carol attempt at every
     /// non-canonical spelling, bare reads and creations are still served by the
     /// host (no hijack, no root-hook witness), under both bindings and backends.
@@ -22216,7 +20198,7 @@ async fn non_canonical_object_path_cases() {
             }
         }
         assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
-}
+    }
     /// (a) The `:verb/<prop>` routes: with the operator's canonical root `:get`
     /// carrying a public write grant, every property write spelled with a
     /// non-canonical object path is 400 (carol AND the operator), and nothing
@@ -22230,7 +20212,8 @@ async fn non_canonical_object_path_cases() {
                 let (ops, alice, carol) = (tok("ops"), tok("alice"), tok("carol"));
                 let ctx = format!("{backend:?}/{bname}");
                 put_json_as(&st, "/v1/alicedata", &alice, br#"{"secret":"alice-stored"}"#).await;
-                let (s, b) = c1_deploy(&st, &ops, ":get", "function", r#"function invoke(i){ return "OPS-ROOT-V1"; }"#).await;
+                let (s, b) =
+                    c1_deploy(&st, &ops, ":get", "function", r#"function invoke(i){ return "OPS-ROOT-V1"; }"#).await;
                 assert_eq!(s, StatusCode::CREATED, "{ctx}: {b}");
                 let req = Request::builder()
                     .method("PUT")
@@ -22300,7 +20283,7 @@ async fn non_canonical_object_path_cases() {
             }
         }
         assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
-}
+    }
     /// (a) Pin: canonical paths are unaffected -- a non-operator deploys an
     /// ordinary verb on an object she owns (both bindings), and the operator still
     /// binds a canonical root accessor.
@@ -22320,7 +20303,7 @@ async fn non_canonical_object_path_cases() {
                 assert_eq!(s, StatusCode::CREATED, "{backend:?}/{bname} operator canonical root :get: {b}");
             }
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         non_canonical_object_path_deploy_is_refused_400_for_everyone,
         non_canonical_spellings_never_hijack_reads_or_observe_creations,
@@ -22411,27 +20394,31 @@ async fn operator_can_delete_cases() {
             }
         }
         assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
-}
+    }
     /// (b) Same, for a leading-wildcard planted verb (implicit only: under strict
     /// the object-binding gate's wildcard refusal is a separate, unchanged rule).
     async fn operator_can_delete_a_non_operators_leading_wildcard_verb_under_implicit() {
         for backend in [RootBackend::Mem, RootBackend::Fs] {
             for (name, kind) in [("get", "function"), ("onCreate", "action")] {
-                let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Implicit) else { return };
+                let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Implicit) else {
+                    return;
+                };
                 let ops = tok("ops");
                 c1_plant(&st, &format!("{{id}}:{name}"), c1_kind(kind), "carol");
                 let s = delete_as(&st, &format!("/v1/%7Bid%7D:{name}/code"), &ops).await;
                 assert!(s.is_success(), "{backend:?}: operator DELETE '{{id}}:{name}': {s}");
             }
         }
-}
+    }
     /// (b) Strict binding: the operator clears a planted leading-wildcard verb (the
     /// object-binding gate's wildcard refusal is bypassed for this one case); a
     /// non-operator, even the planter, is still refused.
     async fn operator_strict_delete_of_planted_wildcard_root_verb_and_non_operator_refused() {
         for backend in [RootBackend::Mem, RootBackend::Fs] {
             for (name, kind) in [("get", "function"), ("onCreate", "action")] {
-                let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Strict) else { return };
+                let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Strict) else {
+                    return;
+                };
                 let (ops, bob) = (tok("ops"), tok("bob"));
                 c1_plant(&st, &format!("{{id}}:{name}"), c1_kind(kind), "carol");
                 let uri = format!("/v1/%7Bid%7D:{name}/code");
@@ -22441,7 +20428,7 @@ async fn operator_can_delete_cases() {
                 assert!(s.is_success(), "{backend:?}: strict operator DELETE '{{id}}:{name}': {s}");
             }
         }
-}
+    }
     /// (b) Unchanged for non-operators: bob cannot delete carol's root verb or the
     /// operator's; carol (the owner) still deletes her own.
     async fn non_operator_delete_of_root_verbs_is_unchanged() {
@@ -22469,7 +20456,7 @@ async fn operator_can_delete_cases() {
                 }
             }
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         operator_can_delete_a_non_operators_root_verb,
         operator_can_delete_a_non_operators_leading_wildcard_verb_under_implicit,
@@ -22534,7 +20521,7 @@ async fn anonymous_open_host_root_cases() {
             .body(Body::from(C1_HIJACK_SRC))
             .unwrap();
         assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
-}
+    }
     /// (c) the operator deploys an unreserved root verb and carol (non-operator, auth on) tries to declare a data property at root: 403. Bob's write of
     /// that property on alice's owner-only object (explicit `$policy`, and under a
     /// governed `inherit:true` anchor) stays 403 and the value is unchanged.
@@ -22564,7 +20551,8 @@ async fn anonymous_open_host_root_cases() {
                 assert_eq!(before, StatusCode::NOT_FOUND, "{ctx}: precondition: bob is refused before any declaration");
 
                 let ops = tok("ops");
-                let (ds, db) = c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
+                let (ds, db) =
+                    c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
                 assert_eq!(ds, StatusCode::CREATED, "{ctx}: the operator deploys the root verb: {db}");
                 n1_grant_write(&st, &ops, ":rootprops").await;
                 let (ps, pb) = n1_put_props(&st, &carol, ":rootprops", N1_WIDEN_PROPS).await;
@@ -22590,21 +20578,24 @@ async fn anonymous_open_host_root_cases() {
             }
         }
         assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
-}
+    }
     /// (c) A leading-wildcard verb is root scope too (implicit: the unreserved
     /// wildcard verb deploys; strict already refuses it with 409 before props).
     async fn leading_wildcard_property_declaration_is_refused_for_a_non_operator_under_implicit() {
         for backend in [RootBackend::Mem, RootBackend::Fs] {
-            let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Implicit) else { return };
+            let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Implicit) else {
+                return;
+            };
             let (carol, ops) = (tok("carol"), tok("ops"));
-            let (ds, db) = c1_deploy(&st, &ops, "{id}:wildprops", "function", r#"function invoke(i){ return "x"; }"#).await;
+            let (ds, db) =
+                c1_deploy(&st, &ops, "{id}:wildprops", "function", r#"function invoke(i){ return "x"; }"#).await;
             assert_eq!(ds, StatusCode::CREATED, "{backend:?}: {db}");
             n1_grant_write(&st, &ops, "%7Bid%7D:wildprops").await;
             let (ps, pb) = n1_put_props(&st, &carol, "%7Bid%7D:wildprops", N1_WIDEN_PROPS).await;
             assert_eq!(ps, StatusCode::FORBIDDEN, "{backend:?}: non-operator PUT {{id}}:wildprops/props: {pb}");
             assert!(pb.contains("data properties may not be declared"), "{backend:?}: refused by the root rule: {pb}");
         }
-}
+    }
     /// (c) The operator may still declare at root (200-class), and a non-operator's
     /// declaration on a verb bound to an object she owns is unchanged (success).
     /// Whether a declared ACL may widen past `$policy.write` is deliberately not
@@ -22615,19 +20606,33 @@ async fn anonymous_open_host_root_cases() {
                 let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
                 let (ops, carol) = (tok("ops"), tok("carol"));
                 let ctx = format!("{backend:?}/{bname}");
-                let (ds, db) = c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
+                let (ds, db) =
+                    c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
                 assert_eq!(ds, StatusCode::CREATED, "{ctx}: {db}");
-                let (ps, pb) = n1_put_props(&st, &ops, ":rootprops", r#"{"dataProperties":[{"name":"note","default":"x"}]}"#).await;
+                let (ps, pb) =
+                    n1_put_props(&st, &ops, ":rootprops", r#"{"dataProperties":[{"name":"note","default":"x"}]}"#)
+                        .await;
                 assert!(ps.is_success(), "{ctx}: operator PUT :rootprops/props at root: {ps} {pb}");
 
-                assert_eq!(put_json_as(&st, "/v1/carolobj", &carol, br#"{"k":"v"}"#).await, StatusCode::CREATED, "{ctx}");
-                let (ds, db) = c1_deploy(&st, &carol, "carolobj:thing", "function", r#"function invoke(i){ return "x"; }"#).await;
+                assert_eq!(
+                    put_json_as(&st, "/v1/carolobj", &carol, br#"{"k":"v"}"#).await,
+                    StatusCode::CREATED,
+                    "{ctx}"
+                );
+                let (ds, db) =
+                    c1_deploy(&st, &carol, "carolobj:thing", "function", r#"function invoke(i){ return "x"; }"#).await;
                 assert_eq!(ds, StatusCode::CREATED, "{ctx}: {db}");
-                let (ps, pb) = n1_put_props(&st, &carol, "carolobj:thing", r#"{"dataProperties":[{"name":"note","default":"x"}]}"#).await;
+                let (ps, pb) = n1_put_props(
+                    &st,
+                    &carol,
+                    "carolobj:thing",
+                    r#"{"dataProperties":[{"name":"note","default":"x"}]}"#,
+                )
+                .await;
                 assert!(ps.is_success(), "{ctx}: non-root declaration by the object's owner: {ps} {pb}");
             }
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         anonymous_open_host_root_verb_delete_is_unchanged_pin,
         root_scope_property_declaration_is_refused_for_a_non_operator,
@@ -22661,7 +20666,12 @@ fn rv3_store(fs: bool) -> (Arc<dyn crate::store::Store>, Option<tempfile::TempDi
 fn idx_state_over(dir: &std::path::Path, js: bool) -> Option<Arc<AppState>> {
     let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(dir).unwrap());
     let exec = WasmtimeExecutor::new(store).expect("exec");
-    let st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), crate::policy::ObjectBinding::Implicit);
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::Implicit,
+    );
     if js {
         if !artifact(JS_RUNNER).exists() {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner");
@@ -22681,10 +20691,20 @@ async fn idx_seed(dir: &std::path::Path, verb: bool) -> bool {
         assert!(s.is_success(), "seed {p}: {s}");
     }
     if verb {
-        let (d, b) = c1_deploy(&st, &alice, "qidx:q", "action", r#"function invoke(i){ return JSON.stringify(obj.query({prefix:"idx/", limit:10})); }"#).await;
+        let (d, b) = c1_deploy(
+            &st,
+            &alice,
+            "qidx:q",
+            "action",
+            r#"function invoke(i){ return JSON.stringify(obj.query({prefix:"idx/", limit:10})); }"#,
+        )
+        .await;
         assert_eq!(d, StatusCode::CREATED, "{b}");
         let (s, b) = post_as(&st, "/v1/qidx:q", &alice, b"{}").await;
-        assert!(s == StatusCode::OK && b.contains("idx/a") && b.contains("idx/b"), "control: the undamaged query lists both: {s} {b}");
+        assert!(
+            s == StatusCode::OK && b.contains("idx/a") && b.contains("idx/b"),
+            "control: the undamaged query lists both: {s} {b}"
+        );
     }
     true
 }
@@ -22718,25 +20738,42 @@ async fn root_accessor_rollback_onto_cases() {
 
                 let v1_source_sha = crate::store::sha256_hex(v1.as_bytes());
                 let (_, hist) = get_as(&st, "/v1/:get/history", &ops).await;
-                let hist: serde_json::Value = serde_json::from_str(&hist).unwrap_or_else(|e| panic!("{ctx}: history {e}: {hist}"));
+                let hist: serde_json::Value =
+                    serde_json::from_str(&hist).unwrap_or_else(|e| panic!("{ctx}: history {e}: {hist}"));
                 let entry = hist["history"]
                     .as_array()
                     .and_then(|a| a.iter().find(|e| e["sourceSha256"] == v1_source_sha))
                     .unwrap_or_else(|| panic!("{ctx}: v1 in the history ring: {hist}"));
                 let runner_sha = entry["sha256"].as_str().unwrap().to_string();
 
-                let (s, b) = rollback_as(&st, "/v1/:get/rollback", &carol, &runner_sha, Some(&v1_source_sha), Some("text/javascript")).await;
+                let (s, b) = rollback_as(
+                    &st,
+                    "/v1/:get/rollback",
+                    &carol,
+                    &runner_sha,
+                    Some(&v1_source_sha),
+                    Some("text/javascript"),
+                )
+                .await;
                 assert_eq!(s, StatusCode::FORBIDDEN, "{ctx}: non-operator rebind to v1: {b}");
                 let (_, code) = get_as(&st, "/v1/:get/code", &ops).await;
                 assert!(code.contains("OPS-ROOT-V2"), "{ctx}: live code must still be v2: {code}");
 
-                let (s, b) = rollback_as(&st, "/v1/:get/rollback", &ops, &runner_sha, Some(&v1_source_sha), Some("text/javascript")).await;
+                let (s, b) = rollback_as(
+                    &st,
+                    "/v1/:get/rollback",
+                    &ops,
+                    &runner_sha,
+                    Some(&v1_source_sha),
+                    Some("text/javascript"),
+                )
+                .await;
                 assert_eq!(s, StatusCode::NO_CONTENT, "{ctx}: the same rebind by the operator is valid: {b}");
                 let (_, code) = get_as(&st, "/v1/:get/code", &ops).await;
                 assert!(code.contains("OPS-ROOT-V1"), "{ctx}: operator rollback must land: {code}");
             }
         }
-}
+    }
     /// A damaged `objects.json` under a running FsStore host: a PUT that would have to
     /// rewrite the index fails with a 5xx instead of replacing it with a one-entry
     /// index, the damaged file is left as found, and the objects already stored stay
@@ -22745,7 +20782,12 @@ async fn root_accessor_rollback_onto_cases() {
         let data = tempfile::tempdir().unwrap();
         let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
         let exec = WasmtimeExecutor::new(store).expect("exec");
-        let st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), crate::policy::ObjectBinding::Implicit);
+        let st = mk_state_bound(
+            Arc::new(exec),
+            Some(TEST_SECRET.to_vec()),
+            Default::default(),
+            crate::policy::ObjectBinding::Implicit,
+        );
         let alice = tok("alice");
         for p in ["/v1/idx/a", "/v1/idx/b"] {
             let s = put_json_as(&st, p, &alice, br#"{"k":"v"}"#).await;
@@ -22773,7 +20815,7 @@ async fn root_accessor_rollback_onto_cases() {
             let (s, b) = get_as(&st, p, &alice).await;
             assert_eq!(s, StatusCode::OK, "{p} must still read: {b}");
         }
-}
+    }
     /// C1. The listing over a damaged `objects.json` is a 503 `unavailable`, never `200` with an
     /// empty page (an empty first page with no token is indistinguishable from an empty collection).
     async fn listing_over_a_damaged_object_index_is_503_unavailable_not_an_empty_page() {
@@ -22791,7 +20833,7 @@ async fn root_accessor_rollback_onto_cases() {
             assert!(!b.contains("\"objects\":[]"), "GET {uri} must not answer an empty page: {b}");
         }
         assert_eq!(std::fs::read(&index).unwrap(), garbage, "reads never rewrite the damaged index");
-}
+    }
     /// C1, verb tier. `obj.query` on the same damaged store surfaces an error to the guest, never an
     /// empty page.
     async fn verb_object_query_over_a_damaged_object_index_errors_instead_of_returning_an_empty_page() {
@@ -22806,7 +20848,7 @@ async fn root_accessor_rollback_onto_cases() {
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "obj.query over a damaged index must be a 503, got {s}: {b}");
         assert!(b.contains("\"restact_code\":\"unavailable\""), "problem code: {b}");
         assert!(!b.contains("\"objects\":[]"), "obj.query must not return an empty page: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         root_accessor_rollback_onto_a_real_prior_version_is_refused_for_a_non_operator,
         put_with_a_corrupt_object_index_is_a_server_error_and_loses_no_object,
@@ -22842,7 +20884,7 @@ async fn put_refused_cases() {
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the PUT is refused");
         let (s, b) = get_as(&st, "/v1/idx/new", &alice).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "the refused PUT must not have written the object: {b}");
-}
+    }
     /// m-A: the operator's DELETE bypass is bounded to root scope. A non-root
     /// verb the operator does not own is refused (mutation: drop `is_root_scope`).
     /// The operator holds no read-all, so the refusal is the one any other caller who may not read
@@ -22857,7 +20899,13 @@ async fn put_refused_cases() {
                 let (store, _g) = rv3_store(fs);
                 let st = rv3_state(store, binding);
                 let (alice, ops) = (tok("alice"), tok("ops"));
-                put_json_as(&st, "/v1/alicedata", &alice, br#"{"secret":"a","$policy":{"read":["owner"],"write":["owner"]}}"#).await;
+                put_json_as(
+                    &st,
+                    "/v1/alicedata",
+                    &alice,
+                    br#"{"secret":"a","$policy":{"read":["owner"],"write":["owner"]}}"#,
+                )
+                .await;
                 let req = Request::builder()
                     .method("POST")
                     .uri("/v1/modules?verb=alicedata:peek&kind=function&lang=text/javascript&wall_ms=30000&exec=public")
@@ -22869,13 +20917,16 @@ async fn put_refused_cases() {
                 assert_eq!(d, StatusCode::CREATED, "{bname} fs={fs}: alice deploys her own verb");
                 let x = delete_as(&st, "/v1/alicedata:peek/code", &ops).await;
                 let other = delete_as(&st, "/v1/alicedata:peek/code", &tok("bob")).await;
-                assert!(!x.is_success(), "{bname} fs={fs} {binding:?}: operator DELETE of a non-root verb it does not own");
+                assert!(
+                    !x.is_success(),
+                    "{bname} fs={fs} {binding:?}: operator DELETE of a non-root verb it does not own"
+                );
                 assert_eq!(x, other, "{bname} fs={fs} {binding:?}: the operator is answered as any other caller who may not read the object");
                 let (m, _) = get_as(&st, "/v1/alicedata:peek/meta", &alice).await;
                 assert_eq!(m, StatusCode::OK, "{bname} fs={fs}: the verb is still there");
             }
         }
-}
+    }
     /// RV3-B. A deployer who keeps using ITS `{x}` spelling across restarts keeps
     /// props, the declared property ACL, and the newest code.
     /// The failure mode: after a restart the record is re-keyed to `{id}` but props /
@@ -22894,10 +20945,18 @@ async fn put_refused_cases() {
             let (alice, bob) = (tok("alice"), tok("bob"));
             {
                 let st = rv3_state(store.clone(), imp);
-                let (d, b) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "V1"; }"#).await;
+                let (d, b) =
+                    c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "V1"; }"#).await;
                 assert_eq!(d, StatusCode::CREATED, "{tag}: setup deploy: {b}");
-                assert_eq!(put_json_as(&st, "/v1/vault/%7Bx%7D:go/props", &alice, R279_ACL).await, StatusCode::NO_CONTENT, "{tag}: setup props");
-                assert!(put_json_as(&st, "/v1/vault/1", &alice, br#"{"pub":"p","sec":"SECRET1"}"#).await.is_success(), "{tag}: setup write");
+                assert_eq!(
+                    put_json_as(&st, "/v1/vault/%7Bx%7D:go/props", &alice, R279_ACL).await,
+                    StatusCode::NO_CONTENT,
+                    "{tag}: setup props"
+                );
+                assert!(
+                    put_json_as(&st, "/v1/vault/1", &alice, br#"{"pub":"p","sec":"SECRET1"}"#).await.is_success(),
+                    "{tag}: setup write"
+                );
                 let (_, bb) = get_as(&st, "/v1/vault/1", &bob).await;
                 assert!(!bb.contains("SECRET1"), "{tag}: before any restart bob must not read sec: {bb}");
             }
@@ -22921,9 +20980,11 @@ async fn put_refused_cases() {
                 }
                 let (_, bb2) = get_as(&st, "/v1/vault/1", &bob).await;
                 if bb2.contains("SECRET1") {
-                    fails.push(format!("{tag}: the policy PUT dropped the declared property ACL; bob reads sec: {bb2}"));
+                    fails
+                        .push(format!("{tag}: the policy PUT dropped the declared property ACL; bob reads sec: {bb2}"));
                 }
-                let (d2, b2) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "V2"; }"#).await;
+                let (d2, b2) =
+                    c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "V2"; }"#).await;
                 if d2 != StatusCode::CREATED {
                     fails.push(format!("{tag}: redeploy V2 at {{x}} -> {d2} {b2}"));
                 }
@@ -22936,11 +20997,17 @@ async fn put_refused_cases() {
                 let st = rv3_state(store.clone(), imp); // restart 2
                 let (s, b) = get_as(&st, "/v1/vault/1:go", &alice).await;
                 if !(s == StatusCode::OK && b.contains("V2")) {
-                    fails.push(format!("{tag}: after the next restart V2 must answer: {s} {b} (store {:?})", r279_routes(&store)));
+                    fails.push(format!(
+                        "{tag}: after the next restart V2 must answer: {s} {b} (store {:?})",
+                        r279_routes(&store)
+                    ));
                 }
                 let (_, code) = get_as(&st, "/v1/vault/%7Bid%7D:go/code", &alice).await;
                 if !code.contains("V2") {
-                    fails.push(format!("{tag}: V2's record is gone from the store: {code} (store {:?})", r279_routes(&store)));
+                    fails.push(format!(
+                        "{tag}: V2's record is gone from the store: {code} (store {:?})",
+                        r279_routes(&store)
+                    ));
                 }
                 let (_, bb) = get_as(&st, "/v1/vault/1", &bob).await;
                 if bb.contains("SECRET1") {
@@ -22949,7 +21016,7 @@ async fn put_refused_cases() {
             }
         }
         assert!(fails.is_empty(), "a wildcard-name spelling must keep working across restarts:\n{}", fails.join("\n"));
-}
+    }
     /// RV3-C. Redeploying under a different wildcard name is a replacement of the
     /// same route (docs/http-api.md: `{x}` = `{id}`), so the NEW code answers after
     /// a restart, whichever spelling was deployed last.
@@ -22960,7 +21027,8 @@ async fn put_refused_cases() {
             return;
         }
         let imp = crate::policy::ObjectBinding::Implicit;
-        let seqs: [(&str, &str); 3] = [("vault/{id}:go", "vault/{x}:go"), ("vault/{x}:go", "vault/{id}:go"), ("vault/{x}:go", "vault/{y}:go")];
+        let seqs: [(&str, &str); 3] =
+            [("vault/{id}:go", "vault/{x}:go"), ("vault/{x}:go", "vault/{id}:go"), ("vault/{x}:go", "vault/{y}:go")];
         let mut fails: Vec<String> = Vec::new();
         for fs in [true, false] {
             for (first, second) in seqs {
@@ -22969,8 +21037,10 @@ async fn put_refused_cases() {
                 let alice = tok("alice");
                 {
                     let st = rv3_state(store.clone(), imp);
-                    let (d1, _) = c1_deploy(&st, &alice, first, "function", r#"function invoke(i){ return "V1-OLD"; }"#).await;
-                    let (d2, _) = c1_deploy(&st, &alice, second, "function", r#"function invoke(i){ return "V2-NEW"; }"#).await;
+                    let (d1, _) =
+                        c1_deploy(&st, &alice, first, "function", r#"function invoke(i){ return "V1-OLD"; }"#).await;
+                    let (d2, _) =
+                        c1_deploy(&st, &alice, second, "function", r#"function invoke(i){ return "V2-NEW"; }"#).await;
                     assert_eq!((d1, d2), (StatusCode::CREATED, StatusCode::CREATED), "{ctx}: setup deploys");
                     let (_, live) = get_as(&st, "/v1/vault/1:go", &alice).await;
                     assert!(live.contains("V2-NEW"), "{ctx}: live before restart: {live}");
@@ -22988,7 +21058,7 @@ async fn put_refused_cases() {
             }
         }
         assert!(fails.is_empty(), "the newest redeploy must answer after a restart:\n{}", fails.join("\n"));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         put_refused_for_a_damaged_object_index_leaves_no_object_behind,
         operator_delete_of_non_root_verb_it_does_not_own_is_refused,
@@ -23009,7 +21079,11 @@ async fn isolation_worker_construction_cases() {
             return;
         }
         fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
-            fn walk(base: &std::path::Path, d: &std::path::Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            fn walk(
+                base: &std::path::Path,
+                d: &std::path::Path,
+                out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+            ) {
                 for e in std::fs::read_dir(d).unwrap() {
                     let p = e.unwrap().path();
                     if p.is_dir() {
@@ -23032,23 +21106,32 @@ async fn isolation_worker_construction_cases() {
         let alice = tok("alice");
         {
             let st = rv3_state(store.clone(), imp);
-            let (d1, _) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "WILD"; }"#).await;
+            let (d1, _) =
+                c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "WILD"; }"#).await;
             assert_eq!(d1, StatusCode::CREATED);
             let (d2, _) = c1_deploy(&st, &alice, "a/b:go", "function", r#"function invoke(i){ return "AB"; }"#).await;
             assert_eq!(d2, StatusCode::CREATED);
             let wstore: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(&dir).unwrap()); // worker opens
-            let (d3, _) = c1_deploy(&st, &alice, "other:go", "function", r#"function invoke(i){ return "OTHER"; }"#).await; // parent deploys
+            let (d3, _) =
+                c1_deploy(&st, &alice, "other:go", "function", r#"function invoke(i){ return "OTHER"; }"#).await; // parent deploys
             assert_eq!(d3, StatusCode::CREATED);
             let before = snapshot(&dir);
-            assert!(before.keys().any(|k| k.starts_with("deployments")), "setup: deployments on disk: {:?}", before.keys());
+            assert!(
+                before.keys().any(|k| k.starts_with("deployments")),
+                "setup: deployments on disk: {:?}",
+                before.keys()
+            );
             let _w = WasmtimeExecutor::new(wstore).expect("worker executor"); // worker builds
             assert_eq!(snapshot(&dir), before, "building a worker executor must not change any store file");
         }
         let fresh: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(&dir).unwrap());
         let st2 = rv3_state(fresh, imp); // restart
         let (s, b) = get_as(&st2, "/v1/other:go", &alice).await;
-        assert!(s == StatusCode::OK && b.contains("OTHER"), "the parent's concurrent deploy survives a restart: {s} {b}");
-}
+        assert!(
+            s == StatusCode::OK && b.contains("OTHER"),
+            "the parent's concurrent deploy survives a restart: {s} {b}"
+        );
+    }
     /// RV3-F (off-root half). `{x}` deployed over HTTP, deleted through `{id}`: the verb stays gone
     /// after a restart.
     async fn delete_through_the_canonical_wildcard_name_removes_the_verb_across_restart() {
@@ -23063,7 +21146,8 @@ async fn isolation_worker_construction_cases() {
             let alice = tok("alice");
             {
                 let st = rv3_state(store.clone(), imp);
-                let (d, _) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "WILD"; }"#).await;
+                let (d, _) =
+                    c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "WILD"; }"#).await;
                 assert_eq!(d, StatusCode::CREATED);
                 let x = delete_as(&st, "/v1/vault/%7Bid%7D:go/code", &alice).await;
                 assert_eq!(x, StatusCode::NO_CONTENT, "{tag}: DELETE through {{id}}");
@@ -23071,9 +21155,12 @@ async fn isolation_worker_construction_cases() {
             }
             let st = rv3_state(store.clone(), imp); // restart
             let (s, b) = get_as(&st, "/v1/vault/1:go", &alice).await;
-            assert!(s != StatusCode::OK && !b.contains("WILD"), "{tag}: the deleted verb is back after restart: {s} {b}");
+            assert!(
+                s != StatusCode::OK && !b.contains("WILD"),
+                "{tag}: the deleted verb is back after restart: {s} {b}"
+            );
         }
-}
+    }
     /// RV3-G (green pin). Routes deployed over HTTP: canonicalisation never over-collapses: genuinely
     /// different routes keep answering at the same concrete paths, a DELETE removes
     /// only its own route, and a second boot changes nothing.
@@ -23099,7 +21186,9 @@ async fn isolation_worker_construction_cases() {
             {
                 let st = rv3_state(store.clone(), imp);
                 for (r, s, _) in cases {
-                    let (d, b) = c1_deploy(&st, &alice, r, "function", &format!(r#"function invoke(i){{ return "{s}"; }}"#)).await;
+                    let (d, b) =
+                        c1_deploy(&st, &alice, r, "function", &format!(r#"function invoke(i){{ return "{s}"; }}"#))
+                            .await;
                     assert_eq!(d, StatusCode::CREATED, "{tag}: deploy '{r}': {b}");
                 }
             }
@@ -23124,7 +21213,11 @@ async fn isolation_worker_construction_cases() {
             for (r, s, u) in cases {
                 let (st_, b) = get_as(&st, u, &alice).await;
                 let gone = r == "a/{x}:go";
-                let ok = if gone { !(st_ == StatusCode::OK && b.contains(s)) } else { st_ == StatusCode::OK && b.contains(s) };
+                let ok = if gone {
+                    !(st_ == StatusCode::OK && b.contains(s))
+                } else {
+                    st_ == StatusCode::OK && b.contains(s)
+                };
                 if !ok {
                     fails.push(format!("{tag}: after delete+restart '{r}' at {u}: {st_} {b} (gone expected: {gone})"));
                 }
@@ -23136,7 +21229,7 @@ async fn isolation_worker_construction_cases() {
             }
         }
         assert!(fails.is_empty(), "no over-collapse:\n{}", fails.join("\n"));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         isolation_worker_construction_does_not_write_the_store,
         delete_through_the_canonical_wildcard_name_removes_the_verb_across_restart,
@@ -23150,7 +21243,8 @@ async fn isolation_worker_construction_cases() {
 
 /// The production server boot: `with_backends(.., StoreRole::Server)` (`server/serve.rs`).
 fn r5_server_exec(store: Arc<dyn crate::store::Store>) -> anyhow::Result<WasmtimeExecutor> {
-    let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    let coordinator: Arc<dyn crate::coordinator::Coordinator> =
+        Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let quotas = Arc::new(crate::quota::Quotas::from_env());
     WasmtimeExecutor::with_backends(store, coordinator, quotas, crate::wasm_exec::StoreRole::Server)
 }
@@ -23187,7 +21281,8 @@ fn server_boot_cases() {
                 store.put_deployment(&r5_raw_row(raw, 2)).unwrap();
                 let before = r279_routes(&store);
                 let rows_json = |s: &Arc<dyn crate::store::Store>| {
-                    let mut v: Vec<String> = s.deployments().unwrap().iter().map(|r| serde_json::to_string(r).unwrap()).collect();
+                    let mut v: Vec<String> =
+                        s.deployments().unwrap().iter().map(|r| serde_json::to_string(r).unwrap()).collect();
                     v.sort();
                     v
                 };
@@ -23201,12 +21296,13 @@ fn server_boot_cases() {
                 assert_eq!(r279_routes(&store), before, "{tag}/{raw}: the refused boot must not write the store");
                 // From disk too: a fresh Fs handle sees every deployment row exactly as seeded.
                 if let Some(g) = &_guard {
-                    let reopened: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(g.path()).unwrap());
+                    let reopened: Arc<dyn crate::store::Store> =
+                        Arc::new(crate::store::FsStore::open(g.path()).unwrap());
                     assert_eq!(rows_json(&reopened), rows_before, "{tag}/{raw}: a deployment row changed on disk");
                 }
             }
         }
-}
+    }
     /// The collision case (a canonical row and an alias of it) is refused too,
     /// instead of one winning by timestamp, and neither row is deleted.
     fn server_boot_refuses_an_alias_beside_its_canonical_row() {
@@ -23217,7 +21313,7 @@ fn server_boot_cases() {
             assert!(r5_server_exec(store.clone()).is_err(), "{tag}: canonical + alias rows must refuse to boot");
             assert_eq!(r279_routes(&store), before, "{tag}: neither row may be deleted or re-keyed");
         }
-}
+    }
     /// Control: a store holding only canonical routes (and an empty one) boots, and
     /// the boot leaves the rows alone. Keeps the refusal above from passing by
     /// refusing everything.
@@ -23231,14 +21327,13 @@ fn server_boot_cases() {
             r5_server_exec(store.clone()).unwrap_or_else(|e| panic!("{tag}: canonical rows must boot: {e:#}"));
             assert_eq!(r279_routes(&store), before, "{tag}: a clean boot must not write the store");
         }
-}
+    }
     crate::tests::test_support::run_cases!(
         server_boot_refuses_a_stored_noncanonical_route_and_leaves_the_store_untouched,
         server_boot_refuses_an_alias_beside_its_canonical_row,
         server_boot_accepts_canonical_routes,
     );
 }
-
 
 // ======================================================================
 // Hardening batch (restact#284): a declared property's ACL may
@@ -23256,13 +21351,7 @@ fn hb_atomic_auth_state() -> Arc<AppState> {
 }
 
 /// `PUT` a JSON body with an `If-Match` precondition as a bearer principal.
-async fn hb_put_if_match(
-    st: &Arc<AppState>,
-    uri: &str,
-    token: &str,
-    body: &[u8],
-    if_match: &str,
-) -> StatusCode {
+async fn hb_put_if_match(st: &Arc<AppState>, uri: &str, token: &str, body: &[u8], if_match: &str) -> StatusCode {
     let req = Request::builder()
         .method("PUT")
         .uri(uri)
@@ -23291,10 +21380,7 @@ async fn hb_cnar_fixture(st: &Arc<AppState>, obj: &[u8]) -> (String, String, Str
         .await,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        put_json_as(st, "/v1/cnar/1", &alice, br#"{"seed":"0"}"#).await,
-        StatusCode::CREATED
-    );
+    assert_eq!(put_json_as(st, "/v1/cnar/1", &alice, br#"{"seed":"0"}"#).await, StatusCode::CREATED);
     (alice, bob, carol)
 }
 
@@ -23362,23 +21448,17 @@ async fn narrow_http_cases() {
             "conditional PUT by a principal without the grant is 403"
         );
         // Mixed declared + undeclared: all-or-nothing refusal.
-        assert_eq!(
-            put_json_as(&st, "/v1/cnar/1", &bob, br#"{"pub":"y","other":"z"}"#).await,
-            StatusCode::FORBIDDEN
-        );
+        assert_eq!(put_json_as(&st, "/v1/cnar/1", &bob, br#"{"pub":"y","other":"z"}"#).await, StatusCode::FORBIDDEN);
         let (_, b) = get_as(&st, "/v1/cnar/1", &alice).await;
         assert!(
             !b.contains("\"x\"") && !b.contains("\"y\"") && !b.contains("other"),
             "nothing from a refused PUT persists: {b}"
         );
         // The owner holds both grants.
-        assert_eq!(
-            put_json_as(&st, "/v1/cnar/1", &alice, br#"{"pub":"mine"}"#).await,
-            StatusCode::NO_CONTENT
-        );
+        assert_eq!(put_json_as(&st, "/v1/cnar/1", &alice, br#"{"pub":"mine"}"#).await, StatusCode::NO_CONTENT);
         let (_, b) = get_as(&st, "/v1/cnar/1", &alice).await;
         assert!(b.contains("mine"), "alice's value re-reads: {b}");
-}
+    }
     /// DATAPROP-NARROW-02: inside the grant the ACL still narrows. Once alice gives bob
     /// object-level write, his `pub` write passes (ACL public) while `tight`
     /// (write:[owner]) stays 403; the `pub` half is the
@@ -23407,7 +21487,7 @@ async fn narrow_http_cases() {
             StatusCode::FORBIDDEN,
             "the ACL (owner only) still narrows inside the object grant"
         );
-}
+    }
     /// Operator-declared ROOT variant on top of #279: the operator may declare at root
     /// scope, but the declaration still cannot widen anyone's object: bob's
     /// PUT on alice's object is refused.
@@ -23429,20 +21509,17 @@ async fn narrow_http_cases() {
             StatusCode::NO_CONTENT,
             "the operator may declare at root scope (#279)"
         );
-        assert_eq!(
-            put_json_as(&st, "/v1/anyobj", &alice, br#"{"seed":"0"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/anyobj", &alice, br#"{"seed":"0"}"#).await, StatusCode::CREATED);
         assert_eq!(
             put_json_as(&st, "/v1/anyobj", &bob, br#"{"pub":"x"}"#).await,
             StatusCode::FORBIDDEN,
             "a root-scope declaration may only narrow alice's object policy"
         );
-}
+    }
     async fn narrow_http_verb_plane_bound_set_conditional() {
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
         hb_narrow_verb_plane(&auth_state(), &obj, true).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         narrow_http_declared_acl_cannot_widen_data_plane_put,
         narrow_http_acl_still_narrows_inside_the_grant,
@@ -23508,17 +21585,17 @@ async fn narrow_http_verb_plane_cases() {
     async fn narrow_http_verb_plane_set_at_conditional() {
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
         hb_narrow_verb_plane(&auth_state(), &obj, false).await;
-}
+    }
     /// The same under `RESTACT_CONSISTENCY=atomic-invocation`: the buffer-time check and
     /// the foreign-commit check (`wasm_exec.rs` ~1101 / ~1560) must both carry the grant.
     async fn narrow_http_verb_plane_bound_set_atomic_invocation() {
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
         hb_narrow_verb_plane(&hb_atomic_auth_state(), &obj, true).await;
-}
+    }
     async fn narrow_http_verb_plane_set_at_atomic_invocation() {
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
         hb_narrow_verb_plane(&hb_atomic_auth_state(), &obj, false).await;
-}
+    }
     /// #261: `orderBy:"$policy"` handed a non-manager the raw policy of every row in
     /// `orderValue`. A reserved `$`-key must be refused (or order without returning the
     /// value); in no case may the raw policy reach bob.
@@ -23526,11 +21603,8 @@ async fn narrow_http_verb_plane_cases() {
         let Some(st) = hb_query_fixture("alice").await else { return };
         let bob = tok("bob");
         let (s, body) = post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"$policy"}"#).await;
-        assert!(
-            !body.contains("zedmarker"),
-            "orderBy:$policy leaked the raw policy to a non-manager ({s}): {body}"
-        );
-}
+        assert!(!body.contains("zedmarker"), "orderBy:$policy leaked the raw policy to a non-manager ({s}): {body}");
+    }
     crate::tests::test_support::run_async_cases!(
         narrow_http_verb_plane_set_at_conditional,
         narrow_http_verb_plane_bound_set_atomic_invocation,
@@ -23551,10 +21625,7 @@ fn hb_state_with_store(atomic: bool) -> (Arc<AppState>, Arc<MemStore>) {
     if atomic {
         exec.set_atomic_invocation(true);
     }
-    (
-        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
-        store,
-    )
+    (mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()), store)
 }
 
 const HB_RESERVED: &[&str] = &[
@@ -23580,10 +21651,7 @@ async fn hb_reserved_set_at(atomic: bool) {
             s == StatusCode::FORBIDDEN && body.contains("forbidden"),
             "set-at into reserved path {p:?} must be refused like a policy denial, got {s}: {body}"
         );
-        let stored = store
-            .get_attrs(p.trim_matches('/'))
-            .map(|a| !a.is_empty())
-            .unwrap_or(false);
+        let stored = store.get_attrs(p.trim_matches('/')).map(|a| !a.is_empty()).unwrap_or(false);
         assert!(!stored, "an object was created at reserved path {p:?}");
     }
 }
@@ -23594,23 +21662,16 @@ async fn query_order_by_provenance_cases() {
     async fn query_order_by_provenance_does_not_leak_provenance() {
         let Some(st) = hb_query_fixture("zedwriter").await else { return };
         let bob = tok("bob");
-        let (s, body) =
-            post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"$provenance"}"#).await;
-        assert!(
-            !body.contains("zedwriter"),
-            "orderBy:$provenance leaked the writer to a non-manager ({s}): {body}"
-        );
-}
+        let (s, body) = post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"$provenance"}"#).await;
+        assert!(!body.contains("zedwriter"), "orderBy:$provenance leaked the writer to a non-manager ({s}): {body}");
+    }
     /// #261: ordering by `$owner` (a reserved key) must not return every row's owner.
     async fn query_order_by_owner_does_not_leak_owner() {
         let Some(st) = hb_query_fixture("zedwriter").await else { return };
         let bob = tok("bob");
         let (s, body) = post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"$owner"}"#).await;
-        assert!(
-            !body.contains("zedwriter"),
-            "orderBy:$owner leaked the owner to a non-manager ({s}): {body}"
-        );
-}
+        assert!(!body.contains("zedwriter"), "orderBy:$owner leaked the owner to a non-manager ({s}): {body}");
+    }
     /// #261: a member hidden by a property read ACL orders as ABSENT and never appears
     /// in `orderValue`. bob cannot read `secret` (declared `read:[sub:alice]`); raw order
     /// would be 2 (aaa), 1 (bbb), 3 (ccc) with the values exposed. Expected: no value in
@@ -23633,11 +21694,7 @@ async fn query_order_by_provenance_cases() {
             "all rows are tied (member absent for bob), so they come back in path order, not hidden-value order: {body}"
         );
         // An unreadable order-by property reports the order-value text(""), never the row's path.
-        assert_eq!(
-            body.matches(r#""orderValue":"""#).count(),
-            3,
-            "every row reports the absent order-value: {body}"
-        );
+        assert_eq!(body.matches(r#""orderValue":"""#).count(), 3, "every row reports the absent order-value: {body}");
         assert!(!body.contains(r#""orderValue":"ordq/"#), "orderValue must not fall back to the path: {body}");
         // Descending reverses the whole order, the path tie-break included.
         let (s, body) =
@@ -23655,10 +21712,10 @@ async fn query_order_by_provenance_cases() {
             body.find("ordq/2").unwrap() < body.find("ordq/1").unwrap(),
             "alice's order follows the member: {body}"
         );
-}
+    }
     async fn reserved_delegation_paths_refuse_verb_set_at_conditional() {
         hb_reserved_set_at(false).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         query_order_by_provenance_does_not_leak_provenance,
         query_order_by_owner_does_not_leak_owner,
@@ -23689,8 +21746,7 @@ async fn hb_reserved_bound_set(atomic: bool) {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     for p in ["tokens/grants/x", "tokens/exchange/y"] {
-        let (s, body) =
-            post_as(&st, "/v1/tool:probe", &alice, format!("call {p}:probe set k v").as_bytes()).await;
+        let (s, body) = post_as(&st, "/v1/tool:probe", &alice, format!("call {p}:probe set k v").as_bytes()).await;
         assert!(
             s != StatusCode::OK,
             "bound set on reserved path {p:?} must be refused like a policy denial, got {s}: {body}"
@@ -23704,13 +21760,13 @@ async fn hb_reserved_bound_set(atomic: bool) {
 async fn reserved_delegation_paths_cases() {
     async fn reserved_delegation_paths_refuse_verb_set_at_atomic_invocation() {
         hb_reserved_set_at(true).await;
-}
+    }
     async fn reserved_delegation_paths_refuse_verb_bound_set_conditional() {
         hb_reserved_bound_set(false).await;
-}
+    }
     async fn reserved_delegation_paths_refuse_verb_bound_set_atomic_invocation() {
         hb_reserved_bound_set(true).await;
-}
+    }
     /// Control: an ordinary path next to the reserved ones is still writable by the same
     /// verb (the refusal is the reservation, not a blanket `tokens/` block).
     async fn reserved_delegation_paths_do_not_block_neighbours() {
@@ -23722,7 +21778,7 @@ async fn reserved_delegation_paths_cases() {
             let (s, body) = post_as(&st, "/v1/tool:probe", &alice, format!("setat {p} k v").as_bytes()).await;
             assert_eq!(s, StatusCode::OK, "{p}: {body}");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         reserved_delegation_paths_refuse_verb_set_at_atomic_invocation,
         reserved_delegation_paths_refuse_verb_bound_set_conditional,
@@ -23759,7 +21815,12 @@ fn hb_seed_capped(store: &Arc<MemStore>, keys: usize, bytes: usize) {
     store.put_attrs("capobj", &attrs).expect("seed capobj");
 }
 
-async fn hb_cap_run(atomic: bool, keys: usize, bytes: usize, cmd: &str) -> (StatusCode, String, Arc<MemStore>, Arc<AppState>) {
+async fn hb_cap_run(
+    atomic: bool,
+    keys: usize,
+    bytes: usize,
+    cmd: &str,
+) -> (StatusCode, String, Arc<MemStore>, Arc<AppState>) {
     let obj = read_artifact(OBJ).expect("obj_probe.wasm");
     let (st, store) = hb_state_with_store(atomic);
     let alice = tok("alice");
@@ -23774,11 +21835,8 @@ async fn hb_cap_run(atomic: bool, keys: usize, bytes: usize, cmd: &str) -> (Stat
 }
 
 async fn hb_key_cap(atomic: bool, foreign: bool) {
-    let (set_new, set_old) = if foreign {
-        ("setat capobj newkey v", "setat capobj k0001 v")
-    } else {
-        ("set newkey v", "set k0001 v")
-    };
+    let (set_new, set_old) =
+        if foreign { ("setat capobj newkey v", "setat capobj k0001 v") } else { ("set newkey v", "set k0001 v") };
     if read_artifact(OBJ).is_none() {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
         return;
@@ -23798,10 +21856,7 @@ async fn hb_key_cap(atomic: bool, foreign: bool) {
         "the verb's write must be refused with the PUT's 413 object-too-large, got {s}: {b}"
     );
     use crate::store::Store as _;
-    assert!(
-        !store.get_attrs("capobj").unwrap().contains_key("newkey"),
-        "the refused set stored nothing"
-    );
+    assert!(!store.get_attrs("capobj").unwrap().contains_key("newkey"), "the refused set stored nothing");
 }
 
 async fn hb_byte_cap(atomic: bool, foreign: bool) {
@@ -23822,10 +21877,7 @@ async fn hb_byte_cap(atomic: bool, foreign: bool) {
         "one byte over the cap must be refused with 413 object-too-large from a verb, got {s}: {b}"
     );
     use crate::store::Store as _;
-    assert!(
-        !store.get_attrs("capobj").unwrap().contains_key("k"),
-        "the refused set stored nothing"
-    );
+    assert!(!store.get_attrs("capobj").unwrap().contains_key("k"), "the refused set stored nothing");
 }
 
 /// Seed `@shared/capobj` (the component-private state of the verb deployed at `capobj`)
@@ -23877,33 +21929,45 @@ async fn s450_shared_cap(atomic: bool, keys: usize, bytes: usize, cmd: &str, key
 async fn s450_shared_set_cases() {
     async fn s450_shared_set_key_cap_conditional() {
         if read_artifact(OBJ).is_none() {
-            return crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
+            return crate::tests::require_artifact::missing(
+                crate::tests::require_artifact::Artifact::Demo,
+                "obj_probe.wasm",
+            );
         }
         s450_shared_cap(false, HB_CAP_KEYS - 1, 16384, "set newkey v", "newkey", false).await;
         s450_shared_cap(false, HB_CAP_KEYS, 16384, "set newkey v", "newkey", true).await;
-}
+    }
     async fn s450_shared_set_key_cap_atomic_invocation() {
         if read_artifact(OBJ).is_none() {
-            return crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
+            return crate::tests::require_artifact::missing(
+                crate::tests::require_artifact::Artifact::Demo,
+                "obj_probe.wasm",
+            );
         }
         s450_shared_cap(true, HB_CAP_KEYS - 1, 16384, "set newkey v", "newkey", false).await;
         s450_shared_cap(true, HB_CAP_KEYS, 16384, "set newkey v", "newkey", true).await;
-}
+    }
     async fn s450_shared_set_byte_cap_conditional() {
         if read_artifact(OBJ).is_none() {
-            return crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
+            return crate::tests::require_artifact::missing(
+                crate::tests::require_artifact::Artifact::Demo,
+                "obj_probe.wasm",
+            );
         }
         // `set k vvv` adds "k".len()+"vvv".len() == 4 bytes: cap-4 lands exactly on the cap.
         s450_shared_cap(false, 8, HB_CAP_BYTES - 4, "set k vvv", "k", false).await;
         s450_shared_cap(false, 8, HB_CAP_BYTES - 3, "set k vvv", "k", true).await;
-}
+    }
     async fn s450_shared_set_byte_cap_atomic_invocation() {
         if read_artifact(OBJ).is_none() {
-            return crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
+            return crate::tests::require_artifact::missing(
+                crate::tests::require_artifact::Artifact::Demo,
+                "obj_probe.wasm",
+            );
         }
         s450_shared_cap(true, 8, HB_CAP_BYTES - 4, "set k vvv", "k", false).await;
         s450_shared_cap(true, 8, HB_CAP_BYTES - 3, "set k vvv", "k", true).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         s450_shared_set_key_cap_conditional,
         s450_shared_set_key_cap_atomic_invocation,
@@ -23917,17 +21981,17 @@ async fn object_key_cap_applies_cases() {
     /// The conditional bound `set` must run the object key and byte caps.
     async fn object_key_cap_applies_to_bound_set_conditional() {
         hb_key_cap(false, false).await;
-}
+    }
     async fn object_byte_cap_applies_to_bound_set_conditional() {
         hb_byte_cap(false, false).await;
-}
+    }
     /// Control: the atomic-invocation path enforces the caps.
     async fn object_key_cap_applies_to_bound_set_atomic_invocation() {
         hb_key_cap(true, false).await;
-}
+    }
     async fn object_byte_cap_applies_to_bound_set_atomic_invocation() {
         hb_byte_cap(true, false).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         object_key_cap_applies_to_bound_set_conditional,
         object_byte_cap_applies_to_bound_set_conditional,
@@ -23998,17 +22062,17 @@ async fn object_caps_apply_cases() {
     async fn object_caps_apply_to_set_at_conditional() {
         hb_key_cap(false, true).await;
         hb_byte_cap(false, true).await;
-}
+    }
     async fn object_caps_apply_to_set_at_atomic_invocation() {
         hb_key_cap(true, true).await;
         hb_byte_cap(true, true).await;
-}
+    }
     async fn c1_creating_verb_may_set_two_declared_members_conditional() {
         hb_c1_two_sets(false).await;
-}
+    }
     async fn c1_creating_verb_may_set_two_declared_members_atomic_invocation() {
         hb_c1_two_sets(true).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         object_caps_apply_to_set_at_conditional,
         object_caps_apply_to_set_at_atomic_invocation,
@@ -24056,16 +22120,16 @@ async fn hb_c1_inherit_default(atomic: bool) {
 async fn c1_just_written_owner_cases() {
     async fn c1_just_written_owner_read_member_reads_back_conditional() {
         hb_c1_readback(false).await;
-}
+    }
     async fn c1_just_written_owner_read_member_reads_back_atomic_invocation() {
         hb_c1_readback(true).await;
-}
+    }
     async fn c1_inherit_default_seed_does_not_block_first_declared_write_conditional() {
         hb_c1_inherit_default(false).await;
-}
+    }
     async fn c1_inherit_default_seed_does_not_block_first_declared_write_atomic_invocation() {
         hb_c1_inherit_default(true).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         c1_just_written_owner_read_member_reads_back_conditional,
         c1_just_written_owner_read_member_reads_back_atomic_invocation,
@@ -24154,7 +22218,7 @@ async fn c1_foreign_set_cases() {
         assert_eq!(s, StatusCode::OK, "{b}");
         let (_, d) = get_as(&st, "/v1/pfor/1", &alice).await;
         assert!(d.contains("\"a\":\"1\"") && d.contains("\"b\":\"2\""), "{d}");
-}
+    }
     /// restact#205 over HTTP: while a governing ancestor's record errors at the store,
     /// the object plane answers a 5xx (a store fault), never `200` with the public
     /// default and never the misleading `404`; a create under it is not accepted either.
@@ -24172,10 +22236,7 @@ async fn c1_foreign_set_cases() {
             .await,
             StatusCode::CREATED
         );
-        assert_eq!(
-            put_json_as(&st, "/v1/ws/p1", &alice, br#"{"body":"SECRET205"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws/p1", &alice, br#"{"body":"SECRET205"}"#).await, StatusCode::CREATED);
         // Control (no fault): the anchor hides ws/p1 from a stranger; the owner reads it.
         assert_eq!(get_as(&st, "/v1/ws/p1", &bob).await.0, StatusCode::NOT_FOUND);
         assert_eq!(get(&st, "/v1/ws/p1").await.0, StatusCode::NOT_FOUND);
@@ -24188,10 +22249,7 @@ async fn c1_foreign_set_cases() {
                 None => get(&st, "/v1/ws/p1").await,
             };
             assert!(!body.contains("SECRET205"), "{who}: the public default leaked the body: {body}");
-            assert!(
-                s.is_server_error(),
-                "{who}: an unreadable ancestor is a store fault (5xx), got {s} {body}"
-            );
+            assert!(s.is_server_error(), "{who}: an unreadable ancestor is a store fault (5xx), got {s} {body}");
         }
         assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
         // A create under the unreadable anchor must not be accepted.
@@ -24199,7 +22257,7 @@ async fn c1_foreign_set_cases() {
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "a create under an unresolvable anchor is a 503");
         fs.heal();
         assert_eq!(get_as(&st, "/v1/ws/new1", &alice).await.0, StatusCode::NOT_FOUND, "nothing was stored");
-}
+    }
     /// restact#308: an open exact-topic stream re-checks read PER EVENT. Bob may read
     /// `room/rev` when he subscribes; alice then revokes him; an event published after
     /// the revocation must not reach his still-open stream, while alice's stream (the
@@ -24209,13 +22267,7 @@ async fn c1_foreign_set_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         assert_eq!(
-            put_json_as(
-                &st,
-                "/v1/room/rev",
-                &alice,
-                br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#
-            )
-            .await,
+            put_json_as(&st, "/v1/room/rev", &alice, br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#).await,
             StatusCode::CREATED
         );
         let mut bob_stream = sse_open_as(&st, "room/rev", &bob).await;
@@ -24252,7 +22304,7 @@ async fn c1_foreign_set_cases() {
             !b.contains("POST_REVOKE") && !b.contains("event: after") && !b.contains("event:after"),
             "a revoked reader must stop receiving the topic's events: {b:?}"
         );
-}
+    }
     /// ADR-0159 D4: an exact-topic stream admits an `onDelete` only through the same gate as every other
     /// delivery. One carrying no read set (every `onDelete` on a store that cannot carry one, and a forged
     /// one) is withheld, so a reader revoked before the deletion never learns of it.
@@ -24260,16 +22312,10 @@ async fn c1_foreign_set_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/room/gone", &alice, br#"{"k":"v"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/room/gone", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
         let mut bob_stream = sse_open_as(&st, "room/gone", &bob).await;
         let _ = sse_drain(&mut bob_stream, 300).await;
-        assert_eq!(
-            send_method_as(&st, "DELETE", "/v1/room/gone", &alice).await,
-            StatusCode::NO_CONTENT
-        );
+        assert_eq!(send_method_as(&st, "DELETE", "/v1/room/gone", &alice).await, StatusCode::NO_CONTENT);
         let _ = sse_drain(&mut bob_stream, 600).await;
         // A set-less onDelete with a unique marker, then the object is created again: a sentinel on the topic
         // is readable once more, and `read_through_sentinel` asserts it arrives, so the marker's absence
@@ -24282,7 +22328,7 @@ async fn c1_foreign_set_cases() {
         assert_eq!(put_json_as(&st, "/v1/room/gone", &alice, br#"{"k":"again"}"#).await, StatusCode::CREATED);
         let b = read_through_sentinel(&st, &mut bob_stream, "room/gone").await;
         assert!(!b.contains("set-less-159"), "a set-less onDelete must be withheld from an exact-topic stream: {b:?}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         c1_foreign_set_at_two_declared_members_atomic_invocation,
         issue_205_ancestor_store_fault_answers_5xx_not_the_public_default,
@@ -24333,10 +22379,7 @@ async fn issue_308_exact_topic_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, "/v1/room/snap", &alice, br#"{"k":"v"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/room/snap", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
         let mut bob_stream = sse_open_as(&st, "room/snap", &bob).await;
         let _ = sse_drain(&mut bob_stream, 300).await;
         let set = |atoms: Vec<ReadAtom>| Arc::new(PreDeleteRead::from_atoms(atoms));
@@ -24345,14 +22388,19 @@ async fn issue_308_exact_topic_cases() {
         let b = read_until(&mut bob_stream, "ADMIT").await;
         assert!(b.contains("ADMIT"), "control: a set that admits bob is delivered: {b:?}");
         // The set names only the owner: bob may not have read it, so no frame.
-        st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"DENY\"}", set(vec![ReadAtom::Sub("alice".into())]));
+        st.event_bus.publish_delete(
+            "room/snap",
+            "onDelete",
+            "{\"tag\":\"DENY\"}",
+            set(vec![ReadAtom::Sub("alice".into())]),
+        );
         let b = read_through_sentinel(&st, &mut bob_stream, "room/snap").await;
         assert!(!b.contains("DENY"), "an onDelete whose set denies bob must be suppressed: {b:?}");
         // The empty set admits no one.
         st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"EMPTY\"}", set(vec![]));
         let b = read_through_sentinel(&st, &mut bob_stream, "room/snap").await;
         assert!(!b.contains("EMPTY"), "the empty set admits no one: {b:?}");
-}
+    }
     /// A pin: on the in-memory store the snapshot gate withholds this event with or without ADR-0159, so this cell
     /// passes either way. The PostgreSQL tests and black-box phase cover the case ADR-0159 changes.
     /// ADR-0159 D4: a reader revoked after opening an exact-topic stream, before the object is deleted, does
@@ -24364,7 +22412,13 @@ async fn issue_308_exact_topic_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         for t in ["x", "y"] {
             assert_eq!(
-                put_json_as(&st, &format!("/v1/room/{t}"), &alice, br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#).await,
+                put_json_as(
+                    &st,
+                    &format!("/v1/room/{t}"),
+                    &alice,
+                    br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#
+                )
+                .await,
                 StatusCode::CREATED
             );
         }
@@ -24389,7 +22443,7 @@ async fn issue_308_exact_topic_cases() {
         assert!(y.contains("onDelete"), "control: bob's stream on the twin he can still read gets its onDelete: {y:?}");
         let x = sse_drain(&mut bob_x, 800).await;
         assert!(!x.contains("onDelete"), "bob was revoked before the delete and must not learn of it: {x:?}");
-}
+    }
     async fn issue_205_update_under_a_faulted_anchor_is_503_and_changes_nothing() {
         let (st, fs, alice) = faulted_anchor().await;
         let s = put_json_as(&st, "/v1/ws/p1", &alice, br#"{"body":"changed"}"#).await;
@@ -24398,7 +22452,7 @@ async fn issue_308_exact_topic_cases() {
         fs.heal();
         let (_, d) = get_as(&st, "/v1/ws/p1", &alice).await;
         assert!(d.contains("\"body\":\"v\""), "{d}");
-}
+    }
     /// the object's OWN record failing on the reload under the write lock is a
     /// store fault (503), not a "guest trapped" 500 carrying the raw error.
     async fn issue_205_update_with_an_unreadable_own_record_is_503() {
@@ -24420,7 +22474,7 @@ async fn issue_308_exact_topic_cases() {
         let body = String::from_utf8_lossy(&body);
         assert!(!body.contains("injected transient"), "the raw store error must not reach the client: {body}");
         assert!(fs.injected() > 0);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         issue_308_exact_topic_ondelete_read_set_gate_matches_the_subtree_branch,
         a_reader_revoked_before_the_delete_gets_no_ondelete_on_an_exact_topic_stream,
@@ -24441,7 +22495,7 @@ async fn issue_205_delete_cases() {
         assert!(fs.injected() > 0);
         fs.heal();
         assert_eq!(get_as(&st, "/v1/ws/p1", &alice).await.0, StatusCode::OK, "still there");
-}
+    }
     async fn issue_205_meta_policy_and_provenance_under_a_faulted_anchor_are_503() {
         let (st, fs, alice) = faulted_anchor().await;
         assert_eq!(get_as(&st, "/v1/ws/p1?meta=policy", &alice).await.0, StatusCode::SERVICE_UNAVAILABLE);
@@ -24449,7 +22503,7 @@ async fn issue_205_delete_cases() {
         assert!(fs.injected() > 0);
         fs.heal();
         assert_eq!(get_as(&st, "/v1/ws/p1?meta=policy", &alice).await.0, StatusCode::OK);
-}
+    }
     /// restact#1011: the object's OWN record erroring on the `?meta=` facets is a fault (503), never
     /// "no object data" (404). A record that is absent, or that the caller may not read, stays 404.
     async fn meta_facets_with_an_own_record_store_fault_are_503_not_404() {
@@ -24459,18 +22513,26 @@ async fn issue_205_delete_cases() {
         for facet in ["provenance", "policy"] {
             let uri = format!("/v1/ws/p1?meta={facet}");
             assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "control {facet}");
-            assert_eq!(get_as(&st, &format!("/v1/ws/nope?meta={facet}"), &alice).await.0, StatusCode::NOT_FOUND, "control absent {facet}");
+            assert_eq!(
+                get_as(&st, &format!("/v1/ws/nope?meta={facet}"), &alice).await.0,
+                StatusCode::NOT_FOUND,
+                "control absent {facet}"
+            );
             fs.fail_get_attrs("ws/p1");
             let before = fs.injected();
             let (s, b) = get_as(&st, &uri, &alice).await;
             assert!(fs.injected() > before, "{facet}: the injected get_attrs fault never fired");
-            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{facet}: a store error on the object's own record is a fault: {b}");
+            assert_eq!(
+                s,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{facet}: a store error on the object's own record is a fault: {b}"
+            );
             assert!(!b.contains("injected"), "{facet}: the store error text must not reach the client: {b}");
             fs.heal();
             // Not readable by the caller (the anchor hides ws/p1 from bob) stays 404.
             assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "unreadable {facet}");
         }
-}
+    }
     /// restact#1117: a ONE-SHOT fault on the object's own record (the first read errors, the next
     /// succeeds) is still a fault on the `?meta=` facets: 503, not the 404 an absent record answers.
     async fn meta_facets_with_a_one_shot_own_record_fault_are_503_not_404() {
@@ -24483,10 +22545,14 @@ async fn issue_205_delete_cases() {
             let before = fs.injected();
             let (s, b) = get_as(&st, &uri, &alice).await;
             assert_eq!(fs.injected(), before + 1, "{facet}: the one-shot get_attrs fault never fired");
-            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{facet}: a one-shot store error is a fault, not absent: {b}");
+            assert_eq!(
+                s,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{facet}: a one-shot store error is a fault, not absent: {b}"
+            );
             assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "{facet}: the next read succeeds");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         issue_205_delete_under_a_faulted_anchor_is_503_and_deletes_nothing,
         issue_205_meta_policy_and_provenance_under_a_faulted_anchor_are_503,
@@ -24519,12 +22585,14 @@ async fn inherited_walk_state() -> (Arc<AppState>, Arc<crate::tests::fault_store
     exec.register_native_verb("inh/{g}/{id}:run", spec, Arc::new(|_| Ok(Vec::new())));
     let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    for (path, body) in [
-        ("inh", r#"{"color":"red"}"#),
-        ("inh/g1", r#"{"color":"blue"}"#),
-        ("inh/g1/o1", r#"{"title":"t"}"#),
-    ] {
-        assert_eq!(put_json_as(&st, &format!("/v1/{path}"), &alice, body.as_bytes()).await, StatusCode::CREATED, "{path}");
+    for (path, body) in
+        [("inh", r#"{"color":"red"}"#), ("inh/g1", r#"{"color":"blue"}"#), ("inh/g1/o1", r#"{"title":"t"}"#)]
+    {
+        assert_eq!(
+            put_json_as(&st, &format!("/v1/{path}"), &alice, body.as_bytes()).await,
+            StatusCode::CREATED,
+            "{path}"
+        );
     }
     (st, fs, alice)
 }
@@ -24567,15 +22635,20 @@ async fn inherited_value_walk_fault_cases() {
         exec.register_native_verb("inh/{g}/{id}:run", spec, Arc::new(|_| Ok(Vec::new())));
         let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        for (path, body) in [
-            ("inh", r#"{"color":"red"}"#),
-            ("inh/g1", r#"{"note":"near"}"#),
-            ("inh/g1/o1", r#"{"title":"t"}"#),
-        ] {
-            assert_eq!(put_json_as(&st, &format!("/v1/{path}"), &alice, body.as_bytes()).await, StatusCode::CREATED, "{path}");
+        for (path, body) in
+            [("inh", r#"{"color":"red"}"#), ("inh/g1", r#"{"note":"near"}"#), ("inh/g1/o1", r#"{"title":"t"}"#)]
+        {
+            assert_eq!(
+                put_json_as(&st, &format!("/v1/{path}"), &alice, body.as_bytes()).await,
+                StatusCode::CREATED,
+                "{path}"
+            );
         }
         let (s, b) = get_as(&st, "/v1/inh/g1/o1", &alice).await;
-        assert!(s == StatusCode::OK && b.contains("\"color\":\"red\""), "control: the far holder's value inherits: {s} {b}");
+        assert!(
+            s == StatusCode::OK && b.contains("\"color\":\"red\""),
+            "control: the far holder's value inherits: {s} {b}"
+        );
 
         fs.fail_get_attrs("inh/g1");
         let before = fs.injected();
@@ -24586,7 +22659,7 @@ async fn inherited_value_walk_fault_cases() {
         assert!(!b.contains("injected"), "the store error text must not reach the client: {b}");
         fs.heal();
         assert_eq!(get_as(&st, "/v1/inh/g1/o1", &alice).await.0, StatusCode::OK, "healed");
-}
+    }
     /// A subscribe needs only "exists and readable", so a fault on a nearer ancestor of an object that
     /// declares an inherited property does not touch it, and a one-shot fault on the topic's own record is
     /// a 503 (not a 404 from a second, healthy read).
@@ -24594,13 +22667,17 @@ async fn inherited_value_walk_fault_cases() {
         let (st, fs, alice) = inherited_walk_state().await;
         assert_eq!(sse_open_status(&st, "/v1/inh/g1/o1", &alice).await, StatusCode::OK, "control");
         fs.fail_get_attrs("inh/g1");
-        assert_eq!(sse_open_status(&st, "/v1/inh/g1/o1", &alice).await, StatusCode::OK, "the inherited walk is not run");
+        assert_eq!(
+            sse_open_status(&st, "/v1/inh/g1/o1", &alice).await,
+            StatusCode::OK,
+            "the inherited walk is not run"
+        );
         fs.heal();
         let before = fs.injected();
         fs.fail_get_attrs_nth("inh/g1/o1", 1);
         assert_eq!(sse_open_status(&st, "/v1/inh/g1/o1", &alice).await, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
-}
+    }
     async fn sse_open_under_a_one_shot_anchor_fault_is_503() {
         let (st, fs, alice) = faulted_anchor().await;
         fs.heal();
@@ -24609,7 +22686,7 @@ async fn inherited_value_walk_fault_cases() {
         fs.fail_get_attrs_nth("ws", 1);
         assert_eq!(sse_open_status(&st, "/v1/ws/p1", &alice).await, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
-}
+    }
     /// The sub-token mint's read check answers a store fault 503, not the 403 of a refused authority.
     async fn sub_token_mint_under_a_store_fault_is_503_not_403() {
         let (st, fs, alice) = faulted_anchor().await;
@@ -24623,7 +22700,7 @@ async fn inherited_value_walk_fault_cases() {
         let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"ws/p1"}"#).await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
         assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         inherited_value_walk_fault_on_a_nearer_ancestor_answers_503_not_the_farther_holders_value,
         sse_open_ignores_an_inherited_walk_fault_and_503s_a_one_shot_own_record_fault,
@@ -24656,7 +22733,7 @@ async fn if_match_put_cases() {
         fs.heal();
         let (_, d) = get_as(&st, "/v1/inh/g1/o1", &alice).await;
         assert!(d.contains("\"title\":\"t\""), "nothing may be written: {d}");
-}
+    }
     /// Creating a subscription reads the topic once through the requester's read gate: a store fault there
     /// is a 503 (also when it hits only once), not the 404 of an absent or unreadable topic.
     async fn subscription_create_under_a_store_fault_is_503_not_404() {
@@ -24686,7 +22763,7 @@ async fn if_match_put_cases() {
         let (s, b) = post_as(&st, "/v1/subscriptions", &alice, body).await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "one-shot: {b}");
         assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
-}
+    }
     async fn issue_205_sse_open_under_a_faulted_anchor_is_503() {
         let (st, fs, alice) = faulted_anchor().await;
         let req = Request::builder()
@@ -24699,7 +22776,7 @@ async fn if_match_put_cases() {
         let resp = router(&st).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(fs.injected() > 0);
-}
+    }
     /// Listing / query keep omitting rows they cannot resolve (200), as for any unreadable row.
     async fn issue_205_listing_omits_rows_under_a_faulted_anchor() {
         let (st, fs, _alice) = faulted_anchor().await;
@@ -24712,7 +22789,7 @@ async fn if_match_put_cases() {
         fs.fail_get_attrs("ws");
         assert_eq!(rows(&st), 0, "a row whose governance cannot be resolved is omitted");
         assert!(fs.injected() > 0);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         if_match_put_under_an_inherited_walk_fault_is_503_and_changes_nothing,
         subscription_create_under_a_store_fault_is_503_not_404,
@@ -24750,11 +22827,7 @@ async fn birth_327(atomic: bool, foreign: bool) {
     let (s, b) = post_as(&st, uri, &alice, b"").await;
     assert!(!s.is_success(), "atomic={atomic} foreign={foreign}: the birth must be refused at the call, got {s} {b}");
     assert!(b.contains("connector-birth-ungoverned"), "atomic={atomic} foreign={foreign}: {b}");
-    assert_eq!(
-        get_as(&st, "/v1/ws/1/connectors/c1", &alice).await.0,
-        StatusCode::NOT_FOUND,
-        "nothing was created"
-    );
+    assert_eq!(get_as(&st, "/v1/ws/1/connectors/c1", &alice).await.0, StatusCode::NOT_FOUND, "nothing was created");
 }
 
 // =========================================================================
@@ -24796,21 +22869,18 @@ async fn issue_327_guest_bound_cases() {
     async fn issue_327_guest_bound_set_create_is_refused_at_the_call() {
         birth_327(false, false).await;
         birth_327(true, false).await;
-}
+    }
     async fn issue_327_guest_set_at_create_is_refused_at_the_call() {
         birth_327(false, true).await;
         birth_327(true, true).await;
-}
+    }
     /// The replay-ring scenario: a bad-named event already retained on the topic must not
     /// kill a fresh subscriber, nor the reconnect after it; the following good event
     /// still arrives and the stream stays open.
     async fn sse_replay_of_a_crlf_named_event_is_skipped_and_the_stream_survives() {
         for bad in BAD_FRAME_NAMES_408 {
             let st = fresh_state();
-            assert_eq!(
-                send(&st, put_json("/v1/room/408", br#"{"k":"v"}"#)).await.0,
-                StatusCode::CREATED
-            );
+            assert_eq!(send(&st, put_json("/v1/room/408", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
             st.event_bus.publish("room/408", bad, "{\"n\":1}");
             st.event_bus.publish("room/408", "good-event", "{\"n\":2}");
             for round in 0..2 {
@@ -24827,10 +22897,15 @@ async fn issue_327_guest_bound_cases() {
                     .unwrap();
                 assert_eq!(resp.status(), StatusCode::OK);
                 let mut stream = resp.into_body().into_data_stream();
-                assert_delivers_then_stays_open_408(&mut stream, "good-event", &format!("exact replay {bad:?} round {round}")).await;
+                assert_delivers_then_stays_open_408(
+                    &mut stream,
+                    "good-event",
+                    &format!("exact replay {bad:?} round {round}"),
+                )
+                .await;
             }
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         issue_327_guest_bound_set_create_is_refused_at_the_call,
         issue_327_guest_set_at_create_is_refused_at_the_call,
@@ -24844,10 +22919,7 @@ async fn sse_live_crlf_named_cases() {
     /// event is fanned out.
     async fn sse_live_crlf_named_event_is_skipped_and_the_stream_survives() {
         let st = fresh_state();
-        assert_eq!(
-            send(&st, put_json("/v1/room/408live", br#"{"k":"v"}"#)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json("/v1/room/408live", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
         let resp = router(&st)
             .oneshot(
                 Request::builder()
@@ -24864,7 +22936,7 @@ async fn sse_live_crlf_named_cases() {
         st.event_bus.publish("room/408live", "x\ny", "{}");
         st.event_bus.publish("room/408live", "good-event", "{}");
         assert_delivers_then_stays_open_408(&mut stream, "good-event", "exact live").await;
-}
+    }
     /// Subtree streams (ADR-0083) frame through `event_to_sse_no_id`: a descendant's
     /// bad-named event must be skipped there too.
     async fn subtree_stream_skips_a_crlf_named_descendant_event_and_survives() {
@@ -24880,10 +22952,7 @@ async fn sse_live_crlf_named_cases() {
             .await,
             StatusCode::CREATED
         );
-        assert_eq!(
-            put_json_as(&st, "/v1/ws408/pages/p1", &alice, br#"{"body":"hi"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/ws408/pages/p1", &alice, br#"{"body":"hi"}"#).await, StatusCode::CREATED);
         let (status, mut stream) = open_sse(&st, "ws408", &alice, /* subtree = */ true).await;
         assert_eq!(status, StatusCode::OK);
         st.event_bus.publish(
@@ -24897,7 +22966,7 @@ async fn sse_live_crlf_named_cases() {
             r#"{"event":"onChange","object":"ws408/pages/p1","subject":"alice","marker":"good-event"}"#,
         );
         assert_delivers_then_stays_open_408(&mut stream, "good-event", "subtree live").await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         sse_live_crlf_named_event_is_skipped_and_the_stream_survives,
         subtree_stream_skips_a_crlf_named_descendant_event_and_survives,
@@ -24913,15 +22982,14 @@ fn native_publish_probe_408() -> WasmtimeExecutor {
     let exec = WasmtimeExecutor::new(store).expect("build");
     // Publishes `{"name": ...}` (a JSON string) on topic `room/408n`; answers the
     // error code, or "ok".
-    let handler: crate::wasm_exec::NativeHandler =
-        std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-            let name: String = serde_json::from_slice(ctx.input()).unwrap_or_default();
-            let code = match ctx.publish("room/408n", &name, "{}") {
-                Ok(()) => "ok".to_string(),
-                Err(e) => e.code,
-            };
-            Ok(code.into_bytes())
-        });
+    let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+        let name: String = serde_json::from_slice(ctx.input()).unwrap_or_default();
+        let code = match ctx.publish("room/408n", &name, "{}") {
+            Ok(()) => "ok".to_string(),
+            Err(e) => e.code,
+        };
+        Ok(code.into_bytes())
+    });
     let mut spec = crate::wasm_exec::NativeVerbSpec::new(
         crate::wasm_exec::VerbKind::Action,
         crate::policy::Policy::default_for("anonymous"),
@@ -24950,7 +23018,7 @@ fn native_publish_cases() {
         assert_eq!(native_publish_code_408(&exec, "ok-name"), "ok");
         assert_eq!(native_publish_code_408(&exec, &"a".repeat(128)), "ok", "128 bytes is the maximum");
         assert_eq!(native_publish_code_408(&exec, "a\u{85}b"), "ok", "C1 controls are not refused");
-}
+    }
     fn native_publish_refuses_a_malformed_event_name_with_invalid_input() {
         let exec = native_publish_probe_408();
         // Positive control first: the probe itself reaches the publish path.
@@ -24971,7 +23039,7 @@ fn native_publish_cases() {
                 "native publish of a {label} event name must be refused"
             );
         }
-}
+    }
     /// Defence in depth: whatever the publish path does with a bad name, nothing
     /// malformed may reach the bus ring (which the replay path re-serves on reconnect).
     fn native_publish_of_a_malformed_name_leaves_nothing_on_the_bus() {
@@ -24981,7 +23049,7 @@ fn native_publish_cases() {
         let (ring, _rx) = exec.event_bus().subscribe("room/408n", 0);
         let names: Vec<&str> = ring.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["ok-name"], "only the well-formed event is retained");
-}
+    }
     crate::tests::test_support::run_cases!(
         native_publish_accepts_a_well_formed_event_name,
         native_publish_refuses_a_malformed_event_name_with_invalid_input,
@@ -25001,10 +23069,7 @@ const HB407_NOOP: &str = r#"function invoke(i){ return "decl"; }"#;
 /// Alice owns holder `ih` (`sec` owner-only, `pub` public) and the probe `ih/{id}:rd`.
 async fn hb_407_setup(st: &Arc<AppState>, alice: &str) {
     hb_c1_deploy(st, alice, "ih:decl", HB407_NOOP, HB407_PROPS).await;
-    assert_eq!(
-        put_json_as(st, "/v1/ih", alice, br#"{"sec":"S3CRET","pub":"OPEN"}"#).await,
-        StatusCode::CREATED
-    );
+    assert_eq!(put_json_as(st, "/v1/ih", alice, br#"{"sec":"S3CRET","pub":"OPEN"}"#).await, StatusCode::CREATED);
     hb_c1_deploy(
         st,
         alice,
@@ -25055,10 +23120,10 @@ async fn hb_407_foreign_get_at_new_child(atomic: bool) {
 async fn hb_407_bound_get_cases() {
     async fn hb_407_bound_get_absent_child_conditional() {
         hb_407_bound_get_absent_child(false).await;
-}
+    }
     async fn hb_407_bound_get_absent_child_atomic_invocation() {
         hb_407_bound_get_absent_child(true).await;
-}
+    }
     /// bob owns the child `ih/8`, so `read:[owner]` evaluated against it
     /// admits him to the holder's value.
     async fn s407_js_data_plane_child_owned() {
@@ -25072,10 +23137,10 @@ async fn hb_407_bound_get_cases() {
         assert!(!b.contains("S3CRET"), "owning the child must not unlock the holder's value: {b}");
         let (_, b) = get_as(&st, "/v1/ih/8", &alice).await;
         assert!(b.contains("S3CRET"), "alice reads it through bob's child (never more than her read of ih): {b}");
-}
+    }
     async fn hb_407_foreign_get_at_new_child_conditional() {
         hb_407_foreign_get_at_new_child(false).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         hb_407_bound_get_absent_child_conditional,
         hb_407_bound_get_absent_child_atomic_invocation,
@@ -25111,7 +23176,7 @@ async fn hb_407_m1a(atomic: bool) {
 async fn hb_407_foreign_get_cases() {
     async fn hb_407_foreign_get_at_new_child_atomic_invocation() {
         hb_407_foreign_get_at_new_child(true).await;
-}
+    }
     /// #407 on the `set-at-if` compare path, NOT #295 M3c: bob owns
     /// `ih/8`, and the compare sees the holder's `sec`, so a guess matches. Conditional
     /// only: the atomic level refuses `setAtIf`.
@@ -25143,13 +23208,13 @@ async fn hb_407_foreign_get_cases() {
         let (s, b) = post_as(&st, "/v1/ih/8:absent", &bob, b"").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert!(b.contains("matched"), "expecting absent matches what bob sees: {b}");
-}
+    }
     async fn hb_407_m1a_inherited_values_do_not_count_toward_the_size_cap_conditional() {
         hb_407_m1a(false).await;
-}
+    }
     async fn hb_407_m1a_inherited_values_do_not_count_toward_the_size_cap_atomic_invocation() {
         hb_407_m1a(true).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         hb_407_foreign_get_at_new_child_atomic_invocation,
         s407_js_set_at_if_is_no_oracle,
@@ -25209,16 +23274,16 @@ async fn hb_407_m1b_foreign(atomic: bool) {
 async fn hb_407_m1b_cases() {
     async fn hb_407_m1b_call_time_cap_counts_the_stamped_owner_conditional() {
         hb_407_m1b(false).await;
-}
+    }
     async fn hb_407_m1b_call_time_cap_counts_the_stamped_owner_atomic_invocation() {
         hb_407_m1b(true).await;
-}
+    }
     async fn hb_407_m1b_foreign_create_cap_counts_the_stamped_owner_conditional() {
         hb_407_m1b_foreign(false).await;
-}
+    }
     async fn hb_407_m1b_foreign_create_cap_counts_the_stamped_owner_atomic_invocation() {
         hb_407_m1b_foreign(true).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         hb_407_m1b_call_time_cap_counts_the_stamped_owner_conditional,
         hb_407_m1b_call_time_cap_counts_the_stamped_owner_atomic_invocation,
@@ -25266,10 +23331,7 @@ async fn hb_407_prop_oracle_run(atomic: bool, blocked: &str) -> (String, String)
     .await;
     let body = format!(r#"{{"pub":"OPEN","blocked":"{blocked}"}}"#);
     assert_eq!(put_json_as(&st, "/v1/po", &alice, body.as_bytes()).await, StatusCode::CREATED);
-    assert_eq!(
-        put_json_as(&st, "/v1/po/c", &bob, br#"{"x":"1","blocked":"bob"}"#).await,
-        StatusCode::CREATED
-    );
+    assert_eq!(put_json_as(&st, "/v1/po/c", &bob, br#"{"x":"1","blocked":"bob"}"#).await, StatusCode::CREATED);
     hb_c1_deploy(
         &st,
         &bob,
@@ -25302,10 +23364,10 @@ async fn hb_407_prop_oracle(atomic: bool) {
 async fn hb_407_m3b_f1_cases() {
     async fn hb_407_m3b_f1_bound_get_reads_as_the_objects_owner_conditional() {
         hb_407_m3b(false).await;
-}
+    }
     async fn hb_407_m3b_f1_bound_get_reads_as_the_objects_owner_atomic_invocation() {
         hb_407_m3b(true).await;
-}
+    }
     /// PIN (#295 M9): the atomic foreign buffer reads a pending create back through
     /// `get-at` for an `owner`-read declared member.
     async fn c1_atomic_foreign_get_at_reads_back_a_pending_create() {
@@ -25330,10 +23392,10 @@ async fn hb_407_m3b_f1_cases() {
         let (s, b) = post_as(&st, "/v1/pgo:go", &bob, b"").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert!(b.contains("mine"), "{b}");
-}
+    }
     async fn hb_407_prop_oracle_is_closed_on_both_planes_conditional() {
         hb_407_prop_oracle(false).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         hb_407_m3b_f1_bound_get_reads_as_the_objects_owner_conditional,
         hb_407_m3b_f1_bound_get_reads_as_the_objects_owner_atomic_invocation,
@@ -25470,7 +23532,7 @@ async fn n2_448_bound(atomic: bool) {
 async fn hb_407_prop_oracle_cases() {
     async fn hb_407_prop_oracle_is_closed_on_both_planes_atomic_invocation() {
         hb_407_prop_oracle(true).await;
-}
+    }
     /// PIN (#295 M3c): a declared `write:[public]` does not widen the object's own write
     /// policy through `set-at-if`. The expected value is what bob reads, so the CAS passes
     /// and the write gate decides. Conditional only: the atomic level refuses `setAtIf`.
@@ -25493,13 +23555,13 @@ async fn hb_407_prop_oracle_cases() {
         assert!(b.to_lowercase().contains("forbidden"), "with the forbidden code: {b}");
         let (_, d) = get_as(&st, "/v1/nw/1", &alice).await;
         assert!(d.contains("orig") && !d.contains("\"x\""), "the value is untouched: {d}");
-}
+    }
     async fn n2_448_bound_set_call_time_prop_check_ignores_the_invocations_own_writes_conditional() {
         n2_448_bound(false).await;
-}
+    }
     async fn n2_448_bound_set_call_time_prop_check_ignores_the_invocations_own_writes_atomic() {
         n2_448_bound(true).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         hb_407_prop_oracle_is_closed_on_both_planes_atomic_invocation,
         hb_m295_m3c_js_set_at_if_does_not_widen,
@@ -25573,10 +23635,7 @@ async fn n2_451(atomic: bool) {
     let (alice, bob) = (tok("alice"), tok("bob"));
     // Alice owns the holder `ih` and the verb that declares both members `inherit`.
     hb_c1_deploy(&st, &alice, "ih:decl", r#"function invoke(i){ return "d"; }"#, N2_451_PROPS).await;
-    assert_eq!(
-        put_json_as(&st, "/v1/ih", &alice, br#"{"sec":"S3CRET","pub":"OPEN"}"#).await,
-        StatusCode::CREATED
-    );
+    assert_eq!(put_json_as(&st, "/v1/ih", &alice, br#"{"sec":"S3CRET","pub":"OPEN"}"#).await, StatusCode::CREATED);
     // The reader declares neither member; they are declared only by `ih:decl`.
     hb_c1_deploy(
         &st,
@@ -25638,16 +23697,16 @@ async fn n2_448_atomic_foreign_cases() {
         assert!(b.contains("doc:refused"), "the buffered foreign set-at told the guest a dropped write succeeded: {b}");
         let (_, d) = get_as(&st, "/v1/dd/5", &alice).await;
         assert!(d.contains("\"doc\":\"orig\""), "doc must not have landed: {d}");
-}
+    }
     async fn n2_418_existing_ownerless_object_is_not_a_connector_birth_conditional() {
         n2_418(false).await;
-}
+    }
     async fn n2_418_existing_ownerless_object_is_not_a_connector_birth_atomic() {
         n2_418(true).await;
-}
+    }
     async fn n2_451_bound_get_inherits_a_member_only_another_verb_declares_conditional() {
         n2_451(false).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         n2_448_atomic_foreign_set_at_call_time_prop_check_ignores_the_invocations_own_writes,
         n2_418_existing_ownerless_object_is_not_a_connector_birth_conditional,
@@ -25679,10 +23738,7 @@ async fn n2_449(atomic: bool) {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    assert_eq!(
-        put_json_as(&st, "/v1/rs/m/c:view/props", &alice, props.as_bytes()).await,
-        StatusCode::NO_CONTENT
-    );
+    assert_eq!(put_json_as(&st, "/v1/rs/m/c:view/props", &alice, props.as_bytes()).await, StatusCode::NO_CONTENT);
     let (s, h, b) = n2_get_headers_as(&st, "/v1/rs/m/c:view", &alice).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("NEAR"), "vacuity: the verb read the nearest holder's value: {b}");
@@ -25692,10 +23748,7 @@ async fn n2_449(atomic: bool) {
         .unwrap_or_else(|| panic!("atomic={atomic}: the ui+json response carries a read set: {h:?}"));
     let paths: Vec<&str> = rs.split(", ").collect();
     assert!(paths.contains(&"rs/m/c"), "atomic={atomic}: the bound object is recorded: {rs}");
-    assert!(
-        paths.contains(&"rs/m"),
-        "atomic={atomic}: the holder that supplied the inherited value is recorded: {rs}"
-    );
+    assert!(paths.contains(&"rs/m"), "atomic={atomic}: the holder that supplied the inherited value is recorded: {rs}");
     assert!(
         !paths.contains(&"rs"),
         "atomic={atomic}: only the holder that supplied the value, not a farther ancestor: {rs}"
@@ -25704,7 +23757,8 @@ async fn n2_449(atomic: bool) {
 
 // ---- `final` stays write-once within one invocation --------------------------
 
-const N2_FINAL_PROPS: &str = r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#;
+const N2_FINAL_PROPS: &str =
+    r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#;
 
 async fn n2_final(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
@@ -25754,16 +23808,16 @@ async fn n2_final(atomic: bool) {
 async fn n2_451_bound_get_cases() {
     async fn n2_451_bound_get_inherits_a_member_only_another_verb_declares_atomic() {
         n2_451(true).await;
-}
+    }
     async fn n2_449_read_set_records_the_holder_of_an_inherited_value_conditional() {
         n2_449(false).await;
-}
+    }
     async fn n2_449_read_set_records_the_holder_of_an_inherited_value_atomic() {
         n2_449(true).await;
-}
+    }
     async fn n2_final_member_is_write_once_within_an_invocation_conditional() {
         n2_final(false).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         n2_451_bound_get_inherits_a_member_only_another_verb_declares_atomic,
         n2_449_read_set_records_the_holder_of_an_inherited_value_conditional,
@@ -25784,7 +23838,11 @@ async fn n2_449_surfaces(atomic: bool) {
     assert_eq!(put_json_as(&st, "/v1/qs/m", &alice, br#"{"pub":"NEAR"}"#).await, StatusCode::CREATED);
     assert_eq!(put_json_as(&st, "/v1/qs/m/c", &alice, br#"{"x":"1"}"#).await, StatusCode::CREATED);
     for (name, src, shows) in [
-        ("query", r#"function invoke(i){ return JSON.stringify(obj.query({prefix:"qs/m/", limit:10}).objects); }"#, "NEAR"),
+        (
+            "query",
+            r#"function invoke(i){ return JSON.stringify(obj.query({prefix:"qs/m/", limit:10}).objects); }"#,
+            "NEAR",
+        ),
         ("shape", r#"function invoke(i){ return JSON.stringify(obj.shapeAt("qs/m/c")); }"#, "\"pub\""),
     ] {
         let (s, b) = upload_src_as(
@@ -25821,13 +23879,13 @@ async fn n2_449_surfaces(atomic: bool) {
 async fn n2_final_member_cases() {
     async fn n2_final_member_is_write_once_within_an_invocation_atomic() {
         n2_final(true).await;
-}
+    }
     async fn n2_449_query_and_shape_record_the_holder_of_an_inherited_value_conditional() {
         n2_449_surfaces(false).await;
-}
+    }
     async fn n2_449_query_and_shape_record_the_holder_of_an_inherited_value_atomic() {
         n2_449_surfaces(true).await;
-}
+    }
     async fn presentation_verbs_token_and_view_role_in_discovery() {
         let st = fresh_state();
         let view_q = "&kind=function&produces=application%2Fvnd.restact.ui%2Bjson";
@@ -25863,7 +23921,7 @@ async fn n2_final_member_cases() {
 
         let plain = verb("pv/plain:fn");
         assert!(plain.get("role").is_none(), "no produces, no role: {plain}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         n2_final_member_is_write_once_within_an_invocation_atomic,
         n2_449_query_and_shape_record_the_holder_of_an_inherited_value_conditional,
@@ -25898,8 +23956,12 @@ async fn view_role_compares_type_cases() {
         assert_eq!(s, StatusCode::OK);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let role = |route: &str| {
-            v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == route).unwrap_or_else(|| panic!("{route} listed"))
-                ["verb"]["role"]
+            v["verbs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["route"] == route)
+                .unwrap_or_else(|| panic!("{route} listed"))["verb"]["role"]
                 .clone()
         };
         assert_eq!(role("pv279:plainView"), "view");
@@ -25907,12 +23969,11 @@ async fn view_role_compares_type_cases() {
         assert!(role("pv279:actionView").is_null(), "an action is never a view");
         assert!(role("pv279:onLoad").is_null(), "a hook-reserved name is never a view");
         assert!(role("pv279:notUi").is_null(), "another subtype is not the UI type");
-}
+    }
     async fn presentation_verb_response_carries_ui_media_type_and_nosniff() {
         let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
-        let handler: crate::wasm_exec::NativeHandler =
-            std::sync::Arc::new(|_ctx| Ok(br#"{"type":"page"}"#.to_vec()));
+        let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|_ctx| Ok(br#"{"type":"page"}"#.to_vec()));
         register_probe(
             &exec,
             "probe:uiview",
@@ -25921,14 +23982,7 @@ async fn view_role_compares_type_cases() {
             Some(crate::discovery::PRESENTATION_MEDIA_TYPE),
             handler.clone(),
         );
-        register_probe(
-            &exec,
-            "probe:plainjson",
-            crate::policy::Policy::default_for("anonymous"),
-            false,
-            None,
-            handler,
-        );
+        register_probe(&exec, "probe:plainjson", crate::policy::Policy::default_for("anonymous"), false, None, handler);
         let st = mk_state(Arc::new(exec), None, Default::default());
 
         let (s, h) = get_headers(&st, "/v1/probe:uiview").await;
@@ -25946,7 +24000,7 @@ async fn view_role_compares_type_cases() {
             h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
             Some(crate::discovery::PRESENTATION_MEDIA_TYPE)
         );
-}
+    }
     crate::tests::test_support::run_async_cases!(
         view_role_compares_type_and_subtype_and_needs_a_non_reserved_function,
         presentation_verb_response_carries_ui_media_type_and_nosniff,
@@ -25971,7 +24025,7 @@ fn oidc_jwks_cases() {
         assert!(canon("http://evil.test/jwks").is_none());
         // The smuggled host stays in the fragment, where no client dials it.
         assert_eq!(canon("http://127.0.0.1#@evil.test/").as_deref(), Some("http://127.0.0.1/#@evil.test/"));
-}
+    }
     /// End to end: the string the gate returns is the one the provider dials, so a
     /// non-canonical loopback spelling reaches the real loopback listener.
     fn oidc_jwks_canonical_url_is_what_the_provider_dials() {
@@ -25992,7 +24046,7 @@ fn oidc_jwks_cases() {
         use crate::oidc::JwksProvider;
         assert!(p.jwk_for_kid("none", 1_000_000).is_ok());
         let _ = t.join();
-}
+    }
     crate::tests::test_support::run_cases!(
         oidc_jwks_url_is_canonicalized_for_the_client,
         oidc_jwks_canonical_url_is_what_the_provider_dials,
@@ -26003,7 +24057,6 @@ fn oidc_jwks_cases() {
 // A caller who may not read an object gets the same answer from every data-plane method as for
 // an absent object (404); a caller who may read it but not change it gets 403.
 // =========================================================================
-
 
 /// alice owns `p/priv` (read/write/delete owner-only) and `p/shared` (bob may read, only the
 /// owner may write or delete).
@@ -26054,9 +24107,7 @@ async fn answer(state: &Arc<AppState>, req: Request<Body>, path: &str) -> Answer
         .map(|k| k.as_str().to_string())
         .filter(|k| !matches!(k.as_str(), "content-length" | "content-type" | "date"))
         .collect();
-    let body = String::from_utf8_lossy(&b)
-        .replace(&format!("/v1/{path}"), "<P>")
-        .replace(path, "<P>");
+    let body = String::from_utf8_lossy(&b).replace(&format!("/v1/{path}"), "<P>").replace(path, "<P>");
     Answer { status, content_type, other_headers, body }
 }
 
@@ -26101,7 +24152,7 @@ async fn delete_of_an_unreadable_cases() {
             "a caller who cannot read the object gets the whole absent-object response from DELETE"
         );
         assert_eq!(get_as(&st, "/v1/p/priv", &alice).await.0, StatusCode::OK, "the object is untouched");
-}
+    }
     /// PUT to an object the caller may not read answers like GET and like an absent object.
     async fn put_to_an_unreadable_object_is_404_like_get() {
         let (st, alice, bob) = private_and_shared_state().await;
@@ -26113,7 +24164,7 @@ async fn delete_of_an_unreadable_cases() {
             "a caller who cannot read the object learns nothing more from PUT than from GET"
         );
         assert!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), "unchanged");
-}
+    }
     /// A JSON PUT by a non-reader to an existing object answers with the whole response a PUT to an
     /// absent path under the same unreadable governing anchor gets: status, problem body, headers.
     async fn put_json_to_an_unreadable_object_answers_exactly_as_an_absent_path() {
@@ -26124,20 +24175,18 @@ async fn delete_of_an_unreadable_cases() {
         let unreadable = answer(&st, req_as("PUT", "ws/priv", &bob, "application/json", body), "ws/priv").await;
         assert_eq!(unreadable, absent, "PUT must not tell a non-reader the object exists");
         assert!(get_as(&st, "/v1/ws/priv", &alice).await.1.contains("\"v\""), "unchanged");
-}
+    }
     /// A binary (non-JSON) PUT by a non-reader to an existing object answers exactly as a binary PUT
     /// to an absent path under the same anchor does, and stores nothing.
     async fn put_blob_to_an_unreadable_object_answers_exactly_as_an_absent_path() {
         let (st, alice, bob) = governed_private_state().await;
         let body = b"\x00\x01bob-bytes";
-        let absent =
-            answer(&st, req_as("PUT", "ws/ghost", &bob, "application/octet-stream", body), "ws/ghost").await;
+        let absent = answer(&st, req_as("PUT", "ws/ghost", &bob, "application/octet-stream", body), "ws/ghost").await;
         assert_eq!(absent.status, StatusCode::NOT_FOUND, "absent baseline");
-        let unreadable =
-            answer(&st, req_as("PUT", "ws/priv", &bob, "application/octet-stream", body), "ws/priv").await;
+        let unreadable = answer(&st, req_as("PUT", "ws/priv", &bob, "application/octet-stream", body), "ws/priv").await;
         assert_eq!(unreadable, absent, "a binary PUT must not tell a non-reader the object exists");
         assert!(get_as(&st, "/v1/ws/priv", &alice).await.1.contains("\"v\""), "unchanged");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         delete_of_an_unreadable_object_is_404_like_get,
         put_to_an_unreadable_object_is_404_like_get,
@@ -26155,7 +24204,7 @@ async fn put_blob_cases() {
         let r = answer(&st, req_as("PUT", "p/shared", &bob, "application/octet-stream", b"\x01\x02"), "p/shared").await;
         assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert!(get_as(&st, "/v1/p/shared", &alice).await.1.contains("\"v\""), "unchanged");
-}
+    }
     /// A plain write by a non-reader to a marked anchor they cannot read answers as the same write at
     /// an absent path (here the governed-creation refusal); a `$policy` write, which an absent path
     /// would accept, is `not-found` and names no anchor.
@@ -26163,17 +24212,28 @@ async fn put_blob_cases() {
         let (st, alice, bob) = governed_private_state().await;
         assert_eq!(get_as(&st, "/v1/ws", &bob).await.0, StatusCode::NOT_FOUND, "the anchor is unreadable to bob");
         let plain = answer(&st, req_as("PUT", "ws", &bob, "application/json", br#"{"k":"mine"}"#), "ws").await;
-        let plain_absent = answer(&st, req_as("PUT", "wsnone", &bob, "application/json", br#"{"k":"mine"}"#), "wsnone").await;
+        let plain_absent =
+            answer(&st, req_as("PUT", "wsnone", &bob, "application/json", br#"{"k":"mine"}"#), "wsnone").await;
         assert_eq!(plain_absent.status, StatusCode::FORBIDDEN, "the free-path baseline: {}", plain_absent.body);
         assert_eq!(plain.status, plain_absent.status, "{}", plain.body);
-        assert_eq!(plain.body.replace("'ws'", "'<P>'"), plain_absent.body.replace("'wsnone'", "'<P>'"), "the plain write is answered as at a free path");
-        let rewrite_policy = br#"{"$policy":{"inherit":true,"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#;
+        assert_eq!(
+            plain.body.replace("'ws'", "'<P>'"),
+            plain_absent.body.replace("'wsnone'", "'<P>'"),
+            "the plain write is answered as at a free path"
+        );
+        let rewrite_policy =
+            br#"{"$policy":{"inherit":true,"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#;
         let policy = answer(&st, req_as("PUT", "ws", &bob, "application/json", rewrite_policy), "ws").await;
-        assert_eq!(policy.status, StatusCode::NOT_FOUND, "a $policy write must not reveal the anchor to a non-reader: {}", policy.body);
+        assert_eq!(
+            policy.status,
+            StatusCode::NOT_FOUND,
+            "a $policy write must not reveal the anchor to a non-reader: {}",
+            policy.body
+        );
         assert!(!policy.body.to_lowercase().contains("anchor"), "no anchor detail: {}", policy.body);
         assert_eq!(get_as(&st, "/v1/ws/priv", &alice).await.0, StatusCode::OK, "governance untouched");
         assert_eq!(get_as(&st, "/v1/ws/priv", &bob).await.0, StatusCode::NOT_FOUND, "bob was not admitted");
-}
+    }
     /// A bare data object has no PATCH handler, so PATCH of an unreadable object and of an absent
     /// one both answer 405; this pins that the two whole responses (status, `Allow`, body) are
     /// identical.
@@ -26185,7 +24245,7 @@ async fn put_blob_cases() {
         let unreadable = answer(&st, req_as("PATCH", "p/priv", &bob, "application/json", body), "p/priv").await;
         assert_eq!(unreadable, absent);
         assert!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), "unchanged");
-}
+    }
     /// A caller who may read the object but not delete or write it gets an honest 403.
     async fn a_readable_but_unwritable_object_is_403_on_delete_and_put() {
         let (st, alice, bob) = private_and_shared_state().await;
@@ -26193,7 +24253,7 @@ async fn put_blob_cases() {
         assert_eq!(delete_as(&st, "/v1/p/shared", &bob).await, StatusCode::FORBIDDEN);
         assert_eq!(put_json_as(&st, "/v1/p/shared", &bob, br#"{"k":"mine"}"#).await, StatusCode::FORBIDDEN);
         assert_eq!(get_as(&st, "/v1/p/shared", &alice).await.0, StatusCode::OK, "still there, unchanged");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         put_blob_to_a_readable_unwritable_object_is_403,
         policy_put_on_an_unreadable_marked_anchor_answers_as_absent,
@@ -26208,10 +24268,7 @@ async fn put_blob_cases() {
 // =========================================================================
 
 fn put_json_with(uri: &str, body: &[u8], extra: &[(&str, &str)]) -> Request<Body> {
-    let mut rb = Request::builder()
-        .method("PUT")
-        .uri(uri)
-        .header(header::CONTENT_TYPE, "application/json");
+    let mut rb = Request::builder().method("PUT").uri(uri).header(header::CONTENT_TYPE, "application/json");
     for (k, v) in extra {
         rb = rb.header(*k, *v);
     }
@@ -26219,10 +24276,7 @@ fn put_json_with(uri: &str, body: &[u8], extra: &[(&str, &str)]) -> Request<Body
 }
 
 fn put_blob_with(uri: &str, body: &[u8], extra: &[(&str, &str)]) -> Request<Body> {
-    let mut rb = Request::builder()
-        .method("PUT")
-        .uri(uri)
-        .header(header::CONTENT_TYPE, "application/octet-stream");
+    let mut rb = Request::builder().method("PUT").uri(uri).header(header::CONTENT_TYPE, "application/octet-stream");
     for (k, v) in extra {
         rb = rb.header(*k, *v);
     }
@@ -26257,28 +24311,22 @@ async fn put_if_none_match_cases() {
         assert_eq!(s, StatusCode::OK);
         let text = String::from_utf8_lossy(&b).to_string();
         assert!(text.contains("first") && !text.contains("second"), "the refused write must change nothing: {text}");
-}
+    }
     /// A plain PUT (no precondition) keeps replacing, and the refused create-only
     /// write does not poison later unconditional writes.
     async fn put_without_precondition_still_overwrites_after_refused_create_only() {
         let st = fresh_state();
         let inm: &[(&str, &str)] = &[("if-none-match", "*")];
-        assert_eq!(
-            send(&st, put_json_with("/v1/co182/b", br#"{"v":"1"}"#, inm)).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json_with("/v1/co182/b", br#"{"v":"1"}"#, inm)).await.0, StatusCode::CREATED);
         assert_eq!(
             send(&st, put_json_with("/v1/co182/b", br#"{"v":"2"}"#, inm)).await.0,
             StatusCode::PRECONDITION_FAILED,
             "create-only must refuse an existing object"
         );
-        assert_eq!(
-            send(&st, put_json_with("/v1/co182/b", br#"{"v":"3"}"#, &[])).await.0,
-            StatusCode::NO_CONTENT
-        );
+        assert_eq!(send(&st, put_json_with("/v1/co182/b", br#"{"v":"3"}"#, &[])).await.0, StatusCode::NO_CONTENT);
         let (_, _, b) = body_of(&st, "/v1/co182/b").await;
         assert!(String::from_utf8_lossy(&b).contains('3'));
-}
+    }
     /// The draft's `conditional` text lets a mutating request carry both headers
     /// and says nothing about the pair. `If-Match` (the object must match) and
     /// `If-None-Match: *` (the object must not exist) cannot both hold, so the
@@ -26286,10 +24334,7 @@ async fn put_if_none_match_cases() {
     /// current ETag, and unchanged. (Flagged in the report: the draft is silent.)
     async fn put_if_match_with_if_none_match_star_is_refused() {
         let st = fresh_state();
-        assert_eq!(
-            send(&st, put_json_with("/v1/co182/c", br#"{"v":"1"}"#, &[])).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json_with("/v1/co182/c", br#"{"v":"1"}"#, &[])).await.0, StatusCode::CREATED);
         let (_, etag, _) = body_of(&st, "/v1/co182/c").await;
         let etag = etag.expect("object ETag");
         let (s, _, b) = send(
@@ -26300,25 +24345,20 @@ async fn put_if_none_match_cases() {
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
         let (_, _, b) = body_of(&st, "/v1/co182/c").await;
         assert!(!String::from_utf8_lossy(&b).contains('2'), "the refused write must change nothing");
-}
+    }
     /// `If-None-Match: <etag>` (not `*`) on a PUT whose validator does NOT match the
     /// current representation proceeds, under both the RFC reading and the
     /// host's behaviour. (The matching-validator case is left open: the draft is silent.)
     async fn put_if_none_match_other_etag_proceeds() {
         let st = fresh_state();
-        assert_eq!(
-            send(&st, put_json_with("/v1/co182/d", br#"{"v":"1"}"#, &[])).await.0,
-            StatusCode::CREATED
-        );
-        let (s, _, b) = send(
-            &st,
-            put_json_with("/v1/co182/d", br#"{"v":"2"}"#, &[("if-none-match", "\"not-the-current-tag\"")]),
-        )
-        .await;
+        assert_eq!(send(&st, put_json_with("/v1/co182/d", br#"{"v":"1"}"#, &[])).await.0, StatusCode::CREATED);
+        let (s, _, b) =
+            send(&st, put_json_with("/v1/co182/d", br#"{"v":"2"}"#, &[("if-none-match", "\"not-the-current-tag\"")]))
+                .await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
         let (_, _, b) = body_of(&st, "/v1/co182/d").await;
         assert!(String::from_utf8_lossy(&b).contains('2'));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         put_if_none_match_star_is_create_only,
         put_without_precondition_still_overwrites_after_refused_create_only,
@@ -26333,21 +24373,15 @@ async fn put_if_none_match_current_etag_cases() {
     /// representation is refused `412` and changes nothing (RFC 9110 13.1.2).
     async fn put_if_none_match_current_etag_is_refused() {
         let st = fresh_state();
-        assert_eq!(
-            send(&st, put_json_with("/v1/co182/e", br#"{"v":"1"}"#, &[])).await.0,
-            StatusCode::CREATED
-        );
+        assert_eq!(send(&st, put_json_with("/v1/co182/e", br#"{"v":"1"}"#, &[])).await.0, StatusCode::CREATED);
         let (_, etag, _) = body_of(&st, "/v1/co182/e").await;
         let etag = etag.expect("object ETag");
-        let (s, _, b) = send(
-            &st,
-            put_json_with("/v1/co182/e", br#"{"v":"2"}"#, &[("if-none-match", etag.as_str())]),
-        )
-        .await;
+        let (s, _, b) =
+            send(&st, put_json_with("/v1/co182/e", br#"{"v":"2"}"#, &[("if-none-match", etag.as_str())])).await;
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
         let (_, _, b) = body_of(&st, "/v1/co182/e").await;
         assert!(!String::from_utf8_lossy(&b).contains('2'), "the refused write must change nothing");
-}
+    }
     /// The binary (blob) PUT is the same noun and the same lost-update hole: a
     /// create-only blob PUT creates once, then is `412` and leaves the bytes alone.
     /// (Blob PUT takes no `If-Match`; the draft's `binary-values` token says
@@ -26362,7 +24396,7 @@ async fn put_if_none_match_current_etag_cases() {
         let (s, _, b) = body_of(&st, "/v1/co182/blob").await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"first-bytes");
-}
+    }
     /// Of N concurrent first-creates with `If-None-Match: *` on one path, exactly
     /// one is `201` and the rest are `412`; the winner's body is what is stored.
     async fn concurrent_create_only_puts_admit_exactly_one() {
@@ -26394,17 +24428,14 @@ async fn put_if_none_match_current_etag_cases() {
             "the stored object must be the winner's: {}",
             String::from_utf8_lossy(&b)
         );
-}
+    }
     /// Negative: `If-None-Match: *` is not a way around write authority. A caller
     /// without write access to an existing object gets a refusal (403 or 412, never
     /// a 2xx) and the object is unchanged.
     async fn create_only_put_does_not_bypass_write_authority() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        assert_eq!(
-            put_json_as(&st, "/v1/co182/owned", &alice, br#"{"v":"alice"}"#).await,
-            StatusCode::CREATED
-        );
+        assert_eq!(put_json_as(&st, "/v1/co182/owned", &alice, br#"{"v":"alice"}"#).await, StatusCode::CREATED);
         let req = Request::builder()
             .method("PUT")
             .uri("/v1/co182/owned")
@@ -26422,7 +24453,7 @@ async fn put_if_none_match_current_etag_cases() {
         let (s, body) = get_as(&st, "/v1/co182/owned", &alice).await;
         assert_eq!(s, StatusCode::OK);
         assert!(body.contains("alice") && !body.contains("bob"), "{body}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         put_if_none_match_current_etag_is_refused,
         put_blob_if_none_match_star_is_create_only,
@@ -26493,17 +24524,21 @@ async fn non_writer_gets_403_cases() {
         ];
         for (i, (what, uri, val)) in cases.iter().enumerate() {
             let name = if i < 3 { "if-none-match" } else { "if-match" };
-            let (s, _, b) = send(
-                &st,
-                raw_req("PUT", uri, Some(&bob), "application/json", br#"{"v":"bob"}"#, &[(name, val)]),
-            )
-            .await;
+            let (s, _, b) =
+                send(&st, raw_req("PUT", uri, Some(&bob), "application/json", br#"{"v":"bob"}"#, &[(name, val)])).await;
             assert_eq!(s, StatusCode::FORBIDDEN, "{what}: {}", String::from_utf8_lossy(&b));
         }
         // An ungoverned bare create is refused 403 by the ADR-0085 gate even with `*`.
         let (s, _, _) = send(
             &st,
-            raw_req("PUT", "/v1/zzz182/never", Some(&bob), "application/json", br#"{"v":"bob"}"#, &[("if-none-match", b"*")]),
+            raw_req(
+                "PUT",
+                "/v1/zzz182/never",
+                Some(&bob),
+                "application/json",
+                br#"{"v":"bob"}"#,
+                &[("if-none-match", b"*")],
+            ),
         )
         .await;
         assert_eq!(s, StatusCode::FORBIDDEN, "creation gate: absent + * by a non-creator");
@@ -26511,7 +24546,7 @@ async fn non_writer_gets_403_cases() {
         assert_eq!(s, StatusCode::OK);
         assert!(body.contains("alice") && !body.contains("bob"), "{body}");
         assert_eq!(get_as(&st, "/v1/gv182/new", &alice).await.0, StatusCode::NOT_FOUND);
-}
+    }
     /// The blob path honours both headers against the blob ETag.
     async fn blob_put_honours_if_match_and_if_none_match_against_the_blob_etag() {
         let st = fresh_state();
@@ -26537,15 +24572,22 @@ async fn non_writer_gets_403_cases() {
         let (s, _, b) = send(&st, put_blob_with("/v1/bl182/b", b"v2-bytes", &[("if-match", list.as_str())])).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
         assert_eq!(body_of(&st, "/v1/bl182/b").await.2, b"v2-bytes");
-}
+    }
     /// I1 negative: a non-writer's blob PUT with either header is 403, not 412.
     async fn blob_put_precondition_does_not_bypass_write_authority() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        let (s, _, _) = send(&st, raw_req("PUT", "/v1/bl182/own", Some(&alice), "application/octet-stream", b"alice-bytes", &[])).await;
+        let (s, _, _) =
+            send(&st, raw_req("PUT", "/v1/bl182/own", Some(&alice), "application/octet-stream", b"alice-bytes", &[]))
+                .await;
         assert_eq!(s, StatusCode::CREATED);
         let etag = etag182(&st, "/v1/bl182/own", Some(&alice)).await;
-        for (name, val) in [("if-match", etag.as_bytes()), ("if-match", b"\"nope\""), ("if-none-match", b"*"), ("if-none-match", b"\"nope\"")] {
+        for (name, val) in [
+            ("if-match", etag.as_bytes()),
+            ("if-match", b"\"nope\""),
+            ("if-none-match", b"*"),
+            ("if-none-match", b"\"nope\""),
+        ] {
             let (s, _, b) = send(
                 &st,
                 raw_req("PUT", "/v1/bl182/own", Some(&bob), "application/octet-stream", b"bob-bytes", &[(name, val)]),
@@ -26555,7 +24597,7 @@ async fn non_writer_gets_403_cases() {
         }
         let (s, _, b) = send(&st, raw_req("GET", "/v1/bl182/own", Some(&alice), "", b"", &[])).await;
         assert_eq!((s, b.as_slice()), (StatusCode::OK, &b"alice-bytes"[..]));
-}
+    }
     /// I2: the secrets mount honours `If-None-Match: *` (412 over an existing value,
     /// backend untouched; 204 on an absent one) and answers 400 invalid-input for
     /// `If-Match` or a non-`*` `If-None-Match`: its values have no ETag.
@@ -26585,14 +24627,15 @@ async fn non_writer_gets_403_cases() {
         let (s, b) = put(vec![("if-none-match", b"*")], "sk_second").await;
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
         assert!(b.contains("precondition-failed"), "{b}");
-        assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), v1, "a refused PUT never reaches the backend");
+        assert_eq!(
+            backend.versions.lock().unwrap().get(MOUNT_PATH).copied(),
+            v1,
+            "a refused PUT never reaches the backend"
+        );
 
         // If-Match (any form) and a non-`*` If-None-Match -> 400 invalid-input, nothing written.
-        for (name, val) in [
-            ("if-match", &b"\"abc\""[..]),
-            ("if-match", &b"*"[..]),
-            ("if-none-match", &b"\"abc\""[..]),
-        ] {
+        for (name, val) in [("if-match", &b"\"abc\""[..]), ("if-match", &b"*"[..]), ("if-none-match", &b"\"abc\""[..])]
+        {
             let (s, b) = put(vec![(name, val)], "sk_third").await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{name}: {b}");
             assert!(b.contains("invalid-input"), "{name}: {b}");
@@ -26602,7 +24645,7 @@ async fn non_writer_gets_403_cases() {
         let (s, b) = put(vec![], "sk_fourth").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).map(|x| x.0), Some(2));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         non_writer_gets_403_not_412_for_either_precondition_header,
         blob_put_honours_if_match_and_if_none_match_against_the_blob_etag,
@@ -26620,8 +24663,7 @@ const NO_DELETE_FOR_BOB: &[u8] =
 const WRITE_ONLY_BOB: &[u8] =
     br#"{"v":"a","$policy":{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
 /// Policy under which bob has no authority at all.
-const OWNER_ONLY: &[u8] =
-    br#"{"v":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+const OWNER_ONLY: &[u8] = br#"{"v":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
 
 fn status_of(r: &(StatusCode, HeaderMap, Vec<u8>)) -> StatusCode {
     r.0
@@ -26641,7 +24683,7 @@ async fn put_to_an_undeployed_cases() {
         assert_eq!(s, StatusCode::NOT_FOUND, "{}", String::from_utf8_lossy(&b));
         let (s, h, _) = send(&st, raw_req("OPTIONS", "/v1/m1obj:nosuchverb", None, "", b"", &[])).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "OPTIONS agrees: {h:?}");
-}
+    }
     /// One parser for the data-plane `If-Match` / `If-None-Match`, on PUT and GET.
     /// Malformed -> 400 invalid-input and the PUT changes nothing.
     async fn malformed_data_plane_precondition_headers_are_400_on_put_and_get() {
@@ -26656,11 +24698,9 @@ async fn put_to_an_undeployed_cases() {
         ];
         for (name, val) in bad {
             let shown = format!("{name}: {}", String::from_utf8_lossy(val));
-            let (s, _, b) = send(
-                &st,
-                raw_req("PUT", "/v1/m3/x", None, "application/json", br#"{"v":"new"}"#, &[(name, val)]),
-            )
-            .await;
+            let (s, _, b) =
+                send(&st, raw_req("PUT", "/v1/m3/x", None, "application/json", br#"{"v":"new"}"#, &[(name, val)]))
+                    .await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "PUT {shown}: {}", String::from_utf8_lossy(&b));
             assert!(String::from_utf8_lossy(&b).contains("invalid-input"), "PUT {shown}");
             let (s, _, b) = send(&st, raw_req("GET", "/v1/m3/x", None, "", b"", &[(name, val)])).await;
@@ -26668,7 +24708,7 @@ async fn put_to_an_undeployed_cases() {
         }
         let (_, _, b) = body_of(&st, "/v1/m3/x").await;
         assert!(String::from_utf8_lossy(&b).contains("orig"), "a refused PUT changes nothing");
-}
+    }
     /// Repeated header lines combine as one comma list, so a matching tag on any
     /// line counts (PUT -> 412 and unchanged; GET -> 304), and a weak validator
     /// matches for `If-None-Match`.
@@ -26677,7 +24717,8 @@ async fn put_to_an_undeployed_cases() {
         assert_eq!(send(&st, put_json_with("/v1/m3/y", br#"{"v":"orig"}"#, &[])).await.0, StatusCode::CREATED);
         let etag = etag182(&st, "/v1/m3/y", None).await;
         let lines: [(&str, &[u8]); 2] = [("if-none-match", b"\"nope\""), ("if-none-match", etag.as_bytes())];
-        let (s, _, b) = send(&st, raw_req("PUT", "/v1/m3/y", None, "application/json", br#"{"v":"new"}"#, &lines)).await;
+        let (s, _, b) =
+            send(&st, raw_req("PUT", "/v1/m3/y", None, "application/json", br#"{"v":"new"}"#, &lines)).await;
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
         let (_, _, b) = body_of(&st, "/v1/m3/y").await;
         assert!(String::from_utf8_lossy(&b).contains("orig"));
@@ -26687,7 +24728,14 @@ async fn put_to_an_undeployed_cases() {
         let weak = format!("W/{etag}");
         let (s, _, _) = send(
             &st,
-            raw_req("PUT", "/v1/m3/y", None, "application/json", br#"{"v":"new"}"#, &[("if-none-match", weak.as_bytes())]),
+            raw_req(
+                "PUT",
+                "/v1/m3/y",
+                None,
+                "application/json",
+                br#"{"v":"new"}"#,
+                &[("if-none-match", weak.as_bytes())],
+            ),
         )
         .await;
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "weak INM match");
@@ -26698,7 +24746,7 @@ async fn put_to_an_undeployed_cases() {
         )
         .await;
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "weak If-Match never matches");
-}
+    }
     /// GET with `If-Match` follows RFC 9110 13.2.1: a stale tag on a readable object is
     /// 412, a matching tag is 200, an ABSENT object is the normal 404, an object the
     /// caller cannot read answers exactly as it does without the header, and
@@ -26706,10 +24754,18 @@ async fn put_to_an_undeployed_cases() {
     async fn get_if_match_applies_only_to_a_readable_object() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        assert_eq!(put_json_as(&st, "/v1/g13/pub", &alice, br#"{"v":"a","$policy":{"read":["public"]}}"#).await, StatusCode::CREATED);
+        assert_eq!(
+            put_json_as(&st, "/v1/g13/pub", &alice, br#"{"v":"a","$policy":{"read":["public"]}}"#).await,
+            StatusCode::CREATED
+        );
         let etag = etag182(&st, "/v1/g13/pub", None).await;
         let stale = send(&st, raw_req("GET", "/v1/g13/pub", None, "", b"", &[("if-match", b"\"nope\"")])).await;
-        assert_eq!(status_of(&stale), StatusCode::PRECONDITION_FAILED, "stale If-Match on a readable object: {}", body_str(&stale));
+        assert_eq!(
+            status_of(&stale),
+            StatusCode::PRECONDITION_FAILED,
+            "stale If-Match on a readable object: {}",
+            body_str(&stale)
+        );
         let ok = send(&st, raw_req("GET", "/v1/g13/pub", None, "", b"", &[("if-match", etag.as_bytes())])).await;
         assert_eq!(status_of(&ok), StatusCode::OK, "matching If-Match");
         let star = send(&st, raw_req("GET", "/v1/g13/pub", None, "", b"", &[("if-none-match", b"*")])).await;
@@ -26720,14 +24776,22 @@ async fn put_to_an_undeployed_cases() {
             assert_eq!(status_of(&r), StatusCode::NOT_FOUND, "If-Match on an absent object: {}", body_str(&r));
         }
         // Unreadable to bob: the same answer with and without the header, never 412.
-        assert_eq!(put_json_as(&st, "/v1/g13/priv", &alice, br#"{"v":"a","$policy":{"read":["owner"]}}"#).await, StatusCode::CREATED);
+        assert_eq!(
+            put_json_as(&st, "/v1/g13/priv", &alice, br#"{"v":"a","$policy":{"read":["owner"]}}"#).await,
+            StatusCode::CREATED
+        );
         let plain = send(&st, raw_req("GET", "/v1/g13/priv", Some(&bob), "", b"", &[])).await;
         assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
         for v in [&b"\"nope\""[..], b"*"] {
             let r = send(&st, raw_req("GET", "/v1/g13/priv", Some(&bob), "", b"", &[("if-match", v)])).await;
-            assert_eq!(status_of(&r), status_of(&plain), "If-Match must not change an unreadable object's answer: {}", body_str(&r));
+            assert_eq!(
+                status_of(&r),
+                status_of(&plain),
+                "If-Match must not change an unreadable object's answer: {}",
+                body_str(&r)
+            );
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         put_to_an_undeployed_verb_is_404,
         malformed_data_plane_precondition_headers_are_400_on_put_and_get,
@@ -26749,7 +24813,7 @@ async fn delete_if_match_uses_cases() {
         let ok = send(&st, raw_req("DELETE", "/v1/d182/blob", None, "", b"", &[("if-match", etag.as_bytes())])).await;
         assert_eq!(status_of(&ok), StatusCode::NO_CONTENT, "the ETag GET serves deletes the blob: {}", body_str(&ok));
         assert_eq!(body_of(&st, "/v1/d182/blob").await.0, StatusCode::NOT_FOUND);
-}
+    }
     /// DELETE with `If-None-Match: *` on an existing object is 412 and deletes nothing.
     async fn delete_if_none_match_star_on_an_existing_object_is_412() {
         let st = fresh_state();
@@ -26759,7 +24823,7 @@ async fn delete_if_match_uses_cases() {
         let (s, _, b) = body_of(&st, "/v1/d182/inm").await;
         assert_eq!(s, StatusCode::OK, "the object must survive");
         assert!(String::from_utf8_lossy(&b).contains("keep"));
-}
+    }
     /// Repeated `If-Match` lines combine as one list: `[stale, current]` deletes.
     async fn delete_honours_combined_if_match_lines() {
         let st = fresh_state();
@@ -26769,7 +24833,7 @@ async fn delete_if_match_uses_cases() {
         let r = send(&st, raw_req("DELETE", "/v1/d182/lines", None, "", b"", &lines)).await;
         assert_eq!(status_of(&r), StatusCode::NO_CONTENT, "{}", body_str(&r));
         assert_eq!(body_of(&st, "/v1/d182/lines").await.0, StatusCode::NOT_FOUND);
-}
+    }
     /// DELETE with `If-Match` on an absent object is the normal 404, not 412.
     async fn delete_if_match_on_an_absent_object_is_404() {
         let st = fresh_state();
@@ -26777,7 +24841,7 @@ async fn delete_if_match_uses_cases() {
             let r = send(&st, raw_req("DELETE", "/v1/d182/none", None, "", b"", &[("if-match", v)])).await;
             assert_eq!(status_of(&r), StatusCode::NOT_FOUND, "{}", body_str(&r));
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         delete_if_match_uses_the_blob_etag,
         delete_if_none_match_star_on_an_existing_object_is_412,
@@ -26814,7 +24878,7 @@ async fn delete_by_a_non_cases() {
             );
         }
         assert_eq!(get_as(&st, "/v1/d182/owned", &alice).await.0, StatusCode::OK, "object survives");
-}
+    }
     /// A deleter with a malformed header still gets the 400 (it is only a caller without
     /// authority that gets 403), and nothing is deleted.
     async fn delete_by_the_owner_with_a_malformed_header_is_400() {
@@ -26824,7 +24888,7 @@ async fn delete_by_a_non_cases() {
         let r = send(&st, raw_req("DELETE", "/v1/d182/mal", Some(&alice), "", b"", &[("if-match", b"abc")])).await;
         assert_eq!(status_of(&r), StatusCode::BAD_REQUEST, "{}", body_str(&r));
         assert_eq!(get_as(&st, "/v1/d182/mal", &alice).await.0, StatusCode::OK);
-}
+    }
     /// Negative: a PUT by a caller with no write authority is 403 even with a malformed
     /// precondition header (authority before the syntax check, as on the verb plane).
     async fn put_by_a_non_writer_with_a_malformed_header_is_403() {
@@ -26837,7 +24901,11 @@ async fn delete_by_a_non_cases() {
             ("if-none-match", b"abc"),
             ("if-none-match", b"*, \"x\""),
         ] {
-            let r = send(&st, raw_req("PUT", "/v1/p182/owned", Some(&bob), "application/json", br#"{"v":"bob"}"#, &[(name, val)])).await;
+            let r = send(
+                &st,
+                raw_req("PUT", "/v1/p182/owned", Some(&bob), "application/json", br#"{"v":"bob"}"#, &[(name, val)]),
+            )
+            .await;
             assert_eq!(
                 status_of(&r),
                 StatusCode::FORBIDDEN,
@@ -26849,7 +24917,7 @@ async fn delete_by_a_non_cases() {
         let (s, body) = get_as(&st, "/v1/p182/owned", &alice).await;
         assert_eq!(s, StatusCode::OK);
         assert!(!body.contains("bob"), "{body}");
-}
+    }
     /// A GET by a caller who cannot read, with a malformed header, is the normal
     /// not-found/forbidden answer rather than a 400.
     async fn get_by_a_non_reader_with_a_malformed_header_is_not_400() {
@@ -26860,9 +24928,14 @@ async fn delete_by_a_non_cases() {
         assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
         for (name, val) in [("if-match", &b"abc"[..]), ("if-none-match", b"abc")] {
             let r = send(&st, raw_req("GET", "/v1/p182/hidden", Some(&bob), "", b"", &[(name, val)])).await;
-            assert_eq!(status_of(&r), status_of(&plain), "{name}: a non-reader's answer must not turn into 400: {}", body_str(&r));
+            assert_eq!(
+                status_of(&r),
+                status_of(&plain),
+                "{name}: a non-reader's answer must not turn into 400: {}",
+                body_str(&r)
+            );
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         delete_by_a_non_deleter_is_403_whatever_the_precondition,
         delete_by_the_owner_with_a_malformed_header_is_400,
@@ -26874,9 +24947,9 @@ async fn delete_by_a_non_cases() {
 // ---- #245 ---------------------------------------------------------------
 
 fn allow_set(h: &HeaderMap) -> Option<std::collections::BTreeSet<String>> {
-    h.get(header::ALLOW).and_then(|v| v.to_str().ok()).map(|v| {
-        v.split(',').map(|t| t.trim().to_ascii_uppercase()).filter(|t| !t.is_empty()).collect()
-    })
+    h.get(header::ALLOW)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').map(|t| t.trim().to_ascii_uppercase()).filter(|t| !t.is_empty()).collect())
 }
 
 /// Send `method` at `uri` (expecting `405`) and `OPTIONS` at the same `uri`; the
@@ -26890,8 +24963,7 @@ async fn assert_405_allow_matches_options(st: &Arc<AppState>, method: &str, uri:
     assert_eq!(os, StatusCode::NO_CONTENT, "OPTIONS {uri}");
     let want = allow_set(&oh).expect("OPTIONS reports Allow");
     assert!(want.contains("OPTIONS"), "OPTIONS lists itself: {want:?}");
-    let got = allow_set(&h)
-        .unwrap_or_else(|| panic!("{method} {uri}: 405 without an Allow header (RFC 9110 15.5.6)"));
+    let got = allow_set(&h).unwrap_or_else(|| panic!("{method} {uri}: 405 without an Allow header (RFC 9110 15.5.6)"));
     assert_eq!(got, want, "{method} {uri}: Allow must equal what OPTIONS lists");
     assert!(!got.contains(&method.to_ascii_uppercase()), "Allow must not list the refused method {method}");
 }
@@ -26907,39 +24979,60 @@ async fn if_match_star_cases() {
         let plain = send(&st, raw_req("GET", "/v1/w182/wo", Some(&bob), "", b"", &[])).await;
         assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
         // The existence test is the same one If-None-Match: * already exposes.
-        let inm = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b0"}"#, &[("if-none-match", b"*")])).await;
+        let inm = send(
+            &st,
+            raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b0"}"#, &[("if-none-match", b"*")]),
+        )
+        .await;
         assert_eq!(status_of(&inm), StatusCode::PRECONDITION_FAILED, "{}", body_str(&inm));
-        let r = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b1"}"#, &[("if-match", b"*")])).await;
-        assert_eq!(status_of(&r), StatusCode::PRECONDITION_FAILED, "write-only caller with If-Match: *: {}", body_str(&r));
+        let r = send(
+            &st,
+            raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b1"}"#, &[("if-match", b"*")]),
+        )
+        .await;
+        assert_eq!(
+            status_of(&r),
+            StatusCode::PRECONDITION_FAILED,
+            "write-only caller with If-Match: *: {}",
+            body_str(&r)
+        );
         // Negative: no write authority, no pass.
         assert_eq!(put_json_as(&st, "/v1/w182/ro", &alice, OWNER_ONLY).await, StatusCode::CREATED);
-        let r = send(&st, raw_req("PUT", "/v1/w182/ro", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;
+        let r = send(
+            &st,
+            raw_req("PUT", "/v1/w182/ro", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")]),
+        )
+        .await;
         assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{}", body_str(&r));
         // `If-Match: *` never creates an absent object: the answer is a refusal, not a 2xx.
-        let r = send(&st, raw_req("PUT", "/v1/w182/missing", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;
+        let r = send(
+            &st,
+            raw_req("PUT", "/v1/w182/missing", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")]),
+        )
+        .await;
         assert_ne!(r.0.as_u16() / 100, 2, "If-Match: * never creates: {}", body_str(&r));
-}
+    }
     async fn method_mismatch_405_on_a_function_verb_carries_allow() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=al245:fn&kind=function", &demo).await;
         assert_405_allow_matches_options(&st, "POST", "/v1/al245:fn").await;
         assert_405_allow_matches_options(&st, "PUT", "/v1/al245:fn").await;
-}
+    }
     async fn method_mismatch_405_on_an_action_verb_carries_allow() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=al245:act", &demo).await; // default kind: action
         assert_405_allow_matches_options(&st, "GET", "/v1/al245:act").await;
         assert_405_allow_matches_options(&st, "DELETE", "/v1/al245:act").await;
-}
+    }
     async fn method_mismatch_405_on_a_verb_property_carries_allow() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=al245:prop&kind=function", &demo).await;
         // `meta` is read-only: a write method is a mismatch.
         assert_405_allow_matches_options(&st, "POST", "/v1/al245:prop/meta").await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         if_match_star_is_412_for_a_write_only_caller,
         method_mismatch_405_on_a_function_verb_carries_allow,
@@ -26960,7 +25053,8 @@ async fn mount_with_value() -> (Arc<AppState>, Arc<TestSecretsBackend>, String, 
     assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "setup: value stored");
     // Bob may read the reference but neither write nor delete it, so a refusal is an
     // honest 403 rather than the absent-looking 404 a stranger gets.
-    let grant = serde_json::json!({"$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]}}).to_string();
+    let grant = serde_json::json!({"$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]}})
+        .to_string();
     assert_eq!(put_json_as(&st, &uri, &alice, grant.as_bytes()).await, StatusCode::NO_CONTENT);
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "setup: bob reads the reference");
     (st, backend, alice, bob, uri)
@@ -26972,7 +25066,7 @@ async fn method_mismatch_405_cases() {
         let st = fresh_state();
         // A bare object path supports GET/PUT/DELETE; POST (no create accessor) is a mismatch.
         assert_405_allow_matches_options(&st, "POST", "/v1/al245/obj").await;
-}
+    }
     /// A mount DELETE by its owner refuses a malformed, stale or `If-None-Match: *`
     /// precondition and the secret survives each refusal.
     async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() {
@@ -27000,7 +25094,7 @@ async fn method_mismatch_405_cases() {
             );
         }
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the reference survives too");
-}
+    }
     /// restact#983: when the event log cannot record the deletion boundary, the DELETE is a 503 `unavailable` problem
     /// and the object survives.
     async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary() {
@@ -27035,7 +25129,7 @@ async fn method_mismatch_405_cases() {
         let b = body_str(&r);
         assert!(b.contains("unavailable"), "problem type is unavailable: {b}");
         assert_eq!(get_as(&st, uri, &alice).await.0, StatusCode::OK, "the object survives the refused delete");
-}
+    }
     /// Guard: an unconditional mount DELETE by the owner still purges.
     async fn secrets_mount_delete_without_a_header_still_204s() {
         let (st, backend, alice, _bob, uri) = mount_with_value().await;
@@ -27045,7 +25139,7 @@ async fn method_mismatch_405_cases() {
         // Positive control for the refusal test above: a real delete does record its boundary.
         let (replay, _rx) = st.event_bus.subscribe(MOUNT_PATH, 0);
         assert_eq!(replay.iter().filter(|e| e.name == "onDelete").count(), 1, "one onDelete boundary");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         method_mismatch_405_on_an_object_path_carries_allow,
         secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret,
@@ -27062,10 +25156,16 @@ async fn secrets_mount_delete_cases() {
         let (st, backend, _alice, bob, uri) = mount_with_value().await;
         for (name, val) in [("if-match", &b"abc"[..]), ("if-match", b"\"stale\""), ("if-none-match", b"*")] {
             let r = send(&st, raw_req("DELETE", &uri, Some(&bob), "", b"", &[(name, val)])).await;
-            assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{name}: {}: {}", String::from_utf8_lossy(val), body_str(&r));
+            assert_eq!(
+                status_of(&r),
+                StatusCode::FORBIDDEN,
+                "{name}: {}: {}",
+                String::from_utf8_lossy(val),
+                body_str(&r)
+            );
         }
         assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "the secret survives");
-}
+    }
     /// Negative: a mount PUT by a caller with no write authority is 403 whatever the
     /// precondition header, never the 400 that would tell them about the header rule.
     async fn secrets_mount_put_by_a_non_writer_is_403_whatever_the_header() {
@@ -27077,23 +25177,36 @@ async fn secrets_mount_delete_cases() {
                 raw_req("PUT", &uri, Some(&bob), "application/json", br#"{"value":"sk_bob"}"#, &[(name, val)]),
             )
             .await;
-            assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{name}: {}: {}", String::from_utf8_lossy(val), body_str(&r));
+            assert_eq!(
+                status_of(&r),
+                StatusCode::FORBIDDEN,
+                "{name}: {}: {}",
+                String::from_utf8_lossy(val),
+                body_str(&r)
+            );
         }
         assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), before, "nothing written");
-}
+    }
     /// The owner sending a malformed `If-None-Match` is told it is malformed, not that
     /// the value "has no ETag".
     async fn secrets_mount_put_malformed_header_message_says_malformed() {
         let (st, _backend, alice, _bob, uri) = mount_with_value().await;
         let r = send(
             &st,
-            raw_req("PUT", &uri, Some(&alice), "application/json", br#"{"value":"sk_new"}"#, &[("if-none-match", b"abc")]),
+            raw_req(
+                "PUT",
+                &uri,
+                Some(&alice),
+                "application/json",
+                br#"{"value":"sk_new"}"#,
+                &[("if-none-match", b"abc")],
+            ),
         )
         .await;
         assert_eq!(status_of(&r), StatusCode::BAD_REQUEST, "{}", body_str(&r));
         let b = body_str(&r);
         assert!(!b.contains("no ETag"), "a malformed header is not an ETag complaint: {b}");
-}
+    }
     /// Negative: in coupled mode a caller who may delete the object but not its bound
     /// verb gets 403 for a malformed or stale precondition, never 400 or 412, and
     /// nothing is removed.
@@ -27120,12 +25233,17 @@ async fn secrets_mount_delete_cases() {
         let malformed = [("if-match", &b"abc"[..])];
         let current = [("if-match", etag.as_bytes())];
         let star = [("if-none-match", &b"*"[..])];
-        for (label, hdrs) in [("stale", &stale[..]), ("malformed", &malformed[..]), ("current", &current[..]), ("none-match star", &star[..])] {
+        for (label, hdrs) in [
+            ("stale", &stale[..]),
+            ("malformed", &malformed[..]),
+            ("current", &current[..]),
+            ("none-match star", &star[..]),
+        ] {
             let r = send(&st, raw_req("DELETE", "/v1/r3proj", Some(&alice), "", b"", hdrs)).await;
             assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{label}: {}", body_str(&r));
         }
         assert_eq!(get_as(&st, "/v1/r3proj:v/code", &bob).await.0, StatusCode::OK, "the verb survived");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secrets_mount_delete_by_a_non_deleter_is_403_whatever_the_header,
         secrets_mount_put_by_a_non_writer_is_403_whatever_the_header,
@@ -27171,14 +25289,9 @@ async fn verb_write_state(atomic: bool, cas: bool) -> Option<(Arc<AppState>, Str
     let src = format!(
         r#"function invoke(i){{ try {{ {call}; return "wrote"; }} catch(e){{ return "refused:"+String((e&&e.message)||e); }} }}"#
     );
-    let (s, b) = upload_src_as(
-        &st,
-        "verb=vt:w&kind=action&exec=public&lang=text/javascript",
-        &alice,
-        "text/javascript",
-        &src,
-    )
-    .await;
+    let (s, b) =
+        upload_src_as(&st, "verb=vt:w&kind=action&exec=public&lang=text/javascript", &alice, "text/javascript", &src)
+            .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     Some((st, alice, bob))
 }
@@ -27209,10 +25322,10 @@ async fn verb_unreadable_write_is_not_found(atomic: bool) {
 async fn verb_set_cases() {
     async fn verb_set_at_on_an_unreadable_object_is_not_found() {
         verb_unreadable_write_is_not_found(false).await;
-}
+    }
     async fn verb_set_at_on_an_unreadable_object_is_not_found_atomic_invocation() {
         verb_unreadable_write_is_not_found(true).await;
-}
+    }
     /// `set-at-if` is a conditional-consistency feature; under atomic invocation it is refused
     /// before any existence check, so there the two targets must simply answer the same.
     async fn verb_set_at_if_on_an_unreadable_object_is_not_found() {
@@ -27225,13 +25338,13 @@ async fn verb_set_cases() {
         assert!(!unreadable.contains("sub-verb") && !unreadable.contains("deployed"), "{unreadable}");
         let shared = verb_write(&st, &bob, "ws/shared").await;
         assert!(shared.contains("forbidden") && !shared.contains("not-found"), "{shared}");
-}
+    }
     async fn verb_set_at_if_gives_the_same_answer_for_unreadable_and_absent_atomic_invocation() {
         let Some((st, _alice, bob)) = verb_write_state(true, true).await else { return };
         let absent = verb_write(&st, &bob, "ws/ghost").await;
         assert!(absent.contains("unsupported-consistency"), "the intercept must fire: {absent}");
         assert_eq!(verb_write(&st, &bob, "ws/priv").await, absent);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         verb_set_at_on_an_unreadable_object_is_not_found,
         verb_set_at_on_an_unreadable_object_is_not_found_atomic_invocation,
@@ -27348,10 +25461,19 @@ async fn r3_read_anchor(store: Arc<dyn Store>, atomic: bool, js: bool) -> Option
     let st = r3_state(store, R3 { inherit: true, governed: true, atomic, js }, crate::policy::ObjectBinding::Implicit)?;
     let fx = r3_fx(st);
     let ws = fx.p("ws");
-    fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await;
+    fx.must_put(
+        &fx.alice,
+        &ws,
+        r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+    )
+    .await;
     fx.must_put(&fx.alice, &format!("{ws}/secret"), &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
     assert_eq!(get_as(&fx.st, &format!("/v1/{ws}"), &fx.bob).await.0, StatusCode::OK, "bob may read the anchor");
-    assert_eq!(get_as(&fx.st, &format!("/v1/{ws}/secret"), &fx.bob).await.0, StatusCode::NOT_FOUND, "bob may not read the object");
+    assert_eq!(
+        get_as(&fx.st, &format!("/v1/{ws}/secret"), &fx.bob).await.0,
+        StatusCode::NOT_FOUND,
+        "bob may not read the object"
+    );
     Some(fx)
 }
 
@@ -27360,13 +25482,19 @@ async fn r3_private_anchor(store: Arc<dyn Store>, c: R3) -> Option<R3Fx> {
     let st = r3_state(store, c, crate::policy::ObjectBinding::Implicit)?;
     let fx = r3_fx(st);
     let ws = fx.p("ws");
-    fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#).await;
+    fx.must_put(
+        &fx.alice,
+        &ws,
+        r#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#,
+    )
+    .await;
     fx.must_put(&fx.alice, &format!("{ws}/priv"), r#"{"k":"v"}"#).await;
     assert_eq!(get_as(&fx.st, &format!("/v1/{ws}/priv"), &fx.bob).await.0, StatusCode::NOT_FOUND, "bob cannot read it");
     Some(fx)
 }
 
-const R3_CREATE_WITH_POLICY_FOR_BOB: &str = r#"{"x":"1","$policy":{"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#;
+const R3_CREATE_WITH_POLICY_FOR_BOB: &str =
+    r#"{"x":"1","$policy":{"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#;
 
 // ---- Part A: data plane --------------------------------------------------------------------
 
@@ -27403,7 +25531,7 @@ async fn coupled_cascade_refusal_cases() {
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
         assert_eq!(r, absent, "answered exactly as an absent object");
         assert_eq!(get_as(&st, "/v1/r3np:v/code", &bob).await.0, StatusCode::OK, "the verb survived");
-}
+    }
     /// A write that no client may make at all (a host-managed system field) is refused the same way
     /// whether the target exists and is unreadable or holds nothing: the refusal never depends on
     /// stored state, so it is not turned into not-found.
@@ -27412,9 +25540,14 @@ async fn coupled_cascade_refusal_cases() {
         let body = br#"{"$create_time":"x"}"#;
         let absent = answer(&st, req_as("PUT", "ws/ghost", &bob, "application/json", body), "ws/ghost").await;
         let unreadable = answer(&st, req_as("PUT", "ws/priv", &bob, "application/json", body), "ws/priv").await;
-        assert_ne!(absent.status, StatusCode::NOT_FOUND, "a reserved-field refusal is not a not-found: {}", absent.body);
+        assert_ne!(
+            absent.status,
+            StatusCode::NOT_FOUND,
+            "a reserved-field refusal is not a not-found: {}",
+            absent.body
+        );
         assert_eq!(unreadable, absent);
-}
+    }
     /// A JSON PUT by a caller who may read the anchor but not the object, and may not write under it,
     /// gets the answer a PUT at a free path under that anchor gets (the anchor's 403, same detail).
     async fn r3_json_put_by_a_non_reader_equals_the_free_path_answer_under_a_readable_anchor() {
@@ -27429,7 +25562,7 @@ async fn coupled_cascade_refusal_cases() {
             assert_eq!(hidden, free_a, "[{n}] a non-reader's refused write is answered as at a free path");
             assert_eq!(fx.snapshot(&secret).await, before, "[{n}] unchanged");
         }
-}
+    }
     async fn r3_blob_put_by_a_non_reader_equals_the_free_path_answer_under_a_readable_anchor() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -27442,7 +25575,7 @@ async fn coupled_cascade_refusal_cases() {
             assert_eq!(hidden, free_a, "[{n}] a binary PUT is answered as at a free path");
             assert_eq!(fx.snapshot(&secret).await, before, "[{n}] unchanged");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         coupled_cascade_refusal_to_a_non_reader_is_not_found,
         reserved_field_write_answers_alike_for_unreadable_and_absent,
@@ -27477,7 +25610,7 @@ async fn r3_delete_cases() {
             assert_eq!(fx.delete_answer(&fx.bob, &secret).await, free_a, "[{n}]");
             assert_eq!(fx.snapshot(&secret).await.0, StatusCode::OK, "[{n}] still stored");
         }
-}
+    }
     /// An anchor that refuses the caller both write and read answers 404 for a hidden object and for a
     /// free path alike, for JSON, binary and DELETE.
     async fn r3_a_private_anchor_answers_not_found_for_hidden_and_free_alike() {
@@ -27486,7 +25619,8 @@ async fn r3_delete_cases() {
             let c = R3 { inherit: true, governed: true, atomic: false, js: false };
             let fx = r3_private_anchor(b.store.clone(), c).await.unwrap();
             let (hidden, free) = (fx.p("ws/priv"), fx.p("ws/free"));
-            let (fj, hj) = (fx.json_as(&fx.bob, &free, r#"{"k":"m"}"#).await, fx.json_as(&fx.bob, &hidden, r#"{"k":"m"}"#).await);
+            let (fj, hj) =
+                (fx.json_as(&fx.bob, &free, r#"{"k":"m"}"#).await, fx.json_as(&fx.bob, &hidden, r#"{"k":"m"}"#).await);
             assert_eq!(fj.status, StatusCode::NOT_FOUND, "[{n}] {}", fj.body);
             assert_eq!(hj, fj, "[{n}] json");
             let (fb, hb) = (fx.blob_as(&fx.bob, &free).await, fx.blob_as(&fx.bob, &hidden).await);
@@ -27496,7 +25630,7 @@ async fn r3_delete_cases() {
             assert_eq!(fd.status, StatusCode::NOT_FOUND, "[{n}] {}", fd.body);
             assert_eq!(hd, fd, "[{n}] delete");
         }
-}
+    }
     /// Governed creation with no anchor: a write without `$policy` is answered with the creation
     /// rules' 403 whether the object exists or not.
     async fn r3_governed_creation_without_an_anchor_answers_a_plain_write_as_a_free_path() {
@@ -27513,7 +25647,7 @@ async fn r3_delete_cases() {
             assert_eq!(fx.blob_as(&fx.bob, &hidden).await, free_b, "[{n}] blob");
             assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] unchanged");
         }
-}
+    }
     /// A write that carries `$policy` would be admitted at a free path, so for a non-reader of an
     /// existing object it is 404 and nothing (data, owner, policy) changes.
     async fn r3_governed_creation_without_an_anchor_answers_a_policy_write_as_not_found() {
@@ -27522,14 +25656,22 @@ async fn r3_delete_cases() {
             let fx = r3_governed_no_anchor_fixture(b.store.clone()).await;
             let hidden = fx.p("priv");
             let before = fx.snapshot(&hidden).await;
-            assert_eq!(fx.put(&fx.bob, &fx.p("free2"), R3_CREATE_WITH_POLICY_FOR_BOB).await, StatusCode::CREATED, "[{n}] vacuity: a free path admits it");
+            assert_eq!(
+                fx.put(&fx.bob, &fx.p("free2"), R3_CREATE_WITH_POLICY_FOR_BOB).await,
+                StatusCode::CREATED,
+                "[{n}] vacuity: a free path admits it"
+            );
             let with_policy = fx.json_as(&fx.bob, &hidden, R3_CREATE_WITH_POLICY_FOR_BOB).await;
             assert_eq!(with_policy.status, StatusCode::NOT_FOUND, "[{n}] {}", with_policy.body);
             assert!(with_policy.body.contains("not-found"), "[{n}] {}", with_policy.body);
             assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] data, owner and policy unchanged");
-            assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}"), &fx.bob).await.0, StatusCode::NOT_FOUND, "[{n}] bob was not admitted");
+            assert_eq!(
+                get_as(&fx.st, &format!("/v1/{hidden}"), &fx.bob).await.0,
+                StatusCode::NOT_FOUND,
+                "[{n}] bob was not admitted"
+            );
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         r3_delete_by_a_non_reader_stays_not_found_under_a_readable_anchor,
         r3_a_private_anchor_answers_not_found_for_hidden_and_free_alike,
@@ -27604,7 +25746,11 @@ async fn r3_a_write_cases() {
             let (hidden, free) = (fx.p("priv"), fx.p("free"));
             fx.must_put(&fx.alice, &hidden, &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
             let before = fx.snapshot(&hidden).await;
-            assert_eq!(fx.put(&fx.bob, &free, r#"{"k":"m"}"#).await, StatusCode::CREATED, "[{n}] a free path is created");
+            assert_eq!(
+                fx.put(&fx.bob, &free, r#"{"k":"m"}"#).await,
+                StatusCode::CREATED,
+                "[{n}] a free path is created"
+            );
             let json = fx.json_as(&fx.bob, &hidden, r#"{"k":"m"}"#).await;
             assert_eq!(json.status, StatusCode::NOT_FOUND, "[{n}] json: {}", json.body);
             assert!(json.body.contains("not-found"), "[{n}] {}", json.body);
@@ -27614,16 +25760,16 @@ async fn r3_a_write_cases() {
             assert_eq!(pol.status, StatusCode::NOT_FOUND, "[{n}] policy: {}", pol.body);
             assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] unchanged");
         }
-}
+    }
     async fn r3_verb_set_at_by_a_non_reader_equals_the_free_path_answer() {
         r3_set_at_equals_free(false).await;
-}
+    }
     async fn r3_verb_set_at_by_a_non_reader_equals_the_free_path_answer_atomic_invocation() {
         r3_set_at_equals_free(true).await;
-}
+    }
     async fn r3_bound_set_by_a_non_reader_on_a_default_host_is_not_found() {
         r3_bound_set_default_host(false).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         r3_a_write_a_free_path_would_accept_is_not_found_for_a_non_reader_on_a_default_host,
         r3_verb_set_at_by_a_non_reader_equals_the_free_path_answer,
@@ -27688,16 +25834,16 @@ async fn r3_bound_write_private_anchor(atomic: bool, verb: &str, src: &str, body
 async fn r3_bound_set_cases() {
     async fn r3_bound_set_by_a_non_reader_on_a_default_host_is_not_found_atomic_invocation() {
         r3_bound_set_default_host(true).await;
-}
+    }
     async fn r3_bound_set_by_a_non_reader_equals_the_free_path_answer() {
         r3_bound_set_equals_free(false).await;
-}
+    }
     async fn r3_bound_set_by_a_non_reader_equals_the_free_path_answer_atomic_invocation() {
         r3_bound_set_equals_free(true).await;
-}
+    }
     async fn r3_bound_set_under_a_private_anchor_is_refused_at_the_call() {
         r3_bound_write_private_anchor(false, "b", R3_BOUND_SET, false).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         r3_bound_set_by_a_non_reader_on_a_default_host_is_not_found_atomic_invocation,
         r3_bound_set_by_a_non_reader_equals_the_free_path_answer,
@@ -27716,9 +25862,11 @@ async fn r3_patch_accessor(atomic: bool) {
         let (priv_, ghost) = (fx.p("ws/priv"), fx.p("ws/ghost"));
         fx.deploy_js(&fx.p("ws/{id}:update"), r#"function invoke(i){ obj.set("k","patched"); return "{}"; }"#).await;
         let before = fx.snapshot(&priv_).await;
-        let absent = answer(&fx.st, req_as("PATCH", &ghost, &fx.bob, "application/json", br#"{"k":"x"}"#), &ghost).await;
+        let absent =
+            answer(&fx.st, req_as("PATCH", &ghost, &fx.bob, "application/json", br#"{"k":"x"}"#), &ghost).await;
         assert_eq!(absent.status, StatusCode::NOT_FOUND, "[{n}] absent baseline: {}", absent.body);
-        let hidden = answer(&fx.st, req_as("PATCH", &priv_, &fx.bob, "application/json", br#"{"k":"x"}"#), &priv_).await;
+        let hidden =
+            answer(&fx.st, req_as("PATCH", &priv_, &fx.bob, "application/json", br#"{"k":"x"}"#), &priv_).await;
         assert_eq!(hidden, absent, "[{n}]");
         assert_eq!(fx.snapshot(&ghost).await.0, StatusCode::NOT_FOUND, "[{n}] nothing created");
         assert_eq!(fx.snapshot(&priv_).await, before, "[{n}] unchanged");
@@ -27729,16 +25877,16 @@ async fn r3_patch_accessor(atomic: bool) {
 async fn r3_bound_set_under_cases() {
     async fn r3_bound_set_under_a_private_anchor_is_refused_at_the_call_atomic_invocation() {
         r3_bound_write_private_anchor(true, "b", R3_BOUND_SET, false).await;
-}
+    }
     async fn r3_set_at_of_the_bound_path_under_a_private_anchor_is_refused_at_the_call() {
         r3_bound_write_private_anchor(false, "sa", R3_SET_AT, true).await;
-}
+    }
     async fn r3_set_at_of_the_bound_path_under_a_private_anchor_is_refused_at_the_call_atomic_invocation() {
         r3_bound_write_private_anchor(true, "sa", R3_SET_AT, true).await;
-}
+    }
     async fn r3_patch_through_an_update_accessor_answers_alike_for_unreadable_and_absent() {
         r3_patch_accessor(false).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         r3_bound_set_under_a_private_anchor_is_refused_at_the_call_atomic_invocation,
         r3_set_at_of_the_bound_path_under_a_private_anchor_is_refused_at_the_call,
@@ -27751,7 +25899,7 @@ async fn r3_bound_set_under_cases() {
 async fn r3_patch_cases() {
     async fn r3_patch_through_an_update_accessor_answers_alike_for_unreadable_and_absent_atomic_invocation() {
         r3_patch_accessor(true).await;
-}
+    }
     /// `set-at-if` decides authority before it compares: a non-reader gets the absent answer and a
     /// reader without write access gets `forbidden`, never `precondition-failed`, even with a wrong
     /// expected value.
@@ -27774,19 +25922,30 @@ async fn r3_patch_cases() {
             )
             .await;
             let absent = fx.call(&fx.bob, &cas, &ghost, &[&ghost]).await;
-            assert!(absent.contains("not-found") && !absent.contains("precondition"), "[{n}] absent baseline: {absent}");
+            assert!(
+                absent.contains("not-found") && !absent.contains("precondition"),
+                "[{n}] absent baseline: {absent}"
+            );
             let hidden = fx.call(&fx.bob, &cas, &priv_, &[&priv_]).await;
             assert_eq!(hidden, absent, "[{n}] a non-reader gets the absent answer, not precondition-failed");
             let reader = fx.call(&fx.bob, &cas, &shared, &[&shared]).await;
-            assert!(reader.contains("forbidden") && !reader.contains("precondition"), "[{n}] a reader without write: {reader}");
+            assert!(
+                reader.contains("forbidden") && !reader.contains("precondition"),
+                "[{n}] a reader without write: {reader}"
+            );
         }
-}
+    }
     /// `$owner` written to an ungoverned path: an object the caller cannot read is answered as an
     /// absent path is (the refusal to change the owner), and an absent path is not created.
     async fn r3_owner_put_on_an_ungoverned_path_answers_alike_for_unreadable_and_absent() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
-            let st = r3_state(b.store.clone(), R3 { inherit: false, governed: false, atomic: false, js: false }, crate::policy::ObjectBinding::Implicit).unwrap();
+            let st = r3_state(
+                b.store.clone(),
+                R3 { inherit: false, governed: false, atomic: false, js: false },
+                crate::policy::ObjectBinding::Implicit,
+            )
+            .unwrap();
             let fx = r3_fx(st);
             let (hidden, absent_p) = (fx.p("p/priv"), fx.p("p/absent"));
             fx.must_put(&fx.alice, &hidden, &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
@@ -27798,7 +25957,7 @@ async fn r3_patch_cases() {
             assert_eq!(fx.snapshot(&absent_p).await.0, StatusCode::NOT_FOUND, "[{n}] the absent path is not created");
             assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] unchanged");
         }
-}
+    }
     /// The 404 a data-plane PUT or DELETE gives names object data, as GET's does, for an absent and for
     /// an unreadable object alike.
     async fn r3_data_plane_not_found_detail_names_object_data_like_get() {
@@ -27808,7 +25967,8 @@ async fn r3_patch_cases() {
             let fx = r3_private_anchor(b.store.clone(), c).await.unwrap();
             let (hidden, free) = (fx.p("ws/priv"), fx.p("ws/free"));
             let detail = |a: &Answer, p: &str| -> String {
-                let v: serde_json::Value = serde_json::from_str(&a.body).unwrap_or_else(|e| panic!("problem body {e}: {}", a.body));
+                let v: serde_json::Value =
+                    serde_json::from_str(&a.body).unwrap_or_else(|e| panic!("problem body {e}: {}", a.body));
                 v["detail"].as_str().unwrap_or("").replace(p, "<P>")
             };
             let get_a = answer(&fx.st, req_as("GET", &free, &fx.bob, "", b""), &free).await;
@@ -27827,7 +25987,7 @@ async fn r3_patch_cases() {
                 assert_eq!(d, want, "[{n}] {what} names object data as GET does");
             }
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         r3_patch_through_an_update_accessor_answers_alike_for_unreadable_and_absent_atomic_invocation,
         r3_set_at_if_decides_authority_before_the_compare,
@@ -27840,10 +26000,7 @@ async fn r3_patch_cases() {
 
 /// A secrets-mount state whose workspace anchor `ws/w1` is owner-only, with a pre-existing slot at
 /// `MOUNT_PATH` that is alice's and has no own `$policy`: bob can neither read nor write it.
-async fn r3_mount_fixture(
-    atomic: bool,
-    js: bool,
-) -> Option<(Arc<AppState>, Arc<TestSecretsBackend>, String, String)> {
+async fn r3_mount_fixture(atomic: bool, js: bool) -> Option<(Arc<AppState>, Arc<TestSecretsBackend>, String, String)> {
     if js && !artifact(JS_RUNNER).exists() {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner");
         return None;
@@ -27871,7 +26028,11 @@ async fn r3_mount_fixture(
     let mut attrs = std::collections::BTreeMap::new();
     attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     keep.put_attrs(MOUNT_PATH, &attrs).unwrap();
-    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read the slot");
+    assert_eq!(
+        get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0,
+        StatusCode::NOT_FOUND,
+        "bob cannot read the slot"
+    );
     Some((st, backend, alice, bob))
 }
 
@@ -27919,12 +26080,15 @@ async fn r3_secret_mount_put_cases() {
         let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;
         assert_eq!(hidden, absent, "the mount PUT must not tell a non-reader the slot exists");
         assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
-}
+    }
     /// Refusals that do not depend on stored state keep their 403, and are the same for an existing
     /// slot and an absent one: a shared-scoped member and a host-managed field.
     async fn r3_secret_mount_put_stateless_refusals_are_403_for_existing_and_absent() {
         let Some(demo) = read_artifact(DEMO) else {
-            return crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+            return crate::tests::require_artifact::missing(
+                crate::tests::require_artifact::Artifact::Demo,
+                "demo.wasm",
+            );
         };
         let (st, backend, alice, bob) = r3_mount_fixture(false, false).await.unwrap();
         deploy_demo_as(&st, "verb=ws/{ws}/secrets/{name}:m&kind=action", &alice, &demo).await;
@@ -27952,13 +26116,13 @@ async fn r3_secret_mount_put_cases() {
             assert_eq!(hidden, absent, "{what}: the same answer for an existing slot and an absent one");
         }
         assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
-}
+    }
     async fn r3_atomic_mount_birth_refusal_does_not_precede_authority() {
         r3_mount_birth(true).await;
-}
+    }
     async fn r3_conditional_mount_set_at_answers_alike_for_unreadable_and_absent() {
         r3_mount_birth(false).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         r3_secret_mount_put_by_a_non_reader_equals_the_absent_sibling,
         r3_secret_mount_put_stateless_refusals_are_403_for_existing_and_absent,
@@ -27978,20 +26142,25 @@ async fn r3_upload_answer(st: &Arc<AppState>, route: &str, object: &str, token: 
 }
 
 /// Alice's `<u>priv` (owner-only), `<u>pub` (everyone reads, owner writes), and their first verb.
-async fn r3_binding_fixture(
-    store: Arc<dyn Store>,
-    binding: crate::policy::ObjectBinding,
-    demo: &[u8],
-) -> R3Fx {
+async fn r3_binding_fixture(store: Arc<dyn Store>, binding: crate::policy::ObjectBinding, demo: &[u8]) -> R3Fx {
     let st = r3_state(store, R3 { inherit: false, governed: false, atomic: false, js: false }, binding).unwrap();
     let fx = r3_fx(st);
     fx.must_put(&fx.alice, &fx.p("priv"), &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
-    fx.must_put(&fx.alice, &fx.p("pub"), r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await;
+    fx.must_put(
+        &fx.alice,
+        &fx.p("pub"),
+        r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+    )
+    .await;
     for o in ["priv", "pub"] {
         let (s, b) = upload_as(&fx.st, &format!("verb={}:a&kind=action", fx.p(o)), &fx.alice, demo).await;
         assert_eq!(s, StatusCode::CREATED, "{o}: {b}");
     }
-    assert_eq!(get_as(&fx.st, &format!("/v1/{}", fx.p("priv")), &fx.bob).await.0, StatusCode::NOT_FOUND, "bob cannot read priv");
+    assert_eq!(
+        get_as(&fx.st, &format!("/v1/{}", fx.p("priv")), &fx.bob).await.0,
+        StatusCode::NOT_FOUND,
+        "bob cannot read priv"
+    );
     assert_eq!(get_as(&fx.st, &format!("/v1/{}", fx.p("pub")), &fx.bob).await.0, StatusCode::OK, "bob can read pub");
     fx
 }
@@ -28025,7 +26194,11 @@ async fn r3_property_plane(binding: crate::policy::ObjectBinding) {
             let r = answer(&fx.st, mk(&public, prop, method), &public).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] {method} :{prop} a reader keeps the 403: {}", r.body);
         }
-        assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}:a/code"), &fx.alice).await, code_before, "[{n}] the verb is unchanged");
+        assert_eq!(
+            get_as(&fx.st, &format!("/v1/{hidden}:a/code"), &fx.alice).await,
+            code_before,
+            "[{n}] the verb is unchanged"
+        );
         assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] the object is unchanged");
     }
 }
@@ -28046,15 +26219,19 @@ async fn r3_strict_deploy_onto_cases() {
             assert!(absent.body.contains("object-binding"), "[{n}] {}", absent.body);
             let h = r3_upload_answer(&fx.st, &format!("{hidden}:x"), &hidden, &fx.bob, &demo).await;
             assert_eq!(h, absent, "[{n}] the binding gate does not tell a non-reader the object exists");
-            assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}:x/code"), &fx.alice).await.0, StatusCode::NOT_FOUND, "[{n}] no verb registered");
+            assert_eq!(
+                get_as(&fx.st, &format!("/v1/{hidden}:x/code"), &fx.alice).await.0,
+                StatusCode::NOT_FOUND,
+                "[{n}] no verb registered"
+            );
             assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] alice's object is intact");
             let reader = r3_upload_answer(&fx.st, &format!("{}:x", fx.p("pub")), &fx.p("pub"), &fx.bob, &demo).await;
             assert_eq!(reader.status, StatusCode::FORBIDDEN, "[{n}] a reader keeps the honest 403: {}", reader.body);
         }
-}
+    }
     async fn r3_strict_verb_property_write_on_a_hidden_object_equals_the_absent_object_answer() {
         r3_property_plane(crate::policy::ObjectBinding::Strict).await;
-}
+    }
     /// `implicit` is ungated: a deploy onto someone else's hidden object is accepted. In the coupled
     /// modes an owner whose own `$policy.read` excludes them still deploys (authorized requests proceed
     /// whatever the caller may read).
@@ -28069,18 +26246,41 @@ async fn r3_strict_deploy_onto_cases() {
         {
             for b in crate::tests::grants_tests::backends() {
                 let n = b.name;
-                let st = r3_state(b.store.clone(), R3 { inherit: false, governed: false, atomic: false, js: false }, crate::policy::ObjectBinding::Strict).unwrap();
+                let st = r3_state(
+                    b.store.clone(),
+                    R3 { inherit: false, governed: false, atomic: false, js: false },
+                    crate::policy::ObjectBinding::Strict,
+                )
+                .unwrap();
                 let fx = r3_fx(st);
                 let own = fx.p("own");
-                fx.must_put(&fx.alice, &own, r#"{"k":"v","$policy":{"read":["sub:bob"],"write":["owner"],"delete":["owner"]}}"#).await;
-                assert_eq!(get_as(&fx.st, &format!("/v1/{own}"), &fx.alice).await.0, StatusCode::NOT_FOUND, "[{n}] alice cannot read her own object");
+                fx.must_put(
+                    &fx.alice,
+                    &own,
+                    r#"{"k":"v","$policy":{"read":["sub:bob"],"write":["owner"],"delete":["owner"]}}"#,
+                )
+                .await;
+                assert_eq!(
+                    get_as(&fx.st, &format!("/v1/{own}"), &fx.alice).await.0,
+                    StatusCode::NOT_FOUND,
+                    "[{n}] alice cannot read her own object"
+                );
                 let (s, body) = upload_as(&fx.st, &format!("verb={own}:a&kind=action"), &fx.alice, &demo).await;
                 assert_eq!(s, StatusCode::CREATED, "[{n}] the owner's deploy proceeds: {body}");
-                let (s, _, body) = send(&fx.st, raw_req("PUT", &format!("/v1/{own}:a/code"), Some(&fx.alice), "application/wasm", &demo, &[])).await;
-                assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] the owner's property write proceeds: {}", String::from_utf8_lossy(&body));
+                let (s, _, body) = send(
+                    &fx.st,
+                    raw_req("PUT", &format!("/v1/{own}:a/code"), Some(&fx.alice), "application/wasm", &demo, &[]),
+                )
+                .await;
+                assert_eq!(
+                    s,
+                    StatusCode::NO_CONTENT,
+                    "[{n}] the owner's property write proceeds: {}",
+                    String::from_utf8_lossy(&body)
+                );
             }
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         r3_strict_deploy_onto_a_hidden_object_equals_the_absent_object_answer,
         r3_strict_verb_property_write_on_a_hidden_object_equals_the_absent_object_answer,
@@ -28154,9 +26354,7 @@ async fn anchor_fx(binding: crate::policy::ObjectBinding, pattern: bool) -> Opti
 async fn prop_write(fx: &AnchorFx, w: PropWrite) -> StatusCode {
     let base = format!("/v1/{}", fx.url_route);
     match w {
-        PropWrite::Policy => {
-            put_json_as(&fx.st, &format!("{base}/policy"), &fx.alice, br#"{"write":"public"}"#).await
-        }
+        PropWrite::Policy => put_json_as(&fx.st, &format!("{base}/policy"), &fx.alice, br#"{"write":"public"}"#).await,
         PropWrite::Code => put_code_as(&fx.st, &format!("{base}/code"), &fx.alice, &fx.demo).await,
         PropWrite::Props => {
             put_json_as(&fx.st, &format!("{base}/props"), &fx.alice, br#"{"dataProperties":[{"name":"ok"}]}"#).await
@@ -28198,9 +26396,8 @@ async fn overlap_case(binding: crate::policy::ObjectBinding, pattern: bool, w: P
     let mut reached = false;
     while started.elapsed() < std::time::Duration::from_secs(120) {
         let p = park.clone();
-        reached = tokio::task::spawn_blocking(move || p.wait_reached(std::time::Duration::from_millis(200)))
-            .await
-            .unwrap();
+        reached =
+            tokio::task::spawn_blocking(move || p.wait_reached(std::time::Duration::from_millis(200))).await.unwrap();
         if reached || write.is_finished() {
             break;
         }
@@ -28275,7 +26472,7 @@ async fn coupled_delete_removes_cases() {
             assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
             assert_no_definition(&fx, &ctx).await;
         }
-}
+    }
     /// A pattern definition anchored at the object goes with it, as an exact one does.
     async fn coupled_delete_removes_a_pattern_definition_anchored_at_the_object() {
         let binding = crate::policy::ObjectBinding::Strict;
@@ -28283,7 +26480,7 @@ async fn coupled_delete_removes_cases() {
         let ctx = "pattern";
         assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
         assert_no_definition(&fx, ctx).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         coupled_delete_removes_a_definition_whose_write_completed_first,
         coupled_delete_removes_a_pattern_definition_anchored_at_the_object,
@@ -28299,10 +26496,19 @@ async fn coupled_delete_removes_cases() {
 /// Alice's `<u>hid` is owner-only; bob may neither read nor write it. There is no anchor, so
 /// bob's write to a free path would succeed and its precondition decides the answer.
 async fn r3p_hidden_fixture(store: Arc<dyn Store>) -> R3Fx {
-    let st = r3_state(store, R3 { inherit: false, governed: false, atomic: false, js: false }, crate::policy::ObjectBinding::Implicit).unwrap();
+    let st = r3_state(
+        store,
+        R3 { inherit: false, governed: false, atomic: false, js: false },
+        crate::policy::ObjectBinding::Implicit,
+    )
+    .unwrap();
     let fx = r3_fx(st);
     fx.must_put(&fx.alice, &fx.p("hid"), &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
-    assert_eq!(get_as(&fx.st, &format!("/v1/{}", fx.p("hid")), &fx.bob).await.0, StatusCode::NOT_FOUND, "bob cannot read it");
+    assert_eq!(
+        get_as(&fx.st, &format!("/v1/{}", fx.p("hid")), &fx.bob).await.0,
+        StatusCode::NOT_FOUND,
+        "bob cannot read it"
+    );
     fx
 }
 
@@ -28343,7 +26549,11 @@ async fn r3p_put_parity(binary: bool) {
 async fn r3p_cas(anchor: Option<&str>) {
     for b in crate::tests::grants_tests::backends() {
         let n = b.name;
-        let st = r3_state(b.store.clone(), R3 { inherit: true, governed: false, atomic: false, js: true }, crate::policy::ObjectBinding::Implicit);
+        let st = r3_state(
+            b.store.clone(),
+            R3 { inherit: true, governed: false, atomic: false, js: true },
+            crate::policy::ObjectBinding::Implicit,
+        );
         let Some(st) = st else { return };
         let fx = r3_fx(st);
         let (hid, ghost) = match anchor {
@@ -28354,7 +26564,11 @@ async fn r3p_cas(anchor: Option<&str>) {
             None => (fx.p("hid"), fx.p("ghost")),
         };
         fx.must_put(&fx.alice, &hid, &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
-        assert_eq!(get_as(&fx.st, &format!("/v1/{hid}"), &fx.bob).await.0, StatusCode::NOT_FOUND, "[{n}] bob cannot read it");
+        assert_eq!(
+            get_as(&fx.st, &format!("/v1/{hid}"), &fx.bob).await.0,
+            StatusCode::NOT_FOUND,
+            "[{n}] bob cannot read it"
+        );
         let cas = fx.p("vt:c");
         fx.deploy_js(
             &cas,
@@ -28374,10 +26588,10 @@ async fn r3p_cas(anchor: Option<&str>) {
 async fn r3p_json_put_cases() {
     async fn r3p_json_put_if_match_by_a_non_reader_equals_the_absent_path_answer() {
         r3p_put_parity(false).await;
-}
+    }
     async fn r3p_binary_put_if_match_by_a_non_reader_equals_the_absent_path_answer() {
         r3p_put_parity(true).await;
-}
+    }
     /// The same rule for a conditional DELETE of an object the caller may not read.
     async fn r3p_delete_if_match_by_a_non_reader_equals_the_absent_path_answer() {
         for b in crate::tests::grants_tests::backends() {
@@ -28388,14 +26602,18 @@ async fn r3p_json_put_cases() {
             for (h, _) in R3P_HEADERS {
                 let absent = answer(&fx.st, r3p_with_header("DELETE", &free, &fx.bob, "", b"", h), &free).await;
                 let hidden = answer(&fx.st, r3p_with_header("DELETE", &hid, &fx.bob, "", b"", h), &hid).await;
-                assert_eq!(hidden, absent, "[{n}] If-Match {h}: a hidden object answers as an absent path (absent was {})", absent.status);
+                assert_eq!(
+                    hidden, absent,
+                    "[{n}] If-Match {h}: a hidden object answers as an absent path (absent was {})",
+                    absent.status
+                );
             }
             assert_eq!(fx.snapshot(&hid).await, before, "[{n}] unchanged");
         }
-}
+    }
     async fn r3p_set_at_if_wrong_expected_on_a_hidden_object_under_a_writable_readable_anchor_equals_absent() {
         r3p_cas(Some(r#"{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}"#)).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         r3p_json_put_if_match_by_a_non_reader_equals_the_absent_path_answer,
         r3p_binary_put_if_match_by_a_non_reader_equals_the_absent_path_answer,
@@ -28439,7 +26657,11 @@ async fn r3p_mount_fixture(
         attrs.insert("$policy".to_string(), serde_json::Value::from(R3_OWNER_ONLY.to_string()));
     }
     keep.put_attrs(MOUNT_PATH, &attrs).unwrap();
-    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read the slot");
+    assert_eq!(
+        get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0,
+        StatusCode::NOT_FOUND,
+        "bob cannot read the slot"
+    );
     (st, backend, alice, bob)
 }
 
@@ -28447,7 +26669,7 @@ async fn r3p_mount_fixture(
 async fn r3p_set_cases() {
     async fn r3p_set_at_if_wrong_expected_on_a_hidden_object_with_no_anchor_equals_absent() {
         r3p_cas(None).await;
-}
+    }
     /// The private-anchor case keeps the absent answer (the creation is refused before any compare).
     async fn r3p_set_at_if_wrong_expected_under_a_private_anchor_equals_absent() {
         for b in crate::tests::grants_tests::backends() {
@@ -28465,35 +26687,45 @@ async fn r3p_set_cases() {
             assert!(absent.contains("not-found"), "[{n}] absent baseline: {absent}");
             assert_eq!(fx.call(&fx.bob, &cas, &priv_, &[&priv_]).await, absent, "[{n}]");
         }
-}
+    }
     /// A non-reader's mediated PUT with `If-Match` on an existing slot is answered as at an absent
     /// sibling, whatever that answer is.
     async fn r3p_secret_mount_put_if_match_by_a_non_reader_equals_the_absent_sibling() {
-        let (st, backend, _alice, bob) = r3p_mount_fixture(crate::policy::ObjectBinding::Implicit, false, true, false).await;
+        let (st, backend, _alice, bob) =
+            r3p_mount_fixture(crate::policy::ObjectBinding::Implicit, false, true, false).await;
         let body = br#"{"value":"sk_bob"}"#;
         for h in ["*", "\"x\"", "not-a-validator"] {
-            let absent = answer(&st, r3p_with_header("PUT", R3_OTHER_SLOT, &bob, "application/json", body, h), R3_OTHER_SLOT).await;
+            let absent =
+                answer(&st, r3p_with_header("PUT", R3_OTHER_SLOT, &bob, "application/json", body, h), R3_OTHER_SLOT)
+                    .await;
             assert!(
                 !matches!(absent.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND),
                 "If-Match {h}: the absent sibling must answer with its precondition outcome: {} {}",
                 absent.status,
                 absent.body
             );
-            let hidden = answer(&st, r3p_with_header("PUT", MOUNT_PATH, &bob, "application/json", body, h), MOUNT_PATH).await;
+            let hidden =
+                answer(&st, r3p_with_header("PUT", MOUNT_PATH, &bob, "application/json", body, h), MOUNT_PATH).await;
             assert_eq!(hidden, absent, "If-Match {h}: the mount PUT answers a hidden slot as an absent one");
         }
         assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
-}
+    }
     /// Under governed creation, a slot that carries its own `$policy` is answered to a non-reader
     /// with "there is nothing to write" (404), never with the creation gate's 403: a mediated
     /// creation carries its own `$policy`, so the free path clears that gate.
     async fn r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_answers_not_found_to_a_non_reader() {
-        let (st, backend, _alice, bob) = r3p_mount_fixture(crate::policy::ObjectBinding::Implicit, true, true, false).await;
+        let (st, backend, _alice, bob) =
+            r3p_mount_fixture(crate::policy::ObjectBinding::Implicit, true, true, false).await;
         let body = br#"{"value":"sk_bob"}"#;
         let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;
-        assert_eq!(hidden.status, StatusCode::NOT_FOUND, "a slot with its own policy answers a non-reader as an absent one: {}", hidden.body);
+        assert_eq!(
+            hidden.status,
+            StatusCode::NOT_FOUND,
+            "a slot with its own policy answers a non-reader as an absent one: {}",
+            hidden.body
+        );
         assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         r3p_set_at_if_wrong_expected_on_a_hidden_object_with_no_anchor_equals_absent,
         r3p_set_at_if_wrong_expected_under_a_private_anchor_equals_absent,
@@ -28513,8 +26745,14 @@ impl crate::coordinator::Coordinator for R3pFailingLocks {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
         self.inner.lock_for(key)
     }
-    fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
-    fn with_locks(&self, _keys: &[&str], _body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
+    fn stripe_of(&self, key: &str) -> usize {
+        self.inner.stripe_of(key)
+    }
+    fn with_locks(
+        &self,
+        _keys: &[&str],
+        _body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>,
+    ) -> Result<(), crate::wasm_exec::InvokeError> {
         Err(crate::wasm_exec::InvokeError::Trap(R3P_INTERNAL_TEXT.to_string()))
     }
     fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
@@ -28571,13 +26809,21 @@ async fn r3p_secret_mount_delete_cases() {
         let (st, _backend, alice, _bob) = r3p_mount_fixture(binding, false, false, true).await;
         let (s, b) = upload_as(&st, &format!("verb={MOUNT_PATH}:m&kind=action&wall_ms=30000"), &alice, &demo).await;
         assert_eq!(s, StatusCode::CREATED, "deploy a verb anchored at the slot: {b}");
-        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await.0, StatusCode::OK, "the definition exists");
-        assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT, "DELETE the slot");
+        assert_eq!(
+            get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await.0,
+            StatusCode::OK,
+            "the definition exists"
+        );
+        assert_eq!(
+            delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await,
+            StatusCode::NO_CONTENT,
+            "DELETE the slot"
+        );
         let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "the definition must not outlive the slot: {b}");
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "discovery still lists the definition");
-}
+    }
     /// When the anchor's lock cannot be taken, a verb-property write answers 503 with a fixed
     /// message; the lock error's text never reaches the response body.
     async fn r3p_verb_property_write_lock_failure_answers_503_without_the_internal_error_text() {
@@ -28585,18 +26831,27 @@ async fn r3p_secret_mount_delete_cases() {
         let AnchorFx { st, alice, url_route, .. } = fx;
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         let store = st.store.clone();
-        st.coordinator = Arc::new(R3pFailingLocks { inner: crate::coordinator::InProcessCoordinator::new(store).expect("coordinator") });
+        st.coordinator = Arc::new(R3pFailingLocks {
+            inner: crate::coordinator::InProcessCoordinator::new(store).expect("coordinator"),
+        });
         let st = Arc::new(st);
         let (s, h, b) = send(
             &st,
-            raw_req("PUT", &format!("/v1/{url_route}/policy"), Some(&alice), "application/json", br#"{"write":"public"}"#, &[]),
+            raw_req(
+                "PUT",
+                &format!("/v1/{url_route}/policy"),
+                Some(&alice),
+                "application/json",
+                br#"{"write":"public"}"#,
+                &[],
+            ),
         )
         .await;
         let body = String::from_utf8_lossy(&b);
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the intercept must fire: {body}");
         assert!(h.contains_key(header::CONTENT_TYPE));
         assert!(!body.contains(R3P_INTERNAL_TEXT), "the 503 body must not carry the internal error text: {body}");
-}
+    }
     /// An editor the anchor admits to write is refused for an existing owner-only slot exactly as for
     /// an absent slot under the same anchor (a create under a marked anchor is the anchor owner's
     /// act), whatever the body carries, and the slot is left as it was.
@@ -28613,7 +26868,8 @@ async fn r3p_secret_mount_delete_cases() {
             ("notes", &br#"{"notes":"x"}"#[..]),
             ("empty object", &b"{}"[..]),
         ] {
-            let absent = answer(&st, req_as("PUT", R4_ABSENT_SLOT, &bob, "application/json", body), R4_ABSENT_SLOT).await;
+            let absent =
+                answer(&st, req_as("PUT", R4_ABSENT_SLOT, &bob, "application/json", body), R4_ABSENT_SLOT).await;
             assert_eq!(
                 absent.status,
                 StatusCode::FORBIDDEN,
@@ -28627,15 +26883,19 @@ async fn r3p_secret_mount_delete_cases() {
         }
         assert!(mismatches.is_empty(), "an existing hidden slot answers as an absent one: {mismatches:?}");
         assert_eq!(get_as(&st, &uri, &alice).await, before, "the owner's slot is unchanged");
-        assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), versions, "the backend was never reached");
-}
+        assert_eq!(
+            backend.versions.lock().unwrap().get(MOUNT_PATH).copied(),
+            versions,
+            "the backend was never reached"
+        );
+    }
     async fn r4_empty_put_by_a_non_reader_under_a_readable_anchor_equals_the_absent_path_answer() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
             let fx = r3_read_anchor(b.store.clone(), false, false).await.unwrap();
             r4_empty_put_changes_nothing(&fx, n, &fx.p("ws/secret"), &fx.p("ws/free"), StatusCode::FORBIDDEN).await;
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_under_strict,
         r3p_verb_property_write_lock_failure_answers_503_without_the_internal_error_text,
@@ -28654,7 +26914,7 @@ async fn r4_empty_put_cases() {
                 .unwrap();
             r4_empty_put_changes_nothing(&fx, n, &fx.p("ws/priv"), &fx.p("ws/ghost"), StatusCode::NOT_FOUND).await;
         }
-}
+    }
     /// Where a free path would accept the write, a non-reader's write to the existing object is the
     /// answer its same write with a property gets, never a success.
     async fn r4_empty_put_by_a_non_reader_on_a_default_host_answers_as_a_write_with_a_property() {
@@ -28671,7 +26931,7 @@ async fn r4_empty_put_cases() {
             assert_eq!(fx.snapshot(&hid).await, before, "[{n}] the object is unchanged");
             assert_eq!(r4_updated_subject(&fx, &hid).await, "alice", "[{n}] provenance still names the prior writer");
         }
-}
+    }
     /// A caller who can read an object but not write it gets the 403 a non-empty body gets.
     async fn r4_empty_put_by_a_reader_without_write_authority_is_the_403_a_property_write_gets() {
         for b in crate::tests::grants_tests::backends() {
@@ -28691,7 +26951,7 @@ async fn r4_empty_put_cases() {
             // The authority holder's own empty write still proceeds (it is not refused outright).
             assert_eq!(fx.put(&fx.alice, &open, "{}").await, StatusCode::NO_CONTENT, "[{n}] the owner's empty write");
         }
-}
+    }
     /// The host operator holds no read-all: on a pattern-route verb its property write at an
     /// existing instance it cannot read is answered as at an absent instance, the answer a
     /// non-operator gets.
@@ -28709,11 +26969,16 @@ async fn r4_empty_put_cases() {
             let ops = tok("ops");
             let coll = fx.p("coll");
             fx.must_put(&fx.alice, &coll, r#"{"k":"v"}"#).await;
-            let (s, body) = upload_as(&fx.st, &format!("verb={coll}/%7Bid%7D:a&kind=action&wall_ms=30000"), &fx.alice, &demo).await;
+            let (s, body) =
+                upload_as(&fx.st, &format!("verb={coll}/%7Bid%7D:a&kind=action&wall_ms=30000"), &fx.alice, &demo).await;
             assert_eq!(s, StatusCode::CREATED, "[{n}] deploy the pattern verb: {body}");
             let (hidden, nope) = (format!("{coll}/x"), format!("{coll}/nope"));
             fx.must_put(&fx.alice, &hidden, &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
-            assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}"), &ops).await.0, StatusCode::NOT_FOUND, "[{n}] the operator cannot read it");
+            assert_eq!(
+                get_as(&fx.st, &format!("/v1/{hidden}"), &ops).await.0,
+                StatusCode::NOT_FOUND,
+                "[{n}] the operator cannot read it"
+            );
             let meta = format!("/v1/{coll}/%7Bid%7D:a/meta");
             let meta_before = get_as(&fx.st, &meta, &fx.alice).await;
             assert_eq!(meta_before.0, StatusCode::OK, "[{n}] {}", meta_before.1);
@@ -28728,15 +26993,23 @@ async fn r4_empty_put_cases() {
                 };
                 for (prop, method) in [("code", "PUT"), ("code", "DELETE"), ("policy", "PUT")] {
                     let absent = answer(&fx.st, mk(&nope, prop, method), &nope).await;
-                    assert_eq!(absent.status, StatusCode::CONFLICT, "[{n}] {who_name} {method} :{prop} absent baseline: {}", absent.body);
+                    assert_eq!(
+                        absent.status,
+                        StatusCode::CONFLICT,
+                        "[{n}] {who_name} {method} :{prop} absent baseline: {}",
+                        absent.body
+                    );
                     assert!(absent.body.contains("object-binding"), "[{n}] {}", absent.body);
                     let h = answer(&fx.st, mk(&hidden, prop, method), &hidden).await;
-                    assert_eq!(h, absent, "[{n}] {who_name} {method} :{prop}: a hidden instance answers as an absent one");
+                    assert_eq!(
+                        h, absent,
+                        "[{n}] {who_name} {method} :{prop}: a hidden instance answers as an absent one"
+                    );
                 }
             }
             assert_eq!(get_as(&fx.st, &meta, &fx.alice).await, meta_before, "[{n}] the verb is unchanged");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         r4_empty_put_by_a_non_reader_under_a_private_anchor_equals_the_absent_path_answer,
         r4_empty_put_by_a_non_reader_on_a_default_host_answers_as_a_write_with_a_property,
@@ -28783,7 +27056,7 @@ mod gap_669 {
             let b = sse_drain(&mut bob_stream, 1500).await;
             assert!(b.contains("event: gap"), "a revoked reader must still be told of a gap: {b:?}");
             assert!(!b.contains("id:"), "and the frame sets no resume id: {b:?}");
-    }
+        }
         /// The same when the topic's object is deleted while the stream is open.
         async fn a_signalled_gap_reaches_a_subscriber_whose_topic_object_was_deleted() {
             let st = auth_state();
@@ -28803,7 +27076,7 @@ mod gap_669 {
             assert!(c.contains("event: gap"), "control: the signal reached a readable stream: {c:?}");
             let g = sse_drain(&mut gone, 1500).await;
             assert!(g.contains("event: gap"), "a stream on a deleted topic object must still be told of a gap: {g:?}");
-    }
+        }
         /// The tap's gap reaches the subscription-delivery loop, which cannot match it to any subscription:
         /// the loop must say so in the log (a warning naming the gap), as it does for a lagged receiver.
         async fn the_subscription_loop_warns_when_the_tap_carries_a_gap() {
@@ -28827,8 +27100,12 @@ mod gap_669 {
             while !want(&layer) && std::time::Instant::now() < end {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            assert!(want(&layer), "no warning naming the gap; saw {:?}", layer.events().iter().map(|e| e.fields.clone()).collect::<Vec<_>>());
-    }
+            assert!(
+                want(&layer),
+                "no warning naming the gap; saw {:?}",
+                layer.events().iter().map(|e| e.fields.clone()).collect::<Vec<_>>()
+            );
+        }
         crate::tests::test_support::run_async_cases!(
             a_signalled_gap_reaches_a_subscriber_whose_read_was_revoked,
             a_signalled_gap_reaches_a_subscriber_whose_topic_object_was_deleted,
@@ -28882,7 +27159,8 @@ impl Pc {
         body: &[u8],
     ) -> (StatusCode, HeaderMap, String) {
         let h: Vec<(&str, &[u8])> = hdrs.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
-        let (s, hm, b) = send(&self.st, raw_req(method, &format!("/v1/{path}"), tok, "application/json", body, &h)).await;
+        let (s, hm, b) =
+            send(&self.st, raw_req(method, &format!("/v1/{path}"), tok, "application/json", body, &h)).await;
         (s, hm, String::from_utf8_lossy(&b).to_string())
     }
     async fn seed(&self, path: &str) {
@@ -28969,7 +27247,11 @@ async fn pc_write_refusals(atomic: bool) {
         ];
         for (what, method, path, hname, hval) in cases {
             let (s, _, body) = fx.hreq(method, &path, Some(&fx.alice), &[(hname, &hval)], br#"{"a":"1"}"#).await;
-            assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {what}: an accessor-served write with a precondition is refused: {body}");
+            assert_eq!(
+                s,
+                StatusCode::BAD_REQUEST,
+                "[{n}] {what}: an accessor-served write with a precondition is refused: {body}"
+            );
             assert!(body.contains("invalid-input"), "[{n}] {what}: problem type invalid-input: {body}");
             assert!(body.contains(&path), "[{n}] {what}: the detail names the route: {body}");
             assert!(!fx.ran(&path).await, "[{n}] {what}: the accessor must never have run");
@@ -28981,10 +27263,10 @@ async fn pc_write_refusals(atomic: bool) {
 async fn pc576_accessor_write_cases() {
     async fn pc576_accessor_write_with_a_precondition_is_refused_400_and_never_runs() {
         pc_write_refusals(false).await;
-}
+    }
     async fn pc576_accessor_write_refusal_is_unchanged_under_atomic_invocation() {
         pc_write_refusals(true).await;
-}
+    }
     /// A refused request writes no idempotency record: the same key, resent without the header,
     /// runs the accessor for the first time.
     async fn pc576_refused_accessor_post_writes_no_idempotency_record() {
@@ -29004,7 +27286,7 @@ async fn pc576_accessor_write_cases() {
             assert_eq!(s, StatusCode::OK, "[{n}] the key was not consumed by the refusal: {body}");
             assert!(fx.ran(&path).await, "[{n}] the retry without the header runs the accessor");
         }
-}
+    }
     /// Anonymous is 401 (M3) and a read-only delegated grant is 403 `delegation-bound`, both ahead
     /// of the precondition 400, malformed or not; the accessor does not run.
     async fn pc576_auth_and_delegation_gates_answer_before_the_precondition_refusal() {
@@ -29020,7 +27302,13 @@ async fn pc576_accessor_write_cases() {
             }
             let g = crate::tests::grants_tests::create(&fx.st, &fx.alice, "bob", serde_json::json!({})).await;
             let id = g["id"].as_str().expect("grant id").to_string();
-            let x = crate::tests::grants_exchange_tests::xchg(&fx.st, &id, &fx.bob, crate::tests::grants_exchange_tests::ACCESS_TYPE).await;
+            let x = crate::tests::grants_exchange_tests::xchg(
+                &fx.st,
+                &id,
+                &fx.bob,
+                crate::tests::grants_exchange_tests::ACCESS_TYPE,
+            )
+            .await;
             assert_eq!(x.status, StatusCode::OK, "[{n}] exchange: {}", x.text);
             let dt = x.json["access_token"].as_str().expect("access_token").to_string();
             for hv in ["\"nope\"", "abc"] {
@@ -29030,7 +27318,7 @@ async fn pc576_accessor_write_cases() {
             }
             assert!(!fx.ran(&path).await, "[{n}] no refused request ran the accessor");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         pc576_accessor_write_with_a_precondition_is_refused_400_and_never_runs,
         pc576_accessor_write_refusal_is_unchanged_under_atomic_invocation,
@@ -29070,16 +27358,22 @@ async fn pc576_plain_data_plane_cases() {
                     fx.deploy(&fx.p("off/{id}:update"), "action", PC_RAN).await;
                 }
                 let tag = fx.etag(&path).await;
-                let (s, _, body) = fx.hreq("PUT", &path, Some(&fx.alice), &[("If-Match", "\"stale\"")], br#"{"a":"1"}"#).await;
+                let (s, _, body) =
+                    fx.hreq("PUT", &path, Some(&fx.alice), &[("If-Match", "\"stale\"")], br#"{"a":"1"}"#).await;
                 assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n} dispatch={dispatch}] stale tag: {body}");
-                let (s, _, body) = fx.hreq("PUT", &path, Some(&fx.alice), &[("If-None-Match", "*")], br#"{"a":"1"}"#).await;
-                assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n} dispatch={dispatch}] If-None-Match * on an existing object: {body}");
+                let (s, _, body) =
+                    fx.hreq("PUT", &path, Some(&fx.alice), &[("If-None-Match", "*")], br#"{"a":"1"}"#).await;
+                assert_eq!(
+                    s,
+                    StatusCode::PRECONDITION_FAILED,
+                    "[{n} dispatch={dispatch}] If-None-Match * on an existing object: {body}"
+                );
                 let (s, _, body) = fx.hreq("PUT", &path, Some(&fx.alice), &[("If-Match", &tag)], br#"{"a":"1"}"#).await;
                 assert_eq!(s, StatusCode::NO_CONTENT, "[{n} dispatch={dispatch}] current tag: {body}");
                 assert!(!fx.ran(&path).await, "[{n} dispatch={dispatch}] no accessor serves the plain path");
             }
         }
-}
+    }
     async fn pc576_accessor_read_failed_if_match_is_412() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29089,7 +27383,7 @@ async fn pc576_plain_data_plane_cases() {
                 assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] {acc} + stale If-Match: {body}");
             }
         }
-}
+    }
     async fn pc576_accessor_read_current_if_match_and_exact_if_none_match_keep_their_answers() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29101,7 +27395,7 @@ async fn pc576_plain_data_plane_cases() {
                 assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] {acc} + matching If-None-Match: {body}");
             }
         }
-}
+    }
     async fn pc576_accessor_read_weak_and_listed_if_none_match_are_304() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29115,7 +27409,7 @@ async fn pc576_plain_data_plane_cases() {
                 }
             }
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         pc576_plain_data_plane_preconditions_are_unchanged,
         pc576_accessor_read_failed_if_match_is_412,
@@ -29127,10 +27421,7 @@ async fn pc576_plain_data_plane_cases() {
 /// Status + headers only: an SSE response never ends, so its body must not be awaited.
 async fn pc_head(fx: &Pc, path: &str, tok: &str, hdrs: &[(&str, &str)]) -> (StatusCode, HeaderMap) {
     let h: Vec<(&str, &[u8])> = hdrs.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
-    let resp = router(&fx.st)
-        .oneshot(raw_req("GET", &format!("/v1/{path}"), Some(tok), "", b"", &h))
-        .await
-        .unwrap();
+    let resp = router(&fx.st).oneshot(raw_req("GET", &format!("/v1/{path}"), Some(tok), "", b"", &h)).await.unwrap();
     (resp.status(), resp.headers().clone())
 }
 
@@ -29148,7 +27439,7 @@ async fn pc576_accessor_read_malformed_cases() {
                 }
             }
         }
-}
+    }
     /// `?meta=policy`: after its manage gate a tag-list `If-Match` that holds no current tag is
     /// 412 and a malformed value 400; a stranger is answered as without the header (no oracle).
     async fn pc576_meta_policy_evaluates_preconditions_after_its_manage_gate() {
@@ -29179,7 +27470,7 @@ async fn pc576_accessor_read_malformed_cases() {
                 assert_eq!(s, s0, "[{n}] stranger + If-Match {hv} answers as without the header: {body} vs {b0}");
             }
         }
-}
+    }
     /// An SSE subscribe with any precondition is 400, after its read gate: a caller who may not
     /// read the object is answered as without the header.
     async fn pc576_sse_subscribe_with_a_precondition_is_400_after_the_read_gate() {
@@ -29212,7 +27503,7 @@ async fn pc576_accessor_read_malformed_cases() {
                 assert_eq!(s, s0, "[{n}] non-reader SSE + {hname}: {hv} answers as without it");
             }
         }
-}
+    }
     /// An ACTION carrying `If-Match` / `If-None-Match` is 400 invalid-input and the verb never runs.
     async fn pc659_verb_route_action_with_a_precondition_is_refused_400_and_never_runs() {
         for b in crate::tests::grants_tests::backends() {
@@ -29242,7 +27533,7 @@ async fn pc576_accessor_read_malformed_cases() {
                 assert!(!fx.ran(&obj).await, "[{n}] {what}: the verb must never have run");
             }
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         pc576_accessor_read_malformed_precondition_is_400,
         pc576_meta_policy_evaluates_preconditions_after_its_manage_gate,
@@ -29264,7 +27555,13 @@ async fn pc659_async_action_cases() {
             fx.deploy(&fx.p("vs/{id}:act"), "action", PC_RAN).await;
             let (_, _, ops0) = send(&fx.st, raw_req("GET", "/operations", Some(&fx.alice), "", b"", &[])).await;
             let (s, h, body) = fx
-                .hreq("POST", &format!("{obj}:act"), Some(&fx.alice), &[("Prefer", "respond-async"), ("If-Match", "\"nope\"")], b"x")
+                .hreq(
+                    "POST",
+                    &format!("{obj}:act"),
+                    Some(&fx.alice),
+                    &[("Prefer", "respond-async"), ("If-Match", "\"nope\"")],
+                    b"x",
+                )
                 .await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
             assert!(body.contains("invalid-input"), "[{n}] {body}");
@@ -29273,7 +27570,7 @@ async fn pc659_async_action_cases() {
             let (_, _, ops1) = send(&fx.st, raw_req("GET", "/operations", Some(&fx.alice), "", b"", &[])).await;
             assert_eq!(ops0, ops1, "[{n}] no operation was created");
         }
-}
+    }
     /// The action refusal applies only to a deployed action: an undeployed verb stays 404 and a POST
     /// to a function stays 405 with its `Allow` header, whatever the precondition headers say.
     async fn pc659_route_answers_keep_their_status_when_a_precondition_is_present() {
@@ -29283,16 +27580,18 @@ async fn pc659_async_action_cases() {
             let obj = fx.p("vr/1");
             fx.seed(&obj).await;
             fx.deploy(&fx.p("vr/{id}:fn"), "function", PC_STABLE).await;
-            let (s, _, body) = fx.hreq("POST", &format!("{obj}:nothere"), Some(&fx.alice), &[("If-Match", "\"x\"")], b"x").await;
+            let (s, _, body) =
+                fx.hreq("POST", &format!("{obj}:nothere"), Some(&fx.alice), &[("If-Match", "\"x\"")], b"x").await;
             assert_eq!(s, StatusCode::NOT_FOUND, "[{n}] undeployed verb: {body}");
             let (s0, h0, _) = fx.hreq("POST", &format!("{obj}:fn"), Some(&fx.alice), &[], b"x").await;
             assert_eq!(s0, StatusCode::METHOD_NOT_ALLOWED, "[{n}] control: POST to a function");
-            let (s, h, body) = fx.hreq("POST", &format!("{obj}:fn"), Some(&fx.alice), &[("If-None-Match", "*")], b"x").await;
+            let (s, h, body) =
+                fx.hreq("POST", &format!("{obj}:fn"), Some(&fx.alice), &[("If-None-Match", "*")], b"x").await;
             assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "[{n}] POST to a function + precondition: {body}");
             assert_eq!(h.get(header::ALLOW), h0.get(header::ALLOW), "[{n}] Allow header kept");
             assert!(h.get(header::ALLOW).is_some(), "[{n}] Allow present");
         }
-}
+    }
     /// The refusal names the route as `/v1/<route>`.
     async fn pc659_action_refusal_names_the_v1_route() {
         for b in crate::tests::grants_tests::backends() {
@@ -29306,7 +27605,7 @@ async fn pc659_async_action_cases() {
             assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
             assert!(body.contains(&format!("/v1/{route}")), "[{n}] detail names /v1/<route>: {body}");
         }
-}
+    }
     /// A function's 304 is cache-marked like the data plane's blob 304; `If-Match` is checked first
     /// and strongly; `If-None-Match: *` matches any output.
     async fn pc659_verb_route_function_304_headers_precedence_and_strong_if_match() {
@@ -29315,20 +27614,28 @@ async fn pc659_async_action_cases() {
             let Some((fx, route, tag)) = pc_fn_fx(&b).await else { return };
             let (s, h, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-None-Match", &tag)], b"").await;
             assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] {body}");
-            assert_eq!(h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-cache"), "[{n}] 304 Cache-Control");
+            assert_eq!(
+                h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+                Some("private, no-cache"),
+                "[{n}] 304 Cache-Control"
+            );
             assert_eq!(h.get(header::VARY).and_then(|v| v.to_str().ok()), Some("Authorization"), "[{n}] 304 Vary");
             assert_eq!(h.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(tag.as_str()), "[{n}] 304 ETag");
             let (s, _, body) = fx
                 .hreq("GET", &route, Some(&fx.alice), &[("If-Match", "\"nope\""), ("If-None-Match", &tag)], b"")
                 .await;
-            assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] a failed If-Match wins over a matching If-None-Match: {body}");
+            assert_eq!(
+                s,
+                StatusCode::PRECONDITION_FAILED,
+                "[{n}] a failed If-Match wins over a matching If-None-Match: {body}"
+            );
             let weak = format!("W/{tag}");
             let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-Match", &weak)], b"").await;
             assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] a weak validator never satisfies If-Match: {body}");
             let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-None-Match", "*")], b"").await;
             assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] If-None-Match * on a function: {body}");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         pc659_async_action_with_a_precondition_is_refused_and_creates_no_operation,
         pc659_route_answers_keep_their_status_when_a_precondition_is_present,
@@ -29361,7 +27668,7 @@ async fn pc659_verb_route_function_cases() {
             let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-Match", &tag)], b"").await;
             assert_eq!(s, StatusCode::OK, "[{n}] {body}");
         }
-}
+    }
     async fn pc659_verb_route_function_failed_if_match_is_412() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29369,7 +27676,7 @@ async fn pc659_verb_route_function_cases() {
             let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-Match", "\"nope\"")], b"").await;
             assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] {body}");
         }
-}
+    }
     async fn pc659_verb_route_function_weak_and_listed_if_none_match_are_304() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29379,7 +27686,7 @@ async fn pc659_verb_route_function_cases() {
                 assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] If-None-Match {hv}: {body}");
             }
         }
-}
+    }
     async fn pc659_verb_route_function_malformed_precondition_is_400() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29390,7 +27697,7 @@ async fn pc659_verb_route_function_cases() {
                 assert!(body.contains("invalid-input"), "[{n}] {body}");
             }
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         pc659_verb_route_function_exact_if_none_match_and_current_if_match_keep_their_answers,
         pc659_verb_route_function_failed_if_match_is_412,
@@ -29402,12 +27709,7 @@ async fn pc659_verb_route_function_cases() {
 // ---- restact#660: a non-empty data-plane write with no Content-Type is refused ---------------
 
 /// PUT `body` at `uri` as alice, with `ct` as the Content-Type or none at all.
-async fn put_typed_as_alice(
-    st: &Arc<AppState>,
-    uri: &str,
-    ct: Option<&str>,
-    body: &[u8],
-) -> (StatusCode, String) {
+async fn put_typed_as_alice(st: &Arc<AppState>, uri: &str, ct: Option<&str>, body: &[u8]) -> (StatusCode, String) {
     let mut rb = Request::builder()
         .method("PUT")
         .uri(uri)
@@ -29438,15 +27740,17 @@ async fn unlabelled_json_put_cases() {
             );
             // An existing object keeps its old value.
             let (s, body) =
-                put_typed_as_alice(&st, &format!("/v1/nolabel660{t}/old"), Some("application/json"), br#"{"k":"old"}"#).await;
+                put_typed_as_alice(&st, &format!("/v1/nolabel660{t}/old"), Some("application/json"), br#"{"k":"old"}"#)
+                    .await;
             assert_eq!(s, StatusCode::CREATED, "[{n}] {body}");
             let (s, body) = put_typed_as_alice(&st, &format!("/v1/nolabel660{t}/old"), None, br#"{"k":"new"}"#).await;
             assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
-            let (s, got) = get_as(&st, &format!("/v1/nolabel660{t}/old"), &crate::tests::grants_tests::token("alice")).await;
+            let (s, got) =
+                get_as(&st, &format!("/v1/nolabel660{t}/old"), &crate::tests::grants_tests::token("alice")).await;
             assert_eq!(s, StatusCode::OK, "[{n}]");
             assert!(got.contains("old") && !got.contains("new"), "[{n}] unchanged: {got}");
         }
-}
+    }
     /// Green pin: every labelled JSON body still merges.
     async fn labelled_json_puts_still_merge() {
         for b in crate::tests::grants_tests::backends() {
@@ -29462,7 +27766,7 @@ async fn unlabelled_json_put_cases() {
                 assert!(got.contains("\"k\""), "[{n}] {ct} stored as properties: {got}");
             }
         }
-}
+    }
     /// Green pin: a non-JSON type still stores a binary value.
     async fn binary_put_with_a_type_still_stores_a_blob() {
         for b in crate::tests::grants_tests::backends() {
@@ -29470,7 +27774,8 @@ async fn unlabelled_json_put_cases() {
             let st = crate::tests::grants_tests::state_on(b.store.clone());
             let t = crate::tests::ancestry_guard_tests::tag();
             let (s, body) =
-                put_typed_as_alice(&st, &format!("/v1/blob660{t}/x"), Some("application/octet-stream"), &[1, 2, 3]).await;
+                put_typed_as_alice(&st, &format!("/v1/blob660{t}/x"), Some("application/octet-stream"), &[1, 2, 3])
+                    .await;
             assert_eq!(s, StatusCode::CREATED, "[{n}] {body}");
             let req = Request::builder()
                 .method("GET")
@@ -29487,7 +27792,7 @@ async fn unlabelled_json_put_cases() {
                 "[{n}]"
             );
         }
-}
+    }
     /// Pin: an empty body with no type is not the unlabelled-write refusal. It is a
     /// 400 `invalid-input` (an empty body is not a JSON object), and it must stay that, not 415.
     async fn empty_unlabelled_put_keeps_its_current_answer() {
@@ -29498,7 +27803,7 @@ async fn unlabelled_json_put_cases() {
             assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
             assert!(body.contains("invalid-input"), "[{n}] {body}");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         unlabelled_json_put_is_415_and_writes_nothing,
         labelled_json_puts_still_merge,
@@ -29510,12 +27815,7 @@ async fn unlabelled_json_put_cases() {
 // ---- restact#660 review round 1: repeated and blank Content-Type, and the check's ordering ---
 
 /// PUT `body` at `uri` as alice with each of `cts` as its own `Content-Type` field line.
-async fn put_cts_as_alice(
-    st: &Arc<AppState>,
-    uri: &str,
-    cts: &[&str],
-    body: &[u8],
-) -> (StatusCode, String) {
+async fn put_cts_as_alice(st: &Arc<AppState>, uri: &str, cts: &[&str], body: &[u8]) -> (StatusCode, String) {
     let mut rb = Request::builder()
         .method("PUT")
         .uri(uri)
@@ -29541,12 +27841,16 @@ async fn repeated_content_type_put_cases() {
                 assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {cts:?}: {body}");
                 assert!(body.contains("invalid-input"), "[{n}] problem type: {body}");
                 assert!(body.contains("more than one Content-Type"), "[{n}] the detail names the cause: {body}");
-                assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {cts:?}: nothing was written");
+                assert_eq!(
+                    get_as(&st, &uri, &tok).await.0,
+                    StatusCode::NOT_FOUND,
+                    "[{n}] {cts:?}: nothing was written"
+                );
             }
             let (s, body) = put_cts_as_alice(&st, "/v1/rep660/one", &["application/json"], br#"{"k":"v"}"#).await;
             assert_eq!(s, StatusCode::CREATED, "[{n}] one line still works: {body}");
         }
-}
+    }
     /// A blank media type counts as no type: a body is the 415, an empty body keeps its 400.
     async fn blank_content_type_put_counts_as_none() {
         for b in crate::tests::grants_tests::backends() {
@@ -29563,17 +27867,21 @@ async fn repeated_content_type_put_cases() {
                 assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {ct:?} empty body keeps its answer: {body}");
             }
         }
-}
+    }
     /// Ordering pin: under auth the M3 gate answers an anonymous unlabelled PUT first (401, not 415).
     async fn anonymous_unlabelled_put_is_401_before_415() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
             let st = crate::tests::grants_tests::state_on(b.store.clone());
-            let req = Request::builder().method("PUT").uri("/v1/order660/x").body(Body::from(br#"{"k":"v"}"#.to_vec())).unwrap();
+            let req = Request::builder()
+                .method("PUT")
+                .uri("/v1/order660/x")
+                .body(Body::from(br#"{"k":"v"}"#.to_vec()))
+                .unwrap();
             let (s, _, body) = send(&st, req).await;
             assert_eq!(s, StatusCode::UNAUTHORIZED, "[{n}] {}", String::from_utf8_lossy(&body));
         }
-}
+    }
     /// Ordering pin: a path a deployed `:update` accessor serves gets the body unparsed, so an
     /// unlabelled PUT reaches the accessor.
     async fn unlabelled_put_reaches_an_update_accessor() {
@@ -29612,7 +27920,7 @@ async fn repeated_content_type_put_cases() {
             .unwrap();
         let (s, _, body) = send(&st, req).await;
         assert!(s.is_success(), "the accessor ran on a repeated type: {s} {}", String::from_utf8_lossy(&body));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         repeated_content_type_put_is_415_and_writes_nothing,
         blank_content_type_put_counts_as_none,
@@ -29636,7 +27944,7 @@ async fn unlabelled_put_cases() {
         assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", String::from_utf8_lossy(&body));
         assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
         assert_eq!(get_as(&st, &format!("/v1/{R3_OTHER_SLOT}"), &alice).await.0, StatusCode::NOT_FOUND);
-}
+    }
     /// A comma-joined or slash-less type is refused like a missing one, on both backends, and
     /// nothing is written; a plain parameterised JSON type still merges.
     async fn malformed_content_type_put_is_415_and_writes_nothing() {
@@ -29644,7 +27952,15 @@ async fn unlabelled_put_cases() {
             let n = b.name;
             let st = crate::tests::grants_tests::state_on(b.store.clone());
             let tok = crate::tests::grants_tests::token("alice");
-            let cases = ["image/png, application/merge-patch+json", "x+json", "image/png, text/html", "text/ html", "/json", "image/png; a=1, text/html", "text/plain; q=\"a,b\""];
+            let cases = [
+                "image/png, application/merge-patch+json",
+                "x+json",
+                "image/png, text/html",
+                "text/ html",
+                "/json",
+                "image/png; a=1, text/html",
+                "text/plain; q=\"a,b\"",
+            ];
             for (i, ct) in cases.iter().enumerate() {
                 let uri = format!("/v1/mal660/o{i}");
                 let (s, body) = put_cts_as_alice(&st, &uri, &[ct], br#"{"k":"v"}"#).await;
@@ -29658,7 +27974,7 @@ async fn unlabelled_put_cases() {
                 put_cts_as_alice(&st, "/v1/mal660/ok", &["application/json; charset=utf-8"], br#"{"k":"v"}"#).await;
             assert_eq!(s, StatusCode::CREATED, "[{n}] control: {body}");
         }
-}
+    }
     /// A Content-Type with a non-ASCII parameter reads as absent at the 415 gate (`header_str` is
     /// `to_str().ok()`), so the PUT is refused there and nothing is stored. The write core's own
     /// refusal of such a type is pinned at the executor level.
@@ -29679,7 +27995,7 @@ async fn unlabelled_put_cases() {
             assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
             assert_eq!(get_as(&st, "/v1/nonascii/o", &tok).await.0, StatusCode::NOT_FOUND, "[{n}] nothing was written");
         }
-}
+    }
     /// ADR-0126 D3: a tab in the Content-Type is never read as JSON and the blob write answers 422.
     async fn tab_in_content_type_put_is_422_and_stores_nothing() {
         for b in crate::tests::grants_tests::backends() {
@@ -29694,7 +28010,7 @@ async fn unlabelled_put_cases() {
                 assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {ct:?}: nothing stored");
             }
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         unlabelled_put_on_a_mount_path_is_415_and_creates_nothing,
         malformed_content_type_put_is_415_and_writes_nothing,
@@ -29739,7 +28055,7 @@ async fn issue_815_cases() {
             let got: serde_json::Value = serde_json::from_str(&got).unwrap();
             assert_eq!(got["n"], want, "[{n}] stored typed");
         }
-}
+    }
     /// Regression pin (flipped by #816): the embedding seam stores a non-string value typed, and the
     /// number rule still refuses one outside the range.
     async fn issue_815_route_executor_object_put_stores_typed_and_refuses_out_of_range() {
@@ -29747,17 +28063,22 @@ async fn issue_815_cases() {
         let re = crate::RouteExecutor::new(&st, crate::auth::Principal::anonymous());
         let anon = crate::auth::Principal::anonymous();
         for v in [serde_json::json!(5), serde_json::json!(true), serde_json::json!([1])] {
-            let r = re.object_put("t815/route", &anon, std::collections::BTreeMap::from([("n".to_string(), v.clone())]));
+            let r =
+                re.object_put("t815/route", &anon, std::collections::BTreeMap::from([("n".to_string(), v.clone())]));
             assert!(r.is_ok(), "[{v}] {r:?}");
             assert_eq!(re.object_get("t815/route", &anon).unwrap()["n"], v, "[{v}] reads back typed");
         }
-        let r = re.object_put("t815/route2", &anon, std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(9007199254740992i64))]));
+        let r = re.object_put(
+            "t815/route2",
+            &anon,
+            std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(9007199254740992i64))]),
+        );
         match r {
             Err(e) => assert_eq!(e.code, "invalid-input"),
             other => panic!("expected invalid-input, got {other:?}"),
         }
         assert!(re.object_get("t815/route2", &anon).is_none(), "nothing stored");
-}
+    }
     /// D6: a stored non-string `$` member (seeded through the store; the data plane cannot write
     /// one) is unparseable: the readers deny and report no owner. They never coerce it to a string.
     async fn issue_815_non_string_dollar_members_fail_closed() {
@@ -29809,8 +28130,11 @@ async fn issue_815_cases() {
         let anon = Request::builder().method("GET").uri("/v1/t815/anon").body(Body::empty()).unwrap();
         let (s, _, b) = send(&st, anon).await;
         let b = String::from_utf8_lossy(&b).to_string();
-        assert!(s != StatusCode::OK && !b.contains("SECRET815"), "anonymous read of a non-string $owner leaked: {s} {b}");
-}
+        assert!(
+            s != StatusCode::OK && !b.contains("SECRET815"),
+            "anonymous read of a non-string $owner leaked: {s} {b}"
+        );
+    }
     /// D6 under policy inheritance (ADR-0062): a marked anchor whose stored `$owner` is a non-string
     /// (seeded through the store) governs its children as "no owner matches", never as `anonymous`.
     /// The anchor's owner-only read denies a stranger, and the creation gate (ADR-0085 `write:["owner"]`)
@@ -29827,19 +28151,28 @@ async fn issue_815_cases() {
                 "t815i/anc",
                 &std::collections::BTreeMap::from([
                     ("$owner".to_string(), serde_json::json!(5)),
-                    ("$policy".to_string(), serde_json::json!(r#"{"inherit":true,"read":["owner"],"write":["owner"]}"#)),
+                    (
+                        "$policy".to_string(),
+                        serde_json::json!(r#"{"inherit":true,"read":["owner"],"write":["owner"]}"#),
+                    ),
                 ]),
             )
             .unwrap();
         store
-            .put_attrs("t815i/anc/child", &std::collections::BTreeMap::from([("secret".to_string(), serde_json::json!("SECRET815"))]))
+            .put_attrs(
+                "t815i/anc/child",
+                &std::collections::BTreeMap::from([("secret".to_string(), serde_json::json!("SECRET815"))]),
+            )
             .unwrap();
 
         // (a) an anonymous read of a child with no `$policy` of its own is governed by the anchor and denied.
         let anon_get = Request::builder().method("GET").uri("/v1/t815i/anc/child").body(Body::empty()).unwrap();
         let (s, _, b) = send(&st, anon_get).await;
         let b = String::from_utf8_lossy(&b).to_string();
-        assert!(s != StatusCode::OK && !b.contains("SECRET815"), "anonymous read under a non-string-owner anchor leaked: {s} {b}");
+        assert!(
+            s != StatusCode::OK && !b.contains("SECRET815"),
+            "anonymous read under a non-string-owner anchor leaked: {s} {b}"
+        );
 
         // (b) the creation gate itself (the verb-side `obj.set` path reaches it with no effective-policy
         // check in front, `creation_gate_at_call`): an anonymous creating write under the anchor is refused.
@@ -29852,7 +28185,7 @@ async fn issue_815_cases() {
         let cur = store.get_attrs("t815i/anc").unwrap();
         let r = exec.ctx().authorize_policy_write("t815i/anc", &cur, &anon);
         assert!(r.is_err(), "self $policy rewrite on a non-string-owner anchor must be refused, got {r:?}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         issue_815_data_plane_stores_non_string_members_typed,
         issue_815_route_executor_object_put_stores_typed_and_refuses_out_of_range,
@@ -29885,8 +28218,12 @@ async fn pn_policy_null_cases() {
         assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), versions, "the backend was not reached");
         // Authority first: an editor who may not even read the slot gets the answer an absent slot gets.
         let absent = r4_absent_slot_status(&st, &bob, br#"{"$policy":null}"#).await;
-        assert_eq!(put_json_as(&st, &uri, &bob, br#"{"$policy":null}"#).await, absent, "a non-reader gets the free-slot answer");
-}
+        assert_eq!(
+            put_json_as(&st, &uri, &bob, br#"{"$policy":null}"#).await,
+            absent,
+            "a non-reader gets the free-slot answer"
+        );
+    }
     /// An all-null PUT at a free mount path is `PUT {}` there: a birth-stamped, owner-only, valueless slot.
     async fn pn_all_null_put_at_a_free_secrets_path_creates_a_birth_stamped_slot() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
@@ -29895,12 +28232,20 @@ async fn pn_policy_null_cases() {
             let path = format!("ws/w1/secrets/pn-free-{i}");
             let (s, b) = put_json_body(&st, &format!("/v1/{path}"), &alice, body).await;
             assert_eq!(s, StatusCode::CREATED, "{b}");
-            assert_eq!(get_as(&st, &format!("/v1/{path}"), &alice).await.0, StatusCode::OK, "the owner reads the empty slot");
-            assert_eq!(get_as(&st, &format!("/v1/{path}"), &bob).await.0, StatusCode::NOT_FOUND, "born owner-only, not inheriting the anchor's editor grant");
+            assert_eq!(
+                get_as(&st, &format!("/v1/{path}"), &alice).await.0,
+                StatusCode::OK,
+                "the owner reads the empty slot"
+            );
+            assert_eq!(
+                get_as(&st, &format!("/v1/{path}"), &bob).await.0,
+                StatusCode::NOT_FOUND,
+                "born owner-only, not inheriting the anchor's editor grant"
+            );
             assert!(backend.versions.lock().unwrap().get(&path).is_none(), "no value was written to the backend");
         }
         let _ = uri;
-}
+    }
     /// An ownerless legacy slot (attributes, no `$owner`) sent `$policy: null` is answered as `PUT {}`
     /// there: the owner-only birth policy lands, and the slot is hidden from an editor.
     async fn pn_policy_null_on_an_ownerless_legacy_slot_gets_the_owner_only_birth_policy() {
@@ -29915,13 +28260,22 @@ async fn pn_policy_null_cases() {
             let s = put_json_as(&st, &uri, &alice, body).await;
             let after = store.get_attrs(MOUNT_PATH).unwrap();
             let bob_read = get_as(&st, &uri, &bob).await.0;
-            assert!(backend.versions.lock().unwrap().get(MOUNT_PATH).is_none(), "[{i}] no value was written to the backend");
+            assert!(
+                backend.versions.lock().unwrap().get(MOUNT_PATH).is_none(),
+                "[{i}] no value was written to the backend"
+            );
             results.push((s, after.contains_key("$policy"), after.get("$owner").cloned(), bob_read));
         }
-        assert_eq!(results[0], results[1], "`$policy: null` is answered as `PUT {{}}` on an ownerless slot: {results:?}");
-        assert!(results[1].1 || results[1].0 != StatusCode::NO_CONTENT, "a success must leave the birth policy in place: {results:?}");
+        assert_eq!(
+            results[0], results[1],
+            "`$policy: null` is answered as `PUT {{}}` on an ownerless slot: {results:?}"
+        );
+        assert!(
+            results[1].1 || results[1].0 != StatusCode::NO_CONTENT,
+            "a success must leave the birth policy in place: {results:?}"
+        );
         assert_ne!(results[1].3, StatusCode::OK, "an editor cannot read the slot afterwards: {results:?}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         pn_policy_null_on_an_existing_secrets_slot_is_422_and_the_slot_stays_owner_only,
         pn_all_null_put_at_a_free_secrets_path_creates_a_birth_stamped_slot,
@@ -29935,18 +28289,14 @@ async fn pn_null_beside_value_cases() {
     async fn pn_null_beside_value_on_a_secrets_slot_is_400_and_nothing_is_stored() {
         let (st, backend, alice, _bob) = secrets_editor_state().await;
         let uri = format!("/v1/{MOUNT_PATH}");
-        for body in [
-            &br#"{"value":null}"#[..],
-            &br#"{"value":"sk_x","notes":null}"#[..],
-            &br#"{"version":null}"#[..],
-        ] {
+        for body in [&br#"{"value":null}"#[..], &br#"{"value":"sk_x","notes":null}"#[..], &br#"{"version":null}"#[..]] {
             let (s, b) = put_json_body(&st, &uri, &alice, body).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{}: {b}", String::from_utf8_lossy(body));
             assert!(b.contains("invalid-input"), "{b}");
         }
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "nothing was created");
         assert!(backend.versions.lock().unwrap().get(MOUNT_PATH).is_none(), "the backend was never reached");
-}
+    }
     /// An existing connector keeps its born-governed policy: removal is the born-governed refusal.
     async fn pn_policy_null_under_the_connector_prefix_is_the_born_governed_refusal() {
         let st = egress_state(true);
@@ -29965,8 +28315,12 @@ async fn pn_null_beside_value_cases() {
         let (s, b) = put_json_body(&st, "/v1/ws/1/connectors/free-null", &alice, br#"{"$policy":null}"#).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
         assert!(b.contains("connector-birth-ungoverned"), "{b}");
-        assert_eq!(get_as(&st, "/v1/ws/1/connectors/free-null", &alice).await.0, StatusCode::NOT_FOUND, "nothing created");
-}
+        assert_eq!(
+            get_as(&st, "/v1/ws/1/connectors/free-null", &alice).await.0,
+            StatusCode::NOT_FOUND,
+            "nothing created"
+        );
+    }
     crate::tests::test_support::run_async_cases!(
         pn_null_beside_value_on_a_secrets_slot_is_400_and_nothing_is_stored,
         pn_policy_null_under_the_connector_prefix_is_the_born_governed_refusal,
@@ -30014,12 +28368,20 @@ fn verb_remove_refuses_the_mount_reserved_names() {
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         for name in ["value", "version"] {
             assert_eq!(v[format!("remove-at {name}")], "forbidden", "{target}: remove-at {name}: {v}");
-            assert_eq!(v[format!("remove-at {name}")], v[format!("set-at {name}")], "{target}: parity with set-at {name}: {v}");
+            assert_eq!(
+                v[format!("remove-at {name}")],
+                v[format!("set-at {name}")],
+                "{target}: parity with set-at {name}: {v}"
+            );
         }
         if target.contains("secrets") {
             for name in ["value", "version"] {
                 assert_eq!(v[format!("remove {name}")], "forbidden", "{target}: bound remove {name}: {v}");
-                assert_eq!(v[format!("remove {name}")], v[format!("set {name}")], "{target}: parity with set {name}: {v}");
+                assert_eq!(
+                    v[format!("remove {name}")],
+                    v[format!("set {name}")],
+                    "{target}: parity with set {name}: {v}"
+                );
             }
         }
     }
@@ -30067,7 +28429,11 @@ fn mount_pins(hook_owner: &str) -> MountPins {
     ] {
         let runs = accessor_runs.clone();
         let tag = route.to_string();
-        let kind = if route.ends_with(":get") { crate::wasm_exec::VerbKind::Function } else { crate::wasm_exec::VerbKind::Action };
+        let kind = if route.ends_with(":get") {
+            crate::wasm_exec::VerbKind::Function
+        } else {
+            crate::wasm_exec::VerbKind::Action
+        };
         let handler: crate::wasm_exec::NativeHandler = Arc::new(move |ctx: &mut crate::wasm_exec::NativeCtx| {
             runs.lock().unwrap().push(format!("{tag} {}", String::from_utf8_lossy(ctx.input())));
             Ok(Vec::new())
@@ -30105,8 +28471,10 @@ impl MountPins {
         let markers = [SENTINEL, ROTATED];
         let clean = |s: &str| markers.iter().all(|m| !s.contains(m));
         let keys = |raw: &str, what: &str| -> Vec<String> {
-            let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_else(|e| panic!("{what} is not JSON ({e}): {raw}"));
-            let mut k: Vec<String> = v.as_object().unwrap_or_else(|| panic!("{what} is not an object: {raw}")).keys().cloned().collect();
+            let v: serde_json::Value =
+                serde_json::from_str(raw).unwrap_or_else(|e| panic!("{what} is not JSON ({e}): {raw}"));
+            let mut k: Vec<String> =
+                v.as_object().unwrap_or_else(|| panic!("{what} is not an object: {raw}")).keys().cloned().collect();
             k.sort();
             k
         };
@@ -30129,7 +28497,12 @@ impl MountPins {
         assert_eq!(names, want_events, "the writes published these events: {retained:?}");
         for e in &retained {
             assert!(clean(&e.data), "an event carried the value: {}", e.data);
-            assert_eq!(keys(&e.data, "event data"), ["$publisher", "event", "object", "subject"], "event fields: {}", e.data);
+            assert_eq!(
+                keys(&e.data, "event data"),
+                ["$publisher", "event", "object", "subject"],
+                "event fields: {}",
+                e.data
+            );
             assert_eq!(fields(&e.data), (e.name.clone(), MOUNT_PATH.to_owned()), "event data: {}", e.data);
         }
         let want_last = want_events.last().copied().unwrap_or("onCreate");
@@ -30202,7 +28575,7 @@ async fn secret_mount_slot_write_never_reaches_cases() {
             }
         }
         assert!(fails.is_empty(), "{} failing case(s):\n{}", fails.len(), fails.join("\n"));
-}
+    }
     /// With `:set`/`:create` accessors deployed on and above the slot, OPTIONS on the slot omits PATCH
     /// and POST, and a PATCH's 405 `Allow` omits PATCH.
     async fn secret_mount_options_and_allow_ignore_accessors() {
@@ -30244,13 +28617,16 @@ async fn secret_mount_slot_write_never_reaches_cases() {
         let (_, h, _) = send(&st, req).await;
         let allow = h.get(header::ALLOW).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         assert!(allow.contains("PATCH") && allow.contains("POST"), "control Allow: {allow}");
-}
+    }
     /// A GET on a slot is served by the data plane even when an ancestor `:get` accessor is deployed.
     async fn secret_mount_get_ignores_an_ancestor_get_accessor() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let (st, _backend) = secrets_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::CREATED);
+        assert_eq!(
+            put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"sk_live_x"}"#).await,
+            StatusCode::CREATED
+        );
         for route in ["ws/{ws}:get", "ws/{ws}/secrets/{name}:get"] {
             let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=function&wall_ms=30000"), &alice, &demo).await;
             assert!(ds == StatusCode::CREATED || ds.is_client_error(), "{route}: {ds} {dbody}");
@@ -30258,7 +28634,7 @@ async fn secret_mount_slot_write_never_reaches_cases() {
         let (s, out) = get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await;
         assert_eq!(s, StatusCode::OK, "{out}");
         assert!(out.contains("\"version\":\"1\"") && !out.contains("restact_verb"), "the data plane answered: {out}");
-}
+    }
     /// ADR-0087 D4: no verb receives a mount slot's value. A create and a rotation under accessors on and
     /// above the slot and an ancestor hook: no accessor runs, and no hook, event or stored object sees it.
     async fn secret_mount_value_never_reaches_an_accessor_a_hook_or_an_event() {
@@ -30277,7 +28653,9 @@ async fn secret_mount_slot_write_never_reaches_cases() {
         p.accessor_runs.lock().unwrap().clear();
         p.hook_seen.lock().unwrap().clear();
 
-        for (marker, want_status, want_hook) in [(SENTINEL, StatusCode::CREATED, "onCreate"), (ROTATED, StatusCode::NO_CONTENT, "onChange")] {
+        for (marker, want_status, want_hook) in
+            [(SENTINEL, StatusCode::CREATED, "onCreate"), (ROTATED, StatusCode::NO_CONTENT, "onChange")]
+        {
             let body = serde_json::json!({ "value": marker }).to_string();
             assert_eq!(put_json_as(&p.st, &uri, &alice, body.as_bytes()).await, want_status);
             assert!(
@@ -30309,9 +28687,14 @@ async fn secret_mount_slot_write_never_reaches_cases() {
 
         let accessors = p.accessor_runs.lock().unwrap().clone();
         assert!(accessors.is_empty(), "no accessor ran for the slot: {accessors:?}");
-        assert_eq!(p.hook_seen.lock().unwrap().len(), 2, "one hook firing per write: {:?}", p.hook_seen.lock().unwrap());
+        assert_eq!(
+            p.hook_seen.lock().unwrap().len(),
+            2,
+            "one hook firing per write: {:?}",
+            p.hook_seen.lock().unwrap()
+        );
         p.assert_value_absent(&alice, &["onCreate", "onChange"]).await;
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secret_mount_slot_write_never_reaches_an_uploaded_accessor,
         secret_mount_options_and_allow_ignore_accessors,
@@ -30331,21 +28714,39 @@ async fn secret_mount_value_cases() {
 
         let first = serde_json::json!({ "value": SENTINEL }).to_string();
         assert_eq!(put_json_as(&p.st, &uri, &alice, first.as_bytes()).await, StatusCode::CREATED);
-        assert!(p.hook_seen.lock().unwrap().is_empty(), "bob cannot read the slot yet, so his hook does not fire: {:?}", p.hook_seen.lock().unwrap());
+        assert!(
+            p.hook_seen.lock().unwrap().is_empty(),
+            "bob cannot read the slot yet, so his hook does not fire: {:?}",
+            p.hook_seen.lock().unwrap()
+        );
 
         let grant = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
         let (s, b) = put_json_body(&p.st, &uri, &alice, grant).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "the grant: {b}");
-        assert_eq!(p.hook_seen.lock().unwrap().len(), 1, "the grant is a write bob can now read: {:?}", p.hook_seen.lock().unwrap());
+        assert_eq!(
+            p.hook_seen.lock().unwrap().len(),
+            1,
+            "the grant is a write bob can now read: {:?}",
+            p.hook_seen.lock().unwrap()
+        );
 
         let rotate = serde_json::json!({ "value": ROTATED }).to_string();
         assert_eq!(put_json_as(&p.st, &uri, &alice, rotate.as_bytes()).await, StatusCode::NO_CONTENT);
-        assert_eq!(p.hook_seen.lock().unwrap().len(), 2, "the rotation fired bob's hook: {:?}", p.hook_seen.lock().unwrap());
-        assert!(p.hook_inputs().iter().all(|i| i.contains("onChange") && i.contains(MOUNT_PATH)), "{:?}", p.hook_inputs());
+        assert_eq!(
+            p.hook_seen.lock().unwrap().len(),
+            2,
+            "the rotation fired bob's hook: {:?}",
+            p.hook_seen.lock().unwrap()
+        );
+        assert!(
+            p.hook_inputs().iter().all(|i| i.contains("onChange") && i.contains(MOUNT_PATH)),
+            "{:?}",
+            p.hook_inputs()
+        );
         assert_eq!(p.backend.versions.lock().unwrap().get(MOUNT_PATH).map(|&(v, _)| v), Some(2));
         assert!(p.accessor_runs.lock().unwrap().is_empty(), "no accessor ran: {:?}", p.accessor_runs.lock().unwrap());
         p.assert_value_absent(&alice, &["onCreate", "onChange", "onChange"]).await;
-}
+    }
     /// A pre-mount `value` member at a mount path never comes back through the verb-tier reads: bound
     /// `get`, `get-at`, `query` rows and `orderBy:"value"`, and `shape` (which lists readable names).
     async fn legacy_stored_value_member_is_never_returned_to_a_verb() {
@@ -30394,7 +28795,7 @@ async fn secret_mount_value_cases() {
         assert!(v.get("getAt").is_some_and(serde_json::Value::is_null), "get-at: {out}");
         assert!(!out.contains("\"value\""), "a read surface names the value member: {out}");
         assert_eq!(v.get("ctl").and_then(|x| x.as_str()), Some("1"), "control: version still readable: {out}");
-}
+    }
     /// A plaintext `value` member stored before the mount existed is never returned by a read path,
     /// and the next mediated write drops it from storage.
     async fn legacy_stored_value_member_on_a_mount_path_is_never_returned_and_is_dropped_on_put() {
@@ -30416,7 +28817,7 @@ async fn secret_mount_value_cases() {
         assert!(!out.contains("LEGACY-PLAINTEXT"), "data-plane GET leaked a stored value member: {out}");
         assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"second"}"#).await, StatusCode::NO_CONTENT);
         assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("value"), "the put dropped the stored member");
-}
+    }
     /// A mediated DELETE of a slot still runs when a `:delete` accessor is deployed at the slot pattern
     /// or at an ancestor: the backend purge happens and the accessor does not run.
     async fn secret_mount_delete_is_mediated_despite_a_delete_accessor() {
@@ -30446,7 +28847,7 @@ async fn secret_mount_value_cases() {
             }
         }
         assert!(fails.is_empty(), "{} failing case(s):\n{}", fails.len(), fails.join("\n"));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         secret_mount_value_never_reaches_a_granted_readers_hook,
         legacy_stored_value_member_is_never_returned_to_a_verb,
@@ -30512,8 +28913,11 @@ async fn ancestor_accessor_still_serves_cases() {
         let (s, _h, resp) = send(&st, req).await;
         let out = String::from_utf8_lossy(&resp);
         // The demo component answers any command with `unknown-command` naming the verb: only the accessor does that.
-        assert!(out.contains("ACCESSOR-RAN-MARKER") && out.contains("\"restact_verb\":\":update\""), "the accessor served the non-mount object: {s} {out}");
-}
+        assert!(
+            out.contains("ACCESSOR-RAN-MARKER") && out.contains("\"restact_verb\":\":update\""),
+            "the accessor served the non-mount object: {s} {out}"
+        );
+    }
     /// A pre-mount `value` at a mount path is not inherited by a descendant that declares `value`
     /// `inherit`, and `orderBy:"value"` never ranks the slot by it.
     async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
@@ -30529,7 +28933,10 @@ async fn ancestor_accessor_still_serves_cases() {
         Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
         crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"first"}"#).await, StatusCode::CREATED);
+        assert_eq!(
+            put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"first"}"#).await,
+            StatusCode::CREATED
+        );
         let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
         attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
         store.put_attrs(MOUNT_PATH, &attrs).unwrap();
@@ -30556,7 +28963,10 @@ async fn ancestor_accessor_still_serves_cases() {
         assert_eq!(put_json_as(&st, &child, &alice, br#"{"n":"1"}"#).await, StatusCode::CREATED);
         let (s, out) = get_as(&st, &child, &alice).await;
         assert_eq!(s, StatusCode::OK, "{out}");
-        assert!(out.contains("\"n\":\"1\"") && !out.contains("LEGACY-PLAINTEXT"), "the child inherited the slot's value: {out}");
+        assert!(
+            out.contains("\"n\":\"1\"") && !out.contains("LEGACY-PLAINTEXT"),
+            "the child inherited the slot's value: {out}"
+        );
         let (s, out) = post_as(&st, &format!("{child}:rd"), &alice, b"{}").await;
         assert_eq!(s, StatusCode::OK, "{out}");
         assert!(out.starts_with("rd=") && !out.contains("LEGACY-PLAINTEXT"), "bound get / get-at inherited it: {out}");
@@ -30580,8 +28990,12 @@ async fn ancestor_accessor_still_serves_cases() {
             at(MOUNT_PATH) < at("ws/w1/z") && at("ws/w1/z") < at("ws/w1/a"),
             "orderBy value ranked the slot by its stored value, or the rows by path: {out}"
         );
-        assert!(out.contains("\"path\":\"ws/w1/secrets/stripe-key\",\"properties\":{") && out.contains("\"orderValue\":\"\""), "{out}");
-}
+        assert!(
+            out.contains("\"path\":\"ws/w1/secrets/stripe-key\",\"properties\":{")
+                && out.contains("\"orderValue\":\"\""),
+            "{out}"
+        );
+    }
     /// A placed ordering over more rows than one call may examine answers `501` `unsupported-feature`
     /// through the verb tier, not a short page: the verb's `obj.query` cannot be swallowed by a `catch`.
     async fn placed_ordering_past_the_scan_bound_is_501_through_a_verb() {
@@ -30639,7 +29053,7 @@ async fn ancestor_accessor_still_serves_cases() {
         let (s, out) = post_as(&st, "/v1/big:q", &alice, b"{}").await;
         assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{out}");
         assert!(out.contains("unsupported-feature"), "{out}");
-}
+    }
     /// Data-plane `GET` of a mount path never serves the stored bytes, under any `Accept`, and its ETag
     /// can neither be learned nor used: a conditional `GET` with the content-hash ETag is not a `304`.
     async fn pre_mount_blob_on_a_mount_path_is_not_served_by_get() {
@@ -30674,7 +29088,7 @@ async fn ancestor_accessor_still_serves_cases() {
             .unwrap();
         let (s, _h, _b) = send(&st, req).await;
         assert_ne!(s, StatusCode::NOT_MODIFIED, "a blob ETag still validates on a mount path");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         ancestor_accessor_still_serves_a_non_mount_object,
         legacy_stored_value_member_is_neither_inherited_nor_ordered_on,
@@ -30720,12 +29134,15 @@ async fn pre_mount_blob_cases() {
         use crate::executors::{Executor, ObjectRepr};
         let (_st, _store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
         let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-        assert!(Executor::object_get_blob_checked(&*exec, MOUNT_PATH, &alice).unwrap().is_none(), "get-bytes served the blob");
+        assert!(
+            Executor::object_get_blob_checked(&*exec, MOUNT_PATH, &alice).unwrap().is_none(),
+            "get-bytes served the blob"
+        );
         assert!(
             !matches!(Executor::object_get_repr(&*exec, MOUNT_PATH, &alice), ObjectRepr::Binary { .. }),
             "the data plane's representation read is still binary"
         );
-}
+    }
     /// The next mediated write drops the stored `$blob` reference (and its siblings), and nothing
     /// binary is readable afterwards.
     async fn mediated_put_on_a_slot_drops_a_pre_mount_blob_reference() {
@@ -30743,7 +29160,7 @@ async fn pre_mount_blob_cases() {
         let (s, out) = get_as(&st, &uri, &alice).await;
         assert_eq!(s, StatusCode::OK, "{out}");
         assert!(!out.contains("$blob") && out.contains("\"version\""), "{out}");
-}
+    }
     /// Guard: a blob outside the mount is untouched by any of this.
     async fn blob_outside_the_mount_is_still_served() {
         use crate::executors::Executor;
@@ -30761,11 +29178,14 @@ async fn pre_mount_blob_cases() {
         assert_eq!(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
         assert_eq!(body, PRE_MOUNT_BLOB);
         let alice_p = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-        assert_eq!(Executor::object_get_blob_checked(&*exec, path, &alice_p).unwrap().map(|(_, b)| b), Some(PRE_MOUNT_BLOB.to_vec()));
-}
+        assert_eq!(
+            Executor::object_get_blob_checked(&*exec, path, &alice_p).unwrap().map(|(_, b)| b),
+            Some(PRE_MOUNT_BLOB.to_vec())
+        );
+    }
     async fn pre_mount_blob_slot_if_match_with_the_get_etag_succeeds() {
         assert_eq!(mount_slot_conditional_put(None, true).await, StatusCode::NO_CONTENT);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         pre_mount_blob_on_a_mount_path_is_not_readable_as_bytes_by_the_executor,
         mediated_put_on_a_slot_drops_a_pre_mount_blob_reference,
@@ -30778,33 +29198,40 @@ async fn pre_mount_blob_cases() {
 async fn pre_mount_blob_slot_cases() {
     async fn pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_match() {
         let sha = format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB));
-        assert_eq!(
-            mount_slot_conditional_put(Some(("if-match", sha)), false).await,
-            StatusCode::PRECONDITION_FAILED
-        );
-}
+        assert_eq!(mount_slot_conditional_put(Some(("if-match", sha)), false).await, StatusCode::PRECONDITION_FAILED);
+    }
     async fn pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_none_match() {
         let sha = format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB));
-        assert_eq!(
-            mount_slot_conditional_put(Some(("if-none-match", sha)), false).await,
-            StatusCode::NO_CONTENT
-        );
-}
+        assert_eq!(mount_slot_conditional_put(Some(("if-none-match", sha)), false).await, StatusCode::NO_CONTENT);
+    }
     /// The executor refuses to store a binary value on a mount path whoever calls it (the embedding
     /// seam included), with the data plane's answer.
     async fn executor_object_put_blob_is_refused_on_a_mount_path() {
         use crate::executors::Executor;
         let (_st, store, exec) = state_with_pre_mount_blob("ws/w1/pages/logo");
         let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-        let r = Executor::object_put_blob_origin(&*exec, "ws/w1/secrets/new", &alice, "image/png", b"x".to_vec(), None, crate::ancestry_guard::CreateOrigin::REQUEST);
-        assert!(
-            matches!(&r, Err(crate::wasm_exec::InvokeError::BadRequest(_))),
-            "{r:?}"
+        let r = Executor::object_put_blob_origin(
+            &*exec,
+            "ws/w1/secrets/new",
+            &alice,
+            "image/png",
+            b"x".to_vec(),
+            None,
+            crate::ancestry_guard::CreateOrigin::REQUEST,
         );
+        assert!(matches!(&r, Err(crate::wasm_exec::InvokeError::BadRequest(_))), "{r:?}");
         assert!(store.get_attrs("ws/w1/secrets/new").unwrap().is_empty());
-        let ok = Executor::object_put_blob_origin(&*exec, "ws/w1/pages/other", &alice, "image/png", b"x".to_vec(), None, crate::ancestry_guard::CreateOrigin::REQUEST);
+        let ok = Executor::object_put_blob_origin(
+            &*exec,
+            "ws/w1/pages/other",
+            &alice,
+            "image/png",
+            b"x".to_vec(),
+            None,
+            crate::ancestry_guard::CreateOrigin::REQUEST,
+        );
         assert!(ok.is_ok(), "{ok:?}");
-}
+    }
     /// ADR-0148 cell 14 (restactd#252): a secrets-mount slot keeps the JSON basis and keeps its
     /// conditional rules. Its `GET` tag is not the blob hash and not the
     /// bare sha256 of the readable map either; `If-Match` on the slot's mediated `PUT` and on `DELETE`
@@ -30813,7 +29240,16 @@ async fn pre_mount_blob_slot_cases() {
         let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let uri = format!("/v1/{MOUNT_PATH}");
-        let (s, h, body) = send(&st, Request::builder().method("GET").uri(&uri).header(header::AUTHORIZATION, format!("Bearer {alice}")).body(Body::empty()).unwrap()).await;
+        let (s, h, body) = send(
+            &st,
+            Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK);
         let tag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("a slot GET carries an ETag").to_string();
         assert_ne!(tag, format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB)), "not the blob hash");
@@ -30839,11 +29275,21 @@ async fn pre_mount_blob_slot_cases() {
             ("DELETE If-Match", with("DELETE", ("if-match", &tag), b"")),
         ] {
             let (s, _, b) = send(&st, req).await;
-            assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: a slot has no ETag to match: {}", String::from_utf8_lossy(&b));
+            assert_eq!(
+                s,
+                StatusCode::BAD_REQUEST,
+                "{what}: a slot has no ETag to match: {}",
+                String::from_utf8_lossy(&b)
+            );
         }
         let (s, _, b) = send(&st, with("PUT", ("if-none-match", "*"), br#"{"value":"rotated"}"#)).await;
-        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "If-None-Match: * on an existing slot: {}", String::from_utf8_lossy(&b));
-}
+        assert_eq!(
+            s,
+            StatusCode::PRECONDITION_FAILED,
+            "If-None-Match: * on an existing slot: {}",
+            String::from_utf8_lossy(&b)
+        );
+    }
     crate::tests::test_support::run_async_cases!(
         pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_match,
         pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_none_match,
@@ -30889,7 +29335,8 @@ async fn issue_816_cases() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
             let st = crate::tests::grants_tests::state_on(b.store.clone());
-            let r = t816_put(&st, "/v1/t816/rt", r#"{"n":5,"f":1.5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str"}"#).await;
+            let r =
+                t816_put(&st, "/v1/t816/rt", r#"{"n":5,"f":1.5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str"}"#).await;
             assert!(r.status.is_success(), "[{n}] typed PUT must be admitted: {} {}", r.status, r.text);
             let g = t816_get(&st, "/v1/t816/rt").await;
             assert_eq!(g.status, StatusCode::OK, "[{n}] {}", g.text);
@@ -30910,11 +29357,12 @@ async fn issue_816_cases() {
             assert!(g.json.get("n").is_none(), "[{n}] null removed n: {}", g.text);
             assert_eq!(g.json["b"], serde_json::json!(true), "[{n}] other typed members survive: {}", g.text);
         }
-}
+    }
     /// Cell 2 (D2): the number rule.
     async fn issue_816_number_rule() {
         let st = crate::tests::grants_tests::state_on(crate::tests::grants_tests::backends().remove(0).store);
-        let ok = t816_put(&st, "/v1/t816/num", r#"{"w":5.0,"z":-0,"edge":9007199254740991,"neg":-9007199254740991}"#).await;
+        let ok =
+            t816_put(&st, "/v1/t816/num", r#"{"w":5.0,"z":-0,"edge":9007199254740991,"neg":-9007199254740991}"#).await;
         assert!(ok.status.is_success(), "in-range numbers are admitted: {} {}", ok.status, ok.text);
         let g = t816_get(&st, "/v1/t816/num").await;
         assert_eq!(g.json["w"].to_string(), "5", "5.0 reads back as 5: {}", g.text);
@@ -30929,9 +29377,13 @@ async fn issue_816_cases() {
             let r = t816_put(&st, &format!("/v1/t816/bad-{name}"), body).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{name}] {}", r.text);
             assert!(r.text.contains("invalid-input"), "[{name}] {}", r.text);
-            assert_eq!(t816_get(&st, &format!("/v1/t816/bad-{name}")).await.status, StatusCode::NOT_FOUND, "[{name}] nothing stored");
+            assert_eq!(
+                t816_get(&st, &format!("/v1/t816/bad-{name}")).await.status,
+                StatusCode::NOT_FOUND,
+                "[{name}] nothing stored"
+            );
         }
-}
+    }
     /// Cell 3 (D6): `$` members. `$policy` as an object is stored as its JSON text; a non-string
     /// `$owner`, and any other non-string `$` member, is refused. Negative: nothing is stored.
     async fn issue_816_dollar_members() {
@@ -30955,9 +29407,13 @@ async fn issue_816_cases() {
         ] {
             let r = t816_put(&st, &format!("/v1/t816/d-{name}"), body).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{name}] {}", r.text);
-            assert_eq!(t816_get(&st, &format!("/v1/t816/d-{name}")).await.status, StatusCode::NOT_FOUND, "[{name}] nothing stored");
+            assert_eq!(
+                t816_get(&st, &format!("/v1/t816/d-{name}")).await.status,
+                StatusCode::NOT_FOUND,
+                "[{name}] nothing stored"
+            );
         }
-}
+    }
     /// Cell 4 (D2), rewritten for ADR-0148 (restactd#252): the tag is keyed and path-bound, so it cannot
     /// be recomputed from the readable map. What D2 still pins is that the tag is over the
     /// CANONICAL map: two writes at one path that normalize to the same canonical map keep one tag.
@@ -30982,7 +29438,7 @@ async fn issue_816_cases() {
             m.iter().filter(|(k, _)| !k.starts_with('$')).map(|(k, v)| (k.clone(), v.clone())).collect();
         let hand = r#"{"a":"x","n":5,"z":[true,{"k":1.5}]}"#;
         assert_eq!(String::from_utf8(crate::canonical_json::canonical_json_map(&sub)).unwrap(), hand);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         issue_816_typed_put_round_trips_json_types,
         issue_816_number_rule,
@@ -30998,11 +29454,9 @@ async fn issue_816_filter_matches_string_cases() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
             let st = crate::tests::grants_tests::state_on(b.store.clone());
-            for (p, body) in [
-                ("str5", r#"{"n":"5","b":"true"}"#),
-                ("num5", r#"{"n":5,"b":true}"#),
-                ("abc", r#"{"n":"abc","b":1}"#),
-            ] {
+            for (p, body) in
+                [("str5", r#"{"n":"5","b":"true"}"#), ("num5", r#"{"n":5,"b":true}"#), ("abc", r#"{"n":"abc","b":1}"#)]
+            {
                 let r = t816_put(&st, &format!("/v1/t816f/{p}"), body).await;
                 assert!(r.status.is_success(), "[{n}] seed {p}: {} {}", r.status, r.text);
             }
@@ -31018,9 +29472,13 @@ async fn issue_816_filter_matches_string_cases() {
             };
             assert_eq!(run("n=5").await, ["t816f/num5", "t816f/str5"], "[{n}] n=5 matches \"5\" and 5");
             assert_eq!(run("n=abc").await, ["t816f/abc"], "[{n}] n=abc matches only the string");
-            assert_eq!(run("b=true").await, ["t816f/num5", "t816f/str5"], "[{n}] b=true matches \"true\" and true, not 1");
+            assert_eq!(
+                run("b=true").await,
+                ["t816f/num5", "t816f/str5"],
+                "[{n}] b=true matches \"true\" and true, not 1"
+            );
         }
-}
+    }
     /// Cell 6 (D4): type-rank order, tie-break by path, descending reverses, keyset paging walks the
     /// same sequence. `GET /v1` orders by path only, so this drives `query_objects` (the primitive
     /// behind the native/verb `query`) over objects written through the data plane.
@@ -31048,7 +29506,10 @@ async fn issue_816_filter_matches_string_cases() {
                 for limit in [50usize, 2] {
                     let (mut got, mut tok) = (Vec::new(), None::<String>);
                     for _ in 0..20 {
-                        let (rows, next) = st.exec.query_objects("t816o/", Some("n"), descending, None, limit, tok.as_deref(), &al).unwrap();
+                        let (rows, next) = st
+                            .exec
+                            .query_objects("t816o/", Some("n"), descending, None, limit, tok.as_deref(), &al)
+                            .unwrap();
                         got.extend(rows.iter().map(|r| r.path.trim_start_matches("t816o/").to_string()));
                         match next {
                             Some(t) => tok = Some(t),
@@ -31059,7 +29520,7 @@ async fn issue_816_filter_matches_string_cases() {
                 }
             }
         }
-}
+    }
     /// Cell 7 (D5): the token is advertised.
     async fn issue_816_discovery_advertises_typed_values() {
         let st = fresh_state();
@@ -31068,7 +29529,7 @@ async fn issue_816_filter_matches_string_cases() {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let feats = v["service"]["features"].as_array().unwrap();
         assert!(feats.iter().any(|f| f == "typed-values"), "typed-values advertised: {feats:?}");
-}
+    }
     /// Cell 8 (D7 row 9): a non-string `default` is admitted and an inherit read returns it
     /// (through the verb tier's string boundary, its canonical text). Needs the JS runner.
     async fn issue_816_typed_default_is_admitted() {
@@ -31083,12 +29544,18 @@ async fn issue_816_filter_matches_string_cases() {
         )
         .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
-        let (s, b) = put_json_body(&st, "/v1/pt816/{id}:one/props", &alice, br#"{"dataProperties":[{"name":"c","inherit":true,"default":0}]}"#).await;
+        let (s, b) = put_json_body(
+            &st,
+            "/v1/pt816/{id}:one/props",
+            &alice,
+            br#"{"dataProperties":[{"name":"c","inherit":true,"default":0}]}"#,
+        )
+        .await;
         assert_eq!(s, StatusCode::NO_CONTENT, "a non-string default is admitted: {b}");
         let (s, b) = post_as(&st, "/v1/pt816/1:one", &alice, b"").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert!(b.contains("c=0"), "the inherit read yields the typed default: {b}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         issue_816_filter_matches_string_and_typed_values,
         issue_816_order_by_type_rank_and_paging,
@@ -31196,7 +29663,7 @@ async fn issue_816_non_string_cases() {
         let r = t816_put(&st, "/v1/t816/cap", &big).await;
         assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.text.chars().take(200).collect::<String>());
         assert_eq!(t816_get(&st, "/v1/t816/cap").await.status, StatusCode::NOT_FOUND, "nothing stored");
-}
+    }
     /// A verb with no schemas yields the bare operation, and adds no `components`.
     async fn openapi_schemaless_verb_operation_is_unchanged() {
         let st = fresh_state();
@@ -31217,7 +29684,7 @@ async fn issue_816_non_string_cases() {
                     "content": {"application/json": {"schema": permissive}}}}
             })
         );
-}
+    }
     /// An action at an entity route: the body schema is a bare component ref; the component holds
     /// the schema with refs relocated under it; no `input` param.
     async fn openapi_action_input_schema_is_a_component_with_relocated_refs() {
@@ -31239,7 +29706,7 @@ async fn issue_816_non_string_cases() {
         let params = op["parameters"].as_array().unwrap();
         assert!(params.iter().all(|p| p["name"] != "input"), "an action never gets ?input=: {params:?}");
         assert_eq!(params.len(), 1, "only the path parameter: {params:?}");
-}
+    }
     /// A function with an inputSchema gets a `?input=` parameter (content only, no `schema`) whose
     /// content schema is the SAME component ref as the body.
     async fn openapi_function_gets_input_query_parameter_referencing_the_component() {
@@ -31257,7 +29724,7 @@ async fn issue_816_non_string_cases() {
         let name = oa_comp_name(&p["content"]["application/json"]["schema"]);
         assert_eq!(name, oa_comp_name(oa_body_site(op)), "parameter and body share one component");
         assert!(doc["components"]["schemas"][&name].is_object());
-}
+    }
     crate::tests::test_support::run_async_cases!(
         issue_816_non_string_value_counts_canonical_bytes_against_the_cap,
         openapi_schemaless_verb_operation_is_unchanged,
@@ -31281,7 +29748,7 @@ async fn openapi_unbound_function_gets_cases() {
         assert!(params[0].get("schema").is_none());
         let r = params[0]["content"]["application/json"]["schema"]["$ref"].as_str().unwrap();
         assert!(oa_resolve(&doc, r).is_some_and(|v| v.is_object()), "dangling {r}");
-}
+    }
     /// outputSchema is a component too, referenced from the 200 response; a function without an
     /// inputSchema gets no `input` param.
     async fn openapi_output_schema_is_a_component_referenced_from_200() {
@@ -31300,11 +29767,12 @@ async fn openapi_unbound_function_gets_cases() {
             op.get("parameters").is_none_or(|p| p.as_array().unwrap().iter().all(|x| x["name"] != "input")),
             "no inputSchema, no ?input= parameter"
         );
-}
+    }
     /// Boolean schemas are components holding the boolean; the operation still carries a `$ref`.
     async fn openapi_boolean_schemas_are_components_holding_booleans() {
         let st = fresh_state();
-        let q = oa_q("o:bool", "action", &(oa_schema_q("input_schema", "true") + &oa_schema_q("output_schema", "false")));
+        let q =
+            oa_q("o:bool", "action", &(oa_schema_q("input_schema", "true") + &oa_schema_q("output_schema", "false")));
         deploy_demo(&st, &q, &component_with_no_imports()).await;
         let doc = oa_doc(&st).await;
         let op = &doc["paths"]["/v1/o:bool"]["post"];
@@ -31312,7 +29780,7 @@ async fn openapi_unbound_function_gets_cases() {
         assert_ne!(i, o, "input and output are distinct components");
         assert_eq!(doc["components"]["schemas"][&i], true, "{doc}");
         assert_eq!(doc["components"]["schemas"][&o], false, "{doc}");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         openapi_unbound_function_gets_input_parameter_that_resolves,
         openapi_output_schema_is_a_component_referenced_from_200,
@@ -31325,14 +29793,18 @@ async fn openapi_x_restact_verb_cases() {
     /// `x-restact-verb` keeps the ORIGINAL (unrelocated) schemas, equal to discovery's.
     async fn openapi_x_restact_verb_keeps_unrelocated_schemas() {
         let st = fresh_state();
-        let q = oa_q("o:xv", "action", &(oa_schema_q("input_schema", OA_SCHEMA) + &oa_schema_q("output_schema", OA_SCHEMA)));
+        let q = oa_q(
+            "o:xv",
+            "action",
+            &(oa_schema_q("input_schema", OA_SCHEMA) + &oa_schema_q("output_schema", OA_SCHEMA)),
+        );
         deploy_demo(&st, &q, &component_with_no_imports()).await;
         let xv = oa_doc(&st).await["paths"]["/v1/o:xv"]["post"]["x-restact-verb"].clone();
         let s: serde_json::Value = serde_json::from_str(OA_SCHEMA).unwrap();
         assert_eq!(xv["inputSchema"], s, "{xv}");
         assert_eq!(xv["outputSchema"], s, "{xv}");
         assert_eq!(xv, vs_disc_verb(&st, "o:xv").await);
-}
+    }
     /// Every `$ref` in the generated document resolves within it, and component names are unique
     /// per operation+half: templated `{id}`, multi-wildcard `{id2}`, `$defs` + root self-ref.
     async fn openapi_every_ref_resolves_and_component_names_are_unique() {
@@ -31361,7 +29833,7 @@ async fn openapi_x_restact_verb_cases() {
             assert!(r.starts_with(OA_PREFIX), "ref escapes components.schemas: {r}");
             assert!(oa_resolve(&doc, r).is_some(), "dangling ref {r}");
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         openapi_x_restact_verb_keeps_unrelocated_schemas,
         openapi_every_ref_resolves_and_component_names_are_unique,
@@ -31396,7 +29868,7 @@ async fn openapi_size_cases() {
         let (_, disc) = get(&st, "/.well-known/restact").await;
         let bound = 2 * (disc.len() + 64 * 1024);
         assert!(doc_len < bound, "/openapi.json is {doc_len} bytes, bound {bound} (discovery {})", disc.len());
-}
+    }
     /// ADR-0055: an operator-documented route keeps its own operation (requestBody untouched) and NO
     /// generated component is emitted for it (no orphan); operator `components.schemas` survive; a
     /// verb on a free route still gets its component beside them.
@@ -31428,7 +29900,7 @@ async fn openapi_size_cases() {
         let free = oa_comp_name(oa_body_site(&doc["paths"]["/v1/api:free"]["post"]));
         assert!(schemas.contains_key(&free));
         assert_eq!(schemas.len(), 2, "Pet + the free route's component only (no orphan): {:?}", schemas.keys());
-}
+    }
     /// An operator's `components.schemas` entry under a generated name is never overwritten.
     async fn openapi_operator_component_under_a_generated_name_survives() {
         let c = component_with_no_imports();
@@ -31444,7 +29916,7 @@ async fn openapi_size_cases() {
         let st = with_openapi_base(fresh_state(), base);
         deploy_demo(&st, &q, &c).await;
         assert_eq!(oa_doc(&st).await["components"]["schemas"][&name], mine);
-}
+    }
     crate::tests::test_support::run_async_cases!(
         openapi_size_does_not_scale_with_route_length_times_ref_count,
         openapi_operator_documented_route_keeps_its_operation_and_emits_no_orphan_component,
@@ -31459,8 +29931,7 @@ async fn openapi_size_cases() {
 type AfterRunHook = Box<dyn FnOnce() + Send>;
 
 fn after_run_hooks() -> &'static std::sync::Mutex<Vec<(String, AfterRunHook)>> {
-    static H: std::sync::OnceLock<std::sync::Mutex<Vec<(String, AfterRunHook)>>> =
-        std::sync::OnceLock::new();
+    static H: std::sync::OnceLock<std::sync::Mutex<Vec<(String, AfterRunHook)>>> = std::sync::OnceLock::new();
     H.get_or_init(Default::default)
 }
 
@@ -31515,10 +29986,7 @@ async fn swap_between_run_and_headers(
 
     let fired = Arc::new(AtomicBool::new(false));
     let (f2, st2, alice2) = (fired.clone(), st.clone(), alice.clone());
-    let q = format!(
-        "verb=p{tag}/b/%7Bid%7D:show&kind=function&lang=text/javascript&produces={}",
-        enc(swap_ct)
-    );
+    let q = format!("verb=p{tag}/b/%7Bid%7D:show&kind=function&lang=text/javascript&produces={}", enc(swap_ct));
     let route = format!("p{tag}/b/1:show");
     after_run_hooks().lock().unwrap().push((
         format!("p{tag}/"),
@@ -31548,11 +30016,19 @@ async fn a_response_carries_cases() {
         }
         let (fired, status, h, body) =
             swap_between_run_and_headers("1014a", "application/json", "{\"ran\":\"original\"}", "text/html").await;
-        assert!(fired, "the after-run seam never fired: the test would pass vacuously (status {status}: {})", String::from_utf8_lossy(&body));
+        assert!(
+            fired,
+            "the after-run seam never fired: the test would pass vacuously (status {status}: {})",
+            String::from_utf8_lossy(&body)
+        );
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(String::from_utf8_lossy(&body), "{\"ran\":\"original\"}", "the body is the function that ran");
-        assert_verb_output_hardened("application/json", &h, "the ran definition's type, not the one deployed afterwards");
-}
+        assert_verb_output_hardened(
+            "application/json",
+            &h,
+            "the ran definition's type, not the one deployed afterwards",
+        );
+    }
     async fn an_html_response_keeps_its_html_type_when_a_json_definition_is_deployed_after_the_run() {
         if !artifact(JS_RUNNER).exists() {
             require_js_or_skip("js-runner unavailable (#1014)");
@@ -31560,11 +30036,15 @@ async fn a_response_carries_cases() {
         }
         let (fired, status, h, body) =
             swap_between_run_and_headers("1014b", "text/html", "<p>original</p>", "application/json").await;
-        assert!(fired, "the after-run seam never fired: the test would pass vacuously (status {status}: {})", String::from_utf8_lossy(&body));
+        assert!(
+            fired,
+            "the after-run seam never fired: the test would pass vacuously (status {status}: {})",
+            String::from_utf8_lossy(&body)
+        );
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(String::from_utf8_lossy(&body), "<p>original</p>");
         assert_verb_output_hardened("text/html", &h, "the ran definition's type, not the one deployed afterwards");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         a_response_carries_the_media_type_of_the_definition_that_ran,
         an_html_response_keeps_its_html_type_when_a_json_definition_is_deployed_after_the_run,
@@ -31577,8 +30057,8 @@ async fn a_response_carries_cases() {
 // =========================================================================
 mod issue_999_blob_read_fault {
     use super::*;
-    use crate::tests::fault_store_tests::FaultStore;
     use crate::store::Store;
+    use crate::tests::fault_store_tests::FaultStore;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nbits";
     const OWNER_ONLY: &str = r#"{"read":["sub:alice"],"write":["sub:alice"],"delete":["sub:alice"]}"#;
@@ -31631,20 +30111,24 @@ mod issue_999_blob_read_fault {
             assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
             assert!(b.contains("the object store could not be read"), "the fixed store-fault message: {b}");
             assert!(!b.contains("injected"), "the store error text must not reach the client: {b}");
-    }
+        }
         async fn get_of_a_binary_object_with_a_get_blob_error_is_503_with_the_fixed_message() {
             let (st, fs, sha) = seeded();
             assert_reads(&st, "/v1/media/logo").await;
             fs.fail_get_blob(&sha);
             let (s, b) = get_as(&st, "/v1/media/logo", &token("alice")).await;
             assert!(fs.injected() > 0, "the injected get_blob fault never fired");
-            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "a store error reading the bytes is a fault, not 'absent': {b}");
+            assert_eq!(
+                s,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "a store error reading the bytes is a fault, not 'absent': {b}"
+            );
             assert!(b.contains("the object store could not be read"), "the fixed store-fault message: {b}");
             assert!(!b.contains("injected"), "the store error text must not reach the client: {b}");
             // Transient: healed, the same object reads again.
             fs.heal();
             assert_reads(&st, "/v1/media/logo").await;
-    }
+        }
         async fn get_of_a_dangling_blob_ref_is_500_and_the_log_names_the_escaped_path_and_sha() {
             let (st, fs, sha) = seeded();
             assert_reads(&st, "/v1/media/a%20b").await;
@@ -31657,13 +30141,17 @@ mod issue_999_blob_read_fault {
             tracing::callsite::rebuild_interest_cache();
             let (s, b) = get_as(&st, "/v1/media/a%20b", &token("alice")).await;
             assert!(fs.injected() > 0, "the dangling-ref intercept never fired");
-            assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "a ref whose blob is missing is an integrity fault, not 404: {b}");
+            assert_eq!(
+                s,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "a ref whose blob is missing is an integrity fault, not 404: {b}"
+            );
             assert!(!b.contains(&sha), "the blob hash must not reach the client: {b}");
             let log = layer.all_text();
             assert!(log.contains(&sha), "the log line must name the sha: {log}");
             assert!(log.contains("media/a\\x20b"), "the log line must name the path, escaped: {log}");
             assert!(!log.contains("media/a b"), "the path must be escaped in the log: {log}");
-    }
+        }
         crate::tests::test_support::run_async_cases!(
             get_of_a_binary_object_with_a_get_attrs_error_is_503_with_the_fixed_message,
             get_of_a_binary_object_with_a_get_blob_error_is_503_with_the_fixed_message,
@@ -31700,7 +30188,7 @@ mod issue_999_blob_read_fault {
             let (s, b) = post_as(&st, "/v1/peek999:forge", &alice, b"").await;
             assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
             assert!(b.contains("\"restact_code\":\"invalid-input\"") && b.contains("internal"), "{b}");
-    }
+        }
         /// 404 stays 404: absent, and not readable by the caller, even with every blob fault armed
         /// (the read gate runs first, so a fault is no existence oracle).
         async fn absent_and_unreadable_binary_objects_stay_404_with_blob_faults_armed() {
@@ -31711,7 +30199,11 @@ mod issue_999_blob_read_fault {
             assert_eq!(s, StatusCode::NOT_FOUND, "control: absent");
             for arm in 0..2 {
                 fs.heal();
-                if arm == 0 { fs.fail_get_blob(&sha) } else { fs.hide_blob(&sha) }
+                if arm == 0 {
+                    fs.fail_get_blob(&sha)
+                } else {
+                    fs.hide_blob(&sha)
+                }
                 let (s, b) = get_as(&st, "/v1/media/secret", &token("bob")).await;
                 assert_eq!(s, StatusCode::NOT_FOUND, "unreadable must stay 404 (arm {arm}): {b}");
                 let (s, b) = get_as(&st, "/v1/media/nope", &token("bob")).await;
@@ -31721,7 +30213,7 @@ mod issue_999_blob_read_fault {
             // The owner is not refused, so the same fault is a 5xx for her.
             let (s, _) = get_as(&st, "/v1/media/secret", &token("alice")).await;
             assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "the owner reads past the gate into the dangling ref");
-    }
+        }
         crate::tests::test_support::run_async_cases!(
             a_script_verb_traps_to_internal_but_cannot_forge_it,
             absent_and_unreadable_binary_objects_stay_404_with_blob_faults_armed,
@@ -31735,8 +30227,8 @@ mod issue_999_blob_read_fault {
 /// `get_blob` error, `internal` for a missing or corrupt blob, `Ok(None)` for absent or unreadable.
 mod issue_999_native_blob_read {
     use super::*;
-    use crate::tests::fault_store_tests::FaultStore;
     use crate::store::Store;
+    use crate::tests::fault_store_tests::FaultStore;
 
     type Read = Result<Option<(String, Vec<u8>)>, crate::InvocationError>;
 
@@ -31763,26 +30255,30 @@ mod issue_999_native_blob_read {
     }
 
     fn route_read(exec: &Arc<WasmtimeExecutor>, who: &str, path: &str) -> String {
-        let re = crate::RouteExecutor::new(&mk_state(exec.clone(), None, Default::default()), crate::auth::Principal::anonymous());
+        let re = crate::RouteExecutor::new(
+            &mk_state(exec.clone(), None, Default::default()),
+            crate::auth::Principal::anonymous(),
+        );
         code_of(re.object_get_blob(path, &subj(who)))
     }
 
     /// The same read through a native verb's `NativeCtx::get_bytes`; the verb reports what it saw.
     fn native_read(exec: &Arc<WasmtimeExecutor>, who: &str, path: &str) -> String {
-        let handler: crate::wasm_exec::NativeHandler =
-            std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-                let r: Read = ctx.get_bytes("media/probe-target");
-                Ok(code_of(r).into_bytes())
-            });
+        let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let r: Read = ctx.get_bytes("media/probe-target");
+            Ok(code_of(r).into_bytes())
+        });
         let _ = path;
-        if exec.resolve_kind("media:probe999").is_none() { exec.register_native_verb(
-            "media:probe999",
-            crate::wasm_exec::NativeVerbSpec::new(
-                crate::wasm_exec::VerbKind::Function,
-                crate::policy::Policy::default_for("anonymous"),
-            ),
-            handler,
-        ); }
+        if exec.resolve_kind("media:probe999").is_none() {
+            exec.register_native_verb(
+                "media:probe999",
+                crate::wasm_exec::NativeVerbSpec::new(
+                    crate::wasm_exec::VerbKind::Function,
+                    crate::policy::Policy::default_for("anonymous"),
+                ),
+                handler,
+            );
+        }
         let out = exec
             .invoke("media:probe999", Some(crate::wasm_exec::VerbKind::Function), &subj(who), Vec::new())
             .expect("native invoke ok");
@@ -31805,11 +30301,12 @@ mod issue_999_native_blob_read {
             // Absent and unreadable stay `Ok(None)` with every blob fault armed.
             assert_eq!(route_read(&exec, "alice", "media/nope"), "none");
             assert_eq!(route_read(&exec, "bob", "media/secret"), "none");
-    }
+        }
         fn native_ctx_get_bytes_reports_faults() {
             // The native verb reads "media/probe-target"; point it at each case by re-seeding that path.
             let (exec, fs, sha) = seeded();
-            exec.object_put_blob("media/probe-target", &subj("alice"), "image/png", b"PNGDATA12345".to_vec(), None).unwrap();
+            exec.object_put_blob("media/probe-target", &subj("alice"), "image/png", b"PNGDATA12345".to_vec(), None)
+                .unwrap();
             let sha = fs.get_attrs("media/probe-target").unwrap().str_of("$blob").map(String::from).unwrap_or(sha);
             assert_eq!(native_read(&exec, "alice", ""), "some", "control");
             fs.fail_get_attrs("media/probe-target");
@@ -31828,7 +30325,7 @@ mod issue_999_native_blob_read {
             fs.put_attrs("media/probe-target", &a).unwrap();
             fs.hide_blob(&sha);
             assert_eq!(native_read(&exec, "bob", ""), "none", "unreadable");
-    }
+        }
         crate::tests::test_support::run_cases!(
             route_executor_object_get_blob_reports_faults,
             native_ctx_get_bytes_reports_faults,
@@ -32056,16 +30553,10 @@ async fn adv_readers(st: Arc<AppState>, t: &str) {
 async fn adv_deep_pattern(st: Arc<AppState>, t: &str) {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let (alice, _) = alice_bob();
-    let w = adv_deploy_ok(
-        &st,
-        &format!("verb={t}ws/%7Bw%7D/pages/%7Bp%7D:get&kind=function"),
-        Some(&alice),
-        &demo,
-    )
-    .await;
+    let w =
+        adv_deploy_ok(&st, &format!("verb={t}ws/%7Bw%7D/pages/%7Bp%7D:get&kind=function"), Some(&alice), &demo).await;
     assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET));
 }
-
 
 /// A write-grantee on the verb who lacks verb `read` must not learn its execute policy through
 /// the advisory, however it is provoked.
@@ -32206,7 +30697,7 @@ async fn accessor_advisory_inheritance_pg() {
 async fn accessor_advisory_cases() {
     async fn accessor_advisory_inheritance_mem() {
         adv_inherit(auth_state_inherit(), "ai").await;
-}
+    }
     /// A store fault on the anchor walk never fails the deploy and never invents an advisory.
     async fn accessor_advisory_store_fault_is_silent() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -32224,19 +30715,14 @@ async fn accessor_advisory_cases() {
         fs.heal();
         // C carries its own unmarked policy, so its gate needs no ancestor walk and only the anchor
         // read itself can trip on the fault.
-        adv_put_obj(
-            &st,
-            "ws/mid",
-            &alice,
-            r#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
-        )
-        .await;
+        adv_put_obj(&st, "ws/mid", &alice, r#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#)
+            .await;
         let w = adv_deploy_ok(&st, "verb=ws/mid/%7Bid%7D:get&kind=function", a, &demo).await;
         assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "control: the walk past C works unfaulted");
         fs.fail_get_attrs("ws");
         let w = adv_deploy_ok(&st, "verb=ws/mid/%7Bid%7D:list&kind=function", a, &demo).await;
         assert_eq!(w, None, "a fault above C yields no advisory");
-}
+    }
     async fn accessor_advisory_off_when_accessor_dispatch_is_off() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let (alice, _) = alice_bob();
@@ -32254,7 +30740,7 @@ async fn accessor_advisory_cases() {
         assert_eq!(w, None, "no accessor, no advisory, on the policy write");
         let w = adv_deploy_ok(&off, "verb=dsq/%7Bid%7D:get&kind=function", a, &demo).await;
         assert_eq!(w, None, "no accessor, no advisory, on the deploy");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         accessor_advisory_inheritance_mem,
         accessor_advisory_store_fault_is_silent,
@@ -32277,15 +30763,17 @@ async fn accessor_advisory_open_host_universe_cases() {
         // Control: a matcher no anonymous caller satisfies is a real gap there too.
         let w = adv_put_policy(&st, "od/%7Bid%7D:get", None, r#"{"execute":"role:x"}"#).await;
         assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET));
-}
+    }
     /// The management writes run in the parent under process isolation; the advisory must too.
     async fn accessor_advisory_under_process_isolation() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+        let store: Arc<dyn Store> =
+            Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
         let inner = WasmtimeExecutor::new(store).expect("executor");
-        let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
-            .expect("process executor");
+        let mut pe =
+            crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+                .expect("process executor");
         pe.set_confinement(None);
         let st = mk_state(Arc::new(pe), Some(TEST_SECRET.to_vec()), Default::default());
         let (alice, _) = alice_bob();
@@ -32296,7 +30784,7 @@ async fn accessor_advisory_open_host_universe_cases() {
         assert_eq!(w, None);
         let w = adv_put_policy(&st, "py/%7Bid%7D:get", a, r#"{"execute":"owner"}"#).await;
         assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "policy write under RESTACT_ISOLATION=process");
-}
+    }
     crate::tests::test_support::run_async_cases!(
         accessor_advisory_open_host_universe,
         accessor_advisory_under_process_isolation,
@@ -32410,7 +30898,8 @@ mod route_executor_quota {
     fn ping_route(calls: u64, requester: crate::auth::Principal) -> crate::RouteExecutor {
         let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
         exec.set_quotas(None, Some(calls));
-        let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|_ctx: &mut crate::wasm_exec::NativeCtx| Ok(b"pong".to_vec()));
+        let handler: crate::wasm_exec::NativeHandler =
+            std::sync::Arc::new(|_ctx: &mut crate::wasm_exec::NativeCtx| Ok(b"pong".to_vec()));
         exec.register_native_verb(
             "q1287:ping",
             crate::wasm_exec::NativeVerbSpec::new(VerbKind::Function, crate::policy::Policy::default_for("anonymous")),
@@ -32445,13 +30934,13 @@ mod route_executor_quota {
             assert_eq!(ping(&re, "alice").unwrap(), b"pong");
             assert_quota(ping(&re, "alice"), "the third call");
             assert!(ping(&re, "bob").is_ok(), "bob has his own call budget");
-    }
+        }
         async fn invoke_follows_the_passed_principal_not_the_requester() {
             let re = ping_route(1, subj("bob"));
             assert!(ping(&re, "alice").is_ok());
             assert_quota(ping(&re, "alice"), "alice paid for her own call");
             assert!(ping(&re, "bob").is_ok(), "the requester was not charged for alice's call");
-    }
+        }
         /// `RouteContext::caller()` is the principal the host verified: the bearer's subject, or
         /// anonymous when no credential was presented.
         async fn caller_is_the_host_verified_principal() {
@@ -32482,7 +30971,7 @@ mod route_executor_quota {
             let seen = seen.lock().unwrap().clone();
             assert_eq!(seen[0].as_deref(), Some("alice"));
             assert!(seen[1].is_none(), "no credential is the anonymous principal (no subject): {:?}", seen[1]);
-    }
+        }
         crate::tests::test_support::run_async_cases!(
             invoke_counts_against_the_passed_principals_call_quota,
             invoke_follows_the_passed_principal_not_the_requester,
@@ -32496,7 +30985,16 @@ mod route_executor_quota {
             mod process_isolation { $(#[tokio::test] async fn $name() { super::$name(true).await } )* }
         };
     }
-    on_both_backends!(blob_put_over_the_storage_cap_is_refused_and_stores_nothing, blob_put_is_charged_so_a_second_write_crossing_the_cap_is_refused, blob_storage_is_charged_to_the_passed_principal_only, blob_storage_follows_the_passed_principal_not_the_requester, blob_put_past_the_call_cap_is_refused_and_counts_per_principal, json_put_past_the_call_cap_is_refused_and_stores_nothing, json_put_follows_the_passed_principal_not_the_requester, refused_writes_are_not_charged);
+    on_both_backends!(
+        blob_put_over_the_storage_cap_is_refused_and_stores_nothing,
+        blob_put_is_charged_so_a_second_write_crossing_the_cap_is_refused,
+        blob_storage_is_charged_to_the_passed_principal_only,
+        blob_storage_follows_the_passed_principal_not_the_requester,
+        blob_put_past_the_call_cap_is_refused_and_counts_per_principal,
+        json_put_past_the_call_cap_is_refused_and_stores_nothing,
+        json_put_follows_the_passed_principal_not_the_requester,
+        refused_writes_are_not_charged
+    );
 }
 
 /// The deletion floor in live delivery (ADR-0156 D6, D7). Every refusal has a control on the same path: an
@@ -32536,17 +31034,23 @@ mod live_floor_tests {
             let (status, mut stream) = open_sse(&st, "rooms/lf1", &alice, false).await;
             assert_eq!(status, StatusCode::OK);
             let replayed = read_until(&mut stream, "event: onCreate").await;
-            assert!(replayed.contains("event: onCreate"), "setup: the stream is open and replayed the new onCreate: {replayed:?}");
+            assert!(
+                replayed.contains("event: onCreate"),
+                "setup: the stream is open and replayed the new onCreate: {replayed:?}"
+            );
             st.event_bus.publish_local(late("rooms/lf1", "late-note", floor - 1));
             st.event_bus.publish("rooms/lf1", "mine-note", "{\"msg\":\"own\"}");
             let text = read_until(&mut stream, "mine-note").await;
-            assert!(text.contains("event: mine-note"), "control: an event above the floor arrives on the same stream: {text:?}");
+            assert!(
+                text.contains("event: mine-note"),
+                "control: an event above the floor arrives on the same stream: {text:?}"
+            );
             let text = text + &sse_drain(&mut stream, 200).await;
             assert!(
                 !text.contains("late-note") && !text.contains("earlier-incarnation-payload"),
                 "an event below the deletion floor reached a live exact stream: {text:?}"
             );
-    }
+        }
         /// The same for a `?scope=subtree` stream anchored above the object, whose merged arm is live-only.
         async fn a_live_subtree_stream_drops_an_event_below_the_deletion_floor() {
             let st = auth_state_shared_bus();
@@ -32558,13 +31062,16 @@ mod live_floor_tests {
             st.event_bus.publish_local(late("rsub1/c1", "late-note", floor - 1));
             st.event_bus.publish("rsub1/c1", "mine-note", "{\"msg\":\"own\"}");
             let text = read_until(&mut stream, "mine-note").await;
-            assert!(text.contains("event: mine-note"), "control: an event above the floor reaches the subtree stream: {text:?}");
+            assert!(
+                text.contains("event: mine-note"),
+                "control: an event above the floor reaches the subtree stream: {text:?}"
+            );
             let text = text + &sse_drain(&mut stream, 200).await;
             assert!(
                 !text.contains("late-note") && !text.contains("earlier-incarnation-payload"),
                 "an event below the deletion floor reached a live subtree stream: {text:?}"
             );
-    }
+        }
         /// The boundary is the floor, not below it: the onDelete a subscriber of the old incarnation still holds is
         /// delivered live (ADR-0156 D1, D6).
         async fn a_live_stream_still_delivers_the_ondelete_at_the_floor() {
@@ -32577,7 +31084,7 @@ mod live_floor_tests {
             assert_eq!(delete_as(&st, "/v1/rooms/lf3", &alice).await, StatusCode::NO_CONTENT);
             let text = read_until(&mut stream, "event: onDelete").await;
             assert!(text.contains("event: onDelete"), "a subscriber that stayed connected gets the boundary: {text:?}");
-    }
+        }
         /// A stream that had not read its pre-delete events when the delete reached its node loses them and gets
         /// the `onDelete` (ADR-0156 D6). The path stays deleted, so the read gate would drop them too; the floor
         /// is what holds once a reader re-creates it (tests below).
@@ -32594,7 +31101,7 @@ mod live_floor_tests {
             let text = text + &sse_drain(&mut stream, 300).await;
             assert!(text.contains("event: onDelete"), "control: the stream receives the onDelete: {text:?}");
             assert!(!text.contains("last-note"), "an unread pre-delete event survived the delete: {text:?}");
-    }
+        }
         crate::tests::test_support::run_async_cases!(
             a_live_exact_stream_drops_an_event_below_the_deletion_floor,
             a_live_subtree_stream_drops_an_event_below_the_deletion_floor,
@@ -32635,7 +31142,7 @@ mod live_floor_tests {
             let text = text + &sse_drain(&mut stream, 300).await;
             assert!(text.contains("event: onDelete"), "control: the stream receives the onDelete: {text:?}");
             assert!(!text.contains("last-note"), "an unread pre-delete event survived the delete: {text:?}");
-    }
+        }
         /// A reader whose access ended, then who re-creates the path, gets nothing of the earlier incarnation, and
         /// the new object's own later events still arrive.
         async fn a_revoked_reader_who_recreates_the_path_gets_nothing_of_the_earlier_incarnation() {
@@ -32656,9 +31163,12 @@ mod live_floor_tests {
             assert_eq!(put_json_as(&st, "/v1/rooms/c1a", &bob, br#"{"k":"bobs2"}"#).await, StatusCode::NO_CONTENT);
             let text = read_until(&mut stream, "event: onChange").await;
             let text = text + &sse_drain(&mut stream, 300).await;
-            assert!(!text.contains("secret") && !text.contains("after-revoke"), "the earlier incarnation's event reached bob: {text:?}");
+            assert!(
+                !text.contains("secret") && !text.contains("after-revoke"),
+                "the earlier incarnation's event reached bob: {text:?}"
+            );
             assert!(text.contains("event: onChange"), "control: an event of the new object reaches bob: {text:?}");
-    }
+        }
         /// A subtree reader who re-creates a private child gets none of that child's earlier events.
         async fn a_subtree_reader_who_recreates_a_private_child_gets_none_of_its_earlier_events() {
             let st = auth_state_shared_bus();
@@ -32675,9 +31185,12 @@ mod live_floor_tests {
             assert_eq!(put_json_as(&st, "/v1/ws9/priv", &bob, br#"{"k":"bobs2"}"#).await, StatusCode::NO_CONTENT);
             let text = read_until(&mut stream, "event: onChange").await;
             let text = text + &sse_drain(&mut stream, 300).await;
-            assert!(!text.contains("secret") && !text.contains("private-payload"), "the private child's earlier event reached bob: {text:?}");
+            assert!(
+                !text.contains("secret") && !text.contains("private-payload"),
+                "the private child's earlier event reached bob: {text:?}"
+            );
             assert!(text.contains("event: onChange"), "control: an event of the new child reaches bob: {text:?}");
-    }
+        }
         /// An event below the floor is a final skip with reason `pre-delete`, even though the registrant can read the
         /// re-created object: the claim is taken (a peer cannot deliver it later), nothing runs, nothing is
         /// recorded on the registration, and one `warn` line names the reason. An event above the floor fires.
@@ -32697,7 +31210,11 @@ mod live_floor_tests {
             st.regs.firings_idle().await;
             assert_eq!(fired, 0, "an event below the deletion floor is not delivered");
             assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the target was not invoked");
-            assert_eq!(*rec.claims.lock().unwrap(), vec![(id.clone(), floor - 1)], "the skip takes the per-event claim");
+            assert_eq!(
+                *rec.claims.lock().unwrap(),
+                vec![(id.clone(), floor - 1)],
+                "the skip takes the per-event claim"
+            );
             let lines: Vec<String> = layer
                 .events()
                 .iter()
@@ -32705,7 +31222,10 @@ mod live_floor_tests {
                 .filter(|m| m.contains("delivery skipped by the read gate"))
                 .collect();
             assert_eq!(lines.len(), 1, "one skip line: {lines:?}");
-            assert!(lines[0].contains("reason=pre-delete"), "the reason is pre-delete, not a read-gate refusal: {lines:?}");
+            assert!(
+                lines[0].contains("reason=pre-delete"),
+                "the reason is pre-delete, not a read-gate refusal: {lines:?}"
+            );
             let (s, after) = get_as(&st, &format!("/v1/subscriptions/{id}"), &bob).await;
             assert_eq!(s, StatusCode::OK, "{after}");
             assert_eq!(after, before, "the skip leaves no trace on the registration the registrant can read");
@@ -32714,7 +31234,7 @@ mod live_floor_tests {
             st.regs.firings_idle().await;
             assert_eq!(fired, 1, "control: an event above the floor is delivered");
             assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "control: and runs the target");
-    }
+        }
         crate::tests::test_support::run_async_cases!(
             a_connected_subtree_stream_gets_only_the_ondelete_of_a_deleted_child,
             a_revoked_reader_who_recreates_the_path_gets_nothing_of_the_earlier_incarnation,
@@ -32747,9 +31267,15 @@ mod live_floor_tests {
                 .filter(|m| m.contains("delivery skipped by the read gate"))
                 .collect();
             assert_eq!(lines.len(), 2, "both events are skipped: {lines:?}");
-            assert!(lines.iter().any(|m| m.contains("reason=pre-delete") && m.contains(&format!("seq={}", floor - 1))), "{lines:?}");
-            assert!(lines.iter().any(|m| m.contains("reason=not-readable") && m.contains(&format!("seq={}", floor + 1))), "control: an event above the floor still meets the read gate: {lines:?}");
-    }
+            assert!(
+                lines.iter().any(|m| m.contains("reason=pre-delete") && m.contains(&format!("seq={}", floor - 1))),
+                "{lines:?}"
+            );
+            assert!(
+                lines.iter().any(|m| m.contains("reason=not-readable") && m.contains(&format!("seq={}", floor + 1))),
+                "control: an event above the floor still meets the read gate: {lines:?}"
+            );
+        }
         /// The subscription loop itself, fed by the bus tap: an earlier incarnation's event queued behind a delete and a
         /// re-create does not fire, and the next real event does.
         async fn the_subscription_loop_drops_a_backlogged_event_from_before_the_delete() {
@@ -32761,12 +31287,15 @@ mod live_floor_tests {
             st.event_bus.publish("alice/shared", SUB_EVENT, r#"{"object":"alice/shared","subject":"alice"}"#);
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             while rg_n(&st, "bobw", &bob).await < 1 {
-                assert!(tokio::time::Instant::now() < deadline, "control: the event above the floor never fired (the loop is not live)");
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "control: the event above the floor never fired (the loop is not live)"
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             st.regs.firings_idle().await;
             assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "the loop fired the below-floor event too");
-    }
+        }
         /// The boundary itself is not skipped: a subscriber to `onDelete` still gets the event at the floor.
         async fn a_subscription_still_receives_the_ondelete_at_the_floor() {
             let Some(st) = rg_state(false) else { return };
@@ -32781,7 +31310,7 @@ mod live_floor_tests {
             st.regs.firings_idle().await;
             assert_eq!(fired, 1, "the onDelete at the floor is delivered");
             assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
-    }
+        }
         crate::tests::test_support::run_async_cases!(
             the_pre_delete_check_runs_before_the_read_gate,
             the_subscription_loop_drops_a_backlogged_event_from_before_the_delete,
@@ -32904,16 +31433,30 @@ async fn issue_206_one_readers_cases() {
         )
         .await;
 
-        for (who, tok, want) in [("bob (admitted by the last distinct entry)", &bob, StatusCode::OK), ("carol (denied)", &carol, StatusCode::FORBIDDEN)] {
+        for (who, tok, want) in [
+            ("bob (admitted by the last distinct entry)", &bob, StatusCode::OK),
+            ("carol (denied)", &carol, StatusCode::FORBIDDEN),
+        ] {
             let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm:run", tok)).await;
             assert_eq!(s, want, "{who}");
             for p in ["rdm/a", "rdm/b", "rdm/anc/d"] {
-                assert!(reads_of(&log, p) >= 1, "{who}: {p} was never read; the counter is not seeing the walk: {log:?}");
-                assert!(reads_of(&log, p) <= 1, "{who}: {p} walked {} times in one request: {log:?}", reads_of(&log, p));
+                assert!(
+                    reads_of(&log, p) >= 1,
+                    "{who}: {p} was never read; the counter is not seeing the walk: {log:?}"
+                );
+                assert!(
+                    reads_of(&log, p) <= 1,
+                    "{who}: {p} walked {} times in one request: {log:?}",
+                    reads_of(&log, p)
+                );
             }
-            assert_eq!(reads_of(&log, "rdm/anc"), 1, "{who}: the anchor is read once, by the single walk of rdm/anc/d: {log:?}");
+            assert_eq!(
+                reads_of(&log, "rdm/anc"),
+                1,
+                "{who}: the anchor is read once, by the single walk of rdm/anc/d: {log:?}"
+            );
         }
-}
+    }
     /// A failing walk memoizes as deny: under a store that fails every readers path, one request
     /// writes at most one warn per distinct path (the warn is written exactly where the injected
     /// error is returned, so reads of a failing path count the warns) and is still refused.
@@ -32947,15 +31490,26 @@ async fn issue_206_one_readers_cases() {
         let injected0 = fs.injected();
         let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm2:run", &bob)).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "a failing walk is a deny, never an allow");
-        assert!(fs.injected() > injected0, "no fault was injected: the readers reads do not reach the store at these paths");
+        assert!(
+            fs.injected() > injected0,
+            "no fault was injected: the readers reads do not reach the store at these paths"
+        );
         for p in &paths {
-            assert!(reads_of(&log, p) <= 1, "{p}: {} failing walks (one warn each) in one request: {log:?}", reads_of(&log, p));
+            assert!(
+                reads_of(&log, p) <= 1,
+                "{p}: {} failing walks (one warn each) in one request: {log:?}",
+                reads_of(&log, p)
+            );
         }
 
         // The deny is not remembered past the request.
         fs.heal();
-        assert_eq!(rd_invoke(&st, "rdm2:run", &bob).await, StatusCode::OK, "healed store admits bob on the next request");
-}
+        assert_eq!(
+            rd_invoke(&st, "rdm2:run", &bob).await,
+            StatusCode::OK,
+            "healed store admits bob on the next request"
+        );
+    }
     /// The memo belongs to one request: each of several requests reads the store for itself, answers for its
     /// own caller, and sees a grant revoked since the last. Two principals inside one request are pinned by
     /// `request::tests::readers_memo_answers_each_principal_and_path_once_per_request`.
@@ -32976,10 +31530,17 @@ async fn issue_206_one_readers_cases() {
         .await;
 
         // bob, carol, bob: each request reads the store for itself and answers for its own caller.
-        for (who, tok, want) in [("bob", &bob, StatusCode::OK), ("carol", &carol, StatusCode::FORBIDDEN), ("bob again", &bob, StatusCode::OK)] {
+        for (who, tok, want) in [
+            ("bob", &bob, StatusCode::OK),
+            ("carol", &carol, StatusCode::FORBIDDEN),
+            ("bob again", &bob, StatusCode::OK),
+        ] {
             let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm3:run", tok)).await;
             assert_eq!(s, want, "{who}");
-            assert!(reads_of(&log, "rdm3/ws") >= 1, "{who}: answered without reading the store (a memo outlived its request): {log:?}");
+            assert!(
+                reads_of(&log, "rdm3/ws") >= 1,
+                "{who}: answered without reading the store (a memo outlived its request): {log:?}"
+            );
             assert!(reads_of(&log, "rdm3/ws") <= 1, "{who}: more than one walk in one request: {log:?}");
         }
 
@@ -32988,7 +31549,7 @@ async fn issue_206_one_readers_cases() {
         let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm3:run", &bob)).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "revoked grant, next request");
         assert!(reads_of(&log, "rdm3/ws") >= 1, "re-walked: {log:?}");
-}
+    }
     async fn adr0194_every_former_site_and_doc_path_is_the_one_404_byte_for_byte() {
         for path in ADR0194_FORMER_PATHS {
             let app = crate::build_router(fresh_state(), Vec::new());
@@ -33001,7 +31562,7 @@ async fn issue_206_one_readers_cases() {
                 "GET {path}: content-type {ctype:?}"
             );
         }
-}
+    }
     crate::tests::test_support::run_async_cases!(
         issue_206_one_readers_walk_per_distinct_path_per_request,
         issue_206_faulty_store_bounds_the_warns_and_still_denies,
@@ -33013,27 +31574,41 @@ async fn issue_206_one_readers_cases() {
 #[tokio::test]
 async fn adr0194_unsafe_and_head_cases() {
     async fn adr0194_unsafe_and_head_requests_on_a_former_path_are_404_too() {
-        for (method, path) in [("POST", "/index.html"), ("POST", "/"), ("PUT", "/style.css"), ("DELETE", "/playground.html"), ("HEAD", "/")] {
+        for (method, path) in [
+            ("POST", "/index.html"),
+            ("POST", "/"),
+            ("PUT", "/style.css"),
+            ("DELETE", "/playground.html"),
+            ("HEAD", "/"),
+        ] {
             let app = crate::build_router(fresh_state(), Vec::new());
             let (status, _h, body) = adr0194_send(app, method, path).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path} must be 404, not 405");
             if method != "HEAD" {
-                assert_eq!(String::from_utf8(body).unwrap(), adr0194_not_found_body(path), "{method} {path}: body bytes");
+                assert_eq!(
+                    String::from_utf8(body).unwrap(),
+                    adr0194_not_found_body(path),
+                    "{method} {path}: body bytes"
+                );
             }
         }
-}
+    }
     /// An embedder owns `/` and any path outside the protocol's prefixes; the build must not collide.
     async fn adr0194_an_embedder_registers_get_slash_and_other_paths_without_a_panic() {
         let mut builder = crate::HostBuilder::new()
             .register_route(
                 "GET",
                 "/",
-                std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{\"embedder\":\"root\"}".to_vec()))),
+                std::sync::Arc::new(|_rc: crate::RouteContext| {
+                    Ok(crate::RouteResponse::json(b"{\"embedder\":\"root\"}".to_vec()))
+                }),
             )
             .register_route(
                 "GET",
                 "/index.html",
-                std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{\"embedder\":\"index\"}".to_vec()))),
+                std::sync::Arc::new(|_rc: crate::RouteContext| {
+                    Ok(crate::RouteResponse::json(b"{\"embedder\":\"index\"}".to_vec()))
+                }),
             );
         let routes = builder.take_routes();
         let app = crate::build_router(fresh_state(), routes);
@@ -33047,7 +31622,7 @@ async fn adr0194_unsafe_and_head_cases() {
         let (status, _h, body) = adr0194_send(app, "GET", "/playground.html").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(String::from_utf8(body).unwrap(), adr0194_not_found_body("/playground.html"));
-}
+    }
     crate::tests::test_support::run_async_cases!(
         adr0194_unsafe_and_head_requests_on_a_former_path_are_404_too,
         adr0194_an_embedder_registers_get_slash_and_other_paths_without_a_panic,

@@ -20,7 +20,12 @@ use crate::write_scope::{parse_headers, Parsed, WriteScope, FIELD, MAX_MEMBERS};
 // ---- the parser ---------------------------------------------------------------------------------
 
 fn echo_of(v: &str) -> String {
-    WriteScope::parse_value(v).unwrap_or_else(|e| panic!("{v:?} should parse: {e}")).echo.to_str().expect("ascii").to_string()
+    WriteScope::parse_value(v)
+        .unwrap_or_else(|e| panic!("{v:?} should parse: {e}"))
+        .echo
+        .to_str()
+        .expect("ascii")
+        .to_string()
 }
 
 fn bad(v: &str) {
@@ -52,11 +57,48 @@ fn the_token_none_is_the_only_bare_item() {
 
 fn everything_else_is_refused() {
     for v in [
-        "", " ", "\t", "\tnone", "\t\"a\"", r#""a" "b""#, "ws400", "None", "NONE", r#"none, "a""#, r#""a", none"#, r#""a";x=1"#, "none;x=1", r#"("a" "b")"#,
-        r#""a","#, r#","a""#, r#""a",,"b""#, r#""a", ,"b""#, r#""unterminated"#, "none none", "1", "?1", "?0", "1.5", ":YQ==:", "@1", "%\"x\"", r#""a"x"#,
-        r#""a";"#, r#""a";x"#, r#""a";x=?1"#, r#""a" ; x=1"#, r#"("a")"#, r#""a", ("b")"#, "tok", "*", r#"a""#,
+        "",
+        " ",
+        "\t",
+        "\tnone",
+        "\t\"a\"",
+        r#""a" "b""#,
+        "ws400",
+        "None",
+        "NONE",
+        r#"none, "a""#,
+        r#""a", none"#,
+        r#""a";x=1"#,
+        "none;x=1",
+        r#"("a" "b")"#,
+        r#""a","#,
+        r#","a""#,
+        r#""a",,"b""#,
+        r#""a", ,"b""#,
+        r#""unterminated"#,
+        "none none",
+        "1",
+        "?1",
+        "?0",
+        "1.5",
+        ":YQ==:",
+        "@1",
+        "%\"x\"",
+        r#""a"x"#,
+        r#""a";"#,
+        r#""a";x"#,
+        r#""a";x=?1"#,
+        r#""a" ; x=1"#,
+        r#"("a")"#,
+        r#""a", ("b")"#,
+        "tok",
+        "*",
+        r#"a""#,
         // An escape other than the two RFC 9651 defines, a control byte, a byte past printable ASCII.
-        r#""a\q""#, "\"a\u{1}b\"", "\"a\u{7f}b\"", "\"\u{e9}\"",
+        r#""a\q""#,
+        "\"a\u{1}b\"",
+        "\"a\u{7f}b\"",
+        "\"\u{e9}\"",
     ] {
         bad(v);
     }
@@ -76,8 +118,39 @@ fn a_member_is_a_concrete_object_path_as_written_after_v1() {
     let long_ok = "a".repeat(1024);
     assert!(WriteScope::parse_value(&format!("\"{long_ok}\"")).is_ok());
     for no in [
-        "", "/ws", "ws/", "ws//x", "ws/../x", "ws/./x", "ws/..", "ws/%2e%2e/x", "ws/%2E/x", "ws/%00", "ws/{id}", "ws/%7Bid%7D", "ws/*", "ws%2A", "ws/t:act", "ws%3Aact",
-        ":act", "ws t", "ws\\\"", "@h/x", "ws/@x", "ws/%40x", "%ff", "ws/%c3", "{", "}", "a?b", "a#b", "a|b", "a[b]", "a<b>", "a^b", "a`b",
+        "",
+        "/ws",
+        "ws/",
+        "ws//x",
+        "ws/../x",
+        "ws/./x",
+        "ws/..",
+        "ws/%2e%2e/x",
+        "ws/%2E/x",
+        "ws/%00",
+        "ws/{id}",
+        "ws/%7Bid%7D",
+        "ws/*",
+        "ws%2A",
+        "ws/t:act",
+        "ws%3Aact",
+        ":act",
+        "ws t",
+        "ws\\\"",
+        "@h/x",
+        "ws/@x",
+        "ws/%40x",
+        "%ff",
+        "ws/%c3",
+        "{",
+        "}",
+        "a?b",
+        "a#b",
+        "a|b",
+        "a[b]",
+        "a<b>",
+        "a^b",
+        "a`b",
     ] {
         let value = format!("\"{no}\"");
         match WriteScope::parse_value(&value) {
@@ -116,7 +189,14 @@ fn field_lines_are_combined_before_parsing() {
     let Parsed::Valid(ws) = parse_headers(&headers(&[r#""a""#, r#""b/c""#])) else { panic!("two lines are one list") };
     assert_eq!(ws.echo, r#""a", "b/c""#);
     assert!(ws.contains("b/c/d") && ws.contains("a"));
-    for lines in [vec![""], vec![r#""a""#, ""], vec!["none", r#""a""#], vec![r#""a""#, "none"], vec!["none", "none"], vec![r#""a";x=1"#]] {
+    for lines in [
+        vec![""],
+        vec![r#""a""#, ""],
+        vec!["none", r#""a""#],
+        vec![r#""a""#, "none"],
+        vec!["none", "none"],
+        vec![r#""a";x=1"#],
+    ] {
         assert!(matches!(parse_headers(&headers(&lines)), Parsed::Malformed(_)), "{lines:?}");
     }
     // Seventeen members spread over lines are still seventeen.
@@ -159,14 +239,30 @@ impl Out {
         self.headers.get_all(FIELD).iter().map(|v| v.to_str().unwrap_or("").to_string()).collect()
     }
     fn vary(&self) -> String {
-        self.headers.get_all(header::VARY).iter().map(|v| v.to_str().unwrap_or("")).collect::<Vec<_>>().join(", ").to_ascii_lowercase()
+        self.headers
+            .get_all(header::VARY)
+            .iter()
+            .map(|v| v.to_str().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(", ")
+            .to_ascii_lowercase()
     }
     fn code(&self) -> String {
-        serde_json::from_str::<Value>(&self.text).ok().and_then(|v| v["restact_code"].as_str().map(String::from)).unwrap_or_default()
+        serde_json::from_str::<Value>(&self.text)
+            .ok()
+            .and_then(|v| v["restact_code"].as_str().map(String::from))
+            .unwrap_or_default()
     }
 }
 
-async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, scope: Option<&str>, body: Option<&str>) -> Out {
+async fn send(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: Option<&str>,
+    scope: Option<&str>,
+    body: Option<&str>,
+) -> Out {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -232,11 +328,21 @@ async fn a_verb_property_route_refuses_the_field_for_every_method() {
     let st = state(Arc::new(crate::store::MemStore::new()), Cfg::INHERIT, None);
     let tok = token("alice");
     let t = tag();
-    for (method, suffix) in [("GET", "props"), ("GET", "policy"), ("GET", "code"), ("PUT", "policy"), ("DELETE", "props"), ("OPTIONS", "props"), ("POST", "rollback")] {
-        let o = send(&st, method, &format!("/v1/{t}/{{id}}:act/{suffix}"), Some(&tok), Some(r#""x""#), Some("{}")).await;
+    for (method, suffix) in [
+        ("GET", "props"),
+        ("GET", "policy"),
+        ("GET", "code"),
+        ("PUT", "policy"),
+        ("DELETE", "props"),
+        ("OPTIONS", "props"),
+        ("POST", "rollback"),
+    ] {
+        let o =
+            send(&st, method, &format!("/v1/{t}/{{id}}:act/{suffix}"), Some(&tok), Some(r#""x""#), Some("{}")).await;
         refused_400(&o, &format!("{method} :act/{suffix}"));
         // The alias spelling is the same route.
-        let o = send(&st, method, &format!("/v1/{t}/{{id}}/:act/{suffix}"), Some(&tok), Some(r#""x""#), Some("{}")).await;
+        let o =
+            send(&st, method, &format!("/v1/{t}/{{id}}/:act/{suffix}"), Some(&tok), Some(r#""x""#), Some("{}")).await;
         refused_400(&o, &format!("{method} /:act/{suffix}"));
     }
     // Control: with no field the same request is not this refusal.
@@ -249,7 +355,19 @@ async fn a_malformed_field_on_a_reading_route_is_a_400_that_runs_nothing() {
     let tok = token("alice");
     let t = tag();
     let many = (0..17).map(|i| format!("\"{t}/m{i}\"")).collect::<Vec<_>>().join(", ");
-    for v in ["", "bare", r#""a" "b""#, r#"none, "a""#, r#""a";x=1"#, r#""/lead""#, r#""x:act""#, r#""x/{id}""#, r#""x/../y""#, r#""""#, many.as_str()] {
+    for v in [
+        "",
+        "bare",
+        r#""a" "b""#,
+        r#"none, "a""#,
+        r#""a";x=1"#,
+        r#""/lead""#,
+        r#""x:act""#,
+        r#""x/{id}""#,
+        r#""x/../y""#,
+        r#""""#,
+        many.as_str(),
+    ] {
         for (method, uri, body) in [
             ("PUT", format!("/v1/{t}/o"), Some(r#"{"k":"v"}"#)),
             ("DELETE", format!("/v1/{t}/o"), None),
@@ -286,7 +404,11 @@ async fn an_applied_scope_is_echoed_on_every_answer_but_the_400() {
     forbidden(&out, "a PUT outside");
     assert_eq!(out.echo(), vec![scope.clone()], "the 403");
     let anon = send(&st, "PUT", &format!("/v1/{t}/own"), None, Some(&scope), json).await;
-    assert_eq!((anon.status, anon.echo()), (StatusCode::UNAUTHORIZED, vec![scope.clone()]), "an anonymous write under auth");
+    assert_eq!(
+        (anon.status, anon.echo()),
+        (StatusCode::UNAUTHORIZED, vec![scope.clone()]),
+        "an anonymous write under auth"
+    );
     let verb = send(&st, "POST", &format!("/v1/{t}/own:nov"), Some(&tok), Some(&scope), Some("x")).await;
     assert_eq!(verb.echo(), vec![scope.clone()], "an invocation of a verb that is not deployed: {}", verb.text);
     let opts = send(&st, "OPTIONS", &format!("/v1/{t}/own"), Some(&tok), Some(&scope), None).await;
@@ -315,7 +437,12 @@ async fn a_cacheable_read_that_carries_the_field_varies_on_it() {
     }
     // A conditional read that answers 304 still varies.
     let first = send(&st, "GET", &format!("/v1/{t}/o"), Some(&tok), None, None).await;
-    let etag = first.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).map(String::from).expect("a stored object has an ETag");
+    let etag = first
+        .headers
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+        .expect("a stored object has an ETag");
     {
         let req = Request::builder()
             .method("GET")
@@ -361,7 +488,14 @@ fn vary_keeps_what_is_listed_and_defers_to_a_star_or_no_store() {
         app.oneshot(req).await.expect("response").headers().clone()
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-    let vary = |h: &HeaderMap| h.get_all(header::VARY).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(", ").to_ascii_lowercase();
+    let vary = |h: &HeaderMap| {
+        h.get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(", ")
+            .to_ascii_lowercase()
+    };
     let h = rt.block_on(answer(vec!["Authorization"], None));
     assert_eq!(vary(&h), "authorization, restact-write-scope");
     let h = rt.block_on(answer(vec!["Authorization, Restact-Write-Scope"], None));
@@ -374,13 +508,25 @@ fn vary_keeps_what_is_listed_and_defers_to_a_star_or_no_store() {
 }
 
 fn the_cors_layer_lists_the_field_both_ways() {
-    let layer = crate::cors_layer(&crate::origin_guard::CorsOrigins::parse(Some("http://localhost:8090")), None, crate::auth::TrustedHeaders::default(), None).expect("CORS on");
+    let layer = crate::cors_layer(
+        &crate::origin_guard::CorsOrigins::parse(Some("http://localhost:8090")),
+        None,
+        crate::auth::TrustedHeaders::default(),
+        None,
+    )
+    .expect("CORS on");
     let app = axum::Router::new().route("/v1", axum::routing::get(|| async { "ok" })).layer(layer);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     let (simple, preflight) = rt.block_on(async {
         let simple = app
             .clone()
-            .oneshot(Request::builder().uri("/v1").header(header::ORIGIN, "http://localhost:8090").body(Body::empty()).expect("request"))
+            .oneshot(
+                Request::builder()
+                    .uri("/v1")
+                    .header(header::ORIGIN, "http://localhost:8090")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
             .await
             .expect("response");
         let preflight = app
@@ -398,7 +544,9 @@ fn the_cors_layer_lists_the_field_both_ways() {
             .expect("response");
         (simple, preflight)
     });
-    let list = |r: &axum::response::Response, h| r.headers().get(h).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let list = |r: &axum::response::Response, h| {
+        r.headers().get(h).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase()
+    };
     assert!(list(&simple, header::ACCESS_CONTROL_EXPOSE_HEADERS).contains(FIELD), "{:?}", simple.headers());
     assert!(list(&preflight, header::ACCESS_CONTROL_ALLOW_HEADERS).contains(FIELD), "{:?}", preflight.headers());
 }
@@ -439,7 +587,8 @@ async fn an_own_write_outside_the_scope_is_refused_whatever_is_at_the_target() {
         let mut bodies: Vec<(String, String)> = Vec::new();
         for target in ["mine", "theirs", "never", "faulty"] {
             let path = format!("{t}/{target}");
-            for (method, body) in [("PUT", Some(r#"{"k":"new"}"#)), ("DELETE", None), ("PATCH", Some(r#"{"k":"new"}"#))] {
+            for (method, body) in [("PUT", Some(r#"{"k":"new"}"#)), ("DELETE", None), ("PATCH", Some(r#"{"k":"new"}"#))]
+            {
                 let o = send(&st, method, &format!("/v1/{path}"), Some(&tok), Some(&scope), body).await;
                 forbidden(&o, &format!("[{n}] {method} {target}"));
                 assert_eq!(o.echo(), vec![scope.clone()], "[{n}] {method} {target}");
@@ -450,16 +599,23 @@ async fn an_own_write_outside_the_scope_is_refused_whatever_is_at_the_target() {
             let same: Vec<_> = bodies.iter().filter(|(m, _)| m == method).map(|(_, b)| b).collect();
             assert!(same.windows(2).all(|w| w[0] == w[1]), "[{n}] {method}: the refusal differs by target: {same:?}");
         }
-        let reads: Vec<_> = faulty.get_attrs_log().into_iter().skip(before).filter(|p| p.starts_with(&format!("{t}/"))).collect();
+        let reads: Vec<_> =
+            faulty.get_attrs_log().into_iter().skip(before).filter(|p| p.starts_with(&format!("{t}/"))).collect();
         assert!(reads.is_empty(), "[{n}] a refused own write read stored state at the target: {reads:?}");
         // Control: the log does record a read at a target when a request is let through.
         let mark = faulty.get_attrs_log().len();
         let ok = send(&st, "GET", &format!("/v1/{t}/mine"), Some(&tok), None, None).await;
         assert_eq!(ok.status, StatusCode::OK, "[{n}] {}", ok.text);
-        assert!(faulty.get_attrs_log().into_iter().skip(mark).any(|p| p == format!("{t}/mine")), "[{n}] the read log is blind");
+        assert!(
+            faulty.get_attrs_log().into_iter().skip(mark).any(|p| p == format!("{t}/mine")),
+            "[{n}] the read log is blind"
+        );
         assert_eq!(stored_k(&st, &format!("{t}/mine")).as_deref(), Some("orig"), "[{n}]");
         assert_eq!(stored_k(&st, &format!("{t}/theirs")).as_deref(), Some("orig"), "[{n}]");
-        assert!(st.store.get_attrs(&format!("{t}/never")).expect("attrs").is_empty(), "[{n}] a refused PUT created an object");
+        assert!(
+            st.store.get_attrs(&format!("{t}/never")).expect("attrs").is_empty(),
+            "[{n}] a refused PUT created an object"
+        );
     }
 }
 
@@ -527,7 +683,12 @@ async fn the_facet_route_passes_the_field_through_the_gate() {
     // facet's to judge. Stand-in routes on the facet's real paths, behind the real gate.
     use crate::write_scope::{gate_layer, RequestWriteScope};
     let app = axum::Router::new()
-        .route("/mcp", axum::routing::post(|ext: Option<axum::Extension<RequestWriteScope>>| async move { format!("reached applied={}", ext.is_some()) }))
+        .route(
+            "/mcp",
+            axum::routing::post(|ext: Option<axum::Extension<RequestWriteScope>>| async move {
+                format!("reached applied={}", ext.is_some())
+            }),
+        )
         .route("/mcp/sub", axum::routing::post(|| async { "reached" }))
         .layer(axum::middleware::from_fn(gate_layer));
     for uri in ["/mcp", "/mcp/sub"] {

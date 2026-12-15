@@ -119,7 +119,9 @@ pub fn parse_args(args: &[String]) -> Result<(Profile, Format), String> {
                 None => return Err("--format needs a value ('text' or 'json')".to_string()),
             },
             other => {
-                return Err(format!("unknown argument '{other}' (usage: restact-conformance [--profile core] [--format text|json])"))
+                return Err(format!(
+                    "unknown argument '{other}' (usage: restact-conformance [--profile core] [--format text|json])"
+                ))
             }
         }
     }

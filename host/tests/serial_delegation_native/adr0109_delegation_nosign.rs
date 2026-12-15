@@ -35,7 +35,8 @@ use bound_port::wait_for_bound_port;
 
 type Log = Arc<Mutex<Vec<u8>>>;
 const SECRET: &str = "nosign-pin-secret-0123456789abcdef";
-const COUNT: &str = r#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
+const COUNT: &str =
+    r#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
 
 fn b64(b: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(b)
@@ -101,7 +102,10 @@ impl Host {
     fn req(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
         let mut s = std::net::TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
         for (k, v) in headers {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -122,7 +126,10 @@ impl Host {
 }
 
 fn json_get(body: &str, key: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body).unwrap()[key].as_str().unwrap_or_else(|| panic!("{key} in {body}")).to_string()
+    serde_json::from_str::<serde_json::Value>(body).unwrap()[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("{key} in {body}"))
+        .to_string()
 }
 
 /// The JS runner this file's deploys need (`lang=text/javascript`). Without it the
@@ -180,7 +187,8 @@ fn run(process: bool) {
     let form = format!(
         "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={gid}&subject_token_type=urn%3Arestact%3Aparams%3Aoauth%3Atoken-type%3Agrant&actor_token={bt}&actor_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
     );
-    let (s, x) = host.req("POST", "/v1/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
+    let (s, x) =
+        host.req("POST", "/v1/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
     assert_eq!(s, 200, "exchange: {x}");
     let dt = json_get(&x, "access_token");
     let (s, b) = host.req(

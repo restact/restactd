@@ -51,7 +51,11 @@ fn pairwise_matches_the_drafts_published_values() {
 
 fn pairwise_separates_owner_from_subject_and_keys_from_each_other() {
     let k = fixture_key();
-    assert_ne!(pairwise(&k, "ali", "cebob@example.com"), pairwise(&k, "alice", "bob@example.com"), "the length prefix separates them");
+    assert_ne!(
+        pairwise(&k, "ali", "cebob@example.com"),
+        pairwise(&k, "alice", "bob@example.com"),
+        "the length prefix separates them"
+    );
     assert_ne!(pairwise(&k, "alice", "bob"), pairwise(&k, "carol", "bob"), "two owners see one caller under two names");
     assert_ne!(pairwise(&k, "alice", "bob"), pairwise(&[9u8; 32], "alice", "bob"), "another key, another name");
     assert_eq!(pairwise(&k, "alice", "bob"), pairwise(&k, "alice", "bob"), "deterministic");
@@ -82,7 +86,16 @@ fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> +
 }
 
 fn disclose_real_parses_one_true_zero_false_and_unset_is_off() {
-    for (v, want) in [("1", true), ("true", true), ("yes", true), ("on", true), ("0", false), ("false", false), ("no", false), ("off", false)] {
+    for (v, want) in [
+        ("1", true),
+        ("true", true),
+        ("yes", true),
+        ("on", true),
+        ("0", false),
+        ("false", false),
+        ("no", false),
+        ("off", false),
+    ] {
         assert_eq!(disclose_real_from(&env(&[("RESTACT_IDENTITY_DISCLOSE_REAL", v)])).unwrap(), want, "{v}");
     }
     assert!(!disclose_real_from(&env(&[])).unwrap(), "unset is off");
@@ -98,7 +111,10 @@ fn disclose_real_refuses_junk() {
 fn claims_list_parses_names_and_empty_or_unset_is_none() {
     assert_eq!(claims_from(&env(&[])).unwrap(), Vec::<String>::new());
     assert_eq!(claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "")])).unwrap(), Vec::<String>::new());
-    assert_eq!(claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "tenant,tier")])).unwrap(), vec!["tenant".to_string(), "tier".to_string()]);
+    assert_eq!(
+        claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "tenant,tier")])).unwrap(),
+        vec!["tenant".to_string(), "tier".to_string()]
+    );
 }
 
 fn claims_list_refuses_the_names_that_would_link_a_caller_and_malformed_entries() {
@@ -107,9 +123,13 @@ fn claims_list_refuses_the_names_that_would_link_a_caller_and_malformed_entries(
         assert!(e.contains("RESTACT_IDENTITY_CLAIMS"), "{bad}: the refusal names the variable: {e}");
     }
     // The configured OIDC subject claim is refused too, whatever it is called.
-    let e = claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "email"), ("RESTACT_OIDC_SUBJECT_CLAIM", "email")])).expect_err("oidc subject claim");
+    let e = claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "email"), ("RESTACT_OIDC_SUBJECT_CLAIM", "email")]))
+        .expect_err("oidc subject claim");
     assert!(e.contains("RESTACT_IDENTITY_CLAIMS"), "{e}");
-    assert!(claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "email"), ("RESTACT_OIDC_SUBJECT_CLAIM", "oid")])).is_ok(), "control: another claim passes");
+    assert!(
+        claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "email"), ("RESTACT_OIDC_SUBJECT_CLAIM", "oid")])).is_ok(),
+        "control: another claim passes"
+    );
 }
 
 #[test]
@@ -174,9 +194,14 @@ fn boot_with_no_data_creates_the_key_and_its_id_whatever_the_rest_and_whatever_t
     for disclose in [false, true] {
         for (what, key, id) in cases {
             let store = mem(&Setup { data: false, key, id });
-            let got = resolve_boot_key(&store, disclose, &FRESH).unwrap_or_else(|e| panic!("{what} (disclose={disclose}): {e}"));
+            let got = resolve_boot_key(&store, disclose, &FRESH)
+                .unwrap_or_else(|e| panic!("{what} (disclose={disclose}): {e}"));
             let want = key.unwrap_or(FRESH);
-            assert_eq!(*got.key.as_ref().unwrap_or_else(|| panic!("{what}: a key is held")).as_ref(), want, "{what}: the stored key wins");
+            assert_eq!(
+                *got.key.as_ref().unwrap_or_else(|| panic!("{what}: a key is held")).as_ref(),
+                want,
+                "{what}: the stored key wins"
+            );
             assert_eq!(got.created, key.is_none(), "{what}: created only when the fresh key was adopted");
             assert_eq!(*store.load_identity_key().unwrap().unwrap(), want, "{what}: the key is stored");
             assert_eq!(store.identity_key_id().unwrap(), Some(key_id(&want)), "{what}: the id records the key in use");
@@ -207,7 +232,9 @@ fn boot_with_data_a_key_and_no_id_writes_the_id_and_runs() {
 fn boot_with_data_and_a_different_key_refuses_even_when_disclosing_and_names_the_remedy() {
     for disclose in [false, true] {
         let store = mem(&Setup { data: true, key: Some(K), id: Some(key_id(&OTHER)) });
-        let e = resolve_boot_key(&store, disclose, &FRESH).err().unwrap_or_else(|| panic!("disclose={disclose}: must refuse"));
+        let e = resolve_boot_key(&store, disclose, &FRESH)
+            .err()
+            .unwrap_or_else(|| panic!("disclose={disclose}: must refuse"));
         assert!(e.contains("identity key"), "{e}");
         assert!(e.contains("different identity key"), "names its case: {e}");
         assert!(e.contains("identity-key create --replace"), "names the remedy: {e}");
@@ -268,7 +295,9 @@ fn a_bad_key_file_refuses_boot_even_when_disclosing_and_with_no_data() {
             let p = dir.path().join("identity.key");
             std::fs::write(&p, [0x5Au8; 32]).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-            let e = resolve_boot_key(&store, disclose, &FRESH).err().unwrap_or_else(|| panic!("disclose={disclose} data={data}: must refuse"));
+            let e = resolve_boot_key(&store, disclose, &FRESH)
+                .err()
+                .unwrap_or_else(|| panic!("disclose={disclose} data={data}: must refuse"));
             assert!(e.contains("identity key"), "{e}");
             assert_eq!(std::fs::read(&p).unwrap(), vec![0x5Au8; 32], "the bad file is left as found");
         }
@@ -292,12 +321,19 @@ fn boot_key_resolution_matrix() {
 // ---- D3: the recorded identity mode ---------------------------------------------------------------
 
 fn mode_of(disclose: bool) -> IdentityMode {
-    if disclose { Real } else { Pairwise }
+    if disclose {
+        Real
+    } else {
+        Pairwise
+    }
 }
 
 /// A store with the data, the matching key and id, and the recorded mode a cell names. Mem and Fs both run
 /// every cell; the tempdir is returned so the Fs root outlives the store.
-fn mode_stores(data: bool, recorded: Option<IdentityMode>) -> Vec<(&'static str, Box<dyn Store>, Option<tempfile::TempDir>)> {
+fn mode_stores(
+    data: bool,
+    recorded: Option<IdentityMode>,
+) -> Vec<(&'static str, Box<dyn Store>, Option<tempfile::TempDir>)> {
     let fs_dir = tempfile::tempdir().unwrap();
     let stores: Vec<(&'static str, Box<dyn Store>, Option<tempfile::TempDir>)> = vec![
         ("mem", Box::new(MemStore::new()), None),
@@ -321,8 +357,13 @@ fn boot_with_no_data_writes_the_configured_mode_whatever_was_recorded() {
         for disclose in [false, true] {
             for (what, store, _keep) in mode_stores(false, recorded) {
                 let cell = format!("{what}, recorded {recorded:?}, disclose={disclose}");
-                resolve_boot_key(store.as_ref(), disclose, &FRESH).unwrap_or_else(|e| panic!("{cell}: an empty store flips freely: {e}"));
-                assert_eq!(store.identity_mode().unwrap(), Some(mode_of(disclose)), "{cell}: the configured mode is recorded");
+                resolve_boot_key(store.as_ref(), disclose, &FRESH)
+                    .unwrap_or_else(|e| panic!("{cell}: an empty store flips freely: {e}"));
+                assert_eq!(
+                    store.identity_mode().unwrap(),
+                    Some(mode_of(disclose)),
+                    "{cell}: the configured mode is recorded"
+                );
             }
         }
     }
@@ -332,7 +373,8 @@ fn boot_with_data_and_no_recorded_mode_writes_the_configured_mode_and_runs() {
     for disclose in [false, true] {
         for (what, store, _keep) in mode_stores(true, None) {
             let cell = format!("{what}, disclose={disclose}");
-            let got = resolve_boot_key(store.as_ref(), disclose, &FRESH).unwrap_or_else(|e| panic!("{cell}: a store from before the mode runs: {e}"));
+            let got = resolve_boot_key(store.as_ref(), disclose, &FRESH)
+                .unwrap_or_else(|e| panic!("{cell}: a store from before the mode runs: {e}"));
             assert_eq!(*got.key.expect("the key is held"), K, "{cell}");
             assert_eq!(store.identity_mode().unwrap(), Some(mode_of(disclose)), "{cell}: the mode is learned");
         }
@@ -342,7 +384,8 @@ fn boot_with_data_and_no_recorded_mode_writes_the_configured_mode_and_runs() {
 fn boot_with_data_and_no_key_or_mode_while_disclosing_runs_keyless_and_writes_real() {
     // A store from before pairwise identity: data, no key, no id, no mode.
     let dir = tempfile::tempdir().unwrap();
-    let stores: Vec<(&str, Box<dyn Store>)> = vec![("mem", Box::new(MemStore::new())), ("fs", Box::new(FsStore::open(dir.path()).unwrap()))];
+    let stores: Vec<(&str, Box<dyn Store>)> =
+        vec![("mem", Box::new(MemStore::new())), ("fs", Box::new(FsStore::open(dir.path()).unwrap()))];
     for (what, store) in stores {
         store.put_attrs("things/1", &attrs()).unwrap();
         let got = resolve_boot_key(store.as_ref(), true, &FRESH).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -367,13 +410,22 @@ fn boot_with_data_and_a_different_recorded_mode_refuses_naming_both_modes_the_va
     for disclose in [false, true] {
         for (what, store, _keep) in mode_stores(true, Some(mode_of(!disclose))) {
             let cell = format!("{what}, disclose={disclose}");
-            let e = resolve_boot_key(store.as_ref(), disclose, &FRESH).err().unwrap_or_else(|| panic!("{cell}: a mode flip over data must refuse"));
+            let e = resolve_boot_key(store.as_ref(), disclose, &FRESH)
+                .err()
+                .unwrap_or_else(|| panic!("{cell}: a mode flip over data must refuse"));
             assert!(e.contains("pairwise") && e.contains("real"), "{cell}: names both modes: {e}");
             assert!(e.contains("RESTACT_IDENTITY_DISCLOSE_REAL"), "{cell}: names the variable: {e}");
             assert!(e.contains("identity-key mode"), "{cell}: names the command: {e}");
-            assert!(e.contains("every") || e.contains("changes"), "{cell}: says the switch changes what verbs read: {e}");
+            assert!(
+                e.contains("every") || e.contains("changes"),
+                "{cell}: says the switch changes what verbs read: {e}"
+            );
             no_key_bytes(&e);
-            assert_eq!(store.identity_mode().unwrap(), Some(mode_of(!disclose)), "{cell}: a refusal leaves the recorded mode");
+            assert_eq!(
+                store.identity_mode().unwrap(),
+                Some(mode_of(!disclose)),
+                "{cell}: a refusal leaves the recorded mode"
+            );
         }
     }
 }
@@ -397,7 +449,9 @@ fn the_mode_check_comes_before_the_key_rows() {
             dirs.push(d);
             Box::new(f)
         };
-        let e = resolve_boot_key(lost.as_ref(), true, &FRESH).err().unwrap_or_else(|| panic!("{what}: a disclosing boot over a pairwise store must refuse"));
+        let e = resolve_boot_key(lost.as_ref(), true, &FRESH)
+            .err()
+            .unwrap_or_else(|| panic!("{what}: a disclosing boot over a pairwise store must refuse"));
         assert!(e.contains("identity-key mode"), "{what}: refuses on the mode: {e}");
         assert!(!e.contains("missing"), "{what}: not on \"key lost\": {e}");
 
@@ -414,10 +468,24 @@ fn a_node_that_loses_the_first_boot_race_over_the_mode_refuses_and_leaves_the_wi
         let store = RacedStore::new();
         // Another node records the other mode after this boot read "no record" and before it records its own.
         *store.racing_mode.lock().unwrap() = Some(mode_of(!disclose));
-        let e = resolve_boot_key(&store, disclose, &FRESH).err().unwrap_or_else(|| panic!("disclose={disclose}: the loser must refuse"));
-        assert!(e.contains("pairwise") && e.contains("real") && e.contains("identity-key mode"), "disclose={disclose}: {e}");
-        assert!(e.contains("another node recorded") && !e.contains("written under") && !e.contains("changes every identifier"), "disclose={disclose}: the store may be empty: {e}");
-        assert_eq!(store.inner.identity_mode().unwrap(), Some(mode_of(!disclose)), "disclose={disclose}: the winner's record stands");
+        let e = resolve_boot_key(&store, disclose, &FRESH)
+            .err()
+            .unwrap_or_else(|| panic!("disclose={disclose}: the loser must refuse"));
+        assert!(
+            e.contains("pairwise") && e.contains("real") && e.contains("identity-key mode"),
+            "disclose={disclose}: {e}"
+        );
+        assert!(
+            e.contains("another node recorded")
+                && !e.contains("written under")
+                && !e.contains("changes every identifier"),
+            "disclose={disclose}: the store may be empty: {e}"
+        );
+        assert_eq!(
+            store.inner.identity_mode().unwrap(),
+            Some(mode_of(!disclose)),
+            "disclose={disclose}: the winner's record stands"
+        );
     }
 }
 
@@ -438,13 +506,20 @@ fn a_malformed_mode_file_refuses_boot_with_and_without_data() {
             store.put_identity_key_id(&key_id(&K)).unwrap();
         }
         std::fs::write(dir.path().join("identity.mode"), b"real").unwrap();
-        resolve_boot_key(&store, true, &FRESH).unwrap_or_else(|e| panic!("data={data}: control, a good mode file boots: {e}"));
+        resolve_boot_key(&store, true, &FRESH)
+            .unwrap_or_else(|e| panic!("data={data}: control, a good mode file boots: {e}"));
         std::fs::write(dir.path().join("identity.mode"), b"sideways").unwrap();
-        let e = resolve_boot_key(&store, true, &FRESH).err().unwrap_or_else(|| panic!("data={data}: a malformed mode file must refuse"));
+        let e = resolve_boot_key(&store, true, &FRESH)
+            .err()
+            .unwrap_or_else(|| panic!("data={data}: a malformed mode file must refuse"));
         assert!(e.contains("identity"), "data={data}: {e}");
         assert!(e.contains("identity-key mode"), "data={data}: the refusal names the repair command: {e}");
         assert!(e.contains("pairwise") && e.contains("real"), "data={data}: and the two modes it takes: {e}");
-        assert_eq!(std::fs::read(dir.path().join("identity.mode")).unwrap(), b"sideways", "the bad file is left as found");
+        assert_eq!(
+            std::fs::read(dir.path().join("identity.mode")).unwrap(),
+            b"sideways",
+            "the bad file is left as found"
+        );
     }
 }
 
@@ -462,7 +537,12 @@ struct RacedStore {
 
 impl RacedStore {
     fn new() -> Self {
-        Self { inner: Arc::new(MemStore::new()), armed: AtomicBool::new(true), fired: AtomicBool::new(false), racing_mode: std::sync::Mutex::new(None) }
+        Self {
+            inner: Arc::new(MemStore::new()),
+            armed: AtomicBool::new(true),
+            fired: AtomicBool::new(false),
+            racing_mode: std::sync::Mutex::new(None),
+        }
     }
     fn tick(&self) {
         if self.armed.swap(false, Ordering::SeqCst) {
@@ -479,7 +559,9 @@ impl Store for RacedStore {
         self.tick();
         r
     }
-    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
+    fn ordered_query_scans_prefix(&self) -> bool {
+        self.inner.ordered_query_scans_prefix()
+    }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let r = self.inner.query(q);
         self.tick();
@@ -495,8 +577,12 @@ impl Store for RacedStore {
         self.tick();
         r
     }
-    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
-    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> { self.inner.put_identity_key_id(id) }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.put_identity_key(key, replace)
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
+        self.inner.put_identity_key_id(id)
+    }
     fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
         let r = self.inner.identity_mode();
         if let Some(m) = self.racing_mode.lock().unwrap().take() {
@@ -504,51 +590,152 @@ impl Store for RacedStore {
         }
         r
     }
-    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
-    fn claim_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<crate::identity::IdentityMode> { self.inner.claim_identity_mode(mode) }
-    fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> { self.inner.put_blob(sha256, bytes) }
-    fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> { self.inner.put_data_blob(sha256, bytes, pin) }
-    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> { self.inner.release_blob_pins(scope, tree) }
-    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
-    fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
-    fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(sha256, max) }
-    fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(rec) }
-    fn delete_deployment(&self, route: &str) -> io::Result<()> { self.inner.delete_deployment(route) }
-    fn label(&self) -> &'static str { self.inner.label() }
-    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, object_path: &str) -> io::Result<Attrs> { self.inner.get_attrs(object_path) }
-    fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> { self.inner.put_attrs(object_path, attrs) }
-    fn delete_attrs(&self, object_path: &str) -> io::Result<()> { self.inner.delete_attrs(object_path) }
-    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
-    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
-    fn owner_stored_bytes(&self, owner: &str) -> io::Result<u64> { self.inner.owner_stored_bytes(owner) }
-    fn owner_object_count(&self, owner: &str) -> io::Result<u64> { self.inner.owner_object_count(owner) }
-    fn put_attrs_owner_move(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> { self.inner.put_attrs_owner_move(object_path, attrs) }
-    fn recount_owner_objects(&self) -> io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
-    fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(rec) }
-    fn create_registration(&self, rec: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(rec, cap) }
-    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
-    fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
-    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
-    fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> { self.inner.put_grant(rec) }
-    fn create_grant_record( &self, rec: &GrantRecord, now: u64, prune_limit: usize, cap: usize, ) -> io::Result<Option<usize>> { self.inner.create_grant_record(rec, now, prune_limit, cap) }
-    fn patch_grant_fields( &self, id: &str, subject: &str, now: u64, patch: &GrantPatch, ) -> io::Result<Option<GrantRecord>> { self.inner.patch_grant_fields(id, subject, now, patch) }
-    fn record_exchange( &self, id: &str, now: u64, rotation: Option<&SecretRotation>, ) -> io::Result<Option<GrantRecord>> { self.inner.record_exchange(id, now, rotation) }
-    fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> { self.inner.consume_client_code(code_hash) }
-    fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool> { self.inner.set_initial_secret(id, now, secret_hash) }
-    fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
-    fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }
-    fn wipe_all(&self) -> io::Result<()> { self.inner.wipe_all() }
-    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
-    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
-    fn checkpoint(&self, dest: &Path) -> io::Result<()> { self.inner.checkpoint(dest) }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> {
+        self.inner.put_identity_mode(mode)
+    }
+    fn claim_identity_mode(
+        &self,
+        mode: crate::identity::IdentityMode,
+    ) -> std::io::Result<crate::identity::IdentityMode> {
+        self.inner.claim_identity_mode(mode)
+    }
+    fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        self.inner.put_blob(sha256, bytes)
+    }
+    fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> {
+        self.inner.put_data_blob(sha256, bytes, pin)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> {
+        self.inner.release_blob_pins(scope, tree)
+    }
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> {
+        self.inner.discard_writer_temp(pid)
+    }
+    fn recount_blob_refs(&self) -> io::Result<()> {
+        self.inner.recount_blob_refs()
+    }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> {
+        self.inner.reclaim_unreferenced_blobs()
+    }
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<crate::store::BlobRead> {
+        self.inner.get_blob_bounded(sha256, max)
+    }
+    fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
+        self.inner.put_deployment(rec)
+    }
+    fn delete_deployment(&self, route: &str) -> io::Result<()> {
+        self.inner.delete_deployment(route)
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn backend_tag(&self) -> &'static str {
+        self.inner.backend_tag()
+    }
+    fn get_attrs(&self, object_path: &str) -> io::Result<Attrs> {
+        self.inner.get_attrs(object_path)
+    }
+    fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> {
+        self.inner.put_attrs(object_path, attrs)
+    }
+    fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
+        self.inner.delete_attrs(object_path)
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.inner.object_cap()
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.inner.storage_cap()
+    }
+    fn owner_stored_bytes(&self, owner: &str) -> io::Result<u64> {
+        self.inner.owner_stored_bytes(owner)
+    }
+    fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
+        self.inner.owner_object_count(owner)
+    }
+    fn put_attrs_owner_move(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> {
+        self.inner.put_attrs_owner_move(object_path, attrs)
+    }
+    fn recount_owner_objects(&self) -> io::Result<()> {
+        self.inner.recount_owner_objects()
+    }
+    fn list_objects(&self) -> io::Result<Vec<String>> {
+        self.inner.list_objects()
+    }
+    fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
+        self.inner.put_registration(rec)
+    }
+    fn create_registration(&self, rec: &RegistrationRecord, cap: usize) -> io::Result<bool> {
+        self.inner.create_registration(rec, cap)
+    }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
+        self.inner.registrations()
+    }
+    fn delete_registration(&self, id: &str) -> io::Result<()> {
+        self.inner.delete_registration(id)
+    }
+    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> {
+        self.inner.registration_present_shared(id)
+    }
+    fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> {
+        self.inner.put_grant(rec)
+    }
+    fn create_grant_record(
+        &self,
+        rec: &GrantRecord,
+        now: u64,
+        prune_limit: usize,
+        cap: usize,
+    ) -> io::Result<Option<usize>> {
+        self.inner.create_grant_record(rec, now, prune_limit, cap)
+    }
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        patch: &GrantPatch,
+    ) -> io::Result<Option<GrantRecord>> {
+        self.inner.patch_grant_fields(id, subject, now, patch)
+    }
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        rotation: Option<&SecretRotation>,
+    ) -> io::Result<Option<GrantRecord>> {
+        self.inner.record_exchange(id, now, rotation)
+    }
+    fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> {
+        self.inner.consume_client_code(code_hash)
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool> {
+        self.inner.set_initial_secret(id, now, secret_hash)
+    }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants()
+    }
+    fn delete_grant(&self, id: &str) -> io::Result<()> {
+        self.inner.delete_grant(id)
+    }
+    fn wipe_all(&self) -> io::Result<()> {
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.page_token_key(fresh)
+    }
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_page_token_key()
+    }
+    fn checkpoint(&self, dest: &Path) -> io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
 }
 
 fn holds_data_is_read_before_the_key_so_a_racing_first_boot_cannot_refuse_spuriously() {
     let store = RacedStore::new();
-    let got = resolve_boot_key(&store, false, &FRESH).unwrap_or_else(|e| panic!("a store that gained its key and data mid-boot must not refuse: {e}"));
+    let got = resolve_boot_key(&store, false, &FRESH)
+        .unwrap_or_else(|e| panic!("a store that gained its key and data mid-boot must not refuse: {e}"));
     assert!(store.fired.load(Ordering::SeqCst), "the race fired, so this is not a vacuous pass");
     assert_eq!(*got.key.expect("a key is held"), K, "the racer's key wins");
 }
@@ -568,4 +755,3 @@ fn boot_identity_mode_and_race_matrix() {
         holds_data_is_read_before_the_key_so_a_racing_first_boot_cannot_refuse_spuriously,
     );
 }
-

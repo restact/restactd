@@ -18,34 +18,16 @@ fn u(s: &str) -> Url {
 
 #[test]
 fn https_to_http_is_refused() {
-    assert!(!redirect_allowed(
-        &u("https://a.example/x"),
-        &u("http://a.example/y")
-    ));
-    assert!(!redirect_allowed(
-        &u("https://a.example/x"),
-        &u("http://b.example/y")
-    ));
-    assert!(!redirect_allowed(
-        &u("HTTPS://a.example/x"),
-        &u("HTTP://127.0.0.1:9/y")
-    ));
+    assert!(!redirect_allowed(&u("https://a.example/x"), &u("http://a.example/y")));
+    assert!(!redirect_allowed(&u("https://a.example/x"), &u("http://b.example/y")));
+    assert!(!redirect_allowed(&u("HTTPS://a.example/x"), &u("HTTP://127.0.0.1:9/y")));
 }
 
 #[test]
 fn other_hops_are_allowed() {
-    assert!(redirect_allowed(
-        &u("https://a.example/x"),
-        &u("https://b.example/y")
-    ));
-    assert!(redirect_allowed(
-        &u("http://a.example/x"),
-        &u("https://a.example/y")
-    ));
-    assert!(redirect_allowed(
-        &u("http://a.example/x"),
-        &u("http://a.example/y")
-    ));
+    assert!(redirect_allowed(&u("https://a.example/x"), &u("https://b.example/y")));
+    assert!(redirect_allowed(&u("http://a.example/x"), &u("https://a.example/y")));
+    assert!(redirect_allowed(&u("http://a.example/x"), &u("http://a.example/y")));
 }
 
 // Behaviour through the client: an http -> http redirect is still followed (the policy refuses
@@ -60,14 +42,8 @@ async fn http_to_http_redirects_are_still_followed() {
     })
     .await;
     let target = landing.url.clone();
-    let origin: MockHost = mock_router(move |_| {
-        (
-            302,
-            format!("location: {target}/.well-known/restact\r\n"),
-            Vec::new(),
-        )
-    })
-    .await;
+    let origin: MockHost =
+        mock_router(move |_| (302, format!("location: {target}/.well-known/restact\r\n"), Vec::new())).await;
     let client = HostClient::new(&origin.url, None).unwrap();
     let result = bounded(client.with_bearer(None).discover()).await;
     assert!(result.is_ok(), "{result:?}");

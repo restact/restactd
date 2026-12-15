@@ -41,26 +41,43 @@ fn who(s: &str) -> Principal {
 fn rig() -> WasmtimeExecutor {
     let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
     let e = WasmtimeExecutor::new(store).expect("executor");
-    let (component, _census) = crate::compile_cache::load_component(None, &e.ctx.engine, &probe_bytes()).expect("the probe is a component");
+    let (component, _census) =
+        crate::compile_cache::load_component(None, &e.ctx.engine, &probe_bytes()).expect("the probe is a component");
     let ip = e.ctx.linker.instantiate_pre(&component).expect("the host defines every import the probe uses");
-    let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
+    let pre: VerbPre =
+        Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
     e.ctx.pre_cache.lock_safe().insert(SHA, pre, 0, &super::pre_cache::Key::Host);
     e
 }
 
 fn decl(produces: &[&str], redirects: Redirects) -> HttpDecl {
-    HttpDecl { request_headers: Vec::new(), produces: produces.iter().map(|s| s.to_string()).collect(), redirects, verify: None }
+    HttpDecl {
+        request_headers: Vec::new(),
+        produces: produces.iter().map(|s| s.to_string()).collect(),
+        redirects,
+        verify: None,
+    }
 }
 
 /// Register the probe as `object:verb`, owned by alice, with the data and compose capabilities and an
 /// edge to each of `calls`. `http` is the deployment's declaration; `None` is a verb that is not an
 /// HTTP verb.
-fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Option<HttpDecl>, produces: Option<&str>, calls: &[&str]) {
-    e.object_put(object, &who("alice"), crate::store::Attrs::new(), None).unwrap_or_else(|er| panic!("seed {object}: {er:?}"));
+fn put(
+    e: &WasmtimeExecutor,
+    object: &str,
+    verb: &str,
+    kind: VerbKind,
+    http: Option<HttpDecl>,
+    produces: Option<&str>,
+    calls: &[&str],
+) {
+    e.object_put(object, &who("alice"), crate::store::Attrs::new(), None)
+        .unwrap_or_else(|er| panic!("seed {object}: {er:?}"));
     e.ctx.registry.insert(
         object,
         verb,
         DeployedVerb {
+            call_owners: Default::default(),
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,
@@ -241,7 +258,9 @@ fn sticky_refusal_guest_error_and_trap_precedence() {
     let r = http_action(&e, "pb/gerr");
     let fail = json!({"op": "fail", "code": "invalid-input", "message": "my own"});
     match run(&e, &r, vec![fail.clone()]) {
-        Err(InvokeError::Guest { code, message }) => assert_eq!((code.as_str(), message.as_str()), ("invalid-input", "my own")),
+        Err(InvokeError::Guest { code, message }) => {
+            assert_eq!((code.as_str(), message.as_str()), ("invalid-input", "my own"))
+        }
         other => panic!("control: with nothing refused the guest's error stands: {other:?}"),
     }
     let d = refused(run(&e, &r, vec![status(500), fail]));
@@ -368,7 +387,8 @@ fn header_allowlist_bidi_disposition_and_empty_filename() {
     let o = ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=\"\""), body("x")]));
     assert_eq!(o.status, 200);
     assert_eq!(header(&o, "content-disposition"), Some("attachment"));
-    let o = ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=\"\""), hdr("content-language", "en")]));
+    let o =
+        ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=\"\""), hdr("content-language", "en")]));
     assert_eq!(header(&o, "content-language"), Some("en"), "a later setter call still works");
 }
 
@@ -387,7 +407,9 @@ fn content_type_declared_and_failed_frame_discards_channels() {
     // Content-Type must be one the verb declares.
     put(&e, "pb/ct", "run", VerbKind::Action, Some(decl(&["text/csv"], Redirects::None)), Some("text/plain"), &[]);
     let route = "pb/ct:run";
-    for bad in ["text/html", "application/problem+json", "text/event-stream", "text/csv, text/plain", "text/csv\r\nx: y"] {
+    for bad in
+        ["text/html", "application/problem+json", "text/event-stream", "text/csv, text/plain", "text/csv\r\nx: y"]
+    {
         let d = refused(run(&e, route, vec![ctype(bad)]));
         assert!(d.contains("response.set-content-type"), "{bad}: {d}");
     }
@@ -395,7 +417,11 @@ fn content_type_declared_and_failed_frame_discards_channels() {
     for good in ["text/plain", "text/csv", "text/csv; charset=utf-8"] {
         assert_eq!(ok(run(&e, route, vec![ctype(good)])).content_type.as_deref(), Some(good));
     }
-    assert_eq!(ok(run(&e, route, vec![body("x")])).content_type, None, "control: a verb that sets none leaves the declared default to the edge");
+    assert_eq!(
+        ok(run(&e, route, vec![body("x")])).content_type,
+        None,
+        "control: a verb that sets none leaves the declared default to the edge"
+    );
 
     // Failed frame leaves RequestContext channels empty.
     put(&e, "pb/ch", "run", VerbKind::Action, Some(decl(&["text/csv"], Redirects::None)), None, &[]);
@@ -484,7 +510,10 @@ fn plain_verb_refusal_and_composed_frame_isolation() {
     let o = ok(run(&e, "pb/root2:run", vec![status(202), bad_child]));
     assert_eq!(o.status, 202, "the root's own status stands");
     let text = String::from_utf8_lossy(&o.body).to_string();
-    assert!(text.starts_with("ERR:") && text.contains("response.set-status"), "the root saw the child's refusal: {text}");
+    assert!(
+        text.starts_with("ERR:") && text.contains("response.set-status"),
+        "the root saw the child's refusal: {text}"
+    );
 
     // Plain child calling setter is refused in its own frame only.
     put(&e, "pb/kid3", "view", VerbKind::Function, None, None, &[]);
@@ -539,7 +568,12 @@ fn composition_status_table_and_below_400() {
         put(&e, &http_root, "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &calls);
         put(&e, &plain_root, "run", VerbKind::Action, None, None, &calls);
         for root in [format!("{http_root}:run"), format!("{plain_root}:run")] {
-            let o = composed_outcome(&e, &root, &child_route, vec![status(*st), hdr("content-language", "fr"), body("kid-body-must-not-pass")]);
+            let o = composed_outcome(
+                &e,
+                &root,
+                &child_route,
+                vec![status(*st), hdr("content-language", "fr"), body("kid-body-must-not-pass")],
+            );
             let text = String::from_utf8_lossy(&o.body).into_owned();
             // A failed child leaves the root's own outcome untouched: no status, field or type of the child's.
             assert_eq!(o.status, 200, "{root}: the child's {st} is not the root's status");
@@ -550,19 +584,24 @@ fn composition_status_table_and_below_400() {
                 "{root}: a child answering {st} must reach the caller as `{code}`, got `{text}`"
             );
             assert!(text.contains(&st.to_string()), "{root}: the message names the status {st}: `{text}`");
-            assert!(!text.contains("kid-body-must-not-pass"), "{root}: a failed child's body is not passed up: `{text}`");
+            assert!(
+                !text.contains("kid-body-must-not-pass"),
+                "{root}: a failed child's body is not passed up: `{text}`"
+            );
         }
     }
 
     // Control: below 400 (200 and 302) returns body as success.
     put(&e, "pb/cb", "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
     put(&e, "pb/cbr", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/cb:view"]);
-    let text = composed(&e, "pb/cbr:run", "pb/cb:view", vec![status(200), hdr("content-language", "fr"), body("kid-body")]);
+    let text =
+        composed(&e, "pb/cbr:run", "pb/cb:view", vec![status(200), hdr("content-language", "fr"), body("kid-body")]);
     assert_eq!(text, "kid-body", "control: an HTTP child answering 200 returns its body");
 
     put(&e, "pb/c3", "view", VerbKind::Function, Some(decl(&[], Redirects::SameOrigin)), None, &[]);
     put(&e, "pb/c3r", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/c3:view"]);
-    let text = composed(&e, "pb/c3r:run", "pb/c3:view", vec![hdr("location", "/elsewhere"), status(302), body("moved-body")]);
+    let text =
+        composed(&e, "pb/c3r:run", "pb/c3:view", vec![hdr("location", "/elsewhere"), status(302), body("moved-body")]);
     assert_eq!(text, "moved-body", "a composed 302 is a success holding the body, not an error and not a header");
 }
 
