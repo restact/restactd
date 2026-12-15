@@ -100,7 +100,7 @@ resave() { # TOKEN ROUTE: the current bytes, written back unchanged
   local cur; cur="$(curl -gs -H "$(auth "$1")" "$B/v1/$2/code")"
   case "$cur" in *"function invoke"*) putcode "$1" "$2" "$cur" ;; *) bad "GET $2/code returned no code: ${cur:0:120}" ;; esac
 }
-put_obj() { curl -gs -o /dev/null -H "$(auth "$1")" -X PUT -H "$JA" -d "${3:-{\"seed\":\"1\"\}}" "$B/v1/$2"; }
+put_obj() { local seedbody='{"seed":"1"}'; curl -gs -o /dev/null -H "$(auth "$1")" -X PUT -H "$JA" -d "${3:-$seedbody}" "$B/v1/$2"; }
 share() { # OWNER-TOKEN ROUTE SUB: add a write share, leaving the rest of the policy
   local pol; pol="$(curl -gs -H "$(auth "$1")" "$B/v1/$2/policy" | jq -c --arg s "sub:$3" '.write=["owner",$s]')"
   req -H "$(auth "$1")" -X PUT -H "$JA" --data-binary "$pol" "$B/v1/$2/policy"
