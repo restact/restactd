@@ -344,6 +344,19 @@ fn a_verify_gated_verb_keeps_its_http_declaration_so_no_http_flag_is_named() {
     }
 }
 
+#[test]
+fn a_verify_gated_verb_redeployed_with_http_names_the_http_options_it_leaves_out() {
+    // A deploy that states --http replaces the stored declaration; only the gate is kept.
+    let stored = json!({"produces": "text/html", "httpVerb": {"verify": {"scheme": "github"},
+        "requestHeaders": ["X-A"], "produces": ["text/html", "text/csv"], "redirects": "same-origin"}});
+    let mut disco = discovery();
+    disco["service"]["features"].as_array_mut().unwrap().push(json!("verb-http-handler"));
+    let line = warned_flags_raw(stored, &["--kind", "function", "--http"], disco);
+    for flag in ["--request-header", "--http-produces", "--redirects"] {
+        assert!(line.contains(flag), "{flag}: {line}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_descriptor_for_another_route_is_not_a_verb_this_deploy_replaces() {
     // /meta resolves up the ancestry: a deploy at a more specific route shadows the ancestor's verb.

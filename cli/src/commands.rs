@@ -1242,8 +1242,9 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
         }
         _ => Vec::new(),
     };
-    // A webhook verify gate keeps the whole stored http declaration across a redeploy.
-    let gated = http.is_some_and(|h| h.get("verify").is_some());
+    // A webhook verify gate keeps the whole stored http declaration across a redeploy that gives no
+    // --http; one that does replaces it and keeps only the gate.
+    let gated = !a.http && http.is_some_and(|h| h.get("verify").is_some());
     let checks: [(bool, bool, &'static str); 15] = [
         (kind, a.kind.is_some(), "--kind"),
         (non_empty("callGraph"), !a.calls.is_empty(), "--calls"),
