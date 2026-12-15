@@ -1137,7 +1137,7 @@ when its owner wrote its current code with their own credential, and only when i
 lender chose (see [Lent authority](#lent-authority)); the target's own owner is the one recorded when the registration was created.
 Another principal's code, and a target another owner has shadowed since, is an `error` with `lastError.code` `unavailable`; code
 its owner wrote under a delegation is `skipped` with `delegation-bound`. The owner saving the code again with their own credential
-ends the first; the shadow case ends when the registrant creates the registration again after checking who owns the verb the target's route reaches, or changes the route (creating it again records that owner and lends it the registrant's authority). To find the code another principal wrote, see [Lent authority](#lent-authority).
+ends the first; the shadow case ends when the registrant deletes the registration and creates it again after checking who owns the verb the target's route reaches, or with a different route (creating it records that owner and lends it the registrant's authority). To find the code another principal wrote, see [Lent authority](#lent-authority).
 
 `lastError.code` is a registered `restact_code` (such as `trap`, `timeout`, `cpu-budget` or
 `forbidden`) kept as it is, `application-error` for a failure that arose in the verb with a code of
