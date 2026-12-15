@@ -516,7 +516,7 @@ sets it. A refusal is `403` to a caller who may read the object and `404` to one
 ## Amendment (2026-12-14): the size of a merged verb policy
 
 A verb-policy write names any of `read`, `execute` and `write`, and an action it omits keeps its stored
-value (D1). Each named action is checked when it is written: at most 64 matchers of at most 512 bytes,
+value ([ADR-0108](0108-verbs-private-by-default.md) D14). Each named action is checked when it is written: at most 64 matchers of at most 512 bytes,
 refused `400 invalid-input`. A stored action passed the same check, so the merged policy can never be
 larger than three full actions, about 96 KiB of matcher text, whatever sequence of partial writes built
 it. restactd therefore has no size cap on the merged policy, and the core errors table's
