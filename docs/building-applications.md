@@ -101,6 +101,60 @@ cannot do that (a test harness, for example) names one that can with `HostBuilde
 stock `restactd`. The path is resolved once at boot, and a path that does not resolve refuses boot. The boot probe runs the named binary exactly as it runs the default, and a binary that gives no
 answer refuses boot.
 
+### Debug builds and the scripting tiers
+
+Cargo reads `[profile]` settings only from the root manifest of the workspace it is building, so your crate does not
+inherit the `[profile.dev.package.*]` overrides in restactd's `Cargo.toml`. Those overrides optimize the Cranelift
+compile path, which a debug build otherwise leaves unoptimized. Without them, a debug build of your binary can need more
+than the compile child's CPU limit (`RESTACT_COMPILE_CPU_SECONDS`, 30 seconds by default) to compile the JavaScript or
+Python runner on a cold compile cache. The host then logs a warning that names the limit and boots with that tier off, so
+`PUT text/javascript` or `text/x-python` answers `415`. A release build is not affected. To keep the tiers in debug
+builds, copy the overrides into the root `Cargo.toml` of your workspace:
+
+```toml
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-bforest]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-entity]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-bitset]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-control]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.regalloc2]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmtime-environ]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmparser]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.gimli]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.object]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmtime]
+opt-level = 1
+debug = "line-tables-only"
+```
+
+The list follows restactd's own `Cargo.toml`, so compare the two when you move to a newer restactd.
+
 ### Native verbs
 
 A native verb is the trusted analogue of an uploaded one. It is resolved, composed,
