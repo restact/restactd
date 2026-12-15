@@ -9,10 +9,11 @@ the int 5, and anything else is stored as JSON. Narrow what `obj.get` returns be
 input, compose and publish text, and a query predicate's value are strings. A call the host refuses
 raises `RuntimeError`.
 
-Every call except `log` and `llm.complete` takes its arguments by position or by keyword, and a
-non-string where a string is expected raises a catchable error (code `invalid-input`) before the
-host sees the call. `log` takes its one argument by position and writes a non-string as JSON text.
-`llm.complete` takes its one dict by position.
+Every call except `log` takes its arguments by position or by keyword, and a non-string where a
+string is expected raises a catchable error (code `invalid-input`) before the host sees the call.
+`log` takes its one argument by position and writes a non-string as JSON text. `llm.complete`
+accepts its one dict by position or as `req=`; the stub declares it by position only, under the
+name `request`.
 
 The script defines the entry point itself: `def invoke(input): ...`, returning a string, bytes,
 None, or a value that is sent as JSON.
@@ -31,7 +32,7 @@ from typing import Literal, Mapping, NamedTuple, NotRequired, Optional, Sequence
 
 PropertyValue = Union[str, int, float, bool, Sequence[Optional["PropertyValue"]], Mapping[str, Optional["PropertyValue"]]]
 """A property value: a `str`, or a JSON value. The runner refuses None as the value itself, a tuple, a set, bytes,
-a dict with a non-`str` key and an int beyond 2**53 - 1. None is allowed inside a list or dict."""
+a dict with a non-`str` key, nan, inf and an int of 2**53 or more in magnitude. None is allowed inside a list or dict."""
 
 def log(message: str, /) -> None:
     """Write one line to the host log at info level."""

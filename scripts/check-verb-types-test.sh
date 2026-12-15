@@ -18,9 +18,11 @@ interface host {
     log: func(message: string);
 }
 interface object {
-    get: func(name: string) -> option<string>;
-    get-at: func(path: string, name: string) -> option<string>;
-    set: func(name: string, value: string);
+    variant property-value { text(string), json(string) }
+    record query-object { path: string, properties: list<tuple<string, property-value>>, order-value: property-value }
+    get: func(name: string) -> option<property-value>;
+    get-at: func(path: string, name: string) -> option<property-value>;
+    set: func(name: string, value: property-value);
     record shape { properties: list<string> }
     query: func(prefix: string) -> option<string>;
 }
@@ -381,6 +383,40 @@ mkfix val-py-stale; edit "$t/sdk/python/restact.pyi" "Property values are typed 
 bad "a pyi docstring that still says property values are strings" "restact.pyi still says property values are strings"
 mkfix val-py-noparam; edit "$t/sdk/bindings.json" '"value_params": ["value"]' '"value_params": ["payload"]'
 bad "a table row naming a parameter the pyi lacks" "restact.pyi: obj.set has no parameter \`payload\`"
+
+# the value positions are read from the wit, so no table entry can be deleted to silence the type check
+mkfix wit-nofields; subst "$t/sdk/bindings.json" '"value_fields": [{"js": "RestactQueryRow.properties", "py": "QueryRow.properties"},
+                  {"js": "RestactQueryRow.orderValue", "py": "QueryRow.order_value"}],' '"value_fields": [],'
+bad "a table with no value_fields" "value_fields (js) lists [], but wit carries ['orderValue', 'properties'] as property-value"
+mkfix wit-nofields-key; subst "$t/sdk/bindings.json" '"value_fields": [{"js": "RestactQueryRow.properties", "py": "QueryRow.properties"},
+                  {"js": "RestactQueryRow.orderValue", "py": "QueryRow.order_value"}],' ''
+bad "a table without the value_fields key" "value_fields (py) lists [], but wit carries ['order_value', 'properties'] as property-value"
+mkfix wit-onefield; subst "$t/sdk/bindings.json" ',
+                  {"js": "RestactQueryRow.orderValue", "py": "QueryRow.order_value"}' ''
+bad "a table that lists one of the two value fields" "value_fields (js) lists ['properties']"
+mkfix wit-noparams; edit "$t/sdk/bindings.json" ', "value_params": ["value"]' ''
+bad "an object.set row without its value_params" "row object.set: value_params is [], but wit carries ['value'] as property-value"
+mkfix wit-noreturn; edit "$t/sdk/bindings.json" '"object.get": {"js": "obj.get", "py": "obj.get", "value_return": true}' '"object.get": {"js": "obj.get", "py": "obj.get"}'
+bad "an object.get row without its value_return" "row object.get: value_return is False, but wit says True"
+mkfix wit-extraparam; edit "$t/sdk/bindings.json" '"value_params": ["value"]' '"value_params": ["value", "name"]'
+bad "a row marking a parameter the wit does not type as a value" "row object.set: value_params is ['value', 'name'], but wit carries ['value']"
+mkfix wit-extrareturn; edit "$t/sdk/bindings.json" '"identity.subject": {"js": "caller.subject", "py": "caller.subject"}' '"identity.subject": {"js": "caller.subject", "py": "caller.subject", "value_return": true}'
+bad "a row marking a return the wit does not type as a value" "row identity.subject: value_return is True, but wit says False"
+mkfix wit-newvalue; edit "$t/wit/world.wit" "subject: func() -> option<string>;" "subject: func() -> option<property-value>;"
+bad "a wit return that became a value, with no table entry" "row identity.subject: value_return is False, but wit says True"
+mkfix wit-newfield; edit "$t/wit/world.wit" "record query-object { path: string," "record query-object { extra: property-value, path: string,"
+bad "a wit record field that became a value, with no table entry" "value_fields (js) lists ['orderValue', 'properties'], but wit carries ['extra', 'orderValue', 'properties']"
+
+# a type continued on the next line is read whole
+mkfix val-js-wrap-lead; edit "$t/sdk/js/restact.d.ts" "get(name: string): RestactValue | null;" "get(name: string): RestactValue | null
+    | string;"
+bad "a value return whose string arm starts the next line" "restact.d.ts: obj.get return is typed"
+mkfix val-js-wrap-trail; edit "$t/sdk/js/restact.d.ts" "get(name: string): RestactValue | null;" "get(name: string): RestactValue |
+    string;"
+bad "a value return whose string arm ends the next line" "which still allows a plain string"
+mkfix val-js-wrap-ok; edit "$t/sdk/js/restact.d.ts" "get(name: string): RestactValue | null;" "get(name: string): RestactValue
+    | null;"
+ok "a value return wrapped before its null arm"
 
 # cannot run (exit 2)
 cant() { local rc=0; python3 -I "$g" "$t" >/dev/null 2>&1 || rc=$?; [ "$rc" -eq 2 ] || { echo "selftest: $1 must exit 2 (got $rc)" >&2; exit 1; }; }

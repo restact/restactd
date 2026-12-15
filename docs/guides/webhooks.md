@@ -149,7 +149,7 @@ function invoke(input) {
     } catch (e) {
       continue;
     }
-    const ev = JSON.parse(row.properties.payload);
+    const ev = JSON.parse(String(row.properties.payload));
     obj.setAt(row.path, "summary", "handled " + (ev.after || (ev.issue && ev.issue.id)));
     obj.setAt(row.path, "state", "done");
     done += 1;

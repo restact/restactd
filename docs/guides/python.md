@@ -99,7 +99,8 @@ An entity verb is bound to an object. Inside the script, `obj` reads and writes 
 ```python
 # visit.py
 def invoke(input):
-    n = int(str(obj.get("visits") or 0)) + 1
+    v = obj.get("visits")
+    n = (v if isinstance(v, int) else 0) + 1
     obj.set("visits", n)
     log("visit " + str(n))
     return {"visits": n, "properties": obj.shape().properties}

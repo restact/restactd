@@ -11,9 +11,9 @@ Python runners expose it. This gate checks, in both directions:
   4. every null side carries an exemption: {"issue": <int>} or {"by_design": "<reason>"}, and a
      non-null side carries none (a landed feature turns its exemption stale and the gate red);
   5. the .pyi files parse;
-  6. every position the table marks as a property value (value_params, value_return, value_fields) is
-     typed with the tier's value alias (value_types), never a plain string, and neither stub still says
-     property values are strings.
+  6. the table marks exactly the positions wit/ types as property-value (value_params, value_return,
+     value_fields), and each is typed with the tier's value alias (value_types), never a plain string;
+     neither stub still says property values are strings.
 
 JS names are `fn` or `ns.member` (globals `log`, `obj.getAt`); Python the same with snake_case.
 Type files: sdk/js/restact.d.ts, sdk/python/restact.pyi, sdk/python/__builtins__.pyi.
@@ -60,7 +60,11 @@ def match_brace(t, i, o="{", c="}"):
 
 # ---- WIT -------------------------------------------------------------------------------------
 
-def wit_functions(root):
+VALUE_WIT = "property-value"  # the WIT variant the runners carry as a typed value
+
+
+def wit_surface(root):
+    """({iface.func: (value parameter names, returns a value)}, {(record, field)} carrying a value), from the imported interfaces."""
     texts = []
     wd = os.path.join(root, "wit")
     for n in sorted(os.listdir(wd)):
@@ -69,15 +73,27 @@ def wit_functions(root):
     imported = set()
     for t in texts:
         imported |= set(re.findall(r"\bimport\s+([\w-]+)\s*;", t))
-    funcs = set()
+    funcs, fields = {}, set()
     for t in texts:
         for m in re.finditer(r"\binterface\s+([\w-]+)\s*\{", t):
             if m.group(1) not in imported:
                 continue
             end = match_brace(t, m.end() - 1)
-            for f in re.findall(r"^\s*([\w-]+)\s*:\s*func\s*\(", t[m.end():end], flags=re.M):
-                funcs.add(f"{m.group(1)}.{f}")
-    return funcs
+            body = t[m.end():end]
+            for fm in re.finditer(r"^\s*([\w-]+)\s*:\s*func\s*\(", body, flags=re.M):
+                close = match_brace(body, fm.end() - 1, "(", ")")
+                semi = body.find(";", close)
+                ret = body[close + 1:semi if semi >= 0 else len(body)]
+                params = [p.partition(":") for p in split_top(body[fm.end():close])]
+                funcs[f"{m.group(1)}.{fm.group(1)}"] = (
+                    sorted(n.strip() for n, _, ty in params if VALUE_WIT in ty), VALUE_WIT in ret)
+            for rm in re.finditer(r"\brecord\s+([\w-]+)\s*\{", body):
+                rend = match_brace(body, rm.end() - 1)
+                for fld in split_top(body[rm.end():rend]):
+                    n, _, ty = fld.partition(":")
+                    if VALUE_WIT in ty:
+                        fields.add((rm.group(1), n.strip()))
+    return funcs, fields
 
 
 # ---- TypeScript declarations -----------------------------------------------------------------
@@ -382,7 +398,12 @@ def read_type(t, i):
             if d == 0:
                 break
             d -= 1
-        elif d == 0 and ch in ";,\n":
+        elif d == 0 and ch == "\n":
+            # a union continued on the next line (a leading or trailing | or &) is one type
+            before, after = t[i:j].rstrip()[-1:], t[j + 1:].lstrip()[:1]
+            if before not in ("|", "&") and after not in ("|", "&"):
+                break
+        elif d == 0 and ch in ";,":
             break
         j += 1
     return t[i:j].strip()
@@ -606,7 +627,8 @@ def run(root):
         fields = table.get("value_fields", [])
         if not all(isinstance(vtypes.get(s), str) for s in ("js", "py")):
             raise ValueError("sdk/bindings.json value_types needs a js and a py type name")
-        wit = wit_functions(root)
+        wit_funcs, wit_fields = wit_surface(root)
+        wit = set(wit_funcs)
     except (OSError, ValueError, KeyError, AttributeError) as e:
         print(f"check-verb-types: cannot run: {e}", file=sys.stderr)
         return 2
@@ -616,6 +638,21 @@ def run(root):
         fail(f"wit function {f} has no row in sdk/bindings.json")
     for f in sorted(set(funcs) - wit):
         fail(f"sdk/bindings.json row {f} names no guest-imported wit function")
+    # the value positions come from the WIT, so deleting a table entry cannot silence the type check
+    for k, row in sorted(funcs.items()):
+        if k not in wit_funcs:
+            continue
+        wp, wr = wit_funcs[k]
+        if sorted(row.get("value_params", [])) != wp:
+            fail(f"sdk/bindings.json row {k}: value_params is {row.get('value_params', [])}, but wit carries {wp} as property-value")
+        if bool(row.get("value_return")) != wr:
+            fail(f"sdk/bindings.json row {k}: value_return is {bool(row.get('value_return'))}, but wit says {wr}")
+    camel = lambda s: re.sub(r"-(\w)", lambda m: m.group(1).upper(), s)
+    for side, conv in (("js", camel), ("py", lambda s: s.replace("-", "_"))):
+        have = sorted(str(f.get(side, "")).rpartition(".")[2] for f in fields)
+        need_ = sorted(conv(n) for _, n in wit_fields)
+        if have != need_:
+            fail(f"sdk/bindings.json value_fields ({side}) lists {have}, but wit carries {need_} as property-value")
     want = {"js": set(extras.get("js", [])), "py": set(extras.get("py", []))}
     for k, row in sorted(funcs.items()):
         ex = row.get("exempt", {})

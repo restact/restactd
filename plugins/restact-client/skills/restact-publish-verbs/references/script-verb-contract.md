@@ -17,7 +17,8 @@ function invoke(input) {
 ```python
 # Python: def invoke(input)
 def invoke(input):
-    n = int(str(obj.get("count") or 0)) + 1
+    v = obj.get("count")
+    n = (v if isinstance(v, int) else 0) + 1
     obj.set("count", n)
     return {"count": n}           # dict/list/number are JSON-serialized
 ```

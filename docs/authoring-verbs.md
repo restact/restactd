@@ -334,6 +334,10 @@ function invoke(input) {
 }
 ```
 
+`obj.get` returns a property as the type it was written with, so a string `"5"` stays a string: narrow it
+before arithmetic. The editor stubs (`sdk/js/restact.d.ts`, `sdk/python/restact.pyi`) type a value as
+`RestactValue` and `PropertyValue`, so `tsc --checkJs` and Pyright ask for that narrowing.
+
 The host capabilities are available as globals (each bridges to the matching WIT import; per-verb
 authority is still gated by `allowed_calls` + the property ACLs + grants + policy):
 
@@ -505,7 +509,8 @@ Write a single file defining `def invoke(input)`:
 
 ```python
 def invoke(input):
-    n = int(str(obj.get("count") or 0)) + 1   # read this.count
+    v = obj.get("count")                     # read this.count
+    n = (v if isinstance(v, int) else 0) + 1
     obj.set("count", str(n))                 # write it back
     return {"count": n}                      # dict body; JSON-serialized
 ```

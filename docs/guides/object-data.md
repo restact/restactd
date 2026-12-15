@@ -285,8 +285,8 @@ This transfer verb writes the source account first and then checks for enough fu
 // transfer.js
 function invoke(input) {
   const t = JSON.parse(input);
-  const from = obj.getAt(t.from, "balance");
-  const to = obj.getAt(t.to, "balance");
+  const from = Number(obj.getAt(t.from, "balance"));
+  const to = Number(obj.getAt(t.to, "balance"));
   obj.setAt(t.from, "balance", from - t.amount);
   if (from - t.amount < 0) throw new Error("insufficient funds");   // after the first write
   obj.setAt(t.to, "balance", to + t.amount);

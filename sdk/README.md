@@ -158,13 +158,14 @@ if TYPE_CHECKING:
 
 The Python runner provides `obj.path()`, `obj.set_at_if(path, name, value, expected=None)`,
 `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)`,
-`caller.actor()` and `caller.invoker()`, and the stubs declare them. Every call except `log` and
-`llm.complete` takes its arguments by keyword as well as by position.
+`caller.actor()` and `caller.invoker()`, and the stubs declare them. Every call except `log` takes
+its arguments by keyword as well as by position (`llm.complete`'s keyword is `req`, which the stub
+leaves undeclared).
 
 Property values are typed: a string, number, boolean, array or object (`RestactValue` in the JavaScript
 stub, `PropertyValue` in the Python one). A string reads back as the same string, so narrow what
-`obj.get` returns before you do arithmetic on it, for example `Number(obj.get("n") ?? 0)` or
-`int(str(obj.get("n") or 0))`.
+`obj.get` returns before you do arithmetic on it, for example `Number(obj.get("n") ?? 0)` in JavaScript or
+`n = v if isinstance(v, int) else 0` after `v = obj.get("n")` in Python.
 
 ## Status
 
