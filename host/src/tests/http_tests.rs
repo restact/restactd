@@ -30348,7 +30348,15 @@ const ADV_OBJECT_GET: &str = "accessor-read-boundary;verb=get;target=object";
 /// Every value of the advisory header, joined: `None` when absent, so a duplicated
 /// member shows up as a different string rather than passing as one.
 fn adv_warn(h: &HeaderMap) -> Option<String> {
-    let all: Vec<&str> = h.get_all(ADV_HEADER).iter().filter_map(|v| v.to_str().ok()).collect();
+    // Only the read-boundary members: another advisory (an accessor name) may share the header.
+    let all: Vec<&str> = h
+        .get_all(ADV_HEADER)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|m| m.starts_with("accessor-read-boundary"))
+        .collect();
     if all.is_empty() {
         None
     } else {
