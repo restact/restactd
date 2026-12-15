@@ -936,9 +936,62 @@ fn bad_if_match(route: &str) -> Response {
 /// The `Restact-Warning` advisory for a `get`/`list` accessor narrower than the
 /// object read it fronts. The value is one of four fixed strings; the header is advisory only.
 fn insert_accessor_advisory(resp: &mut Response, advisory: Option<crate::executors::AccessorAdvisory>) {
-    if let Some(a) = advisory {
-        resp.headers_mut().insert("restact-warning", HeaderValue::from_static(a.header_member()));
+    insert_warning_members(resp, advisory.map(|a| a.header_member()).into_iter());
+}
+
+/// Sets `Restact-Warning` to the comma-separated members, or leaves it off when there are none.
+/// Every member is a fixed string, so nothing request-derived reaches the header.
+fn insert_warning_members<'a>(resp: &mut Response, members: impl Iterator<Item = &'a str>) {
+    let joined = members.collect::<Vec<_>>().join(", ");
+    if joined.is_empty() {
+        return;
     }
+    if let Ok(v) = HeaderValue::from_str(&joined) {
+        resp.headers_mut().insert("restact-warning", v);
+    }
+}
+
+/// A JavaScript source above this many bytes is parsed on each call out of the default run fuel;
+/// measured to exhaust it at about 185 KB, so the line sits a little under.
+const LARGE_JS_SOURCE_BYTES: usize = 163_840;
+/// The same for a Python source, measured at about 73 KB.
+const LARGE_PY_SOURCE_BYTES: usize = 65_536;
+
+/// The deploy warning for a source big enough that its per-call parse may use up the default run fuel.
+/// Absent when the deploy names its own `fuel=`.
+fn large_source_warning(media: Option<&str>, len: usize, fuel: Option<u64>) -> Option<String> {
+    let (tier, limit) = match media {
+        Some("text/javascript") => ("JavaScript", LARGE_JS_SOURCE_BYTES),
+        Some("text/x-python") => ("Python", LARGE_PY_SOURCE_BYTES),
+        _ => return None,
+    };
+    if fuel.is_some() || len <= limit {
+        return None;
+    }
+    let default_fuel = crate::wasm_exec::DEFAULT_VERB_FUEL;
+    Some(format!(
+        "this {tier} source is {len} bytes; a {tier} source over {limit} bytes may use up the default run fuel ({default_fuel}) just being parsed on each call, and answer 429 cpu-budget; deploy it with a higher ?fuel="
+    ))
+}
+
+/// For a deploy under an accessor name with accessor dispatch on: the `warnings` entry and the
+/// `Restact-Warning` member. The name serves the matching data-plane request, and an accessor is
+/// not a read or write boundary (ADR-0149); the object's `$policy` is.
+fn accessor_name_notice(route: &str) -> Option<(String, &'static str)> {
+    let (object, name) = route.rsplit_once(':')?;
+    let (serves, member) = match name {
+        "get" => ("GET", "accessor-name;verb=get"),
+        "list" => ("GET when no get accessor is deployed", "accessor-name;verb=list"),
+        "create" => ("POST", "accessor-name;verb=create"),
+        "update" => ("PUT, and PATCH when no set accessor is deployed", "accessor-name;verb=update"),
+        "set" => ("PATCH", "accessor-name;verb=set"),
+        "delete" => ("DELETE", "accessor-name;verb=delete"),
+        _ => return None,
+    };
+    let text = format!(
+        "'{name}' is an accessor name: with accessor dispatch on, this verb now serves {serves} on /v1/{object}; an accessor is not a read or write boundary, the object's $policy is"
+    );
+    Some((text, member))
 }
 
 /// A 204 carrying only the facet's new `ETag` (no `Content-Type`).
@@ -1160,6 +1213,7 @@ async fn upload_module_inner(
         );
     }
     let bytes = body.to_vec();
+    let source_len = bytes.len();
 
     let limits = match rules.limits(p.fuel, p.mem_mb, p.wall_ms, &p.verb) {
         Ok(l) => l,
@@ -1669,6 +1723,11 @@ async fn upload_module_inner(
             {
                 warnings.push("this receiver's writes count against the shared anonymous storage".to_string());
             }
+            warnings.extend(large_source_warning(p.lang.as_deref(), source_len, p.fuel));
+            let name_notice = state.accessor_dispatch.then(|| accessor_name_notice(&p.verb)).flatten();
+            if let Some((text, _)) = &name_notice {
+                warnings.push(text.clone());
+            }
             let mut body = serde_json::json!({
                 "verb": p.verb,
                 "kind": kind.as_str(),
@@ -1683,7 +1742,7 @@ async fn upload_module_inner(
             if let Ok(loc) = HeaderValue::from_str(&format!("/v1/{}", p.verb)) {
                 resp.headers_mut().insert(axum::http::header::LOCATION, loc);
             }
-            insert_accessor_advisory(&mut resp, advisory);
+            insert_warning_members(&mut resp, advisory.map(|a| a.header_member()).into_iter().chain(name_notice.map(|(_, m)| m)));
             resp
         }
         Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),

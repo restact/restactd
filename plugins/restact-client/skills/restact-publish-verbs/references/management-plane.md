@@ -60,6 +60,12 @@ does not guard the object's other read paths; set the object's `$policy`.
 `restact` prints a `warning:` line and the bridge adds a `Warning:` block. Ignore
 unknown members.
 
+A `POST /v1/modules` of a verb named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor
+dispatch on, adds a `warnings` entry (the name is an accessor, the method and path it serves, the object's
+`$policy` is the boundary) and the member `accessor-name;verb=<name>`. A `POST` of a JS source over
+163,840 bytes or a Python source over 65,536 with no `fuel` adds an entry naming `?fuel=`. `PUT …/code`
+(`204`) carries none of these.
+
 ## `…/meta` — read-only descriptor
 
 `GET …/meta` → `{route, verb}`: the descriptor with kind, **effective** limits
