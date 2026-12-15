@@ -304,6 +304,9 @@ pub(crate) mod blob_gc_tests;
 /// restactd#988: the per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`), over every creation entry.
 #[cfg(test)]
 pub(crate) mod verb_quota_tests;
+/// restactd#2162: the merged verb policy is bounded by the per-action caps (400, never 413).
+#[cfg(test)]
+mod verb_policy_bound_tests;
 #[cfg(test)]
 pub(crate) mod source_validate_budget_tests;
 #[cfg(test)]
