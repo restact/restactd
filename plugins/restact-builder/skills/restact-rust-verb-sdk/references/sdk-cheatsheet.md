@@ -1,7 +1,7 @@
 # restact-sdk cheatsheet
 
 Verified against `sdk/rust/src/lib.rs`, `sdk/rust/Cargo.toml`, `examples/word-count-sdk`,
-`examples/summarize-sdk`. Crate version 0.1.0, edition 2021, `rust-version = "1.88"`.
+`examples/summarize-sdk`. Crate version 0.1.0-rc.1, edition 2021, `rust-version = "1.88"`.
 
 ## Cargo features → worlds
 
