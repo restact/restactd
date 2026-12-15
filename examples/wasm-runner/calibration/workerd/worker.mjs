@@ -43,7 +43,11 @@ const imports = {
   'rest-act:plugin/response': family('response', ['setContentType', 'setHeader', 'setStatus']),
   'rest-act:plugin/object': family('object', ['get', 'getAt', 'getBytes', 'getBytesAt', 'path', 'query', 'remove', 'removeAt', 'set', 'setAt', 'setAtIf', 'setBytes', 'setBytesAt', 'setSubject', 'setSubjectAt', 'shape', 'shapeAt']),
   'wasi:cli/environment': { getEnvironment: () => [] },
-  'wasi:cli/exit': { exit: (s) => { throw new Error(`exit ${JSON.stringify(s)}`); } },
+  'wasi:cli/exit': {
+    exit: (s) => { throw new Error(`exit ${JSON.stringify(s)}`); },
+    // Rust 1.100's std imports exit-with-code beside exit.
+    exitWithCode: (c) => { throw new Error(`exit ${c}`); },
+  },
   'wasi:cli/stderr': { getStderr: () => stderr },
   'wasi:cli/stdin': { getStdin: refuse('getStdin') },
   'wasi:cli/stdout': { getStdout: refuse('getStdout') },

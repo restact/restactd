@@ -31,18 +31,6 @@ ignore = [
     # removes it. DROP THIS ENTRY once neither `rmcp` nor `monty` depends on
     # `chrono`; re-check at every `rmcp` and `monty` bump.
     "RUSTSEC-2026-0543",
-    # serde_json advisories, all patched by 1.0.157, which every lockfile uses
-    # except the wasm-runner crate's own, held at 1.0.154: moving it changes
-    # both pair sha256s, so it waits for a full calibration re-run
-    # (examples/wasm-runner/calibration/README.md). Not reachable there:
-    # serde_json is in the runner's graph only under proc-macros (wit-bindgen,
-    # wasmtime's component macro), and neither enables the `raw_value`
-    # feature 0649 and 0650 need; 0659 needs a map with `bool` keys, which
-    # those macros never deserialize. DROP ALL THREE at the next calibration
-    # re-run (restactd#1983).
-    "RUSTSEC-2026-0649",
-    "RUSTSEC-2026-0650",
-    "RUSTSEC-2026-0659",
 ]
 
 [licenses]

@@ -1154,12 +1154,15 @@ impl Drop for EngineProbe {
 }
 
 /// Whether the call runs the queued promise jobs (always, outside engine-regression tests).
+#[cfg(not(test))]
 fn drains_queue() -> bool {
-    #[cfg(test)]
-    if ENGINE_PROBE.get() {
-        return false;
-    }
     true
+}
+
+/// Under test, an engine-regression probe leaves the queued jobs unrun.
+#[cfg(test)]
+fn drains_queue() -> bool {
+    !ENGINE_PROBE.get()
 }
 
 /// The promises rejected while they had no handler and still have none: what a call that ends with one fails on. Each is keyed
