@@ -225,6 +225,20 @@ impl Drop for Lock {
     }
 }
 
+/// A saved record whose syncs are still to run.
+#[must_use = "the record is not durable until `finish` runs"]
+pub struct Pending(Option<config::Unsynced>);
+
+impl Pending {
+    /// Make the save durable.
+    pub fn finish(self) -> Result<(), GrantError> {
+        match self.0 {
+            Some(u) => u.sync().map_err(|e| GrantError::Store(format!("{e:#}"))),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Where a context's grant record lives.
 pub trait SecretStore: Send + Sync {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError>;
@@ -234,6 +248,11 @@ pub trait SecretStore: Send + Sync {
     }
     /// Durable: temp file, fsync, rename, fsync the directory.
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError>;
+    /// [`SecretStore::save`] that other processes see at once but that is durable only after
+    /// [`Pending::finish`], so a refresh can release the lock before the syncs (ADR-0192).
+    fn save_visible(&self, context: &str, record: &GrantRecord) -> Result<Pending, GrantError> {
+        self.save(context, record).map(|()| Pending(None))
+    }
     /// Takes the context's lock, so it waits for a refresh in flight; the lock file stays.
     fn delete(&self, context: &str) -> Result<(), GrantError>;
     /// Wait up to `wait` (zero tries once) for the context's exclusive lock.
@@ -324,6 +343,13 @@ impl SecretStore for FileStore {
             .map_err(|e| GrantError::Store(format!("{e:#}")))
     }
 
+    fn save_visible(&self, context: &str, record: &GrantRecord) -> Result<Pending, GrantError> {
+        let path = self.path(context)?;
+        let u = config::write_visible(&path, record.to_toml().as_bytes())
+            .map_err(|e| GrantError::Store(format!("{e:#}")))?;
+        Ok(Pending(Some(u)))
+    }
+
     fn delete(&self, context: &str) -> Result<(), GrantError> {
         let lock = self.lock(context, Duration::from_secs(LOCK_WAIT_SECS))?;
         self.delete_held(context, &lock)
@@ -391,6 +417,20 @@ impl<V: SecretVault> KeychainStore<V> {
         GrantError::Store(format!("the Keychain could not {what} the grant secret of {whose}: {e}"))
     }
 
+    /// Write the secret to the vault and return the record the file keeps, which holds none.
+    fn vault_first(&self, context: &str, record: &GrantRecord, reached: &mut bool) -> Result<GrantRecord, GrantError> {
+        if let Some(secret) = &record.secret {
+            self.vault
+                .set(&record.grant_id, secret)
+                .map_err(|e| Self::vault_err("save", &format!("context {context}"), e))?;
+            *reached = true;
+        }
+        let mut meta = record.clone();
+        meta.secret = None;
+        meta.store = StoreKind::Keychain;
+        Ok(meta)
+    }
+
     /// A failed delete leaves an item only the user can remove, so the message carries the command.
     fn delete_err(whose: &str, account: &str, e: GrantError) -> GrantError {
         if !valid_grant_id(account) {
@@ -424,6 +464,11 @@ impl<V: SecretVault> SecretStore for KeychainStore<V> {
     /// The secret goes to the Keychain first, so a failure there writes no record.
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError> {
         self.save_noting(context, record, &mut false)
+    }
+
+    /// The Keychain write is durable when it returns; only the record file's syncs wait.
+    fn save_visible(&self, context: &str, record: &GrantRecord) -> Result<Pending, GrantError> {
+        self.files.save_visible(context, &self.vault_first(context, record, &mut false)?)
     }
 
     fn delete(&self, context: &str) -> Result<(), GrantError> {
@@ -496,16 +541,7 @@ impl<V: SecretVault> GrantStore for KeychainStore<V> {
             .map_err(|e| Self::delete_err(&format!("grant {grant_id}"), grant_id, e))
     }
     fn save_noting(&self, context: &str, record: &GrantRecord, reached_secret_store: &mut bool) -> Result<(), GrantError> {
-        if let Some(secret) = &record.secret {
-            self.vault
-                .set(&record.grant_id, secret)
-                .map_err(|e| Self::vault_err("save", &format!("context {context}"), e))?;
-            *reached_secret_store = true;
-        }
-        let mut meta = record.clone();
-        meta.secret = None;
-        meta.store = StoreKind::Keychain;
-        self.files.save(context, &meta)
+        self.files.save(context, &self.vault_first(context, record, reached_secret_store)?)
     }
 }
 
@@ -598,6 +634,9 @@ impl SecretStore for PlatformStore {
     }
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError> {
         self.inner().save(context, record)
+    }
+    fn save_visible(&self, context: &str, record: &GrantRecord) -> Result<Pending, GrantError> {
+        self.inner().save_visible(context, record)
     }
     fn delete(&self, context: &str) -> Result<(), GrantError> {
         self.inner().delete(context)
@@ -841,7 +880,7 @@ impl<S: SecretStore> GrantSession<S> {
     /// A new token whatever is cached.
     pub async fn refresh(&self) -> Result<Token, GrantError> {
         check_url(&self.url, self.allow_plaintext)?;
-        let _lock = self.acquire().await?;
+        let lock = self.acquire().await?;
         // The secret is read inside the lock: another process may have rotated it since.
         let mut rec = self.store.load(&self.context)?.ok_or_else(|| {
             GrantError::Store(format!(
@@ -922,10 +961,19 @@ impl<S: SecretStore> GrantSession<S> {
             let _ = self.store.save(&self.context, &rec);
             return Err(GrantError::SubjectMismatch);
         }
-        // The old secret is retired, so a rotated one is durable before anything else is checked.
-        if let Some(r) = rotated {
-            rec.secret = Some(Secret::new(r));
-            self.save_rotated(&rec)?;
+        // The old secret is retired, so a rotated one is saved before anything else is checked.
+        // Other processes see it at once; the syncs run after the lock is released, so parallel
+        // commands queue only on exchanges, and the token is used only once the save is durable.
+        let pending = match rotated {
+            Some(r) => {
+                rec.secret = Some(Secret::new(r));
+                Some(self.save_rotated(&rec)?)
+            }
+            None => None,
+        };
+        drop(lock);
+        if let Some(p) = pending {
+            self.saved_rotated(p.finish())?;
         }
         let (Some(access), Some(_)) = (v.get("access_token").and_then(Value::as_str), rotated) else {
             self.set_cache(None);
@@ -944,18 +992,22 @@ impl<S: SecretStore> GrantSession<S> {
         Ok(Token { value, expires_in })
     }
 
-    fn save_rotated(&self, rec: &GrantRecord) -> Result<(), GrantError> {
-        if let Err(e) = self.store.save(&self.context, rec) {
+    fn save_rotated(&self, rec: &GrantRecord) -> Result<Pending, GrantError> {
+        let r = self.store.save_visible(&self.context, rec);
+        self.saved_rotated(r)
+    }
+
+    fn saved_rotated<T>(&self, r: Result<T, GrantError>) -> Result<T, GrantError> {
+        r.map_err(|e| {
             self.set_cache(None);
-            return Err(match e {
+            match e {
                 GrantError::Store(m) => GrantError::Store(format!(
                     "{m}; the host rotated the grant secret and it was not saved, so the grant is probably lost: run `restact grant create {}` again",
                     self.context
                 )),
                 other => other,
-            });
-        }
-        Ok(())
+            }
+        })
     }
 }
 
