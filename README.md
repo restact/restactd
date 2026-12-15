@@ -34,7 +34,7 @@ images at `ghcr.io/restact/restactd`. `restactd` is the server and carries the J
 runners; `restact` is the command line client the examples below use. Download both:
 
 ```sh
-VERSION=0.1.0                            # the release you want
+VERSION=0.1.0-rc.1                       # the release you want
 TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 base=https://github.com/restact/restactd/releases/download/v$VERSION
 curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
@@ -52,7 +52,7 @@ the same directory. A new terminal has none of those variables, so set them agai
 check that the server answers:
 
 ```sh
-VERSION=0.1.0                            # the same release
+VERSION=0.1.0-rc.1                       # the same release
 TARGET=x86_64-unknown-linux-gnu          # the same target
 export PATH="$PWD/restactd-v$VERSION-$TARGET/bin:$PWD/restact-v$VERSION-$TARGET/bin:$PATH"
 curl localhost:8080/healthz              # ok
@@ -102,7 +102,7 @@ playground's origin admitted. `make playground` serves the playground, a static 
 Releases publish images to `ghcr.io/restact/restactd` ([Install](docs/start/install.md#run-a-container-image)). Run one:
 
 ```sh
-VERSION=0.1.0                            # the release you want
+VERSION=0.1.0-rc.1                       # the release you want
 docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 ghcr.io/restact/restactd:$VERSION
 ```
 
@@ -110,7 +110,7 @@ The image holds the server only; `restact` is not in it. In a second terminal, g
 release archive and put it on your `PATH`:
 
 ```sh
-VERSION=0.1.0                            # the release you started
+VERSION=0.1.0-rc.1                       # the release you started
 TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 base=https://github.com/restact/restactd/releases/download/v$VERSION
 curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz

@@ -50,7 +50,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! restact-sdk = "0.1"                          # add features = ["compose"] etc. to widen the world
+//! restact-sdk = "0.1.0-rc.1"                   # add features = ["compose"] etc. to widen the world
 //!
 //! [lib]
 //! crate-type = ["cdylib"]
