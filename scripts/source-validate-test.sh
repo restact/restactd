@@ -216,6 +216,60 @@ write_timeouts() {
   judge "[$m] POST rollback to the big source" 204 sv:rb "$before"
 }
 
+# Boundary sources of exactly the size where the deploy warns about the run fuel: a source over the
+# tier's threshold (Python 64 KiB, JavaScript 160 KiB), deployed without fuel=, may exhaust the default
+# run fuel on every call. The padding is one trailing comment, so each source is valid and exact.
+python3 - "$SCRATCH" <<'PY'
+import sys
+d = sys.argv[1]
+def pad(head, n, mark):
+    return head + mark + "x" * (n - len(head) - len(mark))
+for name, head, mark, limit in (("js", "function invoke(i){return 'w';}\n", "//", 163840), ("py", "def invoke(i): return 'w'\n", "#", 65536)):
+    for tag, n in (("at", limit), ("over", limit + 1), ("small", 200)):
+        open("%s/warn-%s-%s" % (d, name, tag), "w").write(pad(head, n, mark))
+PY
+
+# fuel_warnings: how many entries of the response's "warnings" array (R_BODY) mention fuel.
+fuel_warnings() { printf '%s' "$R_BODY" | python3 -c 'import json,sys; print(sum("fuel" in w for w in json.load(sys.stdin).get("warnings", [])))' 2>/dev/null || echo bad; }
+# one_fuel_warning <desc>: R_CODE is 201 and exactly one warning mentions fuel, the size, "may" and the remedy.
+one_fuel_warning() {
+  local d="$1" size="$2"
+  [ "$R_CODE" = 201 ] || { bad "$d: wanted 201, got $R_CODE: ${R_BODY:0:160}"; return; }
+  [ "$(fuel_warnings)" = 1 ] || { bad "$d: wanted exactly one fuel warning, got: ${R_BODY:0:300}"; return; }
+  local want
+  for want in "$size" may "fuel="; do
+    case "$R_BODY" in *"$want"*) ;; *) bad "$d: the warning must name '$want': ${R_BODY:0:300}"; return;; esac
+  done
+  ok "$d (201, one warning naming $size bytes, may, fuel=)"
+}
+# no_fuel_warning <desc>
+no_fuel_warning() {
+  local d="$1"
+  [ "$R_CODE" = 201 ] || { bad "$d: wanted 201, got $R_CODE: ${R_BODY:0:160}"; return; }
+  [ "$(fuel_warnings)" = 0 ] && ok "$d (201, no fuel warning)" || bad "$d: unexpected fuel warning: ${R_BODY:0:300}"
+}
+
+# warn_suite <label>: the deploy warns of a source big enough to exhaust the default run fuel.
+warn_suite() {
+  local m="$1" t lang ct limit
+  M0="$B/v1/modules"
+  for t in js py; do
+    if [ "$t" = js ]; then lang=text/javascript; ct="$JS"; limit=163840; else lang=text/x-python; ct="$PY"; limit=65536; fi
+    say "[$m] $t: a source over $limit bytes deployed without fuel= warns that the run may exhaust the default fuel"
+    req -X POST -H "$ct" --data-binary @"$SCRATCH/warn-$t-over" "$M0?verb=wn:${t}over&kind=function&lang=$lang&wall_ms=30000"
+    one_fuel_warning "[$m] $t over the threshold" "$((limit + 1))"
+    req -X POST -H "$ct" --data-binary @"$SCRATCH/warn-$t-at" "$M0?verb=wn:${t}at&kind=function&lang=$lang&wall_ms=30000"
+    no_fuel_warning "[$m] $t exactly at the threshold ($limit bytes)"
+    req -X POST -H "$ct" --data-binary @"$SCRATCH/warn-$t-over" "$M0?verb=wn:${t}fuel&kind=function&lang=$lang&wall_ms=30000&fuel=3000000000"
+    no_fuel_warning "[$m] $t over the threshold with fuel= is quiet"
+    req -X POST -H "$ct" --data-binary @"$SCRATCH/warn-$t-small" "$M0?verb=wn:${t}small&kind=function&lang=$lang&wall_ms=30000"
+    no_fuel_warning "[$m] $t small source is quiet"
+    req -X POST -H "$ct" --data-binary @"$SCRATCH/warn-$t-small" "$M0?verb=wn:${t}repl&kind=function&lang=$lang&wall_ms=30000"
+    req -X POST -H "$ct" --data-binary @"$SCRATCH/warn-$t-over" "$M0?verb=wn:${t}repl&kind=function&lang=$lang&wall_ms=30000"
+    one_fuel_warning "[$m] $t replacing a verb with a large source warns" "$((limit + 1))"
+  done
+}
+
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 
@@ -228,6 +282,11 @@ start_host && small_suite "in-process"
 start_host RESTACT_ISOLATION=process && small_suite "process"
 write_timeouts "in-process"
 write_timeouts "process" RESTACT_ISOLATION=process
+
+say "Large-source deploy warning, in-process"
+start_host && warn_suite "in-process"
+say "Large-source deploy warning, process isolation"
+start_host RESTACT_ISOLATION=process && warn_suite "process"
 
 say "Backend: in-process (RESTACT_SOURCE_VALIDATE_WALL_MS=100)"
 start_host RESTACT_SOURCE_VALIDATE_WALL_MS=100 && tiny_window_suite "in-process"

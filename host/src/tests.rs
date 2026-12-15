@@ -299,6 +299,8 @@ pub(crate) mod sec_principal_tests;
 #[cfg(test)]
 pub(crate) mod serde_json_nesting_tests;
 #[cfg(test)]
+pub(crate) mod large_source_warning_tests;
+#[cfg(test)]
 pub(crate) mod source_validate_budget_tests;
 /// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
 #[cfg(test)]
