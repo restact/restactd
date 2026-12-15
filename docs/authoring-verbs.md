@@ -334,9 +334,8 @@ function invoke(input) {
 }
 ```
 
-A script verb answers `application/json` unless it declares another type with `produces`. This one returns text, so
-deploy it with `produces=text/plain`; a verb that returns text sets `produces=text/plain`, and one that returns an object
-needs nothing.
+A script verb answers `application/json` unless it declares another type with `produces`. A verb that returns text sets
+`produces=text/plain`, as this one does, and one that returns an object needs nothing.
 
 `obj.get` returns a property as the type it was written with, so a string `"5"` stays a string: narrow it
 before arithmetic. The editor stubs (`sdk/js/restact.d.ts`, `sdk/python/restact.pyi`) type a value as
