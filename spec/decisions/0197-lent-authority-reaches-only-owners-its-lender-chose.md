@@ -8,8 +8,7 @@ summary: >-
 ---
 # ADR-0197 — Lent authority reaches only owners its lender chose (restactd#2156)
 
-**Status.** Accepted 2026-12-14; choices 1 to 3 below are the recommended options of the design review, confirmed by
-the coordinator for the maintainer and awaiting the maintainer's own confirmation · **Date:** 2026-12-14 ·
+**Status.** Accepted 2026-12-14; choices 1 to 3 below approved by Chris Byrd, 2026-12-14 · **Date:** 2026-12-14 ·
 **Amends:** ADR-0039, ADR-0043, ADR-0044, ADR-0045, ADR-0196 · **Feature token:** none · **Driven by:**
 restactd#2156; restact-js ADR 0038 section 6 has the shadow half of the hazard and no rule yet ·
 **Relates to:** ADR-0052, ADR-0060, ADR-0062, ADR-0118, ADR-0147. No `wit/`, x-restact schema, registry or draft change.
@@ -117,7 +116,7 @@ shadow half applies. An off switch would reopen scenario 1, so there is none.
 
 ## Choices made
 
-These are the recommended options of the design review, recorded as made and flagged for the maintainer's confirmation.
+Approved by Chris Byrd, 2026-12-14.
 
 1. The refusal is `503` `unavailable` (host-attested, the same client guidance as ADR-0196's not-owner refusal).
    Rejected: `403` `forbidden`, which a guest can raise itself and which reads like an `execute` refusal.
@@ -138,6 +137,10 @@ These are the recommended options of the design review, recorded as made and fla
   record of what the writer saw, which is this decision.
 - **Pattern calls in a lent frame reach only verbs that switch.** Cheapest, but it refuses the lender's own per-instance
   class verbs and does nothing for exact-edge shadows (scenarios 3 and 4).
+- **Admit the calling verb's own owner on pattern edges (open choice, not ruled on).** A pinned library could then
+  dispatch by `*:` to its own owner's verbs. It is sound by induction, since every running non-native lent frame's
+  owner is already the lender or a chosen owner, provided natives are excluded. It is not adopted; it waits on a
+  maintainer's ruling.
 - **Run a foreign pattern target as the request caller.** There is no request caller in a firing or a hook, and it
   changes a veto's authority silently.
 - **The lender names trusted principals** (a policy action or deploy parameter). A new policy vocabulary, so a draft and
@@ -155,6 +158,9 @@ These are the recommended options of the design review, recorded as made and fla
   registration is deleted and created again. The callee's owner ends it by making the verb switch, or its shadow is
   removed.
 - A verb saved before this rule has no pins and refuses foreign callees until it is saved again.
+- A pinned library's own `*:` call is refused under lent authority too: a pattern edge pins no one, so a library
+  verb run on the lender's authority cannot dispatch by pattern to its own owner's verbs. It uses an exact edge, or the
+  target switches.
 - A verb written by a stranger and shared at a composed path is reachable only if the lending owner chose that owner
   by an exact edge. A consumer whose workspace members define caller-run verbs reached by a steward's `*:` verbs
   loses those until the verbs move to exact edges or switch.
@@ -174,6 +180,8 @@ These are the recommended options of the design review, recorded as made and fla
 ## Residual risk
 
 - A shadow already in place when the calling verb's owner writes an edge is pinned; saving the verb vouches for it.
+  Every code write of the calling verb, a bug-fix `PUT :verb/code` and a rollback included, re-pins every exact edge to
+  what resolves at that moment, and its owner cannot see the pins.
 - The pinned owner may define more specific verbs wherever it owns objects, and a lending owner trusts that owner's
   code at every route the edge can reach.
 - Pins come from the registry of the node that wrote them, which can lag a peer's deployment (the residual of
