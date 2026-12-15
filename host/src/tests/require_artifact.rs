@@ -100,34 +100,18 @@ mod scrub_tests {
 
     #[test]
     fn nested_cargo_build_drops_per_package_env() {
-        for k in [
-            "CARGO_PKG_NAME",
-            "CARGO_PKG_VERSION_MAJOR",
-            "CARGO_MANIFEST_DIR",
-            "CARGO_MANIFEST_PATH",
-            "OUT_DIR",
-        ] {
+        for k in ["CARGO_PKG_NAME", "CARGO_PKG_VERSION_MAJOR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "OUT_DIR"] {
             assert!(is_per_package_var(k), "{k} must be scrubbed");
         }
-        for k in [
-            "CARGO",
-            "CARGO_HOME",
-            "RUSTUP_TOOLCHAIN",
-            "CARGO_TARGET_DIR",
-            "CARGO_INCREMENTAL",
-            "RUSTFLAGS",
-        ] {
+        for k in ["CARGO", "CARGO_HOME", "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "CARGO_INCREMENTAL", "RUSTFLAGS"] {
             assert!(!is_per_package_var(k), "{k} must be kept");
         }
         // Against the real test environment: every per-package variable cargo exported here is
         // removed from the command, and nothing else is touched.
         let mut cmd = std::process::Command::new("cargo");
         super::scrub_nested_cargo_env(&mut cmd);
-        let removed: Vec<String> = cmd
-            .get_envs()
-            .filter(|(_, v)| v.is_none())
-            .map(|(k, _)| k.to_string_lossy().into_owned())
-            .collect();
+        let removed: Vec<String> =
+            cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
         let expected: Vec<String> = std::env::vars_os()
             .filter_map(|(k, _)| k.to_str().map(str::to_owned))
             .filter(|k| is_per_package_var(k))

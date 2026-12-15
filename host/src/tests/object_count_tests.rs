@@ -25,8 +25,8 @@
 //!
 //! Every test that holds or intercepts something asserts that the intercept fired.
 
-use std::collections::BTreeMap;
 use crate::store::AttrsExt;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,15 +36,15 @@ use axum::http::{header, HeaderMap, Request, StatusCode};
 use serde_json::Value;
 use tower::ServiceExt;
 
-use crate::tests::anchored_definitions_tests::have_runner;
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{token, uniq, SECRET};
-use crate::tests::http_tests::{mk_state_bound, with_reown_policy};
 use crate::policy::ObjectBinding;
 use crate::store::{
-    Cursor, DeploymentRecord, FsStore, GrantPatch, GrantRecord, MemStore, Query, QueryRow,
-    RegistrationRecord, SecretRotation, Store,
+    Cursor, DeploymentRecord, FsStore, GrantPatch, GrantRecord, MemStore, Query, QueryRow, RegistrationRecord,
+    SecretRotation, Store,
 };
+use crate::tests::anchored_definitions_tests::have_runner;
+use crate::tests::grants_tests::{token, uniq, SECRET};
+use crate::tests::http_tests::{mk_state_bound, with_reown_policy};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const MOUNT: &str = "ws/{ws}/secrets/{name}";
@@ -173,7 +173,8 @@ fn state_with(
     sink: Arc<CountingSink>,
     setup: impl FnOnce(&WasmtimeExecutor),
 ) -> Arc<AppState> {
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    let coord: Arc<dyn crate::coordinator::Coordinator> =
+        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let mut exec = WasmtimeExecutor::with_backends(
         store.clone(),
         coord.clone(),
@@ -187,7 +188,11 @@ fn state_with(
     exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
     exec.set_secrets_backend(sink);
     let guard_on = cfg.auth && (cfg.binding.is_coupled() || cfg.inheritance);
-    exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(cfg.auth, cfg.binding.is_coupled(), cfg.inheritance));
+    exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(
+        cfg.auth,
+        cfg.binding.is_coupled(),
+        cfg.inheritance,
+    ));
     let jwt = cfg.auth.then(|| SECRET.to_vec());
     let st = mk_state_bound(Arc::new(exec), jwt, Default::default(), cfg.binding);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -217,7 +222,15 @@ struct R {
     json: Value,
 }
 
-async fn call(st: &Arc<AppState>, method: &str, uri: &str, bearer: Option<&str>, headers: &[(&str, &str)], ctype: Option<&str>, body: &str) -> R {
+async fn call(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    headers: &[(&str, &str)],
+    ctype: Option<&str>,
+    body: &str,
+) -> R {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = bearer {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -228,7 +241,10 @@ async fn call(st: &Arc<AppState>, method: &str, uri: &str, bearer: Option<&str>,
     for (k, v) in headers {
         b = b.header(*k, *v);
     }
-    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body.to_string())).expect("request")).await.expect("response");
+    let resp = crate::grants::test_router(st)
+        .oneshot(b.body(Body::from(body.to_string())).expect("request"))
+        .await
+        .expect("response");
     let status = resp.status();
     let headers = resp.headers().clone();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
@@ -275,7 +291,11 @@ fn assert_quota(r: &R, ctx: &str) {
     assert_eq!(r.json["restact_code"], "quota", "{ctx}: {}", r.text);
     let detail = r.json["detail"].as_str().unwrap_or("");
     assert!(detail.contains("objects"), "{ctx}: the detail names the objects dimension: {detail:?}");
-    assert!(r.headers.get(header::RETRY_AFTER).is_none(), "{ctx}: waiting does not help, so no Retry-After: {:?}", r.headers);
+    assert!(
+        r.headers.get(header::RETRY_AFTER).is_none(),
+        "{ctx}: waiting does not help, so no Retry-After: {:?}",
+        r.headers
+    );
 }
 
 #[track_caller]
@@ -313,7 +333,10 @@ fn assert_exact(st: &Arc<AppState>, owner: &str, paths: &[String], want: u64, ct
 }
 
 fn seed(st: &Arc<AppState>, path: &str, owner: &str) {
-    let m = BTreeMap::from([("k".to_string(), serde_json::Value::from("v".to_string())), ("$owner".to_string(), serde_json::Value::from(owner.to_string()))]);
+    let m = BTreeMap::from([
+        ("k".to_string(), serde_json::Value::from("v".to_string())),
+        ("$owner".to_string(), serde_json::Value::from(owner.to_string())),
+    ]);
     st.store.put_attrs(path, &m).expect("seed");
 }
 
@@ -378,7 +401,11 @@ async fn h2_blob_and_secret_creations_past_the_cap_are_429_and_write_no_secret()
         let slot = format!("ws/{t}/secrets/s1");
         assert_quota(&put_secret(&st, &alice, &slot).await, &format!("[{n}] a secret-slot creation"));
         assert!(!exists(&st, &slot), "[{n}] no slot stored");
-        assert_eq!(sink.0.load(Ordering::SeqCst), 0, "[{n}] the refused creation wrote no value to the secrets backend");
+        assert_eq!(
+            sink.0.load(Ordering::SeqCst),
+            0,
+            "[{n}] the refused creation wrote no value to the secrets backend"
+        );
 
         let r = put_blob(&st, &alice, &format!("{t}/bl")).await;
         assert!(r.status.is_success(), "[{n}] overwriting a blob at the cap succeeds: {} {}", r.status, r.text);
@@ -440,14 +467,29 @@ async fn h4_a_verb_creating_past_the_cap_gets_the_quota_code_at_the_call() {
             for p in [format!("{t}/7"), shared.clone()] {
                 assert!(!exists(&st, &p), "[{n}] nothing stored at {p}");
             }
-            assert_exact(&st, &alice, &[o1.clone(), o2.clone(), format!("{t}/7"), shared.clone()], 2, &format!("[{n}] after the refusals"));
+            assert_exact(
+                &st,
+                &alice,
+                &[o1.clone(), o2.clone(), format!("{t}/7"), shared.clone()],
+                2,
+                &format!("[{n}] after the refusals"),
+            );
 
             // Controls: the same verbs for a principal below the cap, and an update at the cap.
             let r = invoke(&st, Some(&bob), &format!("{t}/9:mk")).await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] control: bob creates through the bound set: {}", r.text);
-            assert_eq!(owner_of(&st, &format!("{t}/9")).as_deref(), Some(bob.as_str()), "[{n}] the caller owns what it created");
+            assert_eq!(
+                owner_of(&st, &format!("{t}/9")).as_deref(),
+                Some(bob.as_str()),
+                "[{n}] the caller owns what it created"
+            );
             let r = invoke(&st, Some(&alice), &format!("{t}/o1:mk")).await;
-            assert_eq!(r.status, StatusCode::OK, "[{n}] control: a bound set on alice's existing object is an update: {}", r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "[{n}] control: a bound set on alice's existing object is an update: {}",
+                r.text
+            );
         }
     }
 }
@@ -467,7 +509,10 @@ async fn h5_an_invocation_creating_more_than_the_remaining_budget_is_429() {
                 r#"function invoke(i){{ obj.setAt("{}","k","v"); obj.setAt("{}","k","v"); obj.setAt("{}","k","v"); return "ok"; }}"#,
                 xs[0], xs[1], xs[2]
             );
-            let two = format!(r#"function invoke(i){{ obj.setAt("{}","k","v"); obj.setAt("{}","k","v"); return "ok"; }}"#, xs[0], xs[1]);
+            let two = format!(
+                r#"function invoke(i){{ obj.setAt("{}","k","v"); obj.setAt("{}","k","v"); return "ok"; }}"#,
+                xs[0], xs[1]
+            );
             for (name, src) in [("many", many), ("two", two)] {
                 let r = deploy_js(&st, &alice, &format!("verb={t}/{name}:go&kind=action&exec=public"), &src).await;
                 assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {name}: {}", r.text);
@@ -529,20 +574,48 @@ impl Spy {
 }
 
 impl Store for Spy {
-    fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
-    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> { self.inner.put_data_blob(a, b, pin) }
-    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
-    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
-    fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
-    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
-    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
-    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
-    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> { self.inner.deployment(route) }
-    fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
-    fn label(&self) -> &'static str { self.inner.label() }
-    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
+    fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> {
+        self.inner.put_blob(a, b)
+    }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> {
+        self.inner.put_data_blob(a, b, pin)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> {
+        self.inner.release_blob_pins(scope, tree)
+    }
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> {
+        self.inner.discard_writer_temp(pid)
+    }
+    fn recount_blob_refs(&self) -> io::Result<()> {
+        self.inner.recount_blob_refs()
+    }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> {
+        self.inner.reclaim_unreferenced_blobs()
+    }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> {
+        self.inner.get_blob_bounded(a, max)
+    }
+    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> {
+        self.inner.put_deployment(r)
+    }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
+        self.inner.deployments()
+    }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        self.inner.deployment(route)
+    }
+    fn delete_deployment(&self, r: &str) -> io::Result<()> {
+        self.inner.delete_deployment(r)
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn backend_tag(&self) -> &'static str {
+        self.inner.backend_tag()
+    }
+    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> {
+        self.inner.get_attrs(p)
+    }
     fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
         self.fire_if(std::iter::once(p));
         self.inner.put_attrs(p, a)
@@ -551,54 +624,134 @@ impl Store for Spy {
         self.fire_if(w.iter().map(|(p, _)| p.as_str()));
         self.inner.put_attrs_batch(w)
     }
-    fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
-    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
-    fn owner_object_count(&self, o: &str) -> io::Result<u64> { self.inner.owner_object_count(o) }
-    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
-    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
-    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
-    fn recount_owner_objects(&self) -> io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
-    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
-    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> io::Result<crate::store::Probe> {
+    fn delete_attrs(&self, p: &str) -> io::Result<()> {
+        self.inner.delete_attrs(p)
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.inner.object_cap()
+    }
+    fn owner_object_count(&self, o: &str) -> io::Result<u64> {
+        self.inner.owner_object_count(o)
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.inner.storage_cap()
+    }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_stored_bytes(o)
+    }
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
+        self.inner.put_attrs_owner_move(p, a)
+    }
+    fn recount_owner_objects(&self) -> io::Result<()> {
+        self.inner.recount_owner_objects()
+    }
+    fn list_objects(&self) -> io::Result<Vec<String>> {
+        self.inner.list_objects()
+    }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::io::Result<(Vec<String>, Option<String>)> {
+        self.inner.object_children(parent, after, limit)
+    }
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> io::Result<crate::store::Probe> {
         self.probes.fetch_add(1, Ordering::SeqCst);
         self.inner.probe_foreign_descendant(prefix, owner, bound)
     }
-    fn note_foreign_write(&self) { self.inner.note_foreign_write() }
-    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
-    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
-    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
-    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(r, cap) }
-    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
-    fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
-    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
-    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> { self.inner.put_grant(r) }
+    fn note_foreign_write(&self) {
+        self.inner.note_foreign_write()
+    }
+    fn ordered_query_scans_prefix(&self) -> bool {
+        self.inner.ordered_query_scans_prefix()
+    }
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        self.inner.query(q)
+    }
+    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> {
+        self.inner.put_registration(r)
+    }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> {
+        self.inner.create_registration(r, cap)
+    }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
+        self.inner.registrations()
+    }
+    fn delete_registration(&self, id: &str) -> io::Result<()> {
+        self.inner.delete_registration(id)
+    }
+    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> {
+        self.inner.registration_present_shared(id)
+    }
+    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> {
+        self.inner.put_grant(r)
+    }
     fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> io::Result<Option<usize>> {
         self.inner.create_grant_record(r, now, prune, cap)
     }
     fn record_exchange(&self, id: &str, now: u64, r: Option<&SecretRotation>) -> io::Result<Option<GrantRecord>> {
         self.inner.record_exchange(id, now, r)
     }
-    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> { self.inner.consume_client_code(h) }
-    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> {
+        self.inner.consume_client_code(h)
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> {
+        self.inner.set_initial_secret(id, now, h)
+    }
     fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> io::Result<Option<GrantRecord>> {
         self.inner.patch_grant_fields(id, subject, now, p)
     }
-    fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
-    fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }
-    fn grants_of_subject(&self, s: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_of_subject(s) }
-    fn exchanged_grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
-    fn grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_for_actor(a) }
-    fn wipe_all(&self) -> io::Result<()> { self.inner.wipe_all() }
-    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
-    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
-    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
-    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
-    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
-    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
-    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
-    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
-    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> { self.inner.checkpoint(dest) }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants()
+    }
+    fn delete_grant(&self, id: &str) -> io::Result<()> {
+        self.inner.delete_grant(id)
+    }
+    fn grants_of_subject(&self, s: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants_of_subject(s)
+    }
+    fn exchanged_grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.exchanged_grants_for_actor(a)
+    }
+    fn grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants_for_actor(a)
+    }
+    fn wipe_all(&self) -> io::Result<()> {
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.page_token_key(fresh)
+    }
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_page_token_key()
+    }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_identity_key()
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.put_identity_key(key, replace)
+    }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> {
+        self.inner.identity_key_id()
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> {
+        self.inner.put_identity_key_id(id)
+    }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        self.inner.identity_mode()
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> {
+        self.inner.put_identity_mode(mode)
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
 }
 
 /// A creation by the same owner lands between the call-time check and the commit. The commit's
@@ -630,12 +783,19 @@ async fn h6_a_creation_landing_before_the_commit_is_refused_at_the_commit() {
             spy.before_write_of(
                 &target,
                 Box::new(move || {
-                    let m = BTreeMap::from([("k".to_string(), serde_json::Value::from("v".to_string())), ("$owner".to_string(), serde_json::Value::from(a2))]);
+                    let m = BTreeMap::from([
+                        ("k".to_string(), serde_json::Value::from("v".to_string())),
+                        ("$owner".to_string(), serde_json::Value::from(a2)),
+                    ]);
                     inner.put_attrs(&path, &m).expect("the intruding creation fits");
                 }),
             );
             let r = invoke(&st, Some(&alice), &format!("{t}/7:mk")).await;
-            assert_eq!(spy.fired.load(Ordering::SeqCst), 1, "[{n}] the intruding creation landed before the commit (else this is vacuous)");
+            assert_eq!(
+                spy.fired.load(Ordering::SeqCst),
+                1,
+                "[{n}] the intruding creation landed before the commit (else this is vacuous)"
+            );
             assert!(exists(&st, &intruder), "[{n}] the intruder is stored");
             assert_quota(&r, &format!("[{n}] the commit's refusal"));
             assert!(!exists(&st, &target), "[{n}] none of the invocation's writes persist");
@@ -664,16 +824,22 @@ async fn h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_c
             );
             spec.granted_data = true;
             let route = format!("{t}/{{id}}:mk");
-            let st = state_with(spy.clone(), Cfg::PLAIN.atomic(atomic), None, Arc::new(CountingSink(AtomicUsize::new(0))), |exec| {
-                exec.register_native_verb(
-                    &route,
-                    spec,
-                    Arc::new(|ctx| {
-                        ctx.set("k", "v")?;
-                        Ok(Vec::new())
-                    }),
-                );
-            });
+            let st = state_with(
+                spy.clone(),
+                Cfg::PLAIN.atomic(atomic),
+                None,
+                Arc::new(CountingSink(AtomicUsize::new(0))),
+                |exec| {
+                    exec.register_native_verb(
+                        &route,
+                        spec,
+                        Arc::new(|ctx| {
+                            ctx.set("k", "v")?;
+                            Ok(Vec::new())
+                        }),
+                    );
+                },
+            );
             let (held, target, intruder) = (format!("{t}/held"), format!("{t}/7"), format!("{t}/intruder"));
             seed(&st, &held, &alice);
             let inner = b.store.clone();
@@ -682,12 +848,19 @@ async fn h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_c
             spy.before_write_of(
                 &target,
                 Box::new(move || {
-                    let m = BTreeMap::from([("k".to_string(), serde_json::Value::from("v".to_string())), ("$owner".to_string(), serde_json::Value::from(a2))]);
+                    let m = BTreeMap::from([
+                        ("k".to_string(), serde_json::Value::from("v".to_string())),
+                        ("$owner".to_string(), serde_json::Value::from(a2)),
+                    ]);
                     inner.put_attrs(&path, &m).expect("the intruding creation fits");
                 }),
             );
             let r = invoke(&st, Some(&alice), &format!("{t}/7:mk")).await;
-            assert_eq!(spy.fired.load(Ordering::SeqCst), 1, "[{n}] the intruding creation landed before the commit (else this is vacuous)");
+            assert_eq!(
+                spy.fired.load(Ordering::SeqCst),
+                1,
+                "[{n}] the intruding creation landed before the commit (else this is vacuous)"
+            );
             assert!(exists(&st, &intruder), "[{n}] the intruder is stored");
             assert_quota(&r, &format!("[{n}] the native commit's refusal"));
             assert!(!exists(&st, &target), "[{n}] none of the invocation's writes persist");
@@ -734,12 +907,22 @@ async fn h7_under_runs_as_owner_the_object_count_follows_the_owner() {
         let mk = |i: u32| format!("{t}/made{i}");
         for i in 1..=3 {
             let src = set_at_src(&mk(i));
-            let r = deploy_js(&st, &alice, &format!("verb={t}/mk{i}:go&kind=action&exec=public&object=allow&runs_as=owner"), &src).await;
+            let r = deploy_js(
+                &st,
+                &alice,
+                &format!("verb={t}/mk{i}:go&kind=action&exec=public&object=allow&runs_as=owner"),
+                &src,
+            )
+            .await;
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy mk{i}: {}", r.text);
         }
         let r = invoke(&st, Some(&bob), &format!("{t}/mk1:go")).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] control: bob invokes alice's owner-run verb: {}", r.text);
-        assert_eq!(owner_of(&st, &mk(1)).as_deref(), Some(alice.as_str()), "[{n}] the verb's owner owns what it created");
+        assert_eq!(
+            owner_of(&st, &mk(1)).as_deref(),
+            Some(alice.as_str()),
+            "[{n}] the verb's owner owns what it created"
+        );
         assert_eq!(count(&st, &alice), 1, "[{n}] alice is charged");
         assert_eq!(count(&st, &bob), 0, "[{n}] bob is not");
         assert_created(&put_json(&st, &alice, &format!("{t}/own")).await, &format!("[{n}] alice reaches her cap"));
@@ -768,21 +951,40 @@ async fn h8_a_hook_creation_is_charged_to_the_registrant_and_never_blocks_the_tr
         };
         // The marker the hook updates is carol's own; updating it never counts.
         seed(&st, &ran, &carol);
-        let r = deploy_js(&st, &carol, &format!("verb={t}/in/{{id}}:onCreate&kind=action&object=allow"), &hook(&format!("{t}/hooked1"))).await;
+        let r = deploy_js(
+            &st,
+            &carol,
+            &format!("verb={t}/in/{{id}}:onCreate&kind=action&object=allow"),
+            &hook(&format!("{t}/hooked1")),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
 
         // Control: carol has room (1 of 2), so the hook's creation lands and is charged to her.
         assert_created(&put_json(&st, &bob, &format!("{t}/in/a")).await, &format!("[{n}] bob's triggering write"));
         let h1 = format!("{t}/hooked1");
         assert!(wait_for("the hook's creation", || exists(&st, &h1)).await, "[{n}] control: the hook ran and created");
-        assert_eq!(owner_of(&st, &h1).as_deref(), Some(carol.as_str()), "[{n}] the registrant owns what the hook created");
+        assert_eq!(
+            owner_of(&st, &h1).as_deref(),
+            Some(carol.as_str()),
+            "[{n}] the registrant owns what the hook created"
+        );
         assert_eq!(count(&st, &carol), 2, "[{n}] carol is charged, bob is not");
         assert_eq!(count(&st, &bob), 1, "[{n}] bob has only his own object");
 
         // Carol is at the cap: the hook for the next write cannot create, the write succeeds.
-        let r = deploy_js(&st, &carol, &format!("verb={t}/in/{{id}}:onCreate&kind=action&object=allow"), &hook(&format!("{t}/hooked2"))).await;
+        let r = deploy_js(
+            &st,
+            &carol,
+            &format!("verb={t}/in/{{id}}:onCreate&kind=action&object=allow"),
+            &hook(&format!("{t}/hooked2")),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] redeploy: {}", r.text);
-        assert_created(&put_json(&st, &bob, &format!("{t}/in/b")).await, &format!("[{n}] the triggering write still succeeds at the registrant's cap"));
+        assert_created(
+            &put_json(&st, &bob, &format!("{t}/in/b")).await,
+            &format!("[{n}] the triggering write still succeeds at the registrant's cap"),
+        );
         assert!(exists(&st, &format!("{t}/in/b")), "[{n}] and is stored");
         // Give the hook time to run. Skipped, it leaves no marker; run, it saw the code quota.
         wait_for("the hook's marker", || {
@@ -826,7 +1028,10 @@ async fn h9_a_delegated_write_charges_the_subject_not_the_actor() {
         };
         let put = |tok: String, path: String| {
             let st = st.clone();
-            async move { call(&st, "PUT", &format!("/v1/{path}"), Some(&tok), &[], Some("application/json"), r#"{"k":"v"}"#).await }
+            async move {
+                call(&st, "PUT", &format!("/v1/{path}"), Some(&tok), &[], Some("application/json"), r#"{"k":"v"}"#)
+                    .await
+            }
         };
         // Control: a delegated write is accepted and owned by the subject.
         let ctl = format!("{t}/ctl");
@@ -843,7 +1048,10 @@ async fn h9_a_delegated_write_charges_the_subject_not_the_actor() {
         assert_quota(&r, &format!("[{n}] a delegated creation at the subject's cap"));
         assert!(!exists(&st, &x), "[{n}] nothing stored");
         assert_eq!(count(&st, &actor), 0, "[{n}] the actor's count never moved");
-        assert_created(&put_json(&st, &actor, &format!("{t}/own")).await, &format!("[{n}] the actor's own bearer still creates"));
+        assert_created(
+            &put_json(&st, &actor, &format!("{t}/own")).await,
+            &format!("[{n}] the actor's own bearer still creates"),
+        );
     }
 }
 
@@ -855,7 +1063,18 @@ async fn h10_anonymous_callers_share_one_count_on_an_open_host() {
         let t = tag();
         let put = |p: String, who: &'static str| {
             let st = st.clone();
-            async move { call(&st, "PUT", &format!("/v1/{p}"), None, &[("x-forwarded-for", who)], Some("application/json"), r#"{"k":"v"}"#).await }
+            async move {
+                call(
+                    &st,
+                    "PUT",
+                    &format!("/v1/{p}"),
+                    None,
+                    &[("x-forwarded-for", who)],
+                    Some("application/json"),
+                    r#"{"k":"v"}"#,
+                )
+                .await
+            }
         };
         assert_created(&put(format!("{t}/a"), "198.51.100.1").await, &format!("[{n}] first"));
         assert_created(&put(format!("{t}/b"), "198.51.100.2").await, &format!("[{n}] second, from another address"));
@@ -875,7 +1094,9 @@ async fn h10b_an_anonymous_public_action_charges_the_anonymous_count() {
         let st = plain(b.store.clone(), Cfg::PLAIN, Some(&runner));
         let t = tag();
         let alice = who(&t, "alice");
-        let src = format!(r#"function invoke(i){{ obj.setAt("{t}/anon/" + String(i).length + Date.now() % 100000 + Math.floor(Math.random()*1e9),"k","v"); return "ok"; }}"#);
+        let src = format!(
+            r#"function invoke(i){{ obj.setAt("{t}/anon/" + String(i).length + Date.now() % 100000 + Math.floor(Math.random()*1e9),"k","v"); return "ok"; }}"#
+        );
         let r = deploy_js(&st, &alice, &format!("verb={t}/pub:go&kind=action&exec=public"), &src).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         let before = count(&st, "anonymous");
@@ -903,13 +1124,23 @@ async fn h11_a_write_to_a_hidden_object_answers_like_an_empty_path_at_the_cap() 
         let private = BTreeMap::from([
             ("k".to_string(), serde_json::Value::from("v".to_string())),
             ("$owner".to_string(), serde_json::Value::from(alice.clone())),
-            ("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#.to_string())),
+            (
+                "$policy".to_string(),
+                serde_json::Value::from(
+                    r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#.to_string(),
+                ),
+            ),
         ]);
         st.store.put_attrs(&hidden, &private).expect("seed the hidden object");
 
         // Below the cap: the hidden object keeps its answer, the empty path is created.
         let r = put_json(&st, &bob, &hidden).await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] control: the hidden object answers 404 below the cap: {}", r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] control: the hidden object answers 404 below the cap: {}",
+            r.text
+        );
         assert_created(&put_json(&st, &bob, &empty).await, &format!("[{n}] control: the empty path is created"));
         assert_created(&put_json(&st, &bob, &format!("{t}/second")).await, &format!("[{n}] bob reaches his cap"));
 
@@ -933,12 +1164,18 @@ async fn h11b_a_hidden_object_in_an_atomic_frame_answers_like_an_empty_path() {
         let st = plain(b.store.clone(), Cfg::PLAIN.atomic(true), Some(&runner));
         let t = tag();
         let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
-        let (held, hidden, new1, new2) = (format!("{t}/held"), format!("{t}/hidden"), format!("{t}/new1"), format!("{t}/new2"));
+        let (held, hidden, new1, new2) =
+            (format!("{t}/held"), format!("{t}/hidden"), format!("{t}/new1"), format!("{t}/new2"));
         seed(&st, &held, &alice);
         let private = BTreeMap::from([
             ("k".to_string(), serde_json::Value::from("v".to_string())),
             ("$owner".to_string(), serde_json::Value::from(bob.clone())),
-            ("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#.to_string())),
+            (
+                "$policy".to_string(),
+                serde_json::Value::from(
+                    r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#.to_string(),
+                ),
+            ),
         ]);
         st.store.put_attrs(&hidden, &private).expect("seed the hidden object");
         let src = format!(
@@ -975,9 +1212,18 @@ async fn h12_the_count_is_judged_before_the_ancestor_probe() {
         // Control: below the cap the same create is an ancestor claim, and the probe is live.
         let probes0 = spy.probes.load(Ordering::SeqCst);
         let r = put_json(&st, &carol, &format!("{t}/x")).await;
-        assert_eq!(r.status, StatusCode::CONFLICT, "[{n}] control: an ancestor claim below the cap: {} {}", r.status, r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::CONFLICT,
+            "[{n}] control: an ancestor claim below the cap: {} {}",
+            r.status,
+            r.text
+        );
         assert_eq!(r.json["restact_code"], "ancestor-claim", "[{n}] {}", r.text);
-        assert!(spy.probes.load(Ordering::SeqCst) > probes0, "[{n}] control: the probe ran (else the counter proves nothing)");
+        assert!(
+            spy.probes.load(Ordering::SeqCst) > probes0,
+            "[{n}] control: the probe ran (else the counter proves nothing)"
+        );
 
         // At the cap: 429, and no probe.
         assert_created(&put_json(&st, &bob, &format!("{t}/own")).await, &format!("[{n}] bob reaches his cap"));
@@ -1002,7 +1248,10 @@ async fn h13_the_operator_signal_does_not_exempt_the_count() {
         let opput = |p: String| {
             let st = st.clone();
             let tok = tok.clone();
-            async move { call(&st, "PUT", &format!("/v1/{p}"), Some(&tok), &signal, Some("application/json"), r#"{"k":"v"}"#).await }
+            async move {
+                call(&st, "PUT", &format!("/v1/{p}"), Some(&tok), &signal, Some("application/json"), r#"{"k":"v"}"#)
+                    .await
+            }
         };
         for x in ["e1", "e2"] {
             seed(&st, &format!("{t}/{x}/child"), &alice);
@@ -1029,7 +1278,8 @@ async fn h13b_a_reown_over_the_cap_succeeds_and_moves_the_counts() {
         seed(&st, &format!("{t}/a1"), &alice);
         seed(&st, &format!("{t}/a2"), &alice);
         assert_eq!((count(&st, &alice), count(&st, &bob)), (2, 1), "[{n}] control: alice is at her cap");
-        let body = serde_json::json!({"from": bob, "to": alice, "path": moved, "subtree": false, "dryRun": false}).to_string();
+        let body =
+            serde_json::json!({"from": bob, "to": alice, "path": moved, "subtree": false, "dryRun": false}).to_string();
         let tok = token("op");
         let r = call(&st, "POST", "/admin/reown", Some(&tok), &[], Some("application/json"), &body).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] the reown is not refused over the cap: {}", r.text);
@@ -1112,7 +1362,10 @@ async fn h14b_counts_kept_without_a_cap_bind_when_a_cap_is_set_later() {
         }
         let second = plain(pg_store(&url, Some(3)), Cfg::PLAIN, None);
         assert_eq!(count(&second, &alice), 3, "[postgres] the count is shared");
-        assert_quota(&put_json(&second, &alice, &format!("{t}/k3")).await, "[postgres] the next creation after the cap was set");
+        assert_quota(
+            &put_json(&second, &alice, &format!("{t}/k3")).await,
+            "[postgres] the next creation after the cap was set",
+        );
     }
 }
 
@@ -1126,7 +1379,10 @@ async fn h17_an_admin_reset_clears_the_counts() {
         let alice = who(&t, "alice");
         assert_created(&put_json(&st, &alice, &format!("{t}/a")).await, &format!("[{n}]"));
         assert_created(&put_json(&st, &alice, &format!("{t}/b")).await, &format!("[{n}]"));
-        assert_quota(&put_json(&st, &alice, &format!("{t}/c")).await, &format!("[{n}] control: at the cap before the reset"));
+        assert_quota(
+            &put_json(&st, &alice, &format!("{t}/c")).await,
+            &format!("[{n}] control: at the cap before the reset"),
+        );
         let tok = token("op");
         let r = call(&st, "POST", "/admin/reset", Some(&tok), &[], None, "").await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] the reset: {}", r.text);

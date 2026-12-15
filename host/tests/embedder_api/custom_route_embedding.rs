@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use restactd::{HostBuilder, RouteContext, RouteError, RouteHandler, RouteResponse};
 
-use crate::shared_compile_cache;
 use crate::bound_port;
+use crate::shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 fn builder() -> HostBuilder {
@@ -24,7 +24,8 @@ fn builder() -> HostBuilder {
             .with_header("x-embed-probe", "yes"))
     });
     let fail: RouteHandler = Arc::new(|_ctx: RouteContext| Err(RouteError::new(418, "short and stout")));
-    HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd"))
+    HostBuilder::new()
+        .compile_child_exe(env!("CARGO_BIN_EXE_restactd"))
         .register_route("GET", "/embed/ok", ok)
         .register_route("GET", "/embed/fail", fail)
 }
@@ -113,7 +114,5 @@ fn registered_routes_serve_a_response_with_header_and_an_rfc9457_error() {
 
 #[test]
 fn custom_route_embedding_batch_01() {
-    batch!(
-        registered_routes_serve_a_response_with_header_and_an_rfc9457_error,
-    );
+    batch!(registered_routes_serve_a_response_with_header_and_an_rfc9457_error,);
 }

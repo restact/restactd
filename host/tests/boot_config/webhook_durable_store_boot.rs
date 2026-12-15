@@ -55,7 +55,8 @@ fn spawn(env: &[(&str, &str)]) -> (std::process::Child, Log, Log, Reader, Reader
     for (k, v) in env {
         c.env(k, v);
     }
-    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
+    let mut child =
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
     let (out, out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (err, err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     (child, out, err, out_reader, err_reader)
@@ -119,7 +120,13 @@ fn http() -> ureq::Agent {
 }
 
 fn features(port: u16) -> Vec<String> {
-    let body = http().get(&format!("http://127.0.0.1:{port}/.well-known/restact")).call().expect("discovery").body_mut().read_to_string().expect("body");
+    let body = http()
+        .get(&format!("http://127.0.0.1:{port}/.well-known/restact"))
+        .call()
+        .expect("discovery")
+        .body_mut()
+        .read_to_string()
+        .expect("body");
     let v: serde_json::Value = serde_json::from_str(&body).expect("json");
     v["service"]["features"].as_array().expect("features").iter().filter_map(|f| f.as_str().map(String::from)).collect()
 }
@@ -231,7 +238,8 @@ fn http_verbs_on_with_the_switch_off_boot_on_the_in_memory_store() {
 /// With no mount nothing is offered, so there is nothing to refuse: the no-mount warning stands.
 fn the_switch_on_without_a_mount_boots_on_the_in_memory_store_with_the_no_mount_warning() {
     let err = serving(&[("RESTACT_VERB_HTTP_HANDLERS", "1"), (SWITCH, "1")]);
-    let want = format!("warning: {SWITCH} is on but no secrets mount is configured, so webhook verification is not offered");
+    let want =
+        format!("warning: {SWITCH} is on but no secrets mount is configured, so webhook verification is not offered");
     assert!(err.lines().any(|l| l.contains(&want)), "{want}; stderr: {err}");
 }
 
@@ -267,7 +275,10 @@ fn webhook_verification_on_the_filesystem_store_boots_and_the_caps_take_effect_s
 #[test]
 fn webhook_verification_on_postgres_boots() {
     let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
-        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
         eprintln!("SKIP webhook_verification_on_postgres_boots: RESTACT_DATABASE_URL unset");
         return;
     };
@@ -320,7 +331,12 @@ fn the_body_cap_with_verification_live_draws_no_warning() {
     std::fs::create_dir_all(&data).unwrap();
     let err = serving(&with(
         &sec,
-        &[("RESTACT_DATA_DIR", data.to_str().unwrap()), ("RESTACT_VERB_HTTP_HANDLERS", "1"), (SWITCH, "1"), (BODY_CAP, "4096")],
+        &[
+            ("RESTACT_DATA_DIR", data.to_str().unwrap()),
+            ("RESTACT_VERB_HTTP_HANDLERS", "1"),
+            (SWITCH, "1"),
+            (BODY_CAP, "4096"),
+        ],
     ));
     assert!(!err.contains("has no effect"), "a cap that is read draws no warning; stderr: {err}");
 }
@@ -357,7 +373,5 @@ fn webhook_durable_store_boot_batch_03() {
 
 #[test]
 fn webhook_durable_store_boot_batch_04() {
-    batch!(
-        the_body_cap_with_verification_live_draws_no_warning,
-    );
+    batch!(the_body_cap_with_verification_live_draws_no_warning,);
 }

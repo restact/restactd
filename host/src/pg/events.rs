@@ -40,7 +40,12 @@ pub struct PgEventTransport {
 }
 
 impl PgEventTransport {
-    pub(crate) fn new(backend: Arc<PgBackend>, resync_interval: Duration, bounds: EventLogBounds, start_head: i64) -> Self {
+    pub(crate) fn new(
+        backend: Arc<PgBackend>,
+        resync_interval: Duration,
+        bounds: EventLogBounds,
+        start_head: i64,
+    ) -> Self {
         Self {
             backend,
             resync_interval,
@@ -226,10 +231,7 @@ impl PgEventTransport {
     /// reload/notify path whose SEND side (`PgCoordinator::notify_registration_change`)
     /// and whose FS-backend `postgres`-feature sibling (`registrations.rs`'s
     /// `reload_failed`, cluster 1) both target `restact.registrations`.
-    pub(crate) fn spawn_registration_listener(
-        &self,
-        regs: Arc<crate::registrations::RegState>,
-    ) {
+    pub(crate) fn spawn_registration_listener(&self, regs: Arc<crate::registrations::RegState>) {
         let pool = self.backend.listener_pool(); // dedicated LISTEN conn (review P-M2)
         let periodic = regs.clone();
         self.spawn_resync_tick(move || periodic.reload_from_store());
@@ -266,13 +268,11 @@ impl PgEventTransport {
                                 "registration LISTEN connection re-established; reconciling registrations"
                             );
                             let regs = regs.clone();
-                            let _ =
-                                tokio::task::spawn_blocking(move || regs.reload_from_store()).await;
+                            let _ = tokio::task::spawn_blocking(move || regs.reload_from_store()).await;
                         }
                         Ok(Some(_notif)) => {
                             let regs = regs.clone();
-                            let _ =
-                                tokio::task::spawn_blocking(move || regs.reload_from_store()).await;
+                            let _ = tokio::task::spawn_blocking(move || regs.reload_from_store()).await;
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -332,7 +332,15 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
                     });
                     // The delivery gates hold it to the topic's floor; the drain runs on the PostgreSQL runtime,
                     // where a store call would stall it.
-                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, floor_gap: false, trimmed_to: 0 });
+                    bus.publish_local(Event {
+                        seq: seq as u64,
+                        topic,
+                        name,
+                        data,
+                        pre_delete_read,
+                        floor_gap: false,
+                        trimmed_to: 0,
+                    });
                     *last_seen = seq;
                 }
             }
@@ -349,7 +357,13 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
 const SEQUENCE_EPOCH: &str = "pg";
 
 impl EventTransport for PgEventTransport {
-    fn publish(&self, topic: &str, name: &str, data: &str, pre_delete_read: Option<&crate::policy::PreDeleteRead>) -> u64 {
+    fn publish(
+        &self,
+        topic: &str,
+        name: &str,
+        data: &str,
+        pre_delete_read: Option<&crate::policy::PreDeleteRead>,
+    ) -> u64 {
         let pool = self.backend.pool();
         let (t, n, d) = (topic.to_string(), name.to_string(), data.to_string());
         let now = crate::store::now_unix() as i64;
@@ -486,7 +500,10 @@ impl EventTransport for PgEventTransport {
             // Every append holds the ledger row lock, so taking it first means no delete can commit between the
             // check and the append: the check reads committed state and the append lands behind it.
             let mut tx = pool.begin().await.map_err(to_io)?;
-            sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE").execute(&mut *tx).await.map_err(to_io)?;
+            sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE")
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
             if !deleted_since_on(&mut *tx, std::slice::from_ref(&t), mark).await?.is_empty() {
                 let _ = tx.rollback().await;
                 return Ok(None);
@@ -787,18 +804,26 @@ mod tests {
         Fut: std::future::Future<Output = ()>,
     {
         let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
-            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
             eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
             return;
         };
-        let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
+        let (base, query) =
+            url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
         let slash = base.rfind('/').expect("database url has a database name");
         let _budget = crate::pg::test_support::scope_for(nodes, crate::pg::test_support::MAX_EXTRA_LOCKERS);
         let mut admin = crate::pg::test_support::raw_connect(&url).await.expect("admin connection");
-        let name = crate::pg::test_support::create_scratch_database(&mut admin, "evlog").await.expect("create scratch database");
+        let name = crate::pg::test_support::create_scratch_database(&mut admin, "evlog")
+            .await
+            .expect("create scratch database");
         let scratch_url = format!("{}/{name}{query}", &base[..slash]);
         body(scratch_url).await;
-        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut admin).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")))
+            .execute(&mut admin)
+            .await;
     }
 
     /// One node on `url` with the given bounds. Several calls on one URL are several nodes of one cluster.
@@ -864,12 +889,14 @@ mod tests {
     }
 
     async fn retained_seqs(c: &mut sqlx::PgConnection) -> Vec<u64> {
-        let v: Vec<i64> = sqlx::query_scalar("SELECT seq FROM event_log ORDER BY seq").fetch_all(c).await.expect("seqs");
+        let v: Vec<i64> =
+            sqlx::query_scalar("SELECT seq FROM event_log ORDER BY seq").fetch_all(c).await.expect("seqs");
         v.into_iter().map(|s| s as u64).collect()
     }
 
     async fn mark_seqs(c: &mut sqlx::PgConnection) -> Vec<u64> {
-        let v: Vec<i64> = sqlx::query_scalar("SELECT seq FROM event_prune_marks ORDER BY seq").fetch_all(c).await.expect("marks");
+        let v: Vec<i64> =
+            sqlx::query_scalar("SELECT seq FROM event_prune_marks ORDER BY seq").fetch_all(c).await.expect("marks");
         v.into_iter().map(|s| s as u64).collect()
     }
 
@@ -950,7 +977,8 @@ mod tests {
         let c1 = charge("pgev/fit", "e0", &data) as u64;
         with_scratch_db(bounds(5 * c1, 10_000), |pg, url| async move {
             let mut c = conn(&url).await;
-            let seqs: Vec<u64> = (0..5).map(|i| pg.event_transport.publish("pgev/fit", &format!("e{i}"), &data, None)).collect();
+            let seqs: Vec<u64> =
+                (0..5).map(|i| pg.event_transport.publish("pgev/fit", &format!("e{i}"), &data, None)).collect();
             assert_eq!(retained_seqs(&mut c).await, seqs, "an event that lands exactly on the bound trims nothing");
             let sixth = pg.event_transport.publish("pgev/fit", "e5", &data, None);
             let mut want = seqs[1..].to_vec();
@@ -1091,7 +1119,12 @@ mod tests {
                         if *seqs == have {
                             break;
                         }
-                        assert!(std::time::Instant::now() < end, "node {name} never saw every event of {topic}: {} of {}", have.len(), seqs.len());
+                        assert!(
+                            std::time::Instant::now() < end,
+                            "node {name} never saw every event of {topic}: {} of {}",
+                            have.len(),
+                            seqs.len()
+                        );
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
@@ -1242,7 +1275,11 @@ mod tests {
             assert_eq!(gaps.len(), 1, "control: the resume past trimmed rows is told with one gap: {}", s.text);
             assert!(!s.text.contains("HIDDEN"), "an event published while bob was shut out reached him: {}", s.text);
             let v: serde_json::Value = serde_json::from_str(&gaps[0].data).expect("gap data is JSON");
-            assert!(v.get("missed").is_none(), "the gap counts rows trimmed while bob could not read t: {}", gaps[0].data);
+            assert!(
+                v.get("missed").is_none(),
+                "the gap counts rows trimmed while bob could not read t: {}",
+                gaps[0].data
+            );
         })
         .await;
     }
@@ -1282,7 +1319,11 @@ mod tests {
                 assert!(marks.len() <= 8, "publish {i}: {} marks against a cap of 8", marks.len());
                 assert_eq!(marks.len() as i64, l.n_marks, "publish {i}: n_marks matches the table");
                 let folded: Vec<u64> = trimmed.iter().copied().filter(|s| !marks.contains(s)).collect();
-                assert_eq!(l.floor as u64, folded.iter().copied().max().unwrap_or(0), "publish {i}: the floor is the highest folded seq");
+                assert_eq!(
+                    l.floor as u64,
+                    folded.iter().copied().max().unwrap_or(0),
+                    "publish {i}: the floor is the highest folded seq"
+                );
                 let want: Vec<u64> = trimmed.iter().copied().filter(|s| *s as i64 > l.floor).collect();
                 assert_eq!(marks, want, "publish {i}: the marks kept are the highest-seq ones");
             }
@@ -1309,9 +1350,11 @@ mod tests {
     async fn pg_replay_gap_starts_after_the_topics_last_delete() {
         with_scratch_db(bounds(1 << 30, 100), |pg, _url| async move {
             let t = &pg.event_transport;
-            let a: Vec<u64> = (0..3).map(|i| t.publish("pgev/del", "onChange", &format!("{{\"a\":{i}}}"), None)).collect();
+            let a: Vec<u64> =
+                (0..3).map(|i| t.publish("pgev/del", "onChange", &format!("{{\"a\":{i}}}"), None)).collect();
             t.publish("pgev/del", "onDelete", "{}", None);
-            let m: Vec<u64> = (0..3).map(|i| t.publish("pgev/del", "onChange", &format!("{{\"m\":{i}}}"), None)).collect();
+            let m: Vec<u64> =
+                (0..3).map(|i| t.publish("pgev/del", "onChange", &format!("{{\"m\":{i}}}"), None)).collect();
             assert!(!t.replay("pgev/del", a[0], 256, 1 << 20).1, "the earlier incarnation's rows are not a gap");
             // Replay bounded to 2 rows: only the one post-delete row it cuts is missed, never alice's.
             let (rows, gap) = t.replay("pgev/del", a[0], 2, 1 << 20);
@@ -1333,16 +1376,19 @@ mod tests {
     async fn pg_replay_gap_keeps_the_delete_floor_after_the_delete_row_is_trimmed() {
         with_scratch_db(bounds(1 << 30, 4), |pg, url| async move {
             let t = &pg.event_transport;
-            let a: Vec<u64> = (0..2).map(|i| t.publish("pgev/trim", "onChange", &format!("{{\"a\":{i}}}"), None)).collect();
+            let a: Vec<u64> =
+                (0..2).map(|i| t.publish("pgev/trim", "onChange", &format!("{{\"a\":{i}}}"), None)).collect();
             let del = t.publish("pgev/trim", "onDelete", "{}", None);
-            let m: Vec<u64> = (0..4).map(|i| t.publish("pgev/trim", "onChange", &format!("{{\"m\":{i}}}"), None)).collect();
+            let m: Vec<u64> =
+                (0..4).map(|i| t.publish("pgev/trim", "onChange", &format!("{{\"m\":{i}}}"), None)).collect();
             let mut c = conn(&url).await;
             assert!(!retained_seqs(&mut c).await.contains(&del), "the onDelete row was trimmed (setup)");
             assert_eq!(retained_seqs(&mut c).await, m, "only the topic's post-delete rows remain (setup)");
             // Nothing after the deletion was trimmed yet: alice's trimmed rows are not mallory's gap.
             assert!(!t.replay("pgev/trim", a[0], 256, 1 << 20).1);
             // Two more rows push m[0], m[1] out: a gap for the topic's own trimmed rows, none for alice's.
-            let n: Vec<u64> = (0..2).map(|i| t.publish("pgev/trim", "onChange", &format!("{{\"n\":{i}}}"), None)).collect();
+            let n: Vec<u64> =
+                (0..2).map(|i| t.publish("pgev/trim", "onChange", &format!("{{\"n\":{i}}}"), None)).collect();
             assert_eq!(retained_seqs(&mut c).await, vec![m[2], m[3], n[0], n[1]], "setup");
             assert!(t.replay("pgev/trim", a[0], 256, 1 << 20).1, "m0 and m1 were trimmed after the deletion: a gap");
             // Guard (passes before the fix): a cursor past the trimmed delete sees only later trims.
@@ -1359,11 +1405,17 @@ mod tests {
     async fn pg_replay_gap_ignores_rows_trimmed_before_a_retained_delete() {
         with_scratch_db(bounds(1 << 30, 4), |pg, url| async move {
             let t = &pg.event_transport;
-            let a: Vec<u64> = (0..3).map(|i| t.publish("pgev/pre", "onChange", &format!("{{\"a\":{i}}}"), None)).collect();
+            let a: Vec<u64> =
+                (0..3).map(|i| t.publish("pgev/pre", "onChange", &format!("{{\"a\":{i}}}"), None)).collect();
             let del = t.publish("pgev/pre", "onDelete", "{}", None);
-            let m: Vec<u64> = (0..2).map(|i| t.publish("pgev/pre", "onChange", &format!("{{\"m\":{i}}}"), None)).collect();
+            let m: Vec<u64> =
+                (0..2).map(|i| t.publish("pgev/pre", "onChange", &format!("{{\"m\":{i}}}"), None)).collect();
             let mut c = conn(&url).await;
-            assert_eq!(retained_seqs(&mut c).await, vec![a[2], del, m[0], m[1]], "a0 and a1 were trimmed, the delete is kept (setup)");
+            assert_eq!(
+                retained_seqs(&mut c).await,
+                vec![a[2], del, m[0], m[1]],
+                "a0 and a1 were trimmed, the delete is kept (setup)"
+            );
             let (rows, gap) = t.replay("pgev/pre", a[0], 256, 1 << 20);
             assert_eq!(rows.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![m[0], m[1]]);
             assert!(!gap, "only the earlier incarnation's rows were trimmed: no gap");
@@ -1468,7 +1520,8 @@ mod tests {
             let mut tap = bus.tap_subscribe();
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
-            let newest = *(0..3).map(|i| t.publish(topic, &format!("e{i}"), "{}", None)).collect::<Vec<_>>().last().unwrap();
+            let newest =
+                *(0..3).map(|i| t.publish(topic, &format!("e{i}"), "{}", None)).collect::<Vec<_>>().last().unwrap();
             deliver_since(&pool, &bus, &mut last_seen).await;
             assert_eq!(last_seen, newest as i64, "the peer is caught up to the newest event");
             let (gap, _) = drain(&mut rx, newest).await;
@@ -1498,12 +1551,19 @@ mod tests {
             let before = seq_state(&mut probe).await;
             assert_eq!(before.0, first as i64);
             let mut tx = holder.begin().await.expect("begin");
-            sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE").execute(&mut *tx).await.expect("lock the ledger");
+            sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE")
+                .execute(&mut *tx)
+                .await
+                .expect("lock the ledger");
             let t = pg.event_transport.clone();
             let h = std::thread::spawn(move || t.publish("pgev/lock", "second", "{}", None));
             tokio::time::sleep(Duration::from_millis(700)).await;
             assert!(!h.is_finished(), "the publish must wait for the ledger lock (the intercept)");
-            assert_eq!(seq_state(&mut probe).await, before, "the publish allocated a seq before it held the ledger lock");
+            assert_eq!(
+                seq_state(&mut probe).await,
+                before,
+                "the publish allocated a seq before it held the ledger lock"
+            );
             tx.commit().await.expect("release");
             let second = tokio::task::spawn_blocking(move || h.join().expect("publisher")).await.expect("join");
             assert!(second > first);
@@ -1573,7 +1633,11 @@ mod tests {
             assert_eq!(ask(base.clone(), s1).await, Some(true), "the child is under the path");
             assert_eq!(ask(base.clone(), s1 - 1).await, Some(false), "past the bound");
             assert_eq!(ask(sib.clone(), s2).await, Some(true), "the exact topic");
-            assert_eq!(ask(format!("{base}z"), u64::MAX).await, Some(false), "a sibling that shares the prefix is not under it");
+            assert_eq!(
+                ask(format!("{base}z"), u64::MAX).await,
+                Some(false),
+                "a sibling that shares the prefix is not under it"
+            );
             assert_eq!(ask(child.clone(), u64::MAX).await, Some(true));
             assert_eq!(ask(format!("{child}/deeper"), u64::MAX).await, Some(false));
         })
@@ -1640,7 +1704,10 @@ mod tests {
             let _pg = node(&url, bounds(1 << 30, 100));
             let mut c = conn(&url).await;
             let cfg: Option<Vec<String>> =
-                sqlx::query_scalar("SELECT proconfig FROM pg_proc WHERE proname = 'restact_event_append'").fetch_one(&mut c).await.expect("pg_proc");
+                sqlx::query_scalar("SELECT proconfig FROM pg_proc WHERE proname = 'restact_event_append'")
+                    .fetch_one(&mut c)
+                    .await
+                    .expect("pg_proc");
             assert!(
                 cfg.unwrap_or_default().iter().any(|x| x.starts_with("search_path=")),
                 "restact_event_append must set its own search_path"
@@ -1673,6 +1740,7 @@ mod tests {
 
     fn sub_rec(id: &str, topic: &str) -> crate::store::RegistrationRecord {
         crate::store::RegistrationRecord {
+            target_owner: None,
             id: id.into(),
             kind: "subscription".into(),
             owner: "alice".into(),
@@ -1692,7 +1760,10 @@ mod tests {
     }
 
     async fn reg_rows(c: &mut sqlx::PgConnection) -> Vec<(String, String, i64)> {
-        sqlx::query_as("SELECT id, record::text, last_fired_unix FROM registrations ORDER BY id").fetch_all(c).await.expect("rows")
+        sqlx::query_as("SELECT id, record::text, last_fired_unix FROM registrations ORDER BY id")
+            .fetch_all(c)
+            .await
+            .expect("rows")
     }
 
     /// The subscription's claim cursor, or `None` when it has no row.
@@ -1705,11 +1776,15 @@ mod tests {
     }
 
     async fn count_cursors(c: &mut sqlx::PgConnection) -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM subscription_cursors").fetch_one(c).await.expect("subscription_cursors must exist")
+        sqlx::query_scalar("SELECT count(*) FROM subscription_cursors")
+            .fetch_one(c)
+            .await
+            .expect("subscription_cursors must exist")
     }
 
     async fn table_exists(c: &mut sqlx::PgConnection, name: &str) -> bool {
-        let r: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text").bind(name).fetch_one(c).await.expect("to_regclass");
+        let r: Option<String> =
+            sqlx::query_scalar("SELECT to_regclass($1)::text").bind(name).fetch_one(c).await.expect("to_regclass");
         r.is_some()
     }
 
@@ -1748,7 +1823,8 @@ mod tests {
         scratch_nodes(2, |url| async move {
             let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
             a.store.put_registration(&sub_rec("s683w", "pgev/c2")).expect("put");
-            let coords: Vec<_> = (0..16).map(|i| if i % 2 == 0 { a.coordinator.clone() } else { b.coordinator.clone() }).collect();
+            let coords: Vec<_> =
+                (0..16).map(|i| if i % 2 == 0 { a.coordinator.clone() } else { b.coordinator.clone() }).collect();
             let barrier = Arc::new(std::sync::Barrier::new(16));
             let wins: Vec<Vec<bool>> = tokio::task::spawn_blocking(move || {
                 let hs: Vec<_> = coords
@@ -1774,7 +1850,11 @@ mod tests {
                 assert_eq!(n, 1, "seq {} was won {n} times", seq + 1);
             }
             let mut c = conn(&url).await;
-            assert_eq!(cursor(&mut c, "s683w").await, Some(ROUNDS as i64), "the cursor ends at the highest decided seq");
+            assert_eq!(
+                cursor(&mut c, "s683w").await,
+                Some(ROUNDS as i64),
+                "the cursor ends at the highest decided seq"
+            );
         })
         .await;
     }
@@ -1794,7 +1874,10 @@ mod tests {
                 pg.store.put_registration(&sub_rec(id, "pgev/c691")).expect("put");
             }
             assert!(claim(&pg, "s691b", 9), "setup: b's cursor at 9");
-            sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's691c'").execute(&mut c).await.expect("delete");
+            sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's691c'")
+                .execute(&mut c)
+                .await
+                .expect("delete");
             let won = pg.coordinator.claim_subscription_fires(&["s691c", "nope", "s691b", "s691a"], 9);
             assert_eq!(won, vec![true, false, false, true]);
             assert_eq!(cursor(&mut c, "s691a").await, Some(9));
@@ -1824,7 +1907,8 @@ mod tests {
                 a.store.put_registration(&sub_rec(id, "pgev/c691w")).expect("put");
             }
             let mut admin = Some(conn(&url).await);
-            let coords: Vec<_> = (0..8).map(|i| if i % 2 == 0 { a.coordinator.clone() } else { b.coordinator.clone() }).collect();
+            let coords: Vec<_> =
+                (0..8).map(|i| if i % 2 == 0 { a.coordinator.clone() } else { b.coordinator.clone() }).collect();
             let barrier = Arc::new(std::sync::Barrier::new(8));
             let wins: Vec<Vec<Vec<bool>>> = tokio::task::spawn_blocking(move || {
                 let rt = tokio::runtime::Handle::current();
@@ -1840,8 +1924,11 @@ mod tests {
                                     // Everyone finished the previous round; one thread drops z's cursor; go.
                                     barrier.wait();
                                     if let Some(c) = admin.as_mut() {
-                                        rt.block_on(sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's691z'").execute(c))
-                                            .expect("delete cursor");
+                                        rt.block_on(
+                                            sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's691z'")
+                                                .execute(c),
+                                        )
+                                        .expect("delete cursor");
                                     }
                                     barrier.wait();
                                     co.claim_subscription_fires(&IDS, seq as u64)
@@ -1886,6 +1973,7 @@ mod tests {
             }
 
             let sched = crate::store::RegistrationRecord {
+                target_owner: None,
                 id: "sch683".into(),
                 kind: "schedule".into(),
                 owner: "alice".into(),
@@ -1899,16 +1987,18 @@ mod tests {
                 outcome: Default::default(),
             };
             pg.store.put_registration(&sched).expect("put schedule");
-            let before: (String, i64) = sqlx::query_as("SELECT record::text, last_fired_unix FROM registrations WHERE id = 'sch683'")
-                .fetch_one(&mut c)
-                .await
-                .expect("schedule row");
+            let before: (String, i64) =
+                sqlx::query_as("SELECT record::text, last_fired_unix FROM registrations WHERE id = 'sch683'")
+                    .fetch_one(&mut c)
+                    .await
+                    .expect("schedule row");
             assert!(!claim(&pg, "sch683", 1), "a schedule is not a subscription");
             assert_eq!(cursor(&mut c, "sch683").await, None, "no cursor for a schedule");
-            let after: (String, i64) = sqlx::query_as("SELECT record::text, last_fired_unix FROM registrations WHERE id = 'sch683'")
-                .fetch_one(&mut c)
-                .await
-                .expect("schedule row");
+            let after: (String, i64) =
+                sqlx::query_as("SELECT record::text, last_fired_unix FROM registrations WHERE id = 'sch683'")
+                    .fetch_one(&mut c)
+                    .await
+                    .expect("schedule row");
             assert_eq!(before, after, "the schedule row is unchanged");
         })
         .await;
@@ -1916,6 +2006,7 @@ mod tests {
 
     fn sched_rec(id: &str, interval: Option<u64>, last_fired: u64) -> crate::store::RegistrationRecord {
         crate::store::RegistrationRecord {
+            target_owner: None,
             id: id.into(),
             kind: "schedule".into(),
             owner: "alice".into(),
@@ -1948,7 +2039,11 @@ mod tests {
             assert_eq!(claim_sched(&pg, &every, 1_059), None, "not yet due");
             assert_eq!(claim_sched(&pg, &every, 1_100), Some(1_000), "wins, reporting the stored last-fired");
             assert_eq!(claim_sched(&pg, &every, 1_130), None, "a stale node's claim 30 s later loses");
-            assert_eq!(claim_sched(&pg, &every, 1_160), Some(1_100), "the next winner reports the row's 1100, not 1000");
+            assert_eq!(
+                claim_sched(&pg, &every, 1_160),
+                Some(1_100),
+                "the next winner reports the row's 1100, not 1000"
+            );
         })
         .await;
     }
@@ -1965,7 +2060,11 @@ mod tests {
             let cc = t.publish("pgev/c4", "c", "{}", None);
             pg.store.put_registration(&sub_rec("s683h", "pgev/c4")).expect("put");
             let mut c = conn(&url).await;
-            assert_eq!(cursor(&mut c, "s683h").await, Some(cc as i64), "the cursor is created with the registration, at the head");
+            assert_eq!(
+                cursor(&mut c, "s683h").await,
+                Some(cc as i64),
+                "the cursor is created with the registration, at the head"
+            );
             assert!(!claim(&pg, "s683h", cc), "the newest event before registration loses");
             assert!(!claim(&pg, "s683h", b), "an older one loses");
             let d = t.publish("pgev/c4", "d", "{}", None);
@@ -2009,7 +2108,10 @@ mod tests {
                 claim(&pg, "s683g", seq);
             }
             assert_eq!(reg_rows(&mut c).await, before, "the stored row is byte-identical");
-            assert_eq!(serde_json::to_string(&pg.store.registrations().expect("registrations")).expect("json"), recs_before);
+            assert_eq!(
+                serde_json::to_string(&pg.store.registrations().expect("registrations")).expect("json"),
+                recs_before
+            );
         })
         .await;
     }
@@ -2046,7 +2148,8 @@ mod tests {
             let mut c = conn(&url).await;
             pg.store.put_registration(&sub_rec("s683p", "pgev/c8")).expect("put");
             assert!(claim(&pg, "s683p", 1));
-            let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/c8", &format!("e{i}"), "{}", None)).collect();
+            let seqs: Vec<u64> =
+                (0..6).map(|i| pg.event_transport.publish("pgev/c8", &format!("e{i}"), "{}", None)).collect();
             assert!(ledger(&mut c).await.trimmed_to as u64 >= seqs[2], "the fixture trimmed past the cursor");
             let before = retained_seqs(&mut c).await;
             let layer = crate::telemetry::test_capture::CaptureLayer::new();
@@ -2055,7 +2158,11 @@ mod tests {
                 crate::pg::prune_tick(&mut c, 0).await;
             }
             assert_eq!(cursor(&mut c, "s683p").await, Some(1), "the prune leaves the cursor");
-            assert!(!layer.all_text().contains(crate::telemetry::facade::LOG_PG_PRUNE), "the prune logged a failure: {}", layer.all_text());
+            assert!(
+                !layer.all_text().contains(crate::telemetry::facade::LOG_PG_PRUNE),
+                "the prune logged a failure: {}",
+                layer.all_text()
+            );
             assert_eq!(retained_seqs(&mut c).await, before, "the prune leaves event_log alone");
         })
         .await;
@@ -2247,7 +2354,11 @@ mod tests {
             let floor = ledger(&mut c).await.trimmed_to;
             assert!(floor as u64 > b, "fixture: the reset spent a seq above every old event ({floor} vs {b})");
             pg.store.put_registration(&sub_rec("s683f", "pgev/head")).expect("put");
-            assert_eq!(cursor(&mut c, "s683f").await, Some(floor), "the cursor starts at the floor, with no publish since the reset");
+            assert_eq!(
+                cursor(&mut c, "s683f").await,
+                Some(floor),
+                "the cursor starts at the floor, with no publish since the reset"
+            );
             assert!(!claim(&pg, "s683f", b), "a pre-reset event loses");
             let x = t.publish("pgev/head", "x", "{}", None);
             assert!(claim(&pg, "s683f", x), "a post-reset event wins");
@@ -2277,8 +2388,13 @@ mod tests {
     // ---- restact#1002: registration firing outcomes ---------------------------------------------------
 
     /// An AppState whose registration registry is `store` (a node of the cluster), holding `rec`.
-    fn node_state(store: Arc<dyn crate::store::Store>, rec: &crate::store::RegistrationRecord) -> Arc<crate::app_state::AppState> {
-        let exec = Arc::new(crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor"));
+    fn node_state(
+        store: Arc<dyn crate::store::Store>,
+        rec: &crate::store::RegistrationRecord,
+    ) -> Arc<crate::app_state::AppState> {
+        let exec = Arc::new(
+            crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor"),
+        );
         let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
         let regs = Arc::new(crate::registrations::RegState::new(store, true, 1, 1000, 1000, 0));
         regs.test_insert(rec.clone());
@@ -2314,9 +2430,15 @@ mod tests {
             let live = sb.regs.snapshot().get("s1002c").cloned().expect("live");
             assert_eq!(live.outcome.last.as_deref(), Some("ok"), "the node's copy caught up with the row");
             // Write on change still holds across nodes: an ok over a stored ok is not written.
-            let before: i64 = sqlx::query_scalar("SELECT last_outcome_at FROM registrations WHERE id = 's1002c'").fetch_one(&mut c).await.expect("at");
+            let before: i64 = sqlx::query_scalar("SELECT last_outcome_at FROM registrations WHERE id = 's1002c'")
+                .fetch_one(&mut c)
+                .await
+                .expect("at");
             crate::registrations::record_outcome(&sa, "s1002c", 400, "ok", None);
-            let after: i64 = sqlx::query_scalar("SELECT last_outcome_at FROM registrations WHERE id = 's1002c'").fetch_one(&mut c).await.expect("at");
+            let after: i64 = sqlx::query_scalar("SELECT last_outcome_at FROM registrations WHERE id = 's1002c'")
+                .fetch_one(&mut c)
+                .await
+                .expect("at");
             assert_eq!(before, after, "an ok over an ok wrote the row");
         })
         .await;
@@ -2374,7 +2496,10 @@ mod tests {
             let mut c = conn(&url).await;
             pg.store.put_registration(&sub_rec("s683i", "pgev/ins")).expect("put");
             assert!(claim(&pg, "s683i", 1));
-            sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's683i'").execute(&mut c).await.expect("delete");
+            sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's683i'")
+                .execute(&mut c)
+                .await
+                .expect("delete");
             assert_eq!(cursor(&mut c, "s683i").await, None, "fixture: the row is gone");
             assert!(claim(&pg, "s683i", 5), "the claim wins and recreates the cursor");
             assert_eq!(cursor(&mut c, "s683i").await, Some(5));
@@ -2447,7 +2572,11 @@ mod tests {
             assert!(!gap, "no gap was signalled");
             assert_eq!(seen, vec![e3, e4], "the tap yields what committed after the node connected, and nothing older");
             let (rows, _rx, gap) = bus.subscribe_with_gap(topic, 0);
-            assert_eq!(rows.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![e1, e2, e3, e4], "replay still comes from event_log");
+            assert_eq!(
+                rows.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                vec![e1, e2, e3, e4],
+                "replay still comes from event_log"
+            );
             assert!(!gap);
         })
         .await;
@@ -2462,7 +2591,8 @@ mod tests {
     async fn pg_prune_tick_never_deletes_from_the_event_log() {
         with_scratch_db(bounds(1 << 30, 1000), |pg, url| async move {
             let mut c = conn(&url).await;
-            let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/keep", &format!("e{i}"), "{}", None)).collect();
+            let seqs: Vec<u64> =
+                (0..6).map(|i| pg.event_transport.publish("pgev/keep", &format!("e{i}"), "{}", None)).collect();
             {
                 // Set, run and restore under one hold of the lock, so no other pg test connects
                 // while the variable is set. The guard is synchronous, so the await is driven
@@ -2479,7 +2609,9 @@ mod tests {
                 let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let _restore = Restore(std::env::var_os("RESTACT_PG_EVENT_LOG_CAP"));
                 std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", "2");
-                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(crate::pg::prune_tick(&mut c, i64::MAX)));
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(crate::pg::prune_tick(&mut c, i64::MAX))
+                });
             }
             assert_eq!(retained_seqs(&mut c).await, seqs, "the prune does not touch event_log");
             let l = ledger(&mut c).await;
@@ -2494,7 +2626,11 @@ mod tests {
         scratch(|url| async move {
             let mut c = conn(&url).await;
             for topic in ["pgev/h\u{e9}llo/\u{65e5}\u{672c}", "plain", ""] {
-                let sql: Vec<u8> = sqlx::query_scalar("SELECT sha256(convert_to($1, 'UTF8'))").bind(topic).fetch_one(&mut c).await.expect("sha256");
+                let sql: Vec<u8> = sqlx::query_scalar("SELECT sha256(convert_to($1, 'UTF8'))")
+                    .bind(topic)
+                    .fetch_one(&mut c)
+                    .await
+                    .expect("sha256");
                 assert_eq!(sql, crate::events::topic_key(topic).to_vec(), "{topic:?}");
             }
         })
@@ -2505,7 +2641,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_connect_refuses_a_bad_event_log_bound() {
         let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
-            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
             return;
         };
         for (var, val) in [
@@ -2540,7 +2679,8 @@ mod tests {
             assert_eq!(last_seen, first as i64);
             let (gap, seen) = drain(&mut rx, first).await;
             assert!(!gap && seen == vec![first], "the first read of a log with nothing trimmed signals nothing");
-            let last = *(0..8).map(|i| t.publish(topic, &format!("e{i}"), "{}", None)).collect::<Vec<_>>().last().unwrap();
+            let last =
+                *(0..8).map(|i| t.publish(topic, &format!("e{i}"), "{}", None)).collect::<Vec<_>>().last().unwrap();
             deliver_since(&pool, &bus, &mut last_seen).await;
             assert_eq!(last_seen, last as i64);
             let (gap, seen) = drain(&mut rx, last).await;
@@ -2576,18 +2716,22 @@ mod tests {
                 t.publish("pgev/other", &format!("e{i}"), "{}", None);
             }
             deliver_since(&pool, &bus, &mut last_seen).await;
-            let live = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("a frame").expect("an event");
+            let live =
+                tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("a frame").expect("an event");
             assert_eq!(live.name, "gap", "control: the stream is told of the trim");
-            for (what, data) in [("the live stream", live.data), ("the tap", {
-                let mut got = None;
-                while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(2), tap.recv()).await {
-                    if ev.name == "gap" {
-                        got = Some(ev.data);
-                        break;
+            for (what, data) in [
+                ("the live stream", live.data),
+                ("the tap", {
+                    let mut got = None;
+                    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(2), tap.recv()).await {
+                        if ev.name == "gap" {
+                            got = Some(ev.data);
+                            break;
+                        }
                     }
-                }
-                got.expect("the tap is told too")
-            })] {
+                    got.expect("the tap is told too")
+                }),
+            ] {
                 let v: serde_json::Value = serde_json::from_str(&data).expect("gap data is JSON");
                 assert!(v.get("missed").is_none(), "{what}: a trim gap names a bus-wide count: {data}");
                 assert_eq!(v["$publisher"]["kind"], "host", "{what}: the host stamp stays: {data}");
@@ -2605,8 +2749,14 @@ mod tests {
             let t = &pg.event_transport;
             let e1 = t.publish("pgev/err", "e1", "{}", None);
             let e2 = t.publish("pgev/err", "e2", "{}", None);
-            sqlx::query("ALTER TABLE event_log RENAME TO event_log_renamed").execute(&mut c).await.expect("break the table");
-            assert!(sqlx::query("SELECT 1 FROM event_log").execute(&mut c).await.is_err(), "the replay query will fail");
+            sqlx::query("ALTER TABLE event_log RENAME TO event_log_renamed")
+                .execute(&mut c)
+                .await
+                .expect("break the table");
+            assert!(
+                sqlx::query("SELECT 1 FROM event_log").execute(&mut c).await.is_err(),
+                "the replay query will fail"
+            );
             let (rows, gap) = t.replay("pgev/err", e1, 256, 1 << 20);
             assert!(rows.is_empty());
             assert!(gap, "a failed replay with a cursor must report a gap, not silence");
@@ -2674,8 +2824,14 @@ mod tests {
                     _ => break,
                 }
             }
-            assert!(text.contains("event: onCreate"), "setup: the replay holds the new incarnation's onCreate: {text:?}");
-            assert!(!text.contains("EARLIER-INCARNATION"), "setup: the replay already cut the earlier incarnation: {text:?}");
+            assert!(
+                text.contains("event: onCreate"),
+                "setup: the replay holds the new incarnation's onCreate: {text:?}"
+            );
+            assert!(
+                !text.contains("EARLIER-INCARNATION"),
+                "setup: the replay already cut the earlier incarnation: {text:?}"
+            );
             let creates_in_replay = text.matches("event: onCreate").count();
 
             let pool = pg.event_transport.backend.pool();
@@ -2690,13 +2846,26 @@ mod tests {
                     _ => break,
                 }
             }
-            assert!(text.contains("event: mine-note"), "control: an event published after the stream opened arrives: {text:?}");
+            assert!(
+                text.contains("event: mine-note"),
+                "control: an event published after the stream opened arrives: {text:?}"
+            );
             while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
                 text.push_str(&String::from_utf8_lossy(&c));
             }
-            assert!(!text.contains("EARLIER-INCARNATION"), "the drain handed the stream an event from before the delete: {text:?}");
-            assert!(!text.contains("event: onDelete"), "the drain handed the stream the earlier incarnation's onDelete: {text:?}");
-            assert_eq!(text.matches("event: onCreate").count(), creates_in_replay, "a row the replay already delivered arrived again live: {text:?}");
+            assert!(
+                !text.contains("EARLIER-INCARNATION"),
+                "the drain handed the stream an event from before the delete: {text:?}"
+            );
+            assert!(
+                !text.contains("event: onDelete"),
+                "the drain handed the stream the earlier incarnation's onDelete: {text:?}"
+            );
+            assert_eq!(
+                text.matches("event: onCreate").count(),
+                creates_in_replay,
+                "a row the replay already delivered arrived again live: {text:?}"
+            );
         })
         .await;
     }
@@ -2754,7 +2923,12 @@ mod tests {
             let mut last_seen = 0i64;
             deliver_since(&pool, &bus, &mut last_seen).await;
             assert_eq!(bus.live_floor_refusal(&note, 0), Some("pre-delete"));
-            let del = Event { seq: bus.deletion_floor(topic), topic: topic.to_string(), name: "onDelete".to_string(), ..note.clone() };
+            let del = Event {
+                seq: bus.deletion_floor(topic),
+                topic: topic.to_string(),
+                name: "onDelete".to_string(),
+                ..note.clone()
+            };
             assert!(bus.live_floor_refusal(&del, 0).is_none(), "the onDelete at the floor is delivered");
         })
         .await;
@@ -2816,7 +2990,8 @@ mod tests {
             async move {
                 let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
                 let bus = exec.event_bus();
-                let wrapper = Arc::new(CommitBeforeReplay { inner: pg.event_transport.clone(), armed: Default::default() });
+                let wrapper =
+                    Arc::new(CommitBeforeReplay { inner: pg.event_transport.clone(), armed: Default::default() });
                 bus.set_transport(wrapper.clone());
                 let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
                 Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
@@ -2836,7 +3011,8 @@ mod tests {
                 };
                 let mut commit = Some(commit);
                 if race {
-                    *wrapper.armed.lock().unwrap() = commit.take().map(|c| Box::new(c) as Box<dyn FnOnce(&PgEventTransport) + Send>);
+                    *wrapper.armed.lock().unwrap() =
+                        commit.take().map(|c| Box::new(c) as Box<dyn FnOnce(&PgEventTransport) + Send>);
                 }
                 let resp = crate::grants::test_router(&st)
                     .oneshot(
@@ -2851,7 +3027,10 @@ mod tests {
                     .unwrap();
                 assert_eq!(resp.status(), axum::http::StatusCode::OK);
                 if race {
-                    assert!(committed.load(Ordering::SeqCst) > 0, "setup: the delete committed inside the stream's open (the intercept did not fire)");
+                    assert!(
+                        committed.load(Ordering::SeqCst) > 0,
+                        "setup: the delete committed inside the stream's open (the intercept did not fire)"
+                    );
                 } else {
                     (commit.take().expect("unarmed"))(&pg.event_transport);
                     assert!(committed.load(Ordering::SeqCst) > 0, "setup: the delete committed");
@@ -2882,11 +3061,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_stream_gets_the_ondelete_that_commits_between_its_receiver_and_its_replay() {
         if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
-            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
             eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
             return;
         }
-        assert_eq!(ondelete_frames_after_a_delete(true).await, 1, "the stream must receive the racing onDelete exactly once");
+        assert_eq!(
+            ondelete_frames_after_a_delete(true).await,
+            1,
+            "the stream must receive the racing onDelete exactly once"
+        );
     }
 
     /// A delete that commits between a stream's first head read and its replay, and that the log then trims
@@ -2898,7 +3084,10 @@ mod tests {
         use tokio_stream::StreamExt as _;
         use tower::ServiceExt as _;
         if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
-            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
             eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
             return;
         }
@@ -2953,7 +3142,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_stream_gets_a_later_ondelete_exactly_once() {
         if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
-            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
             eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
             return;
         }
@@ -2972,7 +3164,10 @@ mod tests {
         subtree: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
     }
 
-    async fn open_stream(st: &Arc<crate::app_state::AppState>, uri: &str) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>> {
+    async fn open_stream(
+        st: &Arc<crate::app_state::AppState>,
+        uri: &str,
+    ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>> {
         use tower::ServiceExt as _;
         let resp = crate::grants::test_router(st)
             .oneshot(
@@ -2990,7 +3185,9 @@ mod tests {
     }
 
     /// Everything the stream delivers until it has been quiet for a moment.
-    async fn read_quiet(stream: &mut std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>) -> String {
+    async fn read_quiet(
+        stream: &mut std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
+    ) -> String {
         use tokio_stream::StreamExt as _;
         let mut text = String::new();
         while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(700), stream.next()).await {
@@ -3017,7 +3214,10 @@ mod tests {
         }
         assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
         let parent = topic.rsplit_once('/').map(|(p, _)| p).expect("a nested topic");
-        assert_eq!(http(&st, "PUT", &format!("/v1/{parent}"), r#"{"k":"anchor"}"#).await, axum::http::StatusCode::CREATED);
+        assert_eq!(
+            http(&st, "PUT", &format!("/v1/{parent}"), r#"{"k":"anchor"}"#).await,
+            axum::http::StatusCode::CREATED
+        );
         let mut exact = open_stream(&st, &format!("/v1/{topic}")).await;
         let mut subtree = open_stream(&st, &format!("/v1/{parent}?scope=subtree")).await;
         // The streams are open past their replay once their keep-alive-free preamble has been read.
@@ -3052,7 +3252,10 @@ mod tests {
             let text = read_quiet(&mut n.exact).await;
             assert!(text.contains("AFTER"), "control: the event published after the change arrives: {text:?}");
             assert!(text.contains("event: onChange"), "control: the change's own onChange arrives: {text:?}");
-            assert!(!text.contains("LATE-A") && !text.contains("LATE-B"), "a drained event from before the policy change reached the subscriber: {text:?}");
+            assert!(
+                !text.contains("LATE-A") && !text.contains("LATE-B"),
+                "a drained event from before the policy change reached the subscriber: {text:?}"
+            );
             assert_eq!(text.matches("event: gap").count(), 1, "one gap for the whole refused run: {text:?}");
             let gap = text.split("event: gap").nth(1).and_then(|g| g.split("\n\n").next()).unwrap_or_default();
             assert!(!gap.contains("missed"), "the gap must not count what the floor withheld: {gap:?}");
@@ -3072,8 +3275,14 @@ mod tests {
             deliver_since(&pool, &n.bus, &mut last_seen).await;
             let text = read_quiet(&mut n.subtree).await;
             assert!(text.contains("AFTER"), "control: the event published after the change arrives: {text:?}");
-            assert!(!text.contains("LATE-A") && !text.contains("LATE-B"), "a drained event from before the policy change reached the subtree subscriber: {text:?}");
-            assert!(!text.contains("event: gap"), "a subtree stream is told nothing about what the floor withheld: {text:?}");
+            assert!(
+                !text.contains("LATE-A") && !text.contains("LATE-B"),
+                "a drained event from before the policy change reached the subtree subscriber: {text:?}"
+            );
+            assert!(
+                !text.contains("event: gap"),
+                "a subtree stream is told nothing about what the floor withheld: {text:?}"
+            );
         })
         .await;
     }
@@ -3138,7 +3347,10 @@ mod tests {
             let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
             Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
             let topic = "pgfloor/shared";
-            assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v","$policy":{"read":["public"]}}"#).await, axum::http::StatusCode::CREATED);
+            assert_eq!(
+                http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v","$policy":{"read":["public"]}}"#).await,
+                axum::http::StatusCode::CREATED
+            );
             let mut a = open_stream(&st, &format!("/v1/{topic}")).await;
             let mut b = open_stream(&st, &format!("/v1/{topic}")).await;
             let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut a)).await;
@@ -3148,14 +3360,20 @@ mod tests {
             let mut last_seen = 0i64;
             deliver_since(&pool, &bus, &mut last_seen).await;
             let text_a = read_quiet(&mut a).await;
-            assert!(text_a.contains("SHARED"), "control: the first subscriber's gate ran before the change and admits the event: {text_a:?}");
+            assert!(
+                text_a.contains("SHARED"),
+                "control: the first subscriber's gate ran before the change and admits the event: {text_a:?}"
+            );
             assert_eq!(
                 http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v2","$policy":{"read":["public","owner"]}}"#).await,
                 axum::http::StatusCode::NO_CONTENT,
                 "setup: the harmless change commits"
             );
             let text_b = read_quiet(&mut b).await;
-            assert!(!text_b.contains("SHARED"), "the second subscriber was given an event published before a change its gate ran after: {text_b:?}");
+            assert!(
+                !text_b.contains("SHARED"),
+                "the second subscriber was given an event published before a change its gate ran after: {text_b:?}"
+            );
             assert_eq!(text_b.matches("event: gap").count(), 1, "one gap for the withheld event: {text_b:?}");
         })
         .await;
@@ -3173,18 +3391,27 @@ mod tests {
             let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
             Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
             let topic = "pglate/plain/x";
-            assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+            assert_eq!(
+                http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await,
+                axum::http::StatusCode::CREATED
+            );
             let mut exact = open_stream(&st, &format!("/v1/{topic}")).await;
             let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut exact)).await;
             let t = &pg.event_transport;
             t.publish(topic, "note", "{\"m\":\"ONE\"}", None);
-            assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v2"}"#).await, axum::http::StatusCode::NO_CONTENT);
+            assert_eq!(
+                http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v2"}"#).await,
+                axum::http::StatusCode::NO_CONTENT
+            );
             t.publish(topic, "note", "{\"m\":\"TWO\"}", None);
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
             deliver_since(&pool, &bus, &mut last_seen).await;
             let text = read_quiet(&mut exact).await;
-            assert!(text.contains("ONE") && text.contains("TWO"), "an unchanged object's drained events must arrive: {text:?}");
+            assert!(
+                text.contains("ONE") && text.contains("TWO"),
+                "an unchanged object's drained events must arrive: {text:?}"
+            );
             assert!(!text.contains("event: gap"), "and no gap: {text:?}");
         })
         .await;
@@ -3231,7 +3458,12 @@ mod tests {
         std::fs::write(&n.reply, crate::frames::reply_frame(body.to_string().as_bytes())).unwrap();
         let pe = n.pe.clone();
         tokio::task::spawn_blocking(move || {
-            let _ = pe.invoke("any:thing", Some(crate::wasm_exec::VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
+            let _ = pe.invoke(
+                "any:thing",
+                Some(crate::wasm_exec::VerbKind::Action),
+                &crate::auth::Principal::anonymous(),
+                Vec::new(),
+            );
         })
         .await
         .expect("the run");
@@ -3241,9 +3473,11 @@ mod tests {
     #[cfg(unix)]
     async fn logged(n: &IsoNode, topic: &str) -> String {
         let (bus, t) = (n.fx.st.event_bus.clone(), topic.to_string());
-        tokio::task::spawn_blocking(move || bus.subscribe(&t, 0).0.into_iter().map(|e| e.data).collect::<Vec<_>>().join(" "))
-            .await
-            .expect("replay")
+        tokio::task::spawn_blocking(move || {
+            bus.subscribe(&t, 0).0.into_iter().map(|e| e.data).collect::<Vec<_>>().join(" ")
+        })
+        .await
+        .expect("replay")
     }
 
     /// Three isolated runs in a row, each publishing its own marker: the markers the log does not hold.
@@ -3271,8 +3505,15 @@ mod tests {
         with_scratch_db(big_bounds(), |pg, _url| async move {
             let n = iso_node(&pg);
             let topic = n.fx.p("ro");
-            n.fx.must_put(&n.fx.alice, &topic, &format!(r#"{{"k":"v",{}"#, &crate::tests::replay_floor_tests::policy(&["owner"], false)[1..])).await;
-            let body = serde_json::json!({"from": "alice", "to": "carol", "path": topic, "subtree": false, "dryRun": false}).to_string();
+            n.fx.must_put(
+                &n.fx.alice,
+                &topic,
+                &format!(r#"{{"k":"v",{}"#, &crate::tests::replay_floor_tests::policy(&["owner"], false)[1..]),
+            )
+            .await;
+            let body =
+                serde_json::json!({"from": "alice", "to": "carol", "path": topic, "subtree": false, "dryRun": false})
+                    .to_string();
             let r = n.fx.call("POST", "/admin/reown", &n.fx.op, Some("application/json"), body.as_bytes()).await;
             assert_eq!(r.status, axum::http::StatusCode::OK, "setup: the reown ran: {}", r.text());
             let mark = n.fx.mark(&topic).expect("setup: the reown stamped a mark").1;
@@ -3302,12 +3543,25 @@ mod tests {
             attrs.insert(crate::replay_floor::ATTR.to_string(), crate::replay_floor::PENDING.into());
             pg.store.put_attrs(&topic, &attrs).expect("store the worker's pending mark");
             // The run that reported the mark: whether its own events are kept is the republish's own rule.
-            iso_run(&n, &topic, "RUN-WITH-THE-COMMIT", serde_json::json!([[topic, "onChange", "{}", false]]), &[&topic]).await;
+            iso_run(
+                &n,
+                &topic,
+                "RUN-WITH-THE-COMMIT",
+                serde_json::json!([[topic, "onChange", "{}", false]]),
+                &[&topic],
+            )
+            .await;
             let stored = n.fx.stored(&topic);
             let v = stored.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            assert!(!v.is_empty() && !crate::replay_floor::is_pending(&v), "setup: the parent replaced the pending mark with a dated one: {v:?}");
+            assert!(
+                !v.is_empty() && !crate::replay_floor::is_pending(&v),
+                "setup: the parent replaced the pending mark with a dated one: {v:?}"
+            );
             let missing = undelivered(&n, &topic, ["Q1", "Q2", "Q3"]).await;
-            assert!(missing.is_empty(), "isolated runs after the parent dated a pending mark lost their events: {missing:?}");
+            assert!(
+                missing.is_empty(),
+                "isolated runs after the parent dated a pending mark lost their events: {missing:?}"
+            );
         })
         .await;
     }
@@ -3325,12 +3579,22 @@ mod tests {
             let e = crate::wasm_exec::http_commit_tests::rig_on(pg.store.clone(), false);
             e.event_bus().set_transport(pg.event_transport.clone());
             let t = pg.event_transport.clone();
-            let (run, before_topic) = tokio::task::block_in_place(|| crate::wasm_exec::http_commit_tests::floor_cells_on(&e));
-            let kept = |topic: &str| t.replay(topic, 0, 256, 1 << 20).0.into_iter().filter(|ev| ev.name == "note").count();
+            let (run, before_topic) =
+                tokio::task::block_in_place(|| crate::wasm_exec::http_commit_tests::floor_cells_on(&e));
+            let kept =
+                |topic: &str| t.replay(topic, 0, 256, 1 << 20).0.into_iter().filter(|ev| ev.name == "note").count();
             assert_eq!(kept(&run.topic), 0, "the event built before the mid-frame change was published across it");
-            assert!(run.topic_live.iter().any(|f| f.0 == 0 && f.1 == "gap"), "its subscriber got no seq-0 gap: {:?}", run.topic_live);
+            assert!(
+                run.topic_live.iter().any(|f| f.0 == 0 && f.1 == "gap"),
+                "its subscriber got no seq-0 gap: {:?}",
+                run.topic_live
+            );
             assert_eq!(kept(&run.other), 1, "control: the topic no change touched keeps its event");
-            assert_eq!(kept(&before_topic), 1, "control: a change made before the frame started does not drop its event");
+            assert_eq!(
+                kept(&before_topic),
+                1,
+                "control: a change made before the frame started does not drop its event"
+            );
         })
         .await;
     }
@@ -3346,10 +3610,21 @@ mod tests {
             let r = crate::wasm_exec::http_isolation_tests::Rig::held_on_pg(pg.store.clone(), &url);
             r.set_transport(pg.event_transport.clone());
             let t = pg.event_transport.clone();
-            let f = tokio::task::block_in_place(|| crate::wasm_exec::http_isolation_tests::floor_across_a_policy_change(&r));
-            let kept = |topic: &str| t.replay(topic, 0, 256, 1 << 20).0.into_iter().filter(|ev| ev.name == "note").count();
-            assert_eq!(kept(&f.topic), 0, "the worker's event built before the mid-frame change was published across it");
-            assert!(f.topic_live.iter().any(|x| x.0 == 0 && x.1 == "gap"), "its subscriber got no seq-0 gap: {:?}", f.topic_live);
+            let f = tokio::task::block_in_place(|| {
+                crate::wasm_exec::http_isolation_tests::floor_across_a_policy_change(&r)
+            });
+            let kept =
+                |topic: &str| t.replay(topic, 0, 256, 1 << 20).0.into_iter().filter(|ev| ev.name == "note").count();
+            assert_eq!(
+                kept(&f.topic),
+                0,
+                "the worker's event built before the mid-frame change was published across it"
+            );
+            assert!(
+                f.topic_live.iter().any(|x| x.0 == 0 && x.1 == "gap"),
+                "its subscriber got no seq-0 gap: {:?}",
+                f.topic_live
+            );
             assert_eq!(kept(&f.other), 1, "control: the topic no change touched keeps its event");
             assert_eq!(kept(&f.before), 1, "control: a change made before the frame started does not drop its event");
         })
@@ -3390,12 +3665,27 @@ mod tests {
             let e1 = t.publish("pgev/h", "first", "{}", None);
             let reserved = bus.dispatch_mark();
             let e2 = t.publish("pgev/h", "second", "{}", None);
-            assert!(e1 < reserved && reserved < e2, "setup: the dispatch took a value between the two events ({e1} < {reserved} < {e2})");
+            assert!(
+                e1 < reserved && reserved < e2,
+                "setup: the dispatch took a value between the two events ({e1} < {reserved} < {e2})"
+            );
             let seen = drained(&pg).await;
-            assert!(!seen.iter().any(|e| e.name == "gap"), "a hole is not a gap: {:?}", seen.iter().map(|e| e.name.as_str()).collect::<Vec<_>>());
-            assert_eq!(seen.iter().filter(|e| e.name == "second").count(), 1, "the event after the hole is delivered once");
+            assert!(
+                !seen.iter().any(|e| e.name == "gap"),
+                "a hole is not a gap: {:?}",
+                seen.iter().map(|e| e.name.as_str()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                seen.iter().filter(|e| e.name == "second").count(),
+                1,
+                "the event after the hole is delivered once"
+            );
             let (rows, gap) = t.replay("pgev/h", e1, 256, 1 << 20);
-            assert_eq!((rows.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), gap), (vec!["second"], false), "a resume across the hole replays the next event, none missed");
+            assert_eq!(
+                (rows.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), gap),
+                (vec!["second"], false),
+                "a resume across the hole replays the next event, none missed"
+            );
         })
         .await;
     }
@@ -3407,10 +3697,11 @@ mod tests {
     async fn pg_the_event_sequence_keeps_cache_one() {
         with_scratch_db(big_bounds(), |_pg, url| async move {
             let mut c = conn(&url).await;
-            let cache: i64 = sqlx::query_scalar("SELECT cache_size FROM pg_sequences WHERE sequencename = 'event_log_seq_seq'")
-                .fetch_one(&mut c)
-                .await
-                .expect("the event sequence");
+            let cache: i64 =
+                sqlx::query_scalar("SELECT cache_size FROM pg_sequences WHERE sequencename = 'event_log_seq_seq'")
+                    .fetch_one(&mut c)
+                    .await
+                    .expect("the event sequence");
             assert_eq!(cache, 1, "event_log_seq_seq caches values per session");
         })
         .await;
@@ -3455,10 +3746,19 @@ mod tests {
             assert!(with_set > 0 && change > 0 && bare > 0, "fixture: the appends committed");
             for (who, pg) in [("B", &b), ("A", &a)] {
                 let evs = drained(pg).await;
-                let find = |seq: u64| evs.iter().find(|e| e.seq == seq).unwrap_or_else(|| panic!("node {who} did not drain seq {seq}"));
-                assert_eq!(find(with_set).pre_delete_read.as_deref(), Some(&set), "node {who}: the onDelete carries its set");
+                let find = |seq: u64| {
+                    evs.iter().find(|e| e.seq == seq).unwrap_or_else(|| panic!("node {who} did not drain seq {seq}"))
+                };
+                assert_eq!(
+                    find(with_set).pre_delete_read.as_deref(),
+                    Some(&set),
+                    "node {who}: the onDelete carries its set"
+                );
                 assert!(find(change).pre_delete_read.is_none(), "node {who}: an onChange carries none");
-                assert!(find(bare).pre_delete_read.is_none(), "node {who}: an onDelete published without a set carries none");
+                assert!(
+                    find(bare).pre_delete_read.is_none(),
+                    "node {who}: an onDelete published without a set carries none"
+                );
             }
         })
         .await;
@@ -3499,7 +3799,11 @@ mod tests {
             insert("onDelete").execute(&mut c).await.expect("an onDelete row may hold a set");
             let err = insert("onChange").execute(&mut c).await.expect_err("any other event may not");
             let code = err.as_database_error().and_then(|d| d.code()).map(|c| c.to_string());
-            assert_eq!(code.as_deref(), Some("23514"), "refused by the CHECK constraint, not for another reason: {err}");
+            assert_eq!(
+                code.as_deref(),
+                Some("23514"),
+                "refused by the CHECK constraint, not for another reason: {err}"
+            );
         })
         .await;
     }
@@ -3523,10 +3827,18 @@ mod tests {
                 let url = url.clone();
                 async move {
                     let mut c = conn(&url).await;
-                    sqlx::query_scalar::<_, i64>("SELECT bytes FROM event_log WHERE seq = $1").bind(seq as i64).fetch_one(&mut c).await.expect("row")
+                    sqlx::query_scalar::<_, i64>("SELECT bytes FROM event_log WHERE seq = $1")
+                        .bind(seq as i64)
+                        .fetch_one(&mut c)
+                        .await
+                        .expect("row")
                 }
             };
-            assert_eq!(row_bytes(del).await, charge(topic, "onDelete", data) + encoded, "the row's charge is the event's plus the set's");
+            assert_eq!(
+                row_bytes(del).await,
+                charge(topic, "onDelete", data) + encoded,
+                "the row's charge is the event's plus the set's"
+            );
             assert_eq!(mid - before, charge(topic, "onDelete", data) + encoded, "the ledger moved by the same");
             assert_eq!(row_bytes(chg).await, charge(topic, "onChange", data), "an onChange pays for no set");
             assert_eq!(after - mid, charge(topic, "onChange", data));
@@ -3547,14 +3859,22 @@ mod tests {
             let bogus = pg.event_transport.publish("pgev/rs/bad", "onDelete", "{}", Some(&set));
             let junk = pg.event_transport.publish("pgev/rs/bad", "onDelete", "{}", Some(&set));
             for (seq, raw) in [(bogus, r#"{"t":"bogus"}"#), (junk, "not json")] {
-                sqlx::query("UPDATE event_log SET pre_delete_read = $1 WHERE seq = $2").bind(raw).bind(seq as i64).execute(&mut c).await.expect("corrupt");
+                sqlx::query("UPDATE event_log SET pre_delete_read = $1 WHERE seq = $2")
+                    .bind(raw)
+                    .bind(seq as i64)
+                    .execute(&mut c)
+                    .await
+                    .expect("corrupt");
             }
             let layer = CaptureLayer::new();
             let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
             let evs = drained(&pg).await;
             let get = |seq: u64| evs.iter().find(|e| e.seq == seq).expect("drained");
             assert_eq!(get(good).pre_delete_read.as_deref(), Some(&set), "control: the intact row decodes");
-            assert!(get(bogus).pre_delete_read.is_none() && get(junk).pre_delete_read.is_none(), "a malformed column is no set");
+            assert!(
+                get(bogus).pre_delete_read.is_none() && get(junk).pre_delete_read.is_none(),
+                "a malformed column is no set"
+            );
             let warns: Vec<String> = layer
                 .events()
                 .into_iter()
@@ -3568,7 +3888,11 @@ mod tests {
             assert!(!warns.iter().any(|l| l.contains(&good.to_string())), "the intact row logs nothing: {warns:?}");
             let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
             let who = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
-            assert_eq!(crate::registrations::event_read_gate(&exec, get(good), &who), Ok(()), "control: the intact set admits alice");
+            assert_eq!(
+                crate::registrations::event_read_gate(&exec, get(good), &who),
+                Ok(()),
+                "control: the intact set admits alice"
+            );
             for seq in [bogus, junk] {
                 assert_eq!(
                     crate::registrations::event_read_gate(&exec, get(seq), &who),
@@ -3607,16 +3931,29 @@ mod tests {
                     .await
                     .expect("row")
             }
-            assert!(held(&mut c, old1).await.is_some() && held(&mut c, fresh).await.is_some(), "fixture: the sets are stored");
+            assert!(
+                held(&mut c, old1).await.is_some() && held(&mut c, fresh).await.is_some(),
+                "fixture: the sets are stored"
+            );
             let ledger_before = ledger(&mut c).await;
             crate::pg::prune_tick(&mut c, now - 3600).await;
-            assert!(held(&mut c, old1).await.is_none() && held(&mut c, old2).await.is_none(), "an old row's set is cleared");
+            assert!(
+                held(&mut c, old1).await.is_none() && held(&mut c, old2).await.is_none(),
+                "an old row's set is cleared"
+            );
             assert!(held(&mut c, fresh).await.is_some(), "a row inside the window keeps its set");
             assert_eq!(retained_seqs(&mut c).await, vec![old1, old2, old_change, fresh], "every row stays");
-            assert_eq!(ledger(&mut c).await, ledger_before, "n_rows and bytes are unchanged (the ledger stays an upper bound)");
+            assert_eq!(
+                ledger(&mut c).await,
+                ledger_before,
+                "n_rows and bytes are unchanged (the ledger stays an upper bound)"
+            );
             // A node draining after the clear sees no set, so the gate withholds.
             let evs = drained(&pg).await;
-            assert!(evs.iter().find(|e| e.seq == old1).expect("drained").pre_delete_read.is_none(), "cleared means withheld");
+            assert!(
+                evs.iter().find(|e| e.seq == old1).expect("drained").pre_delete_read.is_none(),
+                "cleared means withheld"
+            );
             assert!(evs.iter().find(|e| e.seq == fresh).expect("drained").pre_delete_read.is_some());
         })
         .await;
@@ -3628,9 +3965,14 @@ mod tests {
         with_scratch_db(big_bounds(), |pg, url| async move {
             let t = &pg.event_transport;
             let set = sample_set();
-            let seqs: Vec<i64> = (0..4).map(|_| t.publish("pgev/rs/lock", "onDelete", "{}", Some(&set)) as i64).collect();
+            let seqs: Vec<i64> =
+                (0..4).map(|_| t.publish("pgev/rs/lock", "onDelete", "{}", Some(&set)) as i64).collect();
             let mut c = conn(&url).await;
-            sqlx::query("UPDATE event_log SET created_at = 0 WHERE seq = ANY($1)").bind(&seqs).execute(&mut c).await.expect("age");
+            sqlx::query("UPDATE event_log SET created_at = 0 WHERE seq = ANY($1)")
+                .bind(&seqs)
+                .execute(&mut c)
+                .await
+                .expect("age");
             let (locked, free) = (seqs[..2].to_vec(), seqs[2..].to_vec());
             let mut other = conn(&url).await;
             let mut held = other.begin().await.expect("begin");
@@ -3649,11 +3991,13 @@ mod tests {
                 prune.await.expect("prune task");
             }
             assert!(waited.is_ok(), "prune_tick waited more than 2s on rows another transaction holds");
-            let cleared: Vec<i64> = sqlx::query_scalar("SELECT seq FROM event_log WHERE pre_delete_read IS NULL AND seq = ANY($1) ORDER BY seq")
-                .bind(&free)
-                .fetch_all(&mut c)
-                .await
-                .expect("cleared");
+            let cleared: Vec<i64> = sqlx::query_scalar(
+                "SELECT seq FROM event_log WHERE pre_delete_read IS NULL AND seq = ANY($1) ORDER BY seq",
+            )
+            .bind(&free)
+            .fetch_all(&mut c)
+            .await
+            .expect("cleared");
             assert_eq!(cleared, free, "the rows that were free are cleared");
         })
         .await;
@@ -3703,11 +4047,20 @@ mod tests {
             assert_eq!(bus_b.replay_mark().map(|m| m.0), Some(epoch_a.clone()), "the epoch is the same on every node");
             let published = bus_a.publish("pgev/mark", "e", "{}").seq;
             assert_eq!(bus_a.replay_mark(), Some((epoch_a.clone(), published)));
-            assert_eq!(bus_b.replay_mark(), Some((epoch_a.clone(), published)), "another node reads the cluster's high-water, not its own counter");
+            assert_eq!(
+                bus_b.replay_mark(),
+                Some((epoch_a.clone(), published)),
+                "another node reads the cluster's high-water, not its own counter"
+            );
             // A number allocated and never committed (a rolled-back append) still bounds every later event.
             let mut c = conn(&url).await;
-            let burned: i64 = sqlx::query_scalar("SELECT nextval('event_log_seq_seq')").fetch_one(&mut c).await.expect("nextval");
-            assert_eq!(bus_a.replay_mark(), Some((epoch_a, burned as u64)), "the mark is an upper bound on every allocated seq, committed or not");
+            let burned: i64 =
+                sqlx::query_scalar("SELECT nextval('event_log_seq_seq')").fetch_one(&mut c).await.expect("nextval");
+            assert_eq!(
+                bus_a.replay_mark(),
+                Some((epoch_a, burned as u64)),
+                "the mark is an upper bound on every allocated seq, committed or not"
+            );
         })
         .await;
     }

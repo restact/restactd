@@ -96,9 +96,8 @@ fn run(wasm: &[u8], script: &str, trap_at: Option<u64>) -> Run {
     linker.define_unknown_imports_as_traps(&component).unwrap();
 
     let reads = Arc::new(AtomicU64::new(0));
-    let wasi = pinned_wasi()
-        .monotonic_clock(CountingClock { reads: reads.clone(), trap_at, engine: engine.clone() })
-        .build();
+    let wasi =
+        pinned_wasi().monotonic_clock(CountingClock { reads: reads.clone(), trap_at, engine: engine.clone() }).build();
     let mut store = Store::new(&engine, St { wasi, table: ResourceTable::new() });
     store.set_fuel(FUEL).unwrap();
     store.set_epoch_deadline(1);
@@ -139,10 +138,7 @@ fn a_clock_that_never_traps_leaves_the_loop_to_its_other_bounds() {
     let Some(wasm) = runner() else { return };
     for (name, script) in LOOPS {
         let r = run(&wasm, script, None);
-        assert!(
-            matches!(r.outcome, Outcome::OutOfFuel),
-            "{name}: reading the clock must not itself end a script"
-        );
+        assert!(matches!(r.outcome, Outcome::OutOfFuel), "{name}: reading the clock must not itself end a script");
     }
 }
 
@@ -162,10 +158,7 @@ fn the_gap_between_clock_reads_is_bounded() {
         }
         for w in used.windows(2) {
             let gap = w[1].fuel_used - w[0].fuel_used;
-            assert!(
-                gap <= MAX_GAP_FUEL,
-                "{name}: {gap} fuel between two clock reads exceeds {MAX_GAP_FUEL}"
-            );
+            assert!(gap <= MAX_GAP_FUEL, "{name}: {gap} fuel between two clock reads exceeds {MAX_GAP_FUEL}");
             assert!(gap > 0, "{name}: consecutive reads cannot cost no fuel");
         }
     }

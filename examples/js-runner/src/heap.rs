@@ -40,7 +40,12 @@ fn charge(size: usize) -> Option<usize> {
 
 impl CountingAlloc {
     pub(crate) fn new(heap: usize) -> Self {
-        CountingAlloc { inner: RustAllocator, heap: Rc::new(Cell::new(heap)), in_use: Rc::new(Cell::new(0)), record: Rc::new(Cell::new(None)) }
+        CountingAlloc {
+            inner: RustAllocator,
+            heap: Rc::new(Cell::new(heap)),
+            in_use: Rc::new(Cell::new(0)),
+            record: Rc::new(Cell::new(None)),
+        }
     }
 
     /// An allocator that refuses nothing until its cap is set through `cap()`. rquickjs

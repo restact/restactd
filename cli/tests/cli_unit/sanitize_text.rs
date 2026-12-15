@@ -33,11 +33,7 @@ fn no_line_after_the_first_starts_in_column_zero() {
 #[test]
 fn bidi_and_control_characters_are_removed_in_every_line() {
     let s = sanitize_text("a\u{202e}b\nc\u{2066}d\u{1b}e");
-    assert!(
-        !s.chars()
-            .any(|c| matches!(c, '\u{202e}' | '\u{2066}' | '\u{1b}')),
-        "{s:?}"
-    );
+    assert!(!s.chars().any(|c| matches!(c, '\u{202e}' | '\u{2066}' | '\u{1b}')), "{s:?}");
 }
 
 #[test]
@@ -48,12 +44,7 @@ fn sanitize_line_replaces_the_additional_invisible_characters() {
         .chain('\u{206a}'..='\u{206f}')
         .chain('\u{e0000}'..='\u{e007f}');
     for c in cs {
-        assert_eq!(
-            sanitize_line(&format!("x{c}y")),
-            "x\u{fffd}y",
-            "U+{:04X}",
-            c as u32
-        );
+        assert_eq!(sanitize_line(&format!("x{c}y")), "x\u{fffd}y", "U+{:04X}", c as u32);
     }
 }
 

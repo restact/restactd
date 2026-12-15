@@ -54,7 +54,12 @@ async fn get_json(st: &Arc<AppState>, uri: &str) -> Value {
 }
 
 async fn absent(st: &Arc<AppState>, uri: &str) -> bool {
-    let req = Request::builder().method("GET").uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", token("alice"))).body(Body::empty()).expect("request");
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+        .body(Body::empty())
+        .expect("request");
     send(st, req).await.0 == StatusCode::NOT_FOUND
 }
 
@@ -83,7 +88,10 @@ fn check(backend: &str, r: &Row, got: &(StatusCode, String), misses: &mut Vec<St
     let ok = got.0 == r.want_status && code == r.want_code && got.1.contains(r.detail);
     if !ok {
         let shown: String = got.1.chars().take(300).collect();
-        misses.push(format!("[{backend}] {}: want {} {} ~{:?}; got {} {} {shown}", r.label, r.want_status, r.want_code, r.detail, got.0, code));
+        misses.push(format!(
+            "[{backend}] {}: want {} {} ~{:?}; got {} {} {shown}",
+            r.label, r.want_status, r.want_code, r.detail, got.0, code
+        ));
     }
 }
 
@@ -112,7 +120,7 @@ async fn write_rules_char_deploy_refusals() {
     let long_route = format!("{}:v", "r".repeat(70));
     let long_object = format!("{}:v", "o".repeat(1025));
     let many_calls: Vec<String> = (0..257).map(|i| format!("c{i}:x")).collect();
-// calls is one comma-separated parameter.
+    // calls is one comma-separated parameter.
     let calls_param = |v: &[String]| v.join(",");
     let long_entry = format!("{}:x", "e".repeat(70));
     let long_produces = format!("text/{}", "p".repeat(260));
@@ -124,15 +132,36 @@ async fn write_rules_char_deploy_refusals() {
         (row("route with a dot segment", 400, "invalid-input", ""), "verb=a/./b:v".into()),
         (row("route over RESTACT_MAX_ROUTE_BYTES", 400, "invalid-input", "64"), format!("verb={long_route}")),
         (row("object part over 1024 bytes", 400, "invalid-input", "1024"), format!("verb={long_object}")),
-        (row("calls over 256 entries", 400, "invalid-input", "calls exceeds 256 entries"), format!("verb=ok:v&calls={}", calls_param(&many_calls))),
-        (row("calls entry over the cap", 400, "invalid-input", "calls entry exceeds 64 bytes"), format!("verb=ok:v&calls={}", long_entry)),
-        (row("produces invalid header value", 400, "invalid-input", "not a valid media type"), "verb=ok:v&produces=text%2Fplain%3Bx%3D%01".into()),
-        (row("produces a list", 400, "invalid-input", "exactly one"), format!("verb=ok:v&produces={}", enc("text/html,image/svg+xml"))),
-        (row("produces non-ASCII", 400, "invalid-input", "exactly one"), format!("verb=ok:v&produces={}", enc("text/é"))),
-        (row("produces over 256 bytes", 400, "invalid-input", "produces exceeds 256 bytes"), format!("verb=ok:v&produces={}", enc(&long_produces))),
+        (
+            row("calls over 256 entries", 400, "invalid-input", "calls exceeds 256 entries"),
+            format!("verb=ok:v&calls={}", calls_param(&many_calls)),
+        ),
+        (
+            row("calls entry over the cap", 400, "invalid-input", "calls entry exceeds 64 bytes"),
+            format!("verb=ok:v&calls={}", long_entry),
+        ),
+        (
+            row("produces invalid header value", 400, "invalid-input", "not a valid media type"),
+            "verb=ok:v&produces=text%2Fplain%3Bx%3D%01".into(),
+        ),
+        (
+            row("produces a list", 400, "invalid-input", "exactly one"),
+            format!("verb=ok:v&produces={}", enc("text/html,image/svg+xml")),
+        ),
+        (
+            row("produces non-ASCII", 400, "invalid-input", "exactly one"),
+            format!("verb=ok:v&produces={}", enc("text/é")),
+        ),
+        (
+            row("produces over 256 bytes", 400, "invalid-input", "produces exceeds 256 bytes"),
+            format!("verb=ok:v&produces={}", enc(&long_produces)),
+        ),
         (row("mem_mb overflow", 400, "invalid-input", "overflow"), "verb=ok:v&mem_mb=20000000000000000".into()),
         (row("description over its bound", 400, "invalid-input", "1024"), format!("verb=ok:v&description={long_desc}")),
-        (row("compose grant not allow/deny", 400, "invalid-input", "compose must be"), "verb=ok:v&compose=maybe".into()),
+        (
+            row("compose grant not allow/deny", 400, "invalid-input", "compose must be"),
+            "verb=ok:v&compose=maybe".into(),
+        ),
         (row("object grant not allow/deny", 400, "invalid-input", "object must be"), "verb=ok:v&object=yes".into()),
         (row("event grant not allow/deny", 400, "invalid-input", "event must be"), "verb=ok:v&event=1".into()),
         (row("llm grant not allow/deny", 400, "invalid-input", "llm must be"), "verb=ok:v&llm=on".into()),
@@ -150,7 +179,12 @@ async fn write_rules_char_deploy_refusals() {
             check(b.name, r, &got, &mut misses);
         }
         let (s, body) = upload(&st, "verb=ok:v", WASM, component()).await;
-        assert_eq!(s, StatusCode::CREATED, "[{}] control: the same module deploys with valid parameters: {body}", b.name);
+        assert_eq!(
+            s,
+            StatusCode::CREATED,
+            "[{}] control: the same module deploys with valid parameters: {body}",
+            b.name
+        );
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
@@ -159,7 +193,8 @@ async fn write_rules_char_deploy_refusals() {
 async fn write_rules_char_deploy_clamps_the_limits() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
-        let (s, body) = upload(&st, "verb=clamp:v&fuel=999999999999999&mem_mb=999999&wall_ms=999999999", WASM, component()).await;
+        let (s, body) =
+            upload(&st, "verb=clamp:v&fuel=999999999999999&mem_mb=999999&wall_ms=999999999", WASM, component()).await;
         assert_eq!(s, StatusCode::CREATED, "[{}] {body}", b.name);
         let info = st.exec.verb_info("clamp:v").expect("deployed");
         assert_eq!(info.limits.fuel, 100_000_000_000, "[{}] fuel clamped", b.name);
@@ -169,7 +204,8 @@ async fn write_rules_char_deploy_clamps_the_limits() {
 }
 
 fn runner() -> Option<std::path::PathBuf> {
-    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     p.exists().then_some(p)
 }
 
@@ -179,21 +215,35 @@ async fn write_rules_char_deploy_size_caps() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, r.as_ref().and_then(|p| p.to_str()));
         let (s, body) = upload(&st, "verb=big:v", WASM, vec![0u8; 10 * 1024 * 1024 + 1]).await;
-        assert_eq!((s, code_of(&body).as_str()), (StatusCode::PAYLOAD_TOO_LARGE, "payload-too-large"), "[{}] {body}", b.name);
+        assert_eq!(
+            (s, code_of(&body).as_str()),
+            (StatusCode::PAYLOAD_TOO_LARGE, "payload-too-large"),
+            "[{}] {body}",
+            b.name
+        );
         assert!(body.contains("limit is 10485760"), "[{}] {body}", b.name);
         assert!(st.exec.verb_info("big:v").is_none(), "[{}] nothing registered", b.name);
         if r.is_none() {
-            assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "RESTACT_REQUIRE_JS=1 but js-runner unavailable");
+            assert!(
+                std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"),
+                "RESTACT_REQUIRE_JS=1 but js-runner unavailable"
+            );
             eprintln!("  (skip) js-runner unavailable: script cap not characterised");
             continue;
         }
         let script = "x".repeat(256 * 1024 + 1);
         let (s, body) = upload(&st, "verb=bigjs:v&lang=text/javascript", "text/javascript", script.into_bytes()).await;
-        assert_eq!((s, code_of(&body).as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "invalid-source"), "[{}] {body}", b.name);
+        assert_eq!(
+            (s, code_of(&body).as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, "invalid-source"),
+            "[{}] {body}",
+            b.name
+        );
         assert!(body.contains("limit for text/javascript is 262144"), "[{}] {body}", b.name);
         assert!(st.exec.verb_info("bigjs:v").is_none(), "[{}] nothing registered", b.name);
         let at = format!("function invoke(i){{ return 1; }} //{}", "x".repeat(256 * 1024 - 100));
-        let (s, body) = upload(&st, "verb=okjs:v&lang=text/javascript&wall_ms=30000", "text/javascript", at.into_bytes()).await;
+        let (s, body) =
+            upload(&st, "verb=okjs:v&lang=text/javascript&wall_ms=30000", "text/javascript", at.into_bytes()).await;
         assert_eq!(s, StatusCode::CREATED, "[{}] control just under the cap: {body}", b.name);
     }
 }
@@ -218,22 +268,41 @@ async fn write_rules_char_deploy_accepted_values_are_recorded() {
         let info = st.exec.verb_info("rec:v").expect("deployed");
         assert_eq!(info.produces.as_deref(), Some("text/html"), "[{}]", b.name);
         assert_eq!(info.description.as_deref(), Some("hello"), "[{}]", b.name);
-        assert_eq!(info.allowed_calls, vec!["a/x:p".to_string(), "b:q".to_string()], "[{}] entries are stored in the canonical spelling", b.name);
-        assert!(!info.granted_compose && !info.granted_data && !info.granted_event, "[{}] every deny is recorded", b.name);
+        assert_eq!(
+            info.allowed_calls,
+            vec!["a/x:p".to_string(), "b:q".to_string()],
+            "[{}] entries are stored in the canonical spelling",
+            b.name
+        );
+        assert!(
+            !info.granted_compose && !info.granted_data && !info.granted_event,
+            "[{}] every deny is recorded",
+            b.name
+        );
     }
 }
 
 /// A script verb is granted llm only where the host offers llm-connector.
 async fn write_rules_char_script_llm_needs_the_connector() {
-    let runner = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let runner = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if !runner.exists() {
-        assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "RESTACT_REQUIRE_JS=1 but js-runner unavailable");
+        assert!(
+            std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"),
+            "RESTACT_REQUIRE_JS=1 but js-runner unavailable"
+        );
         eprintln!("  (skip) js-runner unavailable");
         return;
     }
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, runner.to_str());
-        let (s, body) = upload(&st, "verb=js:act&kind=action&lang=text/javascript&wall_ms=30000", "text/javascript", b"function invoke(i){ return 1; }".to_vec()).await;
+        let (s, body) = upload(
+            &st,
+            "verb=js:act&kind=action&lang=text/javascript&wall_ms=30000",
+            "text/javascript",
+            b"function invoke(i){ return 1; }".to_vec(),
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "[{}] {body}", b.name);
         assert!(!st.exec.verb_info("js:act").expect("deployed").granted_llm, "[{}] no connector, no llm grant", b.name);
     }
@@ -249,9 +318,17 @@ async fn write_rules_char_put_refusals() {
     let cases: Vec<(Row, String, String)> = vec![
         (row("duplicate key", 400, "invalid-input", ""), "dup".into(), r#"{"a":1,"a":2}"#.into()),
         (row("reserved $ name", 400, "invalid-input", "$foo"), "dollar".into(), r#"{"$foo":1}"#.into()),
-        (row("$policy unknown member", 400, "invalid-input", ""), "polmember".into(), r#"{"$policy":"{\"read\":[\"public\"],\"bogus\":1}"}"#.into()),
+        (
+            row("$policy unknown member", 400, "invalid-input", ""),
+            "polmember".into(),
+            r#"{"$policy":"{\"read\":[\"public\"],\"bogus\":1}"}"#.into(),
+        ),
         (row("$policy bad shape", 400, "invalid-input", ""), "polshape".into(), r#"{"$policy":"not json"}"#.into()),
-        (row("$policy unknown matcher", 400, "invalid-input", ""), "polmatch".into(), r#"{"$policy":"{\"read\":[\"zzz:x\"]}"}"#.into()),
+        (
+            row("$policy unknown matcher", 400, "invalid-input", ""),
+            "polmatch".into(),
+            r#"{"$policy":"{\"read\":[\"zzz:x\"]}"}"#.into(),
+        ),
         (row("NUL in a value", 400, "invalid-input", ""), "nul".into(), r#"{"a":"x\u0000y"}"#.into()),
         (row("NUL in a key", 400, "invalid-input", ""), "nulkey".into(), r#"{"a\u0000":1}"#.into()),
         (row("RawValue key", 400, "invalid-input", ""), "raw".into(), r#"{"$serde_json::private::RawValue":1}"#.into()),
@@ -278,7 +355,12 @@ async fn write_rules_char_put_refusals() {
             let (s, body) = put(&st, &format!("/v1/{t}/{name}"), body.as_bytes()).await;
             assert_eq!(s, StatusCode::CREATED, "[{}] control {what}: {body}", b.name);
         }
-        assert_eq!(get_json(&st, &format!("/v1/{t}/okplain")).await["a"], "x", "[{}] the accepted plain object reads back", b.name);
+        assert_eq!(
+            get_json(&st, &format!("/v1/{t}/okplain")).await["a"],
+            "x",
+            "[{}] the accepted plain object reads back",
+            b.name
+        );
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
@@ -290,12 +372,21 @@ async fn write_rules_char_put_paths() {
         let body = br#"{"a":"x"}"#;
         let (s, over) = put(&st, &format!("/v1/{t}/{}", "z".repeat(1025)), body).await;
         assert_eq!((s, code_of(&over).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "[{}] {over}", b.name);
-        assert!(over.contains("longer than 1024 bytes") && over.len() < 600, "[{}] names the cap, does not echo the path: {over}", b.name);
+        assert!(
+            over.contains("longer than 1024 bytes") && over.len() < 600,
+            "[{}] names the cap, does not echo the path: {over}",
+            b.name
+        );
         let (s, at) = put(&st, &format!("/v1/{}", "z".repeat(1024)), body).await;
         assert_eq!(s, StatusCode::CREATED, "[{}] control at exactly 1024 bytes: {at}", b.name);
 
         let (s, at_sign) = put(&st, &format!("/v1/{t}/@x"), body).await;
-        assert_eq!((s, code_of(&at_sign).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "[{}] {at_sign}", b.name);
+        assert_eq!(
+            (s, code_of(&at_sign).as_str()),
+            (StatusCode::BAD_REQUEST, "invalid-input"),
+            "[{}] {at_sign}",
+            b.name
+        );
         assert!(at_sign.contains("reserved '@' namespace"), "[{}] {at_sign}", b.name);
 
         // A colon makes the segment a verb route, so the write is a verb-management request, not an object write.
@@ -321,15 +412,29 @@ async fn write_rules_char_put_owner_and_null() {
             ("create naming another owner", r#"{"a":1,"$owner":"bob"}"#),
         ] {
             let (s, body) = put(&st, &u, body.as_bytes()).await;
-            assert_eq!((s, code_of(&body).as_str()), (StatusCode::FORBIDDEN, "forbidden"), "[{}] {what}: {body}", b.name);
+            assert_eq!(
+                (s, code_of(&body).as_str()),
+                (StatusCode::FORBIDDEN, "forbidden"),
+                "[{}] {what}: {body}",
+                b.name
+            );
             assert!(body.contains("ownership is fixed"), "[{}] {what}: {body}", b.name);
             assert!(absent(&st, &u).await, "[{}] {what}: nothing stored", b.name);
         }
         assert_eq!(put(&st, &u, br#"{"a":1}"#).await.0, StatusCode::CREATED, "[{}] control", b.name);
         let (s, out) = put(&st, &u, br#"{"a":2,"$owner":"alice"}"#).await;
-        assert_eq!((s, out.as_str()), (StatusCode::NO_CONTENT, ""), "[{}] restating the stored owner on a replace is accepted", b.name);
+        assert_eq!(
+            (s, out.as_str()),
+            (StatusCode::NO_CONTENT, ""),
+            "[{}] restating the stored owner on a replace is accepted",
+            b.name
+        );
         let (s, out) = put(&st, &u, br#"{"a":3,"$owner":"bob"}"#).await;
-        assert!(s == StatusCode::FORBIDDEN && out.contains("ownership is fixed"), "[{}] a changed owner: {s} {out}", b.name);
+        assert!(
+            s == StatusCode::FORBIDDEN && out.contains("ownership is fixed"),
+            "[{}] a changed owner: {s} {out}",
+            b.name
+        );
         assert_eq!(get_json(&st, &u).await["a"], 2, "[{}] the refused write left the value", b.name);
 
         let rm = format!("/v1/{t}/rm");
@@ -355,7 +460,11 @@ async fn write_rules_char_put_secrets_mount() {
         let (s, out) = put(&st, &m, br#"{"value":"s3cret"}"#).await;
         assert_eq!(s, StatusCode::CREATED, "[{}] {out}", b.name);
         let stored = get_json(&st, &m).await;
-        assert!(!stored.to_string().contains("s3cret"), "[{}] the value is mediated, never stored in the object: {stored}", b.name);
+        assert!(
+            !stored.to_string().contains("s3cret"),
+            "[{}] the value is mediated, never stored in the object: {stored}",
+            b.name
+        );
         assert_eq!(stored["version"], "2", "[{}] version comes from the backend: {stored}", b.name);
     }
 }
@@ -365,16 +474,29 @@ async fn write_rules_char_put_secrets_mount() {
 // =========================================================================
 
 fn field(body: &str, name: &str) -> String {
-    serde_json::from_str::<Value>(body).ok().and_then(|v| v.get(name).and_then(Value::as_str).map(str::to_string)).unwrap_or_default()
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get(name).and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// The whole detail and the restact_verb, so a reworded message or a swapped instance is red.
-fn check_exact(backend: &str, label: &str, got: &(StatusCode, String), want: (u16, &str, &str, &str), misses: &mut Vec<String>) {
+fn check_exact(
+    backend: &str,
+    label: &str,
+    got: &(StatusCode, String),
+    want: (u16, &str, &str, &str),
+    misses: &mut Vec<String>,
+) {
     let (status, code, detail, verb) = want;
-    let ok = got.0.as_u16() == status && field(&got.1, "restact_code") == code && field(&got.1, "detail") == detail && field(&got.1, "restact_verb") == verb;
+    let ok = got.0.as_u16() == status
+        && field(&got.1, "restact_code") == code
+        && field(&got.1, "detail") == detail
+        && field(&got.1, "restact_verb") == verb;
     if !ok {
         let shown: String = got.1.chars().take(300).collect();
-        misses.push(format!("[{backend}] {label}: want {status} {code} {detail:?} verb {verb:?}; got {} {shown}", got.0));
+        misses
+            .push(format!("[{backend}] {label}: want {status} {code} {detail:?} verb {verb:?}; got {} {shown}", got.0));
     }
 }
 
@@ -384,7 +506,8 @@ type Want = (u16, &'static str, String, &'static str);
 
 /// Each deploy refusal by its full detail, and, where a request breaks two rules, the one that answers.
 async fn write_rules_char_deploy_exact_and_precedence() {
-    let canonical = "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'";
+    let canonical =
+        "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'";
     let long_route = format!("{}:v", "r".repeat(70));
     let many: String = (0..257).map(|i| format!("c{i}:x")).collect::<Vec<_>>().join(",");
     let long_entry = format!("{}:x", "e".repeat(70));
@@ -394,39 +517,130 @@ async fn write_rules_char_deploy_exact_and_precedence() {
         ("empty segment", "verb=a//b:v".into(), component(), (400, "invalid-input", canonical.into(), ":v")),
         ("'@' segment", "verb=a/@b:v".into(), component(), (400, "invalid-input", canonical.into(), ":v")),
         ("'..' segment", "verb=a/../b:v".into(), component(), (400, "invalid-input", canonical.into(), ":v")),
-        ("canonical before the route bound", format!("verb=a//{long_route}"), component(), (400, "invalid-input", canonical.into(), ":v")),
-        ("route bound", format!("verb={long_route}"), component(), (400, "invalid-input", "route exceeds 64 bytes (got 72)".into(), ":v")),
-        ("route bound before calls", format!("verb={long_route}&calls=https://h/x:y"), component(), (400, "invalid-input", "route exceeds 64 bytes (got 72)".into(), ":v")),
+        (
+            "canonical before the route bound",
+            format!("verb=a//{long_route}"),
+            component(),
+            (400, "invalid-input", canonical.into(), ":v"),
+        ),
+        (
+            "route bound",
+            format!("verb={long_route}"),
+            component(),
+            (400, "invalid-input", "route exceeds 64 bytes (got 72)".into(), ":v"),
+        ),
+        (
+            "route bound before calls",
+            format!("verb={long_route}&calls=https://h/x:y"),
+            component(),
+            (400, "invalid-input", "route exceeds 64 bytes (got 72)".into(), ":v"),
+        ),
         (
             "a URI-scheme calls entry",
             "verb=ok:v&calls=https://h/x:y".into(),
             component(),
-            (400, "invalid-input", "calls entry 'https://h/x:y' begins with a URI scheme; a calls entry names a route on this host".into(), ":v"),
+            (
+                400,
+                "invalid-input",
+                "calls entry 'https://h/x:y' begins with a URI scheme; a calls entry names a route on this host".into(),
+                ":v",
+            ),
         ),
         (
             "the URI scheme before the entry count",
             format!("verb=ok:v&calls={many},https://h/x:y"),
             component(),
-            (400, "invalid-input", "calls entry 'https://h/x:y' begins with a URI scheme; a calls entry names a route on this host".into(), ":v"),
+            (
+                400,
+                "invalid-input",
+                "calls entry 'https://h/x:y' begins with a URI scheme; a calls entry names a route on this host".into(),
+                ":v",
+            ),
         ),
-        ("an entry over the bound before the count", format!("verb=ok:v&calls={many},{long_entry}"), component(), (400, "invalid-input", "calls entry exceeds 64 bytes (got 72)".into(), ":v")),
-        ("the entry count", format!("verb=ok:v&calls={many}"), component(), (400, "invalid-input", "calls exceeds 256 entries (got 257)".into(), ":v")),
-        ("calls before produces", format!("verb=ok:v&calls={many}&produces={long_produces}"), component(), (400, "invalid-input", "calls exceeds 256 entries (got 257)".into(), ":v")),
-        ("produces length before the module cap", format!("verb=ok:v&produces={long_produces}"), big.clone(), (400, "invalid-input", "produces exceeds 256 bytes (got 265)".into(), ":v")),
-        ("the module cap before mem_mb", "verb=ok:v&mem_mb=20000000000000000".into(), big.clone(), (413, "payload-too-large", "module is 10485761 bytes; limit is 10485760".into(), ":v")),
-        ("mem_mb before exec", "verb=ok:v&mem_mb=20000000000000000&exec=everyone".into(), component(), (400, "invalid-input", "mem_mb=20000000000000000 overflows the byte count".into(), ":v")),
-        ("exec before the grants", "verb=ok:v&exec=everyone&compose=maybe".into(), component(), (400, "invalid-input", "exec must be 'public' or 'owner' (got 'everyone')".into(), ":v")),
-        ("compose before object", "verb=ok:v&object=yes&compose=maybe".into(), component(), (400, "invalid-input", "compose must be 'allow' or 'deny' (got 'maybe')".into(), ":v")),
-        ("event before llm", "verb=ok:v&llm=on&event=1".into(), component(), (400, "invalid-input", "event must be 'allow' or 'deny' (got '1')".into(), ":v")),
-        ("the grants before the produces media type", format!("verb=ok:v&llm=on&produces={}", enc("a,b")), component(), (400, "invalid-input", "llm must be 'allow' or 'deny' (got 'on')".into(), ":v")),
-        ("produces not a header value", "verb=ok:v&produces=text%2Fplain%3Bx%3D%01".into(), component(), (400, "invalid-input", "produces is not a valid media type".into(), ":v")),
+        (
+            "an entry over the bound before the count",
+            format!("verb=ok:v&calls={many},{long_entry}"),
+            component(),
+            (400, "invalid-input", "calls entry exceeds 64 bytes (got 72)".into(), ":v"),
+        ),
+        (
+            "the entry count",
+            format!("verb=ok:v&calls={many}"),
+            component(),
+            (400, "invalid-input", "calls exceeds 256 entries (got 257)".into(), ":v"),
+        ),
+        (
+            "calls before produces",
+            format!("verb=ok:v&calls={many}&produces={long_produces}"),
+            component(),
+            (400, "invalid-input", "calls exceeds 256 entries (got 257)".into(), ":v"),
+        ),
+        (
+            "produces length before the module cap",
+            format!("verb=ok:v&produces={long_produces}"),
+            big.clone(),
+            (400, "invalid-input", "produces exceeds 256 bytes (got 265)".into(), ":v"),
+        ),
+        (
+            "the module cap before mem_mb",
+            "verb=ok:v&mem_mb=20000000000000000".into(),
+            big.clone(),
+            (413, "payload-too-large", "module is 10485761 bytes; limit is 10485760".into(), ":v"),
+        ),
+        (
+            "mem_mb before exec",
+            "verb=ok:v&mem_mb=20000000000000000&exec=everyone".into(),
+            component(),
+            (400, "invalid-input", "mem_mb=20000000000000000 overflows the byte count".into(), ":v"),
+        ),
+        (
+            "exec before the grants",
+            "verb=ok:v&exec=everyone&compose=maybe".into(),
+            component(),
+            (400, "invalid-input", "exec must be 'public' or 'owner' (got 'everyone')".into(), ":v"),
+        ),
+        (
+            "compose before object",
+            "verb=ok:v&object=yes&compose=maybe".into(),
+            component(),
+            (400, "invalid-input", "compose must be 'allow' or 'deny' (got 'maybe')".into(), ":v"),
+        ),
+        (
+            "event before llm",
+            "verb=ok:v&llm=on&event=1".into(),
+            component(),
+            (400, "invalid-input", "event must be 'allow' or 'deny' (got '1')".into(), ":v"),
+        ),
+        (
+            "the grants before the produces media type",
+            format!("verb=ok:v&llm=on&produces={}", enc("a,b")),
+            component(),
+            (400, "invalid-input", "llm must be 'allow' or 'deny' (got 'on')".into(), ":v"),
+        ),
+        (
+            "produces not a header value",
+            "verb=ok:v&produces=text%2Fplain%3Bx%3D%01".into(),
+            component(),
+            (400, "invalid-input", "produces is not a valid media type".into(), ":v"),
+        ),
         (
             "the produces media type before the description",
             format!("verb=ok:v&produces={}&description={}", enc("text/html,image/svg+xml"), "d".repeat(1025)),
             component(),
-            (400, "invalid-input", "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)".into(), ":v"),
+            (
+                400,
+                "invalid-input",
+                "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)"
+                    .into(),
+                ":v",
+            ),
         ),
-        ("the description bound", format!("verb=ok:v&description={}", "d".repeat(1025)), component(), (400, "invalid-input", "description exceeds 1024 bytes (got 1025)".into(), ":v")),
+        (
+            "the description bound",
+            format!("verb=ok:v&description={}", "d".repeat(1025)),
+            component(),
+            (400, "invalid-input", "description exceeds 1024 bytes (got 1025)".into(), ":v"),
+        ),
     ];
     let mut misses = Vec::new();
     for b in backends() {
@@ -439,7 +653,13 @@ async fn write_rules_char_deploy_exact_and_precedence() {
         // The object part is capped whatever the route bound, and that refusal names no route.
         let wide = with_max_route_bytes(state(b.store.clone(), Cfg::INHERIT, None), 4096);
         let got = upload(&wide, &format!("verb={}:v", "o".repeat(1025)), WASM, component()).await;
-        check_exact(b.name, "object part over 1024 bytes", &got, (400, "invalid-input", "object path is longer than 1024 bytes", ""), &mut misses);
+        check_exact(
+            b.name,
+            "object part over 1024 bytes",
+            &got,
+            (400, "invalid-input", "object path is longer than 1024 bytes", ""),
+            &mut misses,
+        );
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
@@ -450,11 +670,26 @@ async fn write_rules_char_put_members_exact() {
     let shape = "'$policy' must be an object with read/write/delete arrays of subject tokens: ";
     let deep = format!("{}1{}", "[".repeat(65), "]".repeat(65));
     let cases: Vec<(&str, String, &str, bool)> = vec![
-        ("$policy unknown member", r#"{"$policy":{"read":["public"],"bogus":1}}"#.into(), "'$policy' has an unknown member 'bogus'; the members are read, write, delete and inherit", false),
-        ("$policy unknown member, escaped", r#"{"$policy":{"b\u0001x":1}}"#.into(), "'$policy' has an unknown member 'b\\u{1}x'; the members are read, write, delete and inherit", false),
+        (
+            "$policy unknown member",
+            r#"{"$policy":{"read":["public"],"bogus":1}}"#.into(),
+            "'$policy' has an unknown member 'bogus'; the members are read, write, delete and inherit",
+            false,
+        ),
+        (
+            "$policy unknown member, escaped",
+            r#"{"$policy":{"b\u0001x":1}}"#.into(),
+            "'$policy' has an unknown member 'b\\u{1}x'; the members are read, write, delete and inherit",
+            false,
+        ),
         ("$policy member of the wrong type", r#"{"$policy":{"read":"public"}}"#.into(), shape, true),
         ("$policy a string", r#"{"$policy":"{\"read\":[\"zzz:x\"]}"}"#.into(), shape, true),
-        ("$policy unknown matcher", r#"{"$policy":{"read":["zzz:x"]}}"#.into(), "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)", false),
+        (
+            "$policy unknown matcher",
+            r#"{"$policy":{"read":["zzz:x"]}}"#.into(),
+            "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)",
+            false,
+        ),
         ("$owner empty", r#"{"$owner":""}"#.into(), "'$owner' must be a non-empty subject string", false),
         ("$owner blank", r#"{"$owner":"  "}"#.into(), "'$owner' must be a non-empty subject string", false),
         ("$owner not a string", r#"{"$owner":5}"#.into(), "'$owner' must be a non-empty subject string", false),
@@ -463,8 +698,18 @@ async fn write_rules_char_put_members_exact() {
         ("integer past 2^53", r#"{"n":9007199254740993}"#.into(), "property 'n': integer outside +-(2^53-1)", false),
         ("depth 65", format!(r#"{{"a":{deep}}}"#), "property 'a': a property value nests deeper than 64 levels", false),
         // Members are judged in name order, so the reserved name answers.
-        ("two bad members", r#"{"n":9007199254740993,"$foo":1}"#.into(), "'$foo' is in a reserved namespace and cannot be set", false),
-        ("$owner before a later bad value", r#"{"$owner":"","n":9007199254740993}"#.into(), "'$owner' must be a non-empty subject string", false),
+        (
+            "two bad members",
+            r#"{"n":9007199254740993,"$foo":1}"#.into(),
+            "'$foo' is in a reserved namespace and cannot be set",
+            false,
+        ),
+        (
+            "$owner before a later bad value",
+            r#"{"$owner":"","n":9007199254740993}"#.into(),
+            "'$owner' must be a non-empty subject string",
+            false,
+        ),
     ];
     let mut misses = Vec::new();
     for b in backends() {
@@ -479,7 +724,8 @@ async fn write_rules_char_put_members_exact() {
                 && field(&got.1, "restact_verb").is_empty()
                 && if *prefix { d.starts_with(detail) } else { d == *detail };
             if !ok {
-                misses.push(format!("[{}] {label}: want 400 invalid-input {detail:?}; got {} {}", b.name, got.0, got.1));
+                misses
+                    .push(format!("[{}] {label}: want 400 invalid-input {detail:?}; got {} {}", b.name, got.0, got.1));
             }
             assert!(absent(&st, &uri).await, "[{}] {label}: nothing stored", b.name);
         }
@@ -492,7 +738,11 @@ async fn write_rules_char_put_strict_json_details() {
     let cases: [(&str, &str, &str); 5] = [
         ("duplicate key", r#"{"a":1,"a":2}"#, "duplicate member name \"a\""),
         ("duplicate key, nested", r#"{"p":{"b":1,"b":2}}"#, "duplicate member name \"b\""),
-        ("RawValue key", r#"{"$serde_json::private::RawValue":1}"#, "reserved member name \"$serde_json::private::RawValue\""),
+        (
+            "RawValue key",
+            r#"{"$serde_json::private::RawValue":1}"#,
+            "reserved member name \"$serde_json::private::RawValue\"",
+        ),
         ("NUL in a value", r#"{"a":"x\u0000y"}"#, "U+0000 is not allowed in a string or member name"),
         ("NUL in a key", r#"{"a\u0000":1}"#, "U+0000 is not allowed in a string or member name"),
     ];
@@ -504,7 +754,10 @@ async fn write_rules_char_put_strict_json_details() {
             let uri = format!("/v1/{t}/j{i}");
             let got = put(&st, &uri, body.as_bytes()).await;
             let d = field(&got.1, "detail");
-            if !(got.0 == StatusCode::BAD_REQUEST && field(&got.1, "restact_code") == "invalid-input" && d.contains(frag)) {
+            if !(got.0 == StatusCode::BAD_REQUEST
+                && field(&got.1, "restact_code") == "invalid-input"
+                && d.contains(frag))
+            {
                 misses.push(format!("[{}] {label}: want 400 invalid-input ~{frag:?}; got {} {}", b.name, got.0, got.1));
             }
             assert!(absent(&st, &uri).await, "[{}] {label}: nothing stored", b.name);
@@ -548,7 +801,9 @@ async fn write_rules_char_path_refusals_on_every_method() {
                     .body(Body::empty())
                     .expect("request");
                 let got = send(&st, req).await;
-                let ok = got.0 == StatusCode::BAD_REQUEST && field(&got.1, "restact_code") == "invalid-input" && field(&got.1, "detail") == detail;
+                let ok = got.0 == StatusCode::BAD_REQUEST
+                    && field(&got.1, "restact_code") == "invalid-input"
+                    && field(&got.1, "detail") == detail;
                 assert!(ok, "[{}] {method} {suffix} on {}...: {} {}", b.name, &uri[..uri.len().min(40)], got.0, got.1);
             }
         }

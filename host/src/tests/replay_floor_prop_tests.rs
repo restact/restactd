@@ -18,9 +18,9 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 
+use crate::store::Store;
 use crate::tests::grants_tests::backends;
 use crate::tests::replay_floor_tests::{assert_resume_withholds, parse_mark, Cur, Fx, Stream, FLOOR};
-use crate::store::Store;
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 
@@ -59,7 +59,11 @@ fn epoch_of(fx: &Fx) -> String {
 fn assert_all_withheld(n: &str, s: &Stream, markers: &[&str]) {
     assert_eq!(s.status, StatusCode::OK, "[{n}] the reader subscribes: {}", s.text);
     for m in markers {
-        assert!(!s.has(m), "[{n}] ADR-0158 D11: {m} was published before the authorization change and must not replay: {}", s.text);
+        assert!(
+            !s.has(m),
+            "[{n}] ADR-0158 D11: {m} was published before the authorization change and must not replay: {}",
+            s.text
+        );
     }
     let gaps = s.gaps();
     assert_eq!(gaps.len(), 1, "[{n}] one gap frame for a cursor resume the floor cut: {}", s.text);
@@ -83,15 +87,27 @@ async fn a_data_plane_write_that_changes_the_named_property_records_a_mark() {
         let head = fx.publish(&fx.p("noise"), "p0");
         assert!(head > created, "[{n}] the noise event is after the creation mark");
         fx.must_put(&fx.alice, &o, r#"{"team":"carol"}"#).await;
-        assert_eq!(fx.mark(&o), Some((epoch.clone(), head)), "[{n}] a PUT that changes `team` moves the mark to the bus high-water");
+        assert_eq!(
+            fx.mark(&o),
+            Some((epoch.clone(), head)),
+            "[{n}] a PUT that changes `team` moves the mark to the bus high-water"
+        );
 
         let head = fx.publish(&fx.p("noise"), "p1");
         fx.must_put(&fx.alice, &o, r#"{"team":"bob","note":"n1"}"#).await;
-        assert_eq!(fx.mark(&o), Some((epoch.clone(), head)), "[{n}] a PUT that changes `team` among other members moves the mark");
+        assert_eq!(
+            fx.mark(&o),
+            Some((epoch.clone(), head)),
+            "[{n}] a PUT that changes `team` among other members moves the mark"
+        );
 
         let head = fx.publish(&fx.p("noise"), "p2");
         fx.must_put(&fx.alice, &o, r#"{"team":null}"#).await;
-        assert_eq!(fx.mark(&o), Some((epoch.clone(), head)), "[{n}] removing `team` with a null member is a change: the mark moves");
+        assert_eq!(
+            fx.mark(&o),
+            Some((epoch.clone(), head)),
+            "[{n}] removing `team` with a null member is a change: the mark moves"
+        );
 
         let head = fx.publish(&fx.p("noise"), "p3");
         fx.must_put(&fx.alice, &o, r#"{"team":"bob"}"#).await;
@@ -121,10 +137,18 @@ async fn a_resume_never_replays_what_was_published_while_the_property_excluded_t
             assert_resume_withholds(&n, &s, &["E1-before", "E2-hidden-while-out"], "E3-after", hidden);
             let s = fx.sse(&fx.bob, &o, Cur::After(e0), "E3-after").await;
             assert_resume_withholds(&n, &s, &["E1-before", "E2-hidden-while-out"], "E3-after", hidden);
-            assert!(s.has("E2b-after-restore"), "[{n}] what was published after the restoring write replays: {}", s.text);
+            assert!(
+                s.has("E2b-after-restore"),
+                "[{n}] what was published after the restoring write replays: {}",
+                s.text
+            );
             let s = fx.sse(&fx.bob, &o, Cur::Fresh, "E3-after").await;
             assert!(s.has("E3-after"), "[{n}] a fresh subscribe gets the live tail: {}", s.text);
-            assert!(!s.has("E1-before") && !s.has("E2-hidden-while-out"), "[{n}] a fresh subscribe replays nothing from before the change: {}", s.text);
+            assert!(
+                !s.has("E1-before") && !s.has("E2-hidden-while-out"),
+                "[{n}] a fresh subscribe replays nothing from before the change: {}",
+                s.text
+            );
             assert!(s.gaps().is_empty(), "[{n}] a cursorless subscribe gets no gap: {}", s.text);
         }
     }
@@ -145,7 +169,11 @@ async fn a_write_that_leaves_the_named_property_unchanged_records_no_mark() {
         fx.must_put(&fx.alice, &o, r#"{"team":"bob"}"#).await;
         fx.must_put(&fx.alice, &o, r#"{"team":"bob","note":"n1"}"#).await;
         fx.must_put(&fx.alice, &o, &team_obj("bob")).await;
-        assert_eq!(fx.mark(&o), before, "[{n}] restating `team` (alone, with another member, the whole body) leaves the mark where it was");
+        assert_eq!(
+            fx.mark(&o),
+            before,
+            "[{n}] restating `team` (alone, with another member, the whole body) leaves the mark where it was"
+        );
         fx.publish(&o, "K2");
         let s = fx.sse(&fx.alice, &o, Cur::Header(e0), "K2").await;
         assert!(s.has("K1-kept"), "[{n}] the earlier event still replays: {}", s.text);
@@ -174,7 +202,11 @@ async fn a_write_to_a_property_no_read_matcher_names_records_no_mark() {
         let before = fx.mark(&w);
         fx.publish(&fx.p("noise"), "u1");
         fx.must_put(&fx.alice, &w, r#"{"editor":"carol"}"#).await;
-        assert_eq!(fx.mark(&w), before, "[{n}] a matcher in `write`/`delete` only decides who writes, not who reads: no mark");
+        assert_eq!(
+            fx.mark(&w),
+            before,
+            "[{n}] a matcher in `write`/`delete` only decides who writes, not who reads: no mark"
+        );
 
         let plain = fx.p("d4p");
         fx.must_put(&fx.alice, &plain, r#"{"team":"bob"}"#).await;
@@ -206,7 +238,10 @@ async fn an_anchor_property_change_withholds_a_descendants_earlier_events() {
         let before = fx.mark(&a);
         fx.must_put(&fx.alice, &a, r#"{"team":"carol"}"#).await;
         assert_ne!(fx.mark(&a), before, "[{n}] changing the anchor's `team` records a mark on the anchor");
-        assert!(fx.mark(&x).is_none() && fx.mark(&mx).is_none(), "[{n}] the descendants carry none: the anchor's mark is what their floor reads");
+        assert!(
+            fx.mark(&x).is_none() && fx.mark(&mx).is_none(),
+            "[{n}] the descendants carry none: the anchor's mark is what their floor reads"
+        );
         fx.must_put(&fx.alice, &a, r#"{"team":"bob"}"#).await;
         fx.publish(&x, "I3-after");
         fx.publish(&mx, "M3-after");
@@ -241,7 +276,11 @@ async fn a_descendants_same_named_property_is_not_what_the_anchors_matcher_reads
         assert_eq!(fx.mark(&a), before, "[{n}] the anchor's mark is untouched");
         assert!(fx.mark(&x).is_none(), "[{n}] the descendant records no mark");
         let s = fx.sse(&fx.alice, &x, Cur::Header(x0), "N2").await;
-        assert!(s.has("N1-kept") && s.gaps().is_empty(), "[{n}] the descendant's history replays with no gap: {}", s.text);
+        assert!(
+            s.has("N1-kept") && s.gaps().is_empty(),
+            "[{n}] the descendant's history replays with no gap: {}",
+            s.text
+        );
     }
 }
 
@@ -294,8 +333,13 @@ fn ops() -> Vec<Op> {
 /// Deploy the five verbs as alice on `{deploy.root}/{id}:<verb>`; `exec` is the executor fixture that runs them.
 async fn deploy_ops(deploy: &Fx, root: &str) {
     for op in ops() {
-        let q = format!("verb={root}/{{id}}:{}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000", op.verb);
-        let r = deploy.call("POST", &format!("/v1/modules?{q}"), &deploy.alice, Some("text/javascript"), op.src.as_bytes()).await;
+        let q = format!(
+            "verb={root}/{{id}}:{}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000",
+            op.verb
+        );
+        let r = deploy
+            .call("POST", &format!("/v1/modules?{q}"), &deploy.alice, Some("text/javascript"), op.src.as_bytes())
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {}: {}", op.verb, r.text());
     }
 }
@@ -353,9 +397,21 @@ async fn an_in_process_verb_commit_that_changes_the_named_property_records_a_mar
 
                 fx.publish(&o, "V2-after");
                 let moved = fx.mark(&o);
-                assert_eq!(run(&fx, &fx.alice, &op, &o, &inv, "team", "carol", "carol").await, StatusCode::OK, "[{n}] the restating run");
-                assert_eq!(fx.mark(&o), moved, "[{n}] restating the value (or removing what is absent) records no mark");
-                assert_eq!(run(&fx, &fx.alice, &op, &o, &inv, "note", "n1", "n0").await, StatusCode::OK, "[{n}] the unrelated run");
+                assert_eq!(
+                    run(&fx, &fx.alice, &op, &o, &inv, "team", "carol", "carol").await,
+                    StatusCode::OK,
+                    "[{n}] the restating run"
+                );
+                assert_eq!(
+                    fx.mark(&o),
+                    moved,
+                    "[{n}] restating the value (or removing what is absent) records no mark"
+                );
+                assert_eq!(
+                    run(&fx, &fx.alice, &op, &o, &inv, "note", "n1", "n0").await,
+                    StatusCode::OK,
+                    "[{n}] the unrelated run"
+                );
                 assert_eq!(fx.mark(&o), moved, "[{n}] a property no matcher names records no mark");
                 fx.publish(&o, "V3-after");
 
@@ -385,7 +441,11 @@ async fn a_verb_changing_an_anchors_property_withholds_a_descendants_earlier_eve
             let x0 = fx.publish(&x, "I0");
             let e1 = fx.publish(&x, "I1-secret");
             let setat = &ops()[1];
-            assert_eq!(run(&fx, &fx.alice, setat, &a, &inv, "team", "carol", "bob").await, StatusCode::OK, "[{n}] the verb changes the anchor's team");
+            assert_eq!(
+                run(&fx, &fx.alice, setat, &a, &inv, "team", "carol", "bob").await,
+                StatusCode::OK,
+                "[{n}] the verb changes the anchor's team"
+            );
             fx.publish(&x, "I3-after");
             let s = fx.sse(&fx.alice, &x, Cur::Header(x0), "I3-after").await;
             assert_resume_withholds(&n, &s, &["I1-secret"], "I3-after", e1);
@@ -422,14 +482,30 @@ async fn a_workers_commit_that_changes_the_named_property_stores_pending() {
                     continue;
                 }
 
-                assert_eq!(run(&worker, &worker.alice, &op, &o, &inv, "note", "n1", "n0").await, StatusCode::OK, "[{n}] unrelated run");
-                assert_eq!(raw_mark(&parent, &o), before, "[{n}] a worker write to an unnamed property stores no pending mark");
+                assert_eq!(
+                    run(&worker, &worker.alice, &op, &o, &inv, "note", "n1", "n0").await,
+                    StatusCode::OK,
+                    "[{n}] unrelated run"
+                );
+                assert_eq!(
+                    raw_mark(&parent, &o),
+                    before,
+                    "[{n}] a worker write to an unnamed property stores no pending mark"
+                );
                 if !matches!(op.verb, "rm" | "rmat") {
-                    assert_eq!(run(&worker, &worker.alice, &op, &o, &inv, "team", "bob", "bob").await, StatusCode::OK, "[{n}] restating run");
+                    assert_eq!(
+                        run(&worker, &worker.alice, &op, &o, &inv, "team", "bob", "bob").await,
+                        StatusCode::OK,
+                        "[{n}] restating run"
+                    );
                     assert_eq!(raw_mark(&parent, &o), before, "[{n}] restating the value stores no pending mark");
                 }
                 let before = raw_mark(&parent, &o);
-                assert_eq!(run(&worker, &worker.alice, &op, &o, &inv, "team", "carol", "bob").await, StatusCode::OK, "[{n}] the changing run");
+                assert_eq!(
+                    run(&worker, &worker.alice, &op, &o, &inv, "team", "carol", "bob").await,
+                    StatusCode::OK,
+                    "[{n}] the changing run"
+                );
                 assert_eq!(
                     raw_mark(&parent, &o).as_deref(),
                     Some("pending"),
@@ -472,7 +548,11 @@ async fn a_pending_mark_withholds_every_retained_event() {
             let s = fx.sse(&fx.alice, topic, Cur::After(cur), "").await;
             assert_all_withheld(&format!("{n} after {topic}"), &s, &markers);
             let s = fx.sse(&fx.alice, topic, Cur::Fresh, "").await;
-            assert!(markers.iter().all(|m| !s.has(m)), "[{n}] a cursorless subscribe replays nothing under `pending`: {}", s.text);
+            assert!(
+                markers.iter().all(|m| !s.has(m)),
+                "[{n}] a cursorless subscribe replays nothing under `pending`: {}",
+                s.text
+            );
             assert!(s.gaps().is_empty(), "[{n}] ...and gets no gap: {}", s.text);
         }
 
@@ -483,10 +563,21 @@ async fn a_pending_mark_withholds_every_retained_event() {
         live.quiet().await;
         fx.must_put(&fx.alice, &o, &json!({"team": "bob", "note": "n0", "$policy": {"read": ["owner", "prop:team", "sub:zed"], "write": ["owner"], "delete": ["owner"]}}).to_string()).await;
         fx.publish(&o, "LIVE-after-the-change");
-        assert!(live.until("LIVE-after-the-change", std::time::Duration::from_secs(10)).await, "[{n}] control: an event after a real change replaces the mark arrives: {}", live.text());
+        assert!(
+            live.until("LIVE-after-the-change", std::time::Duration::from_secs(10)).await,
+            "[{n}] control: an event after a real change replaces the mark arrives: {}",
+            live.text()
+        );
         let text = live.text();
-        assert!(!text.contains("LIVE-under-pending"), "[{n}] a live event published under `pending` must be withheld: {text}");
-        assert_eq!(crate::tests::live_floor_tests::gap_frames(&text).len(), 1, "[{n}] one gap for the withheld live event: {text}");
+        assert!(
+            !text.contains("LIVE-under-pending"),
+            "[{n}] a live event published under `pending` must be withheld: {text}"
+        );
+        assert_eq!(
+            crate::tests::live_floor_tests::gap_frames(&text).len(),
+            1,
+            "[{n}] one gap for the withheld live event: {text}"
+        );
     }
 }
 
@@ -506,7 +597,11 @@ async fn a_crash_after_the_workers_commit_leaves_pending_and_fails_closed() {
         parent.must_put(&parent.alice, &inv, r#"{"k":"v"}"#).await;
         let e0 = parent.publish(&o, "C0");
         parent.publish(&o, "C1-before");
-        assert_eq!(run(&worker, &worker.alice, &ops()[0], &o, &inv, "team", "carol", "bob").await, StatusCode::OK, "[{n}] the worker's commit");
+        assert_eq!(
+            run(&worker, &worker.alice, &ops()[0], &o, &inv, "team", "carol", "bob").await,
+            StatusCode::OK,
+            "[{n}] the worker's commit"
+        );
         parent.publish(&o, "C2-after-the-commit");
         let s = parent.sse(&parent.alice, &o, Cur::Header(e0), "").await;
         assert_all_withheld(n, &s, &["C1-before", "C2-after-the-commit"]);
@@ -539,10 +634,13 @@ async fn the_parent_replaces_pending_with_a_real_mark_after_the_run() {
     for op in ops() {
         let n = format!("fs isolation verb={}", op.verb);
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+        let store: Arc<dyn Store> =
+            Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
         let inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
         let bus = inner.event_bus();
-        let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");
+        let mut pe =
+            crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+                .expect("process executor");
         pe.set_confinement(None);
         pe.with_test_compile_child();
         pe.set_exe(host.clone());
@@ -560,7 +658,11 @@ async fn the_parent_replaces_pending_with_a_real_mark_after_the_run() {
 
         let e0 = fx.publish(&o, "W0");
         let e1 = fx.publish(&o, "W1-before");
-        assert_eq!(run(&fx, &fx.alice, &op, &o, &inv, "team", "carol", "bob").await, StatusCode::OK, "[{n}] the changing run");
+        assert_eq!(
+            run(&fx, &fx.alice, &op, &o, &inv, "team", "carol", "bob").await,
+            StatusCode::OK,
+            "[{n}] the changing run"
+        );
         let m = raw_mark(&fx, &o).unwrap_or_else(|| panic!("[{n}] no mark after the run"));
         assert_ne!(m, "pending", "[{n}] ADR-0158 D11: the parent replaces `pending` after the run");
         let (epoch, seq) = parse_mark(&m);
@@ -569,7 +671,11 @@ async fn the_parent_replaces_pending_with_a_real_mark_after_the_run() {
 
         let after = raw_mark(&fx, &o);
         fx.publish(&o, "W2-after");
-        assert_eq!(run(&fx, &fx.alice, &op, &o, &inv, "note", "n2", "n1").await, StatusCode::OK, "[{n}] a later unrelated run");
+        assert_eq!(
+            run(&fx, &fx.alice, &op, &o, &inv, "note", "n2", "n1").await,
+            StatusCode::OK,
+            "[{n}] a later unrelated run"
+        );
         assert_eq!(raw_mark(&fx, &o), after, "[{n}] a run that changes nothing the matcher reads leaves the real mark");
         let s = fx.sse(&fx.alice, &o, Cur::Header(e0), "W2-after").await;
         assert_resume_withholds(&n, &s, &["W1-before"], "W2-after", e1);

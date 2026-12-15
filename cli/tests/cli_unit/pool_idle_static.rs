@@ -62,7 +62,9 @@ fn client_construction_sites_are_exactly_the_reviewed_ones() {
         }
         // A default-built client skips the pool setting; the builder in host.rs is the way in. The
         // crate's own `Client::new` wrapper is not reqwest's, so only the qualified forms are banned.
-        for banned in ["reqwest::Client::new(", "reqwest::Client::default(", "reqwest::ClientBuilder::new(", "reqwest::get("] {
+        for banned in
+            ["reqwest::Client::new(", "reqwest::Client::default(", "reqwest::ClientBuilder::new(", "reqwest::get("]
+        {
             assert_eq!(count(&text, banned), 0, "{} builds a client with {banned}", f.display());
         }
     }

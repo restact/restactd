@@ -12,8 +12,8 @@ use crate::policy::{Policy, Subject};
 use crate::store::{self, Attrs};
 use crate::wasm_exec::{DeployError, DeployOptions, VerbKind};
 use crate::write_rules::{
-    canonical_call_entry, check_description_len, check_members, check_presentation_kind, check_produces_len, check_produces_media, Refusal,
-    WriteRules,
+    canonical_call_entry, check_description_len, check_members, check_presentation_kind, check_produces_len,
+    check_produces_media, Refusal, WriteRules,
 };
 use crate::AppState;
 use serde_json::{Map, Value};
@@ -34,7 +34,21 @@ const MAX_MATCHER_BYTES: usize = 512;
 
 /// Fields a seed entry may never set: each one hands an owner, a delegation or an HTTP surface to a file.
 const REFUSED_FIELDS: &[&str] = &["runs_as", "invoker", "input_schema", "output_schema", "requires", "http", "owner"];
-const VERB_FIELDS: &[&str] = &["verb", "module", "kind", "exec", "calls", "compose", "event", "llm", "produces", "fuel", "mem_mb", "wall_ms", "description"];
+const VERB_FIELDS: &[&str] = &[
+    "verb",
+    "module",
+    "kind",
+    "exec",
+    "calls",
+    "compose",
+    "event",
+    "llm",
+    "produces",
+    "fuel",
+    "mem_mb",
+    "wall_ms",
+    "description",
+];
 const OBJECT_FIELDS: &[&str] = &["members", "text"];
 
 // ---- errors ------------------------------------------------------------------------------------
@@ -69,7 +83,12 @@ impl SeedError {
     }
 
     pub(crate) fn entry(dir: &Path, index: usize, label: &str, reason: &str) -> Self {
-        SeedError(format!("seed: {}: entry {index} ({}): {}", field(&dir.display().to_string()), field(label), prose(reason)))
+        SeedError(format!(
+            "seed: {}: entry {index} ({}): {}",
+            field(&dir.display().to_string()),
+            field(label),
+            prose(reason)
+        ))
     }
 }
 
@@ -179,7 +198,10 @@ impl Root {
             return Err(ReadFailure::Refused("is not a regular file".into()));
         }
         let mut buf = Vec::new();
-        (&file).take(cap as u64 + 1).read_to_end(&mut buf).map_err(|e| ReadFailure::Refused(format!("cannot be read: {e}")))?;
+        (&file)
+            .take(cap as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| ReadFailure::Refused(format!("cannot be read: {e}")))?;
         if buf.len() > cap {
             return Err(ReadFailure::TooLarge(cap));
         }
@@ -343,7 +365,8 @@ fn plan_dir(rules: &WriteRules, root: &Root, seen: &mut Seen) -> Result<DirPlan,
         ReadFailure::TooLarge(cap) => SeedError::dir(dir, &format!("{MANIFEST_NAME} is larger than {cap} bytes")),
         ReadFailure::Refused(why) => SeedError::dir(dir, &format!("{MANIFEST_NAME} {why}")),
     })?;
-    let doc = crate::strict_json::from_slice(&bytes).map_err(|e| SeedError::dir(dir, &format!("{MANIFEST_NAME} is not valid JSON: {e}")))?;
+    let doc = crate::strict_json::from_slice(&bytes)
+        .map_err(|e| SeedError::dir(dir, &format!("{MANIFEST_NAME} is not valid JSON: {e}")))?;
     let top = doc.as_object().ok_or_else(|| SeedError::dir(dir, &format!("{MANIFEST_NAME} must be a JSON object")))?;
     if let Some(k) = top.keys().find(|k| !matches!(k.as_str(), "restact_seed" | "entries")) {
         return Err(SeedError::dir(dir, &format!("{MANIFEST_NAME} has an unknown field '{}'", field(k))));
@@ -356,12 +379,16 @@ fn plan_dir(rules: &WriteRules, root: &Root, seen: &mut Seen) -> Result<DirPlan,
         .and_then(Value::as_array)
         .ok_or_else(|| SeedError::dir(dir, &format!("{MANIFEST_NAME} must have an \"entries\" array")))?;
     if entries.len() > MAX_ENTRIES {
-        return Err(SeedError::dir(dir, &format!("{MANIFEST_NAME} has {} entries; the limit is {MAX_ENTRIES}", entries.len())));
+        return Err(SeedError::dir(
+            dir,
+            &format!("{MANIFEST_NAME} has {} entries; the limit is {MAX_ENTRIES}", entries.len()),
+        ));
     }
     let mut planned = Vec::with_capacity(entries.len());
     for (index, raw) in entries.iter().enumerate() {
         let mut label = format!("#{index}");
-        let (optional, body) = plan_entry(rules, root, raw, seen, &mut label).map_err(|why| SeedError::entry(dir, index, &label, &why))?;
+        let (optional, body) =
+            plan_entry(rules, root, raw, seen, &mut label).map_err(|why| SeedError::entry(dir, index, &label, &why))?;
         planned.push(EntryPlan { index, optional, label, body });
     }
     Ok(DirPlan { root: dir.to_path_buf(), entries: planned })
@@ -416,20 +443,34 @@ impl<'a> Fields<'a> {
     fn strings(&self, k: &str) -> Result<Option<Vec<&'a str>>, String> {
         match self.get(k)? {
             None => Ok(None),
-            Some(Value::Array(a)) => a.iter().map(|v| v.as_str().ok_or_else(|| format!("'{k}' must be an array of strings"))).collect::<Result<_, _>>().map(Some),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|v| v.as_str().ok_or_else(|| format!("'{k}' must be an array of strings")))
+                .collect::<Result<_, _>>()
+                .map(Some),
             Some(_) => Err(format!("'{k}' must be an array of strings")),
         }
     }
 }
 
 /// One entry. `label` is set to the route or path as soon as it is known, so a later refusal names it.
-fn plan_entry(rules: &WriteRules, root: &Root, raw: &Value, seen: &mut Seen, label: &mut String) -> Result<(bool, Body), String> {
+fn plan_entry(
+    rules: &WriteRules,
+    root: &Root,
+    raw: &Value,
+    seen: &mut Seen,
+    label: &mut String,
+) -> Result<(bool, Body), String> {
     let map = raw.as_object().ok_or("an entry must be an object")?;
     for k in map.keys() {
         if REFUSED_FIELDS.contains(&k.as_str()) {
             return Err(format!("field '{}' cannot be set by a seed", field(k)));
         }
-        if !(k == "optional" || k == "object" || VERB_FIELDS.contains(&k.as_str()) || OBJECT_FIELDS.contains(&k.as_str())) {
+        if !(k == "optional"
+            || k == "object"
+            || VERB_FIELDS.contains(&k.as_str())
+            || OBJECT_FIELDS.contains(&k.as_str()))
+        {
             return Err(format!("unknown field '{}'", field(k)));
         }
     }
@@ -460,7 +501,14 @@ fn module_media(file: &str) -> Result<(&'static str, usize), String> {
     }
 }
 
-fn plan_verb(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen: &mut Seen, label: &mut String) -> Result<(bool, Body), String> {
+fn plan_verb(
+    rules: &WriteRules,
+    root: &Root,
+    f: &Fields,
+    optional: bool,
+    seen: &mut Seen,
+    label: &mut String,
+) -> Result<(bool, Body), String> {
     let route = f.str("verb")?.ok_or("'verb' must be a string")?;
     *label = route.to_string();
     rules.check_seed_route(route).map_err(refusal)?;
@@ -480,8 +528,13 @@ fn plan_verb(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen: 
     let mut policy = Policy::default_for("anonymous");
     if let Some(token) = f.str("exec")? {
         // `prop:` needs an instance's attributes, which a verb policy has none of; PUT :policy refuses it too.
-        let subject = (token.len() <= MAX_MATCHER_BYTES).then(|| Subject::try_parse_verb(token)).flatten().filter(|s| !matches!(s, Subject::Prop(_)));
-        policy.execute = vec![subject.ok_or("'exec' must be one subject matcher (public, owner, sub:, role:, group:, scope:, claim:, readers:)")?];
+        let subject = (token.len() <= MAX_MATCHER_BYTES)
+            .then(|| Subject::try_parse_verb(token))
+            .flatten()
+            .filter(|s| !matches!(s, Subject::Prop(_)));
+        policy.execute = vec![subject.ok_or(
+            "'exec' must be one subject matcher (public, owner, sub:, role:, group:, scope:, claim:, readers:)",
+        )?];
     }
     let calls = f.strings("calls")?.unwrap_or_default();
     if calls.iter().any(|c| c.trim().is_empty()) {
@@ -494,7 +547,14 @@ fn plan_verb(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen: 
     }
     let grant = |k: &str| -> Result<String, String> { Ok(f.str(k)?.unwrap_or("deny").to_string()) };
     let grants = rules
-        .grants(Some(&grant("compose")?), Some(&grant("object")?), Some(&grant("event")?), Some(&grant("llm")?), Some(media), route)
+        .grants(
+            Some(&grant("compose")?),
+            Some(&grant("object")?),
+            Some(&grant("event")?),
+            Some(&grant("llm")?),
+            Some(media),
+            route,
+        )
         .map_err(refusal)?;
     let produces = f.str("produces")?;
     if let Some(p) = produces {
@@ -511,7 +571,9 @@ fn plan_verb(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen: 
 
     let bytes = match root.read(file, cap) {
         Ok(b) => b,
-        Err(ReadFailure::Missing) if optional => return Ok((optional, Body::Skipped(format!("module '{}' is absent", field(file))))),
+        Err(ReadFailure::Missing) if optional => {
+            return Ok((optional, Body::Skipped(format!("module '{}' is absent", field(file)))))
+        }
         Err(e) => return Err(format!("module '{}' {e}", field(file))),
     };
     let opts = DeployOptions {
@@ -536,10 +598,27 @@ fn plan_verb(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen: 
         deployed_by: None,
         stamp: Default::default(),
     };
-    Ok((optional, Body::Verb(Box::new(VerbSeed { route: route.to_string(), canonical, file: file.to_string(), media, sha256: store::sha256_hex(&bytes), opts }))))
+    Ok((
+        optional,
+        Body::Verb(Box::new(VerbSeed {
+            route: route.to_string(),
+            canonical,
+            file: file.to_string(),
+            media,
+            sha256: store::sha256_hex(&bytes),
+            opts,
+        })),
+    ))
 }
 
-fn plan_object(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen: &mut Seen, label: &mut String) -> Result<(bool, Body), String> {
+fn plan_object(
+    rules: &WriteRules,
+    root: &Root,
+    f: &Fields,
+    optional: bool,
+    seen: &mut Seen,
+    label: &mut String,
+) -> Result<(bool, Body), String> {
     let path = f.str("object")?.ok_or("'object' must be a string")?;
     *label = path.to_string();
     rules.check_seed_object_path(path).map_err(refusal)?;
@@ -575,7 +654,9 @@ fn plan_object(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen
         check_relative(file).map_err(|e| format!("text member '{}': {e}", field(name)))?;
         let bytes = match root.read(file, crate::wasm_exec::MAX_OBJECT_BYTES) {
             Ok(b) => b,
-            Err(ReadFailure::Missing) if optional => return Ok((optional, Body::Skipped(format!("file '{}' is absent", field(file))))),
+            Err(ReadFailure::Missing) if optional => {
+                return Ok((optional, Body::Skipped(format!("file '{}' is absent", field(file)))))
+            }
             Err(e) => return Err(format!("text file '{}' {e}", field(file))),
         };
         let content = String::from_utf8(bytes).map_err(|_| format!("text file '{}' is not UTF-8", field(file)))?;
@@ -584,9 +665,16 @@ fn plan_object(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen
         }
         text_bytes += name.len() + content.len();
         if text_bytes > crate::wasm_exec::MAX_OBJECT_BYTES {
-            return Err(format!("the object would hold more than it may: text members are {text_bytes} bytes; limit is {}", crate::wasm_exec::MAX_OBJECT_BYTES));
+            return Err(format!(
+                "the object would hold more than it may: text members are {text_bytes} bytes; limit is {}",
+                crate::wasm_exec::MAX_OBJECT_BYTES
+            ));
         }
-        text.push(TextMember { name: name.clone(), file: file.to_string(), sha256: store::sha256_hex(content.as_bytes()) });
+        text.push(TextMember {
+            name: name.clone(),
+            file: file.to_string(),
+            sha256: store::sha256_hex(content.as_bytes()),
+        });
         sized.insert(name.clone(), Value::String(content));
     }
     // The executor's own count, once, over members and text together.
@@ -649,7 +737,7 @@ impl SeedVerb {
         use crate::policy::render_subjects;
         // Exhaustive on purpose: a new record field must be classed compared or excluded here.
         // Excluded: `imports` and `component` (derived from the component or runner), the runner `sha256` of a source
-        // verb (shared by every script verb, derived by the host), `action_calls`, the three times and the history ring.
+        // verb (shared by every script verb, derived by the host), `action_calls`, `call_owners`, the three times and the history ring.
         let store::DeploymentRecord {
             route: _,
             kind,
@@ -659,6 +747,7 @@ impl SeedVerb {
             wall_clock_ms,
             allowed_calls,
             action_calls: _,
+            call_owners: _,
             imports: _,
             source_media_type,
             created_at_unix: _,
@@ -695,7 +784,11 @@ impl SeedVerb {
         } = rec;
         let o = &self.opts;
         let source = self.media != "application/wasm";
-        let code = if source { source_sha256.as_deref() == Some(self.sha256.as_str()) } else { *sha256 == self.sha256 && source_sha256.is_none() };
+        let code = if source {
+            source_sha256.as_deref() == Some(self.sha256.as_str())
+        } else {
+            *sha256 == self.sha256 && source_sha256.is_none()
+        };
         let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
         calls.sort();
         code && http.is_none()
@@ -743,7 +836,9 @@ impl SeedPlan {
                     Body::Verb(v) => {
                         if let Some(anchor) = crate::registry::concrete_ancestor(&v.route) {
                             let bound_by_id = v.opts.kind == VerbKind::Action
-                                && v.route.strip_prefix(anchor.as_str()).is_some_and(|r| r.starts_with("/{") && r.matches('/').count() == 1);
+                                && v.route
+                                    .strip_prefix(anchor.as_str())
+                                    .is_some_and(|r| r.starts_with("/{") && r.matches('/').count() == 1);
                             if bound_by_id {
                                 seeds.instances.entry(anchor.clone()).or_default().push(v.canonical.clone());
                             }
@@ -751,7 +846,10 @@ impl SeedPlan {
                                 seeds.objects.entry(anchor).or_default();
                             }
                         }
-                        seeds.verbs.insert(v.canonical.clone(), SeedVerb { opts: v.opts.clone(), media: v.media, sha256: v.sha256.clone() });
+                        seeds.verbs.insert(
+                            v.canonical.clone(),
+                            SeedVerb { opts: v.opts.clone(), media: v.media, sha256: v.sha256.clone() },
+                        );
                     }
                     Body::Object(o) => {
                         if let Some(attrs) = resolve_object(&root, o) {
@@ -834,7 +932,11 @@ pub(crate) fn apply(state: &AppState, plan: &SeedPlan) -> Result<(), SeedError> 
                         warn_entry(dir, e, &f.reason, true);
                     }
                     if !e.optional {
-                        let reason = if f.guest { "its module was refused; the reason is on the restact.guest.boot log" } else { &f.reason };
+                        let reason = if f.guest {
+                            "its module was refused; the reason is on the restact.guest.boot log"
+                        } else {
+                            &f.reason
+                        };
                         return Err(SeedError::entry(&dir.root, e.index, &e.label, reason));
                     }
                     summary.failed += 1;
@@ -844,8 +946,19 @@ pub(crate) fn apply(state: &AppState, plan: &SeedPlan) -> Result<(), SeedError> 
                 }
             }
         }
-        let verbs = if summary.verbs.is_empty() { "none".to_string() } else { summary.verbs.iter().map(|r| field(r).into_owned()).collect::<Vec<_>>().join(", ") };
-        println!("seed: {}: verbs {}; objects {}; skipped {}; failed {}", field(&dir_text), verbs, summary.objects, summary.skipped, summary.failed);
+        let verbs = if summary.verbs.is_empty() {
+            "none".to_string()
+        } else {
+            summary.verbs.iter().map(|r| field(r).into_owned()).collect::<Vec<_>>().join(", ")
+        };
+        println!(
+            "seed: {}: verbs {}; objects {}; skipped {}; failed {}",
+            field(&dir_text),
+            verbs,
+            summary.objects,
+            summary.skipped,
+            summary.failed
+        );
     }
     Ok(())
 }
@@ -862,7 +975,8 @@ fn warn_entry(dir: &DirPlan, e: &EntryPlan, reason: &str, guest: bool) {
 
 /// The file's bytes, read again and held to the hash the plan took: what is hashed is what is deployed or written.
 fn read_planned(root: &Root, file: &str, cap: usize, sha256: &str) -> Result<Vec<u8>, Failure> {
-    let bytes = root.read(file, cap).map_err(|e| Failure::new(format!("'{}' changed during seeding: {e}", field(file))))?;
+    let bytes =
+        root.read(file, cap).map_err(|e| Failure::new(format!("'{}' changed during seeding: {e}", field(file))))?;
     if store::sha256_hex(&bytes) != sha256 {
         return Err(Failure::new(format!("'{}' changed during seeding", field(file))));
     }
@@ -875,7 +989,10 @@ fn read_planned(root: &Root, file: &str, cap: usize, sha256: &str) -> Result<Vec
 fn check_owner(state: &AppState, route: &str) -> Result<(), Failure> {
     let anonymous = Principal::anonymous();
     let Some(reg) = state.exec.verb_registration_at(route) else { return Ok(()) };
-    let record = state.store.deployment(&crate::registry::canonical_route(route)).map_err(|_| Failure::new("the deployment record could not be read (store unavailable)"))?;
+    let record = state
+        .store
+        .deployment(&crate::registry::canonical_route(route))
+        .map_err(|_| Failure::new("the deployment record could not be read (store unavailable)"))?;
     let written_by_other = record.and_then(|r| r.deployed_by).is_some_and(|by| by != anonymous.label());
     if reg.policy.owner != anonymous.label() || written_by_other {
         return Err(Failure::new("route held by another owner"));
@@ -900,12 +1017,19 @@ fn apply_verb(state: &AppState, root: &Root, e: &EntryPlan, v: &VerbSeed) -> Res
     };
     let prepared = match prepared {
         Ok(p) => p,
-        Err(DeployError::UnsupportedLanguage(_)) if e.optional => return Ok(Done::Skip(format!("no runtime is registered for {}", v.media))),
-        Err(DeployError::UnsupportedLanguage(_)) => return Err(Failure::new(format!("no runtime is registered for {}", v.media))),
+        Err(DeployError::UnsupportedLanguage(_)) if e.optional => {
+            return Ok(Done::Skip(format!("no runtime is registered for {}", v.media)))
+        }
+        Err(DeployError::UnsupportedLanguage(_)) => {
+            return Err(Failure::new(format!("no runtime is registered for {}", v.media)))
+        }
         Err(err) => {
             let guest = matches!(
                 err,
-                DeployError::InvalidComponent(_) | DeployError::DisallowedImport(_) | DeployError::InvalidSource(_) | DeployError::FunctionEffectfulImport(_)
+                DeployError::InvalidComponent(_)
+                    | DeployError::DisallowedImport(_)
+                    | DeployError::InvalidSource(_)
+                    | DeployError::FunctionEffectfulImport(_)
             );
             return Err(Failure { reason: err.to_string(), guest });
         }
@@ -916,21 +1040,40 @@ fn apply_verb(state: &AppState, root: &Root, e: &EntryPlan, v: &VerbSeed) -> Res
     let binding = state.object_binding;
     let anchor = crate::registry::concrete_ancestor(&v.route).filter(|_| binding.is_coupled());
     // The same section and gate an HTTP deploy takes (management.rs): the commit decides on the latest stored state.
-    crate::management::verb_section(&*state.coordinator, Some(&*state.exec), anchor.as_deref().as_slice(), &v.route, || {
-        check_owner(state, &v.route)?;
-        match crate::management::object_binding_gate(binding, &*state.exec, &Principal::anonymous(), &v.route, true) {
-            GateDecision::Proceed => {}
-            GateDecision::Reject { code: "unavailable", .. } => return Err(Failure::new("the object store is unavailable")),
-            GateDecision::Reject { .. } | GateDecision::Hidden { .. } => return Err(Failure::new("anchor held by another owner, or not writable")),
-        }
-        state.exec.commit_deploy(&v.route, &bytes, prepared, v.opts.clone()).map(|_| Done::Verb).map_err(|err| Failure::new(err.to_string()))
-    })
+    crate::management::verb_section(
+        &*state.coordinator,
+        Some(&*state.exec),
+        anchor.as_deref().as_slice(),
+        &v.route,
+        || {
+            check_owner(state, &v.route)?;
+            match crate::management::object_binding_gate(binding, &*state.exec, &Principal::anonymous(), &v.route, true)
+            {
+                GateDecision::Proceed => {}
+                GateDecision::Reject { code: "unavailable", .. } => {
+                    return Err(Failure::new("the object store is unavailable"))
+                }
+                GateDecision::Reject { .. } | GateDecision::Hidden { .. } => {
+                    return Err(Failure::new("anchor held by another owner, or not writable"))
+                }
+            }
+            state
+                .exec
+                .commit_deploy(&v.route, &bytes, prepared, v.opts.clone())
+                .map(|_| Done::Verb)
+                .map_err(|err| Failure::new(err.to_string()))
+        },
+    )
     .map_err(|err| Failure::new(err.to_string()))?
 }
 
 fn apply_object(state: &AppState, root: &Root, o: &ObjectSeed) -> Result<Done, Failure> {
     let attrs = resolve_object(root, o).ok_or_else(|| Failure::new("a text file changed during seeding"))?;
-    state.exec.object_put(&o.path, &Principal::anonymous(), attrs, None).map(|_| Done::Object).map_err(|err| Failure::new(err.to_string()))
+    state
+        .exec
+        .object_put(&o.path, &Principal::anonymous(), attrs, None)
+        .map(|_| Done::Object)
+        .map_err(|err| Failure::new(err.to_string()))
 }
 
 #[cfg(test)]
@@ -988,7 +1131,13 @@ mod tests {
         let st = crate::tests::http_tests::mk_state_bound(exec, None, Default::default(), ObjectBinding::Implicit);
         let mut st = std::sync::Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = fault.clone();
-        st.exec.deploy(route, &crate::tests::compile_deploy_tests::wat_unique(7001), crate::tests::wasi_wall_tests::wait_opts()).expect("an anonymous-owned verb");
+        st.exec
+            .deploy(
+                route,
+                &crate::tests::compile_deploy_tests::wat_unique(7001),
+                crate::tests::wasi_wall_tests::wait_opts(),
+            )
+            .expect("an anonymous-owned verb");
         check_owner(&st, route).map_err(|f| f.reason).expect("the anonymous owner's route is the seed's");
         fault.fail_deployment_read(&crate::registry::canonical_route(route));
         let refused = check_owner(&st, route).expect_err("a fault refuses");
@@ -1035,7 +1184,10 @@ mod tests {
         assert_eq!(a.media, "text/javascript");
         assert_eq!(a.opts.policy.owner, "anonymous");
         assert_eq!(a.opts.policy.execute, vec![Subject::Public]);
-        assert!(!a.opts.grant_compose && !a.opts.grant_data && !a.opts.grant_event && !a.opts.grant_llm, "every grant defaults to deny");
+        assert!(
+            !a.opts.grant_compose && !a.opts.grant_data && !a.opts.grant_event && !a.opts.grant_llm,
+            "every grant defaults to deny"
+        );
         assert_eq!(a.opts.kind, VerbKind::Action);
         assert!(a.opts.deployed_by.is_none());
         let Body::Verb(b) = &p.dirs[0].entries[1].body else { panic!("verb") };
@@ -1066,7 +1218,8 @@ mod tests {
         let o = &v.opts;
         let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
         calls.sort();
-        let (sha, source_sha) = if v.media == "application/wasm" { (v.sha256.as_str(), None) } else { ("runner", Some(v.sha256.as_str())) };
+        let (sha, source_sha) =
+            if v.media == "application/wasm" { (v.sha256.as_str(), None) } else { ("runner", Some(v.sha256.as_str())) };
         serde_json::from_value(json!({
             "route": "x:y", "kind": o.kind.as_str(), "sha256": sha, "source_sha256": source_sha,
             "fuel": o.limits.fuel, "memory_bytes": o.limits.memory_bytes, "wall_clock_ms": o.limits.wall_clock_ms,
@@ -1085,7 +1238,9 @@ mod tests {
 
     #[test]
     fn matches_record_is_exact_on_what_the_deploy_writes() {
-        let v = seed_verb(json!({ "verb": "mr/{id}:go", "module": "ok.js", "object": "allow", "calls": ["mr:other"], "produces": "text/plain", "description": "d" }));
+        let v = seed_verb(
+            json!({ "verb": "mr/{id}:go", "module": "ok.js", "object": "allow", "calls": ["mr:other"], "produces": "text/plain", "description": "d" }),
+        );
         let rec = stored_like(&v);
         assert!(v.matches_record(&rec), "control: the record the seed deploy writes");
         let mut other = v.sha256.clone();
@@ -1148,7 +1303,10 @@ mod tests {
 
     #[test]
     fn instances_are_the_objects_an_action_is_bound_to_by_id() {
-        let m = manifest(vec![json!({ "verb": "ctr/{id}:go", "module": "ok.js" }), json!({ "verb": "ctr2/{id}:read", "module": "ok.js", "kind": "function" })]);
+        let m = manifest(vec![
+            json!({ "verb": "ctr/{id}:go", "module": "ok.js" }),
+            json!({ "verb": "ctr2/{id}:read", "module": "ok.js", "kind": "function" }),
+        ]);
         let d = dir_with(&m, &[("ok.js", b"x")]);
         let seeds = plan_of(&d).unwrap().seeds(ObjectBinding::Strict);
         assert_eq!(seeds.instances.get("ctr"), Some(&vec!["ctr/{id}:go".to_string()]));
@@ -1173,7 +1331,10 @@ mod tests {
                 let got = refused_entry(e.clone());
                 assert!(got.contains("produces") && got.contains("kind=function"), "{e}: {got}");
             }
-            assert!(entry_plans(json!({ "verb": "p:v", "module": "ok.js", "kind": "function", "produces": ui })), "{ui}");
+            assert!(
+                entry_plans(json!({ "verb": "p:v", "module": "ok.js", "kind": "function", "produces": ui })),
+                "{ui}"
+            );
         }
     }
 
@@ -1231,10 +1392,16 @@ mod tests {
     #[test]
     fn text_members_are_bounded_together_not_only_one_by_one() {
         let half = vec![b'x'; crate::wasm_exec::MAX_OBJECT_BYTES / 2 + 1];
-        let e = refused(&manifest(vec![json!({ "object": "tot/o", "text": { "a": "a.txt", "b": "b.txt" } })]), &[("a.txt", &half), ("b.txt", &half)]);
+        let e = refused(
+            &manifest(vec![json!({ "object": "tot/o", "text": { "a": "a.txt", "b": "b.txt" } })]),
+            &[("a.txt", &half), ("b.txt", &half)],
+        );
         assert!(e.contains("would hold"), "{e}");
         let small = vec![b'x'; crate::wasm_exec::MAX_OBJECT_BYTES / 4];
-        let d = dir_with(&manifest(vec![json!({ "object": "tot/o", "text": { "a": "a.txt", "b": "b.txt" } })]), &[("a.txt", &small), ("b.txt", &small)]);
+        let d = dir_with(
+            &manifest(vec![json!({ "object": "tot/o", "text": { "a": "a.txt", "b": "b.txt" } })]),
+            &[("a.txt", &small), ("b.txt", &small)],
+        );
         assert!(plan_of(&d).is_ok());
     }
 
@@ -1248,9 +1415,19 @@ mod tests {
             ("version as a string", r#"{"restact_seed":"1","entries":[]}"#.to_string()),
             ("no version", r#"{"entries":[]}"#.to_string()),
             ("not an object", "[]".to_string()),
-            ("too many entries", manifest((0..=MAX_ENTRIES).map(|i| json!({ "object": format!("many/o{i}") })).collect())),
-            ("integer past 2^53", r#"{"restact_seed":1,"entries":[{"object":"p/o","members":{"n":9007199254740993}}]}"#.to_string()),
-            ("RawValue key", r#"{"restact_seed":1,"entries":[{"object":"p/o","members":{"$serde_json::private::RawValue":"x"}}]}"#.to_string()),
+            (
+                "too many entries",
+                manifest((0..=MAX_ENTRIES).map(|i| json!({ "object": format!("many/o{i}") })).collect()),
+            ),
+            (
+                "integer past 2^53",
+                r#"{"restact_seed":1,"entries":[{"object":"p/o","members":{"n":9007199254740993}}]}"#.to_string(),
+            ),
+            (
+                "RawValue key",
+                r#"{"restact_seed":1,"entries":[{"object":"p/o","members":{"$serde_json::private::RawValue":"x"}}]}"#
+                    .to_string(),
+            ),
             ("over 1 MiB", format!(r#"{{"restact_seed":1,"entries":[],"pad":"{}"}}"#, "x".repeat(MAX_MANIFEST_BYTES))),
         ] {
             let d = dir_with(&text, &[]);
@@ -1262,7 +1439,10 @@ mod tests {
 
     #[test]
     fn duplicates_are_refused_across_directories() {
-        let a = dir_with(&manifest(vec![json!({ "verb": "d/{id}:x", "module": "ok.js" }), json!({ "object": "d/o" })]), &[("ok.js", b"x")]);
+        let a = dir_with(
+            &manifest(vec![json!({ "verb": "d/{id}:x", "module": "ok.js" }), json!({ "object": "d/o" })]),
+            &[("ok.js", b"x")],
+        );
         let b = dir_with(&manifest(vec![json!({ "verb": "d/{name}:x", "module": "ok.js" })]), &[("ok.js", b"x")]);
         let c = dir_with(&manifest(vec![json!({ "object": "d/o" })]), &[]);
         let canon = |d: &tempfile::TempDir| std::fs::canonicalize(d.path()).unwrap();
@@ -1285,7 +1465,10 @@ mod tests {
             assert!(err.contains(want), "{err}");
         }
         let d = dir_with(&manifest(vec![json!({ "object": "novault/a" }), json!({ "object": "vault" })]), &[]);
-        assert!(plan(&r, &[std::fs::canonicalize(d.path()).unwrap()]).is_ok(), "outside the mount, and the mount's parent, are fine");
+        assert!(
+            plan(&r, &[std::fs::canonicalize(d.path()).unwrap()]).is_ok(),
+            "outside the mount, and the mount's parent, are fine"
+        );
     }
 
     #[test]
@@ -1297,7 +1480,10 @@ mod tests {
         let d = dir_with(&manifest(vec![json!({ "verb": "cap:a", "module": "big.js" })]), &[("big.js", &at_cap)]);
         assert!(plan_of(&d).is_ok());
         let big_text = vec![b'x'; crate::wasm_exec::MAX_OBJECT_BYTES + 1];
-        let e = refused(&manifest(vec![json!({ "object": "cap/o", "text": { "b": "big.txt" } })]), &[("big.txt", &big_text)]);
+        let e = refused(
+            &manifest(vec![json!({ "object": "cap/o", "text": { "b": "big.txt" } })]),
+            &[("big.txt", &big_text)],
+        );
         assert!(e.contains("larger than"), "{e}");
     }
 
@@ -1344,7 +1530,10 @@ mod tests {
             assert_eq!(root.read("link.txt", 100).unwrap(), b"inside", "{confine:?}");
             assert_eq!(root.read("cm.txt", 100).unwrap(), b"configmap", "{confine:?}");
             for esc in ["abs", "etc", "up/secret"] {
-                assert!(matches!(root.read(esc, 100), Err(ReadFailure::Refused(_)) | Err(ReadFailure::Missing)), "{confine:?} {esc}");
+                assert!(
+                    matches!(root.read(esc, 100), Err(ReadFailure::Refused(_)) | Err(ReadFailure::Missing)),
+                    "{confine:?} {esc}"
+                );
             }
             assert!(root.read("abs", 100).is_err(), "{confine:?}");
             // A '..' symlink to a file that exists outside the root: refused, not merely absent.
@@ -1352,7 +1541,10 @@ mod tests {
             assert!(matches!(root.read(&via_parent, 100), Err(ReadFailure::Refused(_))), "{confine:?} {via_parent}");
             assert_eq!(root.read("absent", 100), Err(ReadFailure::Missing), "{confine:?}");
             assert_eq!(root.read("real/body.txt", 3), Err(ReadFailure::TooLarge(3)), "{confine:?}");
-            assert!(matches!(root.read("real", 100), Err(ReadFailure::Refused(_))), "a directory is not read, {confine:?}");
+            assert!(
+                matches!(root.read("real", 100), Err(ReadFailure::Refused(_))),
+                "a directory is not read, {confine:?}"
+            );
             assert!(matches!(root.read("../x", 100), Err(ReadFailure::Refused(_))), "{confine:?}");
         });
     }

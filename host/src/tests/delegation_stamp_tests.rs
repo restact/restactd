@@ -44,19 +44,16 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
+use crate::store::{now_unix, Store};
 use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
 use crate::tests::grants_tests::{backends, call, code, create, token, uniq, Resp, SECRET};
-use crate::store::{now_unix, Store};
 use crate::wasm_exec::WasmtimeExecutor;
 
 /// [`backends`], optionally narrowed by `RESTACT_T5_BACKEND=mem|fs|postgres`
 /// (a debugging aid: lets the PostgreSQL leg run alone).
 fn bk() -> Vec<crate::tests::grants_tests::Backend> {
     let only = std::env::var("RESTACT_T5_BACKEND").unwrap_or_default();
-    backends()
-        .into_iter()
-        .filter(|b| only.is_empty() || b.name == only)
-        .collect()
+    backends().into_iter().filter(|b| only.is_empty() || b.name == only).collect()
 }
 
 // ---- the world --------------------------------------------------------------
@@ -86,14 +83,7 @@ fn finish(st: Arc<AppState>, store: &Arc<dyn Store>) -> Arc<AppState> {
     crate::bootstrap::bootstrap_js_runner(&st, runner_path().to_str().expect("utf8 path"));
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();
-    st.regs = Arc::new(crate::registrations::RegState::new(
-        store.clone(),
-        true,
-        10,
-        32,
-        32,
-        0,
-    ));
+    st.regs = Arc::new(crate::registrations::RegState::new(store.clone(), true, 10, 32, 32, 0));
     Arc::new(st)
 }
 
@@ -113,27 +103,19 @@ impl W {
             return None;
         }
         let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-        let st =
-            crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
         Some(W::from(finish(st, &store), store, None))
     }
 
     fn from(st: Arc<AppState>, store: Arc<dyn Store>, dir: Option<tempfile::TempDir>) -> W {
-        W {
-            st,
-            store,
-            clock: AtomicU64::new(now_unix() + 1_000_000),
-            seq: AtomicU64::new(1),
-            _dir: dir,
-        }
+        W { st, store, clock: AtomicU64::new(now_unix() + 1_000_000), seq: AtomicU64::new(1), _dir: dir }
     }
 
     /// The same data, a NEW process image: a fresh executor and registry loaded
     /// from the same store.
     fn reload(&self) -> W {
         let exec = WasmtimeExecutor::new(self.store.clone()).expect("executor");
-        let st =
-            crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
         W::from(finish(st, &self.store), self.store.clone(), None)
     }
 
@@ -157,16 +139,13 @@ impl W {
         let store: Arc<dyn Store> =
             Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
         let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
-        let mut pe = crate::process_exec::ProcessExecutor::new(
-            inner,
-            Some(dir.path().to_str().expect("utf8").to_string()),
-        )
-        .expect("process executor");
+        let mut pe =
+            crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+                .expect("process executor");
         pe.set_confinement(None);
         pe.with_test_compile_child();
         pe.set_exe(host);
-        let st =
-            crate::tests::http_tests::mk_state(Arc::new(pe), Some(SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(Arc::new(pe), Some(SECRET.to_vec()), Default::default());
         Some(W::from(finish(st, &store), store, Some(dir)))
     }
 
@@ -185,23 +164,13 @@ impl W {
             .header(header::CONTENT_TYPE, "text/javascript")
             .body(Body::from(source.to_string()))
             .expect("request");
-        let resp = crate::grants::test_router(&self.st)
-            .oneshot(rq)
-            .await
-            .expect("response");
+        let resp = crate::grants::test_router(&self.st).oneshot(rq).await.expect("response");
         let status = resp.status();
         let headers = resp.headers().clone();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .expect("body");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
         let text = String::from_utf8_lossy(&bytes).to_string();
         let json = serde_json::from_str(&text).unwrap_or(Value::Null);
-        Resp {
-            status,
-            headers,
-            text,
-            json,
-        }
+        Resp { status, headers, text, json }
     }
 
     /// A request whose body is raw bytes of media type `ct`.
@@ -213,23 +182,13 @@ impl W {
             .header(header::CONTENT_TYPE, ct)
             .body(Body::from(body))
             .expect("request");
-        let resp = crate::grants::test_router(&self.st)
-            .oneshot(rq)
-            .await
-            .expect("response");
+        let resp = crate::grants::test_router(&self.st).oneshot(rq).await.expect("response");
         let status = resp.status();
         let headers = resp.headers().clone();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .expect("body");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
         let text = String::from_utf8_lossy(&bytes).to_string();
         let json = serde_json::from_str(&text).unwrap_or(Value::Null);
-        Resp {
-            status,
-            headers,
-            text,
-            json,
-        }
+        Resp { status, headers, text, json }
     }
 
     /// `POST /v1/modules?verb=<route>&<extra>` with source `s`. Every verb here gets a
@@ -237,70 +196,43 @@ impl W {
     /// the 2 s default budget also covers runner boot and store fsyncs,
     /// which a loaded CI runner can stretch into a spurious 504.
     async fn deploy(&self, tok: &str, route: &str, extra: &str, s: &str) -> Resp {
-        self.src(
-            "POST",
-            &format!("/v1/modules?verb={route}&lang=text/javascript&wall_ms=30000&{extra}"),
-            tok,
-            s,
-        )
-        .await
+        self.src("POST", &format!("/v1/modules?verb={route}&lang=text/javascript&wall_ms=30000&{extra}"), tok, s).await
     }
 
     async fn must_deploy(&self, tok: &str, route: &str, extra: &str, s: &str) {
         let r = self.deploy(tok, route, extra, s).await;
-        assert_eq!(
-            r.status,
-            StatusCode::CREATED,
-            "deploy {route} ({extra}): {}",
-            r.text
-        );
+        assert_eq!(r.status, StatusCode::CREATED, "deploy {route} ({extra}): {}", r.text);
     }
 
     /// The object `name` (owner-only), created by `tok`.
     async fn obj(&self, tok: &str, name: &str) {
-        let r = self
-            .req(
-                "PUT",
-                &format!("/v1/{name}"),
-                Some(tok),
-                Some(json!({"seed": "1"})),
-            )
-            .await;
+        let r = self.req("PUT", &format!("/v1/{name}"), Some(tok), Some(json!({"seed": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "setup {name}: {}", r.text);
     }
 
     /// An action invocation (`POST`).
     async fn hit(&self, tok: &str, route: &str) -> Resp {
-        self.req("POST", &format!("/v1/{route}"), Some(tok), Some(json!({})))
-            .await
+        self.req("POST", &format!("/v1/{route}"), Some(tok), Some(json!({}))).await
     }
 
     async fn policy(&self, tok: &str, name: &str) -> Value {
-        self.req("GET", &format!("/v1/{name}:act/policy"), Some(tok), None)
-            .await
-            .json
+        self.req("GET", &format!("/v1/{name}:act/policy"), Some(tok), None).await.json
     }
 
     async fn meta(&self, tok: &str, route: &str) -> Resp {
-        let r = self
-            .req("GET", &format!("/v1/{route}/meta"), Some(tok), None)
-            .await;
+        let r = self.req("GET", &format!("/v1/{route}/meta"), Some(tok), None).await;
         assert_eq!(r.status, StatusCode::OK, "meta {route}: {}", r.text);
         r
     }
 
     /// `meta.verb.boundVia`, the stamp's visible trace (D6 c).
     async fn bound_via(&self, tok: &str, route: &str) -> Option<String> {
-        self.meta(tok, route).await.json["verb"]["boundVia"]
-            .as_str()
-            .map(String::from)
+        self.meta(tok, route).await.json["verb"]["boundVia"].as_str().map(String::from)
     }
 
     /// A numeric attribute `k` on the object `name`, read as `tok` (0 when absent).
     async fn num(&self, tok: &str, name: &str, k: &str) -> u64 {
-        let r = self
-            .req("GET", &format!("/v1/{name}"), Some(tok), None)
-            .await;
+        let r = self.req("GET", &format!("/v1/{name}"), Some(tok), None).await;
         if r.status != StatusCode::OK {
             return 0;
         }
@@ -312,9 +244,7 @@ impl W {
     }
 
     async fn text(&self, tok: &str, name: &str, k: &str) -> String {
-        let r = self
-            .req("GET", &format!("/v1/{name}"), Some(tok), None)
-            .await;
+        let r = self.req("GET", &format!("/v1/{name}"), Some(tok), None).await;
         r.json[k].as_str().unwrap_or("").to_string()
     }
 
@@ -323,83 +253,36 @@ impl W {
     /// A REAL delegated token (a real exchange): `subject_tok` grants `actor`,
     /// who exchanges. Returns (grant id, delegated token).
     async fn grant(&self, subject_tok: &str, actor: &str, read_only: bool) -> (String, String) {
-        let g = create(
-            &self.st,
-            subject_tok,
-            actor,
-            json!({"read_only": read_only}),
-        )
-        .await;
+        let g = create(&self.st, subject_tok, actor, json!({"read_only": read_only})).await;
         let id = g["id"].as_str().expect("grant id").to_string();
         let r = ok(xchg(&self.st, &id, &token(actor), ACCESS_TYPE).await);
-        (
-            id,
-            r.json["access_token"]
-                .as_str()
-                .expect("access_token")
-                .to_string(),
-        )
+        (id, r.json["access_token"].as_str().expect("access_token").to_string())
     }
 
     async fn set_ro(&self, subject_tok: &str, gid: &str, ro: bool) {
         let r = self
-            .req(
-                "PATCH",
-                &format!("/v1/tokens/grants/{gid}"),
-                Some(subject_tok),
-                Some(json!({"read_only": ro})),
-            )
+            .req("PATCH", &format!("/v1/tokens/grants/{gid}"), Some(subject_tok), Some(json!({"read_only": ro})))
             .await;
         assert_eq!(r.status, StatusCode::OK, "PATCH read_only={ro}: {}", r.text);
     }
 
     async fn kill(&self, subject_tok: &str, gid: &str) {
-        let r = self
-            .req(
-                "DELETE",
-                &format!("/v1/tokens/grants/{gid}"),
-                Some(subject_tok),
-                None,
-            )
-            .await;
+        let r = self.req("DELETE", &format!("/v1/tokens/grants/{gid}"), Some(subject_tok), None).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "DELETE grant: {}", r.text);
     }
 
     // ---- registrations
 
     async fn schedule(&self, tok: &str, target: &str) -> String {
-        let r = self
-            .req(
-                "POST",
-                "/v1/schedules",
-                Some(tok),
-                Some(json!({"target": target, "intervalSeconds": 10})),
-            )
-            .await;
-        assert_eq!(
-            r.status,
-            StatusCode::CREATED,
-            "schedule {target}: {}",
-            r.text
-        );
+        let r =
+            self.req("POST", "/v1/schedules", Some(tok), Some(json!({"target": target, "intervalSeconds": 10}))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "schedule {target}: {}", r.text);
         r.json["id"].as_str().expect("schedule id").to_string()
     }
 
     async fn subscription(&self, tok: &str, topic: &str, target: &str) -> String {
-        let r = self
-            .req(
-                "POST",
-                "/v1/subscriptions",
-                Some(tok),
-                Some(json!({"topic": topic, "target": target})),
-            )
-            .await;
-        assert_eq!(
-            r.status,
-            StatusCode::CREATED,
-            "subscription {topic} -> {target}: {}",
-            r.text
-        );
+        let r = self.req("POST", "/v1/subscriptions", Some(tok), Some(json!({"topic": topic, "target": target}))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "subscription {topic} -> {target}: {}", r.text);
         r.json["id"].as_str().expect("subscription id").to_string()
     }
 
@@ -427,7 +310,8 @@ impl W {
 // ---- verb sources -----------------------------------------------------------
 
 /// Counts its runs in `n` on its own bound object.
-const COUNT: &str = r#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
+const COUNT: &str =
+    r#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
 /// A lifecycle hook: records the path of the object that fired it on the object
 /// `mark` (unique per test: the PostgreSQL leg shares one database).
 fn hook_src(mark: &str) -> String {
@@ -443,24 +327,12 @@ fn version(label: &str) -> String {
 }
 
 fn bound(r: &Resp, what: &str) {
-    assert_eq!(
-        r.status,
-        StatusCode::FORBIDDEN,
-        "{what}: want 403 delegation-bound, got {}: {}",
-        r.status,
-        r.text
-    );
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{what}: want 403 delegation-bound, got {}: {}", r.status, r.text);
     assert_eq!(code(r), "delegation-bound", "{what}: {}", r.text);
 }
 
 fn is_ok(r: &Resp, what: &str) {
-    assert_eq!(
-        r.status,
-        StatusCode::OK,
-        "{what}: want 200, got {}: {}",
-        r.status,
-        r.text
-    );
+    assert_eq!(r.status, StatusCode::OK, "{what}: want 200, got {}: {}", r.status, r.text);
 }
 
 /// The subject's tokens.
@@ -485,108 +357,55 @@ async fn reg_follows_its_grant(w: &W) {
     let (alice, at, bob, _bt) = pair();
     let r1 = uniq("r1");
     w.obj(&at, &r1).await;
-    w.must_deploy(&at, &format!("{r1}:tick"), "kind=action", COUNT)
-        .await;
+    w.must_deploy(&at, &format!("{r1}:tick"), "kind=action", COUNT).await;
 
     // Control: an ordinary registration (own bearer, no grant) fires and stays firing.
     let own_s = w.schedule(&at, &format!("{r1}:tick")).await;
     w.sweep().await;
-    assert_eq!(
-        w.num(&at, &r1, "n").await,
-        1,
-        "control: an ordinary schedule fires"
-    );
-    w.req("DELETE", &format!("/v1/schedules/{own_s}"), Some(&at), None)
-        .await;
+    assert_eq!(w.num(&at, &r1, "n").await, 1, "control: an ordinary schedule fires");
+    w.req("DELETE", &format!("/v1/schedules/{own_s}"), Some(&at), None).await;
     let own_u = w.subscription(&at, &r1, &format!("{r1}:tick")).await;
     w.deliver(&r1).await;
-    assert_eq!(
-        w.num(&at, &r1, "n").await,
-        2,
-        "control: an ordinary subscription fires"
-    );
-    w.req(
-        "DELETE",
-        &format!("/v1/subscriptions/{own_u}"),
-        Some(&at),
-        None,
-    )
-    .await;
+    assert_eq!(w.num(&at, &r1, "n").await, 2, "control: an ordinary subscription fires");
+    w.req("DELETE", &format!("/v1/subscriptions/{own_u}"), Some(&at), None).await;
 
     let (g, dt) = w.grant(&at, &bob, false).await;
     let sid = w.schedule(&dt, &format!("{r1}:tick")).await;
     let uid = w.subscription(&dt, &r1, &format!("{r1}:tick")).await;
     // Both belong to the subject (the delegated principal IS the subject).
-    is_ok(
-        &w.req("GET", &format!("/v1/schedules/{sid}"), Some(&at), None)
-            .await,
-        "the subject sees the schedule",
-    );
+    is_ok(&w.req("GET", &format!("/v1/schedules/{sid}"), Some(&at), None).await, "the subject sees the schedule");
 
     // Live write grant: both fire.
     w.sweep().await;
     assert_eq!(w.num(&at, &r1, "n").await, 3, "live: the schedule fires");
     w.deliver(&r1).await;
-    assert_eq!(
-        w.num(&at, &r1, "n").await,
-        4,
-        "live: the subscription fires"
-    );
+    assert_eq!(w.num(&at, &r1, "n").await, 4, "live: the subscription fires");
 
     // Read-only: the target is an action, so both are skipped.
     w.set_ro(&at, &g, true).await;
     w.sweep().await;
     w.deliver(&r1).await;
-    assert_eq!(
-        w.num(&at, &r1, "n").await,
-        4,
-        "read-only grant: schedule and subscription skipped"
-    );
+    assert_eq!(w.num(&at, &r1, "n").await, 4, "read-only grant: schedule and subscription skipped");
 
     // Back to write: they fire again.
     w.set_ro(&at, &g, false).await;
     w.sweep().await;
     w.deliver(&r1).await;
-    assert_eq!(
-        w.num(&at, &r1, "n").await,
-        6,
-        "write again: both fire again"
-    );
+    assert_eq!(w.num(&at, &r1, "n").await, 6, "write again: both fire again");
 
     // Revoked: skipped for good, but the registrations remain and are deletable.
     w.kill(&at, &g).await;
     w.sweep().await;
     w.deliver(&r1).await;
-    assert_eq!(
-        w.num(&at, &r1, "n").await,
-        6,
-        "dead grant: schedule and subscription skipped"
-    );
+    assert_eq!(w.num(&at, &r1, "n").await, 6, "dead grant: schedule and subscription skipped");
+    is_ok(&w.req("GET", &format!("/v1/schedules/{sid}"), Some(&at), None).await, "the schedule remains after the skip");
     is_ok(
-        &w.req("GET", &format!("/v1/schedules/{sid}"), Some(&at), None)
-            .await,
-        "the schedule remains after the skip",
-    );
-    is_ok(
-        &w.req("GET", &format!("/v1/subscriptions/{uid}"), Some(&at), None)
-            .await,
+        &w.req("GET", &format!("/v1/subscriptions/{uid}"), Some(&at), None).await,
         "the subscription remains after the skip",
     );
+    assert_eq!(w.req("DELETE", &format!("/v1/schedules/{sid}"), Some(&at), None).await.status, StatusCode::NO_CONTENT);
     assert_eq!(
-        w.req("DELETE", &format!("/v1/schedules/{sid}"), Some(&at), None)
-            .await
-            .status,
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        w.req(
-            "DELETE",
-            &format!("/v1/subscriptions/{uid}"),
-            Some(&at),
-            None
-        )
-        .await
-        .status,
+        w.req("DELETE", &format!("/v1/subscriptions/{uid}"), Some(&at), None).await.status,
         StatusCode::NO_CONTENT
     );
     let _ = alice;
@@ -615,8 +434,7 @@ async fn deleg_registration_grant_survives_a_reload() {
         let (_alice, at, bob, _bt) = pair();
         let r2 = uniq("r2");
         w.obj(&at, &r2).await;
-        w.must_deploy(&at, &format!("{r2}:tick"), "kind=action", COUNT)
-            .await;
+        w.must_deploy(&at, &format!("{r2}:tick"), "kind=action", COUNT).await;
         let (g, dt) = w.grant(&at, &bob, false).await;
         w.schedule(&dt, &format!("{r2}:tick")).await;
         w.subscription(&dt, &r2, &format!("{r2}:tick")).await;
@@ -624,11 +442,7 @@ async fn deleg_registration_grant_survives_a_reload() {
         let w2 = w.reload();
         w2.sweep().await;
         w2.deliver(&r2).await;
-        assert_eq!(
-            w2.num(&at, &r2, "n").await,
-            2,
-            "[{n}] control: the reloaded registrations fire under a live grant"
-        );
+        assert_eq!(w2.num(&at, &r2, "n").await, 2, "[{n}] control: the reloaded registrations fire under a live grant");
         w2.kill(&at, &g).await;
         w2.sweep().await;
         w2.deliver(&r2).await;
@@ -658,16 +472,11 @@ async fn deleg_actor_registration_on_an_unstamped_target_records_no_grant() {
         let src = format!(
             r#"function invoke(i){{ var n=Number(obj.getAt("{bx}","n")||"0")+1; obj.setAt("{bx}","n",String(n)); return String(n); }}"#
         );
-        w.must_deploy(&at, &format!("{r3}:tick"), "kind=action&exec=public", &src)
-            .await;
+        w.must_deploy(&at, &format!("{r3}:tick"), "kind=action&exec=public", &src).await;
         let (g, _dt) = w.grant(&at, &bob, false).await;
         w.schedule(&bt, &format!("{r3}:tick")).await;
         w.sweep().await;
-        assert_eq!(
-            w.num(&bt, &bx, "n").await,
-            1,
-            "[{n}] control: bob's schedule fires"
-        );
+        assert_eq!(w.num(&bt, &bx, "n").await, 1, "[{n}] control: bob's schedule fires");
         w.kill(&at, &g).await;
         w.sweep().await;
         assert_eq!(
@@ -702,207 +511,76 @@ async fn elevated_door(w: &W) {
     w.obj(&at, &cm).await;
 
     // Control: alice's OWN elevated action and hook (no grant) are never paused.
-    w.must_deploy(
-        &at,
-        &format!("{ctl}:act"),
-        "kind=action&runs_as=owner&exec=public",
-        COUNT,
-    )
-    .await;
-    w.must_deploy(
-        &at,
-        &format!("{ctlhk}/{{id}}:onCreate"),
-        "kind=action",
-        &hook_src(&cm),
-    )
-    .await;
-    is_ok(
-        &w.hit(&bt, &format!("{ctl}:act")).await,
-        "control: bob invokes alice's own elevated action",
-    );
+    w.must_deploy(&at, &format!("{ctl}:act"), "kind=action&runs_as=owner&exec=public", COUNT).await;
+    w.must_deploy(&at, &format!("{ctlhk}/{{id}}:onCreate"), "kind=action", &hook_src(&cm)).await;
+    is_ok(&w.hit(&bt, &format!("{ctl}:act")).await, "control: bob invokes alice's own elevated action");
     assert_eq!(
-        w.req(
-            "PUT",
-            &format!("/v1/{ctlhk}/a"),
-            Some(&at),
-            Some(json!({"v": "1"}))
-        )
-        .await
-        .status,
+        w.req("PUT", &format!("/v1/{ctlhk}/a"), Some(&at), Some(json!({"v": "1"}))).await.status,
         StatusCode::CREATED
     );
-    assert_eq!(
-        w.text(&at, &cm, "saw").await,
-        format!("{ctlhk}/a"),
-        "control: alice's own hook fires"
-    );
+    assert_eq!(w.text(&at, &cm, "saw").await, format!("{ctlhk}/a"), "control: alice's own hook fires");
 
     let (g, dt) = w.grant(&at, &bob, false).await;
-    w.must_deploy(
-        &dt,
-        &format!("{door}:act"),
-        "kind=action&runs_as=owner&exec=public",
-        COUNT,
-    )
-    .await;
-    w.must_deploy(
-        &dt,
-        &format!("{hk}/{{id}}:onCreate"),
-        "kind=action",
-        &hook_src(&hm),
-    )
-    .await;
+    w.must_deploy(&dt, &format!("{door}:act"), "kind=action&runs_as=owner&exec=public", COUNT).await;
+    w.must_deploy(&dt, &format!("{hk}/{{id}}:onCreate"), "kind=action", &hook_src(&hm)).await;
     assert_eq!(
         w.bound_via(&at, &format!("{door}:act")).await.as_deref(),
         Some(bob.as_str()),
         "meta shows boundVia = the actor"
     );
-    assert_eq!(
-        w.bound_via(&at, &format!("{ctl}:act")).await,
-        None,
-        "the control verb carries no stamp"
-    );
+    assert_eq!(w.bound_via(&at, &format!("{ctl}:act")).await, None, "the control verb carries no stamp");
     w.schedule(&bt, &format!("{door}:act")).await;
 
     // Live.
-    is_ok(
-        &w.hit(&bt, &format!("{door}:act")).await,
-        "live: bob invokes the elevated action",
-    );
+    is_ok(&w.hit(&bt, &format!("{door}:act")).await, "live: bob invokes the elevated action");
     assert_eq!(
-        w.req(
-            "PUT",
-            &format!("/v1/{hk}/a"),
-            Some(&at),
-            Some(json!({"v": "1"}))
-        )
-        .await
-        .status,
+        w.req("PUT", &format!("/v1/{hk}/a"), Some(&at), Some(json!({"v": "1"}))).await.status,
         StatusCode::CREATED
     );
-    assert_eq!(
-        w.text(&at, &hm, "saw").await,
-        format!("{hk}/a"),
-        "live: the hook fires"
-    );
+    assert_eq!(w.text(&at, &hm, "saw").await, format!("{hk}/a"), "live: the hook fires");
     w.sweep().await;
-    assert_eq!(
-        w.num(&at, &door, "n").await,
-        2,
-        "live: bob's schedule fires (and so did his invocation)"
-    );
+    assert_eq!(w.num(&at, &door, "n").await, 2, "live: bob's schedule fires (and so did his invocation)");
 
     // Read-only: actions and hooks pause.
     w.set_ro(&at, &g, true).await;
-    bound(
-        &w.hit(&bt, &format!("{door}:act")).await,
-        "read-only: bob's invocation",
-    );
+    bound(&w.hit(&bt, &format!("{door}:act")).await, "read-only: bob's invocation");
     assert_eq!(
-        w.req(
-            "PUT",
-            &format!("/v1/{hk}/b"),
-            Some(&at),
-            Some(json!({"v": "1"}))
-        )
-        .await
-        .status,
+        w.req("PUT", &format!("/v1/{hk}/b"), Some(&at), Some(json!({"v": "1"}))).await.status,
         StatusCode::CREATED
     );
-    assert_eq!(
-        w.text(&at, &hm, "saw").await,
-        format!("{hk}/a"),
-        "read-only: the hook is skipped"
-    );
+    assert_eq!(w.text(&at, &hm, "saw").await, format!("{hk}/a"), "read-only: the hook is skipped");
     w.sweep().await;
-    assert_eq!(
-        w.num(&at, &door, "n").await,
-        2,
-        "read-only: bob's schedule is skipped"
-    );
-    assert_eq!(
-        w.bound_via(&at, &format!("{door}:act")).await.as_deref(),
-        Some(bob.as_str())
-    );
+    assert_eq!(w.num(&at, &door, "n").await, 2, "read-only: bob's schedule is skipped");
+    assert_eq!(w.bound_via(&at, &format!("{door}:act")).await.as_deref(), Some(bob.as_str()));
     // The control pair is untouched.
-    is_ok(
-        &w.hit(&bt, &format!("{ctl}:act")).await,
-        "read-only: the control action",
-    );
+    is_ok(&w.hit(&bt, &format!("{ctl}:act")).await, "read-only: the control action");
     assert_eq!(
-        w.req(
-            "PUT",
-            &format!("/v1/{ctlhk}/b"),
-            Some(&at),
-            Some(json!({"v": "1"}))
-        )
-        .await
-        .status,
+        w.req("PUT", &format!("/v1/{ctlhk}/b"), Some(&at), Some(json!({"v": "1"}))).await.status,
         StatusCode::CREATED
     );
-    assert_eq!(
-        w.text(&at, &cm, "saw").await,
-        format!("{ctlhk}/b"),
-        "read-only: the control hook still fires"
-    );
+    assert_eq!(w.text(&at, &cm, "saw").await, format!("{ctlhk}/b"), "read-only: the control hook still fires");
 
     // Back to write: all of it runs again.
     w.set_ro(&at, &g, false).await;
-    is_ok(
-        &w.hit(&bt, &format!("{door}:act")).await,
-        "write again: bob's invocation",
-    );
+    is_ok(&w.hit(&bt, &format!("{door}:act")).await, "write again: bob's invocation");
     assert_eq!(
-        w.req(
-            "PUT",
-            &format!("/v1/{hk}/c"),
-            Some(&at),
-            Some(json!({"v": "1"}))
-        )
-        .await
-        .status,
+        w.req("PUT", &format!("/v1/{hk}/c"), Some(&at), Some(json!({"v": "1"}))).await.status,
         StatusCode::CREATED
     );
-    assert_eq!(
-        w.text(&at, &hm, "saw").await,
-        format!("{hk}/c"),
-        "write again: the hook fires"
-    );
+    assert_eq!(w.text(&at, &hm, "saw").await, format!("{hk}/c"), "write again: the hook fires");
     w.sweep().await;
-    assert_eq!(
-        w.num(&at, &door, "n").await,
-        4,
-        "write again: the schedule fires"
-    );
+    assert_eq!(w.num(&at, &door, "n").await, 4, "write again: the schedule fires");
 
     // Revoked.
     w.kill(&at, &g).await;
-    bound(
-        &w.hit(&bt, &format!("{door}:act")).await,
-        "revoked: bob's invocation",
-    );
+    bound(&w.hit(&bt, &format!("{door}:act")).await, "revoked: bob's invocation");
     assert_eq!(
-        w.req(
-            "PUT",
-            &format!("/v1/{hk}/d"),
-            Some(&at),
-            Some(json!({"v": "1"}))
-        )
-        .await
-        .status,
+        w.req("PUT", &format!("/v1/{hk}/d"), Some(&at), Some(json!({"v": "1"}))).await.status,
         StatusCode::CREATED
     );
-    assert_eq!(
-        w.text(&at, &hm, "saw").await,
-        format!("{hk}/c"),
-        "revoked: the hook is skipped"
-    );
+    assert_eq!(w.text(&at, &hm, "saw").await, format!("{hk}/c"), "revoked: the hook is skipped");
     w.sweep().await;
-    assert_eq!(
-        w.num(&at, &door, "n").await,
-        4,
-        "revoked: bob's schedule is skipped"
-    );
+    assert_eq!(w.num(&at, &door, "n").await, 4, "revoked: bob's schedule is skipped");
     assert_eq!(
         w.bound_via(&at, &format!("{door}:act")).await.as_deref(),
         Some(bob.as_str()),
@@ -910,28 +588,12 @@ async fn elevated_door(w: &W) {
     );
 
     // alice's "keep this": an unchanged policy re-save, own bearer.
-    let pol = w
-        .req("GET", &format!("/v1/{door}:act/policy"), Some(&at), None)
-        .await;
+    let pol = w.req("GET", &format!("/v1/{door}:act/policy"), Some(&at), None).await;
     assert_eq!(pol.status, StatusCode::OK, "{}", pol.text);
-    let r = w
-        .req(
-            "PUT",
-            &format!("/v1/{door}:act/policy"),
-            Some(&at),
-            Some(pol.json.clone()),
-        )
-        .await;
+    let r = w.req("PUT", &format!("/v1/{door}:act/policy"), Some(&at), Some(pol.json.clone())).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "re-save: {}", r.text);
-    assert_eq!(
-        w.bound_via(&at, &format!("{door}:act")).await,
-        None,
-        "re-save clears boundVia"
-    );
-    is_ok(
-        &w.hit(&bt, &format!("{door}:act")).await,
-        "after the re-save: bob's invocation",
-    );
+    assert_eq!(w.bound_via(&at, &format!("{door}:act")).await, None, "re-save clears boundVia");
+    is_ok(&w.hit(&bt, &format!("{door}:act")).await, "after the re-save: bob's invocation");
     w.sweep().await;
     assert_eq!(
         w.num(&at, &door, "n").await,
@@ -939,14 +601,7 @@ async fn elevated_door(w: &W) {
         "after the re-save: the actor's schedule STAYS skipped (it recorded the grant)"
     );
     assert_eq!(
-        w.req(
-            "PUT",
-            &format!("/v1/{hk}/e"),
-            Some(&at),
-            Some(json!({"v": "1"}))
-        )
-        .await
-        .status,
+        w.req("PUT", &format!("/v1/{hk}/e"), Some(&at), Some(json!({"v": "1"}))).await.status,
         StatusCode::CREATED
     );
     assert_eq!(
@@ -992,34 +647,16 @@ async fn site_switch(w: &W) {
     let (sw, plain) = (uniq("sw"), uniq("pl"));
     w.obj(&at, &sw).await;
     // Control: an unstamped elevated action is invoked freely, grant or no grant.
-    w.must_deploy(
-        &at,
-        &format!("{plain}:act"),
-        "kind=action&runs_as=owner&exec=public",
-        PLAIN,
-    )
-    .await;
+    w.must_deploy(&at, &format!("{plain}:act"), "kind=action&runs_as=owner&exec=public", PLAIN).await;
     let (g, dt) = w.grant(&at, &bob, false).await;
-    w.must_deploy(
-        &dt,
-        &format!("{sw}:act"),
-        "kind=action&runs_as=owner&exec=public",
-        PLAIN,
-    )
-    .await;
+    w.must_deploy(&dt, &format!("{sw}:act"), "kind=action&runs_as=owner&exec=public", PLAIN).await;
     is_ok(&w.hit(&bt, &format!("{sw}:act")).await, "live");
     w.set_ro(&at, &g, true).await;
     bound(&w.hit(&bt, &format!("{sw}:act")).await, "read-only");
-    is_ok(
-        &w.hit(&bt, &format!("{plain}:act")).await,
-        "read-only: the unstamped control",
-    );
+    is_ok(&w.hit(&bt, &format!("{plain}:act")).await, "read-only: the unstamped control");
     w.kill(&at, &g).await;
     bound(&w.hit(&bt, &format!("{sw}:act")).await, "revoked");
-    is_ok(
-        &w.hit(&bt, &format!("{plain}:act")).await,
-        "revoked: the unstamped control",
-    );
+    is_ok(&w.hit(&bt, &format!("{plain}:act")).await, "revoked: the unstamped control");
 }
 
 async fn deleg_stamp_site_switch() {
@@ -1043,76 +680,33 @@ async fn site_hook(w: &W) {
     let (hm, cm) = (uniq("hookmark"), uniq("ctlmark"));
     w.obj(&at, &hm).await;
     w.obj(&at, &cm).await;
-    w.must_deploy(
-        &at,
-        &format!("{ch}/{{id}}:onCreate"),
-        "kind=action",
-        &hook_src(&cm),
-    )
-    .await;
+    w.must_deploy(&at, &format!("{ch}/{{id}}:onCreate"), "kind=action", &hook_src(&cm)).await;
     let (g, dt) = w.grant(&at, &bob, false).await;
-    w.must_deploy(
-        &dt,
-        &format!("{hk}/{{id}}:onCreate"),
-        "kind=action",
-        &hook_src(&hm),
-    )
-    .await;
+    w.must_deploy(&dt, &format!("{hk}/{{id}}:onCreate"), "kind=action", &hook_src(&hm)).await;
     let put = |p: String| {
         let at = at.clone();
         async move {
             assert_eq!(
-                w.req(
-                    "PUT",
-                    &format!("/v1/{p}"),
-                    Some(&at),
-                    Some(json!({"v": "1"}))
-                )
-                .await
-                .status,
+                w.req("PUT", &format!("/v1/{p}"), Some(&at), Some(json!({"v": "1"}))).await.status,
                 StatusCode::CREATED
             )
         }
     };
     put(format!("{ch}/1")).await;
-    assert_eq!(
-        w.text(&at, &cm, "saw").await,
-        format!("{ch}/1"),
-        "control: the unstamped hook fires"
-    );
+    assert_eq!(w.text(&at, &cm, "saw").await, format!("{ch}/1"), "control: the unstamped hook fires");
     put(format!("{hk}/1")).await;
-    assert_eq!(
-        w.text(&at, &hm, "saw").await,
-        format!("{hk}/1"),
-        "live: fires"
-    );
+    assert_eq!(w.text(&at, &hm, "saw").await, format!("{hk}/1"), "live: fires");
     w.set_ro(&at, &g, true).await;
     put(format!("{hk}/2")).await;
-    assert_eq!(
-        w.text(&at, &hm, "saw").await,
-        format!("{hk}/1"),
-        "read-only: skipped"
-    );
+    assert_eq!(w.text(&at, &hm, "saw").await, format!("{hk}/1"), "read-only: skipped");
     w.set_ro(&at, &g, false).await;
     put(format!("{hk}/3")).await;
-    assert_eq!(
-        w.text(&at, &hm, "saw").await,
-        format!("{hk}/3"),
-        "write again: fires"
-    );
+    assert_eq!(w.text(&at, &hm, "saw").await, format!("{hk}/3"), "write again: fires");
     w.kill(&at, &g).await;
     put(format!("{hk}/4")).await;
-    assert_eq!(
-        w.text(&at, &hm, "saw").await,
-        format!("{hk}/3"),
-        "revoked: skipped"
-    );
+    assert_eq!(w.text(&at, &hm, "saw").await, format!("{hk}/3"), "revoked: skipped");
     put(format!("{ch}/2")).await;
-    assert_eq!(
-        w.text(&at, &cm, "saw").await,
-        format!("{ch}/2"),
-        "control: the unstamped hook still fires"
-    );
+    assert_eq!(w.text(&at, &cm, "saw").await, format!("{ch}/2"), "control: the unstamped hook still fires");
 }
 
 async fn deleg_stamp_site_hook_firing() {
@@ -1154,13 +748,7 @@ async fn site_registration(w: &W) {
     let rf = uniq("rf");
     w.obj(&at, &rf).await;
     let (g, dt) = w.grant(&at, &bob, false).await;
-    w.must_deploy(
-        &dt,
-        &format!("{rf}:act"),
-        "kind=action&runs_as=owner&exec=public",
-        COUNT,
-    )
-    .await;
+    w.must_deploy(&dt, &format!("{rf}:act"), "kind=action&runs_as=owner&exec=public", COUNT).await;
     w.schedule(&bt, &format!("{rf}:act")).await;
     w.sweep().await;
     assert_eq!(w.num(&at, &rf, "n").await, 1, "live: fires");
@@ -1170,29 +758,13 @@ async fn site_registration(w: &W) {
         "stamped by the delegated deploy"
     );
     w.kill(&at, &g).await;
-    let pol = w
-        .req("GET", &format!("/v1/{rf}:act/policy"), Some(&at), None)
-        .await;
+    let pol = w.req("GET", &format!("/v1/{rf}:act/policy"), Some(&at), None).await;
     assert_eq!(
-        w.req(
-            "PUT",
-            &format!("/v1/{rf}:act/policy"),
-            Some(&at),
-            Some(pol.json)
-        )
-        .await
-        .status,
+        w.req("PUT", &format!("/v1/{rf}:act/policy"), Some(&at), Some(pol.json)).await.status,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        w.bound_via(&at, &format!("{rf}:act")).await,
-        None,
-        "re-saved: not stamped"
-    );
-    is_ok(
-        &w.hit(&bt, &format!("{rf}:act")).await,
-        "re-saved: the switch no longer refuses",
-    );
+    assert_eq!(w.bound_via(&at, &format!("{rf}:act")).await, None, "re-saved: not stamped");
+    is_ok(&w.hit(&bt, &format!("{rf}:act")).await, "re-saved: the switch no longer refuses");
     assert_eq!(w.num(&at, &rf, "n").await, 2);
     w.sweep().await;
     assert_eq!(
@@ -1203,11 +775,7 @@ async fn site_registration(w: &W) {
     // A schedule made now (target unstamped) records nothing and fires.
     w.schedule(&bt, &format!("{rf}:act")).await;
     w.sweep().await;
-    assert_eq!(
-        w.num(&at, &rf, "n").await,
-        3,
-        "a schedule made after the re-save fires (only the old one is skipped)"
-    );
+    assert_eq!(w.num(&at, &rf, "n").await, 3, "a schedule made after the re-save fires (only the old one is skipped)");
 }
 
 async fn deleg_stamp_site_registration_firing() {
@@ -1238,50 +806,22 @@ async fn function_and_hop(w: &W) {
     // The function runs as its owner, so it reads `pw(alice, alice)` rather than her name.
     let alice_seen = crate::tests::test_support::pw(w.store.as_ref(), &alice, &alice);
     let (f, hop) = (uniq("fn"), uniq("hop"));
-    w.must_deploy(
-        &at,
-        &format!("{f}:who"),
-        "kind=function&exec=public&runs_as=owner",
-        WHO,
-    )
-    .await;
-    let hop_src = format!(
-        r#"function invoke(i){{ try {{ return compose("{f}:who",""); }} catch(e) {{ return "denied"; }} }}"#
-    );
-    w.must_deploy(
-        &at,
-        &format!("{hop}:run"),
-        &format!("kind=action&exec=owner&calls={f}:who"),
-        &hop_src,
-    )
-    .await;
+    w.must_deploy(&at, &format!("{f}:who"), "kind=function&exec=public&runs_as=owner", WHO).await;
+    let hop_src =
+        format!(r#"function invoke(i){{ try {{ return compose("{f}:who",""); }} catch(e) {{ return "denied"; }} }}"#);
+    w.must_deploy(&at, &format!("{hop}:run"), &format!("kind=action&exec=owner&calls={f}:who"), &hop_src).await;
     let get = |tok: Option<String>| {
         let r = f.clone();
-        async move {
-            w.req("GET", &format!("/v1/{r}:who"), tok.as_deref(), None)
-                .await
-        }
+        async move { w.req("GET", &format!("/v1/{r}:who"), tok.as_deref(), None).await }
     };
     // The function was deployed by alice's own bearer: no stamp. Control.
-    assert_eq!(
-        get(Some(bt.clone())).await.text,
-        alice_seen,
-        "control: unstamped, bob's GET"
-    );
-    assert_eq!(
-        w.hit(&at, &format!("{hop}:run")).await.text,
-        alice_seen,
-        "control: the hop"
-    );
+    assert_eq!(get(Some(bt.clone())).await.text, alice_seen, "control: unstamped, bob's GET");
+    assert_eq!(w.hit(&at, &format!("{hop}:run")).await.text, alice_seen, "control: the hop");
 
     // Now alice's function is replaced under delegation: stamped.
     let (g, dt) = w.grant(&at, &bob, false).await;
     let r = w.src("PUT", &format!("/v1/{f}:who/code"), &dt, WHO).await;
-    assert!(
-        r.status.is_success(),
-        "delegated code replacement: {}",
-        r.text
-    );
+    assert!(r.status.is_success(), "delegated code replacement: {}", r.text);
     assert_eq!(
         w.bound_via(&at, &format!("{f}:who")).await.as_deref(),
         Some(bob.as_str()),
@@ -1292,32 +832,20 @@ async fn function_and_hop(w: &W) {
     for (label, ro) in [("live", false), ("read-only", true)] {
         w.set_ro(&at, &g, ro).await;
         let r = get(Some(bt.clone())).await;
-        assert_eq!(
-            (r.status, r.text.as_str()),
-            (StatusCode::OK, alice_seen.as_str()),
-            "{label}: bob's GET"
-        );
+        assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, alice_seen.as_str()), "{label}: bob's GET");
         let r = get(None).await;
         assert_eq!(
             (r.status, r.text.as_str()),
             (StatusCode::OK, alice_seen.as_str()),
             "{label}: anonymous GET of a public function"
         );
-        assert_eq!(
-            w.hit(&at, &format!("{hop}:run")).await.text,
-            alice_seen,
-            "{label}: the hop"
-        );
+        assert_eq!(w.hit(&at, &format!("{hop}:run")).await.text, alice_seen, "{label}: the hop");
     }
     // Revoked: everything refuses.
     w.kill(&at, &g).await;
     bound(&get(Some(bt.clone())).await, "revoked: bob's GET");
     bound(&get(None).await, "revoked: anonymous GET");
-    assert_eq!(
-        w.hit(&at, &format!("{hop}:run")).await.text,
-        "denied",
-        "revoked: the hop sees a denial"
-    );
+    assert_eq!(w.hit(&at, &format!("{hop}:run")).await.text, "denied", "revoked: the hop sees a denial");
 }
 
 async fn deleg_stamped_functions_pause_only_on_a_dead_grant() {
@@ -1361,101 +889,37 @@ async fn deleg_stamp_site_registration_functions_pause_cases() {
 async fn elevated_door_policy(w: &W) {
     let (_alice, at, bob, bt) = pair();
     let (dp, plain) = (uniq("dp"), uniq("dpp"));
-    w.must_deploy(
-        &at,
-        &format!("{dp}:act"),
-        "kind=action&runs_as=owner&exec=owner",
-        PLAIN,
-    )
-    .await;
-    w.must_deploy(
-        &at,
-        &format!("{plain}:act"),
-        "kind=action&exec=owner",
-        PLAIN,
-    )
-    .await;
+    w.must_deploy(&at, &format!("{dp}:act"), "kind=action&runs_as=owner&exec=owner", PLAIN).await;
+    w.must_deploy(&at, &format!("{plain}:act"), "kind=action&exec=owner", PLAIN).await;
     let r = w.hit(&bt, &format!("{dp}:act")).await;
-    assert_eq!(
-        r.status,
-        StatusCode::FORBIDDEN,
-        "control: bob is not admitted: {}",
-        r.text
-    );
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "control: bob is not admitted: {}", r.text);
     assert_ne!(code(&r), "delegation-bound", "control: an ordinary refusal");
     // Control: alice's own policy write stamps nothing.
     assert_eq!(w.bound_via(&at, &format!("{dp}:act")).await, None);
 
     let (g, dt) = w.grant(&at, &bob, false).await;
     let admit = json!({"execute": ["owner", format!("sub:{bob}")]});
-    let r = w
-        .req(
-            "PUT",
-            &format!("/v1/{dp}:act/policy"),
-            Some(&dt),
-            Some(admit.clone()),
-        )
-        .await;
-    assert_eq!(
-        r.status,
-        StatusCode::NO_CONTENT,
-        "delegated policy write: {}",
-        r.text
-    );
-    let r = w
-        .req(
-            "PUT",
-            &format!("/v1/{plain}:act/policy"),
-            Some(&dt),
-            Some(admit),
-        )
-        .await;
-    assert_eq!(
-        r.status,
-        StatusCode::NO_CONTENT,
-        "delegated policy write, ordinary verb: {}",
-        r.text
-    );
+    let r = w.req("PUT", &format!("/v1/{dp}:act/policy"), Some(&dt), Some(admit.clone())).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "delegated policy write: {}", r.text);
+    let r = w.req("PUT", &format!("/v1/{plain}:act/policy"), Some(&dt), Some(admit)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "delegated policy write, ordinary verb: {}", r.text);
     assert_eq!(
         w.bound_via(&at, &format!("{dp}:act")).await.as_deref(),
         Some(bob.as_str()),
         "policy write stamps the elevated verb"
     );
-    assert_eq!(
-        w.bound_via(&at, &format!("{plain}:act")).await,
-        None,
-        "an ordinary verb is never stamped (item 20)"
-    );
+    assert_eq!(w.bound_via(&at, &format!("{plain}:act")).await, None, "an ordinary verb is never stamped (item 20)");
     is_ok(&w.hit(&bt, &format!("{dp}:act")).await, "live: bob");
     w.kill(&at, &g).await;
     bound(&w.hit(&bt, &format!("{dp}:act")).await, "revoked: bob");
-    is_ok(
-        &w.hit(&bt, &format!("{plain}:act")).await,
-        "revoked: the ordinary verb is unaffected",
-    );
-    let pol = w
-        .req("GET", &format!("/v1/{dp}:act/policy"), Some(&at), None)
-        .await;
+    is_ok(&w.hit(&bt, &format!("{plain}:act")).await, "revoked: the ordinary verb is unaffected");
+    let pol = w.req("GET", &format!("/v1/{dp}:act/policy"), Some(&at), None).await;
     assert_eq!(
-        w.req(
-            "PUT",
-            &format!("/v1/{dp}:act/policy"),
-            Some(&at),
-            Some(pol.json)
-        )
-        .await
-        .status,
+        w.req("PUT", &format!("/v1/{dp}:act/policy"), Some(&at), Some(pol.json)).await.status,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        w.bound_via(&at, &format!("{dp}:act")).await,
-        None,
-        "re-save clears"
-    );
-    is_ok(
-        &w.hit(&bt, &format!("{dp}:act")).await,
-        "after the re-save: bob",
-    );
+    assert_eq!(w.bound_via(&at, &format!("{dp}:act")).await, None, "re-save clears");
+    is_ok(&w.hit(&bt, &format!("{dp}:act")).await, "after the re-save: bob");
 }
 
 async fn deleg_elevated_door_policy() {
@@ -1479,9 +943,7 @@ async fn deleg_elevated_door_policy_under_process_isolation() {
 
 /// The newest history entry's rollback body (its full hash triple).
 async fn head_entry(w: &W, tok: &str, route: &str, idx: usize) -> (Value, Value) {
-    let h = w
-        .req("GET", &format!("/v1/{route}/history"), Some(tok), None)
-        .await;
+    let h = w.req("GET", &format!("/v1/{route}/history"), Some(tok), None).await;
     assert_eq!(h.status, StatusCode::OK, "history {route}: {}", h.text);
     let e = h.json["history"][idx].clone();
     let mut body = json!({"sha256": e["sha256"]});
@@ -1508,13 +970,7 @@ async fn rollback_restamp(w: &W) {
     let ct = token(&carol);
     let (rr, rc) = (uniq("rr"), uniq("rrc"));
     for r in [&rr, &rc] {
-        w.must_deploy(
-            &at,
-            &format!("{r}:act"),
-            "kind=action&exec=public",
-            &version("one"),
-        )
-        .await;
+        w.must_deploy(&at, &format!("{r}:act"), "kind=action&exec=public", &version("one")).await;
         let p = w
             .req(
                 "PUT",
@@ -1526,138 +982,43 @@ async fn rollback_restamp(w: &W) {
         assert_eq!(p.status, StatusCode::NO_CONTENT, "{}", p.text);
     }
     // Control: carol's own (non-delegated) version 2.
-    w.must_deploy(&ct, &format!("{rc}:act"), "kind=action", &version("two"))
-        .await;
-    w.must_deploy(
-        &at,
-        &format!("{rc}:act"),
-        "kind=action&runs_as=owner&exec=public",
-        &version("three"),
-    )
-    .await;
+    w.must_deploy(&ct, &format!("{rc}:act"), "kind=action", &version("two")).await;
+    w.must_deploy(&at, &format!("{rc}:act"), "kind=action&runs_as=owner&exec=public", &version("three")).await;
     let (body, _h) = head_entry(w, &at, &format!("{rc}:act"), 0).await;
-    let r = w
-        .req(
-            "POST",
-            &format!("/v1/{rc}:act/rollback"),
-            Some(&at),
-            Some(body),
-        )
-        .await;
-    assert_eq!(
-        r.status,
-        StatusCode::NO_CONTENT,
-        "control rollback: {}",
-        r.text
-    );
-    assert_eq!(
-        w.bound_via(&at, &format!("{rc}:act")).await,
-        None,
-        "control: no grant behind the entry, no stamp"
-    );
+    let r = w.req("POST", &format!("/v1/{rc}:act/rollback"), Some(&at), Some(body)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "control rollback: {}", r.text);
+    assert_eq!(w.bound_via(&at, &format!("{rc}:act")).await, None, "control: no grant behind the entry, no stamp");
     is_ok(&w.hit(&bt, &format!("{rc}:act")).await, "control: bob");
 
     // The case.
     let (g, dt) = w.grant(&ct, &bob, false).await;
-    w.must_deploy(&dt, &format!("{rr}:act"), "kind=action", &version("two"))
-        .await;
-    assert_eq!(
-        w.bound_via(&at, &format!("{rr}:act")).await,
-        None,
-        "version 2 is an ordinary verb: no stamp"
-    );
-    w.must_deploy(
-        &at,
-        &format!("{rr}:act"),
-        "kind=action&runs_as=owner&exec=public",
-        &version("three"),
-    )
-    .await;
-    assert_eq!(
-        w.bound_via(&at, &format!("{rr}:act")).await,
-        None,
-        "alice's own version 3: no stamp"
-    );
+    w.must_deploy(&dt, &format!("{rr}:act"), "kind=action", &version("two")).await;
+    assert_eq!(w.bound_via(&at, &format!("{rr}:act")).await, None, "version 2 is an ordinary verb: no stamp");
+    w.must_deploy(&at, &format!("{rr}:act"), "kind=action&runs_as=owner&exec=public", &version("three")).await;
+    assert_eq!(w.bound_via(&at, &format!("{rr}:act")).await, None, "alice's own version 3: no stamp");
     let (body, hist) = head_entry(w, &at, &format!("{rr}:act"), 0).await;
-    assert_eq!(
-        hist["history"][0]["deployedVia"],
-        json!(bob),
-        "D9: the entry records the actor: {hist}"
-    );
-    assert_eq!(
-        hist["history"][0]["deployedBy"],
-        json!(carol),
-        "D9: beside the subject: {hist}"
-    );
-    assert!(
-        hist["history"][1].get("deployedVia").is_none(),
-        "alice's own entry has no deployedVia: {hist}"
-    );
+    assert_eq!(hist["history"][0]["deployedVia"], json!(bob), "D9: the entry records the actor: {hist}");
+    assert_eq!(hist["history"][0]["deployedBy"], json!(carol), "D9: beside the subject: {hist}");
+    assert!(hist["history"][1].get("deployedVia").is_none(), "alice's own entry has no deployedVia: {hist}");
     w.kill(&ct, &g).await;
-    let r = w
-        .req(
-            "POST",
-            &format!("/v1/{rr}:act/rollback"),
-            Some(&at),
-            Some(body),
-        )
-        .await;
-    assert_eq!(
-        r.status,
-        StatusCode::NO_CONTENT,
-        "alice's rollback to version 2: {}",
-        r.text
-    );
+    let r = w.req("POST", &format!("/v1/{rr}:act/rollback"), Some(&at), Some(body)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "alice's rollback to version 2: {}", r.text);
     let meta = w.meta(&at, &format!("{rr}:act")).await;
-    assert_eq!(
-        meta.json["verb"]["runsAs"],
-        json!("owner"),
-        "rollback keeps runs_as=owner: {}",
-        meta.text
-    );
-    assert_eq!(
-        meta.json["verb"]["boundVia"],
-        json!(bob),
-        "the rollback re-stamped: {}",
-        meta.text
-    );
-    bound(
-        &w.hit(&bt, &format!("{rr}:act")).await,
-        "bob after the re-stamping rollback",
-    );
+    assert_eq!(meta.json["verb"]["runsAs"], json!("owner"), "rollback keeps runs_as=owner: {}", meta.text);
+    assert_eq!(meta.json["verb"]["boundVia"], json!(bob), "the rollback re-stamped: {}", meta.text);
+    bound(&w.hit(&bt, &format!("{rr}:act")).await, "bob after the re-stamping rollback");
     for (what, text) in [
         ("meta", meta.text.clone()),
-        (
-            "history",
-            w.req("GET", &format!("/v1/{rr}:act/history"), Some(&at), None)
-                .await
-                .text,
-        ),
+        ("history", w.req("GET", &format!("/v1/{rr}:act/history"), Some(&at), None).await.text),
     ] {
-        assert!(
-            !text.contains(&g),
-            "{what} must never carry a grant id: {text}"
-        );
+        assert!(!text.contains(&g), "{what} must never carry a grant id: {text}");
     }
-    let pol = w
-        .req("GET", &format!("/v1/{rr}:act/policy"), Some(&at), None)
-        .await;
+    let pol = w.req("GET", &format!("/v1/{rr}:act/policy"), Some(&at), None).await;
     assert_eq!(
-        w.req(
-            "PUT",
-            &format!("/v1/{rr}:act/policy"),
-            Some(&at),
-            Some(pol.json)
-        )
-        .await
-        .status,
+        w.req("PUT", &format!("/v1/{rr}:act/policy"), Some(&at), Some(pol.json)).await.status,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        w.bound_via(&at, &format!("{rr}:act")).await,
-        None,
-        "the re-save clears it"
-    );
+    assert_eq!(w.bound_via(&at, &format!("{rr}:act")).await, None, "the re-save clears it");
     let r = w.hit(&bt, &format!("{rr}:act")).await;
     is_ok(&r, "bob after the re-save");
     assert_eq!(r.text, "two");
@@ -1702,43 +1063,20 @@ async fn deleg_rollback_by_the_subject_does_not_restamp() {
         };
         let (_alice, at, bob, bt) = pair();
         let rs = uniq("rs");
-        w.must_deploy(
-            &at,
-            &format!("{rs}:act"),
-            "kind=action&exec=public",
-            &version("one"),
-        )
-        .await;
+        w.must_deploy(&at, &format!("{rs}:act"), "kind=action&exec=public", &version("one")).await;
         let (g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&dt, &format!("{rs}:act"), "kind=action", &version("two"))
-            .await;
-        w.must_deploy(
-            &at,
-            &format!("{rs}:act"),
-            "kind=action&runs_as=owner&exec=public",
-            &version("three"),
-        )
-        .await;
+        w.must_deploy(&dt, &format!("{rs}:act"), "kind=action", &version("two")).await;
+        w.must_deploy(&at, &format!("{rs}:act"), "kind=action&runs_as=owner&exec=public", &version("three")).await;
         w.kill(&at, &g).await;
         let (body, _) = head_entry(&w, &at, &format!("{rs}:act"), 0).await;
-        let r = w
-            .req(
-                "POST",
-                &format!("/v1/{rs}:act/rollback"),
-                Some(&at),
-                Some(body),
-            )
-            .await;
+        let r = w.req("POST", &format!("/v1/{rs}:act/rollback"), Some(&at), Some(body)).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         assert_eq!(
             w.bound_via(&at, &format!("{rs}:act")).await,
             None,
             "[{n}] the subject's own rollback is her keep-this"
         );
-        is_ok(
-            &w.hit(&bt, &format!("{rs}:act")).await,
-            &format!("[{n}] bob"),
-        );
+        is_ok(&w.hit(&bt, &format!("{rs}:act")).await, &format!("[{n}] bob"));
     }
 }
 
@@ -1762,35 +1100,16 @@ async fn deleg_a_third_principals_registration_on_a_stamped_target_records_no_gr
         let tp = uniq("tp");
         w.obj(&at, &tp).await;
         let (g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(
-            &dt,
-            &format!("{tp}:act"),
-            "kind=action&runs_as=owner&exec=public",
-            COUNT,
-        )
-        .await;
+        w.must_deploy(&dt, &format!("{tp}:act"), "kind=action&runs_as=owner&exec=public", COUNT).await;
         w.schedule(&ct, &format!("{tp}:act")).await;
         w.kill(&at, &g).await;
-        let pol = w
-            .req("GET", &format!("/v1/{tp}:act/policy"), Some(&at), None)
-            .await;
+        let pol = w.req("GET", &format!("/v1/{tp}:act/policy"), Some(&at), None).await;
         assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{tp}:act/policy"),
-                Some(&at),
-                Some(pol.json)
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{tp}:act/policy"), Some(&at), Some(pol.json)).await.status,
             StatusCode::NO_CONTENT
         );
         w.sweep().await;
-        assert_eq!(
-            w.num(&at, &tp, "n").await,
-            1,
-            "[{n}] carol's schedule never followed bob's grant, so it fires"
-        );
+        assert_eq!(w.num(&at, &tp, "n").await, 1, "[{n}] carol's schedule never followed bob's grant, so it fires");
     }
 }
 
@@ -1805,15 +1124,8 @@ async fn deleg_a_delegated_non_elevating_write_keeps_the_stamp() {
         let (_alice, at, bob, _bt) = pair();
         let k = uniq("ke");
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(
-            &dt,
-            &format!("{k}:act"),
-            "kind=action&runs_as=owner&exec=public",
-            &version("one"),
-        )
-        .await;
-        w.must_deploy(&dt, &format!("{k}:act"), "kind=action", &version("two"))
-            .await;
+        w.must_deploy(&dt, &format!("{k}:act"), "kind=action&runs_as=owner&exec=public", &version("one")).await;
+        w.must_deploy(&dt, &format!("{k}:act"), "kind=action", &version("two")).await;
         assert_eq!(
             w.bound_via(&at, &format!("{k}:act")).await.as_deref(),
             Some(bob.as_str()),
@@ -1833,32 +1145,12 @@ async fn deleg_rollback_to_a_non_elevated_version_does_not_restamp() {
         };
         let (_alice, at, bob, _bt) = pair();
         let rn = uniq("rn");
-        w.must_deploy(
-            &at,
-            &format!("{rn}:act"),
-            "kind=action&exec=public",
-            &version("one"),
-        )
-        .await;
+        w.must_deploy(&at, &format!("{rn}:act"), "kind=action&exec=public", &version("one")).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&dt, &format!("{rn}:act"), "kind=action", &version("two"))
-            .await;
-        w.must_deploy(
-            &at,
-            &format!("{rn}:act"),
-            "kind=action&exec=public",
-            &version("three"),
-        )
-        .await;
+        w.must_deploy(&dt, &format!("{rn}:act"), "kind=action", &version("two")).await;
+        w.must_deploy(&at, &format!("{rn}:act"), "kind=action&exec=public", &version("three")).await;
         let (body, _) = head_entry(&w, &at, &format!("{rn}:act"), 0).await;
-        let r = w
-            .req(
-                "POST",
-                &format!("/v1/{rn}:act/rollback"),
-                Some(&at),
-                Some(body),
-            )
-            .await;
+        let r = w.req("POST", &format!("/v1/{rn}:act/rollback"), Some(&at), Some(body)).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         assert_eq!(
             w.bound_via(&at, &format!("{rn}:act")).await,
@@ -1888,36 +1180,15 @@ async fn deleg_an_unchanged_delegated_policy_write_does_not_claim_the_code() {
         };
         let (_alice, at, bob, _bt) = pair();
         let up = uniq("up");
-        w.must_deploy(
-            &at,
-            &format!("{up}:act"),
-            "kind=action&exec=public",
-            &version("one"),
-        )
-        .await;
+        w.must_deploy(&at, &format!("{up}:act"), "kind=action&exec=public", &version("one")).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        let pol = w
-            .req("GET", &format!("/v1/{up}:act/policy"), Some(&dt), None)
-            .await;
+        let pol = w.req("GET", &format!("/v1/{up}:act/policy"), Some(&dt), None).await;
         assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{up}:act/policy"),
-                Some(&dt),
-                Some(pol.json)
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{up}:act/policy"), Some(&dt), Some(pol.json)).await.status,
             StatusCode::NO_CONTENT
         );
-        let h = w
-            .req("GET", &format!("/v1/{up}:act/history"), Some(&at), None)
-            .await;
-        assert!(
-            h.json.get("deployedVia").is_none(),
-            "[{n}] alice's code is not bob's: {}",
-            h.text
-        );
+        let h = w.req("GET", &format!("/v1/{up}:act/history"), Some(&at), None).await;
+        assert!(h.json.get("deployedVia").is_none(), "[{n}] alice's code is not bob's: {}", h.text);
     }
 }
 
@@ -1926,12 +1197,7 @@ async fn deleg_an_unchanged_delegated_policy_write_does_not_claim_the_code() {
 /// alice owns `route`'s object and gives carol `write` on it.
 async fn carol_may_write(w: &W, at: &str, route: &str, carol: &str) {
     let p = w
-        .req(
-            "PUT",
-            &format!("/v1/{route}/policy"),
-            Some(at),
-            Some(json!({"write": ["owner", format!("sub:{carol}")]})),
-        )
+        .req("PUT", &format!("/v1/{route}/policy"), Some(at), Some(json!({"write": ["owner", format!("sub:{carol}")]})))
         .await;
     assert_eq!(p.status, StatusCode::NO_CONTENT, "{}", p.text);
 }
@@ -1951,29 +1217,15 @@ async fn deleg_nonsubject_owner_rollback_of_a_plain_verb_does_not_restamp() {
         let ct = token(&carol);
         let m1 = uniq("m1");
         let route = format!("{m1}:act");
-        w.must_deploy(&at, &route, "kind=action&exec=public", &version("one"))
-            .await;
+        w.must_deploy(&at, &route, "kind=action&exec=public", &version("one")).await;
         carol_may_write(&w, &at, &route, &carol).await;
         let (_g, dt) = w.grant(&ct, &bob, false).await;
-        w.must_deploy(&dt, &route, "kind=action", &version("two"))
-            .await;
-        w.must_deploy(&at, &route, "kind=action&exec=public", &version("three"))
-            .await;
+        w.must_deploy(&dt, &route, "kind=action", &version("two")).await;
+        w.must_deploy(&at, &route, "kind=action&exec=public", &version("three")).await;
         let (body, _) = head_entry(&w, &at, &route, 0).await;
-        let r = w
-            .req(
-                "POST",
-                &format!("/v1/{route}/rollback"),
-                Some(&at),
-                Some(body),
-            )
-            .await;
+        let r = w.req("POST", &format!("/v1/{route}/rollback"), Some(&at), Some(body)).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
-        assert_eq!(
-            w.bound_via(&at, &route).await,
-            None,
-            "[{n}] a plain result is never stamped by a rollback"
-        );
+        assert_eq!(w.bound_via(&at, &route).await, None, "[{n}] a plain result is never stamped by a rollback");
     }
 }
 
@@ -1987,44 +1239,14 @@ async fn deleg_stamp_is_set_by_a_wasm_code_replacement() {
         let (_alice, at, bob, bt) = pair();
         let (a, c) = (uniq("wc"), uniq("wcc"));
         for r in [&a, &c] {
-            w.must_deploy(
-                &at,
-                &format!("{r}:act"),
-                "kind=action&runs_as=owner&exec=public",
-                &version("one"),
-            )
-            .await;
+            w.must_deploy(&at, &format!("{r}:act"), "kind=action&runs_as=owner&exec=public", &version("one")).await;
         }
         let wasm = crate::tests::link_at_deploy_tests::verb_component("(core module)");
         let (g, dt) = w.grant(&at, &bob, false).await;
-        let r = w
-            .raw(
-                "PUT",
-                &format!("/v1/{a}:act/code"),
-                &dt,
-                "application/wasm",
-                wasm.clone(),
-            )
-            .await;
-        assert!(
-            r.status.is_success(),
-            "[{n}] delegated wasm replacement: {}",
-            r.text
-        );
-        assert_eq!(
-            w.bound_via(&at, &format!("{a}:act")).await.as_deref(),
-            Some(bob.as_str()),
-            "[{n}]"
-        );
-        let r = w
-            .raw(
-                "PUT",
-                &format!("/v1/{c}:act/code"),
-                &at,
-                "application/wasm",
-                wasm,
-            )
-            .await;
+        let r = w.raw("PUT", &format!("/v1/{a}:act/code"), &dt, "application/wasm", wasm.clone()).await;
+        assert!(r.status.is_success(), "[{n}] delegated wasm replacement: {}", r.text);
+        assert_eq!(w.bound_via(&at, &format!("{a}:act")).await.as_deref(), Some(bob.as_str()), "[{n}]");
+        let r = w.raw("PUT", &format!("/v1/{c}:act/code"), &at, "application/wasm", wasm).await;
         assert!(r.status.is_success(), "[{n}] control: {}", r.text);
         assert_eq!(
             w.bound_via(&at, &format!("{c}:act")).await,
@@ -2048,13 +1270,10 @@ async fn deleg_a_delegated_props_write_on_an_owner_hook_stamps_it() {
         let (hk, hm) = (uniq("ph"), uniq("phmark"));
         w.obj(&at, &hm).await;
         let hook = format!("{hk}/%7Bid%7D:onCreate");
-        w.must_deploy(&at, &hook, "kind=action", &hook_src(&hm))
-            .await;
+        w.must_deploy(&at, &hook, "kind=action", &hook_src(&hm)).await;
         let (g, dt) = w.grant(&at, &bob, false).await;
         let props = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
-        let r = w
-            .req("PUT", &format!("/v1/{hook}/props"), Some(&dt), Some(props))
-            .await;
+        let r = w.req("PUT", &format!("/v1/{hook}/props"), Some(&dt), Some(props)).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         assert_eq!(
             w.bound_via(&at, &hook).await.as_deref(),
@@ -2063,21 +1282,10 @@ async fn deleg_a_delegated_props_write_on_an_owner_hook_stamps_it() {
         );
         w.kill(&at, &g).await;
         assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{hk}/1"),
-                Some(&at),
-                Some(json!({"v": "1"}))
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{hk}/1"), Some(&at), Some(json!({"v": "1"}))).await.status,
             StatusCode::CREATED
         );
-        assert_eq!(
-            w.text(&at, &hm, "saw").await,
-            "",
-            "[{n}] the stamped hook does not fire after the grant is dead"
-        );
+        assert_eq!(w.text(&at, &hm, "saw").await, "", "[{n}] the stamped hook does not fire after the grant is dead");
     }
 }
 
@@ -2104,39 +1312,22 @@ async fn deleg_an_unreadable_grant_fails_closed() {
         let hs = HookStore::new(b.store.clone());
         let store: Arc<dyn Store> = hs.clone();
         let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-        let st =
-            crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
         let w = W::from(finish(st, &store), store, None);
         let (_alice, at, bob, bt) = pair();
         let fc = uniq("fc");
         w.obj(&at, &fc).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(
-            &dt,
-            &format!("{fc}:act"),
-            "kind=action&runs_as=owner&exec=public",
-            COUNT,
-        )
-        .await;
+        w.must_deploy(&dt, &format!("{fc}:act"), "kind=action&runs_as=owner&exec=public", COUNT).await;
         w.schedule(&bt, &format!("{fc}:act")).await;
         w.sweep().await;
         assert_eq!(w.num(&at, &fc, "n").await, 1, "[{n}] live: fires");
         hs.fail.store(true, O::SeqCst);
-        bound(
-            &w.hit(&bt, &format!("{fc}:act")).await,
-            &format!("[{n}] switch"),
-        );
+        bound(&w.hit(&bt, &format!("{fc}:act")).await, &format!("[{n}] switch"));
         w.sweep().await;
         hs.fail.store(false, O::SeqCst);
-        assert_eq!(
-            w.num(&at, &fc, "n").await,
-            1,
-            "[{n}] unreadable grant: the firing was skipped"
-        );
-        is_ok(
-            &w.hit(&bt, &format!("{fc}:act")).await,
-            &format!("[{n}] readable again"),
-        );
+        assert_eq!(w.num(&at, &fc, "n").await, 1, "[{n}] unreadable grant: the firing was skipped");
+        is_ok(&w.hit(&bt, &format!("{fc}:act")).await, &format!("[{n}] readable again"));
     }
 }
 
@@ -2160,55 +1351,27 @@ async fn deleg_a_refused_give_away_leaves_the_stamp_until_the_owner_resaves() {
         let ct = token(&carol);
         let g5 = uniq("g5");
         let route = format!("{g5}/%7Bid%7D:onCreate");
-        w.must_deploy(&at, &route, "kind=action", &version("one"))
-            .await;
+        w.must_deploy(&at, &route, "kind=action", &version("one")).await;
         carol_may_write(&w, &at, &route, &carol).await;
         let (_g, dt) = w.grant(&ct, &bob, false).await;
         let props = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
-        let r = w
-            .req("PUT", &format!("/v1/{route}/props"), Some(&dt), Some(props))
-            .await;
+        let r = w.req("PUT", &format!("/v1/{route}/props"), Some(&dt), Some(props)).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
-        assert_eq!(
-            w.bound_via(&at, &route).await.as_deref(),
-            Some(bob.as_str()),
-            "[{n}] stamped"
-        );
-        let mut pol = w
-            .req("GET", &format!("/v1/{route}/policy"), Some(&at), None)
-            .await
-            .json;
+        assert_eq!(w.bound_via(&at, &route).await.as_deref(), Some(bob.as_str()), "[{n}] stamped");
+        let mut pol = w.req("GET", &format!("/v1/{route}/policy"), Some(&at), None).await.json;
         let unchanged = pol.clone();
         pol["owner"] = json!(carol);
-        let r = w
-            .req("PUT", &format!("/v1/{route}/policy"), Some(&at), Some(pol))
-            .await;
-        assert_eq!(
-            r.status,
-            StatusCode::FORBIDDEN,
-            "[{n}] the give-away is refused (ADR-0111 D1): {}",
-            r.text
-        );
+        let r = w.req("PUT", &format!("/v1/{route}/policy"), Some(&at), Some(pol)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] the give-away is refused (ADR-0111 D1): {}", r.text);
         assert_eq!(
             w.bound_via(&at, &route).await.as_deref(),
             Some(bob.as_str()),
             "[{n}] the refused give-away left the stamp in place"
         );
         // The unchanged re-save by the (still) owner is the path that clears it.
-        let r = w
-            .req(
-                "PUT",
-                &format!("/v1/{route}/policy"),
-                Some(&at),
-                Some(unchanged),
-            )
-            .await;
+        let r = w.req("PUT", &format!("/v1/{route}/policy"), Some(&at), Some(unchanged)).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
-        assert_eq!(
-            w.bound_via(&at, &route).await,
-            None,
-            "[{n}] the owner's own unchanged re-save cleared it"
-        );
+        assert_eq!(w.bound_via(&at, &route).await, None, "[{n}] the owner's own unchanged re-save cleared it");
     }
 }
 
@@ -2224,8 +1387,7 @@ async fn deleg_an_operator_reown_clears_the_stamp() {
             return;
         }
         let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
-        let st =
-            crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
         let op = uniq("op");
         let st = crate::tests::http_tests::with_reown_policy(st, &[&format!("sub:{op}")]);
         let w = W::from(finish(st, &b.store), b.store.clone(), None);
@@ -2234,20 +1396,14 @@ async fn deleg_an_operator_reown_clears_the_stamp() {
         let ow = uniq("rw");
         let route = format!("{ow}:act");
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&dt, &route, "kind=action&runs_as=owner&exec=public", WHO)
-            .await;
+        w.must_deploy(&dt, &route, "kind=action&runs_as=owner&exec=public", WHO).await;
         assert_eq!(
             w.bound_via(&at, &route).await.as_deref(),
             Some(bob.as_str()),
             "[{n}] control: the delegated deploy stamped it"
         );
         let r = w
-            .req(
-                "POST",
-                "/admin/reown",
-                Some(&token(&op)),
-                Some(json!({"from": alice, "to": carol, "path": ow})),
-            )
+            .req("POST", "/admin/reown", Some(&token(&op)), Some(json!({"from": alice, "to": carol, "path": ow})))
             .await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
         assert_eq!(
@@ -2363,20 +1519,14 @@ async fn deleg_a_rollback_after_a_reown_does_not_restamp() {
         let ow = uniq("rw");
         let route = format!("{ow}:act");
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&dt, &route, "kind=action&runs_as=owner&exec=public", &version("delegated"))
-            .await;
+        w.must_deploy(&dt, &route, "kind=action&runs_as=owner&exec=public", &version("delegated")).await;
         assert_eq!(
             w.bound_via(&at, &route).await.as_deref(),
             Some(bob.as_str()),
             "[{n}] control: the delegated deploy stamped it"
         );
         let r = w
-            .req(
-                "POST",
-                "/admin/reown",
-                Some(&token(&op)),
-                Some(json!({"from": alice, "to": carol, "path": ow})),
-            )
+            .req("POST", "/admin/reown", Some(&token(&op)), Some(json!({"from": alice, "to": carol, "path": ow})))
             .await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
         assert_eq!(w.bound_via(&ct, &route).await, None, "[{n}] the reown cleared the stamp");
@@ -2416,24 +1566,17 @@ async fn owner_swap_end_state(resave: bool) {
         let route = format!("{ow}:act");
         let (g, dt) = w.grant(&at, &bob, false).await;
         // 1. the agent installs an elevated action under the grant.
-        w.must_deploy(&dt, &route, "kind=action&runs_as=owner&exec=public", WHO)
-            .await;
+        w.must_deploy(&dt, &route, "kind=action&runs_as=owner&exec=public", WHO).await;
         let refused = |r: &Resp| matches!(r.status.as_u16(), 403 | 409);
         let policy_of = |tok: String| {
             let (w, route) = (&w, route.clone());
-            async move {
-                w.req("GET", &format!("/v1/{route}/policy"), Some(&tok), None)
-                    .await
-                    .json
-            }
+            async move { w.req("GET", &format!("/v1/{route}/policy"), Some(&tok), None).await.json }
         };
         let mut closed = false;
         // 2. a delegated policy write gives the verb to bob (limit 18 allows it).
         let mut pol = policy_of(dt.clone()).await;
         pol["owner"] = json!(bob);
-        let r = w
-            .req("PUT", &format!("/v1/{route}/policy"), Some(&dt), Some(pol))
-            .await;
+        let r = w.req("PUT", &format!("/v1/{route}/policy"), Some(&dt), Some(pol)).await;
         if refused(&r) {
             closed = true;
         } else {
@@ -2442,9 +1585,7 @@ async fn owner_swap_end_state(resave: bool) {
             //    policy unchanged.
             if resave {
                 let pol = policy_of(bt.clone()).await;
-                let r = w
-                    .req("PUT", &format!("/v1/{route}/policy"), Some(&bt), Some(pol))
-                    .await;
+                let r = w.req("PUT", &format!("/v1/{route}/policy"), Some(&bt), Some(pol)).await;
                 if refused(&r) {
                     closed = true;
                 } else {
@@ -2455,9 +1596,7 @@ async fn owner_swap_end_state(resave: bool) {
             if !closed {
                 let mut back = policy_of(bt.clone()).await;
                 back["owner"] = json!(alice);
-                let r = w
-                    .req("PUT", &format!("/v1/{route}/policy"), Some(&bt), Some(back))
-                    .await;
+                let r = w.req("PUT", &format!("/v1/{route}/policy"), Some(&bt), Some(back)).await;
                 if refused(&r) {
                     closed = true;
                 } else {
@@ -2469,8 +1608,7 @@ async fn owner_swap_end_state(resave: bool) {
         w.kill(&at, &g).await;
         let r = w.hit(&bt, &route).await;
         assert!(
-            r.status == StatusCode::FORBIDDEN && code(&r) == "delegation-bound"
-                || !r.text.contains(&alice),
+            r.status == StatusCode::FORBIDDEN && code(&r) == "delegation-bound" || !r.text.contains(&alice),
             "[{n}] LAUNDERED (transfer refused: {closed}): agent-installed code runs as alice \
              after the grant ended: {} {}",
             r.status,
@@ -2542,13 +1680,9 @@ async fn deleg_a_hooks_own_writes_carry_the_actor() {
         )
         .await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        let r = w
-            .req("PUT", &format!("/v1/{p}/a"), Some(&dt), Some(json!({"v": "1"})))
-            .await;
+        let r = w.req("PUT", &format!("/v1/{p}/a"), Some(&dt), Some(json!({"v": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
-        let r = w
-            .req("DELETE", &format!("/v1/{p}/a"), Some(&dt), None)
-            .await;
+        let r = w.req("DELETE", &format!("/v1/{p}/a"), Some(&dt), None).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         let ev2 = w.text(&at, &rec2, "ev").await;
         assert!(
@@ -2556,14 +1690,8 @@ async fn deleg_a_hooks_own_writes_carry_the_actor() {
             "[{n}] an onDelete hook's own write carries the actor (D6 a): {ev2:?}"
         );
         let ev = w.text(&at, &rec, "ev").await;
-        assert!(
-            ev.contains(&alice),
-            "[{n}] the hook's write was published and recorded: {ev:?}"
-        );
-        assert!(
-            ev.contains("actor") && ev.contains(&bob),
-            "[{n}] a hook's own write carries the actor (D6 a): {ev}"
-        );
+        assert!(ev.contains(&alice), "[{n}] the hook's write was published and recorded: {ev:?}");
+        assert!(ev.contains("actor") && ev.contains(&bob), "[{n}] a hook's own write carries the actor (D6 a): {ev}");
     }
 }
 
@@ -2590,128 +1718,47 @@ async fn deleg_stamp_is_set_by_a_deployment() {
             return;
         };
         let (_alice, at, bob, bt) = pair();
-        let (own, owned, plain, hk, hm) = (
-            uniq("own"),
-            uniq("dep"),
-            uniq("plain"),
-            uniq("hk"),
-            uniq("hookmark"),
-        );
-        w.must_deploy(
-            &at,
-            &format!("{own}:act"),
-            "kind=action&runs_as=owner&exec=public",
-            PLAIN,
-        )
-        .await;
-        assert_eq!(
-            w.bound_via(&at, &format!("{own}:act")).await,
-            None,
-            "[{n}] control: own deploy, no stamp"
-        );
+        let (own, owned, plain, hk, hm) = (uniq("own"), uniq("dep"), uniq("plain"), uniq("hk"), uniq("hookmark"));
+        w.must_deploy(&at, &format!("{own}:act"), "kind=action&runs_as=owner&exec=public", PLAIN).await;
+        assert_eq!(w.bound_via(&at, &format!("{own}:act")).await, None, "[{n}] control: own deploy, no stamp");
         let (g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(
-            &dt,
-            &format!("{owned}:act"),
-            "kind=action&runs_as=owner&exec=public",
-            PLAIN,
-        )
-        .await;
-        w.must_deploy(
-            &dt,
-            &format!("{plain}:act"),
-            "kind=action&exec=public",
-            PLAIN,
-        )
-        .await;
-        w.must_deploy(
-            &dt,
-            &format!("{hk}/{{id}}:onCreate"),
-            "kind=action",
-            &hook_src(&hm),
-        )
-        .await;
+        w.must_deploy(&dt, &format!("{owned}:act"), "kind=action&runs_as=owner&exec=public", PLAIN).await;
+        w.must_deploy(&dt, &format!("{plain}:act"), "kind=action&exec=public", PLAIN).await;
+        w.must_deploy(&dt, &format!("{hk}/{{id}}:onCreate"), "kind=action", &hook_src(&hm)).await;
         assert_eq!(
             w.bound_via(&at, &format!("{owned}:act")).await.as_deref(),
             Some(bob.as_str()),
             "[{n}] elevated deploy stamped"
         );
-        assert_eq!(
-            w.bound_via(&at, &format!("{plain}:act")).await,
-            None,
-            "[{n}] ordinary deploy not stamped"
-        );
+        assert_eq!(w.bound_via(&at, &format!("{plain}:act")).await, None, "[{n}] ordinary deploy not stamped");
         // D9: the history names the actor beside the subject, and never a grant id.
-        let h = w
-            .req("GET", &format!("/v1/{owned}:act/history"), Some(&at), None)
-            .await;
+        let h = w.req("GET", &format!("/v1/{owned}:act/history"), Some(&at), None).await;
         assert_eq!(h.json["deployedVia"], json!(bob), "[{n}] {}", h.text);
         assert_eq!(
             h.json["deployedBy"].as_str().map(str::to_string),
             Some(h.json["owner"].as_str().unwrap_or("").to_string()),
             "[{n}]"
         );
-        assert!(
-            !h.text.contains(&g),
-            "[{n}] history carries no grant id: {}",
-            h.text
-        );
+        assert!(!h.text.contains(&g), "[{n}] history carries no grant id: {}", h.text);
         w.kill(&at, &g).await;
-        bound(
-            &w.hit(&bt, &format!("{owned}:act")).await,
-            &format!("[{n}] elevated, grant dead"),
-        );
-        is_ok(
-            &w.hit(&bt, &format!("{plain}:act")).await,
-            &format!("[{n}] ordinary, grant dead"),
-        );
-        is_ok(
-            &w.hit(&bt, &format!("{own}:act")).await,
-            &format!("[{n}] control, grant dead"),
-        );
+        bound(&w.hit(&bt, &format!("{owned}:act")).await, &format!("[{n}] elevated, grant dead"));
+        is_ok(&w.hit(&bt, &format!("{plain}:act")).await, &format!("[{n}] ordinary, grant dead"));
+        is_ok(&w.hit(&bt, &format!("{own}:act")).await, &format!("[{n}] control, grant dead"));
         w.obj(&at, &hm).await;
         // Control: a hook alice deployed herself keeps firing after the grant ends.
         let (ch, cm) = (uniq("ch"), uniq("ctlmark"));
         w.obj(&at, &cm).await;
-        w.must_deploy(
-            &at,
-            &format!("{ch}/{{id}}:onCreate"),
-            "kind=action",
-            &hook_src(&cm),
-        )
-        .await;
+        w.must_deploy(&at, &format!("{ch}/{{id}}:onCreate"), "kind=action", &hook_src(&cm)).await;
         assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{ch}/1"),
-                Some(&at),
-                Some(json!({"v": "1"}))
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{ch}/1"), Some(&at), Some(json!({"v": "1"}))).await.status,
             StatusCode::CREATED
         );
+        assert_eq!(w.text(&at, &cm, "saw").await, format!("{ch}/1"), "[{n}] control: the unstamped hook fires");
         assert_eq!(
-            w.text(&at, &cm, "saw").await,
-            format!("{ch}/1"),
-            "[{n}] control: the unstamped hook fires"
-        );
-        assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{hk}/1"),
-                Some(&at),
-                Some(json!({"v": "1"}))
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{hk}/1"), Some(&at), Some(json!({"v": "1"}))).await.status,
             StatusCode::CREATED
         );
-        assert_eq!(
-            w.text(&at, &hm, "saw").await,
-            "",
-            "[{n}] the stamped hook is paused"
-        );
+        assert_eq!(w.text(&at, &hm, "saw").await, "", "[{n}] the stamped hook is paused");
     }
 }
 
@@ -2727,44 +1774,17 @@ async fn deleg_stamp_is_set_by_a_code_replacement() {
         let (_alice, at, bob, bt) = pair();
         let (a, c) = (uniq("cr"), uniq("crc"));
         for r in [&a, &c] {
-            w.must_deploy(
-                &at,
-                &format!("{r}:act"),
-                "kind=action&runs_as=owner&exec=public",
-                &version("one"),
-            )
-            .await;
+            w.must_deploy(&at, &format!("{r}:act"), "kind=action&runs_as=owner&exec=public", &version("one")).await;
         }
-        assert!(w
-            .src("PUT", &format!("/v1/{c}:act/code"), &at, &version("own"))
-            .await
-            .status
-            .is_success());
-        assert_eq!(
-            w.bound_via(&at, &format!("{c}:act")).await,
-            None,
-            "[{n}] control"
-        );
+        assert!(w.src("PUT", &format!("/v1/{c}:act/code"), &at, &version("own")).await.status.is_success());
+        assert_eq!(w.bound_via(&at, &format!("{c}:act")).await, None, "[{n}] control");
         let (g, dt) = w.grant(&at, &bob, false).await;
-        let r = w
-            .src("PUT", &format!("/v1/{a}:act/code"), &dt, &version("two"))
-            .await;
-        assert!(
-            r.status.is_success(),
-            "[{n}] delegated replacement: {}",
-            r.text
-        );
-        assert_eq!(
-            w.bound_via(&at, &format!("{a}:act")).await.as_deref(),
-            Some(bob.as_str()),
-            "[{n}]"
-        );
+        let r = w.src("PUT", &format!("/v1/{a}:act/code"), &dt, &version("two")).await;
+        assert!(r.status.is_success(), "[{n}] delegated replacement: {}", r.text);
+        assert_eq!(w.bound_via(&at, &format!("{a}:act")).await.as_deref(), Some(bob.as_str()), "[{n}]");
         w.kill(&at, &g).await;
         bound(&w.hit(&bt, &format!("{a}:act")).await, &format!("[{n}]"));
-        is_ok(
-            &w.hit(&bt, &format!("{c}:act")).await,
-            &format!("[{n}] control"),
-        );
+        is_ok(&w.hit(&bt, &format!("{c}:act")).await, &format!("[{n}] control"));
     }
 }
 
@@ -2779,65 +1799,23 @@ async fn deleg_stamp_is_set_by_a_rollback() {
         let (_alice, at, bob, bt) = pair();
         let (a, c) = (uniq("rb"), uniq("rbc"));
         for r in [&a, &c] {
-            w.must_deploy(
-                &at,
-                &format!("{r}:act"),
-                "kind=action&runs_as=owner&exec=public",
-                &version("one"),
-            )
-            .await;
-            w.must_deploy(
-                &at,
-                &format!("{r}:act"),
-                "kind=action&runs_as=owner&exec=public",
-                &version("two"),
-            )
-            .await;
+            w.must_deploy(&at, &format!("{r}:act"), "kind=action&runs_as=owner&exec=public", &version("one")).await;
+            w.must_deploy(&at, &format!("{r}:act"), "kind=action&runs_as=owner&exec=public", &version("two")).await;
         }
         let (body, _) = head_entry(&w, &at, &format!("{c}:act"), 0).await;
         assert_eq!(
-            w.req(
-                "POST",
-                &format!("/v1/{c}:act/rollback"),
-                Some(&at),
-                Some(body)
-            )
-            .await
-            .status,
+            w.req("POST", &format!("/v1/{c}:act/rollback"), Some(&at), Some(body)).await.status,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(
-            w.bound_via(&at, &format!("{c}:act")).await,
-            None,
-            "[{n}] control"
-        );
+        assert_eq!(w.bound_via(&at, &format!("{c}:act")).await, None, "[{n}] control");
         let (g, dt) = w.grant(&at, &bob, false).await;
         let (body, _) = head_entry(&w, &at, &format!("{a}:act"), 0).await;
-        let r = w
-            .req(
-                "POST",
-                &format!("/v1/{a}:act/rollback"),
-                Some(&dt),
-                Some(body),
-            )
-            .await;
-        assert_eq!(
-            r.status,
-            StatusCode::NO_CONTENT,
-            "[{n}] delegated rollback: {}",
-            r.text
-        );
-        assert_eq!(
-            w.bound_via(&at, &format!("{a}:act")).await.as_deref(),
-            Some(bob.as_str()),
-            "[{n}]"
-        );
+        let r = w.req("POST", &format!("/v1/{a}:act/rollback"), Some(&dt), Some(body)).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] delegated rollback: {}", r.text);
+        assert_eq!(w.bound_via(&at, &format!("{a}:act")).await.as_deref(), Some(bob.as_str()), "[{n}]");
         w.kill(&at, &g).await;
         bound(&w.hit(&bt, &format!("{a}:act")).await, &format!("[{n}]"));
-        is_ok(
-            &w.hit(&bt, &format!("{c}:act")).await,
-            &format!("[{n}] control"),
-        );
+        is_ok(&w.hit(&bt, &format!("{c}:act")).await, &format!("[{n}] control"));
     }
 }
 
@@ -2853,51 +1831,24 @@ async fn deleg_stamp_is_set_by_an_unchanged_policy_write() {
         let (_alice, at, bob, bt) = pair();
         let (a, c) = (uniq("pw"), uniq("pwc"));
         for r in [&a, &c] {
-            w.must_deploy(
-                &at,
-                &format!("{r}:act"),
-                "kind=action&runs_as=owner&exec=public",
-                PLAIN,
-            )
-            .await;
+            w.must_deploy(&at, &format!("{r}:act"), "kind=action&runs_as=owner&exec=public", PLAIN).await;
         }
-        let same = w
-            .req("GET", &format!("/v1/{c}:act/policy"), Some(&at), None)
-            .await
-            .json;
+        let same = w.req("GET", &format!("/v1/{c}:act/policy"), Some(&at), None).await.json;
         assert_eq!(
-            w.req("PUT", &format!("/v1/{c}:act/policy"), Some(&at), Some(same))
-                .await
-                .status,
+            w.req("PUT", &format!("/v1/{c}:act/policy"), Some(&at), Some(same)).await.status,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(
-            w.bound_via(&at, &format!("{c}:act")).await,
-            None,
-            "[{n}] control"
-        );
+        assert_eq!(w.bound_via(&at, &format!("{c}:act")).await, None, "[{n}] control");
         let (g, dt) = w.grant(&at, &bob, false).await;
-        let same = w
-            .req("GET", &format!("/v1/{a}:act/policy"), Some(&at), None)
-            .await
-            .json;
+        let same = w.req("GET", &format!("/v1/{a}:act/policy"), Some(&at), None).await.json;
         assert_eq!(
-            w.req("PUT", &format!("/v1/{a}:act/policy"), Some(&dt), Some(same))
-                .await
-                .status,
+            w.req("PUT", &format!("/v1/{a}:act/policy"), Some(&dt), Some(same)).await.status,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(
-            w.bound_via(&at, &format!("{a}:act")).await.as_deref(),
-            Some(bob.as_str()),
-            "[{n}]"
-        );
+        assert_eq!(w.bound_via(&at, &format!("{a}:act")).await.as_deref(), Some(bob.as_str()), "[{n}]");
         w.kill(&at, &g).await;
         bound(&w.hit(&bt, &format!("{a}:act")).await, &format!("[{n}]"));
-        is_ok(
-            &w.hit(&bt, &format!("{c}:act")).await,
-            &format!("[{n}] control"),
-        );
+        is_ok(&w.hit(&bt, &format!("{c}:act")).await, &format!("[{n}] control"));
     }
 }
 
@@ -2922,70 +1873,26 @@ async fn deleg_stamp_is_set_by_a_property_write() {
         let (_alice, at, bob, bt) = pair();
         let (a, c, o) = (uniq("pr"), uniq("prc"), uniq("pro"));
         for r in [&a, &c] {
-            w.must_deploy(
-                &at,
-                &format!("{r}:act"),
-                "kind=action&runs_as=owner&exec=public",
-                PLAIN,
-            )
-            .await;
+            w.must_deploy(&at, &format!("{r}:act"), "kind=action&runs_as=owner&exec=public", PLAIN).await;
         }
-        w.must_deploy(&at, &format!("{o}:act"), "kind=action&exec=public", PLAIN)
-            .await;
+        w.must_deploy(&at, &format!("{o}:act"), "kind=action&exec=public", PLAIN).await;
         let props = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
         assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{c}:act/props"),
-                Some(&at),
-                Some(props.clone())
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{c}:act/props"), Some(&at), Some(props.clone())).await.status,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(
-            w.bound_via(&at, &format!("{c}:act")).await,
-            None,
-            "[{n}] control"
-        );
+        assert_eq!(w.bound_via(&at, &format!("{c}:act")).await, None, "[{n}] control");
         let (g, dt) = w.grant(&at, &bob, false).await;
         for r in [&a, &o] {
-            let s = w
-                .req(
-                    "PUT",
-                    &format!("/v1/{r}:act/props"),
-                    Some(&dt),
-                    Some(props.clone()),
-                )
-                .await
-                .status;
-            assert_eq!(
-                s,
-                StatusCode::NO_CONTENT,
-                "[{n}] delegated props write on {r}"
-            );
+            let s = w.req("PUT", &format!("/v1/{r}:act/props"), Some(&dt), Some(props.clone())).await.status;
+            assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] delegated props write on {r}");
         }
-        assert_eq!(
-            w.bound_via(&at, &format!("{a}:act")).await.as_deref(),
-            Some(bob.as_str()),
-            "[{n}]"
-        );
-        assert_eq!(
-            w.bound_via(&at, &format!("{o}:act")).await,
-            None,
-            "[{n}] ordinary verb: not stamped"
-        );
+        assert_eq!(w.bound_via(&at, &format!("{a}:act")).await.as_deref(), Some(bob.as_str()), "[{n}]");
+        assert_eq!(w.bound_via(&at, &format!("{o}:act")).await, None, "[{n}] ordinary verb: not stamped");
         w.kill(&at, &g).await;
         bound(&w.hit(&bt, &format!("{a}:act")).await, &format!("[{n}]"));
-        is_ok(
-            &w.hit(&bt, &format!("{o}:act")).await,
-            &format!("[{n}] ordinary"),
-        );
-        is_ok(
-            &w.hit(&bt, &format!("{c}:act")).await,
-            &format!("[{n}] control"),
-        );
+        is_ok(&w.hit(&bt, &format!("{o}:act")).await, &format!("[{n}] ordinary"));
+        is_ok(&w.hit(&bt, &format!("{c}:act")).await, &format!("[{n}] control"));
     }
 }
 
@@ -3001,70 +1908,33 @@ async fn deleg_a_later_delegated_write_replaces_the_stamp() {
         let (_alice, at, bob, bt) = pair();
         let (a, c) = (uniq("rs2"), uniq("rs2c"));
         for r in [&a, &c] {
-            w.must_deploy(
-                &at,
-                &format!("{r}:act"),
-                "kind=action&runs_as=owner&exec=public",
-                PLAIN,
-            )
-            .await;
+            w.must_deploy(&at, &format!("{r}:act"), "kind=action&runs_as=owner&exec=public", PLAIN).await;
         }
         let (g1, d1) = w.grant(&at, &bob, false).await;
         let (g2, d2) = w.grant(&at, &bob, false).await;
         // Control: with no re-stamp, ending the only stamping grant pauses it.
         assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{c}:act/policy"),
-                Some(&d1),
-                Some(w.policy(&at, &c).await)
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{c}:act/policy"), Some(&d1), Some(w.policy(&at, &c).await)).await.status,
             StatusCode::NO_CONTENT
         );
         assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{a}:act/policy"),
-                Some(&d1),
-                Some(w.policy(&at, &a).await)
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{a}:act/policy"), Some(&d1), Some(w.policy(&at, &a).await)).await.status,
             StatusCode::NO_CONTENT
         );
         assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{a}:act/policy"),
-                Some(&d2),
-                Some(w.policy(&at, &a).await)
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{a}:act/policy"), Some(&d2), Some(w.policy(&at, &a).await)).await.status,
             StatusCode::NO_CONTENT,
             "[{n}]"
         );
-        assert_eq!(
-            w.bound_via(&at, &format!("{a}:act")).await.as_deref(),
-            Some(bob.as_str()),
-            "[{n}] stamped"
-        );
+        assert_eq!(w.bound_via(&at, &format!("{a}:act")).await.as_deref(), Some(bob.as_str()), "[{n}] stamped");
         w.kill(&at, &g1).await;
         is_ok(
             &w.hit(&bt, &format!("{a}:act")).await,
             &format!("[{n}] the stamp is g2's now: g1 ending pauses nothing"),
         );
-        bound(
-            &w.hit(&bt, &format!("{c}:act")).await,
-            &format!("[{n}] control: stamped by g1 only"),
-        );
+        bound(&w.hit(&bt, &format!("{c}:act")).await, &format!("[{n}] control: stamped by g1 only"));
         w.kill(&at, &g2).await;
-        bound(
-            &w.hit(&bt, &format!("{a}:act")).await,
-            &format!("[{n}] g2 ending pauses it"),
-        );
+        bound(&w.hit(&bt, &format!("{a}:act")).await, &format!("[{n}] g2 ending pauses it"));
     }
 }
 
@@ -3080,28 +1950,16 @@ async fn deleg_stamp_survives_a_reload() {
         let (_alice, at, bob, bt) = pair();
         let a = uniq("rl");
         let (g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(
-            &dt,
-            &format!("{a}:act"),
-            "kind=action&runs_as=owner&exec=public",
-            PLAIN,
-        )
-        .await;
+        w.must_deploy(&dt, &format!("{a}:act"), "kind=action&runs_as=owner&exec=public", PLAIN).await;
         let w2 = w.reload();
-        is_ok(
-            &w2.hit(&bt, &format!("{a}:act")).await,
-            &format!("[{n}] control: reloaded, grant live"),
-        );
+        is_ok(&w2.hit(&bt, &format!("{a}:act")).await, &format!("[{n}] control: reloaded, grant live"));
         assert_eq!(
             w2.bound_via(&at, &format!("{a}:act")).await.as_deref(),
             Some(bob.as_str()),
             "[{n}] boundVia survives"
         );
         w2.kill(&at, &g).await;
-        bound(
-            &w2.hit(&bt, &format!("{a}:act")).await,
-            &format!("[{n}] reloaded, grant dead"),
-        );
+        bound(&w2.hit(&bt, &format!("{a}:act")).await, &format!("[{n}] reloaded, grant dead"));
     }
 }
 
@@ -3127,46 +1985,32 @@ async fn deleg_only_the_subject_or_the_owner_clears_the_stamp() {
             let (carol, dave, bob) = (carol.clone(), dave.clone(), bob.clone());
             let w = &w;
             async move {
-                w.must_deploy(
-                    &at,
-                    &format!("{name}:act"),
-                    "kind=action&runs_as=owner&exec=public",
-                    PLAIN,
-                )
-                .await;
-                let p = w.req("PUT", &format!("/v1/{name}:act/policy"), Some(&at), Some(json!({"write": ["owner", format!("sub:{carol}"), format!("sub:{dave}")]}))).await;
+                w.must_deploy(&at, &format!("{name}:act"), "kind=action&runs_as=owner&exec=public", PLAIN).await;
+                let p = w
+                    .req(
+                        "PUT",
+                        &format!("/v1/{name}:act/policy"),
+                        Some(&at),
+                        Some(json!({"write": ["owner", format!("sub:{carol}"), format!("sub:{dave}")]})),
+                    )
+                    .await;
                 assert_eq!(p.status, StatusCode::NO_CONTENT, "{}", p.text);
                 let (g, dt) = w.grant(&ct, &bob, false).await;
                 let pr = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
                 assert_eq!(
-                    w.req("PUT", &format!("/v1/{name}:act/props"), Some(&dt), Some(pr))
-                        .await
-                        .status,
+                    w.req("PUT", &format!("/v1/{name}:act/props"), Some(&dt), Some(pr)).await.status,
                     StatusCode::NO_CONTENT
                 );
-                assert_eq!(
-                    w.bound_via(&at, &format!("{name}:act")).await.as_deref(),
-                    Some(bob.as_str())
-                );
+                assert_eq!(w.bound_via(&at, &format!("{name}:act")).await.as_deref(), Some(bob.as_str()));
                 w.kill(&ct, &g).await;
-                bound(
-                    &w.hit(&bt, &format!("{name}:act")).await,
-                    "stamped, grant dead",
-                );
+                bound(&w.hit(&bt, &format!("{name}:act")).await, "stamped, grant dead");
             }
         };
         // A third party's own write clears nothing.
         let t = uniq("third");
         stamp(t.clone()).await;
         assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{t}:act/props"),
-                Some(&dt_),
-                Some(props.clone())
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{t}:act/props"), Some(&dt_), Some(props.clone())).await.status,
             StatusCode::NO_CONTENT
         );
         assert_eq!(
@@ -3174,55 +2018,26 @@ async fn deleg_only_the_subject_or_the_owner_clears_the_stamp() {
             Some(bob.as_str()),
             "[{n}] a write by someone who is neither subject nor owner leaves the stamp"
         );
-        bound(
-            &w.hit(&bt, &format!("{t}:act")).await,
-            &format!("[{n}] still paused"),
-        );
+        bound(&w.hit(&bt, &format!("{t}:act")).await, &format!("[{n}] still paused"));
         // The subject's own stamping write clears it.
         let s = uniq("subj");
         stamp(s.clone()).await;
         assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{s}:act/props"),
-                Some(&ct),
-                Some(props.clone())
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{s}:act/props"), Some(&ct), Some(props.clone())).await.status,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(
-            w.bound_via(&at, &format!("{s}:act")).await,
-            None,
-            "[{n}] the subject's own write clears"
-        );
-        is_ok(
-            &w.hit(&bt, &format!("{s}:act")).await,
-            &format!("[{n}] subject cleared"),
-        );
+        assert_eq!(w.bound_via(&at, &format!("{s}:act")).await, None, "[{n}] the subject's own write clears");
+        is_ok(&w.hit(&bt, &format!("{s}:act")).await, &format!("[{n}] subject cleared"));
         // The owner's unchanged policy PUT clears it (owner is not the subject).
         let o = uniq("own");
         stamp(o.clone()).await;
-        let same = w
-            .req("GET", &format!("/v1/{o}:act/policy"), Some(&at), None)
-            .await
-            .json;
+        let same = w.req("GET", &format!("/v1/{o}:act/policy"), Some(&at), None).await.json;
         assert_eq!(
-            w.req("PUT", &format!("/v1/{o}:act/policy"), Some(&at), Some(same))
-                .await
-                .status,
+            w.req("PUT", &format!("/v1/{o}:act/policy"), Some(&at), Some(same)).await.status,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(
-            w.bound_via(&at, &format!("{o}:act")).await,
-            None,
-            "[{n}] the owner's re-save clears"
-        );
-        is_ok(
-            &w.hit(&bt, &format!("{o}:act")).await,
-            &format!("[{n}] owner cleared"),
-        );
+        assert_eq!(w.bound_via(&at, &format!("{o}:act")).await, None, "[{n}] the owner's re-save clears");
+        is_ok(&w.hit(&bt, &format!("{o}:act")).await, &format!("[{n}] owner cleared"));
     }
 }
 
@@ -3250,53 +2065,21 @@ async fn deleg_a_delegated_write_never_clears_the_stamp() {
         let (a, c) = (uniq("nc"), uniq("ncc"));
         let (g, dt) = w.grant(&at, &bob, false).await;
         for r in [&a, &c] {
-            w.must_deploy(
-                &dt,
-                &format!("{r}:act"),
-                "kind=action&runs_as=owner&exec=public",
-                PLAIN,
-            )
-            .await;
+            w.must_deploy(&dt, &format!("{r}:act"), "kind=action&runs_as=owner&exec=public", PLAIN).await;
         }
-        let same = w
-            .req("GET", &format!("/v1/{c}:act/policy"), Some(&at), None)
-            .await
-            .json;
+        let same = w.req("GET", &format!("/v1/{c}:act/policy"), Some(&at), None).await.json;
         assert_eq!(
-            w.req("PUT", &format!("/v1/{c}:act/policy"), Some(&at), Some(same))
-                .await
-                .status,
+            w.req("PUT", &format!("/v1/{c}:act/policy"), Some(&at), Some(same)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(w.bound_via(&at, &format!("{c}:act")).await, None, "[{n}] control: her own re-save clears");
+        let same = w.req("GET", &format!("/v1/{a}:act/policy"), Some(&dt), None).await.json;
+        assert_eq!(
+            w.req("PUT", &format!("/v1/{a}:act/policy"), Some(&dt), Some(same.clone())).await.status,
             StatusCode::NO_CONTENT
         );
         assert_eq!(
-            w.bound_via(&at, &format!("{c}:act")).await,
-            None,
-            "[{n}] control: her own re-save clears"
-        );
-        let same = w
-            .req("GET", &format!("/v1/{a}:act/policy"), Some(&dt), None)
-            .await
-            .json;
-        assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{a}:act/policy"),
-                Some(&dt),
-                Some(same.clone())
-            )
-            .await
-            .status,
-            StatusCode::NO_CONTENT
-        );
-        assert_eq!(
-            w.req(
-                "PUT",
-                &format!("/v1/{a}:act/props"),
-                Some(&dt),
-                Some(json!({"dataProperties": []}))
-            )
-            .await
-            .status,
+            w.req("PUT", &format!("/v1/{a}:act/props"), Some(&dt), Some(json!({"dataProperties": []}))).await.status,
             StatusCode::NO_CONTENT
         );
         assert_eq!(
@@ -3306,10 +2089,7 @@ async fn deleg_a_delegated_write_never_clears_the_stamp() {
         );
         w.kill(&at, &g).await;
         bound(&w.hit(&bt, &format!("{a}:act")).await, &format!("[{n}]"));
-        is_ok(
-            &w.hit(&bt, &format!("{c}:act")).await,
-            &format!("[{n}] control"),
-        );
+        is_ok(&w.hit(&bt, &format!("{c}:act")).await, &format!("[{n}] control"));
     }
 }
 
@@ -3326,21 +2106,12 @@ async fn deleg_stamp_check_reads_liveness_in_a_worker_per_invocation() {
     let (_alice, at, bob, bt) = pair();
     let a = uniq("wk");
     let (g, dt) = w.grant(&at, &bob, false).await;
-    w.must_deploy(
-        &dt,
-        &format!("{a}:act"),
-        "kind=action&runs_as=owner&exec=public",
-        PLAIN,
-    )
-    .await;
+    w.must_deploy(&dt, &format!("{a}:act"), "kind=action&runs_as=owner&exec=public", PLAIN).await;
     for _ in 0..2 {
         is_ok(&w.hit(&bt, &format!("{a}:act")).await, "worker, live");
     }
     w.kill(&at, &g).await;
-    bound(
-        &w.hit(&bt, &format!("{a}:act")).await,
-        "worker, the next invocation after DELETE",
-    );
+    bound(&w.hit(&bt, &format!("{a}:act")).await, "worker, the next invocation after DELETE");
 }
 
 // ---- host binary for the process worker (the process_exec.rs pattern) --------
@@ -3352,9 +2123,7 @@ pub(crate) fn host_binary() -> Option<PathBuf> {
     static BUILT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {
-            let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .parent()?
-                .to_path_buf();
+            let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent()?.to_path_buf();
             let mut features: Vec<&str> = Vec::new();
             if cfg!(feature = "postgres") {
                 features.push("postgres");
@@ -3377,10 +2146,7 @@ pub(crate) fn host_binary() -> Option<PathBuf> {
                 _ => return None,
             }
             let mut candidates: Vec<PathBuf> = Vec::new();
-            if let Some(dir) = std::env::current_exe()
-                .ok()
-                .and_then(|e| e.parent()?.parent().map(PathBuf::from))
-            {
+            if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent()?.parent().map(PathBuf::from)) {
                 candidates.push(dir.join("restactd"));
             }
             candidates.push(repo.join("target/debug/restactd"));
@@ -3419,19 +2185,10 @@ async fn b1_an_off_node_refuses_the_authority_switch_for_a_peers_live_grant() {
         let sw = uniq("sw");
         w.obj(&at, &sw).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(
-            &dt,
-            &format!("{sw}:act"),
-            "kind=action&runs_as=owner&exec=public",
-            COUNT,
-        )
-        .await;
+        w.must_deploy(&dt, &format!("{sw}:act"), "kind=action&runs_as=owner&exec=public", COUNT).await;
         is_ok(&w.hit(&bt, &format!("{sw}:act")).await, "node B (on): live");
         let a = off_node(&w.store);
-        bound(
-            &a.hit(&bt, &format!("{sw}:act")).await,
-            &format!("[{}] node A (off)", b.name),
-        );
+        bound(&a.hit(&bt, &format!("{sw}:act")).await, &format!("[{}] node A (off)", b.name));
         // Control: node B is still serving it, so the refusal is the switch.
         is_ok(&w.hit(&bt, &format!("{sw}:act")).await, "node B still live");
     }
@@ -3447,8 +2204,7 @@ async fn b1_an_off_node_skips_a_peers_live_registration() {
         let sw = uniq("sw");
         w.obj(&at, &sw).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
-            .await;
+        w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT).await;
         let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
         let a = off_node(&w.store);
         let before = a.num(&at, &sw, "n").await;
@@ -3461,11 +2217,7 @@ async fn b1_an_off_node_skips_a_peers_live_registration() {
         );
         // Control: node B's sweep fires the very same registration.
         w.sweep().await;
-        assert!(
-            w.num(&at, &sw, "n").await > before,
-            "[{}] control: node B (on) must fire it",
-            b.name
-        );
+        assert!(w.num(&at, &sw, "n").await > before, "[{}] control: node B (on) must fire it", b.name);
     }
 }
 
@@ -3490,18 +2242,10 @@ async fn b1_an_off_node_does_not_fire_a_peers_stamped_hook() {
         w.obj(&at, &hk).await;
         w.obj(&at, &hm).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(
-            &dt,
-            &format!("{hk}:onChange"),
-            "kind=action",
-            &hook_src(&hm),
-        )
-        .await;
+        w.must_deploy(&dt, &format!("{hk}:onChange"), "kind=action", &hook_src(&hm)).await;
         assert!(w.bound_via(&at, &format!("{hk}:onChange")).await.is_some());
         let a = off_node(&w.store);
-        let r = a
-            .req("PUT", &format!("/v1/{hk}"), Some(&at), Some(json!({"seed": "2"})))
-            .await;
+        let r = a.req("PUT", &format!("/v1/{hk}"), Some(&at), Some(json!({"seed": "2"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
         assert_eq!(
             a.text(&at, &hm, "saw").await,
@@ -3510,15 +2254,9 @@ async fn b1_an_off_node_does_not_fire_a_peers_stamped_hook() {
             b.name
         );
         // Control: the same write on node B fires it.
-        let r = w
-            .req("PUT", &format!("/v1/{hk}"), Some(&at), Some(json!({"seed": "3"})))
-            .await;
+        let r = w.req("PUT", &format!("/v1/{hk}"), Some(&at), Some(json!({"seed": "3"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
-        assert!(
-            !w.text(&at, &hm, "saw").await.is_empty(),
-            "[{}] control: node B (on) must fire the hook",
-            b.name
-        );
+        assert!(!w.text(&at, &hm, "saw").await.is_empty(), "[{}] control: node B (on) must fire the hook", b.name);
     }
 }
 
@@ -3565,11 +2303,7 @@ async fn m1_verb_frame_writes_never_inherit_a_failed_delegated_writes_actor() {
         assert!(!replay.is_empty(), "[{}] the frame writes publish events", b.name);
         for e in replay.iter() {
             let p: Value = serde_json::from_str(&e.data).unwrap_or(Value::Null);
-            assert!(
-                p.get("actor").is_none(),
-                "[{}] an alice verb-frame write carried a delegated actor: {p}",
-                b.name
-            );
+            assert!(p.get("actor").is_none(), "[{}] an alice verb-frame write carried a delegated actor: {p}", b.name);
         }
     }
 }
@@ -3620,8 +2354,7 @@ async fn n1_a_node_without_a_signing_secret_skips_a_peers_live_registration() {
         let sw = uniq("sw");
         w.obj(&at, &sw).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
-            .await;
+        w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT).await;
         let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
         let exec = WasmtimeExecutor::new(w.store.clone()).expect("executor");
         let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
@@ -3690,8 +2423,7 @@ async fn m4_a_composed_hop_of_a_delegated_request_is_labelled_delegated() {
     let (f, hop) = (uniq("fn"), uniq("hop"));
     w.must_deploy(&at, &format!("{f}:who"), "kind=function&exec=public", WHO).await;
     let hop_src = format!(r#"function invoke(i){{ return compose("{f}:who",""); }}"#);
-    w.must_deploy(&at, &format!("{hop}:run"), &format!("kind=action&exec=public&calls={f}:who"), &hop_src)
-        .await;
+    w.must_deploy(&at, &format!("{hop}:run"), &format!("kind=action&exec=public&calls={f}:who"), &hop_src).await;
     let (_g, dt) = w.grant(&at, &bob, false).await;
     let (layer, _g1) = crate::tests::spans_tests::install_capture();
     is_ok(&w.hit(&dt, &format!("{hop}:run")).await, "delegated hop");

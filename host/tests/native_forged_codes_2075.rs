@@ -14,12 +14,12 @@ use std::time::Duration;
 
 use restactd::{HostBuilder, InvocationError, Limits, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
-#[path = "common/private_tempdir.rs"]
-mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 #[path = "support/native_driver.rs"]
 mod native_driver;
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 const CHILD: &str = "NATIVE_FORGED_CODES_CHILD";
 
@@ -40,26 +40,97 @@ struct Cell {
     want: Want,
 }
 
-const FORGED_QUOTA: Want = Want { status: 422, code: "invalid-input", detail_has: "raised 'quota', a code only the host may raise", echoes_handler: true };
-const FORGED_TIMEOUT: Want = Want { status: 422, code: "invalid-input", detail_has: "raised 'timeout', a code only the host may raise", echoes_handler: true };
+const FORGED_QUOTA: Want = Want {
+    status: 422,
+    code: "invalid-input",
+    detail_has: "raised 'quota', a code only the host may raise",
+    echoes_handler: true,
+};
+const FORGED_TIMEOUT: Want = Want {
+    status: 422,
+    code: "invalid-input",
+    detail_has: "raised 'timeout', a code only the host may raise",
+    echoes_handler: true,
+};
 const HOST_TIMEOUT: Want = Want { status: 504, code: "timeout", detail_has: "", echoes_handler: false };
 const HOST_QUOTA: Want = Want { status: 429, code: "quota", detail_has: "", echoes_handler: false };
-const FORBIDDEN: Want = Want { status: 403, code: "forbidden", detail_has: "handler says forbidden", echoes_handler: true };
+const FORBIDDEN: Want =
+    Want { status: 403, code: "forbidden", detail_has: "handler says forbidden", echoes_handler: true };
 
 /// A cap of zero objects, so the first creation the native makes is refused by the host's own quota.
 const NO_OBJECTS: &[(&str, &str)] = &[("RESTACT_QUOTA_OBJECTS", "0")];
 
 const CELLS: [Cell; 10] = [
-    Cell { name: "a_forged_quota_is_invalid_input_in_process", isolated: false, route: "/v1/natforge:quota", env: &[], want: FORGED_QUOTA },
-    Cell { name: "a_forged_quota_is_invalid_input_under_process_isolation", isolated: true, route: "/v1/natforge:quota", env: &[], want: FORGED_QUOTA },
-    Cell { name: "a_forged_timeout_is_invalid_input_in_process", isolated: false, route: "/v1/natforge:timeout", env: &[], want: FORGED_TIMEOUT },
-    Cell { name: "a_forged_timeout_is_invalid_input_under_process_isolation", isolated: true, route: "/v1/natforge:timeout", env: &[], want: FORGED_TIMEOUT },
-    Cell { name: "a_wall_expiry_the_host_raised_keeps_504_in_process", isolated: false, route: "/v1/natforge:slow", env: &[], want: HOST_TIMEOUT },
-    Cell { name: "a_wall_expiry_the_host_raised_keeps_504_under_process_isolation", isolated: true, route: "/v1/natforge:slow", env: &[], want: HOST_TIMEOUT },
-    Cell { name: "a_quota_the_host_raised_keeps_429_in_process", isolated: false, route: "/v1/natforge/1:write", env: NO_OBJECTS, want: HOST_QUOTA },
-    Cell { name: "a_quota_the_host_raised_keeps_429_under_process_isolation", isolated: true, route: "/v1/natforge/1:write", env: NO_OBJECTS, want: HOST_QUOTA },
-    Cell { name: "another_reserved_code_keeps_its_status_in_process", isolated: false, route: "/v1/natforge:forbidden", env: &[], want: FORBIDDEN },
-    Cell { name: "another_reserved_code_keeps_its_status_under_process_isolation", isolated: true, route: "/v1/natforge:forbidden", env: &[], want: FORBIDDEN },
+    Cell {
+        name: "a_forged_quota_is_invalid_input_in_process",
+        isolated: false,
+        route: "/v1/natforge:quota",
+        env: &[],
+        want: FORGED_QUOTA,
+    },
+    Cell {
+        name: "a_forged_quota_is_invalid_input_under_process_isolation",
+        isolated: true,
+        route: "/v1/natforge:quota",
+        env: &[],
+        want: FORGED_QUOTA,
+    },
+    Cell {
+        name: "a_forged_timeout_is_invalid_input_in_process",
+        isolated: false,
+        route: "/v1/natforge:timeout",
+        env: &[],
+        want: FORGED_TIMEOUT,
+    },
+    Cell {
+        name: "a_forged_timeout_is_invalid_input_under_process_isolation",
+        isolated: true,
+        route: "/v1/natforge:timeout",
+        env: &[],
+        want: FORGED_TIMEOUT,
+    },
+    Cell {
+        name: "a_wall_expiry_the_host_raised_keeps_504_in_process",
+        isolated: false,
+        route: "/v1/natforge:slow",
+        env: &[],
+        want: HOST_TIMEOUT,
+    },
+    Cell {
+        name: "a_wall_expiry_the_host_raised_keeps_504_under_process_isolation",
+        isolated: true,
+        route: "/v1/natforge:slow",
+        env: &[],
+        want: HOST_TIMEOUT,
+    },
+    Cell {
+        name: "a_quota_the_host_raised_keeps_429_in_process",
+        isolated: false,
+        route: "/v1/natforge/1:write",
+        env: NO_OBJECTS,
+        want: HOST_QUOTA,
+    },
+    Cell {
+        name: "a_quota_the_host_raised_keeps_429_under_process_isolation",
+        isolated: true,
+        route: "/v1/natforge/1:write",
+        env: NO_OBJECTS,
+        want: HOST_QUOTA,
+    },
+    Cell {
+        name: "another_reserved_code_keeps_its_status_in_process",
+        isolated: false,
+        route: "/v1/natforge:forbidden",
+        env: &[],
+        want: FORBIDDEN,
+    },
+    Cell {
+        name: "another_reserved_code_keeps_its_status_under_process_isolation",
+        isolated: true,
+        route: "/v1/natforge:forbidden",
+        env: &[],
+        want: FORBIDDEN,
+    },
 ];
 
 fn spec() -> NativeVerbSpec {
@@ -73,7 +144,9 @@ fn worker_note() -> String {
 
 /// A native that returns `code` with no host machinery behind it.
 fn returning(code: &'static str) -> restactd::NativeHandler {
-    Arc::new(move |_ctx: &mut NativeCtx| Err(InvocationError { code: code.to_string(), message: format!("handler says {code} {}", worker_note()) }))
+    Arc::new(move |_ctx: &mut NativeCtx| {
+        Err(InvocationError { code: code.to_string(), message: format!("handler says {code} {}", worker_note()) })
+    })
 }
 
 fn builder() -> HostBuilder {
@@ -109,13 +182,16 @@ fn builder() -> HostBuilder {
 
 fn main() -> std::process::ExitCode {
     let names: Vec<&'static str> = CELLS.iter().map(|c| c.name).collect();
-    native_driver::drive("native_forged_codes_2075", CHILD, &names, builder, &|name| probe(CELLS.iter().find(|c| c.name == name).unwrap()))
+    native_driver::drive("native_forged_codes_2075", CHILD, &names, builder, &|name| {
+        probe(CELLS.iter().find(|c| c.name == name).unwrap())
+    })
 }
 
 fn probe(c: &Cell) {
     let host = native_driver::start(CHILD, c.isolated, c.env);
     let (status, retry, body) = native_driver::post(host.port, c.route);
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("a problem body ({e}), status {status}: {body}"));
+    let v: serde_json::Value =
+        serde_json::from_str(&body).unwrap_or_else(|e| panic!("a problem body ({e}), status {status}: {body}"));
     let field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
     let code = field("restact_code");
     let detail = field("detail");
@@ -125,7 +201,10 @@ fn probe(c: &Cell) {
     assert!(detail.contains(c.want.detail_has), "the detail names {:?}: {ctx}", c.want.detail_has);
     if c.want.echoes_handler {
         let ran = format!("worker={}", c.isolated);
-        assert!(detail.contains(&ran), "the handler ran with {ran}, so an isolated cell ran in a worker and the others did not: {ctx}");
+        assert!(
+            detail.contains(&ran),
+            "the handler ran with {ran}, so an isolated cell ran in a worker and the others did not: {ctx}"
+        );
     }
     if c.want.status == 422 {
         assert_eq!(retry, None, "a refused forgery carries no Retry-After: {ctx}");

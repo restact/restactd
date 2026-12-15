@@ -67,9 +67,7 @@ impl AccessorReadBoundary {
 
 /// The known warnings in the header values, in order, without duplicates. A value that does not
 /// parse as a list (an unterminated quote, an oversized header) yields none.
-pub fn parse_restact_warnings<'a>(
-    values: impl IntoIterator<Item = &'a str>,
-) -> Vec<AccessorReadBoundary> {
+pub fn parse_restact_warnings<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<AccessorReadBoundary> {
     let joined = values.into_iter().collect::<Vec<_>>().join(",");
     let mut found = Vec::new();
     if joined.len() > MAX_HEADER_BYTES {
@@ -130,10 +128,7 @@ fn parse_member(member: &str) -> Option<AccessorReadBoundary> {
             _ => {}
         }
     }
-    Some(AccessorReadBoundary {
-        verb: verb?,
-        target: target?,
-    })
+    Some(AccessorReadBoundary { verb: verb?, target: target? })
 }
 
 #[cfg(test)]

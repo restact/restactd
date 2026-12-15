@@ -50,7 +50,11 @@ impl Frames {
 }
 
 async fn open(st: &Arc<AppState>, uri: &str, who: Option<&str>, last_event_id: Option<u64>) -> Frames {
-    let mut b = Request::builder().method("GET").uri(uri).header(header::HOST, "localhost").header(header::ACCEPT, "text/event-stream");
+    let mut b = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT, "text/event-stream");
     if let Some(w) = who {
         b = b.header(header::AUTHORIZATION, format!("Bearer {}", mint(w)));
     }
@@ -100,12 +104,22 @@ async fn delete_obj(st: &Arc<AppState>, uri: &str, who: &str) {
 /// The gate's store reads for `path` since `record_reads`, with whether each ran on the test's thread.
 fn gate_reads(store: &FaultStore, path: &str) -> Vec<bool> {
     let rt = std::thread::current().id();
-    store.recorded_reads().iter().filter(|(op, p, _)| *op == "get_attrs" && p == path).map(|(_, _, t)| *t == rt).collect()
+    store
+        .recorded_reads()
+        .iter()
+        .filter(|(op, p, _)| *op == "get_attrs" && p == path)
+        .map(|(_, _, t)| *t == rt)
+        .collect()
 }
 
 fn assert_off_runtime(reads: &[bool], what: &str) {
     assert!(!reads.is_empty(), "{what}: the event's gate read was not recorded");
-    assert!(reads.iter().all(|on_rt| !on_rt), "{what}: {} of {} gate reads ran on the runtime thread", reads.iter().filter(|r| **r).count(), reads.len());
+    assert!(
+        reads.iter().all(|on_rt| !on_rt),
+        "{what}: {} of {} gate reads ran on the runtime thread",
+        reads.iter().filter(|r| **r).count(),
+        reads.len()
+    );
 }
 
 // ---- thread placement --------------------------------------------------------------------------
@@ -122,7 +136,9 @@ async fn e1_the_object_topic_live_gate_reads_off_the_runtime_thread() {
 
 async fn e2_the_subtree_live_gate_reads_off_the_runtime_thread() {
     let (st, store) = built(false, 64, None, WAIT);
-    st.exec.object_put("doc/child", &registrant_principal("alice"), [("k".to_string(), "v".into())].into(), None).expect("seed descendant");
+    st.exec
+        .object_put("doc/child", &registrant_principal("alice"), [("k".to_string(), "v".into())].into(), None)
+        .expect("seed descendant");
     let mut f = open(&st, "/v1/doc?scope=subtree", None, None).await;
     store.record_reads();
     st.event_bus.publish("doc/child", "ping", "{}");
@@ -140,7 +156,11 @@ async fn e3_a_full_limiter_delays_an_event_instead_of_dropping_it() {
     let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
     st.event_bus.publish("doc", "ping", "{}");
     assert!(!f.gets("ping", ABSENT).await, "the event was gated without a read permit");
-    assert!(!f.seen.contains("event: gap"), "a full limiter must delay the event, not turn it into a gap: {:?}", f.seen);
+    assert!(
+        !f.seen.contains("event: gap"),
+        "a full limiter must delay the event, not turn it into a gap: {:?}",
+        f.seen
+    );
     drop(held);
     assert!(f.gets("ping", ARRIVES).await, "the event was dropped instead of waiting for the permit");
     until_free(&st, 1).await;
@@ -148,7 +168,9 @@ async fn e3_a_full_limiter_delays_an_event_instead_of_dropping_it() {
 
 async fn e4_a_full_limiter_delays_a_subtree_event_instead_of_dropping_it() {
     let (st, _store) = built(false, 1, None, WAIT);
-    st.exec.object_put("doc/child", &registrant_principal("alice"), [("k".to_string(), "v".into())].into(), None).expect("seed descendant");
+    st.exec
+        .object_put("doc/child", &registrant_principal("alice"), [("k".to_string(), "v".into())].into(), None)
+        .expect("seed descendant");
     let mut f = open(&st, "/v1/doc?scope=subtree", None, None).await;
     until_free(&st, 1).await;
     let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
@@ -204,7 +226,12 @@ async fn e8_a_replayed_ondelete_adds_no_store_read() {
         let (st, store) = built(false, 1, None, WAIT);
         st.event_bus.publish("doc", "before", "{}");
         if with_delete {
-            st.event_bus.publish_delete("doc", "onDelete", "{}", Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Everyone])));
+            st.event_bus.publish_delete(
+                "doc",
+                "onDelete",
+                "{}",
+                Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Everyone])),
+            );
         } else {
             st.event_bus.publish("doc", "other", "{}");
         }
@@ -242,12 +269,21 @@ async fn rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld() 
     let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
     st.event_bus.publish("doc/secret", "secret", "{}");
     assert!(!f.gets("secret", ABSENT).await, "setup: the event must wait for the permit");
-    st.event_bus.publish_delete("doc/secret", "onDelete", "{}", Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Sub("alice".into())])));
+    st.event_bus.publish_delete(
+        "doc/secret",
+        "onDelete",
+        "{}",
+        Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Sub("alice".into())])),
+    );
     delete_obj(&st, "/v1/doc/secret", "alice").await;
     put_json(&st, "/v1/doc/secret", "alice", r#"{"k":"public"}"#).await;
     drop(held);
     st.event_bus.publish("doc/secret", "later", "{}");
-    assert!(f.gets("later", ARRIVES).await, "control: a later event on the re-created object reaches bob: {:?}", f.seen);
+    assert!(
+        f.gets("later", ARRIVES).await,
+        "control: a later event on the re-created object reaches bob: {:?}",
+        f.seen
+    );
     assert!(!f.seen.contains("event: secret"), "the deleted incarnation's event reached bob: {:?}", f.seen);
 }
 
@@ -260,12 +296,21 @@ async fn rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withh
     let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
     st.event_bus.publish("sec", "secret", "{}");
     assert!(!f.gets("secret", ABSENT).await, "setup: the event must wait for the permit");
-    st.event_bus.publish_delete("sec", "onDelete", "{}", Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Sub("alice".into())])));
+    st.event_bus.publish_delete(
+        "sec",
+        "onDelete",
+        "{}",
+        Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Sub("alice".into())])),
+    );
     delete_obj(&st, "/v1/sec", "alice").await;
     put_json(&st, "/v1/sec", "alice", r#"{"k":"public"}"#).await;
     drop(held);
     st.event_bus.publish("sec", "later", "{}");
-    assert!(f.gets("later", ARRIVES).await, "control: a later event on the re-created object reaches bob: {:?}", f.seen);
+    assert!(
+        f.gets("later", ARRIVES).await,
+        "control: a later event on the re-created object reaches bob: {:?}",
+        f.seen
+    );
     assert!(!f.seen.contains("event: secret"), "the deleted incarnation's event reached bob: {:?}", f.seen);
 }
 

@@ -19,8 +19,7 @@ pub(crate) trait ProblemExt {
 
 impl ProblemExt for Problem {
     fn into_tool_error(self) -> CallToolResult {
-        let bound = self.status == Some(403)
-            && self.restact_code.as_deref() == Some(DELEGATION_BOUND);
+        let bound = self.status == Some(403) && self.restact_code.as_deref() == Some(DELEGATION_BOUND);
         let line = if bound {
             // ADR-0109: a delegation refused this; the host's detail says which one (#270).
             let detail = self.detail.as_deref().unwrap_or("");
@@ -55,16 +54,10 @@ mod tests {
         assert_eq!(result.is_error, Some(true));
         assert_eq!(result.structured_content, Some(raw));
         let has_code_line = result.content.iter().any(|block| match block {
-            ContentBlock::Text(text) => {
-                text.text.contains("cpu-budget") && text.text.contains("429")
-            }
+            ContentBlock::Text(text) => text.text.contains("cpu-budget") && text.text.contains("429"),
             _ => false,
         });
-        assert!(
-            has_code_line,
-            "expected a content line naming the code and status, got {:?}",
-            result.content
-        );
+        assert!(has_code_line, "expected a content line naming the code and status, got {:?}", result.content);
     }
 
     fn bound_problem(status: u16, detail: Option<&str>) -> CallToolResult {
@@ -72,21 +65,11 @@ mod tests {
         if let Some(d) = detail {
             body["detail"] = json!(d);
         }
-        Problem::from_http(
-            status,
-            Some("application/problem+json"),
-            body.to_string().as_bytes(),
-        )
-        .into_tool_error()
+        Problem::from_http(status, Some("application/problem+json"), body.to_string().as_bytes()).into_tool_error()
     }
 
     fn first_text(result: &CallToolResult) -> String {
-        result
-            .content
-            .first()
-            .and_then(|b| b.as_text())
-            .map(|t| t.text.clone())
-            .unwrap_or_default()
+        result.content.first().and_then(|b| b.as_text()).map(|t| t.text.clone()).unwrap_or_default()
     }
 
     const BOUND_PREFIX: &str = "REST:ACT problem: delegation-bound (HTTP 403): \

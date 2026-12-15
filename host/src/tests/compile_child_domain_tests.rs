@@ -32,8 +32,8 @@ use wasmtime::component::Component;
 
 use crate::compile_cache::{load_component_with, MAX_ENTRY_BYTES};
 use crate::compile_child::{
-    child_domain, compile_request, drive, ChildConfig, ChildDomain, Class, CompileFailure, CompileMode, DriveOptions, CHILD_MARKER,
-    describe_domain, EXIT_CONFINEMENT, EXIT_MAPPING, EXIT_MAPS_UNREADABLE,
+    child_domain, compile_request, describe_domain, drive, ChildConfig, ChildDomain, Class, CompileFailure,
+    CompileMode, DriveOptions, CHILD_MARKER, EXIT_CONFINEMENT, EXIT_MAPPING, EXIT_MAPS_UNREADABLE,
 };
 use crate::confine;
 use crate::store::MemStore;
@@ -79,7 +79,11 @@ fn landlock() -> bool {
 }
 
 fn exit_code(f: &CompileFailure) -> i32 {
-    f.status.as_deref().and_then(|s| s.strip_prefix("exit:")).and_then(|c| c.parse().ok()).unwrap_or_else(|| panic!("expected an exit status, got {:?}", f.status))
+    f.status
+        .as_deref()
+        .and_then(|s| s.strip_prefix("exit:"))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or_else(|| panic!("expected an exit status, got {:?}", f.status))
 }
 
 /// What the child could read after its domain, via the debug-only `report-proc` seam.
@@ -151,14 +155,18 @@ fn a_required_domain_that_cannot_apply_is_fatal_with_its_own_code() {
     let f = failure(compile(cfg().domain(ChildDomain::Required).test_seam("apply-fail")));
     assert_eq!(f.class, Class::Crash, "a fatal confinement failure is a failed compile: {f:?}");
     assert_eq!(exit_code(&f), EXIT_CONFINEMENT, "{f:?}");
-    assert!(![0, 1, 3, 4, 5, 6, EXIT_MAPPING, EXIT_MAPS_UNREADABLE].contains(&EXIT_CONFINEMENT), "the code is distinct from every other child exit");
+    assert!(
+        ![0, 1, 3, 4, 5, 6, EXIT_MAPPING, EXIT_MAPS_UNREADABLE].contains(&EXIT_CONFINEMENT),
+        "the code is distinct from every other child exit"
+    );
 }
 
 /// `best-effort` skips a domain it cannot apply and compiles normally; so does the in-process default.
 #[cfg(debug_assertions)]
 #[test]
 fn a_best_effort_domain_that_cannot_apply_compiles_normally() {
-    compile(cfg().domain(ChildDomain::BestEffort).test_seam("apply-fail")).expect("best-effort skips the domain and compiles");
+    compile(cfg().domain(ChildDomain::BestEffort).test_seam("apply-fail"))
+        .expect("best-effort skips the domain and compiles");
     compile(cfg().test_seam("apply-fail")).expect("the in-process default is best-effort");
 }
 

@@ -75,7 +75,13 @@ fn store_query_deadline_past_returns_timed_out_before_any_read() {
             let reads = (c.reads)();
             let r = c.store.query(&Query { deadline: Some(Instant::now()), ..q });
             let kind = r.as_ref().err().map(std::io::Error::kind);
-            assert_eq!(kind, Some(ErrorKind::TimedOut), "{} / {shape}: want a TimedOut error, got {:?}", c.name, r.as_ref().map(|p| p.0.len()));
+            assert_eq!(
+                kind,
+                Some(ErrorKind::TimedOut),
+                "{} / {shape}: want a TimedOut error, got {:?}",
+                c.name,
+                r.as_ref().map(|p| p.0.len())
+            );
             assert_eq!((c.reads)(), reads, "{} / {shape}: an object was read after the deadline passed", c.name);
         }
     }
@@ -89,9 +95,16 @@ fn store_query_deadline_none_or_far_changes_nothing() {
         for (shape, q) in shapes() {
             for deadline in [None, Some(Instant::now() + Duration::from_secs(60))] {
                 let reads = (c.reads)();
-                let (rows, _) = c.store.query(&Query { deadline, ..q.clone() }).unwrap_or_else(|e| panic!("{} / {shape}: {e}", c.name));
+                let (rows, _) = c
+                    .store
+                    .query(&Query { deadline, ..q.clone() })
+                    .unwrap_or_else(|e| panic!("{} / {shape}: {e}", c.name));
                 assert!(!rows.is_empty(), "{} / {shape}: an empty page", c.name);
-                assert!((c.reads)() > reads, "{} / {shape}: no object was read, so the cell above proves nothing", c.name);
+                assert!(
+                    (c.reads)() > reads,
+                    "{} / {shape}: no object was read, so the cell above proves nothing",
+                    c.name
+                );
             }
         }
     }

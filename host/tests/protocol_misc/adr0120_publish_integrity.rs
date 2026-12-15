@@ -15,8 +15,8 @@
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test protocol_misc -- adr0120_publish_integrity::`.
 
-use crate::private_tempdir;
 use crate::c7a_host;
+use crate::private_tempdir;
 
 use c7a_host::HostProc;
 use serde_json::Value;
@@ -184,7 +184,11 @@ fn reserved_names(isolation: bool) {
     assert_eq!(publish(&host, "onEnter", "{}"), (200, String::new()), "onEnter is not reserved");
     for name in ["onCreate", "onChange", "onDelete", "gap"] {
         let (status, code) = publish(&host, name, "{}");
-        assert_eq!((status, code.as_str()), (403, "forbidden"), "{name} must be refused forbidden (isolation={isolation})");
+        assert_eq!(
+            (status, code.as_str()),
+            (403, "forbidden"),
+            "{name} must be refused forbidden (isolation={isolation})"
+        );
         // Step 5 (the reserved name) runs before step 6 (the data): a bad payload does not change the code.
         let (status, code) = publish(&host, name, "[]");
         assert_eq!((status, code.as_str()), (403, "forbidden"), "{name} with bad data: forbidden, not invalid-input");
@@ -251,7 +255,11 @@ fn refusals_run_with_events_disabled(isolation: bool) {
         ("$-member payload", "ok", r#"{"$x":1}"#, (422, "invalid-input")),
     ] {
         let (status, code) = publish(&host, name, data);
-        assert_eq!((status, code.as_str()), want, "{label}: steps 4 to 6 run before the kill switch (isolation={isolation})");
+        assert_eq!(
+            (status, code.as_str()),
+            want,
+            "{label}: steps 4 to 6 run before the kill switch (isolation={isolation})"
+        );
     }
 }
 both_backends!(refusals_survive_the_kill_switch, refusals_run_with_events_disabled);
@@ -278,15 +286,23 @@ fn payload_stamp(isolation: bool) {
         let (status, code) = publish(&host, &format!("ok{i}"), data);
         assert_eq!((status, code.as_str()), (200, ""), "payload {data:?} must publish (isolation={isolation})");
     }
-    let refused = ["[]", "\"x\"", "1", "null", "hi", "{} x", r#"{"$publisher":1}"#, r#"{"$x":1}"#, r#"{"\u0024publisher":1}"#];
+    let refused =
+        ["[]", "\"x\"", "1", "null", "hi", "{} x", r#"{"$publisher":1}"#, r#"{"$x":1}"#, r#"{"\u0024publisher":1}"#];
     for (i, data) in refused.iter().enumerate() {
         let (status, code) = publish(&host, &format!("bad{i}"), data);
-        assert_eq!((status, code.as_str()), (422, "invalid-input"), "payload {data:?} must be refused (isolation={isolation})");
+        assert_eq!(
+            (status, code.as_str()),
+            (422, "invalid-input"),
+            "payload {data:?} must be refused (isolation={isolation})"
+        );
     }
     assert_eq!(publish(&host, "done", "{}").0, 200);
     let frames = Sse::open(&host, TOPIC).until("done");
     for (i, (data, want)) in accepted.iter().enumerate() {
-        let f = frames.iter().find(|f| f.event == format!("ok{i}")).unwrap_or_else(|| panic!("ok{i} ({data:?}) missing: {frames:?}"));
+        let f = frames
+            .iter()
+            .find(|f| f.event == format!("ok{i}"))
+            .unwrap_or_else(|| panic!("ok{i} ({data:?}) missing: {frames:?}"));
         assert_eq!(&f.data, want, "stamped bytes for payload {data:?} (isolation={isolation})");
     }
     for i in 0..refused.len() {
@@ -300,7 +316,8 @@ both_backends!(payload_is_an_object_and_stamped_in_place, payload_stamp);
 /// The `$publisher` of the frame named `name`, parsed, plus the raw data text.
 fn stamp_of(frames: &[Frame], name: &str) -> (Value, String) {
     let f = frames.iter().find(|f| f.event == name).unwrap_or_else(|| panic!("no `{name}` frame: {frames:?}"));
-    let v: Value = serde_json::from_str(&f.data).unwrap_or_else(|e| panic!("`{name}` data is not JSON ({e}): {:?}", f.data));
+    let v: Value =
+        serde_json::from_str(&f.data).unwrap_or_else(|e| panic!("`{name}` data is not JSON ({e}): {:?}", f.data));
     (v["$publisher"].clone(), f.data.clone())
 }
 
@@ -363,7 +380,8 @@ fn host_publishers(isolation: bool) {
     let created = frames.iter().find(|f| f.event == "onCreate").expect("replayed onCreate");
     let changed = frames.iter().find(|f| f.event == "onChange").expect("live onChange");
     for (f, label) in [(created, "onCreate"), (changed, "onChange")] {
-        let v: Value = serde_json::from_str(&f.data).unwrap_or_else(|e| panic!("{label} data is not JSON ({e}): {:?}", f.data));
+        let v: Value =
+            serde_json::from_str(&f.data).unwrap_or_else(|e| panic!("{label} data is not JSON ({e}): {:?}", f.data));
         assert_eq!(v["$publisher"], serde_json::json!({"kind":"host"}), "{label} carries the host stamp: {}", f.data);
         assert_eq!(v["event"], label, "{label} keeps its existing members: {}", f.data);
         assert_eq!(v["object"], "evt311h/1", "{label} keeps its existing members: {}", f.data);
@@ -371,8 +389,14 @@ fn host_publishers(isolation: bool) {
     assert_eq!(c7a_host::status_of(http().delete(&format!("{}/v1/evt311h/1", host.base)).call()), 204);
     let frames = sse.until("onDelete");
     let deleted = frames.iter().find(|f| f.event == "onDelete").unwrap();
-    let v: Value = serde_json::from_str(&deleted.data).unwrap_or_else(|e| panic!("onDelete data is not JSON ({e}): {:?}", deleted.data));
-    assert_eq!(v["$publisher"], serde_json::json!({"kind":"host"}), "onDelete carries the host stamp: {}", deleted.data);
+    let v: Value = serde_json::from_str(&deleted.data)
+        .unwrap_or_else(|e| panic!("onDelete data is not JSON ({e}): {:?}", deleted.data));
+    assert_eq!(
+        v["$publisher"],
+        serde_json::json!({"kind":"host"}),
+        "onDelete carries the host stamp: {}",
+        deleted.data
+    );
 
     // D6: the lifecycle hook fired by the same write receives NO `$publisher`: a hook is a verb anyone with
     // execute can call with any input, so the stamp there would be forgeable. Wait for the hook to have run.

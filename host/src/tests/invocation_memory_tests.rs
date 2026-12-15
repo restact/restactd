@@ -49,9 +49,8 @@ pub(crate) fn verb_wat(n: usize, init_pages: usize, grow_pages: usize) -> String
     (func (export "invoke") (param i32 i32) (result i32)
 "#;
     for i in 0..n {
-        wat += &format!(
-            "      (if (i32.eq (call $g{i} (i32.const {grow_pages})) (i32.const -1)) (then unreachable))\n"
-        );
+        wat +=
+            &format!("      (if (i32.eq (call $g{i} (i32.const {grow_pages})) (i32.const -1)) (then unreachable))\n");
     }
     wat += "      i32.const 0))\n  (core instance $d (instantiate $drv\n";
     for i in 0..n {
@@ -118,7 +117,8 @@ fn run(wasm: &[u8], memory_bytes: usize) -> Vec<(&'static str, Result<Vec<u8>, I
         std::thread::spawn(move || {
             let _ = tx.send(e2.invoke(route, Some(VerbKind::Action), &Principal::anonymous(), Vec::new()));
         });
-        let r = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|_| panic!("{backend}: invoke hung"));
+        let r =
+            rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|_| panic!("{backend}: invoke hung"));
         out.push((backend, r));
     }
     out
@@ -130,7 +130,9 @@ fn assert_oom(cell: &str, wasm: &[u8], limit: usize) {
             Err(InvokeError::OutOfMemory) => {}
             // Process isolation reports the worker's answer: 507 `memory-limit`.
             Err(InvokeError::Remote { status: 507, ref code, .. }) if code == "memory-limit" => {}
-            other => panic!("{cell}/{backend}: total memory over the {limit}-byte cap must be OutOfMemory, got {other:?}"),
+            other => {
+                panic!("{cell}/{backend}: total memory over the {limit}-byte cap must be OutOfMemory, got {other:?}")
+            }
         }
     }
 }
@@ -176,7 +178,7 @@ fn the_same_component_under_a_cap_that_holds_all_of_it_succeeds() {
 fn a_single_memory_past_the_cap_is_still_refused() {
     assert_oom("single", &verb(1, 1, 400), 16 * MIB); // ~25 MiB
     assert_ok("single-within", &verb(1, 1, 160), 16 * MIB); // ~10 MiB
-    // A single memory whose INITIAL size is past the cap (shows the limiter sees initial allocations).
+                                                            // A single memory whose INITIAL size is past the cap (shows the limiter sees initial allocations).
     assert_oom("single-initial", &verb(1, 300, 0), 16 * MIB); // ~18.75 MiB
 }
 
@@ -202,9 +204,7 @@ pub(crate) fn table_verb(n: usize, grow: usize) -> Vec<u8> {
     (func (export "invoke") (param i32 i32) (result i32)
 "#;
     for i in 0..n {
-        wat += &format!(
-            "      (if (i32.eq (call $g{i} (i32.const {grow})) (i32.const -1)) (then unreachable))\n"
-        );
+        wat += &format!("      (if (i32.eq (call $g{i} (i32.const {grow})) (i32.const -1)) (then unreachable))\n");
     }
     wat += "      i32.const 0))\n  (core instance $d (instantiate $drv\n";
     for i in 0..n {
@@ -307,7 +307,8 @@ fn memories_verb(mems: &[Mem]) -> Vec<u8> {
 "#;
     for (i, m) in mems.iter().enumerate() {
         if m.trap_on_refusal {
-            wat += &format!("      (if (i32.eq (call $g{i} (i32.const {})) (i32.const -1)) (then unreachable))\n", m.grow);
+            wat +=
+                &format!("      (if (i32.eq (call $g{i} (i32.const {})) (i32.const -1)) (then unreachable))\n", m.grow);
         } else {
             wat += &format!("      (drop (call $g{i} (i32.const {})))\n", m.grow);
         }

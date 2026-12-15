@@ -56,9 +56,7 @@ impl Problem {
     }
 
     fn classify_http(status: u16, content_type: Option<&str>, body: &[u8]) -> Problem {
-        let is_problem_json = content_type
-            .map(media_type)
-            .is_some_and(|mt| mt == "application/problem+json");
+        let is_problem_json = content_type.map(media_type).is_some_and(|mt| mt == "application/problem+json");
 
         if is_problem_json {
             if let Ok(value) = serde_json::from_slice::<Value>(body) {
@@ -100,11 +98,7 @@ impl Problem {
 
     fn from_value(status: u16, raw: Value) -> Problem {
         let str_field = |key: &str| raw.get(key).and_then(Value::as_str).map(str::to_string);
-        let status = raw
-            .get("status")
-            .and_then(Value::as_u64)
-            .and_then(|n| u16::try_from(n).ok())
-            .unwrap_or(status);
+        let status = raw.get("status").and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok()).unwrap_or(status);
         Problem {
             r#type: str_field("type"),
             title: str_field("title"),
@@ -147,10 +141,8 @@ impl Problem {
             }
             None => "the host sent a redirect without a Location; it was not followed".into(),
         };
-        let mut p = Problem::from_value(
-            status,
-            json!({"status": status, "title": format!("HTTP {status}"), "detail": detail}),
-        );
+        let mut p =
+            Problem::from_value(status, json!({"status": status, "title": format!("HTTP {status}"), "detail": detail}));
         p.location = location.map(str::to_string);
         p.content_type = content_type.map(str::to_string);
         p
@@ -161,11 +153,7 @@ impl Problem {
     /// with a sensible fallback. Every caller that renders a problem as one line shares
     /// this, so the format lives in exactly one place.
     pub fn summary(&self) -> String {
-        let code_or_title = self
-            .restact_code
-            .as_deref()
-            .or(self.title.as_deref())
-            .unwrap_or("unknown");
+        let code_or_title = self.restact_code.as_deref().or(self.title.as_deref()).unwrap_or("unknown");
         let status = self.status.unwrap_or(0);
         let detail = self.detail.as_deref().unwrap_or("");
         format!("{code_or_title} (HTTP {status}): {detail}")
@@ -201,8 +189,7 @@ mod tests {
     #[test]
     fn parses_problem_json_with_charset_parameter() {
         let body = br#"{"status": 404, "title": "not found"}"#;
-        let problem =
-            Problem::from_http(404, Some("application/problem+json; charset=utf-8"), body);
+        let problem = Problem::from_http(404, Some("application/problem+json; charset=utf-8"), body);
         assert_eq!(problem.title.as_deref(), Some("not found"));
     }
 
@@ -227,10 +214,7 @@ mod tests {
     fn synthesized_detail_is_truncated() {
         let body = "x".repeat(SYNTHESIZED_DETAIL_LIMIT * 2);
         let problem = Problem::from_http(500, Some("text/plain"), body.as_bytes());
-        assert_eq!(
-            problem.detail.as_deref().unwrap().len(),
-            SYNTHESIZED_DETAIL_LIMIT
-        );
+        assert_eq!(problem.detail.as_deref().unwrap().len(), SYNTHESIZED_DETAIL_LIMIT);
     }
 
     #[test]

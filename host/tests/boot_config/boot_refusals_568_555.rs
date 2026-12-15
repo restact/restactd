@@ -41,8 +41,14 @@ fn free_dual_port() -> (u16, Option<TcpListener>) {
 /// The port the host announced on its boot line, once `settle` has seen it serving.
 fn boot_port(p: &Proc) -> u16 {
     let out = text(&p.stdout);
-    let line = out.lines().find(|l| l.starts_with("REST:ACT host on http://")).unwrap_or_else(|| panic!("no boot line:\n{out}"));
-    line.rsplit(':').next().and_then(|t| t.trim().parse().ok()).unwrap_or_else(|| panic!("no port in boot line: {line}"))
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("REST:ACT host on http://"))
+        .unwrap_or_else(|| panic!("no boot line:\n{out}"));
+    line.rsplit(':')
+        .next()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no port in boot line: {line}"))
 }
 
 type Log = Arc<Mutex<Vec<u8>>>;
@@ -81,7 +87,8 @@ fn spawn(env: &[(&str, &str)]) -> Proc {
     for (k, v) in env {
         c.env(k, v);
     }
-    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
+    let mut child =
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
     let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     Proc { child, stdout, stderr, stdout_reader, stderr_reader }
@@ -130,12 +137,13 @@ fn isolation_process_without_a_durable_store_is_refused_at_boot() {
     }
     let line = err
         .lines()
-        .find(|l| l.contains("RESTACT_ISOLATION") && l.contains("RESTACT_DATA_DIR") && l.contains("RESTACT_DATABASE_URL"))
-        .unwrap_or_else(|| panic!("no stderr line names RESTACT_ISOLATION, RESTACT_DATA_DIR and RESTACT_DATABASE_URL:\n{err}"));
-    assert!(
-        !line.to_lowercase().contains("using in-process"),
-        "the refusal must not describe a fallback: {line}"
-    );
+        .find(|l| {
+            l.contains("RESTACT_ISOLATION") && l.contains("RESTACT_DATA_DIR") && l.contains("RESTACT_DATABASE_URL")
+        })
+        .unwrap_or_else(|| {
+            panic!("no stderr line names RESTACT_ISOLATION, RESTACT_DATA_DIR and RESTACT_DATABASE_URL:\n{err}")
+        });
+    assert!(!line.to_lowercase().contains("using in-process"), "the refusal must not describe a fallback: {line}");
     assert!(!text(&p.stdout).contains("REST:ACT host on"), "nothing may be announced: {}", text(&p.stdout));
     assert!(!listening(format!("127.0.0.1:{port}").parse().unwrap()), "nothing may listen on the port");
 }
@@ -150,7 +158,9 @@ fn isolation_process_with_a_data_dir_still_boots() {
     ]);
     match settle(&mut p) {
         Result_::Serving => {}
-        Result_::Exited(c) => panic!("a process-isolation host with a data dir must boot; exit {c:?}\n{}", text(&p.stderr)),
+        Result_::Exited(c) => {
+            panic!("a process-isolation host with a data dir must boot; exit {c:?}\n{}", text(&p.stderr))
+        }
     }
     let port = boot_port(&p);
     assert!(listening(format!("127.0.0.1:{port}").parse().unwrap()));
@@ -171,13 +181,15 @@ fn unknown_isolation_value_is_refused_at_boot() {
         let outcome = settle(&mut p);
         let err = text(&p.stderr);
         match outcome {
-            Result_::Serving => panic!("RESTACT_ISOLATION={bogus} booted and served in-process instead of exiting 1\nstderr: {err}"),
+            Result_::Serving => {
+                panic!("RESTACT_ISOLATION={bogus} booted and served in-process instead of exiting 1\nstderr: {err}")
+            }
             Result_::Exited(code) => assert_eq!(code, Some(1), "exit code for {bogus}; stderr: {err}"),
         }
-        let line = err
-            .lines()
-            .find(|l| l.contains("RESTACT_ISOLATION") && l.contains("process"))
-            .unwrap_or_else(|| panic!("no stderr line names RESTACT_ISOLATION and the accepted value `process`:\n{err}"));
+        let line =
+            err.lines().find(|l| l.contains("RESTACT_ISOLATION") && l.contains("process")).unwrap_or_else(|| {
+                panic!("no stderr line names RESTACT_ISOLATION and the accepted value `process`:\n{err}")
+            });
         assert!(line.contains(bogus), "the line should echo the refused value: {line}");
         assert!(!text(&p.stdout).contains("REST:ACT host on"));
     }
@@ -189,11 +201,8 @@ fn empty_isolation_value_is_refused_at_boot() {
     let d = private_tempdir::private_tempdir();
     let port = free_port();
     let bind = format!("127.0.0.1:{port}");
-    let mut p = spawn(&[
-        ("RESTACT_ISOLATION", ""),
-        ("RESTACT_BIND", &bind),
-        ("RESTACT_DATA_DIR", d.path().to_str().unwrap()),
-    ]);
+    let mut p =
+        spawn(&[("RESTACT_ISOLATION", ""), ("RESTACT_BIND", &bind), ("RESTACT_DATA_DIR", d.path().to_str().unwrap())]);
     let outcome = settle(&mut p);
     let err = text(&p.stderr);
     match outcome {

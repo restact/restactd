@@ -60,7 +60,10 @@ pub(crate) fn parse_max_connections(raw: Option<&str>) -> Result<Option<usize>, 
 
 /// `unset`, `off` or `0` no share; otherwise a whole number, at most the global cap when that is on (a larger
 /// share could never bind and is a typo).
-pub(crate) fn parse_max_connections_per_source(raw: Option<&str>, global: Option<usize>) -> Result<Option<usize>, String> {
+pub(crate) fn parse_max_connections_per_source(
+    raw: Option<&str>,
+    global: Option<usize>,
+) -> Result<Option<usize>, String> {
     if raw.is_none() || raw.is_some_and(|r| r.trim() == "off") {
         return Ok(None);
     }
@@ -197,7 +200,9 @@ fn apply_nofile_limit(cap: usize, headroom: u64) -> (usize, Vec<String>, Vec<Str
             Ok(()) => {
                 let old = read.current.map_or_else(|| "unlimited".to_string(), |v| v.to_string());
                 let hard = read.maximum.map_or_else(|| "unlimited".to_string(), |v| v.to_string());
-                infos.push(format!("open-file limit raised from {old} to {new} (hard limit {hard}) for {cap} connections"));
+                infos.push(format!(
+                    "open-file limit raised from {old} to {new} (hard limit {hard}) for {cap} connections"
+                ));
             }
             Err(e) => {
                 plan = nofile_plan(read.current, read.current, cap, headroom);
@@ -214,7 +219,11 @@ fn apply_nofile_limit(cap: usize, _headroom: u64) -> (usize, Vec<String>, Vec<St
 }
 
 /// A warning when the cap binds before the in-flight and SSE limits can fill; `0` is a limit that is off.
-pub(crate) fn cap_below_limits_warning(effective_cap: usize, max_inflight: usize, sse_streams: usize) -> Option<String> {
+pub(crate) fn cap_below_limits_warning(
+    effective_cap: usize,
+    max_inflight: usize,
+    sse_streams: usize,
+) -> Option<String> {
     let wanted = max_inflight.saturating_add(sse_streams);
     (effective_cap < wanted).then(|| {
         format!(
@@ -272,7 +281,8 @@ pub(crate) fn limits_from_env(
             None
         }
         Some(cap) => {
-            let (head, head_warnings) = headroom(process_isolation, u64::try_from(wasm_permits).unwrap_or(u64::MAX), probe.is_some());
+            let (head, head_warnings) =
+                headroom(process_isolation, u64::try_from(wasm_permits).unwrap_or(u64::MAX), probe.is_some());
             warnings.extend(head_warnings);
             let (effective, nofile_infos, nofile_warnings) = apply_nofile_limit(cap, head);
             infos.extend(nofile_infos);
@@ -332,14 +342,25 @@ pub(crate) fn limits_from_env(
     for line in warnings {
         tracing::warn!(target: TARGET_BOOT, "{line}");
     }
-    Ok(ConnLimits { max_connections, max_per_source, header_read, send_stall, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer })
+    Ok(ConnLimits {
+        max_connections,
+        max_per_source,
+        header_read,
+        send_stall,
+        head_bytes: MAX_REQUEST_HEAD_BYTES,
+        send_buffer,
+    })
 }
 
 /// Sets `SO_SNDBUF` on an unconnected socket and reads it back, so a platform that cannot set it fails once at
 /// boot. Returns the kernel's value and a warning when it is below what the request should give: the request
 /// itself, or on Linux twice it (the kernel doubles it, silently capped by `net.core.wmem_max`).
 pub(crate) fn probe_send_buffer(want: usize) -> Result<(usize, Option<String>), String> {
-    let fatal = |e: io::Error| format!("{SEND_BUFFER_VAR}={want}: the kernel refused the send buffer on a test socket ({e}); refusing to start");
+    let fatal = |e: io::Error| {
+        format!(
+            "{SEND_BUFFER_VAR}={want}: the kernel refused the send buffer on a test socket ({e}); refusing to start"
+        )
+    };
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).map_err(fatal)?;
     sock.set_send_buffer_size(want).map_err(fatal)?;
     let got = sock.send_buffer_size().map_err(fatal)?;
@@ -363,7 +384,14 @@ pub(crate) fn apply_send_buffer(stream: &TcpStream, bytes: Option<usize>) -> io:
 /// The probe listener's fixed bounds: its own 8 connections, never counted in the main cap.
 pub(crate) fn probe_limits(send_buffer: Option<usize>) -> ConnLimits {
     let five = Some(Duration::from_secs(5));
-    ConnLimits { max_connections: Some(8), max_per_source: None, header_read: five, send_stall: five, head_bytes: 16 * 1024, send_buffer }
+    ConnLimits {
+        max_connections: Some(8),
+        max_per_source: None,
+        header_read: five,
+        send_stall: five,
+        head_bytes: 16 * 1024,
+        send_buffer,
+    }
 }
 
 /// The probe listener's address from the environment, or `None` when it is off.
@@ -552,7 +580,10 @@ impl<T: ResetOnClose> SendStallGuard<T> {
                 if sleep.as_mut().poll(cx).is_ready() {
                     self.stall = None;
                     self.io.reset_on_close();
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "send stalled: the client stopped reading")));
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "send stalled: the client stopped reading",
+                    )));
                 }
                 Poll::Pending
             }
@@ -577,7 +608,11 @@ impl<T: AsyncWrite + Unpin + ResetOnClose> AsyncWrite for SendStallGuard<T> {
         this.track(cx, r)
     }
 
-    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let r = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
         this.track(cx, r)

@@ -24,9 +24,9 @@ use std::time::Duration;
 mod checkdocs;
 mod client;
 mod write_scope;
-use checkdocs::{check_label, colour, missing_core_tokens, parse_args, skips_for_token, Format, Profile};
 #[cfg(test)]
 use checkdocs::{check_doc, CheckDoc, Doc, CHECK_DOCS, CORE_TOKENS};
+use checkdocs::{check_label, colour, missing_core_tokens, parse_args, skips_for_token, Format, Profile};
 use client::{Client, Resp, UNAVAILABLE};
 
 #[derive(Clone, Copy)]
@@ -100,7 +100,14 @@ impl Runner {
     fn anchoring(id: &str) -> bool {
         // Mirrors the coupled-binding leg's RESTACT_CONFORMANCE_ONLY list in scripts/conformance-test.sh; a shell list
         // cannot share this constant, so a change to one is made to both.
-        const BINDING_CHECKS: &[&str] = &["OPT/OBJBIND", "AUTHZ/FRESHKEY", "AUTHZ/WRITE-AUTHORITY", "AUTHZ/CASCADE", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ROOT-SCOPE"];
+        const BINDING_CHECKS: &[&str] = &[
+            "OPT/OBJBIND",
+            "AUTHZ/FRESHKEY",
+            "AUTHZ/WRITE-AUTHORITY",
+            "AUTHZ/CASCADE",
+            "AUTHZ/ANCESTOR-CLAIM",
+            "AUTHZ/ROOT-SCOPE",
+        ];
         client::coupled() && !BINDING_CHECKS.iter().any(|p| id.starts_with(p))
     }
 
@@ -155,7 +162,9 @@ impl Runner {
                 // harness REQUIRES is not advertised" from a SKIP into a FAIL, so a
                 // case written ahead of its implementation cannot pass by skipping.
                 if require_features().iter().any(|t| t == tok) {
-                    Outcome::Fail(format!("feature '{tok}' is required by RESTACT_CONFORMANCE_REQUIRE_FEATURES but not advertised"))
+                    Outcome::Fail(format!(
+                        "feature '{tok}' is required by RESTACT_CONFORMANCE_REQUIRE_FEATURES but not advertised"
+                    ))
                 } else {
                     Outcome::Skip(format!("feature '{tok}' not advertised"))
                 }
@@ -184,7 +193,9 @@ impl Runner {
             return;
         }
         let outcome = if require_features().iter().any(|t| t == tok) {
-            Outcome::Fail(format!("feature '{tok}' is required by RESTACT_CONFORMANCE_REQUIRE_FEATURES but not advertised"))
+            Outcome::Fail(format!(
+                "feature '{tok}' is required by RESTACT_CONFORMANCE_REQUIRE_FEATURES but not advertised"
+            ))
         } else {
             Outcome::Skip(format!("feature '{tok}' not advertised"))
         };
@@ -288,7 +299,11 @@ fn openapi_path_key(route: &str) -> String {
         .map(|seg| {
             if seg == "{id}" {
                 count += 1;
-                if count == 1 { "{id}".to_string() } else { format!("{{id{count}}}") }
+                if count == 1 {
+                    "{id}".to_string()
+                } else {
+                    format!("{{id{count}}}")
+                }
             } else {
                 seg.to_string()
             }
@@ -306,7 +321,11 @@ fn identity_consistency(f: &HashSet<String>) -> Result<(), String> {
     if !f.contains("identity-subject-kind") {
         return Err("caller-identity is advertised without identity-subject-kind".into());
     }
-    if f.contains("prop-matchers") && f.contains("object-data-access") && !f.contains("identity-real") && !f.contains("object-set-subject") {
+    if f.contains("prop-matchers")
+        && f.contains("object-data-access")
+        && !f.contains("identity-real")
+        && !f.contains("object-set-subject")
+    {
         return Err("a pairwise server with prop-matchers and object-data-access needs object-set-subject".into());
     }
     Ok(())
@@ -346,7 +365,8 @@ fn reading_of(real: bool, got: &str, name: &str) -> Result<(), String> {
     if real {
         return if got == name { Ok(()) } else { Err(format!("identity-real host: want {name:?}, got {got:?}")) };
     }
-    let shaped = (22..=64).contains(&got.len()) && got.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let shaped =
+        (22..=64).contains(&got.len()) && got.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     if !shaped || got == name {
         return Err(format!("want a pairwise identifier for {name:?}, got {got:?}"));
     }
@@ -356,7 +376,8 @@ fn reading_of(real: bool, got: &str, name: &str) -> Result<(), String> {
 /// The `{subj, inv}` an `IDENT/INVOKER` probe replies, as (subject, invoker); each is checked as a reading of
 /// the name given (the invoker only when one is named).
 fn invoker_probe_reading(real: bool, body: &str, subj: &str, inv: Option<&str>) -> Result<(String, String), String> {
-    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("probe JSON: {e}: {}", truncate(body)))?;
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("probe JSON: {e}: {}", truncate(body)))?;
     let (s, i) = (v["subj"].as_str().unwrap_or("").to_string(), v["inv"].as_str().unwrap_or("").to_string());
     reading_of(real, &s, subj)?;
     if let Some(n) = inv {
@@ -373,7 +394,9 @@ fn json_strings(v: &serde_json::Value) -> Vec<&str> {
     match v {
         serde_json::Value::String(s) => vec![s.as_str()],
         serde_json::Value::Array(a) => a.iter().flat_map(json_strings).collect(),
-        serde_json::Value::Object(o) => o.iter().flat_map(|(k, v)| std::iter::once(k.as_str()).chain(json_strings(v))).collect(),
+        serde_json::Value::Object(o) => {
+            o.iter().flat_map(|(k, v)| std::iter::once(k.as_str()).chain(json_strings(v))).collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -421,7 +444,9 @@ fn qin(path: &str, input: &str) -> String {
 /// tier can still be judged on the rest of the suite.
 fn fixture(var: &str) -> Result<Vec<u8>, String> {
     match fix_path(var) {
-        Some(p) => std::fs::read(&p).map_err(|e| format!("{UNAVAILABLE}fixture {var}={} is unreadable ({e})", p.display())),
+        Some(p) => {
+            std::fs::read(&p).map_err(|e| format!("{UNAVAILABLE}fixture {var}={} is unreadable ({e})", p.display()))
+        }
         None => Err(format!("{UNAVAILABLE}fixture path env {var} is not set")),
     }
 }
@@ -486,7 +511,8 @@ fn props_exposed(c: &Client, route_q: &str) -> Result<(), String> {
 // ---- event integrity (draft §Publishing events, §Delivering events to clients) --------------
 
 /// A JS action that publishes whatever its JSON input names: `{"t": topic, "n": name, "d": data}`.
-const EVT_PUBLISHER_SRC: &[u8] = br#"function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }"#;
+const EVT_PUBLISHER_SRC: &[u8] =
+    br#"function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }"#;
 
 /// A verb to publish through, and a topic of its own. The topic is new on every run, so frames a
 /// server retained from an earlier run against the same host cannot satisfy this run's checks.
@@ -556,7 +582,15 @@ fn evt_stream(
     let hdrs: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     std::thread::spawn(move || {
         let h: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let r = reader.sse_frames(&path, &h, Duration::from_secs(60), move || { let _ = open_tx.send(()); }, stop);
+        let r = reader.sse_frames(
+            &path,
+            &h,
+            Duration::from_secs(60),
+            move || {
+                let _ = open_tx.send(());
+            },
+            stop,
+        );
         let _ = res_tx.send(r);
     });
     if open_rx.recv_timeout(Duration::from_secs(30)).is_err() {
@@ -572,8 +606,10 @@ fn evt_stream(
 
 /// The `$publisher` member of a frame's data, which must be a JSON object holding one.
 fn evt_publisher(f: &client::SseFrame) -> Result<serde_json::Value, String> {
-    let v: serde_json::Value = serde_json::from_str(&f.data).map_err(|e| format!("frame '{}' data is not JSON ({e}): {}", f.event, truncate(&f.data)))?;
-    let obj = v.as_object().ok_or_else(|| format!("frame '{}' data is not a JSON object: {}", f.event, truncate(&f.data)))?;
+    let v: serde_json::Value = serde_json::from_str(&f.data)
+        .map_err(|e| format!("frame '{}' data is not JSON ({e}): {}", f.event, truncate(&f.data)))?;
+    let obj =
+        v.as_object().ok_or_else(|| format!("frame '{}' data is not a JSON object: {}", f.event, truncate(&f.data)))?;
     obj.get("$publisher")
         .filter(|p| p.is_object())
         .cloned()
@@ -631,15 +667,25 @@ fn evt_gap_probe_run(c: &Client) -> Result<Option<client::SseFrame>, String> {
         br#"function invoke(i){ var a = JSON.parse(i); for (var k = 0; k < a.n; k++) { publish(a.t, "burst", "{}"); } return "ok"; }"#,
     )?;
     let e = evt_setup(c, "confevtg")?;
-    let first = evt_stream(c, &e.topic, &[], |fs| evt_has(fs, "first"), || status(&evt_publish(c, &e, "first", "{}")?, 200))?;
+    let first =
+        evt_stream(c, &e.topic, &[], |fs| evt_has(fs, "first"), || status(&evt_publish(c, &e, "first", "{}")?, 200))?;
     let id = first
         .iter()
         .find(|f| f.event == "first")
         .and_then(|f| f.id.clone())
         .ok_or("the 'first' frame carries no id, so a resume cursor cannot be formed")?;
     let burst = serde_json::json!({ "t": e.topic, "n": 600 }).to_string();
-    status(&c.send("POST", "/v1/confevtg:burst", &[("content-type", "application/json")], Some(burst.as_bytes()))?, 200)?;
-    let frames = c.sse_frames(&format!("/v1/{}", e.topic), &[("last-event-id", id.as_str())], Duration::from_secs(10), || {}, |fs| evt_has(fs, "gap"))?;
+    status(
+        &c.send("POST", "/v1/confevtg:burst", &[("content-type", "application/json")], Some(burst.as_bytes()))?,
+        200,
+    )?;
+    let frames = c.sse_frames(
+        &format!("/v1/{}", e.topic),
+        &[("last-event-id", id.as_str())],
+        Duration::from_secs(10),
+        || {},
+        |fs| evt_has(fs, "gap"),
+    )?;
     Ok(frames.into_iter().find(|f| f.event == "gap"))
 }
 
@@ -653,13 +699,15 @@ fn find_publisher(v: &serde_json::Value) -> Option<serde_json::Value> {
             m.values().find_map(find_publisher)
         }
         serde_json::Value::Array(a) => a.iter().find_map(find_publisher),
-        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).ok().filter(|j| j.is_object() || j.is_array()).and_then(|j| find_publisher(&j)),
+        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
+            .ok()
+            .filter(|j| j.is_object() || j.is_array())
+            .and_then(|j| find_publisher(&j)),
         _ => None,
     }
 }
 
 fn event_integrity_checks(r: &mut Runner, has_js: bool) {
-
     // Draft §Publishing events, "Names the server keeps": a verb's publish of onCreate, onChange,
     // onDelete or gap is refused 403 forbidden, so on every topic such an event came from the
     // server. Case-sensitive: OnChange and onEnter are ordinary names. The stream proves the
@@ -678,7 +726,8 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
                 || {
                     for name in EVT_RESERVED {
                         let resp = evt_publish(c, &e, name, &data)?;
-                        evt_refused(&resp, 403, "forbidden").map_err(|x| format!("publishing reserved name '{name}': {x}"))?;
+                        evt_refused(&resp, 403, "forbidden")
+                            .map_err(|x| format!("publishing reserved name '{name}': {x}"))?;
                     }
                     for name in ["OnChange", "onEnter"] {
                         let resp = evt_publish(c, &e, name, &data)?;
@@ -688,9 +737,12 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
                 },
             )?;
             if !(evt_has_marked(&frames, "OnChange", &mark) && evt_has_marked(&frames, "onEnter", &mark)) {
-                return Err("the accepted control events never arrived on the stream, so the stream proves nothing".into());
+                return Err(
+                    "the accepted control events never arrived on the stream, so the stream proves nothing".into()
+                );
             }
-            if let Some(f) = frames.iter().find(|f| EVT_RESERVED.contains(&f.event.as_str()) && f.data.contains(&mark)) {
+            if let Some(f) = frames.iter().find(|f| EVT_RESERVED.contains(&f.event.as_str()) && f.data.contains(&mark))
+            {
                 return Err(format!("a verb's forged '{}' event reached the stream: {}", f.event, truncate(&f.data)));
             }
             Ok(())
@@ -715,16 +767,24 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
                 || {
                     for name in bad {
                         let resp = evt_publish(c, &e, name, &data)?;
-                        evt_refused(&resp, 422, "invalid-input").map_err(|x| format!("publishing name {name:?}: {x}"))?;
+                        evt_refused(&resp, 422, "invalid-input")
+                            .map_err(|x| format!("publishing name {name:?}: {x}"))?;
                     }
                     status(&evt_publish(c, &e, "ping", &data)?, 200)
                 },
             )?;
             if !evt_has_marked(&frames, "ping", &mark) {
-                return Err("the accepted control event 'ping' never arrived on the stream, so the stream proves nothing".into());
+                return Err(
+                    "the accepted control event 'ping' never arrived on the stream, so the stream proves nothing"
+                        .into(),
+                );
             }
             if let Some(f) = frames.iter().find(|f| f.event != "ping" && f.data.contains(&mark)) {
-                return Err(format!("an event with an invalid name was delivered as {:?}: {}", f.event, truncate(&f.data)));
+                return Err(format!(
+                    "an event with an invalid name was delivered as {:?}: {}",
+                    f.event,
+                    truncate(&f.data)
+                ));
             }
             Ok(())
         });
@@ -764,7 +824,8 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
                 || {
                     for data in &refused {
                         let resp = evt_publish(c, &e, "ping", data)?;
-                        evt_refused(&resp, 422, "invalid-input").map_err(|x| format!("publishing data {data:?}: {x}"))?;
+                        evt_refused(&resp, 422, "invalid-input")
+                            .map_err(|x| format!("publishing data {data:?}: {x}"))?;
                     }
                     for (name, data) in accepted {
                         let resp = evt_publish(c, &e, name, data)?;
@@ -775,19 +836,28 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
             )?;
             for (name, _) in accepted {
                 if !evt_has(&frames, name) {
-                    return Err(format!("the accepted event '{name}' never arrived on the stream, so the stream proves nothing"));
+                    return Err(format!(
+                        "the accepted event '{name}' never arrived on the stream, so the stream proves nothing"
+                    ));
                 }
             }
             // Every refused publish was named `ping`, and no accepted one was.
             if let Some(f) = frames.iter().find(|f| f.event == "ping" || f.data.contains(&mark)) {
-                return Err(format!("an event with a refused payload was delivered as '{}': {}", f.event, truncate(&f.data)));
+                return Err(format!(
+                    "an event with a refused payload was delivered as '{}': {}",
+                    f.event,
+                    truncate(&f.data)
+                ));
             }
             let frame = |n: &str| frames.iter().find(|f| f.event == n).ok_or_else(|| format!("no '{n}' frame"));
             let deep = frame("okdeep")?;
             evt_publisher(deep)?;
             contains(&deep.data, r#""a":{"$publisher":"inner"}"#)?;
             if deep.data.matches("\"$publisher\"").count() != 2 {
-                return Err(format!("expected the server's stamp plus the publisher's nested member, got: {}", truncate(&deep.data)));
+                return Err(format!(
+                    "expected the server's stamp plus the publisher's nested member, got: {}",
+                    truncate(&deep.data)
+                ));
             }
             let bytes = frame("okbytes")?;
             evt_publisher(bytes)?;
@@ -803,7 +873,9 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
     // on the stream is an object with a server-set `$publisher`; an auto-published lifecycle event
     // carries kind host. Needs no scripting tier: a data-plane write publishes the event. A server
     // auto-publishes only when it supports targeted invalidation, so that token gates it too.
-    if gate(r, "OPT/EVENT-PUBLISHER-SSE", "event-subscriptions") && gate(r, "OPT/EVENT-PUBLISHER-SSE", "targeted-invalidation") {
+    if gate(r, "OPT/EVENT-PUBLISHER-SSE", "event-subscriptions")
+        && gate(r, "OPT/EVENT-PUBLISHER-SSE", "targeted-invalidation")
+    {
         r.run("OPT/EVENT-PUBLISHER-SSE", Level::Optional("event-subscriptions"), |c| {
             let topic = evt_topic(c, "confevth")?;
             let frames = evt_stream(
@@ -811,7 +883,17 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
                 &topic,
                 &[],
                 |fs| evt_has(fs, "onChange"),
-                || status(&c.send("PUT", &format!("/v1/{topic}"), &[("content-type", "application/json")], Some(br#"{"k":"w"}"#))?, 204),
+                || {
+                    status(
+                        &c.send(
+                            "PUT",
+                            &format!("/v1/{topic}"),
+                            &[("content-type", "application/json")],
+                            Some(br#"{"k":"w"}"#),
+                        )?,
+                        204,
+                    )
+                },
             )?;
             if !evt_has(&frames, "onChange") {
                 return Err("no 'onChange' frame arrived for a data-plane write".into());
@@ -848,9 +930,12 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
                 |fs| evt_has(fs, "onCreate") && evt_has(fs, "onChange"),
                 || put(&[0xde, 0xad, 0x00, 0xbe, 0xef, 0xff]),
             )?;
-            let names: Vec<&str> = frames.iter().map(|f| f.event.as_str()).filter(|n| matches!(*n, "onCreate" | "onChange")).collect();
+            let names: Vec<&str> =
+                frames.iter().map(|f| f.event.as_str()).filter(|n| matches!(*n, "onCreate" | "onChange")).collect();
             if names != ["onCreate", "onChange"] {
-                return Err(format!("two binary PUTs must publish onCreate then onChange, the stream carried {names:?}"));
+                return Err(format!(
+                    "two binary PUTs must publish onCreate then onChange, the stream carried {names:?}"
+                ));
             }
             for f in &frames {
                 let p = evt_publisher(f)?;
@@ -858,7 +943,10 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
                     return Err(format!("'{}' is the server's event and must carry kind host, got {p}", f.event));
                 }
                 if f.data.contains("$blob") {
-                    return Err(format!("the event of a binary write must not describe the value: {}", truncate(&f.data)));
+                    return Err(format!(
+                        "the event of a binary write must not describe the value: {}",
+                        truncate(&f.data)
+                    ));
                 }
             }
             Ok(())
@@ -873,14 +961,26 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
             let mark = format!("verbpub-{}", run_uid());
             let data = format!(r#"{{"m":"{mark}"}}"#);
             let m = mark.clone();
-            let frames = evt_stream(c, &e.topic, &[], move |fs| evt_has_marked(fs, "ping", &m), || status(&evt_publish(c, &e, "ping", &data)?, 200))?;
+            let frames = evt_stream(
+                c,
+                &e.topic,
+                &[],
+                move |fs| evt_has_marked(fs, "ping", &m),
+                || status(&evt_publish(c, &e, "ping", &data)?, 200),
+            )?;
             for f in &frames {
                 evt_publisher(f)?;
             }
-            let f = frames.iter().find(|f| f.event == "ping" && f.data.contains(&mark)).ok_or("no 'ping' frame arrived on the stream")?;
+            let f = frames
+                .iter()
+                .find(|f| f.event == "ping" && f.data.contains(&mark))
+                .ok_or("no 'ping' frame arrived on the stream")?;
             let p = evt_publisher(f)?;
             if pub_kind(&p) != "verb" || p.get("verb").and_then(|v| v.as_str()) != Some(e.pattern.as_str()) {
-                return Err(format!("a verb's event must carry kind verb and the pattern {:?} (not the concrete route), got {p}", e.pattern));
+                return Err(format!(
+                    "a verb's event must carry kind verb and the pattern {:?} (not the concrete route), got {p}",
+                    e.pattern
+                ));
             }
             Ok(())
         });
@@ -897,22 +997,47 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
             let json = [("content-type", "application/json")];
             let put = |body: &[u8]| status(&c.send("PUT", &format!("/v1/{topic}"), &json, Some(body))?, 204);
             // Two onChange events before the change; the first frame's id is the resume cursor.
-            let before = evt_stream(c, &topic, &[], |fs| fs.iter().filter(|f| f.event == "onChange").count() >= 2, || {
-                put(br#"{"k":"a"}"#)?;
-                put(br#"{"k":"b"}"#)
-            })?;
-            let first = before.first().and_then(|f| f.id.clone()).ok_or("the first frame carries no id, so a resume cursor cannot be formed")?;
-            let old_ids: Vec<String> = before.iter().filter(|f| f.event == "onChange").filter_map(|f| f.id.clone()).collect();
+            let before = evt_stream(
+                c,
+                &topic,
+                &[],
+                |fs| fs.iter().filter(|f| f.event == "onChange").count() >= 2,
+                || {
+                    put(br#"{"k":"a"}"#)?;
+                    put(br#"{"k":"b"}"#)
+                },
+            )?;
+            let first = before
+                .first()
+                .and_then(|f| f.id.clone())
+                .ok_or("the first frame carries no id, so a resume cursor cannot be formed")?;
+            let old_ids: Vec<String> =
+                before.iter().filter(|f| f.event == "onChange").filter_map(|f| f.id.clone()).collect();
             if old_ids.len() < 2 {
                 return Err(format!("{UNAVAILABLE}the server delivered fewer than two onChange events"));
             }
             put(br#"{"$policy":{"read":["public"],"write":["public"],"delete":["public"]}}"#)?;
             put(br#"{"k":"c"}"#)?;
-            let frames = c.sse_frames(&format!("/v1/{topic}"), &[("last-event-id", first.as_str())], Duration::from_secs(10), || {}, |fs| fs.iter().any(|f| f.event == "onChange" && f.data.contains("\"c\"")) || fs.iter().filter(|f| f.event == "onChange").count() >= 3)?;
+            let frames = c.sse_frames(
+                &format!("/v1/{topic}"),
+                &[("last-event-id", first.as_str())],
+                Duration::from_secs(10),
+                || {},
+                |fs| {
+                    fs.iter().any(|f| f.event == "onChange" && f.data.contains("\"c\""))
+                        || fs.iter().filter(|f| f.event == "onChange").count() >= 3
+                },
+            )?;
             if let Some(f) = frames.iter().find(|f| f.id.as_ref().is_some_and(|i| old_ids.contains(i))) {
-                return Err(format!("an event published before the policy change was replayed ('{}', id {:?})", f.event, f.id));
+                return Err(format!(
+                    "an event published before the policy change was replayed ('{}', id {:?})",
+                    f.event, f.id
+                ));
             }
-            let gap = frames.iter().find(|f| f.event == "gap").ok_or("a resume that lost events to the policy change got no gap frame")?;
+            let gap = frames
+                .iter()
+                .find(|f| f.event == "gap")
+                .ok_or("a resume that lost events to the policy change got no gap frame")?;
             let v: serde_json::Value = serde_json::from_str(&gap.data).map_err(|e| e.to_string())?;
             if v.get("missed").is_some() {
                 return Err(format!("the gap must carry no 'missed' (withheld events are not counted): {}", gap.data));
@@ -939,7 +1064,10 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
                 Some(EVT_PUBLISHER_SRC),
             )?;
             if !matches!(dep.status, 200 | 201) {
-                return Ok(Some(format!("the server does not accept a quote or backslash in an object path (deploy answered {})", dep.status)));
+                return Ok(Some(format!(
+                    "the server does not accept a quote or backslash in an object path (deploy answered {})",
+                    dep.status
+                )));
             }
             let mark = format!("escape-{}", run_uid());
             let data = format!(r#"{{"m":"{mark}"}}"#);
@@ -954,7 +1082,10 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
             // Remove the verb whatever the outcome.
             let _ = c.send("DELETE", &format!("/v1/{route_q}/code"), &[], None);
             let frames = out?;
-            let f = frames.iter().find(|f| f.event == "ping" && f.data.contains(&mark)).ok_or("no 'ping' frame arrived on the stream")?;
+            let f = frames
+                .iter()
+                .find(|f| f.event == "ping" && f.data.contains(&mark))
+                .ok_or("no 'ping' frame arrived on the stream")?;
             let p = evt_publisher(f)?;
             if pub_kind(&p) != "verb" || p.get("verb").and_then(|k| k.as_str()) != Some(pat) {
                 return Err(format!("expected kind verb with the pattern {pat:?} as one string, got {p}"));
@@ -1001,34 +1132,46 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
         let e = evt_setup(c, "confsubp")?;
         let hj = [("content-type", "application/json")];
         evt_deploy(c, "confsubp:rec", br#"function invoke(i){ obj.set("input", i); return "ok"; }"#)?;
-        let reg = c.send("POST", "/v1/subscriptions", &hj, Some(format!(r#"{{"topic":"{}","target":"confsubp:rec"}}"#, e.topic).as_bytes()))?;
+        let reg = c.send(
+            "POST",
+            "/v1/subscriptions",
+            &hj,
+            Some(format!(r#"{{"topic":"{}","target":"confsubp:rec"}}"#, e.topic).as_bytes()),
+        )?;
         status(&reg, 201)?;
-        let sub_id = serde_json::from_str::<serde_json::Value>(&reg.body).ok().and_then(|v| v["id"].as_str().map(String::from));
+        let sub_id =
+            serde_json::from_str::<serde_json::Value>(&reg.body).ok().and_then(|v| v["id"].as_str().map(String::from));
         let out = (|| -> Result<(), String> {
             // The target's recorded input, once it holds `needle`. `again` republishes about
             // once a second, since a server may space deliveries.
-            let wait_for = |needle: &str, again: Option<&dyn Fn() -> Result<(), String>>| -> Result<serde_json::Value, String> {
-                for n in 0..300 {
-                    if let Some(f) = again {
-                        if n % 10 == 0 {
-                            f()?;
+            let wait_for =
+                |needle: &str, again: Option<&dyn Fn() -> Result<(), String>>| -> Result<serde_json::Value, String> {
+                    for n in 0..300 {
+                        if let Some(f) = again {
+                            if n % 10 == 0 {
+                                f()?;
+                            }
                         }
-                    }
-                    let g = c.send("GET", "/v1/confsubp", &[], None)?;
-                    if let Some(input) = serde_json::from_str::<serde_json::Value>(&g.body).ok().and_then(|o| o.get("input").and_then(|s| s.as_str().map(String::from))) {
-                        if input.contains(needle) {
-                            return Ok(serde_json::from_str(&input).unwrap_or(serde_json::Value::String(input)));
+                        let g = c.send("GET", "/v1/confsubp", &[], None)?;
+                        if let Some(input) = serde_json::from_str::<serde_json::Value>(&g.body)
+                            .ok()
+                            .and_then(|o| o.get("input").and_then(|s| s.as_str().map(String::from)))
+                        {
+                            if input.contains(needle) {
+                                return Ok(serde_json::from_str(&input).unwrap_or(serde_json::Value::String(input)));
+                            }
                         }
+                        std::thread::sleep(Duration::from_millis(100));
                     }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                Err(format!("the subscription target never received a delivery carrying '{needle}' within 30s"))
-            };
+                    Err(format!("the subscription target never received a delivery carrying '{needle}' within 30s"))
+                };
             if lifecycle {
                 // A lifecycle event from a data-plane write is the server's.
                 stored(&c.send("PUT", &format!("/v1/{}", e.topic), &hj, Some(br#"{"k":"w"}"#))?)?;
                 let input = wait_for(&e.topic, None)?;
-                let p = find_publisher(&input).ok_or_else(|| format!("the delivery carries no $publisher object: {}", truncate(&input.to_string())))?;
+                let p = find_publisher(&input).ok_or_else(|| {
+                    format!("the delivery carries no $publisher object: {}", truncate(&input.to_string()))
+                })?;
                 if pub_kind(&p) != "host" {
                     return Err(format!("a delivered lifecycle event must carry kind host, got {p}"));
                 }
@@ -1038,9 +1181,14 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
             let data = format!(r#"{{"m":"{mark}"}}"#);
             let again = || status(&evt_publish(c, &e, "ping", &data)?, 200);
             let input = wait_for(&mark, Some(&again))?;
-            let p = find_publisher(&input).ok_or_else(|| format!("the delivery carries no $publisher object: {}", truncate(&input.to_string())))?;
+            let p = find_publisher(&input).ok_or_else(|| {
+                format!("the delivery carries no $publisher object: {}", truncate(&input.to_string()))
+            })?;
             if pub_kind(&p) != "verb" || p.get("verb").and_then(|v| v.as_str()) != Some(e.pattern.as_str()) {
-                return Err(format!("a delivered verb event must carry kind verb and the pattern {:?}, got {p}", e.pattern));
+                return Err(format!(
+                    "a delivered verb event must carry kind verb and the pattern {:?}, got {p}",
+                    e.pattern
+                ));
             }
             Ok(())
         })();
@@ -1049,7 +1197,9 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
         }
         out
     }
-    if gate(r, "REG/SUBSCRIPTION-PUBLISHER", "event-subscriptions") && js_gate(r, has_js, "REG/SUBSCRIPTION-PUBLISHER", "verb-subscriptions") {
+    if gate(r, "REG/SUBSCRIPTION-PUBLISHER", "event-subscriptions")
+        && js_gate(r, has_js, "REG/SUBSCRIPTION-PUBLISHER", "verb-subscriptions")
+    {
         r.run("REG/SUBSCRIPTION-PUBLISHER", Level::Optional("verb-subscriptions"), |c| sub_run(c, false));
     }
     if gate(r, "REG/SUBSCRIPTION-PUBLISHER-HOST", "event-subscriptions")
@@ -1079,8 +1229,11 @@ fn setup(c: &Client) -> Option<String> {
     let (demo, wc) = match (fixture("RESTACT_FIX_DEMO"), fixture("RESTACT_FIX_WC")) {
         (Ok(d), Ok(w)) => (d, w),
         (d, w) => {
-            let why: Vec<String> =
-                [d.err(), w.err()].into_iter().flatten().map(|e| e.trim_start_matches(UNAVAILABLE).to_string()).collect();
+            let why: Vec<String> = [d.err(), w.err()]
+                .into_iter()
+                .flatten()
+                .map(|e| e.trim_start_matches(UNAVAILABLE).to_string())
+                .collect();
             let why = why.join("; ");
             eprintln!("note: skipping fixture setup, {why}");
             return Some(why);
@@ -1090,7 +1243,9 @@ fn setup(c: &Client) -> Option<String> {
         // Keeps `client::SETUP_ROUTES` (what a skipped setup blocks) in step with this list.
         let route = q.split('&').next().unwrap_or(q);
         debug_assert!(client::is_setup_route(&format!("/v1/{route}")), "{route} missing from SETUP_ROUTES");
-        let send = |q: &str| c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
+        let send = |q: &str| {
+            c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes))
+        };
         let mut q = q.to_string();
         let mut r = send(&q);
         // A compute limit is optional, so a server that enforces none refuses the declaration with 501;
@@ -1102,7 +1257,10 @@ fn setup(c: &Client) -> Option<String> {
         match r {
             Ok(resp) if resp.status == 201 => {}
             Ok(resp) => {
-                eprintln!("fatal: fixture deploy '{q}' returned {} (need 201); is this our reference host?", resp.status);
+                eprintln!(
+                    "fatal: fixture deploy '{q}' returned {} (need 201); is this our reference host?",
+                    resp.status
+                );
                 std::process::exit(2);
             }
             Err(e) => {
@@ -1119,31 +1277,36 @@ fn setup(c: &Client) -> Option<String> {
     deploy("conf:wc&kind=function", &wc);
     deploy("conf:tmp&kind=function", &wc); // throwaway, for the DELETE round-trip
     deploy("conf:htmlfn&kind=function&produces=text/html", &wc); // declared output media type
-    // Resolution fixtures: a verb on a parent object, a {id} pattern, and an
-    // unbound verb at the service root.
+                                                                 // Resolution fixtures: a verb on a parent object, a {id} pattern, and an
+                                                                 // unbound verb at the service root.
     deploy("conf:greet", &demo); // resolved from a child path
     deploy("conf/%7Bid%7D:item&kind=function", &wc); // {id} wildcard (word-count)
-    // A LITERAL entity definition of the same verb on one concrete id: it must
-    // override the {id} wildcard for that id, deterministically and on every call
-    // (ADR-0029). Deployed AFTER the wildcard, so a first-match-wins resolver would
-    // pick the wildcard — the override only holds with the most-specific rule. Demo
-    // `echo` gives an output (the echoed token) word-count never produces.
+                                                     // A LITERAL entity definition of the same verb on one concrete id: it must
+                                                     // override the {id} wildcard for that id, deterministically and on every call
+                                                     // (ADR-0029). Deployed AFTER the wildcard, so a first-match-wins resolver would
+                                                     // pick the wildcard — the override only holds with the most-specific rule. Demo
+                                                     // `echo` gives an output (the echoed token) word-count never produces.
     deploy("conf/7:item&kind=function", &demo); // literal override of conf/{id}:item
-    // CORE/RES-05 fixtures: crossed same-level pairs, each pair deployed in the opposite order.
-    // Both patterns match `conf/1/p`; demo `echo` marks the leftmost-literal one.
+                                                // CORE/RES-05 fixtures: crossed same-level pairs, each pair deployed in the opposite order.
+                                                // Both patterns match `conf/1/p`; demo `echo` marks the leftmost-literal one.
     deploy("conf/1/%7Bid%7D:crossa&kind=function", &demo); // leftmost literal, deployed first
     deploy("conf/%7Bid%7D/p:crossa&kind=function", &wc);
     deploy("conf/%7Bid%7D/p:crossb&kind=function", &wc); // crossed one deployed first
     deploy("conf/1/%7Bid%7D:crossb&kind=function", &demo);
     deploy("dp-default:carry&kind=function", &wc); // carrier for a default property (ADR-0040 / main ADR-0031)
-    // Unbound at root. A server may reserve service-root deploys to its operator
-    // (403 for this credential); CORE/RES-03 then skips instead of failing.
+                                                   // Unbound at root. A server may reserve service-root deploys to its operator
+                                                   // (403 for this credential); CORE/RES-03 then skips instead of failing.
     let mut r = c.send("POST", "/v1/modules?verb=:rootping", &[("content-type", "application/wasm")], Some(&demo));
     if matches!(&r, Ok(resp) if resp.status == 403) {
         // The reference harness supplies the operator's token; use it for this one deploy.
         if let Some(op) = std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|t| !t.is_empty()) {
             let auth = format!("Bearer {op}");
-            r = c.send("POST", "/v1/modules?verb=:rootping", &[("content-type", "application/wasm"), ("authorization", auth.as_str())], Some(&demo));
+            r = c.send(
+                "POST",
+                "/v1/modules?verb=:rootping",
+                &[("content-type", "application/wasm"), ("authorization", auth.as_str())],
+                Some(&demo),
+            );
             // The operator owns it now, and a new verb may be private to its owner: open
             // execution so this suite's own credential can resolve it.
             if matches!(&r, Ok(resp) if resp.status == 201) {
@@ -1164,7 +1327,10 @@ fn setup(c: &Client) -> Option<String> {
         Ok(resp) if resp.status == 201 => {}
         Ok(resp) if resp.status == 403 => ROOT_DEPLOY_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed),
         Ok(resp) => {
-            eprintln!("fatal: fixture deploy ':rootping' returned {} (need 201 or 403); is this our reference host?", resp.status);
+            eprintln!(
+                "fatal: fixture deploy ':rootping' returned {} (need 201 or 403); is this our reference host?",
+                resp.status
+            );
             std::process::exit(2);
         }
         Err(e) => {
@@ -1176,13 +1342,9 @@ fn setup(c: &Client) -> Option<String> {
     // before the compute budget (429). A server with no compute limit gets it without the fuel.
     deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
     deploy("conf:fan&calls=conf:other", &demo); // fans out to exceed the fan-out bound
-    // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
+                                                // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
     for i in 0..9 {
-        let q = if i < 8 {
-            format!("conf:c{i}&calls=conf:c{}", i + 1)
-        } else {
-            format!("conf:c{i}")
-        };
+        let q = if i < 8 { format!("conf:c{i}&calls=conf:c{}", i + 1) } else { format!("conf:c{i}") };
         deploy(&q, &demo);
     }
     None
@@ -1240,7 +1402,9 @@ fn main() {
         r.records.push(Record {
             id: format!("CORE-TOKEN/{tok}"),
             label: "core §Conformance and Feature Discovery".to_string(),
-            outcome: Outcome::Fail(format!("the core requires the feature token '{tok}' and discovery does not advertise it")),
+            outcome: Outcome::Fail(format!(
+                "the core requires the feature token '{tok}' and discovery does not advertise it"
+            )),
             ms: 0,
             note: None,
         });
@@ -1278,7 +1442,10 @@ fn base_url_checks(r: &mut Runner, disc: &Resp) {
     let has_data = r.features.contains("data-plane");
 
     r.run("CORE/BASE-01", Must, |_c| {
-        let svc = doc.get("service").filter(|s| s.is_object()).ok_or("the base's /.well-known/restact has no `service` object")?;
+        let svc = doc
+            .get("service")
+            .filter(|s| s.is_object())
+            .ok_or("the base's /.well-known/restact has no `service` object")?;
         if svc.get("features").is_some_and(|f| f.is_array()) {
             Ok(())
         } else {
@@ -1387,7 +1554,8 @@ fn csp_weakness(csp: &str) -> Option<String> {
         }
     }
     for (name, v) in &dirs {
-        let gated = name.starts_with("script-src") || ["worker-src", "object-src", "frame-src", "child-src", "fenced-frame-src"].contains(&name.as_str());
+        let gated = name.starts_with("script-src")
+            || ["worker-src", "object-src", "frame-src", "child-src", "fenced-frame-src"].contains(&name.as_str());
         if gated && !none(v) {
             return Some(format!("{name} is '{}', not 'none'", v.join(" ")));
         }
@@ -1444,15 +1612,18 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let want = if has_data_plane { 405 } else { 400 };
         status(&c.send("POST", "/v1/nocolon", &[], Some(b"x"))?, want)
     });
-    r.run("CORE/ADDR-02", Must, |c| {
-        status(&c.send("POST", "/v1/no:such", &[], Some(b"x"))?, 404)
-    });
+    r.run("CORE/ADDR-02", Must, |c| status(&c.send("POST", "/v1/no:such", &[], Some(b"x"))?, 404));
     // Dot segments in the request path. A server that sees the raw target refuses them with
     // `400 invalid-input`; one whose platform normalizes first serves the normalized path
     // (`RESTACT_CONFORMANCE_NORMALIZED_PATHS=1`), yet never serves a dot name that remains.
     let normalized = std::env::var("RESTACT_CONFORMANCE_NORMALIZED_PATHS").is_ok_and(|v| v == "1" || v == "true");
     r.run("CORE/ADDR-03", Must, move |c| {
-        dot_segments(c, normalized, &["/v1/dotseg/x/../ok:probe", "/v1/dotseg/./ok:probe"], &["/v1/x/../conf:wc", "/v1/./conf:wc"])
+        dot_segments(
+            c,
+            normalized,
+            &["/v1/dotseg/x/../ok:probe", "/v1/dotseg/./ok:probe"],
+            &["/v1/x/../conf:wc", "/v1/./conf:wc"],
+        )
     });
     r.run("CORE/ADDR-04", Must, move |c| {
         let raw = ["/v1/dotseg/x/%2E%2E/ok:probe", "/v1/dotseg/x/%2e%2E/ok:probe", "/v1/dotseg/%2E/ok:probe"];
@@ -1469,12 +1640,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send("GET", &qin("/v1/conf:wc", "alpha beta gamma"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
-    r.run("CORE/METH-02", Must, |c| {
-        status(&c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?, 405)
-    });
-    r.run("CORE/METH-03", Must, |c| {
-        status(&c.send("GET", "/v1/conf:run", &[], None)?, 405)
-    });
+    r.run("CORE/METH-02", Must, |c| status(&c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?, 405));
+    r.run("CORE/METH-03", Must, |c| status(&c.send("GET", "/v1/conf:run", &[], None)?, 405));
     // RFC 9110 15.5.6: a 405 MUST carry an Allow header listing the permitted
     // methods; OPTIONS on the same path reports the same set.
     r.run("CORE/METH-08", Should, |c| {
@@ -1508,12 +1675,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("CORE/METH-05", Must, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let ct = &[("content-type", "application/wasm")];
-        let dep = c.send(
-            "POST",
-            "/v1/modules?verb=conf:fnpure&kind=function&calls=conf:other",
-            ct,
-            Some(&demo),
-        )?;
+        let dep = c.send("POST", "/v1/modules?verb=conf:fnpure&kind=function&calls=conf:other", ct, Some(&demo))?;
         if dep.status == 400 {
             // Rejected at deploy — the function can never reach the action.
             return contains(&dep.body, "restact_code");
@@ -1585,9 +1747,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             status(&after_fgn, 200).and_then(|_| contains(&after_fgn.body, "\"b\":\"1\""))
         });
     } else {
-        r.skip(
-            "CORE/METH-06", "needs a JS source tier and object-data-access to author the probe",
-        );
+        r.skip("CORE/METH-06", "needs a JS source tier and object-data-access to author the probe");
     }
     if has_js_purity && r.features.contains("object-data-access") {
         // A verb may not write a property named in a reserved namespace: `set` and
@@ -1637,9 +1797,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             Ok(())
         });
     } else {
-        r.skip(
-            "OPT/OBJWRITE-RESERVED-NAME", "needs a JS source tier and object-data-access to author the probe",
-        );
+        r.skip("OPT/OBJWRITE-RESERVED-NAME", "needs a JS source tier and object-data-access to author the probe");
     }
     if has_js_purity && r.features.contains("event-subscriptions") {
         r.run("OPT/EVENT-PURE-PUBLISH", Must, |c| {
@@ -1649,21 +1807,29 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // below is attributable to the verb's KIND and not to a missing grant,
             // a bad topic, or a disabled event plane.
             status(
-                &c.send("POST", "/v1/modules?verb=confpurepub:act&kind=action&lang=text/javascript&wall_ms=30000", &hs, Some(src))?,
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confpurepub:act&kind=action&lang=text/javascript&wall_ms=30000",
+                    &hs,
+                    Some(src),
+                )?,
                 201,
             )?;
             status(&c.send("POST", "/v1/confpurepub:act", &[], Some(b""))?, 200)?;
             status(
-                &c.send("POST", "/v1/modules?verb=confpurepub:fn&kind=function&lang=text/javascript&wall_ms=30000", &hs, Some(src))?,
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confpurepub:fn&kind=function&lang=text/javascript&wall_ms=30000",
+                    &hs,
+                    Some(src),
+                )?,
                 201,
             )?;
             let refused = c.send("GET", "/v1/confpurepub:fn", &[], Some(b""))?;
             status(&refused, 403).and_then(|_| contains(&refused.body, "forbidden-side-effect"))
         });
     } else {
-        r.skip(
-            "OPT/EVENT-PURE-PUBLISH", "needs a JS source tier and event-subscriptions to author the probe",
-        );
+        r.skip("OPT/EVENT-PURE-PUBLISH", "needs a JS source tier and event-subscriptions to author the probe");
     }
     r.run("CORE/ERR-01", Must, |c| {
         let r = c.send("POST", "/v1/no:such", &[], Some(b"x"))?;
@@ -1719,7 +1885,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("CORE/CALLS-SCHEME-01", Must, |c| {
         let wc = fixture("RESTACT_FIX_WC")?;
         let ct = [("content-type", "application/wasm")];
-        let d = c.send("POST", "/v1/modules?verb=conf-cs:a&kind=action&calls=https://other.example/v1/a:b", &ct, Some(&wc))?;
+        let d = c.send(
+            "POST",
+            "/v1/modules?verb=conf-cs:a&kind=action&calls=https://other.example/v1/a:b",
+            &ct,
+            Some(&wc),
+        )?;
         vnd_problem(&d, 400, "invalid-input")?;
         let disc = c.send("GET", "/.well-known/restact", &[], None)?;
         if disc.body.contains("conf-cs:a") {
@@ -1749,12 +1920,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Object data plane (the noun; draft §Object data): PUT stores a JSON object,
     // GET returns it; a non-object body is 400; an object with no data is 404.
     r.run("OPT/DATAPLANE-01", Optional("data-plane"), |c| {
-        let put = c.send(
-            "PUT",
-            "/v1/conf-things/1",
-            &[("content-type", "application/json")],
-            Some(br#"{"title":"hello"}"#),
-        )?;
+        let put =
+            c.send("PUT", "/v1/conf-things/1", &[("content-type", "application/json")], Some(br#"{"title":"hello"}"#))?;
         stored(&put)?;
         let got = c.send("GET", "/v1/conf-things/1", &[], None)?;
         status(&got, 200).and_then(|_| contains(&got.body, "hello"))
@@ -1766,7 +1933,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let path = format!("/v1/conf-create201/j{}", run_uid());
         let first = c.send("PUT", &path, j, Some(br#"{"v":"1"}"#))?;
         if first.status != 201 {
-            return Err(format!("a PUT that creates the object must answer 201, got {}: {}", first.status, truncate(&first.body)));
+            return Err(format!(
+                "a PUT that creates the object must answer 201, got {}: {}",
+                first.status,
+                truncate(&first.body)
+            ));
         }
         let second = c.send("PUT", &path, j, Some(br#"{"v":"2"}"#))?;
         if ![200, 204].contains(&second.status) {
@@ -1792,12 +1963,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&c.send("GET", "/v1/conf-things/absent", &[], None)?, 404)
     });
     r.run("OPT/DATAPLANE-03", Optional("data-plane"), |c| {
-        let r = c.send(
-            "PUT",
-            "/v1/conf-things/2",
-            &[("content-type", "application/json")],
-            Some(br#""not-an-object""#),
-        )?;
+        let r =
+            c.send("PUT", "/v1/conf-things/2", &[("content-type", "application/json")], Some(br#""not-an-object""#))?;
         status(&r, 400)
     });
     // The `$` and `@` prefixes are reserved property namespaces: a PUT whose body has a member
@@ -1846,12 +2013,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // the objects with stored data that the caller may read — each as a path +
     // readable-property count — so the object just written shows up.
     r.run("OPT/OBJLIST-01", Optional("object-listing"), |c| {
-        let put = c.send(
-            "PUT",
-            "/v1/conf-list/1",
-            &[("content-type", "application/json")],
-            Some(br#"{"k":"v"}"#),
-        )?;
+        let put = c.send("PUT", "/v1/conf-list/1", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?;
         stored(&put)?;
         let got = c.send("GET", "/v1", &[], None)?;
         status(&got, 200)?;
@@ -2119,7 +2281,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 for limit in [1, 50] {
                     let got = page(c, bad, limit)?;
                     if got["objects"].as_array().is_none_or(|a| !a.is_empty()) || !got["cursor"].is_null() {
-                        return Err(format!("prefix '{bad}' (limit {limit}) must give a page with no rows and no cursor: {got}"));
+                        return Err(format!(
+                            "prefix '{bad}' (limit {limit}) must give a page with no rows and no cursor: {got}"
+                        ));
                     }
                 }
             }
@@ -2203,7 +2367,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Typed property values (ADR-0136, feature `typed-values`): members keep their JSON types.
     r.run("OPT/TYPED-01", Optional("typed-values"), |c| {
         let j = &[("content-type", "application/json")];
-        let put = c.send("PUT", "/v1/conftyped/1", j, Some(br#"{"n":5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str","w":5.0}"#))?;
+        let put = c.send(
+            "PUT",
+            "/v1/conftyped/1",
+            j,
+            Some(br#"{"n":5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str","w":5.0}"#),
+        )?;
         if ![200, 201, 204].contains(&put.status) {
             return Err(format!("a typed PUT must be admitted, got {}: {}", put.status, put.body));
         }
@@ -2233,26 +2402,26 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     // The filter literal matches a string byte for byte and a non-string by canonical JSON.
     if gate(r, "OPT/TYPED-03", "object-query") && gate(r, "OPT/TYPED-03", "object-listing-prefix") {
-    r.run("OPT/TYPED-03", Optional("typed-values"), |c| {
-        let j = &[("content-type", "application/json")];
-        stored(&c.send("PUT", "/v1/conftypedf/s", j, Some(br#"{"n":"5"}"#))?)?;
-        stored(&c.send("PUT", "/v1/conftypedf/n", j, Some(br#"{"n":5}"#))?)?;
-        stored(&c.send("PUT", "/v1/conftypedf/x", j, Some(br#"{"n":"abc"}"#))?)?;
-        let five = c.send("GET", "/v1?prefix=conftypedf/&filter=n=5", &[], None)?;
-        status(&five, 200)?;
-        contains(&five.body, "conftypedf/s")?;
-        contains(&five.body, "conftypedf/n")?;
-        if five.body.contains("conftypedf/x") {
-            return Err(format!("n=5 must not match \"abc\": {}", five.body));
-        }
-        let abc = c.send("GET", "/v1?prefix=conftypedf/&filter=n=abc", &[], None)?;
-        status(&abc, 200)?;
-        contains(&abc.body, "conftypedf/x")?;
-        if abc.body.contains("conftypedf/s") || abc.body.contains("conftypedf/n\"") {
-            return Err(format!("n=abc matches only the string: {}", abc.body));
-        }
-        Ok(())
-    });
+        r.run("OPT/TYPED-03", Optional("typed-values"), |c| {
+            let j = &[("content-type", "application/json")];
+            stored(&c.send("PUT", "/v1/conftypedf/s", j, Some(br#"{"n":"5"}"#))?)?;
+            stored(&c.send("PUT", "/v1/conftypedf/n", j, Some(br#"{"n":5}"#))?)?;
+            stored(&c.send("PUT", "/v1/conftypedf/x", j, Some(br#"{"n":"abc"}"#))?)?;
+            let five = c.send("GET", "/v1?prefix=conftypedf/&filter=n=5", &[], None)?;
+            status(&five, 200)?;
+            contains(&five.body, "conftypedf/s")?;
+            contains(&five.body, "conftypedf/n")?;
+            if five.body.contains("conftypedf/x") {
+                return Err(format!("n=5 must not match \"abc\": {}", five.body));
+            }
+            let abc = c.send("GET", "/v1?prefix=conftypedf/&filter=n=abc", &[], None)?;
+            status(&abc, 200)?;
+            contains(&abc.body, "conftypedf/x")?;
+            if abc.body.contains("conftypedf/s") || abc.body.contains("conftypedf/n\"") {
+                return Err(format!("n=abc matches only the string: {}", abc.body));
+            }
+            Ok(())
+        });
     }
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
@@ -2288,7 +2457,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
         match r.status {
             429 => contains(&r.body, "cpu-budget"),
             504 => contains(&r.body, "timeout"),
-            s => Err(format!("a runaway callee must end the tree with 429 cpu-budget or 504 timeout, got {s}: {}", truncate(&r.body))),
+            s => Err(format!(
+                "a runaway callee must end the tree with 429 cpu-budget or 504 timeout, got {s}: {}",
+                truncate(&r.body)
+            )),
         }
     });
 
@@ -2300,16 +2472,18 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // `:verb/code` validators are `verb-conditional-requests` (draft §verb-properties, "Conditional
     // management"); `conditional-requests` covers the data plane only.
     if gate(r, "OPT/CODE-01", "verb-conditional-requests") {
-    r.run("OPT/CODE-01", Optional("code-management"), |c| {
-        let r = c.send("GET", "/v1/conf:wc/code", &[], None)?;
-        status(&r, 200).and_then(|_| {
-            if r.etag.is_some() {
-                Ok(())
-            } else {
-                Err("no ETag on GET :verb/code".into())
-            }
-        })
-    });
+        r.run("OPT/CODE-01", Optional("code-management"), |c| {
+            let r = c.send("GET", "/v1/conf:wc/code", &[], None)?;
+            status(&r, 200).and_then(
+                |_| {
+                    if r.etag.is_some() {
+                        Ok(())
+                    } else {
+                        Err("no ETag on GET :verb/code".into())
+                    }
+                },
+            )
+        });
     }
     r.run("OPT/CODE-02", Optional("code-management"), |c| {
         status(&c.send("PUT", "/v1/conf:wc/code", &[("content-type", "text/plain")], Some(b"x"))?, 415)
@@ -2340,7 +2514,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/PRES-VIEW-01", Optional("presentation-verbs"), |c| {
         let wc = fixture("RESTACT_FIX_WC")?;
         let ct = [("content-type", "application/wasm")];
-        let deploys = [("confpres:mixedView", UI_MIXED), ("confpres:plain", "application%2Fjson"), ("confpres:get", UI_PLAIN)];
+        let deploys =
+            [("confpres:mixedView", UI_MIXED), ("confpres:plain", "application%2Fjson"), ("confpres:get", UI_PLAIN)];
         for (route, produces) in deploys {
             let q = format!("/v1/modules?verb={route}&kind=function&produces={produces}&wall_ms=30000");
             let up = c.send("POST", &q, &ct, Some(&wc))?;
@@ -2359,7 +2534,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         };
         let mixed = role("confpres:mixedView")?;
         if mixed != "view" {
-            return Err(format!("a function producing the UI type in another case and with a parameter has role {mixed}, not \"view\""));
+            return Err(format!(
+                "a function producing the UI type in another case and with a parameter has role {mixed}, not \"view\""
+            ));
         }
         let plain = role("confpres:plain")?;
         if !plain.is_null() {
@@ -2380,7 +2557,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
             ("confpres:act2", format!("kind=action&produces={UI_MIXED}"), "produces"),
         ];
         if has_httpv {
-            vectors.push(("confpres:act3", format!("kind=action&http=true&http_produces=text%2Fcsv,{UI_PLAIN}"), "http_produces"));
+            vectors.push((
+                "confpres:act3",
+                format!("kind=action&http=true&http_produces=text%2Fcsv,{UI_PLAIN}"),
+                "http_produces",
+            ));
         }
         for (route, q, param) in vectors {
             let up = c.send("POST", &format!("/v1/modules?verb={route}&{q}&wall_ms=30000"), &ct, Some(&wc))?;
@@ -2397,9 +2578,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // scripts/conformance-test.sh withdraws both features so these bite.
     let feat = |t: &str| r.features.contains(t);
     let (has_ti, has_dt, has_dp) = (feat("targeted-invalidation"), feat("delegated-tokens"), feat("data-plane"));
-    let rs_js = ["source-languages", "object-data-access", "data-plane", "presentation-verbs", "verb-reference-deployment"]
-        .iter()
-        .all(|t| feat(t));
+    let rs_js =
+        ["source-languages", "object-data-access", "data-plane", "presentation-verbs", "verb-reference-deployment"]
+            .iter()
+            .all(|t| feat(t));
     r.run_cond("CORE/RESERVED-READSET-01", move |c| {
         if has_ti {
             return Ok(Some("targeted-invalidation advertised; the Events document governs the headers".into()));
@@ -2460,9 +2642,18 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/QINPUT-ACCESSOR-01", Optional("bare-path-accessor-dispatch"), |c| {
         let wc = fixture("RESTACT_FIX_WC")?;
         stored(&c.send("PUT", "/v1/confqa", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
-        let dep = c.send("POST", "/v1/modules?verb=confqa:get&kind=function", &[("content-type", "application/wasm")], Some(&wc))?;
+        let dep = c.send(
+            "POST",
+            "/v1/modules?verb=confqa:get&kind=function",
+            &[("content-type", "application/wasm")],
+            Some(&wc),
+        )?;
         if dep.status != 201 {
-            return Err(format!("{UNAVAILABLE}cannot deploy a :get accessor here ({}): {}", dep.status, truncate(&dep.body)));
+            return Err(format!(
+                "{UNAVAILABLE}cannot deploy a :get accessor here ({}): {}",
+                dep.status,
+                truncate(&dep.body)
+            ));
         }
         let q = c.send("GET", "/v1/confqa?input=alpha%20beta%20gamma", &[], None)?;
         status(&q, 200).and_then(|_| contains(&q.body, "3")).map_err(|e| format!("accessor GET with ?input=: {e}"))?;
@@ -2496,9 +2687,18 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/FNCOND-ACCESSOR-01", Optional("bare-path-accessor-dispatch"), |c| {
         let wc = fixture("RESTACT_FIX_WC")?;
         stored(&c.send("PUT", "/v1/confqc", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
-        let dep = c.send("POST", "/v1/modules?verb=confqc:get&kind=function", &[("content-type", "application/wasm")], Some(&wc))?;
+        let dep = c.send(
+            "POST",
+            "/v1/modules?verb=confqc:get&kind=function",
+            &[("content-type", "application/wasm")],
+            Some(&wc),
+        )?;
         if dep.status != 201 {
-            return Err(format!("{UNAVAILABLE}cannot deploy a :get accessor here ({}): {}", dep.status, truncate(&dep.body)));
+            return Err(format!(
+                "{UNAVAILABLE}cannot deploy a :get accessor here ({}): {}",
+                dep.status,
+                truncate(&dep.body)
+            ));
         }
         fn_preconditions(c, "/v1/confqc?input=alpha%20beta%20gamma")
     });
@@ -2514,7 +2714,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let ct = [("content-type", "application/wasm")];
         stored(&c.send("PUT", "/v1/confhook", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
-        let deploy = |verb: &str, kind: &str, wasm: &[u8]| c.send("POST", &format!("/v1/modules?verb=confhook:{verb}&kind={kind}"), &ct, Some(wasm));
+        let deploy = |verb: &str, kind: &str, wasm: &[u8]| {
+            c.send("POST", &format!("/v1/modules?verb=confhook:{verb}&kind={kind}"), &ct, Some(wasm))
+        };
         // The second kind of each name replaces the first, and a rerun against the same server meets the routes an earlier run left,
         // so every accepted deploy here may be a replacement (core draft, deployment profile).
         for hook in ["onFoo", "onCreate"] {
@@ -2524,13 +2726,15 @@ fn checks(r: &mut Runner, disc: &Resp) {
         if has_hooks {
             for name in ["onCreate", "onChange", "onDelete"] {
                 let r = deploy(name, "action", &demo)?;
-                deploy_replaced(&r).map_err(|e| format!("{name} as an action must be accepted under lifecycle-hooks: {e}"))?;
+                deploy_replaced(&r)
+                    .map_err(|e| format!("{name} as an action must be accepted under lifecycle-hooks: {e}"))?;
             }
         }
         for name in ["on", "online", "onboardUser"] {
             for (kind, wasm) in [("function", &wc), ("action", &demo)] {
                 let r = deploy(name, kind, wasm)?;
-                deploy_replaced(&r).map_err(|e| format!("{name} is not a hook name; as a {kind} it must be accepted: {e}"))?;
+                deploy_replaced(&r)
+                    .map_err(|e| format!("{name} is not a hook name; as a {kind} it must be accepted: {e}"))?;
             }
         }
         Ok(())
@@ -2550,10 +2754,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Create-only object write (RFC 9110 13.1.2): `If-None-Match: *` on a PUT to an
     // absent object creates it; on an existing object it is 412 and changes nothing.
     r.run("OPT/COND-03", Optional("conditional-requests"), |c| {
-        let uniq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let uniq =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let path = format!("/v1/conf-co/{}-{uniq}", std::process::id());
         let h: &[(&str, &str)] = &[("content-type", "application/json"), ("if-none-match", "*")];
         stored(&c.send("PUT", &path, h, Some(br#"{"v":"first"}"#))?)?;
@@ -2571,14 +2773,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // must change the tag, so an `If-Match` taken before it is refused and nothing is written.
     // Each check uses its own path and deletes it.
     fn etag_path(tag: &str) -> String {
-        let uniq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let uniq =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         format!("/v1/conf-etag/{tag}-{}-{uniq}", std::process::id())
     }
     const ETAG_POLICY_A: &[u8] = br#"{"$policy":{"read":["public"],"write":["public"],"delete":["public"]}}"#;
-    const ETAG_POLICY_B: &[u8] = br#"{"$policy":{"read":["public"],"write":["public","role:conf-etag"],"delete":["public"]}}"#;
+    const ETAG_POLICY_B: &[u8] =
+        br#"{"$policy":{"read":["public"],"write":["public","role:conf-etag"],"delete":["public"]}}"#;
     fn etag_get(c: &Client, path: &str) -> Result<(String, Resp), String> {
         let got = c.send("GET", path, &[], None)?;
         status(&got, 200)?;
@@ -2614,7 +2815,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
             checked
         });
     }
-    if gate(r, "OPT/ETAG-POLICY-02", "conditional-requests") && gate(r, "OPT/ETAG-POLICY-02", "object-policy") && gate(r, "OPT/ETAG-POLICY-02", "object-policy-read") {
+    if gate(r, "OPT/ETAG-POLICY-02", "conditional-requests")
+        && gate(r, "OPT/ETAG-POLICY-02", "object-policy")
+        && gate(r, "OPT/ETAG-POLICY-02", "object-policy-read")
+    {
         r.run("OPT/ETAG-POLICY-02", Optional("conditional-requests"), |c| {
             let path = etag_path("p");
             let j = &[("content-type", "application/json")];
@@ -2631,7 +2835,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 let after = c.send("GET", &raw_uri, &[], None)?;
                 status(&after, 200)?;
                 if after.body != before.body {
-                    return Err(format!("a refused `$policy` write changed the policy: {} -> {}", truncate(&before.body), truncate(&after.body)));
+                    return Err(format!(
+                        "a refused `$policy` write changed the policy: {} -> {}",
+                        truncate(&before.body),
+                        truncate(&after.body)
+                    ));
                 }
                 // The current tag writes it.
                 let (t1, _) = etag_get(c, &path)?;
@@ -2645,7 +2853,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
             checked
         });
     }
-    if gate(r, "OPT/ETAG-POLICY-03", "conditional-requests") && gate(r, "OPT/ETAG-POLICY-03", "object-policy") && gate(r, "OPT/ETAG-POLICY-03", "put-null-removes") {
+    if gate(r, "OPT/ETAG-POLICY-03", "conditional-requests")
+        && gate(r, "OPT/ETAG-POLICY-03", "object-policy")
+        && gate(r, "OPT/ETAG-POLICY-03", "put-null-removes")
+    {
         r.run("OPT/ETAG-POLICY-03", Optional("conditional-requests"), |c| {
             let path = etag_path("n");
             let j = &[("content-type", "application/json")];
@@ -2704,10 +2915,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     const BIN_A: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80, 0xc0, 0x00];
     const BIN_B: &[u8] = &[0xde, 0xad, 0x00, 0xbe, 0xef, 0xff, 0xfe];
     fn bin_path(tag: &str) -> String {
-        let uniq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let uniq =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         format!("/v1/conf-bin/{tag}-{}-{uniq}", std::process::id())
     }
     // RFC 9110 9.3.4: 201 when the PUT creates, 200 or 204 on update.
@@ -2953,7 +3162,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // The draft lets a server decline async handling for the anonymous principal, so with no
     // token a non-202 answer (or a 202 without a Location) is the server declining, not a failure.
     let anon = r.anonymous;
-    const ASYNC_DECLINED: &str = "no RESTACT_CONFORMANCE_TOKEN: the server declined Prefer: respond-async for the anonymous principal";
+    const ASYNC_DECLINED: &str =
+        "no RESTACT_CONFORMANCE_TOKEN: the server declined Prefer: respond-async for the anonymous principal";
     if gate(r, "OPT/ASYNC-01", "async-operations") {
         r.run_cond("OPT/ASYNC-01", |c| {
             let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo a"))?;
@@ -3079,14 +3289,24 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // The wire shape of a verb's `props`: GET serves an object whose `dataProperties` member is the array, and PUT accepts only that object (draft §Declared Data Properties).
     r.run("OPT/DATAPROP-SHAPE-01", Optional("data-properties"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
-        let dep = c.send("POST", "/v1/modules?verb=dp-shape:op&kind=action", &[("content-type", "application/wasm")], Some(&demo))?;
+        let dep = c.send(
+            "POST",
+            "/v1/modules?verb=dp-shape:op&kind=action",
+            &[("content-type", "application/wasm")],
+            Some(&demo),
+        )?;
         status(&dep, 201)?;
         props_exposed(c, "dp-shape:op")?;
         dp_props(c, "dp-shape:op", r#"[{"name":"a"},{"name":"b","scope":"shared"}]"#)?;
         let got = c.send("GET", "/v1/dp-shape:op/props", &[], None)?;
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
-        let names: Vec<&str> = v["dataProperties"].as_array().ok_or_else(|| format!("props is not an object with a dataProperties array: {}", truncate(&got.body)))?.iter().filter_map(|d| d["name"].as_str()).collect();
+        let names: Vec<&str> = v["dataProperties"]
+            .as_array()
+            .ok_or_else(|| format!("props is not an object with a dataProperties array: {}", truncate(&got.body)))?
+            .iter()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
         if names != ["a", "b"] {
             return Err(format!("declared a and b, read back {names:?}"));
         }
@@ -3105,7 +3325,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // missing or non-array `dataProperties`) is refused 400 invalid-input and changes nothing.
     r.run("OPT/DATAPROP-SHAPE-02", Optional("data-properties"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
-        let dep = c.send("POST", "/v1/modules?verb=dp-shape2:op&kind=action", &[("content-type", "application/wasm")], Some(&demo))?;
+        let dep = c.send(
+            "POST",
+            "/v1/modules?verb=dp-shape2:op&kind=action",
+            &[("content-type", "application/wasm")],
+            Some(&demo),
+        )?;
         status(&dep, 201)?;
         props_exposed(c, "dp-shape2:op")?;
         dp_props(c, "dp-shape2:op", r#"[{"name":"keep","scope":"shared"}]"#)?;
@@ -3216,7 +3441,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // is denied (not-declared → 403), exactly as for a wasm verb.
             let src = br#"function invoke(i){ return compose("noexist:verb", i); }"#;
             let h = [("content-type", "text/javascript")];
-            let dep = c.send("POST", "/v1/modules?verb=jsx-nc:go&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(src))?;
+            let dep = c.send(
+                "POST",
+                "/v1/modules?verb=jsx-nc:go&kind=action&lang=text/javascript&wall_ms=30000",
+                &h,
+                Some(src),
+            )?;
             status(&dep, 201)?;
             let inv = c.send("POST", "/v1/jsx-nc:go", &[], Some(b"x"))?;
             status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
@@ -3227,7 +3457,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // object data withheld at deploy (`object=deny`) → forbidden (403) at invoke.
             let src = br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#;
             let h = [("content-type", "text/javascript")];
-            let dep = c.send("POST", "/v1/modules?verb=jsx-no:go&kind=action&object=deny&lang=text/javascript&wall_ms=30000", &h, Some(src))?;
+            let dep = c.send(
+                "POST",
+                "/v1/modules?verb=jsx-no:go&kind=action&object=deny&lang=text/javascript&wall_ms=30000",
+                &h,
+                Some(src),
+            )?;
             status(&dep, 201)?;
             let inv = c.send("POST", "/v1/jsx-no:go", &[], Some(b"x"))?;
             status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
@@ -3253,11 +3488,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let h = &[("content-type", "application/json")];
             let declared = c.send("PUT", &format!("/v1/{route}/props"), h, Some(decl.as_bytes()))?;
             if declared.status != 204 {
-                return Err(format!("{UNAVAILABLE}the server did not accept the probe's property declaration (answered {})", declared.status));
+                return Err(format!(
+                    "{UNAVAILABLE}the server did not accept the probe's property declaration (answered {})",
+                    declared.status
+                ));
             }
             let seed = c.send("PUT", "/v1/conf-rtier/1", h, Some(br#"{"hue":"teal"}"#))?;
             if ![200, 201, 204].contains(&seed.status) {
-                return Err(format!("{UNAVAILABLE}the server did not store the probe object (PUT answered {})", seed.status));
+                return Err(format!(
+                    "{UNAVAILABLE}the server did not store the probe object (PUT answered {})",
+                    seed.status
+                ));
             }
             let got = c.send("POST", "/v1/conf-rtier/1:read", &[], None)?;
             status(&got, 200).and_then(|_| contains(&got.body, "got:teal"))?;
@@ -3279,11 +3520,18 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Only a server that advertises the read tier without the write tier can show this: a script's write
     // is denied. The upload refusal of a component importing `set` is not checked: it needs a fixture
     // whose only out-of-tier import is `set`, and none ships.
-    const NO_COMPONENT_FIXTURE: &str = "the upload refusal for a component needs a fixture whose only out-of-tier import is `set`; none ships";
+    const NO_COMPONENT_FIXTURE: &str =
+        "the upload refusal for a component needs a fixture whose only out-of-tier import is `set`; none ships";
     if !r.features.contains("object-data-read") || r.features.contains("object-data-access") {
-        r.skip("OBJ/READ-TIER-WRITE-REFUSED", "needs a server that advertises object-data-read without object-data-access");
+        r.skip(
+            "OBJ/READ-TIER-WRITE-REFUSED",
+            "needs a server that advertises object-data-read without object-data-access",
+        );
     } else if !disc.body.contains("text/javascript") {
-        r.skip("OBJ/READ-TIER-WRITE-REFUSED", &format!("needs a JavaScript source tier to attempt a write; {NO_COMPONENT_FIXTURE}"));
+        r.skip(
+            "OBJ/READ-TIER-WRITE-REFUSED",
+            &format!("needs a JavaScript source tier to attempt a write; {NO_COMPONENT_FIXTURE}"),
+        );
     } else {
         r.run("OBJ/READ-TIER-WRITE-REFUSED", Optional("object-data-read"), |c| {
             // The script uploads, and its write is denied at invoke before any other check.
@@ -3381,12 +3629,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/HOOK-ONCREATE", Optional("lifecycle-hooks"), |c| {
             let hook = br#"function invoke(i){ obj.set("hooked","yes"); return "ok"; }"#;
             dp_deploy(c, "confhook/%7Bid%7D:onCreate", hook)?;
-            let put = c.send(
-                "PUT",
-                "/v1/confhook/1",
-                &[("content-type", "application/json")],
-                Some(br#"{"x":"1"}"#),
-            )?;
+            let put =
+                c.send("PUT", "/v1/confhook/1", &[("content-type", "application/json")], Some(br#"{"x":"1"}"#))?;
             stored(&put)?;
             let got = c.send("GET", "/v1/confhook/1", &[], None)?;
             status(&got, 200).and_then(|_| contains(&got.body, "hooked"))
@@ -3396,12 +3640,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/HOOK-NO-FAIL-TRIGGER", Optional("lifecycle-hooks"), |c| {
             let hook = br#"function invoke(i){ throw new Error("boom"); }"#;
             dp_deploy(c, "confhookfail/%7Bid%7D:onCreate", hook)?;
-            let put = c.send(
-                "PUT",
-                "/v1/confhookfail/1",
-                &[("content-type", "application/json")],
-                Some(br#"{"x":"1"}"#),
-            )?;
+            let put =
+                c.send("PUT", "/v1/confhookfail/1", &[("content-type", "application/json")], Some(br#"{"x":"1"}"#))?;
             stored(&put)?;
             // The primary write persisted despite the hook trap.
             status(&c.send("GET", "/v1/confhookfail/1", &[], None)?, 200)
@@ -3418,7 +3658,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     dp_deploy(c, &format!("confhookbin{uid}/%7Bid%7D:{hook}"), src.as_bytes())?;
                 }
                 let put = |bytes: &[u8]| -> Result<(), String> {
-                    let r = c.send("PUT", &format!("/v1/confhookbin{uid}/1"), &[("content-type", "image/png")], Some(bytes))?;
+                    let r = c.send(
+                        "PUT",
+                        &format!("/v1/confhookbin{uid}/1"),
+                        &[("content-type", "image/png")],
+                        Some(bytes),
+                    )?;
                     if matches!(r.status, 200 | 201 | 204) {
                         Ok(())
                     } else {
@@ -3456,9 +3701,25 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/EVENT-PUBLISH", Optional("event-subscriptions"), |c| {
             let src = br#"function invoke(i){ publish("confpub/1","ping","{}"); return "ok"; }"#;
             let h = [("content-type", "text/javascript")];
-            status(&c.send("POST", "/v1/modules?verb=confpub:go&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(src))?, 201)?;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confpub:go&kind=action&lang=text/javascript&wall_ms=30000",
+                    &h,
+                    Some(src),
+                )?,
+                201,
+            )?;
             status(&c.send("POST", "/v1/confpub:go", &[], Some(b""))?, 200)?;
-            status(&c.send("POST", "/v1/modules?verb=confpubd:go&kind=action&event=deny&lang=text/javascript&wall_ms=30000", &h, Some(src))?, 201)?;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confpubd:go&kind=action&event=deny&lang=text/javascript&wall_ms=30000",
+                    &h,
+                    Some(src),
+                )?,
+                201,
+            )?;
             let denied = c.send("POST", "/v1/confpubd:go", &[], Some(b""))?;
             status(&denied, 403).and_then(|_| contains(&denied.body, "forbidden"))
         });
@@ -3493,7 +3754,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
             r.run("OPT/PY-COMPOSE-DENY", Optional("source-languages"), |c| {
                 let src = b"def invoke(i): return compose(\"noexist:verb\", i)";
                 let h = [("content-type", "text/x-python")];
-                let dep = c.send("POST", "/v1/modules?verb=pyx-nc:go&kind=action&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
+                let dep = c.send(
+                    "POST",
+                    "/v1/modules?verb=pyx-nc:go&kind=action&lang=text/x-python&wall_ms=30000",
+                    &h,
+                    Some(src),
+                )?;
                 status(&dep, 201)?;
                 let inv = c.send("POST", "/v1/pyx-nc:go", &[], Some(b"x"))?;
                 status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
@@ -3503,7 +3769,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
             r.run("OPT/PY-OBJECT-DENY", Optional("source-languages"), |c| {
                 let src = b"def invoke(i):\n    obj.set(\"k\", \"v\")\n    return \"ok\"";
                 let h = [("content-type", "text/x-python")];
-                let dep = c.send("POST", "/v1/modules?verb=pyx-no:go&kind=action&object=deny&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
+                let dep = c.send(
+                    "POST",
+                    "/v1/modules?verb=pyx-no:go&kind=action&object=deny&lang=text/x-python&wall_ms=30000",
+                    &h,
+                    Some(src),
+                )?;
                 status(&dep, 201)?;
                 let inv = c.send("POST", "/v1/pyx-no:go", &[], Some(b"x"))?;
                 status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
@@ -3548,10 +3819,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let level = serde_json::from_str::<serde_json::Value>(&disc.body)
             .ok()
             .and_then(|v| {
-                v.get("service")
-                    .and_then(|s| s.get("consistency"))
-                    .and_then(|c| c.as_str())
-                    .map(String::from)
+                v.get("service").and_then(|s| s.get("consistency")).and_then(|c| c.as_str()).map(String::from)
             })
             .unwrap_or_default();
         let atomic = matches!(level.as_str(), "atomic-invocation" | "transactional");
@@ -3609,13 +3877,15 @@ fn checks(r: &mut Runner, disc: &Resp) {
     }
     {
         let mode = binding_mode.clone();
-        r.run("OPT/OBJBIND-TOKEN", Must, move |_c| {
-            match (mode.as_str(), binding_token) {
-                ("strict", true) | ("implicit", false) => Ok(()),
-                ("strict", false) => Err("objectBinding 'strict' is coupled but the object-binding token is not advertised".to_string()),
-                ("implicit", true) => Err("the object-binding token is advertised under objectBinding 'implicit'".to_string()),
-                (other, _) => Err(format!("objectBinding '{other}' is not a binding mode (implicit or strict)")),
+        r.run("OPT/OBJBIND-TOKEN", Must, move |_c| match (mode.as_str(), binding_token) {
+            ("strict", true) | ("implicit", false) => Ok(()),
+            ("strict", false) => {
+                Err("objectBinding 'strict' is coupled but the object-binding token is not advertised".to_string())
             }
+            ("implicit", true) => {
+                Err("the object-binding token is advertised under objectBinding 'implicit'".to_string())
+            }
+            (other, _) => Err(format!("objectBinding '{other}' is not a binding mode (implicit or strict)")),
         });
     }
     // The deploy gate: under `strict` a verb on an absent object is refused 409 and creates nothing.
@@ -3641,7 +3911,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
         if (400..500).contains(&dep.status) {
             Ok(())
         } else {
-            Err(format!("a leading-wildcard verb must be refused under a coupled mode, got {}; body={}", dep.status, truncate(&dep.body)))
+            Err(format!(
+                "a leading-wildcard verb must be refused under a coupled mode, got {}; body={}",
+                dep.status,
+                truncate(&dep.body)
+            ))
         }
     });
     // DELETE of an object removes the verbs bound to it and every definition whose binding path's
@@ -3658,7 +3932,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&c.send("POST", "/v1/modules?verb=objcas2:v&kind=function", &ct, Some(&wc))?, 201)?;
         let del = c.send("DELETE", "/v1/objcas", &[], None)?;
         if !(200..300).contains(&del.status) {
-            return Err(format!("DELETE of an object the caller owns, with verbs the caller owns: {} {}", del.status, truncate(&del.body)));
+            return Err(format!(
+                "DELETE of an object the caller owns, with verbs the caller owns: {} {}",
+                del.status,
+                truncate(&del.body)
+            ));
         }
         status(&c.send("GET", "/v1/objcas", &[], None)?, 404)?;
         status(&c.send("GET", "/v1/objcas:v/meta", &[], None)?, 404)
@@ -3675,7 +3953,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
             r.run("OPT/OBJBIND-IMPLICIT-DELETE", Must, |c| {
                 let wc = fixture("RESTACT_FIX_WC")?;
                 let ct = [("content-type", "application/wasm")];
-                stored(&c.send("PUT", "/v1/objimp", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
+                stored(&c.send(
+                    "PUT",
+                    "/v1/objimp",
+                    &[("content-type", "application/json")],
+                    Some(br#"{"k":"v"}"#),
+                )?)?;
                 status(&c.send("POST", "/v1/modules?verb=objimp:v&kind=function", &ct, Some(&wc))?, 201)?;
                 let del = c.send("DELETE", "/v1/objimp", &[], None)?;
                 if !(200..300).contains(&del.status) {
@@ -3686,7 +3969,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     .map_err(|e| format!("under implicit the verb survives the object DELETE: {e}"))
             });
         } else {
-            r.skip("OPT/OBJBIND-IMPLICIT-DELETE", "objectBinding is not implicit, or code-management is not advertised");
+            r.skip(
+                "OPT/OBJBIND-IMPLICIT-DELETE",
+                "objectBinding is not implicit, or code-management is not advertised",
+            );
         }
     }
 
@@ -3734,7 +4020,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
             status(&r, 200).and_then(|_| contains(&r.body, "patched"))
         });
     } else {
-        for id in ["OPT/ACCESSOR-GET", "OPT/ACCESSOR-CREATE", "OPT/ACCESSOR-FALLBACK", "OPT/ACCESSOR-LIST", "OPT/ACCESSOR-PATCH-FALLTHROUGH"] {
+        for id in [
+            "OPT/ACCESSOR-GET",
+            "OPT/ACCESSOR-CREATE",
+            "OPT/ACCESSOR-FALLBACK",
+            "OPT/ACCESSOR-LIST",
+            "OPT/ACCESSOR-PATCH-FALLTHROUGH",
+        ] {
             r.skip(id, "the server does not advertise accessorDispatch");
         }
     }
@@ -3812,19 +4104,27 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 .and_then(|x| x.as_array())
                 .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some(route)))
                 .ok_or_else(|| format!("{route} is missing from discovery"))?;
-            Ok(entry.get("verb").and_then(|d| d.get("requiresFeatures")).and_then(|a| a.as_array()).map(|a| {
-                a.iter().filter_map(|t| t.as_str().map(String::from)).collect()
-            }))
+            Ok(entry
+                .get("verb")
+                .and_then(|d| d.get("requiresFeatures"))
+                .and_then(|a| a.as_array())
+                .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect()))
         };
-        status(&c.send("POST", &format!("/v1/modules?verb=confreq:v&kind=function&requires={tok}"), &ct, Some(&wc))?, 201)
-            .map_err(|e| format!("`requires` with an advertised token: {e}"))?;
+        status(
+            &c.send("POST", &format!("/v1/modules?verb=confreq:v&kind=function&requires={tok}"), &ct, Some(&wc))?,
+            201,
+        )
+        .map_err(|e| format!("`requires` with an advertised token: {e}"))?;
         // A verb whose required features are all advertised must run, not be refused for them.
         let ran = c.send("GET", "/v1/confreq:v", &[], None)?;
         if ran.status == 501 && ran.body.contains("unsupported-feature") {
             return Err(format!("a verb requiring only advertised features must run, got {}", ran.body));
         }
         if declared(c, "confreq:v")? != Some(vec![tok.to_string()]) {
-            return Err(format!("discovery must reflect requiresFeatures [{tok}], got {:?}", declared(c, "confreq:v")?));
+            return Err(format!(
+                "discovery must reflect requiresFeatures [{tok}], got {:?}",
+                declared(c, "confreq:v")?
+            ));
         }
         // `:meta` carries the same descriptor member where the server serves it.
         let meta = c.send("GET", "/v1/confreq:v/meta", &[], None)?;
@@ -3847,12 +4147,23 @@ fn checks(r: &mut Runner, disc: &Resp) {
             return Err(format!("requiresFeatures must be omitted when none is declared, got {got:?}"));
         }
         let nope = "x-conformance-no-such-feature";
-        let r501 = c.send("POST", &format!("/v1/modules?verb=confreq:no&kind=function&requires={tok},{nope}"), &ct, Some(&wc))?;
-        status(&r501, 501).and_then(|_| contains(&r501.body, nope)).map_err(|e| format!("an unadvertised token: {e}"))?;
-        status(&c.send("GET", "/v1/confreq:no/meta", &[], None)?, 404).map_err(|e| format!("a refused deploy must deploy nothing: {e}"))?;
+        let r501 = c.send(
+            "POST",
+            &format!("/v1/modules?verb=confreq:no&kind=function&requires={tok},{nope}"),
+            &ct,
+            Some(&wc),
+        )?;
+        status(&r501, 501)
+            .and_then(|_| contains(&r501.body, nope))
+            .map_err(|e| format!("an unadvertised token: {e}"))?;
+        status(&c.send("GET", "/v1/confreq:no/meta", &[], None)?, 404)
+            .map_err(|e| format!("a refused deploy must deploy nothing: {e}"))?;
         for bad in [format!("{tok},,{tok}"), format!(",{tok}"), "not%20a%20token".to_string()] {
-            let r = c.send("POST", &format!("/v1/modules?verb=confreq:bad&kind=function&requires={bad}"), &ct, Some(&wc))?;
-            status(&r, 400).and_then(|_| contains(&r.body, "invalid-input")).map_err(|e| format!("requires={bad}: {e}"))?;
+            let r =
+                c.send("POST", &format!("/v1/modules?verb=confreq:bad&kind=function&requires={bad}"), &ct, Some(&wc))?;
+            status(&r, 400)
+                .and_then(|_| contains(&r.body, "invalid-input"))
+                .map_err(|e| format!("requires={bad}: {e}"))?;
         }
         Ok(())
     });
@@ -4098,7 +4409,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 failures.push(format!("repeat '{q}': the refused route {route} must not be deployed"));
             }
         }
-        if failures.is_empty() { Ok(()) } else { Err(format!("{} cell(s) failed:\n  {}", failures.len(), failures.join("\n  "))) }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("{} cell(s) failed:\n  {}", failures.len(), failures.join("\n  ")))
+        }
     });
 
     // The portable floor: a request target of 8000 bytes, a schema value of 4096 bytes as sent,
@@ -4124,7 +4439,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
         if form_enc(&input).len() != 4096 {
             return Err(format!("fixture error: input_schema encodes to {} bytes, not 4096", form_enc(&input).len()));
         }
-        let head = format!("/v1/modules?verb=confschemafloor:v&kind=function&input_schema={}&output_schema=", form_enc(&input));
+        let head = format!(
+            "/v1/modules?verb=confschemafloor:v&kind=function&input_schema={}&output_schema=",
+            form_enc(&input)
+        );
         let wrap = |pad: usize| format!(r#"{{"type":"string","title":"{}"}}"#, "a".repeat(pad));
         let fixed = head.len() + form_enc(&wrap(0)).len();
         if fixed > 8000 {
@@ -4146,18 +4464,30 @@ fn checks(r: &mut Runner, disc: &Resp) {
             match (a, b) {
                 (Number(x), Number(y)) => x.as_f64() == y.as_f64(),
                 (Array(x), Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
-                (Object(x), Object(y)) => x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| same(p, q))),
+                (Object(x), Object(y)) => {
+                    x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| same(p, q)))
+                }
                 _ => a == b,
             }
         }
         let (Some(i), Some(o)) = (&got.0, &got.1) else {
-            return Err(format!("discovery must reflect both schemas, got input {} and output {}", got.0.is_some(), got.1.is_some()));
+            return Err(format!(
+                "discovery must reflect both schemas, got input {} and output {}",
+                got.0.is_some(),
+                got.1.is_some()
+            ));
         };
         if !same(i, &want_in) {
-            return Err(format!("input_schema must be reflected equal as binary64; reflected tail '{}'", truncate(&i.to_string().chars().rev().take(300).collect::<String>().chars().rev().collect::<String>())));
+            return Err(format!(
+                "input_schema must be reflected equal as binary64; reflected tail '{}'",
+                truncate(&i.to_string().chars().rev().take(300).collect::<String>().chars().rev().collect::<String>())
+            ));
         }
         if !same(o, &want_out) {
-            return Err(format!("output_schema must be reflected equal as binary64, got '{}'", truncate(&o.to_string())));
+            return Err(format!(
+                "output_schema must be reflected equal as binary64, got '{}'",
+                truncate(&o.to_string())
+            ));
         }
         Ok(())
     });
@@ -4166,9 +4496,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/OPTS-01", Optional("code-management"), |c| {
         let r = c.send("OPTIONS", "/v1/conf:wc/code", &[], None)?;
         let allow = r.allow.clone().unwrap_or_default();
-        status(&r, 204)
-            .and_then(|_| contains(&allow, "PUT"))
-            .and_then(|_| contains(&allow, "DELETE"))
+        status(&r, 204).and_then(|_| contains(&allow, "PUT")).and_then(|_| contains(&allow, "DELETE"))
     });
     r.run("OPT/OPTS-02", Optional("code-management"), |c| {
         let r = c.send("OPTIONS", "/v1/conf:wc/meta", &[], None)?;
@@ -4207,7 +4535,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 200).and_then(|_| contains(&r.body, "2"))
     });
     if ROOT_DEPLOY_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
-        r.skip("CORE/RES-03", "the server reserves service-root deploys to its operator and refused this credential's fixture deploy");
+        r.skip(
+            "CORE/RES-03",
+            "the server reserves service-root deploys to its operator and refused this credential's fixture deploy",
+        );
     } else {
         r.run("CORE/RES-03", Must, |c| {
             // Unbound verb at the service root.
@@ -4226,7 +4557,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 let body = format!("echo LEFT{i}");
                 let r = c.send("GET", &qin(&format!("/v1/conf/1/p:{name}"), &body), &[], None)?;
                 status(&r, 200).map_err(|e| format!("{name} {when}: {e}"))?;
-                contains(&r.body, &format!("LEFT{i}")).map_err(|e| format!("{name} {when}: the crossed pattern answered: {e}"))?;
+                contains(&r.body, &format!("LEFT{i}"))
+                    .map_err(|e| format!("{name} {when}: the crossed pattern answered: {e}"))?;
             }
             Ok(())
         };
@@ -4356,15 +4688,38 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("REG/SCHEDULE-CRUD", Level::Optional("schedules"), |c| {
             let js = br#"function invoke(i){ return "tick"; }"#;
             let h = [("content-type", "text/javascript")];
-            status(&c.send("POST", "/v1/modules?verb=conftick:run&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?, 201)?;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=conftick:run&kind=action&lang=text/javascript&wall_ms=30000",
+                    &h,
+                    Some(js),
+                )?,
+                201,
+            )?;
             let f = br#"function invoke(i){ return "f"; }"#;
-            status(&c.send("POST", "/v1/modules?verb=conftick:ro&kind=function&lang=text/javascript&wall_ms=30000", &h, Some(f))?, 201)?;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=conftick:ro&kind=function&lang=text/javascript&wall_ms=30000",
+                    &h,
+                    Some(f),
+                )?,
+                201,
+            )?;
             let hj = [("content-type", "application/json")];
             // Validation: unresolvable + function targets are refused.
-            status(&c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"no:such","intervalSeconds":3600}"#))?, 400)?;
-            status(&c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"conftick:ro","intervalSeconds":3600}"#))?, 400)?;
+            status(
+                &c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"no:such","intervalSeconds":3600}"#))?,
+                400,
+            )?;
+            status(
+                &c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"conftick:ro","intervalSeconds":3600}"#))?,
+                400,
+            )?;
             // Register / read / list / delete.
-            let reg = c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"conftick:run","intervalSeconds":3600}"#))?;
+            let reg =
+                c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"conftick:run","intervalSeconds":3600}"#))?;
             status(&reg, 201)?;
             let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
             let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
@@ -4375,49 +4730,47 @@ fn checks(r: &mut Runner, disc: &Resp) {
             status(&c.send("DELETE", &format!("/v1/schedules/{id}"), &[], None)?, 204)?;
             status(&c.send("GET", &format!("/v1/schedules/{id}"), &[], None)?, 404)
         });
-        r.run(
-            "REG/SUBSCRIPTION-FIRES", Level::Optional("verb-subscriptions"),
-            |c| {
-                // Target: records the firing observably in its bound object's data.
-                let js = br#"function invoke(i){ obj.set("fired", "yes"); return "ok"; }"#;
-                let h = [("content-type", "text/javascript")];
-                status(
-                    &c.send("POST", "/v1/modules?verb=confsub:onev&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?,
-                    201,
-                )?;
-                let hj = [("content-type", "application/json")];
-                // ADR-0110: a subscription binds an EXISTING, readable topic, so
-                // the topic object is created first and the firing is its next
-                // write (an `onChange`), not its creation.
-                stored(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"0"}"#))?)?;
-                let reg = c.send(
+        r.run("REG/SUBSCRIPTION-FIRES", Level::Optional("verb-subscriptions"), |c| {
+            // Target: records the firing observably in its bound object's data.
+            let js = br#"function invoke(i){ obj.set("fired", "yes"); return "ok"; }"#;
+            let h = [("content-type", "text/javascript")];
+            status(
+                &c.send(
                     "POST",
-                    "/v1/subscriptions",
-                    &hj,
-                    Some(br#"{"topic":"confsubobj/1","target":"confsub:onev"}"#),
-                )?;
-                status(&reg, 201)?;
-                // A data-plane write auto-publishes onChange on its topic → the
-                // subscription fires → the target's write becomes visible. Delivery
-                // is asynchronous (a worker spawn under process isolation), so poll
-                // up to 30 s and exit on the first sighting; a delivery that never
-                // arrives still fails (restact#332).
-                stored(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"1"}"#))?)?;
-                let mut fired = false;
-                for _ in 0..300 {
-                    let g = c.send("GET", "/v1/confsub", &[], None)?;
-                    if g.body.contains("\"fired\":\"yes\"") {
-                        fired = true;
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    "/v1/modules?verb=confsub:onev&kind=action&lang=text/javascript&wall_ms=30000",
+                    &h,
+                    Some(js),
+                )?,
+                201,
+            )?;
+            let hj = [("content-type", "application/json")];
+            // ADR-0110: a subscription binds an EXISTING, readable topic, so
+            // the topic object is created first and the firing is its next
+            // write (an `onChange`), not its creation.
+            stored(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"0"}"#))?)?;
+            let reg =
+                c.send("POST", "/v1/subscriptions", &hj, Some(br#"{"topic":"confsubobj/1","target":"confsub:onev"}"#))?;
+            status(&reg, 201)?;
+            // A data-plane write auto-publishes onChange on its topic → the
+            // subscription fires → the target's write becomes visible. Delivery
+            // is asynchronous (a worker spawn under process isolation), so poll
+            // up to 30 s and exit on the first sighting; a delivery that never
+            // arrives still fails (restact#332).
+            stored(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"1"}"#))?)?;
+            let mut fired = false;
+            for _ in 0..300 {
+                let g = c.send("GET", "/v1/confsub", &[], None)?;
+                if g.body.contains("\"fired\":\"yes\"") {
+                    fired = true;
+                    break;
                 }
-                if !fired {
-                    return Err("the subscription did not fire within 30s of the published event".into());
-                }
-                Ok(())
-            },
-        );
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !fired {
+                return Err("the subscription did not fire within 30s of the published event".into());
+            }
+            Ok(())
+        });
     } else {
         let why = "needs a JS source tier to author the target";
         r.skip("REG/SCHEDULE-CRUD", why);
@@ -4493,7 +4846,15 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // A target that fails: the registration records `lastOutcome: error` with a closed code.
             let js = br#"function invoke(i){ throw new Error("conf-secret-text"); }"#;
             let h = [("content-type", "text/javascript")];
-            status(&c.send("POST", "/v1/modules?verb=confoutc:run&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?, 201)?;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confoutc:run&kind=action&lang=text/javascript&wall_ms=30000",
+                    &h,
+                    Some(js),
+                )?,
+                201,
+            )?;
             let hj = [("content-type", "application/json")];
             // The shortest interval the server accepts: a firing is observed within a check, or the
             // check is unavailable (a server whose floor is longer than a check can wait).
@@ -4511,7 +4872,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 status(&r, 400)?;
             }
             let Some(reg) = reg else {
-                return Err(format!("{UNAVAILABLE}the server's interval floor is above 10 s, so a firing cannot be observed in a check"));
+                return Err(format!(
+                    "{UNAVAILABLE}the server's interval floor is above 10 s, so a firing cannot be observed in a check"
+                ));
             };
             let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
             if v.get("lastOutcome").is_some() || v.get("lastError").is_some() {
@@ -4556,16 +4919,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // `verb-subscriptions` MUST implement the read gate and MUST advertise
     // `verb-subscriptions-read-gate` alongside it.
     let advertises_read_gate = r.features.contains("verb-subscriptions-read-gate");
-    r.run(
-        "DISC/VERB-SUB-READ-GATE", Level::Optional("verb-subscriptions"),
-        move |_c| {
-            if advertises_read_gate {
-                Ok(())
-            } else {
-                Err("`verb-subscriptions` is advertised without `verb-subscriptions-read-gate`".into())
-            }
-        },
-    );
+    r.run("DISC/VERB-SUB-READ-GATE", Level::Optional("verb-subscriptions"), move |_c| {
+        if advertises_read_gate {
+            Ok(())
+        } else {
+            Err("`verb-subscriptions` is advertised without `verb-subscriptions-read-gate`".into())
+        }
+    });
 
     // Operator clean-reset (ADR-0047). Potentially DESTRUCTIVE when the host
     // admits the anonymous caller (an open demo host with `public` configured),
@@ -4620,15 +4980,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // verb route in discovery appears under `paths` (one path per deployed verb).
     let disc_body = disc.body.clone();
     r.run("OPT/OPENAPI-01", Level::Optional("openapi-document"), move |c| {
-        let dv: serde_json::Value =
-            serde_json::from_str(&disc_body).map_err(|e| format!("discovery JSON: {e}"))?;
-        let loc = dv["service"]["openapi"]
-            .as_str()
-            .ok_or("service.openapi missing from discovery")?;
+        let dv: serde_json::Value = serde_json::from_str(&disc_body).map_err(|e| format!("discovery JSON: {e}"))?;
+        let loc = dv["service"]["openapi"].as_str().ok_or("service.openapi missing from discovery")?;
         let resp = c.send_ref("GET", loc, "/.well-known/restact", &[], None)?;
         status(&resp, 200)?;
-        let doc: serde_json::Value =
-            serde_json::from_str(&resp.body).map_err(|e| format!("openapi JSON: {e}"))?;
+        let doc: serde_json::Value = serde_json::from_str(&resp.body).map_err(|e| format!("openapi JSON: {e}"))?;
         if doc.get("openapi").and_then(|v| v.as_str()).is_none() {
             return Err("document has no `openapi` member".into());
         }
@@ -4662,9 +5018,52 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
     write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
     match (alice, bob) {
-        (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
+        (Some(a), Some(b)) => authz_checks(
+            r,
+            &a,
+            &b,
+            has_py,
+            disc.body.contains("text/javascript"),
+            revocation_latency_secs(disc),
+            &binding_mode,
+        ),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "OPT/VERB-OWNED-04", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/ROOT-SCOPE-DEFINE-403", "AUTHZ/ROOT-SCOPE-REPLACE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/WRITE-AUTHORITY-OWNER-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
+            for id in [
+                "AUTHZ/OWNER-01",
+                "AUTHZ/ANON-401",
+                "AUTHZ/OTHER-403",
+                "AUTHZ/BADTOKEN-401",
+                "AUTHZ/OWNER-FIXED-OBJ",
+                "AUTHZ/OWNER-FIXED-VERB",
+                "AUTHZ/OWNER-CLIENT-SUBJECT",
+                "AUTHZ/REDEPLOY-NONGRANTEE-403",
+                "AUTHZ/REDEPLOY-GRANTEE",
+                "OPT/VERB-OWNED-04",
+                "AUTHZ/REDEPLOY-MANAGE-403",
+                "AUTHZ/ROOT-SCOPE-DEFINE-403",
+                "AUTHZ/ROOT-SCOPE-REPLACE-403",
+                "AUTHZ/FRESHKEY-OTHER-403",
+                "AUTHZ/FRESHKEY-WILDCARD-403",
+                "AUTHZ/WRITE-AUTHORITY-OWNER-403",
+                "AUTHZ/CASCADE-FAILCLOSED",
+                "AUTHZ/ANCESTOR-CLAIM",
+                "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME",
+                "OPT/PROPDEF-02",
+                "OPT/ADMIN-REOWN-01",
+                "OPT/ADMIN-REOWN-02",
+                "OPT/HOOK-READ-GATE",
+                "AUTHZ/VND-HIDDEN",
+                "AUTHZ/VND-EXEC",
+                "AUTHZ/VND-EXEC-COMPOSE",
+                "DISCOVERY/FILTERED",
+                "DISCOVERY/EXEC-ONLY",
+                "DISCOVERY/BADTOKEN-401",
+                "DISCOVERY/VARY",
+                "DISCOVERY/HIDDEN-INVOKE-403",
+                "OPENAPI/FILTERED",
+                "DISCOVERY/READERS",
+                "DISCOVERY/SUBTOKEN-EMPTY",
+            ] {
                 r.skip(id, "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -4684,7 +5083,10 @@ fn vnd_js_throw(code: &str, msg: &str) -> String {
 
 fn vnd_deploy(c: &Client, verb_q: &str, lang: &str, src: &[u8]) -> Result<(), String> {
     let h = [("content-type", lang)];
-    status(&c.send("POST", &format!("/v1/modules?verb={verb_q}&exec=public&lang={lang}&wall_ms=30000"), &h, Some(src))?, 201)
+    status(
+        &c.send("POST", &format!("/v1/modules?verb={verb_q}&exec=public&lang={lang}&wall_ms=30000"), &h, Some(src))?,
+        201,
+    )
 }
 
 /// Dot-segment targets. By default each is refused `400 invalid-input`. With `normalized`, the `served`
@@ -4700,14 +5102,18 @@ fn dot_segments(c: &Client, normalized: bool, raw: &[&str], served: &[&str]) -> 
     }
     let clean = c.send("GET", &qin("/v1/conf:wc", "alpha beta gamma"), &[], None)?;
     if !(200..300).contains(&clean.status) {
-        return Err(format!("{UNAVAILABLE}the deployed probe /v1/conf:wc answered {}, so a normalized path cannot be compared", clean.status));
+        return Err(format!(
+            "{UNAVAILABLE}the deployed probe /v1/conf:wc answered {}, so a normalized path cannot be compared",
+            clean.status
+        ));
     }
     for path in served {
         let r = c.send("GET", &qin(path, "alpha beta gamma"), &[], None)?;
         if r.status == clean.status && r.body == clean.body {
             continue;
         }
-        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: neither the clean path's answer nor a refusal: {e}"))?;
+        vnd_problem(&r, 400, "invalid-input")
+            .map_err(|e| format!("GET {path}: neither the clean path's answer nor a refusal: {e}"))?;
     }
     Ok(())
 }
@@ -4733,7 +5139,12 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
     let patterns = r.features.contains("compose-patterns");
 
     r.run("OPT/VND-01", vnd, |c| {
-        for (method, path) in [("GET", "/v1/vnd1:nosuch"), ("POST", "/v1/vnd1:nosuch"), ("GET", "/v1/vnd1/deep/x:nosuch"), ("POST", "/v1/:vnd1nosuch")] {
+        for (method, path) in [
+            ("GET", "/v1/vnd1:nosuch"),
+            ("POST", "/v1/vnd1:nosuch"),
+            ("GET", "/v1/vnd1/deep/x:nosuch"),
+            ("POST", "/v1/:vnd1nosuch"),
+        ] {
             // A `GET` reads no input; only the `POST` arms carry content.
             let r = c.send(method, path, &[], (method == "POST").then_some(&b"x"[..]))?;
             vnd_problem(&r, 404, "verb-not-deployed").map_err(|e| format!("{method} {path}: {e}"))?;
@@ -4751,7 +5162,15 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
         let r = c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?;
         vnd_problem(&r, 405, "method-not-allowed")?;
         // An entity verb resolves for an instance that was never stored.
-        status(&c.send("POST", "/v1/modules?verb=vnd2ctr/%7Bid%7D:wc&kind=function", &[("content-type", "application/wasm")], Some(&wc))?, 201)?;
+        status(
+            &c.send(
+                "POST",
+                "/v1/modules?verb=vnd2ctr/%7Bid%7D:wc&kind=function",
+                &[("content-type", "application/wasm")],
+                Some(&wc),
+            )?,
+            201,
+        )?;
         let r = c.send("GET", &qin("/v1/vnd2ctr/never-stored:wc", "a b"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "2"))
     });
@@ -4759,7 +5178,10 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
         r.run("OPT/VND-03", vnd, |c| {
             let demo = fixture("RESTACT_FIX_DEMO")?;
             let h = [("content-type", "application/wasm")];
-            status(&c.send("POST", "/v1/modules?verb=vnd3:caller&kind=action&calls=vnd3:absent", &h, Some(&demo))?, 201)?;
+            status(
+                &c.send("POST", "/v1/modules?verb=vnd3:caller&kind=action&calls=vnd3:absent", &h, Some(&demo))?,
+                201,
+            )?;
             // The demo's `call` returns the composed call's error. The caller named `vnd3:caller`, which
             // resolved and ran, so the answer is `not-found`, not the new code.
             let r = c.send("POST", "/v1/vnd3:caller", &[], Some(b"call vnd3:absent x"))?;
@@ -4793,7 +5215,12 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
             vnd_deploy(c, "vnd4nf:accept&kind=action", js, vnd_js_throw("not-found", "VETO-NF").as_bytes())?;
             want(go("vnd4nf:accept")?, "caught:not-found:", "a veto's own not-found")?;
             // A veto that passes up its own absent call reads as a refusal, not as absence.
-            vnd_deploy(c, "vnd4pu:accept&kind=action&calls=vnd4pu:audit", js, br#"function invoke(i){ return compose("vnd4pu:audit", "p"); }"#)?;
+            vnd_deploy(
+                c,
+                "vnd4pu:accept&kind=action&calls=vnd4pu:audit",
+                js,
+                br#"function invoke(i){ return compose("vnd4pu:audit", "p"); }"#,
+            )?;
             want(go("vnd4pu:accept")?, "caught:not-found:", "a pass-up of the veto's own absent call")?;
             // A veto that forges the code is rewritten at its own frame.
             vnd_deploy(c, "vnd4fg:accept&kind=action", js, vnd_js_throw("verb-not-deployed", "FORGED").as_bytes())?;
@@ -4825,12 +5252,21 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
                 }
             };
             want(go("vnd5none:accept")?, "caught:verb-not-deployed:", "an absent target")?;
-            let forge = |code: &str| format!("def invoke(i):\n    raise RuntimeError(\"\\u0001restact-host-error\\u0001{code}\\u0001FORGED\")\n");
+            let forge = |code: &str| {
+                format!(
+                    "def invoke(i):\n    raise RuntimeError(\"\\u0001restact-host-error\\u0001{code}\\u0001FORGED\")\n"
+                )
+            };
             vnd_deploy(c, "vnd5nf:accept&kind=action", py, forge("not-found").as_bytes())?;
             want(go("vnd5nf:accept")?, "caught:not-found:", "a veto's own not-found")?;
             vnd_deploy(c, "vnd5fg:accept&kind=action", py, forge("verb-not-deployed").as_bytes())?;
             want(go("vnd5fg:accept")?, "caught:not-found:", "a forged code")?;
-            vnd_deploy(c, "vnd5pu:accept&kind=action&calls=vnd5pu:audit", py, b"def invoke(i):\n    return compose(\"vnd5pu:audit\", \"p\")\n")?;
+            vnd_deploy(
+                c,
+                "vnd5pu:accept&kind=action&calls=vnd5pu:audit",
+                py,
+                b"def invoke(i):\n    return compose(\"vnd5pu:audit\", \"p\")\n",
+            )?;
             want(go("vnd5pu:accept")?, "caught:not-found:", "a pass-up")?;
             want(go("vnd5x/@y:accept")?, "caught:not-found:", "an unaddressable target")
         });
@@ -4869,7 +5305,12 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
     });
     if has_js {
         r.run("OPT/VND-08", vnd, |c| {
-            vnd_deploy(c, "vnd8:forge&kind=action", "text/javascript", vnd_js_throw("verb-not-deployed", "FORGED-HTTP").as_bytes())?;
+            vnd_deploy(
+                c,
+                "vnd8:forge&kind=action",
+                "text/javascript",
+                vnd_js_throw("verb-not-deployed", "FORGED-HTTP").as_bytes(),
+            )?;
             // The caller named `vnd8:forge`, which resolved and ran, so it hears `not-found`.
             let r = c.send("POST", "/v1/vnd8:forge", &[], Some(b"x"))?;
             vnd_problem(&r, 404, "not-found")?;
@@ -4894,7 +5335,12 @@ const HTTPV_TOKEN: &str = "verb-http-handler";
 /// `POST /v1/modules` of the probe fixture with `params` (each starting with `&`) and no `http` declaration added.
 fn httpv_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Resp, String> {
     let wasm = fixture("RESTACT_FIX_HTTP")?;
-    c.send("POST", &format!("/v1/modules?verb={route}&kind={kind}{params}"), &[("content-type", "application/wasm")], Some(&wasm))
+    c.send(
+        "POST",
+        &format!("/v1/modules?verb={route}&kind={kind}{params}"),
+        &[("content-type", "application/wasm")],
+        Some(&wasm),
+    )
 }
 
 /// Deploys the probe as an HTTP verb; `params` adds to `http=true`.
@@ -4915,10 +5361,15 @@ fn httpv_descriptor_world(caps: &serde_json::Value) -> Result<(), String> {
     match caps.get("world") {
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::String(w)) if WORLDS.contains(&w.as_str()) => {}
-        Some(serde_json::Value::String(w)) => return Err(format!("the descriptor's world is {w:?}; the probe imports object and compose, so want one of {WORLDS:?}")),
+        Some(serde_json::Value::String(w)) => {
+            return Err(format!(
+                "the descriptor's world is {w:?}; the probe imports object and compose, so want one of {WORLDS:?}"
+            ))
+        }
         Some(other) => return Err(format!("the descriptor's world is not a string: {other}")),
     }
-    let ifaces: Vec<&str> = caps["interfaces"].as_array().map(|a| a.iter().filter_map(|i| i.as_str()).collect()).unwrap_or_default();
+    let ifaces: Vec<&str> =
+        caps["interfaces"].as_array().map(|a| a.iter().filter_map(|i| i.as_str()).collect()).unwrap_or_default();
     for want in ["rest-act:plugin/request", "rest-act:plugin/response"] {
         if !ifaces.contains(&want) {
             return Err(format!("the descriptor's interfaces lack {want}: {}", caps["interfaces"]));
@@ -4952,7 +5403,10 @@ fn repeated_field_outcome(status: u16, code: &str, body: &str) -> Result<&'stati
         400 => Err(format!("status 400 with restact_code {code:?}, wanted invalid-input")),
         200..=299 if body == "one, two" => Ok("passed combined as `one, two`"),
         200..=299 => Err(format!("status {status} read {:?}, wanted the combined `one, two`", truncate(body))),
-        _ => Err(format!("status {status}, wanted 400 invalid-input or a 2xx reading `one, two`; body={}", truncate(body))),
+        _ => Err(format!(
+            "status {status}, wanted 400 invalid-input or a 2xx reading `one, two`; body={}",
+            truncate(body)
+        )),
     }
 }
 
@@ -4990,12 +5444,22 @@ fn httpv_single_value_name(ceiling: &[String]) -> Option<String> {
 /// A ceiling name a check can declare and send once: the single-value one when there is one, else any name the
 /// client does not add on its own. `None` skips the check.
 fn httpv_readable_name(ceiling: &[String], single: Option<&str>) -> Option<String> {
-    single.map(String::from).or_else(|| ceiling.iter().find(|n| !matches!(n.as_str(), "accept" | "accept-language" | "accept-encoding" | "content-type" | "user-agent")).cloned())
+    single.map(String::from).or_else(|| {
+        ceiling
+            .iter()
+            .find(|n| {
+                !matches!(n.as_str(), "accept" | "accept-language" | "accept-encoding" | "content-type" | "user-agent")
+            })
+            .cloned()
+    })
 }
 
 /// The problem's `detail` member, empty when the body is not JSON or has none.
 fn problem_detail(r: &Resp) -> String {
-    serde_json::from_str::<serde_json::Value>(&r.body).ok().and_then(|v| v["detail"].as_str().map(String::from)).unwrap_or_default()
+    serde_json::from_str::<serde_json::Value>(&r.body)
+        .ok()
+        .and_then(|v| v["detail"].as_str().map(String::from))
+        .unwrap_or_default()
 }
 
 /// The refusal's `detail` names one of `names` as a whole parameter name: `http` is not `https`,
@@ -5013,7 +5477,11 @@ fn detail_names_any(r: &Resp, names: &[&str]) -> Result<(), String> {
     if found {
         Ok(())
     } else {
-        Err(format!("the detail must name the parameter {}, got {:?}", names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(" or "), truncate(&detail)))
+        Err(format!(
+            "the detail must name the parameter {}, got {:?}",
+            names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(" or "),
+            truncate(&detail)
+        ))
     }
 }
 
@@ -5036,9 +5504,14 @@ fn httpv_mcp_result(r: &Resp) -> Result<serde_json::Value, String> {
     let json = if r.body.trim_start().starts_with('{') {
         r.body.clone()
     } else {
-        r.body.lines().rev().find_map(|l| l.strip_prefix("data:").map(|d| d.trim().to_string())).ok_or_else(|| format!("no JSON-RPC message in {}", truncate(&r.body)))?
+        r.body
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("data:").map(|d| d.trim().to_string()))
+            .ok_or_else(|| format!("no JSON-RPC message in {}", truncate(&r.body)))?
     };
-    let v: serde_json::Value = serde_json::from_str(&json).map_err(|e| format!("not JSON-RPC ({e}): {}", truncate(&json)))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&json).map_err(|e| format!("not JSON-RPC ({e}): {}", truncate(&json)))?;
     v.get("result").cloned().ok_or_else(|| format!("no result in {}", truncate(&json)))
 }
 
@@ -5122,7 +5595,11 @@ fn webhook_headers(scheme: &str, key: &[u8], ts: u64, msg_id: &str, body: &[u8])
         }
         _ => {
             let mac = to_base64(&hmac_sha256(key, &[msg_id.as_bytes(), b".", t.as_bytes(), b".", body]));
-            vec![("webhook-id".into(), msg_id.into()), ("webhook-timestamp".into(), t), ("webhook-signature".into(), format!("v1,{mac}"))]
+            vec![
+                ("webhook-id".into(), msg_id.into()),
+                ("webhook-timestamp".into(), t),
+                ("webhook-signature".into(), format!("v1,{mac}")),
+            ]
         }
     }
 }
@@ -5130,7 +5607,11 @@ fn webhook_headers(scheme: &str, key: &[u8], ts: u64, msg_id: &str, body: &[u8])
 /// `&runs_as=owner` where `runs-as-owner` is advertised, else nothing: a server without the token refuses the
 /// parameter, and these deliveries use no owner authority (HTTP Verbs §Cost of a delivery).
 fn webhook_runs_as(owner_run: bool) -> &'static str {
-    if owner_run { "&runs_as=owner" } else { "" }
+    if owner_run {
+        "&runs_as=owner"
+    } else {
+        ""
+    }
 }
 
 /// 32 bytes from the OS RNG: a webhook key that nothing a delivery carries can rebuild.
@@ -5143,7 +5624,9 @@ fn webhook_random_key() -> Result<[u8; 32], String> {
 /// The secrets mount path and the verifier owner the webhook checks need, or the `UNAVAILABLE` skip naming the missing variable.
 fn webhook_env() -> Result<(String, String), String> {
     let Some(mount) = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH").ok().filter(|p| !p.is_empty()) else {
-        return Err(format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH names no secrets mount path to write a key under"));
+        return Err(format!(
+            "{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH names no secrets mount path to write a key under"
+        ));
     };
     let owner = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_OWNER").ok().filter(|p| !p.is_empty()).ok_or_else(|| {
         format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_OWNER names no subject for the secret's verifiers member")
@@ -5161,7 +5644,11 @@ fn webhook_teardown(c: &Client, mount: &str, name: &str, route: &str) -> Result<
             Err(e) => failed.push(format!("deleting the {what} {path}: {e}")),
         }
     }
-    if failed.is_empty() { Ok(()) } else { Err(format!("teardown failed, the receiver may still be deployed: {}", failed.join("; "))) }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("teardown failed, the receiver may still be deployed: {}", failed.join("; ")))
+    }
 }
 
 /// Where a receiver's secret lives, which verb deploys, what the secret holds and the deploy parameters it adds.
@@ -5177,7 +5664,11 @@ struct WebhookReceiver<'a> {
 /// Writes the key, deploys the receiver, runs `check`, then always removes the verb and the secret. A failed check
 /// keeps its own verdict (a teardown error is appended to it); a passed check whose teardown failed fails naming
 /// the teardown, since a public receiver left behind is not a clean run.
-fn webhook_receiver(c: &Client, rx: &WebhookReceiver, check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+fn webhook_receiver(
+    c: &Client,
+    rx: &WebhookReceiver,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let WebhookReceiver { mount, name, route, value, verifiers, deploy_params } = rx;
     let put = c.send(
         "PUT",
@@ -5186,10 +5677,15 @@ fn webhook_receiver(c: &Client, rx: &WebhookReceiver, check: impl FnOnce() -> Re
         Some(serde_json::json!({"value": value, "verifiers": verifiers}).to_string().as_bytes()),
     )?;
     if !(200..300).contains(&put.status) {
-        return Err(format!("{UNAVAILABLE}the secrets mount refused the key (status {}): {}", put.status, truncate(&put.body)));
+        return Err(format!(
+            "{UNAVAILABLE}the secrets mount refused the key (status {}): {}",
+            put.status,
+            truncate(&put.body)
+        ));
     }
     // The receiver needs only its own body output, so object data and composition are withheld.
-    let outcome = httpv_deploy(c, route, "action", &format!("&object=deny&compose=deny{deploy_params}")).and_then(|()| check());
+    let outcome =
+        httpv_deploy(c, route, "action", &format!("&object=deny&compose=deny{deploy_params}")).and_then(|()| check());
     match (outcome, webhook_teardown(c, mount, name, route)) {
         (Ok(()), td) => td,
         (Err(e), Ok(())) => Err(e),
@@ -5206,14 +5702,24 @@ fn webhook_method_check(c: &Client, owner_run: bool) -> Result<(), String> {
     let route = "confwhmethod:recv";
     let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
     let params = format!("&exec=public{}&verify=github&verify_secret={mount}/confwhmethod", webhook_runs_as(owner_run));
-    let rx = WebhookReceiver { mount: &mount, name: "confwhmethod", route, value: &key, verifiers: &verifiers, deploy_params: &params };
+    let rx = WebhookReceiver {
+        mount: &mount,
+        name: "confwhmethod",
+        route,
+        value: &key,
+        verifiers: &verifiers,
+        deploy_params: &params,
+    };
     webhook_receiver(c, &rx, || {
         let anon = c.anonymous();
         for method in ["GET", "PUT", "DELETE"] {
             let r = anon.send(method, &format!("/v1/{route}"), &[], None)?;
             status(&r, 405).map_err(|e| format!("{method} with no signature: {e}"))?;
             if r.body.contains("signature-invalid") {
-                return Err(format!("{method}: the refusal came from verification, not method routing: {}", truncate(&r.body)));
+                return Err(format!(
+                    "{method}: the refusal came from verification, not method routing: {}",
+                    truncate(&r.body)
+                ));
             }
             if !r.allow.clone().unwrap_or_default().contains("POST") {
                 return Err(format!("{method}: the 405 carries no Allow naming POST"));
@@ -5246,7 +5752,14 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, 
     let route = format!("{name}:recv");
     let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
     let params = format!("&exec=public{}&verify={scheme}&verify_secret={mount}/{name}", webhook_runs_as(owner_run));
-    let rx = WebhookReceiver { mount: &mount, name: &name, route: &route, value: &value, verifiers: &verifiers, deploy_params: &params };
+    let rx = WebhookReceiver {
+        mount: &mount,
+        name: &name,
+        route: &route,
+        value: &value,
+        verifiers: &verifiers,
+        deploy_params: &params,
+    };
     webhook_receiver(c, &rx, || {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let ops = serde_json::json!([{"op": "body", "value": format!("ran:{nonce}")}]).to_string();
@@ -5260,7 +5773,10 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, 
         let refused = |r: &Resp, reason: &str, what: &str| -> Result<(), String> {
             status(r, 403).map_err(|e| format!("{what}: {e}"))?;
             if !r.body.contains("signature-invalid") || !r.body.contains(reason) {
-                return Err(format!("{what}: want a 403 signature-invalid naming '{reason}', got {}", truncate(&r.body)));
+                return Err(format!(
+                    "{what}: want a 403 signature-invalid naming '{reason}', got {}",
+                    truncate(&r.body)
+                ));
             }
             if !r.header_values("www-authenticate").is_empty() {
                 return Err(format!("{what}: a WWW-Authenticate field was sent"));
@@ -5290,7 +5806,11 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, 
         let again = send(&good, body)?;
         httpv_status(&again, 200, "the same delivery again")?;
         if !again.body.is_empty() || again.header_values("restact-webhook-replay") != ["1"] {
-            return Err(format!("a redelivery must be an empty 200 with Restact-Webhook-Replay: 1, got {:?} {}", again.header_values("restact-webhook-replay"), truncate(&again.body)));
+            return Err(format!(
+                "a redelivery must be an empty 200 with Restact-Webhook-Replay: 1, got {:?} {}",
+                again.header_values("restact-webhook-replay"),
+                truncate(&again.body)
+            ));
         }
         Ok(())
     })
@@ -5332,7 +5852,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         // The probe imports `request` and `response`; a server that does not grant them refuses the upload.
         if fixture_opt("RESTACT_FIX_HTTP").is_some() {
             let up = httpv_upload(c, "httpv-absent:probe", "function", "")?;
-            vnd_problem(&up, 403, "disallowed-import").map_err(|e| format!("a component importing request/response is refused at upload: {e}"))?;
+            vnd_problem(&up, 403, "disallowed-import")
+                .map_err(|e| format!("a component importing request/response is refused at upload: {e}"))?;
         }
         Ok(None)
     });
@@ -5390,7 +5911,14 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         ];
         for (lang, [method, setter, caught, control]) in langs {
             let hs = [("content-type", lang)];
-            let deploy = |src: &str| c.send("POST", &format!("/v1/modules?verb={route}&kind=action&lang={lang}&wall_ms=30000"), &hs, Some(src.as_bytes()));
+            let deploy = |src: &str| {
+                c.send(
+                    "POST",
+                    &format!("/v1/modules?verb={route}&kind=action&lang={lang}&wall_ms=30000"),
+                    &hs,
+                    Some(src.as_bytes()),
+                )
+            };
             let up = deploy(method)?;
             if up.status == 415 {
                 continue;
@@ -5398,7 +5926,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             status(&up, 201).map_err(|e| format!("deploying the {lang} verb: {e}"))?;
             let run = || c.send("POST", &format!("/v1/{route}"), &[("content-type", "application/json")], Some(b"{}"));
             let r1 = run()?;
-            vnd_problem(&r1, 500, "trap").map_err(|e| format!("{lang} request.method() in a verb without http=true: {e}"))?;
+            vnd_problem(&r1, 500, "trap")
+                .map_err(|e| format!("{lang} request.method() in a verb without http=true: {e}"))?;
             if r1.body.contains("RAN_OK") {
                 return Err(format!("the verb completed: {}", truncate(&r1.body)));
             }
@@ -5417,21 +5946,38 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
                 return Ok(());
             }
             let kid = format!("{}:run", httpv_fresh_key("nohttpkid").replace('-', ""));
-            let kid_src = if lang == "text/javascript" { "function invoke(i){ return request.method(); }" } else { "def invoke(i):\n    return request.method()\n" };
-            let r = c.send("POST", &format!("/v1/modules?verb={kid}&kind=function&lang={lang}&wall_ms=30000"), &hs, Some(kid_src.as_bytes()))?;
+            let kid_src = if lang == "text/javascript" {
+                "function invoke(i){ return request.method(); }"
+            } else {
+                "def invoke(i):\n    return request.method()\n"
+            };
+            let r = c.send(
+                "POST",
+                &format!("/v1/modules?verb={kid}&kind=function&lang={lang}&wall_ms=30000"),
+                &hs,
+                Some(kid_src.as_bytes()),
+            )?;
             status(&r, 201).map_err(|e| format!("deploying the {lang} callee: {e}"))?;
             let caller_src = if lang == "text/javascript" {
                 format!("function hostCode(e){{ var m=String((e&&e.message)||\"\"); return m.indexOf(\"\\u0001restact-host-error\\u0001\")===0 ? m.split(\"\\u0001\")[2] : null; }} function invoke(i){{ try {{ compose('{kid}', ''); }} catch (e) {{ return 'CAUGHT:' + hostCode(e); }} return 'RAN_OK'; }}")
             } else {
                 format!("def invoke(i):\n    try:\n        compose('{kid}', '')\n    except Exception as e:\n        m = str(e)\n        parts = m.split(chr(1))\n        return 'CAUGHT:' + (parts[2] if m.startswith(chr(1) + 'restact-host-error' + chr(1)) and len(parts) > 2 else 'none')\n    return 'RAN_OK'\n")
             };
-            let r = c.send("POST", &format!("/v1/modules?verb={route}&kind=action&lang={lang}&calls={kid}&wall_ms=30000"), &hs, Some(caller_src.as_bytes()))?;
+            let r = c.send(
+                "POST",
+                &format!("/v1/modules?verb={route}&kind=action&lang={lang}&calls={kid}&wall_ms=30000"),
+                &hs,
+                Some(caller_src.as_bytes()),
+            )?;
             // The caller replaces the control on `route`.
             deploy_replaced(&r).map_err(|e| format!("deploying the {lang} caller: {e}"))?;
             let r = run()?;
             status(&r, 200).map_err(|e| format!("{lang} a caller that catches its callee's trap: {e}"))?;
             if !r.body.contains("CAUGHT:trap") || r.body.contains("RAN_OK") {
-                return Err(format!("{lang} the caller did not catch hostCode trap from its callee: {}", truncate(&r.body)));
+                return Err(format!(
+                    "{lang} the caller did not catch hostCode trap from its callee: {}",
+                    truncate(&r.body)
+                ));
             }
             return Ok(());
         }
@@ -5514,7 +6060,11 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             ("httpv-sb:fn", true, vec![200, 204, 400, 403, 404, 409, 410, 415, 422]),
         ] {
             for s in set {
-                let ops = if s == 204 { httpv_with_status(s, serde_json::json!([])) } else { httpv_with_status(s, body.clone()) };
+                let ops = if s == 204 {
+                    httpv_with_status(s, serde_json::json!([]))
+                } else {
+                    httpv_with_status(s, body.clone())
+                };
                 let what = format!("{} {s}", if is_fn { "function" } else { "action" });
                 let r = if is_fn { httpv_fn(c, route, &ops, &[])? } else { httpv_act(c, route, &ops, &[])? };
                 httpv_status(&r, s, &what)?;
@@ -5538,17 +6088,27 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let body = serde_json::json!([{"op": "body", "value": "x"}]);
         // 1xx, 401/407, 408/421/425, 429 and 5xx, 304/412, 301/307/308, 206/416, and values outside 100 to 599.
         let shared = [
-            100u16, 101, 102, 199, 401, 407, 408, 421, 425, 429, 500, 501, 502, 503, 504, 599, 304, 412, 301, 307, 308, 206, 416, 99, 600, 1000, 300,
+            100u16, 101, 102, 199, 401, 407, 408, 421, 425, 429, 500, 501, 502, 503, 504, 599, 304, 412, 301, 307, 308,
+            206, 416, 99, 600, 1000, 300,
         ];
         for s in shared {
-            httpv_refused(&httpv_act(c, "httpv-sr:act", &httpv_with_status(s, body.clone()), &[])?, &format!("action {s}"))?;
-            httpv_refused(&httpv_fn(c, "httpv-sr:fn", &httpv_with_status(s, body.clone()), &[])?, &format!("function {s}"))?;
+            httpv_refused(
+                &httpv_act(c, "httpv-sr:act", &httpv_with_status(s, body.clone()), &[])?,
+                &format!("action {s}"),
+            )?;
+            httpv_refused(
+                &httpv_fn(c, "httpv-sr:fn", &httpv_with_status(s, body.clone()), &[])?,
+                &format!("function {s}"),
+            )?;
         }
         // A status outside the kind's baseline: 302 from an action, 303 from a function, and the action-only
         // statuses from a function.
         httpv_refused(&httpv_act(c, "httpv-sr:act", &httpv_with_status(302, body.clone()), &[])?, "action 302")?;
         for s in [303u16, 201, 202] {
-            httpv_refused(&httpv_fn(c, "httpv-sr:fn", &httpv_with_status(s, body.clone()), &[])?, &format!("function {s}"))?;
+            httpv_refused(
+                &httpv_fn(c, "httpv-sr:fn", &httpv_with_status(s, body.clone()), &[])?,
+                &format!("function {s}"),
+            )?;
         }
         // 204 with a body; 202 with a Location; 201 without any content is fine (control).
         httpv_refused(&httpv_act(c, "httpv-sr:act", &httpv_with_status(204, body.clone()), &[])?, "204 with a body")?;
@@ -5558,7 +6118,10 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let ops = serde_json::json!([{"op": "set-status", "value": 303}, httpv_set_header("Location", "/a/b")]);
         httpv_refused(&httpv_act(c, "httpv-sr:act", &ops, &[])?, "303 under redirects=none")?;
         httpv_deploy(c, "httpv-sr-grant:act", "action", "&redirects=same-origin")?;
-        httpv_refused(&httpv_act(c, "httpv-sr-grant:act", &httpv_with_status(303, serde_json::json!([])), &[])?, "303 without a Location")?;
+        httpv_refused(
+            &httpv_act(c, "httpv-sr-grant:act", &httpv_with_status(303, serde_json::json!([])), &[])?,
+            "303 without a Location",
+        )?;
         // Control: the baseline status is still served, so the refusals above are the status's.
         httpv_status(&httpv_act(c, "httpv-sr:act", &httpv_with_status(409, body.clone()), &[])?, 409, "control 409")
     });
@@ -5575,7 +6138,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         if !r.header_values("content-language").iter().any(|v| v.contains("en")) {
             return Err(format!("Content-Language was not sent: {:?}", r.headers));
         }
-        let ops = serde_json::json!([httpv_set_header("Content-Disposition", "attachment; filename=\"report.txt\""), body]);
+        let ops =
+            serde_json::json!([httpv_set_header("Content-Disposition", "attachment; filename=\"report.txt\""), body]);
         let r = httpv_act(c, "httpv-hd:act", &ops, &[])?;
         httpv_status(&r, 200, "Content-Disposition")?;
         let cd = r.header_values("content-disposition").join(", ");
@@ -5585,10 +6149,30 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         // Every other name is refused, and a refusal never repeats the value.
         let secret = "zz-7731-secret";
         for name in [
-            "Set-Cookie", "Content-Length", "Transfer-Encoding", "Connection", "Upgrade", "Keep-Alive", "Access-Control-Allow-Origin",
-            "Access-Control-Expose-Headers", "Strict-Transport-Security", "Alt-Svc", "NEL", "Report-To", "Reporting-Endpoints", "Refresh",
-            "WWW-Authenticate", "Proxy-Authenticate", "Clear-Site-Data", "X-Accel-Redirect", "X-Sendfile", "Restact-Read-Set", "ETag",
-            "Last-Modified", "X-Httpv-Custom", "Content-Type-Options",
+            "Set-Cookie",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Upgrade",
+            "Keep-Alive",
+            "Access-Control-Allow-Origin",
+            "Access-Control-Expose-Headers",
+            "Strict-Transport-Security",
+            "Alt-Svc",
+            "NEL",
+            "Report-To",
+            "Reporting-Endpoints",
+            "Refresh",
+            "WWW-Authenticate",
+            "Proxy-Authenticate",
+            "Clear-Site-Data",
+            "X-Accel-Redirect",
+            "X-Sendfile",
+            "Restact-Read-Set",
+            "ETag",
+            "Last-Modified",
+            "X-Httpv-Custom",
+            "Content-Type-Options",
         ] {
             let ops = serde_json::json!([httpv_set_header(name, secret), body]);
             let r = httpv_act(c, "httpv-hd:act", &ops, &[])?;
@@ -5601,10 +6185,19 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             }
         }
         // The case of a name does not matter.
-        httpv_refused(&httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("sEt-CoOkIe", "a=b")]), &[])?, "set-cookie in mixed case")?;
+        httpv_refused(
+            &httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("sEt-CoOkIe", "a=b")]), &[])?,
+            "set-cookie in mixed case",
+        )?;
         // Value bytes: visible ASCII, space and tab only, and no line folding or injection.
-        for (what, v) in [("a control character", "en\u{1}"), ("a line break", "en\r\nSet-Cookie: x=1"), ("DEL", "en\u{7f}"), ("a non-ASCII byte", "en\u{e9}")] {
-            let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Language", v), body]), &[])?;
+        for (what, v) in [
+            ("a control character", "en\u{1}"),
+            ("a line break", "en\r\nSet-Cookie: x=1"),
+            ("DEL", "en\u{7f}"),
+            ("a non-ASCII byte", "en\u{e9}"),
+        ] {
+            let r =
+                httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Language", v), body]), &[])?;
             httpv_refused(&r, what)?;
             if !r.header_values("set-cookie").is_empty() {
                 return Err(format!("{what}: an injected Set-Cookie was sent"));
@@ -5612,7 +6205,15 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         }
         // The fields a verb sets are at most 8192 bytes together; a list of valid tags past it is refused.
         let long = vec!["en"; 3000].join(",");
-        httpv_refused(&httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Language", &long), body]), &[])?, "fields over 8192 bytes")?;
+        httpv_refused(
+            &httpv_act(
+                c,
+                "httpv-hd:act",
+                &serde_json::json!([httpv_set_header("Content-Language", &long), body]),
+                &[],
+            )?,
+            "fields over 8192 bytes",
+        )?;
         // Content-Disposition: only `inline` and `attachment`, only a file name, nothing that decodes to a path.
         for (what, v) in [
             ("another disposition type", "weird; filename=\"a.txt\""),
@@ -5627,7 +6228,12 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             ("a format character (Cf), U+202E", "attachment; filename*=UTF-8''a%E2%80%AEb.txt"),
             ("a file name over 255 bytes", &format!("attachment; filename=\"{}\"", "a".repeat(256))),
         ] {
-            let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+            let r = httpv_act(
+                c,
+                "httpv-hd:act",
+                &serde_json::json!([httpv_set_header("Content-Disposition", v), body]),
+                &[],
+            )?;
             httpv_refused(&r, what)?;
         }
         // An empty file name is no name: it is dropped, never refused, and a non-empty `filename*` still wins.
@@ -5638,7 +6244,12 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             "attachment; filename=\"\"; filename*=UTF-8''",
             "inline; filename=\"\"",
         ] {
-            let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+            let r = httpv_act(
+                c,
+                "httpv-hd:act",
+                &serde_json::json!([httpv_set_header("Content-Disposition", v), body]),
+                &[],
+            )?;
             httpv_status(&r, 200, &format!("an empty file name {v:?}"))?;
             let cd = r.header_values("content-disposition").join(", ").to_ascii_lowercase();
             if !cd.starts_with(v.split(';').next().unwrap_or("")) || cd.contains("filename") {
@@ -5646,7 +6257,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             }
         }
         let v = "attachment; filename=\"\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf";
-        let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+        let r =
+            httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
         httpv_status(&r, 200, "an empty filename beside a filename*")?;
         let cd = r.header_values("content-disposition").join(", ").to_ascii_lowercase();
         if !cd.contains("r%c3%a9sum%c3%a9.pdf") {
@@ -5655,9 +6267,17 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         // A bad name is refused even when it is not the one sent.
         for (what, v) in [
             ("a bad filename beside an empty filename*", "attachment; filename*=UTF-8''; filename=\"a/b\""),
-            ("a bad name the server does not send is still checked", "attachment; filename=\"a/b\"; filename*=UTF-8''ok.txt"),
+            (
+                "a bad name the server does not send is still checked",
+                "attachment; filename=\"a/b\"; filename*=UTF-8''ok.txt",
+            ),
         ] {
-            let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+            let r = httpv_act(
+                c,
+                "httpv-hd:act",
+                &serde_json::json!([httpv_set_header("Content-Disposition", v), body]),
+                &[],
+            )?;
             httpv_refused(&r, what)?;
         }
         // Cache-Control: a function's, and only no-store and must-revalidate.
@@ -5672,14 +6292,20 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             let r = httpv_fn(c, "httpv-hd:fn", &serde_json::json!([httpv_set_header("Cache-Control", v), body]), &[])?;
             httpv_refused(&r, &format!("Cache-Control {v}"))?;
             for want in ["no-store", "must-revalidate"] {
-                contains(&problem_detail(&r), want).map_err(|e| format!("Cache-Control {v}: the detail lists the allowed directives: {e}"))?;
+                contains(&problem_detail(&r), want)
+                    .map_err(|e| format!("Cache-Control {v}: the detail lists the allowed directives: {e}"))?;
             }
             if r.body.contains("zzcache-7731") || r.body.contains("max-age=60") {
                 return Err(format!("Cache-Control {v}: the refusal repeats the verb's value: {}", truncate(&r.body)));
             }
         }
         // An action may not set Cache-Control at all.
-        let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Cache-Control", "no-store"), body]), &[])?;
+        let r = httpv_act(
+            c,
+            "httpv-hd:act",
+            &serde_json::json!([httpv_set_header("Cache-Control", "no-store"), body]),
+            &[],
+        )?;
         httpv_refused(&r, "an action's Cache-Control")
     });
 
@@ -5694,7 +6320,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             if loc.starts_with("//") || loc.starts_with("/\\") {
                 return Err(format!("{what}: the Location sent begins with two slashes: {loc:?}"));
             }
-            let abs = url::Url::parse(&client::resolve_ref(&client::join_base(c.base(), request_path), &loc)).map_err(|e| format!("{what}: {e}"))?;
+            let abs = url::Url::parse(&client::resolve_ref(&client::join_base(c.base(), request_path), &loc))
+                .map_err(|e| format!("{what}: {e}"))?;
             if abs.origin() != base.origin() {
                 return Err(format!("{what}: the Location {loc:?} resolves to another origin: {abs}"));
             }
@@ -5703,19 +6330,28 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             }
             Ok(())
         };
-        let redirect = |loc: &str| serde_json::json!([{"op": "set-status", "value": 303}, httpv_set_header("Location", loc)]);
+        let redirect =
+            |loc: &str| serde_json::json!([{"op": "set-status", "value": 303}, httpv_set_header("Location", loc)]);
         for ok in ["/a/b", "/a/b?c=d#e", "/"] {
             let r = httpv_act(c, "httpv-loc:act", &redirect(ok), &[])?;
             httpv_status(&r, 303, &format!("Location {ok:?}"))?;
             accepted(&r, "/v1/httpv-loc:act", &format!("Location {ok:?}"))?;
         }
-        let r = httpv_fn(c, "httpv-loc:fn", &serde_json::json!([{"op": "set-status", "value": 302}, httpv_set_header("Location", "/a/b")]), &[])?;
+        let r = httpv_fn(
+            c,
+            "httpv-loc:fn",
+            &serde_json::json!([{"op": "set-status", "value": 302}, httpv_set_header("Location", "/a/b")]),
+            &[],
+        )?;
         httpv_status(&r, 302, "a function's 302")?;
         accepted(&r, "/v1/httpv-loc:fn", "a function's 302")?;
         // At most 2048 bytes: exactly 2048 is accepted, one more is refused.
         let at_cap = format!("/{}", "a".repeat(2047));
         httpv_status(&httpv_act(c, "httpv-loc:act", &redirect(&at_cap), &[])?, 303, "a Location of 2048 bytes")?;
-        httpv_refused(&httpv_act(c, "httpv-loc:act", &redirect(&format!("{at_cap}a")), &[])?, "a Location of 2049 bytes")?;
+        httpv_refused(
+            &httpv_act(c, "httpv-loc:act", &redirect(&format!("{at_cap}a")), &[])?,
+            "a Location of 2049 bytes",
+        )?;
         // The refusals: nothing is sent as Location.
         for (what, v) in [
             ("two slashes", "//evil.example/"),
@@ -5747,15 +6383,22 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     // a backslash or an origin the operator did not list.
     r.run("OPT/HTTPV-LOCATION-GRANT", tok, |c| {
         httpv_deploy(c, "httpv-lg-none:act", "action", "")?;
-        let created = |loc: &str| serde_json::json!([{"op": "set-status", "value": 201}, httpv_set_header("Location", loc)]);
+        let created =
+            |loc: &str| serde_json::json!([{"op": "set-status", "value": 201}, httpv_set_header("Location", loc)]);
         let r = httpv_act(c, "httpv-lg-none:act", &created("/things/1"), &[])?;
         httpv_status(&r, 201, "a 201 with a path under redirects=none")?;
         if r.location.is_none() {
             return Err("a 201's Location path was not sent".into());
         }
-        httpv_refused(&httpv_act(c, "httpv-lg-none:act", &created("https://partner.example/cb"), &[])?, "a 201 with an absolute URL under redirects=none")?;
+        httpv_refused(
+            &httpv_act(c, "httpv-lg-none:act", &created("https://partner.example/cb"), &[])?,
+            "a 201 with an absolute URL under redirects=none",
+        )?;
         httpv_deploy(c, "httpv-lg-same:act", "action", "&redirects=same-origin")?;
-        httpv_refused(&httpv_act(c, "httpv-lg-same:act", &created("https://partner.example/cb"), &[])?, "a 201 with an absolute URL under same-origin")?;
+        httpv_refused(
+            &httpv_act(c, "httpv-lg-same:act", &created("https://partner.example/cb"), &[])?,
+            "a 201 with an absolute URL under same-origin",
+        )?;
         let up = httpv_upload(c, "httpv-lg-listed:act", "action", "&http=true&redirects=listed-origins")?;
         status(&up, 201).map_err(|e| format!("deploying redirects=listed-origins: {e}"))?;
         for (what, v) in [
@@ -5822,16 +6465,25 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let again = httpv_fn(c, "httpv-ca:fn", &serde_json::json!([body]), &[("if-none-match", etag.as_str())])?;
         httpv_status(&again, 304, "If-None-Match with the entity tag")?;
         // The validator covers the header fields a verb sets: same body, different Content-Language, another tag.
-        let en = httpv_fn(c, "httpv-ca:fn", &serde_json::json!([httpv_set_header("Content-Language", "en"), body]), &[])?;
-        let fr = httpv_fn(c, "httpv-ca:fn", &serde_json::json!([httpv_set_header("Content-Language", "fr"), body]), &[])?;
+        let en =
+            httpv_fn(c, "httpv-ca:fn", &serde_json::json!([httpv_set_header("Content-Language", "en"), body]), &[])?;
+        let fr =
+            httpv_fn(c, "httpv-ca:fn", &serde_json::json!([httpv_set_header("Content-Language", "fr"), body]), &[])?;
         match (en.etag, fr.etag) {
             (Some(a), Some(b)) if a != b => {}
-            (a, b) => return Err(format!("two responses with different Content-Language share a validator: {a:?} / {b:?}")),
+            (a, b) => {
+                return Err(format!("two responses with different Content-Language share a validator: {a:?} / {b:?}"))
+            }
         }
         // No validator, and no evaluation of a precondition, for a status other than 200.
         for s in [404u16, 409] {
             let ops = httpv_with_status(s, serde_json::json!([{"op": "body", "value": "mine"}]));
-            let r = httpv_fn(c, "httpv-ca:fn", &ops, &[("if-none-match", etag.as_str()), ("if-match", "\"never-matches\"")])?;
+            let r = httpv_fn(
+                c,
+                "httpv-ca:fn",
+                &ops,
+                &[("if-none-match", etag.as_str()), ("if-match", "\"never-matches\"")],
+            )?;
             httpv_status(&r, s, &format!("function {s} with preconditions"))?;
             if r.etag.is_some() {
                 return Err(format!("a {s} response carries an entity tag: {:?}", r.etag));
@@ -5900,12 +6552,19 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let second = httpv_with_status(201, serde_json::json!([{"op": "body", "value": "second"}]));
         let r = httpv_act(c, "httpv-id:act", &second, &h1)?;
         if r.status == 409 || r.body.contains("nope") {
-            return Err(format!("a 409 was stored under the Idempotency-Key and replayed: status {}; body={}", r.status, truncate(&r.body)));
+            return Err(format!(
+                "a 409 was stored under the Idempotency-Key and replayed: status {}; body={}",
+                r.status,
+                truncate(&r.body)
+            ));
         }
         httpv_status(&r, 201, "the call after a 409 under the same key")?;
         let k2 = httpv_fresh_key("ok");
         let h2 = [("idempotency-key", k2.as_str())];
-        let first = httpv_with_status(201, serde_json::json!([httpv_set_header("Content-Language", "en"), {"op": "body", "value": "one"}]));
+        let first = httpv_with_status(
+            201,
+            serde_json::json!([httpv_set_header("Content-Language", "en"), {"op": "body", "value": "one"}]),
+        );
         httpv_status(&httpv_act(c, "httpv-id:act", &first, &h2)?, 201, "the first call under a new key")?;
         // The same payload again: a replay and a fresh run answer alike, so the answer must be the verb's own.
         let replay = httpv_act(c, "httpv-id:act", &first, &h2)?;
@@ -5926,7 +6585,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             httpv_deploy(c, "httpv-cp:child", "function", "")?;
             httpv_deploy(c, "httpv-cp:parent", "function", "&calls=httpv-cp:child")?;
             let through = |child_ops: serde_json::Value| -> Result<Resp, String> {
-                let ops = serde_json::json!([{"op": "compose", "route": "httpv-cp:child", "input": child_ops.to_string()}]);
+                let ops =
+                    serde_json::json!([{"op": "compose", "route": "httpv-cp:child", "input": child_ops.to_string()}]);
                 httpv_fn(c, "httpv-cp:parent", &ops, &[])
             };
             let ok = through(serde_json::json!([{"op": "body", "value": "child-body"}]))?;
@@ -5940,15 +6600,23 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
                 return Err(format!("a 204 child is an error to the caller: {}", truncate(&no_content.body)));
             }
             for (s, code) in [
-                (400u16, "invalid-input"), (415, "invalid-input"), (422, "invalid-input"), (403, "forbidden"),
-                (404, "not-found"), (410, "not-found"), (409, "conflict"),
+                (400u16, "invalid-input"),
+                (415, "invalid-input"),
+                (422, "invalid-input"),
+                (403, "forbidden"),
+                (404, "not-found"),
+                (410, "not-found"),
+                (409, "conflict"),
             ] {
                 let child = httpv_with_status(s, serde_json::json!([{"op": "body", "value": "child-body"}]));
                 let r = through(child)?;
                 httpv_status(&r, 200, &format!("the caller of a child that answers {s}"))?;
                 let want = format!("ERR:{code}:");
                 if !r.body.contains(&want) || !r.body.contains(&s.to_string()) {
-                    return Err(format!("child {s}: the caller did not get code {code} with a message naming {s}: {}", truncate(&r.body)));
+                    return Err(format!(
+                        "child {s}: the caller did not get code {code} with a message naming {s}: {}",
+                        truncate(&r.body)
+                    ));
                 }
                 if r.body.contains("child-body") {
                     return Err(format!("child {s}: the child's body reached the caller: {}", truncate(&r.body)));
@@ -5968,7 +6636,11 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let r = httpv_act(c, "httpv-as:act", &ops, &prefer)?;
         httpv_status(&r, 202, "the verb's own 202")?;
         if r.body != "mine" || r.location.is_some() {
-            return Err(format!("a 202 from the verb is not the verb's own: location {:?}; body={}", r.location, truncate(&r.body)));
+            return Err(format!(
+                "a 202 from the verb is not the verb's own: location {:?}; body={}",
+                r.location,
+                truncate(&r.body)
+            ));
         }
         let ops = httpv_with_status(201, serde_json::json!([{"op": "body", "value": "made"}]));
         let r = httpv_act(c, "httpv-as:act", &ops, &prefer)?;
@@ -6031,11 +6703,14 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let name = httpv_readable_name(&ceiling, httpv_single_value_name(&ceiling).as_deref());
         r.run("OPT/HTTPV-REQUEST-FRAMES", tok, |c| {
             let Some(n) = name else {
-                return Err(format!("{UNAVAILABLE}the server's ceiling holds no field this client can send to declare"));
+                return Err(format!(
+                    "{UNAVAILABLE}the server's ceiling holds no field this client can send to declare"
+                ));
             };
             httpv_deploy(c, "httpv-rf:child", "function", &format!("&request_headers={n}"))?;
             httpv_deploy(c, "httpv-rf:parent", "function", &format!("&request_headers={n}&calls=httpv-rf:child"))?;
-            let child = serde_json::json!([{"op": "header", "name": n}, {"op": "body", "value": "|m="}, {"op": "method"}]);
+            let child =
+                serde_json::json!([{"op": "header", "name": n}, {"op": "body", "value": "|m="}, {"op": "method"}]);
             let ops = serde_json::json!([
                 {"op": "header", "name": n}, {"op": "body", "value": "|"},
                 {"op": "compose", "route": "httpv-rf:child", "input": child.to_string()}
@@ -6043,7 +6718,10 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             let r = httpv_fn(c, "httpv-rf:parent", &ops, &[(n.as_str(), "root-value")])?;
             httpv_status(&r, 200, "the parent")?;
             if r.body != "root-value||m=GET" {
-                return Err(format!("the root frame must see the field and a composed frame none, with method GET: {:?}", r.body));
+                return Err(format!(
+                    "the root frame must see the field and a composed frame none, with method GET: {:?}",
+                    r.body
+                ));
             }
             Ok(())
         });
@@ -6056,21 +6734,38 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
         let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
         let hv = v["service"]["httpVerbs"].as_object().ok_or("service.httpVerbs is missing or not an object")?;
-        let names = hv.get("requestHeaders").and_then(|a| a.as_array()).ok_or("service.httpVerbs.requestHeaders is missing or not an array")?;
+        let names = hv
+            .get("requestHeaders")
+            .and_then(|a| a.as_array())
+            .ok_or("service.httpVerbs.requestHeaders is missing or not an array")?;
         for n in names {
             let n = n.as_str().ok_or("a requestHeaders entry is not a string")?;
             if n != n.to_ascii_lowercase() {
                 return Err(format!("requestHeaders names {n:?}, which is not lowercase"));
             }
-            if ["authorization", "proxy-authorization", "cookie", "cookie2", "connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"]
-                .contains(&n)
+            if [
+                "authorization",
+                "proxy-authorization",
+                "cookie",
+                "cookie2",
+                "connection",
+                "keep-alive",
+                "proxy-connection",
+                "te",
+                "trailer",
+                "transfer-encoding",
+                "upgrade",
+            ]
+            .contains(&n)
             {
                 return Err(format!("requestHeaders lists {n:?}, a name on the fixed deny"));
             }
         }
         // `webhookSchemes` is present only while the server advertises webhook-verification.
         // While it is advertised the list names the schemes the server verifies, each a string.
-        let names_schemes = |s: &serde_json::Value| s.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())));
+        let names_schemes = |s: &serde_json::Value| {
+            s.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())))
+        };
         match (hv.get("webhookSchemes"), has_webhooks) {
             (None, false) => Ok(()),
             (Some(s), true) if names_schemes(s) => Ok(()),
@@ -6098,20 +6793,41 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let name = httpv_single_value_name(&ceiling);
         r.run("OPT/HTTPV-DISCOVERY-VERB", tok, |c| {
             let declared = name.map(|n| format!("&request_headers={n}")).unwrap_or_default();
-            httpv_deploy(c, "httpv-dv:fn", "function", &format!("{declared}&produces=text/plain&http_produces=text/csv&redirects=same-origin"))?;
+            httpv_deploy(
+                c,
+                "httpv-dv:fn",
+                "function",
+                &format!("{declared}&produces=text/plain&http_produces=text/csv&redirects=same-origin"),
+            )?;
             let d = c.send("GET", "/.well-known/restact", &[], None)?;
             let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
             let entry = v["verbs"]
                 .as_array()
                 .and_then(|a| a.iter().find(|e| e["route"].as_str() == Some("httpv-dv:fn")))
                 .ok_or("the deployed verb is missing from discovery")?;
-            let hv = entry["verb"]["httpVerb"].as_object().ok_or_else(|| format!("the verb's descriptor has no httpVerb object: {}", truncate(&entry["verb"].to_string())))?;
-            let names: Vec<&str> = hv.get("requestHeaders").and_then(|a| a.as_array()).ok_or("httpVerb.requestHeaders missing")?.iter().filter_map(|n| n.as_str()).collect();
+            let hv = entry["verb"]["httpVerb"].as_object().ok_or_else(|| {
+                format!("the verb's descriptor has no httpVerb object: {}", truncate(&entry["verb"].to_string()))
+            })?;
+            let names: Vec<&str> = hv
+                .get("requestHeaders")
+                .and_then(|a| a.as_array())
+                .ok_or("httpVerb.requestHeaders missing")?
+                .iter()
+                .filter_map(|n| n.as_str())
+                .collect();
             if declared.is_empty() != names.is_empty() || names.iter().any(|n| *n != n.to_ascii_lowercase()) {
                 return Err(format!("httpVerb.requestHeaders is {names:?} for the declaration {declared:?}"));
             }
-            let produces: Vec<String> = hv.get("produces").and_then(|a| a.as_array()).ok_or("httpVerb.produces missing")?.iter().filter_map(|n| n.as_str().map(|s| s.to_ascii_lowercase())).collect();
-            if produces.first().map(|p| p.starts_with("text/plain")) != Some(true) || !produces.iter().any(|p| p.starts_with("text/csv")) {
+            let produces: Vec<String> = hv
+                .get("produces")
+                .and_then(|a| a.as_array())
+                .ok_or("httpVerb.produces missing")?
+                .iter()
+                .filter_map(|n| n.as_str().map(|s| s.to_ascii_lowercase()))
+                .collect();
+            if produces.first().map(|p| p.starts_with("text/plain")) != Some(true)
+                || !produces.iter().any(|p| p.starts_with("text/csv"))
+            {
                 return Err(format!("httpVerb.produces is {produces:?}; want the produces type first, then text/csv"));
             }
             if hv.get("redirects").and_then(|g| g.as_str()) != Some("same-origin") {
@@ -6175,7 +6891,12 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         // A body that is not valid UTF-8 is never text: `body` is absent and the bytes ride base64-encoded in a
         // content item after the first (image, audio, else an embedded resource at the invoked route's URI).
         r.run("OPT/HTTPV-MCP-BINARY", tok, |c| {
-            httpv_deploy(c, "httpv-mb:act", "action", "&produces=image/png&http_produces=audio/mpeg,application/octet-stream,text/plain")?;
+            httpv_deploy(
+                c,
+                "httpv-mb:act",
+                "action",
+                "&produces=image/png&http_produces=audio/mpeg,application/octet-stream,text/plain",
+            )?;
             let call = |ctype: &str, hex: &str| {
                 let ops = serde_json::json!([
                     {"op": "set-content-type", "value": ctype}, {"op": "body-hex", "value": hex}
@@ -6184,16 +6905,25 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             };
             let item = |res: &serde_json::Value, what: &str| -> Result<serde_json::Value, String> {
                 if res["isError"].as_bool() == Some(true) {
-                    return Err(format!("{what}: a 200 with binary content is a tool error: {}", truncate(&res.to_string())));
+                    return Err(format!(
+                        "{what}: a 200 with binary content is a tool error: {}",
+                        truncate(&res.to_string())
+                    ));
                 }
                 if res["structuredContent"]["status"].as_u64() != Some(200) {
                     return Err(format!("{what}: structuredContent.status is not 200: {}", truncate(&res.to_string())));
                 }
                 if res["structuredContent"].get("body").is_some() {
-                    return Err(format!("{what}: structuredContent.body is present for a body that is not valid UTF-8: {}", truncate(&res.to_string())));
+                    return Err(format!(
+                        "{what}: structuredContent.body is present for a body that is not valid UTF-8: {}",
+                        truncate(&res.to_string())
+                    ));
                 }
                 if res.to_string().contains('\u{fffd}') {
-                    return Err(format!("{what}: a lossy text decode of the bytes reached the result: {}", truncate(&res.to_string())));
+                    return Err(format!(
+                        "{what}: a lossy text decode of the bytes reached the result: {}",
+                        truncate(&res.to_string())
+                    ));
                 }
                 let text = res["content"][0]["text"].as_str().unwrap_or_default();
                 if !text.starts_with("the verb answered 200") {
@@ -6203,11 +6933,17 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             };
             let img = item(&call("image/png", "89504e47ff00fe")?, "image")?;
             if img["type"] != "image" || img["mimeType"] != "image/png" || img["data"] != "iVBOR/8A/g==" {
-                return Err(format!("image/png bytes are not an image item with their base64: {}", truncate(&img.to_string())));
+                return Err(format!(
+                    "image/png bytes are not an image item with their base64: {}",
+                    truncate(&img.to_string())
+                ));
             }
             let aud = item(&call("audio/mpeg", "fffb9044c0")?, "audio")?;
             if aud["type"] != "audio" || aud["mimeType"] != "audio/mpeg" || aud["data"] != "//uQRMA=" {
-                return Err(format!("audio/mpeg bytes are not an audio item with their base64: {}", truncate(&aud.to_string())));
+                return Err(format!(
+                    "audio/mpeg bytes are not an audio item with their base64: {}",
+                    truncate(&aud.to_string())
+                ));
             }
             let blob = item(&call("application/octet-stream", "25504446ff00c3")?, "resource")?;
             let res = &blob["resource"];
@@ -6216,7 +6952,10 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
                 || res["mimeType"] != "application/octet-stream"
                 || !res["uri"].as_str().is_some_and(|u| u.contains("httpv-mb:act"))
             {
-                return Err(format!("other bytes are not an embedded resource at the route's URI: {}", truncate(&blob.to_string())));
+                return Err(format!(
+                    "other bytes are not an embedded resource at the route's URI: {}",
+                    truncate(&blob.to_string())
+                ));
             }
             // The control: valid UTF-8 keeps `body` and is a text item, so the rule above is about the bytes.
             let text = call("text/plain", "68c3a96c6c6f")?;
@@ -6243,7 +6982,15 @@ fn r_has_dispatch(c: &Client) -> bool {
 
 /// Authorization checks against an owner-only verb (`conf:secret`, owned by
 /// alice, `execute=owner`). Draft §Authorization, §Execution identity.
-fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bool, latency_secs: u64, binding_mode: &str) {
+fn authz_checks(
+    r: &mut Runner,
+    alice: &str,
+    bob: &str,
+    has_py: bool,
+    has_js: bool,
+    latency_secs: u64,
+    binding_mode: &str,
+) {
     use Level::Must;
     let ah = format!("Bearer {alice}");
     let bh = format!("Bearer {bob}");
@@ -6279,7 +7026,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
-        stored(&c.send("PUT", "/v1/confrd1", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
+        stored(&c.send(
+            "PUT",
+            "/v1/confrd1",
+            &[("authorization", ah.as_str()), ("content-type", "application/json")],
+            Some(br#"{"k":"v"}"#),
+        )?)?;
         status(&c.send("POST", "/v1/modules?verb=confrd1:v&kind=action", &aw, Some(&demo))?, 201)?;
         status(&c.send("POST", "/v1/modules?verb=confrd1:v&kind=action", &bw, Some(&demo))?, 403)?;
         // The refusal replaced nothing: alice still owns and runs it.
@@ -6304,13 +7056,21 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&before, 200)?;
             let rep = c.send("POST", "/v1/modules?verb=confrd2:v&kind=action", &bw, Some(&demo))?;
             if !(200..300).contains(&rep.status) {
-                return Err(format!("a write-grantee's replacement is authorized, got {}; body={}", rep.status, truncate(&rep.body)));
+                return Err(format!(
+                    "a write-grantee's replacement is authorized, got {}; body={}",
+                    rep.status,
+                    truncate(&rep.body)
+                ));
             }
             // Owner and policy are preserved: a code grant is not an ownership transfer.
             let after = c.send("GET", "/v1/confrd2:v/policy", &a_only, None)?;
             status(&after, 200)?;
             if after.body != before.body {
-                return Err(format!("the grantee's replacement changed the policy: before={} after={}", truncate(&before.body), truncate(&after.body)));
+                return Err(format!(
+                    "the grantee's replacement changed the policy: before={} after={}",
+                    truncate(&before.body),
+                    truncate(&after.body)
+                ));
             }
             contains(&after.body, "\"owner\":\"alice\"")
         });
@@ -6360,11 +7120,18 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             policy_written(&c.send("PUT", "/v1/confrd3:v/policy", &aj, Some(pol.to_string().as_bytes()))?)?;
             let before = c.send("GET", "/v1/confrd3:v/policy", &a_only, None)?;
             // `write` reaches neither the policy nor the verb's existence.
-            status(&c.send("PUT", "/v1/confrd3:v/policy", &bj, Some(br#"{"write":["sub:bob"],"execute":"public"}"#))?, 403)?;
+            status(
+                &c.send("PUT", "/v1/confrd3:v/policy", &bj, Some(br#"{"write":["sub:bob"],"execute":"public"}"#))?,
+                403,
+            )?;
             status(&c.send("DELETE", "/v1/confrd3:v/code", &b_only, None)?, 403)?;
             let after = c.send("GET", "/v1/confrd3:v/policy", &a_only, None)?;
             if after.body != before.body {
-                return Err(format!("a refused policy write changed the policy: before={} after={}", truncate(&before.body), truncate(&after.body)));
+                return Err(format!(
+                    "a refused policy write changed the policy: before={} after={}",
+                    truncate(&before.body),
+                    truncate(&after.body)
+                ));
             }
             let still = c.send("POST", "/v1/confrd3:v", &a_only, Some(b"echo alive"))?;
             status(&still, 200).and_then(|_| contains(&still.body, "alive"))
@@ -6386,7 +7153,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         for route in [":confrootd", "%7Bid%7D:confrootd", "%7Bid%7D/x:confrootd"] {
             let refused = c.send("POST", &format!("/v1/modules?verb={route}&kind=action"), &aw, Some(&demo))?;
-            status(&refused, 403).and_then(|_| contains(&refused.body, "forbidden")).map_err(|e| format!("an ordinary credential defining '{route}': {e}"))?;
+            status(&refused, 403)
+                .and_then(|_| contains(&refused.body, "forbidden"))
+                .map_err(|e| format!("an ordinary credential defining '{route}': {e}"))?;
         }
         // Nothing was defined: the route does not resolve for anyone.
         status(&c.send("GET", "/v1/:confrootd/meta", &[("authorization", ah.as_str())], None)?, 404)
@@ -6436,7 +7205,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
-        stored(&c.send("PUT", "/v1/fkobj", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
+        stored(&c.send(
+            "PUT",
+            "/v1/fkobj",
+            &[("authorization", ah.as_str()), ("content-type", "application/json")],
+            Some(br#"{"k":"v"}"#),
+        )?)?;
         status(&c.send("POST", "/v1/modules?verb=fkobj:a&kind=action", &aw, Some(&demo))?, 201)?;
         // A fresh key on alice's object, by bob.
         status(&c.send("POST", "/v1/modules?verb=fkobj:b&kind=action", &bw, Some(&demo))?, 403)?;
@@ -6447,7 +7221,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
-        stored(&c.send("PUT", "/v1/fkroot", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
+        stored(&c.send(
+            "PUT",
+            "/v1/fkroot",
+            &[("authorization", ah.as_str()), ("content-type", "application/json")],
+            Some(br#"{"k":"v"}"#),
+        )?)?;
         status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:a&kind=action", &aw, Some(&demo))?, 201)?;
         // A wildcard verb under a root bob does not own.
         status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:b&kind=action", &bw, Some(&demo))?, 403)
@@ -6464,19 +7243,28 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         // Close the object's write to a role the owner does not hold; the data plane then refuses her too.
         let close = c.send("PUT", &format!("/v1/{o}"), &aj, Some(br#"{"$policy":{"write":["role:editor"]}}"#))?;
         if !(200..300).contains(&close.status) {
-            return Err(format!("{UNAVAILABLE}the owner could not narrow the object's write policy (got {})", close.status));
+            return Err(format!(
+                "{UNAVAILABLE}the owner could not narrow the object's write policy (got {})",
+                close.status
+            ));
         }
         status(&c.send("PUT", &format!("/v1/{o}"), &aj, Some(br#"{"k":"w"}"#))?, 403)
             .map_err(|e| format!("{UNAVAILABLE}the object's write policy does not refuse its owner: {e}"))?;
         let redeploy = c.send("POST", &format!("/v1/modules?verb={o}:a&kind=action"), &aw, Some(&demo))?;
-        status(&redeploy, 403).and_then(|_| contains(&redeploy.body, "forbidden")).map_err(|e| format!("re-deploying a verb: {e}"))?;
+        status(&redeploy, 403)
+            .and_then(|_| contains(&redeploy.body, "forbidden"))
+            .map_err(|e| format!("re-deploying a verb: {e}"))?;
         // The three management legs need `code-management`, as OPT/CODE-02 and ROOT-SCOPE-REPLACE do.
         if code_mgmt {
-            status(&c.send("PUT", &format!("/v1/{o}:a/code"), &aw, Some(&demo))?, 403).map_err(|e| format!("replacing the code: {e}"))?;
-            status(&c.send("PUT", &format!("/v1/{o}:a/policy"), &aj, Some(br#"{"execute":["public"]}"#))?, 403).map_err(|e| format!("writing the verb's policy: {e}"))?;
-            status(&c.send("DELETE", &format!("/v1/{o}:a/code"), &[("authorization", ah.as_str())], None)?, 403).map_err(|e| format!("removing the verb: {e}"))?;
+            status(&c.send("PUT", &format!("/v1/{o}:a/code"), &aw, Some(&demo))?, 403)
+                .map_err(|e| format!("replacing the code: {e}"))?;
+            status(&c.send("PUT", &format!("/v1/{o}:a/policy"), &aj, Some(br#"{"execute":["public"]}"#))?, 403)
+                .map_err(|e| format!("writing the verb's policy: {e}"))?;
+            status(&c.send("DELETE", &format!("/v1/{o}:a/code"), &[("authorization", ah.as_str())], None)?, 403)
+                .map_err(|e| format!("removing the verb: {e}"))?;
         }
-        status(&c.send("POST", &format!("/v1/modules?verb={o}:b&kind=action"), &aw, Some(&demo))?, 403).map_err(|e| format!("a fresh verb: {e}"))?;
+        status(&c.send("POST", &format!("/v1/modules?verb={o}:b&kind=action"), &aw, Some(&demo))?, 403)
+            .map_err(|e| format!("a fresh verb: {e}"))?;
         status(&c.send("GET", &format!("/v1/{o}:b/meta"), &[("authorization", ah.as_str())], None)?, 404)
             .map_err(|e| format!("the refused definition registered nothing: {e}"))
     });
@@ -6495,7 +7283,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let problem = serde_json::from_str::<serde_json::Value>(&refused.body)
             .map_err(|e| format!("the refusal is a JSON problem: {e}: {}", truncate(&refused.body)))?;
         if json_names(&problem, "alice") || json_names(&problem, "acgx/inner") {
-            return Err(format!("the refusal must not name the other principal or their object: {}", truncate(&refused.body)));
+            return Err(format!(
+                "the refusal must not name the other principal or their object: {}",
+                truncate(&refused.body)
+            ));
         }
         status(&c.send("GET", "/v1/acgx", &[("authorization", ah.as_str())], None)?, 404)
             .map_err(|e| format!("the refused create stored nothing: {e}"))?;
@@ -6505,10 +7296,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // ADR-0118 D1: a verb frame is never exempt, whoever invokes it. An operator invoking a verb whose
     // bound `set` would create an object above alice's is refused like anyone. (The operator signal
     // itself is host-specific and is not tested here.)
-    match (
-        std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|t| !t.is_empty()),
-        fixture_opt("RESTACT_FIX_COUNTER"),
-    ) {
+    match (std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|t| !t.is_empty()), fixture_opt("RESTACT_FIX_COUNTER")) {
         (Some(op), Some(counter)) => {
             let oh = format!("Bearer {op}");
             r.run("AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", Level::Optional("ancestor-creation-guard"), |c| {
@@ -6529,19 +7317,30 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     .map_err(|e| format!("the refused create stored nothing: {e}"))
             });
         }
-        _ => r.skip("AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "RESTACT_TOKEN_OPERATOR or the RESTACT_FIX_COUNTER fixture not set"),
+        _ => r.skip(
+            "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME",
+            "RESTACT_TOKEN_OPERATOR or the RESTACT_FIX_COUNTER fixture not set",
+        ),
     }
     r.run("AUTHZ/CASCADE-FAILCLOSED", Level::Optional("object-binding"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         // alice opens `delete` on her object to everyone, then binds a verb only she can remove.
-        stored(&c.send("PUT", "/v1/fkdel", &aj, Some(br#"{"k":"v","$policy":{"read":["public"],"delete":["public"]}}"#))?)?;
+        stored(&c.send(
+            "PUT",
+            "/v1/fkdel",
+            &aj,
+            Some(br#"{"k":"v","$policy":{"read":["public"],"delete":["public"]}}"#),
+        )?)?;
         status(&c.send("POST", "/v1/modules?verb=fkdel:v&kind=action", &aw, Some(&demo))?, 201)?;
         // bob may delete the object but not the verb: the cascade is refused and nothing is removed.
         let del = c.send("DELETE", "/v1/fkdel", &[("authorization", bh.as_str())], None)?;
         if !matches!(del.status, 401 | 403) {
-            return Err(format!("the cascade must be refused for a caller who cannot delete every verb, got {}", del.status));
+            return Err(format!(
+                "the cascade must be refused for a caller who cannot delete every verb, got {}",
+                del.status
+            ));
         }
         status(&c.send("GET", "/v1/fkdel", &[("authorization", ah.as_str())], None)?, 200)
             .map_err(|e| format!("the object survives a refused cascade: {e}"))?;
@@ -6611,7 +7410,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&cur, 200)?;
         // The 403 changed nothing: the policy reads back exactly as before (`execute` included).
         if cur.body != before.body {
-            return Err(format!("the refused policy PUT changed the policy: before={} after={}", truncate(&before.body), truncate(&cur.body)));
+            return Err(format!(
+                "the refused policy PUT changed the policy: before={} after={}",
+                truncate(&before.body),
+                truncate(&cur.body)
+            ));
         }
         contains(&cur.body, "\"owner\":\"bob\"")?;
         // An unchanged re-save (GET-then-PUT) is a no-op.
@@ -6632,7 +7435,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let vafter = c.send("GET", "/v1/confown:cs/policy", &b_only, None)?;
         status(&vafter, 200)?;
         if vafter.body != vbefore.body {
-            return Err(format!("the refused policy PUT changed the policy: before={} after={}", truncate(&vbefore.body), truncate(&vafter.body)));
+            return Err(format!(
+                "the refused policy PUT changed the policy: before={} after={}",
+                truncate(&vbefore.body),
+                truncate(&vafter.body)
+            ));
         }
         contains(&vafter.body, "\"owner\":\"bob\"")?;
         stored(&c.send("PUT", "/v1/confown/2", &bj, Some(br#"{"k":"v"}"#))?)?;
@@ -6643,7 +7450,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let oafter = c.send("GET", "/v1/confown/2", &b_only, None)?;
         status(&oafter, 200)?;
         if oafter.body != obefore.body {
-            return Err(format!("the refused object write changed the object: before={} after={}", truncate(&obefore.body), truncate(&oafter.body)));
+            return Err(format!(
+                "the refused object write changed the object: before={} after={}",
+                truncate(&obefore.body),
+                truncate(&oafter.body)
+            ));
         }
         if objpol_read {
             let got = c.send("GET", "/v1/confown/2?meta=policy", &b_only, None)?;
@@ -6794,7 +7605,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         // A caller's response is private to it. The draft does not forbid `private` on the
         // anonymous response, so it is not checked.
         if !own.cache_control.as_deref().unwrap_or("").contains("private") {
-            return Err(format!("a response computed for a caller is Cache-Control: private, got {:?}", own.cache_control));
+            return Err(format!(
+                "a response computed for a caller is Cache-Control: private, got {:?}",
+                own.cache_control
+            ));
         }
         let bad = c.anonymous().send("GET", "/.well-known/restact", &[("authorization", "Bearer not.a.jwt")], None)?;
         status(&bad, 401)?;
@@ -6829,7 +7643,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&d, 200)?;
             Ok(d)
         };
-        let has = |d: &Resp| json_of(d)["paths"].as_object().map(|m| m.contains_key("/v1/confdv:oapipriv")).unwrap_or(false);
+        let has =
+            |d: &Resp| json_of(d)["paths"].as_object().map(|m| m.contains_key("/v1/confdv:oapipriv")).unwrap_or(false);
         let own = doc(Some(ah.as_str()))?;
         if !has(&own) {
             return Err("the owner's /openapi.json documents her verb".into());
@@ -6853,8 +7668,14 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             stored(&c.send("PUT", "/v1/confdvr/ws", &hj, Some(body.as_bytes()))?)
         };
         put(r#"["owner"]"#)?;
-        dv_deploy(c, "confdv:readers", r#"{"read":["owner"],"execute":["owner","readers:confdvr/ws"],"write":["owner"]}"#)?;
-        let listed = |c: &Client| -> Result<bool, String> { Ok(dv_list(c, Some(bh.as_str()))?.iter().any(|r| r == "confdv:readers")) };
+        dv_deploy(
+            c,
+            "confdv:readers",
+            r#"{"read":["owner"],"execute":["owner","readers:confdvr/ws"],"write":["owner"]}"#,
+        )?;
+        let listed = |c: &Client| -> Result<bool, String> {
+            Ok(dv_list(c, Some(bh.as_str()))?.iter().any(|r| r == "confdv:readers"))
+        };
         if listed(c)? {
             return Err("bob is not yet a reader of confdvr/ws".into());
         }
@@ -6870,14 +7691,27 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     });
     r.run("DISCOVERY/SUBTOKEN-EMPTY", Level::Optional("path-scoped-tokens"), |c| {
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
-        stored(&c.send("PUT", "/v1/confdvs/1", &hj, Some(br#"{"n":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#))?)?;
+        stored(&c.send(
+            "PUT",
+            "/v1/confdvs/1",
+            &hj,
+            Some(br#"{"n":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#),
+        )?)?;
         let m = c.send("POST", "/v1/tokens/sub", &hj, Some(br#"{"prefix":"confdvs/1"}"#))?;
         status(&m, 200)?;
         let sub = json_of(&m)["token"].as_str().ok_or("sub-token response has no token")?.to_string();
-        let d = c.anonymous().send("GET", "/.well-known/restact", &[("authorization", format!("Bearer {sub}").as_str())], None)?;
+        let d = c.anonymous().send(
+            "GET",
+            "/.well-known/restact",
+            &[("authorization", format!("Bearer {sub}").as_str())],
+            None,
+        )?;
         status(&d, 200)?;
         if !listed_routes(&d).is_empty() {
-            return Err(format!("a path-scoped token reaches no verb route, so it lists none; got {:?}", listed_routes(&d)));
+            return Err(format!(
+                "a path-scoped token reaches no verb route, so it lists none; got {:?}",
+                listed_routes(&d)
+            ));
         }
         if json_of(&d)["service"].is_null() {
             return Err("the service object is still served".into());
@@ -6888,18 +7722,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // on a host that does not advertise it.
     r.run("AUTHZ/CREATE-ONLY", Level::Optional("verb-conditional-requests"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
-        let h = [
-            ("authorization", ah.as_str()),
-            ("content-type", "application/wasm"),
-            ("if-none-match", "*"),
-        ];
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm"), ("if-none-match", "*")];
         status(&c.send("POST", "/v1/modules?verb=conf:once", &h, Some(&demo))?, 201)?;
         status(&c.send("POST", "/v1/modules?verb=conf:once", &h, Some(&demo))?, 412)?;
-        let bad = [
-            ("authorization", ah.as_str()),
-            ("content-type", "application/wasm"),
-            ("if-none-match", "\"x\""),
-        ];
+        let bad = [("authorization", ah.as_str()), ("content-type", "application/wasm"), ("if-none-match", "\"x\"")];
         status(&c.send("POST", "/v1/modules?verb=conf:once2", &bad, Some(&demo))?, 400)
     });
     // ADR-0108 D8-D12: conditional verb management, gated on the one token. A
@@ -6912,20 +7738,25 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:cvf", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
-        for (facet, body) in [("policy", &br#"{"execute":["public"]}"#[..]), ("props", &br#"{"dataProperties":[{"name":"n","scope":"shared"}]}"#[..])] {
+        for (facet, body) in [
+            ("policy", &br#"{"execute":["public"]}"#[..]),
+            ("props", &br#"{"dataProperties":[{"name":"n","scope":"shared"}]}"#[..]),
+        ] {
             let uri = format!("/v1/conf:cvf/{facet}");
             let g = c.send("GET", &uri, &[("authorization", ah.as_str())], None)?;
             status(&g, 200)?;
             let e0 = g.etag.ok_or(format!("no ETag on GET {facet}"))?;
             // A stale tag is 412 and changes nothing.
-            let stale = [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", "\"stale\"")];
+            let stale =
+                [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", "\"stale\"")];
             status(&c.send("PUT", &uri, &stale, Some(body))?, 412)?;
             let again = c.send("GET", &uri, &[("authorization", ah.as_str())], None)?;
             if again.etag.as_deref() != Some(e0.as_str()) {
                 return Err(format!("{facet}: a refused write changed the validator"));
             }
             // A fresh tag succeeds and the response carries the new validator.
-            let fresh = [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", e0.as_str())];
+            let fresh =
+                [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", e0.as_str())];
             let w = c.send("PUT", &uri, &fresh, Some(body))?;
             stored(&w)?;
             let e1 = w.etag.clone().ok_or(format!("no ETag on PUT {facet}"))?;
@@ -6977,56 +7808,85 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // Under a coupled binding mode the object gate refuses bob's PUT :verb/code and redeploy on either verb before the
     // hook rule is reached. Rollback is exempt from that gate, so bob's hook rollback (403) against his control
     // rollback (204) is what tells the owner-only rule from the gate.
-    if r.features.contains("lifecycle-hooks") && r.features.contains("verb-history") && r.features.contains("code-management") {
-    r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", Level::Optional("lifecycle-hooks"), |c| {
-        let demo = fixture("RESTACT_FIX_DEMO")?;
-        let wc = fixture("RESTACT_FIX_WC")?;
-        let wasm_a = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-        let wasm_b = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
-        let json_a = [("authorization", ah.as_str()), ("content-type", "application/json")];
-        let rb_b = [("authorization", bh.as_str()), ("content-type", "application/json")];
-        // alice owns a hook and a plain verb; bob is write-granted on both.
-        status(&c.send("POST", "/v1/modules?verb=confhk/%7Bid%7D:onChange&kind=action&object=allow", &wasm_a, Some(&demo))?, 201)?;
-        status(&c.send("POST", "/v1/modules?verb=conf:hkctl&kind=action", &wasm_a, Some(&demo))?, 201)?;
-        // The first history entry's hash (the rollback target) is the code ETag.
-        let a_only = [("authorization", ah.as_str())];
-        let tag = c.send("GET", "/v1/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET code")?;
-        let body = format!("{{\"sha256\":\"{}\"}}", tag.trim_matches('"'));
-        for u in ["/v1/confhk/%7Bid%7D:onChange/policy", "/v1/conf:hkctl/policy"] {
-            let grant = format!("{{\"write\":[\"owner\",\"sub:{}\"]}}", "bob");
-            stored(&c.send("PUT", u, &json_a, Some(grant.as_bytes()))?)?;
-        }
-        for u in ["/v1/confhk/%7Bid%7D:onChange", "/v1/conf:hkctl"] {
-            status(&c.send("PUT", &format!("{u}/code"), &wasm_a, Some(&wc))?, 204)?;
-        }
-        // The hook: bob's PUT :verb/code, rollback and redeploy are all 403.
-        let hk_etag = c.send("GET", "/v1/confhk/%7Bid%7D:onChange/code", &a_only, None)?.etag.ok_or("no ETag on GET hook code")?;
-        status(&c.send("PUT", "/v1/confhk/%7Bid%7D:onChange/code", &wasm_b, Some(&demo))?, 403)?;
-        status(&c.send("POST", "/v1/confhk/%7Bid%7D:onChange/rollback", &rb_b, Some(body.as_bytes()))?, 403)?;
-        status(&c.send("POST", "/v1/modules?verb=confhk/%7Bid%7D:onChange&kind=action&object=allow", &wasm_b, Some(&demo))?, 403)?;
-        // The refusals changed nothing: the hook's code validator is unchanged.
-        let hk_after = c.send("GET", "/v1/confhk/%7Bid%7D:onChange/code", &a_only, None)?.etag.ok_or("no ETag on GET hook code")?;
-        if hk_after != hk_etag {
-            return Err(format!("a refused attempt changed the hook's code ({hk_etag} -> {hk_after})"));
-        }
-        // The hook: the owner may roll back and replace.
-        status(&c.send("POST", "/v1/confhk/%7Bid%7D:onChange/rollback", &json_a, Some(body.as_bytes()))?, 204)?;
-        status(&c.send("PUT", "/v1/confhk/%7Bid%7D:onChange/code", &wasm_a, Some(&wc))?, 204)?;
-        // Control: the same grant on a plain verb still reaches its code.
-        status(&c.send("POST", "/v1/conf:hkctl/rollback", &rb_b, Some(body.as_bytes()))?, 204)?;
-        if client::coupled() {
-            // The object gate, not the verb's grant, refuses a non-owner's replacement.
-            let ctl_etag = c.send("GET", "/v1/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET control code")?;
-            status(&c.send("PUT", "/v1/conf:hkctl/code", &wasm_b, Some(&wc))?, 403)?;
-            let ctl_after = c.send("GET", "/v1/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET control code")?;
-            if ctl_after != ctl_etag {
-                return Err(format!("a refused replacement changed the control's code ({ctl_etag} -> {ctl_after})"));
+    if r.features.contains("lifecycle-hooks")
+        && r.features.contains("verb-history")
+        && r.features.contains("code-management")
+    {
+        r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", Level::Optional("lifecycle-hooks"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let wc = fixture("RESTACT_FIX_WC")?;
+            let wasm_a = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            let wasm_b = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+            let json_a = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let rb_b = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            // alice owns a hook and a plain verb; bob is write-granted on both.
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confhk/%7Bid%7D:onChange&kind=action&object=allow",
+                    &wasm_a,
+                    Some(&demo),
+                )?,
+                201,
+            )?;
+            status(&c.send("POST", "/v1/modules?verb=conf:hkctl&kind=action", &wasm_a, Some(&demo))?, 201)?;
+            // The first history entry's hash (the rollback target) is the code ETag.
+            let a_only = [("authorization", ah.as_str())];
+            let tag = c.send("GET", "/v1/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET code")?;
+            let body = format!("{{\"sha256\":\"{}\"}}", tag.trim_matches('"'));
+            for u in ["/v1/confhk/%7Bid%7D:onChange/policy", "/v1/conf:hkctl/policy"] {
+                let grant = format!("{{\"write\":[\"owner\",\"sub:{}\"]}}", "bob");
+                stored(&c.send("PUT", u, &json_a, Some(grant.as_bytes()))?)?;
             }
-            Ok(())
-        } else {
-            status(&c.send("PUT", "/v1/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)
-        }
-    });
+            for u in ["/v1/confhk/%7Bid%7D:onChange", "/v1/conf:hkctl"] {
+                status(&c.send("PUT", &format!("{u}/code"), &wasm_a, Some(&wc))?, 204)?;
+            }
+            // The hook: bob's PUT :verb/code, rollback and redeploy are all 403.
+            let hk_etag = c
+                .send("GET", "/v1/confhk/%7Bid%7D:onChange/code", &a_only, None)?
+                .etag
+                .ok_or("no ETag on GET hook code")?;
+            status(&c.send("PUT", "/v1/confhk/%7Bid%7D:onChange/code", &wasm_b, Some(&demo))?, 403)?;
+            status(&c.send("POST", "/v1/confhk/%7Bid%7D:onChange/rollback", &rb_b, Some(body.as_bytes()))?, 403)?;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confhk/%7Bid%7D:onChange&kind=action&object=allow",
+                    &wasm_b,
+                    Some(&demo),
+                )?,
+                403,
+            )?;
+            // The refusals changed nothing: the hook's code validator is unchanged.
+            let hk_after = c
+                .send("GET", "/v1/confhk/%7Bid%7D:onChange/code", &a_only, None)?
+                .etag
+                .ok_or("no ETag on GET hook code")?;
+            if hk_after != hk_etag {
+                return Err(format!("a refused attempt changed the hook's code ({hk_etag} -> {hk_after})"));
+            }
+            // The hook: the owner may roll back and replace.
+            status(&c.send("POST", "/v1/confhk/%7Bid%7D:onChange/rollback", &json_a, Some(body.as_bytes()))?, 204)?;
+            status(&c.send("PUT", "/v1/confhk/%7Bid%7D:onChange/code", &wasm_a, Some(&wc))?, 204)?;
+            // Control: the same grant on a plain verb still reaches its code.
+            status(&c.send("POST", "/v1/conf:hkctl/rollback", &rb_b, Some(body.as_bytes()))?, 204)?;
+            if client::coupled() {
+                // The object gate, not the verb's grant, refuses a non-owner's replacement.
+                let ctl_etag =
+                    c.send("GET", "/v1/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET control code")?;
+                status(&c.send("PUT", "/v1/conf:hkctl/code", &wasm_b, Some(&wc))?, 403)?;
+                let ctl_after =
+                    c.send("GET", "/v1/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET control code")?;
+                if ctl_after != ctl_etag {
+                    return Err(format!(
+                        "a refused replacement changed the control's code ({ctl_etag} -> {ctl_after})"
+                    ));
+                }
+                Ok(())
+            } else {
+                status(&c.send("PUT", "/v1/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)
+            }
+        });
     } else {
         r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "needs lifecycle-hooks, verb-history and code-management");
     }
@@ -7123,10 +7983,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         // A single matcher is accepted as a bare string.
         policy_written(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:confws/a"}"#))?)?;
         // Malformed paths are 400 and never normalized.
-        for tok in [
-            "readers:", "readers:/abs", "readers:a/../b", "readers:./a", "readers:a?x",
-            "readers:a:v", "readers:a/*",
-        ] {
+        for tok in
+            ["readers:", "readers:/abs", "readers:a/../b", "readers:./a", "readers:a?x", "readers:a:v", "readers:a/*"]
+        {
             let body = format!(r#"{{"execute":["{tok}"]}}"#);
             let resp = c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(body.as_bytes()))?;
             status(&resp, 400).map_err(|e| format!("`{tok}`: {e}"))?;
@@ -7140,7 +7999,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         // Object `$policy`: 400.
         status(
-            &c.send("PUT", "/v1/confrdobj/1", &hj, Some(br#"{"n":1,"$policy":{"read":["owner","readers:confws/a"]}}"#))?,
+            &c.send(
+                "PUT",
+                "/v1/confrdobj/1",
+                &hj,
+                Some(br#"{"n":1,"$policy":{"read":["owner","readers:confws/a"]}}"#),
+            )?,
             400,
         )?;
         // Per-property ACL: 400. The control (same body shape, a supported matcher) is accepted, so
@@ -7250,13 +8114,14 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         rdput(c, "confrdr/ws", &ah, r#"["owner","sub:bob"]"#)?;
         let ok = c.send("POST", "/v1/schedules", &bj, Some(reg))?;
         status(&ok, 201)?;
-        let id = ok.body.split("\"id\":\"").nth(1).and_then(|t| t.split('"').next()).ok_or("no schedule id")?.to_string();
+        let id =
+            ok.body.split("\"id\":\"").nth(1).and_then(|t| t.split('"').next()).ok_or("no schedule id")?.to_string();
         status(&c.send("DELETE", &format!("/v1/schedules/{id}"), &[("authorization", bh.as_str())], None)?, 204)?;
         rdput(c, "confrdr/ws", &ah, r#"["owner"]"#)?;
         status(&c.send("POST", "/v1/schedules", &bj, Some(reg))?, 403)
     });
     if gate(r, "AUTHZ/READERS-COMPOSE", "readers-matchers") && gate(r, "AUTHZ/READERS-COMPOSE", "composition") {
-    r.run(
+        r.run(
         "AUTHZ/READERS-COMPOSE", Level::Optional("source-languages"),
         |c| {
             let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
@@ -7287,16 +8152,26 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         r.run("AUTHZ/VND-HIDDEN", Level::Optional("verb-not-deployed"), |c| {
             let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
             let b = [("authorization", bh.as_str())];
-            stored(&c.send("PUT", "/v1/vndpriv", &hj, Some(br#"{"k":"topsecret","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#))?)?;
+            stored(&c.send(
+                "PUT",
+                "/v1/vndpriv",
+                &hj,
+                Some(br#"{"k":"topsecret","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#),
+            )?)?;
             // Control: bob cannot read it.
             status(&c.send("GET", "/v1/vndpriv", &b, None)?, 404)?;
-            let norm = |r: &Resp, o: &str| (r.status, problem_code(r), json_of(r)["detail"].as_str().unwrap_or("").replace(o, "<O>"));
+            let norm = |r: &Resp, o: &str| {
+                (r.status, problem_code(r), json_of(r)["detail"].as_str().unwrap_or("").replace(o, "<O>"))
+            };
             for (method, tail) in [("POST", "x:nosuch"), ("GET", "x:nosuch")] {
                 let content = (method == "POST").then_some(&b"x"[..]);
                 let hidden = c.send(method, &format!("/v1/vndpriv/{tail}"), &b, content)?;
                 let free = c.send(method, &format!("/v1/vndnever/{tail}"), &b, content)?;
                 if norm(&hidden, "vndpriv") != norm(&free, "vndnever") {
-                    return Err(format!("{method} {tail}: an unreadable object and a never-stored path answer differently: {} / {}", hidden.body, free.body));
+                    return Err(format!(
+                        "{method} {tail}: an unreadable object and a never-stored path answer differently: {} / {}",
+                        hidden.body, free.body
+                    ));
                 }
                 status(&hidden, 404)?;
                 if problem_code(&hidden) != "verb-not-deployed" {
@@ -7329,7 +8204,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("POST", "/v1/vndx:own", &[("authorization", ah.as_str())], Some(b"echo ok"))?, 200)
         });
     }
-    if gate(r, "AUTHZ/VND-EXEC-COMPOSE", "compose-patterns") && js_gate(r, has_js, "AUTHZ/VND-EXEC-COMPOSE", "verb-not-deployed") {
+    if gate(r, "AUTHZ/VND-EXEC-COMPOSE", "compose-patterns")
+        && js_gate(r, has_js, "AUTHZ/VND-EXEC-COMPOSE", "verb-not-deployed")
+    {
         // C7: the callee's execute policy denies the frame's principal. Never "absent".
         r.run("AUTHZ/VND-EXEC-COMPOSE", Level::Optional("verb-not-deployed"), |c| {
             let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
@@ -7374,9 +8251,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send_ref("GET", &loc, "/v1/conf:run", &[("authorization", ah.as_str())], None)?, 200)?;
         // The LISTING is owner-scoped the same way (ADR-0049): alice's op
         // appears in her /operations and never in bob's.
-        let id = c
-            .location_id(&loc, "/v1/conf:run")
-            .ok_or_else(|| format!("the Location {loc:?} names no operation id"))?;
+        let id =
+            c.location_id(&loc, "/v1/conf:run").ok_or_else(|| format!("the Location {loc:?} names no operation id"))?;
         let id = id.as_str();
         let mine = c.send("GET", "/operations", &[("authorization", ah.as_str())], None)?;
         if mine.status == 404 {
@@ -7397,12 +8273,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // the object-policy feature. Draft §Authorization, §Representations.
     r.run("AUTHZ/OBJPOL-ENFORCE", Level::Optional("object-policy"), |c| {
         let jh = [("authorization", ah.as_str()), ("content-type", "application/json")];
-        let put = c.send(
-            "PUT",
-            "/v1/confpol/1",
-            &jh,
-            Some(br#"{"secret":"s","$policy":{"read":["owner"]}}"#),
-        )?;
+        let put = c.send("PUT", "/v1/confpol/1", &jh, Some(br#"{"secret":"s","$policy":{"read":["owner"]}}"#))?;
         stored(&put)?;
         // The owner reads it; a non-owner gets 404 (denied, absent-indistinguishable).
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", ah.as_str())], None)?, 200)?;
@@ -7424,16 +8295,23 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         ] {
             let path = format!("/v1/confowner{uid}/{name}");
             stored(&c.send("PUT", &path, &aj, Some(format!(r#"{{"k":"v","$policy":{policy}}}"#).as_bytes()))?)?;
-            stored(&c.send("PUT", &path, &bj, Some(br#"{"k":"bob"}"#))?).map_err(|e| format!("control: the writer's ordinary write on the {name}: {e}"))?;
-            status(&c.send("PUT", &path, &bj, Some(format!("{{{grab}}}").as_bytes()))?, want).map_err(|e| format!("{name}, `$policy` alone: {e}"))?;
-            status(&c.send("PUT", &path, &bj, Some(format!(r#"{{"k":"x",{grab}}}"#).as_bytes()))?, want).map_err(|e| format!("{name}, `$policy` beside a member: {e}"))?;
+            stored(&c.send("PUT", &path, &bj, Some(br#"{"k":"bob"}"#))?)
+                .map_err(|e| format!("control: the writer's ordinary write on the {name}: {e}"))?;
+            status(&c.send("PUT", &path, &bj, Some(format!("{{{grab}}}").as_bytes()))?, want)
+                .map_err(|e| format!("{name}, `$policy` alone: {e}"))?;
+            status(&c.send("PUT", &path, &bj, Some(format!(r#"{{"k":"x",{grab}}}"#).as_bytes()))?, want)
+                .map_err(|e| format!("{name}, `$policy` beside a member: {e}"))?;
             let after = c.send("GET", &path, &a_only, None)?;
             status(&after, 200)?;
-            contains(&after.body, "\"k\":\"bob\"").map_err(|e| format!("{name}: the refused write stored a member: {e}"))?;
-            if status(&c.send("GET", &path, &[("authorization", bh.as_str())], None)?, 200).is_ok() != (name == "readable") {
+            contains(&after.body, "\"k\":\"bob\"")
+                .map_err(|e| format!("{name}: the refused write stored a member: {e}"))?;
+            if status(&c.send("GET", &path, &[("authorization", bh.as_str())], None)?, 200).is_ok()
+                != (name == "readable")
+            {
                 return Err(format!("{name}: the refused `$policy` write changed who may read the object"));
             }
-            stored(&c.send("PUT", &path, &aj, Some(format!("{{{grab}}}").as_bytes()))?).map_err(|e| format!("control: the owner's `$policy` write on the {name}: {e}"))?;
+            stored(&c.send("PUT", &path, &aj, Some(format!("{{{grab}}}").as_bytes()))?)
+                .map_err(|e| format!("control: the owner's `$policy` write on the {name}: {e}"))?;
         }
         Ok(())
     });
@@ -7460,17 +8338,29 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // A caller who may write an object and may not read it has no representation and so no entity tag:
     // it is sent no `ETag`, its `If-Match` fails `412` whatever it carries (`*` included), and an
     // `If-None-Match` tag list never matches. Controls: the owner's real tag and `*` match.
-    if gate(r, "AUTHZ/NONREADER-PRECONDITION", "conditional-requests") && gate(r, "AUTHZ/NONREADER-PRECONDITION", "object-policy") {
+    if gate(r, "AUTHZ/NONREADER-PRECONDITION", "conditional-requests")
+        && gate(r, "AUTHZ/NONREADER-PRECONDITION", "object-policy")
+    {
         r.run("AUTHZ/NONREADER-PRECONDITION", Level::Optional("conditional-requests"), |c| {
             let uid = run_uid();
             let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
             let path = format!("/v1/confnrpre{uid}/box");
-            stored(&c.send("PUT", &path, &aj, Some(br#"{"k":"v","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}"#))?)?;
+            stored(&c.send(
+                "PUT",
+                &path,
+                &aj,
+                Some(br#"{"k":"v","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}"#),
+            )?)?;
             let real = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
             status(&real, 200)?;
             let tag = real.etag.clone().ok_or("control: the owner's GET carries no ETag")?;
             let with = |extra: (&'static str, &str), body: &'static [u8]| -> Result<Resp, String> {
-                c.send("PUT", &path, &[("authorization", bh.as_str()), ("content-type", "application/json"), extra], Some(body))
+                c.send(
+                    "PUT",
+                    &path,
+                    &[("authorization", bh.as_str()), ("content-type", "application/json"), extra],
+                    Some(body),
+                )
             };
             for want in [tag.as_str(), "\"deadbeef\"", "*"] {
                 let got = with(("if-match", want), br#"{"k":"guess"}"#)?;
@@ -7486,13 +8376,24 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             if got.etag.is_some() {
                 return Err(format!("the write answer sent a caller who may not read an ETag: {:?}", got.etag));
             }
-            status(&with(("if-none-match", "*"), br#"{"k":"x"}"#)?, 412).map_err(|e| format!("If-None-Match: * on an existing object: {e}"))?;
+            status(&with(("if-none-match", "*"), br#"{"k":"x"}"#)?, 412)
+                .map_err(|e| format!("If-None-Match: * on an existing object: {e}"))?;
             let fresh = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
             let tag = fresh.etag.clone().ok_or("control: no ETag after the write")?;
-            stored(&c.send("PUT", &path, &[("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", tag.as_str())], Some(br#"{"k":"owner"}"#))?)
-                .map_err(|e| format!("control: the owner's real tag: {e}"))?;
-            stored(&c.send("PUT", &path, &[("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", "*")], Some(br#"{"k":"owner2"}"#))?)
-                .map_err(|e| format!("control: the owner's *: {e}"))
+            stored(&c.send(
+                "PUT",
+                &path,
+                &[("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", tag.as_str())],
+                Some(br#"{"k":"owner"}"#),
+            )?)
+            .map_err(|e| format!("control: the owner's real tag: {e}"))?;
+            stored(&c.send(
+                "PUT",
+                &path,
+                &[("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", "*")],
+                Some(br#"{"k":"owner2"}"#),
+            )?)
+            .map_err(|e| format!("control: the owner's *: {e}"))
         });
     }
     // `set-at-if` by a principal who may write a property and may not read it (objects draft, "Object
@@ -7709,8 +8610,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     r.run("AUTHZ/JS-OTHER-403", Level::Optional("source-languages"), |c| {
         let js = br#"function invoke(i){ return "secret"; }"#;
         let h = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
-        let dep =
-            c.send("POST", "/v1/modules?verb=jsconf:secret&kind=action&exec=owner&lang=text/javascript&wall_ms=30000", &h, Some(js))?;
+        let dep = c.send(
+            "POST",
+            "/v1/modules?verb=jsconf:secret&kind=action&exec=owner&lang=text/javascript&wall_ms=30000",
+            &h,
+            Some(js),
+        )?;
         status(&dep, 201)?;
         // Owner can invoke it; an authenticated non-owner is refused (403).
         status(&c.send("POST", "/v1/jsconf:secret", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
@@ -7722,7 +8627,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // is refused at the inner hop, surfacing as 403 from the outer invoke.
     // Without `composition` the host grants no `compose` interface.
     if gate(r, "AUTHZ/JS-COMPOSE-CALLER", "composition") {
-    r.run("AUTHZ/JS-COMPOSE-CALLER", Level::Optional("source-languages"), |c| {
+        r.run("AUTHZ/JS-COMPOSE-CALLER", Level::Optional("source-languages"), |c| {
         let callee = br#"function invoke(i){ return "inner"; }"#;
         let caller = br#"function invoke(i){ return compose("jschain:inner", i); }"#;
         let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
@@ -7740,14 +8645,18 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         r.run("AUTHZ/PY-OTHER-403", Level::Optional("source-languages"), |c| {
             let py = b"def invoke(i): return \"secret\"";
             let h = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
-            let dep =
-                c.send("POST", "/v1/modules?verb=pyconf:secret&kind=action&exec=owner&lang=text/x-python&wall_ms=30000", &h, Some(py))?;
+            let dep = c.send(
+                "POST",
+                "/v1/modules?verb=pyconf:secret&kind=action&exec=owner&lang=text/x-python&wall_ms=30000",
+                &h,
+                Some(py),
+            )?;
             status(&dep, 201)?;
             status(&c.send("POST", "/v1/pyconf:secret", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
             status(&c.send("POST", "/v1/pyconf:secret", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
         });
         if gate(r, "AUTHZ/PY-COMPOSE-CALLER", "composition") {
-        r.run("AUTHZ/PY-COMPOSE-CALLER", Level::Optional("source-languages"), |c| {
+            r.run("AUTHZ/PY-COMPOSE-CALLER", Level::Optional("source-languages"), |c| {
             let callee = b"def invoke(i): return \"inner\"";
             let caller = b"def invoke(i): return compose(\"pychain:inner\", i)";
             let ha = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
@@ -7885,7 +8794,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             let own = c.send("POST", "/v1/rao:who", &[("authorization", ah.as_str())], Some(b"x"))?;
             status(&own, 200)?;
             if own.body.trim() != resp.body.trim() {
-                return Err(format!("bob's switched frame must read what alice reads: {} vs {}", truncate(&own.body), truncate(&resp.body)));
+                return Err(format!(
+                    "bob's switched frame must read what alice reads: {} vs {}",
+                    truncate(&own.body),
+                    truncate(&resp.body)
+                ));
             }
             status(
                 &c.send(
@@ -7904,8 +8817,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             // The descriptor advertises the switch.
             let d = c.send("GET", "/.well-known/restact", &[], None)?;
             status(&d, 200)?;
-            let v: serde_json::Value =
-                serde_json::from_str(&d.body).map_err(|e| format!("discovery JSON: {e}"))?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| format!("discovery JSON: {e}"))?;
             let entry = v["verbs"]
                 .as_array()
                 .and_then(|a| a.iter().find(|e| e["route"] == "rao:who"))
@@ -7991,7 +8903,14 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
             let go = [("authorization", ah.as_str())];
             // Every deploy may replace a verb: the check redeploys `ek:t` and `ek:a`, and a rerun against the same server meets the routes an earlier run left.
-            let deploy = |q: &str, src: &str| deploy_replaced(&c.send("POST", &format!("/v1/modules?{q}&exec=public&lang=text/javascript&wall_ms=30000"), &ha, Some(src.as_bytes()))?);
+            let deploy = |q: &str, src: &str| {
+                deploy_replaced(&c.send(
+                    "POST",
+                    &format!("/v1/modules?{q}&exec=public&lang=text/javascript&wall_ms=30000"),
+                    &ha,
+                    Some(src.as_bytes()),
+                )?)
+            };
             let t_fn = r#"function invoke(i){ return "t-fn-ran"; }"#;
             let t_act = r#"function invoke(i){ return "t-act-ran"; }"#;
             let caller = r#"function invoke(i){ return compose("ek:t", "{}"); }"#;
@@ -8152,14 +9071,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     )?,
                     201,
                 )?;
-                let resp =
-                    c.send("POST", "/v1/gid:groups", &[("authorization", gh.as_str())], Some(b"x"))?;
+                let resp = c.send("POST", "/v1/gid:groups", &[("authorization", gh.as_str())], Some(b"x"))?;
                 status(&resp, 200).and_then(|_| contains(&resp.body, "builders"))
             });
         }
-        _ => r.skip(
-            "IDENT/GROUPS", "needs a JS source tier + RESTACT_TOKEN_GROUPS",
-        ),
+        _ => r.skip("IDENT/GROUPS", "needs a JS source tier + RESTACT_TOKEN_GROUPS"),
     }
 
     // identity.invoker() (ADR-0084, feature `identity-invoker`): the frame
@@ -8331,12 +9247,18 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
 // base token without the gate -- gating them on the new token would let exactly
 // that server skip them all. `DISC/VERB-SUB-READ-GATE` pins the companion token.
 
-const SUB_GATE_COUNTER_SRC: &[u8] = br#"function invoke(i){ var n = Number(obj.get("n")||"0")+1; obj.set("n", String(n)); return String(n); }"#;
+const SUB_GATE_COUNTER_SRC: &[u8] =
+    br#"function invoke(i){ var n = Number(obj.get("n")||"0")+1; obj.set("n", String(n)); return String(n); }"#;
 
 fn deploy_js_as(c: &Client, auth: &str, verb: &str, src: &[u8]) -> Result<(), String> {
     let h = [("authorization", auth), ("content-type", "text/javascript")];
     status(
-        &c.send("POST", &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"), &h, Some(src))?,
+        &c.send(
+            "POST",
+            &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"),
+            &h,
+            Some(src),
+        )?,
         201,
     )
 }
@@ -8364,7 +9286,10 @@ fn schema_decl(c: &Client, route: &str) -> Result<(Option<serde_json::Value>, Op
         .and_then(|x| x.as_array())
         .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some(route)))
         .ok_or_else(|| format!("{route} is missing from discovery"))?;
-    let verb = e.get("verb").filter(|x| x.is_object()).ok_or_else(|| format!("{route}: discovery entry has no verb object"))?;
+    let verb = e
+        .get("verb")
+        .filter(|x| x.is_object())
+        .ok_or_else(|| format!("{route}: discovery entry has no verb object"))?;
     Ok((verb.get("inputSchema").cloned(), verb.get("outputSchema").cloned()))
 }
 
@@ -8394,10 +9319,17 @@ fn owned_by_caller_checks(r: &mut Runner, anonymous: bool) {
                 }
                 for e in &list {
                     if !e["ownedByCaller"].is_boolean() {
-                        return Err(format!("entry {} carries no boolean ownedByCaller: {}", e["route"], truncate(&e.to_string())));
+                        return Err(format!(
+                            "entry {} carries no boolean ownedByCaller: {}",
+                            e["route"],
+                            truncate(&e.to_string())
+                        ));
                     }
                     if e["verb"].get("ownedByCaller").is_some() {
-                        return Err(format!("{}: the marker belongs to the entry, not the verb descriptor", e["route"]));
+                        return Err(format!(
+                            "{}: the marker belongs to the entry, not the verb descriptor",
+                            e["route"]
+                        ));
                     }
                 }
                 if anon && list.iter().any(|e| e["ownedByCaller"] != false) {
@@ -8417,14 +9349,23 @@ fn owned_by_caller_checks(r: &mut Runner, anonymous: bool) {
             let ct = [("content-type", "application/wasm")];
             status(&c.send("POST", &format!("/v1/modules?verb=confowned:v{q}"), &ct, Some(&demo))?, 201)?;
             let mine = entries(c, false)?;
-            let e = mine.iter().find(|e| e["route"] == "confowned:v").ok_or("the caller's own verb is missing from its listing")?;
+            let e = mine
+                .iter()
+                .find(|e| e["route"] == "confowned:v")
+                .ok_or("the caller's own verb is missing from its listing")?;
             if e["ownedByCaller"] != true {
                 return Err(format!("the deployer must read true on its own verb, got {}", e["ownedByCaller"]));
             }
             let anon = entries(c, true)?;
-            let e = anon.iter().find(|e| e["route"] == "confowned:v").ok_or("an exec=public verb must be listed to the anonymous caller")?;
+            let e = anon
+                .iter()
+                .find(|e| e["route"] == "confowned:v")
+                .ok_or("an exec=public verb must be listed to the anonymous caller")?;
             if e["ownedByCaller"] != false {
-                return Err(format!("the anonymous caller must read false on a verb it did not deploy, got {}", e["ownedByCaller"]));
+                return Err(format!(
+                    "the anonymous caller must read false on a verb it did not deploy, got {}",
+                    e["ownedByCaller"]
+                ));
             }
             Ok(None)
         });
@@ -8437,7 +9378,9 @@ fn owned_by_caller_checks(r: &mut Runner, anonymous: bool) {
             let resp = c.send_ref("GET", loc, "/.well-known/restact", &[], None)?;
             status(&resp, 200)?;
             if !resp.body.contains("x-restact-verb") {
-                return Err("the OpenAPI document carries no verb descriptors, so the check would pass vacuously".into());
+                return Err(
+                    "the OpenAPI document carries no verb descriptors, so the check would pass vacuously".into()
+                );
             }
             if resp.body.contains("ownedByCaller") {
                 return Err("the OpenAPI document must not carry ownedByCaller".into());
@@ -8452,7 +9395,10 @@ fn owned_bit(c: &Client, auth: &str, route: &str) -> Result<Option<bool>, String
     let d = c.send("GET", "/.well-known/restact", &[("authorization", auth)], None)?;
     status(&d, 200)?;
     let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| format!("discovery JSON: {e}"))?;
-    Ok(v["verbs"].as_array().and_then(|a| a.iter().find(|e| e["route"] == route)).and_then(|e| e["ownedByCaller"].as_bool()))
+    Ok(v["verbs"]
+        .as_array()
+        .and_then(|a| a.iter().find(|e| e["route"] == route))
+        .and_then(|e| e["ownedByCaller"].as_bool()))
 }
 
 /// Whether discovery lists exactly this route (not a prefix of another).
@@ -8546,12 +9492,7 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         Some(g) => {
             let gh = format!("Bearer {g}");
             r.run("AUTHZ/SUBREG-ATTENUATED", opt, |c| {
-                put_obj_as(
-                    c,
-                    ah,
-                    "confrg/grp",
-                    r#"{"s":"v","$policy":{"read":["owner","group:builders"]}}"#,
-                )?;
+                put_obj_as(c, ah, "confrg/grp", r#"{"s":"v","$policy":{"read":["owner","group:builders"]}}"#)?;
                 deploy_js_as(c, &gh, "confrgg:mark", SUB_GATE_COUNTER_SRC)?;
                 // Control: the group token reads it.
                 status(&c.send("GET", "/v1/confrg/grp", &[("authorization", gh.as_str())], None)?, 200)?;
@@ -8588,9 +9529,9 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         }
         std::thread::sleep(std::time::Duration::from_millis(1200)); // beyond the default gap
         put("2", false)?; // revoke; this write is the probe event
-        // A firing under process isolation spawns a worker (~1s+ cold), so give a
-        // would-be delivery of the revocation probe time to land before asserting
-        // it never does.
+                          // A firing under process isolation spawns a worker (~1s+ cold), so give a
+                          // would-be delivery of the revocation probe time to land before asserting
+                          // it never does.
         std::thread::sleep(std::time::Duration::from_millis(1200));
         if poll_body(c, bh, "confrgr", "\"n\":\"2\"", 6)? {
             return Err("a delivery fired after read was revoked".into());
@@ -8667,17 +9608,22 @@ fn ondelete_stream_gate_checks(r: &mut Runner, ah: &str, bh: &str) {
             None => Ok(frames),
         }
     }
-    let del = |c: &Client, p: &str| status(&c.send("DELETE", &format!("/v1/{p}"), &[("authorization", ah)], None)?, 204);
+    let del =
+        |c: &Client, p: &str| status(&c.send("DELETE", &format!("/v1/{p}"), &[("authorization", ah)], None)?, 204);
     // Delete `p` and require the owner's stream to carry its onDelete.
     let delivered = |c: &Client, who: &str, stream: &str, p: &str, who_label: &str| -> Result<(), String> {
         let frames = stream_run(c, who, stream, || del(c, p), |fs| evt_has(fs, "onDelete"))?;
         if evt_has(&frames, "onDelete") {
             Ok(())
         } else {
-            Err(format!("{who_label}'s stream on {stream} did not receive the onDelete of {p}, a deletion she may read"))
+            Err(format!(
+                "{who_label}'s stream on {stream} did not receive the onDelete of {p}, a deletion she may read"
+            ))
         }
     };
-    if gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions") && gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", "object-policy") {
+    if gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions")
+        && gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", "object-policy")
+    {
         r.run("OPT/EVENT-ONDELETE-TOPIC-GATE", opt, |c| {
             put_obj_as(c, ah, "confod/t1", &format!(r#"{{"v":"0",{OWNER_ONLY}}}"#))?;
             delivered(c, ah, "/v1/confod/t1", "confod/t1", "the owner")?;
@@ -8760,13 +9706,7 @@ fn revocation_latency_secs(disc: &Resp) -> u64 {
         .unwrap_or(0)
 }
 
-fn grants_req(
-    c: &Client,
-    method: &str,
-    path: &str,
-    auth: Option<&str>,
-    body: Option<&str>,
-) -> Result<Resp, String> {
+fn grants_req(c: &Client, method: &str, path: &str, auth: Option<&str>, body: Option<&str>) -> Result<Resp, String> {
     let mut h: Vec<(&str, &str)> = Vec::new();
     if let Some(a) = auth {
         h.push(("authorization", a));
@@ -8880,7 +9820,8 @@ fn deleg_grant_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64) {
         let id = grant_id(&seed)?;
         let one = format!("{GRANTS}/{id}");
         for prefixes in [r#"["ws/1"]"#, "[]", "null"] {
-            let post = grants_req(c, "POST", GRANTS, Some(ah), Some(&format!(r#"{{"actor":"bob","prefixes":{prefixes}}}"#)))?;
+            let post =
+                grants_req(c, "POST", GRANTS, Some(ah), Some(&format!(r#"{{"actor":"bob","prefixes":{prefixes}}}"#)))?;
             grants_status(&post, 400)?;
             if problem_code(&post) != "invalid-input" {
                 return Err(format!("POST prefixes={prefixes}: expected invalid-input: {}", truncate(&post.body)));
@@ -8934,11 +9875,7 @@ fn form_enc(v: &str) -> String {
     v.chars()
         .map(|ch| match ch {
             'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => ch.to_string(),
-            other => other
-                .to_string()
-                .bytes()
-                .map(|b| format!("%{b:02X}"))
-                .collect(),
+            other => other.to_string().bytes().map(|b| format!("%{b:02X}")).collect(),
         })
         .collect()
 }
@@ -8967,13 +9904,15 @@ fn exchange_raw(
     if let Some(a) = auth {
         h.push(("authorization", a));
     }
-    c.anonymous()
-        .send("POST", EXCHANGE, &h, Some(body.as_bytes()))
+    c.anonymous().send("POST", EXCHANGE, &h, Some(body.as_bytes()))
 }
 
 /// The `route` of every entry in a discovery document's `verbs[]`.
 fn listed_routes(r: &Resp) -> Vec<String> {
-    json_of(r)["verbs"].as_array().map(|a| a.iter().filter_map(|e| e["route"].as_str().map(String::from)).collect()).unwrap_or_default()
+    json_of(r)["verbs"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|e| e["route"].as_str().map(String::from)).collect())
+        .unwrap_or_default()
 }
 
 fn json_of(r: &Resp) -> serde_json::Value {
@@ -8988,19 +9927,11 @@ impl Reap {
         Reap(std::cell::RefCell::new(Vec::new()))
     }
     fn add(&self, owner_auth: &str, id: &str) {
-        self.0
-            .borrow_mut()
-            .push((owner_auth.to_string(), id.to_string()));
+        self.0.borrow_mut().push((owner_auth.to_string(), id.to_string()));
     }
     fn reap(&self, c: &Client) {
         for (a, id) in self.0.borrow().iter() {
-            let _ = grants_req(
-                c,
-                "DELETE",
-                &format!("/v1/tokens/grants/{id}"),
-                Some(a),
-                None,
-            );
+            let _ = grants_req(c, "DELETE", &format!("/v1/tokens/grants/{id}"), Some(a), None);
         }
     }
 }
@@ -9028,9 +9959,7 @@ fn grant_and_exchange(
     let x = exchange_raw(c, &gid, raw_token(actor_auth), TT_ACCESS, None)?;
     status(&x, 200)?;
     let v = json_of(&x);
-    let tok = v["access_token"]
-        .as_str()
-        .ok_or_else(|| format!("no access_token in {}", truncate(&x.body)))?;
+    let tok = v["access_token"].as_str().ok_or_else(|| format!("no access_token in {}", truncate(&x.body)))?;
     Ok((gid, format!("Bearer {tok}"), v))
 }
 
@@ -9045,10 +9974,7 @@ fn advertised_token_max(c: &Client) -> u64 {
 fn is_delegation_bound(r: &Resp) -> Result<(), String> {
     status(r, 403)?;
     if problem_code(r) != "delegation-bound" {
-        return Err(format!(
-            "expected restact_code delegation-bound: {}",
-            truncate(&r.body)
-        ));
+        return Err(format!("expected restact_code delegation-bound: {}", truncate(&r.body)));
     }
     Ok(())
 }
@@ -9057,28 +9983,17 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     const GRANTS: &str = "/v1/tokens/grants";
     let opt = Level::Optional("delegated-tokens");
     let wait = || std::thread::sleep(std::time::Duration::from_secs(latency_secs));
-    let groups = std::env::var("RESTACT_TOKEN_GROUPS")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(|g| format!("Bearer {g}"));
+    let groups = std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty()).map(|g| format!("Bearer {g}"));
     let has_psc = r.features.contains("path-scoped-tokens");
     let has_client = r.features.contains("delegated-client-actors");
 
     r.run("AUTHZ/DELEG-EXCHANGE", opt, |c| {
         let reap = Reap::new();
         let res = (|| {
-            put_obj_as(
-                c,
-                ah,
-                "dgx/priv",
-                r#"{"s":"v","$policy":{"read":["owner"],"write":["owner"]}}"#,
-            )?;
+            put_obj_as(c, ah, "dgx/priv", r#"{"s":"v","$policy":{"read":["owner"],"write":["owner"]}}"#)?;
             let (_g, dt, v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
             if v["subject"] != "alice" {
-                return Err(format!(
-                    "the exchange's subject must be alice: {}",
-                    truncate(&v.to_string())
-                ));
+                return Err(format!("the exchange's subject must be alice: {}", truncate(&v.to_string())));
             }
             if v["issued_token_type"] != TT_ACCESS {
                 return Err(format!("issued_token_type: {v}"));
@@ -9086,23 +10001,13 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             let h = [("authorization", dt.as_str())];
             status(&c.anonymous().send("GET", "/v1/dgx/priv", &h, None)?, 200)?;
             // The actor adds nothing: bob's own bearer is refused alice's owner-only object.
-            let own = c
-                .anonymous()
-                .send("GET", "/v1/dgx/priv", &[("authorization", bh)], None)?;
+            let own = c.anonymous().send("GET", "/v1/dgx/priv", &[("authorization", bh)], None)?;
             if own.status == 200 {
                 return Err("bob's own bearer read alice's owner-only object".into());
             }
             // The default grant is read-only (D1): a write is delegation-bound.
-            let hj = [
-                ("authorization", dt.as_str()),
-                ("content-type", "application/json"),
-            ];
-            is_delegation_bound(&c.anonymous().send(
-                "PUT",
-                "/v1/dgx/priv",
-                &hj,
-                Some(br#"{"s":"x"}"#),
-            )?)
+            let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
+            is_delegation_bound(&c.anonymous().send("PUT", "/v1/dgx/priv", &hj, Some(br#"{"s":"x"}"#))?)
         })();
         reap.reap(c);
         res
@@ -9127,18 +10032,12 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let stranger = exchange_raw(c, &gid, raw_token(g), TT_ACCESS, None)?;
                 status(&stranger, 401)?;
                 if stranger.body != unknown.body {
-                    return Err(
-                        "a stranger's 401 differs from an unknown grant's: an existence oracle"
-                            .into(),
-                    );
+                    return Err("a stranger's 401 differs from an unknown grant's: an existence oracle".into());
                 }
             }
             let gone = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob"}"#))?;
             let gid2 = grant_id(&gone)?;
-            grants_status(
-                &grants_req(c, "DELETE", &format!("{GRANTS}/{gid2}"), Some(ah), None)?,
-                204,
-            )?;
+            grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{gid2}"), Some(ah), None)?, 204)?;
             wait();
             let revoked = exchange_raw(c, &gid2, bt, TT_ACCESS, None)?;
             status(&revoked, 401)?;
@@ -9174,10 +10073,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         let reap = Reap::new();
         let res = (|| {
             let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
-            let hj = [
-                ("authorization", dt.as_str()),
-                ("content-type", "application/json"),
-            ];
+            let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
             let any = c.anonymous();
             is_delegation_bound(&any.send("POST", GRANTS, &hj, Some(br#"{"actor":"bob"}"#))?)?;
             // A delegated token as the exchange's actor_token.
@@ -9186,20 +10082,10 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             reap.add(ah, &gid);
             is_delegation_bound(&exchange_raw(c, &gid, raw_token(&dt), TT_ACCESS, None)?)?;
             if has_psc {
-                is_delegation_bound(&any.send(
-                    "POST",
-                    "/v1/tokens/sub",
-                    &hj,
-                    Some(br#"{"prefix":"dgx/priv"}"#),
-                )?)?;
+                is_delegation_bound(&any.send("POST", "/v1/tokens/sub", &hj, Some(br#"{"prefix":"dgx/priv"}"#))?)?;
             }
             if has_client {
-                is_delegation_bound(&any.send(
-                    "POST",
-                    REDEEM,
-                    &hj,
-                    Some(br#"{"code":"x","code_verifier":"y"}"#),
-                )?)?;
+                is_delegation_bound(&any.send("POST", REDEEM, &hj, Some(br#"{"code":"x","code_verifier":"y"}"#))?)?;
             }
             Ok(())
         })();
@@ -9216,23 +10102,10 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         } else if make.status == 403 {
             is_delegation_bound(&make)?;
         }
-        let renew = grants_req(
-            c,
-            "PATCH",
-            &format!("{GRANTS}/{bg}"),
-            Some(bh),
-            Some(r#"{"label":"renewed"}"#),
-        )?;
+        let renew = grants_req(c, "PATCH", &format!("{GRANTS}/{bg}"), Some(bh), Some(r#"{"label":"renewed"}"#))?;
         let sub = if has_psc {
             let h = [("authorization", bh), ("content-type", "application/json")];
-            c.anonymous()
-                .send(
-                    "POST",
-                    "/v1/tokens/sub",
-                    &h,
-                    Some(br#"{"prefix":"dgnb/bobs"}"#),
-                )?
-                .status
+            c.anonymous().send("POST", "/v1/tokens/sub", &h, Some(br#"{"prefix":"dgnb/bobs"}"#))?.status
         } else {
             0
         };
@@ -9254,27 +10127,18 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             reap.add(ah, &g1);
             let before = probe(c, &bg, &reap)?;
             if before != [201, 200, sub_ok(200)] {
-                return Err(format!(
-                    "named but unexchanged, bob must create/renew/mint freely: {before:?}"
-                ));
+                return Err(format!("named but unexchanged, bob must create/renew/mint freely: {before:?}"));
             }
             status(&exchange_raw(c, &g1, raw_token(bh), TT_ACCESS, None)?, 200)?;
             let bound = probe(c, &bg, &reap)?;
             if bound != [403, 403, sub_ok(403)] {
-                return Err(format!(
-                    "after bob's exchange all three must be 403 delegation-bound: {bound:?}"
-                ));
+                return Err(format!("after bob's exchange all three must be 403 delegation-bound: {bound:?}"));
             }
-            grants_status(
-                &grants_req(c, "DELETE", &format!("{GRANTS}/{g1}"), Some(ah), None)?,
-                204,
-            )?;
+            grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g1}"), Some(ah), None)?, 204)?;
             wait();
             let after = probe(c, &bg, &reap)?;
             if after != [201, 200, sub_ok(200)] {
-                return Err(format!(
-                    "after alice revokes, bob is unbound again: {after:?}"
-                ));
+                return Err(format!("after alice revokes, bob is unbound again: {after:?}"));
             }
             Ok(())
         })();
@@ -9293,19 +10157,11 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
             let bound = probe(c, &bg, &reap)?;
             if bound != [403, 403, sub_ok(403)] {
-                return Err(format!(
-                    "a live-grant actor's own bearer must be 403 delegation-bound: {bound:?}"
-                ));
+                return Err(format!("a live-grant actor's own bearer must be 403 delegation-bound: {bound:?}"));
             }
             // Revoking and reading are always allowed.
-            grants_status(
-                &grants_req(c, "GET", &format!("{GRANTS}/{bg}"), Some(bh), None)?,
-                200,
-            )?;
-            grants_status(
-                &grants_req(c, "DELETE", &format!("{GRANTS}/{bg}"), Some(bh), None)?,
-                204,
-            )?;
+            grants_status(&grants_req(c, "GET", &format!("{GRANTS}/{bg}"), Some(bh), None)?, 200)?;
+            grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{bg}"), Some(bh), None)?, 204)?;
             if let Some(g) = &groups {
                 let ok = grants_req(c, "POST", GRANTS, Some(g), Some(r#"{"actor":"alice"}"#))?;
                 grants_status(&ok, 201)?;
@@ -9322,24 +10178,12 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             let reap = Reap::new();
             let res = (|| {
                 put_obj_as(c, ah, "dgsub/o", r#"{"s":"v"}"#)?;
-                let m = grants_req(
-                    c,
-                    "POST",
-                    "/v1/tokens/sub",
-                    Some(ah),
-                    Some(r#"{"prefix":"dgsub/o"}"#),
-                )?;
+                let m = grants_req(c, "POST", "/v1/tokens/sub", Some(ah), Some(r#"{"prefix":"dgsub/o"}"#))?;
                 status(&m, 200)?;
-                let sub = json_of(&m)["token"]
-                    .as_str()
-                    .ok_or("no sub-token")?
-                    .to_string();
+                let sub = json_of(&m)["token"].as_str().ok_or("no sub-token")?.to_string();
                 let subh = format!("Bearer {sub}");
                 status(&grants_req(c, "GET", GRANTS, Some(&subh), None)?, 403)?;
-                status(
-                    &grants_req(c, "POST", GRANTS, Some(&subh), Some(r#"{"actor":"bob"}"#))?,
-                    403,
-                )?;
+                status(&grants_req(c, "POST", GRANTS, Some(&subh), Some(r#"{"actor":"bob"}"#))?, 403)?;
                 let created = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob"}"#))?;
                 let gid = grant_id(&created)?;
                 reap.add(ah, &gid);
@@ -9349,9 +10193,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             res
         });
     } else {
-        r.skip(
-            "AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN", "path-scoped-tokens not advertised",
-        );
+        r.skip("AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN", "path-scoped-tokens not advertised");
     }
 
     // ---- delegated-client-actors (D8): code + PKCE verifier -> a one-time secret ----
@@ -9463,67 +10305,34 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     }
     const PLAIN_SRC: &[u8] = br#"function invoke(i){ return "plain"; }"#;
     let meta_bound_via = |c: &Client, auth: &str, route: &str| -> Result<Option<String>, String> {
-        let m = c.anonymous().send(
-            "GET",
-            &format!("/v1/{route}/meta"),
-            &[("authorization", auth)],
-            None,
-        )?;
+        let m = c.anonymous().send("GET", &format!("/v1/{route}/meta"), &[("authorization", auth)], None)?;
         status(&m, 200)?;
         Ok(json_of(&m)["verb"]["boundVia"].as_str().map(String::from))
     };
     let hit = |c: &Client, auth: &str, route: &str| {
-        c.anonymous().send(
-            "POST",
-            &format!("/v1/{route}"),
-            &[("authorization", auth)],
-            Some(b"x"),
-        )
+        c.anonymous().send("POST", &format!("/v1/{route}"), &[("authorization", auth)], Some(b"x"))
     };
     let patch_ro = |c: &Client, gid: &str, ro: bool| -> Result<(), String> {
         grants_status(
-            &grants_req(
-                c,
-                "PATCH",
-                &format!("{GRANTS}/{gid}"),
-                Some(ah),
-                Some(&format!(r#"{{"read_only":{ro}}}"#)),
-            )?,
+            &grants_req(c, "PATCH", &format!("{GRANTS}/{gid}"), Some(ah), Some(&format!(r#"{{"read_only":{ro}}}"#)))?,
             200,
         )
     };
     let resave_policy = |c: &Client, auth: &str, route: &str| -> Result<(), String> {
-        let pol = c.anonymous().send(
-            "GET",
-            &format!("/v1/{route}/policy"),
-            &[("authorization", auth)],
-            None,
-        )?;
+        let pol = c.anonymous().send("GET", &format!("/v1/{route}/policy"), &[("authorization", auth)], None)?;
         status(&pol, 200)?;
-        let h = [
-            ("authorization", auth),
-            ("content-type", "application/json"),
-        ];
-        status(
-            &c.anonymous().send(
-                "PUT",
-                &format!("/v1/{route}/policy"),
-                &h,
-                Some(pol.body.as_bytes()),
-            )?,
-            204,
+        let h = [("authorization", auth), ("content-type", "application/json")];
+        status(&c.anonymous().send("PUT", &format!("/v1/{route}/policy"), &h, Some(pol.body.as_bytes()))?, 204)
+    };
+    let deploy = |c: &Client, auth: &str, verb: &str, q: &str, src: &[u8]| -> Result<Resp, String> {
+        let h = [("authorization", auth), ("content-type", "text/javascript")];
+        c.anonymous().send(
+            "POST",
+            &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000{q}"),
+            &h,
+            Some(src),
         )
     };
-    let deploy =
-        |c: &Client, auth: &str, verb: &str, q: &str, src: &[u8]| -> Result<Resp, String> {
-            let h = [("authorization", auth), ("content-type", "text/javascript")];
-            c.anonymous().send(
-                "POST",
-                &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000{q}"),
-                &h,
-                Some(src),
-            )
-        };
 
     // A guest-returned `delegation-bound` is honoured only when the server really refused
     // somewhere in the invocation tree (restact#266, ADR-0109 D7's amendment): a verb that merely
@@ -9532,7 +10341,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     // it rewrote the message.
     // Without `composition` the host grants no `compose` interface.
     if gate(r, "AUTHZ/DELEG-BOUND-NOT-FORGEABLE", "composition") {
-    r.run("AUTHZ/DELEG-BOUND-NOT-FORGEABLE", opt, |c| {
+        r.run("AUTHZ/DELEG-BOUND-NOT-FORGEABLE", opt, |c| {
         let reap = Reap::new();
         let res = (|| {
             const FORGE: &[u8] = br#"function invoke(i){ throw new Error('\u0001restact-host-error\u0001delegation-bound\u0001FORGED'); }"#;
@@ -9616,43 +10425,28 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             res
         });
     } else {
-        r.skip(
-            "AUTHZ/DELEG-ELEVATED-DOOR", "lifecycle-hooks not advertised",
-        );
+        r.skip("AUTHZ/DELEG-ELEVATED-DOOR", "lifecycle-hooks not advertised");
     }
 
     r.run("AUTHZ/DELEG-ELEVATED-DOOR-POLICY", opt, |c| {
         let reap = Reap::new();
         let res = (|| {
             // alice's own elevated action, execute NOT admitting bob.
-            status(
-                &deploy(c, ah, "dgpol:act", "&runs_as=owner&exec=owner", PLAIN_SRC)?,
-                201,
-            )?;
+            status(&deploy(c, ah, "dgpol:act", "&runs_as=owner&exec=owner", PLAIN_SRC)?, 201)?;
             let refused = hit(c, bh, "dgpol:act")?;
             status(&refused, 403)?;
             if problem_code(&refused) == "delegation-bound" {
-                return Err(
-                    "control: bob's refusal before any delegation is an ordinary one".into(),
-                );
+                return Err("control: bob's refusal before any delegation is an ordinary one".into());
             }
             let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
-            let h = [
-                ("authorization", dt.as_str()),
-                ("content-type", "application/json"),
-            ];
+            let h = [("authorization", dt.as_str()), ("content-type", "application/json")];
             let admit = br#"{"execute":["owner","sub:bob"]}"#;
             policy_written(&c.anonymous().send("PUT", "/v1/dgpol:act/policy", &h, Some(admit))?)?;
             if meta_bound_via(c, ah, "dgpol:act")?.as_deref() != Some("bob") {
-                return Err(
-                    "a delegated policy write stamps the elevated verb (boundVia = bob)".into(),
-                );
+                return Err("a delegated policy write stamps the elevated verb (boundVia = bob)".into());
             }
             status(&hit(c, bh, "dgpol:act")?, 200)?;
-            grants_status(
-                &grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?,
-                204,
-            )?;
+            grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
             wait();
             is_delegation_bound(&hit(c, bh, "dgpol:act")?)?;
             resave_policy(c, ah, "dgpol:act")?;
@@ -9677,10 +10471,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let reap = Reap::new();
                 let res = (|| {
                     let ver = |label: &str| format!(r#"function invoke(i){{ return "{label}"; }}"#);
-                    status(
-                        &deploy(c, ah, "dgrr:act", "&exec=public", ver("one").as_bytes())?,
-                        201,
-                    )?;
+                    status(&deploy(c, ah, "dgrr:act", "&exec=public", ver("one").as_bytes())?, 201)?;
                     let h = [("authorization", ah), ("content-type", "application/json")];
                     status(
                         &c.anonymous().send(
@@ -9691,11 +10482,8 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                         )?,
                         204,
                     )
-                    .map_err(|e| {
-                        format!("giving the groups principal write (its sub must be `gina`): {e}")
-                    })?;
-                    let (g, dt, _v) =
-                        grant_and_exchange(c, &reap, &gh, "bob", bh, r#","read_only":false"#)?;
+                    .map_err(|e| format!("giving the groups principal write (its sub must be `gina`): {e}"))?;
+                    let (g, dt, _v) = grant_and_exchange(c, &reap, &gh, "bob", bh, r#","read_only":false"#)?;
                     // Versions two and three replace the verb deployed above.
                     deploy_replaced(&deploy(c, &dt, "dgrr:act", "", ver("two").as_bytes())?)?;
                     if meta_bound_via(c, ah, "dgrr:act")?.is_some() {
@@ -9708,12 +10496,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                         "&runs_as=owner&exec=public",
                         ver("three").as_bytes(),
                     )?)?;
-                    let hist = c.anonymous().send(
-                        "GET",
-                        "/v1/dgrr:act/history",
-                        &[("authorization", ah)],
-                        None,
-                    )?;
+                    let hist = c.anonymous().send("GET", "/v1/dgrr:act/history", &[("authorization", ah)], None)?;
                     status(&hist, 200)?;
                     let e = json_of(&hist)["history"][0].clone();
                     if e["deployedVia"] != "bob" {
@@ -9724,10 +10507,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     }
                     let coupled = client::coupled();
                     let drop_grant = || -> Result<(), String> {
-                        grants_status(
-                            &grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(&gh), None)?,
-                            204,
-                        )?;
+                        grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(&gh), None)?, 204)?;
                         wait();
                         Ok(())
                     };
@@ -9741,25 +10521,18 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     }
                     // Under a coupled mode the owner is the grant's subject, so her own rollback is her "keep this" and re-stamps nothing
                     // (ADR-0109 D6 c); the stamp is measured on the delegate's rollback while the grant lives.
-                    let hj = [("authorization", if coupled { dt.as_str() } else { ah }), ("content-type", "application/json")];
+                    let hj = [
+                        ("authorization", if coupled { dt.as_str() } else { ah }),
+                        ("content-type", "application/json"),
+                    ];
                     status(
-                        &c.anonymous().send(
-                            "POST",
-                            "/v1/dgrr:act/rollback",
-                            &hj,
-                            Some(rb.to_string().as_bytes()),
-                        )?,
+                        &c.anonymous().send("POST", "/v1/dgrr:act/rollback", &hj, Some(rb.to_string().as_bytes()))?,
                         204,
                     )?;
                     if coupled {
                         drop_grant()?;
                     }
-                    let meta = c.anonymous().send(
-                        "GET",
-                        "/v1/dgrr:act/meta",
-                        &[("authorization", ah)],
-                        None,
-                    )?;
+                    let meta = c.anonymous().send("GET", "/v1/dgrr:act/meta", &[("authorization", ah)], None)?;
                     let mv = json_of(&meta);
                     if mv["verb"]["runsAs"] != "owner" || mv["verb"]["boundVia"] != "bob" {
                         return Err(format!(
@@ -9768,12 +10541,8 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                         ));
                     }
                     is_delegation_bound(&hit(c, bh, "dgrr:act")?)?;
-                    let after_hist = c.anonymous().send(
-                        "GET",
-                        "/v1/dgrr:act/history",
-                        &[("authorization", ah)],
-                        None,
-                    )?;
+                    let after_hist =
+                        c.anonymous().send("GET", "/v1/dgrr:act/history", &[("authorization", ah)], None)?;
                     for (what, text) in [("meta", &meta.body), ("history", &after_hist.body)] {
                         if text.contains(&g) {
                             return Err(format!("{what} carries a grant id"));
@@ -9790,12 +10559,8 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 res
             });
         }
-        (None, _) => r.skip(
-            "AUTHZ/DELEG-ROLLBACK-RESTAMP", "needs RESTACT_TOKEN_GROUPS",
-        ),
-        (_, false) => r.skip(
-            "AUTHZ/DELEG-ROLLBACK-RESTAMP", "verb-history not advertised",
-        ),
+        (None, _) => r.skip("AUTHZ/DELEG-ROLLBACK-RESTAMP", "needs RESTACT_TOKEN_GROUPS"),
+        (_, false) => r.skip("AUTHZ/DELEG-ROLLBACK-RESTAMP", "verb-history not advertised"),
     }
 }
 
@@ -9807,11 +10572,17 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 // AUTHZ/DELEG-EVENT-ACTOR-FRAMES (identity.actor()), AUTHZ/DELEG-PROVENANCE
 // (?meta=provenance).
 
-const COUNT_SRC: &[u8] = br#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
+const COUNT_SRC: &[u8] =
+    br#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
 
 fn deploy_kind(c: &Client, auth: &str, verb: &str, kind: &str, q: &str, src: &[u8]) -> Result<Resp, String> {
     let h = [("authorization", auth), ("content-type", "text/javascript")];
-    c.anonymous().send("POST", &format!("/v1/modules?verb={verb}&kind={kind}&lang=text/javascript&wall_ms=30000{q}"), &h, Some(src))
+    c.anonymous().send(
+        "POST",
+        &format!("/v1/modules?verb={verb}&kind={kind}&lang=text/javascript&wall_ms=30000{q}"),
+        &h,
+        Some(src),
+    )
 }
 
 /// The numeric member `n` of object `path` as `auth` (0 when the object is absent, 404, or, on a coupled-mode
@@ -9874,7 +10645,9 @@ fn wait_claim_after(c: &Client, owner_auth: &str, target: &str, since: u64, secs
         }
         seen = json_of(&r)["schedules"]
             .as_array()
-            .map(|a| a.iter().filter(|s| s["target"] == target).filter_map(|s| s["lastFiredAt"].as_u64()).max().unwrap_or(0))
+            .map(|a| {
+                a.iter().filter(|s| s["target"] == target).filter_map(|s| s["lastFiredAt"].as_u64()).max().unwrap_or(0)
+            })
             .unwrap_or(0);
         if seen > since {
             return Ok(());
@@ -10012,19 +10785,21 @@ fn secrets_birth_checks(r: &mut Runner, ah: &str, bh: &str) {
                     let put = c.send("PUT", &format!("/v1/{p}"), &hj, Some(body.as_bytes()))?;
                     let what = format!("{label}, {}", if with_value { "with value" } else { "without value" });
                     if put.status != 400 || problem_code(&put) != "invalid-input" {
-                        return Err(format!("a creating write with a broader $policy ({what}) is not 400 invalid-input: {} {}", put.status, truncate(&put.body)));
+                        return Err(format!(
+                            "a creating write with a broader $policy ({what}) is not 400 invalid-input: {} {}",
+                            put.status,
+                            truncate(&put.body)
+                        ));
                     }
                     status(&c.send("GET", &format!("/v1/{p}"), &[("authorization", ah)], None)?, 404)
                         .map_err(|e| format!("the refused creating write ({what}) created the reference: {e}"))?;
                 }
             }
             // Controls: an owner-only policy stands, and a policy-less create is born owner-only.
-            for (i, body) in [
-                r#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#,
-                r#"{"label":"x"}"#,
-            ]
-            .iter()
-            .enumerate()
+            for (i, body) in
+                [r#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#, r#"{"label":"x"}"#]
+                    .iter()
+                    .enumerate()
             {
                 let p = format!("{path}-ctl{i}");
                 made.push(p.clone());
@@ -10141,7 +10916,12 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&any(c).send("GET", "/v1/dgro:fn", &hs, None)?, 200)?;
                 is_delegation_bound(&any(c).send("PUT", "/v1/dgro/o", &hj, Some(br#"{"s":"x"}"#))?)?;
                 is_delegation_bound(&any(c).send("DELETE", "/v1/dgro/o", &hs, None)?)?;
-                is_delegation_bound(&any(c).send("PUT", "/v1/dgro:act/policy", &hj, Some(br#"{"execute":["public"]}"#))?)?;
+                is_delegation_bound(&any(c).send(
+                    "PUT",
+                    "/v1/dgro:act/policy",
+                    &hj,
+                    Some(br#"{"execute":["public"]}"#),
+                )?)?;
                 is_delegation_bound(&any(c).send(
                     "POST",
                     "/v1/modules?verb=dgro:new&kind=action&lang=text/javascript&wall_ms=30000",
@@ -10159,13 +10939,26 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     is_delegation_bound(&any(c).send("POST", "/v1/dgro:act/rollback", &hj, Some(body.as_bytes()))?)?;
                 }
                 if has_sched {
-                    is_delegation_bound(&any(c).send("POST", "/v1/schedules", &hj, Some(br#"{"target":"dgro:act","intervalSeconds":3600}"#))?)?;
+                    is_delegation_bound(&any(c).send(
+                        "POST",
+                        "/v1/schedules",
+                        &hj,
+                        Some(br#"{"target":"dgro:act","intervalSeconds":3600}"#),
+                    )?)?;
                 }
                 if has_subs {
-                    is_delegation_bound(&any(c).send("POST", "/v1/subscriptions", &hj, Some(br#"{"topic":"dgro/o","target":"dgro:act"}"#))?)?;
+                    is_delegation_bound(&any(c).send(
+                        "POST",
+                        "/v1/subscriptions",
+                        &hj,
+                        Some(br#"{"topic":"dgro/o","target":"dgro:act"}"#),
+                    )?)?;
                 }
                 // Nothing above changed anything; and after PATCH read_only:false the same token's PUT works.
-                grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":false}"#))?, 200)?;
+                grants_status(
+                    &grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":false}"#))?,
+                    200,
+                )?;
                 wait();
                 stored(&any(c).send("PUT", "/v1/dgro/o", &hj, Some(br#"{"s":"after"}"#))?)
             })();
@@ -10191,7 +10984,8 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             if has_mcp {
                 // The MCP draft decides per tool call: the request is answered 200 and the tool result is the
                 // refusal, a 403 `delegation-bound` problem; a transport-level 403 is not that.
-                let call = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_verbs","arguments":{}}}"#;
+                let call =
+                    br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_verbs","arguments":{}}}"#;
                 let mcp = |auth: &str| {
                     let h = [
                         ("authorization", auth),
@@ -10205,14 +10999,23 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&own, 200)?;
                 // `isError` is optional and defaults to false.
                 if httpv_mcp_result(&own)?["isError"].as_bool() == Some(true) {
-                    return Err(format!("control: the subject's own bearer was refused on /mcp: {}", truncate(&own.body)));
+                    return Err(format!(
+                        "control: the subject's own bearer was refused on /mcp: {}",
+                        truncate(&own.body)
+                    ));
                 }
                 let refused = mcp(dt.as_str())?;
                 status(&refused, 200)?;
                 let v = httpv_mcp_result(&refused)?;
                 let sc = &v["structuredContent"];
-                if v["isError"].as_bool() != Some(true) || sc["restact_code"] != serde_json::json!("delegation-bound") || sc["status"] != serde_json::json!(403) {
-                    return Err(format!("a delegated token's tools/call is not a 403 delegation-bound tool error: {}", truncate(&refused.body)));
+                if v["isError"].as_bool() != Some(true)
+                    || sc["restact_code"] != serde_json::json!("delegation-bound")
+                    || sc["status"] != serde_json::json!(403)
+                {
+                    return Err(format!(
+                        "a delegated token's tools/call is not a 403 delegation-bound tool error: {}",
+                        truncate(&refused.body)
+                    ));
                 }
                 checked += 1;
             }
@@ -10240,7 +11043,12 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let res = (|| {
                     let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                     let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                    is_delegation_bound(&any(c).send("PUT", &format!("/v1/{path}"), &hj, Some(br#"{"value":"s3cret"}"#))?)?;
+                    is_delegation_bound(&any(c).send(
+                        "PUT",
+                        &format!("/v1/{path}"),
+                        &hj,
+                        Some(br#"{"value":"s3cret"}"#),
+                    )?)?;
                     // A metadata-only create is allowed.
                     stored(&any(c).send("PUT", &format!("/v1/{path}-meta"), &hj, Some(br#"{"label":"x"}"#))?)
                 })();
@@ -10284,7 +11092,9 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 }
                 let e = ev(c);
                 if e["actor"] != "bob" || e["subject"] != "alice" || e.to_string().contains(&g) {
-                    return Err(format!("the delegated write's event must carry actor=bob beside subject=alice and no grant id: {e}"));
+                    return Err(format!(
+                        "the delegated write's event must carry actor=bob beside subject=alice and no grant id: {e}"
+                    ));
                 }
                 // $owner of the delegated create is alice.
                 let pol = any(c).send("GET", "/v1/dgtr/deleg?meta=policy", &[("authorization", ah)], None)?;
@@ -10396,13 +11206,24 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let hb = [("authorization", bh), ("content-type", "application/json")];
                 let interval = schedule_interval_secs(c, &hb, "dgds:act")?;
                 let quiet = quiet_window_secs(interval);
-                status(&any(c).send("POST", "/v1/schedules", &hb, Some(format!(r#"{{"target":"dgds:act","intervalSeconds":{interval}}}"#).as_bytes()))?, 201)?;
+                status(
+                    &any(c).send(
+                        "POST",
+                        "/v1/schedules",
+                        &hb,
+                        Some(format!(r#"{{"target":"dgds:act","intervalSeconds":{interval}}}"#).as_bytes()),
+                    )?,
+                    201,
+                )?;
                 // Upper bound that breaks early; process-isolation firing latency was measured at 11-27 s under load.
                 if !wait_n(c, ah, "dgds", 1, 45)? {
                     return Err("bob's schedule did not fire while the grant was live".into());
                 }
                 // Read-only: skipped.
-                grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":true}"#))?, 200)?;
+                grants_status(
+                    &grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":true}"#))?,
+                    200,
+                )?;
                 let patched = now_unix();
                 wait();
                 wait_claim_after(c, bh, "dgds:act", patched, 60)?;
@@ -10410,7 +11231,9 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let now = read_n(c, ah, "dgds")?;
                 if now != n1 {
-                    return Err(format!("bob's schedule fired against a stamped action under a read-only grant: dgds {n1} -> {now}"));
+                    return Err(format!(
+                        "bob's schedule fired against a stamped action under a read-only grant: dgds {n1} -> {now}"
+                    ));
                 }
                 // Deleted: still skipped.
                 grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
@@ -10430,7 +11253,9 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let now = read_n(c, ah, "dgds")?;
                 if now != n2 {
-                    return Err(format!("bob's schedule resumed after the owner's re-save (it recorded the grant): dgds {n2} -> {now}"));
+                    return Err(format!(
+                        "bob's schedule resumed after the owner's re-save (it recorded the grant): dgds {n2} -> {now}"
+                    ));
                 }
                 Ok(())
             })();
@@ -10455,10 +11280,7 @@ const PLAIN_SRC_RO2: &[u8] = br#"function invoke(i){ return "plain2"; }"#;
 /// A path component unique to this run, so a persistent server's earlier objects cannot make
 /// "fresh object" assertions lie.
 fn run_uid() -> String {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     format!("{t:x}")
 }
 
@@ -10487,7 +11309,8 @@ fn check_prov_member(body: &serde_json::Value, member: &str, subject: &str, acto
 fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
     let groups = std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty()).map(|g| format!("Bearer {g}"));
     let feat = |t: &str| r.features.contains(t);
-    let (has_deleg, has_ti, has_hooks) = (feat("delegated-tokens"), feat("targeted-invalidation"), feat("lifecycle-hooks"));
+    let (has_deleg, has_ti, has_hooks) =
+        (feat("delegated-tokens"), feat("targeted-invalidation"), feat("lifecycle-hooks"));
     let any = |c: &Client| c.anonymous();
 
     if has_deleg {
@@ -10496,7 +11319,9 @@ fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
             let res = (|| {
                 let u = run_uid();
                 let (own, dlg, private) = (format!("dgpv{u}/own"), format!("dgpv{u}/deleg"), format!("dgpv{u}/priv"));
-                let facet = |auth: &str, path: &str| any(c).send("GET", &format!("/v1/{path}?meta=provenance"), &[("authorization", auth)], None);
+                let facet = |auth: &str, path: &str| {
+                    any(c).send("GET", &format!("/v1/{path}?meta=provenance"), &[("authorization", auth)], None)
+                };
                 // alice's own write: subject only.
                 put_obj_as(c, ah, &own, r#"{"v":"1"}"#)?;
                 let f = facet(ah, &own)?;
@@ -10540,7 +11365,13 @@ fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                     }
                     let fct = facet(stranger, &private)?;
                     if fct.status != get.status || problem_code(&fct) != problem_code(&get) {
-                        return Err(format!("the stranger's facet must answer as GET does ({} {}): {} {}", get.status, problem_code(&get), fct.status, truncate(&fct.body)));
+                        return Err(format!(
+                            "the stranger's facet must answer as GET does ({} {}): {} {}",
+                            get.status,
+                            problem_code(&get),
+                            fct.status,
+                            truncate(&fct.body)
+                        ));
                     }
                 }
                 Ok(())
@@ -10602,7 +11433,10 @@ fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
             res
         });
     } else {
-        r.skip("AUTHZ/DELEG-EVENT-ACTOR-FRAMES", "needs delegated-tokens, a JS tier, targeted-invalidation and lifecycle-hooks");
+        r.skip(
+            "AUTHZ/DELEG-EVENT-ACTOR-FRAMES",
+            "needs delegated-tokens, a JS tier, targeted-invalidation and lifecycle-hooks",
+        );
     }
 }
 
@@ -10642,15 +11476,20 @@ fn mcp_text(v: &serde_json::Value) -> String {
 /// The tool result is a tool error whose structured content is exactly `http`'s JSON problem.
 fn mcp_matches_problem(v: &serde_json::Value, http: &Resp, what: &str) -> Result<(), String> {
     if !mcp_is_error(v) || v["structuredContent"] != json_of(http) {
-        return Err(format!("{what}: the facet's tool error must carry the problem the HTTP call got; facet {v}, http {}", truncate(&http.body)));
+        return Err(format!(
+            "{what}: the facet's tool error must carry the problem the HTTP call got; facet {v}, http {}",
+            truncate(&http.body)
+        ));
     }
     Ok(())
 }
 
 fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_js: bool) {
     let feat = |t: &str| r.features.contains(t);
-    let (has_mcp_deleg, has_mcp, has_psc) = (feat("mcp-delegated-tokens"), feat("mcp-facet"), feat("path-scoped-tokens"));
-    let (has_prov, has_actor, has_hooks, has_ti) = (feat("object-provenance"), feat("identity-actor"), feat("lifecycle-hooks"), feat("targeted-invalidation"));
+    let (has_mcp_deleg, has_mcp, has_psc) =
+        (feat("mcp-delegated-tokens"), feat("mcp-facet"), feat("path-scoped-tokens"));
+    let (has_prov, has_actor, has_hooks, has_ti) =
+        (feat("object-provenance"), feat("identity-actor"), feat("lifecycle-hooks"), feat("targeted-invalidation"));
     let any = |c: &Client| c.anonymous();
     let opt = Level::Optional("mcp-delegated-tokens");
 
@@ -10823,10 +11662,17 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                 }
                 let v = mcp_tool_result(&after)?;
                 let sc = &v["structuredContent"];
-                if mcp_is_error(&v) && (sc["status"] == serde_json::json!(401) || sc["restact_code"] == serde_json::json!("unauthorized")) {
+                if mcp_is_error(&v)
+                    && (sc["status"] == serde_json::json!(401)
+                        || sc["restact_code"] == serde_json::json!("unauthorized"))
+                {
                     return Ok(());
                 }
-                Err(format!("after the grant is deleted the token's next /mcp call must be a 401: {} {}", after.status, truncate(&after.body)))
+                Err(format!(
+                    "after the grant is deleted the token's next /mcp call must be a 401: {} {}",
+                    after.status,
+                    truncate(&after.body)
+                ))
             })();
             reap.reap(c);
             res
@@ -10854,7 +11700,10 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
             ] {
                 let v = mcp_tool_result(&mcp_tool_call(c, &sub, tool, args)?)?;
                 let sc = &v["structuredContent"];
-                if !mcp_is_error(&v) || sc["restact_code"] != serde_json::json!("forbidden") || sc["status"] != serde_json::json!(403) {
+                if !mcp_is_error(&v)
+                    || sc["restact_code"] != serde_json::json!("forbidden")
+                    || sc["status"] != serde_json::json!(403)
+                {
                     return Err(format!("{tool}: a sub-token must get a 403 forbidden tool error at /mcp: {v}"));
                 }
             }
@@ -10882,12 +11731,8 @@ const ACTOR_PROBE_SRC: &[u8] = br#"function invoke(i){ var r = JSON.stringify({s
 
 fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
     let feat = |t: &str| r.features.contains(t);
-    let (has_deleg, has_hooks, has_sched, has_ro) = (
-        feat("delegated-tokens"),
-        feat("lifecycle-hooks"),
-        feat("schedules"),
-        feat("runs-as-owner"),
-    );
+    let (has_deleg, has_hooks, has_sched, has_ro) =
+        (feat("delegated-tokens"), feat("lifecycle-hooks"), feat("schedules"), feat("runs-as-owner"));
     let any = |c: &Client| c.anonymous();
     let real = reads_real(&r.features);
     // The composed-hop leg needs `composition`; the rest of the check does not.
@@ -11116,7 +11961,9 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
 fn record_line(rec: &Record, text: bool, color: bool, timing: bool) -> String {
     // (result, SGR colour, reason, the table's decoration of the reason)
     let (name, sgr, detail, shown) = match &rec.outcome {
-        Outcome::Pass => ("PASS", "32", rec.note.as_ref(), rec.note.as_ref().map_or(String::new(), |n| format!(" ({n})"))),
+        Outcome::Pass => {
+            ("PASS", "32", rec.note.as_ref(), rec.note.as_ref().map_or(String::new(), |n| format!(" ({n})")))
+        }
         Outcome::Fail(m) => ("FAIL", "31", Some(m), format!(" — {m}")),
         Outcome::Skip(m) => ("SKIP", "90", Some(m), format!(" ({m})")),
         Outcome::Warn(m) => ("WARN", "33", Some(m), format!(" — {m}")),
@@ -11197,7 +12044,8 @@ const IDENT_PROBE_JS: &str = r#"function invoke(i){ return JSON.stringify({s: ca
 const IDENT_PROBE_PY: &str = "def invoke(i):\n    return {\"s\": caller.subject(), \"k\": caller.subject_kind(), \"c\": caller.claim(\"sub\")}\n";
 const IDENT_TEXT_JS: &str = r#"function invoke(i){ return caller.subject()||"anon"; }"#;
 const IDENT_TEXT_PY: &str = "def invoke(i):\n    return caller.subject() or \"anon\"\n";
-const IDENT_INV_JS: &str = r#"function invoke(i){ return JSON.stringify({s: caller.subject()||null, i: caller.invoker()||null}); }"#;
+const IDENT_INV_JS: &str =
+    r#"function invoke(i){ return JSON.stringify({s: caller.subject()||null, i: caller.invoker()||null}); }"#;
 const IDENT_INV_PY: &str = "def invoke(i):\n    return {\"s\": caller.subject(), \"i\": caller.invoker()}\n";
 // `sv` names the caller through set-subject; `pw` writes subject() into the same property, which no matcher may honor.
 const IDENT_CLAIM_JS: &str = r#"function invoke(i){ if (i === "pw") { obj.set("for", caller.subject()); } else { obj.setSubject("for"); } return "ok"; }"#;
@@ -11205,7 +12053,11 @@ const IDENT_CLAIM_PY: &str = "def invoke(i):\n    if i == \"pw\":\n        obj.s
 const IDENT_CLAIM_PROPS: &[u8] = br#"{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]}"#;
 
 fn ident_src(py: bool, js: &'static str, pys: &'static str) -> &'static str {
-    if py { pys } else { js }
+    if py {
+        pys
+    } else {
+        js
+    }
 }
 
 fn ident_deploy(c: &Client, auth: &str, route: &str, kind: &str, q: &str, py: bool, src: &str) -> Result<(), String> {
@@ -11233,7 +12085,11 @@ fn ident_str(v: &serde_json::Value, k: &str) -> String {
 }
 
 fn ident_lang(py: bool) -> &'static str {
-    if py { "p" } else { "j" }
+    if py {
+        "p"
+    } else {
+        "j"
+    }
 }
 
 fn chk_ident_subject_kind(c: &Client, ah: &str, bh: &str, py: bool, disclosing: bool) -> Result<(), String> {
@@ -11244,7 +12100,10 @@ fn chk_ident_subject_kind(c: &Client, ah: &str, bh: &str, py: bool, disclosing: 
     for (who, auth) in [("alice", Some(ah)), ("bob", Some(bh)), ("anonymous", None)] {
         let got = ident_str(&ident_json(c, auth, &route)?, "k");
         if got != want {
-            return Err(format!("{who}: subject-kind must be {want:?} (identity-real {}advertised), got {got:?}", if disclosing { "" } else { "not " }));
+            return Err(format!(
+                "{who}: subject-kind must be {want:?} (identity-real {}advertised), got {got:?}",
+                if disclosing { "" } else { "not " }
+            ));
         }
     }
     Ok(())
@@ -11268,12 +12127,16 @@ fn chk_ident_pairwise(c: &Client, ah: &str, bh: &str, py: bool, composes: bool) 
         };
         ident_deploy(c, ah, &format!("{oa}:hop"), "action", &format!("&exec=public&calls={ob}:s"), py, &hop)?;
     }
-    let read = |auth: Option<&str>, route: &str| -> Result<String, String> { Ok(ident_str(&ident_json(c, auth, route)?, "s")) };
+    let read = |auth: Option<&str>, route: &str| -> Result<String, String> {
+        Ok(ident_str(&ident_json(c, auth, route)?, "s"))
+    };
     let a_one = read(Some(ah), &format!("{oa}:one"))?;
     reading_of(false, &a_one, "alice")?;
     // The same owner's other verb, and a second read of the same verb: equal.
     if read(Some(ah), &format!("{oa}:two"))? != a_one || read(Some(ah), &format!("{oa}:one"))? != a_one {
-        return Err("two verbs of one owner (and two reads of one verb) must read the same identifier for a caller".into());
+        return Err(
+            "two verbs of one owner (and two reads of one verb) must read the same identifier for a caller".into()
+        );
     }
     // Another caller of the same owner's verb: different.
     let b_of_a = read(Some(bh), &format!("{oa}:one"))?;
@@ -11296,7 +12159,9 @@ fn chk_ident_pairwise(c: &Client, ah: &str, bh: &str, py: bool, composes: bool) 
         let hopped = ident_text(c, Some(ah), &format!("{oa}:hop"))?;
         let (outer, inner) = hopped.split_once('|').ok_or_else(|| format!("hop answered {hopped:?}"))?;
         if outer != a_one || inner != a_of_b {
-            return Err(format!("the outer frame must read {a_one:?} and bob's composed frame {a_of_b:?}, got {hopped:?}"));
+            return Err(format!(
+                "the outer frame must read {a_one:?} and bob's composed frame {a_of_b:?}, got {hopped:?}"
+            ));
         }
     }
     Ok(())
@@ -11305,8 +12170,24 @@ fn chk_ident_pairwise(c: &Client, ah: &str, bh: &str, py: bool, composes: bool) 
 fn chk_ident_invoker_pairwise(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), String> {
     let (u, l) = (run_uid(), ident_lang(py));
     let o = format!("ipw{u}{l}");
-    ident_deploy(c, ah, &format!("{o}:who"), "action", "&exec=public&runs_as=owner&invoker=1", py, ident_src(py, IDENT_INV_JS, IDENT_INV_PY))?;
-    ident_deploy(c, ah, &format!("{o}:plain"), "action", "&exec=public", py, ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY))?;
+    ident_deploy(
+        c,
+        ah,
+        &format!("{o}:who"),
+        "action",
+        "&exec=public&runs_as=owner&invoker=1",
+        py,
+        ident_src(py, IDENT_INV_JS, IDENT_INV_PY),
+    )?;
+    ident_deploy(
+        c,
+        ah,
+        &format!("{o}:plain"),
+        "action",
+        "&exec=public",
+        py,
+        ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY),
+    )?;
     // What each principal reads of this owner's verbs, from unswitched direct calls.
     let a_reads = ident_str(&ident_json(c, Some(ah), &format!("{o}:plain"))?, "s");
     let b_reads = ident_str(&ident_json(c, Some(bh), &format!("{o}:plain"))?, "s");
@@ -11339,14 +12220,17 @@ fn chk_ident_real(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), String
     for (name, auth) in [("alice", ah), ("bob", bh)] {
         let v = ident_json(c, Some(auth), &route)?;
         if v["s"] != name || v["k"] != "real" || v["c"] != name {
-            return Err(format!("{name}: an identity-real server must give subject, kind real and claim sub as {name:?}, got {v}"));
+            return Err(format!(
+                "{name}: an identity-real server must give subject, kind real and claim sub as {name:?}, got {v}"
+            ));
         }
     }
     Ok(())
 }
 
 fn chk_ident_requires_real(c: &Client, ah: &str, py: bool, disclosing: bool) -> Result<(), String> {
-    let (route, src) = (format!("irq{}{}:who", run_uid(), ident_lang(py)), ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY));
+    let (route, src) =
+        (format!("irq{}{}:who", run_uid(), ident_lang(py)), ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY));
     let ct = if py { "text/x-python" } else { "text/javascript" };
     let h = [("authorization", ah), ("content-type", ct)];
     let path = format!("/v1/modules?verb={route}&kind=action&lang={ct}&wall_ms=30000&requires=identity-real");
@@ -11368,7 +12252,14 @@ fn chk_set_subject(c: &Client, ah: &str, bh: &str, py: bool, disclosing: bool) -
     ident_deploy(c, ah, &route, "action", "&exec=public&object=allow", py, src)?;
     let hj = [("authorization", ah), ("content-type", "application/json")];
     status(&c.anonymous().send("PUT", &format!("/v1/{route}/props"), &hj, Some(IDENT_CLAIM_PROPS))?, 204)?;
-    let put = |obj: &str, n: &str| stored(&c.anonymous().send("PUT", &format!("/v1/{obj}/{n}"), &hj, Some(br#"{"body":"private note","$policy":{"read":["public"],"write":["public"]}}"#))?);
+    let put = |obj: &str, n: &str| {
+        stored(&c.anonymous().send(
+            "PUT",
+            &format!("/v1/{obj}/{n}"),
+            &hj,
+            Some(br#"{"body":"private note","$policy":{"read":["public"],"write":["public"]}}"#),
+        )?)
+    };
     let get = |auth: &str, obj: &str, n: &str| -> Result<String, String> {
         let r = c.anonymous().send("GET", &format!("/v1/{obj}/{n}"), &[("authorization", auth)], None)?;
         status(&r, 200)?;
@@ -11394,8 +12285,10 @@ fn chk_set_subject(c: &Client, ah: &str, bh: &str, py: bool, disclosing: bool) -
     if !disclosing {
         status(&claim(Some(bh), "2", "pw")?, 200)?;
         // The write landed: `for` holds bob's pairwise identifier, so the missing admission is the matcher's.
-        let stored_for: serde_json::Value = serde_json::from_str(&get(ah, &o, "2")?).map_err(|e| format!("object 2: {e}"))?;
-        reading_of(false, stored_for["for"].as_str().unwrap_or(""), "bob").map_err(|e| format!("the pw write did not land: {e}"))?;
+        let stored_for: serde_json::Value =
+            serde_json::from_str(&get(ah, &o, "2")?).map_err(|e| format!("object 2: {e}"))?;
+        reading_of(false, stored_for["for"].as_str().unwrap_or(""), "bob")
+            .map_err(|e| format!("the pw write did not land: {e}"))?;
         if get(bh, &o, "2")?.contains("private note") {
             return Err("a pairwise subject written into a prop:for property must not admit its caller".into());
         }
@@ -11445,22 +12338,34 @@ fn pairwise_identity_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool, ha
     };
 
     if tier(r, "IDENT/SUBJECT-KIND", has_js, false) {
-        r.run("IDENT/SUBJECT-KIND", Level::Optional("identity-subject-kind"), |c| chk_ident_subject_kind(c, ah, bh, false, disclosing));
+        r.run("IDENT/SUBJECT-KIND", Level::Optional("identity-subject-kind"), |c| {
+            chk_ident_subject_kind(c, ah, bh, false, disclosing)
+        });
     }
     if tier(r, "IDENT/SUBJECT-KIND-PY", has_py, true) {
-        r.run("IDENT/SUBJECT-KIND-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_subject_kind(c, ah, bh, true, disclosing));
+        r.run("IDENT/SUBJECT-KIND-PY", Level::Optional("identity-subject-kind"), |c| {
+            chk_ident_subject_kind(c, ah, bh, true, disclosing)
+        });
     }
     if pairwise_only(r, "IDENT/PAIRWISE", has_js, false) {
-        r.run("IDENT/PAIRWISE", Level::Optional("identity-subject-kind"), |c| chk_ident_pairwise(c, ah, bh, false, composes));
+        r.run("IDENT/PAIRWISE", Level::Optional("identity-subject-kind"), |c| {
+            chk_ident_pairwise(c, ah, bh, false, composes)
+        });
     }
     if pairwise_only(r, "IDENT/PAIRWISE-PY", has_py, true) {
-        r.run("IDENT/PAIRWISE-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_pairwise(c, ah, bh, true, composes));
+        r.run("IDENT/PAIRWISE-PY", Level::Optional("identity-subject-kind"), |c| {
+            chk_ident_pairwise(c, ah, bh, true, composes)
+        });
     }
     if pairwise_only(r, "IDENT/INVOKER-PAIRWISE", has_js, false) {
-        r.run("IDENT/INVOKER-PAIRWISE", Level::Optional("identity-invoker"), |c| chk_ident_invoker_pairwise(c, ah, bh, false));
+        r.run("IDENT/INVOKER-PAIRWISE", Level::Optional("identity-invoker"), |c| {
+            chk_ident_invoker_pairwise(c, ah, bh, false)
+        });
     }
     if pairwise_only(r, "IDENT/INVOKER-PAIRWISE-PY", has_py, true) {
-        r.run("IDENT/INVOKER-PAIRWISE-PY", Level::Optional("identity-invoker"), |c| chk_ident_invoker_pairwise(c, ah, bh, true));
+        r.run("IDENT/INVOKER-PAIRWISE-PY", Level::Optional("identity-invoker"), |c| {
+            chk_ident_invoker_pairwise(c, ah, bh, true)
+        });
     }
     if pairwise_only(r, "IDENT/CLAIM-SUB", has_js, false) {
         r.run("IDENT/CLAIM-SUB", Level::Optional("identity-subject-kind"), |c| chk_ident_claim_sub(c, ah, bh, false));
@@ -11475,10 +12380,14 @@ fn pairwise_identity_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool, ha
         r.run("IDENT/REAL-PY", Level::Optional("identity-real"), |c| chk_ident_real(c, ah, bh, true));
     }
     if tier(r, "IDENT/REQUIRES-REAL", has_js, false) {
-        r.run("IDENT/REQUIRES-REAL", Level::Optional("identity-subject-kind"), |c| chk_ident_requires_real(c, ah, false, disclosing));
+        r.run("IDENT/REQUIRES-REAL", Level::Optional("identity-subject-kind"), |c| {
+            chk_ident_requires_real(c, ah, false, disclosing)
+        });
     }
     if tier(r, "IDENT/REQUIRES-REAL-PY", has_py, true) {
-        r.run("IDENT/REQUIRES-REAL-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_requires_real(c, ah, true, disclosing));
+        r.run("IDENT/REQUIRES-REAL-PY", Level::Optional("identity-subject-kind"), |c| {
+            chk_ident_requires_real(c, ah, true, disclosing)
+        });
     }
     for (py, have) in [(false, has_js), (true, has_py)] {
         let id: &'static str = if py { "OBJ/SET-SUBJECT-PY" } else { "OBJ/SET-SUBJECT" };
@@ -11490,9 +12399,13 @@ fn pairwise_identity_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool, ha
         } else if !r.features.contains("object-policy") {
             r.absent(id, "object-policy");
         } else if py {
-            r.run("OBJ/SET-SUBJECT-PY", Level::Optional("object-set-subject"), |c| chk_set_subject(c, ah, bh, true, disclosing));
+            r.run("OBJ/SET-SUBJECT-PY", Level::Optional("object-set-subject"), |c| {
+                chk_set_subject(c, ah, bh, true, disclosing)
+            });
         } else {
-            r.run("OBJ/SET-SUBJECT", Level::Optional("object-set-subject"), |c| chk_set_subject(c, ah, bh, false, disclosing));
+            r.run("OBJ/SET-SUBJECT", Level::Optional("object-set-subject"), |c| {
+                chk_set_subject(c, ah, bh, false, disclosing)
+            });
         }
     }
 }
@@ -11502,7 +12415,10 @@ mod profile_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{record_line, Outcome, Record, detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, repeated_field_outcome, Resp};
+    use super::{
+        detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, record_line,
+        repeated_field_outcome, Outcome, Record, Resp,
+    };
 
     #[test]
     fn runner_helpers_formatting_leak_scan_and_identity() {
@@ -11515,7 +12431,13 @@ mod tests {
         assert!(!super::Runner::anchoring("OPT/DATAPLANE-04"));
         crate::client::COUPLED_BINDING.store(true, Relaxed);
         assert!(super::Runner::anchoring("OPT/DATAPLANE-04"));
-        for id in ["OPT/OBJBIND-STRICT", "AUTHZ/FRESHKEY-01", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "AUTHZ/ROOT-SCOPE-DEFINE-403"] {
+        for id in [
+            "OPT/OBJBIND-STRICT",
+            "AUTHZ/FRESHKEY-01",
+            "AUTHZ/CASCADE-FAILCLOSED",
+            "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME",
+            "AUTHZ/ROOT-SCOPE-DEFINE-403",
+        ] {
             assert!(!super::Runner::anchoring(id), "{id} measures the absent object");
         }
         crate::client::COUPLED_BINDING.store(false, Relaxed);
@@ -11524,7 +12446,10 @@ mod tests {
         let mut rec = Record::new("OPT/X-01", Outcome::Pass);
         rec.label = "doc §s".to_string();
         assert!(!record_line(&rec, true, false, false).contains('('), "a bare PASS has no suffix");
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&record_line(&rec, false, false, false)).unwrap()["detail"], serde_json::Value::Null);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&record_line(&rec, false, false, false)).unwrap()["detail"],
+            serde_json::Value::Null
+        );
         rec.note = Some("refused 400".to_string());
         assert!(record_line(&rec, true, false, false).ends_with(" (refused 400)"));
         let j: serde_json::Value = serde_json::from_str(&record_line(&rec, false, false, false)).unwrap();
@@ -11535,16 +12460,34 @@ mod tests {
         assert!(ok(400, "invalid-input", "").starts_with("refused"));
         assert!(ok(200, "", "one, two").starts_with("passed combined"));
         assert!(ok(204, "", "one, two").starts_with("passed combined"));
-        for (s, c, b) in [(200, "", "one"), (200, "", "two"), (422, "invalid-input", ""), (200, "", "two, one"), (200, "", " one, two "), (200, "", "one,two"), (200, "", ""), (403, "forbidden", ""), (500, "", "one, two"), (400, "forbidden", ""), (400, "", "")] {
+        for (s, c, b) in [
+            (200, "", "one"),
+            (200, "", "two"),
+            (422, "invalid-input", ""),
+            (200, "", "two, one"),
+            (200, "", " one, two "),
+            (200, "", "one,two"),
+            (200, "", ""),
+            (403, "forbidden", ""),
+            (500, "", "one, two"),
+            (400, "forbidden", ""),
+            (400, "", ""),
+        ] {
             assert!(ok(s, c, b).starts_with("ERR"), "{s} {c:?} {b:?}");
         }
 
         // Leak scan passes over whole tokens only.
         let v = |j: &str| serde_json::from_str::<serde_json::Value>(j).unwrap();
-        assert!(!super::json_names(&v(r#"{"id":"V99aS38PaYalicetsAzkvtmuRiRG64RmEKq9dcmhNimI"}"#), "alice"), "a whole token is passed over");
+        assert!(
+            !super::json_names(&v(r#"{"id":"V99aS38PaYalicetsAzkvtmuRiRG64RmEKq9dcmhNimI"}"#), "alice"),
+            "a whole token is passed over"
+        );
         assert!(super::json_names(&v(r#"{"x":[{"detail":"held by alice"}]}"#), "alice"), "a nested value is searched");
         assert!(super::json_names(&v(r#"{"owner":{"alice":true}}"#), "alice"), "a member name is searched");
-        assert!(super::json_names(&v(r#"{"instance":"acgx\/inner"}"#), "acgx/inner"), "an escaped path is searched decoded");
+        assert!(
+            super::json_names(&v(r#"{"instance":"acgx\/inner"}"#), "acgx/inner"),
+            "an escaped path is searched decoded"
+        );
         assert!(super::json_names(&v(r#"{"t":"xxxxxxxxxxxxxxxxalice"}"#), "alice"), "21 characters is not a token");
         assert!(!super::json_names(&v(r#"{"t":"xxxxxxxxxxxxxxxxxalice"}"#), "alice"), "22 characters is");
 
@@ -11634,14 +12577,17 @@ mod tests {
             let r = problem(&format!(r#"{{"detail":"{detail}"}}"#));
             assert!(detail_names(&r, "http").is_ok(), "{detail:?} names `http`");
         }
-        assert!(detail_names(&problem(r#"{"type":"https://x/http","title":"http","detail":"nothing"}"#), "http").is_err());
+        assert!(
+            detail_names(&problem(r#"{"type":"https://x/http","title":"http","detail":"nothing"}"#), "http").is_err()
+        );
         for body in ["not json", "{}", r#"{"detail":7}"#, r#"{"detail":null}"#] {
             assert!(detail_names(&problem(body), "http").is_err(), "{body}");
         }
 
         let r = problem(r#"{"detail":"request_headers is not recognized"}"#);
         assert!(detail_names_any(&r, &["http", "request_headers"]).is_ok());
-        let e = detail_names_any(&problem(r#"{"detail":"nothing to see"}"#), &["http", "request_headers"]).expect_err("names neither");
+        let e = detail_names_any(&problem(r#"{"detail":"nothing to see"}"#), &["http", "request_headers"])
+            .expect_err("names neither");
         assert!(e.contains("`http`") && e.contains("`request_headers`"), "{e}");
 
         assert_eq!(problem_detail(&problem(r#"{"detail":"x y"}"#)), "x y");
@@ -11670,7 +12616,10 @@ mod tests {
         assert_eq!(quiet_window_secs(10), 16);
         assert_eq!(quiet_window_secs(2), 8);
 
-        assert_eq!(floor_from_detail(r#"{"detail":"intervalSeconds=1 is below the server floor 10","status":400}"#), Some(10));
+        assert_eq!(
+            floor_from_detail(r#"{"detail":"intervalSeconds=1 is below the server floor 10","status":400}"#),
+            Some(10)
+        );
         assert_eq!(floor_from_detail(r#"{"detail":"intervalSeconds=1 is below the server floor 2."}"#), Some(2));
         assert_eq!(floor_from_detail(r#"{"detail":"target 'a:b' does not resolve to a deployed verb"}"#), None);
         assert_eq!(floor_from_detail("not json"), None);
@@ -11735,7 +12684,10 @@ mod tests {
         assert!(src.contains(r#"r.run("CORE/LIM-02", Should,"#), "CORE/LIM-02 must stay a SHOULD check");
         let comp = &src[src.find(r#"r.run("OPT/COMP-04""#).expect("OPT/COMP-04 is registered")..];
         let comp = &comp[..comp.find("});").expect("the check ends")];
-        assert!(comp.contains("504 =>") && comp.contains("429 =>"), "OPT/COMP-04 must accept 504 timeout and 429 cpu-budget");
+        assert!(
+            comp.contains("504 =>") && comp.contains("429 =>"),
+            "OPT/COMP-04 must accept 504 timeout and 429 cpu-budget"
+        );
 
         // Every check id is run from exactly one place.
         let ids = run_site_ids(&src);
@@ -11744,7 +12696,11 @@ mod tests {
 
         // Every skip/fail id has a run site.
         let runs: std::collections::BTreeSet<String> = ids.into_iter().collect();
-        let mut orphans: Vec<String> = site_ids(&src, "r.skip(").into_iter().chain(site_ids(&src, "r.fail(")).filter(|id| !runs.contains(id)).collect();
+        let mut orphans: Vec<String> = site_ids(&src, "r.skip(")
+            .into_iter()
+            .chain(site_ids(&src, "r.fail("))
+            .filter(|id| !runs.contains(id))
+            .collect();
         let mut rest = src.as_str();
         while let Some(at) = rest.find("for id in [") {
             rest = &rest[at + "for id in [".len()..];
@@ -12000,7 +12956,10 @@ mod tests {
                     || (starts(at, "restact#") && digit(at + 8))
                     || (starts(at, "(D") && digit(at + 2));
                 if hit {
-                    hits.push(format!("line {line}: {}", c[at.saturating_sub(20)..(at + 30).min(c.len())].iter().collect::<String>()));
+                    hits.push(format!(
+                        "line {line}: {}",
+                        c[at.saturating_sub(20)..(at + 30).min(c.len())].iter().collect::<String>()
+                    ));
                 }
             }
         }
@@ -12039,4 +12998,3 @@ mod tests {
         assert_ne!(openapi_path_key("a/{id}/b/{id}:probe"), "/v1/a/{id}/b/{id}:probe");
     }
 }
-

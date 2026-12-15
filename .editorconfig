@@ -1,4 +1,4 @@
-# Matches the code as it is. The repository has no auto-formatter; match the surrounding style.
+# Rust is formatted by rustfmt (rustfmt.toml, `make fmt`); this file covers the other languages.
 root = true
 
 [*]

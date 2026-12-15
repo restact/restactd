@@ -17,9 +17,7 @@ async fn untrusted_origin() -> Origin {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-    params
-        .subject_alt_names
-        .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    params.subject_alt_names.push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = params.self_signed(&key).unwrap();
     let cfg = rustls::ServerConfig::builder()

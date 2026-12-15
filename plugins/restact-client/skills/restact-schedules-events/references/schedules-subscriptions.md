@@ -73,7 +73,7 @@ A record shows how its last firing went; read it with `GET /v1/schedules/$ID` or
 - `nextFireAt`: schedules only, one interval after the last firing (or creation); computed on read.
 - `skipped` = the host did not run the target: over quota (`quota`) or a dead or read-only
   delegation (`delegation-bound`), or a target (or a verb it composes) whose owner wrote the code under a delegation (`delegation-bound`). A full queue, a deleted registration and a read-gate refusal
-  record nothing. A target whose code another principal wrote records `error` with `lastError.code` `unavailable` and does not run until its owner saves the code again.
+  record nothing. A target whose code another principal wrote records `error` with `lastError.code` `unavailable` and does not run until its owner saves the code again; so does a target another principal has shadowed since the registration was created (the create records the target's owner), until you delete the registration and create it again.
 
 ## Managing registrations (both kinds)
 

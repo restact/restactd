@@ -28,16 +28,34 @@ impl Work {
         std::fs::create_dir_all(&dir).unwrap();
         Work(dir)
     }
-    fn config(&self) -> PathBuf { self.0.join("config.toml") }
+    fn config(&self) -> PathBuf {
+        self.0.join("config.toml")
+    }
 }
 impl Drop for Work {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 struct KillOnDrop(std::process::Child);
-impl std::ops::Deref for KillOnDrop { type Target = std::process::Child; fn deref(&self) -> &Self::Target { &self.0 } }
-impl std::ops::DerefMut for KillOnDrop { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 } }
-impl Drop for KillOnDrop { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+impl std::ops::Deref for KillOnDrop {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for KillOnDrop {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 fn base_cmd(args: &[&str], config: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact"));
@@ -49,44 +67,69 @@ fn base_cmd(args: &[&str], config: &Path) -> Command {
     cmd
 }
 
-fn add_context(work: &Work, url: &str) { add_context_with(work, url, &[]); }
+fn add_context(work: &Work, url: &str) {
+    add_context_with(work, url, &[]);
+}
 
 fn add_context_with(work: &Work, url: &str, extra: &[&str]) {
     let mut args = vec!["context", "add", "c", "--url", url, "--token-stdin", "--use"];
     args.extend_from_slice(extra);
-    let mut child = base_cmd(&args, &work.config()).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = base_cmd(&args, &work.config())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     writeln!(child.stdin.take().unwrap(), "{STORED}").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "context add: {}", String::from_utf8_lossy(&out.stderr));
     for f in ["config.toml", "credentials.toml"] {
         let p = work.0.join(f);
-        if p.exists() { std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap(); }
+        if p.exists() {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
 }
 
-fn untrusted(work: &Work) { std::fs::set_permissions(work.config(), std::fs::Permissions::from_mode(0o664)).unwrap(); }
+fn untrusted(work: &Work) {
+    std::fs::set_permissions(work.config(), std::fs::Permissions::from_mode(0o664)).unwrap();
+}
 
 fn run_stdio(work: &Work, envs: &[(&str, &str)]) -> (Option<i32>, String, String) {
     let mut cmd = base_cmd(&["mcp"], &work.config());
-    for (k, v) in envs { cmd.env(k, v); }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while child.try_wait().unwrap().is_none() {
-        if Instant::now() > deadline { let _ = child.kill(); break; }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     let out = child.wait_with_output().unwrap();
-    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
-fn free_port() -> u16 { std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() }
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
 
 async fn host() -> MockHost {
     mock_router(|req| {
         if req.path.starts_with("/.well-known/restact") {
             (200, "content-type: application/json\r\n".into(), DISCOVERY.as_bytes().to_vec())
-        } else { json_reply(404, &serde_json::json!({})) }
-    }).await
+        } else {
+            json_reply(404, &serde_json::json!({}))
+        }
+    })
+    .await
 }
 
 async fn post(port: u16, body: &str, sid: Option<&str>) -> (String, String) {
@@ -96,7 +139,9 @@ async fn post(port: u16, body: &str, sid: Option<&str>) -> (String, String) {
          Accept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n",
         body.len()
     );
-    if let Some(sid) = sid { req.push_str(&format!("mcp-session-id: {sid}\r\n")); }
+    if let Some(sid) = sid {
+        req.push_str(&format!("mcp-session-id: {sid}\r\n"));
+    }
     req.push_str("\r\n");
     s.write_all(req.as_bytes()).await.unwrap();
     s.write_all(body.as_bytes()).await.unwrap();
@@ -109,10 +154,18 @@ async fn post(port: u16, body: &str, sid: Option<&str>) -> (String, String) {
         }
     }
     let text = String::from_utf8_lossy(&buf).into_owned();
-    match text.split_once("\r\n\r\n") { Some((h, b)) => (h.into(), b.into()), None => (text, String::new()) }
+    match text.split_once("\r\n\r\n") {
+        Some((h, b)) => (h.into(), b.into()),
+        None => (text, String::new()),
+    }
 }
 
-async fn listen_run(work: &Work, extra_args: &[&str], envs: &[(&str, &str)], host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
+async fn listen_run(
+    work: &Work,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+    host: &MockHost,
+) -> Vec<restact::testing::CapturedRequest> {
     let mut args = vec!["mcp"];
     args.extend_from_slice(extra_args);
     let mut attempts = 0;
@@ -122,19 +175,32 @@ async fn listen_run(work: &Work, extra_args: &[&str], envs: &[(&str, &str)], hos
         let err_path = work.0.join(format!("listen-{attempts}.stderr"));
         let mut cmd = base_cmd(&args, &work.config());
         cmd.env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"));
-        for (k, v) in envs { cmd.env(k, v); }
-        let mut child = KillOnDrop(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(std::fs::File::create(&err_path).unwrap()).spawn().unwrap());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = KillOnDrop(
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&err_path).unwrap())
+                .spawn()
+                .unwrap(),
+        );
         let stderr_of = || std::fs::read_to_string(&err_path).unwrap_or_default();
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut exited = None;
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(Instant::now() < deadline, "listener never came up; stderr: {}", stderr_of());
-            if let Some(status) = child.try_wait().unwrap() { exited = Some(status); break; }
+            if let Some(status) = child.try_wait().unwrap() {
+                exited = Some(status);
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if exited.is_none() {
             let (head, body) = post(port, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#, None).await;
-            let sid = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id:").map(|v| v.trim().to_string()));
+            let sid = head
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id:").map(|v| v.trim().to_string()));
             exited = child.try_wait().unwrap();
             match (sid, exited) {
                 (Some(sid), None) => break (child, port, sid),
@@ -155,11 +221,15 @@ async fn listen_run(work: &Work, extra_args: &[&str], envs: &[(&str, &str)], hos
 
 fn answers_initialize(port: u16) -> bool {
     use std::io::{Read, Write};
-    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return false; };
+    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
     let body = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
     let req = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-    if s.write_all(req.as_bytes()).is_err() { return false; }
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
     let mut buf = Vec::new();
     let _ = s.read_to_end(&mut buf);
     String::from_utf8_lossy(&buf).to_ascii_lowercase().contains("mcp-session-id:")
@@ -168,17 +238,30 @@ fn answers_initialize(port: u16) -> bool {
 fn run_listening(work: &Work) -> (Option<i32>, String) {
     for attempt in 1..=BIND_ATTEMPTS {
         let port = free_port();
-        let mut child = base_cmd(&["mcp"], &work.config()).env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = base_cmd(&["mcp"], &work.config())
+            .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut code = None;
         while Instant::now() < deadline {
-            if let Some(st) = child.try_wait().unwrap() { code = Some(st.code()); break; }
+            if let Some(st) = child.try_wait().unwrap() {
+                code = Some(st.code());
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
-        if code.is_none() { let _ = child.kill(); }
+        if code.is_none() {
+            let _ = child.kill();
+        }
         let out = child.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        if attempt < BIND_ATTEMPTS && err.contains(BIND_ERR) { continue; }
+        if attempt < BIND_ATTEMPTS && err.contains(BIND_ERR) {
+            continue;
+        }
         return (code.flatten(), err);
     }
     unreachable!()
@@ -188,48 +271,97 @@ fn probe(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
     for attempt in 1..=BIND_ATTEMPTS {
         let work = Work::new(&format!("640-env-{}", free_port()));
         let mut cmd = base_cmd(&["mcp"], &work.config());
-        if listen { cmd.env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{}", free_port())); }
-        for (k, v) in envs { cmd.env(k, v); }
-        let mut child = KillOnDrop(cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+        if listen {
+            cmd.env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{}", free_port()));
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child =
+            KillOnDrop(cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut code = None;
         while Instant::now() < deadline {
-            if let Some(st) = child.try_wait().unwrap() { code = Some(st.code()); break; }
+            if let Some(st) = child.try_wait().unwrap() {
+                code = Some(st.code());
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
         let _ = child.kill();
         let _ = child.wait();
         let read = |pipe: Option<&mut dyn std::io::Read>| {
             let mut text = String::new();
-            if let Some(p) = pipe { let _ = p.read_to_string(&mut text); }
+            if let Some(p) = pipe {
+                let _ = p.read_to_string(&mut text);
+            }
             text
         };
-        let r = (code.map(|c| c.unwrap_or(SIGNALED)), read(child.stdout.as_mut().map(|p| p as &mut dyn std::io::Read)), read(child.stderr.as_mut().map(|p| p as &mut dyn std::io::Read)));
-        if listen && attempt < BIND_ATTEMPTS && r.2.contains(BIND_ERR) { continue; }
+        let r = (
+            code.map(|c| c.unwrap_or(SIGNALED)),
+            read(child.stdout.as_mut().map(|p| p as &mut dyn std::io::Read)),
+            read(child.stderr.as_mut().map(|p| p as &mut dyn std::io::Read)),
+        );
+        if listen && attempt < BIND_ATTEMPTS && r.2.contains(BIND_ERR) {
+            continue;
+        }
         return r;
     }
     unreachable!()
 }
 
 fn assert_refused(label: &str, r: &(Option<i32>, String, String)) {
-    assert!(r.0 == Some(2) && r.2.contains("chmod") && r.1.is_empty(), "{label}: code={:?} out={:?} err={}", r.0, r.1, r.2);
+    assert!(
+        r.0 == Some(2) && r.2.contains("chmod") && r.1.is_empty(),
+        "{label}: code={:?} out={:?} err={}",
+        r.0,
+        r.1,
+        r.2
+    );
 }
 
 fn assert_plaintext_refused(label: &str, r: &(Option<i32>, String, String), host: &str) {
-    assert!(r.0 == Some(2) && r.1.is_empty() && r.2.contains("plain http") && r.2.contains(host) && r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT") && !r.2.contains(EXPLICIT), "{label}: {r:?}");
+    assert!(
+        r.0 == Some(2)
+            && r.1.is_empty()
+            && r.2.contains("plain http")
+            && r.2.contains(host)
+            && r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT")
+            && !r.2.contains(EXPLICIT),
+        "{label}: {r:?}"
+    );
 }
 
 fn assert_started(label: &str, r: &(Option<i32>, String, String)) {
-    assert!(r.0 != Some(2) && r.0 != Some(SIGNALED) && !r.2.contains("plain http") && !r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT") && (r.0.is_none() || r.2.contains("bridging [")), "{label}: {r:?}");
+    assert!(
+        r.0 != Some(2)
+            && r.0 != Some(SIGNALED)
+            && !r.2.contains("plain http")
+            && !r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT")
+            && (r.0.is_none() || r.2.contains("bridging [")),
+        "{label}: {r:?}"
+    );
 }
 
 fn assert_url_refused(label: &str, r: &(Option<i32>, String, String), names: &str, secret: &str) {
-    assert!(r.0 == Some(2) && r.1.is_empty() && r.2.contains(names) && r.2.contains("invalid server URL") && !r.2.contains("plain http"), "{label}: {r:?}");
-    if !secret.is_empty() { assert!(!r.2.contains(secret), "{label}: echoed {secret}: {}", r.2); }
+    assert!(
+        r.0 == Some(2)
+            && r.1.is_empty()
+            && r.2.contains(names)
+            && r.2.contains("invalid server URL")
+            && !r.2.contains("plain http"),
+        "{label}: {r:?}"
+    );
+    if !secret.is_empty() {
+        assert!(!r.2.contains(secret), "{label}: echoed {secret}: {}", r.2);
+    }
 }
 
 fn assert_clean(label: &str, stderr: &str) {
-    assert!(!stderr.contains('\u{1b}') && !stderr.lines().any(|l| l.starts_with("restact mcp: FORGED")), "{label}: {stderr:?}");
+    assert!(
+        !stderr.contains('\u{1b}') && !stderr.lines().any(|l| l.starts_with("restact mcp: FORGED")),
+        "{label}: {stderr:?}"
+    );
 }
 
 fn assert_snippet_free(label: &str, stderr: &str) {
@@ -253,14 +385,20 @@ fn config_trust_and_json_startup_usage_errors() {
     assert_refused("LISTEN + context url", &run_stdio(&work, &[("RESTACT_MCP_LISTEN", &format!("127.0.0.1:{port}"))]));
 
     // Ad hoc --url does not read config trust.
-    let o = base_cmd(&["mcp", "--url", "http://127.0.0.1:1"], &work.config()).env("RESTACT_TOKEN", ENV_TOKEN).stdin(Stdio::null()).output().unwrap();
+    let o = base_cmd(&["mcp", "--url", "http://127.0.0.1:1"], &work.config())
+        .env("RESTACT_TOKEN", ENV_TOKEN)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     assert_ne!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
 
     // --json startup usage errors stay off stdout for `restact mcp`, stay on stdout for `get`.
     let w6 = Work::new("m6");
     let run = |args: &[&str], envs: &[(&str, &str)]| {
         let mut cmd = base_cmd(args, &w6.config());
-        for (k, v) in envs { cmd.env(k, v); }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
         cmd.stdin(Stdio::null()).output().unwrap()
     };
     let o1 = run(&["--json", "mcp", "--url", "http://127.0.0.1:1"], &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:1")]);
@@ -282,12 +420,20 @@ fn listen_with_an_ad_hoc_url_does_not_read_the_config_trust() {
         let mut child = KillOnDrop(
             base_cmd(&["mcp", "--url", "http://127.0.0.1:1"], &work.config())
                 .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"))
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(std::fs::File::create(&err_path).unwrap()).spawn().unwrap(),
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&err_path).unwrap())
+                .spawn()
+                .unwrap(),
         );
         let deadline = Instant::now() + Duration::from_secs(20);
         let exited = loop {
-            if let Some(st) = child.try_wait().unwrap() { break st; }
-            if answers_initialize(port) { return; }
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if answers_initialize(port) {
+                return;
+            }
             assert!(Instant::now() < deadline, "never answered initialize on {port}");
             std::thread::sleep(Duration::from_millis(100));
         };
@@ -298,7 +444,9 @@ fn listen_with_an_ad_hoc_url_does_not_read_the_config_trust() {
 
 #[tokio::test]
 async fn listen_token_lending_stored_env_and_explicit() {
-    let auth = |reqs: &[restact::testing::CapturedRequest]| reqs.iter().filter_map(|r| r.header("authorization").map(str::to_string)).collect::<Vec<_>>();
+    let auth = |reqs: &[restact::testing::CapturedRequest]| {
+        reqs.iter().filter_map(|r| r.header("authorization").map(str::to_string)).collect::<Vec<_>>()
+    };
 
     // Stored context token not lent.
     let h1 = host().await;
@@ -317,7 +465,13 @@ async fn listen_token_lending_stored_env_and_explicit() {
     let h3 = host().await;
     let w3 = Work::new("b3-explicit");
     add_context(&w3, &h3.url);
-    let r3 = bounded(listen_run(&w3, &[], &[("RESTACT_MCP_BEARER", EXPLICIT), ("RESTACT_MCP_ALLOW_SHARED_LISTENER", "1")], &h3)).await;
+    let r3 = bounded(listen_run(
+        &w3,
+        &[],
+        &[("RESTACT_MCP_BEARER", EXPLICIT), ("RESTACT_MCP_ALLOW_SHARED_LISTENER", "1")],
+        &h3,
+    ))
+    .await;
     let seen = auth(&r3);
     assert!(!r3.is_empty() && !seen.is_empty() && seen.iter().all(|a| a == &format!("Bearer {EXPLICIT}")));
 }
@@ -332,13 +486,33 @@ fn listen_plaintext_context_and_ad_hoc_hints() {
 
     // Ad hoc --url under LISTEN & under `get` get ad-hoc hint; context target keeps context hint.
     let w_adhoc = Work::new("640-hints");
-    let o1 = base_cmd(&["mcp", "--url", OFF_BOX], &w_adhoc.config()).env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{}", free_port())).stdin(Stdio::null()).output().unwrap();
+    let o1 = base_cmd(&["mcp", "--url", OFF_BOX], &w_adhoc.config())
+        .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{}", free_port()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     let e1 = String::from_utf8_lossy(&o1.stderr);
-    assert!(o1.status.code() == Some(2) && o1.stdout.is_empty() && e1.contains("plain http://") && e1.contains("add a context with `--allow-plaintext`") && !e1.contains("on the context"), "{e1}");
+    assert!(
+        o1.status.code() == Some(2)
+            && o1.stdout.is_empty()
+            && e1.contains("plain http://")
+            && e1.contains("add a context with `--allow-plaintext`")
+            && !e1.contains("on the context"),
+        "{e1}"
+    );
 
-    let o2 = base_cmd(&["get", "--url", OFF_BOX, "x"], &w_adhoc.config()).env("RESTACT_TOKEN", ENV_TOKEN).stdin(Stdio::null()).output().unwrap();
+    let o2 = base_cmd(&["get", "--url", OFF_BOX, "x"], &w_adhoc.config())
+        .env("RESTACT_TOKEN", ENV_TOKEN)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     let e2 = String::from_utf8_lossy(&o2.stderr);
-    assert!(o2.status.code() == Some(2) && e2.contains("add a context with `--allow-plaintext`") && !e2.contains("on the context"), "{e2}");
+    assert!(
+        o2.status.code() == Some(2)
+            && e2.contains("add a context with `--allow-plaintext`")
+            && !e2.contains("on the context"),
+        "{e2}"
+    );
 
     let o3 = base_cmd(&["get", "x"], &w1.config()).stdin(Stdio::null()).output().unwrap();
     let e3 = String::from_utf8_lossy(&o3.stderr);
@@ -361,11 +535,24 @@ fn plaintext_env_refusals_host_url_hosts_and_switches() {
     let r = probe(&[("RESTACT_MCP_HOST_URL", OFF_BOX)], true);
     assert_plaintext_refused("HOST_URL + LISTEN", &r, "192.0.2.1");
 
-    let r = probe(&[("RESTACT_MCP_HOSTS", "alphahost=http://127.0.0.1:1,betahost=http://192.0.2.1:9"), ("RESTACT_MCP_BEARER_BETAHOST", EXPLICIT)], false);
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOSTS", "alphahost=http://127.0.0.1:1,betahost=http://192.0.2.1:9"),
+            ("RESTACT_MCP_BEARER_BETAHOST", EXPLICIT),
+        ],
+        false,
+    );
     assert_plaintext_refused("HOSTS entry + its bearer", &r, "192.0.2.1");
     assert!(r.2.contains("betahost") && !r.2.contains("alphahost"));
 
-    let r = probe(&[("RESTACT_MCP_HOSTS", "alphahost=http://127.0.0.1:1,betahost=http://192.0.2.1:9"), ("RESTACT_MCP_BEARER", EXPLICIT), ("RESTACT_MCP_SHARED_BEARER", "1")], false);
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOSTS", "alphahost=http://127.0.0.1:1,betahost=http://192.0.2.1:9"),
+            ("RESTACT_MCP_BEARER", EXPLICIT),
+            ("RESTACT_MCP_SHARED_BEARER", "1"),
+        ],
+        false,
+    );
     assert_plaintext_refused("HOSTS entry + global bearer", &r, "192.0.2.1");
     assert!(r.2.contains("betahost"));
 
@@ -378,7 +565,10 @@ fn plaintext_env_refusals_host_url_hosts_and_switches() {
         assert!(r.0 == Some(2) && r.1.is_empty() && r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT"), "{bad}");
     }
     for no in ["0", "false", "off", "no"] {
-        let r = probe(&[("RESTACT_MCP_HOST_URL", OFF_BOX), ("RESTACT_MCP_BEARER", EXPLICIT), ("RESTACT_MCP_ALLOW_PLAINTEXT", no)], false);
+        let r = probe(
+            &[("RESTACT_MCP_HOST_URL", OFF_BOX), ("RESTACT_MCP_BEARER", EXPLICIT), ("RESTACT_MCP_ALLOW_PLAINTEXT", no)],
+            false,
+        );
         assert_plaintext_refused(no, &r, "192.0.2.1");
     }
 }
@@ -386,47 +576,116 @@ fn plaintext_env_refusals_host_url_hosts_and_switches() {
 #[test]
 fn plaintext_env_allowed_starts_single_host() {
     for yes in ["1", "true", "on", "yes"] {
-        assert_started(yes, &probe(&[("RESTACT_MCP_HOST_URL", OFF_BOX), ("RESTACT_MCP_BEARER", EXPLICIT), ("RESTACT_MCP_ALLOW_PLAINTEXT", yes)], false));
+        assert_started(
+            yes,
+            &probe(
+                &[
+                    ("RESTACT_MCP_HOST_URL", OFF_BOX),
+                    ("RESTACT_MCP_BEARER", EXPLICIT),
+                    ("RESTACT_MCP_ALLOW_PLAINTEXT", yes),
+                ],
+                false,
+            ),
+        );
     }
-    assert_started("loopback http", &probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:1"), ("RESTACT_MCP_BEARER", EXPLICIT)], false));
-    assert_started("remote https", &probe(&[("RESTACT_MCP_HOST_URL", "https://192.0.2.1:9"), ("RESTACT_MCP_BEARER", EXPLICIT)], false));
+    assert_started(
+        "loopback http",
+        &probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:1"), ("RESTACT_MCP_BEARER", EXPLICIT)], false),
+    );
+    assert_started(
+        "remote https",
+        &probe(&[("RESTACT_MCP_HOST_URL", "https://192.0.2.1:9"), ("RESTACT_MCP_BEARER", EXPLICIT)], false),
+    );
     assert_started("HOST_URL no token", &probe(&[("RESTACT_MCP_HOST_URL", OFF_BOX)], false));
-    assert_started("HOST_URL + LISTEN + opt-out", &probe(&[("RESTACT_MCP_HOST_URL", OFF_BOX), ("RESTACT_MCP_ALLOW_PLAINTEXT", "1")], true));
+    assert_started(
+        "HOST_URL + LISTEN + opt-out",
+        &probe(&[("RESTACT_MCP_HOST_URL", OFF_BOX), ("RESTACT_MCP_ALLOW_PLAINTEXT", "1")], true),
+    );
 }
 
 #[test]
 fn plaintext_env_allowed_starts_multi_host() {
-    assert_started("HOSTS loopback bearer only", &probe(&[("RESTACT_MCP_HOSTS", "alphahost=http://127.0.0.1:1,betahost=http://192.0.2.1:9"), ("RESTACT_MCP_BEARER_ALPHAHOST", EXPLICIT)], false));
+    assert_started(
+        "HOSTS loopback bearer only",
+        &probe(
+            &[
+                ("RESTACT_MCP_HOSTS", "alphahost=http://127.0.0.1:1,betahost=http://192.0.2.1:9"),
+                ("RESTACT_MCP_BEARER_ALPHAHOST", EXPLICIT),
+            ],
+            false,
+        ),
+    );
     assert_started("HOSTS no bearer", &probe(&[("RESTACT_MCP_HOSTS", "betahost=http://192.0.2.1:9")], false));
-    assert_started("HOSTS + bearer + opt-out", &probe(&[("RESTACT_MCP_HOSTS", "betahost=http://192.0.2.1:9"), ("RESTACT_MCP_BEARER_BETAHOST", EXPLICIT), ("RESTACT_MCP_ALLOW_PLAINTEXT", "1")], false));
+    assert_started(
+        "HOSTS + bearer + opt-out",
+        &probe(
+            &[
+                ("RESTACT_MCP_HOSTS", "betahost=http://192.0.2.1:9"),
+                ("RESTACT_MCP_BEARER_BETAHOST", EXPLICIT),
+                ("RESTACT_MCP_ALLOW_PLAINTEXT", "1"),
+            ],
+            false,
+        ),
+    );
 }
 
 #[test]
 fn invalid_and_malformed_target_urls_and_config_errors() {
-    assert_url_refused("http:// + BEARER", &probe(&[("RESTACT_MCP_HOST_URL", "http://"), ("RESTACT_MCP_BEARER", EXPLICIT)], false), "RESTACT_MCP_HOST_URL", EXPLICIT);
+    assert_url_refused(
+        "http:// + BEARER",
+        &probe(&[("RESTACT_MCP_HOST_URL", "http://"), ("RESTACT_MCP_BEARER", EXPLICIT)], false),
+        "RESTACT_MCP_HOST_URL",
+        EXPLICIT,
+    );
     assert_url_refused("http:///", &probe(&[("RESTACT_MCP_HOST_URL", "http:///")], false), "RESTACT_MCP_HOST_URL", "");
-    assert_url_refused("HOSTS beta", &probe(&[("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1,beta=http://")], false), "beta", "");
-    assert_url_refused("userinfo", &probe(&[("RESTACT_MCP_HOST_URL", "https://u:pw-secret@192.0.2.1:9")], false), "RESTACT_MCP_HOST_URL", "pw-secret");
-    assert_url_refused("userinfo HOSTS", &probe(&[("RESTACT_MCP_HOSTS", "gamma=http://u:pw-secret@127.0.0.1:9")], false), "gamma", "pw-secret");
+    assert_url_refused(
+        "HOSTS beta",
+        &probe(&[("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1,beta=http://")], false),
+        "beta",
+        "",
+    );
+    assert_url_refused(
+        "userinfo",
+        &probe(&[("RESTACT_MCP_HOST_URL", "https://u:pw-secret@192.0.2.1:9")], false),
+        "RESTACT_MCP_HOST_URL",
+        "pw-secret",
+    );
+    assert_url_refused(
+        "userinfo HOSTS",
+        &probe(&[("RESTACT_MCP_HOSTS", "gamma=http://u:pw-secret@127.0.0.1:9")], false),
+        "gamma",
+        "pw-secret",
+    );
 
-    for raw in ["https://u:pw-secret@x.example", "=https://u:pw-secret@x.example", "https://u:pw-secret@x.example/?a=b"] {
+    for raw in ["https://u:pw-secret@x.example", "=https://u:pw-secret@x.example", "https://u:pw-secret@x.example/?a=b"]
+    {
         let r = probe(&[("RESTACT_MCP_HOSTS", raw)], false);
-        assert!(r.0 == Some(2) && r.1.is_empty() && r.2.contains("RESTACT_MCP_HOSTS") && !r.2.contains("pw-secret"), "{raw}: {r:?}");
+        assert!(
+            r.0 == Some(2) && r.1.is_empty() && r.2.contains("RESTACT_MCP_HOSTS") && !r.2.contains("pw-secret"),
+            "{raw}: {r:?}"
+        );
     }
     let r = probe(&[("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1,https://u:pw-secret@x.example")], false);
     assert!(r.0 == Some(2) && r.2.contains("entry 2") && !r.2.contains("pw-secret"));
 
     for (var, value) in [
-        ("RESTACT_MCP_LISTEN", "not-a-socket-addr"), ("RESTACT_MCP_LISTEN", "0.0.0.0:9"),
-        ("RESTACT_MCP_REQUEST_TIMEOUT_SECS", "0"), ("RESTACT_MCP_REQUEST_TIMEOUT_SECS", "soon"),
-        ("RESTACT_MCP_MAX_SOURCE_BYTES", "0"), ("RESTACT_MCP_MAX_SOURCE_BYTES", "big"),
-        ("RESTACT_MCP_MAX_BLOB_BYTES", "0"), ("RESTACT_MCP_MAX_BLOB_BYTES", "big"),
-        ("RESTACT_MCP_PAGE_SIZE", "0"), ("RESTACT_MCP_PAGE_SIZE", "many"),
+        ("RESTACT_MCP_LISTEN", "not-a-socket-addr"),
+        ("RESTACT_MCP_LISTEN", "0.0.0.0:9"),
+        ("RESTACT_MCP_REQUEST_TIMEOUT_SECS", "0"),
+        ("RESTACT_MCP_REQUEST_TIMEOUT_SECS", "soon"),
+        ("RESTACT_MCP_MAX_SOURCE_BYTES", "0"),
+        ("RESTACT_MCP_MAX_SOURCE_BYTES", "big"),
+        ("RESTACT_MCP_MAX_BLOB_BYTES", "0"),
+        ("RESTACT_MCP_MAX_BLOB_BYTES", "big"),
+        ("RESTACT_MCP_PAGE_SIZE", "0"),
+        ("RESTACT_MCP_PAGE_SIZE", "many"),
     ] {
         let r = probe(&[(var, value)], false);
         assert!(r.0 == Some(2) && r.1.is_empty() && r.2.contains(var), "{var}={value}: {r:?}");
     }
-    for (value, wanted) in [("not-an-addr", "must be a host:port socket address"), ("0.0.0.0:9379", "RESTACT_MCP_ALLOW_NONLOOPBACK")] {
+    for (value, wanted) in
+        [("not-an-addr", "must be a host:port socket address"), ("0.0.0.0:9379", "RESTACT_MCP_ALLOW_NONLOOPBACK")]
+    {
         let r = probe(&[("RESTACT_MCP_LISTEN", value)], false);
         assert!(r.0 == Some(2) && r.2.contains(wanted) && !r.2.contains("needs a chosen host"), "{value}: {}", r.2);
     }
@@ -444,26 +703,59 @@ fn openapi_local_files_and_credentialed_error_redaction() {
     let r = probe(&[("RESTACT_MCP_OPENAPI", "ftp://u:pw-secret@127.0.0.1:1/openapi.json")], false);
     assert!(r.0 == Some(2) && !r.2.contains("pw-secret"));
 
-    for value in ["//u:pw-secret@127.0.0.1:1/x", "u:pw-secret@127.0.0.1:1/x", "file://u:pw-secret@h/x", "file://u:pw-secret@h"] {
+    for value in
+        ["//u:pw-secret@127.0.0.1:1/x", "u:pw-secret@127.0.0.1:1/x", "file://u:pw-secret@h/x", "file://u:pw-secret@h"]
+    {
         let r = probe(&[("RESTACT_MCP_OPENAPI", value)], false);
-        assert!(r.0 == Some(2) && !r.2.contains("pw-secret") && r.2.contains("the OpenAPI file named by RESTACT_MCP_OPENAPI"), "{value}: {}", r.2);
+        assert!(
+            r.0 == Some(2)
+                && !r.2.contains("pw-secret")
+                && r.2.contains("the OpenAPI file named by RESTACT_MCP_OPENAPI"),
+            "{value}: {}",
+            r.2
+        );
     }
 
     let r = probe(&[("RESTACT_MCP_OPENAPI", "http://pw-secret@[::1")], false);
     assert!(!r.2.contains("pw-secret"));
-    let r = probe(&[("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1"), ("RESTACT_MCP_OPENAPI_ALPHA", "http://u:pw-secret@127.0.0.1:1/openapi.json")], false);
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1"),
+            ("RESTACT_MCP_OPENAPI_ALPHA", "http://u:pw-secret@127.0.0.1:1/openapi.json"),
+        ],
+        false,
+    );
     assert!(r.2.contains("fetching/parsing OpenAPI document") && !r.2.contains("pw-secret"));
 
-    let r1 = probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", "http://pw-secret@[::1")], true);
+    let r1 = probe(
+        &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", "http://pw-secret@[::1")],
+        true,
+    );
     assert!(r1.2.contains("RESTACT_MCP_OPENAPI") && !r1.2.contains("pw-secret"));
-    let r2 = probe(&[("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1"), ("RESTACT_MCP_OPENAPI_ALPHA", "http://pw-secret@[::1")], true);
+    let r2 = probe(
+        &[("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1"), ("RESTACT_MCP_OPENAPI_ALPHA", "http://pw-secret@[::1")],
+        true,
+    );
     assert!(r2.2.contains("RESTACT_MCP_OPENAPI_ALPHA") && !r2.2.contains("pw-secret"));
 }
 
 #[test]
 fn openapi_credentialed_url_classification_and_redaction() {
-    let r = probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", "http://u:pw-secret@127.0.0.1:1/openapi.json?k=pw-secret")], true);
-    assert!(r.0.is_none() && r.2.contains("bridging [") && r.2.contains("fetching/parsing OpenAPI document") && r.2.contains("OpenAPI document source") && !r.2.contains("pw-secret") && !r.1.contains("pw-secret"));
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_OPENAPI", "http://u:pw-secret@127.0.0.1:1/openapi.json?k=pw-secret"),
+        ],
+        true,
+    );
+    assert!(
+        r.0.is_none()
+            && r.2.contains("bridging [")
+            && r.2.contains("fetching/parsing OpenAPI document")
+            && r.2.contains("OpenAPI document source")
+            && !r.2.contains("pw-secret")
+            && !r.1.contains("pw-secret")
+    );
 
     for value in [
         "HTTPS://u:pw-secret@127.0.0.1:1/openapi.json",
@@ -473,9 +765,23 @@ fn openapi_credentialed_url_classification_and_redaction() {
         "https:/u:pw-secret@127.0.0.1:1/openapi.json",
     ] {
         let r = probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", value)], true);
-        assert!(r.0.is_none() && r.2.contains("fetching/parsing OpenAPI document") && !r.2.contains("OpenAPI file") && !r.2.contains("pw-secret") && !r.1.contains("pw-secret"), "{value:?}: {}", r.2);
+        assert!(
+            r.0.is_none()
+                && r.2.contains("fetching/parsing OpenAPI document")
+                && !r.2.contains("OpenAPI file")
+                && !r.2.contains("pw-secret")
+                && !r.1.contains("pw-secret"),
+            "{value:?}: {}",
+            r.2
+        );
     }
-    let r = probe(&[("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1"), ("RESTACT_MCP_OPENAPI_ALPHA", "HTTPS://u:pw-secret@127.0.0.1:1/openapi.json")], true);
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1"),
+            ("RESTACT_MCP_OPENAPI_ALPHA", "HTTPS://u:pw-secret@127.0.0.1:1/openapi.json"),
+        ],
+        true,
+    );
     assert!(r.2.contains("fetching/parsing OpenAPI document") && !r.2.contains("pw-secret"));
 }
 
@@ -483,8 +789,19 @@ fn openapi_credentialed_url_classification_and_redaction() {
 async fn hostile_openapi_and_collision_log_sanitization() {
     let work = Work::new("650-hostile");
     let doc1 = work.0.join("hostile1.json");
-    std::fs::write(&doc1, r#"{"paths":{"/ws/{id}:a\u001b[31m\nrestact mcp: FORGED":{"get":{"x-restact-verb":{"kind":"action"}}}}}"#).unwrap();
-    let r1 = tokio::task::spawn_blocking(move || probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", doc1.to_str().unwrap())], true)).await.unwrap();
+    std::fs::write(
+        &doc1,
+        r#"{"paths":{"/ws/{id}:a\u001b[31m\nrestact mcp: FORGED":{"get":{"x-restact-verb":{"kind":"action"}}}}}"#,
+    )
+    .unwrap();
+    let r1 = tokio::task::spawn_blocking(move || {
+        probe(
+            &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", doc1.to_str().unwrap())],
+            true,
+        )
+    })
+    .await
+    .unwrap();
     assert!(r1.2.contains("x-restact-verb declares"));
     assert_clean("hostile method mismatch", &r1.2);
 
@@ -497,7 +814,14 @@ async fn hostile_openapi_and_collision_log_sanitization() {
         key("c"): {"get": {"x-restact-verb": {}, "responses": {"200": {"content": {"application/json": {"schema": dangling}}}}}},
     }}).to_string();
     std::fs::write(&doc2, body).unwrap();
-    let r2 = tokio::task::spawn_blocking(move || probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", doc2.to_str().unwrap())], true)).await.unwrap();
+    let r2 = tokio::task::spawn_blocking(move || {
+        probe(
+            &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", doc2.to_str().unwrap())],
+            true,
+        )
+    })
+    .await
+    .unwrap();
     assert!(r2.2.contains("unresolvable") && r2.2.contains("not a JSON object"));
     assert_clean("document warnings", &r2.2);
 
@@ -506,14 +830,23 @@ async fn hostile_openapi_and_collision_log_sanitization() {
     let mut verb = doc["verbs"][0].clone();
     verb["route"] = serde_json::Value::String(format!("x:y{HOSTILE} ROUTE"));
     doc["verbs"] = serde_json::json!([verb.clone(), verb]);
-    let h = mock_router(move |req| if req.path.starts_with("/.well-known/restact") { json_reply(200, &doc) } else { json_reply(404, &serde_json::json!({})) }).await;
+    let h = mock_router(move |req| {
+        if req.path.starts_with("/.well-known/restact") {
+            json_reply(200, &doc)
+        } else {
+            json_reply(404, &serde_json::json!({}))
+        }
+    })
+    .await;
     let w_col = Work::new("650-i5");
     let url = h.url.clone();
     bounded(listen_run(&w_col, &[], &[("RESTACT_MCP_HOST_URL", url.as_str())], &h)).await;
     let mut stderr = String::new();
     for entry in std::fs::read_dir(&w_col.0).unwrap() {
         let p = entry.unwrap().path();
-        if p.extension().is_some_and(|e| e == "stderr") { stderr.push_str(&std::fs::read_to_string(p).unwrap_or_default()); }
+        if p.extension().is_some_and(|e| e == "stderr") {
+            stderr.push_str(&std::fs::read_to_string(p).unwrap_or_default());
+        }
     }
     assert!(stderr.contains("tool name collision"), "{stderr:?}");
     assert_clean("collision", &stderr);
@@ -525,15 +858,21 @@ async fn discovery_advertised_openapi_redaction_and_line_splitting() {
         let template = advertised.to_string();
         let h = mock_router(move |req| {
             if req.path.starts_with("/.well-known/restact") {
-                let port = req.header("host").and_then(|h| h.rsplit(':').next().map(str::to_string)).unwrap_or_default();
+                let port =
+                    req.header("host").and_then(|h| h.rsplit(':').next().map(str::to_string)).unwrap_or_default();
                 let mut doc: serde_json::Value = serde_json::from_str(DISCOVERY).unwrap();
                 doc["service"]["openapi"] = serde_json::Value::String(template.replace("{port}", &port));
                 json_reply(200, &doc)
-            } else if req.path.starts_with("/loop") { (302, "location: /loop?k=pw-secret\r\n".into(), Vec::new()) }
-            else { json_reply(404, &serde_json::json!({})) }
-        }).await;
+            } else if req.path.starts_with("/loop") {
+                (302, "location: /loop?k=pw-secret\r\n".into(), Vec::new())
+            } else {
+                json_reply(404, &serde_json::json!({}))
+            }
+        })
+        .await;
         let url = h.url.clone();
-        let r = tokio::task::spawn_blocking(move || probe(&[("RESTACT_MCP_HOST_URL", url.as_str())], true)).await.unwrap();
+        let r =
+            tokio::task::spawn_blocking(move || probe(&[("RESTACT_MCP_HOST_URL", url.as_str())], true)).await.unwrap();
         assert!(r.2.contains("discovery-advertised OpenAPI") && !r.2.contains("pw-secret"), "{advertised}: {}", r.2);
     }
 
@@ -543,17 +882,30 @@ async fn discovery_advertised_openapi_redaction_and_line_splitting() {
             let mut doc: serde_json::Value = serde_json::from_str(DISCOVERY).unwrap();
             doc["service"]["openapi"] = serde_json::Value::String("/oa".into());
             json_reply(200, &doc)
-        } else if req.path.starts_with("/oa") { (200, "content-type: application/yaml\r\n".into(), body.clone().into_bytes()) }
-        else { json_reply(404, &serde_json::json!({})) }
-    }).await;
+        } else if req.path.starts_with("/oa") {
+            (200, "content-type: application/yaml\r\n".into(), body.clone().into_bytes())
+        } else {
+            json_reply(404, &serde_json::json!({}))
+        }
+    })
+    .await;
     let base = h.url.clone();
-    let adv = tokio::task::spawn_blocking({ let base = base.clone(); move || probe(&[("RESTACT_MCP_HOST_URL", base.as_str())], true) }).await.unwrap();
+    let adv = tokio::task::spawn_blocking({
+        let base = base.clone();
+        move || probe(&[("RESTACT_MCP_HOST_URL", base.as_str())], true)
+    })
+    .await
+    .unwrap();
     let line = adv.2.lines().find(|l| l.contains("fetching discovery-advertised OpenAPI document")).unwrap();
     assert!(line.contains("falling back to conventional probing"));
     assert_snippet_free("advertised", &adv.2);
 
     let env_url = format!("{base}/oa");
-    let named = tokio::task::spawn_blocking(move || probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", env_url.as_str())], true)).await.unwrap();
+    let named = tokio::task::spawn_blocking(move || {
+        probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", env_url.as_str())], true)
+    })
+    .await
+    .unwrap();
     let line = named.2.lines().find(|l| l.contains("fetching/parsing OpenAPI document")).unwrap();
     assert!(line.contains("continuing without derived schemas"));
     assert_snippet_free("env url", &named.2);

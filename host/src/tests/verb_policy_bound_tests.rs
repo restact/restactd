@@ -36,11 +36,13 @@ fn state(store: Arc<dyn Store>) -> Arc<AppState> {
 }
 
 async fn call(st: &Arc<AppState>, method: &str, uri: &str, ctype: Option<&str>, body: Vec<u8>) -> (StatusCode, String) {
-    let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", token("alice")));
+    let mut b =
+        Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", token("alice")));
     if let Some(c) = ctype {
         b = b.header(header::CONTENT_TYPE, c);
     }
-    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let resp =
+        crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     (status, String::from_utf8_lossy(&bytes).to_string())
@@ -72,7 +74,14 @@ fn matchers(tag: &str, n: usize, len: usize) -> Vec<String> {
 
 async fn deployed(store: Arc<dyn Store>) -> Arc<AppState> {
     let st = state(store);
-    let (s, t) = call(&st, "POST", &format!("/v1/modules?verb={ROUTE}&kind=action&exec=public"), Some("application/wasm"), verb_component("")).await;
+    let (s, t) = call(
+        &st,
+        "POST",
+        &format!("/v1/modules?verb={ROUTE}&kind=action&exec=public"),
+        Some("application/wasm"),
+        verb_component(""),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "setup deploy: {t}");
     st
 }
@@ -101,7 +110,12 @@ async fn a_partial_merge_that_leaves_all_three_actions_at_the_cap_is_accepted() 
         assert_ne!(r.0, StatusCode::PAYLOAD_TOO_LARGE);
         let p = stored_policy(&st).await;
         for (k, want) in [("read", &read), ("execute", &exec), ("write", &write)] {
-            let got: Vec<&str> = p[k].as_array().unwrap_or_else(|| panic!("{k} is an array: {p}")).iter().filter_map(Value::as_str).collect();
+            let got: Vec<&str> = p[k]
+                .as_array()
+                .unwrap_or_else(|| panic!("{k} is an array: {p}"))
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
             assert_eq!(got.len(), MAX_MATCHERS, "[{n}] {k} keeps all {MAX_MATCHERS} matchers");
             assert!(got.iter().skip(1).all(|m| m.len() == MAX_MATCHER_BYTES), "[{n}] {k} matchers keep their length");
             assert_eq!(got, want.iter().map(String::as_str).collect::<Vec<_>>(), "[{n}] {k}");
@@ -120,7 +134,10 @@ async fn a_policy_over_the_per_action_caps_is_a_400_and_stores_nothing() {
         let before = stored_policy(&st).await;
         let cases = [
             ("a count one over the cap", json!({"write": matchers("w", MAX_MATCHERS + 1, 16)})),
-            ("a matcher one byte over the cap", json!({"write": ["owner", format!("sub:w1-{}", "p".repeat(MAX_MATCHER_BYTES + 1 - "sub:w1-".len()))]})),
+            (
+                "a matcher one byte over the cap",
+                json!({"write": ["owner", format!("sub:w1-{}", "p".repeat(MAX_MATCHER_BYTES + 1 - "sub:w1-".len()))]}),
+            ),
             ("the stored action over the cap", json!({"read": matchers("r", MAX_MATCHERS + 1, 16)})),
         ];
         for (what, body) in cases {

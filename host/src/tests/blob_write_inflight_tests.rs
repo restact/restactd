@@ -13,7 +13,9 @@ fn held(fx: &Fx, who: &str) -> u64 {
 /// The invocation's lines; one that dies (a commit-time refusal) is `INVOCATION:` lines so the
 /// assertion names what the guest saw instead of panicking.
 fn go(fx: &Fx, who: &str, verb: &str, path: &str, ops: &str) -> Vec<String> {
-    fx.try_run(who, verb, path, ops).unwrap_or_else(|e| vec![format!("INVOCATION:{e:?}"), "INVOCATION".into(), "INVOCATION".into(), "INVOCATION".into()])
+    fx.try_run(who, verb, path, ops).unwrap_or_else(|e| {
+        vec![format!("INVOCATION:{e:?}"), "INVOCATION".into(), "INVOCATION".into(), "INVOCATION".into()]
+    })
 }
 
 fn fill(c: char, n: usize) -> String {
@@ -73,7 +75,13 @@ async fn h6_bound_set_bytes_count_what_the_invocation_already_staged() {
             let home = fx.p("h6");
             fx.seed(&home, json!({"a":"1"}), &fx.open).await;
             let puts = fx.store.blob_puts();
-            let out = go(&fx, &fx.b, "run", &home, &format!("setbytes text/plain {}\nsetbytes text/plain {}", fill('a', 60), fill('b', 60)));
+            let out = go(
+                &fx,
+                &fx.b,
+                "run",
+                &home,
+                &format!("setbytes text/plain {}\nsetbytes text/plain {}", fill('a', 60), fill('b', 60)),
+            );
             assert_eq!(out[0], "ok", "[{n}] {out:?}");
             assert_eq!(code(&out[1]), "quota", "[{n}] 60 staged + 60 more is 120 > 100, refused at the call: {out:?}");
             assert_only_admitted_put(&fx, puts, &out, &n);
@@ -104,7 +112,13 @@ async fn h7_set_bytes_at_counts_what_the_invocation_already_staged() {
                 fx.seed(p, json!({"a":"1"}), &fx.open).await;
             }
             let puts = fx.store.blob_puts();
-            let out = go(&fx, &fx.b, "run", &home, &format!("setbytesat {x} text/plain {}\nsetbytesat {x} text/plain {}", fill('a', 60), fill('b', 60)));
+            let out = go(
+                &fx,
+                &fx.b,
+                "run",
+                &home,
+                &format!("setbytesat {x} text/plain {}\nsetbytesat {x} text/plain {}", fill('a', 60), fill('b', 60)),
+            );
             if atomic {
                 assert_eq!(out[0], "ok", "[{n}] {out:?}");
                 assert_eq!(code(&out[1]), "quota", "[{n}] 60 staged + 60 more on x: {out:?}");
@@ -126,7 +140,13 @@ async fn h7_set_bytes_at_counts_what_the_invocation_already_staged() {
                 fx.seed(p, json!({"a":"1"}), &fx.open).await;
             }
             let puts = fx.store.blob_puts();
-            let out = go(&fx, &fx.b, "run", &home, &format!("setbytesat {x} text/plain {}\nsetbytesat {y} text/plain {}", fill('a', 60), fill('b', 60)));
+            let out = go(
+                &fx,
+                &fx.b,
+                "run",
+                &home,
+                &format!("setbytesat {x} text/plain {}\nsetbytesat {y} text/plain {}", fill('a', 60), fill('b', 60)),
+            );
             assert_eq!(out[0], "ok", "[{n}] {out:?}");
             assert_eq!(code(&out[1]), "quota", "[{n}] two objects of one owner, 60 + 60: {out:?}");
             assert_only_admitted_put(&fx, puts, &out, &n);
@@ -147,7 +167,13 @@ async fn h8_a_committing_set_bytes_at_counts_the_bound_objects_staged_bytes() {
         fx.seed(&home, json!({"a":"1"}), &fx.open).await;
         fx.seed(&x, json!({"a":"1"}), &fx.open).await;
         let puts = fx.store.blob_puts();
-        let out = go(&fx, &fx.b, "run", &home, &format!("setbytes text/plain {}\nsetbytesat {x} text/plain {}", fill('a', 60), fill('b', 50)));
+        let out = go(
+            &fx,
+            &fx.b,
+            "run",
+            &home,
+            &format!("setbytes text/plain {}\nsetbytesat {x} text/plain {}", fill('a', 60), fill('b', 50)),
+        );
         assert_eq!(out[0], "ok", "[{n}] {out:?}");
         assert_eq!(code(&out[1]), "quota", "[{n}] 60 staged + 50 is 110 > 100: {out:?}");
         assert_only_admitted_put(&fx, puts, &out, n);
@@ -158,7 +184,13 @@ async fn h8_a_committing_set_bytes_at_counts_the_bound_objects_staged_bytes() {
         let (home, x) = (fx.p("h8c-home"), fx.p("h8c-x"));
         fx.seed(&home, json!({"a":"1"}), &fx.open).await;
         fx.seed(&x, json!({"a":"1"}), &fx.open).await;
-        let out = go(&fx, &fx.b, "run", &home, &format!("setbytes text/plain {}\nsetbytesat {x} text/plain {}", fill('a', 60), fill('b', 40)));
+        let out = go(
+            &fx,
+            &fx.b,
+            "run",
+            &home,
+            &format!("setbytes text/plain {}\nsetbytesat {x} text/plain {}", fill('a', 60), fill('b', 40)),
+        );
         assert_eq!(out, ["ok", "ok"], "[{}] control: 60 + 40 is exactly the cap", b.name);
         assert_eq!(held(&fx, &fx.a), 100, "[{}]", b.name);
     }
@@ -193,7 +225,10 @@ async fn h9_a_commit_time_loss_discards_the_invocation_and_answers_quota() {
                 f2.store(true, std::sync::atomic::Ordering::SeqCst);
             });
             let r = fx.try_run(&fx.b, "run", &home, &format!("setbytes text/plain {}", fill('a', 60)));
-            assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "[{n}] the injected writer ran, so the case is not vacuous");
+            assert!(
+                fired.load(std::sync::atomic::Ordering::SeqCst),
+                "[{n}] the injected writer ran, so the case is not vacuous"
+            );
             assert!(matches!(r, Err(InvokeError::Quota(_))), "[{n}] a commit-time loss answers quota: {r:?}");
             assert!(fx.blob_ref(&home).is_none(), "[{n}] the invocation's write was discarded");
             assert_eq!(held(&fx, &fx.a), 70, "[{n}] only the other writer's bytes are held");
@@ -215,16 +250,44 @@ async fn h10_composition_credits_a_shared_objects_committed_bytes_once() {
         for b in capped(100) {
             let n = format!("{} atomic={atomic}", b.name);
             let (fx, home) = compose_fx(&wasm, &b, atomic, "h10a").await;
-            assert_eq!(go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))), ["ok"], "[{n}] setup: 80 committed");
-            let out = go(&fx, &fx.a, "caller", &home, &format!("setbytes text/plain {}\ncall {home}:run setbytes text/plain {}", fill('a', 15), fill('b', 15)));
+            assert_eq!(
+                go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))),
+                ["ok"],
+                "[{n}] setup: 80 committed"
+            );
+            let out = go(
+                &fx,
+                &fx.a,
+                "caller",
+                &home,
+                &format!(
+                    "setbytes text/plain {}\ncall {home}:run setbytes text/plain {}",
+                    fill('a', 15),
+                    fill('b', 15)
+                ),
+            );
             assert_eq!(out, ["ok", "ok"], "[{n}] both 15s are admitted (the 80 is credited once): {out:?}");
         }
         for b in capped(100) {
             let n = format!("{} atomic={atomic}", b.name);
             let (fx, home) = compose_fx(&wasm, &b, atomic, "h10b").await;
-            assert_eq!(go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))), ["ok"], "[{n}] setup: 80 committed");
+            assert_eq!(
+                go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))),
+                ["ok"],
+                "[{n}] setup: 80 committed"
+            );
             let puts = fx.store.blob_puts();
-            let out = go(&fx, &fx.a, "caller", &home, &format!("setbytes text/plain {}\ncall {home}:run setbytes text/plain {}", fill('a', 15), fill('b', 90)));
+            let out = go(
+                &fx,
+                &fx.a,
+                "caller",
+                &home,
+                &format!(
+                    "setbytes text/plain {}\ncall {home}:run setbytes text/plain {}",
+                    fill('a', 15),
+                    fill('b', 90)
+                ),
+            );
             assert_eq!(out[0], "ok", "[{n}] {out:?}");
             assert_eq!(code(&out[1]), "quota", "[{n}] the child's 90 over the parent's staged 15 is refused: {out:?}");
             assert_only_admitted_put(&fx, puts, &out, &n);
@@ -236,7 +299,11 @@ async fn h10_composition_credits_a_shared_objects_committed_bytes_once() {
             for p in [&x, &x2] {
                 fx.seed(p, json!({"a":"1"}), &fx.open).await;
             }
-            assert_eq!(go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))), ["ok"], "[{n}] setup: 80 committed");
+            assert_eq!(
+                go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))),
+                ["ok"],
+                "[{n}] setup: 80 committed"
+            );
             let puts = fx.store.blob_puts();
             let out = go(
                 &fx,
@@ -245,7 +312,11 @@ async fn h10_composition_credits_a_shared_objects_committed_bytes_once() {
                 &home,
                 &format!("call {home}:run setbytes text/plain {}\nsetbytesat {x} text/plain {}\nsetbytesat {x2} text/plain {}", fill('a', 15), fill('b', 85), fill('c', 1)),
             );
-            assert_eq!(&out[..2], ["ok", "ok"], "[{n}] the child's 15 replaced the 80, then 85 more fills the cap exactly: {out:?}");
+            assert_eq!(
+                &out[..2],
+                ["ok", "ok"],
+                "[{n}] the child's 15 replaced the 80, then 85 more fills the cap exactly: {out:?}"
+            );
             assert_eq!(code(&out[2]), "quota", "[{n}] one byte over: {out:?}");
             assert_only_admitted_put(&fx, puts, &out, &n);
         }
@@ -266,8 +337,22 @@ async fn h11_a_trapped_frames_staged_bytes_stay_counted_for_the_tree() {
             let x = fx.p("h11-x");
             fx.seed(&x, json!({"a":"1"}), &fx.open).await;
             let puts = fx.store.blob_puts();
-            let out = go(&fx, &fx.a, "caller", &home, &format!("call-catch {home}:run setbytes-trap text/plain {}\nsetbytesat {x} text/plain {}", fill('a', 60), fill('b', 50)));
-            assert_eq!(code(&out[0]), "probe-trap", "[{n}] the child staged and trapped (without this the case is vacuous): {out:?}");
+            let out = go(
+                &fx,
+                &fx.a,
+                "caller",
+                &home,
+                &format!(
+                    "call-catch {home}:run setbytes-trap text/plain {}\nsetbytesat {x} text/plain {}",
+                    fill('a', 60),
+                    fill('b', 50)
+                ),
+            );
+            assert_eq!(
+                code(&out[0]),
+                "probe-trap",
+                "[{n}] the child staged and trapped (without this the case is vacuous): {out:?}"
+            );
             assert_eq!(code(&out[1]), "quota", "[{n}] 60 left behind + 50 > 100: {out:?}");
             assert!(fx.store.blob_puts() - puts >= 1, "[{n}] the child's bytes did reach put_blob before it trapped");
             assert!(fx.blob_ref(&x).is_none(), "[{n}] x untouched");
@@ -289,17 +374,35 @@ async fn d3_a_second_rewrite_of_a_staged_path_is_a_rise() {
             let fx = fx_on(&wasm, &b, atomic).await;
             let (home, moved) = (fx.p("d3-home"), fx.p("d3-moved"));
             fx.seed(&home, json!({"a":"1"}), &fx.open).await;
-            assert_eq!(go(&fx, &fx.b, "run", &home, &format!("setbytes text/plain {}", fill('a', 60))), ["ok"], "[{n}] control: alice's row holds 60");
-            assert_eq!(fx.put_bin(&fx.bob, &moved, "text/plain", &[b'm'; 80]).await.status, StatusCode::CREATED, "[{n}] control: bob's own 80");
+            assert_eq!(
+                go(&fx, &fx.b, "run", &home, &format!("setbytes text/plain {}", fill('a', 60))),
+                ["ok"],
+                "[{n}] control: alice's row holds 60"
+            );
+            assert_eq!(
+                fx.put_bin(&fx.bob, &moved, "text/plain", &[b'm'; 80]).await.status,
+                StatusCode::CREATED,
+                "[{n}] control: bob's own 80"
+            );
             let mut a = fx.attrs(&moved);
             a.insert("$owner".to_string(), fx.a.clone().into());
             a.insert("$policy".to_string(), fx.attrs(&home)["$policy"].clone());
             fx.st.store.put_attrs_owner_move(&moved, &a).expect("a reown ignores the cap");
             assert_eq!(held(&fx, &fx.a), 140, "[{n}] alice is over her cap by the reown");
             let puts = fx.store.blob_puts();
-            let out = go(&fx, &fx.b, "run", &home, &format!("setbytes text/plain {}\nsetbytes text/plain {}", fill('b', 50), fill('c', 50)));
+            let out = go(
+                &fx,
+                &fx.b,
+                "run",
+                &home,
+                &format!("setbytes text/plain {}\nsetbytes text/plain {}", fill('b', 50), fill('c', 50)),
+            );
             assert_eq!(out[0], "ok", "[{n}] the first shrink is admitted over the cap: {out:?}");
-            assert_eq!(code(&out[1]), "quota", "[{n}] the second rewrite in one tree counts the superseded 50: {out:?}");
+            assert_eq!(
+                code(&out[1]),
+                "quota",
+                "[{n}] the second rewrite in one tree counts the superseded 50: {out:?}"
+            );
             assert_only_admitted_put(&fx, puts, &out, &n);
         }
         // Alice at exactly 60 held: 60 then 60 is a 60-byte rise on top of the 60 held.
@@ -308,11 +411,25 @@ async fn d3_a_second_rewrite_of_a_staged_path_is_a_rise() {
             let fx = fx_on(&wasm, &b, atomic).await;
             let home = fx.p("d3b-home");
             fx.seed(&home, json!({"a":"1"}), &fx.open).await;
-            assert_eq!(go(&fx, &fx.b, "run", &home, &format!("setbytes text/plain {}", fill('a', 60))), ["ok"], "[{n}] control: 60 committed");
+            assert_eq!(
+                go(&fx, &fx.b, "run", &home, &format!("setbytes text/plain {}", fill('a', 60))),
+                ["ok"],
+                "[{n}] control: 60 committed"
+            );
             let puts = fx.store.blob_puts();
-            let out = go(&fx, &fx.b, "run", &home, &format!("setbytes text/plain {}\nsetbytes text/plain {}", fill('b', 60), fill('c', 60)));
+            let out = go(
+                &fx,
+                &fx.b,
+                "run",
+                &home,
+                &format!("setbytes text/plain {}\nsetbytes text/plain {}", fill('b', 60), fill('c', 60)),
+            );
             assert_eq!(out[0], "ok", "[{n}] a same-size rewrite is admitted: {out:?}");
-            assert_eq!(code(&out[1]), "quota", "[{n}] 60 held + 60 superseded + 60 new − 60 credited = 120 > 100: {out:?}");
+            assert_eq!(
+                code(&out[1]),
+                "quota",
+                "[{n}] 60 held + 60 superseded + 60 new − 60 credited = 120 > 100: {out:?}"
+            );
             assert_only_admitted_put(&fx, puts, &out, &n);
         }
     }
@@ -337,7 +454,12 @@ async fn h12_in_flight_bytes_are_charged_to_the_rows_owner() {
             &fx.b,
             "run",
             &home,
-            &format!("setbytesat {x} text/plain {}\nsetbytesat {y} text/plain {}\nsetbytesat {z} text/plain {}", fill('a', 60), fill('b', 50), fill('c', 50)),
+            &format!(
+                "setbytesat {x} text/plain {}\nsetbytesat {y} text/plain {}\nsetbytesat {z} text/plain {}",
+                fill('a', 60),
+                fill('b', 50),
+                fill('c', 50)
+            ),
         );
         assert_eq!(out[0], "ok", "[{n}] {out:?}");
         assert_eq!(code(&out[1]), "quota", "[{n}] 60 + 50 charged to alice, the owner of x and y: {out:?}");
@@ -350,11 +472,25 @@ async fn h12_in_flight_bytes_are_charged_to_the_rows_owner() {
         let fx = fx_on(&wasm, &b, true).await;
         let (home, m1, m2, bobs) = (fx.p("h12o-home"), fx.p("h12o-m1"), fx.p("h12o-m2"), fx.p("h12o-bobs"));
         fx.seed(&home, json!({"a":"1"}), &fx.open).await;
-        assert_eq!(fx.put_bin(&fx.bob, &bobs, "text/plain", &[b'q'; 60]).await.status, StatusCode::CREATED, "[{n}] control: bob holds 60 of his own");
+        assert_eq!(
+            fx.put_bin(&fx.bob, &bobs, "text/plain", &[b'q'; 60]).await.status,
+            StatusCode::CREATED,
+            "[{n}] control: bob holds 60 of his own"
+        );
         let puts = fx.store.blob_puts();
-        let out = go(&fx, &fx.b, "owner", &home, &format!("setbytesat {m1} text/plain {}\nsetbytesat {m2} text/plain {}", fill('a', 60), fill('b', 50)));
+        let out = go(
+            &fx,
+            &fx.b,
+            "owner",
+            &home,
+            &format!("setbytesat {m1} text/plain {}\nsetbytesat {m2} text/plain {}", fill('a', 60), fill('b', 50)),
+        );
         assert_eq!(out[0], "ok", "[{n}] a create charged to alice (not to bob, who holds 60): {out:?}");
-        assert_eq!(code(&out[1]), "quota", "[{n}] runs_as=owner creates are charged to alice, so 60 + 50 is refused: {out:?}");
+        assert_eq!(
+            code(&out[1]),
+            "quota",
+            "[{n}] runs_as=owner creates are charged to alice, so 60 + 50 is refused: {out:?}"
+        );
         assert_only_admitted_put(&fx, puts, &out, n);
         assert_eq!((held(&fx, &fx.a), held(&fx, &fx.b)), (60, 60), "[{n}]");
     }
@@ -383,7 +519,17 @@ async fn a_replacing_a_blob_the_tree_committed_counts_it_as_superseded() {
             let n = format!("{} atomic={atomic}", b.name);
             let (fx, home) = compose_fx(&wasm, &b, atomic, "a1").await;
             let puts = fx.store.blob_puts();
-            let out = go(&fx, &fx.a, "caller", &home, &format!("call {home}:run setbytes text/plain {}\ncall {home}:run setbytes text/plain {}", fill('a', 60), fill('b', 60)));
+            let out = go(
+                &fx,
+                &fx.a,
+                "caller",
+                &home,
+                &format!(
+                    "call {home}:run setbytes text/plain {}\ncall {home}:run setbytes text/plain {}",
+                    fill('a', 60),
+                    fill('b', 60)
+                ),
+            );
             assert_eq!(out[0], "ok", "[{n}] the first child commits its 60: {out:?}");
             assert_eq!(code(&out[1]), "quota", "[{n}] the second child's rewrite counts the pinned 60: {out:?}");
             assert_eq!(fx.store.blob_puts() - puts, 1, "[{n}] the refused rewrite never reached put_blob");
@@ -392,8 +538,13 @@ async fn a_replacing_a_blob_the_tree_committed_counts_it_as_superseded() {
         for b in capped(100) {
             let n = format!("{} atomic={atomic}", b.name);
             let (fx, home) = compose_fx(&wasm, &b, atomic, "a2").await;
-            assert_eq!(go(&fx, &fx.a, "caller", &home, &format!("call {home}:run setbytes text/plain {}", fill('a', 60))), ["ok"], "[{n}] control");
-            let out = go(&fx, &fx.a, "caller", &home, &format!("call {home}:run setbytes text/plain {}", fill('b', 60)));
+            assert_eq!(
+                go(&fx, &fx.a, "caller", &home, &format!("call {home}:run setbytes text/plain {}", fill('a', 60))),
+                ["ok"],
+                "[{n}] control"
+            );
+            let out =
+                go(&fx, &fx.a, "caller", &home, &format!("call {home}:run setbytes text/plain {}", fill('b', 60)));
             assert_eq!(out, ["ok"], "[{n}] control: a separate tree rewrites at the same size: {out:?}");
             assert_eq!(held(&fx, &fx.a), 60, "[{n}]");
         }
@@ -407,7 +558,13 @@ async fn a_replacing_a_blob_the_tree_committed_counts_it_as_superseded() {
         fx.seed(&p, json!({"a":"1"}), &fx.open).await;
         fx.deploy(&wasm, "callp", "action", &format!("&object=allow&calls={p}:run")).await;
         let puts = fx.store.blob_puts();
-        let out = go(&fx, &fx.a, "callp", &home, &format!("call {p}:run setbytes text/plain {}\nsetbytesat {p} text/plain {}", fill('a', 60), fill('b', 60)));
+        let out = go(
+            &fx,
+            &fx.a,
+            "callp",
+            &home,
+            &format!("call {p}:run setbytes text/plain {}\nsetbytesat {p} text/plain {}", fill('a', 60), fill('b', 60)),
+        );
         assert_eq!(out[0], "ok", "[{n}] {out:?}");
         assert_eq!(code(&out[1]), "quota", "[{n}] the committing rewrite counts the 60 the tree committed: {out:?}");
         assert_eq!(fx.store.blob_puts() - puts, 1, "[{n}] the refused rewrite never reached put_blob");
@@ -430,10 +587,29 @@ async fn a2_a_committing_set_bytes_at_puts_back_the_blob_the_tree_committed() {
             }
             fx.deploy(&wasm, "callp", "action", &format!("&object=allow&calls={p}:run")).await;
             let puts = fx.store.blob_puts();
-            let out = go(&fx, &fx.a, "callp", &home, &format!("call {p}:run setbytes text/plain {}\nsetbytesat {p} text/plain {}\nsetbytesat {x} text/plain {}", fill('a', 60), fill('b', 1), fill('c', len)));
-            assert_eq!(&out[..2], ["ok", "ok"], "[{n}] the child's 60 and the 1-byte replacement are admitted: {out:?}");
+            let out = go(
+                &fx,
+                &fx.a,
+                "callp",
+                &home,
+                &format!(
+                    "call {p}:run setbytes text/plain {}\nsetbytesat {p} text/plain {}\nsetbytesat {x} text/plain {}",
+                    fill('a', 60),
+                    fill('b', 1),
+                    fill('c', len)
+                ),
+            );
+            assert_eq!(
+                &out[..2],
+                ["ok", "ok"],
+                "[{n}] the child's 60 and the 1-byte replacement are admitted: {out:?}"
+            );
             if refused {
-                assert_eq!(code(&out[2]), "quota", "[{n}] held 1 + the 60 the tree committed and replaced + 50 > 100: {out:?}");
+                assert_eq!(
+                    code(&out[2]),
+                    "quota",
+                    "[{n}] held 1 + the 60 the tree committed and replaced + 50 > 100: {out:?}"
+                );
                 assert_eq!(fx.store.blob_puts() - puts, 2, "[{n}] the refused x never reached put_blob");
             } else {
                 assert_eq!(out[2], "ok", "[{n}] control: 1 + 60 + 39 is exactly the cap: {out:?}");
@@ -466,21 +642,46 @@ async fn b_a_silently_dropped_commit_leaves_its_bytes_counted() {
             fx.deploy(&wasm, "caller2", "action", &format!("&object=allow&calls={home}:caller")).await;
             let x = fx.p("b-x");
             fx.seed(&x, json!({"a":"1"}), &fx.open).await;
-            let ops = format!("set p2 {};;setbytes text/plain {};;call {home}:run set p4 {}", fill('2', VALUE), fill('c', 30), fill('4', VALUE));
-            let size = |fx: &T| fx.attrs(&home).iter().filter(|(k, _)| *k != crate::provenance::ATTR).map(|(k, v)| k.len() + crate::store::value_size(v)).sum::<usize>();
-            let put = |filler: usize| format!(r#"{{"f":"{}","hook-ops":"{ops}","$policy":{}}}"#, "x".repeat(filler), fx.open);
+            let ops = format!(
+                "set p2 {};;setbytes text/plain {};;call {home}:run set p4 {}",
+                fill('2', VALUE),
+                fill('c', 30),
+                fill('4', VALUE)
+            );
+            let size = |fx: &T| {
+                fx.attrs(&home)
+                    .iter()
+                    .filter(|(k, _)| *k != crate::provenance::ATTR)
+                    .map(|(k, v)| k.len() + crate::store::value_size(v))
+                    .sum::<usize>()
+            };
+            let put =
+                |filler: usize| format!(r#"{{"f":"{}","hook-ops":"{ops}","$policy":{}}}"#, "x".repeat(filler), fx.open);
             assert!(fx.put_json(&fx.alice, &home, &put(0)).await.status.is_success(), "[{n}] setup");
             let base = size(&fx);
             let r = fx.put_json(&fx.alice, &home, &put(1024 * 1024 - slack - base)).await;
             assert!(r.status.is_success(), "[{n}] setup near the cap: {}", r.status);
             assert_eq!(size(&fx), 1024 * 1024 - slack, "[{n}] the object leaves exactly the slack");
             let puts = fx.store.blob_puts();
-            let out = go(&fx, &fx.a, "caller2", &home, &format!("call {home}:caller {{\nsetbytesat {x} text/plain {}", fill('q', len)));
+            let out = go(
+                &fx,
+                &fx.a,
+                "caller2",
+                &home,
+                &format!("call {home}:caller {{\nsetbytesat {x} text/plain {}", fill('q', len)),
+            );
             let a = fx.attrs(&home);
-            assert!(!a.contains_key("p2") && a.contains_key("p4") && fx.blob_ref(&home).is_none(), "[{n}] A's commit was dropped silently and B's landed (without this the case is vacuous): {out:?}");
+            assert!(
+                !a.contains_key("p2") && a.contains_key("p4") && fx.blob_ref(&home).is_none(),
+                "[{n}] A's commit was dropped silently and B's landed (without this the case is vacuous): {out:?}"
+            );
             assert_eq!(&out[..3], ["ok", "ok", "ok"], "[{n}] A and B reported success: {out:?}");
             if refused {
-                assert_eq!(code(&out[3]), "quota", "[{n}] A's 30 never landed, so they stay pinned: 30 + 71 > 100: {out:?}");
+                assert_eq!(
+                    code(&out[3]),
+                    "quota",
+                    "[{n}] A's 30 never landed, so they stay pinned: 30 + 71 > 100: {out:?}"
+                );
                 assert_eq!(fx.store.blob_puts() - puts, 1, "[{n}] only A's blob reached put_blob");
             } else {
                 assert_eq!(out[3], "ok", "[{n}] control: 30 + 70 is exactly the cap: {out:?}");
@@ -500,12 +701,30 @@ async fn c_a_shared_objects_committed_charge_is_credited_once_across_frames() {
         for (len, refused) in [(71usize, true), (70, false)] {
             for b in capped(100) {
                 let n = format!("{} atomic={atomic} len={len}", b.name);
-                let (fx, home) = compose_fx_hook(&wasm, &b, atomic, "c", |fx| format!("setbytes text/plain {};;setbytesat {} text/plain {}", fill('b', 15), fx.p("c-y"), fill('y', len))).await;
+                let (fx, home) = compose_fx_hook(&wasm, &b, atomic, "c", |fx| {
+                    format!(
+                        "setbytes text/plain {};;setbytesat {} text/plain {}",
+                        fill('b', 15),
+                        fx.p("c-y"),
+                        fill('y', len)
+                    )
+                })
+                .await;
                 let y = fx.p("c-y");
                 fx.seed(&y, json!({"a":"1"}), &fx.open).await;
-                assert_eq!(go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))), ["ok"], "[{n}] setup: 80 committed");
+                assert_eq!(
+                    go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))),
+                    ["ok"],
+                    "[{n}] setup: 80 committed"
+                );
                 let puts = fx.store.blob_puts();
-                let out = go(&fx, &fx.a, "caller", &home, &format!("setbytes text/plain {}\ncall {home}:run {{", fill('a', 15)));
+                let out = go(
+                    &fx,
+                    &fx.a,
+                    "caller",
+                    &home,
+                    &format!("setbytes text/plain {}\ncall {home}:run {{", fill('a', 15)),
+                );
                 assert_eq!(out[0], "ok", "[{n}] {out:?}");
                 assert_eq!(out[1], "ok", "[{n}] the child's 15 over the parent's 15 is admitted: {out:?}");
                 if refused {
@@ -529,13 +748,29 @@ async fn d_a_trapped_frame_over_a_committed_path_releases_its_credit() {
         for (len, refused) in [(41usize, true), (40, false)] {
             for b in capped(100) {
                 let n = format!("{} atomic={atomic} len={len}", b.name);
-                let (fx, home) = compose_fx_hook(&wasm, &b, atomic, "d", |_| format!("setbytes text/plain {};;trap", fill('t', 10))).await;
+                let (fx, home) =
+                    compose_fx_hook(&wasm, &b, atomic, "d", |_| format!("setbytes text/plain {};;trap", fill('t', 10)))
+                        .await;
                 let x = fx.p("d-x");
                 fx.seed(&x, json!({"a":"1"}), &fx.open).await;
-                assert_eq!(go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 50))), ["ok"], "[{n}] setup: 50 committed");
+                assert_eq!(
+                    go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 50))),
+                    ["ok"],
+                    "[{n}] setup: 50 committed"
+                );
                 let puts = fx.store.blob_puts();
-                let out = go(&fx, &fx.a, "caller", &home, &format!("call-catch {home}:run {{\nsetbytesat {x} text/plain {}", fill('q', len)));
-                assert_eq!(code(&out[0]), "probe-trap", "[{n}] the child staged 10 and trapped (without this the case is vacuous): {out:?}");
+                let out = go(
+                    &fx,
+                    &fx.a,
+                    "caller",
+                    &home,
+                    &format!("call-catch {home}:run {{\nsetbytesat {x} text/plain {}", fill('q', len)),
+                );
+                assert_eq!(
+                    code(&out[0]),
+                    "probe-trap",
+                    "[{n}] the child staged 10 and trapped (without this the case is vacuous): {out:?}"
+                );
                 if refused {
                     assert_eq!(code(&out[1]), "quota", "[{n}] 50 held + 10 pinned + 41 > 100: {out:?}");
                     assert_eq!(fx.store.blob_puts() - puts, 1, "[{n}] only the trapped 10 reached put_blob");
@@ -562,7 +797,11 @@ async fn e_a_conditional_commit_over_a_staged_path_ends_that_paths_credit() {
                 fx.seed(p, json!({"a":"1"}), &fx.open).await;
             }
             fx.deploy(&wasm, "callp", "action", &format!("&object=allow&calls={q}:run")).await;
-            assert_eq!(go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))), ["ok"], "[{n}] setup: 80 committed on home");
+            assert_eq!(
+                go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))),
+                ["ok"],
+                "[{n}] setup: 80 committed on home"
+            );
             let puts = fx.store.blob_puts();
             let out = go(
                 &fx,
@@ -571,7 +810,11 @@ async fn e_a_conditional_commit_over_a_staged_path_ends_that_paths_credit() {
                 &home,
                 &format!("setbytes text/plain {}\ncall {q}:run setbytesat {home} text/plain {}\nsetbytesat {x} text/plain {}", fill('a', 10), fill('m', 20), fill('x', len)),
             );
-            assert_eq!(&out[..2], ["ok", "ok"], "[{n}] the parent's 10 and the child's committing 20 are admitted: {out:?}");
+            assert_eq!(
+                &out[..2],
+                ["ok", "ok"],
+                "[{n}] the parent's 10 and the child's committing 20 are admitted: {out:?}"
+            );
             if refused {
                 assert_eq!(code(&out[2]), "quota", "[{n}] held 20 + 10 pinned + 71 > 100: {out:?}");
                 assert_eq!(fx.store.blob_puts() - puts, 2, "[{n}] the refused x never reached put_blob");

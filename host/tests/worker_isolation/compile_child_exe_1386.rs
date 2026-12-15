@@ -96,21 +96,19 @@ fn a_missing_or_relative_unresolvable_path_refuses_boot_naming_it() {
         let out = spawn(pick).wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "[{pick}] refused, exit 1; stderr: {err}");
-        assert!(err.contains("fatal:") && err.contains(named), "[{pick}] one fatal line naming the path; stderr: {err}");
+        assert!(
+            err.contains("fatal:") && err.contains(named),
+            "[{pick}] one fatal line naming the path; stderr: {err}"
+        );
     }
 }
 
 #[test]
 fn compile_child_exe_1386_batch_01() {
-    batch!(
-        a_named_binary_that_never_answers_the_probe_refuses_boot,
-        the_stock_binary_named_as_the_compile_child_boots,
-    );
+    batch!(a_named_binary_that_never_answers_the_probe_refuses_boot, the_stock_binary_named_as_the_compile_child_boots,);
 }
 
 #[test]
 fn compile_child_exe_1386_batch_02() {
-    batch!(
-        a_missing_or_relative_unresolvable_path_refuses_boot_naming_it,
-    );
+    batch!(a_missing_or_relative_unresolvable_path_refuses_boot_naming_it,);
 }

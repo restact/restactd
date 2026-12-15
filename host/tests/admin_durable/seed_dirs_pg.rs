@@ -28,10 +28,14 @@ type Log = Arc<Mutex<Vec<u8>>>;
 fn js_runner() -> Option<PathBuf> {
     let rel = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
     let m = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    [std::env::var("RESTACT_JS_RUNNER_WASM").ok().map(PathBuf::from), Some(m.join("..").join(rel)), Some(m.join("../../../..").join(rel))]
-        .into_iter()
-        .flatten()
-        .find(|p| p.exists())
+    [
+        std::env::var("RESTACT_JS_RUNNER_WASM").ok().map(PathBuf::from),
+        Some(m.join("..").join(rel)),
+        Some(m.join("../../../..").join(rel)),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.exists())
 }
 
 fn database() -> Option<String> {
@@ -80,7 +84,15 @@ impl Node {
 
     fn spawn_with(url: &str, dirs: Option<&str>, env: &[(&str, &str)]) -> Node {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
-        for k in ["RESTACT_ISOLATION", "RESTACT_OBJECT_BINDING", "RESTACT_EXAMPLES", "RESTACT_DATA_DIR", "RESTACT_SEED_DIRS", "RESTACT_DEMO_WASM", "RESTACT_DOCS_DIR"] {
+        for k in [
+            "RESTACT_ISOLATION",
+            "RESTACT_OBJECT_BINDING",
+            "RESTACT_EXAMPLES",
+            "RESTACT_DATA_DIR",
+            "RESTACT_SEED_DIRS",
+            "RESTACT_DEMO_WASM",
+            "RESTACT_DOCS_DIR",
+        ] {
             cmd.env_remove(k);
         }
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
@@ -122,16 +134,33 @@ impl Node {
             }
             if let Some(st) = self.child.try_wait().unwrap() {
                 std::thread::sleep(Duration::from_millis(150));
-                panic!("a node exited ({:?}) instead of booting:\n{}\n{}", st.code(), text(&self.stdout), text(&self.stderr));
+                panic!(
+                    "a node exited ({:?}) instead of booting:\n{}\n{}",
+                    st.code(),
+                    text(&self.stdout),
+                    text(&self.stderr)
+                );
             }
-            assert!(Instant::now() < deadline, "a node neither booted nor exited:\n{}\n{}", text(&self.stdout), text(&self.stderr));
+            assert!(
+                Instant::now() < deadline,
+                "a node neither booted nor exited:\n{}\n{}",
+                text(&self.stdout),
+                text(&self.stderr)
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
     fn req(&self, method: &str, path: &str, token: Option<&str>, ctype: &str, body: &[u8]) -> (u16, String) {
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).build().into();
-        let mut b = ureq::http::Request::builder().method(method).uri(format!("{}{path}", self.base.as_ref().unwrap())).header("Content-Type", ctype);
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(60)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut b = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.base.as_ref().unwrap()))
+            .header("Content-Type", ctype);
         if let Some(t) = token {
             b = b.header("Authorization", format!("Bearer {t}"));
         }
@@ -174,13 +203,18 @@ fn mint(sub: &str) -> String {
 
 fn bundle(entries: Vec<Value>) -> tempfile::TempDir {
     let d = private_tempdir::private_tempdir();
-    std::fs::write(d.path().join("restact-seed.json"), json!({ "restact_seed": 1, "entries": entries }).to_string()).unwrap();
+    std::fs::write(d.path().join("restact-seed.json"), json!({ "restact_seed": 1, "entries": entries }).to_string())
+        .unwrap();
     std::fs::write(d.path().join("seed.js"), SEED_JS).unwrap();
     d
 }
 
 fn suffix() -> String {
-    format!("{}x{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000)
+    format!(
+        "{}x{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000
+    )
 }
 
 fn two_nodes_booting_the_same_bundle_at_once_converge() {
@@ -191,7 +225,8 @@ fn two_nodes_booting_the_same_bundle_at_once_converge() {
     }
     let s = suffix();
     let (verb, obj) = (format!("sdpg{s}:go"), format!("sdpgo{s}/o"));
-    let b = bundle(vec![json!({ "verb": verb, "module": "seed.js" }), json!({ "object": obj, "members": { "k": "v" } })]);
+    let b =
+        bundle(vec![json!({ "verb": verb, "module": "seed.js" }), json!({ "object": obj, "members": { "k": "v" } })]);
     let dirs = b.path().to_str().unwrap().to_string();
     // Warm the runner cache first (a no-op spawn when it is warm), so the two seeded boots below start together.
     drop(Node::spawn(&url, None));
@@ -249,13 +284,20 @@ fn a_seed_racing_a_tenant_deploy_of_the_same_route_ends_with_one_owner() {
     seeded.wait_up();
     assert_eq!(last / 100, 2, "the tenant's last deploy was accepted, got {last}");
     let out = format!("{}\n{}", text(&seeded.stdout), text(&seeded.stderr));
-    assert!(out.lines().any(|l| l.contains("warning") && l.contains(&route)), "the seed's refusal is logged and names the route:\n{out}");
+    assert!(
+        out.lines().any(|l| l.contains("warning") && l.contains(&route)),
+        "the seed's refusal is logged and names the route:\n{out}"
+    );
     assert_eq!(tenant.owner_as(&route, Some(&alice)), "alice", "the tenant owns {route} on its node");
     assert_eq!(seeded.owner_as(&route, Some(&alice)), "alice", "the tenant owns {route} on the seeding node");
     for (i, n) in [&tenant, &seeded].into_iter().enumerate() {
         let (c, o) = n.req("POST", &format!("/v1/{route}"), Some(&alice), "application/json", b"{}");
         assert_eq!(c, 200, "node {} runs {route}: {o}", i + 1);
-        assert!(o.contains("from-the-tenant") && !o.contains("from-the-seed"), "node {} runs the tenant's code: {o}", i + 1);
+        assert!(
+            o.contains("from-the-tenant") && !o.contains("from-the-seed"),
+            "node {} runs the tenant's code: {o}",
+            i + 1
+        );
     }
 }
 
@@ -291,7 +333,10 @@ fn a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply() {
     while Instant::now() < end {
         let c = tenant.req("POST", &q, Some(&alice), "text/javascript", TENANT_JS.as_bytes()).0;
         attempts += 1;
-        assert!(c / 100 == 2 || matches!(c, 403 | 409), "a deploy is accepted or refused as not the owner, never anything else: {c}");
+        assert!(
+            c / 100 == 2 || matches!(c, 403 | 409),
+            "a deploy is accepted or refused as not the owner, never anything else: {c}"
+        );
         accepted |= c / 100 == 2;
         if text(&seeded.stdout).contains("REST:ACT host on") {
             break;
@@ -305,7 +350,12 @@ fn a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply() {
     for (i, n) in [&tenant, &seeded].into_iter().enumerate() {
         // A seed-owned route's history is write-gated, so alice is refused it: read it anonymously then.
         let token = accepted.then_some(alice.as_str());
-        assert_eq!(n.owner_as(&route, token), want, "node {} agrees: the owner is alice iff a tenant deploy was accepted ({attempts} attempts)", i + 1);
+        assert_eq!(
+            n.owner_as(&route, token),
+            want,
+            "node {} agrees: the owner is alice iff a tenant deploy was accepted ({attempts} attempts)",
+            i + 1
+        );
         let (c, o) = n.req("POST", &format!("/v1/{route}"), Some(&alice), "application/json", b"{}");
         assert_eq!(c, 200, "node {} runs {route}: {o}", i + 1);
         let code = if accepted { "from-the-tenant" } else { "from-the-seed" };

@@ -25,7 +25,10 @@ impl http_body::Body for TrackedBody {
     type Data = axum::body::Bytes;
     type Error = axum::Error;
 
-    fn poll_frame(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
         let polled = std::pin::Pin::new(&mut this.inner).poll_frame(cx);
         if matches!(polled, Poll::Ready(None)) {
@@ -51,7 +54,10 @@ impl http_body::Body for TrackedBody {
 pub(crate) async fn layer(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     use http_body::Body as _;
     let (parts, body) = req.into_parts();
-    let http1 = matches!(parts.version, axum::http::Version::HTTP_09 | axum::http::Version::HTTP_10 | axum::http::Version::HTTP_11);
+    let http1 = matches!(
+        parts.version,
+        axum::http::Version::HTTP_09 | axum::http::Version::HTTP_10 | axum::http::Version::HTTP_11
+    );
     if !http1 || body.is_end_stream() {
         return next.run(axum::extract::Request::from_parts(parts, body)).await;
     }

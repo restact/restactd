@@ -22,7 +22,8 @@ pub(crate) const REFUSAL: &str = "outside this request's write scope";
 pub(crate) const CONNECTOR_REFUSAL: &str = "a scoped request calls only a connector its caller owns";
 
 /// The detail of the refusal to enter a frame that would run as another owner; fixed, so it names no stored value.
-pub(crate) const SWITCH_REFUSAL: &str = "a scoped request does not enter a verb that runs with another owner's authority";
+pub(crate) const SWITCH_REFUSAL: &str =
+    "a scoped request does not enter a verb that runs with another owner's authority";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Members {

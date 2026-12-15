@@ -47,9 +47,9 @@ fn blank_source(text: &str, keep_literals: bool) -> String {
     let mut i = 0;
     while i < c.len() {
         let rest_is = |s: &str, at: usize| {
-        let mut iter = c[at..].iter();
-        s.chars().all(|ch| iter.next() == Some(&ch))
-    };
+            let mut iter = c[at..].iter();
+            s.chars().all(|ch| iter.next() == Some(&ch))
+        };
         if rest_is("//", i) {
             while i < c.len() && c[i] != '\n' {
                 out.push(' ');
@@ -154,7 +154,10 @@ fn production_text(text: &str) -> String {
             while j < lines.len() && lines[j].trim_start().starts_with("#[") {
                 j += 1;
             }
-            let decl = lines.get(j).map(|l| l.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub ")).unwrap_or("");
+            let decl = lines
+                .get(j)
+                .map(|l| l.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub "))
+                .unwrap_or("");
             if decl.starts_with("mod ") {
                 let mut depth = 0i32;
                 let mut opened = false;
@@ -245,7 +248,8 @@ fn only_compile_cache_rs_compiles_components() {
         );
     }
     // And the one function really is there: the pin cannot pass by the file not existing.
-    let present = non_test_sources().iter().any(|(rel, t)| rel == "compile_cache.rs" && t.contains("Component::from_binary("));
+    let present =
+        non_test_sources().iter().any(|(rel, t)| rel == "compile_cache.rs" && t.contains("Component::from_binary("));
     assert!(present, "compile_cache.rs exists and holds the single Component::from_binary( call");
 }
 
@@ -256,7 +260,10 @@ fn the_host_crate_never_deserializes_compiled_code_and_has_no_unsafe() {
     for (rel, text) in non_test_sources() {
         for (n, line) in text.lines().enumerate() {
             let l = line.trim_start();
-            let is_unsafe = l.starts_with("unsafe ") || l.contains(" unsafe {") || l.contains(" unsafe fn") || l.contains("(unsafe {");
+            let is_unsafe = l.starts_with("unsafe ")
+                || l.contains(" unsafe {")
+                || l.contains(" unsafe fn")
+                || l.contains("(unsafe {");
             assert!(!is_unsafe, "{rel}:{}: unsafe in the host crate: {line}", n + 1);
         }
     }
@@ -310,7 +317,10 @@ fn after_block() { MARK_AFTER_BLOCK }
 // code sits below an inline `#[cfg(test)]` module.
 fn the_scan_covers_production_code_below_an_inline_test_module_in_the_real_sse_rs() {
     let sse = non_test_sources().into_iter().find(|(rel, _)| rel == "sse.rs").expect("sse.rs is scanned").1;
-    assert!(sse.contains("fn sse_subscribe("), "sse.rs is scanned past its inline #[cfg(test)] mod, through sse_subscribe()");
+    assert!(
+        sse.contains("fn sse_subscribe("),
+        "sse.rs is scanned past its inline #[cfg(test)] mod, through sse_subscribe()"
+    );
 }
 
 // ---- compile-time guarantees behind D1 (re-review R4, restact#323; also #384). The substring
@@ -329,7 +339,8 @@ fn manifest_lines(rel: &str) -> Vec<String> {
 fn wasmtime_is_built_without_its_cache_feature_in_every_manifest() {
     for rel in ["Cargo.toml", "cwasm/Cargo.toml"] {
         let lines = manifest_lines(rel);
-        let dep: Vec<&String> = lines.iter().filter(|l| l.starts_with("wasmtime ") || l.starts_with("wasmtime=")).collect();
+        let dep: Vec<&String> =
+            lines.iter().filter(|l| l.starts_with("wasmtime ") || l.starts_with("wasmtime=")).collect();
         assert!(!dep.is_empty(), "{rel}: found the wasmtime dependency line");
         for l in dep {
             let flat = l.replace(' ', "");
@@ -351,16 +362,23 @@ fn wasmtimes_cache_crate_is_not_in_the_resolved_dependency_graph() {
     // `--target all` so a cache crate pulled in only for another platform is seen too.
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = std::process::Command::new(&cargo)
-        .args(["tree", "--locked", "--target", "all", "-e", "normal,build", "--workspace", "-i", "wasmtime-internal-cache"])
+        .args([
+            "tree",
+            "--locked",
+            "--target",
+            "all",
+            "-e",
+            "normal,build",
+            "--workspace",
+            "-i",
+            "wasmtime-internal-cache",
+        ])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("run cargo tree");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success(),
-        "the workspace still links wasmtime's cache (wasmtime-internal-cache):\n{stdout}"
-    );
+    assert!(!out.status.success(), "the workspace still links wasmtime's cache (wasmtime-internal-cache):\n{stdout}");
     assert!(
         stderr.contains("did not match any packages"),
         "cargo tree failed for another reason, so this proves nothing:\n{stderr}"
@@ -438,7 +456,8 @@ fn every_dev_profile_override_names_a_crate_in_cargo_lock() {
 }
 
 /// Names a runner a host boots from: the env override or the built artifact.
-const RUNNER_NEEDLES: &[&str] = &["RESTACT_JS_RUNNER_WASM", "RESTACT_PY_RUNNER_WASM", "js_runner.wasm", "py_runner.wasm"];
+const RUNNER_NEEDLES: &[&str] =
+    &["RESTACT_JS_RUNNER_WASM", "RESTACT_PY_RUNNER_WASM", "js_runner.wasm", "py_runner.wasm"];
 
 /// A working directory picks the runners too: the checkout default is a path relative to the host's cwd
 /// (`install_layout.rs` `runner_choice`), so a host started with `current_dir(` boots both runners though no
@@ -493,7 +512,11 @@ fn facts(raw: &str) -> Facts {
     let sites = code
         .lines()
         .enumerate()
-        .filter(|(i, l)| (l.contains("CARGO_BIN_EXE_restactd") || l.contains("current_exe()")) && !l.contains("compile_child_exe(") && !opted_out(*i))
+        .filter(|(i, l)| {
+            (l.contains("CARGO_BIN_EXE_restactd") || l.contains("current_exe()"))
+                && !l.contains("compile_child_exe(")
+                && !opted_out(*i)
+        })
         .count();
     Facts { sites, locks: code.matches("first_compile_lock(").count(), warmed: code.matches(".warmed(").count(), code }
 }
@@ -562,7 +585,10 @@ fn satisfied(name: &str, files: &Files, depth: u32) -> bool {
     if files[name].sites > 0 {
         return takes_lock(&files[name]);
     }
-    let spawners: Vec<String> = path_helpers(name, files).into_iter().filter(|h| closure(h, files).iter().any(|c| files[c].sites > 0)).collect();
+    let spawners: Vec<String> = path_helpers(name, files)
+        .into_iter()
+        .filter(|h| closure(h, files).iter().any(|c| files[c].sites > 0))
+        .collect();
     depth < 8 && !spawners.is_empty() && spawners.iter().all(|h| satisfied(h, files, depth + 1))
 }
 
@@ -579,7 +605,8 @@ fn lock_problems(sources: &[(String, String)], exempt: &[Exempt]) -> Vec<String>
         .collect();
     let needs_lock = |name: &str| {
         let all = closure(name, &files);
-        all.iter().any(|c| files[c].sites > 0) && all.iter().any(|c| RUNNER_NEEDLES.iter().chain([&CWD_NEEDLE]).any(|n| files[c].code.contains(n)))
+        all.iter().any(|c| files[c].sites > 0)
+            && all.iter().any(|c| RUNNER_NEEDLES.iter().chain([&CWD_NEEDLE]).any(|n| files[c].code.contains(n)))
     };
     let mut out = Vec::new();
     for name in files.keys() {
@@ -593,10 +620,16 @@ fn lock_problems(sources: &[(String, String)], exempt: &[Exempt]) -> Vec<String>
             None => out.push(format!("{}: exemption names a file that does not exist", e.file)),
             Some(f) => {
                 if !f.code.contains(e.proof) {
-                    out.push(format!("{}: stale exemption, the file no longer contains {:?} ({})", e.file, e.proof, e.reason));
+                    out.push(format!(
+                        "{}: stale exemption, the file no longer contains {:?} ({})",
+                        e.file, e.proof, e.reason
+                    ));
                 }
                 if !needs_lock(e.file) || satisfied(e.file, &files, 0) {
-                    out.push(format!("{}: stale exemption, the file no longer needs one (it takes the lock or boots no runner host)", e.file));
+                    out.push(format!(
+                        "{}: stale exemption, the file no longer needs one (it takes the lock or boots no runner host)",
+                        e.file
+                    ));
                 }
             }
         }
@@ -611,19 +644,26 @@ fn host_test_sources() -> Vec<(String, String)> {
     paths.sort();
     paths
         .into_iter()
-        .map(|p| (p.strip_prefix(&tests).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(&p).unwrap()))
+        .map(|p| {
+            (p.strip_prefix(&tests).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(&p).unwrap())
+        })
         .collect()
 }
 
 fn runner_booting_suites_serialize_their_first_compile() {
     let sources = host_test_sources();
-    let helper = &sources.iter().find(|(n, _)| n == "common/shared_compile_cache.rs").expect("common/shared_compile_cache.rs, the lock helper").1;
+    let helper = &sources
+        .iter()
+        .find(|(n, _)| n == "common/shared_compile_cache.rs")
+        .expect("common/shared_compile_cache.rs, the lock helper")
+        .1;
     assert!(helper.contains("pub fn first_compile_lock("), "the helper must expose `first_compile_lock`");
     let problems = lock_problems(&sources, LOCK_EXEMPT);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-const SPAWN_NO_LOCK: &str = "fn s() { Command::new(env!(\"CARGO_BIN_EXE_restactd\")).env(\"RESTACT_JS_RUNNER_WASM\", r); }";
+const SPAWN_NO_LOCK: &str =
+    "fn s() { Command::new(env!(\"CARGO_BIN_EXE_restactd\")).env(\"RESTACT_JS_RUNNER_WASM\", r); }";
 const SPAWN_LOCKED: &str = "#[path = \"common/shared_compile_cache.rs\"]\nmod shared_compile_cache;\n\
     fn s() { let w = shared_compile_cache::first_compile_lock(&cmd, &r); Command::new(env!(\"CARGO_BIN_EXE_restactd\")).env(\"RESTACT_JS_RUNNER_WASM\", r); w.warmed(&out); }";
 
@@ -663,7 +703,8 @@ fn lock_rule_accepts_an_exempt_suite_and_rejects_a_stale_exemption() {
     let p = lock_problems(&src(&[("a.rs", SPAWN_NO_LOCK)]), &ex);
     assert!(p.iter().any(|m| m.contains("stale exemption")), "{p:?}");
     // The file now takes the lock, so the exemption is dead weight.
-    let locked = format!("{SPAWN_LOCKED}// RESTACT_COMPILE_CACHE_DIR\nfn t() {{ let _ = \"RESTACT_COMPILE_CACHE_DIR\"; }}");
+    let locked =
+        format!("{SPAWN_LOCKED}// RESTACT_COMPILE_CACHE_DIR\nfn t() {{ let _ = \"RESTACT_COMPILE_CACHE_DIR\"; }}");
     let p = lock_problems(&src(&[("a.rs", &locked)]), &ex);
     assert!(p.iter().any(|m| m.contains("no longer needs")), "{p:?}");
     // The file is gone.
@@ -692,7 +733,8 @@ fn lock_rule_wants_a_lock_at_every_spawn_line_of_a_file() {
         fn b() { Command::new(env!(\"CARGO_BIN_EXE_restactd\")); }";
     let p = lock_problems(&src(&[("a.rs", two)]), &[]);
     assert_eq!(p.len(), 1, "two spawn lines and one lock: {p:?}");
-    let both = two.replace("fn b() { Command", "fn b() { let _w = shared_compile_cache::first_compile_lock(&c, &r); Command");
+    let both =
+        two.replace("fn b() { Command", "fn b() { let _w = shared_compile_cache::first_compile_lock(&c, &r); Command");
     assert!(lock_problems(&src(&[("a.rs", &both)]), &[]).is_empty());
 }
 
@@ -715,7 +757,10 @@ fn lock_rule_skips_an_opted_out_spawn_line_and_a_compile_child_naming() {
         fn run() { // no-first-compile-lock: an offline command\n Command::new(env!(\"CARGO_BIN_EXE_restactd\")); }\n\
         fn b() { let w = shared_compile_cache::first_compile_lock(&c, &r); Command::new(env!(\"CARGO_BIN_EXE_restactd\")).env(\"RESTACT_JS_RUNNER_WASM\", r); w.warmed(&o); }";
     assert!(lock_problems(&src(&[("a.rs", offline)]), &[]).is_empty());
-    let above = offline.replace("fn run() { // no-first-compile-lock: an offline command\n", "fn run() {\n// no-first-compile-lock: an offline command\n");
+    let above = offline.replace(
+        "fn run() { // no-first-compile-lock: an offline command\n",
+        "fn run() {\n// no-first-compile-lock: an offline command\n",
+    );
     assert!(lock_problems(&src(&[("a.rs", &above)]), &[]).is_empty());
     let unmarked = offline.replace("// no-first-compile-lock: an offline command", "");
     assert_eq!(lock_problems(&src(&[("a.rs", &unmarked)]), &[]).len(), 1);

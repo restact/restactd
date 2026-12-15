@@ -116,9 +116,7 @@ fn hex_mac(h: &str) -> Option<Vec<u8>> {
         b'a'..=b'f' => Some(c - b'a' + 10),
         _ => None,
     };
-    b.chunks(2)
-        .map(|p| Some(nib(p[0])? << 4 | nib(p[1])?))
-        .collect()
+    b.chunks(2).map(|p| Some(nib(p[0])? << 4 | nib(p[1])?)).collect()
 }
 
 /// Draft step 4: presence, then form, then the +-300 s window against `now_secs`.
@@ -216,9 +214,7 @@ pub fn decode_key(scheme: Scheme, stored: &[u8]) -> Result<Zeroizing<Vec<u8>>, R
         Scheme::StandardWebhooks => {
             let b64 = stored.strip_prefix(b"whsec_").unwrap_or(stored);
             let mut out = Zeroizing::new(Vec::with_capacity(b64.len() / 4 * 3 + 3));
-            base64::engine::general_purpose::STANDARD
-                .decode_vec(b64, &mut out)
-                .map_err(|_| Reason::KeyTooShort)?;
+            base64::engine::general_purpose::STANDARD.decode_vec(b64, &mut out).map_err(|_| Reason::KeyTooShort)?;
             out
         }
         _ => Zeroizing::new(stored.to_vec()),

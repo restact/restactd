@@ -92,9 +92,7 @@ fn session(handshake: Vec<Value>, requests: Vec<Value>) -> Vec<Value> {
     };
     let recv = |id: u64| -> Value {
         loop {
-            let v = rx
-                .recv_timeout(Duration::from_secs(30))
-                .unwrap_or_else(|_| panic!("no response for id {id}"));
+            let v = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("no response for id {id}"));
             if v.get("id").and_then(Value::as_u64) == Some(id) {
                 return v;
             }
@@ -131,16 +129,12 @@ fn req_2026(id: u64, method: &str, mut params: Value) -> Value {
 }
 
 fn assert_cache_fields(method: &str, resp: &Value) {
-    let result = resp
-        .get("result")
-        .unwrap_or_else(|| panic!("{method}: no result in {resp}"));
-    assert!(
-        result["ttlMs"].is_u64(),
-        "{method}: ttlMs must be a number, got {:?}", result.get("ttlMs")
-    );
+    let result = resp.get("result").unwrap_or_else(|| panic!("{method}: no result in {resp}"));
+    assert!(result["ttlMs"].is_u64(), "{method}: ttlMs must be a number, got {:?}", result.get("ttlMs"));
     assert!(
         matches!(result["cacheScope"].as_str(), Some("public" | "private")),
-        "{method}: cacheScope must be public|private, got {:?}", result.get("cacheScope")
+        "{method}: cacheScope must be public|private, got {:?}",
+        result.get("cacheScope")
     );
 }
 
@@ -152,21 +146,11 @@ fn a_2026_07_28_peer_gets_ttl_and_scope_on_every_list_and_read() {
             req_2026(1, "tools/list", json!({})),
             req_2026(2, "resources/list", json!({})),
             req_2026(3, "resources/templates/list", json!({})),
-            req_2026(
-                4,
-                "resources/read",
-                json!({"uri": "restact-mcp:guide/authoring"}),
-            ),
+            req_2026(4, "resources/read", json!({"uri": "restact-mcp:guide/authoring"})),
         ],
     );
-    for (method, resp) in [
-        "tools/list",
-        "resources/list",
-        "resources/templates/list",
-        "resources/read",
-    ]
-    .iter()
-    .zip(&out)
+    for (method, resp) in
+        ["tools/list", "resources/list", "resources/templates/list", "resources/read"].iter().zip(&out)
     {
         assert_cache_fields(method, resp);
     }

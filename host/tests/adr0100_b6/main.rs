@@ -14,7 +14,6 @@ pub(crate) mod shared_compile_cache;
 #[path = "../common/site_pin.rs"]
 pub(crate) mod site_pin;
 
-
 mod adr0100_b6_c1_registrations_events;
 mod adr0100_b6_c2_store_pg;
 mod adr0100_b6_c34_mgmt_invoke_egress_llm;

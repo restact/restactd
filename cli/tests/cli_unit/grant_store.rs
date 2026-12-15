@@ -3,9 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::grant_support::*;
-use restact::grant::{
-    s256_challenge, FileStore, GrantRecord, Pkce, Secret, SecretStore, StoreKind, GRANT_FORMAT,
-};
+use restact::grant::{s256_challenge, FileStore, GrantRecord, Pkce, Secret, SecretStore, StoreKind, GRANT_FORMAT};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::time::Duration;
 
@@ -27,8 +25,14 @@ fn record(secret: &str) -> GrantRecord {
 
 #[test]
 fn pkce_rfc_vector_and_fresh_generation() {
-    assert_eq!(s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
-    assert_eq!(Pkce::from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    assert_eq!(
+        s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    );
+    assert_eq!(
+        Pkce::from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").challenge,
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    );
 
     let (a, b) = (Pkce::generate().unwrap(), Pkce::generate().unwrap());
     let v = a.verifier.expose();
@@ -48,7 +52,11 @@ fn grant_file_paths_dot_names_escapes_and_id_validation() {
 
     for name in [".", "..", "...", ".hidden"] {
         let p = s.path(name).unwrap();
-        assert_eq!((p.parent().unwrap(), p.file_name().unwrap().to_str().unwrap()), (d.grants().as_path(), format!("{name}.toml").as_str()), "{name}");
+        assert_eq!(
+            (p.parent().unwrap(), p.file_name().unwrap().to_str().unwrap()),
+            (d.grants().as_path(), format!("{name}.toml").as_str()),
+            "{name}"
+        );
         assert_eq!(s.lock_path(name).unwrap().parent().unwrap(), d.grants().as_path(), "{name}");
     }
     for bad in ["", "a/b", "../x", "a\\b", "a\0b", &"x".repeat(65)] {
@@ -70,7 +78,8 @@ fn grant_file_save_atomic_replace_delete_and_record_toml() {
 
     // Atomic replace leaves no temp file.
     s.save("agent", &record("two-secret")).unwrap();
-    let files: Vec<_> = std::fs::read_dir(d.grants()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let files: Vec<_> =
+        std::fs::read_dir(d.grants()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(files, vec!["agent.toml".to_string()]);
     let txt = std::fs::read_to_string(d.grant_file("agent")).unwrap();
     assert!(txt.contains("two-secret") && !txt.contains(SECRET0));
@@ -82,13 +91,66 @@ fn grant_file_save_atomic_replace_delete_and_record_toml() {
 
     // Record TOML round-trip & ended flag.
     let text = r.to_toml();
-    for key in ["format = 1", "url =", "grant_id =", "actor =", "subject =", "read_only =", "expires_at =", "label =", "store = \"file\"", "secret ="] {
+    for key in [
+        "format = 1",
+        "url =",
+        "grant_id =",
+        "actor =",
+        "subject =",
+        "read_only =",
+        "expires_at =",
+        "label =",
+        "store = \"file\"",
+        "secret =",
+    ] {
         assert!(text.contains(key), "missing {key}");
     }
     assert!(!text.contains("ended") && GrantRecord::parse(&text).unwrap() == r);
     let mut ended = r;
     ended.ended = true;
     assert!(ended.to_toml().contains("ended = true"));
+}
+
+#[test]
+fn a_visible_save_is_read_before_its_sync_and_a_late_or_missing_sync_keeps_the_newest_record() {
+    let d = Dir::new("visible");
+    let s = FileStore::new(&d.config());
+    let secret = |st: &FileStore| st.load("agent").unwrap().unwrap().secret.unwrap().expose().to_string();
+    s.save("agent", &record("s0")).unwrap();
+
+    // A refresh renames s1 into place and releases the lock. The next command takes the lock and
+    // reads s1 before the first one syncs, then rotates to s2; the first one's late sync keeps s2.
+    let first = s.save_visible("agent", &record("s1")).unwrap();
+    let next = FileStore::new(&d.config());
+    let held = next.lock("agent", Duration::ZERO).unwrap();
+    assert_eq!(secret(&next), "s1", "the next command reads the secret the first one saved");
+    let second = next.save_visible("agent", &record("s2")).unwrap();
+    drop(held);
+    second.finish().unwrap();
+    first.finish().unwrap();
+    assert_eq!(secret(&s), "s2", "a late sync never brings back an older secret");
+
+    // A process that dies between the release and its sync leaves the record it renamed: every
+    // later reader sees s3, mode 0600, and no temporary file is left in the directory.
+    let dead = s.save_visible("agent", &record("s3")).unwrap();
+    drop(dead);
+    assert_eq!(secret(&FileStore::new(&d.config())), "s3");
+    let mode = std::fs::metadata(d.grant_file("agent")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let mut names: Vec<String> =
+        std::fs::read_dir(d.grants()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["agent.lock", "agent.toml"]);
+
+    // A rename that fails leaves the old record and no temporary file.
+    std::fs::create_dir_all(d.grants().join("busy.toml").join("x")).unwrap();
+    assert!(s.save_visible("busy", &record("s4")).is_err());
+    let left: Vec<String> = std::fs::read_dir(d.grants())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]
@@ -124,7 +186,12 @@ fn grant_locks_debug_redaction_and_config_compat() {
     let t0 = std::time::Instant::now();
     let e = s.lock("agent", Duration::from_millis(400)).err().expect("second lock fails");
     assert!(t0.elapsed() >= Duration::from_millis(350));
-    assert!(e.exit_code() == 2 && e.to_string().contains("agent") && e.to_string().contains(&d.grants().join("agent.lock").display().to_string()), "{e}");
+    assert!(
+        e.exit_code() == 2
+            && e.to_string().contains("agent")
+            && e.to_string().contains(&d.grants().join("agent.lock").display().to_string()),
+        "{e}"
+    );
 
     let s2 = s.clone();
     let th = std::thread::spawn(move || s2.delete("agent"));
@@ -148,5 +215,7 @@ fn grant_locks_debug_redaction_and_config_compat() {
     write_grant_context(&dc, "agent", "http://127.0.0.1:9", SECRET0);
     let text = std::fs::read_to_string(dc.config()).unwrap();
     assert_eq!(restact::config::ConfigFile::parse(&text).unwrap().contexts["agent"].url, "http://127.0.0.1:9");
-    assert!(!text.to_lowercase().contains("grant") && !text.contains(SECRET0) && !dc.0.join("credentials.toml").exists());
+    assert!(
+        !text.to_lowercase().contains("grant") && !text.contains(SECRET0) && !dc.0.join("credentials.toml").exists()
+    );
 }

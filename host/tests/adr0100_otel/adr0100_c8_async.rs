@@ -38,8 +38,7 @@ use c8_support::{
 };
 use otlp_stub::{span_name, spans, trace_id, OtlpStub, Recorded};
 
-const SPIN_JS: &str =
-    r#"function invoke(i){ var e = Date.now() + 1500; var n = 0; while (Date.now() < e) { n++; } return "spun:" + n; }"#;
+const SPIN_JS: &str = r#"function invoke(i){ var e = Date.now() + 1500; var n = 0; while (Date.now() < e) { n++; } return "spun:" + n; }"#;
 /// Fuel for `SPIN_JS`: the loop's own `Date.now()+1500` deadline, not the default 200 M fuel, must end it (the
 /// server ceiling is 100 G).
 const SPIN_FUEL: u64 = 100_000_000_000;
@@ -230,7 +229,11 @@ fn c8_pin10b_grafted_kickoff_continuation_links_to_the_grafted_trace() {
         ));
     } else {
         if parent_span_id(&grafted[0]) != tp.span {
-            failures.push(format!("[10b] the grafted kickoff's parent must be {}; got {:?}", tp.span, parent_span_id(&grafted[0])));
+            failures.push(format!(
+                "[10b] the grafted kickoff's parent must be {}; got {:?}",
+                tp.span,
+                parent_span_id(&grafted[0])
+            ));
         }
         // The continuation's link names the GRAFTED trace (tombstone rewrite),
         // never the kickoff's pre-graft local id.
@@ -264,9 +267,9 @@ fn c8_pin10c_a_recorded_kickoff_always_has_a_recorded_continuation_below_ratio_o
     let mut failures = Vec::new();
     for k in &ks {
         let kt = trace_id(k);
-        let continued = spans(&reqs).into_iter().any(|s| {
-            trace_id(&s) != kt && parent_span_id(&s).is_empty() && links(&s).iter().any(|l| l.trace == kt)
-        });
+        let continued = spans(&reqs)
+            .into_iter()
+            .any(|s| trace_id(&s) != kt && parent_span_id(&s).is_empty() && links(&s).iter().any(|l| l.trace == kt));
         if !continued {
             failures.push(format!("recorded kickoff trace {kt} has no recorded continuation root linking to it"));
         }

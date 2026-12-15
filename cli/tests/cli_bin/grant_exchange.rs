@@ -4,16 +4,18 @@
 
 use crate::grant_support::*;
 use restact::grant::{
-    create_and_redeem, refuse_env_token, remove, revoke, CreateOpts, FileStore, GrantError,
-    GrantRecord, GrantSession, Lock, Revoked, Secret, SecretStore, StoreKind, TOKEN_CAP_SECS,
+    create_and_redeem, refuse_env_token, remove, revoke, CreateOpts, FileStore, GrantError, GrantRecord, GrantSession,
+    Lock, Pending, Revoked, Secret, SecretStore, StoreKind, TOKEN_CAP_SECS,
 };
 use restact::testing::bounded;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn rec(url: &str) -> GrantRecord { GrantRecord::parse(&record_toml(url, SECRET0)).unwrap() }
+fn rec(url: &str) -> GrantRecord {
+    GrantRecord::parse(&record_toml(url, SECRET0)).unwrap()
+}
 
 fn session(d: &Dir, url: &str) -> GrantSession<FileStore> {
     let s = FileStore::new(&d.config());
@@ -21,28 +23,114 @@ fn session(d: &Dir, url: &str) -> GrantSession<FileStore> {
     GrantSession::new(s, "agent", url, false)
 }
 
-fn on_disk(d: &Dir) -> GrantRecord { FileStore::new(&d.config()).load("agent").unwrap().unwrap() }
-
-struct FailingSave { inner: FileStore, armed: Arc<AtomicBool> }
-impl SecretStore for FailingSave {
-    fn load(&self, c: &str) -> Result<Option<GrantRecord>, GrantError> { self.inner.load(c) }
-    fn save(&self, c: &str, r: &GrantRecord) -> Result<(), GrantError> {
-        if self.armed.load(Ordering::SeqCst) { return Err(GrantError::Store("disk full".into())); }
-        self.inner.save(c, r)
-    }
-    fn delete(&self, c: &str) -> Result<(), GrantError> { self.inner.delete(c) }
-    fn lock(&self, c: &str, w: Duration) -> Result<Lock, GrantError> { self.inner.lock(c, w) }
+fn on_disk(d: &Dir) -> GrantRecord {
+    FileStore::new(&d.config()).load("agent").unwrap().unwrap()
 }
 
-struct SlowSave { inner: FileStore }
+struct FailingSave {
+    inner: FileStore,
+    armed: Arc<AtomicBool>,
+}
+impl SecretStore for FailingSave {
+    fn load(&self, c: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.inner.load(c)
+    }
+    fn save(&self, c: &str, r: &GrantRecord) -> Result<(), GrantError> {
+        if self.armed.load(Ordering::SeqCst) {
+            return Err(GrantError::Store("disk full".into()));
+        }
+        self.inner.save(c, r)
+    }
+    fn delete(&self, c: &str) -> Result<(), GrantError> {
+        self.inner.delete(c)
+    }
+    fn lock(&self, c: &str, w: Duration) -> Result<Lock, GrantError> {
+        self.inner.lock(c, w)
+    }
+}
+
+/// Records whether the context's lock is free while a save's syncs run, and can fail them.
+struct ProbeSync {
+    inner: FileStore,
+    lock_free: Arc<Mutex<Option<bool>>>,
+    fail: bool,
+}
+impl SecretStore for ProbeSync {
+    fn load(&self, c: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.inner.load(c)
+    }
+    fn save(&self, c: &str, r: &GrantRecord) -> Result<(), GrantError> {
+        self.inner.save(c, r)
+    }
+    fn save_visible(&self, c: &str, r: &GrantRecord) -> Result<Pending, GrantError> {
+        let pending = self.inner.save_visible(c, r)?;
+        let (probe, ctx, lock_free, fail) = (self.inner.clone(), c.to_string(), self.lock_free.clone(), self.fail);
+        Ok(Pending::new(move || {
+            *lock_free.lock().unwrap() = Some(probe.lock(&ctx, Duration::ZERO).is_ok());
+            if fail {
+                return Err(GrantError::Store("fsync: input/output error".into()));
+            }
+            pending.finish()
+        }))
+    }
+    fn delete(&self, c: &str) -> Result<(), GrantError> {
+        self.inner.delete(c)
+    }
+    fn lock(&self, c: &str, w: Duration) -> Result<Lock, GrantError> {
+        self.inner.lock(c, w)
+    }
+}
+
+fn probe_session(d: &Dir, url: &str, fail: bool) -> (GrantSession<ProbeSync>, Arc<Mutex<Option<bool>>>) {
+    let inner = FileStore::new(&d.config());
+    inner.save("agent", &rec(url)).unwrap();
+    let lock_free = Arc::new(Mutex::new(None));
+    (GrantSession::new(ProbeSync { inner, lock_free: lock_free.clone(), fail }, "agent", url, false), lock_free)
+}
+
+struct SlowSave {
+    inner: FileStore,
+}
 impl SecretStore for SlowSave {
-    fn load(&self, c: &str) -> Result<Option<GrantRecord>, GrantError> { self.inner.load(c) }
+    fn load(&self, c: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.inner.load(c)
+    }
     fn save(&self, c: &str, r: &GrantRecord) -> Result<(), GrantError> {
         std::thread::sleep(Duration::from_millis(300));
         self.inner.save(c, r)
     }
-    fn delete(&self, c: &str) -> Result<(), GrantError> { self.inner.delete(c) }
-    fn lock(&self, c: &str, w: Duration) -> Result<Lock, GrantError> { self.inner.lock(c, w) }
+    fn delete(&self, c: &str) -> Result<(), GrantError> {
+        self.inner.delete(c)
+    }
+    fn lock(&self, c: &str, w: Duration) -> Result<Lock, GrantError> {
+        self.inner.lock(c, w)
+    }
+}
+
+#[tokio::test]
+async fn the_syncs_of_a_rotated_secret_run_after_the_lock_is_released() {
+    // A sync can take seconds on a busy disk; under the lock it would queue every parallel command behind it.
+    let h = grant_host(900).await;
+    let d = Dir::new("syncfree");
+    let (s, lock_free) = probe_session(&d, &h.url(), false);
+    let t = bounded(s.token()).await.unwrap();
+    assert_eq!(t.value.expose(), "access-token-1-do-not-leak");
+    assert_eq!(*lock_free.lock().unwrap(), Some(true), "the syncs ran while the lock was held");
+    assert_eq!(on_disk(&d).secret.unwrap().expose(), "grant-secret-1-do-not-leak");
+}
+
+#[tokio::test]
+async fn a_failed_sync_drops_the_token_and_keeps_the_saved_secret() {
+    let h = grant_host(900).await;
+    let d = Dir::new("syncfail");
+    let (s, _) = probe_session(&d, &h.url(), true);
+    let e = bounded(s.token()).await.unwrap_err();
+    let m = e.to_string();
+    assert!(m.contains("input/output error") && m.contains("saved but not synced"), "{m}");
+    assert!(!m.contains("do-not-leak"), "{m}");
+    // The rotated secret is the one on disk, so the next command uses it rather than the retired one.
+    assert_eq!(on_disk(&d).secret.unwrap().expose(), "grant-secret-1-do-not-leak");
+    assert_eq!(h.exchange_requests().len(), 1);
 }
 
 #[tokio::test]
@@ -98,7 +186,9 @@ async fn exchange_form_encoding_rotation_reuse_refresh_and_cap() {
         tasks.push(tokio::spawn(async move { sc.refresh_after(&failed).await.unwrap().value.expose().to_string() }));
     }
     let mut got = Vec::new();
-    for t in tasks { got.push(bounded(t).await.unwrap()); }
+    for t in tasks {
+        got.push(bounded(t).await.unwrap());
+    }
     assert!(got.iter().all(|t| *t != failed && *t == got[0]) && h_conc.exchange_requests().len() == 2);
 }
 
@@ -112,7 +202,10 @@ async fn exchange_replies_ended_errors_subject_mismatch_and_save_before_check() 
     let e = bounded(s.token()).await.unwrap_err();
     assert!(matches!(e, GrantError::Ended { .. }) && e.exit_code() == 4 && on_disk(&d).ended);
     let before = h.requests().len();
-    assert_eq!(bounded(s.token()).await.unwrap_err().to_string(), "the grant for context agent has ended; run `restact grant create agent` again");
+    assert_eq!(
+        bounded(s.token()).await.unwrap_err().to_string(),
+        "the grant for context agent has ended; run `restact grant create agent` again"
+    );
     let s2 = GrantSession::new(FileStore::new(&d.config()), "agent", &h.url(), false);
     assert!(bounded(s2.token()).await.unwrap_err().to_string().contains("has ended"));
     assert_eq!(h.requests().len(), before);
@@ -124,7 +217,14 @@ async fn exchange_replies_ended_errors_subject_mismatch_and_save_before_check() 
         let d = Dir::new(&format!("status-{code}"));
         let e = bounded(session(&d, &h.url()).token()).await.unwrap_err();
         let r = on_disk(&d);
-        assert!(e.exit_code() == 1 && !matches!(e, GrantError::Ended { .. }) && h.exchange_requests().len() == 1 && !r.ended && r.secret.unwrap().expose() == SECRET0, "{code}");
+        assert!(
+            e.exit_code() == 1
+                && !matches!(e, GrantError::Ended { .. })
+                && h.exchange_requests().len() == 1
+                && !r.ended
+                && r.secret.unwrap().expose() == SECRET0,
+            "{code}"
+        );
     }
 
     // Subject mismatch ends grant, drops secret, never leaks access token, blocks further requests.
@@ -134,19 +234,31 @@ async fn exchange_replies_ended_errors_subject_mismatch_and_save_before_check() 
     let s = session(&d, &h.url());
     let e = bounded(s.token()).await.unwrap_err();
     let r = on_disk(&d);
-    assert!(matches!(e, GrantError::SubjectMismatch) && !e.to_string().contains("access-token") && r.ended && r.secret.is_none());
+    assert!(
+        matches!(e, GrantError::SubjectMismatch)
+            && !e.to_string().contains("access-token")
+            && r.ended
+            && r.secret.is_none()
+    );
     let before = h.requests().len();
     assert_eq!((bounded(s.token()).await.unwrap_err().exit_code(), h.requests().len()), (4, before));
 
     // Rotated secret saved even if access_token missing; wrong subject still ends & clears secret.
     let h1 = grant_host(900).await;
-    h1.with(|s| s.script.push_back(Script::Reply(200, json!({"subject": SUBJECT, "grant_secret": "rotated-secret-xyz"}))));
+    h1.with(|s| {
+        s.script.push_back(Script::Reply(200, json!({"subject": SUBJECT, "grant_secret": "rotated-secret-xyz"})))
+    });
     let d1 = Dir::new("rotated-no-token");
     assert!(!matches!(bounded(session(&d1, &h1.url()).token()).await.unwrap_err(), GrantError::SubjectMismatch));
     assert_eq!(on_disk(&d1).secret.unwrap().expose(), "rotated-secret-xyz");
 
     let h2 = grant_host(900).await;
-    h2.with(|s| s.script.push_back(Script::Reply(200, json!({"subject": "mallory", "access_token": "t", "grant_secret": "rotated-secret-abc"}))));
+    h2.with(|s| {
+        s.script.push_back(Script::Reply(
+            200,
+            json!({"subject": "mallory", "access_token": "t", "grant_secret": "rotated-secret-abc"}),
+        ))
+    });
     let d2 = Dir::new("rotated-mismatch");
     assert!(matches!(bounded(session(&d2, &h2.url()).token()).await.unwrap_err(), GrantError::SubjectMismatch));
     let r2 = on_disk(&d2);
@@ -162,7 +274,12 @@ async fn exchange_save_failure_and_delete_during_refresh_race() {
     inner.save("agent", &rec(&h.url())).unwrap();
     let s = GrantSession::new(FailingSave { inner, armed: Arc::new(AtomicBool::new(true)) }, "agent", &h.url(), false);
     let e = bounded(s.token()).await.unwrap_err();
-    assert!(matches!(e, GrantError::Store(_)) && e.exit_code() == 2 && !e.to_string().contains("access-token") && !e.to_string().contains("grant-secret-1"));
+    assert!(
+        matches!(e, GrantError::Store(_))
+            && e.exit_code() == 2
+            && !e.to_string().contains("access-token")
+            && !e.to_string().contains("grant-secret-1")
+    );
     assert_eq!(on_disk(&d).secret.unwrap().expose(), SECRET0);
 
     // Delete during slow refresh leaves no record behind.
@@ -189,14 +306,23 @@ async fn exchange_transport_retry_once_and_final_failure() {
     let t = bounded(session(&d1, &h1.url()).token()).await.unwrap();
     assert_eq!(t.value.expose(), "access-token-1-do-not-leak");
     let ex = h1.exchange_requests();
-    let secret = |r: &restact::testing::CapturedRequest| form(&r.body).into_iter().find(|(k, _)| k == "actor_token").unwrap().1;
+    let secret =
+        |r: &restact::testing::CapturedRequest| form(&r.body).into_iter().find(|(k, _)| k == "actor_token").unwrap().1;
     assert_eq!((ex.len(), secret(&ex[0])), (2, secret(&ex[1])));
 
     let h2 = grant_host(900).await;
-    h2.with(|s| { s.script.push_back(Script::Drop); s.script.push_back(Script::Drop); });
+    h2.with(|s| {
+        s.script.push_back(Script::Drop);
+        s.script.push_back(Script::Drop);
+    });
     let d2 = Dir::new("retry2");
     let e = bounded(session(&d2, &h2.url()).token()).await.unwrap_err();
-    assert!(matches!(e, GrantError::Transport(_)) && e.exit_code() == 5 && h2.exchange_requests().len() == 2 && !on_disk(&d2).ended);
+    assert!(
+        matches!(e, GrantError::Transport(_))
+            && e.exit_code() == 5
+            && h2.exchange_requests().len() == 2
+            && !on_disk(&d2).ended
+    );
 }
 
 #[test]
@@ -208,19 +334,23 @@ fn two_refreshers_on_one_file_never_present_a_retired_secret() {
     FileStore::new(&d.config()).save("agent", &rec(&url)).unwrap();
     let config = d.config();
     let barrier = Arc::new(std::sync::Barrier::new(2));
-    let threads: Vec<_> = (0..2).map(|_| {
-        let (config, url, barrier) = (config.clone(), url.clone(), barrier.clone());
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            let s = GrantSession::new(FileStore::new(&config), "agent", &url, false);
-            barrier.wait();
-            for i in 0..6 {
-                let t = rt.block_on(bounded(s.token()));
-                assert!(t.is_ok(), "iteration {i}: {:?}", t.err());
-            }
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let (config, url, barrier) = (config.clone(), url.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let s = GrantSession::new(FileStore::new(&config), "agent", &url, false);
+                barrier.wait();
+                for i in 0..6 {
+                    let t = rt.block_on(bounded(s.token()));
+                    assert!(t.is_ok(), "iteration {i}: {:?}", t.err());
+                }
+            })
         })
-    }).collect();
-    for t in threads { t.join().unwrap(); }
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
     assert!(!h.with(|s| s.revoked) && h.errors().is_empty() && h.exchange_requests().len() == 12);
     assert_eq!(on_disk(&d).secret.unwrap().expose(), h.with(|s| s.secret.clone()));
 }
@@ -232,8 +362,16 @@ async fn exchange_plaintext_redaction_and_env_token_refusal() {
     let url = "http://grant-test.invalid:9";
     FileStore::new(&d.config()).save("agent", &rec(url)).unwrap();
     let e = bounded(GrantSession::new(FileStore::new(&d.config()), "agent", url, false).token()).await.unwrap_err();
-    assert!(matches!(e, GrantError::Plaintext(_)) && e.exit_code() == 2 && e.to_string().contains("plain http") && !e.to_string().contains(SECRET0));
-    assert!(matches!(bounded(GrantSession::new(FileStore::new(&d.config()), "agent", url, true).token()).await.unwrap_err(), GrantError::Transport(_)));
+    assert!(
+        matches!(e, GrantError::Plaintext(_))
+            && e.exit_code() == 2
+            && e.to_string().contains("plain http")
+            && !e.to_string().contains(SECRET0)
+    );
+    assert!(matches!(
+        bounded(GrantSession::new(FileStore::new(&d.config()), "agent", url, true).token()).await.unwrap_err(),
+        GrantError::Transport(_)
+    ));
 
     // Debug & error redaction.
     let h = grant_host(900).await;
@@ -241,7 +379,9 @@ async fn exchange_plaintext_redaction_and_env_token_refusal() {
     let s = session(&d2, &h.url());
     let t = bounded(s.token()).await.unwrap();
     let shown = format!("{s:?} {t:?}");
-    for leak in ["access-token-1", SECRET0, "grant-secret-1"] { assert!(!shown.contains(leak), "{leak}: {shown}"); }
+    for leak in ["access-token-1", SECRET0, "grant-secret-1"] {
+        assert!(!shown.contains(leak), "{leak}: {shown}");
+    }
     for script in [Script::Reply(400, json!({"detail": SECRET0})), Script::Reply(500, json!({}))] {
         h.with(|st| st.script.push_back(script));
         let e = bounded(s.refresh()).await.unwrap_err().to_string();
@@ -251,7 +391,13 @@ async fn exchange_plaintext_redaction_and_env_token_refusal() {
     // RESTACT_TOKEN refused on grant context.
     let e = refuse_env_token("agent", Some("full-authority-token")).unwrap_err();
     let m = e.to_string();
-    assert!(e.exit_code() == 2 && m.contains("RESTACT_TOKEN") && m.contains("grant context") && m.contains("agent") && !m.contains("full-authority-token"));
+    assert!(
+        e.exit_code() == 2
+            && m.contains("RESTACT_TOKEN")
+            && m.contains("grant context")
+            && m.contains("agent")
+            && !m.contains("full-authority-token")
+    );
     refuse_env_token("agent", None).unwrap();
     refuse_env_token("agent", Some("")).unwrap();
 }
@@ -268,32 +414,65 @@ async fn create_and_redeem_pkce_options_unsupported_rollback_and_plaintext() {
     assert_eq!(paths, ["GET /.well-known/restact", "POST /v1/tokens/grants", "POST /v1/tokens/grants/redeem"]);
     let create: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
     assert_eq!(reqs[1].header("authorization"), Some(format!("Bearer {USER_TOKEN}").as_str()));
-    assert_eq!((&create["client"]["label"], &create["client"]["code_challenge_method"], &create["read_only"], create.get("ttl_seconds")), (&json!("my agent"), &json!("S256"), &json!(true), None));
+    assert_eq!(
+        (
+            &create["client"]["label"],
+            &create["client"]["code_challenge_method"],
+            &create["read_only"],
+            create.get("ttl_seconds")
+        ),
+        (&json!("my agent"), &json!("S256"), &json!(true), None)
+    );
     assert_eq!((reqs[2].header("authorization"), h.errors()), (None, Vec::<String>::new()));
-    assert_eq!((r.grant_id.as_str(), r.actor.as_str(), r.subject.as_str(), r.read_only, r.store, r.secret.as_ref().map(Secret::expose), r.url.as_str()), (GRANT_ID, ACTOR, SUBJECT, true, StoreKind::File, Some(SECRET0), h.url().as_str()));
+    assert_eq!(
+        (
+            r.grant_id.as_str(),
+            r.actor.as_str(),
+            r.subject.as_str(),
+            r.read_only,
+            r.store,
+            r.secret.as_ref().map(Secret::expose),
+            r.url.as_str()
+        ),
+        (GRANT_ID, ACTOR, SUBJECT, true, StoreKind::File, Some(SECRET0), h.url().as_str())
+    );
     assert!(r.expires_at > now() + 3000);
 
     // Write + TTL.
     let h2 = grant_host(900).await;
     let r2 = bounded(create_and_redeem(&h2.url(), USER_TOKEN, &opts(true, Some(7200)), false)).await.unwrap();
     let c2: serde_json::Value = serde_json::from_slice(&h2.to("POST", "/v1/tokens/grants")[0].body).unwrap();
-    assert!((&c2["read_only"], &c2["ttl_seconds"]) == (&json!(false), &json!(7200)) && !r2.read_only && r2.expires_at > now() + 7000);
+    assert!(
+        (&c2["read_only"], &c2["ttl_seconds"]) == (&json!(false), &json!(7200))
+            && !r2.read_only
+            && r2.expires_at > now() + 7000
+    );
 
     // Unsupported host (missing delegated-client-actors).
     let h3 = grant_host(900).await;
     h3.with(|s| s.features = vec!["delegated-tokens".into()]);
     let e = bounded(create_and_redeem(&h3.url(), USER_TOKEN, &opts(false, None), false)).await.unwrap_err();
-    assert!(matches!(e, GrantError::Unsupported { .. }) && e.exit_code() == 3 && e.to_string().contains("delegated-client-actors") && h3.to("POST", "/v1/tokens/grants").is_empty());
+    assert!(
+        matches!(e, GrantError::Unsupported { .. })
+            && e.exit_code() == 3
+            && e.to_string().contains("delegated-client-actors")
+            && h3.to("POST", "/v1/tokens/grants").is_empty()
+    );
 
     // Failed redeem revokes half-made grant.
     let h4 = grant_host(900).await;
     h4.with(|s| s.redeem_status = 500);
-    assert_eq!(bounded(create_and_redeem(&h4.url(), USER_TOKEN, &opts(false, None), false)).await.unwrap_err().exit_code(), 1);
+    assert_eq!(
+        bounded(create_and_redeem(&h4.url(), USER_TOKEN, &opts(false, None), false)).await.unwrap_err().exit_code(),
+        1
+    );
     let del = h4.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}"));
     assert_eq!((del.len(), del[0].header("authorization")), (1, Some(format!("Bearer {USER_TOKEN}").as_str())));
 
     // Plaintext refusal redacts user token.
-    let e = bounded(create_and_redeem("http://grant-test.invalid:9", USER_TOKEN, &opts(false, None), false)).await.unwrap_err();
+    let e = bounded(create_and_redeem("http://grant-test.invalid:9", USER_TOKEN, &opts(false, None), false))
+        .await
+        .unwrap_err();
     assert!(matches!(e, GrantError::Plaintext(_)) && !e.to_string().contains(USER_TOKEN));
 }
 
@@ -313,6 +492,14 @@ async fn revoke_and_remove_status_mapping() {
         let store = FileStore::new(&d.config());
         store.save("agent", &rec(&h.url())).unwrap();
         let r = bounded(remove(&store, "agent", USER_TOKEN, false)).await;
-        assert_eq!((r.is_ok(), store.load("agent").unwrap().is_some(), h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).len()), (ok, !ok, 1), "{status}");
+        assert_eq!(
+            (
+                r.is_ok(),
+                store.load("agent").unwrap().is_some(),
+                h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).len()
+            ),
+            (ok, !ok, 1),
+            "{status}"
+        );
     }
 }

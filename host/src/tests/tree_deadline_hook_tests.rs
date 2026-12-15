@@ -14,8 +14,8 @@ use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::store::Store;
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -46,12 +46,22 @@ fn state(store: Arc<dyn Store>, runner: &str) -> Arc<AppState> {
     st
 }
 
-async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ctype: Option<&str>, body: &str) -> (StatusCode, String) {
+async fn raw(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: &str,
+    ctype: Option<&str>,
+    body: &str,
+) -> (StatusCode, String) {
     let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {tok}"));
     if let Some(c) = ctype {
         b = b.header(header::CONTENT_TYPE, c);
     }
-    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body.to_string())).expect("request")).await.expect("response");
+    let resp = crate::grants::test_router(st)
+        .oneshot(b.body(Body::from(body.to_string())).expect("request"))
+        .await
+        .expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     (status, String::from_utf8_lossy(&bytes).to_string())
@@ -87,7 +97,8 @@ fn legs(runner: &str) -> Vec<Leg> {
     let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
     crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
     let inner = WasmtimeExecutor::new(store.clone()).unwrap();
-    let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+    let mut pe =
+        crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     pe.set_confinement(None);
     pe.with_test_compile_child();
     pe.set_exe(bin);
@@ -110,7 +121,9 @@ fn tag() -> String {
 /// deadline it never writes; on its own 30 s wall it finishes. The marker, not the elapsed time, is
 /// the verdict: an unbounded busy loop would end on its fuel after a machine-dependent time.
 fn slow_hook(mark: &str) -> String {
-    format!(r#"function invoke(i){{ var end = Date.now() + 2000; while (Date.now() < end) {{}} obj.setAt("{mark}/done", "k", "v"); return "ok"; }}"#)
+    format!(
+        r#"function invoke(i){{ var end = Date.now() + 2000; while (Date.now() < end) {{}} obj.setAt("{mark}/done", "k", "v"); return "ok"; }}"#
+    )
 }
 
 /// Did the hook writing `mark` finish? It runs as bob, so bob owns and can read the marker.
@@ -132,9 +145,20 @@ async fn assert_data_plane_hook_finishes(st: &Arc<AppState>, leg: &str) {
 }
 
 /// The root waited on its hook until its own 1 s wall, and the hook did not finish.
-async fn assert_cut_at_root_wall(st: &Arc<AppState>, leg: &str, what: &str, mark: &str, s: StatusCode, body: &str, took: Duration) {
+async fn assert_cut_at_root_wall(
+    st: &Arc<AppState>,
+    leg: &str,
+    what: &str,
+    mark: &str,
+    s: StatusCode,
+    body: &str,
+    took: Duration,
+) {
     assert!(took >= Duration::from_millis(700), "{leg}: {what}: ended before the root's wall ({took:?}): {s} {body}");
-    assert!(!finished(st, mark).await, "{leg}: {what}: the hook ran past the root's 1000 ms wall to its 2 s write ({took:?}): {s} {body}");
+    assert!(
+        !finished(st, mark).await,
+        "{leg}: {what}: the hook ran past the root's 1000 ms wall to its 2 s write ({took:?}): {s} {body}"
+    );
 }
 
 /// Hook fired by a FOREIGN `obj.setAt` inside the root (default consistency: the write happens
@@ -172,7 +196,10 @@ async fn a_hook_fired_by_a_bound_write_at_commit_is_bounded_by_the_trees_deadlin
         deploy(&st, &alice, &format!("{ctl}/{{id}}:go"), 30_000, src).await;
         let (s, body, _) = timed(&st, "POST", &format!("/v1/{ctl}/1:go"), &alice, "").await;
         assert!(s.is_success(), "{leg}: bound-write control: {s} {body}");
-        assert!(finished(&st, &mark).await, "{leg}: bound-write control: the commit hook did not finish under a roomy root wall");
+        assert!(
+            finished(&st, &mark).await,
+            "{leg}: bound-write control: the commit hook did not finish under a roomy root wall"
+        );
 
         let (obj, mark) = (format!("hb{}", tag()), format!("mk{}", tag()));
         deploy(&st, &bob, &format!("{obj}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;

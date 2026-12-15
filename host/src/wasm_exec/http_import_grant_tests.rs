@@ -137,7 +137,8 @@ fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
 }
 
 /// The write-scope conformance fixture: `object` only, no `event`, no gated object function.
-const WSCOPE_PROBE_REL: &str = "../examples/obj-probe-wscope-sdk/target/wasm32-wasip2/release/obj_probe_wscope_sdk.wasm";
+const WSCOPE_PROBE_REL: &str =
+    "../examples/obj-probe-wscope-sdk/target/wasm32-wasip2/release/obj_probe_wscope_sdk.wasm";
 
 fn wscope_probe_bytes() -> Vec<u8> {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(WSCOPE_PROBE_REL);
@@ -153,7 +154,11 @@ fn wscope_probe_bytes() -> Vec<u8> {
 #[test]
 fn the_write_scope_probe_imports_only_the_base_object_ops() {
     let got = plugin_imports(&wscope_probe_bytes());
-    assert_eq!(got.get("object"), want(&[("object", &["get", "get-at", "set", "set-at"])]).get("object"), "object imports: {got:?}");
+    assert_eq!(
+        got.get("object"),
+        want(&[("object", &["get", "get-at", "set", "set-at"])]).get("object"),
+        "object imports: {got:?}"
+    );
     let ambient: BTreeSet<&str> = ["types", "log", "identity", "object"].into_iter().collect();
     let extra: Vec<&String> = got.keys().filter(|i| !ambient.contains(i.as_str())).collect();
     assert!(extra.is_empty(), "the write-scope probe imports interfaces behind other tokens: {extra:?}");
@@ -164,7 +169,8 @@ fn the_write_scope_probe_imports_only_the_base_object_ops() {
 #[test]
 fn the_write_scope_probe_manifest_asks_for_the_object_world_only() {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/obj-probe-wscope-sdk/Cargo.toml");
-    let toml = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("examples/obj-probe-wscope-sdk is missing ({}: {e})", p.display()));
+    let toml = std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("examples/obj-probe-wscope-sdk is missing ({}: {e})", p.display()));
     let dep = toml.lines().find(|l| l.trim_start().starts_with("restact-sdk")).expect("a restact-sdk dependency");
     let compact: String = dep.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(compact.contains("features=[\"object\"]"), "restact-sdk must be on the object feature alone: {dep}");

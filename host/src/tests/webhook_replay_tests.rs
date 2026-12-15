@@ -128,12 +128,24 @@ fn host_cap(rig: &dyn Rig) {
     let t2 = take(&*g, rig, 2, 1);
     let _t3 = take(&*g, rig, 3, 0);
     assert_eq!(g.webhook_claim(&id(4), &owner(0), ret), WebhookClaim::Full(FullScope::Host));
-    assert_eq!(g.webhook_claim(&id(4), &owner(2), ret), WebhookClaim::Full(FullScope::Host), "any owner meets the host cap");
+    assert_eq!(
+        g.webhook_claim(&id(4), &owner(2), ret),
+        WebhookClaim::Full(FullScope::Host),
+        "any owner meets the host cap"
+    );
     // An identity already present answers before the cap is tested.
     assert_eq!(g.webhook_claim(&id(1), &owner(0), ret), WebhookClaim::InFlight);
     assert!(g.webhook_accept(&id(2), &t2));
-    assert_eq!(g.webhook_claim(&id(2), &owner(1), ret), WebhookClaim::Accepted, "an accepted identity still answers when full");
-    assert_eq!(g.webhook_claim(&id(4), &owner(0), ret), WebhookClaim::Full(FullScope::Host), "no unexpired identity was evicted");
+    assert_eq!(
+        g.webhook_claim(&id(2), &owner(1), ret),
+        WebhookClaim::Accepted,
+        "an accepted identity still answers when full"
+    );
+    assert_eq!(
+        g.webhook_claim(&id(4), &owner(0), ret),
+        WebhookClaim::Full(FullScope::Host),
+        "no unexpired identity was evicted"
+    );
     assert_eq!(g.webhook_claim(&id(3), &owner(0), ret), WebhookClaim::InFlight);
     // A release frees one slot, and only one.
     assert!(g.webhook_release(&id(1), &t1));
@@ -149,10 +161,22 @@ fn owner_cap(rig: &dyn Rig) {
     let a2 = take(&*g, rig, 2, 0);
     assert_eq!(g.webhook_claim(&id(3), &owner(0), ret), WebhookClaim::Full(FullScope::Owner));
     token_of(g.webhook_claim(&id(4), &owner(1), ret), "owner B while A is full");
-    assert_eq!(g.webhook_claim(&id(2), &owner(0), ret), WebhookClaim::InFlight, "a present identity answers before the owner cap");
+    assert_eq!(
+        g.webhook_claim(&id(2), &owner(0), ret),
+        WebhookClaim::InFlight,
+        "a present identity answers before the owner cap"
+    );
     assert!(g.webhook_accept(&id(2), &a2));
-    assert_eq!(g.webhook_claim(&id(2), &owner(0), ret), WebhookClaim::Accepted, "an accepted identity answers at the cap");
-    assert_eq!(g.webhook_claim(&id(3), &owner(0), ret), WebhookClaim::Full(FullScope::Owner), "accepting freed nothing");
+    assert_eq!(
+        g.webhook_claim(&id(2), &owner(0), ret),
+        WebhookClaim::Accepted,
+        "an accepted identity answers at the cap"
+    );
+    assert_eq!(
+        g.webhook_claim(&id(3), &owner(0), ret),
+        WebhookClaim::Full(FullScope::Owner),
+        "accepting freed nothing"
+    );
 }
 
 /// With the owner cap off one owner is held only by the host cap.
@@ -161,7 +185,10 @@ fn owner_cap_off(rig: &dyn Rig) {
     for n in 1..=5 {
         take(&*g, rig, n, 0);
     }
-    assert_eq!(g.webhook_claim(&id(6), &owner(0), Retention::Until(rig.now() + 600)), WebhookClaim::Full(FullScope::Host));
+    assert_eq!(
+        g.webhook_claim(&id(6), &owner(0), Retention::Until(rig.now() + 600)),
+        WebhookClaim::Full(FullScope::Host)
+    );
 }
 
 /// An identity ages out at its retention and frees its slot; before that it still answers.
@@ -176,8 +203,14 @@ fn retention_until(rig: &dyn Rig) {
     assert_eq!(g.webhook_claim(&id(1), &owner(0), ret), WebhookClaim::Accepted, "kept until its retention");
     assert_eq!(g.webhook_claim(&id(3), &owner(0), ret), WebhookClaim::Full(FullScope::Host));
     rig.advance(51);
-    token_of(g.webhook_claim(&id(3), &owner(0), Retention::Until(rig.now() + 100)), "expired identities freed the guard");
-    token_of(g.webhook_claim(&id(1), &owner(0), Retention::Until(rig.now() + 100)), "an expired identity may be claimed again");
+    token_of(
+        g.webhook_claim(&id(3), &owner(0), Retention::Until(rig.now() + 100)),
+        "expired identities freed the guard",
+    );
+    token_of(
+        g.webhook_claim(&id(1), &owner(0), Retention::Until(rig.now() + 100)),
+        "an expired identity may be claimed again",
+    );
 }
 
 /// `For` is added to the store's own clock.
@@ -207,7 +240,10 @@ pub(crate) fn github_retention_runs_from_acceptance(rig: &dyn Rig) {
         rig.name()
     );
     rig.advance(31);
-    token_of(g.webhook_claim(&id(1), &owner(0), Retention::For(RETAIN)), "72 h and 1 s after acceptance the identity has aged out");
+    token_of(
+        g.webhook_claim(&id(1), &owner(0), Retention::For(RETAIN)),
+        "72 h and 1 s after acceptance the identity has aged out",
+    );
 }
 
 fn exactly_one_racer_wins(rig: &dyn Rig) {
@@ -345,14 +381,21 @@ fn mem_reset_keeps_the_guard_and_clears_idempotency() {
     assert!(matches!(g.idem_claim("ck"), IdemOutcome::Claimed));
     g.idem_commit("ck", b"x".to_vec());
     g.reset();
-    assert_eq!(g.webhook_claim(&id(1), &owner(0), ret), WebhookClaim::Accepted, "an accepted identity survives a reset");
+    assert_eq!(
+        g.webhook_claim(&id(1), &owner(0), ret),
+        WebhookClaim::Accepted,
+        "an accepted identity survives a reset"
+    );
     assert_eq!(g.webhook_claim(&id(2), &owner(0), ret), WebhookClaim::InFlight, "so does a pending claim");
     assert!(matches!(g.idem_claim("ck"), IdemOutcome::Claimed), "the idempotency cache was cleared");
 }
 
 fn capture() -> (crate::telemetry::test_capture::CaptureLayer, tracing::subscriber::DefaultGuard) {
     let layer = crate::telemetry::test_capture::CaptureLayer::new();
-    let g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer.clone()));
+    let g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::registry(),
+        layer.clone(),
+    ));
     (layer, g)
 }
 
@@ -387,7 +430,10 @@ pub(crate) fn fill_gauge_and_warning(rig: &dyn Rig) {
     assert_eq!(audit_lines(&layer, "guard-near-full").len(), 1, "[{}] the crossing warns", rig.name());
     held.push((9, take(&*g, rig, 9, 0)));
     held.push((10, take(&*g, rig, 10, 0)));
-    assert_eq!(g.webhook_claim(&id(11), &owner(0), Retention::Until(rig.now() + 600)), WebhookClaim::Full(FullScope::Owner));
+    assert_eq!(
+        g.webhook_claim(&id(11), &owner(0), Retention::Until(rig.now() + 600)),
+        WebhookClaim::Full(FullScope::Owner)
+    );
     assert_eq!(audit_lines(&layer, "guard-near-full").len(), 1, "[{}] once per crossing, not per claim", rig.name());
     // Fall back under 80%, then cross again.
     for (n, t) in held.drain(5..) {
@@ -486,7 +532,11 @@ fn fs_github_retention_from_acceptance_survives_a_reopen() {
     }
     let g = open_fs(&root, &rig.clock, cfg(100, None));
     rig.advance(RETAIN - 30);
-    assert_eq!(g.webhook_claim(&id(1), &owner(0), ret), WebhookClaim::Accepted, "72 h less 30 s after acceptance is still a replay");
+    assert_eq!(
+        g.webhook_claim(&id(1), &owner(0), ret),
+        WebhookClaim::Accepted,
+        "72 h less 30 s after acceptance is still a replay"
+    );
     rig.advance(31);
     token_of(g.webhook_claim(&id(1), &owner(0), ret), "72 h and 1 s after acceptance the identity is claimable again");
 }
@@ -574,7 +624,11 @@ fn fs_the_caps_count_what_the_restart_loaded() {
         }
     }
     let g = open_fs(&root, &rig.clock, cfg(2, Some(2)));
-    assert_eq!(g.webhook_claim(&id(3), &owner(0), ret), WebhookClaim::Full(FullScope::Owner), "the loaded identities count against their owner");
+    assert_eq!(
+        g.webhook_claim(&id(3), &owner(0), ret),
+        WebhookClaim::Full(FullScope::Owner),
+        "the loaded identities count against their owner"
+    );
     assert_eq!(g.webhook_claim(&id(3), &owner(1), ret), WebhookClaim::Full(FullScope::Host), "and against the host");
 }
 
@@ -619,7 +673,11 @@ fn fs_a_torn_last_record_is_ignored() {
     assert!(g.webhook_accept(&id(2), &t));
     drop(g);
     let g = open_fs(&root, &rig.clock, cfg(100, None));
-    assert_eq!(g.webhook_claim(&id(2), &owner(0), ret), WebhookClaim::Accepted, "the file is sound again after the boot");
+    assert_eq!(
+        g.webhook_claim(&id(2), &owner(0), ret),
+        WebhookClaim::Accepted,
+        "the file is sound again after the boot"
+    );
 }
 
 /// Boot removes a half-written compaction and does not install it.
@@ -657,7 +715,10 @@ fn fs_the_log_is_compacted_when_it_doubles() {
     }
     let live = std::fs::metadata(root.join(LOG)).unwrap().len();
     assert!(one > 0);
-    assert!(live < 100 * one, "200 expired records were compacted away, the file holds {live} bytes (one record is {one})");
+    assert!(
+        live < 100 * one,
+        "200 expired records were compacted away, the file holds {live} bytes (one record is {one})"
+    );
 }
 
 /// The guard file is parent-only and lives in the data directory, not the store: it is not a store
@@ -716,15 +777,27 @@ fn fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds() {
     let fault = state.replay_fault();
     fault.store(true, Ordering::SeqCst);
     assert!(state.webhook_accept(&id(1), &t), "the identity is accepted in memory");
-    assert_eq!(state.webhook_claim(&id(3), &owner(0), ret), WebhookClaim::Full(FullScope::Host), "a new identity is refused while the log is unwritable");
-    assert_eq!(state.webhook_claim(&id(1), &owner(0), ret), WebhookClaim::Accepted, "the accepted identity still answers");
+    assert_eq!(
+        state.webhook_claim(&id(3), &owner(0), ret),
+        WebhookClaim::Full(FullScope::Host),
+        "a new identity is refused while the log is unwritable"
+    );
+    assert_eq!(
+        state.webhook_claim(&id(1), &owner(0), ret),
+        WebhookClaim::Accepted,
+        "the accepted identity still answers"
+    );
     assert_eq!(state.webhook_claim(&id(2), &owner(0), ret), WebhookClaim::InFlight, "so does a pending one");
     fault.store(false, Ordering::SeqCst);
     token_of(state.webhook_claim(&id(3), &owner(0), ret), "claims resume once a rewrite succeeds");
     assert!(state.webhook_release(&id(2), &pending));
     drop(state);
     let g = open_fs(&root, &rig.clock, cfg(100, None));
-    assert_eq!(g.webhook_claim(&id(1), &owner(0), ret), WebhookClaim::Accepted, "the recovered log holds the identity accepted during the fault");
+    assert_eq!(
+        g.webhook_claim(&id(1), &owner(0), ret),
+        WebhookClaim::Accepted,
+        "the recovered log holds the identity accepted during the fault"
+    );
 }
 
 /// An identity accepted while `state/` is being copied is in the snapshot's log, because the log is

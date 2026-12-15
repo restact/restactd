@@ -7,6 +7,7 @@ summary: >-
 # ADR-0039 — Lifecycle hooks and event subscriptions (implementing ADR-0014)
 
 Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): a hook's composed verbs run only code their owners wrote with full authority.
+Amended by [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): a hook's composed verbs also reach only the lender's own verbs and the owners its hook verb pinned for its exact edges.
 
 Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): onDelete is recorded inside the delete's critical section, before the store delete.
 Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): a binary write fires the hooks and the lifecycle event like any other write.

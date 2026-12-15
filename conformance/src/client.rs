@@ -5,9 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use ureq::unversioned::resolver::DefaultResolver;
-use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
-};
+use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
 
 /// Marks a check error as "this server cannot run the check", not "the server failed it".
 pub const UNAVAILABLE: &str = "unavailable: ";
@@ -15,9 +13,26 @@ pub const UNAVAILABLE: &str = "unavailable: ";
 /// Routes the fixture setup deploys. With setup skipped (a fixture was unavailable) they do not
 /// exist, so a request to one cannot say anything about the server.
 pub const SETUP_ROUTES: &[&str] = &[
-    "conf:run", "conf:other", "conf:loop", "conf:wc", "conf:tmp", "conf:htmlfn", "conf:greet",
-    "conf:slow", "conf:fan", "conf:c0", "conf:c1", "conf:c2", "conf:c3", "conf:c4", "conf:c5",
-    "conf:c6", "conf:c7", "conf:c8", "dp-default:carry", ":rootping",
+    "conf:run",
+    "conf:other",
+    "conf:loop",
+    "conf:wc",
+    "conf:tmp",
+    "conf:htmlfn",
+    "conf:greet",
+    "conf:slow",
+    "conf:fan",
+    "conf:c0",
+    "conf:c1",
+    "conf:c2",
+    "conf:c3",
+    "conf:c4",
+    "conf:c5",
+    "conf:c6",
+    "conf:c7",
+    "conf:c8",
+    "dp-default:carry",
+    ":rootping",
 ];
 
 /// The server advertises a coupled objectBinding (`strict`): a deploy needs the object its route
@@ -57,7 +72,8 @@ fn deploy_anchor(method: &str, path: &str) -> Option<String> {
 /// name dropped (the host's `registry::concrete_ancestor`).
 pub fn anchor_path(route: &str) -> Option<String> {
     let (obj, _verb) = route.rsplit_once(':')?;
-    let segs: Vec<&str> = obj.split('/').filter(|s| !s.is_empty()).take_while(|s| !(s.starts_with('{') && s.ends_with('}'))).collect();
+    let segs: Vec<&str> =
+        obj.split('/').filter(|s| !s.is_empty()).take_while(|s| !(s.starts_with('{') && s.ends_with('}'))).collect();
     (!segs.is_empty()).then(|| segs.join("/"))
 }
 
@@ -67,7 +83,9 @@ pub fn is_setup_route(path: &str) -> bool {
         return true;
     }
     SETUP_ROUTES.iter().any(|r| {
-        rest.strip_prefix(r).is_some_and(|t| t.is_empty() || !t.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+        rest.strip_prefix(r).is_some_and(|t| {
+            t.is_empty() || !t.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        })
     })
 }
 
@@ -207,7 +225,11 @@ struct EarlyResponse;
 impl Connector<Box<dyn Transport>> for EarlyResponse {
     type Out = Box<dyn Transport>;
 
-    fn connect(&self, _: &ConnectionDetails, chained: Option<Box<dyn Transport>>) -> Result<Option<Self::Out>, ureq::Error> {
+    fn connect(
+        &self,
+        _: &ConnectionDetails,
+        chained: Option<Box<dyn Transport>>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
         Ok(chained.map(|inner| Box::new(EarlyResponseTransport { inner, write_error: None }) as Box<dyn Transport>))
     }
 }
@@ -222,7 +244,9 @@ impl EarlyResponseTransport {
     /// The write failure as an end-of-file carrying its text: ureq's body reader takes `UnexpectedEof` as the
     /// normal end of a body that runs to connection close, where a broken pipe would drop the body.
     fn write_failure(&self) -> Option<ureq::Error> {
-        self.write_error.as_ref().map(|why| ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, why.clone())))
+        self.write_error
+            .as_ref()
+            .map(|why| ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, why.clone())))
     }
 }
 
@@ -239,7 +263,9 @@ impl Transport for EarlyResponseTransport {
             Err(ureq::Error::Io(e))
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
                 ) =>
             {
                 self.write_error = Some(e.to_string());
@@ -406,7 +432,9 @@ impl Client {
     ) -> Result<Resp, String> {
         // `GET` content is only a MAY for a server, so a check that relies on it must say so.
         if method.eq_ignore_ascii_case("GET") && body.is_some_and(|b| !b.is_empty()) {
-            return Err(format!("{method} {path}: a GET with content; send a function's input in ?input= or use send_get_content"));
+            return Err(format!(
+                "{method} {path}: a GET with content; send a function's input in ?input= or use send_get_content"
+            ));
         }
         self.send_any(method, path, headers, body)
     }
@@ -432,7 +460,8 @@ impl Client {
                 // As the deployer, and best effort: a refusal here (an object another principal owns, an anonymous
                 // caller) is left for the deploy itself to answer. The PUT follows a 404 only and is create-only,
                 // so stored data is never overwritten, even by a server whose read lags its write.
-                let auth: Vec<(&str, &str)> = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).copied().collect();
+                let auth: Vec<(&str, &str)> =
+                    headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).copied().collect();
                 let path = format!("/v1/{obj}");
                 match self.send_any("GET", &path, &auth, None) {
                     Ok(g) if g.status == 404 => {
@@ -478,11 +507,28 @@ impl Client {
             .map(|n| format!("{n}: {}", String::from_utf8_lossy(resp.headers()[*n].as_bytes())))
             .collect();
         let read_set = if rs.is_empty() { None } else { Some(rs.join(", ")) };
-        let headers: Vec<(String, String)> =
-            resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+        let headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+            .collect();
         let body_bytes = resp.body_mut().read_to_vec().unwrap_or_default();
         let body = String::from_utf8_lossy(&body_bytes).into_owned();
-        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, vary, read_set, body, headers, body_bytes })
+        Ok(Resp {
+            status,
+            etag,
+            allow,
+            location,
+            ctype,
+            nosniff,
+            csp,
+            cache_control,
+            vary,
+            read_set,
+            body,
+            headers,
+            body_bytes,
+        })
     }
 }
 
@@ -610,7 +656,10 @@ pub(crate) mod tests {
         ANCHOR_DEPLOYS.store(true, Ordering::Relaxed);
         let (addr, seen) = recorder(404);
         Client::new(format!("http://{addr}"), None).send("POST", deploy, &[], Some(b"x")).expect("send");
-        assert_eq!(*seen.lock().expect("lock"), vec!["GET /v1/conf".to_string(), "PUT /v1/conf".to_string(), format!("POST {deploy}")]);
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            vec!["GET /v1/conf".to_string(), "PUT /v1/conf".to_string(), format!("POST {deploy}")]
+        );
         let (addr, seen) = recorder(200);
         Client::new(format!("http://{addr}"), None).send("POST", deploy, &[], Some(b"x")).expect("send");
         assert_eq!(*seen.lock().expect("lock"), vec!["GET /v1/conf".to_string(), format!("POST {deploy}")]);
@@ -675,16 +724,46 @@ pub(crate) mod tests {
 
         // RFC 3986 section 5.4, against both a root and a prefixed request URL.
         let table: &[(&str, &str)] = &[
-            ("g:h", "g:h"), ("g", "/b/c/g"), ("./g", "/b/c/g"), ("g/", "/b/c/g/"), ("/g", "/g"),
-            ("//g", "//g"), ("?y", "/b/c/d;p?y"), ("g?y", "/b/c/g?y"), ("#s", "/b/c/d;p?q#s"),
-            ("g#s", "/b/c/g#s"), ("g?y#s", "/b/c/g?y#s"), (";x", "/b/c/;x"), ("g;x", "/b/c/g;x"),
-            ("g;x?y#s", "/b/c/g;x?y#s"), ("", "/b/c/d;p?q"), (".", "/b/c/"), ("./", "/b/c/"),
-            ("..", "/b/"), ("../", "/b/"), ("../g", "/b/g"), ("../..", "/"), ("../../", "/"),
-            ("../../g", "/g"), ("../../../g", "/g"), ("../../../../g", "/g"), ("/./g", "/g"),
-            ("/../g", "/g"), ("g.", "/b/c/g."), (".g", "/b/c/.g"), ("g..", "/b/c/g.."),
-            ("..g", "/b/c/..g"), ("./../g", "/b/g"), ("./g/.", "/b/c/g/"), ("g/./h", "/b/c/g/h"),
-            ("g/../h", "/b/c/h"), ("g;x=1/./y", "/b/c/g;x=1/y"), ("g;x=1/../y", "/b/c/y"),
-            ("g?y/./x", "/b/c/g?y/./x"), ("g?y/../x", "/b/c/g?y/../x"), ("g#s/./x", "/b/c/g#s/./x"),
+            ("g:h", "g:h"),
+            ("g", "/b/c/g"),
+            ("./g", "/b/c/g"),
+            ("g/", "/b/c/g/"),
+            ("/g", "/g"),
+            ("//g", "//g"),
+            ("?y", "/b/c/d;p?y"),
+            ("g?y", "/b/c/g?y"),
+            ("#s", "/b/c/d;p?q#s"),
+            ("g#s", "/b/c/g#s"),
+            ("g?y#s", "/b/c/g?y#s"),
+            (";x", "/b/c/;x"),
+            ("g;x", "/b/c/g;x"),
+            ("g;x?y#s", "/b/c/g;x?y#s"),
+            ("", "/b/c/d;p?q"),
+            (".", "/b/c/"),
+            ("./", "/b/c/"),
+            ("..", "/b/"),
+            ("../", "/b/"),
+            ("../g", "/b/g"),
+            ("../..", "/"),
+            ("../../", "/"),
+            ("../../g", "/g"),
+            ("../../../g", "/g"),
+            ("../../../../g", "/g"),
+            ("/./g", "/g"),
+            ("/../g", "/g"),
+            ("g.", "/b/c/g."),
+            (".g", "/b/c/.g"),
+            ("g..", "/b/c/g.."),
+            ("..g", "/b/c/..g"),
+            ("./../g", "/b/g"),
+            ("./g/.", "/b/c/g/"),
+            ("g/./h", "/b/c/g/h"),
+            ("g/../h", "/b/c/h"),
+            ("g;x=1/./y", "/b/c/g;x=1/y"),
+            ("g;x=1/../y", "/b/c/y"),
+            ("g?y/./x", "/b/c/g?y/./x"),
+            ("g?y/../x", "/b/c/g?y/../x"),
+            ("g#s/./x", "/b/c/g#s/./x"),
             ("g#s/../x", "/b/c/g#s/../x"),
         ];
         for prefix in ["", "/restact"] {
@@ -698,7 +777,9 @@ pub(crate) mod tests {
                 } else if r.starts_with('/') {
                     format!("http://a{want}")
                 } else {
-                    if r.matches("../").count() >= 3 { continue }
+                    if r.matches("../").count() >= 3 {
+                        continue;
+                    }
                     format!("http://a{prefix}{want}")
                 };
                 assert_eq!(got, want, "{r:?} against {req}");
@@ -795,7 +876,13 @@ pub(crate) mod tests {
         let (other_origin, other_heads) = recording_server();
         let off = Client::new("http://127.0.0.1:1/restact".into(), Some("secret-token".into()));
         let r = off
-            .send_ref("GET", &format!("{other_origin}/x"), "/v1/a", &[("Authorization", "Bearer alice"), ("x-keep", "1")], None)
+            .send_ref(
+                "GET",
+                &format!("{other_origin}/x"),
+                "/v1/a",
+                &[("Authorization", "Bearer alice"), ("x-keep", "1")],
+                None,
+            )
             .expect("send");
         assert_eq!(r.status, 200);
         let head = &other_heads.lock().expect("lock")[0];
@@ -902,7 +989,8 @@ pub(crate) mod tests {
         let base_close = early_responder(REFUSED_BY_CLOSE);
         for round in 0..5 {
             let c = Client::new(base_close.clone(), None);
-            let r = c.send("POST", "/v1/modules", &[], Some(&body)).unwrap_or_else(|e| panic!("close round {round}: {e}"));
+            let r =
+                c.send("POST", "/v1/modules", &[], Some(&body)).unwrap_or_else(|e| panic!("close round {round}: {e}"));
             assert_eq!(r.status, 413, "round {round}");
             assert_eq!(r.body, "{\"restact_code\":\"too-large\"}", "round {round}");
         }

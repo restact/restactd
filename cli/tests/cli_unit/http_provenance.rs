@@ -38,7 +38,9 @@ fn a_declared_status_in_a_declared_type_is_the_verbs_own() {
 #[test]
 fn the_content_type_matches_as_a_media_type() {
     let v = verb("action", Some(http(&["text/plain", "application/json"])));
-    for ct in ["text/plain; charset=utf-8", "TEXT/Plain", "text/plain;charset=UTF-8", " text/plain ", "application/json"] {
+    for ct in
+        ["text/plain; charset=utf-8", "TEXT/Plain", "text/plain;charset=UTF-8", " text/plain ", "application/json"]
+    {
         assert!(is_verbs_own_error(Some(&v), 409, Some(ct)), "{ct}");
     }
 }
@@ -70,7 +72,16 @@ fn a_status_outside_the_verbs_set_is_never_its_own_whatever_the_type() {
 #[test]
 fn a_type_the_verb_does_not_declare_is_never_its_own() {
     let v = verb("action", Some(http(&["text/plain"])));
-    for ct in ["text/html", "application/json", "application/problem+json", "text/plainx", "text/plain/x", "text/*", "*/*", ""] {
+    for ct in [
+        "text/html",
+        "application/json",
+        "application/problem+json",
+        "text/plainx",
+        "text/plain/x",
+        "text/*",
+        "*/*",
+        "",
+    ] {
         assert!(!is_verbs_own_error(Some(&v), 409, Some(ct)), "{ct:?}");
     }
     // hyper's own 400 carries no content type at all.

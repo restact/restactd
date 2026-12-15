@@ -110,9 +110,8 @@ async fn a_bare_414_on_a_deploy_names_the_query_string() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hostile_414_body_on_a_deploy_cannot_forge_a_line_or_reorder_text() {
     let forged = "x\nrestact: forged\n\u{202e}y";
-    let problem = |detail: &str| {
-        serde_json::json!({"status": 414, "title": "t\u{202e}itle", "detail": detail}).to_string()
-    };
+    let problem =
+        |detail: &str| serde_json::json!({"status": 414, "title": "t\u{202e}itle", "detail": detail}).to_string();
     // The third body carries a detail that starts with the bare-414 line, so it takes the rewrite
     // branch with a hostile title.
     let bare = format!("the URL is longer than the server or a proxy in front of it accepts (restactd: 64 KiB); send large input in the request body{forged}");

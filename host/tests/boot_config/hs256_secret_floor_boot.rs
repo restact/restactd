@@ -75,7 +75,8 @@ fn boot_and_exit(secret: &str, process: bool) -> (std::process::ExitStatus, Stri
     let _ = r1.join();
     let _ = r2.join();
     let (err, out) = (text(&stderr), text(&stdout));
-    let status = status.unwrap_or_else(|| panic!("a {}-byte secret must refuse boot, not serve; stderr:\n{err}", secret.len()));
+    let status =
+        status.unwrap_or_else(|| panic!("a {}-byte secret must refuse boot, not serve; stderr:\n{err}", secret.len()));
     (status, err, out)
 }
 

@@ -39,10 +39,13 @@ use bound_port::wait_for_bound_port;
 type Log = Arc<Mutex<Vec<u8>>>;
 const SECRET: &str = "nosign-pin-secret-0123456789abcdef";
 fn writer(target: &str) -> String {
-    format!(r#"function invoke(i){{ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); obj.setAt("{target}","k",String(n)); return String(n); }}"#)
+    format!(
+        r#"function invoke(i){{ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); obj.setAt("{target}","k",String(n)); return String(n); }}"#
+    )
 }
 fn have_runner() -> bool {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if p.exists() {
         return true;
     }
@@ -117,7 +120,10 @@ impl Host {
     fn req(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
         let mut s = std::net::TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
         for (k, v) in headers {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -138,7 +144,10 @@ impl Host {
 }
 
 fn json_get(body: &str, key: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body).unwrap()[key].as_str().unwrap_or_else(|| panic!("{key} in {body}")).to_string()
+    serde_json::from_str::<serde_json::Value>(body).unwrap()[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("{key} in {body}"))
+        .to_string()
 }
 
 fn run(process: bool) {
@@ -152,22 +161,47 @@ fn run(process: bool) {
     let (tgt, act, mark, st) = (format!("tgt{u}"), format!("act{u}"), format!("mark{u}"), format!("st{u}"));
     let tag = format!("process={process}");
     let host = Host::boot(data.path(), true, process);
-    let jh = |t: &str| vec![("Authorization".to_string(), format!("Bearer {t}")), ("Content-Type".to_string(), "application/json".to_string())];
+    let jh = |t: &str| {
+        vec![
+            ("Authorization".to_string(), format!("Bearer {t}")),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ]
+    };
     let call = |m: &str, path: &str, hdr: &[(String, String)], body: &str| -> (u16, String) {
         let h: Vec<(&str, &str)> = hdr.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         host.req(m, path, &h, body)
     };
-    let js = |t: &str| vec![("Authorization".to_string(), format!("Bearer {t}")), ("Content-Type".to_string(), "text/javascript".to_string())];
+    let js = |t: &str| {
+        vec![
+            ("Authorization".to_string(), format!("Bearer {t}")),
+            ("Content-Type".to_string(), "text/javascript".to_string()),
+        ]
+    };
     for o in [&tgt, &act, &mark, &st] {
-        let (s, b) = call("PUT", &format!("/v1/{o}"), &jh(&at), r#"{"seed":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#);
+        let (s, b) = call(
+            "PUT",
+            &format!("/v1/{o}"),
+            &jh(&at),
+            r#"{"seed":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+        );
         assert!(s == 201 || s == 204 || s == 200, "create {o}: {s} {b}");
     }
     // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
-    let (s, b) = call("POST", &format!("/v1/modules?verb={act}:run&lang=text/javascript&wall_ms=30000&kind=action&exec=public"), &js(&at), &writer(&tgt));
+    let (s, b) = call(
+        "POST",
+        &format!("/v1/modules?verb={act}:run&lang=text/javascript&wall_ms=30000&kind=action&exec=public"),
+        &js(&at),
+        &writer(&tgt),
+    );
     assert!(s == 200 || s == 201, "deploy act: {s} {b}");
     let hook = format!(r#"function invoke(i){{ obj.setAt("{mark}","ev",String(i)); return "ok"; }}"#);
     // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
-    let (s, b) = call("POST", &format!("/v1/modules?verb={tgt}:onChange&lang=text/javascript&wall_ms=30000&kind=action"), &js(&at), &hook);
+    let (s, b) = call(
+        "POST",
+        &format!("/v1/modules?verb={tgt}:onChange&lang=text/javascript&wall_ms=30000&kind=action"),
+        &js(&at),
+        &hook,
+    );
     assert!(s == 200 || s == 201, "deploy hook: {s} {b}");
     let prov = |obj: &str| -> serde_json::Value {
         let (s, b) = call("GET", &format!("/v1/{obj}?meta=provenance"), &jh(&at), "");
@@ -182,7 +216,10 @@ fn run(process: bool) {
     let (s, b) = call("POST", &format!("/v1/{act}:run"), &jh(&at), "{}");
     assert_eq!(s, 200, "[{tag}] control call: {b}");
     let ev = ev_of();
-    assert!(ev.contains(&alice) && !ev.contains("actor"), "[{tag}] control: hook payload has subject alice and no actor: {ev}");
+    assert!(
+        ev.contains(&alice) && !ev.contains("actor"),
+        "[{tag}] control: hook payload has subject alice and no actor: {ev}"
+    );
     let p = prov(&tgt);
     assert_eq!(p["updated"]["subject"], alice.as_str(), "[{tag}] control: {p}");
     assert!(p["updated"].get("actor").is_none(), "[{tag}] control: no actor: {p}");
@@ -194,7 +231,8 @@ fn run(process: bool) {
     let form = format!(
         "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={gid}&subject_token_type=urn%3Arestact%3Aparams%3Aoauth%3Atoken-type%3Agrant&actor_token={bt}&actor_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
     );
-    let (s, x) = host.req("POST", "/v1/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
+    let (s, x) =
+        host.req("POST", "/v1/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
     assert_eq!(s, 200, "exchange: {x}");
     let dt = json_get(&x, "access_token");
     let (s, b) = call("POST", &format!("/v1/{act}:run"), &jh(&dt), "{}");
@@ -208,7 +246,12 @@ fn run(process: bool) {
 
     // 4. the stamp: bob deploys an elevated writer under delegation; bob's OWN bearer runs it.
     // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
-    let (s, b) = call("POST", &format!("/v1/modules?verb={st}:run&lang=text/javascript&wall_ms=30000&kind=action&runs_as=owner&exec=public"), &js(&dt), &writer(&tgt));
+    let (s, b) = call(
+        "POST",
+        &format!("/v1/modules?verb={st}:run&lang=text/javascript&wall_ms=30000&kind=action&runs_as=owner&exec=public"),
+        &js(&dt),
+        &writer(&tgt),
+    );
     assert!(s == 200 || s == 201, "[{tag}] delegated elevated deploy: {s} {b}");
     let (s, b) = call("POST", &format!("/v1/{st}:run"), &jh(&bt), "{}");
     assert_eq!(s, 200, "[{tag}] bob's own invoke of the stamped verb: {b}");
@@ -228,8 +271,5 @@ fn delegation_record_rides_the_frame_under_process_isolation() {
 
 #[test]
 fn adr0109_delegation_frames_worker_batch_01() {
-    batch!(
-        delegation_record_rides_the_frame_in_process,
-        delegation_record_rides_the_frame_under_process_isolation,
-    );
+    batch!(delegation_record_rides_the_frame_in_process, delegation_record_rides_the_frame_under_process_isolation,);
 }

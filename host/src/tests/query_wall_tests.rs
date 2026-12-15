@@ -7,7 +7,7 @@
 //! end-to-end cells' process-isolation worker inherits it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use crate::store::{Attrs, FsStore, MemStore, Store};
 use crate::tests::fault_store_tests::{FaultStore, Park};
 use crate::tests::grants_tests::{backends, SECRET};
 use crate::tests::wall_rig::{self, assert_ends_at_wall, http, run_rig, FifoGuard, Rig};
-use crate::tests::wasi_wall_tests::{bounded, MARGIN};
+use crate::tests::wasi_wall_tests::{bounded, setup, MARGIN};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
@@ -80,19 +80,50 @@ type Page = Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenEr
 /// Run `query_objects_until` for `who` over `prefix` on a helper thread with a deadline 500 ms out.
 /// Once `park` is reached, sleep past the deadline and release it.
 #[allow(clippy::too_many_arguments)]
-fn run_held(name: &str, exec: &Arc<WasmtimeExecutor>, prefix: &str, limit: usize, predicate: Option<(&'static str, &'static str)>, as_who: &str, park: &Arc<Park>, what: &str) -> Page {
+fn run_held(
+    name: &str,
+    exec: &Arc<WasmtimeExecutor>,
+    prefix: &str,
+    limit: usize,
+    predicate: Option<(&'static str, &'static str)>,
+    as_who: &str,
+    park: &Arc<Park>,
+    what: &str,
+) -> Page {
     run_held_caps(name, exec, prefix, limit, predicate, (SCAN_CAP, ANCESTOR_CAP), as_who, park, what)
 }
 
 /// As [`run_held`], with the scan cap and the ancestor-read cap named.
 #[allow(clippy::too_many_arguments)]
-fn run_held_caps(name: &str, exec: &Arc<WasmtimeExecutor>, prefix: &str, limit: usize, predicate: Option<(&'static str, &'static str)>, caps: (usize, usize), as_who: &str, park: &Arc<Park>, what: &str) -> Page {
+fn run_held_caps(
+    name: &str,
+    exec: &Arc<WasmtimeExecutor>,
+    prefix: &str,
+    limit: usize,
+    predicate: Option<(&'static str, &'static str)>,
+    caps: (usize, usize),
+    as_who: &str,
+    park: &Arc<Park>,
+    what: &str,
+) -> Page {
     // Generous against a slow store: the test sleeps past it anyway once the call is held.
     let deadline = Instant::now() + Duration::from_millis(500);
     let (tx, rx) = std::sync::mpsc::channel();
     let (e, pre, w) = (exec.clone(), prefix.to_string(), who(as_who));
     std::thread::spawn(move || {
-        let r = e.ctx().query_objects_until(TokenPlane::Query, &pre, None, false, predicate, limit, None, &w, caps.0, caps.1, Some(deadline));
+        let r = e.ctx().query_objects_until(
+            TokenPlane::Query,
+            &pre,
+            None,
+            false,
+            predicate,
+            limit,
+            None,
+            &w,
+            caps.0,
+            caps.1,
+            Some(deadline),
+        );
         let _ = tx.send(r);
     });
     assert!(park.wait_reached(Duration::from_secs(15)), "{name}: {what} was never read, so nothing was held");
@@ -108,7 +139,10 @@ fn assert_only_own_walk_after(name: &str, log: &[String], held: &str) {
     let after = &log[at + 1..];
     let ancestors: Vec<&str> = held.match_indices('/').map(|(i, _)| &held[..i]).collect();
     assert!(after.len() <= ancestors.len(), "{name}: more reads after the deadline than one walk makes: {after:?}");
-    assert!(after.iter().all(|k| ancestors.contains(&k.as_str())), "{name}: a later row was judged after the deadline passed in {held}: {after:?}");
+    assert!(
+        after.iter().all(|k| ancestors.contains(&k.as_str())),
+        "{name}: a later row was judged after the deadline passed in {held}: {after:?}"
+    );
 }
 
 fn timed_out(r: &Page) -> bool {
@@ -160,14 +194,39 @@ fn query_wall_past_its_deadline_reads_nothing() {
         let exec = exec_inheriting(&fault);
         seed_groups(&b.store, &q, 10, "alice", PUBLIC_READ);
         // The fixture answers without a deadline, so the refusal below is the deadline's.
-        let ok = exec.ctx().query_objects_until(TokenPlane::Query, &format!("{q}/"), None, false, None, 100, None, &who("alice"), SCAN_CAP, ANCESTOR_CAP, None);
+        let ok = exec.ctx().query_objects_until(
+            TokenPlane::Query,
+            &format!("{q}/"),
+            None,
+            false,
+            None,
+            100,
+            None,
+            &who("alice"),
+            SCAN_CAP,
+            ANCESTOR_CAP,
+            None,
+        );
         assert_eq!(ok.expect("page").0.len(), 10, "{}: the control query lost rows", b.name);
         let (gets, queries) = (fault.get_attrs_log().len(), fault.query_calls());
-        let r = exec.ctx().query_objects_until(TokenPlane::Query, &format!("{q}/"), None, false, None, 100, None, &who("alice"), SCAN_CAP, ANCESTOR_CAP, Some(Instant::now()));
+        let r = exec.ctx().query_objects_until(
+            TokenPlane::Query,
+            &format!("{q}/"),
+            None,
+            false,
+            None,
+            100,
+            None,
+            &who("alice"),
+            SCAN_CAP,
+            ANCESTOR_CAP,
+            Some(Instant::now()),
+        );
         assert!(timed_out(&r), "{}: want Err(DeadlinePassed), got {:?}", b.name, r.as_ref().map(|p| p.0.len()));
         assert_eq!(fault.get_attrs_log().len(), gets, "{}: a record was read past the deadline", b.name);
         assert_eq!(fault.query_calls(), queries, "{}: a store batch was fetched past the deadline", b.name);
-        let via_verb = exec.ctx().verb_query(&format!("{q}/"), None, false, None, 100, None, &who("alice"), Some(Instant::now()));
+        let via_verb =
+            exec.ctx().verb_query(&format!("{q}/"), None, false, None, 100, None, &who("alice"), Some(Instant::now()));
         assert!(timed_out(&via_verb), "{}: verb_query ignored a passed deadline", b.name);
     }
 }
@@ -189,10 +248,15 @@ fn query_wall_without_a_deadline_returns_the_full_page() {
             std::thread::spawn(move || {
                 let _ = tx.send(e.ctx().verb_query(&pre, None, false, None, 0, None, &who("alice"), deadline));
             });
-            assert!(park.wait_reached(Duration::from_secs(15)), "{}: {held} was never read, so nothing was held", b.name);
+            assert!(
+                park.wait_reached(Duration::from_secs(15)),
+                "{}: {held} was never read, so nothing was held",
+                b.name
+            );
             std::thread::sleep(Duration::from_millis(600));
             park.release();
-            let r = rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{}: query did not return", b.name));
+            let r =
+                rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{}: query did not return", b.name));
             let (page, next) = r.unwrap_or_else(|e| panic!("{} (far={far}): {e}", b.name));
             assert_eq!(page.len(), 20, "{} (far={far}): the page lost rows", b.name);
             assert!(next.is_none(), "{} (far={far}): a cursor on a complete page", b.name);
@@ -214,7 +278,12 @@ fn query_wall_deadline_outranks_the_caps() {
             let held = group_parent(&q, 0);
             let park = fault.park_next_get_attrs(&held);
             let r = run_held_caps(b.name, &exec, &format!("{q}/"), 100, None, caps, "alice", &park, &held);
-            assert!(timed_out(&r), "{} ({what}): want Err(DeadlinePassed), got {:?}", b.name, r.as_ref().map(|p| (p.0.len(), p.1.is_some())));
+            assert!(
+                timed_out(&r),
+                "{} ({what}): want Err(DeadlinePassed), got {:?}",
+                b.name,
+                r.as_ref().map(|p| (p.0.len(), p.1.is_some()))
+            );
         }
     }
 }
@@ -234,13 +303,34 @@ fn query_wall_whole_prefix_scan_stops_at_the_deadline() {
         let exec = exec_inheriting(&fault);
         seed_groups(&store, &q, 20, "alice", PUBLIC_READ);
         let deadline = Instant::now() + Duration::from_millis(500);
-        fault.before_query_after(0, Box::new(move || std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100))));
+        fault.before_query_after(
+            0,
+            Box::new(move || {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100))
+            }),
+        );
         let reads = mem.read_calls();
-        let r = exec.ctx().query_objects_until(TokenPlane::Query, &format!("{q}/"), order_by, descending, None, 100, None, &who("alice"), SCAN_CAP, ANCESTOR_CAP, Some(deadline));
+        let r = exec.ctx().query_objects_until(
+            TokenPlane::Query,
+            &format!("{q}/"),
+            order_by,
+            descending,
+            None,
+            100,
+            None,
+            &who("alice"),
+            SCAN_CAP,
+            ANCESTOR_CAP,
+            Some(deadline),
+        );
         assert_eq!(fault.query_calls(), 1, "{what}: the hook did not run in the first store call, so nothing was held");
         assert!(timed_out(&r), "{what}: want Err(DeadlinePassed), got {:?}", r.as_ref().map(|p| p.0.len()));
         assert_eq!(mem.read_calls(), reads, "{what}: the store read objects after the deadline passed");
-        assert!(fault.get_attrs_log().is_empty(), "{what}: a record was judged after the deadline: {:?}", fault.get_attrs_log());
+        assert!(
+            fault.get_attrs_log().is_empty(),
+            "{what}: a record was judged after the deadline: {:?}",
+            fault.get_attrs_log()
+        );
     }
 }
 
@@ -281,8 +371,10 @@ fn seed_dir(dir: &std::path::Path) {
 const JS_PLAIN: &str = r#"function invoke(i){ obj.query({prefix: "p/", limit: 1}); return "returned"; }"#;
 const JS_SWALLOW: &str = r#"function invoke(i){ try { obj.query({prefix: "p/", limit: 1}); } catch (e) { return "caught"; } return "returned"; }"#;
 
-const JS_DESCENDING: &str = r#"function invoke(i){ obj.query({prefix: "p/", limit: 1, descending: true}); return "returned"; }"#;
-const JS_ORDER_BY: &str = r#"function invoke(i){ obj.query({prefix: "p/", limit: 1, orderBy: "v"}); return "returned"; }"#;
+const JS_DESCENDING: &str =
+    r#"function invoke(i){ obj.query({prefix: "p/", limit: 1, descending: true}); return "returned"; }"#;
+const JS_ORDER_BY: &str =
+    r#"function invoke(i){ obj.query({prefix: "p/", limit: 1, orderBy: "v"}); return "returned"; }"#;
 
 fn run(what: &'static str, process: bool, src: &'static str) -> Option<wall_rig::Outcome> {
     run_rig(Rig { what, process, js_source: Some(src), input: b"", seed: seed_rows, fifos: fifos() })
@@ -336,7 +428,7 @@ fn query_wall_http_answers_504_timeout() {
     let _guard = FifoGuard(dir.path().to_path_buf(), fifos());
     let d = dir.path().to_path_buf();
     let (resp, took, wrote) = bounded("query over http", move |rt| {
-        rt.block_on(async {
+        let st = setup(|| {
             let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(&d)).unwrap());
             let exec = WasmtimeExecutor::new(store.clone()).unwrap();
             exec.register_script_runtime("text/javascript", &runner).expect("register js runner");
@@ -344,16 +436,18 @@ fn query_wall_http_answers_504_timeout() {
             let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
             let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
             st.store = store;
-            let st = Arc::new(st);
             seed_dir(&d);
+            Arc::new(st)
+        });
+        rt.block_on(async {
             let saved = wall_rig::swap_for_fifos(&d, &fifos());
-            let wrote = Arc::new(AtomicBool::new(false));
+            let wrote = Arc::new(wall_rig::Written::new());
             wall_rig::write_first_later(&d, &row(0), saved, wrote.clone());
             let t = Instant::now();
             let resp = tokio::time::timeout(MARGIN, http(&st, "POST", "/v1/wl:rig", "text/plain", Vec::new()))
                 .await
                 .unwrap_or_else(|_| panic!("the query call never answered within {MARGIN:?}"));
-            (resp, t.elapsed(), wrote.load(Ordering::SeqCst))
+            (resp, t.elapsed(), wrote.get().is_some())
         })
     });
     assert!(wrote, "the read of the first FIFO was never held, so the rig proved nothing");

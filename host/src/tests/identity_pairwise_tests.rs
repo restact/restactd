@@ -44,9 +44,11 @@ fn executor(store: &Arc<dyn Store>, ic: IdentityConfig) -> WasmtimeExecutor {
     let key = crate::page_token::server_key(store.as_ref()).expect("page-token key");
     // The unit tests' shared compile cache, so the script runners are not cold-compiled per world.
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/test-compile-cache").to_string();
-    let cache = crate::compile_cache::CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone()))
-        .ok()
-        .flatten();
+    let cache = crate::compile_cache::CompileCacheConfig::resolve(move |k| {
+        (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone())
+    })
+    .ok()
+    .flatten();
     WasmtimeExecutor::with_backends_and_cache(
         store.clone(),
         coordinator,
@@ -88,11 +90,17 @@ fn process_world_over(m: Mode, patching: bool) -> Option<W> {
         return None;
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+    let store: Arc<dyn Store> =
+        Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = executor(&store, config(store.as_ref(), m));
-    let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");
+    let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+        .expect("process executor");
     pe.with_test_compile_child();
-    pe.set_exe(if patching { crate::tests::worker_no_cache_key_tests::patching_worker(dir.path(), &host).0 } else { host });
+    pe.set_exe(if patching {
+        crate::tests::worker_no_cache_key_tests::patching_worker(dir.path(), &host).0
+    } else {
+        host
+    });
     pe.set_confinement(None);
     let st = crate::tests::http_tests::mk_state(Arc::new(pe), Some(SECRET.to_vec()), Default::default());
     Some(W::from(finish(st, &store), store, Some(dir)))
@@ -131,7 +139,9 @@ const PROBE: &str = r#"function invoke(i){ return JSON.stringify({
 
 /// As [`PROBE`], and records the answer on `mark` so a frame with no response channel is observable.
 fn probe_mark(mark: &str) -> String {
-    format!(r#"function invoke(i){{ var r = JSON.stringify({{s: caller.subject()||null, k: caller.subjectKind()}}); obj.setAt("{mark}","seen",r); return r; }}"#)
+    format!(
+        r#"function invoke(i){{ var r = JSON.stringify({{s: caller.subject()||null, k: caller.subjectKind()}}); obj.setAt("{mark}","seen",r); return r; }}"#
+    )
 }
 
 fn j(text: &str) -> Value {
@@ -185,7 +195,11 @@ async fn core_root_frame(w: &W, n: &str) {
     assert_eq!(v2["s"], v["s"], "[{n}] two verbs of one owner see one name");
     // Two owners: a different name, and it is the other owner's derivation.
     let vb = probe(w, &ct, &b1).await;
-    assert_eq!(vb["s"].as_str(), Some(pw(st, &bob, &carol).as_str()), "[{n}] carol in bob's verb is pw(bob, carol): {vb}");
+    assert_eq!(
+        vb["s"].as_str(),
+        Some(pw(st, &bob, &carol).as_str()),
+        "[{n}] carol in bob's verb is pw(bob, carol): {vb}"
+    );
     assert_ne!(vb["s"], v["s"], "[{n}] two owners see two names");
     // Two callers of one verb: two names.
     let vd = probe(w, &dt, &a1).await;
@@ -214,9 +228,17 @@ async fn core_composition(w: &W, n: &str) {
     let v = probe(w, &ct, &outer).await;
     let st = w.store.as_ref();
     assert_eq!(v["o"]["s"].as_str(), Some(pw(st, &alice, &carol).as_str()), "[{n}] outer frame: pw(alice, carol): {v}");
-    assert_eq!(v["o"]["i"].as_str(), Some(pw(st, &alice, &carol).as_str()), "[{n}] outer invoker: pw(alice, carol): {v}");
+    assert_eq!(
+        v["o"]["i"].as_str(),
+        Some(pw(st, &alice, &carol).as_str()),
+        "[{n}] outer invoker: pw(alice, carol): {v}"
+    );
     let c = j(v["c"].as_str().unwrap_or_else(|| panic!("[{n}] compose result: {v}")));
-    assert_eq!(c["s"].as_str(), Some(pw(st, &bob, &carol).as_str()), "[{n}] the child (bob's) frame: pw(bob, carol): {c}");
+    assert_eq!(
+        c["s"].as_str(),
+        Some(pw(st, &bob, &carol).as_str()),
+        "[{n}] the child (bob's) frame: pw(bob, carol): {c}"
+    );
     // The child's granted invoker is the originator over the CHILD's owner, not the parent's.
     assert_eq!(c["i"].as_str(), Some(pw(st, &bob, &carol).as_str()), "[{n}] child invoker: pw(bob, originator): {c}");
     assert_ne!(c["s"], v["o"]["s"], "[{n}] two owners in one tree, two names");
@@ -232,7 +254,11 @@ async fn core_runs_as_owner(w: &W, n: &str) {
     let v = probe(w, &ct, &sw).await;
     let st = w.store.as_ref();
     assert_eq!(v["s"].as_str(), Some(pw(st, &alice, &alice).as_str()), "[{n}] the switched frame is pw(O, O): {v}");
-    assert_eq!(v["i"].as_str(), Some(pw(st, &alice, &carol).as_str()), "[{n}] the granted invoker is pw(O, caller): {v}");
+    assert_eq!(
+        v["i"].as_str(),
+        Some(pw(st, &alice, &carol).as_str()),
+        "[{n}] the granted invoker is pw(O, caller): {v}"
+    );
     assert_ne!(v["s"], v["i"], "[{n}] invoker != subject still detects a switched frame");
     assert_eq!(v["k"], "pairwise");
 }
@@ -282,8 +308,16 @@ async fn core_accessor(w: &W, n: &str) {
     let r = w.req("GET", &format!("/v1/{c}/1"), Some(&ct), None).await;
     is_ok(&r, "accessor get");
     let v = j(&r.text);
-    assert_eq!(v["s"].as_str(), Some(pw(w.store.as_ref(), &alice, &carol).as_str()), "[{n}] accessor :get is a root frame: pw(owner, caller): {v}");
-    assert_ne!(v["s"].as_str(), Some(pw(w.store.as_ref(), &carol, &carol).as_str()), "[{n}] not the object owner's frame");
+    assert_eq!(
+        v["s"].as_str(),
+        Some(pw(w.store.as_ref(), &alice, &carol).as_str()),
+        "[{n}] accessor :get is a root frame: pw(owner, caller): {v}"
+    );
+    assert_ne!(
+        v["s"].as_str(),
+        Some(pw(w.store.as_ref(), &carol, &carol).as_str()),
+        "[{n}] not the object owner's frame"
+    );
 }
 
 /// Delegation draft: a host that does not disclose answers the fixed string `delegated` for `actor()`, never a
@@ -308,7 +342,11 @@ async fn core_actor(w: &W, n: &str) {
     let (_g, dt) = w.grant(&at, &bob, false).await;
     let v = probe(w, &dt, &route).await;
     let st = w.store.as_ref();
-    assert_eq!(v["s"].as_str(), Some(pw(st, &dave, &alice).as_str()), "[{n}] control: dave's verb reads the delegating subject: {v}");
+    assert_eq!(
+        v["s"].as_str(),
+        Some(pw(st, &dave, &alice).as_str()),
+        "[{n}] control: dave's verb reads the delegating subject: {v}"
+    );
     assert_actor_delegated(w, &v, &[&dave, &alice], &bob, n, "delegated call");
     // Controls: the actor's own bearer and an anonymous caller are not delegated, so there is no actor to name.
     let own = probe(w, &bt, &route).await;
@@ -325,12 +363,25 @@ async fn core_actor_client(w: &W, n: &str) {
     let at = tok(&alice);
     let dave = uniq("dave");
     let route = deploy_probe(w, &tok(&dave), "", PROBE).await;
-    let (gid, secret, cid) = crate::tests::grants_exchange_tests::signed_in_with(&w.st, &at, json!({"read_only": false})).await;
+    let (gid, secret, cid) =
+        crate::tests::grants_exchange_tests::signed_in_with(&w.st, &at, json!({"read_only": false})).await;
     assert!(cid.starts_with("client:"), "[{n}] setup: a client actor: {cid}");
-    let r = crate::tests::grants_exchange_tests::ok(crate::tests::grants_exchange_tests::xchg(&w.st, &gid, &secret, crate::tests::grants_exchange_tests::SECRET_TYPE).await);
+    let r = crate::tests::grants_exchange_tests::ok(
+        crate::tests::grants_exchange_tests::xchg(
+            &w.st,
+            &gid,
+            &secret,
+            crate::tests::grants_exchange_tests::SECRET_TYPE,
+        )
+        .await,
+    );
     let dt = r.json["access_token"].as_str().expect("access_token").to_string();
     let v = probe(w, &dt, &route).await;
-    assert_eq!(v["s"].as_str(), Some(pw(w.store.as_ref(), &dave, &alice).as_str()), "[{n}] control: the client acts as alice: {v}");
+    assert_eq!(
+        v["s"].as_str(),
+        Some(pw(w.store.as_ref(), &dave, &alice).as_str()),
+        "[{n}] control: the client acts as alice: {v}"
+    );
     assert_actor_delegated(w, &v, &[&dave, &alice], &cid, n, "client actor");
     assert!(!v.to_string().contains("client:"), "[{n}] a client id reached the guest: {v}");
 }
@@ -343,7 +394,11 @@ async fn core_actor_switched(w: &W, n: &str) {
     let sw = deploy_probe(w, &ct, "runs_as=owner", PROBE).await;
     let (_g, dt) = w.grant(&at, &bob, false).await;
     let v = probe(w, &dt, &sw).await;
-    assert_eq!(v["s"].as_str(), Some(pw(w.store.as_ref(), &carol, &carol).as_str()), "[{n}] control: the switched frame runs as its owner: {v}");
+    assert_eq!(
+        v["s"].as_str(),
+        Some(pw(w.store.as_ref(), &carol, &carol).as_str()),
+        "[{n}] control: the switched frame runs as its owner: {v}"
+    );
     assert_actor_delegated(w, &v, &[&carol, &alice], &bob, n, "authority-switched frame");
     assert!(probe(w, &ct, &sw).await["a"].is_null(), "[{n}] control: the same frame with no delegation has no actor");
 }
@@ -362,7 +417,11 @@ async fn core_actor_hook(w: &W, n: &str) {
     let r = w.req("PUT", &format!("/v1/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
     let own = j(&w.text(&at, &mark, "seen").await);
-    assert_eq!(own["s"].as_str(), Some(pw(w.store.as_ref(), &alice, &alice).as_str()), "[{n}] control: the hook ran: {own}");
+    assert_eq!(
+        own["s"].as_str(),
+        Some(pw(w.store.as_ref(), &alice, &alice).as_str()),
+        "[{n}] control: the hook ran: {own}"
+    );
     assert!(own["a"].is_null(), "[{n}] a hook of a non-delegated write has no actor: {own}");
     let r = w.req("PUT", &format!("/v1/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
@@ -431,12 +490,27 @@ async fn core_fail_closed(w: &W, n: &str) {
     let (_g, dt) = w.grant(&at, &bob, false).await;
     // Control: the interface itself is live and ambient reads that need no key still answer.
     let r = w.hit(&ct, &live).await;
-    assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "false"), "[{n}] control: is-anonymous answers: {}", r.text);
+    assert_eq!(
+        (r.status, r.text.as_str()),
+        (StatusCode::OK, "false"),
+        "[{n}] control: is-anonymous answers: {}",
+        r.text
+    );
     let r = w.hit(&dt, &act).await;
-    assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "delegated"), "[{n}] actor() needs no key and answers `delegated`: {}", r.text);
+    assert_eq!(
+        (r.status, r.text.as_str()),
+        (StatusCode::OK, "delegated"),
+        "[{n}] actor() needs no key and answers `delegated`: {}",
+        r.text
+    );
     for (route, tok, what) in [(&subj, &ct, "subject"), (&inv, &ct, "invoker")] {
         let r = w.hit(tok, route).await;
-        assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "[{n}] {what}() with no key must trap: {}", r.text);
+        assert_eq!(
+            (r.status.as_u16(), r.json["restact_code"].as_str()),
+            (500, Some("internal")),
+            "[{n}] {what}() with no key must trap: {}",
+            r.text
+        );
         for real in [&carol, &alice, &bob] {
             assert!(!r.text.contains(real.as_str()), "[{n}] {what}() leaked {real}: {}", r.text);
         }
@@ -450,7 +524,14 @@ async fn core_owner_pin(w: &W, n: &str) {
     let (ot, bt) = (tok(&owner), tok(&bob));
     let c = uniq("idpin");
     let target = format!("{c}/1");
-    let put = w.req("PUT", &format!("/v1/{target}"), Some(&ot), Some(json!({"seed": "1", "$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}}))).await;
+    let put = w
+        .req(
+            "PUT",
+            &format!("/v1/{target}"),
+            Some(&ot),
+            Some(json!({"seed": "1", "$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}})),
+        )
+        .await;
     assert_eq!(put.status, StatusCode::CREATED, "[{n}] {}", put.text);
     let src = format!(
         r#"function invoke(i){{
@@ -470,7 +551,11 @@ async fn core_owner_pin(w: &W, n: &str) {
     let v = j(&r.text);
     assert_eq!(v["seed"], "1", "[{n}] control: the probe reads an ordinary member of {target}: {v}");
     assert!(!r.text.contains(&owner), "[{n}] $owner (the real subject) reached bob: {}", r.text);
-    assert_eq!(v["ctl"]["objects"].as_array().map(Vec::len), Some(1), "[{n}] control: a predicate on an ordinary member finds the object: {v}");
+    assert_eq!(
+        v["ctl"]["objects"].as_array().map(Vec::len),
+        Some(1),
+        "[{n}] control: a predicate on an ordinary member finds the object: {v}"
+    );
     assert_eq!(v["order"]["objects"], json!([]), "[{n}] ordering by $owner returns no rows: {v}");
     assert_eq!(v["pred"]["objects"], json!([]), "[{n}] a $owner predicate matches nothing: {v}");
     assert!(v["getAt"].is_null() || v["getAt"] == "ERR", "[{n}] get-at of $owner: {v}");
@@ -483,7 +568,15 @@ async fn core_owner_pin(w: &W, n: &str) {
 async fn deploy_wasm(w: &W, tok: &str, bytes: &[u8]) -> String {
     let o = uniq("idw");
     w.obj(tok, &o).await;
-    let r = w.raw("POST", &format!("/v1/modules?verb={o}:run&kind=action&exec=public&wall_ms=30000"), tok, "application/wasm", bytes.to_vec()).await;
+    let r = w
+        .raw(
+            "POST",
+            &format!("/v1/modules?verb={o}:run&kind=action&exec=public&wall_ms=30000"),
+            tok,
+            "application/wasm",
+            bytes.to_vec(),
+        )
+        .await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy wasm: {}", r.text);
     format!("{o}:run")
 }
@@ -499,7 +592,15 @@ const PY_SRC: &str = "def invoke(i):\n\
 async fn deploy_py(w: &W, tok: &str) -> String {
     let o = uniq("idp");
     w.obj(tok, &o).await;
-    let r = w.raw("POST", &format!("/v1/modules?verb={o}:run&kind=action&lang=text/x-python&exec=public&wall_ms=30000"), tok, "text/x-python", PY_SRC.as_bytes().to_vec()).await;
+    let r = w
+        .raw(
+            "POST",
+            &format!("/v1/modules?verb={o}:run&kind=action&lang=text/x-python&exec=public&wall_ms=30000"),
+            tok,
+            "text/x-python",
+            PY_SRC.as_bytes().to_vec(),
+        )
+        .await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy py: {}", r.text);
     format!("{o}:run")
 }
@@ -512,7 +613,12 @@ async fn ask(w: &W, tok: &str, route: &str, cmd: &str) -> String {
 
 /// As [`ask`], with no credential.
 async fn ask_anon(w: &W, route: &str, cmd: &str) -> String {
-    let rq = Request::builder().method("POST").uri(format!("/v1/{route}")).header(header::CONTENT_TYPE, "text/plain").body(Body::from(cmd.to_string())).expect("request");
+    let rq = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/{route}"))
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(cmd.to_string()))
+        .expect("request");
     let resp = crate::grants::test_router(&w.st).oneshot(rq).await.expect("response");
     assert_eq!(resp.status(), StatusCode::OK, "{route} {cmd} anonymous");
     String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body")).to_string()
@@ -525,9 +631,25 @@ async fn core_other_tiers_pairwise(w: &W, n: &str, wasm: &[u8], py: bool) {
     let (at, bt, ct) = (tok(&alice), tok(&bob), tok(&carol));
     let st = w.store.as_ref();
     let mut tiers: Vec<(&str, String, String, String, &str, &str, &str)> = Vec::new();
-    tiers.push(("wasm", deploy_wasm(w, &at, wasm).await, deploy_wasm(w, &at, wasm).await, deploy_wasm(w, &bt, wasm).await, "whoami", "kind", "claim sub"));
+    tiers.push((
+        "wasm",
+        deploy_wasm(w, &at, wasm).await,
+        deploy_wasm(w, &at, wasm).await,
+        deploy_wasm(w, &bt, wasm).await,
+        "whoami",
+        "kind",
+        "claim sub",
+    ));
     if py {
-        tiers.push(("py", deploy_py(w, &at).await, deploy_py(w, &at).await, deploy_py(w, &bt).await, "who", "kind", "sub"));
+        tiers.push((
+            "py",
+            deploy_py(w, &at).await,
+            deploy_py(w, &at).await,
+            deploy_py(w, &bt).await,
+            "who",
+            "kind",
+            "sub",
+        ));
     }
     for (tier, a1, a2, b1, who, kind, sub) in tiers {
         let want = pw(st, &alice, &carol);
@@ -596,7 +718,12 @@ async fn core_other_tiers_real(w: &W, n: &str, wasm: &[u8], py: bool) {
 
 async fn features(w: &W) -> Vec<String> {
     let d = w.req("GET", "/.well-known/restact", None, None).await;
-    d.json["service"]["features"].as_array().expect("features").iter().filter_map(|f| f.as_str().map(str::to_string)).collect()
+    d.json["service"]["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .filter_map(|f| f.as_str().map(str::to_string))
+        .collect()
 }
 
 /// D1: `identity-subject-kind` always; `identity-real` exactly when disclosing; `requires=identity-real` is
@@ -762,7 +889,8 @@ async fn idpw_no_disclosure_channel_python_requires_cases() {
 /// The same identifiers after a restart: a new executor over the same durable store reads the stored key.
 async fn idpw_identifiers_survive_a_restart_on_fs() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+    let store: Arc<dyn Store> =
+        Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let Some(w) = world(store.clone(), Mode::Pairwise) else { return };
     let (alice, carol) = (uniq("alice"), uniq("carol"));
     let (at, ct) = (tok(&alice), tok(&carol));
@@ -770,9 +898,17 @@ async fn idpw_identifiers_survive_a_restart_on_fs() {
     let before = probe(&w, &ct, &route).await;
     assert_eq!(before["s"].as_str(), Some(pw(store.as_ref(), &alice, &carol).as_str()), "setup: the derivation");
     drop(w);
-    let reopened: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("reopen FsStore"));
+    let reopened: Arc<dyn Store> =
+        Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("reopen FsStore"));
     let w = W::from(
-        finish(crate::tests::http_tests::mk_state(Arc::new(WasmtimeExecutor::new(reopened.clone()).expect("executor")), Some(SECRET.to_vec()), Default::default()), &reopened),
+        finish(
+            crate::tests::http_tests::mk_state(
+                Arc::new(WasmtimeExecutor::new(reopened.clone()).expect("executor")),
+                Some(SECRET.to_vec()),
+                Default::default(),
+            ),
+            &reopened,
+        ),
         reopened.clone(),
         None,
     );
@@ -889,10 +1025,19 @@ async fn idpw_a_worker_request_without_identity_fields_fails_closed() {
 
     set(json!({"identity_key_b64": null}));
     let r = w.raw("POST", &uri, &ct, "text/plain", b"whoami".to_vec()).await;
-    assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "a request without the identity key must trap subject(): {}", r.text);
+    assert_eq!(
+        (r.status.as_u16(), r.json["restact_code"].as_str()),
+        (500, Some("internal")),
+        "a request without the identity key must trap subject(): {}",
+        r.text
+    );
     assert_ne!(r.text, carol, "the real subject was disclosed: {}", r.text);
-    let sent: Value = serde_json::from_slice(&std::fs::read(patch.with_file_name("request.json")).expect("the proxy recorded the request")).expect("a JSON request");
-    let named: Vec<&String> = sent.as_object().expect("an object").keys().filter(|k| k.starts_with("identity_")).collect();
+    let sent: Value = serde_json::from_slice(
+        &std::fs::read(patch.with_file_name("request.json")).expect("the proxy recorded the request"),
+    )
+    .expect("a JSON request");
+    let named: Vec<&String> =
+        sent.as_object().expect("an object").keys().filter(|k| k.starts_with("identity_")).collect();
     assert!(named.is_empty(), "the worker's request carried identity members, so the cell tested nothing: {named:?}");
 }
 
@@ -916,7 +1061,14 @@ fn native_who(ctx: &mut NativeCtx) -> Result<Vec<u8>, InvocationError> {
     Ok(serde_json::to_vec(&v).unwrap_or_default())
 }
 
-fn reg(exec: &WasmtimeExecutor, route: &str, owner: &str, kind: VerbKind, tweak: impl FnOnce(&mut NativeVerbSpec), h: crate::wasm_exec::NativeHandler) {
+fn reg(
+    exec: &WasmtimeExecutor,
+    route: &str,
+    owner: &str,
+    kind: VerbKind,
+    tweak: impl FnOnce(&mut NativeVerbSpec),
+    h: crate::wasm_exec::NativeHandler,
+) {
     let mut spec = NativeVerbSpec::new(kind, crate::policy::Policy::default_for(owner));
     spec.granted_data = kind == VerbKind::Action;
     tweak(&mut spec);
@@ -946,55 +1098,97 @@ fn native_world_log(store: Arc<dyn Store>, m: Mode) -> Option<(W, FxLog, Arc<cra
     reg(&exec, "natanon:who", "anonymous", VerbKind::Function, |s| s.invoker_grant = true, who.clone());
     reg(&exec, "natcarol:who", "carol", VerbKind::Function, |s| s.invoker_grant = true, who.clone());
     reg(&exec, "natcarolng:who", "carol", VerbKind::Function, |_| {}, who.clone());
-    reg(&exec, "natcarolro:who", "carol", VerbKind::Function, |s| {
-        s.invoker_grant = true;
-        s.runs_as_owner = true;
-    }, who);
-    reg(&exec, "natswallow:who", "anonymous", VerbKind::Function, |_| {}, Arc::new(|ctx: &mut NativeCtx| {
-        let s = ctx.subject().ok().flatten();
-        Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
-    }));
-    reg(&exec, "natplain:who", "anonymous", VerbKind::Function, |_| {}, Arc::new(|ctx: &mut NativeCtx| {
-        let v = json!({ "an": ctx.is_anonymous(), "a": ctx.actor(), "dept": ctx.claim("dept") });
-        Ok(serde_json::to_vec(&v).unwrap_or_default())
-    }));
-    reg(&exec, "natbuf/{id}:run", "carol", VerbKind::Action, |s| s.runs_as_owner = true, Arc::new(|ctx: &mut NativeCtx| {
-        ctx.set("buffered", "yes")?;
-        let s = ctx.subject()?;
-        Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
-    }));
-    reg(&exec, "natswbuf/{id}:run", "carol", VerbKind::Action, |s| s.runs_as_owner = true, Arc::new(|ctx: &mut NativeCtx| {
-        ctx.set("buffered", "yes")?;
-        let s = ctx.subject().ok().flatten();
-        Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
-    }));
+    reg(
+        &exec,
+        "natcarolro:who",
+        "carol",
+        VerbKind::Function,
+        |s| {
+            s.invoker_grant = true;
+            s.runs_as_owner = true;
+        },
+        who,
+    );
+    reg(
+        &exec,
+        "natswallow:who",
+        "anonymous",
+        VerbKind::Function,
+        |_| {},
+        Arc::new(|ctx: &mut NativeCtx| {
+            let s = ctx.subject().ok().flatten();
+            Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
+        }),
+    );
+    reg(
+        &exec,
+        "natplain:who",
+        "anonymous",
+        VerbKind::Function,
+        |_| {},
+        Arc::new(|ctx: &mut NativeCtx| {
+            let v = json!({ "an": ctx.is_anonymous(), "a": ctx.actor(), "dept": ctx.claim("dept") });
+            Ok(serde_json::to_vec(&v).unwrap_or_default())
+        }),
+    );
+    reg(
+        &exec,
+        "natbuf/{id}:run",
+        "carol",
+        VerbKind::Action,
+        |s| s.runs_as_owner = true,
+        Arc::new(|ctx: &mut NativeCtx| {
+            ctx.set("buffered", "yes")?;
+            let s = ctx.subject()?;
+            Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
+        }),
+    );
+    reg(
+        &exec,
+        "natswbuf/{id}:run",
+        "carol",
+        VerbKind::Action,
+        |s| s.runs_as_owner = true,
+        Arc::new(|ctx: &mut NativeCtx| {
+            ctx.set("buffered", "yes")?;
+            let s = ctx.subject().ok().flatten();
+            Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
+        }),
+    );
     let fx_log = log.clone();
-    reg(&exec, "natfx/{id}:run", "carol", VerbKind::Action, |s| {
-        s.runs_as_owner = true;
-        s.granted_event = true;
-        s.granted_compose = true;
-        s.allowed_calls.insert("natplain:who".to_string());
-    }, Arc::new(move |ctx: &mut NativeCtx| {
-        let _ = ctx.subject();
-        let input: Value = serde_json::from_slice(ctx.input()).unwrap_or(Value::Null);
-        let foreign = input["foreign"].as_str().unwrap_or("").to_string();
-        let topic = input["topic"].as_str().unwrap_or("").to_string();
-        let code = |r: Result<(), InvocationError>| r.err().map_or("ok".to_string(), |e| e.code);
-        let out = vec![
-            code(ctx.set("bound", "x")),
-            code(ctx.set_value("boundv", &json!("x"))),
-            code(ctx.remove("seed")),
-            code(ctx.set_at(&foreign, "leak", "yes")),
-            code(ctx.set_value_at(&foreign, "leakv", &json!("yes"))),
-            code(ctx.remove_at(&foreign, "seed")),
-            code(ctx.set_subject("who")),
-            code(ctx.set_subject_at(&foreign, "who")),
-            code(ctx.publish(&topic, "leaked", "{}")),
-            code(ctx.compose("natplain:who", Vec::new()).map(|_| ())),
-        ];
-        *fx_log.lock().unwrap_or_else(|e| e.into_inner()) = out;
-        Ok(Vec::new())
-    }));
+    reg(
+        &exec,
+        "natfx/{id}:run",
+        "carol",
+        VerbKind::Action,
+        |s| {
+            s.runs_as_owner = true;
+            s.granted_event = true;
+            s.granted_compose = true;
+            s.allowed_calls.insert("natplain:who".to_string());
+        },
+        Arc::new(move |ctx: &mut NativeCtx| {
+            let _ = ctx.subject();
+            let input: Value = serde_json::from_slice(ctx.input()).unwrap_or(Value::Null);
+            let foreign = input["foreign"].as_str().unwrap_or("").to_string();
+            let topic = input["topic"].as_str().unwrap_or("").to_string();
+            let code = |r: Result<(), InvocationError>| r.err().map_or("ok".to_string(), |e| e.code);
+            let out = vec![
+                code(ctx.set("bound", "x")),
+                code(ctx.set_value("boundv", &json!("x"))),
+                code(ctx.remove("seed")),
+                code(ctx.set_at(&foreign, "leak", "yes")),
+                code(ctx.set_value_at(&foreign, "leakv", &json!("yes"))),
+                code(ctx.remove_at(&foreign, "seed")),
+                code(ctx.set_subject("who")),
+                code(ctx.set_subject_at(&foreign, "who")),
+                code(ctx.publish(&topic, "leaked", "{}")),
+                code(ctx.compose("natplain:who", Vec::new()).map(|_| ())),
+            ];
+            *fx_log.lock().unwrap_or_else(|e| e.into_inner()) = out;
+            Ok(Vec::new())
+        }),
+    );
     let bus = exec.event_bus();
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
     Some((W::from(finish(st, &store), store, None), log, bus))
@@ -1021,11 +1215,21 @@ async fn idpw_native_root_reads_pairwise_over_its_owner() {
         let st = w.store.as_ref();
         let anon = nprobe(&w, &at, "natanon:who").await;
         let want = pw(st, "anonymous", &alice);
-        assert_eq!(anon["s"].as_str(), Some(want.as_str()), "[{}] alice on the anonymous-owned native is pw(anonymous, alice): {anon}", b.name);
+        assert_eq!(
+            anon["s"].as_str(),
+            Some(want.as_str()),
+            "[{}] alice on the anonymous-owned native is pw(anonymous, alice): {anon}",
+            b.name
+        );
         assert_pairwise_shape(anon["s"].as_str().unwrap_or(""), &alice, "alice on natanon:who");
         let carol = nprobe(&w, &at, "natcarol:who").await;
         let want_c = pw(st, "carol", &alice);
-        assert_eq!(carol["s"].as_str(), Some(want_c.as_str()), "[{}] alice on carol's native is pw(carol, alice): {carol}", b.name);
+        assert_eq!(
+            carol["s"].as_str(),
+            Some(want_c.as_str()),
+            "[{}] alice on carol's native is pw(carol, alice): {carol}",
+            b.name
+        );
         // Controls: two owners derive two names; the answer is not a constant.
         assert_ne!(want, want_c, "[{}] harness: two owners derive two names", b.name);
         assert_ne!(anon["s"], carol["s"], "[{}] two native owners, two names", b.name);
@@ -1051,7 +1255,12 @@ async fn idpw_native_matches_an_upload_of_the_same_owner() {
         let route = deploy_probe(&w, &ct, "", PROBE).await;
         let up = probe(&w, &at, &route).await;
         let nat = nprobe(&w, &at, "natcarol:who").await;
-        assert_eq!(up["s"].as_str(), Some(pw(w.store.as_ref(), "carol", &alice).as_str()), "[{}] control: the upload reads pw(carol, alice): {up}", b.name);
+        assert_eq!(
+            up["s"].as_str(),
+            Some(pw(w.store.as_ref(), "carol", &alice).as_str()),
+            "[{}] control: the upload reads pw(carol, alice): {up}",
+            b.name
+        );
         assert_eq!(nat["s"], up["s"], "[{}] a native and an upload of one owner read one name: {nat} vs {up}", b.name);
     }
 }
@@ -1064,15 +1273,27 @@ async fn idpw_native_output_does_not_launder_into_a_composer() {
         let (bob, marker) = (uniq("bob"), tok(MARKER));
         let bt = tok(&bob);
         for (native, owner) in [("natanon:who", "anonymous"), ("natcarol:who", "carol")] {
-            let src = format!(r#"function invoke(i){{ return JSON.stringify({{mine: caller.subject()||null, got: compose("{native}","")}}); }}"#);
+            let src = format!(
+                r#"function invoke(i){{ return JSON.stringify({{mine: caller.subject()||null, got: compose("{native}","")}}); }}"#
+            );
             let route = deploy_probe(&w, &bt, &format!("calls={native}"), &src).await;
             let r = w.hit(&marker, &route).await;
             is_ok(&r, &route);
-            assert!(!r.text.contains(MARKER), "[{}] the real subject reached a composer through {native}: {}", b.name, r.text);
+            assert!(
+                !r.text.contains(MARKER),
+                "[{}] the real subject reached a composer through {native}: {}",
+                b.name,
+                r.text
+            );
             let v = j(&r.text);
             let got = j(v["got"].as_str().unwrap_or_else(|| panic!("[{}] compose result: {v}", b.name)));
             let want = pw(w.store.as_ref(), owner, MARKER);
-            assert_eq!(got["s"].as_str(), Some(want.as_str()), "[{}] {native} read through compose is pw({owner}, caller): {got}", b.name);
+            assert_eq!(
+                got["s"].as_str(),
+                Some(want.as_str()),
+                "[{}] {native} read through compose is pw({owner}, caller): {got}",
+                b.name
+            );
             assert_ne!(got["s"], v["mine"], "[{}] the composer's own name differs from the native's: {v}", b.name);
         }
     }
@@ -1096,7 +1317,13 @@ async fn idpw_native_output_does_not_launder_into_a_python_composer() {
         let r = w.hit(&marker, &route).await;
         is_ok(&r, &route);
         assert!(!r.text.contains(MARKER), "[{}] the real subject reached a Python composer: {}", b.name, r.text);
-        assert_eq!(j(&r.text)["s"].as_str(), Some(pw(w.store.as_ref(), "anonymous", MARKER).as_str()), "[{}] {}", b.name, r.text);
+        assert_eq!(
+            j(&r.text)["s"].as_str(),
+            Some(pw(w.store.as_ref(), "anonymous", MARKER).as_str()),
+            "[{}] {}",
+            b.name,
+            r.text
+        );
     }
 }
 
@@ -1117,8 +1344,18 @@ async fn idpw_native_runs_as_owner_and_invoker() {
         let at = tok(&alice);
         let st = w.store.as_ref();
         let v = nprobe(&w, &at, "natcarolro:who").await;
-        assert_eq!(v["s"].as_str(), Some(pw(st, "carol", "carol").as_str()), "[{}] the switched frame is pw(carol, carol): {v}", b.name);
-        assert_eq!(v["i"].as_str(), Some(pw(st, "carol", &alice).as_str()), "[{}] the granted invoker is pw(carol, alice): {v}", b.name);
+        assert_eq!(
+            v["s"].as_str(),
+            Some(pw(st, "carol", "carol").as_str()),
+            "[{}] the switched frame is pw(carol, carol): {v}",
+            b.name
+        );
+        assert_eq!(
+            v["i"].as_str(),
+            Some(pw(st, "carol", &alice).as_str()),
+            "[{}] the granted invoker is pw(carol, alice): {v}",
+            b.name
+        );
         assert_ne!(v["s"], v["i"], "[{}] invoker != subject still detects a switched frame", b.name);
         assert!(!v.to_string().contains(&alice), "[{}] the real caller reached the answer: {v}", b.name);
     }
@@ -1131,7 +1368,12 @@ async fn idpw_native_ungranted_invoker_is_none() {
         let alice = uniq("alice");
         let at = tok(&alice);
         let v = nprobe(&w, &at, "natcarolng:who").await;
-        assert_eq!(v["s"].as_str(), Some(pw(w.store.as_ref(), "carol", &alice).as_str()), "[{}] control: the subject is pairwise: {v}", b.name);
+        assert_eq!(
+            v["s"].as_str(),
+            Some(pw(w.store.as_ref(), "carol", &alice).as_str()),
+            "[{}] control: the subject is pairwise: {v}",
+            b.name
+        );
         assert!(v["i"].is_null(), "[{}] no invoker grant, no invoker: {v}", b.name);
     }
 }
@@ -1172,11 +1414,21 @@ async fn idpw_native_actor_is_delegated() {
         let (alice, at, bob, bt) = pair();
         let (_g, dt) = w.grant(&at, &bob, false).await;
         let v = nprobe(&w, &dt, "natcarol:who").await;
-        assert_eq!(v["s"].as_str(), Some(pw(w.store.as_ref(), "carol", &alice).as_str()), "[{}] control: the delegating subject, pairwise: {v}", b.name);
+        assert_eq!(
+            v["s"].as_str(),
+            Some(pw(w.store.as_ref(), "carol", &alice).as_str()),
+            "[{}] control: the delegating subject, pairwise: {v}",
+            b.name
+        );
         assert_eq!(v["a"].as_str(), Some("delegated"), "[{}] a native's actor() is the fixed string: {v}", b.name);
         assert!(!v.to_string().contains(&bob), "[{}] the actor's real subject reached the answer: {v}", b.name);
         let own = nprobe(&w, &bt, "natcarol:who").await;
-        assert_eq!(own["s"].as_str(), Some(pw(w.store.as_ref(), "carol", &bob).as_str()), "[{}] control: bob's own call: {own}", b.name);
+        assert_eq!(
+            own["s"].as_str(),
+            Some(pw(w.store.as_ref(), "carol", &bob).as_str()),
+            "[{}] control: bob's own call: {own}",
+            b.name
+        );
         assert!(own["a"].is_null(), "[{}] no delegation, no actor: {own}", b.name);
     }
 }
@@ -1213,7 +1465,13 @@ async fn idpw_native_keyless_fails_closed() {
         assert!(j(&r.text)["s"].is_null(), "[{}] anonymous reads none: {}", b.name, r.text);
         for route in ["natanon:who", "natswallow:who"] {
             let r = nget(&w, Some(&at), route).await;
-            assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "[{}] {route} keyless must fail: {}", b.name, r.text);
+            assert_eq!(
+                (r.status.as_u16(), r.json["restact_code"].as_str()),
+                (500, Some("internal")),
+                "[{}] {route} keyless must fail: {}",
+                b.name,
+                r.text
+            );
             assert!(r.text.contains("identity key"), "[{}] {route} names the missing key: {}", b.name, r.text);
             assert!(!r.text.contains(&alice), "[{}] {route} leaked the caller: {}", b.name, r.text);
         }
@@ -1223,8 +1481,19 @@ async fn idpw_native_keyless_fails_closed() {
             let bound = format!("natbuf-{o}");
             w.obj(&ct, &format!("{route_stem}/{bound}")).await;
             let r = w.hit(&ct, &format!("{route_stem}/{bound}:run")).await;
-            assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "[{}] {route_stem} keyless must fail: {}", b.name, r.text);
-            assert_eq!(w.text(&ct, &format!("{route_stem}/{bound}"), "buffered").await, "", "[{}] a write buffered before the fault was committed by a handler that {how}", b.name);
+            assert_eq!(
+                (r.status.as_u16(), r.json["restact_code"].as_str()),
+                (500, Some("internal")),
+                "[{}] {route_stem} keyless must fail: {}",
+                b.name,
+                r.text
+            );
+            assert_eq!(
+                w.text(&ct, &format!("{route_stem}/{bound}"), "buffered").await,
+                "",
+                "[{}] a write buffered before the fault was committed by a handler that {how}",
+                b.name
+            );
         }
         // A composer that catches the failure reads the host code `internal`.
         let bob = tok(&uniq("bob"));
@@ -1256,7 +1525,12 @@ async fn idpw_native_keyed_writers_commit() {
             w.obj(&ct, &format!("{route_stem}/{bound}")).await;
             let r = w.hit(&ct, &format!("{route_stem}/{bound}:run")).await;
             assert_eq!(r.status.as_u16(), 200, "[{}] {route_stem} keyed: {}", b.name, r.text);
-            assert_eq!(w.text(&ct, &format!("{route_stem}/{bound}"), "buffered").await, "yes", "[{}] {route_stem} keyed must commit", b.name);
+            assert_eq!(
+                w.text(&ct, &format!("{route_stem}/{bound}"), "buffered").await,
+                "yes",
+                "[{}] {route_stem} keyed must commit",
+                b.name
+            );
         }
     }
 }
@@ -1271,25 +1545,74 @@ async fn idpw_native_keyless_refuses_later_effects() {
             let (bound, foreign, topic) = (uniq("idpwfx"), uniq("idpwfxforeign"), uniq("idpwfxtopic"));
             w.obj(&ct, &format!("natfx/{bound}")).await;
             w.obj(&ct, &foreign).await;
-            let r = w.req("POST", &format!("/v1/natfx/{bound}:run"), Some(&ct), Some(json!({"foreign": foreign, "topic": topic}))).await;
+            let r = w
+                .req(
+                    "POST",
+                    &format!("/v1/natfx/{bound}:run"),
+                    Some(&ct),
+                    Some(json!({"foreign": foreign, "topic": topic})),
+                )
+                .await;
             let out = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let (replay, _rx) = bus.subscribe(&topic, 0);
             if keyed {
                 assert_eq!(r.status.as_u16(), 200, "[{}] control: {}", b.name, r.text);
                 assert_eq!(w.text(&ct, &foreign, "leak").await, "yes", "[{}] control: the foreign write lands", b.name);
                 assert!(!replay.is_empty(), "[{}] control: the event reaches the bus: {out:?}", b.name);
-                assert_eq!((out[3].as_str(), out[8].as_str(), out[9].as_str()), ("ok", "ok", "ok"), "[{}] control outcomes: {out:?}", b.name);
+                assert_eq!(
+                    (out[3].as_str(), out[8].as_str(), out[9].as_str()),
+                    ("ok", "ok", "ok"),
+                    "[{}] control outcomes: {out:?}",
+                    b.name
+                );
             } else {
-                assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "[{}] the frame fails: {}", b.name, r.text);
+                assert_eq!(
+                    (r.status.as_u16(), r.json["restact_code"].as_str()),
+                    (500, Some("internal")),
+                    "[{}] the frame fails: {}",
+                    b.name,
+                    r.text
+                );
                 assert_eq!(out.len(), 10, "[{}] the handler ran to the end: {out:?}", b.name);
-                let names = ["set", "set_value", "remove", "set_at", "set_value_at", "remove_at", "set_subject", "set_subject_at", "publish", "compose"];
+                let names = [
+                    "set",
+                    "set_value",
+                    "remove",
+                    "set_at",
+                    "set_value_at",
+                    "remove_at",
+                    "set_subject",
+                    "set_subject_at",
+                    "publish",
+                    "compose",
+                ];
                 for (n, c) in names.iter().zip(&out) {
                     assert_eq!(c, "internal", "[{}] {n} after the fault must be refused: {out:?}", b.name);
                 }
-                assert_eq!(w.text(&ct, &foreign, "leak").await, "", "[{}] a foreign write after the fault landed", b.name);
-                assert_eq!(w.text(&ct, &foreign, "leakv").await, "", "[{}] a foreign typed write after the fault landed", b.name);
-                assert_eq!(w.text(&ct, &foreign, "seed").await, "1", "[{}] a foreign remove after the fault landed", b.name);
-                assert!(replay.is_empty(), "[{}] an event published after the fault reached the bus: {} events", b.name, replay.len());
+                assert_eq!(
+                    w.text(&ct, &foreign, "leak").await,
+                    "",
+                    "[{}] a foreign write after the fault landed",
+                    b.name
+                );
+                assert_eq!(
+                    w.text(&ct, &foreign, "leakv").await,
+                    "",
+                    "[{}] a foreign typed write after the fault landed",
+                    b.name
+                );
+                assert_eq!(
+                    w.text(&ct, &foreign, "seed").await,
+                    "1",
+                    "[{}] a foreign remove after the fault landed",
+                    b.name
+                );
+                assert!(
+                    replay.is_empty(),
+                    "[{}] an event published after the fault reached the bus: {} events",
+                    b.name,
+                    replay.len()
+                );
             }
         }
     }
@@ -1303,7 +1626,12 @@ async fn idpw_native_anonymous_caller() {
         let at = tok(&alice);
         // Control: the same route answers a named caller a pairwise name, so a null below is not a dead route.
         let named = nprobe(&w, &at, "natcarol:who").await;
-        assert_eq!(named["s"].as_str(), Some(pw(w.store.as_ref(), "carol", &alice).as_str()), "[{}] control: {named}", b.name);
+        assert_eq!(
+            named["s"].as_str(),
+            Some(pw(w.store.as_ref(), "carol", &alice).as_str()),
+            "[{}] control: {named}",
+            b.name
+        );
         let r = nget(&w, None, "natcarol:who").await;
         is_ok(&r, "anonymous");
         let v = j(&r.text);

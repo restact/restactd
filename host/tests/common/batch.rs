@@ -12,7 +12,11 @@ use std::time::{Duration, Instant};
 const SLOW_CASE: Duration = Duration::from_secs(30);
 
 fn why(payload: &(dyn std::any::Any + Send)) -> String {
-    payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_else(|| "(non-string panic payload)".into())
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_else(|| "(non-string panic payload)".into())
 }
 
 /// Runs each `(label, case)`, then panics with every failing label and its panic message.

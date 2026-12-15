@@ -47,7 +47,8 @@ fn spawn(env: &[(&str, OsString)]) -> Proc {
     for (k, v) in env {
         c.env(k, v);
     }
-    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
+    let mut child =
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
     let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     Proc { child, stdout, stderr, stdout_reader, stderr_reader }
@@ -171,8 +172,5 @@ fn jwt_max_ttl_boot_batch_01() {
 
 #[test]
 fn jwt_max_ttl_boot_batch_02() {
-    batch!(
-        a_valid_cap_boots_silently,
-        unset_boots_silently_with_a_secret,
-    );
+    batch!(a_valid_cap_boots_silently, unset_boots_silently_with_a_secret,);
 }

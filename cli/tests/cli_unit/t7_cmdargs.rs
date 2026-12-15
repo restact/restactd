@@ -8,8 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use restact::cmdargs::{
-    call_method, data_url_path, default_content_type, language_for_path, rm_url_path,
-    route_url_path,
+    call_method, data_url_path, default_content_type, language_for_path, rm_url_path, route_url_path,
 };
 use restact::discovery::VerbKind;
 
@@ -58,10 +57,7 @@ fn both_method_flags_together_are_an_error() {
 #[test]
 fn a_route_becomes_a_v1_path_with_the_braces_encoded_once() {
     let p = route_url_path("docs/{id}:read").unwrap();
-    assert!(
-        p == "/v1/docs/%7Bid%7D:read" || p == "/v1/docs/%7Bid%7D%3Aread",
-        "{p}"
-    );
+    assert!(p == "/v1/docs/%7Bid%7D:read" || p == "/v1/docs/%7Bid%7D%3Aread", "{p}");
     assert!(!p.contains("%25"), "double-encoded: {p}");
     assert_eq!(route_url_path("docs:summarize").unwrap().replace("%3A", ":"), "/v1/docs:summarize");
     assert_eq!(route_url_path("docs/42:read").unwrap().replace("%3A", ":"), "/v1/docs/42:read");
@@ -77,10 +73,7 @@ fn an_unsafe_route_is_refused() {
 #[test]
 fn a_data_path_is_passed_through_including_verb_properties() {
     assert_eq!(data_url_path("docs/a").unwrap(), "/v1/docs/a");
-    assert_eq!(
-        data_url_path("docs:summarize/policy").unwrap().replace("%3A", ":"),
-        "/v1/docs:summarize/policy"
-    );
+    assert_eq!(data_url_path("docs:summarize/policy").unwrap().replace("%3A", ":"), "/v1/docs:summarize/policy");
 }
 
 #[test]
@@ -93,10 +86,7 @@ fn an_unsafe_data_path_is_refused() {
 #[test]
 fn rm_of_a_route_removes_its_code_and_of_an_object_removes_the_object() {
     assert_eq!(rm_url_path("docs/a").unwrap(), "/v1/docs/a");
-    assert_eq!(
-        rm_url_path("docs:rec").unwrap().replace("%3A", ":"),
-        "/v1/docs:rec/code"
-    );
+    assert_eq!(rm_url_path("docs:rec").unwrap().replace("%3A", ":"), "/v1/docs:rec/code");
     assert!(rm_url_path("a/../b").is_err());
 }
 

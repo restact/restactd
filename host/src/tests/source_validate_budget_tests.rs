@@ -27,8 +27,8 @@ use axum::http::{header, HeaderMap, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::tests::grants_tests::{backends, uniq};
 use crate::store::Store;
+use crate::tests::grants_tests::{backends, uniq};
 use crate::AppState;
 
 /// The window the executor under test validates within (the engine's floor is one 10 ms tick).
@@ -130,7 +130,9 @@ impl World {
         }
         let exec: Arc<dyn crate::executors::Executor> = match process_dir {
             Some(d) => {
-                let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(d.to_str().expect("utf8").to_string())).expect("process executor");
+                let mut pe =
+                    crate::process_exec::ProcessExecutor::new(inner, Some(d.to_str().expect("utf8").to_string()))
+                        .expect("process executor");
                 pe.set_confinement(None);
                 Arc::new(pe)
             }
@@ -205,7 +207,11 @@ fn assert_timeout(r: &Resp, what: &str) {
     assert!(r.headers.get(header::RETRY_AFTER).is_some(), "{what}: 503 without Retry-After");
     assert!(!r.body.is_empty(), "{what}: empty 503 body");
     // Pin the budget path's own detail: an in-flight-permit 503 is also `unavailable`.
-    assert!(r.text().contains("source validation timed out"), "{what}: a 503, but not the validation timeout: {}", r.text());
+    assert!(
+        r.text().contains("source validation timed out"),
+        "{what}: a 503, but not the validation timeout: {}",
+        r.text()
+    );
     let j = r.json();
     let ty = j.get("restact_code").or_else(|| j.get("type")).map(|v| v.to_string()).unwrap_or_default();
     assert!(ty.contains("unavailable"), "{what}: problem type must be unavailable: {}", r.text());
@@ -215,13 +221,8 @@ fn assert_timeout(r: &Resp, what: &str) {
 /// binary, so only the in-process backend does).
 async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>, t: Tier, label: &str) {
     let u = uniq("sv");
-    let (route_pol, route_code, route_rb, route_rd, route_new) = (
-        format!("{u}:pol"),
-        format!("{u}:code"),
-        format!("{u}:rb"),
-        format!("{u}:rd"),
-        format!("{u}:new"),
-    );
+    let (route_pol, route_code, route_rb, route_rd, route_new) =
+        (format!("{u}:pol"), format!("{u}:code"), format!("{u}:rb"), format!("{u}:rd"), format!("{u}:new"));
     let invoke = process_dir.is_none();
 
     // Phase 1: the prior versions, deployed at the default window. A 201 for each big source is
@@ -244,9 +245,19 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
     // deploy of a new verb: nothing is stored.
     let r = w.deploy(&route_new, t, &big).await;
     assert_timeout(&r, &ctx("deploy of a new verb"));
-    assert_eq!(w.get(&format!("/v1/{route_new}/code")).await.status, StatusCode::NOT_FOUND, "{}", ctx("timed-out deploy stored code"));
+    assert_eq!(
+        w.get(&format!("/v1/{route_new}/code")).await.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        ctx("timed-out deploy stored code")
+    );
     if invoke {
-        assert_eq!(w.get(&format!("/v1/{route_new}?input=x")).await.status, StatusCode::NOT_FOUND, "{}", ctx("timed-out deploy registered a verb"));
+        assert_eq!(
+            w.get(&format!("/v1/{route_new}?input=x")).await.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            ctx("timed-out deploy registered a verb")
+        );
     }
 
     // deploy over an existing verb: the prior version stays.
@@ -255,7 +266,12 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
     assert_timeout(&r, &ctx("redeploy over an existing verb"));
     assert_eq!(w.snapshot(&route_rd, invoke).await, before, "{}", ctx("redeploy changed the stored verb"));
     if invoke {
-        assert_eq!(w.get(&format!("/v1/{route_rd}?input=x")).await.text(), "rd1", "{}", ctx("rd serves its prior version"));
+        assert_eq!(
+            w.get(&format!("/v1/{route_rd}?input=x")).await.text(),
+            "rd1",
+            "{}",
+            ctx("rd serves its prior version")
+        );
     }
 
     // PUT :code
@@ -264,12 +280,19 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
     assert_timeout(&r, &ctx("PUT :code"));
     assert_eq!(w.snapshot(&route_code, invoke).await, before, "{}", ctx("PUT :code changed the stored verb"));
     if invoke {
-        assert_eq!(w.get(&format!("/v1/{route_code}?input=x")).await.text(), "v1", "{}", ctx("code verb serves its prior version"));
+        assert_eq!(
+            w.get(&format!("/v1/{route_code}?input=x")).await.text(),
+            "v1",
+            "{}",
+            ctx("code verb serves its prior version")
+        );
     }
 
     // PUT :policy of a source verb (re-validates the stored source).
     let before = w.snapshot(&route_pol, false).await;
-    let r = w.call("PUT", &format!("/v1/{route_pol}/policy"), Some("application/json"), br#"{"execute":"public"}"#.to_vec()).await;
+    let r = w
+        .call("PUT", &format!("/v1/{route_pol}/policy"), Some("application/json"), br#"{"execute":"public"}"#.to_vec())
+        .await;
     assert_timeout(&r, &ctx("PUT :policy"));
     assert_eq!(w.snapshot(&route_pol, false).await, before, "{}", ctx("PUT :policy changed the policy or the verb"));
 
@@ -280,7 +303,9 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
         "sourceSha256": crate::store::sha256_hex(t.big("big").as_bytes()),
         "sourceMediaType": t.media,
     });
-    let r = w.call("POST", &format!("/v1/{route_rb}/rollback"), Some("application/json"), body.to_string().into_bytes()).await;
+    let r = w
+        .call("POST", &format!("/v1/{route_rb}/rollback"), Some("application/json"), body.to_string().into_bytes())
+        .await;
     assert_timeout(&r, &ctx("POST :rollback"));
     assert_eq!(w.snapshot(&route_rb, invoke).await, before, "{}", ctx("rollback changed the stored verb"));
     if invoke {
@@ -320,7 +345,8 @@ async fn source_validation_timeout_is_503_and_changes_nothing_under_process_isol
     }
     for t in TIERS {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+        let store: Arc<dyn Store> =
+            Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
         run_paths(store, Some(dir.path()), t, "process/fs").await;
     }
 }
@@ -335,7 +361,9 @@ async fn built_in_examples_seed_under_a_tight_window_but_uploads_still_time_out(
     let examples = runner("examples").canonicalize().expect("examples exists");
     for (t, route) in [(TIERS[0], "hello:greet"), (TIERS[1], "hello-py:greet")] {
         let w = World::new(Arc::new(crate::store::MemStore::new()), Some(SHORT_WINDOW_MS), None, t);
-        let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), std::slice::from_ref(&examples)).expect("the bundle plans");
+        let plan =
+            crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), std::slice::from_ref(&examples))
+                .expect("the bundle plans");
         crate::seed::apply(&w.st, &plan).expect("the bundle applies");
         let r = w.get(&format!("/v1/{route}?input=Ada")).await;
         assert_eq!(
@@ -355,7 +383,12 @@ async fn built_in_examples_seed_under_a_tight_window_but_uploads_still_time_out(
 /// seed path deploys it (no timing race, unlike the ~400-byte examples), the upload path still
 /// answers the validation timeout. `process_dir` wraps the executor in a `ProcessExecutor`, whose
 /// forward must reach the trusted path or the windowed default brings the seed flake back.
-async fn trusted_seed_beats_the_window(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>, t: Tier, label: &str) {
+async fn trusted_seed_beats_the_window(
+    store: Arc<dyn Store>,
+    process_dir: Option<&std::path::Path>,
+    t: Tier,
+    label: &str,
+) {
     let w = World::new(store, Some(SHORT_WINDOW_MS), process_dir, t);
     let opts = || crate::wasm_exec::DeployOptions {
         kind: crate::wasm_exec::VerbKind::Function,
@@ -382,7 +415,12 @@ async fn trusted_seed_beats_the_window(store: Arc<dyn Store>, process_dir: Optio
     })
     .await
     .expect("join");
-    assert!(trusted.is_ok(), "{label}/{}: prepare_source_trusted must pass under a {SHORT_WINDOW_MS} ms window: {:?}", t.name, trusted.err().map(|e| e.to_string()));
+    assert!(
+        trusted.is_ok(),
+        "{label}/{}: prepare_source_trusted must pass under a {SHORT_WINDOW_MS} ms window: {:?}",
+        t.name,
+        trusted.err().map(|e| e.to_string())
+    );
     assert!(
         matches!(windowed, Err(crate::wasm_exec::DeployError::ValidationTimeout)),
         "{label}/{}: prepare_deploy must still meet the window, got {:?}",
@@ -391,14 +429,20 @@ async fn trusted_seed_beats_the_window(store: Arc<dyn Store>, process_dir: Optio
     );
     assert!(exec.verb_registration_at(&direct).is_none(), "{label}/{}: preparing registers nothing", t.name);
     // The seed prepares through the executor's trusted path (ADR-0123 as amended by ADR-0193), so the upload window does not bound it.
-    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), &[bundle.path().to_path_buf()]).expect("the bundle plans");
+    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), &[bundle.path().to_path_buf()])
+        .expect("the bundle plans");
     let seeded = tokio::task::spawn_blocking({
         let st = w.st.clone();
         move || crate::seed::apply(&st, &plan)
     })
     .await
     .expect("join");
-    assert!(seeded.is_ok(), "{label}/{}: the seed must deploy under a {SHORT_WINDOW_MS} ms window: {:?}", t.name, seeded.err().map(|e| e.to_string()));
+    assert!(
+        seeded.is_ok(),
+        "{label}/{}: the seed must deploy under a {SHORT_WINDOW_MS} ms window: {:?}",
+        t.name,
+        seeded.err().map(|e| e.to_string())
+    );
     assert!(
         w.st.exec.verb_registration_at(&format!("trusted-seed-{}:big", t.name)).is_some(),
         "{label}/{}: the seeded verb is registered",
@@ -431,7 +475,8 @@ async fn trusted_seed_path_ignores_the_upload_window_under_process_isolation() {
     }
     for t in TIERS {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+        let store: Arc<dyn Store> =
+            Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
         trusted_seed_beats_the_window(store, Some(dir.path()), t, "process/fs").await;
     }
 }

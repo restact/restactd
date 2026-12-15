@@ -88,11 +88,7 @@ fn write_state_file(data_dir: &Path, object_path: &str, content: &[u8]) {
 }
 
 fn json_lines(stderr: &str) -> Vec<serde_json::Value> {
-    stderr
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|j| j.is_object())
-        .collect()
+    stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|j| j.is_object()).collect()
 }
 
 fn s<'a>(j: &'a serde_json::Value, k: &str) -> &'a str {
@@ -193,10 +189,8 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
         stderr.contains(SENTINEL),
         "control: the sentinel must be on stderr (else every absence below is vacuous); stderr:\n{stderr_final}"
     );
-    let access: Vec<&serde_json::Value> = lines
-        .iter()
-        .filter(|j| s(j, "target") == "restact.access" && s(j, "message").contains(SENTINEL))
-        .collect();
+    let access: Vec<&serde_json::Value> =
+        lines.iter().filter(|j| s(j, "target") == "restact.access" && s(j, "message").contains(SENTINEL)).collect();
     assert!(
         access.len() >= 3,
         "control: three `restact.access` lines naming {SENTINEL} (PUT, GET, POST) must be on stderr; stderr:\n{stderr_final}"
@@ -209,10 +203,9 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
                 "control: the blocking-hop `restact.wasm` snapshot-fault line must be on stderr; stderr:\n{stderr_final}"
             )
         });
-    let lifecycle_line = lines
-        .iter()
-        .find(|j| s(j, "target") == "restact.lifecycle")
-        .unwrap_or_else(|| panic!("control: the `restact.lifecycle` SIGTERM line must be on stderr; stderr:\n{stderr_final}"));
+    let lifecycle_line = lines.iter().find(|j| s(j, "target") == "restact.lifecycle").unwrap_or_else(|| {
+        panic!("control: the `restact.lifecycle` SIGTERM line must be on stderr; stderr:\n{stderr_final}")
+    });
     assert_eq!(s(lifecycle_line, "message"), LIFECYCLE_MSG, "control: lifecycle stderr text");
 
     // The access line of the SAME invocation request as the blocking-hop
@@ -249,10 +242,7 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
     for line in &access {
         let tid = s(line, "trace_id").to_ascii_lowercase();
         let want_sev = severity_for(s(line, "level"));
-        if !recs
-            .iter()
-            .any(|r| r.scope == "restact.access" && r.severity_number() == want_sev && r.trace_id() == tid)
-        {
+        if !recs.iter().any(|r| r.scope == "restact.access" && r.severity_number() == want_sev && r.trace_id() == tid) {
             failures.push(format!(
                 "no exported `restact.access` record with severityNumber={want_sev} and traceId={tid} \
                  (stderr line: {line})"
@@ -260,9 +250,10 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
         }
     }
     // PRESENCE: the blocking-hop record, under its request's trace id.
-    if !recs.iter().any(|r| {
-        r.scope == "restact.wasm" && r.severity_number() == severity_for("WARN") && r.trace_id() == inv_tid
-    }) {
+    if !recs
+        .iter()
+        .any(|r| r.scope == "restact.wasm" && r.severity_number() == severity_for("WARN") && r.trace_id() == inv_tid)
+    {
         failures.push(format!(
             "no exported `restact.wasm` WARN record carrying the invocation's trace id {inv_tid} — the \
              spawn_blocking hop lost the request context, or the record was not exported"
@@ -280,7 +271,8 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
     }
     // The allowlisted body IS exported, equal to its stderr message.
     match recs.iter().find(|r| r.scope == "restact.lifecycle") {
-        None => failures.push("no exported `restact.lifecycle` record (the shutdown flush lost it, or no log signal)".into()),
+        None => failures
+            .push("no exported `restact.lifecycle` record (the shutdown flush lost it, or no log signal)".into()),
         Some(r) => {
             if r.body().as_deref() != Some(LIFECYCLE_MSG) {
                 failures.push(format!(
@@ -339,9 +331,7 @@ fn c7b_pin2_log_attributes_are_route_and_subject_only() {
     assert!((200..300).contains(&put), "authenticated PUT {path}: {put}");
 
     let stderr = stderr_when(&host, |t| {
-        json_lines(t)
-            .iter()
-            .any(|j| s(j, "target") == "restact.access" && s(j, "message").contains(SUBJECT))
+        json_lines(t).iter().any(|j| s(j, "target") == "restact.access" && s(j, "message").contains(SUBJECT))
     });
     let line = json_lines(&stderr)
         .into_iter()

@@ -42,7 +42,8 @@ fn process_world() -> Option<W> {
         return None;
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+    let store: Arc<dyn Store> =
+        Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
     let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
         .expect("process executor");
@@ -115,7 +116,12 @@ async fn write_core(w: &W, n: &str) {
     let http = w.hit(&dt, &format!("{act_h}:run")).await;
     is_ok(&http, "the delegated HTTP call");
     let via = mcp(w, &dt, "invoke_verb", json!({"route": format!("{act_m}:run")})).await;
-    assert_eq!(via.json["result"]["isError"], json!(false), "[{n}] a write grant's action runs through the facet: {}", via.text);
+    assert_eq!(
+        via.json["result"]["isError"],
+        json!(false),
+        "[{n}] a write grant's action runs through the facet: {}",
+        via.text
+    );
 
     let (h, m) = (seen(&http.text), text_json(&via));
     assert_eq!(m["a"], h["a"], "[{n}] caller.actor() through the facet is the HTTP call's: facet {m}, http {h}");
@@ -151,8 +157,15 @@ async fn read_only_core(w: &W, n: &str) {
     w.obj(&at, &act).await;
     w.obj(&at, &tgt).await;
     w.must_deploy(&at, &format!("{act}:run"), "kind=action&exec=public", &probe_writer(&tgt)).await;
-    w.must_deploy(&at, &format!("{act}:peek"), "kind=function&exec=public", r#"function invoke(i){ return "seen"; }"#).await;
-    w.must_deploy(&at, &format!("{hv}:run"), "kind=action&exec=public&http=true", r#"function handle(i){ return {status: 201, body: "made"}; }"#).await;
+    w.must_deploy(&at, &format!("{act}:peek"), "kind=function&exec=public", r#"function invoke(i){ return "seen"; }"#)
+        .await;
+    w.must_deploy(
+        &at,
+        &format!("{hv}:run"),
+        "kind=action&exec=public&http=true",
+        r#"function handle(i){ return {status: 201, body: "made"}; }"#,
+    )
+    .await;
     let (_g, rt) = w.grant(&at, &bob, true).await;
     let (_gw, wt) = w.grant(&at, &bob, false).await;
 
@@ -161,7 +174,10 @@ async fn read_only_core(w: &W, n: &str) {
         bound(&http, &format!("[{n}] control: the HTTP POST of {route}"));
         let r = mcp(w, &rt, "invoke_verb", json!({"route": route})).await;
         assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] {route}: {}", r.text);
-        assert_eq!(r.json["result"]["structuredContent"], http.json, "[{n}] {route}: the facet's problem is the HTTP POST's");
+        assert_eq!(
+            r.json["result"]["structuredContent"], http.json,
+            "[{n}] {route}: the facet's problem is the HTTP POST's"
+        );
     }
     assert!(updated(w, &at, &tgt).await.get("actor").is_none(), "[{n}] the refused action did not run");
 
@@ -203,13 +219,23 @@ async fn mcpd_revoked_grant_is_401_at_the_facet() {
         assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] control: a live grant is admitted: {}", r.text);
         w.kill(&at, &gid).await;
         let http = w.req("GET", "/v1", Some(&dt), None).await;
-        assert_eq!(http.status, StatusCode::UNAUTHORIZED, "[{n}] control: the HTTP plane refuses the revoked grant: {}", http.text);
+        assert_eq!(
+            http.status,
+            StatusCode::UNAUTHORIZED,
+            "[{n}] control: the HTTP plane refuses the revoked grant: {}",
+            http.text
+        );
         let r = mcp(&w, &dt, "list_verbs", json!({})).await;
         // The facet authenticates inside the tool call, so the `401` is a tool error, as for any
         // refused bearer at the facet; the HTTP status stays `200`.
         assert_eq!(r.status, StatusCode::OK, "[{n}] a revoked grant: {}", r.text);
         assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] a revoked grant: {}", r.text);
-        assert_eq!(r.json["result"]["structuredContent"]["restact_code"], json!("unauthorized"), "[{n}] a revoked grant: {}", r.text);
+        assert_eq!(
+            r.json["result"]["structuredContent"]["restact_code"],
+            json!("unauthorized"),
+            "[{n}] a revoked grant: {}",
+            r.text
+        );
         assert_eq!(r.json["result"]["structuredContent"]["status"], json!(401), "[{n}] a revoked grant: {}", r.text);
         for k in ["type", "title", "status", "detail"] {
             assert_eq!(

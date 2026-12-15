@@ -16,7 +16,9 @@ struct Deploy {
 }
 
 /// A host answering every deploy 201 except the ones `refuse` picks, which get its status.
-fn setup_server(refuse: impl Fn(&Deploy) -> Option<u16> + Send + Sync + 'static) -> (stub::Stub, Arc<Mutex<Vec<Deploy>>>) {
+fn setup_server(
+    refuse: impl Fn(&Deploy) -> Option<u16> + Send + Sync + 'static,
+) -> (stub::Stub, Arc<Mutex<Vec<Deploy>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = log.clone();
     let doc = json!({
@@ -36,7 +38,8 @@ fn setup_server(refuse: impl Fn(&Deploy) -> Option<u16> + Send + Sync + 'static)
                 Some(501) => Reply {
                     status: 501,
                     content_type: "application/problem+json",
-                    body: json!({"title": "unsupported", "restact_code": "unsupported-feature", "detail": "fuel"}).to_string(),
+                    body: json!({"title": "unsupported", "restact_code": "unsupported-feature", "detail": "fuel"})
+                        .to_string(),
                     location: None,
                     headers: Vec::new(),
                 },
@@ -100,7 +103,8 @@ fn non_501_fuel_refusal_failed_retry_and_other_fixture_501_stay_fatal() {
     }
 
     // Refused retry without fuel is fatal.
-    let (srv, log) = setup_server(|d| if d.verb == "conf:slow" { Some(if d.fuel.is_some() { 501 } else { 400 }) } else { None });
+    let (srv, log) =
+        setup_server(|d| if d.verb == "conf:slow" { Some(if d.fuel.is_some() { 501 } else { 400 }) } else { None });
     let rep = run(&srv.base);
     assert!(slow_deploys(&log).iter().any(|d| d.fuel.is_some()), "the fuel deploy must have been sent");
     assert_eq!(slow_deploys(&log).len(), 2, "the retry without fuel must have run: {:?}", slow_deploys(&log));
@@ -110,6 +114,10 @@ fn non_501_fuel_refusal_failed_retry_and_other_fixture_501_stay_fatal() {
     let (srv, log) = setup_server(|d| (d.verb == "conf:fan").then_some(501));
     let rep = run(&srv.base);
     assert!(log.lock().unwrap().iter().any(|d| d.verb == "conf:fan"), "conf:fan must have been deployed");
-    assert_eq!(log.lock().unwrap().iter().filter(|d| d.verb == "conf:fan").count(), 1, "no retry on another deploy's 501");
+    assert_eq!(
+        log.lock().unwrap().iter().filter(|d| d.verb == "conf:fan").count(),
+        1,
+        "no retry on another deploy's 501"
+    );
     assert_eq!(rep.code, Some(2), "{}", rep.dump());
 }

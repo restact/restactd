@@ -521,10 +521,11 @@ impl CompileCache {
         #[cfg(test)]
         self.locked_hook(&dirs, &lock);
         let entry = format!("{hex}.cwasm");
-        let replaced = match phase!("stat replaced", rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW)) {
-            Ok(st) if st.st_mode & 0o170000 == 0o100000 => self.counted(u64::try_from(st.st_size).unwrap_or(0)),
-            _ => 0,
-        };
+        let replaced =
+            match phase!("stat replaced", rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW)) {
+                Ok(st) if st.st_mode & 0o170000 == 0o100000 => self.counted(u64::try_from(st.st_size).unwrap_or(0)),
+                _ => 0,
+            };
         #[cfg(test)]
         let forced = self.bound_seams().forced_errno(&FailPoint::Renameat).map(Errno::from_raw_os_error);
         #[cfg(not(test))]
@@ -550,7 +551,15 @@ impl CompileCache {
 
     /// The reserve step, under the lock: read the total, apply the in-flight limit, make room, record the
     /// reservation, create and lock the in-flight file. The lock drops on return.
-    fn reserve(&self, dirs: &Dirs, lock: BoundLock<'_>, hex: &str, l: u64, name: &str, ctx: &StoreCtx) -> Result<OwnedFd, Skip> {
+    fn reserve(
+        &self,
+        dirs: &Dirs,
+        lock: BoundLock<'_>,
+        hex: &str,
+        l: u64,
+        name: &str,
+        ctx: &StoreCtx,
+    ) -> Result<OwnedFd, Skip> {
         let cap = self.cfg.max_bytes;
         let pinned_write = self.is_pinned(hex);
         let pins = self.bound.pins.lock_safe().clone();
@@ -572,7 +581,9 @@ impl CompileCache {
 
         if ctx.seen == Seen::Miss {
             let entry = format!("{hex}.cwasm");
-            if let Ok(st) = phase!("stat entry", rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW)) {
+            if let Ok(st) =
+                phase!("stat entry", rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW))
+            {
                 if st.st_mode & 0o170000 == 0o100000 {
                     return Err(Skip::AlreadyWritten);
                 }
@@ -672,12 +683,15 @@ impl CompileCache {
         let back = |lock: &BoundLock<'_>| {
             let _ = lock.write_total(total.saturating_sub(l));
         };
-        let fd = match phase!("create inflight", rustix::fs::openat(
-            &dirs.inflight,
-            name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )) {
+        let fd = match phase!(
+            "create inflight",
+            rustix::fs::openat(
+                &dirs.inflight,
+                name,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+        ) {
             Ok(fd) => fd,
             Err(e) => {
                 back(&lock);
@@ -702,7 +716,8 @@ impl CompileCache {
             Skip::ScanFailed(e)
         };
         // Raw types: an entry the directory does not type is statted below, and a failure there fails the scan.
-        let names = phase!("list", list_names(&dirs.dir)).map_err(|e| fail(Errno::from_io_error(&e).unwrap_or(Errno::IO)))?;
+        let names =
+            phase!("list", list_names(&dirs.dir)).map_err(|e| fail(Errno::from_io_error(&e).unwrap_or(Errno::IO)))?;
         let mut s = Scan { total: 0, pinned_bytes: 0, inflight_bytes: 0, entries: 0, candidates: Vec::new() };
         #[cfg(test)]
         let mut stat_time = Duration::ZERO;
@@ -876,7 +891,8 @@ impl CompileCache {
         }
         let quiet = matches!(skip, Skip::NoRoom) && self.bound.over_cap_warned.load(Ordering::Relaxed);
         if skip.loud() && !quiet {
-            let key = if skip.per_process() { self.cfg.root.join(self.fp_name()).join("bound") } else { path.to_path_buf() };
+            let key =
+                if skip.per_process() { self.cfg.root.join(self.fp_name()).join("bound") } else { path.to_path_buf() };
             self.refuse_write_at(&key, path, &format!("not cached: {reason}"));
         } else {
             tracing::debug!(

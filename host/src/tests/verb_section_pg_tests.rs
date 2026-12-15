@@ -11,7 +11,6 @@
 // The feature gate lives here so `tests.rs` can declare the module with the exact `#[cfg(test)]` the
 // ADR-0100 B.6 print-allowlist guard recognizes as test code.
 #![cfg(feature = "postgres")]
-
 // The PG_SHARED read guard is held across awaits on purpose (it only excludes the exclusive
 // off-switch test), as in object_count_tests.
 #![allow(clippy::await_holding_lock, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -24,9 +23,9 @@ use serde_json::json;
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
+use crate::store::Store;
 use crate::tests::grants_tests::{token, uniq, PG_SHARED};
 use crate::tests::link_at_deploy_tests::verb_component;
-use crate::store::Store;
 
 struct Node {
     st: Arc<AppState>,
@@ -34,9 +33,19 @@ struct Node {
     backend: Arc<crate::pg::PgBackend>,
 }
 
-fn node(budget: crate::pg::test_support::Budget, url: &str, native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Node {
+fn node(
+    budget: crate::pg::test_support::Budget,
+    url: &str,
+    native: Option<(&str, &str)>,
+    binding: crate::policy::ObjectBinding,
+) -> Node {
     let pg = crate::pg::test_support::connect_in(budget, url).expect("connect the PostgreSQL test backend");
-    let st = crate::tests::anchored_definitions_tests::shared_coordinator_state_on(pg.store.clone(), pg.coordinator.clone(), native, binding);
+    let st = crate::tests::anchored_definitions_tests::shared_coordinator_state_on(
+        pg.store.clone(),
+        pg.coordinator.clone(),
+        native,
+        binding,
+    );
     Node { st, store: pg.store.clone(), backend: crate::pg::test_support::node_of(&pg) }
 }
 
@@ -45,17 +54,27 @@ fn two_nodes(native: Option<(&str, &str)>) -> Option<(std::sync::RwLockReadGuard
     two_nodes_bound(native, crate::policy::ObjectBinding::Implicit)
 }
 
-fn two_nodes_bound(native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, Node)> {
+fn two_nodes_bound(
+    native: Option<(&str, &str)>,
+    binding: crate::policy::ObjectBinding,
+) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, Node)> {
     two_nodes_spare(native, binding, 0).map(|(g, a, b, _)| (g, a, b))
 }
 
 /// Like [`two_nodes_bound`], plus the budget for `spare` more nodes, reserved up front with the pair so a
 /// test never waits for connection units while it already holds two nodes.
-fn two_nodes_spare(native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding, spare: u32) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, Node, crate::pg::test_support::Budget)> {
+fn two_nodes_spare(
+    native: Option<(&str, &str)>,
+    binding: crate::policy::ObjectBinding,
+    spare: u32,
+) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, Node, crate::pg::test_support::Budget)> {
     let url = match std::env::var("RESTACT_DATABASE_URL") {
         Ok(u) if !u.is_empty() => u,
         _ => {
-            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
             eprintln!("SKIP pg_vcr: RESTACT_DATABASE_URL unset");
             return None;
         }
@@ -70,11 +89,17 @@ fn two_nodes_spare(native: Option<(&str, &str)>, binding: crate::policy::ObjectB
 
 /// One node plus `lockers` raw sessions, reserved in one call. Keep the returned `Scope` alive: it makes the
 /// leftover budget the thread's allowance for `raw_conn`.
-fn one_node_with_lockers(binding: crate::policy::ObjectBinding, lockers: u32) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, crate::pg::test_support::Scope)> {
+fn one_node_with_lockers(
+    binding: crate::policy::ObjectBinding,
+    lockers: u32,
+) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, crate::pg::test_support::Scope)> {
     let url = match std::env::var("RESTACT_DATABASE_URL") {
         Ok(u) if !u.is_empty() => u,
         _ => {
-            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
             eprintln!("SKIP pg_vcr: RESTACT_DATABASE_URL unset");
             return None;
         }
@@ -96,7 +121,15 @@ fn route() -> String {
     format!("{}:go", obj())
 }
 
-async fn send(n: &Node, method: &str, uri: &str, tok: &str, ctype: Option<&str>, extra: &[(&str, &str)], body: Vec<u8>) -> (StatusCode, HeaderMap, String) {
+async fn send(
+    n: &Node,
+    method: &str,
+    uri: &str,
+    tok: &str,
+    ctype: Option<&str>,
+    extra: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (StatusCode, HeaderMap, String) {
     let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {tok}"));
     if let Some(c) = ctype {
         b = b.header(header::CONTENT_TYPE, c);
@@ -104,7 +137,8 @@ async fn send(n: &Node, method: &str, uri: &str, tok: &str, ctype: Option<&str>,
     for (k, v) in extra {
         b = b.header(*k, *v);
     }
-    let resp = crate::grants::test_router(&n.st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let resp =
+        crate::grants::test_router(&n.st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
     let (status, h) = (resp.status(), resp.headers().clone());
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     (status, h, String::from_utf8_lossy(&bytes).to_string())
@@ -113,12 +147,16 @@ async fn send(n: &Node, method: &str, uri: &str, tok: &str, ctype: Option<&str>,
 /// POST /v1/modules for `route` with `bytes`; `create_only` adds `If-None-Match: *`.
 async fn deploy(n: &Node, route: &str, tok: &str, create_only: bool, bytes: Vec<u8>) -> (StatusCode, String) {
     let inm: &[(&str, &str)] = if create_only { &[("if-none-match", "*")] } else { &[] };
-    let (s, _, b) = send(n, "POST", &format!("/v1/modules?verb={route}"), tok, Some("application/wasm"), inm, bytes).await;
+    let (s, _, b) =
+        send(n, "POST", &format!("/v1/modules?verb={route}"), tok, Some("application/wasm"), inm, bytes).await;
     (s, b)
 }
 
 fn sha_of(body: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body).expect("201 body is JSON")["sha256"].as_str().expect("sha256 in body").to_string()
+    serde_json::from_str::<serde_json::Value>(body).expect("201 body is JSON")["sha256"]
+        .as_str()
+        .expect("sha256 in body")
+        .to_string()
 }
 
 fn stored(n: &Node, route: &str) -> crate::store::DeploymentRecord {
@@ -140,7 +178,9 @@ fn unique_component() -> Vec<u8> {
 
 async fn policy_put(n: &Node, route: &str, tok: &str, if_match: Option<&str>, body: serde_json::Value) -> StatusCode {
     let im: Vec<(&str, &str)> = if_match.map(|e| vec![("if-match", e)]).unwrap_or_default();
-    send(n, "PUT", &format!("/v1/{route}/policy"), tok, Some("application/json"), &im, body.to_string().into_bytes()).await.0
+    send(n, "PUT", &format!("/v1/{route}/policy"), tok, Some("application/json"), &im, body.to_string().into_bytes())
+        .await
+        .0
 }
 
 async fn pg_vcr_create_only_sequential() {
@@ -149,7 +189,11 @@ async fn pg_vcr_create_only_sequential() {
     let (sa, ba) = deploy(&a, &route, &alice, true, v1()).await;
     assert_eq!(sa, StatusCode::CREATED, "{ba}");
     let (sb, bb) = deploy(&b, &route, &alice, true, v2()).await;
-    assert_eq!(sb, StatusCode::PRECONDITION_FAILED, "node B answered from its stale registry, not the committed route: {bb}");
+    assert_eq!(
+        sb,
+        StatusCode::PRECONDITION_FAILED,
+        "node B answered from its stale registry, not the committed route: {bb}"
+    );
     assert_eq!(stored(&a, &route).sha256, sha_of(&ba), "the refused create-only must change nothing");
 }
 
@@ -161,7 +205,11 @@ async fn pg_vcr_create_only_concurrent() {
         let ((sa, ba), (sb, bb)) = tokio::join!(deploy(&a, &r, &alice, true, v1()), deploy(&b, &r, &alice, true, v2()));
         let mut got = [sa, sb];
         got.sort();
-        assert_eq!(got, [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED], "route {r}: exactly one 201 and one 412 ({ba} / {bb})");
+        assert_eq!(
+            got,
+            [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED],
+            "route {r}: exactly one 201 and one 412 ({ba} / {bb})"
+        );
         let winner = if sa == StatusCode::CREATED { sha_of(&ba) } else { sha_of(&bb) };
         assert_eq!(stored(&a, &r).sha256, winner, "route {r}: the stored code is the winner's");
     }
@@ -176,7 +224,11 @@ async fn pg_vcr_policy_put_keeps_peer_reupload() {
     assert_eq!(s, StatusCode::CREATED, "{body}");
     assert_eq!(policy_put(&b, &route, &alice, None, json!({"execute": "public"})).await, StatusCode::NO_CONTENT);
     let rec = stored(&a, &route);
-    assert_eq!(rec.sha256, sha_of(&body), "B's policy write re-persisted the code B last saw and dropped A's re-upload");
+    assert_eq!(
+        rec.sha256,
+        sha_of(&body),
+        "B's policy write re-persisted the code B last saw and dropped A's re-upload"
+    );
     assert!(rec.execute.iter().any(|e| e == "public"), "the policy write itself applied: {:?}", rec.execute);
 }
 
@@ -190,7 +242,11 @@ async fn pg_vcr_reupload_keeps_peer_policy() {
     assert_eq!(s, StatusCode::CREATED, "{body}");
     let rec = stored(&a, &route);
     assert_eq!(rec.sha256, sha_of(&body));
-    assert!(rec.execute.iter().any(|e| e == "public"), "A kept the policy it last saw and dropped B's write: {:?}", rec.execute);
+    assert!(
+        rec.execute.iter().any(|e| e == "public"),
+        "A kept the policy it last saw and dropped B's write: {:?}",
+        rec.execute
+    );
 }
 
 async fn pg_vcr_stale_if_match_refused() {
@@ -238,7 +294,11 @@ async fn pg_vcr_strict_create_only_two_keys() {
     let ((sa, ba), (sb, bb)) = tokio::join!(deploy(&a, &r, &alice, true, v1()), deploy(&b, &r, &alice, true, v2()));
     let mut got = [sa, sb];
     got.sort();
-    assert_eq!(got, [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED], "exactly one 201 and one 412 ({ba} / {bb})");
+    assert_eq!(
+        got,
+        [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED],
+        "exactly one 201 and one 412 ({ba} / {bb})"
+    );
     assert!(
         a.store.list_objects().expect("list objects").iter().any(|p| p.trim_matches('/') == o),
         "the backing object still exists"
@@ -250,7 +310,12 @@ async fn pg_vcr_reown_waits_for_the_anchor_lock() {
     use crate::reown::{reown_verb_record, Env, MoveVerb, Progress, RecordMove, ReownRequest};
     struct Mover<'a>(&'a dyn Store);
     impl MoveVerb for Mover<'_> {
-        fn move_verb(&self, route: &str, from: &str, to: &str) -> Option<Result<crate::executors::ReownVerbOutcome, crate::wasm_exec::DeployError>> {
+        fn move_verb(
+            &self,
+            route: &str,
+            from: &str,
+            to: &str,
+        ) -> Option<Result<crate::executors::ReownVerbOutcome, crate::wasm_exec::DeployError>> {
             match reown_verb_record(self.0, route, from, to) {
                 RecordMove::NotSelected => None,
                 RecordMove::Refused(e) | RecordMove::Uncertain(e) => Some(Err(e)),
@@ -286,7 +351,15 @@ async fn pg_vcr_reown_waits_for_the_anchor_lock() {
     let (b_store, b_co, path) = (b.store.clone(), b.st.coordinator.clone(), anchor.clone());
     let mover_thread = std::thread::spawn(move || {
         let mover = Mover(b_store.as_ref());
-        let env = Env { store: b_store.as_ref(), coordinator: b_co.as_ref(), verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: true, mark: crate::replay_floor::MarkSource::None };
+        let env = Env {
+            store: b_store.as_ref(),
+            coordinator: b_co.as_ref(),
+            verbs: &mover,
+            secrets_mount: None,
+            updated_by: "op",
+            lock_anchors: true,
+            mark: crate::replay_floor::MarkSource::None,
+        };
         let req = ReownRequest::new("bob", "alice", &path, true, false).expect("request");
         crate::reown::run(&env, &req, &mut Progress::default(), &mut |_| Ok(())).expect("reown");
     });
@@ -307,15 +380,28 @@ async fn pg_vcr_instance_write_sees_peer_specific_definition() {
     assert_eq!(policy_put(&a, &generic, &alice, None, json!({"write": ["sub:bob"]})).await, StatusCode::NO_CONTENT);
     b.st.exec.reload_route(&generic); // B holds the generic definition and nothing more
     assert_eq!(deploy(&a, &format!("{o}/{{id}}/b/{{id}}:go"), &alice, false, v1()).await.0, StatusCode::CREATED); // owner-only
-    let (s, _, body) = send(&b, "PUT", &format!("/v1/{o}/x/b/y:go/code"), &bob, Some("application/wasm"), &[], v1()).await;
+    let (s, _, body) =
+        send(&b, "PUT", &format!("/v1/{o}/x/b/y:go/code"), &bob, Some("application/wasm"), &[], v1()).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "B authorized against its stale generic definition: {body}");
-    assert!(b.store.deployment(&format!("{o}/x/b/y:go")).expect("store read").is_none(), "a refused write must store nothing");
+    assert!(
+        b.store.deployment(&format!("{o}/x/b/y:go")).expect("store read").is_none(),
+        "a refused write must store nothing"
+    );
 }
 
 // ---- restact#1168: property declarations are checked against the store, under a per-pattern lock ----
 
 async fn props_put(n: &Node, route: &str, tok: &str) -> (StatusCode, String) {
-    let (s, _, b) = send(n, "PUT", &format!("/v1/{route}/props"), tok, Some("application/json"), &[], br#"{"dataProperties":[{"name":"count"}]}"#.to_vec()).await;
+    let (s, _, b) = send(
+        n,
+        "PUT",
+        &format!("/v1/{route}/props"),
+        tok,
+        Some("application/json"),
+        &[],
+        br#"{"dataProperties":[{"name":"count"}]}"#.to_vec(),
+    )
+    .await;
     (s, b)
 }
 
@@ -351,7 +437,11 @@ async fn pg_vcr_props_conflict_across_nodes() {
         let ((sa, ba), (sb, bb)) = tokio::join!(props_put(&a, &ra, &alice), props_put(&b, &rb, &alice));
         let mut got = [sa, sb];
         got.sort();
-        assert_eq!(got, [StatusCode::NO_CONTENT, StatusCode::CONFLICT], "object {o}: exactly one 204 and one 409 ({ba} / {bb})");
+        assert_eq!(
+            got,
+            [StatusCode::NO_CONTENT, StatusCode::CONFLICT],
+            "object {o}: exactly one 204 and one 409 ({ba} / {bb})"
+        );
         assert_eq!(declared(&a, &o), 1, "object {o}: the store declares count once");
     }
 }
@@ -369,15 +459,25 @@ async fn raw_conn() -> sqlx::PgConnection {
 }
 
 async fn lock_key(conn: &mut sqlx::PgConnection, key: &str) {
-    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))").bind(key).execute(conn).await.expect("take the advisory lock");
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+        .bind(key)
+        .execute(conn)
+        .await
+        .expect("take the advisory lock");
 }
 
 async fn unlock_key(conn: &mut sqlx::PgConnection, key: &str) {
-    sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtextextended($1, 0))").bind(key).fetch_one(conn).await.expect("release the advisory lock");
+    sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+        .bind(key)
+        .fetch_one(conn)
+        .await
+        .expect("release the advisory lock");
 }
 
 async fn put_json(n: &Node, path: &str, who: &str) {
-    let (s, _, b) = send(n, "PUT", &format!("/v1/{path}"), &token(who), Some("application/json"), &[], br#"{"k":"v"}"#.to_vec()).await;
+    let (s, _, b) =
+        send(n, "PUT", &format!("/v1/{path}"), &token(who), Some("application/json"), &[], br#"{"k":"v"}"#.to_vec())
+            .await;
     assert_eq!(s, StatusCode::CREATED, "{who} creates {path}: {b}");
 }
 
@@ -394,9 +494,34 @@ async fn pg_vcr_stale_peer_writes_do_not_resurrect_a_deleted_verb() {
         let (s, _, body) = send(&a, "DELETE", &format!("/v1/{r}/code"), &alice, None, &[], vec![]).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{op}] delete on A: {body}");
         let (s, _, body) = match op {
-            "policy" => send(&b, "PUT", &format!("/v1/{r}/policy"), &alice, Some("application/json"), &[], br#"{"execute":"owner"}"#.to_vec()).await,
-            "props" => { let (s, b_) = props_put(&b, &r, &alice).await; (s, HeaderMap::new(), b_) }
-            "rollback" => send(&b, "POST", &format!("/v1/{r}/rollback"), &alice, Some("application/json"), &[], json!({"sha256": sha}).to_string().into_bytes()).await,
+            "policy" => {
+                send(
+                    &b,
+                    "PUT",
+                    &format!("/v1/{r}/policy"),
+                    &alice,
+                    Some("application/json"),
+                    &[],
+                    br#"{"execute":"owner"}"#.to_vec(),
+                )
+                .await
+            }
+            "props" => {
+                let (s, b_) = props_put(&b, &r, &alice).await;
+                (s, HeaderMap::new(), b_)
+            }
+            "rollback" => {
+                send(
+                    &b,
+                    "POST",
+                    &format!("/v1/{r}/rollback"),
+                    &alice,
+                    Some("application/json"),
+                    &[],
+                    json!({"sha256": sha}).to_string().into_bytes(),
+                )
+                .await
+            }
             _ => send(&b, "PUT", &format!("/v1/{r}/code"), &alice, Some("application/wasm"), &[], v2()).await,
         };
         assert_eq!(s, StatusCode::NOT_FOUND, "[{op}] on the peer after the delete: {body}");
@@ -427,16 +552,37 @@ async fn pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change() {
     let (route, alice) = (route(), token("alice"));
     assert_eq!(deploy(&a, &route, &alice, false, v1()).await.0, StatusCode::CREATED);
     b.st.exec.reload_route(&route);
-    assert_eq!(policy_put(&a, &route, &alice, None, json!({"write": ["owner", "sub:bob"]})).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        policy_put(&a, &route, &alice, None, json!({"write": ["owner", "sub:bob"]})).await,
+        StatusCode::NO_CONTENT
+    );
 
-    let (s, h, body) = send(&b, "PUT", &format!("/v1/{route}/policy"), &alice, Some("application/json"), &[], br#"{"execute":"owner"}"#.to_vec()).await;
+    let (s, h, body) = send(
+        &b,
+        "PUT",
+        &format!("/v1/{route}/policy"),
+        &alice,
+        Some("application/json"),
+        &[],
+        br#"{"execute":"owner"}"#.to_vec(),
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
     let put_tag = h.get(header::ETAG).expect("PUT ETag").to_str().unwrap().to_string();
-    let c = node(spare.split(crate::pg::test_support::POOLS_WEIGHT), &db_url(), None, crate::policy::ObjectBinding::Implicit);
+    let c = node(
+        spare.split(crate::pg::test_support::POOLS_WEIGHT),
+        &db_url(),
+        None,
+        crate::policy::ObjectBinding::Implicit,
+    );
     let (s, h, body) = send(&c, "GET", &format!("/v1/{route}/policy"), &alice, None, &[], vec![]).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(body.contains("sub:bob"), "A's change survived B's write: {body}");
-    assert_eq!(h.get(header::ETAG).expect("GET ETag").to_str().unwrap(), put_tag, "the PUT's tag is the committed row's");
+    assert_eq!(
+        h.get(header::ETAG).expect("GET ETag").to_str().unwrap(),
+        put_tag,
+        "the PUT's tag is the committed row's"
+    );
 }
 
 /// How long a management write or deploy gets to finish, once its lock is released or when no lock is
@@ -454,27 +600,43 @@ async fn pg_vcr_verb_lock_is_cluster_wide() {
     assert_eq!(deploy(&a, &defined, &alice, false, v1()).await.0, StatusCode::CREATED);
     let mut conn = raw_conn().await;
 
-    for (i, (spelled, what)) in [(defined.clone(), "the defined spelling"), (format!("{o}/{{k}}:go"), "another wildcard spelling")].into_iter().enumerate() {
+    for (i, (spelled, what)) in
+        [(defined.clone(), "the defined spelling"), (format!("{o}/{{k}}:go"), "another wildcard spelling")]
+            .into_iter()
+            .enumerate()
+    {
         let key = format!("verb:{o}/{{}}:go");
         let before = serde_json::to_value(stored(&a, &defined)).unwrap();
         lock_key(&mut conn, &key).await;
         let w = {
             let (a, alice) = (a.clone(), alice.clone());
-            tokio::spawn(async move { policy_put(&a, &spelled, &alice, None, json!({"execute": ["owner", format!("sub:u{i}")]})).await })
+            tokio::spawn(async move {
+                policy_put(&a, &spelled, &alice, None, json!({"execute": ["owner", format!("sub:u{i}")]})).await
+            })
         };
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let blocked = !w.is_finished();
-        assert_eq!(serde_json::to_value(stored(&a, &defined)).unwrap(), before, "the write committed while the lock was held ({what})");
+        assert_eq!(
+            serde_json::to_value(stored(&a, &defined)).unwrap(),
+            before,
+            "the write committed while the lock was held ({what})"
+        );
         unlock_key(&mut conn, &key).await;
-        let s = tokio::time::timeout(RELEASE_WAIT, w).await.unwrap_or_else(|_| panic!("the PUT policy through {what} finishes once released")).unwrap();
+        let s = tokio::time::timeout(RELEASE_WAIT, w)
+            .await
+            .unwrap_or_else(|_| panic!("the PUT policy through {what} finishes once released"))
+            .unwrap();
         assert!(blocked, "a write through {what} must wait for the verb's cluster lock");
         assert_eq!(s, StatusCode::NO_CONTENT);
     }
 
     lock_key(&mut conn, &format!("verb:{o}/other:go")).await;
-    let s = tokio::time::timeout(RELEASE_WAIT, policy_put(&a, &defined, &alice, None, json!({"execute": ["owner", "sub:bob"]})))
-        .await
-        .expect("another verb's lock must not block this write");
+    let s = tokio::time::timeout(
+        RELEASE_WAIT,
+        policy_put(&a, &defined, &alice, None, json!({"execute": ["owner", "sub:bob"]})),
+    )
+    .await
+    .expect("another verb's lock must not block this write");
     unlock_key(&mut conn, &format!("verb:{o}/other:go")).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
@@ -505,9 +667,16 @@ async fn pg_vcr_strict_management_write_waits_for_its_anchor() {
         };
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let blocked = !w.is_finished();
-        assert_eq!(serde_json::to_value(stored(&a, &route)).unwrap(), before, "[{op}] the write committed while the anchor was held");
+        assert_eq!(
+            serde_json::to_value(stored(&a, &route)).unwrap(),
+            before,
+            "[{op}] the write committed while the anchor was held"
+        );
         unlock_key(&mut anchor, &tag).await;
-        let s = tokio::time::timeout(RELEASE_WAIT, w).await.unwrap_or_else(|_| panic!("[{op}] finishes once released")).unwrap();
+        let s = tokio::time::timeout(RELEASE_WAIT, w)
+            .await
+            .unwrap_or_else(|_| panic!("[{op}] finishes once released"))
+            .unwrap();
         assert!(blocked, "[{op}] a coupled-mode write must wait for its anchor's lock");
         assert!(s.is_success(), "[{op}] {s}");
     }
@@ -522,14 +691,26 @@ async fn pg_vcr_strict_create_only_races_a_delete_of_the_anchor() {
         let tag = format!("{}r{round}", obj());
         let route = format!("{tag}:go");
         put_json(&a, &tag, "alice").await;
-        let d = { let (b, route, alice) = (b.clone(), route.clone(), alice.clone()); tokio::spawn(async move { deploy(&b, &route, &alice, true, v1()).await.0 }) };
-        let x = { let (a, tag, alice) = (a.clone(), tag.clone(), alice.clone()); tokio::spawn(async move { send(&a, "DELETE", &format!("/v1/{tag}"), &alice, None, &[], vec![]).await.0 }) };
+        let d = {
+            let (b, route, alice) = (b.clone(), route.clone(), alice.clone());
+            tokio::spawn(async move { deploy(&b, &route, &alice, true, v1()).await.0 })
+        };
+        let x = {
+            let (a, tag, alice) = (a.clone(), tag.clone(), alice.clone());
+            tokio::spawn(async move { send(&a, "DELETE", &format!("/v1/{tag}"), &alice, None, &[], vec![]).await.0 })
+        };
         let bound = RELEASE_WAIT;
         let d = tokio::time::timeout(bound, d).await.expect("the create-only deploy finishes (no deadlock)").unwrap();
         let x = tokio::time::timeout(bound, x).await.expect("the DELETE finishes (no deadlock)").unwrap();
         assert_eq!(x, StatusCode::NO_CONTENT, "[{round}]");
-        assert!(matches!(d, StatusCode::CREATED | StatusCode::CONFLICT | StatusCode::NOT_FOUND), "[{round}] deploy: {d}");
-        assert!(a.store.deployment(&route).expect("store read").is_none(), "[{round}] a definition outlived its anchor (deploy was {d})");
+        assert!(
+            matches!(d, StatusCode::CREATED | StatusCode::CONFLICT | StatusCode::NOT_FOUND),
+            "[{round}] deploy: {d}"
+        );
+        assert!(
+            a.store.deployment(&route).expect("store read").is_none(),
+            "[{round}] a definition outlived its anchor (deploy was {d})"
+        );
     }
 }
 
@@ -545,14 +726,30 @@ async fn pg_vcr_strict_stale_peer_revoked_writer_rollback_refused() {
     let first = sha_of(&body);
     assert!(deploy(&a, &route, &alice, false, v2()).await.0.is_success());
     assert_ne!(stored(&a, &route).sha256, first, "the code changed");
-    assert_eq!(policy_put(&a, &route, &alice, None, json!({"write": ["owner", "sub:bob"]})).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        policy_put(&a, &route, &alice, None, json!({"write": ["owner", "sub:bob"]})).await,
+        StatusCode::NO_CONTENT
+    );
     b.st.exec.reload_route(&route);
-    assert_eq!(policy_put(&a, &route, &alice, None, json!({"write": ["owner"]})).await, StatusCode::NO_CONTENT, "revoke on A");
+    assert_eq!(
+        policy_put(&a, &route, &alice, None, json!({"write": ["owner"]})).await,
+        StatusCode::NO_CONTENT,
+        "revoke on A"
+    );
     let (_, _, stale) = send(&b, "GET", &format!("/v1/{route}/policy"), &alice, None, &[], vec![]).await;
     assert!(stale.contains("sub:bob"), "B still lists bob: {stale}");
     let before = serde_json::to_value(stored(&a, &route)).unwrap();
 
-    let (s, _, body) = send(&b, "POST", &format!("/v1/{route}/rollback"), &bob, Some("application/json"), &[], json!({"sha256": first}).to_string().into_bytes()).await;
+    let (s, _, body) = send(
+        &b,
+        "POST",
+        &format!("/v1/{route}/rollback"),
+        &bob,
+        Some("application/json"),
+        &[],
+        json!({"sha256": first}).to_string().into_bytes(),
+    )
+    .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "bob's rollback after the revocation, strict: {body}");
     assert_eq!(serde_json::to_value(stored(&a, &route)).unwrap(), before, "a refused rollback changed the row");
 }
@@ -569,7 +766,11 @@ fn drop_blob(n: &Node, sha: &str) {
     let sha = sha.to_string();
     n.backend
         .block(async move {
-            sqlx::query("DELETE FROM blobs WHERE sha256 = $1").bind(sha).execute(&pool).await.map_err(std::io::Error::other)?;
+            sqlx::query("DELETE FROM blobs WHERE sha256 = $1")
+                .bind(sha)
+                .execute(&pool)
+                .await
+                .map_err(std::io::Error::other)?;
             Ok(())
         })
         .expect("delete the blob");
@@ -638,23 +839,47 @@ async fn pg_vcr_fenced_verb_runs_again_when_the_next_reconcile_reads_its_code() 
 
 /// A server that restarts while a blob is gone still applies the verb's declared property ACLs.
 async fn pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_blob_is_gone() {
-    let Some((_g, a, _b, mut budget)) = two_nodes_spare(None, crate::policy::ObjectBinding::Implicit, 1) else { return };
+    let Some((_g, a, _b, mut budget)) = two_nodes_spare(None, crate::policy::ObjectBinding::Implicit, 1) else {
+        return;
+    };
     let (alice, bob, tag) = (token("alice"), token("bob"), obj());
     let route = format!("{tag}/%7Bid%7D:open");
     let (s, body) = deploy(&a, &route, &alice, false, unique_component()).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     let props = json!({"dataProperties": [{"name": "secret", "acl": {"read": ["owner"], "write": ["owner"]}}]});
-    let (s, _, t) = send(&a, "PUT", &format!("/v1/{route}/props"), &alice, Some("application/json"), &[], props.to_string().into_bytes()).await;
+    let (s, _, t) = send(
+        &a,
+        "PUT",
+        &format!("/v1/{route}/props"),
+        &alice,
+        Some("application/json"),
+        &[],
+        props.to_string().into_bytes(),
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "declare: {t}");
     let obj_body = json!({"secret": "S3CRET-1769", "note": "open", "$policy": {"read": ["public"], "write": ["public"], "delete": ["owner"]}});
-    let (s, _, t) = send(&a, "PUT", &format!("/v1/{tag}/1"), &alice, Some("application/json"), &[], obj_body.to_string().into_bytes()).await;
+    let (s, _, t) = send(
+        &a,
+        "PUT",
+        &format!("/v1/{tag}/1"),
+        &alice,
+        Some("application/json"),
+        &[],
+        obj_body.to_string().into_bytes(),
+    )
+    .await;
     assert!(s.is_success(), "seed the object: {s} {t}");
     drop_blob(&a, &sha_of(&body));
     let url = std::env::var("RESTACT_DATABASE_URL").expect("the node pair already required the URL");
-    let restarted = node(budget.split(crate::pg::test_support::POOLS_WEIGHT), &url, None, crate::policy::ObjectBinding::Implicit);
+    let restarted =
+        node(budget.split(crate::pg::test_support::POOLS_WEIGHT), &url, None, crate::policy::ObjectBinding::Implicit);
     let (s, _, t) = send(&restarted, "GET", &format!("/v1/{tag}/1"), &bob, None, &[], Vec::new()).await;
     assert!(s.is_success() && t.contains("open"), "control: the object is readable: {s} {t}");
-    assert!(!t.contains("S3CRET-1769"), "a restarted server served an owner-only property after the declaring blob went missing: {t}");
+    assert!(
+        !t.contains("S3CRET-1769"),
+        "a restarted server served an owner-only property after the declaring blob went missing: {t}"
+    );
     let (_, _, own) = send(&restarted, "GET", &format!("/v1/{tag}/1"), &alice, None, &[], Vec::new()).await;
     assert!(own.contains("S3CRET-1769"), "control: the owner still reads it: {own}");
 }

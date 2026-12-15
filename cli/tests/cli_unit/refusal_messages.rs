@@ -7,9 +7,7 @@ use restact::config::check_credentials_mode;
 
 #[test]
 fn an_owner_refusal_names_the_fix() {
-    let e = check_credentials_mode(0o600, false)
-        .unwrap_err()
-        .to_string();
+    let e = check_credentials_mode(0o600, false).unwrap_err().to_string();
     assert!(
         e.contains("chown") || e.contains("remove"),
         "the owner refusal must say how to fix it (chown or remove the file): {e}"

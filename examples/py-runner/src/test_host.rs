@@ -236,8 +236,16 @@ pub mod object {
         rec("object::set_at", vec![path.to_string(), name.to_string(), pv(value)]);
         unit()
     }
-    pub fn set_at_if(path: &str, name: &str, value: &PropertyValue, expected: Option<&PropertyValue>) -> Result<(), InvocationError> {
-        rec("object::set_at_if", vec![path.to_string(), name.to_string(), pv(value), expected.map_or_else(|| "<none>".to_string(), pv)]);
+    pub fn set_at_if(
+        path: &str,
+        name: &str,
+        value: &PropertyValue,
+        expected: Option<&PropertyValue>,
+    ) -> Result<(), InvocationError> {
+        rec(
+            "object::set_at_if",
+            vec![path.to_string(), name.to_string(), pv(value), expected.map_or_else(|| "<none>".to_string(), pv)],
+        );
         unit()
     }
     pub fn shape() -> ObjectShape {

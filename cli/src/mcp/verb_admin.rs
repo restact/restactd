@@ -120,12 +120,8 @@ async fn resolve_route_conditional(
         Ok(doc) => doc,
         Err(timed_out) => return Ok(Err(timed_out)),
     };
-    let conditional = doc
-        .service
-        .has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
-    resolve_in(host, bearer, &doc, &route)
-        .await
-        .map(|r| Ok((r, conditional)))
+    let conditional = doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
+    resolve_in(host, bearer, &doc, &route).await.map(|r| Ok((r, conditional)))
 }
 
 /// The route discovery names for `route`, else the builder's own route when an
@@ -140,18 +136,15 @@ async fn resolve_in(
     route: &str,
 ) -> Result<String, McpError> {
     let wanted = canonical_route(route);
-    let Some(entry) = doc
-        .verbs
-        .iter()
-        .find(|entry| canonical_route(&entry.route) == wanted)
-    else {
+    let Some(entry) = doc.verbs.iter().find(|entry| canonical_route(&entry.route) == wanted) else {
         // A concrete route a listed definition covers (a visible template or ancestor) keeps the
         // refusal that says to address it by its template, with no probe: `OPTIONS` answers for
         // any route that resolves, so it cannot tell a child from the verb itself.
-        let deployed = !crate::mcp::forge::covered_by_listing(doc, route) && matches!(
-            host.with_bearer(bearer).route_probe(route).await,
-            Ok(restact::host::RouteProbe::Deployed { .. })
-        );
+        let deployed = !crate::mcp::forge::covered_by_listing(doc, route)
+            && matches!(
+                host.with_bearer(bearer).route_probe(route).await,
+                Ok(restact::host::RouteProbe::Deployed { .. })
+            );
         if deployed {
             return Ok(route.to_string());
         }
@@ -190,19 +183,11 @@ pub(crate) async fn call(
     match name {
         crate::mcp::admin_tools::GET_VERB => {
             let args: VerbArgs = deserialize_args(arguments, name)?;
-            let (route, etags) =
-                match resolve_route_conditional(host, bearer, &args.object, &args.verb).await? {
-                    Ok(found) => found,
-                    Err(result) => return Ok(result),
-                };
-            get_verb(
-                &call,
-                &route,
-                etags,
-                args.source == Some(true),
-                server.max_source_bytes(),
-            )
-            .await
+            let (route, etags) = match resolve_route_conditional(host, bearer, &args.object, &args.verb).await? {
+                Ok(found) => found,
+                Err(result) => return Ok(result),
+            };
+            get_verb(&call, &route, etags, args.source == Some(true), server.max_source_bytes()).await
         }
         crate::mcp::admin_tools::VERB_HISTORY => {
             let args: VerbArgs = deserialize_args(arguments, name)?;
@@ -232,10 +217,7 @@ pub(crate) async fn call(
             if let Some(v) = &args.source_media_type {
                 body.insert("sourceMediaType".to_string(), json!(v));
             }
-            match call
-                .verb_post(&route, "rollback", &Value::Object(body))
-                .await
-            {
+            match call.verb_post(&route, "rollback", &Value::Object(body)).await {
                 Ok(Invocation::Ok { .. }) => Ok(success(
                     format!("Rolled '{route}' back to {}.", args.sha256),
                     json!({"route": route, "sha256": args.sha256}),
@@ -257,8 +239,7 @@ pub(crate) async fn call(
             // verb stayed as it was. The key set is closed, and an empty policy is refused.
             if policy.is_empty() {
                 return Err(McpError::invalid_params(
-                    "'policy' is empty: name at least one of 'read', 'execute' or 'write'"
-                        .to_string(),
+                    "'policy' is empty: name at least one of 'read', 'execute' or 'write'".to_string(),
                     None,
                 ));
             }
@@ -267,12 +248,10 @@ pub(crate) async fn call(
                     continue;
                 }
                 let hint = match key.trim().to_ascii_lowercase().as_str() {
-                    "owner" => {
-                        "set_verb_policy does not set 'owner': a verb's owner is fixed \
+                    "owner" => "set_verb_policy does not set 'owner': a verb's owner is fixed \
                          (ownership never changes hands, so there is no ownership \
                          transfer), so it stays whoever deployed it"
-                            .to_string()
-                    }
+                        .to_string(),
                     "exec" | "execute" | "executes" | "run" | "invoke" => {
                         format!("'{key}' is not a policy key; did you mean 'execute'?")
                     }
@@ -308,11 +287,9 @@ pub(crate) async fn call(
                             .collect::<Vec<_>>());
                     }
                     let mut result = success(text, structured);
-                    result.content.extend(
-                        warnings
-                            .iter()
-                            .map(|w| ContentBlock::text(format!("Warning: {}", w.text()))),
-                    );
+                    result
+                        .content
+                        .extend(warnings.iter().map(|w| ContentBlock::text(format!("Warning: {}", w.text()))));
                     Ok(result)
                 }
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
@@ -336,10 +313,9 @@ pub(crate) async fn call(
             // The host takes only the object form `{"dataProperties": [...]}`.
             let body = json!({"dataProperties": args.data_properties});
             match call.verb_put(&route, "props", &body).await {
-                Ok(Invocation::Ok { .. }) => Ok(success(
-                    format!("Replaced the data properties of '{route}'."),
-                    json!({"route": route}),
-                )),
+                Ok(Invocation::Ok { .. }) => {
+                    Ok(success(format!("Replaced the data properties of '{route}'."), json!({"route": route})))
+                }
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
             }
@@ -361,11 +337,7 @@ pub(crate) async fn call(
                     ),
                 ));
             }
-            let query = if args.raw == Some(true) {
-                "meta=policy&raw=1"
-            } else {
-                "meta=policy"
-            };
+            let query = if args.raw == Some(true) { "meta=policy&raw=1" } else { "meta=policy" };
             match call.read_object(&format!("{}?{query}", args.path)).await {
                 Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
@@ -390,10 +362,7 @@ pub(crate) async fn call(
                     ),
                 ));
             }
-            match call
-                .read_object(&format!("{}?meta=provenance", args.path))
-                .await
-            {
+            match call.read_object(&format!("{}?meta=provenance", args.path)).await {
                 Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
@@ -430,7 +399,10 @@ async fn get_verb(
     out.entry("route").or_insert_with(|| json!(route));
     // Discovery shows a signature gate as `httpVerb.verify`; say what it means for a caller (ADR-0161 D22).
     let descriptor = out.get("verb").unwrap_or(&Value::Null);
-    let gated = descriptor.get("httpVerb").or_else(|| out.get("httpVerb")).is_some_and(|h| h.get("verify").is_some_and(|v| !v.is_null()));
+    let gated = descriptor
+        .get("httpVerb")
+        .or_else(|| out.get("httpVerb"))
+        .is_some_and(|h| h.get("verify").is_some_and(|v| !v.is_null()));
     if gated {
         out.insert("reachable".to_string(), json!(tools::SIGNED_DELIVERIES_ONLY));
     }

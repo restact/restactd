@@ -58,17 +58,8 @@ fn world() -> World {
         put(&staging, n, &format!("snap:{n}"));
     }
     fs::write(data.join(in_store(PAGE_TOKEN_KEY_FILE)), "orig:key").unwrap();
-    fs::write(
-        data.join(RESTORE_MARKER),
-        format!(r#"{{"ts":"{TS}","from":"/nowhere"}}"#),
-    )
-    .unwrap();
-    World {
-        _t: t,
-        data,
-        staging,
-        previous,
-    }
+    fs::write(data.join(RESTORE_MARKER), format!(r#"{{"ts":"{TS}","from":"/nowhere"}}"#)).unwrap();
+    World { _t: t, data, staging, previous }
 }
 
 /// What the live artifacts (and the key) hold, by path under the data directory.
@@ -76,11 +67,7 @@ fn live(data: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for n in &moved_aside() {
         let p = data.join(n);
-        let body = if is_dir_artifact(n) {
-            fs::read_to_string(p.join("f"))
-        } else {
-            fs::read_to_string(&p)
-        };
+        let body = if is_dir_artifact(n) { fs::read_to_string(p.join("f")) } else { fs::read_to_string(&p) };
         if let Ok(b) = body {
             out.insert(n.clone(), b);
         }
@@ -89,19 +76,13 @@ fn live(data: &Path) -> BTreeMap<String, String> {
 }
 
 fn originals() -> BTreeMap<String, String> {
-    let mut m: BTreeMap<String, String> = replaced()
-        .into_iter()
-        .map(|n| (n.clone(), format!("orig:{n}")))
-        .collect();
+    let mut m: BTreeMap<String, String> = replaced().into_iter().map(|n| (n.clone(), format!("orig:{n}"))).collect();
     m.insert(in_store(PAGE_TOKEN_KEY_FILE), "orig:key".into());
     m
 }
 
 fn snapshot() -> BTreeMap<String, String> {
-    replaced()
-        .into_iter()
-        .map(|n| (n.clone(), format!("snap:{n}")))
-        .collect()
+    replaced().into_iter().map(|n| (n.clone(), format!("snap:{n}"))).collect()
 }
 
 /// `p` relative to `base`: the artifact's path under the data directory.
@@ -123,10 +104,7 @@ fn phase_a_precedes_phase_b_and_format_json_is_installed_first() {
         log.push((a.to_path_buf(), b.to_path_buf()));
         fs::rename(a, b)
     };
-    assert!(
-        swap(&w.data, &w.staging, &w.previous, &mut rn).is_ok(),
-        "a swap with no failure succeeds"
-    );
+    assert!(swap(&w.data, &w.staging, &w.previous, &mut rn).is_ok(), "a swap with no failure succeeds");
     let kinds: Vec<(char, String)> = log
         .iter()
         .map(|(a, _)| {
@@ -143,13 +121,9 @@ fn phase_a_precedes_phase_b_and_format_json_is_installed_first() {
         kinds.iter().all(|(k, _)| *k != '?'),
         "every rename is a move out of the data directory or out of staging: {kinds:?}"
     );
-    let first_b = kinds
-        .iter()
-        .position(|(k, _)| *k == 'B')
-        .expect("phase B ran");
+    let first_b = kinds.iter().position(|(k, _)| *k == 'B').expect("phase B ran");
     assert!(
-        kinds[..first_b].iter().all(|(k, _)| *k == 'A')
-            && kinds[first_b..].iter().all(|(k, _)| *k == 'B'),
+        kinds[..first_b].iter().all(|(k, _)| *k == 'A') && kinds[first_b..].iter().all(|(k, _)| *k == 'B'),
         "all of phase A before any of phase B: {kinds:?}"
     );
     let a: Vec<&str> = kinds[..first_b].iter().map(|(_, n)| n.as_str()).collect();
@@ -157,30 +131,16 @@ fn phase_a_precedes_phase_b_and_format_json_is_installed_first() {
     let mut got_a: Vec<String> = a.iter().map(|n| n.to_string()).collect();
     want_a.sort_unstable();
     got_a.sort_unstable();
-    assert_eq!(
-        got_a, want_a,
-        "phase A moves every artifact and the key aside, each once"
-    );
+    assert_eq!(got_a, want_a, "phase A moves every artifact and the key aside, each once");
     let b: Vec<&str> = kinds[first_b..].iter().map(|(_, n)| n.as_str()).collect();
     let want_b: Vec<String> = install_order();
-    assert_eq!(
-        b, want_b,
-        "phase B installs store/format.json first, then the other artifacts in their order"
-    );
+    assert_eq!(b, want_b, "phase B installs store/format.json first, then the other artifacts in their order");
     // And where they land.
     for (from, to) in &log[first_b..] {
-        assert_eq!(
-            to,
-            &w.data.join(rel(from, &w.staging)),
-            "phase B installs onto the live path"
-        );
+        assert_eq!(to, &w.data.join(rel(from, &w.staging)), "phase B installs onto the live path");
     }
     for (from, to) in &log[..first_b] {
-        assert_eq!(
-            to,
-            &w.previous.join(rel(from, &w.data)),
-            "phase A moves into pre-restore-<ts>"
-        );
+        assert_eq!(to, &w.previous.join(rel(from, &w.data)), "phase A moves into pre-restore-<ts>");
     }
     assert_eq!(live(&w.data), snapshot(), "the snapshot is installed");
 }
@@ -198,45 +158,22 @@ fn the_rollback_sends_format_json_back_last_and_restores_the_originals() {
         fs::rename(a, b)
     };
     assert!(roll_back(&w.data, &Marker { ts: TS.into() }, &mut rn).is_ok());
-    let send_back: Vec<&(PathBuf, PathBuf)> = log
-        .iter()
-        .filter(|(a, _)| is_live(a, &w))
-        .collect();
-    let moved_back: Vec<usize> = log
-        .iter()
-        .enumerate()
-        .filter(|(_, (a, _))| a.starts_with(&w.previous))
-        .map(|(i, _)| i)
-        .collect();
-    assert_eq!(
-        send_back.len(),
-        replaced().len(),
-        "every installed artifact goes back to staging: {log:?}"
-    );
+    let send_back: Vec<&(PathBuf, PathBuf)> = log.iter().filter(|(a, _)| is_live(a, &w)).collect();
+    let moved_back: Vec<usize> =
+        log.iter().enumerate().filter(|(_, (a, _))| a.starts_with(&w.previous)).map(|(i, _)| i).collect();
+    assert_eq!(send_back.len(), replaced().len(), "every installed artifact goes back to staging: {log:?}");
     assert_eq!(
         rel(&send_back.last().unwrap().0, &w.data),
         in_store(FORMAT_FILE),
         "format.json is the last send-back: {log:?}"
     );
-    assert!(
-        send_back
-            .iter()
-            .all(|(_, to)| to.starts_with(&w.staging)),
-        "send-backs land in staging"
-    );
-    let last_send = log
-        .iter()
-        .rposition(|(a, _)| is_live(a, &w))
-        .unwrap();
+    assert!(send_back.iter().all(|(_, to)| to.starts_with(&w.staging)), "send-backs land in staging");
+    let last_send = log.iter().rposition(|(a, _)| is_live(a, &w)).unwrap();
     assert!(
         moved_back.iter().all(|i| *i > last_send),
         "no original comes back before every send-back is done: {log:?}"
     );
-    assert_eq!(
-        moved_back.len(),
-        replaced().len() + 1,
-        "the originals and the key come back"
-    );
+    assert_eq!(moved_back.len(), replaced().len() + 1, "the originals and the key come back");
     assert_eq!(live(&w.data), originals());
     assert!(
         !w.data.join(RESTORE_MARKER).exists() && !w.staging.exists(),
@@ -245,10 +182,7 @@ fn the_rollback_sends_format_json_back_last_and_restores_the_originals() {
 }
 
 /// A rename that fails (and every one after it, as a dead process would) at call `n`.
-fn dying_at(
-    n: usize,
-    calls: std::rc::Rc<std::cell::Cell<usize>>,
-) -> impl FnMut(&Path, &Path) -> io::Result<()> {
+fn dying_at(n: usize, calls: std::rc::Rc<std::cell::Cell<usize>>) -> impl FnMut(&Path, &Path) -> io::Result<()> {
     move |a, b| {
         let c = calls.get() + 1;
         calls.set(c);
@@ -270,34 +204,16 @@ fn a_swap_stopped_at_any_rename_recovers_to_the_originals_or_installs_the_snapsh
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let mut rn = dying_at(n, calls.clone());
         if swap(&w.data, &w.staging, &w.previous, &mut rn).is_ok() {
-            assert_eq!(
-                live(&w.data),
-                snapshot(),
-                "an unstopped swap installs the snapshot whole (n={n})"
-            );
-            assert!(
-                stopped >= 15,
-                "the loop stopped the swap at every one of its renames first (stopped {stopped})"
-            );
+            assert_eq!(live(&w.data), snapshot(), "an unstopped swap installs the snapshot whole (n={n})");
+            assert!(stopped >= 15, "the loop stopped the swap at every one of its renames first (stopped {stopped})");
             return;
         }
         stopped += 1;
         let mut real = |a: &Path, b: &Path| fs::rename(a, b);
         let r = recover(&w.data, &mut real);
-        assert!(
-            r.is_ok(),
-            "recovery after a stop at rename {n}: {:?}",
-            r.err().map(|f| f.msg)
-        );
-        assert_eq!(
-            live(&w.data),
-            originals(),
-            "originals intact after a stop at rename {n}"
-        );
-        assert!(
-            !w.data.join(RESTORE_MARKER).exists(),
-            "the marker is gone (n={n})"
-        );
+        assert!(r.is_ok(), "recovery after a stop at rename {n}: {:?}", r.err().map(|f| f.msg));
+        assert_eq!(live(&w.data), originals(), "originals intact after a stop at rename {n}");
+        assert!(!w.data.join(RESTORE_MARKER).exists(), "the marker is gone (n={n})");
         assert!(!w.staging.exists(), "staging is gone (n={n})");
     }
     panic!("the swap never completed in 60 renames");
@@ -323,10 +239,7 @@ fn a_recovery_stopped_at_any_rename_runs_again_to_the_originals() {
                 None => {
                     let mut real = |a: &Path, b: &Path| fs::rename(a, b);
                     swap(&w.data, &w.staging, &w.previous, &mut real).unwrap();
-                    assert!(
-                        w.data.join(RESTORE_MARKER).exists(),
-                        "setup: the marker is still there"
-                    );
+                    assert!(w.data.join(RESTORE_MARKER).exists(), "setup: the marker is still there");
                 }
             }
             let mut rn = dying_at(m, std::rc::Rc::new(std::cell::Cell::new(0)));
@@ -345,11 +258,7 @@ fn a_recovery_stopped_at_any_rename_runs_again_to_the_originals() {
                 "the second recovery (swap {swap_stop:?}, stopped at {m}): {:?}",
                 r.err().map(|f| f.msg)
             );
-            assert_eq!(
-                live(&w.data),
-                originals(),
-                "originals intact (swap {swap_stop:?}, recovery stopped at {m})"
-            );
+            assert_eq!(live(&w.data), originals(), "originals intact (swap {swap_stop:?}, recovery stopped at {m})");
             assert!(!w.data.join(RESTORE_MARKER).exists() && !w.staging.exists());
         }
     }
@@ -389,8 +298,16 @@ fn the_snapshots_key_id_is_installed_and_the_live_key_is_kept() {
     let mut rename = |a: &Path, b: &Path| fs::rename(a, b);
     swap(&w.data, &w.staging, &w.previous, &mut rename).unwrap();
 
-    assert_eq!(fs::read_to_string(w.data.join(in_store("identity.key-id"))).unwrap(), "snap:key-id", "the snapshot's key id is installed");
-    assert_eq!(fs::read_to_string(w.data.join("identity.key")).unwrap(), "live:identity-key", "the live key stays in place");
+    assert_eq!(
+        fs::read_to_string(w.data.join(in_store("identity.key-id"))).unwrap(),
+        "snap:key-id",
+        "the snapshot's key id is installed"
+    );
+    assert_eq!(
+        fs::read_to_string(w.data.join("identity.key")).unwrap(),
+        "live:identity-key",
+        "the live key stays in place"
+    );
     assert!(!w.previous.join("identity.key").exists(), "and is not moved aside with the artifacts");
 }
 
@@ -447,18 +364,30 @@ fn last_position(trace: &[String], pred: impl Fn(&str) -> bool) -> Option<usize>
 fn swap_flushes_the_store_directories_between_the_phases_and_after_phase_b() {
     let w = world();
     let sync_of = |p: &Path| format!("sync {}", p.display());
-    let (live_store, prev_store, staged_store) = (w.data.join(STORE_SUBDIR), w.previous.join(STORE_SUBDIR), w.staging.join(STORE_SUBDIR));
+    let (live_store, prev_store, staged_store) =
+        (w.data.join(STORE_SUBDIR), w.previous.join(STORE_SUBDIR), w.staging.join(STORE_SUBDIR));
     crate::store::sync_trace::start();
     let mut rn = traced_rename();
     swap(&w.data, &w.staging, &w.previous, &mut rn).unwrap();
     let trace = crate::store::sync_trace::take();
-    let from_staging = |e: &str| e.starts_with("rename ") && e.contains(&format!("{}/", w.staging.display())) && e.contains(&format!(" {}/", w.data.display()));
-    let last_out = last_position(&trace, |e| e.starts_with("rename ") && e.contains(&format!(" {}/", w.previous.display()))).expect("phase A renames");
+    let from_staging = |e: &str| {
+        e.starts_with("rename ")
+            && e.contains(&format!("{}/", w.staging.display()))
+            && e.contains(&format!(" {}/", w.data.display()))
+    };
+    let last_out =
+        last_position(&trace, |e| e.starts_with("rename ") && e.contains(&format!(" {}/", w.previous.display())))
+            .expect("phase A renames");
     let first_in = position(&trace, from_staging).expect("phase B renames");
     assert!(last_out < first_in, "phase A precedes phase B: {trace:?}");
     for dir in [&live_store, &prev_store] {
-        let at = position(&trace, |e| e == sync_of(dir)).unwrap_or_else(|| panic!("{} is flushed: {trace:?}", dir.display()));
-        assert!(last_out < at && at < first_in, "{} is flushed after the moves out and before the first move in: {trace:?}", dir.display());
+        let at = position(&trace, |e| e == sync_of(dir))
+            .unwrap_or_else(|| panic!("{} is flushed: {trace:?}", dir.display()));
+        assert!(
+            last_out < at && at < first_in,
+            "{} is flushed after the moves out and before the first move in: {trace:?}",
+            dir.display()
+        );
     }
     let last_in = last_position(&trace, from_staging).unwrap();
     for dir in [&live_store, &staged_store] {
@@ -480,8 +409,13 @@ fn the_rollback_flushes_the_store_directories_before_it_drops_the_marker() {
     let data_flush = position(&trace, |e| e == sync_of(&w.data)).expect("the data directory is flushed");
     let last_rename = last_position(&trace, |e| e.starts_with("rename ")).expect("the rollback renames");
     for dir in [w.data.join(STORE_SUBDIR), w.previous.join(STORE_SUBDIR)] {
-        let at = position(&trace, |e| e == sync_of(&dir)).unwrap_or_else(|| panic!("{} is flushed: {trace:?}", dir.display()));
-        assert!(last_rename < at && at < data_flush, "{} is flushed after the last rename and before the marker's removal: {trace:?}", dir.display());
+        let at = position(&trace, |e| e == sync_of(&dir))
+            .unwrap_or_else(|| panic!("{} is flushed: {trace:?}", dir.display()));
+        assert!(
+            last_rename < at && at < data_flush,
+            "{} is flushed after the last rename and before the marker's removal: {trace:?}",
+            dir.display()
+        );
     }
 }
 
@@ -511,7 +445,11 @@ fn the_snapshots_identity_mode_is_installed() {
     let mut rename = |a: &Path, b: &Path| fs::rename(a, b);
     swap(&w.data, &w.staging, &w.previous, &mut rename).unwrap();
 
-    assert_eq!(fs::read_to_string(w.data.join(in_store("identity.mode"))).unwrap(), "real", "the snapshot's mode is installed");
+    assert_eq!(
+        fs::read_to_string(w.data.join(in_store("identity.mode"))).unwrap(),
+        "real",
+        "the snapshot's mode is installed"
+    );
 }
 
 /// A snapshot without a mode (one taken before the mode was recorded) installs none: the live record moves aside and
@@ -526,7 +464,10 @@ fn a_snapshot_without_an_identity_mode_leaves_the_restored_store_unrecorded() {
     let mut rename = |a: &Path, b: &Path| fs::rename(a, b);
     swap(&w.data, &w.staging, &w.previous, &mut rename).unwrap();
 
-    assert!(!w.data.join(in_store("identity.mode")).exists(), "the live record is not kept over a snapshot that has none");
+    assert!(
+        !w.data.join(in_store("identity.mode")).exists(),
+        "the live record is not kept over a snapshot that has none"
+    );
     assert_eq!(
         fs::read_to_string(w.previous.join(in_store("identity.mode"))).unwrap(),
         "real",

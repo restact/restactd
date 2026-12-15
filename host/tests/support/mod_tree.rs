@@ -181,7 +181,12 @@ fn scan(toks: &[Tok], i: &mut usize, inline: &mut Vec<String>, out: &mut Vec<Dec
                 if let (Some(Tok::Ident(name)), Some(next)) = (toks.get(*i + 1), toks.get(*i + 2)) {
                     match next {
                         Tok::Punct(';') => {
-                            out.push(Decl::File { name: name.clone(), path: path.take(), alts: std::mem::take(&mut alts), inline: inline.clone() });
+                            out.push(Decl::File {
+                                name: name.clone(),
+                                path: path.take(),
+                                alts: std::mem::take(&mut alts),
+                                inline: inline.clone(),
+                            });
                             *i += 3;
                             continue;
                         }
@@ -234,8 +239,12 @@ fn decls_of(file: &Path, reached: &mut BTreeSet<PathBuf>) -> Vec<Decl> {
                 if let Some(t) = target.filter(|t| reached.insert(t.clone())) {
                     for inner in decls_of(&t, reached) {
                         out.push(match inner {
-                            Decl::File { name, path, alts, inline: more } => Decl::File { name, path, alts, inline: [inline.clone(), more].concat() },
-                            Decl::Include { path, inline: more } => Decl::Include { path, inline: [inline.clone(), more].concat() },
+                            Decl::File { name, path, alts, inline: more } => {
+                                Decl::File { name, path, alts, inline: [inline.clone(), more].concat() }
+                            }
+                            Decl::Include { path, inline: more } => {
+                                Decl::Include { path, inline: [inline.clone(), more].concat() }
+                            }
                         });
                     }
                 }
@@ -248,7 +257,13 @@ fn decls_of(file: &Path, reached: &mut BTreeSet<PathBuf>) -> Vec<Decl> {
 
 /// A crate root, or a file loaded through `#[path]` or as `mod.rs`, resolves its child modules beside
 /// itself (`dir` = its parent); any other `a.rs` resolves them under `a/`.
-fn walk(file: &Path, dir: &Path, reached: &mut BTreeSet<PathBuf>, unresolved: &mut Vec<(PathBuf, String)>, strict: bool) {
+fn walk(
+    file: &Path,
+    dir: &Path,
+    reached: &mut BTreeSet<PathBuf>,
+    unresolved: &mut Vec<(PathBuf, String)>,
+    strict: bool,
+) {
     let Ok(file) = file.canonicalize() else { return };
     if !reached.insert(file.clone()) {
         return;
@@ -257,11 +272,22 @@ fn walk(file: &Path, dir: &Path, reached: &mut BTreeSet<PathBuf>, unresolved: &m
         let Decl::File { name, path, alts, inline } = d else { continue };
         let under_inline = inline.iter().fold(dir.to_path_buf(), |p, s| p.join(s));
         // `#[path]` is relative to the declaring file's directory, or to the inline module's directory inside one.
-        let base = if inline.is_empty() { file.parent().map(Path::to_path_buf).unwrap_or_default() } else { under_inline.clone() };
-        let via_path = |p: &String| Some(base.join(p)).filter(|f| f.is_file()).map(|f| (f.parent().map(Path::to_path_buf).unwrap_or_default(), f));
+        let base = if inline.is_empty() {
+            file.parent().map(Path::to_path_buf).unwrap_or_default()
+        } else {
+            under_inline.clone()
+        };
+        let via_path = |p: &String| {
+            Some(base.join(p))
+                .filter(|f| f.is_file())
+                .map(|f| (f.parent().map(Path::to_path_buf).unwrap_or_default(), f))
+        };
         // `name.rs` and `name/mod.rs` both resolve their own children under `name/`.
         let by_name = || {
-            [under_inline.join(format!("{name}.rs")), under_inline.join(&name).join("mod.rs")].into_iter().find(|f| f.is_file()).map(|f| (under_inline.join(&name), f))
+            [under_inline.join(format!("{name}.rs")), under_inline.join(&name).join("mod.rs")]
+                .into_iter()
+                .find(|f| f.is_file())
+                .map(|f| (under_inline.join(&name), f))
         };
         // A `cfg_attr` path applies only under its predicate, so the default file stays a candidate too.
         let mut found: Vec<(PathBuf, PathBuf)> = alts.iter().filter_map(via_path).collect();
@@ -324,7 +350,8 @@ pub fn orphans(src: &Path, extra_roots: &[PathBuf]) -> Vec<String> {
         }
     }
     let rel = |p: &Path| p.strip_prefix(&src).unwrap_or(p).display().to_string();
-    let mut problems: Vec<String> = unresolved.iter().map(|(f, n)| format!("{}: `mod {n};` names no file", rel(f))).collect();
+    let mut problems: Vec<String> =
+        unresolved.iter().map(|(f, n)| format!("{}: `mod {n};` names no file", rel(f))).collect();
     for f in all {
         let canon = f.canonicalize().unwrap_or_else(|_| f.clone());
         if !reached.contains(&canon) {
@@ -393,7 +420,22 @@ pub fn self_check() -> std::io::Result<()> {
     write("a/tests/t1.rs", "")?;
     write("a/tests/t2.rs", "#[path = \"t3.rs\"]\nmod t3_renamed;\n")?;
     write("a/tests/t3.rs", "")?;
-    for f in ["plain/mod.rs", "vis.rs", "type.rs", "p1.rs", "p2.rs", "outer/inner.rs", "same_line.rs", "cfg_attr_target.rs", "cfgattr.rs", "after_quote.rs", "u.rs", "w.rs", "fromincl.rs", "bin/multi/m.rs"] {
+    for f in [
+        "plain/mod.rs",
+        "vis.rs",
+        "type.rs",
+        "p1.rs",
+        "p2.rs",
+        "outer/inner.rs",
+        "same_line.rs",
+        "cfg_attr_target.rs",
+        "cfgattr.rs",
+        "after_quote.rs",
+        "u.rs",
+        "w.rs",
+        "fromincl.rs",
+        "bin/multi/m.rs",
+    ] {
         write(&format!("a/{f}"), "")?;
     }
     write("a/imp/store_impl.rs", "pub mod helpers;\n")?;
@@ -402,7 +444,18 @@ pub fn self_check() -> std::io::Result<()> {
     write("a/bin/tool.rs", "mod inner_bin;\n")?;
     write("a/bin/inner_bin/mod.rs", "")?;
     write("a/bin/multi/main.rs", "mod m;\n")?;
-    for f in ["orphan.rs", "a/orphan_nested.rs", "ghost_comment.rs", "ghost_string.rs", "ghost_macro.rs", "ghost_raw.rs", "ghost_in_fn.rs", "tests/t4.rs", "bin/multi/extra.rs", "bin/deep/inner.rs"] {
+    for f in [
+        "orphan.rs",
+        "a/orphan_nested.rs",
+        "ghost_comment.rs",
+        "ghost_string.rs",
+        "ghost_macro.rs",
+        "ghost_raw.rs",
+        "ghost_in_fn.rs",
+        "tests/t4.rs",
+        "bin/multi/extra.rs",
+        "bin/deep/inner.rs",
+    ] {
         write(&format!("a/{f}"), "")?;
     }
     let got = orphans(&base.join("a"), &[]);
@@ -436,7 +489,10 @@ pub fn self_check() -> std::io::Result<()> {
     for (g, w) in got.iter().zip(want) {
         assert!(g.starts_with(&format!("{w}: ")), "expected {w} flagged, got {g}");
     }
-    assert!(without_roots.iter().any(|p| p.contains("child.rs") || p.contains("via_test.rs")), "an integration-only file must be flagged without extra roots: {without_roots:#?}");
+    assert!(
+        without_roots.iter().any(|p| p.contains("child.rs") || p.contains("via_test.rs")),
+        "an integration-only file must be flagged without extra roots: {without_roots:#?}"
+    );
     assert_eq!(with_roots.len(), 1, "only the missing file is left with extra roots: {with_roots:#?}");
     assert!(with_roots[0].starts_with("lib.rs: `mod gone;` names no file"), "{with_roots:#?}");
     assert!(unclosed.is_empty(), "{unclosed:#?}");

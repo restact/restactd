@@ -7,10 +7,7 @@ const NOW: i64 = 1_614_265_330;
 fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut h = HeaderMap::new();
     for (k, v) in pairs {
-        h.append(
-            HeaderName::from_bytes(k.as_bytes()).unwrap(),
-            HeaderValue::from_str(v).unwrap(),
-        );
+        h.append(HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
     }
     h
 }
@@ -35,13 +32,7 @@ fn mac(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
 }
 
 /// Steps 4 to 6 composed the way the host will.
-fn run(
-    scheme: Scheme,
-    stored_key: &[u8],
-    headers: &HeaderMap,
-    body: &[u8],
-    now: i64,
-) -> Result<(), Reason> {
+fn run(scheme: Scheme, stored_key: &[u8], headers: &HeaderMap, body: &[u8], now: i64) -> Result<(), Reason> {
     let parsed = parse(scheme, headers, now)?;
     let key = decode_key(scheme, stored_key)?;
     verify(&key, &[&parsed.prefix, body], &parsed.candidates).map(|_| ())
@@ -87,11 +78,7 @@ fn stripe(v: &str) -> HeaderMap {
     hdrs(&[("stripe-signature", v)])
 }
 fn sw(id: &str, ts: &str, sig: &str) -> HeaderMap {
-    hdrs(&[
-        ("webhook-id", id),
-        ("webhook-timestamp", ts),
-        ("webhook-signature", sig),
-    ])
+    hdrs(&[("webhook-id", id), ("webhook-timestamp", ts), ("webhook-signature", sig)])
 }
 fn st_header(t: &str, extra: &str) -> String {
     format!("t={t},v1={ST_SIG}{extra}")
@@ -450,10 +437,20 @@ fn key_floor_and_timestamp_window_rules() {
     assert_eq!(parse(Scheme::Slack, &slack(&nineteen, SLACK_SIG), NOW).map(|_| ()), Err(Reason::FutureTimestamp));
     // 20 digits is malformed, even when every digit is a zero.
     for twenty in ["1".repeat(20), "0".repeat(20)] {
-        assert_eq!(parse(Scheme::Slack, &slack(&twenty, SLACK_SIG), NOW).map(|_| ()), Err(Reason::MalformedHeader), "{twenty}");
+        assert_eq!(
+            parse(Scheme::Slack, &slack(&twenty, SLACK_SIG), NOW).map(|_| ()),
+            Err(Reason::MalformedHeader),
+            "{twenty}"
+        );
     }
-    assert_eq!(parse(Scheme::Stripe, &stripe(&st_header(&"1".repeat(20), "")), NOW).map(|_| ()), Err(Reason::MalformedHeader));
-    assert_eq!(parse(Scheme::StandardWebhooks, &sw(SW_ID, &"1".repeat(20), SW_SIG), NOW).map(|_| ()), Err(Reason::MalformedHeader));
+    assert_eq!(
+        parse(Scheme::Stripe, &stripe(&st_header(&"1".repeat(20), "")), NOW).map(|_| ()),
+        Err(Reason::MalformedHeader)
+    );
+    assert_eq!(
+        parse(Scheme::StandardWebhooks, &sw(SW_ID, &"1".repeat(20), SW_SIG), NOW).map(|_| ()),
+        Err(Reason::MalformedHeader)
+    );
     // Non-ASCII digits are not digits.
     let arabic = HeaderValue::from_bytes("١٢٣".as_bytes()).unwrap();
     let mut h = slack(SLACK_TS, SLACK_SIG);

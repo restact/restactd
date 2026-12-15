@@ -21,9 +21,17 @@ async fn host() -> (SocketAddr, Arc<Notify>) {
     let addr = listener.local_addr().unwrap();
     let stop = Arc::new(Notify::new());
     let stop2 = stop.clone();
-    let limits = ConnLimits { max_connections: Some(64), max_per_source: None, header_read: None, send_stall: None, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer: None };
+    let limits = ConnLimits {
+        max_connections: Some(64),
+        max_per_source: None,
+        header_read: None,
+        send_stall: None,
+        head_bytes: MAX_REQUEST_HEAD_BYTES,
+        send_buffer: None,
+    };
     tokio::spawn(async move {
-        serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), async move { stop2.notified().await }).await;
+        serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), async move { stop2.notified().await })
+            .await;
     });
     (addr, stop)
 }
@@ -40,7 +48,9 @@ async fn read_response(s: &mut TcpStream) -> String {
         let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
         let want = head
             .lines()
-            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+            .find_map(|l| {
+                l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())
+            })
             .unwrap_or(0);
         if body.len() >= want {
             return text;
@@ -77,7 +87,12 @@ async fn answer_then_reuse(method: &str, path: &str, body: &[u8]) -> (String, Op
 }
 
 fn announces_close(resp: &str) -> bool {
-    resp.split("\r\n\r\n").next().unwrap_or("").to_ascii_lowercase().lines().any(|l| l.starts_with("connection:") && l.contains("close"))
+    resp.split("\r\n\r\n")
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .lines()
+        .any(|l| l.starts_with("connection:") && l.contains("close"))
 }
 
 fn assert_honest(what: &str, status: &str, first: &str, second: Option<String>) {
@@ -125,10 +140,7 @@ async fn a_declared_but_unsent_large_body_is_answered_at_once_and_the_connection
     assert!(first.starts_with("HTTP/1.1 405"), "{first}");
     let mut buf = [0u8; 64];
     let ended = timeout(WAIT, s.read(&mut buf)).await;
-    assert!(
-        matches!(ended, Ok(Ok(0)) | Ok(Err(_))),
-        "the server kept waiting on a body that never comes: {ended:?}"
-    );
+    assert!(matches!(ended, Ok(Ok(0)) | Ok(Err(_))), "the server kept waiting on a body that never comes: {ended:?}");
     assert!(announces_close(&first), "a connection the server will close must say so: {first}");
     stop.notify_one();
 }
@@ -139,7 +151,10 @@ async fn an_accepted_put_whose_body_was_read_keeps_the_connection_and_does_not_a
     let (addr, stop) = host().await;
     let mut s = TcpStream::connect(addr).await.unwrap();
     let body = br#"{"a":1}"#;
-    let head = format!("PUT /v1/ctl HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+    let head = format!(
+        "PUT /v1/ctl HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
     s.write_all(head.as_bytes()).await.unwrap();
     s.write_all(body).await.unwrap();
     let first = read_response(&mut s).await;
@@ -210,9 +225,17 @@ async fn a_post_with_a_body_to_the_probe_router_announces_close() {
     let addr = listener.local_addr().unwrap();
     let stop = Arc::new(Notify::new());
     let stop2 = stop.clone();
-    let limits = ConnLimits { max_connections: Some(64), max_per_source: None, header_read: None, send_stall: None, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer: None };
+    let limits = ConnLimits {
+        max_connections: Some(64),
+        max_per_source: None,
+        header_read: None,
+        send_stall: None,
+        head_bytes: MAX_REQUEST_HEAD_BYTES,
+        send_buffer: None,
+    };
     tokio::spawn(async move {
-        serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), async move { stop2.notified().await }).await;
+        serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), async move { stop2.notified().await })
+            .await;
     });
     let head = "POST /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\n\r\n";
     let (_s, first) = answer_with(addr, head, br#"{"a":1}"#).await;

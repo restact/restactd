@@ -58,10 +58,8 @@ fn c9_reviewb2_client_abort_releases_active_and_records_no_duration() {
     let Some(runner) = require_js_runner() else { return };
     let runner_s = runner.to_str().expect("utf8 runner path").to_string();
     let stub = OtlpStub::start();
-    let mut host = HostProc::start(&[
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
-        ("RESTACT_JS_RUNNER_WASM", &runner_s),
-    ]);
+    let mut host =
+        HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), ("RESTACT_JS_RUNNER_WASM", &runner_s)]);
     let deploy = format!(
         "{}/v1/modules?verb=c9b2%2F%7Bid%7D%3Atouch&kind=action&lang=text%2Fjavascript&fuel=8000000000&wall_ms=15000",
         host.base
@@ -177,11 +175,8 @@ fn c9_reviewb4_subscriber_gauge_is_a_real_running_total_not_last_publish() {
             .any(|p| p.name == "restact.events.subscribers" && p.value >= 3.0)
     });
     let while_open = otlp_stub::metric_points(&otlp_stub::metrics_requests(&stub.requests()));
-    let peak = while_open
-        .iter()
-        .filter(|p| p.name == "restact.events.subscribers")
-        .map(|p| p.value)
-        .fold(0.0_f64, f64::max);
+    let peak =
+        while_open.iter().filter(|p| p.name == "restact.events.subscribers").map(|p| p.value).fold(0.0_f64, f64::max);
 
     // Now let every subscription end (a clean close, not an abort — B2
     // already covers the abort path), then wait for a flush that reflects
@@ -198,8 +193,7 @@ fn c9_reviewb4_subscriber_gauge_is_a_real_running_total_not_last_publish() {
             .is_some_and(|p| p.value == 0.0)
     });
     let after_close = otlp_stub::metric_points(&otlp_stub::metrics_requests(&stub.requests()));
-    let latest_after_close =
-        after_close.iter().rfind(|p| p.name == "restact.events.subscribers").map(|p| p.value);
+    let latest_after_close = after_close.iter().rfind(|p| p.name == "restact.events.subscribers").map(|p| p.value);
 
     let (_, _points) = stop_and_collect(&mut host, &stub);
     let mut failures = Vec::new();

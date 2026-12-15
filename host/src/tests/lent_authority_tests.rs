@@ -191,7 +191,12 @@ async fn marker(w: &W, l: &L) -> String {
 async fn control(w: &W) {
     let l = world(w, true).await;
     let carol = token(&uniq("carol"));
-    for (who, tok) in [("carol", Some(carol.as_str())), ("bob", Some(l.bt.as_str())), ("alice", Some(l.at.as_str())), ("anonymous", None)] {
+    for (who, tok) in [
+        ("carol", Some(carol.as_str())),
+        ("bob", Some(l.bt.as_str())),
+        ("alice", Some(l.at.as_str())),
+        ("anonymous", None),
+    ] {
         ran(&run(w, tok, &l.parent()).await, "alice-v1", &format!("control: {who} calls the parent"));
     }
     assert_eq!(marker(w, &l).await, "alice-v1", "control: the child ran with alice's authority");
@@ -209,14 +214,26 @@ async fn grantee_replacement(w: &W) {
     assert_eq!(body_of(&run(w, Some(&l.at), &l.child()).await), "bob-v2", "control: alice runs the new code directly");
     let carol = token(&uniq("carol"));
     let before = marker(w, &l).await;
-    for (who, tok) in [("carol", Some(carol.as_str())), ("bob", Some(l.bt.as_str())), ("alice", Some(l.at.as_str())), ("anonymous", None)] {
+    for (who, tok) in [
+        ("carol", Some(carol.as_str())),
+        ("bob", Some(l.bt.as_str())),
+        ("alice", Some(l.at.as_str())),
+        ("anonymous", None),
+    ] {
         let r = run(w, tok, &l.parent()).await;
         not_written_by_owner(&r, &format!("{who} calls the parent over bob's code"));
     }
-    assert_eq!(marker(w, &l).await, before, "the replaced child did not run: nothing of it executed under the lent switch");
+    assert_eq!(
+        marker(w, &l).await,
+        before,
+        "the replaced child did not run: nothing of it executed under the lent switch"
+    );
 }
 cell!(lent_c2_a_write_grantees_replacement_is_refused_under_the_switch, grantee_replacement);
-cell_iso!(lent_c2_a_write_grantees_replacement_is_refused_under_the_switch_under_process_isolation, grantee_replacement);
+cell_iso!(
+    lent_c2_a_write_grantees_replacement_is_refused_under_the_switch_under_process_isolation,
+    grantee_replacement
+);
 cell_atomic!(lent_c2_a_write_grantees_replacement_is_refused_under_atomic_invocation, grantee_replacement);
 
 // ---- C3 a direct call is unchanged -------------------------------------------------
@@ -225,9 +242,17 @@ async fn direct_unchanged(w: &W) {
     let l = world(w, true).await;
     put_code(w, &l.bt, &l.child(), &child_src("bob-v2"), "bob's replacement").await;
     not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "the parent is refused (the rule fires)");
-    assert_eq!(body_of(&run(w, Some(&l.at), &l.child()).await), "bob-v2", "alice's own direct call runs the code she chose to call");
+    assert_eq!(
+        body_of(&run(w, Some(&l.at), &l.child()).await),
+        "bob-v2",
+        "alice's own direct call runs the code she chose to call"
+    );
     let carol = token(&uniq("carol"));
-    assert_eq!(run(w, Some(&carol), &l.child()).await.status, StatusCode::FORBIDDEN, "exec=owner still refuses a stranger directly");
+    assert_eq!(
+        run(w, Some(&carol), &l.child()).await.status,
+        StatusCode::FORBIDDEN,
+        "exec=owner still refuses a stranger directly"
+    );
 }
 cell!(lent_c3_a_direct_call_of_the_replaced_child_is_unchanged, direct_unchanged);
 
@@ -398,7 +423,11 @@ async fn foreign_library(w: &W) {
         &pass_src(&format!("{lib}:run")),
     )
     .await;
-    ran(&run(w, None, &format!("{p}:run")).await, "dave-v1", "control: a library its owner wrote runs under alice's switch");
+    ran(
+        &run(w, None, &format!("{p}:run")).await,
+        "dave-v1",
+        "control: a library its owner wrote runs under alice's switch",
+    );
     share_write(w, &dt, &format!("{lib}:run"), &erin).await;
     put_code(w, &et, &format!("{lib}:run"), &fn_src("erin-v2"), "erin").await;
     not_written_by_owner(&run(w, None, &format!("{p}:run")).await, "erin's replacement of dave's library");
@@ -449,8 +478,20 @@ async fn nesting(w: &W) {
     w.obj(&dt, &l).await;
     w.must_deploy(&dt, &format!("{m}:run"), "kind=action&exec=public", &fn_src("m-v1")).await;
     share_write(w, &dt, &format!("{m}:run"), &erin).await;
-    w.must_deploy(&dt, &format!("{l}:run"), &format!("kind=action&exec=public&calls={m}:run"), &pass_src(&format!("{m}:run"))).await;
-    w.must_deploy(&at, &format!("{r}:run"), &format!("kind=action&runs_as=owner&exec=public&calls={l}:run"), &pass_src(&format!("{l}:run"))).await;
+    w.must_deploy(
+        &dt,
+        &format!("{l}:run"),
+        &format!("kind=action&exec=public&calls={m}:run"),
+        &pass_src(&format!("{m}:run")),
+    )
+    .await;
+    w.must_deploy(
+        &at,
+        &format!("{r}:run"),
+        &format!("kind=action&runs_as=owner&exec=public&calls={l}:run"),
+        &pass_src(&format!("{l}:run")),
+    )
+    .await;
     ran(&run(w, None, &format!("{r}:run")).await, "m-v1", "control");
     put_code(w, &et, &format!("{m}:run"), &fn_src("m-erin"), "erin").await;
     not_written_by_owner(&run(w, None, &format!("{r}:run")).await, "two hops below the switch");
@@ -489,9 +530,14 @@ async fn lent_c12_a_switch_to_the_anonymous_principal_lends_nothing() {
         let (p, c) = (uniq("lp"), uniq("lc"));
         for (route, extra, src) in [
             (format!("{c}:run"), "kind=action&exec=public".to_string(), child_src("v1")),
-            (format!("{p}:run"), format!("kind=action&runs_as=owner&exec=public&calls={c}:run"), pass_src(&format!("{c}:run"))),
+            (
+                format!("{p}:run"),
+                format!("kind=action&runs_as=owner&exec=public&calls={c}:run"),
+                pass_src(&format!("{c}:run")),
+            ),
         ] {
-            let (s, t) = open("POST", format!("/v1/modules?verb={route}&lang=text/javascript&wall_ms=30000&{extra}"), src).await;
+            let (s, t) =
+                open("POST", format!("/v1/modules?verb={route}&lang=text/javascript&wall_ms=30000&{extra}"), src).await;
             assert_eq!(s, StatusCode::CREATED, "deploy {route}: {t}");
         }
         let (s, t) = open("PUT", format!("/v1/{c}:run/code"), child_src("v2")).await;
@@ -513,7 +559,8 @@ async fn lent_c13_a_child_with_no_recorded_writer_is_refused() {
         let l = world(&w, false).await;
         ran(&run(&w, None, &l.parent()).await, "alice-v1", "control");
         // The shape of a seeded record: nothing records who wrote its code (ADR-0191, ADR-0193).
-        let mut rec = w.store.deployments().expect("records").into_iter().find(|r| r.route == l.child()).expect("child record");
+        let mut rec =
+            w.store.deployments().expect("records").into_iter().find(|r| r.route == l.child()).expect("child record");
         rec.code_written_by = None;
         w.store.put_deployment(&rec).expect("put");
         let w2 = w.reload();
@@ -567,10 +614,20 @@ async fn lent_c14b_a_native_that_runs_as_its_owner_lends_to_what_it_composes() {
             async move { run(w, Some(&tok), "lnat/1:nat").await }
         };
         let r = call(carol.clone()).await;
-        assert!(r.status == StatusCode::OK && r.text.contains("alice-v1"), "control: the native composes alice's child under her authority: {} {}", r.status, r.text);
+        assert!(
+            r.status == StatusCode::OK && r.text.contains("alice-v1"),
+            "control: the native composes alice's child under her authority: {} {}",
+            r.status,
+            r.text
+        );
         put_code(&w, &bt, &child_route, &fn_src("bob-v2"), "bob").await;
         let r = call(carol.clone()).await;
-        assert!(r.text.contains("unavailable|") && r.text.contains("code was not written by its owner"), "the child under the native's switch is refused: {} {}", r.status, r.text);
+        assert!(
+            r.text.contains("unavailable|") && r.text.contains("code was not written by its owner"),
+            "the child under the native's switch is refused: {} {}",
+            r.status,
+            r.text
+        );
         assert!(!r.text.contains("bob-v2"), "{}", r.text);
         resave(&w, &at, &child_route).await;
         let r = call(carol).await;
@@ -605,7 +662,12 @@ async fn accessor(w: &W) {
     assert!(get(&d).await.text.contains("alice-v1"), "control: the switching accessor");
     put_code(w, &bt, &format!("{cf}:run"), &fn_src("bob-v2"), "bob").await;
     let r = get(&d2).await;
-    assert!(r.status == StatusCode::OK && r.text.contains("bob-v2"), "a caller-run accessor is not lent: {} {}", r.status, r.text);
+    assert!(
+        r.status == StatusCode::OK && r.text.contains("bob-v2"),
+        "a caller-run accessor is not lent: {} {}",
+        r.status,
+        r.text
+    );
     let r = get(&d).await;
     not_written_by_owner(&r, "the data-plane GET through a runs_as=owner accessor");
     resave(w, &at, &format!("{cf}:run")).await;
@@ -639,14 +701,23 @@ async fn hooks(w: &W) {
         let h = h.clone();
         async move {
             let r = w.req("PUT", &format!("/v1/{h}/{n}"), Some(&at), Some(json!({"v": "1"}))).await;
-            assert_eq!(r.status, StatusCode::CREATED, "create {h}/{n} is not blocked by the hook's refusal: {}", r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::CREATED,
+                "create {h}/{n} is not blocked by the hook's refusal: {}",
+                r.text
+            );
         }
     };
     put(1).await;
     assert_eq!(w.text(&l.at, &m, "r").await, "alice-v1", "control: the hook composes alice's child");
     put_code(w, &l.bt, &c, &child_src("bob-v2"), "bob").await;
     put(2).await;
-    assert_eq!(w.text(&l.at, &m, "r").await, "refused", "the hook's composed child is refused under the hook owner's authority");
+    assert_eq!(
+        w.text(&l.at, &m, "r").await,
+        "refused",
+        "the hook's composed child is refused under the hook owner's authority"
+    );
     let r = w.req("POST", &format!("/v1/{mk}:go"), Some(&l.at), Some(json!({}))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(w.text(&l.at, &m, "r").await, "refused", "the same through a write made by a runs_as=owner verb");
@@ -670,14 +741,20 @@ async fn delegated_hook_control(w: &W) {
     w.must_deploy(&dt, &format!("{h}/{{id}}:onCreate"), &format!("kind=action&calls={c}"), &hook).await;
     let r = w.req("PUT", &format!("/v1/{h}/1"), Some(&l.at), Some(json!({"v": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-    assert_eq!(w.text(&l.at, &m, "r").await, "alice-v1", "a delegated hook root fires and its owner-written child runs");
+    assert_eq!(
+        w.text(&l.at, &m, "r").await,
+        "alice-v1",
+        "a delegated hook root fires and its owner-written child runs"
+    );
 }
 cell!(lent_c16b_a_delegated_hook_root_is_not_checked_only_its_children, delegated_hook_control);
 
 // ---- C17 schedule and subscription firings --------------------------------------------------------
 
 fn job_src(label: &str) -> String {
-    format!(r#"function invoke(i){{ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); obj.set("v","{label}"); return "{label}"; }}"#)
+    format!(
+        r#"function invoke(i){{ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); obj.set("v","{label}"); return "{label}"; }}"#
+    )
 }
 
 async fn record(w: &W, kind: &str, id: &str, tok: &str) -> Value {
@@ -768,7 +845,11 @@ async fn firing_root_switch_refusal(w: &W) {
     w.kill(&at, &g).await;
     w.sweep().await;
     assert_eq!(w.num(&at, &j, "n").await, 1, "the target did not run once its grant ended");
-    assert_eq!(record(w, "schedules", &sid, &bt).await["lastOutcome"], "skipped", "the switch's refusal at a firing root is a skip");
+    assert_eq!(
+        record(w, "schedules", &sid, &bt).await["lastOutcome"],
+        "skipped",
+        "the switch's refusal at a firing root is a skip"
+    );
 }
 cell!(lent_p3_a_firing_roots_switch_refusal_is_skipped, firing_root_switch_refusal);
 cell_iso!(lent_p3_a_firing_roots_switch_refusal_is_skipped_under_process_isolation, firing_root_switch_refusal);
@@ -783,8 +864,18 @@ async fn switching_child_stamp_rule(w: &W) {
     w.obj(&dt, &dc).await;
     let (g, agent) = w.grant(&dt, &bob, false).await;
     w.must_deploy(&agent, &child, "kind=action&runs_as=owner&exec=public", &fn_src("dave-agent")).await;
-    w.must_deploy(&at, &format!("{p}:run"), &format!("kind=action&runs_as=owner&exec=public&calls={child}"), &pass_src(&child)).await;
-    ran(&run(w, None, &format!("{p}:run")).await, "dave-agent", "the switching child runs while the grant is live (exempt from the lent rule)");
+    w.must_deploy(
+        &at,
+        &format!("{p}:run"),
+        &format!("kind=action&runs_as=owner&exec=public&calls={child}"),
+        &pass_src(&child),
+    )
+    .await;
+    ran(
+        &run(w, None, &format!("{p}:run")).await,
+        "dave-agent",
+        "the switching child runs while the grant is live (exempt from the lent rule)",
+    );
     w.kill(&dt, &g).await;
     let r = run(w, None, &format!("{p}:run")).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
@@ -821,17 +912,23 @@ async fn lent_p4_a_record_naming_the_owner_but_neither_mark_is_not_owner_written
             m.remove("code_full_authority");
             m.remove("code_written_delegated");
         });
-        not_written_by_owner(&run(&w.reload(), None, &l.parent()).await, "an unmarked record (fail closed to 503, not a delegation claim)");
+        not_written_by_owner(
+            &run(&w.reload(), None, &l.parent()).await,
+            "an unmarked record (fail closed to 503, not a delegation claim)",
+        );
         // Only the explicit mark answers 403.
         edit_record(&w, &l.child(), |m| {
             m.insert("code_written_delegated".to_string(), json!(true));
         });
-        written_under_delegation(&run(&w.reload(), None, &l.parent()).await, "the owner's delegated write, recorded as such");
+        written_under_delegation(
+            &run(&w.reload(), None, &l.parent()).await,
+            "the owner's delegated write, recorded as such",
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn lent_p4_a_verb_reowned_to_its_writer_is_refused_until_the_new_owner_resaves() {
+async fn lent_p4_a_reown_is_refused_for_reach_then_for_the_writer_until_the_new_owner_saves() {
     for b in bk() {
         if !have_runner() {
             return;
@@ -844,14 +941,22 @@ async fn lent_p4_a_verb_reowned_to_its_writer_is_refused_until_the_new_owner_res
         w.obj(&at, &p).await;
         w.obj(&at, &c).await;
         w.must_deploy(&at, &child, "kind=action&exec=public", &fn_src("alice-v1")).await;
-        w.must_deploy(&at, &parent, &format!("kind=action&runs_as=owner&exec=public&calls={child}"), &pass_src(&child)).await;
+        w.must_deploy(&at, &parent, &format!("kind=action&runs_as=owner&exec=public&calls={child}"), &pass_src(&child))
+            .await;
         share_write(&w, &at, &child, &bob).await;
         ran(&run(&w, None, &parent).await, "alice-v1", "control");
         put_code(&w, &bt, &child, &fn_src("bob-v2"), "bob").await;
         not_written_by_owner(&run(&w, None, &parent).await, "bob's replacement");
-        let r = w.req("POST", "/admin/reown", Some(&token(&op)), Some(json!({"from": alice, "to": bob, "path": c}))).await;
+        let r =
+            w.req("POST", "/admin/reown", Some(&token(&op)), Some(json!({"from": alice, "to": bob, "path": c}))).await;
         assert_eq!(r.status, StatusCode::OK, "reown: {}", r.text);
-        not_written_by_owner(&run(&w, None, &parent).await, "the verb now belongs to the principal who wrote its code");
+        // The reown moved the verb to an owner the lender never chose, which is decided before who wrote the code (ADR-0197).
+        let reach =
+            |r: Resp, what: &str| refused(&r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", reach::REACH, what);
+        reach(run(&w, None, &parent).await, "the verb now belongs to an owner the lender did not choose");
+        // Once the lender pins the new owner only the writer check is left, and a reown must not have made the code owner-written.
+        resave(&w, &at, &parent).await;
+        not_written_by_owner(&run(&w, None, &parent).await, "the reown does not make bob's earlier code owner-written");
         put_code(&w, &bt, &child, &fn_src("bob-v3"), "the new owner re-saves").await;
         ran(&run(&w, None, &parent).await, "bob-v3", "the new owner's own write ends it");
     }
@@ -919,3 +1024,7 @@ fn lent_p1_the_firing_flag_is_scoped_to_one_invoke_and_restored_on_a_panic() {
     assert!(panicked.is_err());
     assert!(!in_firing(), "an unwinding firing restores the flag");
 }
+
+// restactd#2156: lent authority reaches only owners its lender chose (child module).
+#[path = "lent_reach_tests.rs"]
+mod reach;

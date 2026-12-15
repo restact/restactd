@@ -285,7 +285,6 @@ impl std::fmt::Display for RunnerRegisterError {
     }
 }
 
-
 /// The lead the management plane puts before an `invalid-component` detail.
 pub const INVALID_COMPONENT_LEAD: &str = "not a valid WebAssembly component: ";
 
@@ -352,7 +351,7 @@ impl std::fmt::Display for DeployError {
             DeployError::DisallowedImport(i) => {
                 let budget = INVALID_COMPONENT_DETAIL_CAP.saturating_sub(DISALLOWED_IMPORT_LEAD.chars().count());
                 write!(f, "{DISALLOWED_IMPORT_LEAD}{}", clean_untrusted_text(i, budget))
-            },
+            }
             DeployError::Io(m) => write!(f, "store error: {m}"),
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
             DeployError::Unavailable(m) => write!(f, "unavailable: {m}"),
@@ -409,8 +408,9 @@ impl ScriptGrants {
 pub(crate) enum EdgeKinds {
     /// A write that carries code or declarations: resolve each edge now.
     Record,
-    /// A write that restates the stored verb (a policy write): carry the stored action edges forward.
-    Keep(std::collections::HashSet<String>),
+    /// A write that restates the stored verb (a policy write): carry the stored action edges and the owners
+    /// each exact edge reached forward (ADR-0197).
+    Keep(std::collections::HashSet<String>, std::collections::BTreeMap<String, String>),
 }
 
 /// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into
@@ -533,13 +533,7 @@ pub fn consistency_from_env() -> &'static str {
 /// the resolver never walks ancestors and discovery omits the token, so an
 /// unconfigured host is byte-identical to pre-ADR-0062.
 pub fn policy_inheritance_from_env() -> bool {
-    matches!(
-        std::env::var("RESTACT_POLICY_INHERITANCE")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true")
-    )
+    matches!(std::env::var("RESTACT_POLICY_INHERITANCE").ok().as_deref().map(str::trim), Some("1") | Some("true"))
 }
 
 /// Is the governed-creation gate enabled (ADR-0085, `RESTACT_GOVERNED_CREATION
@@ -551,13 +545,7 @@ pub fn policy_inheritance_from_env() -> bool {
 /// ADR. The variable is on the worker allowlist, so parent and worker resolve
 /// identically — no separate mirroring is needed.
 pub fn governed_creation_from_env() -> bool {
-    matches!(
-        std::env::var("RESTACT_GOVERNED_CREATION")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true")
-    )
+    matches!(std::env::var("RESTACT_GOVERNED_CREATION").ok().as_deref().map(str::trim), Some("1") | Some("true"))
 }
 
 /// Is `token` a syntactically valid `*:<verbName>` compose pattern (ADR-0043)?
@@ -567,8 +555,7 @@ pub fn is_valid_call_pattern(token: &str) -> bool {
         None => false,
         Some(name) => {
             let mut chars = name.chars();
-            matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
-                && chars.all(|c| c.is_ascii_alphanumeric())
+            matches!(chars.next(), Some(c) if c.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_alphanumeric())
         }
     }
 }
@@ -578,19 +565,14 @@ pub fn is_valid_call_pattern(token: &str) -> bool {
 /// authority, but clocks and random are the host's real ones, see restact#306).
 /// Authority-granting interfaces (`wasi:sockets`, `wasi:http`, ...) are absent,
 /// so a module importing them is rejected at upload.
-pub const ALLOWED_IMPORT_PREFIXES: &[&str] = &[
-    "rest-act:plugin/",
-    "wasi:cli/",
-    "wasi:io/",
-    "wasi:clocks/",
-    "wasi:filesystem/",
-    "wasi:random/",
-];
+pub const ALLOWED_IMPORT_PREFIXES: &[&str] =
+    &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
 
 /// The interfaces the host defines under `rest-act:plugin/`, one per interface in the WIT
 /// package. The linker accepts an import whose instance type is empty even when the host defines
 /// nothing under that name, so an unknown interface under the allowed prefix is refused by name.
-pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm", "request", "response"];
+pub const HOST_INTERFACES: &[&str] =
+    &["types", "host", "compose", "object", "event", "identity", "llm", "request", "response"];
 
 /// Reject a module that imports any interface outside the allow-list. Returns
 /// the offending interface id on rejection.
@@ -684,12 +666,15 @@ impl Limits {
 /// The detail of the 503 a fenced verb answers when its code blob read failed.
 pub(crate) const STORE_FAULT_DETAIL: &str = "the verb's stored code could not be read; retry";
 /// The detail of the 503 a fenced verb answers when its code blob is missing.
-pub(crate) const BLOB_MISSING_DETAIL: &str = "the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it";
+pub(crate) const BLOB_MISSING_DETAIL: &str =
+    "the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it";
 
 /// The refusal a fenced verb answers: a failed read is retryable, a missing blob needs an operator.
 pub(crate) fn code_fault_error(fault: crate::registry::CodeFault) -> InvokeError {
     match fault {
-        crate::registry::CodeFault::ReadError => InvokeError::Busy { detail: STORE_FAULT_DETAIL.to_string(), retry_after_secs: 1 },
+        crate::registry::CodeFault::ReadError => {
+            InvokeError::Busy { detail: STORE_FAULT_DETAIL.to_string(), retry_after_secs: 1 }
+        }
         crate::registry::CodeFault::Missing => InvokeError::Unavailable(BLOB_MISSING_DETAIL.to_string()),
     }
 }
@@ -992,10 +977,7 @@ mod tests {
     #[test]
     fn declares_compose_detects_capability() {
         assert!(declares_compose(&["rest-act:plugin/compose@0.1.0".to_string()]));
-        assert!(declares_compose(&[
-            "rest-act:plugin/host".to_string(),
-            "rest-act:plugin/compose".to_string(),
-        ]));
+        assert!(declares_compose(&["rest-act:plugin/host".to_string(), "rest-act:plugin/compose".to_string(),]));
         assert!(!declares_compose(&["rest-act:plugin/host".to_string()]));
         assert!(!declares_compose(&[]));
     }
@@ -1006,8 +988,7 @@ mod tests {
         assert!(CapSet::all().data);
         assert!(CapSet::all().event);
         assert!(CapSet::all().llm);
-        let denied = CapSet::all()
-            .intersect(CapSet { compose: false, data: false, event: false, llm: false });
+        let denied = CapSet::all().intersect(CapSet { compose: false, data: false, event: false, llm: false });
         assert!(!denied.compose);
         assert!(!denied.data);
         assert!(!denied.event);
@@ -1035,10 +1016,7 @@ mod tests {
     #[test]
     fn declares_llm_detects_llm_import() {
         assert!(declares_llm(&["rest-act:plugin/llm@0.1.0".to_string()]));
-        assert!(declares_llm(&[
-            "rest-act:plugin/host".to_string(),
-            "rest-act:plugin/llm".to_string(),
-        ]));
+        assert!(declares_llm(&["rest-act:plugin/host".to_string(), "rest-act:plugin/llm".to_string(),]));
         assert!(!declares_llm(&["rest-act:plugin/event@0.1.0".to_string()]));
         assert!(!declares_llm(&["rest-act:plugin/object@0.1.0".to_string()]));
         assert!(!declares_llm(&[]));
@@ -1102,10 +1080,7 @@ mod tests {
         .is_ok());
         // Authority-granting interfaces are absent from the list → rejected,
         // and the offending id is returned verbatim.
-        assert_eq!(
-            check_imports(&["wasi:sockets/tcp@0.2.6".to_string()]),
-            Err("wasi:sockets/tcp@0.2.6".to_string())
-        );
+        assert_eq!(check_imports(&["wasi:sockets/tcp@0.2.6".to_string()]), Err("wasi:sockets/tcp@0.2.6".to_string()));
         assert_eq!(
             check_imports(&["wasi:http/outgoing-handler@0.2.6".to_string()]),
             Err("wasi:http/outgoing-handler@0.2.6".to_string())
@@ -1132,8 +1107,7 @@ mod tests {
     fn limits_clamped_to_ceiling() {
         // M1: each field is clamped DOWN to the ceiling; values already under it
         // pass through unchanged.
-        let ceiling =
-            Limits { fuel: 1_000, memory_bytes: 2_048, wall_clock_ms: 100 };
+        let ceiling = Limits { fuel: 1_000, memory_bytes: 2_048, wall_clock_ms: 100 };
         let huge = Limits { fuel: u64::MAX, memory_bytes: usize::MAX, wall_clock_ms: u64::MAX };
         let c = huge.clamped_to(&ceiling);
         assert_eq!(c.fuel, 1_000);
@@ -1159,14 +1133,8 @@ mod tests {
         // Display impls feed log lines / error chains, so pin that the payloads
         // surface rather than being swallowed.
         assert!(InvokeError::Forbidden("nope".into()).to_string().contains("nope"));
-        assert!(InvokeError::Guest { code: "bad".into(), message: "boom".into() }
-            .to_string()
-            .contains("boom"));
-        assert!(DeployError::DisallowedImport("wasi:sockets/tcp".into())
-            .to_string()
-            .contains("wasi:sockets/tcp"));
-        assert!(DeployError::UnsupportedLanguage("text/x-ruby".into())
-            .to_string()
-            .contains("text/x-ruby"));
+        assert!(InvokeError::Guest { code: "bad".into(), message: "boom".into() }.to_string().contains("boom"));
+        assert!(DeployError::DisallowedImport("wasi:sockets/tcp".into()).to_string().contains("wasi:sockets/tcp"));
+        assert!(DeployError::UnsupportedLanguage("text/x-ruby".into()).to_string().contains("text/x-ruby"));
     }
 }

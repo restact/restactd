@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use wasmtime::component::Component;
 use wasmtime::Engine;
-use zeroize::{Zeroizing, ZeroizeOnDrop};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Magic and format version. Any other leading bytes are refused.
 const HEADER: &[u8; 8] = b"RACWCC2\n";
@@ -164,7 +164,14 @@ impl fmt::Debug for Fingerprint {
     }
 }
 
-fn mac_for(key: &CacheKey, fp: &Fingerprint, digest: &[u8; 32], len: [u8; LEN_LEN], census: &[u8], artifact: &[u8]) -> Hmac<Sha256> {
+fn mac_for(
+    key: &CacheKey,
+    fp: &Fingerprint,
+    digest: &[u8; 32],
+    len: [u8; LEN_LEN],
+    census: &[u8],
+    artifact: &[u8],
+) -> Hmac<Sha256> {
     let mut mac = key.mac.clone();
     mac.update(HEADER);
     mac.update(LABEL);

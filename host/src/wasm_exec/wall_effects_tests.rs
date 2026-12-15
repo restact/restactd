@@ -12,12 +12,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::store_read_fault_tests::{frame, principal};
-use std::collections::{BTreeMap, HashMap, HashSet};
 use super::*;
 use crate::store::{FsStore, MemStore, Store};
 use rest_act::plugin::event::Host as _;
 use rest_act::plugin::llm::Host as _;
 use rest_act::plugin::object::{Host as _, PropertyValue};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 fn text(s: &str) -> PropertyValue {
@@ -140,14 +140,22 @@ fn remove_at_after_the_wall_removes_nothing() {
         seed(&exec, "ws/target", &[("a", "1"), ("b", "2")]);
         let mut st = bound_frame(&exec);
         ahead_wall(&mut st);
-        st.remove_at("ws/target".into(), "a".into()).expect("no trap").expect("the control removal with the wall ahead");
-        assert!(member(&store, "ws/target", "a").is_none(), "remove-at ({backend}): the control did not remove, so the cell proves nothing");
+        st.remove_at("ws/target".into(), "a".into())
+            .expect("no trap")
+            .expect("the control removal with the wall ahead");
+        assert!(
+            member(&store, "ws/target", "a").is_none(),
+            "remove-at ({backend}): the control did not remove, so the cell proves nothing"
+        );
 
         past_wall(&mut st);
         let r = st.remove_at("ws/target".into(), "b".into());
         assert!(trapped(&r), "remove-at ({backend}): the refusal must be a trap, got {r:?}");
         assert!(refused(r), "remove-at ({backend}): a removal started after the wall succeeded");
-        assert!(member(&store, "ws/target", "b").is_some(), "remove-at ({backend}): a removal started after the wall took effect");
+        assert!(
+            member(&store, "ws/target", "b").is_some(),
+            "remove-at ({backend}): a removal started after the wall took effect"
+        );
     }
 }
 
@@ -180,7 +188,9 @@ fn publish_after_the_wall_emits_no_event() {
     st.effective.event = true;
 
     ahead_wall(&mut st);
-    st.publish("ws/topic".into(), "ctl".into(), String::new()).expect("no trap").expect("the control publish with the wall ahead");
+    st.publish("ws/topic".into(), "ctl".into(), String::new())
+        .expect("no trap")
+        .expect("the control publish with the wall ahead");
     let ev = tap.try_recv().expect("the control publish reached the bus, so the cell proves something");
     assert_eq!(ev.name, "ctl");
 
@@ -203,7 +213,9 @@ fn compose_after_the_wall_starts_no_child() {
     assert_ne!(e.code, "timeout", "the control was refused by the wall");
     assert!(!st.wall.refused());
     past_wall(&mut st);
-    let e = st.compose_invoke_inner("ws/other:run".into(), Vec::new()).expect_err("a compose started after the wall succeeded");
+    let e = st
+        .compose_invoke_inner("ws/other:run".into(), Vec::new())
+        .expect_err("a compose started after the wall succeeded");
     assert_eq!(e.code, "timeout");
     // The trampoline turns this frame's own refusal into a trap.
     let out = trap_on_own_wall_refusal(&st.wall, Err(e));
@@ -273,14 +285,29 @@ fn a_guest_error_after_a_refusal_past_the_wall_is_a_timeout() {
     let guest = || Err(InvokeError::Guest { code: "mine".into(), message: "caught".into() });
     let mut wall = WallGuard { deadline: Instant::now().checked_sub(Duration::from_secs(1)), ..Default::default() };
 
-    assert!(matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Guest { .. })), "a guest error with no refusal keeps its code");
+    assert!(
+        matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Guest { .. })),
+        "a guest error with no refusal keeps its code"
+    );
     wall.refused.store(true, std::sync::atomic::Ordering::Release);
-    assert!(matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Timeout)), "a guest error after a refusal is a timeout");
-    assert!(matches!(settle_at_wall(Err(InvokeError::OutOfFuel), &wall), Err(InvokeError::OutOfFuel)), "a limit keeps its own code");
-    assert!(matches!(settle_at_wall(Ok(Vec::new()), &wall), Err(InvokeError::Timeout)), "a success past the wall is a timeout");
+    assert!(
+        matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Timeout)),
+        "a guest error after a refusal is a timeout"
+    );
+    assert!(
+        matches!(settle_at_wall(Err(InvokeError::OutOfFuel), &wall), Err(InvokeError::OutOfFuel)),
+        "a limit keeps its own code"
+    );
+    assert!(
+        matches!(settle_at_wall(Ok(Vec::new()), &wall), Err(InvokeError::Timeout)),
+        "a success past the wall is a timeout"
+    );
 
     wall.deadline = Some(Instant::now() + Duration::from_secs(60));
-    assert!(matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Guest { .. })), "inside the wall an error keeps its code");
+    assert!(
+        matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Guest { .. })),
+        "inside the wall an error keeps its code"
+    );
     assert!(settle_at_wall(Ok(Vec::new()), &wall).is_ok(), "inside the wall a success stays one");
 }
 
@@ -305,7 +332,8 @@ fn native_cell(
         let mut st = bound_frame(&exec);
         ahead_wall(&mut st);
         let mut ctx = NativeCtx::new(st, Vec::new());
-        call(&mut ctx, "ctl").unwrap_or_else(|e| panic!("{what} ({backend}): the control call with the wall ahead was refused: {e:?}"));
+        call(&mut ctx, "ctl")
+            .unwrap_or_else(|e| panic!("{what} ({backend}): the control call with the wall ahead was refused: {e:?}"));
         assert!(landed(&store, "ctl"), "{what} ({backend}): the control call did not land, so the cell proves nothing");
 
         let mut st = bound_frame(&exec);
@@ -409,7 +437,14 @@ fn a_native_block_on_after_the_wall_polls_nothing() {
     let mut st = bound_frame(&exec);
     ahead_wall(&mut st);
     let ctx = NativeCtx::new(st, Vec::new());
-    assert_eq!(ctx.block_on(async { polled.store(true, SeqCst); 7 }), Some(7), "the control future with the wall ahead must run");
+    assert_eq!(
+        ctx.block_on(async {
+            polled.store(true, SeqCst);
+            7
+        }),
+        Some(7),
+        "the control future with the wall ahead must run"
+    );
     assert!(polled.load(SeqCst));
     assert!(!ctx.wall().refused());
 
@@ -417,7 +452,14 @@ fn a_native_block_on_after_the_wall_polls_nothing() {
     let mut st = bound_frame(&exec);
     past_wall(&mut st);
     let ctx = NativeCtx::new(st, Vec::new());
-    assert_eq!(ctx.block_on(async { polled.store(true, SeqCst); 7 }), None, "a future started after the wall must not run");
+    assert_eq!(
+        ctx.block_on(async {
+            polled.store(true, SeqCst);
+            7
+        }),
+        None,
+        "a future started after the wall must not run"
+    );
     assert!(!polled.load(SeqCst), "a future started after the wall was polled");
     assert!(ctx.wall().refused(), "the refusal must latch so the frame ends as a timeout");
 }

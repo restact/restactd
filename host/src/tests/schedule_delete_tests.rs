@@ -28,9 +28,9 @@ use tower::ServiceExt;
 
 use crate::app_state::AppState;
 use crate::coordinator::{Coordinator, InProcessCoordinator};
-use crate::tests::grants_tests::{token, SECRET};
 use crate::registrations::RegState;
 use crate::store::{FsStore, GrantPatch, GrantRecord, MemStore, RegistrationRecord, Store};
+use crate::tests::grants_tests::{token, SECRET};
 use crate::wasm_exec::{InvokeError, WasmtimeExecutor};
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -104,7 +104,9 @@ impl HoldCoord {
                 *self.release.lock().unwrap() = Some(plan.release);
                 let st2 = st.clone();
                 *self.reset_thread.lock().unwrap() = Some(std::thread::spawn(move || st2.regs.clear()));
-                plan.parked.recv_timeout(Duration::from_secs(10)).expect("the reset reached its park after the last row delete");
+                plan.parked
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the reset reached its park after the last row delete");
                 // The sweep's claim now blocks on the writer mutex the parked reset holds; let the reset
                 // go once it has had time to get there.
                 let rel = self.release.lock().unwrap().take();
@@ -156,8 +158,12 @@ impl HoldCoord {
 }
 
 impl Coordinator for HoldCoord {
-    fn lock_for(&self, key: &str) -> Arc<Mutex<()>> { self.inner.lock_for(key) }
-    fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
+    fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        self.inner.lock_for(key)
+    }
+    fn stripe_of(&self, key: &str) -> usize {
+        self.inner.stripe_of(key)
+    }
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         self.hold();
         self.inner.with_locks(keys, body)
@@ -175,9 +181,15 @@ impl Coordinator for HoldCoord {
         }
         Ok(won)
     }
-    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool { self.inner.claim_subscription_fire(id, seq) }
-    fn notify_registry_change(&self, route: &str) { self.inner.notify_registry_change(route) }
-    fn notify_registration_change(&self) { self.inner.notify_registration_change() }
+    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
+        self.inner.claim_subscription_fire(id, seq)
+    }
+    fn notify_registry_change(&self, route: &str) {
+        self.inner.notify_registry_change(route)
+    }
+    fn notify_registration_change(&self) {
+        self.inner.notify_registration_change()
+    }
 }
 
 /// A store handle for the registry that parks a caller after its Nth `delete_registration`
@@ -195,7 +207,14 @@ struct ParkStore {
 
 impl ParkStore {
     fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(ParkStore { inner, remaining: AtomicUsize::new(usize::MAX), parked: Mutex::new(None), release: Mutex::new(None), read_parked: Mutex::new(None), read_release: Mutex::new(None) })
+        Arc::new(ParkStore {
+            inner,
+            remaining: AtomicUsize::new(usize::MAX),
+            parked: Mutex::new(None),
+            release: Mutex::new(None),
+            read_parked: Mutex::new(None),
+            read_release: Mutex::new(None),
+        })
     }
 
     /// Park after `n` more deletes; returns the signal that the park was reached and the releaser.
@@ -238,33 +257,97 @@ impl ParkStore {
 }
 
 impl Store for ParkStore {
-    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
-    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
-    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
-    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
-    fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
-    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
-    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
-    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> { self.inner.deployments() }
-    fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
-    fn label(&self) -> &'static str { self.inner.label() }
-    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
-    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
-    fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
-    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
-    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
-    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
-    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
-    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
-    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
-    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
-    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
-    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
-    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
-    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> { self.inner.create_registration(r, cap) }
+    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> {
+        self.inner.put_blob(a, b)
+    }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> {
+        self.inner.put_data_blob(a, b, pin)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.release_blob_pins(scope, tree)
+    }
+    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> {
+        self.inner.discard_writer_temp(pid)
+    }
+    fn recount_blob_refs(&self) -> std::io::Result<()> {
+        self.inner.recount_blob_refs()
+    }
+    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.reclaim_unreferenced_blobs()
+    }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> {
+        self.inner.get_blob_bounded(a, max)
+    }
+    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> {
+        self.inner.put_deployment(r)
+    }
+    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
+        self.inner.deployments()
+    }
+    fn delete_deployment(&self, r: &str) -> std::io::Result<()> {
+        self.inner.delete_deployment(r)
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn backend_tag(&self) -> &'static str {
+        self.inner.backend_tag()
+    }
+    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> {
+        self.inner.get_attrs(p)
+    }
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
+        self.inner.put_attrs(p, a)
+    }
+    fn delete_attrs(&self, p: &str) -> std::io::Result<()> {
+        self.inner.delete_attrs(p)
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.inner.object_cap()
+    }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_object_count(o)
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.inner.storage_cap()
+    }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_stored_bytes(o)
+    }
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
+        self.inner.put_attrs_owner_move(p, a)
+    }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> {
+        self.inner.put_attrs_batch(w)
+    }
+    fn recount_owner_objects(&self) -> std::io::Result<()> {
+        self.inner.recount_owner_objects()
+    }
+    fn list_objects(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list_objects()
+    }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::io::Result<(Vec<String>, Option<String>)> {
+        self.inner.object_children(parent, after, limit)
+    }
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> std::io::Result<crate::store::Probe> {
+        self.inner.probe_foreign_descendant(prefix, owner, bound)
+    }
+    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> {
+        self.inner.put_registration(r)
+    }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> {
+        self.inner.create_registration(r, cap)
+    }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> {
         let rows = self.inner.registrations();
         if let Some(tx) = self.read_parked.lock().unwrap().take() {
@@ -276,28 +359,55 @@ impl Store for ParkStore {
         }
         rows
     }
-    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
+    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> {
+        self.inner.registration_present_shared(id)
+    }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> {
         self.inner.delete_registration(id)?;
         self.after_delete();
         Ok(())
     }
-    fn put_grant(&self, r: &GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
-    fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
+    fn put_grant(&self, r: &GrantRecord) -> std::io::Result<()> {
+        self.inner.put_grant(r)
+    }
+    fn create_grant_record(
+        &self,
+        r: &GrantRecord,
+        now: u64,
+        prune: usize,
+        cap: usize,
+    ) -> std::io::Result<Option<usize>> {
         self.inner.create_grant_record(r, now, prune, cap)
     }
-    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<GrantRecord>> {
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        r: Option<&crate::store::SecretRotation>,
+    ) -> std::io::Result<Option<GrantRecord>> {
         self.inner.record_exchange(id, now, r)
     }
-    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<GrantRecord>> { self.inner.consume_client_code(h) }
-    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
-    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> std::io::Result<Option<GrantRecord>> {
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<GrantRecord>> {
+        self.inner.consume_client_code(h)
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> {
+        self.inner.set_initial_secret(id, now, h)
+    }
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        p: &GrantPatch,
+    ) -> std::io::Result<Option<GrantRecord>> {
         self.inner.patch_grant_fields(id, subject, now, p)
     }
     fn grants(&self) -> std::io::Result<Vec<GrantRecord>> {
         self.inner.grants()
     }
-    fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.inner.delete_grant(id) }
+    fn delete_grant(&self, id: &str) -> std::io::Result<()> {
+        self.inner.delete_grant(id)
+    }
     fn grants_of_subject(&self, s: &str) -> std::io::Result<Vec<GrantRecord>> {
         self.inner.grants_of_subject(s)
     }
@@ -307,16 +417,36 @@ impl Store for ParkStore {
     fn grants_for_actor(&self, a: &str) -> std::io::Result<Vec<GrantRecord>> {
         self.inner.grants_for_actor(a)
     }
-    fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
-    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
-    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
-    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
-    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
-    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
-    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
-    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
-    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
-    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+    fn wipe_all(&self) -> std::io::Result<()> {
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.page_token_key(fresh)
+    }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_page_token_key()
+    }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_identity_key()
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.put_identity_key(key, replace)
+    }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> {
+        self.inner.identity_key_id()
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> {
+        self.inner.put_identity_key_id(id)
+    }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        self.inner.identity_mode()
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> {
+        self.inner.put_identity_mode(mode)
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
 }
 
 struct Leg {
@@ -362,7 +492,14 @@ fn legs_with(#[cfg_attr(not(feature = "postgres"), allow(unused_variables))] two
     v[0].inner = Arc::new(InProcessCoordinator::new(mem).expect("coordinator"));
     let dir = tempfile::tempdir().expect("tempdir");
     let fs: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).expect("FsStore"));
-    v.push(Leg { name: "fs", store: fs.clone(), inner: Arc::new(InProcessCoordinator::new(fs).expect("coordinator")), _dir: Some(dir), #[cfg(feature = "postgres")] _pg: None });
+    v.push(Leg {
+        name: "fs",
+        store: fs.clone(),
+        inner: Arc::new(InProcessCoordinator::new(fs).expect("coordinator")),
+        _dir: Some(dir),
+        #[cfg(feature = "postgres")]
+        _pg: None,
+    });
     #[cfg(feature = "postgres")]
     match std::env::var("RESTACT_DATABASE_URL") {
         Ok(url) if !url.is_empty() => {
@@ -385,7 +522,14 @@ fn legs_with(#[cfg_attr(not(feature = "postgres"), allow(unused_variables))] two
     (v, scope)
 }
 
-async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: Option<&str>, body: &str) -> (StatusCode, String) {
+async fn raw(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: &str,
+    ct: Option<&str>,
+    body: &str,
+) -> (StatusCode, String) {
     let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {tok}"));
     if let Some(ct) = ct {
         b = b.header(header::CONTENT_TYPE, ct);
@@ -463,14 +607,28 @@ impl Fx {
 
     async fn deploy_tick(&self, root: &str) {
         let src = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
-        let (s, b) = raw(&self.st, "POST", &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
-            &self.tok, Some("text/javascript"), src).await;
+        let (s, b) = raw(
+            &self.st,
+            "POST",
+            &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
+            &self.tok,
+            Some("text/javascript"),
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "deploy {root}:tick: {b}");
     }
 
     async fn post_schedule(&self, root: &str) -> String {
-        let (s, b) = raw(&self.st, "POST", "/v1/schedules", &self.tok, Some("application/json"),
-            &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#)).await;
+        let (s, b) = raw(
+            &self.st,
+            "POST",
+            "/v1/schedules",
+            &self.tok,
+            Some("application/json"),
+            &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#),
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
         self.coord.ids.lock().unwrap().push(id.clone());
@@ -519,7 +677,8 @@ async fn race(f: &Fx, t0: u64, mode: Mode) -> ((String, String), (String, String
     }
     let fired = crate::registrations::fire_due_schedules(&f.st, t0 + 10).await;
     f.st.regs.firings_idle().await;
-    let (victim, status) = f.coord.deleted.lock().unwrap().clone().unwrap_or_else(|| panic!("[{mode:?}] the hold point did not fire"));
+    let (victim, status) =
+        f.coord.deleted.lock().unwrap().clone().unwrap_or_else(|| panic!("[{mode:?}] the hold point did not fire"));
     assert_eq!(status, StatusCode::NO_CONTENT, "[{mode:?}] the DELETE during the sweep answers 204");
     let claims = f.coord.claims.lock().unwrap().clone();
     match mode {
@@ -528,7 +687,10 @@ async fn race(f: &Fx, t0: u64, mode: Mode) -> ((String, String), (String, String
             assert_eq!(fired, 2, "[{mode:?}] both schedules were claimed and queued");
         }
         Mode::BeforeClaim => {
-            assert!(!claims.contains(&victim), "[{mode:?}] a schedule deleted before its claim was claimed: {claims:?}");
+            assert!(
+                !claims.contains(&victim),
+                "[{mode:?}] a schedule deleted before its claim was claimed: {claims:?}"
+            );
             assert_eq!(fired, 1, "[{mode:?}] the sweep enqueued the deleted schedule");
         }
     }
@@ -554,8 +716,16 @@ async fn a_schedule_deleted_mid_sweep_is_not_restored_to_the_live_table() {
             let f = fx(&leg, &runner);
             let t0 = base_time();
             let ((survivor, _), (victim, _), _) = race(&f, t0, mode).await;
-            assert!(!f.st.regs.snapshot().contains_key(&victim), "[{}] the deleted schedule is back in the live table", leg.name);
-            assert!(f.st.regs.snapshot().contains_key(&survivor), "[{}] control: the other schedule stays live", leg.name);
+            assert!(
+                !f.st.regs.snapshot().contains_key(&victim),
+                "[{}] the deleted schedule is back in the live table",
+                leg.name
+            );
+            assert!(
+                f.st.regs.snapshot().contains_key(&survivor),
+                "[{}] control: the other schedule stays live",
+                leg.name
+            );
             let (s, _) = raw(&f.st, "GET", &format!("/v1/schedules/{victim}"), &f.tok, None, "").await;
             assert_eq!(s, StatusCode::NOT_FOUND, "[{}] GET of the deleted schedule", leg.name);
         }
@@ -572,7 +742,11 @@ async fn a_schedule_deleted_mid_sweep_leaves_no_row_in_the_store() {
             let t0 = base_time();
             let ((survivor, _), (victim, _), _) = race(&f, t0, mode).await;
             let ids = f.stored_ids();
-            assert!(!ids.contains(&victim), "[{}] the deleted schedule's row was written back to the store: {ids:?}", leg.name);
+            assert!(
+                !ids.contains(&victim),
+                "[{}] the deleted schedule's row was written back to the store: {ids:?}",
+                leg.name
+            );
             assert!(ids.contains(&survivor), "[{}] control: the other schedule's row stays: {ids:?}", leg.name);
         }
     }
@@ -588,13 +762,23 @@ async fn a_schedule_deleted_mid_sweep_never_fires_again() {
             let t0 = base_time();
             let ((_, s_root), (_, v_root), _fired) = race(&f, t0, mode).await;
             assert_eq!(f.count(&s_root).await.as_deref(), Some("1"), "[{}] control: the survivor fired once", leg.name);
-            assert_eq!(f.count(&v_root).await, None, "[{}] the deleted schedule's target ran during the sweep", leg.name);
+            assert_eq!(
+                f.count(&v_root).await,
+                None,
+                "[{}] the deleted schedule's target ran during the sweep",
+                leg.name
+            );
             for k in [20, 30, 40] {
                 let n = crate::registrations::fire_due_schedules(&f.st, t0 + k).await;
                 f.st.regs.firings_idle().await;
                 assert_eq!(n, 1, "[{}] sweep at +{k}s: only the surviving schedule fires", leg.name);
             }
-            assert_eq!(f.count(&v_root).await, None, "[{}] the deleted schedule's target ran on a later sweep", leg.name);
+            assert_eq!(
+                f.count(&v_root).await,
+                None,
+                "[{}] the deleted schedule's target ran on a later sweep",
+                leg.name
+            );
         }
     }
 }
@@ -611,7 +795,11 @@ async fn a_host_restarted_after_the_race_does_not_load_the_deleted_schedule() {
             // A restart rebuilds the registry from the store, exactly as `RegState::from_env` does.
             let reloaded = RegState::new(leg.store.clone(), true, 10, 32, 32, 1000);
             let live = reloaded.snapshot();
-            assert!(!live.contains_key(&victim), "[{}] a restarted host loaded the schedule that was deleted with 204", leg.name);
+            assert!(
+                !live.contains_key(&victim),
+                "[{}] a restarted host loaded the schedule that was deleted with 204",
+                leg.name
+            );
             assert!(live.contains_key(&survivor), "[{}] control: the other schedule survives a restart", leg.name);
         }
     }
@@ -633,7 +821,14 @@ async fn reset_race(f: &Fx, regs_store: &Arc<ParkStore>, t0: u64) -> ((String, S
     install_sweep_hook(f);
     let fired = crate::registrations::fire_due_schedules(&f.st, t0 + 10).await;
     f.st.regs.firings_idle().await;
-    f.coord.reset_thread.lock().unwrap().take().expect("the sweep hook ran the reset (the intercept fired)").join().expect("reset thread");
+    f.coord
+        .reset_thread
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the sweep hook ran the reset (the intercept fired)")
+        .join()
+        .expect("reset thread");
     assert_eq!(fired, 1, "the sweep enqueued the schedule the reset removed before its claim");
     assert_eq!(f.coord.claims.lock().unwrap().len(), 1, "the sweep claimed a schedule the reset had removed");
     ((a, ra), (b, rb))
@@ -660,11 +855,20 @@ async fn a_schedule_claimed_while_a_reset_runs_does_not_come_back() {
             f.st.regs.firings_idle().await;
             assert_eq!(n, 0, "[{}] sweep at +{k}s fired a schedule that existed before the reset", leg.name);
         }
-        assert_eq!((f.count(&ra).await, f.count(&rb).await), (ca, cb), "[{}] a pre-reset target ran after the reset", leg.name);
+        assert_eq!(
+            (f.count(&ra).await, f.count(&rb).await),
+            (ca, cb),
+            "[{}] a pre-reset target ran after the reset",
+            leg.name
+        );
         // A restart rebuilds the registry from the store.
         let reloaded = RegState::new(leg.store.clone(), true, 10, 32, 32, 1000);
         let live = reloaded.snapshot();
-        assert!(!live.contains_key(&a) && !live.contains_key(&b), "[{}] a restarted host loaded a schedule that was reset", leg.name);
+        assert!(
+            !live.contains_key(&a) && !live.contains_key(&b),
+            "[{}] a restarted host loaded a schedule that was reset",
+            leg.name
+        );
     }
 }
 
@@ -681,7 +885,12 @@ async fn a_schedule_deleted_while_waiting_for_a_permit_does_not_fire() {
         let root = format!("sdp{n}");
         let id = f.schedule(&root).await;
         // Take every wasm permit, as the admin reset does: the firing parks after its claim.
-        let held = f.st.wasm_limiter.clone().acquire_many_owned(f.st.wasm_limiter.available_permits() as u32).await.expect("take all wasm permits");
+        let held =
+            f.st.wasm_limiter
+                .clone()
+                .acquire_many_owned(f.st.wasm_limiter.available_permits() as u32)
+                .await
+                .expect("take all wasm permits");
         let sweep = tokio::spawn({
             let st = f.st.clone();
             async move { crate::registrations::fire_due_schedules(&st, t0 + 10).await }
@@ -693,16 +902,30 @@ async fn a_schedule_deleted_while_waiting_for_a_permit_does_not_fire() {
             if claimed {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "[{}] the sweep never claimed the schedule (the intercept did not fire)", leg.name);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "[{}] the sweep never claimed the schedule (the intercept did not fire)",
+                leg.name
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(f.st.regs.firings_pending(), "[{}] the firing was not parked on the permit", leg.name);
         let (s, b) = raw(&f.st, "DELETE", &format!("/v1/schedules/{id}"), &f.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{}] DELETE while the firing waits: {b}", leg.name);
         drop(held);
-        tokio::time::timeout(Duration::from_secs(30), sweep).await.expect("the sweep finishes once permits return").expect("sweep task");
-        tokio::time::timeout(Duration::from_secs(30), f.st.regs.firings_idle()).await.expect("the firing finishes once permits return");
-        assert_eq!(f.count(&root).await, None, "[{}] the schedule deleted while waiting for a permit ran its target", leg.name);
+        tokio::time::timeout(Duration::from_secs(30), sweep)
+            .await
+            .expect("the sweep finishes once permits return")
+            .expect("sweep task");
+        tokio::time::timeout(Duration::from_secs(30), f.st.regs.firings_idle())
+            .await
+            .expect("the firing finishes once permits return");
+        assert_eq!(
+            f.count(&root).await,
+            None,
+            "[{}] the schedule deleted while waiting for a permit ran its target",
+            leg.name
+        );
     }
 }
 
@@ -717,14 +940,33 @@ async fn a_subscription_deleted_while_waiting_for_a_permit_does_not_fire() {
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let (root, topic) = (format!("ssp{n}"), format!("bellsp{n}/1"));
         f.deploy_tick(&root).await;
-        let (s, b) = raw(&f.st, "PUT", &format!("/v1/{topic}"), &f.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+        let (s, b) =
+            raw(&f.st, "PUT", &format!("/v1/{topic}"), &f.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
         assert!(s.is_success(), "[{}] PUT {topic}: {b}", leg.name);
-        let (s, b) = raw(&f.st, "POST", "/v1/subscriptions", &f.tok, Some("application/json"),
-            &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#)).await;
+        let (s, b) = raw(
+            &f.st,
+            "POST",
+            "/v1/subscriptions",
+            &f.tok,
+            Some("application/json"),
+            &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#),
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "[{}] {b}", leg.name);
         let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
-        let held = f.st.wasm_limiter.clone().acquire_many_owned(f.st.wasm_limiter.available_permits() as u32).await.expect("take all wasm permits");
-        let ev = crate::events::Event { seq: (n % 1_000_000_000) as u64 + 1, topic: topic.clone(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+        let held =
+            f.st.wasm_limiter
+                .clone()
+                .acquire_many_owned(f.st.wasm_limiter.available_permits() as u32)
+                .await
+                .expect("take all wasm permits");
+        let ev = crate::events::Event {
+            seq: (n % 1_000_000_000) as u64 + 1,
+            topic: topic.clone(),
+            name: "onChange".into(),
+            data: "{}".into(),
+            ..Default::default()
+        };
         let delivery = tokio::spawn({
             let st = f.st.clone();
             async move { crate::registrations::deliver_event(&st, &ev).await }
@@ -739,9 +981,19 @@ async fn a_subscription_deleted_while_waiting_for_a_permit_does_not_fire() {
         let (s, b) = raw(&f.st, "DELETE", &format!("/v1/subscriptions/{id}"), &f.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{}] DELETE while the delivery waits: {b}", leg.name);
         drop(held);
-        tokio::time::timeout(Duration::from_secs(30), delivery).await.expect("the delivery finishes once permits return").expect("delivery task");
-        tokio::time::timeout(Duration::from_secs(30), f.st.regs.firings_idle()).await.expect("the firing finishes once permits return");
-        assert_eq!(f.count(&root).await, None, "[{}] the subscription deleted while waiting for a permit ran its target", leg.name);
+        tokio::time::timeout(Duration::from_secs(30), delivery)
+            .await
+            .expect("the delivery finishes once permits return")
+            .expect("delivery task");
+        tokio::time::timeout(Duration::from_secs(30), f.st.regs.firings_idle())
+            .await
+            .expect("the firing finishes once permits return");
+        assert_eq!(
+            f.count(&root).await,
+            None,
+            "[{}] the subscription deleted while waiting for a permit ran its target",
+            leg.name
+        );
     }
 }
 
@@ -780,7 +1032,11 @@ async fn a_reload_does_not_drop_a_registration_created_while_it_ran() {
         assert_eq!(s, StatusCode::CREATED, "[{}] {b}", leg.name);
         let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
         f.coord.ids.lock().unwrap().push(id.clone());
-        assert!(f.st.regs.snapshot().contains_key(&id), "[{}] a reload dropped the registration created while it ran", leg.name);
+        assert!(
+            f.st.regs.snapshot().contains_key(&id),
+            "[{}] a reload dropped the registration created while it ran",
+            leg.name
+        );
     }
 }
 
@@ -827,7 +1083,12 @@ async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
         let b = second_node(&leg, &runner, &id).expect("node B");
         assert!(b.st.regs.snapshot().contains_key(&id), "control: node B holds the schedule A registered");
         // Park B's firing after its claim, as the single-node test does.
-        let held = b.st.wasm_limiter.clone().acquire_many_owned(b.st.wasm_limiter.available_permits() as u32).await.expect("take all of B's wasm permits");
+        let held =
+            b.st.wasm_limiter
+                .clone()
+                .acquire_many_owned(b.st.wasm_limiter.available_permits() as u32)
+                .await
+                .expect("take all of B's wasm permits");
         let sweep = tokio::spawn({
             let st = b.st.clone();
             async move { crate::registrations::fire_due_schedules(&st, t0 + 10).await }
@@ -838,7 +1099,10 @@ async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
             if claimed {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "node B never claimed the schedule (the intercept did not fire)");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node B never claimed the schedule (the intercept did not fire)"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(b.st.regs.firings_pending(), "node B's firing was not parked on the permit");
@@ -846,8 +1110,13 @@ async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
         assert_eq!(s, StatusCode::NO_CONTENT, "DELETE on node A while B's firing waits: {body}");
         assert!(b.st.regs.snapshot().contains_key(&id), "control: B's table is still stale (no notice reached it)");
         drop(held);
-        tokio::time::timeout(Duration::from_secs(30), sweep).await.expect("B's sweep finishes once permits return").expect("sweep task");
-        tokio::time::timeout(Duration::from_secs(30), b.st.regs.firings_idle()).await.expect("B's firing finishes once permits return");
+        tokio::time::timeout(Duration::from_secs(30), sweep)
+            .await
+            .expect("B's sweep finishes once permits return")
+            .expect("sweep task");
+        tokio::time::timeout(Duration::from_secs(30), b.st.regs.firings_idle())
+            .await
+            .expect("B's firing finishes once permits return");
         assert_eq!(a.count(&root).await, None, "the schedule deleted on node A (204) ran its target on node B");
     }
 }
@@ -867,12 +1136,28 @@ async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let (root, topic) = (format!("ssn{n}"), format!("bellsn{n}/1"));
         let src = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
-        let (s, b_) = raw(&a.st, "POST", &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"), &a.tok, Some("text/javascript"), src).await;
+        let (s, b_) = raw(
+            &a.st,
+            "POST",
+            &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
+            &a.tok,
+            Some("text/javascript"),
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "deploy {root}:tick: {b_}");
-        let (s, b_) = raw(&a.st, "PUT", &format!("/v1/{topic}"), &a.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+        let (s, b_) =
+            raw(&a.st, "PUT", &format!("/v1/{topic}"), &a.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
         assert!(s.is_success(), "PUT {topic}: {b_}");
-        let (s, b_) = raw(&a.st, "POST", "/v1/subscriptions", &a.tok, Some("application/json"),
-            &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#)).await;
+        let (s, b_) = raw(
+            &a.st,
+            "POST",
+            "/v1/subscriptions",
+            &a.tok,
+            Some("application/json"),
+            &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#),
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{b_}");
         let id = serde_json::from_str::<serde_json::Value>(&b_).unwrap()["id"].as_str().unwrap().to_string();
         let b = second_node(&leg, &runner, &id).expect("node B");
@@ -880,10 +1165,20 @@ async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
         let (s, body) = raw(&a.st, "DELETE", &format!("/v1/subscriptions/{id}"), &a.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "DELETE on node A: {body}");
         assert!(b.st.regs.snapshot().contains_key(&id), "control: B's table is still stale (no notice reached it)");
-        let ev = crate::events::Event { seq: (n % 1_000_000_000) as u64 + 1, topic: topic.clone(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+        let ev = crate::events::Event {
+            seq: (n % 1_000_000_000) as u64 + 1,
+            topic: topic.clone(),
+            name: "onChange".into(),
+            data: "{}".into(),
+            ..Default::default()
+        };
         // The claim advances the cursor of a subscription that still exists, so a deleted one is refused
         // at the claim and node B never reaches the fire.
-        assert_eq!(crate::registrations::deliver_event(&b.st, &ev).await, 0, "node B's claim on the deleted subscription is refused");
+        assert_eq!(
+            crate::registrations::deliver_event(&b.st, &ev).await,
+            0,
+            "node B's claim on the deleted subscription is refused"
+        );
         b.st.regs.firings_idle().await;
         assert_eq!(a.count(&root).await, None, "the subscription deleted on node A (204) ran its target on node B");
     }
@@ -942,12 +1237,27 @@ async fn a_subscription_event_from_before_a_delete_is_not_delivered_by_a_node_th
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let (root, topic) = (format!("ssf{n}"), format!("bellsf{n}/1"));
     let src = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
-    let (s, b_) = raw(&a, "POST", &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"), &tok, Some("text/javascript"), src).await;
+    let (s, b_) = raw(
+        &a,
+        "POST",
+        &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
+        &tok,
+        Some("text/javascript"),
+        src,
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "deploy {root}:tick: {b_}");
     let (s, b_) = raw(&a, "PUT", &format!("/v1/{topic}"), &tok, Some("application/json"), r#"{"k":"v0"}"#).await;
     assert!(s.is_success(), "PUT {topic}: {b_}");
-    let (s, b_) = raw(&a, "POST", "/v1/subscriptions", &tok, Some("application/json"),
-        &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#)).await;
+    let (s, b_) = raw(
+        &a,
+        "POST",
+        "/v1/subscriptions",
+        &tok,
+        Some("application/json"),
+        &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{b_}");
     let id = serde_json::from_str::<serde_json::Value>(&b_).unwrap()["id"].as_str().unwrap().to_string();
 
@@ -979,12 +1289,26 @@ async fn a_subscription_event_from_before_a_delete_is_not_delivered_by_a_node_th
         }
     };
 
-    let ev = |seq: u64| crate::events::Event { seq, topic: topic.clone(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
-    assert_eq!(crate::registrations::deliver_event(&b, &ev(earlier)).await, 0, "node B delivered an event from before the delete");
+    let ev = |seq: u64| crate::events::Event {
+        seq,
+        topic: topic.clone(),
+        name: "onChange".into(),
+        data: "{}".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::registrations::deliver_event(&b, &ev(earlier)).await,
+        0,
+        "node B delivered an event from before the delete"
+    );
     b.regs.firings_idle().await;
     assert_eq!(count(&b).await, None, "the earlier incarnation's event ran the target");
 
-    assert_eq!(crate::registrations::deliver_event(&b, &ev(later)).await, 1, "control: the re-created object's event is delivered");
+    assert_eq!(
+        crate::registrations::deliver_event(&b, &ev(later)).await,
+        1,
+        "control: the re-created object's event is delivered"
+    );
     b.regs.firings_idle().await;
     assert_eq!(count(&b).await.as_deref(), Some("1"), "control: and runs the target");
 }

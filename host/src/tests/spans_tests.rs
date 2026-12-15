@@ -97,11 +97,7 @@ const TEST_SECRET: &[u8] = b"spans-tests-secret";
 fn js_auth_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
-    let st = crate::tests::http_tests::mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
-    );
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     let st = crate::tests::http_tests::with_allowed_hosts(st, &["example.test"]);
     crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
     st
@@ -113,10 +109,8 @@ fn js_auth_state() -> Arc<AppState> {
 fn js_trusted_header_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
-    let trusted = crate::auth::TrustedHeaders {
-        subject_header: Some("x-spans-subject".to_string()),
-        ..Default::default()
-    };
+    let trusted =
+        crate::auth::TrustedHeaders { subject_header: Some("x-spans-subject".to_string()), ..Default::default() };
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, trusted);
     let st = crate::tests::http_tests::with_allowed_hosts(st, &["example.test"]);
     crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
@@ -156,12 +150,7 @@ async fn get(state: &Arc<AppState>, uri: &str) -> (StatusCode, String) {
 }
 
 async fn get_hdr(state: &Arc<AppState>, uri: &str, hdr: (&str, &str)) -> (StatusCode, String) {
-    let req = Request::builder()
-        .method("GET")
-        .uri(uri)
-        .header(hdr.0, hdr.1)
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().method("GET").uri(uri).header(hdr.0, hdr.1).body(Body::empty()).unwrap();
     send(state, req).await
 }
 
@@ -176,11 +165,7 @@ async fn get_as(state: &Arc<AppState>, uri: &str, token: &str) -> (StatusCode, S
 }
 
 async fn post(state: &Arc<AppState>, uri: &str, body: &str) -> (StatusCode, String) {
-    let req = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .body(Body::from(body.to_string()))
-        .unwrap();
+    let req = Request::builder().method("POST").uri(uri).body(Body::from(body.to_string())).unwrap();
     send(state, req).await
 }
 
@@ -301,25 +286,11 @@ async fn http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route()
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let servers = layer.spans_named("http.server");
-    assert_eq!(
-        servers.len(),
-        1,
-        "exactly one http.server span per request expected; captured: {:?}",
-        layer.spans()
-    );
+    assert_eq!(servers.len(), 1, "exactly one http.server span per request expected; captured: {:?}", layer.spans());
     let keys: Vec<&str> = servers[0].fields.keys().map(String::as_str).collect();
-    let expected = [
-        "http.request.method",
-        "http.route",
-        "http.response.status_code",
-        "url.scheme",
-        "server.address",
-    ];
+    let expected = ["http.request.method", "http.route", "http.response.status_code", "url.scheme", "server.address"];
     for k in expected {
-        assert!(
-            servers[0].fields.contains_key(k),
-            "http.server is missing {k:?}; got keys {keys:?}"
-        );
+        assert!(servers[0].fields.contains_key(k), "http.server is missing {k:?}; got keys {keys:?}");
     }
     assert_eq!(
         servers[0].fields.len(),
@@ -339,8 +310,7 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
     // meaningful once an absent/empty Host leaves server.address ABSENT
     // rather than present-and-empty — same fix as the sibling "exactly five
     // keys" test above.
-    let (s, _) =
-        get_hdr(&st, "/totally-bogus-unregistered-path-xyz", ("host", "example.test")).await;
+    let (s, _) = get_hdr(&st, "/totally-bogus-unregistered-path-xyz", ("host", "example.test")).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
     let servers = layer.spans_named("http.server");
@@ -379,12 +349,7 @@ async fn adr0194_embedder_get_slash_records_http_route() {
     );
     let routes = builder.take_routes();
     let app = crate::build_router_with(st.clone(), routes);
-    let req = Request::builder()
-        .method("GET")
-        .uri("/")
-        .header("host", "example.test")
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().method("GET").uri("/").header("host", "example.test").body(Body::empty()).unwrap();
     let (s, _) = send_on(app, req).await;
     assert_eq!(s, StatusCode::OK);
 
@@ -422,12 +387,7 @@ async fn http_server_span_is_router_wide_for_the_object_collection_route() {
          span; captured: {:?}",
         layer.spans()
     );
-    assert_eq!(
-        servers[0].fields.get("http.route").map(String::as_str),
-        Some("/v1"),
-        "got {:?}",
-        servers[0].fields
-    );
+    assert_eq!(servers[0].fields.get("http.route").map(String::as_str), Some("/v1"), "got {:?}", servers[0].fields);
 }
 
 async fn http_server_span_is_router_wide_for_an_operation_item_route() {
@@ -442,8 +402,7 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
         .unwrap();
     let (s, b) = send(&st, req).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{b}");
-    let v: serde_json::Value =
-        serde_json::from_str(&b).unwrap_or_else(|e| panic!("bad 202 body {b:?}: {e}"));
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap_or_else(|e| panic!("bad 202 body {b:?}: {e}"));
     let id = v["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix").to_string();
 
     // Capture only the poll — the setup above (deploy + the async kickoff
@@ -529,8 +488,7 @@ async fn async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace
         .unwrap();
     let (s, b) = send(&st, req).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{b}");
-    let v: serde_json::Value =
-        serde_json::from_str(&b).unwrap_or_else(|e| panic!("bad 202 body {b:?}: {e}"));
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap_or_else(|e| panic!("bad 202 body {b:?}: {e}"));
     let id = v["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix").to_string();
 
     // Poll until the background continuation has actually run (bounded).
@@ -615,10 +573,7 @@ async fn async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace
     // chain rolls up to the CONTINUATION's own root — never the kickoff,
     // never a fresh disconnected root, never a poll's root.
     let invokes = layer.spans_named("restact.invoke");
-    assert!(
-        !invokes.is_empty(),
-        "expected the async continuation to record restact.invoke; captured: {all_spans:?}"
-    );
+    assert!(!invokes.is_empty(), "expected the async continuation to record restact.invoke; captured: {all_spans:?}");
     let by_id: std::collections::HashMap<u64, &crate::telemetry::test_capture::CapturedSpan> =
         all_spans.iter().map(|s| (s.id, s)).collect();
     for invoke in &invokes {
@@ -769,14 +724,8 @@ async fn url_scheme_is_absent_for_a_non_http_https_scheme() {
     deploy_js(&st, "verb=spans:i1scheme&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    let uri: axum::http::Uri =
-        "secret-scheme-sentinel://example.test/v1/spans:i1scheme?input=hi".parse().unwrap();
-    let req = Request::builder()
-        .method("GET")
-        .uri(uri)
-        .header("host", "example.test")
-        .body(Body::empty())
-        .unwrap();
+    let uri: axum::http::Uri = "secret-scheme-sentinel://example.test/v1/spans:i1scheme?input=hi".parse().unwrap();
+    let req = Request::builder().method("GET").uri(uri).header("host", "example.test").body(Body::empty()).unwrap();
     let (_s, _b) = send(&st, req).await;
 
     let servers = layer.spans_named("http.server");
@@ -867,13 +816,11 @@ async fn subscription_create_gets_exactly_one_auth_span_child_of_http_server() {
 async fn server_address_is_absent_for_an_oversized_host_header() {
     require_js_runner!();
     let st = js_state_with_hosts(&["*"]);
-    deploy_js(&st, "verb=spans:hostoversized&kind=function", "function invoke(i){ return i; }")
-        .await;
+    deploy_js(&st, "verb=spans:hostoversized&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
     let huge_host = "a".repeat(300);
-    let (s, b) =
-        get_hdr(&st, "/v1/spans:hostoversized?input=hi", ("host", &huge_host)).await;
+    let (s, b) = get_hdr(&st, "/v1/spans:hostoversized?input=hi", ("host", &huge_host)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let servers = layer.spans_named("http.server");
@@ -889,12 +836,10 @@ async fn server_address_is_absent_for_an_oversized_host_header() {
 async fn server_address_is_absent_for_a_host_header_carrying_userinfo() {
     require_js_runner!();
     let st = js_state_with_hosts(&["*"]);
-    deploy_js(&st, "verb=spans:hostuserinfo&kind=function", "function invoke(i){ return i; }")
-        .await;
+    deploy_js(&st, "verb=spans:hostuserinfo&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    let (s, b) =
-        get_hdr(&st, "/v1/spans:hostuserinfo?input=hi", ("host", "user:pw@x")).await;
+    let (s, b) = get_hdr(&st, "/v1/spans:hostuserinfo?input=hi", ("host", "user:pw@x")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let servers = layer.spans_named("http.server");
@@ -925,8 +870,7 @@ async fn server_address_is_recorded_verbatim_for_a_valid_host_header() {
     deploy_js(&st, "verb=spans:hostok&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    let (s, b) =
-        get_hdr(&st, "/v1/spans:hostok?input=hi", ("host", "example.test:8080")).await;
+    let (s, b) = get_hdr(&st, "/v1/spans:hostok?input=hi", ("host", "example.test:8080")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let servers = layer.spans_named("http.server");
@@ -1049,12 +993,7 @@ async fn invoke_span_records_the_deployed_route_pattern_never_the_concrete_path(
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(
-        &st,
-        "verb=spans/{id}:x&kind=function",
-        "function invoke(i){ return i; }",
-    )
-    .await;
+    deploy_js(&st, "verb=spans/{id}:x&kind=function", "function invoke(i){ return i; }").await;
 
     let (s, b) = get(&st, "/v1/spans/SENTINEL-CONCRETE-OBJECT-ID-4471:x?input=hi").await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -1104,12 +1043,7 @@ async fn invoke_outcome_is_verb_error_on_a_thrown_guest_exception() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(
-        &st,
-        "verb=spans:boom",
-        r#"function invoke(i){ throw new Error("boom"); }"#,
-    )
-    .await;
+    deploy_js(&st, "verb=spans:boom", r#"function invoke(i){ throw new Error("boom"); }"#).await;
 
     let (s, b) = post(&st, "/v1/spans:boom", "x").await;
     assert!(s.is_client_error() || s.is_server_error(), "{s} {b}");
@@ -1131,13 +1065,7 @@ async fn invoke_outcome_is_policy_denied_for_an_owner_only_verb_invoked_by_a_non
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    deploy_js_as(
-        &st,
-        "verb=spans:ownerOnly&exec=owner",
-        &alice,
-        "function invoke(i){ return i; }",
-    )
-    .await;
+    deploy_js_as(&st, "verb=spans:ownerOnly&exec=owner", &alice, "function invoke(i){ return i; }").await;
 
     let (s, b) = post_as(&st, "/v1/spans:ownerOnly", &bob, "x").await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
@@ -1175,12 +1103,7 @@ async fn invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(
-        &st,
-        "verb=spans:inner",
-        r#"function invoke(i){ return "inner:" + i; }"#,
-    )
-    .await;
+    deploy_js(&st, "verb=spans:inner", r#"function invoke(i){ return "inner:" + i; }"#).await;
     deploy_js(
         &st,
         "verb=spans:outer&calls=spans:inner",
@@ -1194,12 +1117,8 @@ async fn invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation() {
 
     let invokes = layer.spans_named("restact.invoke");
     assert_eq!(invokes.len(), 2, "root + composed sub-invocation; captured: {:?}", layer.spans());
-    let depths: Vec<Option<&String>> =
-        invokes.iter().map(|s| s.fields.get("restact.invoke.depth")).collect();
-    assert!(
-        depths.contains(&Some(&"0".to_string())),
-        "no restact.invoke span recorded depth=0; got {depths:?}"
-    );
+    let depths: Vec<Option<&String>> = invokes.iter().map(|s| s.fields.get("restact.invoke.depth")).collect();
+    assert!(depths.contains(&Some(&"0".to_string())), "no restact.invoke span recorded depth=0; got {depths:?}");
     assert!(
         depths.contains(&Some(&"1".to_string())),
         "no restact.invoke span recorded depth=1 for the composed call; got {depths:?}"
@@ -1250,8 +1169,7 @@ fn egress_probe_app(st: Arc<AppState>, connector: &'static str) -> axum::Router 
         "POST",
         "/probe/egress",
         std::sync::Arc::new(move |rc: crate::RouteContext| {
-            let req = crate::MediatedRequest::new(connector, "GET", "/v1/things")
-                .with_body(rc.body.clone());
+            let req = crate::MediatedRequest::new(connector, "GET", "/v1/things").with_body(rc.body.clone());
             match rc.mediated_call(req) {
                 None => Ok(crate::RouteResponse::status(404, "not-found")),
                 Some(Err(e)) => Ok(crate::RouteResponse::status(e.status(), e.code)),
@@ -1391,16 +1309,12 @@ fn export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_le
 
     let events = layer.events();
     assert!(
-        !events
-            .iter()
-            .any(|e| e.fields.get("probe").map(String::as_str) == Some("rmcp_probe_debug")),
+        !events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("rmcp_probe_debug")),
         "a target=\"rmcp::service\" event at DEBUG must never be captured (export_filter is a \
          target allowlist, not a level floor): {events:?}"
     );
     assert!(
-        !events
-            .iter()
-            .any(|e| e.fields.get("probe").map(String::as_str) == Some("rmcp_probe_info")),
+        !events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("rmcp_probe_info")),
         "a target=\"rmcp::service\" event at INFO must ALSO never be captured — raising level \
          alone must never admit third-party instrumentation: {events:?}"
     );
@@ -1436,16 +1350,12 @@ fn export_filter_admits_the_cluster_1_registrations_and_events_targets() {
 
     let events = layer.events();
     assert!(
-        events
-            .iter()
-            .any(|e| e.fields.get("probe").map(String::as_str) == Some("registrations_probe")),
+        events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("registrations_probe")),
         "an event targeted restact.registrations must be admitted by export_filter's \
          \"restact.\"-prefix rule: {events:?}"
     );
     assert!(
-        events
-            .iter()
-            .any(|e| e.fields.get("probe").map(String::as_str) == Some("events_probe")),
+        events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("events_probe")),
         "an event targeted restact.events must be admitted by export_filter's \
          \"restact.\"-prefix rule: {events:?}"
     );
@@ -1479,10 +1389,7 @@ fn export_filter_rejects_the_guest_registrations_target_but_admits_its_host_sibl
         "restact.guest.registrations carries guest-authored text and must never pass \
          export_filter: {events:?}"
     );
-    assert!(
-        seen("host_reg_probe"),
-        "paired control: restact.registrations must still pass export_filter: {events:?}"
-    );
+    assert!(seen("host_reg_probe"), "paired control: restact.registrations must still pass export_filter: {events:?}");
 }
 
 /// ADR-0100 B.6 cluster 2: `store.rs`'s converted diagnostics are targeted
@@ -1612,16 +1519,12 @@ fn export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form() {
         }
         let events = layer.events();
         assert!(
-            events
-                .iter()
-                .any(|e| e.fields.get("probe").map(String::as_str) == Some("sibling_control_probe")),
+            events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("sibling_control_probe")),
             "positive control: a sibling restact.-targeted event must be captured, or this \
              test's negative assertion below would be vacuous; captured: {events:?}"
         );
         assert!(
-            !events
-                .iter()
-                .any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_sub_target_probe")),
+            !events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_sub_target_probe")),
             "an event targeted \"restact.guest.log\" (a guest-log SUB-target) must be \
              excluded from export_filter, never admitted merely because it is \
              \"restact.\"-prefixed and not an EXACT match for the reserved guest-log target; \
@@ -1647,16 +1550,12 @@ fn export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form() {
         }
         let events = layer.events();
         assert!(
-            events
-                .iter()
-                .any(|e| e.fields.get("probe").map(String::as_str) == Some("sibling_control_probe")),
+            events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("sibling_control_probe")),
             "positive control: a sibling restact.-targeted event must be captured, or this \
              test's negative assertion below would be vacuous; captured: {events:?}"
         );
         assert!(
-            !events
-                .iter()
-                .any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_sub_target_probe")),
+            !events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_sub_target_probe")),
             "an event targeted \"restact.guest_log\" (a guest-log SUB-target) must be \
              excluded from export_filter, never admitted merely because it is \
              \"restact.\"-prefixed and not an EXACT match for the reserved guest-log target; \
@@ -1725,9 +1624,8 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
                 }
                 continue;
             }
-            let next_is_inline_mod = lines
-                .get(lineno + 1)
-                .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+            let next_is_inline_mod =
+                lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
             if *line == "#[cfg(test)]" && next_is_inline_mod {
                 in_test_mod = true;
                 continue;
@@ -1883,9 +1781,8 @@ fn fn_name_from_signature_recognizes_every_visibility_and_qualifier_shape() {
 }
 
 /// The structural pin's skip-detection above must reset `in_test_mod` on
-/// ANY column-0 line starting with `}` (`"} // mod …"` included, a common,
-/// unformatted shape; `.github/workflows/ci.yml:16` says this codebase is
-/// intentionally NOT rustfmt'd), not only a line EQUAL to `"}"` — resetting
+/// ANY column-0 line starting with `}` (`"} // mod …"` included, a shape
+/// rustfmt leaves alone), not only a line EQUAL to `"}"` — resetting
 /// on an exact match only would leave every line after such a commented
 /// close silently skipped through EOF, so a `"restact."` literal minted in
 /// PRODUCTION code right after one would go undetected. This drives the
@@ -1916,9 +1813,8 @@ fn structural_pin_detects_a_restact_literal_after_a_commented_mod_close() {
             }
             continue;
         }
-        let next_is_inline_mod = lines
-            .get(lineno + 1)
-            .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod =
+            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -1967,9 +1863,7 @@ fn percent_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -2041,12 +1935,8 @@ async fn battery_request_body_and_verb_result_never_leak() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(
-        &st,
-        "verb=spans:battery2",
-        r#"function invoke(i){ return "RESULT-SENTINEL-UNRELATED-TO-INPUT-7788"; }"#,
-    )
-    .await;
+    deploy_js(&st, "verb=spans:battery2", r#"function invoke(i){ return "RESULT-SENTINEL-UNRELATED-TO-INPUT-7788"; }"#)
+        .await;
     let (s, b) = post(&st, "/v1/spans:battery2", "BODY-SENTINEL-REQUEST-INPUT-3344").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("RESULT-SENTINEL"), "the caller's own response still carries it: {b}");
@@ -2099,12 +1989,8 @@ async fn battery_guest_log_line_never_leaks() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(
-        &st,
-        "verb=spans:battery4",
-        r#"function invoke(i){ log("GUEST-LOG-LINE-SENTINEL-2233"); return "ok"; }"#,
-    )
-    .await;
+    deploy_js(&st, "verb=spans:battery4", r#"function invoke(i){ log("GUEST-LOG-LINE-SENTINEL-2233"); return "ok"; }"#)
+        .await;
     let (s, b) = post(&st, "/v1/spans:battery4", "x").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
@@ -2119,12 +2005,7 @@ async fn battery_concrete_object_path_never_leaks() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(
-        &st,
-        "verb=battery/{id}:x&kind=function",
-        "function invoke(i){ return i; }",
-    )
-    .await;
+    deploy_js(&st, "verb=battery/{id}:x&kind=function", "function invoke(i){ return i; }").await;
     let (s, _) = get(&st, "/v1/battery/OBJECT-PATH-SENTINEL-8899:x?input=hi").await;
     assert_eq!(s, StatusCode::OK);
 
@@ -2147,8 +2028,7 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     let tmp = crate::secrets::test_dirs::private_tempdir();
     let file = tmp.path().join("secrets.json");
     let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");
-    crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", PLANTED.as_bytes())
-        .expect("plant the secret");
+    crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", PLANTED.as_bytes()).expect("plant the secret");
 
     let store = Arc::new(MemStore::new());
     let owner_only = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
@@ -2161,24 +2041,18 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
-    let reference: crate::store::Attrs = [
-        ("$owner", "alice"),
-        ("$policy", owner_only),
-        ("version", "1"),
-        ("connectors", r#"["ws/1/connectors/api"]"#),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
+    .map(|(k, v)| (k, serde_json::Value::from(v)))
+    .collect();
+    let reference: crate::store::Attrs =
+        [("$owner", "alice"), ("$policy", owner_only), ("version", "1"), ("connectors", r#"["ws/1/connectors/api"]"#)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .map(|(k, v)| (k, serde_json::Value::from(v)))
+            .collect();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector).unwrap();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &reference).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("exec");
-    let st = crate::tests::http_tests::mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
-    );
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     let cfg = match crate::egress::decide_egress_boot(
         Some("localhost:9"),
         Some("ws/{ws}/connectors"),
@@ -2348,12 +2222,7 @@ async fn policy_span_records_allow_when_the_owner_reads_its_own_governed_object(
     let policies = layer.spans_named("restact.policy");
     assert!(!policies.is_empty(), "expected at least one restact.policy span; captured: {:?}", layer.spans());
     let last = policies.last().unwrap();
-    assert_eq!(
-        last.fields.get("restact.policy.decision").map(String::as_str),
-        Some("allow"),
-        "got {:?}",
-        last.fields
-    );
+    assert_eq!(last.fields.get("restact.policy.decision").map(String::as_str), Some("allow"), "got {:?}", last.fields);
     assert!(
         !last.fields.contains_key("restact.policy.reason"),
         "allow carries no reason (brief ruling); got {:?}",
@@ -2393,18 +2262,8 @@ async fn policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner
     let policies = layer.spans_named("restact.policy");
     assert!(!policies.is_empty(), "captured: {:?}", layer.spans());
     let last = policies.last().unwrap();
-    assert_eq!(
-        last.fields.get("restact.policy.decision").map(String::as_str),
-        Some("deny"),
-        "got {:?}",
-        last.fields
-    );
-    assert_eq!(
-        last.fields.get("restact.policy.reason").map(String::as_str),
-        Some("policy"),
-        "got {:?}",
-        last.fields
-    );
+    assert_eq!(last.fields.get("restact.policy.decision").map(String::as_str), Some("deny"), "got {:?}", last.fields);
+    assert_eq!(last.fields.get("restact.policy.reason").map(String::as_str), Some("policy"), "got {:?}", last.fields);
 }
 
 #[test]
@@ -2426,13 +2285,8 @@ async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_rea
     assert_eq!(put_as(&st, "/v1/spans/subIn", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
     assert_eq!(put_as(&st, "/v1/spans/subOut", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
-    let (s, b) = post_as(
-        &st,
-        "/v1/tokens/sub",
-        &alice,
-        &serde_json::json!({ "prefix": "spans/subIn" }).to_string(),
-    )
-    .await;
+    let (s, b) =
+        post_as(&st, "/v1/tokens/sub", &alice, &serde_json::json!({ "prefix": "spans/subIn" }).to_string()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let minted: serde_json::Value = serde_json::from_str(&b).unwrap();
     let sub_token = minted["token"].as_str().unwrap();
@@ -2443,12 +2297,7 @@ async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_rea
     let policies = layer.spans_named("restact.policy");
     assert!(!policies.is_empty(), "captured: {:?}", layer.spans());
     let last = policies.last().unwrap();
-    assert_eq!(
-        last.fields.get("restact.policy.decision").map(String::as_str),
-        Some("deny"),
-        "got {:?}",
-        last.fields
-    );
+    assert_eq!(last.fields.get("restact.policy.decision").map(String::as_str), Some("deny"), "got {:?}", last.fields);
     assert_eq!(
         last.fields.get("restact.policy.reason").map(String::as_str),
         Some("sub-token-scope"),
@@ -2484,13 +2333,8 @@ async fn sub_token_mint_attenuation_read_gate_is_not_an_orphan_root() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(put_as(&st, "/v1/spans/subReadGate", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
-    let (s, b) = post_as(
-        &st,
-        "/v1/tokens/sub",
-        &alice,
-        &serde_json::json!({ "prefix": "spans/subReadGate" }).to_string(),
-    )
-    .await;
+    let (s, b) =
+        post_as(&st, "/v1/tokens/sub", &alice, &serde_json::json!({ "prefix": "spans/subReadGate" }).to_string()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     // Two http.server spans are captured: one from the setup PUT above, one
@@ -2537,12 +2381,7 @@ async fn policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto
         layer.spans()
     );
     let last = policies.last().unwrap();
-    assert_eq!(
-        last.fields.get("restact.policy.decision").map(String::as_str),
-        Some("deny"),
-        "got {:?}",
-        last.fields
-    );
+    assert_eq!(last.fields.get("restact.policy.decision").map(String::as_str), Some("deny"), "got {:?}", last.fields);
     assert_eq!(
         last.fields.get("restact.policy.reason").map(String::as_str),
         Some("object-binding"),
@@ -2559,7 +2398,12 @@ async fn hidden_object_deploy_span_reason(binding: crate::policy::ObjectBinding)
     require_js_runner!();
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
-    let st = crate::tests::http_tests::mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), binding);
+    let st = crate::tests::http_tests::mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        binding,
+    );
     crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
@@ -2635,12 +2479,7 @@ async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
         layer.spans()
     );
     let last = policies.last().unwrap();
-    assert_eq!(
-        last.fields.get("restact.policy.decision").map(String::as_str),
-        Some("deny"),
-        "got {:?}",
-        last.fields
-    );
+    assert_eq!(last.fields.get("restact.policy.decision").map(String::as_str), Some("deny"), "got {:?}", last.fields);
 }
 
 #[test]
@@ -2684,12 +2523,7 @@ async fn policy_span_is_recorded_for_a_denied_delete() {
         layer.spans()
     );
     let last = policies.last().unwrap();
-    assert_eq!(
-        last.fields.get("restact.policy.decision").map(String::as_str),
-        Some("deny"),
-        "got {:?}",
-        last.fields
-    );
+    assert_eq!(last.fields.get("restact.policy.decision").map(String::as_str), Some("deny"), "got {:?}", last.fields);
 }
 
 /// The earlier data-plane write-gate fix only reached the JSON write gate
@@ -2713,14 +2547,7 @@ async fn policy_span_is_recorded_for_a_denied_blob_put() {
         StatusCode::CREATED
     );
 
-    let (s, b) = put_blob_as(
-        &st,
-        "/v1/spans/policyBlobDeny",
-        &bob,
-        "image/png",
-        vec![0x89, b'P', b'N', b'G'],
-    )
-    .await;
+    let (s, b) = put_blob_as(&st, "/v1/spans/policyBlobDeny", &bob, "image/png", vec![0x89, b'P', b'N', b'G']).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
 
     let policies = layer.spans_named("restact.policy");
@@ -2731,12 +2558,7 @@ async fn policy_span_is_recorded_for_a_denied_blob_put() {
         layer.spans()
     );
     let last = policies.last().unwrap();
-    assert_eq!(
-        last.fields.get("restact.policy.decision").map(String::as_str),
-        Some("deny"),
-        "got {:?}",
-        last.fields
-    );
+    assert_eq!(last.fields.get("restact.policy.decision").map(String::as_str), Some("deny"), "got {:?}", last.fields);
 }
 
 /// The raw `$policy` READ (`data.rs:278`,
@@ -2774,12 +2596,7 @@ async fn policy_span_is_recorded_for_a_denied_policy_meta_read() {
         layer.spans()
     );
     let last = policies.last().unwrap();
-    assert_eq!(
-        last.fields.get("restact.policy.decision").map(String::as_str),
-        Some("deny"),
-        "got {:?}",
-        last.fields
-    );
+    assert_eq!(last.fields.get("restact.policy.decision").map(String::as_str), Some("deny"), "got {:?}", last.fields);
 }
 
 /// `check_object_write`'s object-level write
@@ -2805,13 +2622,7 @@ async fn one_policy_span_per_put_regardless_of_property_count() {
     );
 
     // Three UNDECLARED properties in one PUT, all admitted (alice is owner).
-    let (s, b) = put_as(
-        &st,
-        "/v1/spans/policyWriteAllowMulti",
-        &alice,
-        r#"{"a":"1","b":"2","c":"3"}"#,
-    )
-    .await;
+    let (s, b) = put_as(&st, "/v1/spans/policyWriteAllowMulti", &alice, r#"{"a":"1","b":"2","c":"3"}"#).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
 
     let policies = layer.spans_named("restact.policy");
@@ -2972,10 +2783,7 @@ async fn store_op_records_list_for_the_object_collection_endpoint() {
         "expected a restact.store.op span with op=list for GET /v1; captured: {:?}",
         layer.spans()
     );
-    assert!(
-        ops.iter().all(|o| o.fields.get("restact.store.backend").map(String::as_str) == Some("fs")),
-        "got {ops:?}"
-    );
+    assert!(ops.iter().all(|o| o.fields.get("restact.store.backend").map(String::as_str) == Some("fs")), "got {ops:?}");
     assert_sentinel_absent_every_form(
         &layer.all_text(),
         SENTINEL,
@@ -2999,12 +2807,8 @@ async fn store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(
-        &st,
-        "verb=spans:storeOpViaVerb&kind=action",
-        r#"function invoke(i){ obj.set("k", "v"); return "ok"; }"#,
-    )
-    .await;
+    deploy_js(&st, "verb=spans:storeOpViaVerb&kind=action", r#"function invoke(i){ obj.set("k", "v"); return "ok"; }"#)
+        .await;
 
     let (s, b) = post(&st, "/v1/spans:storeOpViaVerb", "x").await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -3060,12 +2864,7 @@ async fn verb_deploy_span_wraps_upload_module() {
     deploy_js(&st, "verb=spans:deploySpan&kind=function", "function invoke(i){ return i; }").await;
 
     let deploys = layer.spans_named("restact.verb.deploy");
-    assert_eq!(
-        deploys.len(),
-        1,
-        "one restact.verb.deploy span per POST /v1/modules; captured: {:?}",
-        layer.spans()
-    );
+    assert_eq!(deploys.len(), 1, "one restact.verb.deploy span per POST /v1/modules; captured: {:?}", layer.spans());
 }
 
 async fn verb_property_span_wraps_a_props_write() {
@@ -3187,8 +2986,7 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
     require_js_runner!();
     let st = js_state();
     deploy_js(&st, "verb=spans:scheduleTick&kind=action", r#"function invoke(i){ return "ticked"; }"#).await;
-    let (s, b) =
-        post(&st, "/v1/schedules", r#"{"target":"spans:scheduleTick","intervalSeconds":10}"#).await;
+    let (s, b) = post(&st, "/v1/schedules", r#"{"target":"spans:scheduleTick","intervalSeconds":10}"#).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
     let (layer, _guard) = install_capture();
@@ -3209,7 +3007,8 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
     let fires = layer.spans_named("restact.schedule.fire");
     assert_eq!(fires.len(), 1, "one root restact.schedule.fire span per tick; captured: {:?}", layer.spans());
     assert_eq!(
-        fires[0].parent, None,
+        fires[0].parent,
+        None,
         "restact.schedule.fire is a ROOT span per tick (D4), EVEN WITH an ambient span current \
          (id={}); got parent {:?}",
         ambient_id.into_u64(),
@@ -3239,12 +3038,7 @@ fn firing_spans_have_no_parent_inside_an_entered_ambient_span() {
 async fn subscription_deliver_span_is_a_root_span_per_delivery() {
     require_js_runner!();
     let st = js_state();
-    deploy_js(
-        &st,
-        "verb=spans:subDeliverTick&kind=action",
-        r#"function invoke(i){ return "delivered"; }"#,
-    )
-    .await;
+    deploy_js(&st, "verb=spans:subDeliverTick&kind=action", r#"function invoke(i){ return "delivered"; }"#).await;
     let (s, b) = post(
         &st,
         "/v1/subscriptions",
@@ -3263,8 +3057,7 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
     };
     // As above: the pool task inherits no ambient span, and the facade is pinned by
     // `firing_spans_have_no_parent_inside_an_entered_ambient_span`.
-    let ambient =
-        tracing::info_span!(target: "restact.test_probe", "subscription_deliver_ambient_probe");
+    let ambient = tracing::info_span!(target: "restact.test_probe", "subscription_deliver_ambient_probe");
     let ambient_id = ambient.id().expect("span id");
     let fired = {
         let _entered = ambient.enter();
@@ -3282,7 +3075,8 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
         layer.spans()
     );
     assert_eq!(
-        delivers[0].parent, None,
+        delivers[0].parent,
+        None,
         "restact.subscription.deliver must be a ROOT span, EVEN WITH an ambient span current \
          (id={}); got parent {:?}",
         ambient_id.into_u64(),
@@ -3416,11 +3210,10 @@ async fn sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscr
     let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     assert!(ct.contains("text/event-stream"), "ct={ct}");
 
-    let bad_span =
-        layer.spans().into_iter().find(|s| {
-            let n = s.name.to_ascii_lowercase();
-            n.contains("sse") || n.contains("subscribe")
-        });
+    let bad_span = layer.spans().into_iter().find(|s| {
+        let n = s.name.to_ascii_lowercase();
+        n.contains("sse") || n.contains("subscribe")
+    });
     assert!(bad_span.is_none(), "SSE subscribe must never create a span (D4); got {bad_span:?}");
 
     let events = layer.events();
@@ -3564,11 +3357,7 @@ async fn turn_id_is_absent_for_a_value_over_64_characters() {
         "a 65-character value is over the ^{{1,64}}$ bound and must be ABSENT (D4); got {:?}",
         auths[0].fields
     );
-    assert!(
-        !layer.all_text().contains(&too_long),
-        "an over-length value must never leak either: {}",
-        layer.all_text()
-    );
+    assert!(!layer.all_text().contains(&too_long), "an over-length value must never leak either: {}", layer.all_text());
 }
 
 async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present() {
@@ -3636,20 +3425,13 @@ async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
             .body(Body::from(r#"{"v":"1"}"#.to_string()))
             .unwrap();
         let (status, body) = send(&st, req).await;
-        assert_eq!(
-            status,
-            StatusCode::CREATED,
-            "seed PUT spanvol/{i:02} failed: {body}"
-        );
+        assert_eq!(status, StatusCode::CREATED, "seed PUT spanvol/{i:02} failed: {body}");
     }
     let (layer, _guard) = install_capture();
     let (status, body) = get(&st, "/v1").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let policies = layer.spans_named("restact.policy");
-    println!(
-        "B.6 step 0 span-volume: {} restact.policy spans for a GET /v1 listing of 50 objects",
-        policies.len()
-    );
+    println!("B.6 step 0 span-volume: {} restact.policy spans for a GET /v1 listing of 50 objects", policies.len());
     // Sanity floor only — never an exact-count regression pin (that is a
     // per-cluster test-engineer job, not step 0's): a `>= 50` floor would pin
     // today's one-span-per-row design and go red the moment a future change
@@ -3757,10 +3539,7 @@ fn export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling()
         "restact.guest.audit.llm carries guest-authored text and must never pass export_filter: \
          {events:?}"
     );
-    assert!(
-        seen("host_egress_probe"),
-        "paired control: restact.egress must still pass export_filter: {events:?}"
-    );
+    assert!(seen("host_egress_probe"), "paired control: restact.egress must still pass export_filter: {events:?}");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -3871,10 +3650,7 @@ fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_
         "restact.guest.wasm carries guest-authored text and must never pass export_filter: \
          {events:?}"
     );
-    assert!(
-        seen("host_wasm_probe"),
-        "paired control: restact.wasm must still pass export_filter: {events:?}"
-    );
+    assert!(seen("host_wasm_probe"), "paired control: restact.wasm must still pass export_filter: {events:?}");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -4107,8 +3883,7 @@ fn export_filter_admits_rejects_cluster_secrets_cases() {
 /// shape as cluster 4's own guest-audit-vs-host-sibling pair above).
 /// Bare-literal probe: a WIRING catch against `export_filter()`'s own
 /// admission rule, independent of whatever `facade.rs`'s constant holds.
-fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_bare_literal_but_admits_its_host_sibling(
-) {
+fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_bare_literal_but_admits_its_host_sibling() {
     let (layer, _guard) = install_capture();
 
     tracing::info!(target: "restact.guest.audit.secrets", probe = "guest_audit_secrets_probe_literal", "probe");
@@ -4237,17 +4012,39 @@ async fn deleg_traces_the_auth_span_carries_delegated_kind_actor_and_grant_id() 
     let st = crate::tests::delegation_advert_tests::on(&store);
     let (alice, bob) = (crate::tests::grants_tests::uniq("alice"), crate::tests::grants_tests::uniq("bob"));
     let obj = crate::tests::delegation_advert_tests::mine(&st, &crate::tests::grants_tests::token(&alice)).await;
-    let (gid, dt) = crate::tests::delegation_advert_tests::deleg(&st, &crate::tests::grants_tests::token(&alice), &bob, serde_json::json!({})).await;
+    let (gid, dt) = crate::tests::delegation_advert_tests::deleg(
+        &st,
+        &crate::tests::grants_tests::token(&alice),
+        &bob,
+        serde_json::json!({}),
+    )
+    .await;
     let uri = format!("/v1/{obj}");
 
     let (layer, _guard) = install_capture();
-    let r = crate::tests::grants_tests::send(crate::grants::test_router(&st), "GET", &uri, Some(&crate::tests::grants_tests::token(&alice)), None).await;
+    let r = crate::tests::grants_tests::send(
+        crate::grants::test_router(&st),
+        "GET",
+        &uri,
+        Some(&crate::tests::grants_tests::token(&alice)),
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let auths = layer.spans_named("restact.auth");
     assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
-    assert_eq!(auths[0].fields.get("restact.caller.kind").map(String::as_str), Some("user"), "control: {:?}", auths[0].fields);
+    assert_eq!(
+        auths[0].fields.get("restact.caller.kind").map(String::as_str),
+        Some("user"),
+        "control: {:?}",
+        auths[0].fields
+    );
     for k in ["restact.auth.actor", "restact.auth.grant_id"] {
-        assert!(!auths[0].fields.contains_key(k), "control: an ordinary request records no `{k}`: {:?}", auths[0].fields);
+        assert!(
+            !auths[0].fields.contains_key(k),
+            "control: an ordinary request records no `{k}`: {:?}",
+            auths[0].fields
+        );
     }
 
     let (layer, _guard2) = install_capture();
@@ -4271,20 +4068,47 @@ async fn deleg_traces_a_refused_delegated_token_never_records_delegated() {
     let st = crate::tests::delegation_advert_tests::on(&store);
     let (alice, bob) = (crate::tests::grants_tests::uniq("alice"), crate::tests::grants_tests::uniq("bob"));
     let obj = crate::tests::delegation_advert_tests::mine(&st, &crate::tests::grants_tests::token(&alice)).await;
-    let (gid, dt) = crate::tests::delegation_advert_tests::deleg(&st, &crate::tests::grants_tests::token(&alice), &bob, serde_json::json!({})).await;
+    let (gid, dt) = crate::tests::delegation_advert_tests::deleg(
+        &st,
+        &crate::tests::grants_tests::token(&alice),
+        &bob,
+        serde_json::json!({}),
+    )
+    .await;
     let uri = format!("/v1/{obj}");
     {
         let (layer, _g) = install_capture();
-        assert_eq!(crate::tests::grants_tests::send(crate::grants::test_router(&st), "GET", &uri, Some(&dt), None).await.status, StatusCode::OK);
+        assert_eq!(
+            crate::tests::grants_tests::send(crate::grants::test_router(&st), "GET", &uri, Some(&dt), None)
+                .await
+                .status,
+            StatusCode::OK
+        );
         let a = layer.spans_named("restact.auth");
         assert_eq!(a[0].fields.get("restact.caller.kind").map(String::as_str), Some("delegated"), "{:?}", a[0].fields);
     }
-    assert_eq!(crate::tests::grants_tests::call(&st, "DELETE", &format!("/v1/tokens/grants/{gid}"), Some(&crate::tests::grants_tests::token(&alice)), None).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        crate::tests::grants_tests::call(
+            &st,
+            "DELETE",
+            &format!("/v1/tokens/grants/{gid}"),
+            Some(&crate::tests::grants_tests::token(&alice)),
+            None
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT
+    );
     let (layer, _g) = install_capture();
     let r = crate::tests::grants_tests::send(crate::grants::test_router(&st), "GET", &uri, Some(&dt), None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
     for a in layer.spans_named("restact.auth") {
-        assert_ne!(a.fields.get("restact.caller.kind").map(String::as_str), Some("delegated"), "a refused token is not a delegated caller: {:?}", a.fields);
+        assert_ne!(
+            a.fields.get("restact.caller.kind").map(String::as_str),
+            Some("delegated"),
+            "a refused token is not a delegated caller: {:?}",
+            a.fields
+        );
         assert!(!a.fields.contains_key("restact.auth.actor"), "{:?}", a.fields);
     }
 }

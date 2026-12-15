@@ -17,6 +17,7 @@
 //!
 //! It is built from this repo's `wit/` with cargo-component (`scripts/build-examples.sh`),
 //! and does not build against a `wit/object.wit` that lacks `remove` and `remove-at`.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 
@@ -78,9 +79,7 @@ impl Guest for Component {
                     let message = w.get(2..).map(|r| r.join(" ")).unwrap_or_default();
                     return Err(InvocationError { code: arg(1).into(), message });
                 }
-                "fail" => {
-                    return Err(InvocationError { code: "probe-failed".into(), message: "asked to fail".into() })
-                }
+                "fail" => return Err(InvocationError { code: "probe-failed".into(), message: "asked to fail".into() }),
                 other => format!("ERR:invalid-input:unknown command {other}"),
             };
             out.push(res);

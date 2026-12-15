@@ -72,7 +72,8 @@ fn run_case(engine: &Engine, component: &Component, script: &str) -> String {
 fn builtin_results_match_the_recorded_goldens() {
     // `make quickjs-differential` points this at the pristine and the patched build in turn.
     let p = std::env::var_os("QUICKJS_DIFFERENTIAL_WASM").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
     });
     let wasm = match std::fs::read(&p) {
         Ok(b) => b,
@@ -106,7 +107,11 @@ fn builtin_results_match_the_recorded_goldens() {
         let name = case.file_stem().unwrap().to_string_lossy().into_owned();
         let script = format!("{prelude}\n{}", std::fs::read_to_string(case).unwrap());
         let got = run_case(&engine, &component, &script);
-        assert!(got.starts_with("ok\t"), "{name}: the case must run to completion, got: {}", &got[..got.len().min(300)]);
+        assert!(
+            got.starts_with("ok\t"),
+            "{name}: the case must run to completion, got: {}",
+            &got[..got.len().min(300)]
+        );
         assert!(got.lines().count() >= 20, "{name}: the case logged too few lines to mean anything");
         let golden = case.with_extension("golden");
         if update {
@@ -116,7 +121,11 @@ fn builtin_results_match_the_recorded_goldens() {
         let want = std::fs::read_to_string(&golden)
             .unwrap_or_else(|_| panic!("{name}: no golden; record one with UPDATE=1 on an unpatched runner"));
         if got != want {
-            let first = got.lines().zip(want.lines()).position(|(g, w)| g != w).unwrap_or_else(|| got.lines().count().min(want.lines().count()));
+            let first = got
+                .lines()
+                .zip(want.lines())
+                .position(|(g, w)| g != w)
+                .unwrap_or_else(|| got.lines().count().min(want.lines().count()));
             failures.push(format!(
                 "{name}: differs from its golden at line {}:\n  got:  {}\n  want: {}",
                 first + 1,

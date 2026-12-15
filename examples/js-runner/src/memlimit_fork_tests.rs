@@ -17,7 +17,11 @@ fn sweep(script: &str, from: usize, to: usize, step: usize) {
         seen.push((heap, probe(script, heap, None, false, false)));
         heap += step;
     }
-    let bad: Vec<String> = seen.iter().filter(|(_, a)| !a.starts_with("refused=") || !a.ends_with("trace=")).map(|(h, a)| format!("  heap {h}: {a}")).collect();
+    let bad: Vec<String> = seen
+        .iter()
+        .filter(|(_, a)| !a.starts_with("refused=") || !a.ends_with("trace="))
+        .map(|(h, a)| format!("  heap {h}: {a}"))
+        .collect();
     assert!(bad.is_empty(), "the catch clause ran on a refusal, or the engine faulted:\n{}", bad.join("\n"));
     for (heap, a) in &seen {
         let got = answer(script, *heap, None);
@@ -26,7 +30,10 @@ fn sweep(script: &str, from: usize, to: usize, step: usize) {
     }
     let hit = seen.iter().filter(|(_, a)| a.starts_with("refused=true")).count();
     let finished = seen.iter().filter(|(_, a)| a.starts_with("refused=false")).count();
-    assert!(hit > 0 && finished > 0, "the sweep never reached the heap limit mid-call ({hit} hit it, {finished} finished)");
+    assert!(
+        hit > 0 && finished > 0,
+        "the sweep never reached the heap limit mid-call ({hit} hit it, {finished} finished)"
+    );
 }
 
 /// ecf8a87: String.prototype.normalize runs its work buffer on the runtime allocator; a refusal there

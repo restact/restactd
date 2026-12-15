@@ -122,7 +122,11 @@ fn text(log: &Log) -> String {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).build().into()
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .build()
+        .into()
 }
 
 const SCRUBBED: &[&str] = &[
@@ -195,7 +199,10 @@ impl Host {
         format!("{}\n{}", text(&self.stdout), text(&self.stderr))
     }
     fn req(&self, method: &str, path: &str, token: Option<&str>, ctype: &str, body: &[u8]) -> (u16, String) {
-        let mut b = ureq::http::Request::builder().method(method).uri(format!("{}{path}", self.base)).header("Content-Type", ctype);
+        let mut b = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.base))
+            .header("Content-Type", ctype);
         if let Some(t) = token {
             b = b.header("Authorization", format!("Bearer {t}"));
         }
@@ -333,12 +340,18 @@ fn run_cli(args: &[&str], env: &[(&str, &str)], cwd: &Path) -> (i32, String, Str
     for k in SCRUBBED {
         cmd.env_remove(k);
     }
-    let o = cmd.args(args).envs(env.iter().copied()).current_dir(cwd).stdin(Stdio::null()).output().expect("run restactd");
-    (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    let o =
+        cmd.args(args).envs(env.iter().copied()).current_dir(cwd).stdin(Stdio::null()).output().expect("run restactd");
+    (
+        o.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
 }
 
 fn mint(sub: &str, cwd: &Path) -> String {
-    let (c, out, err) = run_cli(&["token", "mint", "--sub", sub, "--ttl", "10m"], &[("RESTACT_JWT_SECRET", SECRET)], cwd);
+    let (c, out, err) =
+        run_cli(&["token", "mint", "--sub", sub, "--ttl", "10m"], &[("RESTACT_JWT_SECRET", SECRET)], cwd);
     assert_eq!(c, 0, "token mint: {err}");
     out.trim().to_string()
 }
@@ -404,9 +417,17 @@ fn unset_or_empty_variable_seeds_nothing_and_the_tiers_still_register() {
             let d = scratch();
             let h = boot(d.path(), &Opts { dirs, env: backend, cwd: Some(cwd.path()), ..Default::default() });
             assert_eq!(h.code("/v1/sdobj/a"), 404, "[{name}] RESTACT_SEED_DIRS={dirs:?} seeds nothing");
-            assert!(h.seed_lines().is_empty(), "[{name}] RESTACT_SEED_DIRS={dirs:?} prints no seed: line:\n{}", h.output());
+            assert!(
+                h.seed_lines().is_empty(),
+                "[{name}] RESTACT_SEED_DIRS={dirs:?} prints no seed: line:\n{}",
+                h.output()
+            );
             if js_runner().is_some() {
-                assert_eq!(h.deploy_js("mine:hello", None, JS_HELLO), 201, "[{name}] the JS tier registers with nothing seeded");
+                assert_eq!(
+                    h.deploy_js("mine:hello", None, JS_HELLO),
+                    201,
+                    "[{name}] the JS tier registers with nothing seeded"
+                );
             }
         }
     }
@@ -416,13 +437,18 @@ fn examples_switch_alone_seeds_nothing() {
     let docs = manifest_dir().join("../scripts/fixtures/docs");
     for (name, backend) in BACKENDS {
         let d = scratch();
-        let mut env: Vec<(&str, String)> = vec![("RESTACT_EXAMPLES", "1".into()), ("RESTACT_DOCS_DIR", docs.to_str().unwrap().into())];
+        let mut env: Vec<(&str, String)> =
+            vec![("RESTACT_EXAMPLES", "1".into()), ("RESTACT_DOCS_DIR", docs.to_str().unwrap().into())];
         if let Some(p) = demo_wasm() {
             env.push(("RESTACT_DEMO_WASM", p.to_str().unwrap().into()));
         }
         let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let h = boot(d.path(), &Opts { env: backend, extra: &pairs, ..Default::default() });
-        assert!(!h.output().contains("bootstrapped"), "[{name}] RESTACT_EXAMPLES prints no bootstrap line:\n{}", h.output());
+        assert!(
+            !h.output().contains("bootstrapped"),
+            "[{name}] RESTACT_EXAMPLES prints no bootstrap line:\n{}",
+            h.output()
+        );
         assert_eq!(h.code("/v1/docs/README"), 404, "[{name}] no docs object from RESTACT_EXAMPLES/RESTACT_DOCS_DIR");
         assert_eq!(h.code("/v1/hello:greet/meta"), 404, "[{name}] no example verb from RESTACT_EXAMPLES");
         assert_eq!(h.code("/v1/demo:run/meta"), 404, "[{name}] no demo verb from RESTACT_DEMO_WASM");
@@ -453,24 +479,48 @@ fn object_entries_are_written_as_anonymous_with_members_text_and_policy_as_writt
         assert_eq!(a["n"], 3, "[{name}] numbers as written");
         assert_eq!(a["nested"], json!({ "x": [1, 2] }), "[{name}] nested members as written");
         assert_eq!(a["body"], body, "[{name}] a text member is the file's text");
-        assert_eq!(h.get_as("/v1/sdobj/empty", &alice).0, 200, "[{name}] an entry with no members creates an empty object");
+        assert_eq!(
+            h.get_as("/v1/sdobj/empty", &alice).0,
+            200,
+            "[{name}] an entry with no members creates an empty object"
+        );
         // ?meta=policy is a manage gate (404 to anyone but the anonymous owner's operator), so the stored policy is
         // observed through what it decides, with matchers that differ from the default (public read, owner write):
         // only alice may read and write, though she is not the owner.
         let (c, p) = h.get("/v1/sdobj/pol");
-        assert!(c == 401 || c == 403 || c == 404, "[{name}] the seeded read matcher refuses an anonymous caller, got {c}: {p}");
+        assert!(
+            c == 401 || c == 403 || c == 404,
+            "[{name}] the seeded read matcher refuses an anonymous caller, got {c}: {p}"
+        );
         let (c, p) = h.get_as("/v1/sdobj/pol", &alice);
         assert_eq!(c, 200, "[{name}] the seeded read matcher admits alice: {p}");
-        assert_eq!(serde_json::from_str::<Value>(&p).unwrap()["k"], "p", "[{name}] the seeded member is stored as written: {p}");
-        assert_eq!(h.put_obj("sdobj/pol", Some(&alice), r#"{"k":"alice"}"#) / 100, 2, "[{name}] the seeded write matcher admits alice");
+        assert_eq!(
+            serde_json::from_str::<Value>(&p).unwrap()["k"],
+            "p",
+            "[{name}] the seeded member is stored as written: {p}"
+        );
+        assert_eq!(
+            h.put_obj("sdobj/pol", Some(&alice), r#"{"k":"alice"}"#) / 100,
+            2,
+            "[{name}] the seeded write matcher admits alice"
+        );
         assert!(h.get_as("/v1/sdobj/pol", &alice).1.contains("\"alice\""), "[{name}] and her write landed");
         let bob = mint("bob", d.path());
-        assert_eq!(h.put_obj("sdobj/pol", Some(&bob), r#"{"k":"bob"}"#) / 100, 4, "[{name}] the seeded write matcher refuses everyone else");
+        assert_eq!(
+            h.put_obj("sdobj/pol", Some(&bob), r#"{"k":"bob"}"#) / 100,
+            4,
+            "[{name}] the seeded write matcher refuses everyone else"
+        );
         // The owner is anonymous, never the tenant: alice cannot write the seeded object (and nothing is taken from her).
         let w = h.put_obj("sdobj/a", Some(&alice), r#"{"k":"alice"}"#);
         assert!(w == 401 || w == 403, "[{name}] a tenant may not write an anonymous-owned seed, got {w}");
         assert_eq!(h.json("/v1/sdobj/a")["k"], "v", "[{name}] the seed is unchanged");
-        assert_eq!(h.seed_lines().iter().filter(|l| l.contains("objects 3")).count(), 1, "[{name}] one summary line counts three objects:\n{}", h.output());
+        assert_eq!(
+            h.seed_lines().iter().filter(|l| l.contains("objects 3")).count(),
+            1,
+            "[{name}] one summary line counts three objects:\n{}",
+            h.output()
+        );
     }
 }
 
@@ -491,8 +541,16 @@ fn script_entries_get_the_documented_defaults_and_options() {
             let hist = h.json(&format!("/v1/{r}/history"));
             assert!(hist.get("deployedBy").is_none(), "[{name}] {r} has no deployer: {hist}");
         }
-        assert_eq!(list(&h.json("/v1/sdjs:plain/policy")["execute"]), vec!["public"], "[{name}] the default execute is public (not owner_only)");
-        assert_eq!(list(&h.json("/v1/sdjs:fn/policy")["execute"]), vec!["role:editor"], "[{name}] exec replaces the execute matcher");
+        assert_eq!(
+            list(&h.json("/v1/sdjs:plain/policy")["execute"]),
+            vec!["public"],
+            "[{name}] the default execute is public (not owner_only)"
+        );
+        assert_eq!(
+            list(&h.json("/v1/sdjs:fn/policy")["execute"]),
+            vec!["role:editor"],
+            "[{name}] exec replaces the execute matcher"
+        );
         assert_eq!(h.json("/v1/sdjs:plain/meta")["verb"]["kind"], "action", "[{name}] the default kind is action");
         assert_eq!(h.json("/v1/sdjs:fn/meta")["verb"]["kind"], "function", "[{name}] kind function");
         assert_eq!(h.json("/v1/sdjs:fn/meta")["verb"]["produces"], "text/plain", "[{name}] produces");
@@ -501,7 +559,10 @@ fn script_entries_get_the_documented_defaults_and_options() {
             assert!(!plain.contains(g), "[{name}] every grant is deny unless listed; sdjs:plain has {g}: {plain}");
         }
         let f = caps(&h, "sdjs:fn");
-        assert!(f.contains("plugin/object") && !f.contains("plugin/event") && !f.contains("plugin/compose"), "[{name}] object allow only: {f}");
+        assert!(
+            f.contains("plugin/object") && !f.contains("plugin/event") && !f.contains("plugin/compose"),
+            "[{name}] object allow only: {f}"
+        );
         assert!(caps(&h, "sdjs:ev").contains("plugin/event"), "[{name}] event allow");
         let c = h.json("/v1/sdjs:calls/meta")["verb"].clone();
         assert!(c["callGraph"].to_string().contains("sdjs:plain"), "[{name}] calls are recorded: {c}");
@@ -524,7 +585,10 @@ fn wasm_entries_deploy_with_their_grants_and_calls() {
         let d = scratch();
         let h = boot(d.path(), &Opts { dirs: Some(&one(&b)), env: backend, ..Default::default() });
         assert_eq!(h.owner("sd:run", None), "anonymous", "[{name}]");
-        assert!(h.json("/v1/sd:run/meta")["verb"]["callGraph"].to_string().contains("sd:other"), "[{name}] calls recorded");
+        assert!(
+            h.json("/v1/sd:run/meta")["verb"]["callGraph"].to_string().contains("sd:other"),
+            "[{name}] calls recorded"
+        );
         assert_eq!(list(&h.json("/v1/sd:run/policy")["execute"]), vec!["public"], "[{name}] default execute");
         let (c, out) = h.req("POST", "/v1/sd:run", None, "text/plain", b"count w x y z");
         assert_eq!(c / 100, 2, "[{name}] the seeded wasm verb runs: {out}");
@@ -546,13 +610,19 @@ fn a_restart_over_the_same_data_dir_reapplies_without_duplicating() {
         let first = {
             let h = boot(d.path(), &o);
             let s = snapshot(&h, &["sdrt:go"], &["sdrt/o"]);
-            assert!(h.json("/v1/sdrt:go/history")["history"].as_array().unwrap().is_empty(), "[{name}] a first boot has no superseded code");
+            assert!(
+                h.json("/v1/sdrt:go/history")["history"].as_array().unwrap().is_empty(),
+                "[{name}] a first boot has no superseded code"
+            );
             s
         };
         let h = boot(d.path(), &o);
         let second = snapshot(&h, &["sdrt:go"], &["sdrt/o"]);
         assert_eq!(first, second, "[{name}] the records and objects are the same after a restart");
-        assert!(h.json("/v1/sdrt:go/history")["history"].as_array().unwrap().is_empty(), "[{name}] a restart adds no history entry");
+        assert!(
+            h.json("/v1/sdrt:go/history")["history"].as_array().unwrap().is_empty(),
+            "[{name}] a restart adds no history entry"
+        );
         let (_, listing) = h.get("/v1?prefix=sdrt/");
         assert_eq!(listing.matches("sdrt/o").count(), 1, "[{name}] the object is listed once: {listing}");
     }
@@ -572,7 +642,11 @@ fn a_route_a_tenant_deployed_first_is_refused_and_keeps_its_owner() {
             let alice = mint("alice", d.path());
             // Strict binding (the default under auth) needs the anchor object first.
             assert_eq!(h.put_obj("sdten", Some(&alice), r#"{"k":"v"}"#) / 100, 2, "[{name}] the tenant's anchor");
-            assert_eq!(h.deploy_js("sdten:mine", Some(&alice), r#"function invoke(i){ return "from-the-tenant"; }"#), 201, "[{name}] the tenant deploys first");
+            assert_eq!(
+                h.deploy_js("sdten:mine", Some(&alice), r#"function invoke(i){ return "from-the-tenant"; }"#),
+                201,
+                "[{name}] the tenant deploys first"
+            );
         }
         let req = bundle(&m(false), &[("seed.js", seed_js)]);
         let out = refused(d.path(), &Opts { dirs: Some(&one(&req)), env: &env, ..Default::default() });
@@ -580,12 +654,19 @@ fn a_route_a_tenant_deployed_first_is_refused_and_keeps_its_owner() {
 
         let opt = bundle(&m(true), &[("seed.js", seed_js)]);
         let h = boot(d.path(), &Opts { dirs: Some(&one(&opt)), env: &env, ..Default::default() });
-        assert!(h.output().lines().any(|l| l.contains("warning") && l.contains("sdten:mine")), "[{name}] an optional entry warns and names the route:\n{}", h.output());
+        assert!(
+            h.output().lines().any(|l| l.contains("warning") && l.contains("sdten:mine")),
+            "[{name}] an optional entry warns and names the route:\n{}",
+            h.output()
+        );
         let alice = mint("alice", d.path());
         assert_eq!(h.owner("sdten:mine", Some(&alice)), "alice", "[{name}] the tenant keeps the route");
         let (c, out) = h.req("POST", "/v1/sdten:mine", Some(&alice), "application/json", b"{}");
         assert_eq!(c, 200, "[{name}] {out}");
-        assert!(out.contains("from-the-tenant") && !out.contains("from-the-seed"), "[{name}] the tenant's code still runs: {out}");
+        assert!(
+            out.contains("from-the-tenant") && !out.contains("from-the-seed"),
+            "[{name}] the tenant's code still runs: {out}"
+        );
     }
 }
 
@@ -603,7 +684,11 @@ fn strict_binding_refuses_a_seed_on_a_tenant_anchor_and_creates_an_absent_one() 
         {
             let h = boot(d.path(), &Opts { env: &env, ..Default::default() });
             let alice = mint("alice", d.path());
-            assert_eq!(h.put_obj("notes", Some(&alice), r#"{"title":"alice's note"}"#) / 100, 2, "[{name}] the tenant creates the anchor");
+            assert_eq!(
+                h.put_obj("notes", Some(&alice), r#"{"title":"alice's note"}"#) / 100,
+                2,
+                "[{name}] the tenant creates the anchor"
+            );
         }
         let req = bundle(&m(false), &[("seed.js", br#"function invoke(i){ return {}; }"#)]);
         let out = refused(d.path(), &Opts { dirs: Some(&one(&req)), env: &env, ..Default::default() });
@@ -612,8 +697,16 @@ fn strict_binding_refuses_a_seed_on_a_tenant_anchor_and_creates_an_absent_one() 
         let opt = bundle(&m(true), &[("seed.js", br#"function invoke(i){ return {}; }"#)]);
         let h = boot(d.path(), &Opts { dirs: Some(&one(&opt)), env: &env, ..Default::default() });
         let alice = mint("alice", d.path());
-        assert!(h.output().lines().any(|l| l.contains("warning") && l.contains("notes:get")), "[{name}] the optional refusal warns:\n{}", h.output());
-        assert_eq!(h.get_as("/v1/notes:get/meta", &alice).0, 404, "[{name}] no accessor is installed on the tenant's object");
+        assert!(
+            h.output().lines().any(|l| l.contains("warning") && l.contains("notes:get")),
+            "[{name}] the optional refusal warns:\n{}",
+            h.output()
+        );
+        assert_eq!(
+            h.get_as("/v1/notes:get/meta", &alice).0,
+            404,
+            "[{name}] no accessor is installed on the tenant's object"
+        );
         let n = h.get_as("/v1/notes", &alice);
         assert_eq!(n.0, 200, "[{name}] {}", n.1);
         assert!(n.1.contains("alice's note"), "[{name}] the tenant's object is unchanged: {}", n.1);
@@ -626,21 +719,30 @@ fn strict_binding_refuses_a_seed_on_a_tenant_anchor_and_creates_an_absent_one() 
 
 fn a_tenant_object_whose_policy_excludes_anonymous_refuses_the_seed() {
     let pol = r#"{"k":"mine","$policy":{"read":["public"],"write":["owner"]}}"#;
-    let m = |optional: bool| man(vec![json!({ "object": "sdpol/obj", "members": { "k": "seed" }, "optional": optional })]);
+    let m =
+        |optional: bool| man(vec![json!({ "object": "sdpol/obj", "members": { "k": "seed" }, "optional": optional })]);
     for (name, backend) in BACKENDS {
         let d = scratch();
         let env = [backend, &[("RESTACT_JWT_SECRET", SECRET)]].concat();
         {
             let h = boot(d.path(), &Opts { env: &env, ..Default::default() });
             let alice = mint("alice", d.path());
-            assert_eq!(h.put_obj("sdpol/obj", Some(&alice), pol) / 100, 2, "[{name}] the tenant creates a write-restricted object");
+            assert_eq!(
+                h.put_obj("sdpol/obj", Some(&alice), pol) / 100,
+                2,
+                "[{name}] the tenant creates a write-restricted object"
+            );
         }
         let req = bundle(&m(false), &[]);
         let out = refused(d.path(), &Opts { dirs: Some(&one(&req)), env: &env, ..Default::default() });
         assert!(out.contains("sdpol/obj"), "[{name}] the refusal names the path:\n{out}");
         let opt = bundle(&m(true), &[]);
         let h = boot(d.path(), &Opts { dirs: Some(&one(&opt)), env: &env, ..Default::default() });
-        assert!(h.output().lines().any(|l| l.contains("warning") && l.contains("sdpol/obj")), "[{name}] the optional refusal warns:\n{}", h.output());
+        assert!(
+            h.output().lines().any(|l| l.contains("warning") && l.contains("sdpol/obj")),
+            "[{name}] the optional refusal warns:\n{}",
+            h.output()
+        );
         assert_eq!(h.json("/v1/sdpol/obj")["k"], "mine", "[{name}] the tenant's member is unchanged");
     }
 }
@@ -705,12 +807,21 @@ fn plan_cases() -> Vec<Case> {
         entry("$owner member", json!({ "object": "sdbad/o", "members": { "$owner": "alice" } })),
         entry("another $ member", json!({ "object": "sdbad/o", "members": { "$provenance": {} } })),
         entry("null member", json!({ "object": "sdbad/o", "members": { "k": null } })),
-        entry("member also in text", json!({ "object": "sdbad/o", "members": { "body": "x" }, "text": { "body": "body.txt" } })),
-        entry("malformed $policy", json!({ "object": "sdbad/o", "members": { "$policy": { "read": "not-a-matcher:" } } })),
+        entry(
+            "member also in text",
+            json!({ "object": "sdbad/o", "members": { "body": "x" }, "text": { "body": "body.txt" } }),
+        ),
+        entry(
+            "malformed $policy",
+            json!({ "object": "sdbad/o", "members": { "$policy": { "read": "not-a-matcher:" } } }),
+        ),
         entry("bad produces", with(verb("sdbad:a"), "produces", json!("not a media type"))),
         entry("bad calls entry", with(verb("sdbad:a"), "calls", json!(["!!"]))),
         entry("empty calls element", with(verb("sdbad:a"), "calls", json!([""]))),
-        entry("calls over 256", with(verb("sdbad:a"), "calls", json!((0..257).map(|i| format!("sdc/o{i}:f")).collect::<Vec<_>>()))),
+        entry(
+            "calls over 256",
+            with(verb("sdbad:a"), "calls", json!((0..257).map(|i| format!("sdc/o{i}:f")).collect::<Vec<_>>())),
+        ),
         entry("bad exec token", with(verb("sdbad:a"), "exec", json!("bogus:matcher"))),
         entry("empty exec", with(verb("sdbad:a"), "exec", json!(""))),
         entry("unknown kind", with(verb("sdbad:a"), "kind", json!("widget"))),
@@ -732,20 +843,38 @@ fn plan_cases() -> Vec<Case> {
         c.push(entry(&format!("refused field {field}"), with(verb("sdbad:a"), field, value)));
     }
     c.push(raw("duplicate route", &man(vec![probe_entry(), verb("sddup:a"), verb("sddup:a")])));
-    c.push(raw("duplicate route, spelled differently", &man(vec![probe_entry(), verb("sddup/{id}:a"), verb("sddup/{id}:a")])));
-    c.push(raw("duplicate object path", &man(vec![probe_entry(), json!({ "object": "sddup/o" }), json!({ "object": "sddup/o" })])));
+    c.push(raw(
+        "duplicate route, spelled differently",
+        &man(vec![probe_entry(), verb("sddup/{id}:a"), verb("sddup/{id}:a")]),
+    ));
+    c.push(raw(
+        "duplicate object path",
+        &man(vec![probe_entry(), json!({ "object": "sddup/o" }), json!({ "object": "sddup/o" })]),
+    ));
     c.push(raw("the probe path twice", &man(vec![probe_entry(), probe_entry()])));
     // Raw text the JSON builder would normalise away.
     let tail = r#"{"object":"sdbad/o","members":{"n":9007199254740993}}"#;
     c.push(raw("integer past 2^53", &format!(r#"{{"restact_seed":1,"entries":[{},{tail}]}}"#, probe_entry())));
     let deep = format!("{}1{}", "[".repeat(65), "]".repeat(65));
-    c.push(raw("depth over 64", &format!(r#"{{"restact_seed":1,"entries":[{},{{"object":"sdbad/o","members":{{"d":{deep}}}}}]}}"#, probe_entry())));
+    c.push(raw(
+        "depth over 64",
+        &format!(
+            r#"{{"restact_seed":1,"entries":[{},{{"object":"sdbad/o","members":{{"d":{deep}}}}}]}}"#,
+            probe_entry()
+        ),
+    ));
     c.push(raw(
         "the RawValue key",
         &format!(r#"{{"restact_seed":1,"entries":[{},{{"object":"sdbad/o","members":{{"$serde_json::private::RawValue":"x"}}}}]}}"#, probe_entry()),
     ));
-    c.push(raw("a manifest over 1 MiB", &format!(r#"{{"restact_seed":1,"entries":[{}],"pad":"{}"}}"#, probe_entry(), "x".repeat(1 << 20))));
-    c.push(raw("more than 4096 entries", &man((0..4097).map(|i| json!({ "object": format!("sdmany/o{i}") })).collect())));
+    c.push(raw(
+        "a manifest over 1 MiB",
+        &format!(r#"{{"restact_seed":1,"entries":[{}],"pad":"{}"}}"#, probe_entry(), "x".repeat(1 << 20)),
+    ));
+    c.push(raw(
+        "more than 4096 entries",
+        &man((0..4097).map(|i| json!({ "object": format!("sdmany/o{i}") })).collect()),
+    ));
 
     // A symlink out of the root.
     let outside = bundle("{}", &[("secret.js", JS_HELLO.as_bytes())]);
@@ -769,19 +898,39 @@ fn plan_cases() -> Vec<Case> {
     let alias_parent = scratch();
     let alias = alias_parent.path().join("alias");
     std::os::unix::fs::symlink(ok.path(), &alias).unwrap();
-    c.push(Case { name: "duplicate directory through a symlink".into(), dirs: format!("{}:{}", one(&ok), alias.display()), _keep: vec![] });
-    c.push(Case { name: "missing directory".into(), dirs: format!("{}:{}", one(&ok), ok.path().join("absent").display()), _keep: vec![] });
+    c.push(Case {
+        name: "duplicate directory through a symlink".into(),
+        dirs: format!("{}:{}", one(&ok), alias.display()),
+        _keep: vec![],
+    });
+    c.push(Case {
+        name: "missing directory".into(),
+        dirs: format!("{}:{}", one(&ok), ok.path().join("absent").display()),
+        _keep: vec![],
+    });
     let empty = scratch();
-    c.push(Case { name: "directory with no manifest".into(), dirs: format!("{}:{}", one(&ok), one(&empty)), _keep: vec![] });
+    c.push(Case {
+        name: "directory with no manifest".into(),
+        dirs: format!("{}:{}", one(&ok), one(&empty)),
+        _keep: vec![],
+    });
     let file_dir = scratch();
     std::fs::write(file_dir.path().join("f"), "x").unwrap();
-    c.push(Case { name: "a file named as a directory".into(), dirs: file_dir.path().join("f").to_str().unwrap().into(), _keep: vec![] });
+    c.push(Case {
+        name: "a file named as a directory".into(),
+        dirs: file_dir.path().join("f").to_str().unwrap().into(),
+        _keep: vec![],
+    });
     let dir_manifest = scratch();
     std::fs::create_dir(dir_manifest.path().join("restact-seed.json")).unwrap();
     c.push(Case { name: "the manifest is a directory".into(), dirs: one(&dir_manifest), _keep: vec![] });
     // The later directory's error leaves the earlier directory's entries unapplied.
     let bad_second = bundle("{ not json", &[]);
-    c.push(Case { name: "a bad second directory after a good first".into(), dirs: format!("{}:{}", one(&ok), one(&bad_second)), _keep: vec![ok, ok2, alias_parent, empty, file_dir, dir_manifest, bad_second] });
+    c.push(Case {
+        name: "a bad second directory after a good first".into(),
+        dirs: format!("{}:{}", one(&ok), one(&bad_second)),
+        _keep: vec![ok, ok2, alias_parent, empty, file_dir, dir_manifest, bad_second],
+    });
     c
 }
 
@@ -790,7 +939,11 @@ fn every_plan_error_exits_one_and_writes_nothing() {
     // Control: a good bundle boots, so each refusal below is its input and not an unknown variable.
     let good = bundle(&man(vec![probe_entry()]), &[]);
     let gd = scratch();
-    assert_eq!(boot(gd.path(), &Opts { dirs: Some(&one(&good)), ..Default::default() }).code(&format!("/v1/{PROBE}")), 200, "control: the probe object is seeded by a good bundle");
+    assert_eq!(
+        boot(gd.path(), &Opts { dirs: Some(&one(&good)), ..Default::default() }).code(&format!("/v1/{PROBE}")),
+        200,
+        "control: the probe object is seeded by a good bundle"
+    );
     drop(gd);
 
     let mut failures = vec![];
@@ -807,11 +960,21 @@ fn every_plan_error_exits_one_and_writes_nothing() {
                 }
             }
             Boot::Exited { code, out } => failures.push(format!("{}: exit {code:?}, wanted 1:\n{out}", c.name)),
-            Boot::Up(h) => failures.push(format!("{}: the host booted instead of refusing ({} bytes of output)", c.name, h.output().len())),
+            Boot::Up(h) => failures.push(format!(
+                "{}: the host booted instead of refusing ({} bytes of output)",
+                c.name,
+                h.output().len()
+            )),
             Boot::Hung(out) => failures.push(format!("{}: neither booted nor exited:\n{out}", c.name)),
         }
     }
-    assert!(failures.is_empty(), "{} of {} plan errors were not refused with exit 1 and nothing written:\n{}", failures.len(), cases.len(), failures.join("\n---\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {} plan errors were not refused with exit 1 and nothing written:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n---\n")
+    );
 }
 
 fn a_refused_plan_under_process_isolation_also_exits_one() {
@@ -871,7 +1034,14 @@ fn objects_and_verbs_under_the_secrets_mount_are_refused_at_plan() {
         let url = format!("file:{}", sec.path().join("secrets.json").display());
         let env = [("RESTACT_SECRETS_URL", url.as_str()), ("RESTACT_SECRETS_MOUNT", "vault")];
         // Control: the same entry outside the mount is accepted, so the refusal is the mount.
-        let outside = bundle(&man(vec![if kind == "object" { json!({ "object": "novault/leak", "members": { "value": "x" } }) } else { json!({ "verb": "novault/x:go", "module": "ok.js" }) }]), &[("ok.js", JS_HELLO.as_bytes())]);
+        let outside = bundle(
+            &man(vec![if kind == "object" {
+                json!({ "object": "novault/leak", "members": { "value": "x" } })
+            } else {
+                json!({ "verb": "novault/x:go", "module": "ok.js" })
+            }]),
+            &[("ok.js", JS_HELLO.as_bytes())],
+        );
         let d = scratch();
         boot(d.path(), &Opts { dirs: Some(&one(&outside)), env: &env, ..Default::default() });
         let d = scratch();
@@ -917,19 +1087,39 @@ fn optional_entries_with_a_missing_file_or_an_absent_tier_skip_and_the_boot_is_h
     let b = bundle(&m, &[("ok.js", JS_HELLO.as_bytes())]);
     for (name, backend) in BACKENDS {
         let d = scratch();
-        let h = boot(d.path(), &Opts { dirs: Some(&one(&b)), env: backend, extra: &[("RESTACT_JS_RUNNER_WASM", "off")], ..Default::default() });
+        let h = boot(
+            d.path(),
+            &Opts {
+                dirs: Some(&one(&b)),
+                env: backend,
+                extra: &[("RESTACT_JS_RUNNER_WASM", "off")],
+                ..Default::default()
+            },
+        );
         assert_eq!(h.code("/v1/sdop/ok"), 200, "[{name}] the valid entry is seeded");
         assert_eq!(h.code("/v1/sdop/a"), 404, "[{name}] the entry with a missing file is skipped whole");
         assert_eq!(h.code("/v1/sdop:js/meta"), 404, "[{name}] the script entry is skipped without its tier");
         let out = h.output();
-        assert!(out.lines().any(|l| l.contains("seed:") && l.contains("sdop/a")), "[{name}] a skip line names the object:\n{out}");
-        assert!(out.lines().any(|l| l.contains("seed:") && l.contains("sdop:js")), "[{name}] a skip line names the verb:\n{out}");
-        assert!(h.seed_lines().iter().any(|l| l.contains("skipped 2") && l.contains("failed 0")), "[{name}] the summary counts two skips and no failure:\n{out}");
+        assert!(
+            out.lines().any(|l| l.contains("seed:") && l.contains("sdop/a")),
+            "[{name}] a skip line names the object:\n{out}"
+        );
+        assert!(
+            out.lines().any(|l| l.contains("seed:") && l.contains("sdop:js")),
+            "[{name}] a skip line names the verb:\n{out}"
+        );
+        assert!(
+            h.seed_lines().iter().any(|l| l.contains("skipped 2") && l.contains("failed 0")),
+            "[{name}] the summary counts two skips and no failure:\n{out}"
+        );
     }
     // A required script with its tier off is a boot failure.
     let req = bundle(&man(vec![json!({ "verb": "sdop:js", "module": "ok.js" })]), &[("ok.js", JS_HELLO.as_bytes())]);
     let d = scratch();
-    let out = refused(d.path(), &Opts { dirs: Some(&one(&req)), extra: &[("RESTACT_JS_RUNNER_WASM", "off")], ..Default::default() });
+    let out = refused(
+        d.path(),
+        &Opts { dirs: Some(&one(&req)), extra: &[("RESTACT_JS_RUNNER_WASM", "off")], ..Default::default() },
+    );
     assert!(out.contains("sdop:js"), "the refusal names the route:\n{out}");
 }
 
@@ -938,7 +1128,10 @@ fn optional_entries_with_a_missing_file_or_an_absent_tier_skip_and_the_boot_is_h
 fn a_hook_seeded_in_an_earlier_directory_fires_on_an_object_seeded_in_a_later_one() {
     require_js!();
     let hook = br#"function invoke(i){ obj.setAt("sdhklog/fired","by","hook"); return "ok"; }"#;
-    let first = bundle(&man(vec![json!({ "verb": "sdhk/{id}:onCreate", "module": "hook.js", "object": "allow" })]), &[("hook.js", hook)]);
+    let first = bundle(
+        &man(vec![json!({ "verb": "sdhk/{id}:onCreate", "module": "hook.js", "object": "allow" })]),
+        &[("hook.js", hook)],
+    );
     let second = bundle(&man(vec![json!({ "object": "sdhk/one", "members": { "k": "v" } })]), &[]);
     for (name, backend) in BACKENDS {
         let d = scratch();
@@ -947,13 +1140,22 @@ fn a_hook_seeded_in_an_earlier_directory_fires_on_an_object_seeded_in_a_later_on
         while h.code("/v1/sdhklog/fired") != 200 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert_eq!(h.code("/v1/sdhklog/fired"), 200, "[{name}] the hook fired on the later directory's object:\n{}", h.output());
+        assert_eq!(
+            h.code("/v1/sdhklog/fired"),
+            200,
+            "[{name}] the hook fired on the later directory's object:\n{}",
+            h.output()
+        );
         // Control: the other order seeds the object first, so the hook has nothing to fire on.
         let d = scratch();
         let h = boot(d.path(), &Opts { dirs: Some(&dirs_of(&[&second, &first])), env: backend, ..Default::default() });
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(h.code("/v1/sdhk/one"), 200, "[{name}] control: the object is seeded");
-        assert_eq!(h.code("/v1/sdhklog/fired"), 404, "[{name}] control: a hook seeded after the object does not fire for it");
+        assert_eq!(
+            h.code("/v1/sdhklog/fired"),
+            404,
+            "[{name}] control: a hook seeded after the object does not fire for it"
+        );
     }
 }
 
@@ -967,7 +1169,11 @@ fn reset_applies_the_seeds_again_and_a_broken_manifest_wipes_nothing() {
         let env = [backend, &[("RESTACT_ADMIN_RESET", "public")]].concat();
         let h = boot(d.path(), &Opts { dirs: Some(&one(&b)), env: &env, ..Default::default() });
         assert_eq!(h.put_obj("sdrs-tenant/x", None, r#"{"k":1}"#) / 100, 2, "[{name}] a tenant object");
-        assert_eq!(h.put_obj("sdrs/a", None, r#"{"k":"edited"}"#) / 100, 2, "[{name}] an edit of a seeded object (open host)");
+        assert_eq!(
+            h.put_obj("sdrs/a", None, r#"{"k":"edited"}"#) / 100,
+            2,
+            "[{name}] an edit of a seeded object (open host)"
+        );
         let (c, body) = h.reset();
         assert_eq!(c, 200, "[{name}] {body}");
         assert_eq!(h.code("/v1/sdrs-tenant/x"), 404, "[{name}] the wipe removed the tenant object");
@@ -988,7 +1194,10 @@ fn reset_applies_the_seeds_again_and_a_broken_manifest_wipes_nothing() {
 
 fn a_required_entry_that_fails_after_the_wipe_answers_500_and_the_host_keeps_serving() {
     require_js!();
-    let m = man(vec![json!({ "object": "sdrf/a", "members": { "k": "v" } }), json!({ "verb": "sdrf:go", "module": "s.js" })]);
+    let m = man(vec![
+        json!({ "object": "sdrf/a", "members": { "k": "v" } }),
+        json!({ "verb": "sdrf:go", "module": "s.js" }),
+    ]);
     let b = bundle(&m, &[("s.js", JS_HELLO.as_bytes())]);
     for (name, backend) in BACKENDS {
         // The bundle is shared by both backends and the failure below breaks its script.
@@ -1027,20 +1236,35 @@ fn audit_counts_seeds_as_host_bootstrap_only_with_the_same_seed_dirs() {
         {
             let h = boot(d.path(), &Opts { dirs: Some(&one(&b)), env: &env, ..Default::default() });
             let alice = mint("alice", d.path());
-            assert_eq!(h.put_obj("sdaud/one", Some(&alice), r#"{"k":"v"}"#) / 100, 2, "[{name}] a tenant instance under the seeded binding object");
-            assert_eq!(h.put_obj("sdaudp/one", Some(&alice), r#"{"k":"v"}"#) / 100, 2, "[{name}] a tenant instance under the seeded $policy object");
+            assert_eq!(
+                h.put_obj("sdaud/one", Some(&alice), r#"{"k":"v"}"#) / 100,
+                2,
+                "[{name}] a tenant instance under the seeded binding object"
+            );
+            assert_eq!(
+                h.put_obj("sdaudp/one", Some(&alice), r#"{"k":"v"}"#) / 100,
+                2,
+                "[{name}] a tenant instance under the seeded $policy object"
+            );
         }
         // The audit lists claims only while the ancestor guard is on, so it runs under strict binding.
         let aenv = [backend, &[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "strict")]].concat();
-        let denv: Vec<(&str, &str)> = aenv.iter().copied().chain([("RESTACT_DATA_DIR", d.path().to_str().unwrap())]).collect();
+        let denv: Vec<(&str, &str)> =
+            aenv.iter().copied().chain([("RESTACT_DATA_DIR", d.path().to_str().unwrap())]).collect();
         let sd = one(&b);
         let with_dirs: Vec<(&str, &str)> = denv.iter().copied().chain([("RESTACT_SEED_DIRS", sd.as_str())]).collect();
         let cwd = scratch();
         let (c, out, err) = run_cli(&["audit", "ancestry"], &with_dirs, cwd.path());
         assert_eq!(c, 0, "[{name}] the seeded state audits clean with the same RESTACT_SEED_DIRS:\n{out}\n{err}");
         assert_eq!(out.lines().last().unwrap_or(""), DONE_CLEAN, "[{name}]\n{out}");
-        assert!(out.lines().any(|l| l.contains("claimed ancestor sdaud owner") && l.contains("class host-bootstrap")), "[{name}] the seeds are listed as host-bootstrap:\n{out}");
-        assert!(out.lines().any(|l| l.contains("claimed ancestor sdaudp owner") && l.contains("class host-bootstrap")), "[{name}] the seed with a $policy is host-bootstrap:\n{out}");
+        assert!(
+            out.lines().any(|l| l.contains("claimed ancestor sdaud owner") && l.contains("class host-bootstrap")),
+            "[{name}] the seeds are listed as host-bootstrap:\n{out}"
+        );
+        assert!(
+            out.lines().any(|l| l.contains("claimed ancestor sdaudp owner") && l.contains("class host-bootstrap")),
+            "[{name}] the seed with a $policy is host-bootstrap:\n{out}"
+        );
 
         // Without the seed directories nothing matches: the seeds are counted.
         let (c, out, err) = run_cli(&["audit", "ancestry"], &denv, cwd.path());
@@ -1078,19 +1302,27 @@ fn audit_does_not_count_a_seed_whose_policy_a_tenant_changed_as_host_bootstrap()
         {
             let h = boot(d.path(), &Opts { env: &env, ..Default::default() });
             let alice = mint("alice", d.path());
-            assert_eq!(h.put_obj("sdaudq/one", Some(&alice), r#"{"k":"v"}"#) / 100, 2, "[{name}] a tenant instance under the seeded object");
+            assert_eq!(
+                h.put_obj("sdaudq/one", Some(&alice), r#"{"k":"v"}"#) / 100,
+                2,
+                "[{name}] a tenant instance under the seeded object"
+            );
         }
         let sd = one(&b);
-        let denv: Vec<(&str, &str)> = [backend, &[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "strict")]]
-            .concat()
-            .into_iter()
-            .chain([("RESTACT_DATA_DIR", d.path().to_str().unwrap()), ("RESTACT_SEED_DIRS", sd.as_str())])
-            .collect();
+        let denv: Vec<(&str, &str)> =
+            [backend, &[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "strict")]]
+                .concat()
+                .into_iter()
+                .chain([("RESTACT_DATA_DIR", d.path().to_str().unwrap()), ("RESTACT_SEED_DIRS", sd.as_str())])
+                .collect();
         let cwd = scratch();
         let (c, out, err) = run_cli(&["audit", "ancestry"], &denv, cwd.path());
         assert_eq!(c, 3, "[{name}] a seed object whose policy was changed is a claim, not bootstrap:\n{out}\n{err}");
         assert!(out.lines().any(|l| l.contains("sdaudq")), "[{name}] the object is named in the audit:\n{out}");
-        assert!(!out.lines().any(|l| l.contains("claimed ancestor sdaudq owner") && l.contains("class host-bootstrap")), "[{name}] it is not listed as host-bootstrap:\n{out}");
+        assert!(
+            !out.lines().any(|l| l.contains("claimed ancestor sdaudq owner") && l.contains("class host-bootstrap")),
+            "[{name}] it is not listed as host-bootstrap:\n{out}"
+        );
     }
 }
 
@@ -1103,9 +1335,16 @@ fn audit_refuses_a_malformed_route_byte_bound_as_a_configuration_error() {
     let sd = one(&b);
     // The audit opens the store before it plans, so the directory holds a real store.
     drop(boot(d.path(), &Opts { dirs: Some(&sd), ..Default::default() }));
-    let env = [("RESTACT_DATA_DIR", d.path().to_str().unwrap()), ("RESTACT_SEED_DIRS", sd.as_str()), ("RESTACT_MAX_ROUTE_BYTES", "lots")];
+    let env = [
+        ("RESTACT_DATA_DIR", d.path().to_str().unwrap()),
+        ("RESTACT_SEED_DIRS", sd.as_str()),
+        ("RESTACT_MAX_ROUTE_BYTES", "lots"),
+    ];
     let (c, out, err) = run_cli(&["audit", "ancestry"], &env, cwd.path());
-    assert_eq!(c, 2, "a malformed RESTACT_MAX_ROUTE_BYTES is a configuration error like the audit's others:\n{out}\n{err}");
+    assert_eq!(
+        c, 2,
+        "a malformed RESTACT_MAX_ROUTE_BYTES is a configuration error like the audit's others:\n{out}\n{err}"
+    );
     assert!(err.contains("RESTACT_MAX_ROUTE_BYTES"), "the refusal names the variable: {err}");
 }
 

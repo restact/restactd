@@ -4,13 +4,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
-use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
-use crate::store::{checkpoint_plan, copy_snapshot, copy_snapshot_with, sha256_hex, verify_snapshot, verify_store_root, DeploymentRecord, FsStore, Store};
+use crate::store::{
+    checkpoint_plan, copy_snapshot, copy_snapshot_with, sha256_hex, verify_snapshot, verify_store_root,
+    DeploymentRecord, FsStore, Store,
+};
 
 fn deployment(route: &str, sha: &str) -> DeploymentRecord {
     serde_json::from_value(serde_json::json!({
@@ -179,16 +182,28 @@ fn verify_store_root_rejects_each_corruption() {
         ),
         (
             "a foreign format.json",
-            Box::new(|s| fs::write(s.join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap()),
+            Box::new(|s| {
+                fs::write(s.join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap()
+            }),
         ),
-        ("a deployment naming a missing blob", Box::new(|s| fs::remove_file(blob_of(s, b"fake component bytes")).unwrap())),
-        ("a $blob reference to a missing blob", Box::new(|s| fs::remove_file(blob_of(s, b"binary object bytes")).unwrap())),
+        (
+            "a deployment naming a missing blob",
+            Box::new(|s| fs::remove_file(blob_of(s, b"fake component bytes")).unwrap()),
+        ),
+        (
+            "a $blob reference to a missing blob",
+            Box::new(|s| fs::remove_file(blob_of(s, b"binary object bytes")).unwrap()),
+        ),
         (
             "an in-memory dump",
             Box::new(|s| {
                 for e in fs::read_dir(s).unwrap() {
                     let p = e.unwrap().path();
-                    if p.is_dir() { fs::remove_dir_all(p).unwrap() } else { fs::remove_file(p).unwrap() }
+                    if p.is_dir() {
+                        fs::remove_dir_all(p).unwrap()
+                    } else {
+                        fs::remove_file(p).unwrap()
+                    }
                 }
                 fs::write(s.join("memstore.json"), r#"{"format":"restact-memstore-dump/1"}"#).unwrap();
             }),
@@ -372,7 +387,10 @@ fn snapshot_files_do_not_inherit_the_source_modes() {
             0,
             "{rel}: mode {mode:o} carries bits beyond the process default {allowed:o} (the source's bits leaked)"
         );
-        assert!(mode & 0o200 != 0, "{rel}: mode {mode:o} must stay writable by its owner, even from a read-only source");
+        assert!(
+            mode & 0o200 != 0,
+            "{rel}: mode {mode:o} must stay writable by its owner, even from a read-only source"
+        );
     }
 }
 
@@ -406,7 +424,10 @@ fn the_real_checkpoint_copies_index_files_then_state_then_blobs() {
     fs::write(snap.join("store").join("blobs"), "obstruction").unwrap();
     assert!(store.checkpoint(&snap).is_err(), "control: the obstruction stops the copy");
     let st = snap.join("store");
-    assert!(st.join("state").is_dir() && fs::read_dir(st.join("state")).unwrap().count() > 0, "state/ was copied before blobs/");
+    assert!(
+        st.join("state").is_dir() && fs::read_dir(st.join("state")).unwrap().count() > 0,
+        "state/ was copied before blobs/"
+    );
     assert!(st.join("format.json").exists(), "the index files were copied before blobs/");
 }
 
@@ -425,7 +446,11 @@ fn history_entry(sha: &str, source: Option<&str>) -> serde_json::Value {
 fn verify_store_root_checks_the_blobs_a_history_entry_names() {
     let missing = "ab".repeat(32);
     for (what, entry, ok) in [
-        ("a history entry naming a blob the snapshot holds", history_entry(&sha256_hex(b"fake component bytes"), None), true),
+        (
+            "a history entry naming a blob the snapshot holds",
+            history_entry(&sha256_hex(b"fake component bytes"), None),
+            true,
+        ),
         ("history[].sha256 naming a missing blob", history_entry(&missing, None), false),
         (
             "history[].source_sha256 naming a missing blob",
@@ -458,7 +483,8 @@ fn write_stamp_replaces_the_file_instead_of_writing_through_it() {
     fs::hard_link(&precious, dir.path().join("CHECKPOINT.json")).unwrap();
     crate::checkpoint::write_stamp(dir.path(), 5, "live").unwrap();
     assert_eq!(fs::read_to_string(&precious).unwrap(), "precious bytes", "the linked file was written through");
-    let stamp: serde_json::Value = serde_json::from_slice(&fs::read(dir.path().join("CHECKPOINT.json")).unwrap()).unwrap();
+    let stamp: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("CHECKPOINT.json")).unwrap()).unwrap();
     assert_eq!(stamp["reason"], "live", "{stamp}");
 }
 
@@ -491,7 +517,8 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
             while !s2.load(std::sync::atomic::Ordering::SeqCst) {
                 n += 1;
                 let bad = sc.join(format!("bad-{n}"));
-                let made = if kind == "fifo" { fs::hard_link(&f2, &bad) } else { std::os::unix::fs::symlink(&secret, &bad) };
+                let made =
+                    if kind == "fifo" { fs::hard_link(&f2, &bad) } else { std::os::unix::fs::symlink(&secret, &bad) };
                 if made.is_ok() {
                     let _ = fs::rename(&bad, &v2);
                 }
@@ -511,7 +538,9 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
             for i in 0..4000 {
                 let snap = snap_base.join(format!("snap-{i}"));
                 if store.checkpoint(&snap).is_ok() {
-                    leaked |= fs::read(snap.join("store").join("blobs").join(&name)).map(|b| b.starts_with(SECRET)).unwrap_or(false);
+                    leaked |= fs::read(snap.join("store").join("blobs").join(&name))
+                        .map(|b| b.starts_with(SECRET))
+                        .unwrap_or(false);
                 }
                 let _ = fs::remove_dir_all(&snap);
                 if leaked {

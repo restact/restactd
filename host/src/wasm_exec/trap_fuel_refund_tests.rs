@@ -107,7 +107,8 @@ fn composing_guest(child: &str) -> Vec<u8> {
 /// The same parent calling `child` `calls` times; with `then_trap` it ends in `unreachable` instead of returning.
 fn composing_guest_calls(child: &str, calls: usize, then_trap: bool) -> Vec<u8> {
     let len = child.len();
-    let invoke = format!("(call $invoke (i32.const 128) (i32.const {len}) (i32.const 0) (i32.const 0) (i32.const 96))").repeat(calls);
+    let invoke = format!("(call $invoke (i32.const 128) (i32.const {len}) (i32.const 0) (i32.const 0) (i32.const 96))")
+        .repeat(calls);
     let tail = if then_trap {
         "(unreachable)"
     } else {
@@ -167,7 +168,10 @@ fn a_trap_after_a_call_free_loop_is_charged_at_least_what_the_loop_burned() {
             if be == Be::InProc {
                 assert!(matches!(result, Err(InvokeError::Trap(_))), "{n} a trap, not a fuel or wall stop: {result:?}");
             }
-            assert!(charged >= MIN_BURNED, "{n} the loop burned at least {MIN_BURNED} fuel but the caller was charged {charged}");
+            assert!(
+                charged >= MIN_BURNED,
+                "{n} the loop burned at least {MIN_BURNED} fuel but the caller was charged {charged}"
+            );
         }
     }
 }
@@ -179,13 +183,26 @@ fn a_trap_after_a_refused_memory_grow_is_charged_at_least_what_the_loop_burned()
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
         let r = route("grow");
-        deploy(&rig, &r, &guest(false, &format!("{GROW_PAST_LIMIT} {} {OUT_OF_BOUNDS}", burn())), limits(), None, false);
+        deploy(
+            &rig,
+            &r,
+            &guest(false, &format!("{GROW_PAST_LIMIT} {} {OUT_OF_BOUNDS}", burn())),
+            limits(),
+            None,
+            false,
+        );
         let (result, charged) = run(&rig, &r);
         assert!(result.is_err(), "{n} the verb is stopped: {result:?}");
         if be == Be::InProc {
-            assert!(matches!(result, Err(InvokeError::OutOfMemory)), "{n} the refused grow classifies the trap as out of memory: {result:?}");
+            assert!(
+                matches!(result, Err(InvokeError::OutOfMemory)),
+                "{n} the refused grow classifies the trap as out of memory: {result:?}"
+            );
         }
-        assert!(charged >= MIN_BURNED, "{n} the loop burned at least {MIN_BURNED} fuel but the caller was charged {charged}");
+        assert!(
+            charged >= MIN_BURNED,
+            "{n} the loop burned at least {MIN_BURNED} fuel but the caller was charged {charged}"
+        );
     }
 }
 
@@ -223,7 +240,10 @@ fn an_instant_trap_at_a_huge_grant_is_charged_far_less_than_the_grant() {
         if be == Be::InProc {
             assert!(matches!(result, Err(InvokeError::Trap(_))), "{n} a trap, not a fuel or wall stop: {result:?}");
         }
-        assert!(charged < GRANT / 2, "{n} an instant trap ran for microseconds but the caller was charged {charged} of its {GRANT} grant");
+        assert!(
+            charged < GRANT / 2,
+            "{n} an instant trap ran for microseconds but the caller was charged {charged} of its {GRANT} grant"
+        );
     }
 }
 
@@ -244,7 +264,10 @@ fn no_call_free_loop_burns_fuel_faster_than_half_the_ceiling() {
         ("empty countdown", String::new()),
         ("i32.add chain", format!("(local.set 1 {adds})")),
         ("local.get/local.set shuffles", "(local.set 1 (local.get 0)) ".repeat(8)),
-        ("i32.load/i32.store", "(i32.store (i32.const 512) (i32.add (i32.load (i32.const 512)) (i32.const 1))) ".repeat(4)),
+        (
+            "i32.load/i32.store",
+            "(i32.store (i32.const 512) (i32.add (i32.load (i32.const 512)) (i32.const 1))) ".repeat(4),
+        ),
     ];
     let ceiling_per_ns = FUEL_PER_US_CEILING as f64 / 1_000.0;
     for (what, work) in shapes {
@@ -253,7 +276,14 @@ fn no_call_free_loop_burns_fuel_faster_than_half_the_ceiling() {
         // One timed call: the fuel it was charged and the nanoseconds it took.
         let mut time = |n: u64| {
             let r = route("rate");
-            deploy(&rig, &r, &guest(false, &counted(n, &work)), Limits { fuel: 50_000_000_000, ..limits() }, None, false);
+            deploy(
+                &rig,
+                &r,
+                &guest(false, &counted(n, &work)),
+                Limits { fuel: 50_000_000_000, ..limits() },
+                None,
+                false,
+            );
             let started = Instant::now();
             let (result, total) = run(&rig, &r);
             let took = started.elapsed().as_nanos().max(1) as f64;
@@ -289,7 +319,10 @@ fn a_normal_return_is_charged_what_was_burned_and_refunded_the_rest() {
         deploy(&rig, &r, &guest(false, &format!("{} {PLAIN}", burn())), limits(), None, false);
         let (result, charged) = run(&rig, &r);
         assert_eq!(result.expect("the verb returns"), b"plain-bytes", "{n}");
-        assert!(charged >= MIN_BURNED, "{n} the loop burned at least {MIN_BURNED} fuel but the caller was charged {charged}");
+        assert!(
+            charged >= MIN_BURNED,
+            "{n} the loop burned at least {MIN_BURNED} fuel but the caller was charged {charged}"
+        );
         assert!(charged < 150_000_000, "{n} the unused part of the 200M grant is refunded, not charged: {charged}");
 
         let rig = self::rig(be, stored);
@@ -315,7 +348,10 @@ fn a_verb_that_returns_its_own_error_is_charged_what_it_burned() {
         if be == Be::InProc {
             assert!(matches!(result, Err(InvokeError::Guest { .. })), "{n} the verb's own error: {result:?}");
         }
-        assert!((MIN_BURNED..150_000_000).contains(&charged), "{n} charged what the loop burned, not the grant: {charged}");
+        assert!(
+            (MIN_BURNED..150_000_000).contains(&charged),
+            "{n} charged what the loop burned, not the grant: {charged}"
+        );
     }
 }
 
@@ -337,9 +373,16 @@ fn a_verb_stopped_by_its_wall_is_charged_at_least_what_it_burned() {
         if be == Be::InProc {
             assert!(matches!(result, Err(InvokeError::Timeout)), "{n} stopped by the wall, not by fuel: {result:?}");
         }
-        assert!(charged >= 5_000_000, "{n} 50 ms of looping burns millions of units, but the caller was charged {charged}");
+        assert!(
+            charged >= 5_000_000,
+            "{n} 50 ms of looping burns millions of units, but the caller was charged {charged}"
+        );
         let most = fuel_burnable_in(Duration::from_millis(l.wall_clock_ms + 500));
-        assert!(charged <= most, "{n} a wall stop is charged for its run time, not its {} grant: {charged} over {most}", l.fuel);
+        assert!(
+            charged <= most,
+            "{n} a wall stop is charged for its run time, not its {} grant: {charged} over {most}",
+            l.fuel
+        );
     }
 }
 
@@ -356,11 +399,25 @@ fn a_composed_child_that_traps_after_a_loop_is_charged_at_least_what_it_burned()
         let rig = rig(be, stored);
         let child = route("child");
         let parent = route("parent");
-        deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), Limits { fuel: CHILD_GRANT, ..limits() }, None, false);
+        deploy(
+            &rig,
+            &child,
+            &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())),
+            Limits { fuel: CHILD_GRANT, ..limits() },
+            None,
+            false,
+        );
         deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
         let (result, charged) = run(&rig, &parent);
-        assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent returns the child's error code: {e:?}")), b"trap", "{n} the child ran and trapped");
-        assert!(charged >= MIN_BURNED, "{n} the child burned at least {MIN_BURNED} fuel but the tree was charged {charged}");
+        assert_eq!(
+            result.unwrap_or_else(|e| panic!("{n} the parent returns the child's error code: {e:?}")),
+            b"trap",
+            "{n} the child ran and trapped"
+        );
+        assert!(
+            charged >= MIN_BURNED,
+            "{n} the child burned at least {MIN_BURNED} fuel but the tree was charged {charged}"
+        );
     }
 }
 
@@ -377,8 +434,15 @@ fn a_composed_child_that_traps_at_default_limits_is_caught_and_charged_at_least_
         deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), limits(), None, false);
         deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
         let (result, charged) = run(&rig, &parent);
-        assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent catches the trap at default limits: {e:?}")), b"trap", "{n} the child ran and trapped");
-        assert!(charged >= MIN_BURNED, "{n} the child burned at least {MIN_BURNED} fuel but the tree was charged {charged}");
+        assert_eq!(
+            result.unwrap_or_else(|e| panic!("{n} the parent catches the trap at default limits: {e:?}")),
+            b"trap",
+            "{n} the child ran and trapped"
+        );
+        assert!(
+            charged >= MIN_BURNED,
+            "{n} the child burned at least {MIN_BURNED} fuel but the tree was charged {charged}"
+        );
     }
 }
 
@@ -398,15 +462,40 @@ fn a_parent_that_traps_after_catching_trapping_children_is_not_charged_their_tim
         let rig = rig(be, stored);
         let child = route("child");
         let parent = route("parent");
-        deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn_n(CHILD_ITERATIONS))), Limits { fuel: CHILD_GRANT, wall_clock_ms: TREE_WALL_MS, ..limits() }, None, false);
-        deploy(&rig, &parent, &composing_guest_calls(&child, 2, true), Limits { fuel: 2 * CHILD_GRANT, wall_clock_ms: TREE_WALL_MS, ..limits() }, Some(&child), false);
+        deploy(
+            &rig,
+            &child,
+            &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn_n(CHILD_ITERATIONS))),
+            Limits { fuel: CHILD_GRANT, wall_clock_ms: TREE_WALL_MS, ..limits() },
+            None,
+            false,
+        );
+        deploy(
+            &rig,
+            &parent,
+            &composing_guest_calls(&child, 2, true),
+            Limits { fuel: 2 * CHILD_GRANT, wall_clock_ms: TREE_WALL_MS, ..limits() },
+            Some(&child),
+            false,
+        );
         let (result, charged) = run(&rig, &parent);
         assert!(result.is_err(), "{n} the parent traps after the children: {result:?}");
         if be == Be::InProc {
-            assert!(matches!(result, Err(InvokeError::Trap(_))), "{n} the parent's own trap, not a fuel or wall stop: {result:?}");
+            assert!(
+                matches!(result, Err(InvokeError::Trap(_))),
+                "{n} the parent's own trap, not a fuel or wall stop: {result:?}"
+            );
         }
-        assert!(charged >= 6 * CHILD_ITERATIONS, "{n} the children burned at least {} fuel but the tree was charged {charged}", 6 * CHILD_ITERATIONS);
-        assert!(charged < 3 * CHILD_GRANT, "{n} the parent's instant trap was charged the children's time again: {charged} over {}", 3 * CHILD_GRANT);
+        assert!(
+            charged >= 6 * CHILD_ITERATIONS,
+            "{n} the children burned at least {} fuel but the tree was charged {charged}",
+            6 * CHILD_ITERATIONS
+        );
+        assert!(
+            charged < 3 * CHILD_GRANT,
+            "{n} the parent's instant trap was charged the children's time again: {charged} over {}",
+            3 * CHILD_GRANT
+        );
     }
 }
 
@@ -421,8 +510,15 @@ fn a_composed_child_that_returns_after_a_loop_is_charged_what_it_burned() {
         deploy(&rig, &child, &guest(false, &format!("{} {PLAIN}", burn())), limits(), None, false);
         deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
         let (result, charged) = run(&rig, &parent);
-        assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent returns the child's output: {e:?}")), b"plain-bytes", "{n}");
-        assert!(charged >= MIN_BURNED, "{n} the child burned at least {MIN_BURNED} fuel but the tree was charged {charged}");
+        assert_eq!(
+            result.unwrap_or_else(|e| panic!("{n} the parent returns the child's output: {e:?}")),
+            b"plain-bytes",
+            "{n}"
+        );
+        assert!(
+            charged >= MIN_BURNED,
+            "{n} the child burned at least {MIN_BURNED} fuel but the tree was charged {charged}"
+        );
         assert!(charged < 150_000_000, "{n} the unused part of the shared budget is refunded, not charged: {charged}");
     }
 }
@@ -486,8 +582,15 @@ fn a_composed_child_stopped_by_a_host_error_after_a_loop_is_charged_what_it_burn
         deploy(&rig, &child, &host_error_guest(&burn()), limits(), None, false);
         deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
         let (result, charged) = run(&rig, &parent);
-        assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent returns the child's error code: {e:?}")), b"trap", "{n} the child ran and was stopped");
-        assert!((MIN_BURNED..150_000_000).contains(&charged), "{n} charged what the child burned, not its grant: {charged}");
+        assert_eq!(
+            result.unwrap_or_else(|e| panic!("{n} the parent returns the child's error code: {e:?}")),
+            b"trap",
+            "{n} the child ran and was stopped"
+        );
+        assert!(
+            (MIN_BURNED..150_000_000).contains(&charged),
+            "{n} charged what the child burned, not its grant: {charged}"
+        );
     }
 }
 
@@ -505,13 +608,20 @@ fn a_lifecycle_hook_that_traps_after_a_loop_is_charged_to_its_registrant() {
         let mut o = opts(VerbKind::Action, false, false);
         o.limits = limits();
         o.policy = crate::policy::Policy::default_for("alice");
-        rig.exec.deploy(&format!("{root}/o1:onCreate"), &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), o).expect("deploys the hook");
+        rig.exec
+            .deploy(&format!("{root}/o1:onCreate"), &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), o)
+            .expect("deploys the hook");
         // Bob writes; alice only registered the hook, and is the one charged for it.
         let mut attrs = crate::store::Attrs::new();
         attrs.insert("n".into(), serde_json::json!(1));
-        rig.exec.object_put(&format!("{root}/o1"), &who("bob"), attrs, None).unwrap_or_else(|e| panic!("{n} the write succeeds, the hook's trap is not its error: {e:?}"));
+        rig.exec
+            .object_put(&format!("{root}/o1"), &who("bob"), attrs, None)
+            .unwrap_or_else(|e| panic!("{n} the write succeeds, the hook's trap is not its error: {e:?}"));
         let charged = rig.quotas.account_usage(&CostAccount::principal("alice")).0;
-        assert!(charged >= MIN_BURNED, "{n} the hook burned at least {MIN_BURNED} fuel but its registrant was charged {charged}");
+        assert!(
+            charged >= MIN_BURNED,
+            "{n} the hook burned at least {MIN_BURNED} fuel but its registrant was charged {charged}"
+        );
         let writer = rig.quotas.account_usage(&CostAccount::principal("bob")).0;
         assert_eq!(writer, 0, "{n} the writer is not charged for a hook another principal registered: {writer}");
     }
@@ -571,14 +681,25 @@ fn a_hook_run_inside_a_frame_is_not_part_of_the_frames_forfeit() {
         let mut o = opts(VerbKind::Action, false, false);
         o.limits = Limits { fuel: GRANT, wall_clock_ms: 1_000, ..Limits::default() };
         o.policy = crate::policy::Policy::default_for("bob");
-        rig.exec.deploy(&format!("{object}:onCreate"), &guest(false, "(loop $l (br $l))"), o).expect("deploys the hook");
+        rig.exec
+            .deploy(&format!("{object}:onCreate"), &guest(false, "(loop $l (br $l))"), o)
+            .expect("deploys the hook");
         let writer = format!("{root}/w:run");
         deploy(&rig, &writer, &write_then_trap_guest(&object), Limits { fuel: GRANT, ..limits() }, None, true);
         let (result, charged) = run(&rig, &writer);
-        assert!(matches!(&result, Err(InvokeError::Trap(_))) || be != Be::InProc, "{n} the writer traps after its write: {result:?}");
+        assert!(
+            matches!(&result, Err(InvokeError::Trap(_))) || be != Be::InProc,
+            "{n} the writer traps after its write: {result:?}"
+        );
         let hook_charged = rig.quotas.account_usage(&CostAccount::principal("bob")).0;
-        assert!(hook_charged > GRANT / 2, "{n} the hook ran to its wall and its registrant was charged {hook_charged}: the write did not fire it");
-        assert!(charged < GRANT / 2, "{n} the writer ran for milliseconds but was charged {charged} of its {GRANT} grant");
+        assert!(
+            hook_charged > GRANT / 2,
+            "{n} the hook ran to its wall and its registrant was charged {hook_charged}: the write did not fire it"
+        );
+        assert!(
+            charged < GRANT / 2,
+            "{n} the writer ran for milliseconds but was charged {charged} of its {GRANT} grant"
+        );
     }
 }
 
@@ -591,7 +712,14 @@ fn a_tree_of_trapping_children_reports_exactly_the_forfeits_it_charged() {
     let rig = rig(Be::InProc, Stored::Mem);
     let child = route("child");
     let parent = route("parent");
-    deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), Limits { fuel: CHILD_GRANT, ..limits() }, None, false);
+    deploy(
+        &rig,
+        &child,
+        &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())),
+        Limits { fuel: CHILD_GRANT, ..limits() },
+        None,
+        false,
+    );
     deploy(&rig, &parent, &composing_guest_calls(&child, 2, false), limits(), Some(&child), false);
     crate::frames::tests_forfeits::start();
     let (result, charged) = run(&rig, &parent);
@@ -601,7 +729,10 @@ fn a_tree_of_trapping_children_reports_exactly_the_forfeits_it_charged() {
     assert!(reported.iter().all(|f| *f >= MIN_BURNED), "each child burned the loop before it trapped: {reported:?}");
     let sum: u64 = reported.iter().sum();
     assert!(charged >= sum, "the charge includes every reported forfeit: {charged} under {sum}");
-    assert!(charged - sum < MIN_BURNED, "what the charge holds beyond the forfeits is only the pool's small measure: {charged} against {sum}");
+    assert!(
+        charged - sum < MIN_BURNED,
+        "what the charge holds beyond the forfeits is only the pool's small measure: {charged} against {sum}"
+    );
 }
 
 /// A hook a write fires is its own tree, billed to its registrant, so its trap's forfeit is not the caller's and is
@@ -623,6 +754,9 @@ fn a_hook_that_traps_inside_a_request_reports_nothing() {
     let reported = crate::frames::tests_forfeits::take();
     assert!(matches!(&result, Err(InvokeError::Trap(_))), "the writer traps after its write: {result:?}");
     let hook_charged = rig.quotas.account_usage(&CostAccount::principal("bob")).0;
-    assert!(hook_charged > GRANT / 2, "the hook ran to its wall and trapped, so it had a forfeit to report: {hook_charged}");
+    assert!(
+        hook_charged > GRANT / 2,
+        "the hook ran to its wall and trapped, so it had a forfeit to report: {hook_charged}"
+    );
     assert!(reported.iter().sum::<u64>() < GRANT / 2, "the hook's forfeit was reported as the request's: {reported:?}");
 }

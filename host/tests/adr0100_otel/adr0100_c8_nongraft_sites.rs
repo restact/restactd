@@ -26,8 +26,8 @@ use crate::c8_support;
 use crate::otlp_stub;
 
 use c8_support::{
-    attr_str, base_env, bearer, collect, dump, links, parent_span_id, send, spans_in, spans_linking_to,
-    start_js_host, Tp,
+    attr_str, base_env, bearer, collect, dump, links, parent_span_id, send, spans_in, spans_linking_to, start_js_host,
+    Tp,
 };
 use otlp_stub::{span_name, spans, OtlpStub, Recorded};
 
@@ -151,10 +151,8 @@ fn c8_non_d8_auth_sites_management_and_sub_token_ignore_inbound_traceparent() {
             dump(&grafted)
         ));
     }
-    let linked: Vec<_> = spans_linking_to(&reqs, &d8_anon.trace)
-        .into_iter()
-        .filter(|s| span_name(s) == "http.server")
-        .collect();
+    let linked: Vec<_> =
+        spans_linking_to(&reqs, &d8_anon.trace).into_iter().filter(|s| span_name(s) == "http.server").collect();
     if linked.len() != 1 {
         failures.push(format!(
             "control: an anonymous data-plane GET on the same host carrying {} must be LINKED (one root \

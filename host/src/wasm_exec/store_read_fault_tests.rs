@@ -26,9 +26,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
-use crate::tests::fault_store_tests::FaultStore;
 use crate::policy::{PropAcl, Subject};
 use crate::store::{MemStore, Store};
+use crate::tests::fault_store_tests::FaultStore;
 use rest_act::plugin::object::{Host as _, ObjectShape};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -96,6 +96,7 @@ impl ShapeOut for wasmtime::Result<ObjectShape> {
 /// A frame holding the `object` grant for `who`, bound to nothing (the `*-at` imports).
 pub(super) fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
     HostState {
+        call_owners: Default::default(),
         wall: WallGuard::default(),
         tree_deadline: Arc::new(TreeDeadline::new(std::time::Duration::from_secs(60))),
         wasi: WasiCtxBuilder::new().build(),
@@ -223,7 +224,10 @@ fn shape_at_fault_on(path: &str, what: &str) {
     let before = store.injected();
     match st.shape_at("ws".into()).out() {
         Err(e) => assert_eq!(status_of(e), 503, "{what}"),
-        Ok(s) => panic!("{what}: a store error must fail the invocation, got properties {:?} children {:?}", s.properties, s.children),
+        Ok(s) => panic!(
+            "{what}: a store error must fail the invocation, got properties {:?} children {:?}",
+            s.properties, s.children
+        ),
     }
     assert!(store.injected() > before, "{what}: the injected fault never fired");
     store.heal();
@@ -310,11 +314,7 @@ fn captured_events(f: impl FnOnce()) -> Vec<(String, String)> {
     use tracing_subscriber::layer::SubscriberExt as _;
     let layer = crate::telemetry::test_capture::CaptureLayer::new();
     tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), f);
-    layer
-        .events()
-        .into_iter()
-        .map(|e| (e.target, e.fields.get("message").cloned().unwrap_or_default()))
-        .collect()
+    layer.events().into_iter().map(|e| (e.target, e.fields.get("message").cloned().unwrap_or_default())).collect()
 }
 
 fn bound_snapshot_instance_store_fault_fails_the_invocation_503_and_the_verb_never_runs() {
@@ -417,7 +417,10 @@ mod deploy_gate {
         match d {
             GateDecision::Reject { status, detail, .. } => {
                 assert_eq!(status.as_u16(), 503, "{what}: {detail}");
-                assert!(!detail.contains("injected"), "{what}: the store error text must not reach the client: {detail}");
+                assert!(
+                    !detail.contains("injected"),
+                    "{what}: the store error text must not reach the client: {detail}"
+                );
             }
             other => panic!("{what}: a store read error must refuse the deploy 503, got {other:?}"),
         }
@@ -508,7 +511,10 @@ mod deploy_gate {
         let (store, exec) = gate_exec();
         let alice = principal("alice");
         // Control: healthy, the owner proceeds.
-        assert!(matches!(object_binding_gate(binding, &exec, &alice, "gate/one:v", true), GateDecision::Proceed), "control");
+        assert!(
+            matches!(object_binding_gate(binding, &exec, &alice, "gate/one:v", true), GateDecision::Proceed),
+            "control"
+        );
         store.fail_get_attrs_nth("gate/one", 2);
         let d = object_binding_gate(binding, &exec, &alice, "gate/one:v", true);
         assert_eq!(store.injected(), 1, "the fault must fire on the write decision's read");
@@ -526,7 +532,10 @@ mod deploy_gate {
         exec.object_put("tree/one", &principal("alice"), attrs(&[("k", "v")]), None).expect("seed child");
         let alice = principal("alice");
         // Control: the anchor admits its owner, so she proceeds.
-        assert!(matches!(object_binding_gate(binding, &exec, &alice, "tree/one:v", true), GateDecision::Proceed), "control");
+        assert!(
+            matches!(object_binding_gate(binding, &exec, &alice, "tree/one:v", true), GateDecision::Proceed),
+            "control"
+        );
         store.fail_get_attrs_nth("tree", 1);
         let d = object_binding_gate(binding, &exec, &alice, "tree/one:v", true);
         assert_eq!(store.injected(), 1, "the one-shot fault must fire on the first anchor read");
@@ -540,14 +549,20 @@ mod deploy_gate {
         exec.object_put("other/x", &principal("alice"), attrs(&[("k", "v")]), None).expect("seed");
         store.fail_get_attrs("other/x");
         let (alice, bob) = (principal("alice"), principal("bob"));
-        assert!(matches!(object_binding_gate(ObjectBinding::Strict, &exec, &alice, "gate/one:v", true), GateDecision::Proceed));
+        assert!(matches!(
+            object_binding_gate(ObjectBinding::Strict, &exec, &alice, "gate/one:v", true),
+            GateDecision::Proceed
+        ));
         match object_binding_gate(ObjectBinding::Strict, &exec, &bob, "gate/missing:v", true) {
             GateDecision::Reject { status, code, .. } => assert_eq!((status.as_u16(), code), (409, "object-binding")),
             other => panic!("strict + absent is 409: {other:?}"),
         }
         // `implicit` is not a coupled mode: the gate is a no-op and reads nothing.
         store.fail_get_attrs("gate/one");
-        assert!(matches!(object_binding_gate(ObjectBinding::Implicit, &exec, &bob, "gate/one:v", true), GateDecision::Proceed));
+        assert!(matches!(
+            object_binding_gate(ObjectBinding::Implicit, &exec, &bob, "gate/one:v", true),
+            GateDecision::Proceed
+        ));
         assert_eq!(store.injected(), 0, "no fault was read by any of the above");
     }
 
@@ -583,7 +598,10 @@ fn resolve_budget_store_fault_is_unavailable_not_unconfigured() {
         Err(other) => format!("{other:?}"),
         Ok(_) => "resolved".to_string(),
     };
-    assert_eq!(code(crate::budget::resolve_budget(exec.ctx(), Some("ws/absent"), "alice")), crate::budget::BUDGET_UNCONFIGURED);
+    assert_eq!(
+        code(crate::budget::resolve_budget(exec.ctx(), Some("ws/absent"), "alice")),
+        crate::budget::BUDGET_UNCONFIGURED
+    );
 
     store.fail_get_attrs("ws/b/state");
     let r = crate::budget::resolve_budget(exec.ctx(), Some("ws/b"), "alice");
@@ -639,7 +657,9 @@ fn bound_get_of_a_foreign_shared_property_store_fault_fails_the_invocation_503()
     let before = store.injected();
     match run(&exec, "bg/o1") {
         Err(e) => assert_eq!(invoke_status(e), 503),
-        Ok(out) => panic!("a store error reading the declaring verb's shared record must fail the invocation, the verb saw {out:?}"),
+        Ok(out) => panic!(
+            "a store error reading the declaring verb's shared record must fail the invocation, the verb saw {out:?}"
+        ),
     }
     assert!(store.injected() > before, "the injected @shared fault never fired");
     store.heal();
@@ -688,7 +708,10 @@ fn foreign_write_store_fault_is_503_and_never_quotes_the_store_error() {
         Err(e) => {
             let (status, code, detail) = crate::http_util::invoke_error_parts(e);
             assert!(store.injected() > before, "the injected get_attrs fault never fired");
-            assert!(!detail.contains("injected") && !code.contains("injected"), "the store error text reached the caller: {detail}");
+            assert!(
+                !detail.contains("injected") && !code.contains("injected"),
+                "the store error text reached the caller: {detail}"
+            );
             assert_eq!(status.as_u16(), 503, "code {code}: {detail}");
         }
         Ok(out) => panic!("a faulted foreign write target must fail the invocation, got {out:?}"),
@@ -723,7 +746,8 @@ fn worker_reports_store_fault_as_503() {
     };
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-    let inproc = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
+    let inproc =
+        WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
     let inner = WasmtimeExecutor::new(store.clone()).unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     pe.set_confinement(None);
@@ -760,7 +784,10 @@ fn worker_reports_store_fault_as_503() {
         exec.deploy_source(name, src.as_bytes(), opts).unwrap_or_else(|e| panic!("deploy {name}: {e:?}"));
     };
     let verbs = [
-        ("wf:getat", r#"function invoke(i){ const v = obj.getAt("wf/doc","title"); return v === null || v === undefined ? "<none>" : String(v); }"#),
+        (
+            "wf:getat",
+            r#"function invoke(i){ const v = obj.getAt("wf/doc","title"); return v === null || v === undefined ? "<none>" : String(v); }"#,
+        ),
         ("wf:shapeat", r#"function invoke(i){ return JSON.stringify(obj.shapeAt("wf/doc").properties); }"#),
     ];
     for (name, src) in verbs {
@@ -770,7 +797,11 @@ fn worker_reports_store_fault_as_503() {
     }
     let run = |exec: &dyn Executor, name: &str| exec.invoke(name, Some(VerbKind::Action), &alice, Vec::new());
     for (label, exec) in [("process-isolation", &pe as &dyn Executor), ("in-process", &inproc as &dyn Executor)] {
-        assert_eq!(run(exec, "wf:getat").unwrap_or_else(|e| panic!("{label} control: {e:?}")), b"hello", "{label} control");
+        assert_eq!(
+            run(exec, "wf:getat").unwrap_or_else(|e| panic!("{label} control: {e:?}")),
+            b"hello",
+            "{label} control"
+        );
         assert!(String::from_utf8(run(exec, "wf:shapeat").unwrap()).unwrap().contains("title"), "{label} control");
     }
 
@@ -783,7 +814,10 @@ fn worker_reports_store_fault_as_503() {
         for (name, _) in verbs {
             match run(exec, name) {
                 Err(e) => assert_eq!(invoke_status(e), 503, "{label} {name}"),
-                Ok(out) => panic!("{label} {name}: a damaged stored object must fail the invocation 503, the verb saw {:?}", String::from_utf8_lossy(&out)),
+                Ok(out) => panic!(
+                    "{label} {name}: a damaged stored object must fail the invocation 503, the verb saw {:?}",
+                    String::from_utf8_lossy(&out)
+                ),
             }
         }
     }
@@ -797,7 +831,9 @@ fn find_state_file(root: &std::path::Path, needle: &str) -> std::path::PathBuf {
             let p = e.path();
             if p.is_dir() {
                 walk(&p, needle, out);
-            } else if std::fs::read_to_string(&p).is_ok_and(|s| s.contains(needle)) && p.extension().is_some_and(|x| x == "json") {
+            } else if std::fs::read_to_string(&p).is_ok_and(|s| s.contains(needle))
+                && p.extension().is_some_and(|x| x == "json")
+            {
                 out.get_or_insert(p);
             }
         }
@@ -898,9 +934,7 @@ fn get_at_inherited_walk_one_shot_fault_fails_503() {
 fn policy_walk_exec() -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
     let (store, exec) = inherit_exec(true);
     let anchor = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
-    store
-        .put_attrs("ws", &attrs(&[("$owner", "alice"), ("$policy", anchor)]))
-        .unwrap();
+    store.put_attrs("ws", &attrs(&[("$owner", "alice"), ("$policy", anchor)])).unwrap();
     seed(&exec, "ws/p1", "alice", &[("body", "v")]);
     (store, exec)
 }
@@ -957,7 +991,8 @@ fn get_at_and_shape_at_malformed_policy_record_is_no_value_never_a_trap() {
         let mut f = frame(&exec, who);
         let v = f.get_at("ws/bad".into(), "body".into()).out().expect("a malformed child policy is not a fault");
         assert!(v.is_none(), "{who}: a malformed child policy denies: {v:?}");
-        let shape = f.shape_at("ws".into()).out().expect("a child's malformed policy must not trap the parent's shape-at");
+        let shape =
+            f.shape_at("ws".into()).out().expect("a child's malformed policy must not trap the parent's shape-at");
         if who == "alice" {
             assert!(shape.children.iter().any(|c| c == "ws/p1"), "the healthy child still lists: {:?}", shape.children);
         }
@@ -1084,7 +1119,8 @@ fn worker_reports_inherited_walk_store_fault_as_503() {
     };
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-    let inproc = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
+    let inproc =
+        WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
     let inner = WasmtimeExecutor::new(store.clone()).unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     pe.set_confinement(None);
@@ -1146,7 +1182,10 @@ fn worker_reports_inherited_walk_store_fault_as_503() {
     for (label, exec) in [("process-isolation", &pe as &dyn Executor), ("in-process", &inproc as &dyn Executor)] {
         match run(exec) {
             Err(e) => assert_eq!(invoke_status(e), 503, "{label}"),
-            Ok(out) => panic!("{label}: a damaged ancestor must fail the invocation 503, the verb saw {:?}", String::from_utf8_lossy(&out)),
+            Ok(out) => panic!(
+                "{label}: a damaged ancestor must fail the invocation 503, the verb saw {:?}",
+                String::from_utf8_lossy(&out)
+            ),
         }
     }
 }

@@ -77,7 +77,13 @@ async fn assert_refused_like_v1(
     let before = probe.hits();
     for method in ["GET", "POST"] {
         let r = via(app, method, "/cr419/ping", tok, hs).await;
-        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{what}: {method} custom route: want 401, got {}: {}", r.status, r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::UNAUTHORIZED,
+            "{what}: {method} custom route: want 401, got {}: {}",
+            r.status,
+            r.text
+        );
         assert_eq!(r.text, v1.text, "{what}: {method} custom route body differs from the /v1 body");
         assert_eq!(r.json["restact_code"], json!("unauthorized"), "{what}: {}", r.text);
         assert_eq!(
@@ -120,7 +126,10 @@ async fn cr419_hs256_failed_credential_is_401_and_the_handler_never_runs() {
         assert_controls(&app, &probe, (Some(&token(&alice)), &[], &alice), &format!("[{n}] hs256")).await;
 
         let now = crate::store::now_unix();
-        let forged = crate::auth::mint_hs256(&json!({"sub": "alice", "exp": now + 600}), b"not-the-host-secret-0123456789abcdef");
+        let forged = crate::auth::mint_hs256(
+            &json!({"sub": "alice", "exp": now + 600}),
+            b"not-the-host-secret-0123456789abcdef",
+        );
         let expired = crate::auth::mint_hs256(&json!({"sub": "alice", "exp": now - 600}), SECRET);
         let anon = token("anonymous");
         assert_refused_like_v1(&st, &app, &probe, Some(&forged), &[], &format!("[{n}] forged signature")).await;
@@ -159,9 +168,11 @@ async fn cr419_trusted_header_refused_subject_is_401_and_the_handler_never_runs(
         let st = build(b.store.clone(), Cfg { trusted: trusted_x_user(), ..Cfg::default() });
         let probe = Probe::default();
         let app = app_with(&st, "/cr419/ping", &probe);
-        assert_controls(&app, &probe, (None, &[("X-Forwarded-User", "alice")], "alice"), &format!("[{n}] header")).await;
+        assert_controls(&app, &probe, (None, &[("X-Forwarded-User", "alice")], "alice"), &format!("[{n}] header"))
+            .await;
         for v in ["anonymous", "  anonymous  "] {
-            assert_refused_like_v1(&st, &app, &probe, None, &[("X-Forwarded-User", v)], &format!("[{n}] header {v:?}")).await;
+            assert_refused_like_v1(&st, &app, &probe, None, &[("X-Forwarded-User", v)], &format!("[{n}] header {v:?}"))
+                .await;
         }
     }
 }
@@ -176,7 +187,10 @@ async fn cr419_refused_subject_and_forged_token_answer_alike_on_a_custom_route()
         let probe = Probe::default();
         let app = app_with(&st, "/cr419/ping", &probe);
         let now = crate::store::now_unix();
-        let forged = crate::auth::mint_hs256(&json!({"sub": "alice", "exp": now + 600}), b"not-the-host-secret-0123456789abcdef");
+        let forged = crate::auth::mint_hs256(
+            &json!({"sub": "alice", "exp": now + 600}),
+            b"not-the-host-secret-0123456789abcdef",
+        );
         let a = via(&app, "GET", "/cr419/ping", Some(&forged), &[]).await;
         let b2 = via(&app, "GET", "/cr419/ping", Some(&token("anonymous")), &[]).await;
         assert_eq!(a.status, StatusCode::UNAUTHORIZED, "[{n}] forged: {}", a.text);
@@ -202,7 +216,12 @@ async fn cr419_delegated_audience_bearer_keeps_its_current_answer() {
         let dt = x.json["access_token"].as_str().expect("access_token").to_string();
         // The delegated token really is live on /v1 (so the 403 below is the surface rule).
         let ok = call(&st, "GET", &format!("/v1/{}", uniq("cr419-live")), Some(&dt), None).await;
-        assert_ne!(ok.status, StatusCode::UNAUTHORIZED, "[{n}] control: the delegated token is live on /v1: {}", ok.text);
+        assert_ne!(
+            ok.status,
+            StatusCode::UNAUTHORIZED,
+            "[{n}] control: the delegated token is live on /v1: {}",
+            ok.text
+        );
         let probe = Probe::default();
         let app = app_with(&st, "/cr419/ping", &probe);
         let r = via(&app, "GET", "/cr419/ping", Some(&dt), &[]).await;
@@ -215,7 +234,10 @@ async fn cr419_delegated_audience_bearer_keeps_its_current_answer() {
         let probe = Probe::default();
         let app = app_with(&off, "/cr419/ping", &probe);
         let now = crate::store::now_unix();
-        let fake = crate::auth::mint_hs256(&json!({"sub": "alice", "aud": crate::auth::DELEGATED_AUD, "exp": now + 600}), SECRET);
+        let fake = crate::auth::mint_hs256(
+            &json!({"sub": "alice", "aud": crate::auth::DELEGATED_AUD, "exp": now + 600}),
+            SECRET,
+        );
         let r = via(&app, "GET", "/cr419/ping", Some(&fake), &[]).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] delegation off: {}", r.text);
         assert_eq!(probe.hits(), 0, "[{n}] delegation off: the handler ran");
@@ -231,7 +253,9 @@ async fn cr419_delegated_audience_bearer_keeps_its_current_answer() {
 /// so the object at that path stays reachable and the handler never runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn cr199_a_route_under_v1_does_not_shadow_an_object() {
-    let noop = || -> crate::RouteHandler { Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{}".to_vec()))) };
+    let noop = || -> crate::RouteHandler {
+        Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{}".to_vec())))
+    };
     for path in ["/v1", "/v1/", "/v1/cr199x", "/v1/cr199y/{id}"] {
         let hb = crate::HostBuilder::new().register_route("GET", path, noop());
         let err = hb.check_routes().expect_err("a route under /v1 must fail the startup check");

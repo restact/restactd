@@ -137,7 +137,15 @@ fn age(now: Instant, then: Instant) -> Duration {
 impl Inner {
     /// Records a finished resolve, frees its owner slot and the permit it is handed (None when the
     /// closure already dropped it, or none was taken), then wakes the waiters.
-    fn finish(&self, reference: &str, owner: OwnerTag, kind: Kind, key: Option<Arc<SecretValue>>, permit: Option<OwnedSemaphorePermit>, tx: &watch::Sender<Option<Verdict>>) {
+    fn finish(
+        &self,
+        reference: &str,
+        owner: OwnerTag,
+        kind: Kind,
+        key: Option<Arc<SecretValue>>,
+        permit: Option<OwnedSemaphorePermit>,
+        tx: &watch::Sender<Option<Verdict>>,
+    ) {
         // First, so whoever can see the outcome also sees the permit back.
         drop(permit);
         let verdict = {
@@ -173,7 +181,14 @@ impl Inner {
 }
 
 /// Registers a flight for `reference` and starts its resolve, detached from any caller.
-fn start_flight(inner: &Arc<Inner>, st: &mut State, owner: OwnerTag, reference: &str, kind: Kind, permit: Option<OwnedSemaphorePermit>) -> FlightRx {
+fn start_flight(
+    inner: &Arc<Inner>,
+    st: &mut State,
+    owner: OwnerTag,
+    reference: &str,
+    kind: Kind,
+    permit: Option<OwnedSemaphorePermit>,
+) -> FlightRx {
     let (tx, rx) = watch::channel(None);
     st.flights.insert(reference.to_string(), Flight { rx: rx.clone(), poisoned: false });
     st.owners.insert(owner);
@@ -218,7 +233,16 @@ async fn wait(mut rx: FlightRx) -> Verdict {
 
 impl KeyCache {
     pub(crate) fn new(backend: Arc<dyn SecretsBackend>, clock: Arc<dyn QuotaClock>) -> Arc<KeyCache> {
-        Arc::new(KeyCache { inner: Arc::new(Inner { backend, clock, permits: Arc::new(Semaphore::new(RESOLVE_PERMITS)), st: Default::default(), #[cfg(test)] verdict_probe: Default::default() }) })
+        Arc::new(KeyCache {
+            inner: Arc::new(Inner {
+                backend,
+                clock,
+                permits: Arc::new(Semaphore::new(RESOLVE_PERMITS)),
+                st: Default::default(),
+                #[cfg(test)]
+                verdict_probe: Default::default(),
+            }),
+        })
     }
 
     /// The key for `reference`, from the cache or one single-flight resolve. A miss from an owner that
@@ -230,7 +254,9 @@ impl KeyCache {
                 let now = self.inner.clock.now();
                 match st.entries.get(reference) {
                     Some(Entry::Key(k)) if age(now, k.resolved_at) < KEY_TTL => return Ok(k.clone()),
-                    Some(Entry::Negative { at }) if age(now, *at) < NEGATIVE_TTL => return Err(KeyRefusal::SecretUnavailable),
+                    Some(Entry::Negative { at }) if age(now, *at) < NEGATIVE_TTL => {
+                        return Err(KeyRefusal::SecretUnavailable)
+                    }
                     Some(_) => {
                         st.entries.remove(reference);
                     }
@@ -263,7 +289,9 @@ impl KeyCache {
                 let mut st = self.inner.st.lock_safe();
                 let now = self.inner.clock.now();
                 match st.entries.get(reference) {
-                    Some(Entry::Key(k)) if k.resolved_at > stale_resolved_at && age(now, k.resolved_at) < KEY_TTL => return RefreshOutcome::Refreshed(k.clone()),
+                    Some(Entry::Key(k)) if k.resolved_at > stale_resolved_at && age(now, k.resolved_at) < KEY_TTL => {
+                        return RefreshOutcome::Refreshed(k.clone())
+                    }
                     Some(Entry::Negative { at }) if age(now, *at) < NEGATIVE_TTL => return RefreshOutcome::Mismatch,
                     _ => {}
                 }

@@ -14,7 +14,6 @@ pub(crate) mod require_artifact;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 
-
 mod admin_lock_551;
 mod audit_ancestry_392;
 mod checkpoint_restore_522;

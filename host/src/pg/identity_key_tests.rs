@@ -13,7 +13,10 @@ use crate::store::{Attrs, Store};
 fn url(what: &str) -> Option<String> {
     let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
     if url.is_none() {
-        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
         eprintln!("SKIP {what}: RESTACT_DATABASE_URL unset");
     }
     url
@@ -102,29 +105,32 @@ async fn pg_identity_key_id_round_trips_across_nodes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_identity_key_holds_data_is_false_when_empty_and_true_for_an_object_a_deployment_or_a_shared_row() {
-    with_scratch("pg_identity_key_holds_data_is_false_when_empty_and_true_for_an_object_a_deployment_or_a_shared_row", |u| {
-        let s = node(&u);
-        assert!(!s.holds_data().unwrap(), "an empty database holds no data");
-        s.put_attrs("things/1", &attrs()).unwrap();
-        assert!(s.holds_data().unwrap(), "one object is data");
-        s.wipe_all().unwrap();
-        assert!(!s.holds_data().unwrap(), "control: a reset empties it again");
+    with_scratch(
+        "pg_identity_key_holds_data_is_false_when_empty_and_true_for_an_object_a_deployment_or_a_shared_row",
+        |u| {
+            let s = node(&u);
+            assert!(!s.holds_data().unwrap(), "an empty database holds no data");
+            s.put_attrs("things/1", &attrs()).unwrap();
+            assert!(s.holds_data().unwrap(), "one object is data");
+            s.wipe_all().unwrap();
+            assert!(!s.holds_data().unwrap(), "control: a reset empties it again");
 
-        // PG refuses a deployment whose code blob is not stored; sha256(b"x").
-        let sha = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
-        s.put_blob(sha, b"x").unwrap();
-        let dep = serde_json::from_value(serde_json::json!({
-            "route": "things/{id}:go", "kind": "action", "sha256": sha,
-            "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
-        }))
-        .unwrap();
-        s.put_deployment(&dep).unwrap();
-        assert!(s.holds_data().unwrap(), "one deployment is data");
-        s.wipe_all().unwrap();
+            // PG refuses a deployment whose code blob is not stored; sha256(b"x").
+            let sha = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+            s.put_blob(sha, b"x").unwrap();
+            let dep = serde_json::from_value(serde_json::json!({
+                "route": "things/{id}:go", "kind": "action", "sha256": sha,
+                "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+            }))
+            .unwrap();
+            s.put_deployment(&dep).unwrap();
+            assert!(s.holds_data().unwrap(), "one deployment is data");
+            s.wipe_all().unwrap();
 
-        s.put_attrs("@shared/counters/{id}", &attrs()).unwrap();
-        assert!(s.holds_data().unwrap(), "one @shared row is data");
-    })
+            s.put_attrs("@shared/counters/{id}", &attrs()).unwrap();
+            assert!(s.holds_data().unwrap(), "one @shared row is data");
+        },
+    )
     .await;
 }
 
@@ -155,7 +161,10 @@ async fn pg_boot_refuses_a_mode_flip_over_data_and_flips_freely_over_an_empty_da
         s.put_attrs("things/1", &attrs()).unwrap();
         let e = resolve_boot_key(s.as_ref(), false, &fresh).err().expect("a flip over data must refuse");
         assert!(e.contains("pairwise") && e.contains("real"), "names both modes: {e}");
-        assert!(e.contains("RESTACT_IDENTITY_DISCLOSE_REAL") && e.contains("identity-key mode"), "names the variable and the command: {e}");
+        assert!(
+            e.contains("RESTACT_IDENTITY_DISCLOSE_REAL") && e.contains("identity-key mode"),
+            "names the variable and the command: {e}"
+        );
         assert_eq!(s.identity_mode().unwrap(), Some(Real), "a refusal leaves the mode");
         resolve_boot_key(s.as_ref(), true, &fresh).unwrap_or_else(|e| panic!("the matching mode runs: {e}"));
     })
@@ -169,9 +178,12 @@ async fn pg_boot_with_data_and_no_recorded_mode_writes_the_configured_mode() {
         s.put_attrs("things/1", &attrs()).unwrap();
         s.put_identity_key(&KA, false).unwrap();
         s.put_identity_key_id(&key_id(&KA)).unwrap();
-        resolve_boot_key(s.as_ref(), false, &[0xC3u8; 32]).unwrap_or_else(|e| panic!("a database from before the mode runs: {e}"));
+        resolve_boot_key(s.as_ref(), false, &[0xC3u8; 32])
+            .unwrap_or_else(|e| panic!("a database from before the mode runs: {e}"));
         assert_eq!(s.identity_mode().unwrap(), Some(Pairwise), "the mode is learned");
-        let e = resolve_boot_key(node(&u).as_ref(), true, &[0xC3u8; 32]).err().expect("the other setting refuses over data");
+        let e = resolve_boot_key(node(&u).as_ref(), true, &[0xC3u8; 32])
+            .err()
+            .expect("the other setting refuses over data");
         assert!(e.contains("identity-key mode"), "{e}");
     })
     .await;

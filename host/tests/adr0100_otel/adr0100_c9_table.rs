@@ -41,8 +41,8 @@ use otlp_stub::{describe_points, OtlpStub};
 
 /// D4's attribute table: backticked key → that row's Signals cell.
 fn d4_rows() -> BTreeMap<String, String> {
-    let adr = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../spec/decisions/0100-observability-tracing-otlp.md");
+    let adr =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../spec/decisions/0100-observability-tracing-otlp.md");
     let text = std::fs::read_to_string(&adr).expect("read ADR-0100");
     let start = text.find("### D4 ").expect("ADR-0100 has a D4 heading");
     let end = start + text[start..].find("### D5 ").expect("ADR-0100 has a D5 heading");
@@ -182,8 +182,5 @@ fn c9_pin3b_exported_instruments_match_their_d5_rows() {
 
 #[test]
 fn adr0100_c9_table_batch_01() {
-    batch!(
-        c9_pin3a_every_d5_label_key_is_admitted_by_amended_d4,
-        c9_pin3b_exported_instruments_match_their_d5_rows,
-    );
+    batch!(c9_pin3a_every_d5_label_key_is_admitted_by_amended_d4, c9_pin3b_exported_instruments_match_their_d5_rows,);
 }

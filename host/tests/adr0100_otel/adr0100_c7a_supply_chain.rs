@@ -39,15 +39,8 @@ use std::process::Command;
 
 /// Crates the exporter's TLS must never pull in (2026-09-30 amendment: the
 /// rustls family is now permitted, on ring only).
-const TLS_CRATES: &[&str] = &[
-    "native-tls",
-    "openssl-sys",
-    "openssl",
-    "hyper-tls",
-    "tokio-native-tls",
-    "aws-lc-rs",
-    "aws-lc-sys",
-];
+const TLS_CRATES: &[&str] =
+    &["native-tls", "openssl-sys", "openssl", "hyper-tls", "tokio-native-tls", "aws-lc-rs", "aws-lc-sys"];
 
 fn is_otel_root(name: &str) -> bool {
     name.starts_with("opentelemetry") || name == "tracing-opentelemetry"
@@ -55,10 +48,7 @@ fn is_otel_root(name: &str) -> bool {
 
 /// `(depth, crate name)` per line of `cargo tree --prefix depth`.
 fn tree(features: Option<&str>) -> Vec<(usize, String)> {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root").to_path_buf();
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(&repo).args([
         "tree",
@@ -77,11 +67,7 @@ fn tree(features: Option<&str>) -> Vec<(usize, String)> {
         cmd.args(["--features", f]);
     }
     let out = cmd.output().expect("run cargo tree");
-    assert!(
-        out.status.success(),
-        "cargo tree ({features:?}) failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "cargo tree ({features:?}) failed: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| {
@@ -99,7 +85,16 @@ fn versions_of(features: Option<&str>, name: &str) -> BTreeSet<String> {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root").to_path_buf();
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(&repo).args([
-        "tree", "-p", "restactd", "-e", "normal", "--prefix", "none", "--format", "{p}", "--offline",
+        "tree",
+        "-p",
+        "restactd",
+        "-e",
+        "normal",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
+        "--offline",
         "--locked",
     ]);
     if let Some(f) = features {
@@ -199,8 +194,5 @@ fn c7a_pin9_otel_tree_has_rustls_on_ring_only_and_no_tracing_log() {
 
 #[test]
 fn adr0100_c7a_supply_chain_batch_01() {
-    batch!(
-        c7a_pin9_default_tree_has_no_opentelemetry,
-        c7a_pin9_otel_tree_has_rustls_on_ring_only_and_no_tracing_log,
-    );
+    batch!(c7a_pin9_default_tree_has_no_opentelemetry, c7a_pin9_otel_tree_has_rustls_on_ring_only_and_no_tracing_log,);
 }

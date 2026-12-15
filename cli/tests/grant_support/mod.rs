@@ -49,10 +49,7 @@ impl Drop for Dir {
 }
 
 pub fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
 
 /// What the next exchange does instead of the normal rotation.
@@ -105,10 +102,7 @@ impl GrantHost {
         self.host.requests()
     }
     pub fn to(&self, method: &str, path: &str) -> Vec<CapturedRequest> {
-        self.requests()
-            .into_iter()
-            .filter(|r| r.method == method && r.path == path)
-            .collect()
+        self.requests().into_iter().filter(|r| r.method == method && r.path == path).collect()
     }
     pub fn exchange_requests(&self) -> Vec<CapturedRequest> {
         self.to("POST", "/v1/tokens/exchange")
@@ -123,16 +117,11 @@ impl GrantHost {
 
 pub fn form(body: &[u8]) -> Vec<(String, String)> {
     let url = reqwest::Url::parse(&format!("http://x/?{}", String::from_utf8_lossy(body))).unwrap();
-    url.query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
+    url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect()
 }
 
 fn b64url(data: &[u8]) -> String {
-    restact::cmdargs::base64_encode(data)
-        .replace('+', "-")
-        .replace('/', "_")
-        .replace('=', "")
+    restact::cmdargs::base64_encode(data).replace('+', "-").replace('/', "_").replace('=', "")
 }
 
 pub fn challenge_of(verifier: &str) -> String {
@@ -232,9 +221,7 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
                 hook();
             }
             let ok = body["code"] == "code-1"
-                && body["code_verifier"]
-                    .as_str()
-                    .is_some_and(|v| Some(challenge_of(v)) == s.challenge);
+                && body["code_verifier"].as_str().is_some_and(|v| Some(challenge_of(v)) == s.challenge);
             if s.redeem_status != 200 || !ok {
                 let st = if s.redeem_status != 200 { s.redeem_status } else { 401 };
                 return json_reply(st, &json!({"error": "invalid_grant", "status": st}));
@@ -260,15 +247,12 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             let label = body["label"].as_str().unwrap_or("x").to_string();
             json_reply(200, &grant_json(&s.grant_id, ro, &label, now() + ttl))
         }
-        ("GET", "/v1/tokens/grants") => json_reply(
-            200,
-            &json!({"grants": [grant_json(&s.grant_id, true, "listed-label", now() + 3600)]}),
-        ),
+        ("GET", "/v1/tokens/grants") => {
+            json_reply(200, &json!({"grants": [grant_json(&s.grant_id, true, "listed-label", now() + 3600)]}))
+        }
         ("POST", "/v1/tokens/exchange") => exchange(&mut s, req, auth.is_some()),
         ("GET", p) if p == "/v1" || p.starts_with("/v1/") => match s.data_script.pop_front() {
-            Some(code) if code != 200 => {
-                json_reply(code, &json!({"status": code, "detail": "scripted"}))
-            }
+            Some(code) if code != 200 => json_reply(code, &json!({"status": code, "detail": "scripted"})),
             _ => json_reply(200, &json!({"ok": true})),
         },
         _ => json_reply(404, &json!({"status": 404})),
@@ -280,10 +264,7 @@ fn exchange(s: &mut St, req: &CapturedRequest, has_auth: bool) -> Reply {
     if has_auth {
         s.protocol_errors.push("exchange carried an Authorization header".into());
     }
-    if !req
-        .header("content-type")
-        .is_some_and(|c| c.starts_with("application/x-www-form-urlencoded"))
-    {
+    if !req.header("content-type").is_some_and(|c| c.starts_with("application/x-www-form-urlencoded")) {
         s.protocol_errors.push("exchange is not form encoded".into());
     }
     let gid = s.grant_id.clone();
@@ -345,11 +326,7 @@ pub fn record_toml_for(url: &str, secret: &str, grant_id: &str) -> String {
 
 /// A config directory holding context `name` (a grant context) and its grant file.
 pub fn write_grant_context(dir: &Dir, name: &str, url: &str, secret: &str) {
-    std::fs::write(
-        dir.config(),
-        format!("[contexts.{name}]\nurl = \"{url}\"\n"),
-    )
-    .unwrap();
+    std::fs::write(dir.config(), format!("[contexts.{name}]\nurl = \"{url}\"\n")).unwrap();
     write_grant_file(dir, name, &record_toml(url, secret));
 }
 

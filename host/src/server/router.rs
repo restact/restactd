@@ -73,19 +73,9 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
                 "{} store_unreachable err={e}",
                 telemetry::facade::LOG_READYZ
             );
-            problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "backing store is unreachable".into(),
-                "",
-            )
+            problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "backing store is unreachable".into(), "")
         }
-        Err(None) => problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "readiness check failed".into(),
-            "",
-        ),
+        Err(None) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "readiness check failed".into(), ""),
     }
 }
 
@@ -112,7 +102,11 @@ async fn nul_path_guard(req: axum::extract::Request, next: axum::middleware::Nex
 /// While the executor cannot say what the store holds (its registry may be empty over stored declarations, ADR-0016),
 /// every route that reads or writes object data or deployments answers `503`, whatever door it comes through. The
 /// probes, discovery and the operator reset (the way out) stay open.
-async fn restore_guard(State(state): State<Arc<AppState>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+async fn restore_guard(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     if matches!(req.uri().path(), "/healthz" | "/readyz" | "/.well-known/restact" | "/openapi.json" | "/admin/reset") {
         return next.run(req).await;
     }
@@ -124,7 +118,11 @@ async fn restore_guard(State(state): State<Arc<AppState>>, req: axum::extract::R
 
 /// [`build_router_with`] plus the one switch the delegation PRs move: whether
 /// the grants API (`/v1/tokens/grants`, ADR-0109 D2) is mounted live or dark.
-pub(crate) fn build_router_assembled(state: Arc<AppState>, custom_routes: Vec<RouteSpec>, grants_live: bool) -> axum::Router {
+pub(crate) fn build_router_assembled(
+    state: Arc<AppState>,
+    custom_routes: Vec<RouteSpec>,
+    grants_live: bool,
+) -> axum::Router {
     let mut router = axum::Router::new()
         .route(
             "/healthz",

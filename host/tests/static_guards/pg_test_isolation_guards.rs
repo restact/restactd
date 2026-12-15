@@ -5,7 +5,6 @@
 //! `host/src`. Production code is exempt. Comments and string literals are blanked first, so
 //! a doc line that mentions a call is not a call.
 
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -214,7 +213,22 @@ fn regions(blanked: &str) -> Regions {
         if w.starts_with("pub") {
             w = words.next().unwrap_or("");
         }
-        const ITEMS: &[&str] = &["fn", "mod", "impl", "struct", "enum", "trait", "const", "static", "type", "use", "async", "unsafe", "extern", "macro_rules!"];
+        const ITEMS: &[&str] = &[
+            "fn",
+            "mod",
+            "impl",
+            "struct",
+            "enum",
+            "trait",
+            "const",
+            "static",
+            "type",
+            "use",
+            "async",
+            "unsafe",
+            "extern",
+            "macro_rules!",
+        ];
         if !ITEMS.contains(&w) {
             continue;
         }
@@ -280,7 +294,9 @@ fn load_sources() -> Vec<Src> {
             whole_test.push(p.clone());
         }
         for s in &r.sidecars {
-            whole_test.push(sidecar_path(p, s).unwrap_or_else(|| panic!("unresolvable cfg(test) mod {s} in {}", p.display())));
+            whole_test.push(
+                sidecar_path(p, s).unwrap_or_else(|| panic!("unresolvable cfg(test) mod {s} in {}", p.display())),
+            );
         }
     }
     parsed
@@ -372,11 +388,15 @@ fn the_plaintext_scan_sees_the_exempt_writes() {
     let raw = fs::read_to_string(repo_root().join("host/src/pg/mod.rs")).unwrap();
     assert!(raw.contains("fn the_connect_audit_test_restores_the_plaintext_optout"));
     let s = srcs.iter().find(|s| s.rel == "host/src/pg/mod.rs").expect("pg/mod.rs scanned");
-    let seen = find_all(s, "set_var(").chain(find_all(s, "remove_var("))
+    let seen = find_all(s, "set_var(")
+        .chain(find_all(s, "remove_var("))
         .filter(|&o| raw[o..(o + 120).min(raw.len())].contains("\"RESTACT_PG_ALLOW_PLAINTEXT\""))
         .count();
     assert!(seen >= 5, "the scan found only {seen} opt-out writes in pg/mod.rs; the scanner is broken");
-    assert!(srcs.iter().any(|s| s.rel == "host/src/pg/shared.rs" && !s.test_ranges.is_empty()), "pg/shared.rs test region not detected");
+    assert!(
+        srcs.iter().any(|s| s.rel == "host/src/pg/shared.rs" && !s.test_ranges.is_empty()),
+        "pg/shared.rs test region not detected"
+    );
 }
 
 /// restact#1166. Every PostgreSQL pool or connection a test opens goes through the shared test
@@ -414,7 +434,8 @@ fn every_test_opened_postgres_pool_goes_through_the_shared_builder() {
 /// The connect scan must be able to see a test region at all, or it would pass vacuously.
 fn the_connect_scan_covers_the_known_test_regions() {
     let srcs = load_sources();
-    for rel in ["host/src/tests/typed_values_tests.rs", "host/src/tests/object_count_tests.rs", "host/src/pg/store.rs"] {
+    for rel in ["host/src/tests/typed_values_tests.rs", "host/src/tests/object_count_tests.rs", "host/src/pg/store.rs"]
+    {
         let s = srcs.iter().find(|s| s.rel == rel).unwrap_or_else(|| panic!("{rel} not scanned"));
         assert!(!s.test_ranges.is_empty(), "{rel}: no test region detected");
     }

@@ -43,7 +43,12 @@ fn node(url: &str) -> Node {
         TARGET,
         NativeVerbSpec::new(
             VerbKind::Action,
-            Policy { owner: "pgcap".to_string(), read: vec![Subject::Public], execute: vec![Subject::Public], write: vec![Subject::Owner] },
+            Policy {
+                owner: "pgcap".to_string(),
+                read: vec![Subject::Public],
+                execute: vec![Subject::Public],
+                write: vec![Subject::Owner],
+            },
         ),
         Arc::new(|_ctx| Ok(Vec::new())),
     );
@@ -88,7 +93,13 @@ fn body(kind: &str) -> Value {
     }
 }
 
-async fn send(st: &Arc<AppState>, method: Method, uri: &str, owner: &str, payload: &str) -> (StatusCode, HeaderMap, Value) {
+async fn send(
+    st: &Arc<AppState>,
+    method: Method,
+    uri: &str,
+    owner: &str,
+    payload: &str,
+) -> (StatusCode, HeaderMap, Value) {
     let req = Request::builder()
         .method(method)
         .uri(uri)
@@ -112,8 +123,16 @@ fn assert_quota_refusal(r: &(StatusCode, HeaderMap, Value), kind: &str) {
     let (s, h, v) = r;
     assert_eq!(*s, StatusCode::TOO_MANY_REQUESTS, "{kind}: {v}");
     assert_eq!(v["restact_code"], "quota", "{kind}: {v}");
-    assert!(h.get(header::RETRY_AFTER).is_none(), "{kind}: a per-owner cap carries no Retry-After, got {:?}", h.get(header::RETRY_AFTER));
-    assert_eq!(v["detail"], format!("the per-owner cap of {CAP} {} is reached; delete one first", noun(kind)), "{kind}: {v}");
+    assert!(
+        h.get(header::RETRY_AFTER).is_none(),
+        "{kind}: a per-owner cap carries no Retry-After, got {:?}",
+        h.get(header::RETRY_AFTER)
+    );
+    assert_eq!(
+        v["detail"],
+        format!("the per-owner cap of {CAP} {} is reached; delete one first", noun(kind)),
+        "{kind}: {v}"
+    );
 }
 
 /// Rows of `kind` the database holds for `owner`, read through a node's store.
@@ -126,6 +145,7 @@ fn seed(nodes: &[&Node], owner: &str, kind: &str, tag: &str) -> String {
     // Per owner, so cells running at once on one database never overwrite each other's seeded rows.
     let id = format!("t1797-{owner}-{tag}");
     let rec = RegistrationRecord {
+        target_owner: None,
         id: id.clone(),
         kind: kind.to_string(),
         owner: owner.to_string(),
@@ -159,7 +179,10 @@ fn unique(tag: &str) -> String {
 /// Two nodes on the one database, or `None` (SKIP) with no URL configured.
 fn two_nodes() -> Option<(Node, Node, std::sync::RwLockReadGuard<'static, ()>, crate::pg::test_support::Scope)> {
     let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
-        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
         return None;
     };
     let shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
@@ -176,7 +199,11 @@ async fn pg_reg_cap_stale_peer_cannot_exceed_the_cap() {
         let first = create(&a.st, &owner, kind).await;
         assert_eq!(first.0, StatusCode::CREATED, "setup: node A's create fits under the cap ({kind}): {}", first.2);
         // Node B was not told of A's create (no reload): its registry still shows cap minus one.
-        assert_eq!(b.st.regs.snapshot().values().filter(|r| r.owner == owner && r.kind == kind).count(), CAP - 1, "setup: B's registry is stale");
+        assert_eq!(
+            b.st.regs.snapshot().values().filter(|r| r.owner == owner && r.kind == kind).count(),
+            CAP - 1,
+            "setup: B's registry is stale"
+        );
         let second = create(&b.st, &owner, kind).await;
         let held = rows(&a, &owner, kind);
         cleanup(&a, &owner);
@@ -252,7 +279,10 @@ async fn pg_reg_cap_a_delete_frees_capacity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_reg_cap_a_create_waits_on_a_held_owner_lock_and_counts_after_it() {
     let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
-        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
         return;
     };
     let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
@@ -303,7 +333,10 @@ async fn pg_reg_cap_a_create_waits_on_a_held_owner_lock_and_counts_after_it() {
             .expect("the peer's row");
         sqlx::query("COMMIT").execute(&mut holder).await.expect("commit");
 
-        let refused = tokio::time::timeout(std::time::Duration::from_secs(30), create_b).await.expect("the create finishes").expect("task");
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(30), create_b)
+            .await
+            .expect("the create finishes")
+            .expect("task");
         let held = rows(&a, &owner, kind);
         cleanup(&a, &owner);
         assert_quota_refusal(&refused, kind);
@@ -319,7 +352,10 @@ async fn pg_reg_snapshot_loops_and_requests_run_while_a_create_waits_on_the_owne
     const PROBE: std::time::Duration = std::time::Duration::from_secs(3);
     const FALLBACK: std::time::Duration = std::time::Duration::from_secs(4);
     let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
-        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
         return;
     };
     let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
@@ -342,7 +378,8 @@ async fn pg_reg_snapshot_loops_and_requests_run_while_a_create_waits_on_the_owne
         .execute(&mut holder)
         .await
         .expect("hold the owner's create lock");
-    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut holder).await.expect("holder pid");
+    let holder_pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut holder).await.expect("holder pid");
 
     let (sa, oa) = (a.st.clone(), owner.clone());
     let create_a = tokio::spawn(async move { create(&sa, &oa, "schedule").await });
@@ -357,7 +394,10 @@ async fn pg_reg_snapshot_loops_and_requests_run_while_a_create_waits_on_the_owne
         if waiting > 0 {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "the create never waited on the owner's lock (the intercept did not fire)");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the create never waited on the owner's lock (the intercept did not fire)"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
@@ -374,7 +414,11 @@ async fn pg_reg_snapshot_loops_and_requests_run_while_a_create_waits_on_the_owne
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("fallback runtime");
             rt.block_on(async {
                 let mut c = crate::pg::test_support::raw_connect(&url).await.expect("fallback connection");
-                sqlx::query("SELECT pg_terminate_backend($1)").bind(holder_pid).execute(&mut c).await.expect("terminate the holder");
+                sqlx::query("SELECT pg_terminate_backend($1)")
+                    .bind(holder_pid)
+                    .execute(&mut c)
+                    .await
+                    .expect("terminate the holder");
             });
             true
         })
@@ -383,7 +427,8 @@ async fn pg_reg_snapshot_loops_and_requests_run_while_a_create_waits_on_the_owne
     let sa = a.st.clone();
     let (swept, sweep_took) = timed(async move { super::fire_due_schedules(&sa, 0).await as i64 }).await;
     let (sa, ow) = (a.st.clone(), owner.clone());
-    let (health, health_took) = timed(async move { send(&sa, Method::GET, "/healthz", &ow, "").await.0.as_u16() as i64 }).await;
+    let (health, health_took) =
+        timed(async move { send(&sa, Method::GET, "/healthz", &ow, "").await.0.as_u16() as i64 }).await;
     let still_waiting = !create_a.is_finished();
 
     let _ = cancel.send(());
@@ -391,14 +436,23 @@ async fn pg_reg_snapshot_loops_and_requests_run_while_a_create_waits_on_the_owne
     if !fell_back {
         sqlx::query("ROLLBACK").execute(&mut holder).await.expect("release the owner's lock");
     }
-    let created = tokio::time::timeout(std::time::Duration::from_secs(30), create_a).await.expect("the create finishes after the lock frees").expect("task");
+    let created = tokio::time::timeout(std::time::Duration::from_secs(30), create_a)
+        .await
+        .expect("the create finishes after the lock frees")
+        .expect("task");
     let over = create(&a.st, &owner, "schedule").await;
     let held = rows(&a, &owner, "schedule");
     cleanup(&a, &owner);
 
     assert!(sweep_took < PROBE, "the schedule sweep took {sweep_took:?} while a create waited on the owner's advisory lock (it waited for the create's store write)");
-    assert!(health_took < PROBE, "GET /healthz took {health_took:?} while a create waited on the owner's advisory lock");
-    assert!(!fell_back && still_waiting, "the create was not waiting when the probes finished (fell back: {fell_back})");
+    assert!(
+        health_took < PROBE,
+        "GET /healthz took {health_took:?} while a create waited on the owner's advisory lock"
+    );
+    assert!(
+        !fell_back && still_waiting,
+        "the create was not waiting when the probes finished (fell back: {fell_back})"
+    );
     assert_eq!(swept, 0, "nothing was due");
     assert_eq!(health, 200, "/healthz answers 200");
     assert_eq!(created.0, StatusCode::CREATED, "the create lands once the lock frees: {}", created.2);
@@ -407,7 +461,9 @@ async fn pg_reg_snapshot_loops_and_requests_run_while_a_create_waits_on_the_owne
 }
 
 /// Runs `fut` as its own task and reports how long it took.
-async fn timed<T: Send + 'static>(fut: impl std::future::Future<Output = T> + Send + 'static) -> (T, std::time::Duration) {
+async fn timed<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> (T, std::time::Duration) {
     let t = std::time::Instant::now();
     let out = tokio::spawn(fut).await.expect("probe task");
     (out, t.elapsed())

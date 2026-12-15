@@ -63,14 +63,9 @@ fn assert_positive_control(label: &str) {
         host.stderr_text()
     );
     let traces = stub.requests().into_iter().find(|q| q.path == "/v1/traces").unwrap();
+    assert!(traces.json.is_some(), "D12: the export codec is http/json — the /v1/traces body must parse as JSON");
     assert!(
-        traces.json.is_some(),
-        "D12: the export codec is http/json — the /v1/traces body must parse as JSON"
-    );
-    assert!(
-        traces
-            .header("content-type")
-            .is_some_and(|v| v.starts_with("application/json")),
+        traces.header("content-type").is_some_and(|v| v.starts_with("application/json")),
         "D12: http/json export must send Content-Type: application/json; got {:?}",
         traces.header("content-type")
     );
@@ -125,10 +120,7 @@ fn c7a_pin1_i_no_endpoint_zero_requests() {
 fn c7a_pin1_ii_sdk_disabled_with_endpoint_zero_requests() {
     let stub = OtlpStub::start();
     {
-        let host = HostProc::start(&[
-            ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
-            ("OTEL_SDK_DISABLED", "true"),
-        ]);
+        let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), ("OTEL_SDK_DISABLED", "true")]);
         host.drive_traffic("pin1ii");
         std::thread::sleep(QUIET_WINDOW);
         host.sigterm();
@@ -201,7 +193,10 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
     let run = c7a_host::worker_parent::drive(cmd, wire, &[runner.as_path()]);
     let stdout = String::from_utf8_lossy(&run.reply_frame).into_owned();
     let stderr = run.stderr;
-    assert!(run.queries > 0, "control: the worker must ask its parent for the runner, or it ran nothing; stderr:\n{stderr}");
+    assert!(
+        run.queries > 0,
+        "control: the worker must ask its parent for the runner, or it ran nothing; stderr:\n{stderr}"
+    );
     assert!(run.reply_frame.len() > 5, "the worker sent no reply ({}); stderr:\n{stderr}", run.status);
     let resp: serde_json::Value = serde_json::from_slice(&run.reply_frame[5..]).unwrap_or_else(|e| {
         panic!("the reply frame must hold one WireResponse ({e}); stdout={stdout:?} stderr:\n{stderr}")

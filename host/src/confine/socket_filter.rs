@@ -10,7 +10,9 @@
 //! open would bypass the rules below.
 
 use super::SocketFilter;
-use seccompiler::{BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule, TargetArch};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule, TargetArch,
+};
 use std::collections::BTreeMap;
 
 const ERRNO: u32 = libc::EACCES as u32;
@@ -24,7 +26,8 @@ const X32_BIT: i64 = 0x4000_0000;
 type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
 fn cond(arg: u8, op: SeccompCmpOp, value: u64) -> Result<SeccompCondition, String> {
-    SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value).map_err(|e| format!("building a socket filter condition: {e}"))
+    SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value)
+        .map_err(|e| format!("building a socket filter condition: {e}"))
 }
 
 fn rule(conds: Vec<SeccompCondition>) -> Result<SeccompRule, String> {
@@ -37,7 +40,11 @@ fn rule(conds: Vec<SeccompCondition>) -> Result<SeccompRule, String> {
 fn database_socket_denials() -> Result<Vec<SeccompRule>, String> {
     let (unix, inet, inet6) = (libc::AF_UNIX as u64, libc::AF_INET as u64, libc::AF_INET6 as u64);
     let (stream, dgram) = (libc::SOCK_STREAM as u64, libc::SOCK_DGRAM as u64);
-    let mut out = vec![rule(vec![cond(0, SeccompCmpOp::Ne, unix)?, cond(0, SeccompCmpOp::Ne, inet)?, cond(0, SeccompCmpOp::Ne, inet6)?])?];
+    let mut out = vec![rule(vec![
+        cond(0, SeccompCmpOp::Ne, unix)?,
+        cond(0, SeccompCmpOp::Ne, inet)?,
+        cond(0, SeccompCmpOp::Ne, inet6)?,
+    ])?];
     for family in [inet, inet6] {
         // Types other than stream (1) and datagram (2): 0, 3, 4..=7 and 8..=15, by the bits that tell them apart.
         for (mask, value) in [(TYPE_BITS, 0), (TYPE_BITS, 3), (0xc, 4), (0x8, 8)] {
@@ -93,7 +100,9 @@ fn target_arch() -> Result<TargetArch, String> {
 
 /// The compiled program for `kind`: allow everything except what the table names, which fails with `EACCES`.
 pub(super) fn program(kind: SocketFilter) -> Result<BpfProgram, String> {
-    let filter = SeccompFilter::new(rule_table(kind)?, SeccompAction::Allow, SeccompAction::Errno(ERRNO), target_arch()?).map_err(|e| format!("building the socket filter: {e}"))?;
+    let filter =
+        SeccompFilter::new(rule_table(kind)?, SeccompAction::Allow, SeccompAction::Errno(ERRNO), target_arch()?)
+            .map_err(|e| format!("building the socket filter: {e}"))?;
     BpfProgram::try_from(filter).map_err(|e| format!("compiling the socket filter: {e}"))
 }
 
@@ -103,7 +112,8 @@ pub(super) fn install(kind: SocketFilter) -> Result<(), String> {
     if super::test_seam() == Some(super::TestSeam::Seccomp) {
         return Err("the seccomp socket filter was made unavailable (test seam)".to_string());
     }
-    seccompiler::apply_filter_all_threads(&program(kind)?).map_err(|e| format!("installing the seccomp socket filter: {e}"))
+    seccompiler::apply_filter_all_threads(&program(kind)?)
+        .map_err(|e| format!("installing the seccomp socket filter: {e}"))
 }
 
 /// The filter is evaluated here by a small classic-BPF interpreter, so the rule table is pinned on any host and
@@ -172,7 +182,10 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             numbers.extend(numbers.clone().into_iter().map(|n| n | X32_BIT));
             for nr in numbers {
-                assert!(table.get(&nr).is_some_and(Vec::is_empty), "{kind:?}: syscall {nr} is refused whatever its arguments");
+                assert!(
+                    table.get(&nr).is_some_and(Vec::is_empty),
+                    "{kind:?}: syscall {nr} is refused whatever its arguments"
+                );
                 assert_eq!(eval(&prog, ARCH, nr, [0; 3]), REFUSED, "{kind:?}: syscall {nr}");
             }
         }
@@ -185,7 +198,11 @@ mod tests {
             for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_openat, libc::SYS_connect] {
                 assert_eq!(eval(&prog, ARCH, nr, [0; 3]), ALLOW, "{kind:?}: syscall {nr}");
             }
-            assert_eq!(eval(&prog, 3, libc::SYS_read, [0; 3]), libc::SECCOMP_RET_KILL_PROCESS, "{kind:?}: another ABI is not trusted");
+            assert_eq!(
+                eval(&prog, 3, libc::SYS_read, [0; 3]),
+                libc::SECCOMP_RET_KILL_PROCESS,
+                "{kind:?}: another ABI is not trusted"
+            );
         }
     }
 
@@ -198,11 +215,28 @@ mod tests {
         for kind in [SocketFilter::NoSockets, SocketFilter::Database] {
             for flags in [0, NONBLOCK | CLOEXEC] {
                 for ty in [libc::SOCK_STREAM as u64, libc::SOCK_DGRAM as u64, libc::SOCK_SEQPACKET as u64] {
-                    assert_eq!(socketpair(kind, libc::AF_UNIX, ty | flags, 0), ALLOW, "{kind:?}: a unix pair of type {ty}|{flags:#o}");
+                    assert_eq!(
+                        socketpair(kind, libc::AF_UNIX, ty | flags, 0),
+                        ALLOW,
+                        "{kind:?}: a unix pair of type {ty}|{flags:#o}"
+                    );
                 }
             }
-            for domain in [libc::AF_UNSPEC, libc::AF_INET, libc::AF_INET6, libc::AF_TIPC, libc::AF_RDS, libc::AF_NETLINK, libc::AF_VSOCK, libc::AF_PACKET] {
-                assert_eq!(socketpair(kind, domain, libc::SOCK_STREAM as u64, 0), REFUSED, "{kind:?}: family {domain} is refused");
+            for domain in [
+                libc::AF_UNSPEC,
+                libc::AF_INET,
+                libc::AF_INET6,
+                libc::AF_TIPC,
+                libc::AF_RDS,
+                libc::AF_NETLINK,
+                libc::AF_VSOCK,
+                libc::AF_PACKET,
+            ] {
+                assert_eq!(
+                    socketpair(kind, domain, libc::SOCK_STREAM as u64, 0),
+                    REFUSED,
+                    "{kind:?}: family {domain} is refused"
+                );
             }
             assert_eq!(socketpair(kind, libc::AF_INET, 6, libc::IPPROTO_SCTP), REFUSED, "{kind:?}: an SCTP pair");
         }
@@ -210,8 +244,18 @@ mod tests {
 
     #[test]
     fn a_filesystem_worker_may_create_no_socket() {
-        for (domain, ty, proto) in [(libc::AF_INET, 1, 0), (libc::AF_INET6, 2, 0), (libc::AF_UNIX, 1, 0), (libc::AF_NETLINK, 3, 0), (libc::AF_INET, 1, 262)] {
-            assert_eq!(socket(SocketFilter::NoSockets, domain, ty, proto), REFUSED, "domain {domain} type {ty} protocol {proto}");
+        for (domain, ty, proto) in [
+            (libc::AF_INET, 1, 0),
+            (libc::AF_INET6, 2, 0),
+            (libc::AF_UNIX, 1, 0),
+            (libc::AF_NETLINK, 3, 0),
+            (libc::AF_INET, 1, 262),
+        ] {
+            assert_eq!(
+                socket(SocketFilter::NoSockets, domain, ty, proto),
+                REFUSED,
+                "domain {domain} type {ty} protocol {proto}"
+            );
         }
     }
 
@@ -231,7 +275,11 @@ mod tests {
         ];
         for (domain, ty, proto) in allowed {
             for flags in [0, NONBLOCK, CLOEXEC, NONBLOCK | CLOEXEC] {
-                assert_eq!(socket(SocketFilter::Database, domain, ty | flags, proto), ALLOW, "domain {domain} type {ty:#o}|{flags:#o} protocol {proto}");
+                assert_eq!(
+                    socket(SocketFilter::Database, domain, ty | flags, proto),
+                    ALLOW,
+                    "domain {domain} type {ty:#o}|{flags:#o} protocol {proto}"
+                );
             }
         }
         let mptcp = 262;
@@ -255,7 +303,11 @@ mod tests {
         ];
         for (domain, ty, proto) in denied {
             for flags in [0, NONBLOCK | CLOEXEC] {
-                assert_eq!(socket(SocketFilter::Database, domain, ty | flags, proto), REFUSED, "domain {domain} type {ty:#o}|{flags:#o} protocol {proto}");
+                assert_eq!(
+                    socket(SocketFilter::Database, domain, ty | flags, proto),
+                    REFUSED,
+                    "domain {domain} type {ty:#o}|{flags:#o} protocol {proto}"
+                );
             }
         }
     }
@@ -275,7 +327,11 @@ mod tests {
                         let want = if want_allowed { ALLOW } else { REFUSED };
                         let what = format!("domain {domain} type {ty}|{flags:#o} protocol {proto}");
                         assert_eq!(socket(SocketFilter::Database, domain, ty | flags, proto), want, "database: {what}");
-                        assert_eq!(socket(SocketFilter::NoSockets, domain, ty | flags, proto), REFUSED, "no sockets: {what}");
+                        assert_eq!(
+                            socket(SocketFilter::NoSockets, domain, ty | flags, proto),
+                            REFUSED,
+                            "no sockets: {what}"
+                        );
                     }
                 }
             }
@@ -286,7 +342,9 @@ mod tests {
     #[test]
     fn the_x32_numbering_of_socket_follows_the_same_rules() {
         let prog = program(SocketFilter::Database).unwrap();
-        let socket32 = |domain: i32, ty: u64, proto: i32| eval(&prog, ARCH, libc::SYS_socket | X32_BIT, [domain as u64, ty, proto as u64]);
+        let socket32 = |domain: i32, ty: u64, proto: i32| {
+            eval(&prog, ARCH, libc::SYS_socket | X32_BIT, [domain as u64, ty, proto as u64])
+        };
         assert_eq!(socket32(libc::AF_INET, 1, 262), REFUSED);
         assert_eq!(socket32(libc::AF_INET, 1, 0), ALLOW);
         let pair32 = |domain: i32| eval(&prog, ARCH, libc::SYS_socketpair | X32_BIT, [domain as u64, 1, 0]);

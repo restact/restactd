@@ -77,7 +77,8 @@ fn row_has(f: &Fixture, key: &str) -> bool {
 
 fn reserved_micros(f: &Fixture) -> String {
     let attrs = f.exec.object_get(STATE, &registrant_principal("alice")).expect("state readable");
-    let totals: serde_json::Value = serde_json::from_str(attrs.get("totals").and_then(|v| v.as_str()).unwrap()).unwrap();
+    let totals: serde_json::Value =
+        serde_json::from_str(attrs.get("totals").and_then(|v| v.as_str()).unwrap()).unwrap();
     totals.get("reservedUsdMicros").and_then(|v| v.as_str()).unwrap_or("0").to_string()
 }
 

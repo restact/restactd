@@ -59,14 +59,17 @@ fn stub_for(prefix: &'static str, fault: Fault, log: Arc<Mutex<Vec<String>>>) ->
         };
         let at = |p: &str| format!("{prefix}{p}");
         match (req.method.as_str(), path) {
-            ("GET", "/.well-known/restact") if fault == Fault::NotDiscovery => Reply::json(200, json!({"hello": "the application"})),
+            ("GET", "/.well-known/restact") if fault == Fault::NotDiscovery => {
+                Reply::json(200, json!({"hello": "the application"}))
+            }
             ("GET", "/.well-known/restact") => {
                 let route = if fault == Fault::RouteCarriesPrefix {
                     format!("{}/widgets/w1:greet", prefix.trim_start_matches('/'))
                 } else {
                     "widgets/w1:greet".to_string()
                 };
-                let openapi = if fault == Fault::OpenapiOutsideBase { "/openapi.json".to_string() } else { at("/openapi.json") };
+                let openapi =
+                    if fault == Fault::OpenapiOutsideBase { "/openapi.json".to_string() } else { at("/openapi.json") };
                 Reply::json(
                     200,
                     json!({
@@ -81,7 +84,10 @@ fn stub_for(prefix: &'static str, fault: Fault, log: Arc<Mutex<Vec<String>>>) ->
                     }),
                 )
             }
-            ("GET", "/openapi.json") => Reply::json(200, json!({"openapi": "3.1.0", "info": {"x-restact": {}}, "paths": {"/v1/widgets/w1:greet": {}}})),
+            ("GET", "/openapi.json") => Reply::json(
+                200,
+                json!({"openapi": "3.1.0", "info": {"x-restact": {}}, "paths": {"/v1/widgets/w1:greet": {}}}),
+            ),
             ("POST", "/v1/conf:run") => {
                 let loc = match fault {
                     Fault::LocationOutsideBase => "/operations/1".to_string(),
@@ -92,24 +98,41 @@ fn stub_for(prefix: &'static str, fault: Fault, log: Arc<Mutex<Vec<String>>>) ->
                 };
                 Reply::located(202, &loc, json!({"name": "operations/1", "done": false}))
             }
-            ("GET" | "DELETE", "/operations/1" | "/v1/operations/1") => Reply::json(200, json!({"name": "operations/1", "done": true, "output": "polled"})),
+            ("GET" | "DELETE", "/operations/1" | "/v1/operations/1") => {
+                Reply::json(200, json!({"name": "operations/1", "done": true, "output": "polled"}))
+            }
             ("GET", "/v1/conf:wc") => {
                 let r = Reply::json(200, json!(3)).with_header("x-content-type-options", "nosniff");
                 match fault {
                     Fault::NoCsp => r,
                     Fault::WeakCsp => r.with_header("content-security-policy", "default-src *"),
-                    Fault::CspNoneWithSource => r.with_header("content-security-policy", "default-src 'none' *; form-action 'none'"),
+                    Fault::CspNoneWithSource => {
+                        r.with_header("content-security-policy", "default-src 'none' *; form-action 'none'")
+                    }
                     Fault::CspNoFormAction => r.with_header("content-security-policy", "default-src 'none'"),
-                    Fault::CspFrameSrcOpen => r.with_header("content-security-policy", "default-src 'none'; frame-src *; form-action 'none'"),
-                    Fault::CspFencedFrameOpen => r.with_header("content-security-policy", "default-src 'none'; form-action 'none'; fenced-frame-src https:"),
-                    Fault::CspScriptNone => r.with_header("content-security-policy", "default-src 'none'; script-src 'none'; form-action 'none'; frame-ancestors 'self'"),
+                    Fault::CspFrameSrcOpen => {
+                        r.with_header("content-security-policy", "default-src 'none'; frame-src *; form-action 'none'")
+                    }
+                    Fault::CspFencedFrameOpen => r.with_header(
+                        "content-security-policy",
+                        "default-src 'none'; form-action 'none'; fenced-frame-src https:",
+                    ),
+                    Fault::CspScriptNone => r.with_header(
+                        "content-security-policy",
+                        "default-src 'none'; script-src 'none'; form-action 'none'; frame-ancestors 'self'",
+                    ),
                     _ => r.with_header("content-security-policy", STRICT_CSP),
                 }
             }
             // An object read: `$links` and `$verbs` are URI references.
             ("GET", p) if p.starts_with("/v1/") && !p.contains(':') => {
-                let links = if fault == Fault::LinksOutsideBase { "/v1/widgets/w1".to_string() } else { at("/v1/widgets/w1") };
-                let verbs = if fault == Fault::VerbsOutsideBase { "/v1/widgets/w1:greet/meta".to_string() } else { at("/v1/widgets/w1:greet/meta") };
+                let links =
+                    if fault == Fault::LinksOutsideBase { "/v1/widgets/w1".to_string() } else { at("/v1/widgets/w1") };
+                let verbs = if fault == Fault::VerbsOutsideBase {
+                    "/v1/widgets/w1:greet/meta".to_string()
+                } else {
+                    at("/v1/widgets/w1:greet/meta")
+                };
                 Reply::json(200, json!({"$name": "widgets/w1", "$links": {"self": links}, "$verbs": {"greet": verbs}}))
             }
             ("PUT", p) if p.starts_with("/v1/") && !p.contains(':') => Reply::empty(204),
@@ -137,8 +160,15 @@ fn run(prefix: &'static str, fault: Fault) -> (stub::Report, Vec<String>) {
 
 /// The stub saw requests under the prefix, so a pass is not a vacuous one.
 fn assert_reached(rep: &stub::Report, seen: &[String]) {
-    assert!(seen.iter().any(|t| t == "GET /restact/.well-known/restact"), "the runner never asked the base for discovery: {seen:?}\n{}", rep.dump());
-    assert!(seen.iter().any(|t| t == "GET /restact/v1/conf:wc?input=a%20b"), "no verb call reached the stub, so the CSP check cannot have run: {seen:?}");
+    assert!(
+        seen.iter().any(|t| t == "GET /restact/.well-known/restact"),
+        "the runner never asked the base for discovery: {seen:?}\n{}",
+        rep.dump()
+    );
+    assert!(
+        seen.iter().any(|t| t == "GET /restact/v1/conf:wc?input=a%20b"),
+        "no verb call reached the stub, so the CSP check cannot have run: {seen:?}"
+    );
 }
 
 fn assert_only_fails(rep: &stub::Report, failing: &str, seen: &[String]) {
@@ -218,7 +248,10 @@ fn base_01_02_03_fault_matrix_and_post_setup_discovery() {
                 } else {
                     json!([])
                 };
-                Reply::json(200, json!({"service": {"version": "0.1", "consistency": "conditional", "defaultCapabilities": {}, "features": []}, "verbs": verbs}))
+                Reply::json(
+                    200,
+                    json!({"service": {"version": "0.1", "consistency": "conditional", "defaultCapabilities": {}, "features": []}, "verbs": verbs}),
+                )
             }
             _ => Reply::json(404, json!({})),
         }
@@ -274,6 +307,12 @@ fn at_the_empty_prefix_none_of_the_four_checks_runs_and_the_rest_of_the_report_i
         v.sort();
         v
     };
-    assert_eq!(strip(&root), strip(&prefixed), "the prefix changes only the four checks\nroot:\n{}\nprefixed:\n{}", root.dump(), prefixed.dump());
+    assert_eq!(
+        strip(&root),
+        strip(&prefixed),
+        "the prefix changes only the four checks\nroot:\n{}\nprefixed:\n{}",
+        root.dump(),
+        prefixed.dump()
+    );
     assert_eq!(prefixed.verdicts.len(), root.verdicts.len() + 4, "root has {} verdicts", root.verdicts.len());
 }
