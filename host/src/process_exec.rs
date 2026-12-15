@@ -53,6 +53,10 @@ pub struct WireRequest {
     /// frame; text it cannot read runs nothing. An older payload without it is an unscoped request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_scope: Option<String>,
+    /// ADR-0196 D1: the request is a schedule or subscription firing, whose registrant lends its authority to the
+    /// target and everything below it. The worker puts it on its root frame as the in-process executor does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub firing: bool,
     /// ADR-0180 D3: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
     /// cache, so the worker asks for nothing. Never the cache key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1052,6 +1056,7 @@ impl ProcessExecutor {
             claims: principal.claims.clone(),
             actor: crate::delegation::invoke_actor(),
             write_scope: crate::write_scope::invoke_write_scope().map(|s| s.wire_text()),
+            firing: crate::delegation::in_firing(),
             artifact_key_b64: self.artifact.as_ref().map(|a| {
                 use base64::Engine as _;
                 zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(a.boot_key().as_bytes()))
@@ -2447,6 +2452,7 @@ mod tests {
             claims,
             actor: None,
             write_scope: None,
+            firing: false,
             artifact_key_b64: None,
             artifact_answer_cap: 0,
             identity_key_b64: None,

@@ -786,6 +786,7 @@ impl WasmtimeExecutor {
             history: Vec::new(),
             delegation: Default::default(),
             code_written_by: None,
+            code_full_authority: false,
             declarations_written_by: None,
             props_written_by: None,
         };
@@ -795,7 +796,7 @@ impl WasmtimeExecutor {
         set_version_provenance(&mut rec, &stamp_ctx);
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
-        rec.apply_writers(prior_rec.as_ref(), stamp_ctx.authored, writer.as_deref());
+        rec.apply_writers(prior_rec.as_ref(), stamp_ctx.authored, writer.as_deref(), stamp_ctx.via.is_some());
         if self.ctx.coordinator.spans_nodes() {
             drop_unstored_history(&*self.store, &mut rec);
         }
@@ -842,6 +843,7 @@ impl WasmtimeExecutor {
                 runs_as_owner,
                 invoker_grant,
                 owner_authored: rec.owner_authored(),
+                code_writer: rec.code_writer(),
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 code_fault: None,
@@ -899,6 +901,7 @@ impl WasmtimeExecutor {
             invoker: Principal::anonymous(),
             owner: "anonymous".to_string(),
             owner_chain: false,
+            lent: false,
             actor: None,
             write_scope: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
@@ -1156,6 +1159,7 @@ impl WasmtimeExecutor {
             history: Vec::new(),
             delegation: Default::default(),
             code_written_by: None,
+            code_full_authority: false,
             declarations_written_by: None,
             props_written_by: None,
         };
@@ -1165,7 +1169,7 @@ impl WasmtimeExecutor {
         set_version_provenance(&mut rec, &stamp_ctx);
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
-        rec.apply_writers(prior_rec.as_ref(), stamp_ctx.authored, writer.as_deref());
+        rec.apply_writers(prior_rec.as_ref(), stamp_ctx.authored, writer.as_deref(), stamp_ctx.via.is_some());
         if self.ctx.coordinator.spans_nodes() {
             drop_unstored_history(&*self.store, &mut rec);
         }
@@ -1200,6 +1204,7 @@ impl WasmtimeExecutor {
                 runs_as_owner,
                 invoker_grant,
                 owner_authored: rec.owner_authored(),
+                code_writer: rec.code_writer(),
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 code_fault: None,

@@ -82,6 +82,7 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
         DeployedVerb {
             declared: Default::default(),
             owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
             sha256: SHA.to_string(),
             kind,
             limits: Limits { wall_clock_ms: WALL_MS, ..Limits::default() },
@@ -189,6 +190,7 @@ fn hook(e: &WasmtimeExecutor, object: &str, marker: &str) {
         DeployedVerb {
             declared: Default::default(),
             owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
             sha256: sha,
             kind: VerbKind::Action,
             limits: Limits::default(),
@@ -743,7 +745,7 @@ fn the_http_compose_refusal_is_decided_on_the_resolved_record() {
             &p,
             &None,
             &None,
-            CallerCtx { caps: CapSet::all(), kind: Some(VerbKind::Action), edge: None, under_http, owner_chain: false },
+            CallerCtx { caps: CapSet::all(), kind: Some(VerbKind::Action), edge: None, under_http, owner_chain: false, lent: false, hook_root: false },
             resolved,
             None,
         )

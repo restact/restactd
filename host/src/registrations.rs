@@ -1199,7 +1199,7 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
             }
         }
         Ran::Done(crate::delegation::with_invoke_actor(actor, || {
-            exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
+            crate::delegation::with_firing(true, || exec.invoke(&route, Some(VerbKind::Action), &registrant, input))
         }))
     })
     .await;
@@ -1230,7 +1230,7 @@ fn outcome_of_error(err: crate::wasm_exec::InvokeError) -> (&'static str, &'stat
     use crate::wasm_exec::InvokeError as E;
     let host_refusal = match &err {
         E::Quota(hit) if hit.pre_run => Some("quota"),
-        E::Guest { code, .. } | E::Remote { code, .. } if code == "delegation-bound" => Some("delegation-bound"),
+        E::Guest { code, .. } | E::Remote { code, .. } | E::Refused { code, .. } if code == "delegation-bound" => Some("delegation-bound"),
         _ => None,
     };
     let code = crate::http_util::registration_error_code(err);

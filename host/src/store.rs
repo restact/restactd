@@ -226,6 +226,10 @@ pub struct DeploymentRecord {
     /// The latest write of the verb's code (a deployment, `PUT :verb/code`, a rollback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_written_by: Option<String>,
+    /// The latest code write was made by the verb's owner with a full-authority credential, not a delegated
+    /// one (ADR-0196 D3). Absent reads false, so a record without it is refused under lent authority.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_full_authority: bool,
     /// The latest deployment, which sets the description and schemas with the call graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declarations_written_by: Option<String>,
@@ -471,11 +475,14 @@ impl DeploymentRecord {
         self.dedupe_live_from_history();
     }
 
-    /// Advance the ADR-0191 D7 writer records for a write by `writer` of the kind `authored`. Only a
-    /// deployment creates a definition, so a code or policy write with no prior record leaves them unset.
-    pub fn apply_writers(&mut self, prior: Option<&DeploymentRecord>, authored: Authored, writer: Option<&str>) {
+    /// Advance the ADR-0191 D7 writer records for a write by `writer` of the kind `authored`; `delegated`
+    /// says the credential carried a delegation (ADR-0196 D3). Only a deployment creates a definition, so a
+    /// code or policy write with no prior record leaves them unset.
+    pub fn apply_writers(&mut self, prior: Option<&DeploymentRecord>, authored: Authored, writer: Option<&str>, delegated: bool) {
         let writer = writer.map(str::to_string);
+        let full = !delegated && writer.as_deref() == Some(self.owner.as_str());
         let Some(prior) = prior else {
+            self.code_full_authority = authored == Authored::Deployment && full;
             if authored == Authored::Deployment {
                 self.code_written_by = writer.clone();
                 self.declarations_written_by = writer.clone();
@@ -488,6 +495,10 @@ impl DeploymentRecord {
             return;
         };
         self.props_written_by = prior.props_written_by.clone();
+        self.code_full_authority = match authored {
+            Authored::Deployment | Authored::Code => full,
+            Authored::Nothing => prior.code_full_authority,
+        };
         match authored {
             Authored::Deployment => {
                 self.code_written_by = writer.clone();
@@ -501,6 +512,16 @@ impl DeploymentRecord {
                 self.code_written_by = prior.code_written_by.clone();
                 self.declarations_written_by = prior.declarations_written_by.clone();
             }
+        }
+    }
+
+    /// Who wrote the current code, as the lent-authority check reads it (ADR-0196 D2): the owner with a
+    /// full-authority credential, the owner under a delegation, or another principal (or none recorded).
+    pub fn code_writer(&self) -> crate::registry::CodeWriter {
+        match (self.code_written_by.as_deref() == Some(self.owner.as_str()), self.code_full_authority) {
+            (true, true) => crate::registry::CodeWriter::OwnerFull,
+            (true, false) => crate::registry::CodeWriter::OwnerDelegated,
+            (false, _) => crate::registry::CodeWriter::NotOwner,
         }
     }
 
@@ -7223,7 +7244,7 @@ mod tests {
     fn apply_writers_without_a_prior_record_sets_them_only_for_a_deployment() {
         for (authored, want) in [(Authored::Deployment, Some("alice")), (Authored::Code, None), (Authored::Nothing, None)] {
             let mut r = rec("w:act", "h");
-            r.apply_writers(None, authored, Some("alice"));
+            r.apply_writers(None, authored, Some("alice"), false);
             let want = want.map(str::to_string);
             assert_eq!((&r.code_written_by, &r.declarations_written_by, &r.props_written_by), (&want, &want, &want), "{authored:?}");
         }
@@ -7232,6 +7253,7 @@ mod tests {
     fn rec(route: &str, sha: &str) -> DeploymentRecord {
         DeploymentRecord {
             code_written_by: None,
+            code_full_authority: false,
             declarations_written_by: None,
             props_written_by: None,
             route: route.to_string(),
