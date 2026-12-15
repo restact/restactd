@@ -13,7 +13,7 @@ probe() { # crate-dir -> $tmp/<crate-dir>: a copy of its build script around a m
   printf '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\nbuild = "build.rs"\n[workspace]\n' > "$d/Cargo.toml"
   printf 'fn main() { println!("{}", env!("RESTACTD_BUILD_INFO")); }\n' > "$d/src/main.rs"
 }
-run() { # crate-dir [VAR=value ...] -> OUT, RC
+run() { # crate-dir [VAR=value ...] -> OUT, RC; a fresh target per cell, so the rerun-if-changed watch is not exercised here
   d="$tmp/$1"; shift
   n=$((n + 1)) # a fresh target per run: the build script watches the vcs file only while it exists
   OUT="$(cd "$d" && env -u RESTACT_RELEASE_VERSION -u RESTACT_BUILD_COMMIT -u RESTACT_BUILD_JS_RUNNER_SHA -u RESTACT_BUILD_PY_RUNNER_SHA \

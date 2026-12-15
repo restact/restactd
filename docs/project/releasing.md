@@ -127,13 +127,13 @@ Two tag rulesets cover `refs/tags/v*`: only the maintainers can create a `v*` ta
 
 ## Publishing the crates
 
-A maintainer publishes the crates to crates.io by hand; the release workflow does not. Do it after `publish` has created the GitHub release, from a clean checkout of the tag, logged in with `cargo login`. Use a short-lived crates.io token scoped to `publish-new`, `publish-update` and `change-owners` for the five crate names. After the last publish, add the other maintainer to each crate with `cargo owner --add <login> <crate>`, then revoke the token.
+A maintainer publishes the crates to crates.io by hand; the release workflow does not. Do it after `publish` has created the GitHub release, from a clean checkout of the tag, logged in with `cargo login`. Use a short-lived crates.io token scoped to `publish-new`, `publish-update` and `change-owners` for the five crate names. After the last publish, add the other maintainer to each crate with `cargo owner --add <login> <crate>`, then revoke the token. The other maintainer must accept each invitation; revoking the token does not cancel them.
 
 ```sh
 cargo fetch --locked                                   # package-check runs --offline, so fill the cache first
 make package-check sdk-package-check                  # sdk-package-check only when the SDK's version changed
-for c in restact-cwasm restactd restact restact-conformance; do cargo package -p "$c" --list --locked | grep -qx .cargo_vcs_info.json || echo "no vcs file in $c"; done   # each line is a failure
-cargo package --manifest-path sdk/rust/Cargo.toml --list --locked --target wasm32-wasip2 | grep -qx .cargo_vcs_info.json || echo "no vcs file in restact-sdk"   # only when the SDK is published
+for c in restact-cwasm restactd restact restact-conformance; do cargo package -p "$c" --list --locked | grep -qFx .cargo_vcs_info.json || echo "no vcs file in $c"; done   # each line is a failure
+cargo package --manifest-path sdk/rust/Cargo.toml --list --locked --target wasm32-wasip2 | grep -qFx .cargo_vcs_info.json || echo "no vcs file in restact-sdk"   # only when the SDK is published
 cargo publish --workspace --dry-run --locked           # packages and builds each crate; uploads nothing
 cargo publish -p restact-cwasm --locked
 cargo publish -p restactd --locked
@@ -145,7 +145,7 @@ cargo owner --add <login> restact-cwasm                # then the same for resta
 
 `restactd` depends on `restact-cwasm` at the exact lockstep version, so `restact-cwasm` goes first: crates.io refuses `restactd` until that version is on the index. The other three depend on none of the five and can go in any order. The dry run resolves `restact-cwasm` from its own overlay, so it passes before that crate is on the index. A published version cannot be replaced, only yanked.
 
-The vcs check matters because `cargo package` writes `.cargo_vcs_info.json` only from a git checkout. Never publish from a source tarball or with `--allow-dirty`: without the file, `cargo install` prints `dev`, and a published version cannot be replaced. A crate unpacked from `cargo package` output carries `.cargo_vcs_info.json`, so `cargo install restactd` and `cargo install restact` report the crate version in `--version`, not `dev`, even though no `RESTACT_RELEASE_VERSION` is set. The commit in that line comes from the same file.
+The vcs check matters because `cargo package` writes `.cargo_vcs_info.json` only from a git checkout. Never publish from a source tarball: without the file, `cargo install` prints `dev`, and a published version cannot be replaced. Never publish with `--allow-dirty` either, since the release would then report a `-dirty` commit. A crate unpacked from `cargo package` output carries `.cargo_vcs_info.json`, so `cargo install restactd` and `cargo install restact` report the crate version in `--version`, not `dev`, even though no `RESTACT_RELEASE_VERSION` is set. The commit in that line comes from the same file.
 
 A prerelease (`X.Y.Z-rc.N`) is published the same way. Cargo selects a prerelease only when the requirement names it: `restactd = "0.1.0-rc.1"` or `cargo install restact --locked --version 0.1.0-rc.1`. A requirement such as `"0.1"`, or a bare `cargo install restact`, skips it.
 
