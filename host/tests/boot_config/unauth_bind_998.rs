@@ -3,9 +3,11 @@
 //! `restactd` binary, in-process and with process isolation.
 //!
 //! The Host allowlist (`RESTACT_ALLOWED_HOSTS`) is set in every case but the one that tests the
-//! allowlist refusal after the bind, so elsewhere that older refusal never fires first. Every case binds port 0, so no case
-//! needs a fixed port. An IP literal is refused by the early check, before bootstrap; a host name
-//! only by the check after the bind, which one case drives through this machine's host name. Run with `cargo test -p restactd --test boot_config -- unauth_bind_998::`.
+//! allowlist refusal after the bind, so elsewhere that older refusal never fires first. Every case
+//! binds port 0, so no case needs a fixed port. An IP literal is refused by the early check, before
+//! bootstrap; a host name only by the checks after the bind, which the cases drive through this
+//! machine's host name and through `0`, which resolves to `0.0.0.0` everywhere. Run with
+//! `cargo test -p restactd --test boot_config -- unauth_bind_998::`.
 
 use crate::drained;
 use crate::private_tempdir;

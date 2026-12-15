@@ -723,10 +723,7 @@ fn an_http_action_below_a_plain_action_may_not_compose_an_action_or_a_star_edge(
     }
 }
 
-/// A function frame whose record carries a `*:` pattern (a stored record can: deploy refuses one, a restore does not)
-/// reaches an action with no exact edge recorded as a function call, so the edge check cannot refuse it: the
-/// function-purity rule itself does, with its own detail, and the action does not run. Controls: the same frame
-/// runs a function through the pattern, and an action frame runs the action.
+/// A `*:` pattern on a function record records no exact edge, so only the purity rule refuses the action (ADR-0043).
 /// Kills: a function frame that composes an action whenever the edge check does not catch it.
 #[test]
 fn a_function_frame_reaching_an_action_through_a_pattern_is_refused_by_the_purity_rule() {

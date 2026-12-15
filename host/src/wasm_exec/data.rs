@@ -5663,7 +5663,7 @@ mod tests {
                 assert!(matches!(got, Err(Deny::Forbidden(_))), "{path}: a reader keeps forbidden");
             } else {
                 assert!(
-                    matches!(&got, Err(Deny::Refused { code, .. }) if code == "not-found"),
+                    matches!(&got, Err(Deny::Refused { code, detail }) if code == "not-found" && detail == "object not found"),
                     "{path}: a non-reader is answered as if nothing were stored"
                 );
             }
