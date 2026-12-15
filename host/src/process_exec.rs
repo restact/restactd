@@ -5967,7 +5967,28 @@ mod tests {
             assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "internal"), "got {err:?}");
             assert!(start.elapsed() < Duration::from_millis(3500), "the parent waited out the deadline: {:?}", start.elapsed());
     }
+        /// A worker is not trusted to have validated an event name: an empty, control-character or over-long name never
+        /// reaches the bus, while the valid events around it still do.
+        fn the_parent_drops_a_worker_event_with_an_invalid_name() {
+            let events = serde_json::json!([
+                ["wk/nm/empty", "", "{}", true],
+                ["wk/nm/newline", "say\nhi", "{}", true],
+                ["wk/nm/nul", format!("say{}", char::from(0u8)), "{}", true],
+                ["wk/nm/long", "n".repeat(129), "{}", true],
+                ["wk/nm/ok", "say", "{}", true],
+                ["wk/nm/edge", "n".repeat(128), "{}", true]
+            ]);
+            let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+            let (pe, _dir) = stub_worker(&reply);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            for t in ["wk/nm/empty", "wk/nm/newline", "wk/nm/nul", "wk/nm/long"] {
+                assert!(replay_names(&pe, t).is_empty(), "{t}: an event with an invalid name was forwarded");
+            }
+            assert_eq!(replay_names(&pe, "wk/nm/ok"), vec!["say"], "control: a valid sibling arrives");
+            assert_eq!(replay_names(&pe, "wk/nm/edge"), vec!["n".repeat(128)], "control: a 128-byte name is valid");
+    }
         crate::tests::test_support::run_cases!(
+            the_parent_drops_a_worker_event_with_an_invalid_name,
             the_parent_drops_worker_events_past_the_invocation_total,
             a_worker_reply_past_the_stdout_limit_is_a_failed_worker_and_records_nothing,
             the_parent_stops_reading_a_worker_that_never_stops_writing,

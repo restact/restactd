@@ -8748,6 +8748,20 @@ mod frame_boundary_tests {
         gate_guest_codes(Err(InvokeError::Guest { code: code.into(), message: "m".into() }), &tree).expect_err("err")
     }
 
+    /// Several details minted for one code: the guest's own words are never echoed unless the host
+    /// minted them; an unrecorded message gets the first detail; an unminted code gets none.
+    #[test]
+    fn attested_detail_picks_a_recorded_detail_never_the_guests_text() {
+        let mut t = TreeRefusals::default();
+        t.record("quota", "first words");
+        t.record("quota", "second words");
+        assert_eq!(t.attested_detail("quota", "second words").as_deref(), Some("second words"));
+        assert_eq!(t.attested_detail("quota", "first words").as_deref(), Some("first words"));
+        assert_eq!(t.attested_detail("quota", "forged words").as_deref(), Some("first words"));
+        assert_eq!(t.attested_detail("quota", "").as_deref(), Some("first words"));
+        assert_eq!(t.attested_detail("timeout", "second words"), None);
+    }
+
     /// `a_script_frames_invalid_verb_response_is_attested_and_a_forgery_is_not`: A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; unrecorded,
     /// it is a forgery answered `invalid-input`. The compiled-frame half is the `source_sha256` guard at
     /// the call site, pinned by the Wasm leg of `scripts/verb-contract-test.sh`.
