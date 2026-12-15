@@ -5,7 +5,7 @@
 # fails CI's static job until the copies listed beside each line are updated in the same PR.
 
 # .github/workflows/release.yml (setup-buildx driver-opts), scripts/release/stage-images.sh
-FROM moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c AS buildkit
+FROM moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c AS buildkit
 # scripts/release/push-images.sh, scripts/release/stage-images.sh; an -immutable tag because quay.io rebuilds the plain version tags daily
 FROM quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281 AS skopeo
 # Makefile (STRUCTURIZR_IMAGE, the C4 docs gate)
