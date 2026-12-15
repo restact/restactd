@@ -128,11 +128,13 @@ fn http(port: u16, method: &str, path: &str, host: &str, headers: &[(&str, &str)
 }
 
 fn put_blob(port: u16, path: &str) {
-    let (s, b) = http(port, "PUT", &format!("/v1/{path}"), "127.0.0.1", &[("Content-Type", "application/octet-stream")], &BLOB);
+    let (s, b) =
+        http(port, "PUT", &format!("/v1/{path}"), "127.0.0.1", &[("Content-Type", "application/octet-stream")], &BLOB);
     assert!(s == 200 || s == 201, "blob PUT {path}: {s} {b}");
 }
 
-const TOOLS_CALL: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_object","arguments":{"path":"PATH"}}}"#;
+const TOOLS_CALL: &str =
+    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_object","arguments":{"path":"PATH"}}}"#;
 const MCP_HEADERS: &[(&str, &str)] = &[
     ("Content-Type", "application/json"),
     ("Accept", "application/json, text/event-stream"),
@@ -195,6 +197,8 @@ fn a_malformed_origin_refuses_boot_and_names_the_variable() {
         ("a non-canonical IPv6 literal", "https://[0:0:0:0:0:0:0:1]"),
         ("the literal null", "null"),
         ("an internal space", "https://api example.com"),
+        ("leading whitespace", " https://api.example.com"),
+        ("trailing whitespace", "https://api.example.com "),
     ];
     for (why, v) in cases {
         let err = refused(v);
@@ -205,7 +209,14 @@ fn a_malformed_origin_refuses_boot_and_names_the_variable() {
 /// The control for the refusals: a well-formed origin boots, so the refusals above are the parser, not a host
 /// that refuses every value.
 fn a_well_formed_origin_boots() {
-    for v in [PUBLIC, "https://api.example.com:8443", "http://127.0.0.1:8080", "https://[::1]:8443", "http://h.example:443"] {
+    for v in [
+        PUBLIC,
+        "https://api.example.com:8443",
+        "http://127.0.0.1:8080",
+        "https://[::1]:8443",
+        "http://h.example:443",
+        "https://api.example.com.",
+    ] {
         let (_p, port) = serving(&env_of(Some(v), &[]), v);
         assert_eq!(http(port, "GET", "/healthz", "127.0.0.1", &[], b"").0, 200, "{v}");
     }
@@ -260,7 +271,12 @@ fn no_request_field_steers_the_origin() {
     put_blob(port, "files/raw");
     let host = format!("127.0.0.1:{port}");
     for f in fields {
-        assert_eq!(resource_uri(port, &host, &[*f], "files/raw"), format!("http://{host}/v1/files/raw"), "unset, {}", f.0);
+        assert_eq!(
+            resource_uri(port, &host, &[*f], "files/raw"),
+            format!("http://{host}/v1/files/raw"),
+            "unset, {}",
+            f.0
+        );
     }
 }
 

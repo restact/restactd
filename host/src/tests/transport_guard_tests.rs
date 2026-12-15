@@ -394,3 +394,26 @@ fn cross_origin_guard_all_cases() {
         cross_origin_star_admits_preflighted_refuses_simple,
     );
 }
+
+/// restactd#1863: `RESTACT_PUBLIC_ORIGIN` is parsed the way restact-js's `publicOrigin` is: a trailing-dot host
+/// is accepted, surrounding whitespace is not trimmed.
+#[test]
+fn public_origin_parse_matches_restact_js() {
+    use crate::origin_guard::parse_public_origin;
+    let p = |s: &str| parse_public_origin(Some(std::ffi::OsStr::new(s)));
+    assert_eq!(p("https://api.example.com.").unwrap().as_deref(), Some("https://api.example.com."));
+    assert_eq!(p("https://[::1]:8443").unwrap().as_deref(), Some("https://[::1]:8443"));
+    assert_eq!(parse_public_origin(None).unwrap(), None);
+    for bad in [
+        " https://api.example.com",
+        "https://api.example.com ",
+        "\thttps://api.example.com",
+        "https://api.example.com\n",
+        "https://..",
+        "https://*",
+        "null",
+    ] {
+        let e = p(bad).unwrap_err();
+        assert!(e.contains("RESTACT_PUBLIC_ORIGIN"), "{bad:?}: {e}");
+    }
+}

@@ -106,6 +106,7 @@ pub(crate) fn mk_state_bound(
 ) -> Arc<AppState> {
     Arc::new(AppState {
         max_route_bytes: 1024,
+        public_origin: None,
         host_allowlist: crate::origin_guard::HostAllowlist::parse(None).expect("default allowlist"),
         cors_origins: crate::origin_guard::CorsOrigins::Off,
         delegation_enabled: true,
@@ -528,6 +529,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
     let event_bus = exec.event_bus();
     Arc::new(AppState {
         max_route_bytes: 1024,
+        public_origin: None,
         host_allowlist: crate::origin_guard::HostAllowlist::parse(None).expect("default allowlist"),
         cors_origins: crate::origin_guard::CorsOrigins::Off,
         delegation_enabled: true,
@@ -11229,6 +11231,7 @@ fn oidc_state() -> Arc<AppState> {
     let verifier = Arc::new(crate::oidc::OidcVerifier::new(&cfg, provider));
     Arc::new(AppState {
         max_route_bytes: 1024,
+        public_origin: None,
         host_allowlist: crate::origin_guard::HostAllowlist::parse(None).expect("default allowlist"),
         cors_origins: crate::origin_guard::CorsOrigins::Off,
         delegation_enabled: true,
