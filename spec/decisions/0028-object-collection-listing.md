@@ -166,9 +166,9 @@ request for token purposes (both bind `""`).
   (alphabet size × name length) requests per name. With `/` required, each probe tests one whole
   guessed segment name: a dictionary attack, not extraction. Residual risk states what that still
   reveals.
-- `obj.query` keeps accepting any prefix. Probing through it needs a verb that holds the `object`
-  grant and passes on a chosen prefix: a deployer's choice, not a surface every host exposes. Shipped
-  verbs that query part of a segment keep working. Under auth an anonymous caller cannot deploy
+- `obj.query` refuses the same prefixes the listing does, so it offers no finer probe than the listing
+  (see the 2026-12-15 amendment below). Probing through it needs a verb that holds the `object`
+  grant: a deployer's choice, not a surface every host exposes. Under auth an anonymous caller cannot deploy
   (M3); with no auth configured anyone can, which Residual risk covers.
 
 **L3. No path-scoped listing route.** `GET /v1/<prefix>/` would overload the data-plane path, where
@@ -318,10 +318,11 @@ three are approved.
   `prefix` (L1).
 - **A path-scoped route** (`GET /v1/<prefix>/`, `/v1/<parent>/children`). Lost to routing collisions
   (L3).
-- **Answer an unlistable prefix with an empty page**, as `obj.query` does. Lost on the HTTP plane:
-  the common mistake, a leading `/`, would look like an empty store. `obj.query` keeps its empty page:
-  a verb builds prefixes from data it holds (`obj.path() + "/"`), and turning that page into a trap
-  would change shipped verb behaviour for no safety gain.
+- **Answer an unlistable prefix with an empty page.** Lost on the HTTP plane: the common mistake, a
+  leading `/`, would look like an empty store. `obj.query` answered this way when this ADR was accepted,
+  on the grounds that a verb builds prefixes from data it holds and a trap would change shipped verb
+  behaviour; a maintainer ruled otherwise on 2026-12-15, and it now fails the invocation with
+  `invalid-input` (amendment below).
 - **Refuse every control character.** Lost: paths can hold them, the data plane reads them, and the
   prefix is neither logged nor echoed, so the refusal would close no injection surface and would only
   make such paths unlistable by prefix. Only U+0000, which PostgreSQL cannot store, is refused.
@@ -391,6 +392,13 @@ diagnostics (L6). JS and Python runners: unchanged.
   only under a shorter prefix.
 - A token from an unprefixed walk is refused if the client adds `prefix` part-way through; the client
   restarts the walk. restact-mcp can hit this once, when a host gains the token between two calls.
+
+## Amendment (2026-12-15, restactd#2202): `obj.query` refuses the prefixes the listing refuses
+
+A verb's `object.query` and the native `query` capability fail the invocation with `invalid-input` on a
+prefix `GET /v1` refuses, before any read, instead of answering an empty page. The two passages above
+that described `obj.query` accepting any prefix are revised to this state. A verb without the `object`
+grant still gets an empty page. Details: [ADR-0071](0071-verb-object-query.md), amendment of 2026-12-15.
 
 ### References
 

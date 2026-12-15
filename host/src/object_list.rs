@@ -125,9 +125,6 @@ pub(crate) fn list_objects_op(
     let predicate = eq.as_ref().map(|f| (f.key.as_str(), f.value.as_str()));
     let (rows, next) = match state.exec.query_objects(prefix, None, false, predicate, limit, token, principal) {
         Ok(r) => r,
-        Err(crate::PageTokenError::PrefixRefused(why)) => {
-            return problem(StatusCode::BAD_REQUEST, "invalid-input", why.into(), "");
-        }
         Err(crate::PageTokenError::Refused) => {
             return problem(
                 StatusCode::BAD_REQUEST,

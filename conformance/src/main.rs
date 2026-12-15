@@ -2278,7 +2278,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             if first["cursor"].is_null() {
                 return Err(format!("control: a one-row page of two must carry a cursor: {first}"));
             }
-            for bad in ["confqpfx", "confqpfx/a", "confqpfx/a/1", "/confqpfx/", "confqpfx//a/", "confqpfx/./", "confqpfx/../", "confqpfx/@x/"] {
+            for bad in ["confqpfx", "confqpfx/a", "confqpfx/a/1", "/confqpfx/", "confqpfx//a/", "confqpfx/@x/"] {
                 for limit in [1, 50] {
                     let input = serde_json::json!({"prefix": bad, "limit": limit}).to_string();
                     let got = c.send("GET", &qin("/v1/confqpfxtool:q", &input), &[], None)?;

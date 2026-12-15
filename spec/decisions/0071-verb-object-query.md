@@ -417,10 +417,13 @@ leading `/`, `//`, `.` or `..`, a segment that starts with `@`, U+0000). It repl
 cursor. The check runs before anything is read, and the error text is the listing's own and never contains
 the prefix. The native `query` capability refuses the same way.
 
-- Deny-by-default still comes first: a verb without the `object` grant, or under the read-tier denial, gets
+- Deny-by-default still comes first: a verb without the `object` grant (the grant check) gets
   an empty page whatever the prefix, so the grant is not probeable through the prefix grammar.
 - An isolation worker reports the same `invalid-input` as the in-process executor.
-- No knob, feature token or `wit/` change; the spec text for the prefix rule changes in restact/restact.
+- No knob or feature token. The only `wit/` change is the doc comment of `query` (comment only, approved by
+  Chris Byrd on 2026-12-15); the spec text for the prefix rule changes in restact/restact.
+- [ADR-0028](0028-object-collection-listing.md) and [ADR-0140](0140-nul-refused-on-every-write-surface.md)
+  carry matching amendments.
 
 ## References
 
