@@ -10,6 +10,9 @@ use restact::testing::{json_reply, mock_router, problem_reply, MockHost};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 const DISCOVERY: &str = include_str!("../fixtures/discovery-real.json");
 const META: &str = "/v1/e2e:v/meta";
@@ -17,7 +20,11 @@ const META: &str = "/v1/e2e:v/meta";
 struct Work(PathBuf);
 impl Work {
     fn new(tag: &str) -> Work {
-        let dir = std::env::temp_dir().join(format!("restact-redeploy-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "restact-redeploy-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Work(dir)
@@ -53,10 +60,14 @@ fn discovery() -> Value {
 
 /// A host whose descriptor read answers `meta` (or the given problem); every write succeeds.
 async fn host(meta: Option<Reply>) -> MockHost {
+    host_with(meta, discovery()).await
+}
+
+async fn host_with(meta: Option<Reply>, disco: Value) -> MockHost {
     mock_router(move |req| {
         let path = req.path.split('?').next().unwrap_or("");
         if path.starts_with("/.well-known/restact") {
-            json_reply(200, &discovery())
+            json_reply(200, &disco)
         } else if req.method == "GET" && path == META {
             match &meta {
                 Some(Reply::Json(v)) => json_reply(200, v),
@@ -141,8 +152,22 @@ async fn a_warning_names_only_the_options_the_deploy_leaves_out() {
 async fn a_deploy_that_passes_every_stored_option_prints_no_warning() {
     let w = Work::new("all");
     let h = host(Some(Reply::Json(descriptor()))).await;
-    let out =
-        run(&w, &h.url, &["--calls", "e2e:w", "--requires", "verb-schemas", "--description", "d", "--fuel", "7000000"]);
+    let out = run(
+        &w,
+        &h.url,
+        &[
+            "--kind",
+            "function",
+            "--calls",
+            "e2e:w",
+            "--requires",
+            "verb-schemas",
+            "--description",
+            "d",
+            "--fuel",
+            "7000000",
+        ],
+    );
     assert_eq!(meta_reads(&h), 1, "the read is what makes the silence meaningful");
     deployed(&out);
     assert!(warning_lines(&out).is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -187,23 +212,36 @@ async fn update_and_create_only_make_no_descriptor_read() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn json_carries_the_warning_in_the_result() {
+async fn json_carries_the_warning_as_a_coded_object() {
     let w = Work::new("json");
     let h = host(Some(Reply::Json(descriptor()))).await;
     let out = run(&w, &h.url, &["--json"]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(meta_reads(&h), 1);
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let text = doc["warnings"].to_string();
-    for flag in ["--calls", "--requires", "--description", "--fuel"] {
-        assert!(text.contains(flag), "warnings must name {flag}: {doc}");
+    let list = doc["warnings"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{doc}");
+    assert_eq!(list[0]["code"], "redeploy-clears-options", "{doc}");
+    assert_eq!(list[0]["verb"], "e2e:v", "{doc}");
+    let named: Vec<&str> = list[0]["options"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    for flag in ["--kind", "--calls", "--requires", "--description", "--fuel"] {
+        assert!(named.contains(&flag), "options must name {flag}: {doc}");
     }
+    assert!(list[0].as_object().unwrap().len() == 3, "only code, verb and options: {doc}");
     let clean = run(&w, &host(None).await.url, &["--json"]);
     let doc: Value = serde_json::from_slice(&clean.stdout).unwrap();
     assert!(doc.get("warnings").is_none(), "no stored options, no member: {doc}");
 }
 
+/// The warning for a stored function descriptor with `stored` merged in; `--kind function` is always passed,
+/// so `--kind` itself never appears in the line.
 fn warned_flags(stored: Value, extra: &[&str]) -> String {
+    let mut args = vec!["--kind", "function"];
+    args.extend_from_slice(extra);
+    warned_flags_raw(stored, &args, discovery())
+}
+
+fn warned_flags_raw(stored: Value, extra: &[&str], disco: Value) -> String {
     let w = Work::new("flags");
     let mut desc = json!({"route": "e2e:v", "verb": {"name": "v", "kind": "function", "binding": "none",
         "sourceMediaType": "text/javascript", "callGraph": []}});
@@ -211,7 +249,7 @@ fn warned_flags(stored: Value, extra: &[&str]) -> String {
         desc["verb"][k] = v.clone();
     }
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let h = rt.block_on(host(Some(Reply::Json(desc))));
+    let h = rt.block_on(host_with(Some(Reply::Json(desc)), disco));
     let out = run(&w, &h.url, extra);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let lines = warning_lines(&out);
@@ -257,4 +295,58 @@ fn limits_at_the_servers_defaults_are_not_named_and_changed_ones_are() {
         &["--fuel", "1"],
     );
     assert!(line.contains("--mem-mb") && line.contains("--wall-ms") && !line.contains("--fuel"), "{line}");
+}
+
+#[test]
+fn a_stored_function_names_kind_unless_it_is_passed() {
+    let line = warned_flags_raw(json!({}), &[], discovery());
+    assert!(line.contains("--kind"), "the host's default is an action: {line}");
+    let line = warned_flags_raw(json!({}), &["--kind", "function"], discovery());
+    assert_eq!(line, "", "{line}");
+    let line = warned_flags_raw(json!({"kind": "action"}), &[], discovery());
+    assert_eq!(line, "", "an action is what a redeploy gives anyway: {line}");
+}
+
+#[test]
+fn a_withheld_script_capability_names_deny_unless_it_is_passed() {
+    let host_only = json!({"capabilities": {"interfaces": ["rest-act:plugin/host", "rest-act:plugin/identity"]}});
+    let line = warned_flags(host_only.clone(), &[]);
+    assert!(line.contains("--deny"), "{line}");
+    let line = warned_flags(host_only, &["--deny", "object"]);
+    assert!(!line.contains("--deny"), "{line}");
+    let all = json!({"capabilities": {"interfaces": ["rest-act:plugin/host", "rest-act:plugin/compose",
+        "rest-act:plugin/object", "rest-act:plugin/event", "rest-act:plugin/identity"]}});
+    assert_eq!(warned_flags(all, &[]), "");
+    let compiled = json!({"sourceMediaType": "application/wasm",
+        "capabilities": {"interfaces": ["rest-act:plugin/host"]}});
+    assert_eq!(warned_flags(compiled, &[]), "", "a compiled verb's interfaces are its imports, not a grant");
+}
+
+#[test]
+fn a_server_without_default_capabilities_leaves_the_limits_out() {
+    let mut disco = discovery();
+    disco["service"].as_object_mut().unwrap().remove("defaultCapabilities");
+    let stored = json!({"capabilities": {"maxComputeUnits": 1, "maxMemoryBytes": 1048576, "maxDurationSeconds": 0.5}});
+    let line = warned_flags_raw(stored, &["--kind", "function"], disco);
+    assert_eq!(line, "", "the defaults are unknown, so no limit is named: {line}");
+}
+
+#[test]
+fn nothing_the_host_stored_is_echoed() {
+    let stored = json!({"description": "evil \u{1b}[31mred\u{1b}[0m text", "produces": "text/x-\u{1b}[1mbold"});
+    let line = warned_flags(stored, &[]);
+    assert!(line.contains("--description") && line.contains("--produces"), "{line}");
+    assert!(!line.contains('\u{1b}') && !line.contains("evil") && !line.contains("bold"), "{line:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_refused_locally_prints_no_warning_and_reads_nothing() {
+    let w = Work::new("toolong");
+    let h = host(Some(Reply::Json(descriptor()))).await;
+    let big = "d".repeat(70_000);
+    let out = run(&w, &h.url, &["--description", &big]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(warning_lines(&out).is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(deploy_posts(&h), 0);
+    assert_eq!(meta_reads(&h), 0, "the read comes after every local check");
 }

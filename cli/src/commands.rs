@@ -509,12 +509,6 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             "--request-header, --http-produces and --redirects declare an HTTP verb; add --http",
         ));
     }
-    // A redeploy re-declares the descriptor, so say what it would clear. The read never gates the deploy.
-    let cleared =
-        if a.update || a.create_only { None } else { redeploy_cleared(cx, a, &route_path, &mut deploy_doc).await };
-    if let (Some(text), false) = (&cleared, cx.json) {
-        eprintln!("warning: {text}");
-    }
     let mut headers = vec![("Content-Type", lang.to_string())];
     let (method, path) = if a.update {
         ("PUT", format!("{route_path}/code"))
@@ -580,6 +574,20 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     };
     restact::cmdargs::check_request_url(cx.client.base(), &path)
         .map_err(|e| CliError::new(exit::USAGE, e.to_string()))?;
+    // A redeploy re-declares the descriptor, so say what it would clear, once every local check has passed.
+    // The read never gates the deploy.
+    let cleared = if a.update || a.create_only {
+        Vec::new()
+    } else {
+        redeploy_cleared(cx, a, &route_path, &mut deploy_doc).await.unwrap_or_default()
+    };
+    if !cleared.is_empty() && !cx.json {
+        eprintln!(
+            "warning: {} already holds a verb, and a redeploy resets every option it leaves out: {} would be cleared; repeat them, or use --update to replace only the code",
+            sanitize_line(&a.verb),
+            cleared.join(", ")
+        );
+    }
     let reply = cx
         .client
         .request(method, &path, Opts { headers, body: Some(body), ..Default::default() })
@@ -607,10 +615,11 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             "result": serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null),
         });
         add_warnings(&mut doc, &reply);
-        if let Some(text) = &cleared {
+        if !cleared.is_empty() {
+            let w = json!({"code": "redeploy-clears-options", "verb": a.verb, "options": cleared});
             match doc.get_mut("warnings").and_then(Value::as_array_mut) {
-                Some(list) => list.insert(0, json!(text)),
-                None => doc["warnings"] = json!([text]),
+                Some(list) => list.insert(0, w),
+                None => doc["warnings"] = json!([w]),
             }
         }
         print_json(&doc);
@@ -883,10 +892,13 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         }
         b
     });
-    let reply = match cx
-        .client
-        .request(method, &with_query(&path, &q), Opts { headers, extra_headers, body, redirect_ok: true })
-        .await
+    let target = with_query(&path, &q);
+    if method == "GET" && a.input.is_some() {
+        restact::cmdargs::check_request_url(cx.client.base(), &target).map_err(|e| {
+            CliError::usage(format!("{e} A long input goes in the body: use --input-file FILE or - (stdin)."))
+        })?;
+    }
+    let reply = match cx.client.request(method, &target, Opts { headers, extra_headers, body, redirect_ok: true }).await
     {
         Ok(r) => r,
         Err(e) => return Err(attribute_answer(cx, doc.as_ref(), &route_key, e).await),
@@ -1149,20 +1161,22 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
 
 /// The flags of the options a redeploy of `route_path` would clear: those the verb's stored descriptor
 /// shows and this deploy leaves out. Any failed read, or a route nobody holds, answers `None` and the
-/// deploy goes on unwarned. The text names flags only, never anything the host stored.
+/// deploy goes on unwarned. The result is fixed flag names, never anything the host stored.
 async fn redeploy_cleared(
     cx: &Ctx<'_>,
     a: &DeployArgs,
     route_path: &str,
     doc: &mut Option<DiscoveryDoc>,
-) -> Option<String> {
+) -> Option<Vec<&'static str>> {
     let reply = cx.client.request("GET", &format!("{route_path}/meta"), Opts::default()).await.ok()?;
     let body: Value = serde_json::from_slice(&reply.body).ok()?;
     let verb = body.get("verb")?;
     let caps =
         verb.get("capabilities").filter(|c| c.get("maxComputeUnits").is_some() || c.get("maxMemoryBytes").is_some());
     // Limits count only when they differ from the server's defaults, which discovery advertises; a
-    // server that does not advertise them leaves the limits out of the warning.
+    // server that does not advertise them leaves the limits out of the warning. Discovery does not expose
+    // the operator's ceilings, so a ceiling below a default (the stored value is then the ceiling) is named
+    // as a change.
     let defaults = match caps {
         Some(_) if a.fuel.is_none() || a.mem_mb.is_none() || a.wall_ms.is_none() => {
             if doc.is_none() {
@@ -1172,15 +1186,7 @@ async fn redeploy_cleared(
         }
         _ => None,
     };
-    let flags = cleared_flags(verb, defaults.as_ref(), a);
-    if flags.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "{} already holds a verb, and a redeploy resets every option it leaves out: {} would be cleared; repeat them, or use --update to replace only the code",
-        sanitize_line(&a.verb),
-        flags.join(", ")
-    ))
+    Some(cleared_flags(verb, defaults.as_ref(), a)).filter(|f| !f.is_empty())
 }
 
 /// The deploy flags a stored descriptor sets and `a` leaves out (`defaults` is `service.defaultCapabilities`).
@@ -1202,7 +1208,19 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
     };
     let (fuel, mem, wall) =
         (limit("maxComputeUnits", false), limit("maxMemoryBytes", false), limit("maxDurationSeconds", true));
-    let checks: [(bool, bool, &'static str); 14] = [
+    // The host's default kind is action, so a stored function is lost without `--kind function`.
+    let kind = verb.get("kind").and_then(Value::as_str) == Some("function");
+    // A script verb's interfaces are its granted capabilities, and a deploy grants object, compose and
+    // event unless denied; a native or compiled verb's list is its imports, which says nothing of a grant.
+    let denied = verb.get("sourceMediaType").and_then(Value::as_str).is_some_and(|m| m != "application/wasm")
+        && verb.get("capabilities").and_then(|c| c.get("interfaces")).and_then(Value::as_array).is_some_and(|l| {
+            let has = |i: &str| l.iter().any(|v| v.as_str() == Some(i));
+            has("rest-act:plugin/host")
+                && ["compose", "object", "event"].iter().any(|c| !has(&format!("rest-act:plugin/{c}")))
+        });
+    let checks: [(bool, bool, &'static str); 16] = [
+        (kind, a.kind.is_some(), "--kind"),
+        (denied, !a.deny.is_empty(), "--deny"),
         (non_empty("callGraph"), !a.calls.is_empty(), "--calls"),
         (non_empty("requiresFeatures"), a.requires.is_some(), "--requires"),
         (non_empty("produces"), a.produces.is_some(), "--produces"),

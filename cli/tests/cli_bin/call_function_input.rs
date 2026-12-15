@@ -125,7 +125,7 @@ async fn an_explicit_input_query_beside_any_input_flag_is_a_usage_error_naming_b
     let cases: Vec<(Vec<String>, &str)> = vec![
         (vec!["--query".into(), "input=x".into(), "--input".into(), "y".into()], "--input"),
         (vec!["--query".into(), "input=x".into(), "--input-file".into(), file], "--input-file"),
-        (vec!["--query".into(), "input=x".into(), "-".into()], "-"),
+        (vec!["--query".into(), "input=x".into(), "-".into()], "stdin"),
     ];
     for (args, flag) in cases {
         let h = host("function").await;
@@ -178,4 +178,29 @@ async fn an_action_still_posts_its_input_as_the_body() {
     assert_eq!(sent[0].path, "/v1/demo:shout", "an action's input is never a query parameter");
     assert_eq!(sent[0].body, br#"{"t":1}"#);
     assert_eq!(sent[0].header("content-type"), Some("application/json"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_query_alone_on_a_function_still_works() {
+    let h = host("function").await;
+    let url = h.url.clone();
+    let out = tokio::task::spawn_blocking(move || call(&url, &["--query", "input=x"], b"")).await.unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let sent = data_requests(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].method, "GET");
+    assert_eq!(sent[0].path, "/v1/demo:shout?input=x");
+    assert!(sent[0].body.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_too_long_for_the_request_target_points_at_input_file() {
+    let h = host("function").await;
+    let url = h.url.clone();
+    let big = "a".repeat(70_000);
+    let out = tokio::task::spawn_blocking(move || call(&url, &["--input", &big], b"")).await.unwrap();
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", &err[..err.len().min(400)]);
+    assert!(err.contains("--input-file"), "{}", &err[..err.len().min(400)]);
+    sent_nothing(&h);
 }
