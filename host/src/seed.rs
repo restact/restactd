@@ -13,7 +13,7 @@ use crate::store::{self, Attrs};
 use crate::wasm_exec::{DeployError, DeployOptions, VerbKind};
 use crate::write_rules::{
     canonical_call_entry, check_description_len, check_members, check_presentation_kind, check_produces_len,
-    check_produces_media, Refusal, WriteRules,
+    check_produces_media, effective_produces, Refusal, WriteRules,
 };
 use crate::AppState;
 use serde_json::{Map, Value};
@@ -587,7 +587,7 @@ fn plan_verb(
         grant_data: grants.data,
         grant_event: grants.event,
         grant_llm: grants.llm,
-        produces: produces.map(String::from),
+        produces: effective_produces(produces, media),
         description: description.map(String::from),
         requires: Vec::new(),
         schemas: Default::default(),

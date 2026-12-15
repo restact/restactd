@@ -334,6 +334,10 @@ function invoke(input) {
 }
 ```
 
+A script verb answers `application/json` unless it declares another type with `produces`. This one returns text, so
+deploy it with `produces=text/plain`; a verb that returns text sets `produces=text/plain`, and one that returns an object
+needs nothing.
+
 The host capabilities are available as globals (each bridges to the matching WIT import; per-verb
 authority is still gated by `allowed_calls` + the property ACLs + grants + policy):
 
@@ -367,7 +371,7 @@ the `Content-Type` selects it:
 ```sh
 # As a new route (POST /v1/modules), declaring the source language:
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript'   # -> 201
+  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript&produces=text/plain'   # -> 201
 
 # Or as a verb's code property after the route exists:
 curl -gX PUT -H 'Content-Type: text/javascript' --data-binary @view.js \
@@ -509,6 +513,8 @@ def invoke(input):
     obj.set("count", str(n))             # write it back
     return {"count": n}                  # dict body; JSON-serialized
 ```
+
+A Python verb answers `application/json` too, so one that returns a `str` deploys with `produces=text/plain`.
 
 The host capabilities are available (each bridges to the matching WIT import; per-verb authority is
 still gated by `allowed_calls` + the property ACLs + grants + policy):

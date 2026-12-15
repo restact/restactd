@@ -38,8 +38,10 @@ A verb is a function or an action. A function has no side effects, is called wit
 
    ```sh
    curl -gX POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
-     'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript'
+     'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript&produces=text/plain'
    ```
+
+   `produces=text/plain` declares that the response is text. A script verb answers `application/json` unless it declares another type, so a verb that returns text sets `produces=text/plain`.
 
    The host parses the script before it answers. The `201` body lists the imports the verb ended up with and its content hash.
 
@@ -69,9 +71,9 @@ What just happened: `greet:hello` is a route with no object in front of it (a co
 
 ## Return structured data
 
-A string passes through unchanged. An object or array is serialized with `JSON.stringify`. `null` and `undefined` give an empty body. The input is always text. A `Uint8Array` or `ArrayBuffer` return value is sent as raw bytes. To accept binary input, use a [Rust verb](rust.md).
+A string passes through unchanged, so it needs `produces=text/plain`. An object or array is serialized with `JSON.stringify` and answers `application/json`, the default for a script verb. `null` and `undefined` give an empty body. The input is always text. A `Uint8Array` or `ArrayBuffer` return value is sent as raw bytes. To accept binary input, use a [Rust verb](rust.md).
 
-Replace the source with `PUT …/code`. The route stays and the code changes:
+Replace the source. A `PUT …/code` keeps the verb's declared `produces`, so this change deploys again with `POST` and no `produces`, which puts the script default, `application/json`, back:
 
 ```js
 // hello.js
@@ -82,8 +84,8 @@ function invoke(input) {
 ```
 
 ```sh
-curl -gX PUT -H 'Content-Type: text/javascript' --data-binary @hello.js \
-  localhost:8080/v1/greet:hello/code          # 204
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
+  'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript'
 curl -g 'localhost:8080/v1/greet:hello?input=Ada'
 ```
 
@@ -203,11 +205,11 @@ curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return i.toUpperCase(); }' \
-  'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript'
+  'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
 
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return compose("util:shout", "hello " + i); }' \
-  'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout'
+  'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
 
 curl -g 'localhost:8080/v1/util:greetLoud?input=ada'
 ```

@@ -89,6 +89,8 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    restact deploy ./wc2.js --verb docs:wordCount --update   # replace code
    ```
 
+   A script verb answers `application/json` unless it declares another `--produces` type; a verb that returns text sets `--produces text/plain`.
+
    The language comes from the file extension (`.wasm`, `.js`, `.py`); any other
    extension is refused locally. Set the server with `--url <base-url>` or
    `RESTACT_URL` and the token in `RESTACT_TOKEN`. Further flags: `--description`,

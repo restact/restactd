@@ -395,7 +395,8 @@ async function authorAndDeploy() {
   // ---- create mode -----------------------------------------------------------
   const route = $("d-route").value.trim();
   status.textContent = "deploying…";
-  const q = `/v1/modules?verb=${encodeURIComponent(route)}&kind=${kind}&lang=${encodeURIComponent(lang)}`;
+  const q = `/v1/modules?verb=${encodeURIComponent(route)}&kind=${kind}&lang=${encodeURIComponent(lang)}`
+    + (loadedProduces ? `&produces=${encodeURIComponent(loadedProduces)}` : "");
   const r = await api("POST", q, {
     headers: { "content-type": lang },
     body: $("code").value,
@@ -501,7 +502,7 @@ function setSelect(id, value) {
 // Each example has a source file per language; `loadExample` picks the file for
 // the currently-selected language so the starter code matches the picker.
 const EXAMPLES = {
-  hello: { files: { "text/javascript": "hello.js", "text/x-python": "hello.py" }, route: "hello:greet", kind: "function", invokeRoute: "hello:greet", method: "GET", body: "Ada" },
+  hello: { files: { "text/javascript": "hello.js", "text/x-python": "hello.py" }, route: "hello:greet", kind: "function", produces: "text/plain", invokeRoute: "hello:greet", method: "GET", body: "Ada" },
   whoami: { files: { "text/javascript": "whoami.js", "text/x-python": "whoami.py" }, route: "whoami:me", kind: "function", invokeRoute: "whoami:me", method: "GET", body: "", note: "caller identity is ambient (no grant). The playground has no bearer field and calls anonymously, so you will see the anonymous caller; a host with authentication fills in the subject and roles for a bearer token sent by another client" },
   counter: { files: { "text/javascript": "counter.js", "text/x-python": "counter.py" }, route: "counters/{id}:increment", kind: "action", invokeRoute: "counters/1:increment", method: "POST", body: "" },
   global: {
@@ -513,6 +514,8 @@ const EXAMPLES = {
 
 // The data-property declaration for the currently-loaded example (or null).
 let loadedProps = null;
+// The output media type the loaded example declares at deploy (or null: the host's default for a script verb).
+let loadedProduces = null;
 // Which example is loaded, so a language switch can reload it in the new language.
 let currentExample = "hello";
 
@@ -538,6 +541,7 @@ async function loadExample(name) {
   setSelect("i-method", ex.method);
   $("i-body").value = ex.body;
   loadedProps = ex.props || null;
+  loadedProduces = ex.produces || null;
   const lbl = $("src-label");
   if (lbl) lbl.textContent = "source (" + srcLabel(lang) + ")";
   $("d-out").textContent = "";

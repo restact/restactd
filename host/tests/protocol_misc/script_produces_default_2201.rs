@@ -30,13 +30,14 @@ fn py_runner() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let default = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm");
+    let default = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm");
     default.exists().then_some(default)
 }
 
 /// A host with both runners wired, or `None` after the skip note (a failure when required).
 fn start(iso: Option<&str>, extra: &[(&str, &str)]) -> Option<HostProc> {
-    let Some(js) = c7a_host::require_js_runner() else { return None };
+    let js = c7a_host::require_js_runner()?;
     let Some(py) = py_runner() else {
         require_artifact::missing(Artifact::Py, "py_runner.wasm");
         return None;
@@ -138,7 +139,11 @@ fn a_redeploy_without_produces_redeclares_the_default() {
         let Some(h) = start(iso, &[]) else { return };
         let route = "sp/t:redeploy";
         assert_eq!(deploy(&h, route, "function", JS_LANG, Some("text/html"), JS_OBJ), 201);
-        assert_eq!(produces_of(&h, route).as_deref(), Some("text/html"), "control: the first deploy declared text/html");
+        assert_eq!(
+            produces_of(&h, route).as_deref(),
+            Some("text/html"),
+            "control: the first deploy declared text/html"
+        );
         assert_eq!(deploy(&h, route, "function", JS_LANG, None, JS_OBJ), 201);
         assert_eq!(produces_of(&h, route).as_deref(), Some(JSON), "[{iso:?}] the redeploy re-declares the default");
     });
@@ -153,7 +158,11 @@ fn put_code_preserves_a_declaration() {
         };
         assert_eq!(deploy(&h, "sp/t:kept", "function", JS_LANG, Some("text/html"), JS_OBJ), 201);
         assert!(put("sp/t:kept", JS_OBJ) / 100 == 2, "[{iso:?}] PUT code replaces the source");
-        assert_eq!(produces_of(&h, "sp/t:kept").as_deref(), Some("text/html"), "[{iso:?}] PUT code keeps the declaration");
+        assert_eq!(
+            produces_of(&h, "sp/t:kept").as_deref(),
+            Some("text/html"),
+            "[{iso:?}] PUT code keeps the declaration"
+        );
     });
 }
 
@@ -202,7 +211,11 @@ fn a_script_verb_that_returns_an_object_answers_application_json() {
             let body = resp.into_body().read_to_string().unwrap_or_default();
             assert!(ct.starts_with(JSON), "[{iso:?}] {lang} answers {JSON}, got {ct}");
             assert_eq!(serde_json::from_str::<Value>(&body).ok(), Some(json!({"a": 1})), "[{iso:?}] {lang}: {body}");
-            assert_eq!(sniff.as_deref(), Some("nosniff"), "[{iso:?}] {lang}: the JSON label does not lift the output hardening");
+            assert_eq!(
+                sniff.as_deref(),
+                Some("nosniff"),
+                "[{iso:?}] {lang}: the JSON label does not lift the output hardening"
+            );
         }
     });
 }
@@ -212,7 +225,10 @@ fn an_explicit_text_type_is_what_the_response_carries() {
     crate::batch::each(&BACKENDS, |iso| {
         let Some(h) = start(iso, &[]) else { return };
         let route = "sp/t:text";
-        assert_eq!(deploy(&h, route, "function", JS_LANG, Some("text/plain"), r#"function invoke(i){ return "hello"; }"#), 201);
+        assert_eq!(
+            deploy(&h, route, "function", JS_LANG, Some("text/plain"), r#"function invoke(i){ return "hello"; }"#),
+            201
+        );
         let (st, ct, body) = invoke(&h, "GET", route);
         assert_eq!(st, 200, "[{iso:?}] {body}");
         assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "[{iso:?}] {ct:?}");
@@ -221,7 +237,8 @@ fn an_explicit_text_type_is_what_the_response_carries() {
 }
 
 fn openapi_document(h: &HostProc) -> Value {
-    let body = http().get(&format!("{}/openapi.json", h.base)).call().expect("openapi").into_body().read_to_string().unwrap();
+    let body =
+        http().get(&format!("{}/openapi.json", h.base)).call().expect("openapi").into_body().read_to_string().unwrap();
     serde_json::from_str(&body).expect("openapi json")
 }
 
@@ -238,19 +255,30 @@ fn the_openapi_document_shows_json_for_a_script_verb() {
                 .expect("paths")
                 .values()
                 .flat_map(|p| p.as_object().into_iter().flat_map(|m| m.values()))
-                .find(|o| o["x-restact-verb"]["name"] == route.rsplit(':').next().unwrap() && o["operationId"].as_str().is_some_and(|id| id.contains(&route.replace(['/', ':'], "_"))))
+                .find(|o| {
+                    o["x-restact-verb"]["name"] == route.rsplit(':').next().unwrap()
+                        && o["operationId"].as_str().is_some_and(|id| id.contains(&route.replace(['/', ':'], "_")))
+                })
                 .unwrap_or_else(|| panic!("{route} is not in /openapi.json"))
                 .clone()
         };
         let json_op = op("sp/t:oa");
         assert_eq!(json_op["x-restact-verb"]["produces"], JSON, "[{iso:?}] the descriptor carries the default");
-        assert!(json_op["responses"]["200"]["content"].get(JSON).is_some(), "[{iso:?}] the 200 documents JSON: {json_op}");
-        assert_eq!(op("sp/t:oahtml")["x-restact-verb"]["produces"], "text/html", "[{iso:?}] an explicit type still wins");
+        assert!(
+            json_op["responses"]["200"]["content"].get(JSON).is_some(),
+            "[{iso:?}] the 200 documents JSON: {json_op}"
+        );
+        assert_eq!(
+            op("sp/t:oahtml")["x-restact-verb"]["produces"],
+            "text/html",
+            "[{iso:?}] an explicit type still wins"
+        );
     });
 }
 
 fn mcp_call(h: &HostProc, name: &str, arguments: Value) -> Value {
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let body =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
     let r = http()
         .post(&format!("{}/mcp", h.base))
         .header("Content-Type", "application/json")
@@ -260,7 +288,8 @@ fn mcp_call(h: &HostProc, name: &str, arguments: Value) -> Value {
         .expect("/mcp");
     let text = r.into_body().read_to_string().expect("mcp body");
     let text = text.lines().find_map(|l| l.strip_prefix("data:")).map(str::trim).unwrap_or(&text).to_string();
-    serde_json::from_str::<Value>(&text).unwrap_or_else(|e| panic!("mcp reply is not JSON ({e}): {text}"))["result"].clone()
+    serde_json::from_str::<Value>(&text).unwrap_or_else(|e| panic!("mcp reply is not JSON ({e}): {text}"))["result"]
+        .clone()
 }
 
 /// The facet lists the declaration and hands the object back as structured content.
