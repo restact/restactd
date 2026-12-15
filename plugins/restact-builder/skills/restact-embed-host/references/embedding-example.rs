@@ -10,7 +10,7 @@
 //   edition = "2021"
 //
 //   [dependencies]
-//   restactd = { path = "../restactd/host" }   # or a rev-pinned git dep; NOT on crates.io
+//   restactd = { path = "../restactd/host" }   # sibling checkout
 //   serde_json   = "1"
 //
 // Run it exactly like the stock host — it inherits every RESTACT_* env var:

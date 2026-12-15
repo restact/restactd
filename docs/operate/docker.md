@@ -33,12 +33,25 @@ Releases publish two images to `ghcr.io/restact/restactd`, built from the releas
 
 A release candidate gets only `X.Y.Z-rc.N` and `X.Y.Z-rc.N-full`. Both flavours run as uid 65532, keep data in `/data`, and install `restactd` at `/usr/local/bin/restactd` with the JavaScript and Python runners under `/usr/local/share/restactd/runners/`, and the editor type files for JavaScript and Python verbs under `/usr/local/share/restactd/types/`. They carry no `/app` directory, site or docs content. The third-party licence notices for the image are at `/usr/local/share/doc/restactd/THIRD-PARTY-LICENSES.txt`.
 
-Pin the image you deploy by digest, not by tag, so a re-pushed `latest` or `X.Y` cannot change what runs. The release notes list the digest of each image; the registry gives the same value:
+Pin the image by digest so a change to a tag can’t change what you deploy.
+Set `VERSION` to the image tag from
+[GitHub Releases](https://github.com/restact/restactd/releases), omitting the
+leading `v`. For example, `VERSION=0.1.0-rc.1` selects the slim image of release
+`v0.1.0-rc.1`. Inspect your chosen tag.
 
 ```sh
-VERSION=0.1.0                            # the release you want
-docker buildx imagetools inspect ghcr.io/restact/restactd:$VERSION
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_JWT_SECRET="$SECRET" ghcr.io/restact/restactd@sha256:<digest>
+docker buildx imagetools inspect "ghcr.io/restact/restactd:${VERSION:?Set VERSION to a published image tag}"
+```
+
+Set `DIGEST` to the full top-level digest from the output or the release
+notes, including the `sha256:` prefix. Set `SECRET` to your HS256 signing
+secret. For a local test, generate one with `SECRET=$(openssl rand -base64 48)`.
+This authenticated example uses a separate data volume.
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-auth-data:/data \
+  -e RESTACT_JWT_SECRET="${SECRET:?Set SECRET to your signing secret}" \
+  "ghcr.io/restact/restactd@${DIGEST:?Set DIGEST including the sha256 prefix}"
 ```
 
 `gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance.
@@ -77,7 +90,15 @@ The image's entrypoint is `restactd`, so its other commands run as `docker run -
 
 ```sh
 docker run --rm -v restact-data:/data restactd:dev checkpoint
-docker run --rm -v restact-data:/data restactd:dev restore --from /data/snapshots/<name>
+```
+
+To restore, set `SNAPSHOT` to the full path printed by the checkpoint
+command, for example `SNAPSHOT=/data/snapshots/checkpoint-1792512000-0`.
+Confirm it’s the backup you want before running the restore.
+
+```sh
+docker run --rm -v restact-data:/data restactd:dev restore \
+  --from "${SNAPSHOT:?Set SNAPSHOT to the checkpoint path}"
 ```
 
 A volume that holds data from before pairwise caller identity needs its key once, before the first start of this version, or `RESTACT_IDENTITY_DISCLOSE_REAL=1`; the host refuses to boot otherwise. Run it as a one-off container, or as a Job on Kubernetes (exit `3` means a key already exists, so it can run on every deploy). Back up `identity.key` from the volume's root apart from checkpoints, which carry only its id. See [The identity key](storage.md#the-identity-key).
@@ -115,11 +136,11 @@ Pass any variable from the [configuration reference](../configuration.md) with `
 
 ### Debug a running container
 
-The runtime image has no shell and no package manager, so `docker exec <container> sh` fails. The restactd commands still work, because the entrypoint binary is in the image:
+The runtime image has no shell and no package manager, so `docker exec <container> sh` fails. You can still run the `restactd` binary directly. Set `CONTAINER` to the name or ID from `docker ps`, for example `CONTAINER=restactd`.
 
 ```sh
-docker exec <container> restactd token mint --sub alice --ttl 1h
-docker exec <container> restactd healthcheck --ready
+docker exec "${CONTAINER:?Set CONTAINER to the container name or ID}" restactd token mint --sub alice --ttl 1h
+docker exec "${CONTAINER:?Set CONTAINER to the container name or ID}" restactd healthcheck --ready
 ```
 
 `token mint` reads `RESTACT_JWT_SECRET` from the container's environment.
@@ -127,7 +148,7 @@ docker exec <container> restactd healthcheck --ready
 To get a shell beside a running container, start a throwaway one that shares its process and network namespaces:
 
 ```sh
-docker run --rm -it --pid=container:<container> --network=container:<container> \
+docker run --rm -it --pid="container:${CONTAINER:?Set CONTAINER to the container name or ID}" --network="container:$CONTAINER" \
   busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
 ```
 

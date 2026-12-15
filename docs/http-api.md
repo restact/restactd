@@ -1,11 +1,20 @@
 # HTTP API
 
-The wire surface of the reference host. This is a practical reference; the normative definitions
-are in the [REST:ACT specification](https://github.com/restact/restact), which also covers the conceptual model.
+For your first request, follow the [Quickstart](start/quickstart.md). Use this reference to find the method, path, headers and response for a request to restactd. The [REST:ACT specification](https://github.com/restact/restact) defines the protocol.
+
+| I want to | Where to look |
+|---|---|
+| Find available verbs and features | [Discovery](#discovery) and [feature flags](reference/features.md) |
+| Call a verb | [Run a function with GET](#run-a-function) or [run an action with POST](#run-an-action) |
+| Store or find data | [Read and write objects](#data-plane-the-noun), [store binary values](#binary-object-values) or [query a collection](#object-collection-get-v1-and-queries) |
+| Publish a verb and control access | [Deploy a verb](#deploy-a-verb) and [edit its policy or code](#verb-properties) |
+| Limit writes or retry safely | [Write scope](#write-scope-invocation-write-scope), [conditional requests](#conditional-requests) and [idempotency](#idempotency) |
+| Follow work over time | [Event streams](#event-streams-sse), [async operations](#async-operations) and [schedules and subscriptions](#schedules-subscriptions-and-tokens) |
+| Diagnose a failed request | [Problem details](#errors--rfc-9457-problem-details) and [troubleshooting](operate/troubleshooting.md) |
 
 The data and verb API is under `/v1`. The host also serves `/healthz`, `/readyz`, the discovery
 document, `/openapi.json` and `/operations` at the root, `/mcp` when `RESTACT_MCP=1`, and the
-operator routes under `/admin` when their variables are set. It serves no website; every other path answers the one `404` shape.
+operator routes under `/admin` when their variables are set. It serves no website. Unrouted paths return `404`.
 
 > **Base URL.** Every path in this reference is relative to the server's base URL, which may carry a path prefix (restactd's is empty). Append a path to the base as text, and resolve `Location` (the one on a `202` too) and `service.openapi` against the URL of the request that returned them.
 
@@ -156,11 +165,11 @@ read and write via the `object` interface.
 
 Boundaries:
 
-- **First-writer-owns; undeclared properties are public-read.** The first writer of an object becomes
-  its owner (`$owner`); an *undeclared* property is then writable only by that owner (transparent under
-  the anonymous-open default, where everyone is `anonymous`) and readable by anyone. Declare a property
-  with an `acl`/`final` to restrict reads or open writes. **Do not expose a host beyond localhost
-  without auth** (see [Configuration → Security](configuration.md#security)).
+- **The first writer owns the object.** The default policy lets anyone read it and only the owner
+  (`$owner`) write or delete it. Set `$policy.read` to restrict access to private data. Undeclared
+  properties follow the effective object policy. A declared property's ACL can further restrict access,
+  and `final` makes it write-once. Without authentication everyone shares the `anonymous` identity,
+  including ownership of objects it creates. See [Configuration](configuration.md#security).
 - **An accessor is not a read boundary.** An accessor's `execute` policy governs only the method it serves. Every other path (a verb's `get-at`, `get-bytes-at` and `query`, the `GET /v1` listing, an event subscription, `?meta=`, a sub-token `GET`, `readers:`) reads under the object's `$policy.read` and property ACLs, and a write accessor has the same relation to `$policy.write` and `delete`. To keep data private, set `$policy` on the object or under a governing anchor; the accessor shapes the response and does not guard the data. See the `Restact-Warning` advisory under [Deploy a verb](#deploy-a-verb).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
   through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
@@ -249,7 +258,7 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   leaves the properties as they are, and a JSON `PUT` merges properties and leaves the binary value in
   place. A verb still reads the properties with `get` and `get-at`.
 - **Active content is neutralized.** Because the bytes *and* the `Content-Type` are caller-controlled
-  and served on the host's own origin (default policy is public-read; the site + API are same-origin),
+  and served on the host's own origin (the default read policy is public),
   a served blob carries the same restrictive `Content-Security-Policy` as every verb response, and a
   **script-capable** type (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, any `*+xml`) is additionally served
   `Content-Disposition: attachment` — i.e. it **downloads instead of rendering inline**, so a stored
@@ -517,13 +526,17 @@ response carries. Absent, a script verb (`lang=text/javascript` or `text/x-pytho
 `event=deny` / `llm=deny` each withhold their gated capability if the component declares it (a
 grant can only withhold, never add) — `event` is the event-publish capability; `llm` is
 the typed-connector capability. Deploy refuses a `function`-kind wasm-component verb
-that declares `llm` at all. A source-language verb is never refused at deploy time; its
-effective `llm` grant is withheld instead. Either way `llm=deny` has no effect on a `function`,
+that declares `llm` at all. For a JavaScript or Python function, the host withholds the
+`llm` grant even though the shared runner imports that interface. Either way `llm=deny` has no effect on a `function`,
 since it never has the grant `deny` would withhold. `object`, `compose`, `event` and `llm` each take
 exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter. The host keeps what the
 deployment declared and grants it only while the code imports the capability, so `PUT :verb/code`, a
 rollback and a policy write keep the declaration: a replacement that drops an import and a later one that
 restores it end granted, and a declared `deny` stays denied.
+
+For JavaScript and Python, the shared runner imports a broad set of interfaces. Check the
+individual script's [discovery entry](#discovery) for its effective grants. For example, deploying
+a script with `object=deny` prevents it from reading object data through `obj`.
 
 > [!WARNING]
 > `produces: text/html` is attacker-controlled output. A verb that renders object data to
@@ -552,7 +565,7 @@ The host validates the upload, checks the import allow-list (rejecting disallowe
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
 `201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256`, `imports` and `warnings` (an array of strings, empty when the deploy drew none). A create and a replacement both draw these warnings; `PUT …/code` answers `204` with no body and carries none of them, nor any `Restact-Warning` member for them, so they are `POST /v1/modules` only:
 
-- A JavaScript source over 163,840 bytes or a Python source over 65,536 bytes, deployed without `fuel`, gets one entry naming the size, the tier, the default run fuel and the `?fuel=` remedy. The source is parsed again on each call out of the run fuel, so a source this large may use up the default and answer `429` `cpu-budget`. The two limits sit a little under the measured ones, about 185 KB and 73 KB.
+- When you omit `fuel`, the host warns if parsing the source on every call could exhaust the compute budget and cause `429` `cpu-budget`. At the default 200 million fuel, the warning appears above 163,840 bytes for JavaScript or 65,536 bytes for Python. Setting `RESTACT_MAX_VERB_FUEL` below 200 million lowers both thresholds proportionally. The warning names the language, source size and effective default fuel, and suggests raising `?fuel=`. When the default already equals the ceiling, reduce the source size or ask the operator to raise the ceiling.
 - A verb named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor dispatch on, gets one entry saying the name is an accessor, which method and path it now serves on its object, and that it is not a read or write boundary: the object's `$policy` is. It also carries the `Restact-Warning` member `accessor-name;verb=<name>`.
 
 **`Restact-Warning`.** A `POST /v1/modules` of a verb under an accessor name, with accessor dispatch on, carries the member `accessor-name;verb=<name>` (see the warnings above), beside the member below when that applies. Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
@@ -563,15 +576,19 @@ Restact-Warning: accessor-read-boundary;verb=get;target=object
 
 `verb` is `get` or `list`. `target` is `object` for a concrete route, where the check reads the object the verb is deployed on, and `instance` for a pattern route whose only `{…}` is the last segment, where it reads the policy a new instance gets without its own (the default, or the nearest governing anchor). The header appears only when the caller manages what it needs to look at, and never for any other route shape, a refused read or a store fault. Both `201` and `204` carry it; a code-only `PUT` or a rollback keeps the policy and sends nothing. The check follows `readers:` matchers one level when the caller manages the object they name, at most 8 of them, each costing a read of that object and its ancestors. It does not see a `$policy` widened afterwards, an instance created with its own wider policy, or descendants served through the ancestry walk, so silence is not a guarantee. The header is advisory, is not advertised in discovery and does not change the status or body; a client ignores members it does not know. A browser client reads it when [`RESTACT_CORS_ALLOW_ORIGIN`](configuration.md) is set. The `restact` command line prints it and the [`restact mcp` bridge](../cli/docs/mcp/README.md) returns it. The rule behind it is in the data plane's boundaries above.
 
-**Born private (feature `verb-private-default`).** A new verb's policy admits only its
-owner (the deployer) for `read`, `execute` and `write`: other principals see it in discovery but
-cannot invoke it or read its properties until the owner shares it with `PUT …/policy`. `exec` is the
-one-step shorthand for `execute` only: `exec=public` lets anyone invoke it (its `read` stays
-`owner`), and `exec=owner` keeps it owner-only. Any other `exec` value, empty included, is
+**Private by default (feature `verb-private-default`).** A new verb's `read`, `execute` and
+`write` policies admit only the deployer. Other principals cannot see it in [discovery](#discovery)
+until the owner shares it. Set `exec=public` to let anyone discover and invoke it while keeping
+`read` and `write` private. Set `exec=owner` to limit execution to the owner. Any other `exec` value, empty included, is
 `400 invalid-input`. On an anonymous-open host (no auth configured) every caller is the owning
-anonymous principal, so the born policy makes no observable difference there; strict `exec` and the
-keep-the-policy replacement rule below apply there too. Without the feature, a new verb is born
-`read`/`execute` = `public`, `write` = `owner`.
+anonymous principal. The host still validates `exec` and preserves the policy on replacement.
+Without the feature, a new verb defaults to `public` for `read` and `execute` and `owner` for `write`.
+
+**Whose authority applies.** `exec` controls who can invoke the verb. By default, the verb
+uses that caller's authority. With `runs_as=owner`, the host checks the caller's permission to execute
+first, then runs the verb with the owner's subject alone. The host charges ordinary invocations
+to the original caller and verified webhook deliveries to the verb owner's separate webhook account.
+See [Identity and authority](concepts/identity-and-authority.md#running-as-the-owner).
 
 **Replacing a verb.** A `POST` at a route that already holds a registration replaces it. A
 replacement by the owner **keeps the existing policy**; `exec`, when given, overrides `execute` and
@@ -650,11 +667,16 @@ object at `<path>`, checked on every request, so sharing or unsharing that objec
 the verb. An absent or unreadable object admits no one; `readers:` in object `$policy` or a property
 ACL is `400`. **Careful:** an object with no `$policy` of its own and no governing anchor is
 publicly readable by default, so `readers:` pointing at it admits every caller, anonymous included.
-Point `readers:` at an object with its own `$policy` or under a governing anchor. A single matcher may be written as a bare string and reads back as one; a list reads
-back as an array. A verb created through `POST /v1/modules` starts owner-only for every action
-(feature `verb-private-default`); `exec=public` opens `execute`. An action omitted from a
-`PUT …/policy` keeps its current value, so `{"execute":"owner"}` narrows `execute`
-and leaves `read` and `write` alone. An unrecognized matcher or an empty list → `400`.
+Point `readers:` at an object with its own `$policy` or under a governing anchor.
+
+A verb created through `POST /v1/modules` starts owner-only for every action
+(feature `verb-private-default`). Use `exec=public` to open `execute`.
+`PUT …/policy` accepts a JSON object with only `owner`, `read`, `execute` and `write`.
+Omitted actions keep their current values, so `{"execute":"owner"}` leaves `read` and
+`write` alone. Each action takes a matcher string or a nonempty array of up to
+**64 matchers**, each at most **512 bytes**. An unknown member, an invalid action value
+or matcher, or either limit exceeded returns `400 invalid-input` without changing the policy.
+`GET` returns a single matcher as a string and multiple matchers as an array.
 
 A verb's owner is fixed. The `owner` member of a `PUT …/policy` body is read like this:
 
@@ -754,11 +776,10 @@ A client acts on `true` only when it resolves the request path over the listed r
 the request is not on an object's data, and the path holds no percent-encoded octet. `true` says nothing about the verbs
 an entry composes (its `callGraph`), which resolve at call time and can be another principal's.
 
-`service.acceptedSourceLanguages` lists the upload `Content-Type`s the host accepts — always
-`["application/wasm"]`, plus each source language with a registered runtime (e.g.
-`"text/javascript"`). When a non-wasm language is available the host also advertises the
-`source-languages` feature token. A host started without the JS runner advertises neither, and an
-upload with `?lang=text/javascript` returns `415`.
+`service.acceptedSourceLanguages` lists the values accepted for `?lang=` on upload. It always
+includes `application/wasm`. Each registered runner adds its language, `text/javascript` or
+`text/x-python`. Either runner enables `source-languages`. A host with only the Python runner
+advertises the token and refuses `?lang=text/javascript` with `415`.
 
 `service.openapi` (always `/openapi.json` on the reference host, feature token `openapi-document`) points at a generated OpenAPI 3.1 description of the server's live surface — every
 verb route the caller may read or invoke as a path (the same filter as discovery), `x-restact` carried through. `GET /openapi.json` serves it
@@ -1064,7 +1085,8 @@ response (status, header fields, content type and body); only a status below `40
 
 ### Async operations
 
-An action `POST` that carries `Prefer: respond-async` returns `202 Accepted` with
+[HTTP verbs](#http-verbs) always run synchronously and ignore `Prefer: respond-async`.
+For a regular action, a `POST` with that preference returns `202 Accepted` with
 `Location: /operations/{id}` and the operation resource in its first state as the body,
 `{"name":"operations/{id}","done":false}`. Poll the operation resource; `DELETE` cancels it:
 
@@ -1286,19 +1308,25 @@ What moves, and what does not:
 
 ### Durable checkpoint (`POST /admin/checkpoint`)
 
-Copies the durable store to `<checkpoint-dir>/checkpoint-<ts>-<seq>` — a best-effort
-point-in-time snapshot (crash-stop consistency). The snapshot of a filesystem store is
-itself a valid store root: restore by pointing `RESTACT_DATA_DIR` at it (or copying it over a
-wiped root). Around each run the host publishes `checkpoint-started` /
+For a filesystem store, the host copies the store to `<checkpoint-dir>/checkpoint-<ts>-<seq>`
+as a best-effort point-in-time snapshot (crash-stop consistency). To restore, stop the host
+and run `restactd restore --from <snapshot>`. It verifies the snapshot before replacing the
+store. Keep the deployment's `identity.key` separately and put it in the data directory
+before restoring to a new volume. See [Backup and restore](operate/storage.md#backup-and-restore).
+An in-memory checkpoint is a diagnostic dump only. PostgreSQL requires its own backup tools.
+
+Around each run the host publishes `checkpoint-started` /
 `checkpoint-finished {ok, snapshot, durationMs}` on the reserved **`@host/checkpoint`** topic —
 guests can subscribe (verb subscriptions, or SSE on `/v1/@host/checkpoint` as any authenticated
 principal) but can never publish there.
 
-**OFF by default.** Enable with `RESTACT_ADMIN_CHECKPOINT=<matcher-list>` (gating exactly as
-reset: unconfigured → `404` + no `admin-checkpoint` token; anonymous under auth → `401`;
-non-matching → `403`). `RESTACT_CHECKPOINT_INTERVAL_SECS=<n>` additionally runs an interval loop
-(floored at 30 s) — that alone also advertises the token. Retention:
-`RESTACT_CHECKPOINT_KEEP` newest snapshots (default 8). Snapshots survive `POST /admin/reset`.
+The manual route is off by default (`404`). Set `RESTACT_ADMIN_CHECKPOINT=<matcher-list>`
+to enable it. With authentication configured, anonymous callers get `401` and callers
+outside the list get `403`. A positive `RESTACT_CHECKPOINT_INTERVAL_SECS` schedules
+automatic snapshots independently (minimum 30 seconds). Either setting advertises
+`admin-checkpoint`. With only the timer enabled, `POST /admin/checkpoint` still returns `404`.
+The host keeps the newest `RESTACT_CHECKPOINT_KEEP` snapshots (default 8).
+Snapshots survive `POST /admin/reset`.
 A checkpoint and a reset never overlap: one that finds the other running (or another checkpoint) is
 refused `409` and never queued, and an interval tick that finds the lock held is skipped. The
 checkpoint request is exempt from `RESTACT_REQUEST_TIMEOUT_MS`.

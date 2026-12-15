@@ -86,14 +86,15 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 | SSE event stream | `GET /v1/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
 
 Rules that bite:
-- **First-writer-owns**: the first writer becomes `$owner`; undeclared
-  properties are then owner-writable, public-readable.
+- The first writer becomes `$owner`. By default anyone can read and only
+  the owner can write or delete. Undeclared properties follow the effective
+  object policy. Set `$policy.read` to keep data private.
 - Client-writable `$` fields: **only** `$policy` (`{read,write,delete}`
   matcher lists) and `$owner` (fixed: only a restatement of the current owner is accepted, else `403`).
   Any other `$`/`@` field → `400`.
 - A JSON request body that repeats a member name at any depth → `400 invalid-input`, after authentication and before any authorization or lookup (anonymous mutation on an auth-configured host is `401` first). Verb input is not checked. A member (or property) named `$serde_json::private::RawValue` is `400 invalid-input` in every JSON body the host parses, `/mcp` included.
 - A data-plane write body must carry a media type: a non-empty `PUT` with no, a blank or a malformed `Content-Type` (or more than one) → `415`, except on a path an `:update` accessor serves, which gets the body unparsed. A body-inspecting proxy in front must read bodies the same way (decoded JSON escapes, repeated names refused); see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
-- `POST`/`DELETE` on a plain data object with no accessor verb → `405`.
+- Without an accessor, `POST` and `PATCH` return `405`. A successful `DELETE` returns `204`.
 - Per-object caps: ~1024 properties / 1 MiB (`413` beyond); a JSON document over ~1M values or ~65k non-empty objects is `400`.
 
 ## Management plane (feature `code-management`)
@@ -120,12 +121,16 @@ Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
 |---|---|---|---|
 | `…:<verb>/code` | effective code (`Accept` negotiates source vs wasm) | replace (`Content-Type` = language) → `204` | remove → `204` |
 | `…:<verb>/policy` | current policy | `{owner?, read, execute, write}` matchers (omitted actions keep their value) → `204`; bad matcher → `400` | — |
-| `…:<verb>/meta` | owner, kind, limits, caps, call graph, description, inputSchema, outputSchema (each if declared) | — | — |
+| `…:<verb>/meta` | kind, limits, caps, call graph, description, inputSchema, outputSchema (each if declared) | — | — |
 | `…:<verb>/props` | declared data-property profile | declare properties → `204` | — |
 
 Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
-`role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>`. Defaults:
-`read`/`execute` = `public`, `write` = `owner`.
+`role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` and, with `readers-matchers`,
+`readers:<path>`. With `verb-private-default`, a new verb defaults to `owner` for
+`read`, `execute` and `write`. Without it, `read` and `execute` default to `public`.
+Read the owner from `…:<verb>/policy`. Use `exec=public` to share execution.
+By default the verb acts as the caller. With `runs_as=owner`, the host checks
+the caller's execute permission first and then runs the verb as its owner.
 
 ## Async operations, idempotency, conditional requests
 

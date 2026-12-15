@@ -19,14 +19,14 @@ curl -gsS "$BASE/v1/docs/page"        # → {"title":"Hello","body":"…"}
 
 ## Ownership: first-writer-owns
 
-The first writer of an object becomes its `$owner`. From then on, *undeclared*
-properties are writable only by the owner (and readable by anyone) — so on a
-multi-user server, **create your objects under your own identity** before
-anything else races you to it.
+The first writer of an object becomes its `$owner`. By default anyone can read
+the object and only its owner can write or delete it. Undeclared properties
+follow the effective object policy. A declared ACL can narrow access further.
+Create private objects with a restrictive `$policy.read` from the first write.
 
 ## `$policy` and `$owner` (the only client-writable `$` fields)
 
-Only the owner sets `$policy` (the governing anchor's owner under inheritance); a caller who may read the object gets `403`, one who may not gets `404`.
+Only the owner sets `$policy` (the governing anchor's owner under inheritance); a non-owner who may read the object gets `403`, one who may not gets `404`.
 
 ```sh
 # widen writes to a group; note a dimension write REPLACES its list — keep owner:
@@ -83,11 +83,11 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 ```
 
 - Over the server's blob cap → `413`.
-- A binary value and JSON properties sit side by side on one object: a binary `PUT` leaves the properties, a JSON `PUT` leaves the binary value, and `GET` serves the binary value when one is stored. A compiled verb can write one too (`set-bytes` / `set-bytes-at`, feature `object-binary-write`), authorized as a binary `PUT` by its caller; a JSON media type is `invalid-input`, over the size cap `object-too-large`, over the storage quota `quota`. Script verbs can read but not write.
+- A binary value and JSON properties sit side by side on one object: a binary `PUT` leaves the properties, a JSON `PUT` leaves the binary value, and `GET` serves the binary value when one is stored. A compiled verb can write one too (`set-bytes` / `set-bytes-at`, feature `object-binary-write`), authorized as a binary `PUT` by the principal the verb runs as; a JSON media type is `invalid-input`, over the size cap `object-too-large`, over the storage quota `quota`. Script verbs can read but not write.
 - A binary write (`PUT` or a verb's `set-bytes`) fires the same lifecycle hooks and events as a JSON write (`onCreate` new, `onChange` existing), payload unchanged and without the bytes; a refused write fires nothing.
 - A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`. A verb's `get-bytes`, `get`, `get-at`, `shape` and `shape-at` fail with the same status on a store fault. A read that keeps losing a race with an overwrite of the same object, or a binary write whose bytes were reclaimed before it committed, is `503` (retry). Bytes are deleted once no object references them.
 - A body-inspecting proxy in front of the host must read bodies the same way; see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
-- **Through the MCP bridge, `put_object` and `delete_object`** can dispatch an `:update` or `:delete` accessor that runs as you.
+- **Through the MCP bridge, `put_object` and `delete_object`** can dispatch an `:update` or `:delete` accessor that runs as you by default.
   `RESTACT_MCP_FOREIGN_ACTIONS` (default `read-only`) limits such a write to its own path and the paths under it on a host with
   `invocation-write-scope`, and refuses it on a host without that feature when a listed accessor is another principal's; `allow` turns
   this off.

@@ -1,88 +1,142 @@
 # FAQ
 
-Short answers to the questions people ask first, with a link to the page that has the detail.
-
-## Is restactd production ready?
-
-Not yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against freezes at outside adoption, the first release that is not a release candidate or earlier if a maintainer declares it. See [Status and roadmap](status.md) for what freezes and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
-
 ## What is a verb?
 
-A small WebAssembly program, or a JavaScript or Python script that the host interprets, uploaded over HTTP and called at a URL. `GET /v1/docs:summarize` calls a function, which cannot change state. `POST /v1/pages/home:visit` calls an action, which can. See [The model in one page](../concepts/overview.md).
+A small program you can attach to an object and call over HTTP. In the
+[book club example](../start/quickstart.md), `GET /v1/library:shortlist?input=300`
+runs a **function** that finds short books. `POST /v1/library:pick` runs an
+**action** that records the club’s choice. Only the action can change the data.
+See [the model in one page](../concepts/overview.md).
 
-## How is this different from serverless functions?
+## Can anyone change my site?
 
-A serverless platform deploys code for its operator, usually through a separate build and release pipeline, and the function runs with its own service identity. In restactd the client uploads the verb through the same HTTP API it calls, the verb is bound to a path in the object tree, and it runs as the caller: it can read and write only what the caller could. The comparison with other approaches is in the [specification repository](https://github.com/restact/restact#compared-with-other-approaches).
+You decide who can add, edit and run verbs. **The local quickstart is open.**
+With authentication off, every request uses the same anonymous identity.
+Anyone who can reach that server can replace the example’s code and data.
 
-## How is it different from Spin or wasmCloud?
+With [authentication](../guides/authentication.md) on and the default
+[strict binding](../concepts/verbs-and-objects.md#binding-modes), you need
+to own the object and have write access to attach a verb to it. New verbs
+are private by default. An object’s undeclared properties are publicly
+readable and writable only by its owner by default. Set an
+[object policy](../concepts/identity-and-authority.md#policies-and-matchers)
+to protect private data.
 
-Spin and wasmCloud run WebAssembly components that an operator deploys and routes. restactd is a server for the REST:ACT protocol: verbs are uploaded by API clients at runtime, addressed as `object:verb`, tied to stored object data, and subject to per-object access policy, one shared budget across composed calls, and discovery-advertised features. Pick by who deploys the code and who it runs as.
+## If I share a verb, do I share my permissions?
 
-## How is it different from Extism?
+By default, the server uses the permissions of the person calling the verb.
+In [one verb, two callers](../guides/caller-walkthrough.md), a librarian sees
+four books and a visitor sees two. Both call the same function.
 
-Extism is a plug-in system for an application: the application's developers pick the integration points and its users or customers supply the plug-ins, which the application loads through an Extism host SDK. restactd is a standalone server with that upload path built in. Clients upload verbs over HTTP, and each verb is bound to an object path, runs as the caller and shares one budget when verbs call each other. Extism gives you a plug-in runtime to embed; restactd gives you a protocol and a server.
-
-## How is it different from PostgREST or Supabase?
-
-PostgREST exposes Postgres functions over HTTP: `POST` runs any function, `GET` runs one that does not modify the database. That is close to restactd's function and action split. The code is different, though. A PostgREST function is a Postgres function created in the database schema by someone with database access, and access follows database roles. A restactd verb is uploaded over HTTP at runtime in WebAssembly, JavaScript or Python, runs in a sandbox with fuel, time and memory limits, and sees only the capabilities its world grants. Supabase builds on PostgREST, and its own path for custom server code is Edge Functions: TypeScript on Deno, deployed with the Supabase CLI or dashboard and running on Supabase's Edge Runtime, outside the database. Use PostgREST when the database is the application; use restactd when clients should be able to add behavior to a running server.
-
-## How is it different from Hasura actions?
-
-A Hasura action is a GraphQL field backed by a REST endpoint you provide, whether your own server, a public API or a serverless function. Hasura routes the call; your service runs the code. In restactd the host itself runs the code, in its sandbox, and the code arrives over the same HTTP API that calls it.
-
-## How is it different from PocketBase hooks?
-
-PocketBase hooks are JavaScript files, `*.pb.js`, that the operator places in a `pb_hooks` directory beside the executable. They run in an embedded interpreter as the application's own code. restactd verbs are uploaded by API clients at runtime, bound to object paths and confined by capabilities, and the JavaScript tier is one of three language tiers.
-
-## How is it different from Cloudflare Workers for Platforms?
-
-Workers for Platforms lets a platform run its customers' code, each customer in its own isolated Worker on Cloudflare's network. The problem is close to restactd's, running code you do not trust, but it is a hosted service built around separate Workers per customer. restactd is software you run yourself, where uploaded verbs live in one object tree, run as the calling user, and can compose under one shared budget.
-
-## Which languages can I write verbs in?
-
-- Rust, with the `restact-sdk` crate, compiled to a `wasm32-wasip2` component. See [Write verbs in Rust](../guides/rust.md).
-- JavaScript, uploaded as source and run by an embedded QuickJS runner. See [Write verbs in JavaScript](../guides/javascript.md).
-- Python, uploaded as source and run by an embedded interpreter. See [Write verbs in Python](../guides/python.md).
-- Any other language that can produce a component for the `rest-act:plugin` WIT package. See [WIT interfaces](../reference/wit.md).
-
-[Language tiers](../concepts/language-tiers.md) compares them.
-
-## Can a verb make network calls?
-
-No. No world gives a verb sockets or a usable filesystem, and an uploaded verb cannot make an HTTP request. The one outbound path a verb has is the `llm` capability: the verb asks for a text completion, and the host sends it through an operator-configured connector that holds the credential. General outbound HTTP calls with stored credentials are available to Rust code that embeds restactd. See [Outbound calls and secrets](../guides/egress.md).
-
-## How is untrusted code contained?
-
-Each call runs in a Wasmtime sandbox that can reach only the host functions its world imports. Fuel, wall-clock time and memory are limited per request; the defaults are 200,000,000 fuel units, 2 seconds and 32 MiB, and an uploader can ask for less or more only up to the operator's ceilings. Optionally each request runs in a separate worker process. See [Capabilities and budgets](../concepts/capabilities-and-budgets.md) and the [Security model](../architecture/security-model.md).
-
-## What does a call cost?
-
-Every call has a budget and is metered, so cost is bounded and visible. Composed calls draw from one shared budget, and per-tenant quotas can cap invocations and compute over a window. A call that runs out returns `429` (fuel or quota), `504` (time) or `507` (memory); see [Errors and status codes](../reference/errors.md). Metrics and traces are covered in [Observability](../operate/observability.md).
-
-## Does it scale horizontally?
-
-Yes, with the PostgreSQL backend. Several stateless nodes behind a load balancer share one database. Without it the host keeps state in memory or in a local directory, which suits one node. A binary needs the `postgres` Cargo feature for this. See [Storage and scaling](../operate/storage.md).
-
-## Where does it store data?
-
-In memory by default, which is lost on restart. Set `RESTACT_DATA_DIR` for a durable local store, or `RESTACT_DATABASE_URL` for PostgreSQL. See [Configuration](../configuration.md).
-
-## Can I embed it in my own Rust application?
-
-Yes. The host is a library as well as a binary. You can add your own trusted native verbs and HTTP routes next to the uploaded ones. See [Embed restactd in a Rust app](../building-applications.md).
+Check the verb’s descriptor for `"runsAs": "owner"`. That setting lets a
+caller trigger work with the owner’s authority. Review
+[when to use it](../concepts/identity-and-authority.md#running-as-the-owner)
+before sharing such a verb.
 
 ## How do AI agents use it?
 
-Through the same HTTP API, through a built-in MCP endpoint at `/mcp` that the operator can turn on, or through the `restact mcp` bridge, which turns a host's discovery document into MCP tools. An agent can deploy a verb, call it, and read its descriptor. See [Use restactd from AI agents](../guides/ai-agents.md).
+An agent can use HTTP directly or [call a verb over MCP](../guides/agent-walkthrough.md).
+The optional `/mcp` endpoint can list and invoke verbs and read objects.
+The `restact mcp` bridge also has tools to deploy verbs and edit data.
+[Choose a connection](../guides/ai-agents.md#choose-a-connection) and
+[give the agent limited credentials](../guides/ai-agents.md#keep-your-own-token-away-from-the-agent).
 
-## How do I know a server behaves correctly?
+## Should I use restactd or restact-js?
 
-Run the conformance suite against it. It reads the discovery document, checks the mandatory core, and checks each optional feature the server advertises. See [Conformance suite](../reference/conformance.md).
+Use **restactd** for a standalone Rust server, especially if you need to
+evaluate process isolation for untrusted uploads, tenant quotas or several
+nodes sharing PostgreSQL. For a quick JavaScript project or to embed the
+protocol in an existing TypeScript app, see
+[restact-js](https://github.com/restact/restact-js). Check its
+[runtime support](https://github.com/restact/restact-js#runtimes) before
+accepting uploads.
+
+## Which languages can I write verbs in?
+
+Upload [JavaScript](../guides/javascript.md) or [Python](../guides/python.md)
+source if the server has the corresponding runner. The Python runner supports
+[a subset of the language](../concepts/language-tiers.md#python). For a compiled
+verb, use the [Rust SDK](../guides/rust.md) or a toolchain that can produce a
+WebAssembly component matching the [WIT interfaces](../reference/wit.md).
+Check `service.acceptedSourceLanguages` in [discovery](../concepts/discovery.md)
+if an upload gets `415`.
+
+## How is this different from serverless functions?
+
+Ask who can deploy code and whose permissions it uses. In restactd a client
+with [permission to deploy on an object](../concepts/identity-and-authority.md#who-may-define-a-verb)
+can [publish a verb](../http-api.md#deploy-a-verb) through the same HTTP API it uses
+to call it. The host runs the code in a sandbox and checks access to each object
+as the verb runs. The
+[protocol comparison](https://github.com/restact/restact#compared-with-other-approaches)
+covers serverless platforms, WebAssembly runtimes, GraphQL and other approaches.
+
+## Can I embed it in my own Rust application?
+
+Yes. [Embed restactd as a library](../building-applications.md) to register
+your own routes and native verbs. Those native verbs are trusted Rust code
+and run outside the sandbox for uploads.
+
+## How is untrusted code contained?
+
+restactd treats every upload as potentially malicious. Wasmtime confines
+uploaded code to a WebAssembly sandbox. The server checks which operations
+a verb can use and limits compute, time and memory. Operators can also use
+[a separate worker process](../operate/storage.md#pick-an-executor) for each
+invocation. A worker still needs access to the store and its credentials.
+See the [security model](../architecture/security-model.md) and
+[limits of process isolation](limits.md#what-process-isolation-buys).
+
+## Can a verb make network calls?
+
+Uploaded code can’t open sockets or make arbitrary HTTP requests. With the
+`llm` capability an action can ask the host for a text completion through a
+configured connector. The host holds the credential. An application embedding
+restactd can also make [outbound HTTP calls](../guides/egress.md) from its
+own trusted Rust code.
+
+## What does a call cost?
+
+The caller pays against a [compute budget](../concepts/capabilities-and-budgets.md#metering).
+When verbs call each other, they share fuel and a deadline. Each verb has
+its own memory limit. An operator can also set per-tenant quotas. If a call
+fails, look up [`429`, `504` or `507`](../reference/errors.md#resource-limits)
+and check [logs and metrics](../operate/observability.md).
+
+## Where does it store data?
+
+By default the standalone binary keeps objects and verbs in memory. They
+disappear when the server stops. Set `RESTACT_DATA_DIR` for a durable store
+on one node. For PostgreSQL, use a build with PostgreSQL support such as
+[`restactd-full`](../start/install.md) and set `RESTACT_DATABASE_URL`. The
+standard release binary refuses to start if that variable is set.
+See [storage and backups](../operate/storage.md).
+
+## Does it scale horizontally?
+
+Yes. Use a build with PostgreSQL support and put several nodes behind a load
+balancer. They share a database and need matching authentication settings.
+[Cluster configuration](../operate/storage.md#postgresql-active-active)
+explains which quotas apply across nodes and which apply to each process.
+
+## Is restactd production ready?
+
+Not yet. It’s [pre-1.0](status.md), its [interfaces can change](stability.md)
+and it hasn’t had an independent security audit. Review the [known limits](limits.md)
+and [production checklist](../operate/production.md) before deciding what
+traffic and uploads to accept.
 
 ## Can I run a different server that speaks REST:ACT?
 
-Yes. restactd is the reference implementation of the protocol, and the protocol is specified separately in the [Specification repository](https://github.com/restact/restact). A client should rely only on what discovery advertises.
+Yes. restactd is the main reference implementation. The
+[protocol drafts](https://github.com/restact/restact) live separately.
+Check [discovery](../concepts/discovery.md) before relying on optional features.
+
+## How do I know a server behaves correctly?
+
+Run the [conformance suite](../reference/conformance.md) to check the core
+protocol and the optional features the server advertises.
 
 ## How do I report a bug or contribute?
 
-See [Contributing](contributing.md).
+See [Contributing](contributing.md). [Report vulnerabilities privately](../../SECURITY.md).
