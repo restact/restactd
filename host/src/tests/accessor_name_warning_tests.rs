@@ -119,8 +119,13 @@ async fn a_get_narrower_than_its_object_read_carries_both_warnings() {
         // No exec=: a born-private get over a default (public) instance read.
         let r = w.deploy("notes/{id}:get", "function", JS, SRC, "", Some("alice")).await;
         assert_warned(&r, "get", ctx);
-        let boundary = "accessor-read-boundary;verb=get;target=instance";
-        assert!(r.header_members().iter().any(|m| m == boundary), "[{ctx}] the narrower-execute member stays: {:?}", r.headers);
+        // The read-boundary member comes first, the name member after it.
+        assert_eq!(
+            r.header_members(),
+            ["accessor-read-boundary;verb=get;target=instance", "accessor-name;verb=get"],
+            "[{ctx}] both members, in that order: {:?}",
+            r.headers
+        );
     })
     .await;
 }

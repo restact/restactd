@@ -509,7 +509,7 @@ clients check `service.features` first.
 verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
 of JavaScript, depending on the source) can exhaust the default and answer `429` unless it is
 deployed with a higher `fuel`. A `POST /v1/modules` of a JavaScript source over 163,840 bytes or a
-Python source over 65,536 bytes with no `fuel` says so in its `warnings`.
+Python source over 65,536 bytes with no `fuel` says so in its `warnings`; those lines hold at the default 200 million fuel, and an operator ceiling below it lowers them in proportion.
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
 response carries; absent → `application/octet-stream`. It must be exactly one ASCII media type of at most 256 bytes, parameters included

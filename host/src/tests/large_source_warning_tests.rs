@@ -119,8 +119,9 @@ impl World {
         let inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
         let exec: Arc<dyn crate::executors::Executor> = match process_dir {
             Some(d) => {
-                let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(d.to_str().expect("utf8").to_string()))
-                    .expect("process executor");
+                let mut pe =
+                    crate::process_exec::ProcessExecutor::new(inner, Some(d.to_str().expect("utf8").to_string()))
+                        .expect("process executor");
                 pe.set_confinement(None);
                 Arc::new(pe)
             }
@@ -141,14 +142,27 @@ impl World {
     }
 
     /// Deploy `src` at `route` with `query` extra parameters and an optional bearer subject.
-    pub(crate) async fn deploy(&self, route: &str, kind: &str, media: &str, src: &str, query: &str, sub: Option<&str>) -> Resp {
+    pub(crate) async fn deploy(
+        &self,
+        route: &str,
+        kind: &str,
+        media: &str,
+        src: &str,
+        query: &str,
+        sub: Option<&str>,
+    ) -> Resp {
         let uri = format!("/v1/modules?verb={route}&kind={kind}&lang={media}&{WALL}&{query}");
-        let mut rq = Request::builder().method("POST").uri(uri).header(header::CONTENT_TYPE, media);
+        self.send("POST", &uri, media, src.as_bytes().to_vec(), sub).await
+    }
+
+    /// One request with a body of `media`, answered whole.
+    pub(crate) async fn send(&self, method: &str, uri: &str, media: &str, body: Vec<u8>, sub: Option<&str>) -> Resp {
+        let mut rq = Request::builder().method(method).uri(uri).header(header::CONTENT_TYPE, media);
         if let Some(s) = sub {
             rq = rq.header(header::AUTHORIZATION, format!("Bearer {}", crate::tests::grants_tests::token(s)));
         }
         let resp = crate::build_router(self.st.clone(), Vec::new())
-            .oneshot(rq.body(Body::from(src.as_bytes().to_vec())).unwrap())
+            .oneshot(rq.body(Body::from(body)).unwrap())
             .await
             .expect("response");
         let status = resp.status();
@@ -184,7 +198,8 @@ fn assert_quiet(r: &Resp, ctx: &str) {
 async fn in_process(f: impl AsyncFn(World, Tier, &str)) {
     for b in backends() {
         for t in TIERS {
-            let Some(w) = World::new(b.store.clone(), None, t.media, false, true) else { return };
+            // A missing runner skips its own tier only.
+            let Some(w) = World::new(b.store.clone(), None, t.media, false, true) else { continue };
             f(w, t, &format!("in-process/{}/{}", b.name, t.name)).await;
         }
     }
@@ -249,7 +264,7 @@ async fn the_warning_is_the_same_under_process_isolation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store: Arc<dyn Store> =
             Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
-        let Some(w) = World::new(store, Some(dir.path()), t.media, false, true) else { return };
+        let Some(w) = World::new(store, Some(dir.path()), t.media, false, true) else { continue };
         let ctx = format!("process/fs/{}", t.name);
         let over = w.deploy("isoOver", "function", t.media, &t.source(t.limit + 1), "", None).await;
         assert_warns(&over, t, t.limit + 1, &ctx);
@@ -258,4 +273,79 @@ async fn the_warning_is_the_same_under_process_isolation() {
         let granted = w.deploy("isoFuel", "function", t.media, &t.source(t.limit + 1), FUEL, None).await;
         assert_quiet(&granted, &ctx);
     }
+}
+
+/// A valid verb component padded with a trailing custom section to `total` bytes.
+fn padded_component(total: usize) -> Vec<u8> {
+    let base = crate::tests::link_at_deploy_tests::verb_component("");
+    // id 0, a 4-byte (non-minimal) size, a one-byte name, then the padding.
+    let size = total - base.len() - 5;
+    let mut out = base;
+    out.push(0);
+    out.extend([
+        0x80 | (size & 0x7f) as u8,
+        0x80 | ((size >> 7) & 0x7f) as u8,
+        0x80 | ((size >> 14) & 0x7f) as u8,
+        ((size >> 21) & 0x7f) as u8,
+    ]);
+    out.extend([1, b'x']);
+    out.resize(total, 0);
+    out
+}
+
+#[tokio::test]
+async fn a_large_wasm_deploy_is_quiet() {
+    in_process(async |w, _t, ctx| {
+        let wasm = padded_component(PYTHON.limit.max(JAVASCRIPT.limit) + 40_000);
+        let uri = format!("/v1/modules?verb=bigwasm&kind=function&{WALL}");
+        let r = w.send("POST", &uri, "application/wasm", wasm, None).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{ctx}] {}", r.text());
+        assert!(r.warnings().is_empty(), "[{ctx}] a wasm deploy carries no source-size warning: {}", r.text());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_explicit_zero_fuel_counts_as_explicit_and_is_quiet() {
+    in_process(async |w, t, ctx| {
+        let r = w.deploy("zero", "function", t.media, &t.source(t.limit + 1), "fuel=0", None).await;
+        assert_quiet(&r, ctx);
+        assert!(r.warnings().is_empty(), "[{ctx}] fuel=0 names its own fuel: {}", r.text());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn replacing_the_code_in_place_with_a_large_source_carries_no_warning() {
+    in_process(async |w, t, ctx| {
+        let first = w.deploy("vs:swap", "function", t.media, &t.source(200), "", None).await;
+        assert_quiet(&first, ctx);
+        let put = w.send("PUT", "/v1/vs:swap/code", t.media, t.source(t.limit + 1).into_bytes(), None).await;
+        assert_eq!(put.status, StatusCode::NO_CONTENT, "[{ctx}] {}", put.text());
+        assert!(put.body.is_empty(), "[{ctx}] a 204 has no body: {}", put.text());
+        assert!(put.header_members().is_empty(), "[{ctx}] no Restact-Warning member: {:?}", put.headers);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn replacing_an_accessor_verbs_code_or_policy_carries_no_name_warning() {
+    in_process(async |w, t, ctx| {
+        let first = w.deploy("notes/{id}:get", "function", t.media, &t.source(200), "exec=public", None).await;
+        assert_eq!(first.status, StatusCode::CREATED, "[{ctx}] {}", first.text());
+        let uri = "/v1/notes/%7Bid%7D:get/code";
+        let put = w.send("PUT", uri, t.media, t.source(t.limit + 1).into_bytes(), None).await;
+        assert_eq!(put.status, StatusCode::NO_CONTENT, "[{ctx}] {}", put.text());
+        assert!(put.header_members().is_empty(), "[{ctx}] PUT code: no member: {:?}", put.headers);
+        let pol = w
+            .send("PUT", "/v1/notes/%7Bid%7D:get/policy", "application/json", br#"{"execute":"public"}"#.to_vec(), None)
+            .await;
+        assert!(pol.status.is_success(), "[{ctx}] {}", pol.text());
+        assert!(
+            pol.header_members().iter().all(|m| !m.starts_with("accessor-name")),
+            "[{ctx}] PUT policy: no accessor-name member: {:?}",
+            pol.headers
+        );
+    })
+    .await;
 }

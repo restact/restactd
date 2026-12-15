@@ -3,9 +3,9 @@ status: accepted
 amends: [31, 37]
 summary: >-
   An accessor's execute policy governs only the data-plane method it serves; every other read and
-  write path stays under the object's $policy and property ACLs. Deploying a get or list accessor, or
-  narrowing its execute, answers with a Restact-Warning header when execute is narrower than the
-  object read it fronts. Advisory only. No feature token, WIT, schema or draft change.
+  write path stays under the object's $policy and property ACLs. A get or list deploy, or a narrowing
+  of its execute, warns via Restact-Warning when execute is narrower than the read it fronts, and a
+  deploy under any accessor name says the name serves a method (D6). Advisory only. No token or WIT change.
 ---
 # ADR-0149 — An accessor is not a read boundary; the deploy warns (restactd#1137)
 
@@ -44,6 +44,17 @@ public. Finding F5 of the #975 review.
   the anonymous caller and `execute` does not.
 - **D5 — No token, no switch.** The header is reference-host advisory output; its absence asserts
   nothing. `RESTACT_ACCESSOR_DISPATCH=off` removes it with the accessors.
+- **D6 — The name notice (2026-12-15, #2203).** A `POST /v1/modules` (`201`, create or replace) of a verb
+  named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor dispatch on, carries the
+  `Restact-Warning` member `accessor-name;verb=<name>` and one entry in the body's `warnings` saying the
+  name now serves a data-plane method on its object and is not a read or write boundary. It is absent on
+  `PUT …/code` and `PUT …/policy`, and whenever dispatch is off. It is comma-joined after
+  `accessor-read-boundary` when both apply. Every member is a fixed string, so nothing request-derived
+  reaches the header. A client that does not know the member ignores it; the CLI keeps only members it
+  knows and prints the body entry.
+  The body entry is allowed here despite the first alternative below: the deploy answer is the author's own
+  response, and `restact deploy` and the `restact mcp` deploy tool show only the body, so a header alone
+  would reach neither (the issue asked for both). `PUT …/policy` stays header-only.
 
 ## Alternatives considered
 

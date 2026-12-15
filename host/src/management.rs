@@ -958,17 +958,20 @@ const LARGE_JS_SOURCE_BYTES: usize = 163_840;
 const LARGE_PY_SOURCE_BYTES: usize = 65_536;
 
 /// The deploy warning for a source big enough that its per-call parse may use up the default run fuel.
-/// Absent when the deploy names its own `fuel=`.
-fn large_source_warning(media: Option<&str>, len: usize, fuel: Option<u64>) -> Option<String> {
-    let (tier, limit) = match media {
+/// Absent when the deploy names its own `fuel=` (zero included). `default_fuel` is what a deploy without `fuel=`
+/// gets after the operator's `RESTACT_MAX_VERB_FUEL` clamp, and the size line scales with it.
+fn large_source_warning(media: Option<&str>, len: usize, fuel: Option<u64>, default_fuel: u64) -> Option<String> {
+    let (tier, base) = match media {
         Some("text/javascript") => ("JavaScript", LARGE_JS_SOURCE_BYTES),
         Some("text/x-python") => ("Python", LARGE_PY_SOURCE_BYTES),
         _ => return None,
     };
+    // The parse cost is linear in the size, so a lower ceiling lowers the line in proportion.
+    let scaled = u128::from(base as u64) * u128::from(default_fuel) / u128::from(crate::wasm_exec::DEFAULT_VERB_FUEL);
+    let limit = usize::try_from(scaled.min(u128::from(base as u64))).unwrap_or(base);
     if fuel.is_some() || len <= limit {
         return None;
     }
-    let default_fuel = crate::wasm_exec::DEFAULT_VERB_FUEL;
     Some(format!(
         "this {tier} source is {len} bytes; a {tier} source over {limit} bytes may use up the default run fuel ({default_fuel}) just being parsed on each call, and answer 429 cpu-budget; deploy it with a higher ?fuel="
     ))
@@ -1219,6 +1222,7 @@ async fn upload_module_inner(
         Ok(l) => l,
         Err(r) => return r.into_response(),
     };
+    let effective_fuel = limits.fuel;
     let allowed_calls: HashSet<String> = call_entries.iter().map(|e| canonical_call_entry(e)).collect();
     let kind = parse_kind(p.kind.as_deref());
     // ADR-0108 D1/D2: a fresh verb is born owner-only for every action. `exec` sets `execute` only.
@@ -1723,7 +1727,7 @@ async fn upload_module_inner(
             {
                 warnings.push("this receiver's writes count against the shared anonymous storage".to_string());
             }
-            warnings.extend(large_source_warning(p.lang.as_deref(), source_len, p.fuel));
+            warnings.extend(large_source_warning(p.lang.as_deref(), source_len, p.fuel, effective_fuel));
             let name_notice = state.accessor_dispatch.then(|| accessor_name_notice(&p.verb)).flatten();
             if let Some((text, _)) = &name_notice {
                 warnings.push(text.clone());
@@ -1742,7 +1746,10 @@ async fn upload_module_inner(
             if let Ok(loc) = HeaderValue::from_str(&format!("/v1/{}", p.verb)) {
                 resp.headers_mut().insert(axum::http::header::LOCATION, loc);
             }
-            insert_warning_members(&mut resp, advisory.map(|a| a.header_member()).into_iter().chain(name_notice.map(|(_, m)| m)));
+            insert_warning_members(
+                &mut resp,
+                advisory.map(|a| a.header_member()).into_iter().chain(name_notice.map(|(_, m)| m)),
+            );
             resp
         }
         Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
@@ -3759,5 +3766,26 @@ mod skipped_prepare_tests {
     #[test]
     fn a_skipped_preparation_that_passes_the_gate_is_a_retryable_conflict() {
         assert!(matches!(skipped_prepare_error(), DeployError::Conflict(_)));
+    }
+}
+
+#[cfg(test)]
+mod large_source_scale_tests {
+    use super::*;
+
+    const JS: Option<&str> = Some("text/javascript");
+    const DEFAULT: u64 = crate::wasm_exec::DEFAULT_VERB_FUEL;
+
+    /// The size line holds at the default fuel and shrinks in proportion under a lower operator ceiling.
+    #[test]
+    fn the_size_line_scales_with_the_effective_default_fuel() {
+        assert!(large_source_warning(JS, LARGE_JS_SOURCE_BYTES, None, DEFAULT).is_none());
+        let at_default = large_source_warning(JS, LARGE_JS_SOURCE_BYTES + 1, None, DEFAULT).expect("warns");
+        assert!(at_default.contains("200000000"), "{at_default}");
+        let half = DEFAULT / 2;
+        assert!(large_source_warning(JS, LARGE_JS_SOURCE_BYTES / 2, None, half).is_none());
+        let w = large_source_warning(JS, LARGE_JS_SOURCE_BYTES / 2 + 1, None, half).expect("warns at half");
+        assert!(w.contains(&format!("over {} bytes", LARGE_JS_SOURCE_BYTES / 2)) && w.contains("100000000"), "{w}");
+        assert!(large_source_warning(JS, usize::MAX, Some(0), half).is_none(), "an explicit fuel= (zero too) is quiet");
     }
 }
