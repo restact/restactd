@@ -77,7 +77,7 @@ t "false false true false" plugins/restact-client/mcp/restact-bootstrap.sh
 t "false false true false" plugins/restact-client/mcp/restact-pins.env
 t "false false true true"  cli/src/x.rs
 t "false false true true"  cli/src/mcp/tools.rs
-t "false false true true"  cli/scripts/mcp/m1-resources.sh
+t "false false true true"  cli/scripts/mcp/m0-core.sh
 t "false false true true"  cli/tests/mcp_listen_guard.rs
 t "false false true true"  cli/src/host.rs
 t "false false true true"  cli/src/main.rs

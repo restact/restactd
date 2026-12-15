@@ -78,7 +78,6 @@ fn assert_refused_naming(r: &R, what: &str, names: &[&str]) {
 }
 
 /// An unrecognised parameter is 400, names it, and deploys nothing.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_unknown_parameter_is_refused_and_deploys_nothing() {
     for be in backends() {
         let st = auth_state(be.store.clone());
@@ -91,7 +90,6 @@ async fn c1153_unknown_parameter_is_refused_and_deploys_nothing() {
 }
 
 /// A forward-looking parameter (#975's `verify`) is the case that fails open today.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_a_verify_parameter_is_refused_not_ignored() {
     let be = backends().remove(0);
     let st = auth_state(be.store.clone());
@@ -103,7 +101,6 @@ async fn c1153_a_verify_parameter_is_refused_not_ignored() {
 }
 
 /// A misspelt or wrongly cased known name is unknown: no fuzzy matching, no case folding.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_misspelt_known_parameter_is_refused() {
     let st = auth_state(backends().remove(0).store.clone());
     let alice = token("alice");
@@ -118,7 +115,6 @@ async fn c1153_misspelt_known_parameter_is_refused() {
 /// Names are compared after percent-decoding, so an encoded unknown key is refused by its decoded
 /// name and an encoded known key still reaches its reader. Dropping that value would deploy the
 /// verb without its declaration, the fail-open this check closes.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_an_encoded_key_is_judged_by_its_decoded_name() {
     let st = auth_state(backends().remove(0).store.clone());
     let alice = token("alice");
@@ -134,7 +130,6 @@ async fn c1153_an_encoded_key_is_judged_by_its_decoded_name() {
 }
 
 /// An unknown name is refused whatever its value shape: empty, valueless, encoded.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_unknown_parameter_is_refused_with_any_value_shape() {
     let st = auth_state(backends().remove(0).store.clone());
     let alice = token("alice");
@@ -146,7 +141,6 @@ async fn c1153_unknown_parameter_is_refused_with_any_value_shape() {
 }
 
 /// Two unknown parameters: refused, naming at least one.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_two_unknown_parameters_are_refused() {
     let st = auth_state(backends().remove(0).store.clone());
     let alice = token("alice");
@@ -157,7 +151,6 @@ async fn c1153_two_unknown_parameters_are_refused() {
 }
 
 /// A refused redeploy leaves the previous version exactly as it was.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_refused_redeploy_leaves_the_previous_version() {
     let st = auth_state(backends().remove(0).store.clone());
     let alice = token("alice");
@@ -173,7 +166,6 @@ async fn c1153_refused_redeploy_leaves_the_previous_version() {
 
 /// A redeploy through `PUT <route>/code` takes no parameters, so any is unknown. Judgment call
 /// for the implementer: this path has an empty known set.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_put_code_redeploy_refuses_an_unknown_parameter() {
     let st = auth_state(backends().remove(0).store.clone());
     let alice = token("alice");
@@ -194,7 +186,6 @@ async fn c1153_put_code_redeploy_refuses_an_unknown_parameter() {
 /// Pin: every parameter the host accepts today still deploys, one deploy each and then all
 /// together. Sourced from `UploadParams` plus the raw-query `description`, `input_schema`,
 /// `output_schema` in host/src/management.rs.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_every_known_parameter_is_still_accepted_pin() {
     let st = auth_state(backends().remove(0).store.clone());
     let alice = token("alice");
@@ -243,7 +234,6 @@ async fn c1153_every_known_parameter_is_still_accepted_pin() {
 
 /// Order pin: authentication comes first. An anonymous caller on an authenticated host gets 401
 /// whether or not the query is clean, and the 401 does not teach it which names are unknown.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_anonymous_gets_401_before_the_parameter_check_pin() {
     let st = auth_state(backends().remove(0).store.clone());
     let route = format!("{}:probe", uniq("s1153"));
@@ -253,7 +243,6 @@ async fn c1153_anonymous_gets_401_before_the_parameter_check_pin() {
 }
 
 /// The same order when the typed extractor refuses the query (a number that is not one): still 401, no echo.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_anonymous_gets_401_before_an_unreadable_parameter_is_read_pin() {
     let st = auth_state(backends().remove(0).store.clone());
     let route = format!("{}:probe", uniq("s1153"));
@@ -263,7 +252,6 @@ async fn c1153_anonymous_gets_401_before_an_unreadable_parameter_is_read_pin() {
 }
 
 /// On an open host (no auth configured) the rule is the same.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_open_host_refuses_too() {
     let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor");
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
@@ -282,7 +270,6 @@ async fn refused_detail(query: &str) -> String {
 }
 
 /// A control character in the echoed name is escaped, never raw.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_the_echoed_name_is_escaped() {
     let d = refused_detail("bad%01=1").await;
     assert!(d.contains(r"'bad\u{1}'"), "escaped in the detail: {d}");
@@ -290,7 +277,6 @@ async fn c1153_the_echoed_name_is_escaped() {
 }
 
 /// A long name is clipped to 64 characters in the detail.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_the_echoed_name_is_clipped() {
     let d = refused_detail(&format!("{}=1", "x".repeat(200))).await;
     assert!(d.contains(&"x".repeat(64)), "the first 64 characters are named: {d}");
@@ -298,7 +284,6 @@ async fn c1153_the_echoed_name_is_clipped() {
 }
 
 /// The detail lists exactly the accepted parameters.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_the_detail_lists_the_accepted_parameters() {
     let d = refused_detail("frobnicate=1").await;
     let want = format!("the parameters are {}", crate::management::DEPLOY_PARAMS.join(", "));
@@ -306,7 +291,6 @@ async fn c1153_the_detail_lists_the_accepted_parameters() {
 }
 
 /// A PUT of code takes no parameters, and says so.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1153_put_code_detail_says_it_takes_no_parameters() {
     let st = auth_state(backends().remove(0).store.clone());
     let alice = token("alice");
@@ -347,7 +331,6 @@ fn stored_record(st: &Arc<AppState>, route: &str) -> Option<Value> {
 }
 
 /// A value other than `allow` or `deny` must not grant: `object=no` is refused, not read as a grant.
-#[tokio::test(flavor = "multi_thread")]
 async fn the_grant_parameters_take_allow_or_deny_and_nothing_else() {
     for be in backends() {
         let st = auth_state(be.store.clone());
@@ -380,7 +363,6 @@ async fn the_grant_parameters_take_allow_or_deny_and_nothing_else() {
 
 /// The refusal quotes at most 64 characters of the value, escaped, so a hostile value cannot flood
 /// or forge the problem detail.
-#[tokio::test(flavor = "multi_thread")]
 async fn the_grant_refusal_detail_truncates_and_escapes_the_value() {
     let st = auth_state(backends().remove(0).store.clone());
     let alice = token("alice");
@@ -397,4 +379,40 @@ async fn the_grant_refusal_detail_truncates_and_escapes_the_value() {
     assert!(!d.contains('\n'), "the control character is escaped, not echoed raw: {d:?}");
     assert!(d.contains("x\\ny"), "the value is echoed escaped, not dropped: {d:?}");
     assert!(stored_record(&st, &route).is_none(), "nothing was stored");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_unknown_misspelt_encoded_and_redeploy_param_refusals() {
+    crate::tests::test_support::run_async_cases!(
+        c1153_unknown_parameter_is_refused_and_deploys_nothing,
+        c1153_a_verify_parameter_is_refused_not_ignored,
+        c1153_misspelt_known_parameter_is_refused,
+        c1153_an_encoded_key_is_judged_by_its_decoded_name,
+        c1153_unknown_parameter_is_refused_with_any_value_shape,
+        c1153_two_unknown_parameters_are_refused,
+        c1153_refused_redeploy_leaves_the_previous_version,
+        c1153_put_code_redeploy_refuses_an_unknown_parameter,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_known_params_auth_order_open_host_and_detail_format() {
+    crate::tests::test_support::run_async_cases!(
+        c1153_every_known_parameter_is_still_accepted_pin,
+        c1153_anonymous_gets_401_before_the_parameter_check_pin,
+        c1153_anonymous_gets_401_before_an_unreadable_parameter_is_read_pin,
+        c1153_open_host_refuses_too,
+        c1153_the_echoed_name_is_escaped,
+        c1153_the_echoed_name_is_clipped,
+        c1153_the_detail_lists_the_accepted_parameters,
+        c1153_put_code_detail_says_it_takes_no_parameters,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_parameters_allow_deny_and_refusal_detail() {
+    crate::tests::test_support::run_async_cases!(
+        the_grant_parameters_take_allow_or_deny_and_nothing_else,
+        the_grant_refusal_detail_truncates_and_escapes_the_value,
+    );
 }

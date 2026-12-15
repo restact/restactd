@@ -10,7 +10,7 @@ summary: >-
 
 Amended by [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): which owners a lent frame may reach at all.
 
-**Status.** Accepted 2026-12-14; choices 1 to 4 below are the recommended options, confirmed by the coordinator for the maintainer and awaiting the maintainer's own confirmation · **Date:** 2026-12-14 · **Amends:** ADR-0039,
+**Status.** Accepted 2026-12-14; choices 1 to 4 below approved by Chris Byrd, 2026-12-14 · **Date:** 2026-12-14 · **Amends:** ADR-0039,
 ADR-0044, ADR-0045, ADR-0052, ADR-0060, ADR-0109, ADR-0191 · **Feature token:** none · **Driven by:** restactd#2137;
 restact-js ADR 0038 section 6 (amended 2026-12-12 and 2026-12-13, restact/restact-js#503) takes the same rule ·
 **Relates to:** ADR-0043, ADR-0111, ADR-0147, ADR-0161, ADR-0168, ADR-0181, ADR-0187, ADR-0193. No `wit/`,
@@ -121,7 +121,7 @@ would reopen the escalation.
 
 ## Choices made
 
-These are the recommended options of the design review, recorded as made and flagged for the maintainer's confirmation.
+Approved by Chris Byrd, 2026-12-14.
 
 1. Which frames are lent: switches, hook trees and firings (D1). Rejected: switches and hooks only; switches only.
 2. A delegated owner's write: refused until a full-authority re-save (D2). Rejected: follow the grant as D6 c does.

@@ -45,7 +45,7 @@ which admits the page at either loopback spelling of port 9160 and nothing else.
 another way, set the variable to the origin the page is served from (see `docs/configuration.md`). The host
 does not expose `Allow` to cross-origin pages, so the page never reads it.
 
-`scripts/playground-cors-test.sh` pins this preset: a preflight, a deploy and an invoke from the page's origin
+`scripts/verb-contract-test.sh` pins this preset: a preflight, a deploy and an invoke from the page's origin
 succeed, and an unlisted origin is refused.
 
 ## Files

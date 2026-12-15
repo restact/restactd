@@ -393,7 +393,7 @@ mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
 # calls object::query (no predicate, no cursor) and prints one line per row:
 #   "<path> ov=<kind>:<text> <key>=<kind>:<text>,<key>=<kind>:<text>"
 # where <kind> is "text" or "json" (json text is the canonical form) and the property list is empty for a
-# row with no readable member. See object-parity-test.sh (4) for the whole extension.
+# row with no readable member. See the object-parity group of cas-test.sh (typed values) for the whole extension.
 PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 # One line per row: name=<typeof orderValue>:<json orderValue>/<json properties>
 Q_TYPED='function invoke(i){ var p=obj.query(JSON.parse(i)); return p.objects.map(function(r){ return r.path.split("/")[1]+"="+typeof r.orderValue+":"+JSON.stringify(r.orderValue)+"/"+JSON.stringify(r.properties); }).join(";"); }'

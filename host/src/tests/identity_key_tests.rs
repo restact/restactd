@@ -22,7 +22,6 @@ fn fixture_key() -> [u8; 32] {
 
 // ---- D2: the derivation and the key id -----------------------------------------------------------
 
-#[test]
 fn pairwise_matches_the_shared_vectors() {
     let doc: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
     let rows = doc["vectors"].as_array().unwrap();
@@ -38,7 +37,6 @@ fn pairwise_matches_the_shared_vectors() {
 }
 
 /// The four values the draft's "Pairwise Subject Test Values" appendix publishes, under its key (00..1f).
-#[test]
 fn pairwise_matches_the_drafts_published_values() {
     let k = fixture_key();
     for (owner, caller, want) in [
@@ -51,7 +49,6 @@ fn pairwise_matches_the_drafts_published_values() {
     }
 }
 
-#[test]
 fn pairwise_separates_owner_from_subject_and_keys_from_each_other() {
     let k = fixture_key();
     assert_ne!(pairwise(&k, "ali", "cebob@example.com"), pairwise(&k, "alice", "bob@example.com"), "the length prefix separates them");
@@ -60,7 +57,6 @@ fn pairwise_separates_owner_from_subject_and_keys_from_each_other() {
     assert_eq!(pairwise(&k, "alice", "bob"), pairwise(&k, "alice", "bob"), "deterministic");
 }
 
-#[test]
 fn key_id_matches_the_fixture_and_never_equals_a_pairwise_message_output() {
     let doc: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
     let id = key_id(&fixture_key());
@@ -69,13 +65,22 @@ fn key_id_matches_the_fixture_and_never_equals_a_pairwise_message_output() {
     assert_ne!(key_id(&[1u8; 32]), key_id(&[2u8; 32]));
 }
 
+#[test]
+fn pairwise_derivation_and_key_id_vectors() {
+    crate::tests::test_support::run_cases!(
+        pairwise_matches_the_shared_vectors,
+        pairwise_matches_the_drafts_published_values,
+        pairwise_separates_owner_from_subject_and_keys_from_each_other,
+        key_id_matches_the_fixture_and_never_equals_a_pairwise_message_output,
+    );
+}
+
 // ---- D5: the settings ----------------------------------------------------------------------------
 
 fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
     move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
 }
 
-#[test]
 fn disclose_real_parses_one_true_zero_false_and_unset_is_off() {
     for (v, want) in [("1", true), ("true", true), ("yes", true), ("on", true), ("0", false), ("false", false), ("no", false), ("off", false)] {
         assert_eq!(disclose_real_from(&env(&[("RESTACT_IDENTITY_DISCLOSE_REAL", v)])).unwrap(), want, "{v}");
@@ -83,7 +88,6 @@ fn disclose_real_parses_one_true_zero_false_and_unset_is_off() {
     assert!(!disclose_real_from(&env(&[])).unwrap(), "unset is off");
 }
 
-#[test]
 fn disclose_real_refuses_junk() {
     for v in ["2", "", "maybe"] {
         let e = disclose_real_from(&env(&[("RESTACT_IDENTITY_DISCLOSE_REAL", v)])).expect_err(v);
@@ -91,14 +95,12 @@ fn disclose_real_refuses_junk() {
     }
 }
 
-#[test]
 fn claims_list_parses_names_and_empty_or_unset_is_none() {
     assert_eq!(claims_from(&env(&[])).unwrap(), Vec::<String>::new());
     assert_eq!(claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "")])).unwrap(), Vec::<String>::new());
     assert_eq!(claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "tenant,tier")])).unwrap(), vec!["tenant".to_string(), "tier".to_string()]);
 }
 
-#[test]
 fn claims_list_refuses_the_names_that_would_link_a_caller_and_malformed_entries() {
     for bad in ["sub", "tenant,sub", "act", "grant", "tenant,,tier", ",", "tenant,"] {
         let e = claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", bad)])).expect_err(bad);
@@ -108,6 +110,16 @@ fn claims_list_refuses_the_names_that_would_link_a_caller_and_malformed_entries(
     let e = claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "email"), ("RESTACT_OIDC_SUBJECT_CLAIM", "email")])).expect_err("oidc subject claim");
     assert!(e.contains("RESTACT_IDENTITY_CLAIMS"), "{e}");
     assert!(claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "email"), ("RESTACT_OIDC_SUBJECT_CLAIM", "oid")])).is_ok(), "control: another claim passes");
+}
+
+#[test]
+fn identity_env_settings_parsing_and_refusals() {
+    crate::tests::test_support::run_cases!(
+        disclose_real_parses_one_true_zero_false_and_unset_is_off,
+        disclose_real_refuses_junk,
+        claims_list_parses_names_and_empty_or_unset_is_none,
+        claims_list_refuses_the_names_that_would_link_a_caller_and_malformed_entries,
+    );
 }
 
 // ---- D3: the boot matrix -------------------------------------------------------------------------
@@ -151,7 +163,6 @@ fn no_key_bytes(text: &str) {
     }
 }
 
-#[test]
 fn boot_with_no_data_creates_the_key_and_its_id_whatever_the_rest_and_whatever_the_setting() {
     let cases = [
         ("nothing", None, None),
@@ -173,7 +184,6 @@ fn boot_with_no_data_creates_the_key_and_its_id_whatever_the_rest_and_whatever_t
     }
 }
 
-#[test]
 fn boot_with_data_and_the_matching_key_runs_and_changes_nothing() {
     for disclose in [false, true] {
         let store = mem(&Setup { data: true, key: Some(K), id: Some(key_id(&K)) });
@@ -185,7 +195,6 @@ fn boot_with_data_and_the_matching_key_runs_and_changes_nothing() {
     }
 }
 
-#[test]
 fn boot_with_data_a_key_and_no_id_writes_the_id_and_runs() {
     for disclose in [false, true] {
         let store = mem(&Setup { data: true, key: Some(K), id: None });
@@ -195,7 +204,6 @@ fn boot_with_data_a_key_and_no_id_writes_the_id_and_runs() {
     }
 }
 
-#[test]
 fn boot_with_data_and_a_different_key_refuses_even_when_disclosing_and_names_the_remedy() {
     for disclose in [false, true] {
         let store = mem(&Setup { data: true, key: Some(K), id: Some(key_id(&OTHER)) });
@@ -209,7 +217,6 @@ fn boot_with_data_and_a_different_key_refuses_even_when_disclosing_and_names_the
     }
 }
 
-#[test]
 fn boot_with_data_and_a_lost_key_refuses_but_a_disclosing_host_runs_keyless() {
     let store = mem(&Setup { data: true, key: None, id: Some(key_id(&K)) });
     let e = resolve_boot_key(&store, false, &FRESH).err().expect("must refuse");
@@ -226,7 +233,6 @@ fn boot_with_data_and_a_lost_key_refuses_but_a_disclosing_host_runs_keyless() {
     assert_eq!(store.identity_key_id().unwrap(), Some(key_id(&K)), "and leaves the recorded id alone");
 }
 
-#[test]
 fn boot_with_data_and_never_a_key_refuses_but_a_disclosing_host_runs_keyless() {
     let store = mem(&Setup { data: true, key: None, id: None });
     let e = resolve_boot_key(&store, false, &FRESH).err().expect("must refuse");
@@ -244,14 +250,12 @@ fn boot_with_data_and_never_a_key_refuses_but_a_disclosing_host_runs_keyless() {
     assert!(store.identity_key_id().unwrap().is_none());
 }
 
-#[test]
 fn boot_with_data_and_the_key_present_while_disclosing_loads_it() {
     let store = mem(&Setup { data: true, key: Some(K), id: Some(key_id(&K)) });
     let got = resolve_boot_key(&store, true, &FRESH).unwrap();
     assert_eq!(*got.key.expect("loaded, not dropped"), K);
 }
 
-#[test]
 fn a_bad_key_file_refuses_boot_even_when_disclosing_and_with_no_data() {
     use std::os::unix::fs::PermissionsExt;
     for disclose in [false, true] {
@@ -269,6 +273,20 @@ fn a_bad_key_file_refuses_boot_even_when_disclosing_and_with_no_data() {
             assert_eq!(std::fs::read(&p).unwrap(), vec![0x5Au8; 32], "the bad file is left as found");
         }
     }
+}
+
+#[test]
+fn boot_key_resolution_matrix() {
+    crate::tests::test_support::run_cases!(
+        boot_with_no_data_creates_the_key_and_its_id_whatever_the_rest_and_whatever_the_setting,
+        boot_with_data_and_the_matching_key_runs_and_changes_nothing,
+        boot_with_data_a_key_and_no_id_writes_the_id_and_runs,
+        boot_with_data_and_a_different_key_refuses_even_when_disclosing_and_names_the_remedy,
+        boot_with_data_and_a_lost_key_refuses_but_a_disclosing_host_runs_keyless,
+        boot_with_data_and_never_a_key_refuses_but_a_disclosing_host_runs_keyless,
+        boot_with_data_and_the_key_present_while_disclosing_loads_it,
+        a_bad_key_file_refuses_boot_even_when_disclosing_and_with_no_data,
+    );
 }
 
 // ---- D3: the recorded identity mode ---------------------------------------------------------------
@@ -298,7 +316,6 @@ fn mode_stores(data: bool, recorded: Option<IdentityMode>) -> Vec<(&'static str,
     stores
 }
 
-#[test]
 fn boot_with_no_data_writes_the_configured_mode_whatever_was_recorded() {
     for recorded in [None, Some(Pairwise), Some(Real)] {
         for disclose in [false, true] {
@@ -311,7 +328,6 @@ fn boot_with_no_data_writes_the_configured_mode_whatever_was_recorded() {
     }
 }
 
-#[test]
 fn boot_with_data_and_no_recorded_mode_writes_the_configured_mode_and_runs() {
     for disclose in [false, true] {
         for (what, store, _keep) in mode_stores(true, None) {
@@ -323,7 +339,6 @@ fn boot_with_data_and_no_recorded_mode_writes_the_configured_mode_and_runs() {
     }
 }
 
-#[test]
 fn boot_with_data_and_no_key_or_mode_while_disclosing_runs_keyless_and_writes_real() {
     // A store from before pairwise identity: data, no key, no id, no mode.
     let dir = tempfile::tempdir().unwrap();
@@ -336,7 +351,6 @@ fn boot_with_data_and_no_key_or_mode_while_disclosing_runs_keyless_and_writes_re
     }
 }
 
-#[test]
 fn boot_with_data_and_the_matching_recorded_mode_runs_and_changes_nothing() {
     for disclose in [false, true] {
         for (what, store, _keep) in mode_stores(true, Some(mode_of(disclose))) {
@@ -349,7 +363,6 @@ fn boot_with_data_and_the_matching_recorded_mode_runs_and_changes_nothing() {
     }
 }
 
-#[test]
 fn boot_with_data_and_a_different_recorded_mode_refuses_naming_both_modes_the_variable_and_the_command() {
     for disclose in [false, true] {
         for (what, store, _keep) in mode_stores(true, Some(mode_of(!disclose))) {
@@ -365,7 +378,6 @@ fn boot_with_data_and_a_different_recorded_mode_refuses_naming_both_modes_the_va
     }
 }
 
-#[test]
 fn the_mode_check_comes_before_the_key_rows() {
     // A disclosing boot over a pairwise store whose key is gone refuses on the mode, not by running keyless.
     let mut dirs = Vec::new();
@@ -397,7 +409,6 @@ fn the_mode_check_comes_before_the_key_rows() {
     }
 }
 
-#[test]
 fn a_node_that_loses_the_first_boot_race_over_the_mode_refuses_and_leaves_the_winners_record() {
     for disclose in [false, true] {
         let store = RacedStore::new();
@@ -410,7 +421,6 @@ fn a_node_that_loses_the_first_boot_race_over_the_mode_refuses_and_leaves_the_wi
     }
 }
 
-#[test]
 fn a_boot_that_races_a_node_of_the_same_mode_runs() {
     let store = RacedStore::new();
     *store.racing_mode.lock().unwrap() = Some(Pairwise);
@@ -418,7 +428,6 @@ fn a_boot_that_races_a_node_of_the_same_mode_runs() {
     assert_eq!(store.inner.identity_mode().unwrap(), Some(Pairwise));
 }
 
-#[test]
 fn a_malformed_mode_file_refuses_boot_with_and_without_data() {
     for data in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -537,11 +546,26 @@ impl Store for RacedStore {
     fn checkpoint(&self, dest: &Path) -> io::Result<()> { self.inner.checkpoint(dest) }
 }
 
-#[test]
 fn holds_data_is_read_before_the_key_so_a_racing_first_boot_cannot_refuse_spuriously() {
     let store = RacedStore::new();
     let got = resolve_boot_key(&store, false, &FRESH).unwrap_or_else(|e| panic!("a store that gained its key and data mid-boot must not refuse: {e}"));
     assert!(store.fired.load(Ordering::SeqCst), "the race fired, so this is not a vacuous pass");
     assert_eq!(*got.key.expect("a key is held"), K, "the racer's key wins");
+}
+
+#[test]
+fn boot_identity_mode_and_race_matrix() {
+    crate::tests::test_support::run_cases!(
+        boot_with_no_data_writes_the_configured_mode_whatever_was_recorded,
+        boot_with_data_and_no_recorded_mode_writes_the_configured_mode_and_runs,
+        boot_with_data_and_no_key_or_mode_while_disclosing_runs_keyless_and_writes_real,
+        boot_with_data_and_the_matching_recorded_mode_runs_and_changes_nothing,
+        boot_with_data_and_a_different_recorded_mode_refuses_naming_both_modes_the_variable_and_the_command,
+        the_mode_check_comes_before_the_key_rows,
+        a_node_that_loses_the_first_boot_race_over_the_mode_refuses_and_leaves_the_winners_record,
+        a_boot_that_races_a_node_of_the_same_mode_runs,
+        a_malformed_mode_file_refuses_boot_with_and_without_data,
+        holds_data_is_read_before_the_key_so_a_racing_first_boot_cannot_refuse_spuriously,
+    );
 }
 

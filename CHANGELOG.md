@@ -83,6 +83,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- A verb schema (`input_schema`, `output_schema`) may name `$id`, `$anchor` or `$dynamicAnchor` as a member of `dependentRequired`: the names are property names, like those under `properties`, so the identifier rule no longer counts them. It still scans the values, and a `dependentRequired` that is not an object of arrays of strings is still `400` `invalid-input`.
 - A native verb that returns `quota` or `timeout` is answered `422` `invalid-input` naming the code, with no `Retry-After`, where it got `429` or `504`; a quota or timeout the host raised in the same request, such as a composed call's or the commit's, keeps its status. Every other code a native returns keeps its status.
 - A native verb's `NativeCtx::block_on` runs its future on the default in-process backend, where it returned `None` without running it. It now drives the future on the host's runtime from the blocking pool, also when a route handler's own `block_on` encloses the call; from a runtime worker it still answers `None`. Under `RESTACT_ISOLATION=process` it is unchanged.
 - `POST /admin/reset` answers `503` `unavailable` with `Retry-After: 1` and changes nothing when running invocations do not finish within its 10 s quiesce, or when `RESTACT_MAX_WASM_INFLIGHT` is `0` or above 4294967295, so it cannot quiesce. Before, it wiped anyway, so a deploy could claim a built-in's route before the reseed registered it.

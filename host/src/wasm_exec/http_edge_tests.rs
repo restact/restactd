@@ -10,7 +10,7 @@
 //!
 //! The backends are the executor's store (Mem, Fs and PostgreSQL when `RESTACT_DATABASE_URL` is set);
 //! the host's idempotency table is the in-process one here. The process-isolation and PostgreSQL
-//! `Idempotency-Key` legs, and the killed-worker cells, are `scripts/http-verb-edge-test.sh`.
+//! `Idempotency-Key` legs, and the killed-worker cells, are `scripts/http-verbs-test.sh`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::http_probe::probe_bytes;

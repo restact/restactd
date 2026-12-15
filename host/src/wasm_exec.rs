@@ -5133,31 +5133,26 @@ mod probe_timeout_trap_tests {
     }
 
     #[test]
-    fn a_timeout_the_probe_did_not_raise_stays_a_value() {
+    fn probe_timeout_trap_and_write_scope_rules() {
+        // Timeout not raised by probe stays a guest value.
         PROBE_TIMED_OUT.with(|c| c.set(false));
         let r = trap_on_probe_timeout(timeout_value()).expect("not a trap");
         assert_eq!(r.expect_err("the guest's value").code, "timeout");
-    }
 
-    #[test]
-    fn the_probes_timeout_traps_the_frame_as_a_timeout_once() {
+        // Probe timeout traps once, then consumes the mark.
         note_probe_timeout();
         let e = trap_on_probe_timeout(timeout_value()).expect_err("a trap");
         assert!(matches!(classify_trap_inner(false, e), InvokeError::Timeout));
         // The mark is consumed, so the next write's own `timeout` is a value again.
         assert!(trap_on_probe_timeout(timeout_value()).is_ok());
-    }
 
-    #[test]
-    fn another_refusal_is_a_value_even_with_the_probe_mark_set() {
+        // Another refusal or Ok stays a value even with probe mark set.
         note_probe_timeout();
         let r = trap_on_probe_timeout::<()>(Err(ie("forbidden", "no".into()))).expect("not a trap");
         assert_eq!(r.expect_err("the guest's value").code, "forbidden");
         assert!(trap_on_probe_timeout(Ok(())).expect("ok").is_ok());
-    }
 
-    #[test]
-    fn a_write_scope_clears_a_stale_probe_mark() {
+        // A write scope clears a stale probe mark.
         note_probe_timeout();
         let far = std::time::Instant::now().checked_add(std::time::Duration::from_secs(3600));
         let _scope = write_probe_scope(far);
@@ -6375,26 +6370,23 @@ mod leaves_set_tests {
     }
 
     #[test]
-    fn a_tombstone_alone_leaves_nothing_set() {
+    fn leaves_set_cases() {
+        // Tombstone alone leaves nothing set.
         assert!(!leaves_set(&names(&["n"]), &Attrs::new()));
         assert!(!leaves_set(&HashSet::new(), &Attrs::new()));
-    }
 
-    #[test]
-    fn a_property_left_set_keeps_the_path_in_view() {
+        // A property left set keeps the path in view.
         let mut a = Attrs::new();
         a.insert("m".into(), serde_json::json!(1));
         assert!(leaves_set(&names(&["n", "m"]), &a));
-    }
 
-    #[test]
-    fn a_binary_value_keeps_a_cancelled_path_in_view() {
-        let mut a = Attrs::new();
+        // A binary value keeps a cancelled path in view.
+        let mut b = Attrs::new();
         for k in super::data::BLOB_REF_KEYS {
-            a.insert((*k).to_string(), serde_json::json!("x"));
+            b.insert((*k).to_string(), serde_json::json!("x"));
         }
         let wrote: HashSet<String> = super::data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()).chain(["n".to_string()]).collect();
-        assert!(leaves_set(&wrote, &a));
+        assert!(leaves_set(&wrote, &b));
     }
 }
 
@@ -7732,23 +7724,15 @@ mod page_token_trap_tests {
     use super::*;
 
     #[test]
-    fn a_refused_cursor_classifies_as_invalid_input() {
+    fn page_token_error_classification() {
         match classify_trap_inner(false, wasmtime::Error::new(crate::PageTokenError::Refused)) {
             InvokeError::Refused { code, .. } => assert_eq!(code, "invalid-input"),
             other => panic!("expected Refused {{ invalid-input }}, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn a_scan_bound_classifies_as_unsupported_feature() {
         match classify_trap_inner(false, wasmtime::Error::new(crate::PageTokenError::ScanBound)) {
             InvokeError::Refused { code, .. } => assert_eq!(code, "unsupported-feature"),
             other => panic!("expected Refused {{ unsupported-feature }}, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn a_seal_failure_is_a_host_fault_not_a_refusal() {
         let got = classify_trap_inner(false, wasmtime::Error::new(crate::PageTokenError::SealFailed));
         assert!(
             !matches!(got, InvokeError::Refused { .. }),
@@ -7761,78 +7745,48 @@ mod page_token_trap_tests {
 mod llm_seam_tests {
     use super::*;
 
-    /// D7 (ADR-0095): the worker-isolation refusal fires whenever `in_worker`
+    /// `llm_refusal_fires_only_under_worker_when_otherwise_admitted`: D7 (ADR-0095): the worker-isolation refusal fires whenever `in_worker`
     /// is true, regardless of grant/kind — unit-testable WITHOUT mutating the
     /// process environment or a live frame, mirroring ADR-0094's own
     /// `mediated_call_inner` test shape.
-    #[test]
-    fn llm_refusal_fires_only_under_worker_when_otherwise_admitted() {
-        assert!(llm_refusal(false, true, VerbKind::Action, "v").is_none());
-        let e = llm_refusal(true, true, VerbKind::Action, "v").expect("must refuse under a worker");
-        assert_eq!(e.code, "typed-call-unavailable-under-isolation");
-    }
-
-    /// A review's I-3 fix, pinned directly: a frame that is
+    ///
+    /// `worker_refusal_wins_precedence_over_grant_and_purity_simultaneously`: a frame that is
     /// SIMULTANEOUSLY in a worker, ungranted, AND a function must still
     /// receive `typed-call-unavailable-under-isolation` — never
     /// `forbidden`/`forbidden-side-effect`. A mutation that moves the worker
     /// check to LAST (as the review's own M2 did) would make this assert a
     /// different code and fail.
-    #[test]
-    fn worker_refusal_wins_precedence_over_grant_and_purity_simultaneously() {
-        let e = llm_refusal(true, false, VerbKind::Function, "v")
-            .expect("a worker frame must refuse regardless of grant or kind");
-        assert_eq!(e.code, "typed-call-unavailable-under-isolation");
-    }
-
-    #[test]
-    fn ungranted_refuses_forbidden_when_not_in_a_worker() {
-        let e = llm_refusal(false, false, VerbKind::Action, "v").expect("ungranted must refuse");
-        assert_eq!(e.code, "forbidden");
-    }
-
-    #[test]
-    fn a_function_frame_refuses_forbidden_side_effect_when_granted_and_not_in_a_worker() {
-        let e = llm_refusal(false, true, VerbKind::Function, "v").expect("function must refuse");
-        assert_eq!(e.code, "forbidden-side-effect");
-    }
-
-    /// Fix round 1 (I-1): purity is checked AHEAD of the grant, so an
+    ///
+    /// `a_function_frame_refuses_forbidden_side_effect_even_when_ungranted`: purity is checked AHEAD of the grant, so an
     /// UNGRANTED function frame still gets `forbidden-side-effect` — never
     /// the generic `forbidden` an ungranted non-function frame gets
     /// (`ungranted_refuses_forbidden_when_not_in_a_worker` above). This is
     /// exactly the case a source-language `function`/`view` verb hits in
     /// practice (`effective_llm_grant` never grants `Function` kind, so
     /// `granted` is always `false` here for that verb class) — pinning it
-    /// with `granted: false` closes the gap the review's own EXP mutation
-    /// (move the purity arm above the grant arm) proved by execution.
-    #[test]
-    fn a_function_frame_refuses_forbidden_side_effect_even_when_ungranted() {
-        let e = llm_refusal(false, false, VerbKind::Function, "v")
-            .expect("an ungranted function frame must still refuse");
-        assert_eq!(
-            e.code, "forbidden-side-effect",
-            "purity must be judged before the grant, not after — an ungranted \
-             function must not fall through to the generic `forbidden` code"
-        );
-    }
-
-    #[test]
-    fn a_granted_non_function_frame_not_in_a_worker_is_admitted() {
-        assert!(llm_refusal(false, true, VerbKind::Action, "v").is_none());
-    }
-
-    /// M-4, fix round 1: the D3 per-tree call cap had NO boundary test —
-    /// mutation `> MAX_CALLS_PER_TREE + 1000` left 776/776 green. `count`
+    /// with `granted: false` closes the gap that moving the purity arm above the
+    /// grant arm would open.
+    ///
+    /// `llm_calls_exceeded_at_the_cap_is_admitted_one_over_is_refused`: the D3 per-tree call cap needs a boundary test: a
+    /// mutation `> MAX_CALLS_PER_TREE + 1000` would leave the suite green. `count`
     /// here is the POST-increment count (the function's own doc comment), so
     /// exactly-the-cap (4) is admitted and one-over (5) refuses.
     #[test]
-    fn llm_calls_exceeded_at_the_cap_is_admitted_one_over_is_refused() {
+    fn llm_refusal_precedence_and_cap() {
+        for (label, in_worker, granted, kind, want_code) in [
+            ("admitted non-worker granted action", false, true, VerbKind::Action, None),
+            ("worker refuses granted action", true, true, VerbKind::Action, Some("typed-call-unavailable-under-isolation")),
+            ("worker wins over ungranted + function", true, false, VerbKind::Function, Some("typed-call-unavailable-under-isolation")),
+            ("ungranted action refuses forbidden", false, false, VerbKind::Action, Some("forbidden")),
+            ("granted function refuses forbidden-side-effect", false, true, VerbKind::Function, Some("forbidden-side-effect")),
+            ("ungranted function refuses forbidden-side-effect ahead of grant", false, false, VerbKind::Function, Some("forbidden-side-effect")),
+        ] {
+            let got = llm_refusal(in_worker, granted, kind, "v").map(|e| e.code);
+            assert_eq!(got.as_deref(), want_code, "case: {label}");
+        }
+
         assert_eq!(crate::llm::MAX_CALLS_PER_TREE, 4, "this test's own premise");
-        assert!(
-            llm_calls_exceeded(4).is_none(),
-            "exactly the cap (the 4th call) must be admitted"
-        );
+        assert!(llm_calls_exceeded(4).is_none(), "exactly the cap (the 4th call) must be admitted");
         let e = llm_calls_exceeded(5).expect("one over the cap must refuse");
         assert_eq!(e.code, crate::llm::LLM_CALLS_EXCEEDED);
     }
@@ -8091,7 +8045,7 @@ mod llm_call_site_tests {
         }
     }
 
-    /// (a) I-2's fix note item (a): a worker frame — granted, `action` kind,
+    /// `a_worker_frame_refuses_before_any_budget_debit_or_send`: a worker frame — granted, `action` kind,
     /// against a LIVE stub — must refuse `typed-call-unavailable-under-
     /// isolation` with ZERO connections, and must never debit the
     /// egress/budget ledger past that refusal (checked via the same
@@ -8102,90 +8056,57 @@ mod llm_call_site_tests {
     /// or_send` — the harness has no object/policy read counter, so no
     /// assertion here ever observed a "read"; only the ledger debit and the
     /// connection count are checked.
-    #[test]
-    fn a_worker_frame_refuses_before_any_budget_debit_or_send() {
-        let listener = CountingListener::start();
-        let exec = executor_with(listener.port());
-        let mut state = frame(&exec, VerbKind::Action, true);
-        let err = state
-            .complete_inner(true, one_message_req())
-            .expect_err("a worker frame must refuse");
-        assert_eq!(err.code, "typed-call-unavailable-under-isolation");
-        assert_eq!(
-            listener.connections(),
-            0,
-            "a worker refusal must reach the network ZERO times"
-        );
-        let (egress_calls, _, _) = exec.ctx().quotas().egress_usage("alice");
-        assert_eq!(
-            egress_calls, 0,
-            "a worker refusal must never debit the egress/budget ledger"
-        );
-        // (c) refusal-before-counter: the D3 per-tree counter is untouched.
-        assert_eq!(
-            state.llm_calls.load(Ordering::SeqCst),
-            0,
-            "a refused call must not have incremented the per-tree cap counter"
-        );
-    }
-
-    /// (b) I-2's fix note item (b): a `function` frame — granted, NOT in a
+    ///
+    /// `a_function_frame_refuses_before_any_send`: a `function` frame — granted, NOT in a
     /// worker, against a LIVE stub — must refuse `forbidden-side-effect`
     /// with ZERO connections, REGARDLESS of the grant (`effective_llm: true`
-    /// below is deliberate: fix round 1/I-1 orders purity ahead of the
+    /// below is deliberate: purity is ordered ahead of the
     /// grant check, so this holds even for a frame the grant machinery would
     /// otherwise allow). This is the arm a SOURCE-LANGUAGE verb relies on as
     /// its SOLE D4.1 producer (`llm_refusal`'s own doc comment).
-    #[test]
-    fn a_function_frame_refuses_before_any_send() {
-        let listener = CountingListener::start();
-        let exec = executor_with(listener.port());
-        let mut state = frame(&exec, VerbKind::Function, true);
-        let err = state
-            .complete_inner(false, one_message_req())
-            .expect_err("a function frame must refuse");
-        assert_eq!(err.code, "forbidden-side-effect");
-        assert_eq!(
-            listener.connections(),
-            0,
-            "a function-purity refusal must reach the network ZERO times"
-        );
-        assert_eq!(state.llm_calls.load(Ordering::SeqCst), 0);
-    }
-
-    /// The mutation this whole module exists to kill: with the refusal
+    ///
+    /// `an_admitted_frame_reaches_the_stub_and_advances_the_counter`: The mutation this whole module exists to kill: with the refusal
     /// call site intact, an admitted (non-worker, granted, action-kind)
     /// frame reaches the REAL stub and the counter DOES advance — the
     /// positive control that (a)/(b) above are not vacuously green because
     /// nothing in this harness can ever connect.
-    #[test]
-    fn an_admitted_frame_reaches_the_stub_and_advances_the_counter() {
-        let listener = CountingListener::start();
-        let exec = executor_with(listener.port());
-        let mut state = frame(&exec, VerbKind::Action, true);
-        state
-            .complete_inner(false, one_message_req())
-            .expect("an admitted frame must complete");
-        assert_eq!(listener.connections(), 1, "the admitted call must reach the stub");
-        assert_eq!(state.llm_calls.load(Ordering::SeqCst), 1);
-    }
-
-    /// A call started after the frame's wall is refused before it reaches the provider or the ledger;
+    ///
+    /// `a_call_started_after_the_wall_never_reaches_the_provider`: A call started after the frame's wall is refused before it reaches the provider or the ledger;
     /// the control above (`an_admitted_frame_reaches_the_stub_and_advances_the_counter`) shows the
     /// same frame with the wall ahead connects.
+    ///
+    /// `a_worker_frame_refuses_before_any_budget_debit_or_send`: (c) refusal-before-counter: the D3 per-tree counter is untouched.
     #[test]
-    fn a_call_started_after_the_wall_never_reaches_the_provider() {
+    fn worker_function_admitted_and_expired_wall_gating() {
+        // Refused calls (worker, function, expired wall) make 0 connections, 0 egress debits, 0 counter ticks.
         let listener = CountingListener::start();
         let exec = executor_with(listener.port());
-        let mut state = frame(&exec, VerbKind::Action, true);
-        state.wall.deadline = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
-        assert!(state.wall.expired(), "the fixture's wall must have passed");
-        state
-            .complete_inner(false, one_message_req())
-            .expect_err("a call started after the wall must be refused");
-        assert_eq!(listener.connections(), 0, "a call started after the wall reached the provider");
-        let (egress_calls, _, _) = exec.ctx().quotas().egress_usage("alice");
-        assert_eq!(egress_calls, 0, "a call started after the wall debited the egress ledger");
+
+        let mut worker_st = frame(&exec, VerbKind::Action, true);
+        let err = worker_st.complete_inner(true, one_message_req()).expect_err("a worker frame must refuse");
+        assert_eq!(err.code, "typed-call-unavailable-under-isolation");
+        assert_eq!(listener.connections(), 0, "worker refusal must reach the network ZERO times");
+        assert_eq!(exec.ctx().quotas().egress_usage("alice").0, 0, "worker refusal must not debit egress");
+        assert_eq!(worker_st.llm_calls.load(Ordering::SeqCst), 0, "worker refusal must not tick llm_calls");
+
+        let mut fn_st = frame(&exec, VerbKind::Function, true);
+        let err = fn_st.complete_inner(false, one_message_req()).expect_err("a function frame must refuse");
+        assert_eq!(err.code, "forbidden-side-effect");
+        assert_eq!(listener.connections(), 0, "function refusal must reach the network ZERO times");
+        assert_eq!(fn_st.llm_calls.load(Ordering::SeqCst), 0);
+
+        let mut expired_st = frame(&exec, VerbKind::Action, true);
+        expired_st.wall.deadline = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+        assert!(expired_st.wall.expired(), "the fixture's wall must have passed");
+        expired_st.complete_inner(false, one_message_req()).expect_err("after wall must refuse");
+        assert_eq!(listener.connections(), 0, "after wall reached provider");
+        assert_eq!(exec.ctx().quotas().egress_usage("alice").0, 0, "after wall debited egress");
+
+        // Positive control: an admitted frame reaches the stub and advances the counter.
+        let mut ok_st = frame(&exec, VerbKind::Action, true);
+        ok_st.complete_inner(false, one_message_req()).expect("an admitted frame must complete");
+        assert_eq!(listener.connections(), 1, "the admitted call must reach the stub");
+        assert_eq!(ok_st.llm_calls.load(Ordering::SeqCst), 1);
     }
 
     /// A provider that never answers is cut to the frame's time left, not the egress ceiling, so the call
@@ -8258,48 +8179,43 @@ mod llm_call_site_tests {
         assert_eq!(listener.connections(), 1);
     }
 
-    /// A delivery's llm call bills the tree's webhook account for its egress, not the invoker's own label
+    /// `a_deliverys_llm_call_bills_the_trees_webhook_account`: A delivery's llm call bills the tree's webhook account for its egress, not the invoker's own label
     /// (a delivery's invoker is `anonymous` or the verifying principal).
-    #[test]
-    fn a_deliverys_llm_call_bills_the_trees_webhook_account() {
-        let listener = CountingListener::start();
-        let exec = executor_with(listener.port());
-        let mut state = frame(&exec, VerbKind::Action, true);
-        let account = CostAccount::webhook("owner");
-        state.call_stack = Arc::new(CallStack::new().billed_to(Some(account.clone())));
-        state.invoker = Principal::default();
-        state.complete_inner(false, one_message_req()).expect("admitted");
-        let q = exec.ctx().quotas();
-        assert_eq!(q.account_egress_usage(&account).0, 1, "the account paid the call");
-        assert_eq!(q.egress_usage("anonymous").0, 0, "the anonymous invoker paid nothing");
-    }
-
-    /// Billing wiring: `complete_inner` passes the frame's `invoker` (the real caller) as the
+    ///
+    /// `a_switched_frame_gates_the_egress_quota_on_the_invoker`: Billing wiring: `complete_inner` passes the frame's `invoker` (the real caller) as the
     /// billed principal. Under a `runs_as=owner` frame (principal alice, invoker bob) with bob
     /// already at the egress cap, the call is refused `quota` before any connection, even though
     /// alice (the acting owner) is under the cap.
     #[test]
-    fn a_switched_frame_gates_the_egress_quota_on_the_invoker() {
-        let listener = CountingListener::start();
-        let mut exec = executor_with(listener.port());
-        Arc::get_mut(&mut exec)
-            .expect("sole owner of the fresh executor")
-            .set_egress_quota_caps(Some(1), None, None);
-        exec.ctx().quotas().debit_egress("bob", 1, 1);
-        let mut state = frame(&exec, VerbKind::Action, true);
-        state.invoker = Principal {
-            subject: Some("bob".into()),
-            ..Default::default()
-        };
-        let err = state
-            .complete_inner(false, one_message_req())
-            .expect_err("bob is over his own egress cap");
-        assert_eq!(err.code, "quota");
-        assert_eq!(
-            listener.connections(),
-            0,
-            "the refused call must not reach the provider"
-        );
+    fn webhook_account_and_switched_invoker_egress_billing() {
+        // Delivery bills the tree's webhook account, not the anonymous invoker.
+        {
+            let listener = CountingListener::start();
+            let exec = executor_with(listener.port());
+            let mut state = frame(&exec, VerbKind::Action, true);
+            let account = CostAccount::webhook("owner");
+            state.call_stack = Arc::new(CallStack::new().billed_to(Some(account.clone())));
+            state.invoker = Principal::default();
+            state.complete_inner(false, one_message_req()).expect("admitted");
+            let q = exec.ctx().quotas();
+            assert_eq!(q.account_egress_usage(&account).0, 1, "the account paid the call");
+            assert_eq!(q.egress_usage("anonymous").0, 0, "the anonymous invoker paid nothing");
+        }
+
+        // Switched runs_as=owner frame gates egress quota on the invoker (real caller).
+        {
+            let listener = CountingListener::start();
+            let mut exec = executor_with(listener.port());
+            Arc::get_mut(&mut exec)
+                .expect("sole owner of the fresh executor")
+                .set_egress_quota_caps(Some(1), None, None);
+            exec.ctx().quotas().debit_egress("bob", 1, 1);
+            let mut state = frame(&exec, VerbKind::Action, true);
+            state.invoker = Principal { subject: Some("bob".into()), ..Default::default() };
+            let err = state.complete_inner(false, one_message_req()).expect_err("bob is over his own egress cap");
+            assert_eq!(err.code, "quota");
+            assert_eq!(listener.connections(), 0, "the refused call must not reach the provider");
+        }
     }
 }
 
@@ -8402,41 +8318,34 @@ mod script_blob_read_tests {
         (format!("{TAG}memory-limit\u{1}{DETAIL}"), Vec::new())
     }
 
+    /// `one_byte_over_the_cap_is_refused_in_the_exact_form_without_a_blob_read`: One byte over: the exact refusal form on both reads, and NO blob read at all (the size
+    /// comes from `$blob-size`, so the over-cap bytes never leave the store).
+    ///
+    /// `a_missing_or_understated_blob_size_is_refused_by_the_real_length`: A missing or understated `$blob-size` cannot smuggle a large value past the check: the
+    /// real length is checked after the read, and the bytes are not handed back.
     #[test]
-    fn the_cap_is_a_quarter_of_the_script_heap() {
+    fn script_cap_boundary_and_understated_size_enforcement() {
         assert_eq!(frame::SCRIPT_HEAP_BYTES, 24 * 1024 * 1024);
         assert_eq!(frame::SCRIPT_HEAP_BYTES / 4, CAP);
-    }
 
-    #[test]
-    fn a_script_frame_reads_a_value_of_exactly_the_cap_whole() {
-        let (_s, exec) = setup();
+        let (store, exec) = setup();
+        // Exactly at cap: both bound and at-reads succeed whole.
         put(&exec, "media/at-cap", CAP);
         let mut st = script(&exec, "alice", Some("media/at-cap"));
         let (ct, bytes) = st.get_bytes().unwrap().expect("bound read at the cap");
         assert_eq!((ct.as_str(), bytes.len()), ("image/png", CAP));
         let (ct, bytes) = st.get_bytes_at("media/at-cap".into()).unwrap().expect("at-read at the cap");
         assert_eq!((ct.as_str(), bytes.len()), ("image/png", CAP));
-    }
 
-    /// One byte over: the exact refusal form on both reads, and NO blob read at all (the size
-    /// comes from `$blob-size`, so the over-cap bytes never leave the store).
-    #[test]
-    fn one_byte_over_the_cap_is_refused_in_the_exact_form_without_a_blob_read() {
-        let (store, exec) = setup();
+        // One byte over: exact refusal without any get_blob call.
         put(&exec, "media/over", CAP + 1);
         let before = store.blob_reads();
         let mut st = script(&exec, "alice", Some("media/over"));
         assert_eq!(st.get_bytes().unwrap(), Some(refusal()), "bound read");
         assert_eq!(st.get_bytes_at("media/over".into()).unwrap(), Some(refusal()), "at-read");
         assert_eq!(store.blob_reads(), before, "a refused read must make no get_blob call");
-    }
 
-    /// A missing or understated `$blob-size` cannot smuggle a large value past the check: the
-    /// real length is checked after the read, and the bytes are not handed back.
-    #[test]
-    fn a_missing_or_understated_blob_size_is_refused_by_the_real_length() {
-        let (store, exec) = setup();
+        // Missing or understated $blob-size is still refused by the real length.
         for (path, size) in [("media/nosize", None), ("media/lowsize", Some("10"))] {
             put(&exec, path, CAP + 1);
             let mut attrs = store.get_attrs(path).unwrap();
@@ -8451,11 +8360,18 @@ mod script_blob_read_tests {
         }
     }
 
-    /// The refusal is no existence oracle: absent, non-binary and unreadable stay `none` at any
+    /// `absent_non_binary_and_unreadable_stay_none_over_the_cap`: The refusal is no existence oracle: absent, non-binary and unreadable stay `none` at any
     /// size, decided before the size is looked at.
+    ///
+    /// `without_the_object_grant_a_big_value_is_none_not_a_refusal`: No `object` grant: `none` at any size, never the refusal (which would confirm a value).
+    ///
+    /// `a_compiled_frame_reads_past_the_cap`: A compiled frame keeps the full `RESTACT_MAX_BLOB_BYTES` (8 MiB by default).
+    ///
+    /// `a_function_frame_may_read_and_gets_the_same_refusal`: A `function` frame may read (a pure read), at the cap, and gets the refusal over it.
     #[test]
-    fn absent_non_binary_and_unreadable_stay_none_over_the_cap() {
+    fn script_vs_compiled_grant_function_and_non_oracle_cases() {
         let (store, exec) = setup();
+        // Non-binary, unreadable, and size-only objects stay None (no existence oracle).
         // Non-binary: a JSON object.
         let mut json = BTreeMap::new();
         json.insert("name".to_string(), serde_json::Value::from("alice".to_string()));
@@ -8479,71 +8395,45 @@ mod script_blob_read_tests {
         }
         let mut st = script(&exec, "alice", Some("users/alice"));
         assert_eq!(st.get_bytes().unwrap(), None, "non-binary, bound");
-    }
 
-    /// No `object` grant: `none` at any size, never the refusal (which would confirm a value).
-    #[test]
-    fn without_the_object_grant_a_big_value_is_none_not_a_refusal() {
-        let (_s, exec) = setup();
-        put(&exec, "media/over", CAP + 1);
-        let mut st = frame(&exec, Some(frame::SCRIPT_HEAP_BYTES), VerbKind::Action, "alice", false, None);
-        assert_eq!(st.get_bytes_at("media/over".into()).unwrap(), None);
-    }
-
-    /// A compiled frame keeps the full `RESTACT_MAX_BLOB_BYTES` (8 MiB by default).
-    #[test]
-    fn a_compiled_frame_reads_past_the_cap() {
-        let (_s, exec) = setup();
-        put(&exec, "media/big", CAP + 1);
-        put(&exec, "media/bigger", 7 * 1024 * 1024);
-        let mut st = frame(&exec, None, VerbKind::Action, "alice", true, Some("media/big"));
-        assert_eq!(st.get_bytes().unwrap().expect("bound").1.len(), CAP + 1);
-        assert_eq!(st.get_bytes_at("media/bigger".into()).unwrap().expect("at").1.len(), 7 * 1024 * 1024);
-    }
-
-    /// A `function` frame may read (a pure read), at the cap, and gets the refusal over it.
-    #[test]
-    fn a_function_frame_may_read_and_gets_the_same_refusal() {
-        let (_s, exec) = setup();
+        // Shared blobs for grant, compiled, and function-frame checks.
         put(&exec, "media/at-cap", CAP);
         put(&exec, "media/over", CAP + 1);
+        put(&exec, "media/bigger", 7 * 1024 * 1024);
+
+        // No object grant -> None at any size.
+        let mut st = frame(&exec, Some(frame::SCRIPT_HEAP_BYTES), VerbKind::Action, "alice", false, None);
+        assert_eq!(st.get_bytes_at("media/over".into()).unwrap(), None);
+
+        // Compiled frame reads past script cap.
+        let mut st = frame(&exec, None, VerbKind::Action, "alice", true, Some("media/over"));
+        assert_eq!(st.get_bytes().unwrap().expect("bound").1.len(), CAP + 1);
+        assert_eq!(st.get_bytes_at("media/bigger".into()).unwrap().expect("at").1.len(), 7 * 1024 * 1024);
+
+        // Function frame may read at cap and gets refusal over cap.
         let mut st = frame(&exec, Some(frame::SCRIPT_HEAP_BYTES), VerbKind::Function, "alice", true, None);
         assert_eq!(st.get_bytes_at("media/at-cap".into()).unwrap().expect("function read").1.len(), CAP);
         assert_eq!(st.get_bytes_at("media/over".into()).unwrap(), Some(refusal()));
     }
 
-    /// The tag names a code a runner turns into an error; stored data must never be able to carry
+    /// `a_content_type_with_a_control_character_is_refused_at_write`: The tag names a code a runner turns into an error; stored data must never be able to carry
     /// it, so the one funnel for blob writes refuses a control character in a content type.
-    #[test]
-    fn a_content_type_with_a_control_character_is_refused_at_write() {
-        let (_s, exec) = setup();
-        let alice = principal("alice");
-        for ct in [
-            format!("{TAG}memory-limit\u{1}forged"),
-            "image/png\u{1}".to_string(),
-            "image/png\r\nX-Evil: 1".to_string(),
-            "image/\0png".to_string(),
-            "image/png\u{7f}".to_string(),
-        ] {
-            match exec.object_put_blob("media/evil", &alice, &ct, vec![1, 2, 3], None) {
-                Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{ct:?}"),
-                other => panic!("{ct:?} must be refused invalid-input, got {other:?}"),
-            }
-            assert!(exec.object_get_blob_checked("media/evil", &alice).unwrap().is_none(), "{ct:?}: nothing stored");
-        }
-        // An ordinary parameterised type still stores.
-        exec.object_put_blob("media/ok", &alice, "image/svg+xml; charset=utf-8", vec![1], None).expect("ok");
-    }
-
-    /// restact#673: the blob funnel enforces the data plane's single type/subtype rule, so an
+    ///
+    /// `a_content_type_that_is_not_one_media_type_is_refused_at_write`: restact#673: the blob funnel enforces the data plane's single type/subtype rule, so an
     /// embedder cannot store a type a list-reading filter or a browser would read as another
     /// (a comma anywhere, even inside a parameter, is a second type). Same error kind as the
     /// control-character refusal.
     #[test]
-    fn a_content_type_that_is_not_one_media_type_is_refused_at_write() {
+    fn blob_content_type_validation_at_write() {
         let (_s, exec) = setup();
         let alice = principal("alice");
+        let forged_tag = format!("{TAG}memory-limit\u{1}forged");
         for ct in [
+            forged_tag.as_str(),
+            "image/png\u{1}",
+            "image/png\r\nX-Evil: 1",
+            "image/\0png",
+            "image/png\u{7f}",
             "image/png; a=1, text/html",
             "image/png, text/html",
             "text/html,image/png",
@@ -8565,7 +8455,8 @@ mod script_blob_read_tests {
         }
         // Accepted: a plain type, a parameterised one, a structured suffix, and the empty type
         // (which defaults to application/octet-stream).
-        for (i, ct) in ["image/png", "image/svg+xml; charset=utf-8", "application/vnd.api+json", "Text/Plain;Charset=UTF-8"]
+        // An ordinary parameterised type still stores.
+        for (i, ct) in ["image/png", "image/svg+xml; charset=utf-8", "application/vnd.api+json", "Text/Plain;Charset=UTF-8", ""]
             .into_iter()
             .enumerate()
         {
@@ -8573,7 +8464,6 @@ mod script_blob_read_tests {
             exec.object_put_blob(&p, &alice, ct, vec![1], None).unwrap_or_else(|e| panic!("{ct:?} must store: {e:?}"));
             assert!(exec.object_get_blob_checked(&p, &alice).unwrap().is_some(), "{ct:?}: stored");
         }
-        exec.object_put_blob("media/empty", &alice, "", vec![1], None).expect("an empty type still defaults");
     }
 
     // ---- restact#999: a store error on a binary read fails the invocation, it is never "no value" ----
@@ -8618,75 +8508,71 @@ mod script_blob_read_tests {
         store.get_attrs(path).unwrap().str_of("$blob").expect("$blob ref").to_string()
     }
 
+    /// `absent_and_unreadable_stay_no_value_with_blob_faults_armed`: Only errors change: absent, unreadable and non-binary stay "no value" even with every
+    /// blob fault armed, and a refusal reaches no blob read (no existence oracle).
     #[test]
-    fn a_get_attrs_error_fails_the_invocation_503_not_no_value() {
+    fn blob_read_store_faults_and_dangling_refs() {
         let (store, exec) = setup();
         put(&exec, "media/logo", 12);
+        let logo_sha = sha_of(&store, "media/logo");
         for (label, r) in reads(&exec, "alice", "media/logo") {
-            assert!(matches!(r, Ok(Some(_))), "control {label}: reads before the fault");
+            assert!(matches!(r, Ok(Some(_))), "control {label}: reads before faults");
         }
+
+        // get_attrs error -> 503.
         store.fail_get_attrs("media/logo");
         let before = store.injected();
         for (label, r) in reads(&exec, "alice", "media/logo") {
             match r {
-                Err(e) => assert_eq!(status_of(e), 503, "{label}"),
-                Ok(v) => panic!("{label}: a store error on the attributes must fail the invocation, got {v:?}"),
+                Err(e) => assert_eq!(status_of(e), 503, "get_attrs fault {label}"),
+                Ok(v) => panic!("{label}: get_attrs error must fail 503, got {v:?}"),
             }
         }
-        assert!(store.injected() >= before + 4, "the injected fault must have fired for every read");
-    }
+        assert!(store.injected() >= before + 4);
+        store.heal();
 
-    #[test]
-    fn a_get_blob_error_fails_the_invocation_503_not_no_value() {
-        let (store, exec) = setup();
-        put(&exec, "media/logo", 12);
-        store.fail_get_blob(&sha_of(&store, "media/logo"));
+        // get_blob error -> 503.
+        store.fail_get_blob(&logo_sha);
         let before = store.injected();
         for (label, r) in reads(&exec, "alice", "media/logo") {
             match r {
-                Err(e) => assert_eq!(status_of(e), 503, "{label}"),
-                Ok(v) => panic!("{label}: a store error on the bytes must fail the invocation, got {v:?}"),
+                Err(e) => assert_eq!(status_of(e), 503, "get_blob fault {label}"),
+                Ok(v) => panic!("{label}: get_blob error must fail 503, got {v:?}"),
             }
         }
-        assert!(store.injected() >= before + 4, "the injected fault must have fired for every read");
-    }
+        assert!(store.injected() >= before + 4);
+        store.heal();
 
-    #[test]
-    fn a_dangling_blob_ref_fails_the_invocation_500_not_no_value() {
-        let (store, exec) = setup();
-        put(&exec, "media/logo", 12);
-        store.hide_blob(&sha_of(&store, "media/logo"));
+        // Dangling blob ref -> 500.
+        store.hide_blob(&logo_sha);
         let before = store.injected();
         for (label, r) in reads(&exec, "alice", "media/logo") {
             match r {
-                Err(e) => assert_eq!(status_of(e), 500, "{label}"),
-                Ok(v) => panic!("{label}: a ref whose blob is missing is an integrity fault, got {v:?}"),
+                Err(e) => assert_eq!(status_of(e), 500, "dangling ref {label}"),
+                Ok(v) => panic!("{label}: dangling blob ref must fail 500, got {v:?}"),
             }
         }
-        assert!(store.injected() >= before + 4, "the dangling-ref intercept must have fired for every read");
-    }
+        assert!(store.injected() >= before + 4);
+        store.heal();
 
-    /// Only errors change: absent, unreadable and non-binary stay "no value" even with every
-    /// blob fault armed, and a refusal reaches no blob read (no existence oracle).
-    #[test]
-    fn absent_and_unreadable_stay_no_value_with_blob_faults_armed() {
-        let (store, exec) = setup();
+        // Absent and unreadable stay None even with blob faults armed.
         let mut seed = BTreeMap::new();
         seed.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
         seed.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
         store.put_attrs("media/private", &seed).unwrap();
         put(&exec, "media/private", 12);
-        let sha = sha_of(&store, "media/private");
+        let priv_sha = sha_of(&store, "media/private");
+        let before = store.injected();
         for arm in 0..2 {
             store.heal();
-            if arm == 0 { store.fail_get_blob(&sha) } else { store.hide_blob(&sha) }
+            if arm == 0 { store.fail_get_blob(&priv_sha) } else { store.hide_blob(&priv_sha) }
             for p in ["media/private", "media/absent"] {
                 for (label, r) in reads(&exec, "bob", p) {
                     assert!(matches!(r, Ok(None)), "{label} {p} (arm {arm}): must stay no value");
                 }
             }
         }
-        assert_eq!(store.injected(), 0, "a refused or absent read must not reach the blob store");
+        assert_eq!(store.injected(), before, "a refused or absent read must not reach the blob store");
     }
 
 
@@ -8825,10 +8711,9 @@ mod frame_boundary_tests {
     }
 
     #[test]
-    fn the_boundary_replaces_a_code_outside_the_token_grammar_and_keeps_the_message() {
+    fn boundary_token_grammar_and_not_deployed_rewriting() {
         for bad in FORGED.iter().copied().chain(["", "Upper", "a b", "a--b", "-a", "a-", "x\n", "caf\u{e9}", "under_score", &"a".repeat(65)]) {
-            let e = guest_error(bad.to_string(), "MSG".into());
-            match e {
+            match guest_error(bad.to_string(), "MSG".into()) {
                 InvokeError::Guest { code, message } => {
                     assert_eq!(code, "invalid-input", "{bad:?}");
                     assert_eq!(message, "MSG");
@@ -8836,32 +8721,23 @@ mod frame_boundary_tests {
                 other => panic!("{other}"),
             }
         }
-    }
-
-    #[test]
-    fn the_boundary_passes_a_well_formed_code() {
         for ok in ["not-found", "verb-not-deployed", "delegation-bound", "verb-unlinkable", "x", "a1-b2", "bad"] {
             assert_eq!(code_of(&guest_error(ok.to_string(), "m".into())), ok);
         }
-    }
 
-    #[test]
-    fn rewrite_not_deployed_compares_the_first_soh_field_in_every_arm() {
         let c = "verb-not-deployed\u{1}x".to_string();
-        let g = rewrite_not_deployed(InvokeError::Guest { code: c.clone(), message: "m".into() });
-        assert_eq!(code_of(&g), "not-found");
+        assert_eq!(code_of(&rewrite_not_deployed(InvokeError::Guest { code: c.clone(), message: "m".into() })), "not-found");
+        // The plain code is still rewritten in the Remote and Refused arms; others are untouched.
         let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: c.clone(), detail: "m".into(), over_limit: false });
         assert_eq!(code_of(&r), "not-found");
         assert!(matches!(r, InvokeError::Remote { status: 404, .. }));
-        let f = rewrite_not_deployed(InvokeError::Refused { code: c, detail: "m".into() });
-        assert_eq!(code_of(&f), "not-found");
-        // The plain code is still rewritten in the Remote and Refused arms; others are untouched.
-        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: "verb-not-deployed".into(), detail: "m".into(), over_limit: false });
-        assert_eq!(code_of(&r), "not-found");
-        let f = rewrite_not_deployed(InvokeError::Refused { code: "verb-not-deployed".into(), detail: "m".into() });
-        assert_eq!(code_of(&f), "not-found");
-        let k = rewrite_not_deployed(InvokeError::Guest { code: "other\u{1}x".into(), message: "m".into() });
-        assert_eq!(code_of(&k), "other\u{1}x");
+        assert_eq!(code_of(&rewrite_not_deployed(InvokeError::Refused { code: c, detail: "m".into() })), "not-found");
+        assert_eq!(
+            code_of(&rewrite_not_deployed(InvokeError::Remote { status: 404, code: "verb-not-deployed".into(), detail: "m".into(), over_limit: false })),
+            "not-found"
+        );
+        assert_eq!(code_of(&rewrite_not_deployed(InvokeError::Refused { code: "verb-not-deployed".into(), detail: "m".into() })), "not-found");
+        assert_eq!(code_of(&rewrite_not_deployed(InvokeError::Guest { code: "other\u{1}x".into(), message: "m".into() })), "other\u{1}x");
     }
 
     fn gate(code: &str, minted: &[(&str, &str)]) -> InvokeError {
@@ -8872,54 +8748,37 @@ mod frame_boundary_tests {
         gate_guest_codes(Err(InvokeError::Guest { code: code.into(), message: "m".into() }), &tree).expect_err("err")
     }
 
+    /// `a_script_frames_invalid_verb_response_is_attested_and_a_forgery_is_not`: A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; unrecorded,
+    /// it is a forgery answered `invalid-input`. The compiled-frame half is the `source_sha256` guard at
+    /// the call site, pinned by the Wasm leg of `scripts/verb-contract-test.sh`.
     #[test]
-    fn a_host_code_the_host_never_minted_becomes_invalid_input_naming_it() {
-        for c in ["unauthorized", "quota", "cpu-budget", "timeout", "property-final", "egress-denied"] {
+    fn attested_host_codes_tree_scopes_and_runner_refusals() {
+        // Unminted host codes (including `internal`) become invalid-input naming the forged code.
+        for c in ["unauthorized", "quota", "cpu-budget", "timeout", "property-final", "egress-denied", "internal"] {
             match gate(c, &[]) {
                 InvokeError::Guest { code, message } => {
-                    assert_eq!(code, "invalid-input");
+                    assert_eq!(code, "invalid-input", "unminted {c}");
                     assert!(message.contains(c), "{message}");
                 }
                 other => panic!("{other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn internal_is_the_hosts_only_when_attested_and_a_verb_cannot_raise_it() {
-        match gate("internal", &[]) {
-            InvokeError::Guest { code, message } => {
-                assert_eq!(code, "invalid-input");
-                assert!(message.contains("internal"), "{message}");
+        // Attested host codes keep code and host detail.
+        for (c, detail) in [("internal", "the runner's words"), ("quota", "the host's words")] {
+            match gate(c, &[(c, detail)]) {
+                InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), (c, detail)),
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
         }
-        match gate("internal", &[("internal", "the runner's words")]) {
-            InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), ("internal", "the runner's words")),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_host_code_the_host_minted_in_the_tree_keeps_its_code_and_the_hosts_detail() {
-        match gate("quota", &[("quota", "the host's words")]) {
-            InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), ("quota", "the host's words")),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn the_four_raisable_codes_and_unreserved_codes_are_the_verbs_own() {
+        // Raisable and unreserved codes are the verb's own.
         for c in ["invalid-input", "forbidden", "not-found", "conflict", "probe-failed", "script-error"] {
             match gate(c, &[]) {
                 InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), (c, "m")),
                 other => panic!("{other:?}"),
             }
         }
-    }
 
-    #[test]
-    fn a_nested_tree_scope_restores_the_outer_tree_on_drop() {
+        // Nested TreeScope restores outer tree on drop; `ie` records only inside a tree.
         let a = Arc::new(Mutex::new(TreeRefusals::default()));
         let b = Arc::new(Mutex::new(TreeRefusals::default()));
         let outer = TreeScope::enter(&a);
@@ -8928,48 +8787,29 @@ mod frame_boundary_tests {
             let _ = ie("quota", "in b".into());
         }
         let _ = ie("timeout", "back in a".into());
+        let _ = ie("precondition-failed", "stale".into());
         drop(outer);
         let _ = ie("unavailable", "in no tree".into());
         assert!(a.lock_safe().attested_detail("quota", "").is_none());
         assert_eq!(a.lock_safe().attested_detail("timeout", "").as_deref(), Some("back in a"));
+        assert_eq!(a.lock_safe().attested_detail("precondition-failed", "x").as_deref(), Some("stale"));
         assert!(a.lock_safe().attested_detail("unavailable", "").is_none());
         assert_eq!(b.lock_safe().attested_detail("quota", "").as_deref(), Some("in b"));
         assert!(b.lock_safe().attested_detail("timeout", "").is_none());
-    }
 
-    #[test]
-    fn ie_records_what_the_host_hands_a_guest_in_the_current_tree() {
-        let tree = Arc::new(Mutex::new(TreeRefusals::default()));
-        {
-            let _scope = TreeScope::enter(&tree);
-            let _ = ie("precondition-failed", "stale".into());
-        }
-        let _ = ie("quota", "outside any tree".into());
-        let t = tree.lock_safe();
-        assert_eq!(t.attested_detail("precondition-failed", "x").as_deref(), Some("stale"));
-        assert!(t.attested_detail("quota", "x").is_none());
-    }
-
-    /// A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; unrecorded,
-    /// it is a forgery answered `invalid-input`. The compiled-frame half is the `source_sha256` guard at
-    /// the call site, pinned by the Wasm leg of `attested-codes-test.sh`.
-    #[test]
-    fn a_script_frames_invalid_verb_response_is_attested_and_a_forgery_is_not() {
+        // Script runner-minted codes are attested when recorded, forged otherwise.
         for code in ["cpu-budget", "invalid-verb-response"] {
             let guest = || Err(InvokeError::Guest { code: code.to_string(), message: "m".into() });
             let refusal = Arc::new(Mutex::new(TreeRefusals::default()));
             record_runner_refusal(&guest(), &refusal);
             let out = gate_guest_codes(guest(), &refusal);
-            assert_eq!(code_of(&out.expect_err("err")), code, "{code}: a runner-minted code keeps its code");
-
+            assert_eq!(code_of(&out.expect_err("err")), code, "{code}: runner-minted keeps code");
             let bare = Arc::new(Mutex::new(TreeRefusals::default()));
             let out = gate_guest_codes(guest(), &bare);
-            assert_eq!(code_of(&out.expect_err("err")), "invalid-input", "{code}: unrecorded is a forgery");
+            assert_eq!(code_of(&out.expect_err("err")), "invalid-input", "{code}: unrecorded is forgery");
         }
-    }
 
-    #[test]
-    fn the_delegation_gate_never_sees_a_forged_suffix_as_the_reserved_code() {
+        // Forged suffixes never match reserved delegation codes.
         // Through the boundary a forged suffix is invalid-input, so the exact-match gate is moot.
         for c in ["delegation-bound\u{1}x", "verb-unlinkable\u{1}x"] {
             let e = guest_error(c.to_string(), "m".into());
@@ -8984,19 +8824,16 @@ mod tree_deadline_unit_tests {
     use super::TreeDeadline;
     use std::time::Duration;
 
+    /// `an_overflowing_wall_is_no_deadline_and_does_not_panic`: restact#1216: a wall too large to add to an `Instant` means no tree deadline, not a panic.
     #[test]
-    fn the_clock_starts_on_the_first_get_and_never_moves() {
+    fn tree_deadline_start_stickiness_and_overflow_safety() {
         let d = TreeDeadline::new(Duration::from_secs(5));
         assert!(!d.passed(), "an unstarted deadline has not passed");
         assert!(d.at.get().is_none(), "passed() must not start the clock");
         let first = d.get();
         assert!(d.at.get().is_some(), "get() starts the clock");
         assert_eq!(d.get(), first, "a later get() returns the same instant");
-    }
 
-    /// restact#1216: a wall too large to add to an `Instant` means no tree deadline, not a panic.
-    #[test]
-    fn an_overflowing_wall_is_no_deadline_and_does_not_panic() {
         // The largest wall a verb can declare; whether it overflows depends on the platform's `Instant`.
         let d = TreeDeadline::new(Duration::from_millis(u64::MAX));
         let _ = d.get();

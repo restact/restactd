@@ -122,7 +122,6 @@ async fn read_set_headers(st: &Arc<AppState>) -> (bool, bool) {
 
 /// RED: with eventing off, `targeted-invalidation` is not advertised, so no ui+json response may
 /// carry either header.
-#[tokio::test]
 async fn c1092_read_set_headers_absent_when_eventing_is_off() {
     let st = read_set_state(false, false);
     assert!(!advertises_targeted_invalidation(&st).await, "control: eventing off withholds the token");
@@ -132,7 +131,6 @@ async fn c1092_read_set_headers_absent_when_eventing_is_off() {
 
 /// RED: under process isolation the token is withheld (the worker's reads never reach the parent),
 /// so the headers must be too.
-#[tokio::test]
 async fn c1092_read_set_headers_absent_under_process_isolation() {
     let st = read_set_state(true, true);
     assert!(!advertises_targeted_invalidation(&st).await, "control: process isolation withholds the token");
@@ -141,7 +139,6 @@ async fn c1092_read_set_headers_absent_under_process_isolation() {
 }
 
 /// Already holds - pins it: eventing on, in-process: advertised AND emitted, with the exact value.
-#[tokio::test]
 async fn c1092_read_set_header_present_when_advertised() {
     let st = read_set_state(true, false);
     assert!(advertises_targeted_invalidation(&st).await, "control: the token is advertised");
@@ -152,7 +149,6 @@ async fn c1092_read_set_header_present_when_advertised() {
 
 /// The advertisement and the headers are one switch: over the whole (events x isolation) matrix the
 /// header is emitted iff discovery advertises the token. RED on the three unadvertised cells.
-#[tokio::test]
 async fn c1092_read_set_headers_follow_the_advertisement() {
     for events in [true, false] {
         for isolation in [false, true] {
@@ -170,7 +166,6 @@ async fn c1092_read_set_headers_follow_the_advertisement() {
 
 /// A coarse (overflow) read set is gated the same way: more than 32 reads, eventing off -> no
 /// `Restact-Read-Set-Coarse` either. RED.
-#[tokio::test]
 async fn c1092_coarse_read_set_header_absent_when_eventing_is_off() {
     for events in [true, false] {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -194,6 +189,17 @@ async fn c1092_coarse_read_set_header_absent_when_eventing_is_off() {
             assert!(!exact && !coarse, "eventing off: no read-set header of either form (exact={exact}, coarse={coarse})");
         }
     }
+}
+
+#[tokio::test]
+async fn c1092_read_set_headers_gating_matrix() {
+    crate::tests::test_support::run_async_cases!(
+        c1092_read_set_headers_absent_when_eventing_is_off,
+        c1092_read_set_headers_absent_under_process_isolation,
+        c1092_read_set_header_present_when_advertised,
+        c1092_read_set_headers_follow_the_advertisement,
+        c1092_coarse_read_set_header_absent_when_eventing_is_off,
+    );
 }
 
 // =========================================================================
@@ -223,7 +229,6 @@ fn assert_401(r: &crate::tests::grants_tests::Resp, what: &str) {
 
 /// Already holds - pins it: HS256, delegation OFF: every spelling of the delegated audience is 401;
 /// an ordinary token is the control.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_hs256_delegated_aud_is_401_when_delegation_is_off() {
     for b in backends() {
         let n = b.name;
@@ -242,7 +247,6 @@ async fn c1092_hs256_delegated_aud_is_401_when_delegation_is_off() {
 /// RED: OIDC, delegation OFF. A verified token whose `aud` holds the configured audience AND
 /// `restact-delegated` is an ordinary principal today; it must be 401. Control: the same key's
 /// ordinary token is served.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_oidc_delegated_aud_is_401_when_delegation_is_off() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -266,7 +270,6 @@ async fn c1092_oidc_delegated_aud_is_401_when_delegation_is_off() {
 
 /// RED: the OIDC refusal is unconditional. Delegated tokens are HS256-only on this host, so an OIDC
 /// credential naming the audience is never a valid delegated credential, even with delegation LIVE.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_oidc_delegated_aud_is_401_when_delegation_is_live_too() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -281,7 +284,6 @@ async fn c1092_oidc_delegated_aud_is_401_when_delegation_is_live_too() {
 /// Already holds - pins it: trusted identity header + a delegated bearer is 401 with delegation OFF
 /// (`d4_trusted_header_with_a_delegated_bearer_is_401` pins the delegation-live half). The bearer is
 /// unverifiable here (wrong key) on purpose: the refusal reads `aud` and only ever refuses.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_trusted_header_with_a_delegated_bearer_is_401_when_delegation_is_off() {
     for b in backends() {
         let n = b.name;
@@ -298,7 +300,6 @@ async fn c1092_trusted_header_with_a_delegated_bearer_is_401_when_delegation_is_
 
 /// A custom route presenting a delegated bearer, delegation OFF: HS256 (already holds - pins it) and
 /// OIDC (RED: the handler runs today). The handler must never run.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_custom_route_refuses_a_delegated_bearer_when_delegation_is_off() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let key = OidcKey::generate();
@@ -330,7 +331,6 @@ async fn c1092_custom_route_refuses_a_delegated_bearer_when_delegation_is_off() 
 
 /// RED: the remote MCP facet runs the same chain; an OIDC delegated-aud bearer is an `unauthorized`
 /// tool error (the HS256 form already is).
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_mcp_refuses_a_delegated_bearer_when_delegation_is_off() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -371,7 +371,6 @@ async fn c1092_mcp_refuses_a_delegated_bearer_when_delegation_is_off() {
 
 /// RED: the SSE stream (`Accept: text/event-stream`) authenticates through the same chain. Status
 /// only is read (a 200 would be an unbounded stream).
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_sse_refuses_a_delegated_bearer_when_delegation_is_off() {
     let key = OidcKey::generate();
     let b = backends().into_iter().next().expect("backend");
@@ -390,6 +389,19 @@ async fn c1092_sse_refuses_a_delegated_bearer_when_delegation_is_off() {
         let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "sse {what}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn c1092_delegated_aud_401_across_all_carriers() {
+    crate::tests::test_support::run_async_cases!(
+        c1092_hs256_delegated_aud_is_401_when_delegation_is_off,
+        c1092_oidc_delegated_aud_is_401_when_delegation_is_off,
+        c1092_oidc_delegated_aud_is_401_when_delegation_is_live_too,
+        c1092_trusted_header_with_a_delegated_bearer_is_401_when_delegation_is_off,
+        c1092_custom_route_refuses_a_delegated_bearer_when_delegation_is_off,
+        c1092_mcp_refuses_a_delegated_bearer_when_delegation_is_off,
+        c1092_sse_refuses_a_delegated_bearer_when_delegation_is_off,
+    );
 }
 
 // =========================================================================
@@ -426,7 +438,6 @@ fn assert_hook_kind_refusal(r: &crate::tests::grants_tests::Resp, what: &str) {
 
 /// RED for the undefined names, already holds for `onCreate`/`onChange`/`onDelete`: a hook name
 /// deployed as a FUNCTION is `400 InvalidAccessor`, on the JS source path.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_hook_names_deployed_as_functions_are_400_source_path() {
     let Some(st) = js_state(Arc::new(MemStore::new())) else { return };
     let alice = token("alice");
@@ -439,7 +450,6 @@ async fn c1092_hook_names_deployed_as_functions_are_400_source_path() {
 /// Already holds - pins it: a hook name deployed as an ACTION is accepted (the three defined ones as
 /// hooks; the others as the hook that name denotes, which this server simply never fires), and the
 /// non-hook names are accepted as either kind.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_hook_names_as_actions_and_ordinary_names_as_either_kind_deploy_source_path() {
     let Some(st) = js_state(Arc::new(MemStore::new())) else { return };
     let alice = token("alice");
@@ -456,7 +466,6 @@ async fn c1092_hook_names_as_actions_and_ordinary_names_as_either_kind_deploy_so
 }
 
 /// The same rule on the bound (`{id}`) route spelling.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_hook_name_on_a_bound_route_follows_the_same_rule() {
     let Some(st) = js_state(Arc::new(MemStore::new())) else { return };
     let alice = token("alice");
@@ -471,7 +480,6 @@ async fn c1092_hook_name_on_a_bound_route_follows_the_same_rule() {
 
 /// RED (onFoo): the wasm path. `verb_component` is a real valid component, so a refusal here is the
 /// kind rule and not a compile failure; an accepted `onFoo` action is 201.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_hook_names_follow_the_kind_rule_on_the_wasm_path() {
     let st = build(Arc::new(MemStore::new()), Cfg::default());
     let alice = token("alice");
@@ -505,7 +513,6 @@ async fn c1092_hook_names_follow_the_kind_rule_on_the_wasm_path() {
 
 /// Negative: an `onFoo` ACTION is not a lifecycle hook. The host never fires it on a data-plane
 /// mutation, while `onCreate` (the control, same shape) is fired by the same PUT.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_an_undefined_hook_name_is_not_fired_by_a_put() {
     let Some(st) = js_state(Arc::new(MemStore::new())) else { return };
     let alice = token("alice");
@@ -535,7 +542,6 @@ async fn c1092_an_undefined_hook_name_is_not_fired_by_a_put() {
 /// Negative: an `onFoo` action gains no elevation. It runs as its CALLER (bob), where a defined hook
 /// runs under the registrant's authority. Probed by what the verb can write: alice owns `guarded`
 /// (only alice may write); bob invoking `onFoo` must NOT be able to write it.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_an_undefined_hook_name_runs_as_its_caller_without_elevation() {
     let Some(st) = js_state(Arc::new(MemStore::new())) else { return };
     let (alice, bob) = (token("alice"), token("bob"));
@@ -565,7 +571,6 @@ async fn c1092_an_undefined_hook_name_runs_as_its_caller_without_elevation() {
 ///     what `/admin/reown` and its `dryRun` report as `paused`).
 /// (c) the delegation stamp (deploy.rs / manage.rs) is not pinned here: it needs a delegated write,
 ///     which this file has no fixture for; it reads the same `is_lifecycle_hook`.
-#[tokio::test(flavor = "multi_thread")]
 async fn c1092_an_onfoo_action_gets_none_of_the_three_hooks_gates() {
     let Some(st) = js_state(Arc::new(MemStore::new())) else { return };
     let (alice, bob) = (token("alice"), token("bob"));
@@ -599,6 +604,19 @@ async fn c1092_an_onfoo_action_gets_none_of_the_three_hooks_gates() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn c1092_hook_name_rules_and_elevation_gates() {
+    crate::tests::test_support::run_async_cases!(
+        c1092_hook_names_deployed_as_functions_are_400_source_path,
+        c1092_hook_names_as_actions_and_ordinary_names_as_either_kind_deploy_source_path,
+        c1092_hook_name_on_a_bound_route_follows_the_same_rule,
+        c1092_hook_names_follow_the_kind_rule_on_the_wasm_path,
+        c1092_an_undefined_hook_name_is_not_fired_by_a_put,
+        c1092_an_undefined_hook_name_runs_as_its_caller_without_elevation,
+        c1092_an_onfoo_action_gets_none_of_the_three_hooks_gates,
+    );
+}
+
 // =========================================================================
 // Item 4 -- `?input=` is a MUST: every function GET path takes it
 // =========================================================================
@@ -613,7 +631,6 @@ fn echo_state() -> Arc<AppState> {
 }
 
 /// Already holds - pins it: the verb GET path (`/v1/obj:fn?input=`), unbound and bound, percent-decoded.
-#[tokio::test]
 async fn c1092_input_query_feeds_the_verb_get_path() {
     let st = echo_state();
     let (s, _, b) = get(&st, "/v1/qi:echo?input=hello%20w%C3%B6rld", "").await;
@@ -625,7 +642,6 @@ async fn c1092_input_query_feeds_the_verb_get_path() {
 }
 
 /// Already holds - pins it: the bare-path accessor GET (`:get` on the object, bound and unbound, and `:list`).
-#[tokio::test]
 async fn c1092_input_query_feeds_the_accessor_get_paths() {
     let st = echo_state();
     for (uri, want) in [("/v1/qa?input=acc", "acc"), ("/v1/qa/9?input=bound-acc", "bound-acc"), ("/v1/ql?input=lst", "lst")] {
@@ -635,7 +651,6 @@ async fn c1092_input_query_feeds_the_accessor_get_paths() {
 }
 
 /// A GET carrying both `?input=` and a body is refused 400 on both paths, never served from either.
-#[tokio::test]
 async fn c1092_a_get_with_both_input_query_and_body_is_refused() {
     let st = echo_state();
     for uri in ["/v1/qi:echo?input=query", "/v1/qa?input=query"] {
@@ -648,7 +663,6 @@ async fn c1092_a_get_with_both_input_query_and_body_is_refused() {
 /// Negative: `?input=` is a FUNCTION's input channel only. It must not be able to feed an ACTION's
 /// input (an action is POSTed; a GET of an action route is not a safe invocation). Already holds -
 /// pins it.
-#[tokio::test]
 async fn c1092_input_query_does_not_invoke_an_action_over_get() {
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
     let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -669,7 +683,6 @@ async fn c1092_input_query_does_not_invoke_an_action_over_get() {
 
 /// An `onFoo` action is tagged `lifecycle-hook` in discovery (the schema's `^on[A-Z]` branch), while
 /// `online` and `onboardUser` stay application verbs (no `role`).
-#[tokio::test]
 async fn c1092_discovery_tags_every_hook_name_lifecycle_hook() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("executor");
@@ -695,7 +708,6 @@ async fn c1092_discovery_tags_every_hook_name_lifecycle_hook() {
 /// registration, or a record reloaded from the store at boot). It must publish as an ordinary
 /// application verb: `{kind: function, role: lifecycle-hook}` is outside the schema's
 /// lifecycle-hook branch (which requires `kind: action`).
-#[tokio::test]
 async fn c1092_a_hook_named_function_is_not_tagged_lifecycle_hook() {
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
     native(&exec, "f1092/{id}:onFoo", crate::wasm_exec::VerbKind::Function, None, false, |_| Ok(b"{}".to_vec()));
@@ -712,4 +724,16 @@ async fn c1092_a_hook_named_function_is_not_tagged_lifecycle_hook() {
     assert_eq!(f["kind"], json!("function"));
     assert!(f.get("role").is_none_or(|r| r != "lifecycle-hook"), "a function is never a lifecycle-hook: {f}");
     assert_eq!(find("onBar")["role"], json!("lifecycle-hook"), "control: the action is");
+}
+
+#[tokio::test]
+async fn c1092_query_input_and_discovery_hook_roles() {
+    crate::tests::test_support::run_async_cases!(
+        c1092_input_query_feeds_the_verb_get_path,
+        c1092_input_query_feeds_the_accessor_get_paths,
+        c1092_a_get_with_both_input_query_and_body_is_refused,
+        c1092_input_query_does_not_invoke_an_action_over_get,
+        c1092_discovery_tags_every_hook_name_lifecycle_hook,
+        c1092_a_hook_named_function_is_not_tagged_lifecycle_hook,
+    );
 }

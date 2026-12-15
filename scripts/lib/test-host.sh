@@ -8,7 +8,8 @@
 #
 # Sources lib/mono.sh (mono_ms, mono_s) for elapsed-time bounds.
 #
-# Also exports RESTACT_SEED_DIRS (default: the examples and scripts/fixtures/docs bundles, absolute) for the hosts the suite starts.
+# Also exports RESTACT_SEED_DIRS (default: empty, so suites that do not use the example/doc bundles skip
+# startup seeding). Call test_host_seed_default after sourcing this file in suites that rely on seeded examples/docs.
 #
 # RESTACT_TEST_PORT   the loopback port the suite's primary host binds (default 8080, so CI is
 #                     unchanged). Set it to a free port where something else (e.g. a k3d load
@@ -31,14 +32,19 @@ export RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT"
 # shellcheck source=scripts/lib/mono.sh
 . "$(dirname "${BASH_SOURCE[0]}")/mono.sh"
 
-# Every suite host seeds the repository bundles by absolute path: the example verbs, the playground scripts and the
-# committed fixture docs, never the live docs/ tree, so a prose edit under docs/ cannot change a verdict (restact#372).
-# A host seeds nothing unless a directory is named (ADR-0193). The `-` without a colon lets a suite set it empty
-# (`RESTACT_SEED_DIRS=`) or unset it AFTER sourcing this file; an explicit value wins.
-_th_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-RESTACT_SEED_DIRS="${RESTACT_SEED_DIRS-$_th_root/examples:$_th_root/scripts/fixtures/docs}"
+# Default to empty RESTACT_SEED_DIRS so unrelated suites skip seeding the example verbs and fixture docs on every
+# host boot (ADR-0193). Suites that rely on the seeded examples/docs call test_host_seed_default right after sourcing
+# this file (never the live docs/ tree, so a prose edit under docs/ cannot change a verdict; restact#372).
+# A caller that pre-sets RESTACT_SEED_DIRS before sourcing (even to the empty string) keeps it: the default never overwrites it.
+_TH_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+_TH_SEED_EXPLICIT="${RESTACT_SEED_DIRS+x}"
+RESTACT_SEED_DIRS="${RESTACT_SEED_DIRS-}"
 export RESTACT_SEED_DIRS
-unset _th_root
+test_host_seed_default() {
+  [ -z "$_TH_SEED_EXPLICIT" ] || return 0
+  RESTACT_SEED_DIRS="$_TH_ROOT/examples:$_TH_ROOT/scripts/fixtures/docs"
+  export RESTACT_SEED_DIRS
+}
 
 # macOS has no Landlock, and `required` (the default under RESTACT_ISOLATION=process) refuses to start without it,
 # so a suite run there confines nothing. An explicit RESTACT_WORKER_CONFINEMENT wins (the rule: lib/confinement-default.sh).

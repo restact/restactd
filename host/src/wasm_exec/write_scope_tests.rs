@@ -1,7 +1,7 @@
 //! The invocation write scope's carrier (ADR-0187): one host-computed value per call tree, on every frame, never on a
 //! hook tree, and the refusal to enter another owner's `runs_as=owner` frame.
 //!
-//! Frames are native verbs, which run the same `invoke_core_resolved` path a Wasm frame does; `scripts/write-scope-test.sh`
+//! Frames are native verbs, which run the same `invoke_core_resolved` path a Wasm frame does; `scripts/verb-contract-test.sh`
 //! drives the Wasm, JavaScript and isolation legs over HTTP.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
