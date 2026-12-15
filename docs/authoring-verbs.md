@@ -679,7 +679,7 @@ the same as `{}`, so a `handle` that only calls the setters works. A verb deploy
 `handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header` or a setter ends the call `500` `trap`. The globals are `request.method()`,
 `request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
-`sdk/python/restact.pyi`. In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous.
+`sdk/python/restact.pyi` (in a release, under `share/restactd/types/`). In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous.
 
 ### JavaScript example: create a note and answer `201`
 

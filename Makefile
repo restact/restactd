@@ -900,7 +900,9 @@ DOCS_SITE_PORT ?= 9191
 # The deployed shape; the Pages workflow overrides both from actions/configure-pages.
 DOCS_SITE ?= https://restact.github.io
 DOCS_BASE ?= /restactd
-export DOCS_SITE DOCS_BASE
+# Tag or branch the source links point at; empty means main. The release workflow sets it to the release tag.
+DOCS_REF ?=
+export DOCS_SITE DOCS_BASE DOCS_REF
 
 # Installed by a stamp rule: a warm node_modules never reinstalls. The lockfile (not package.json)
 # is the prerequisite because --frozen-lockfile treats it as the contract.
@@ -951,7 +953,7 @@ docs-site-sync: docs-site/node_modules/.make-stamp $(if $(filter run,$(strip $(C
 docs-site: docs-site-sync docs-site-browser ## Build the docs site into docs-site/dist, logging to docs-site/build.log
 	@# The image runs as the caller with the workspace at the same path, so the host's node_modules resolve unchanged.
 	@# Only the variables the build reads cross into the container, by name.
-	set -o pipefail; $(if $(strip $(DOCS_SITE_IN_IMAGE)),docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e npm_config_update_notifier=false -e DOCS_SITE -e DOCS_BASE -v "$$PWD:$$PWD" -w "$$PWD/docs-site" $(PLAYWRIGHT_IMAGE) npm run build,(cd docs-site && pnpm run build)) 2>&1 | tee docs-site/build.log
+	set -o pipefail; $(if $(strip $(DOCS_SITE_IN_IMAGE)),docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e npm_config_update_notifier=false -e DOCS_SITE -e DOCS_BASE -e DOCS_REF -v "$$PWD:$$PWD" -w "$$PWD/docs-site" $(PLAYWRIGHT_IMAGE) npm run build,(cd docs-site && pnpm run build)) 2>&1 | tee docs-site/build.log
 
 .PHONY: docs-site-dev
 docs-site-dev: docs-site-sync docs-site-browser ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191)

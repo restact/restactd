@@ -95,10 +95,11 @@ Layout (tests parse this with regexes, so keep it):
 Manifest file = JSON ARRAY of `{src, slug, group, order, label}` (plus the optional `stripRefs: true`, below). `src: "generated:c4-all-views"` marks the
 generated page (never read from disk; counted in the sidebar and as a link target).
 CLI: `node sync-content.mjs [--root DIR] [--manifest FILE] [--out DIR] [--c4-dir DIR] [--c4-missing
-fail|placeholder] [--allow-missing] [--repo-url URL] [--base PATH]`. Added flag `--base` (default env
-`DOCS_BASE`, else ''): URL prefix for rewritten page links, no trailing slash. Defaults: manifest
+fail|placeholder] [--allow-missing] [--repo-url URL] [--base PATH] [--ref REF]`. Added flag `--base` (default env
+`DOCS_BASE`, else ''): URL prefix for rewritten page links, no trailing slash. Flag `--ref` (default env
+`DOCS_REF`, else `REPO_BRANCH`; the flag wins, empty means the default) is the tag or branch that source links (`blob`/`tree`) point at; the `editUrl` stays on `REPO_BRANCH`. A ref that is not a plausible git name (anything outside `[A-Za-z0-9._/-]`, `..`, a leading `-`) fails the run before any page is written, with a stderr line naming the ref. Defaults: manifest
 `<root>/docs-site/content.manifest.json`, out `<root>/docs-site/src/content/docs`, c4-dir
-`<root>/docs-site/build/c4`, c4-missing `fail`, repo-url `REPO_URL` from `docs-site/site.config.mjs` (the branch in links is its `REPO_BRANCH`).
+`<root>/docs-site/build/c4`, c4-missing `fail`, repo-url `REPO_URL` from `docs-site/site.config.mjs` (the branch in links is the ref above, `REPO_BRANCH` when none is given).
 Errors print to stderr and exit 1 (never 0): missing src (unless `--allow-missing`), duplicate slug (message
 names it), a link to a nonexistent file (names the target), a missing C4 view in fail mode (names the key).
 
@@ -127,14 +128,14 @@ Helpers (exported, pure unless noted):
   links/code/emphasis stripped, whitespace collapsed, <= 200 chars; '' if none. The paragraph stays in body.
 - `convertAlerts(md)`: `> [!KIND]` + following `> ` lines -> `:::note|tip|note|caution|danger\n...\n:::\n`
   for NOTE/TIP/IMPORTANT/WARNING/CAUTION. Other blockquotes and anything in fences untouched.
-- `rewriteLinks(md, {srcPath, pages, repoUrl, base, root})`: `pages` = manifest array; `root` is where
+- `rewriteLinks(md, {srcPath, pages, repoUrl, base, root, ref})`: `pages` = manifest array; `root` is where
   existence of non-page targets is checked. Inline links `[t](target)` and reference definitions only;
   images (`![..](..)`) untouched here (see `rewriteImages`); fenced code untouched; code spans are untouched
   unless they are the text of a link. Untouched targets: `scheme:` URLs, `mailto:`,
   `#anchor`, `/root-absolute`. Relative targets resolve against `dirname(srcPath)`. A target equal to a page
   `src` (checked first, no disk check) -> `${base}/${slug}/` + `#anchor`. Otherwise it must exist under
-  `root` (else throw naming the target and srcPath); file -> `${repoUrl}/blob/${REPO_BRANCH}/<repo-path>`,
-  directory -> `${repoUrl}/tree/${REPO_BRANCH}/<repo-path>` (no trailing slash); `#anchor` is kept.
+  `root` (else throw naming the target and srcPath); file -> `${repoUrl}/blob/${ref}/<repo-path>`,
+  directory -> `${repoUrl}/tree/${ref}/<repo-path>` (no trailing slash; `ref` defaults to `REPO_BRANCH`, and an implausible one throws); `#anchor` is kept.
   A target under `spec/decisions/` is never linked: an inline link becomes its plain text (or "the design
   record" when the text itself contains `spec/decisions`), with no disk check; a reference-style definition
   pointing there throws. Decision records are not published and their file names must not reach the site.
