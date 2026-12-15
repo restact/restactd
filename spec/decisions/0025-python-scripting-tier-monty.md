@@ -142,7 +142,8 @@ accepted, with the mitigations in that sub-decision.
   rayon); it builds to a `wasm32-wasip2` component unpatched.
 - The runner's host-import surface is `wasi:cli/*`, `wasi:io/*`, `wasi:random/*` and `wasi:clocks/*`
   (no filesystem or sockets), all provided and allow-listed by the host; the clocks are served coarse by
-  `verb_wasi_ctx`, and monty never reads them under the runner's `OsPolicy` (std links them).
+  `verb_wasi_ctx`. Under the runner's `OsPolicy` monty reads the wall clock and the random source through
+  them (see the amendment below); a sleep and `os.urandom` are refused.
 
 ## Consequences
 
@@ -223,3 +224,12 @@ parse-only validation is the contract, consistent with ADR-0024.
 [ADR-0021]: 0021-query-string-function-input.md
 [ADR-0023]: 0023-object-data-capability.md
 [ADR-0024]: 0024-js-scripting-embed-interpret.md
+
+## Amendment (2026-12-15, restactd#2199): the clock and entropy
+
+A Python verb reads the same wall clock and entropy a JavaScript verb does. The runner's `OsPolicy` sets
+`DateTimeSource::System` and `RandomStart::System`, so `time.time()`, `datetime.datetime.now()` and an
+unseeded `random` read `wasi:clocks/wall-clock` (served coarse, to 1 ms) and `wasi:random` (`get-random-u64`,
+on the first unseeded draw), the imports QuickJS reads for `Date.now` and `Math.random`. The zone is UTC and
+`time.process_time()` stays zero. A sleep still suspends as an `OsCall` and is refused, because the host's
+epoch deadline owns wall time, and so is `os.urandom`. Approved by Chris Byrd on 2026-12-15.

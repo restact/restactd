@@ -55,7 +55,7 @@ To replace only the code, use `PUT /v1/<route>/code`, which keeps the declaratio
 The JavaScript and Python tiers are small interpreters inside the sandbox, not Node, Deno or CPython. A verb has no network and no ambient authority, so what a framework gives you for free is missing:
 
 - JavaScript has no `fetch`, `XMLHttpRequest`, `setTimeout`, `setInterval`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `AbortController`, `crypto`, `Headers`, `Request`, `Response` or `Blob`, and no `require` or ES `import`. `Date` and `Math.random` work, and so do `atob`, `btoa`, `console` and `queueMicrotask`.
-- Python has no clock and no entropy of its own. `time.time()`, `time.sleep()`, `datetime.datetime.now()` and `random` without an explicit `random.seed(...)` end the call with `unsupported operation (os/filesystem)`, and so do `open()` and environment reads.
+- Python reads the host's clock and entropy as JavaScript does: `time.time()`, `datetime.datetime.now()` and an unseeded `random` work. `time.sleep()`, `os.urandom()`, `open()` and environment reads end the call with `unsupported operation (os/filesystem)`.
 
 Pass the time in as input, or call from a [schedule](../guides/schedules.md) that does. A verb reaches the outside world only through the host-mediated paths in [Outbound calls and secrets](../guides/egress.md). The lists and the rest of the limits are in [what the runner provides](../guides/javascript.md#what-the-runner-provides-and-what-it-does-not) and [what the Python subset supports](../guides/python.md#what-the-python-subset-supports).
 

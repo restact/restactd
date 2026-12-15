@@ -79,16 +79,18 @@ These work:
 - `str`, `int` (arbitrary size), `float`, `bool`, `list`, `dict`, `set`, `tuple`, `bytes`, and builtins such as `len`, `sorted`, `sum`, `range`, `isinstance` and `type`.
 - `async def` helpers driven from a plain `invoke` with `asyncio.run(...)`, such as `return asyncio.run(double(21))`.
 - `match` statements and dataclass `field`.
-- `import json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime` (values, not the clock), `random` (after `random.seed(n)`), `hashlib` (digests; not `file_digest` or `scrypt`), `csv`, `bisect`, `tomllib`, `decimal` and the string functions of `os.path`.
+- `import json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime`, `time` (the clock, not `sleep`), `random`, `hashlib` (digests; not `file_digest` or `scrypt`), `csv`, `bisect`, `tomllib`, `decimal` and the string functions of `os.path`.
 
 These do not work, and fail at upload (`422`), fail when the line runs, or return an unusable value:
 
 - Generators (`yield`) and other unsupported statements (`del`, class inheritance, `async for`/`async with`): refused at upload.
-- The clock and sleep (`time.time()`, `time.sleep()`, `datetime.datetime.now()`, `datetime.date.today()`), `random` without an explicit `random.seed(...)`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, path resolution (`os.path.realpath`), and environment reads fail with `unsupported operation (os/filesystem)`. A verb has no clock or entropy of its own.
+- `time.sleep()`, `os.urandom()`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, path resolution (`os.path.realpath`), and environment reads fail with `unsupported operation (os/filesystem)`.
 - `socket`, `subprocess` and other modules not listed above raise `ModuleNotFoundError`, which a script can catch with `except ImportError`.
 - `async def invoke`: the host calls `invoke` directly, so it must be a plain `def`. A coroutine comes back as `{"$repr":"<coroutine object invoke>"}` instead of a result.
 
 `print()` does not reach the response; use `log()`.
+
+`time.time()`, `datetime.datetime.now()` and `datetime.date.today()` read the host's wall clock, to the millisecond, the same clock a JavaScript verb's `Date.now()` reads. The local zone is UTC, so a naive `now()` is UTC time, and `time.monotonic()` follows the same wall clock. `random` without `random.seed(...)` starts from fresh host entropy on each call, as `Math.random` does; it is not a cryptographic generator. A function that reads the clock or `random` gives a different answer on each call, which defeats caching and makes its answer depend on more than its input. Keep a function's answer a function of its input and object data, and read the clock in an action, or pass the time in as input.
 
 `eval(source)` and `exec(source, namespace)` run inside the same sandbox, with the script's own names and the same limits, and add no reach the script does not already have. Never pass caller input to them. The code would run with the verb's authority, including `runs_as=owner`, so a caller who controls the string controls what the verb does.
 

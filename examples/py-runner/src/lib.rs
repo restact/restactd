@@ -97,8 +97,8 @@ const FRAME_HTTP: u8 = 0x03;
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// Recursion cap (monty's default). Bounds deep recursion as a catchable
 /// `RecursionError` BEFORE the wasm guard page — a cleaner `script-error` than a
-/// raw wasm stack trap. Wall-clock is owned by the host epoch deadline (monty never
-/// reads the clock under `os_policy`), exactly as the JS runner relies on it.
+/// raw wasm stack trap. Wall-clock is owned by the host epoch deadline, exactly as the
+/// JS runner relies on it.
 const MAX_RECURSION: usize = 1000;
 
 fn err(code: &str, message: impl Into<String>) -> InvocationError {
@@ -112,15 +112,15 @@ fn limits() -> ResourceTracker {
     ResourceTracker::new(ResourceLimits::default().max_memory(SCRIPT_HEAP_BYTES).max_recursion_depth(MAX_RECURSION))
 }
 
-/// monty's default policy reads the system clock, OS entropy and sleeps inline.
-/// A verb gets none of that: every clock, sleep and random-seed read suspends to
-/// the host as an `OsCall`, which `run` refuses (wall-clock is owned by the host's
-/// epoch deadline; the runner stays free of ambient authority, restact#198).
+/// The clock and an unseeded `random` read the guest's WASI wall clock and entropy, the
+/// sources QuickJS reads for `Date.now` and `Math.random` (restactd#2199); the zone is UTC
+/// and the process clock stays zero. A sleep still suspends as an `OsCall`, which `run`
+/// refuses: the host's epoch deadline owns wall time (restact#198).
 fn os_policy() -> OsPolicy {
     OsPolicy {
-        datetime: DateTimeSource::CallHost,
+        datetime: DateTimeSource::System,
         sleep: SleepMode::CallHost,
-        random_start: RandomStart::CallHost,
+        random_start: RandomStart::System,
         ..OsPolicy::default()
     }
 }
@@ -2351,21 +2351,17 @@ mod tests {
     /// `ModuleNotFoundError`.
     #[test]
     fn sandbox_os_and_import_refusals() {
-        // restact#198: ambient-authority builtins and imports are refused (never reach the host).
+        // restact#198: ambient-authority builtins and imports are refused (never reach the host). The clock and
+        // unseeded random are not ambient authority: they read the guest's WASI clock and entropy (restactd#2199).
         for body in [
             "return open('/etc/passwd').read()",
             "return __import__('os')",
             // monty 1.4.0 implements eval/exec inside the VM (below), but what they
             // compile gets no more reach than the script itself.
             "return eval(\"open('/etc/passwd')\")",
-            "exec('import time')\n    return str(time.time())",
             "exec('import socket')\n    return 'x'",
             "return eval(\"__import__('os')\")",
-            "import time\n    return str(time.time())",
-            "import time\n    return str(time.monotonic())",
             "import time\n    time.sleep(0)\n    return 'x'",
-            "import datetime\n    return str(datetime.datetime.now())",
-            "import random\n    return str(random.random())",
             "import socket\n    return 'x'",
             "import subprocess\n    return 'x'",
         ] {
@@ -2382,23 +2378,20 @@ mod tests {
         // Positive control: the same entry shape works when the script is benign.
         assert_eq!(run(b"def invoke(i):\n    return 'ok'\n", b"").unwrap(), b"ok");
 
-        // Clock, sleep and unseeded random inside `exec` with a dict namespace are refused; seeded works.
-        // A clock, sleep or unseeded random read inside `exec` with a dict namespace is refused
-        // by the OS policy (a real refusal, not a NameError), while an explicit seed works.
-        for snippet in [
-            "import time\\nr = str(time.time())",
-            "import time\\ntime.sleep(0)",
-            "import datetime\\nr = str(datetime.datetime.now())",
-            "import random\\nr = str(random.random())",
-        ] {
-            let script =
-                format!("def invoke(i):\n    d = {{}}\n    exec('{snippet}', d)\n    return str(d.get('r'))\n");
-            let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {snippet}"));
-            assert_eq!(e.code, "script-error", "{snippet}: {e:?}");
-            assert_eq!(e.message, "unsupported operation (os/filesystem)", "{snippet}");
-        }
+        // A sleep inside `exec` with a dict namespace is refused by the OS policy (a real refusal, not a NameError);
+        // the clock and unseeded random work there as at the top level (restactd#2199), and an explicit seed too.
+        let script =
+            b"def invoke(i):\n    d = {}\n    exec('import time\\ntime.sleep(0)', d)\n    return str(d.get('r'))\n";
+        let e = run(script, b"").expect_err("a sleep in exec must be refused");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert_eq!(e.message, "unsupported operation (os/filesystem)");
         let seeded = b"def invoke(i):\n    d = {}\n    exec('import random\\nrandom.seed(1)\\nr = str(random.random())', d)\n    return d['r']\n";
         assert_eq!(run(seeded, b"").unwrap(), b"0.13436424411240122");
+        for snippet in ["import time\\nr = time.time() > 0", "import random\\nr = 0 <= random.random() < 1"] {
+            let script =
+                format!("def invoke(i):\n    d = {{}}\n    exec('{snippet}', d)\n    return str(d.get('r'))\n");
+            assert_eq!(run(script.as_bytes(), b"").unwrap(), b"True", "{snippet}");
+        }
 
         // Filesystem, env, entropy and monty 1.4 OS calls are refused as uncatchable aborts.
         // The OS-shaped operations monty 1.4 adds (scandir/walk/glob, the os.path stat family,
@@ -2738,6 +2731,36 @@ mod tests {
             super::ExtFunctionResult::Return(v) => assert_ne!(v, MontyObject::none()),
             _ => panic!("a value that merely mentions the tag is a value"),
         }
+    }
+
+    /// restactd#2199: a Python verb reads the same wall clock and entropy a JavaScript verb does (the guest's WASI
+    /// clock and random source); sleep and `os.urandom` stay refused.
+    #[test]
+    fn the_clock_and_unseeded_random_read_the_guest_sources() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let text = |body: &str| String::from_utf8(run_body(body).unwrap_or_else(|e| panic!("{body}: {e:?}"))).unwrap();
+        let t: f64 = text("import time\nreturn str(time.time())").parse().unwrap();
+        assert!((t - now).abs() < 120.0, "time.time() {t} is not the clock's {now}");
+        let ns: f64 = text("import time\nreturn str(time.time_ns())").parse().unwrap();
+        assert!((ns / 1e9 - now).abs() < 120.0, "time.time_ns() {ns}");
+        assert_eq!(text("import time\nreturn str(time.monotonic() > 0)"), "True");
+        let year = text("import datetime\nreturn str(datetime.datetime.now().year)");
+        let utc_year = text("import datetime\nreturn str(datetime.datetime.now(datetime.timezone.utc).year)");
+        assert_eq!(year, utc_year, "naive now() is UTC");
+        assert!(year.parse::<i32>().unwrap() >= 2026, "{year}");
+        assert_eq!(text("import datetime\nreturn str(datetime.date.today().year)"), year);
+        // Unseeded random, the module generator and a fresh instance, draws a fresh state per run.
+        let draw = "import random\nreturn str(random.random()) + ' ' + str(random.Random().getrandbits(64))";
+        let (a, b) = (text(draw), text(draw));
+        assert_ne!(a, b, "two runs must not share an unseeded state");
+        assert_eq!(text("import random\nx = random.random()\nreturn str(0 <= x < 1)"), "True");
+        // An explicit seed still gives CPython's sequence.
+        assert_eq!(text("import random\nrandom.seed(1)\nreturn str(random.random())"), "0.13436424411240122");
+        // Sleep and raw OS entropy are still refused.
+        assert_refused_as_uncatchable_abort(&[
+            "import time\ntime.sleep(0)\nreturn 'x'",
+            "import os\nreturn str(os.urandom(8))",
+        ]);
     }
 
     /// Run `body` as the whole of `invoke(i)`, indented.

@@ -8799,6 +8799,8 @@ mod shape_bound_tests;
 
 #[cfg(test)]
 mod js_tick_env_tests;
+#[cfg(test)]
+mod py_clock_entropy_tests;
 
 #[cfg(test)]
 mod js_heap_cap_tests;
