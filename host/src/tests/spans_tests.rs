@@ -275,7 +275,6 @@ pub(crate) fn install_capture() -> (CaptureLayer, tracing::subscriber::DefaultGu
 //    NOTHING else on a matched route; no `http.route` on an unmatched one.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route() {
     // A request with no Host header would leave `server.address` ABSENT
     // (grammar-checked: an empty Host is not a *valid* host[:port]), which
@@ -331,7 +330,6 @@ async fn http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route()
     assert_eq!(servers[0].fields["http.response.status_code"], "200");
 }
 
-#[tokio::test]
 async fn http_server_span_omits_http_route_on_an_unmatched_path() {
     let (layer, _guard) = install_capture();
     let st = js_state();
@@ -360,20 +358,8 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// ADR-0106 test plan step 7 — the unmatched-path span pin above, and an
-// embedder route's `http.route`, parameterized/checked over BOTH the
-// site-off and site-on modes (D7: the fallback changes which closure
-// answers but stays outside the span layer either way, so the span shape
-// must be identical). Uses `crate::build_router_with` (`server/router.rs`, next to
-// `build_router`; see its doc comment and the block comment above
-// `adr0106_send` in `http_tests.rs`): it mounts the site only when
-// `builtin_site` is `true`, so `/` is free by default and the
-// embedder-route test below builds cleanly and records `http.route="/"`.
+// An embedder route's `http.route` (ADR-0194).
 // ═════════════════════════════════════════════════════════════════════════
-
-fn router_with(state: &Arc<AppState>, builtin_site: bool) -> axum::Router {
-    crate::build_router_with(state.clone(), Vec::new(), builtin_site)
-}
 
 async fn send_on(app: axum::Router, req: Request<Body>) -> (StatusCode, String) {
     let resp = app.oneshot(req).await.unwrap();
@@ -382,36 +368,8 @@ async fn send_on(app: axum::Router, req: Request<Body>) -> (StatusCode, String) 
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// Pins that the unmatched-path shape holds identically in both arms even
-/// though `builtin_site` genuinely changes what the router mounts.
-#[tokio::test]
-async fn adr0106_http_server_span_omits_http_route_on_unmatched_path_in_both_modes() {
-    for builtin_site in [false, true] {
-        let (layer, _guard) = install_capture();
-        let st = js_state();
-        let req = Request::builder()
-            .method("GET")
-            .uri("/totally-bogus-unregistered-path-xyz")
-            .header("host", "example.test")
-            .body(Body::empty())
-            .unwrap();
-        let (s, _) = send_on(router_with(&st, builtin_site), req).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "builtin_site={builtin_site}");
-
-        let servers = layer.spans_named("http.server");
-        assert_eq!(servers.len(), 1, "builtin_site={builtin_site}; captured: {:?}", layer.spans());
-        assert!(
-            !servers[0].fields.contains_key("http.route"),
-            "builtin_site={builtin_site}: an unmatched route must record NO http.route field"
-        );
-    }
-}
-
-/// `/` is free by default (the site is off), so building the router with
-/// an embedder `GET /` succeeds and records `http.route="/"` — see this
-/// section's header comment.
-#[tokio::test]
-async fn adr0106_embedder_get_slash_records_http_route() {
+/// An embedder's `GET /` records `http.route="/"`.
+async fn adr0194_embedder_get_slash_records_http_route() {
     let (layer, _guard) = install_capture();
     let st = js_state();
     let mut builder = crate::HostBuilder::new().register_route(
@@ -419,9 +377,8 @@ async fn adr0106_embedder_get_slash_records_http_route() {
         "/",
         std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{}".to_vec()))),
     );
-    let on = builder.builtin_site();
     let routes = builder.take_routes();
-    let app = crate::build_router_with(st.clone(), routes, on);
+    let app = crate::build_router_with(st.clone(), routes);
     let req = Request::builder()
         .method("GET")
         .uri("/")
@@ -442,14 +399,13 @@ async fn adr0106_embedder_get_slash_records_http_route() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // 1b. ADR-0100 D4 "one trace per inbound HTTP request":
-//     `http.server` is ROUTER-WIDE, not scoped to `/v1/{*path}` + the
-//     doc-site fallback only — `server/router.rs`'s router applies
+//     `http.server` is ROUTER-WIDE, not scoped to `/v1/{*path}`:
+//     `server/router.rs`'s router applies
 //     `http_server_span_middleware` at the outermost router layer, so
 //     `GET /v1`, `GET /operations/{id}`, and every static management route
 //     (`/v1/modules`, `/v1/schedules`, …) get exactly one http.server span.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn http_server_span_is_router_wide_for_the_object_collection_route() {
     let (layer, _guard) = install_capture();
     let st = js_state();
@@ -474,7 +430,6 @@ async fn http_server_span_is_router_wide_for_the_object_collection_route() {
     );
 }
 
-#[tokio::test]
 async fn http_server_span_is_router_wide_for_an_operation_item_route() {
     require_js_runner!();
     let st = js_state();
@@ -516,6 +471,18 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
     );
 }
 
+#[test]
+fn http_server_span_omits_slash_router_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route,
+        http_server_span_omits_http_route_on_an_unmatched_path,
+        adr0194_embedder_get_slash_records_http_route,
+        http_server_span_is_router_wide_for_the_object_collection_route,
+        http_server_span_is_router_wide_for_an_operation_item_route,
+    );
+}
+
 /// ADR-0100 C.8 pin 10 superseding edit (orchestrator-ruled design, plan
 /// §1 C.8 "Async: LINK, recommended"): the async invocation's spawned
 /// continuation (`invoke.rs::start_async`) used to carry the KICKOFF
@@ -548,7 +515,6 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
 // name said the OPPOSITE of what this test (and the ruled C.8 design) now
 // asserts: the continuation gets its OWN new root and never rolls up to the
 // kickoff's trace.
-#[tokio::test]
 async fn async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace() {
     require_js_runner!();
     let st = js_state();
@@ -679,7 +645,6 @@ async fn async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace
     }
 }
 
-#[tokio::test]
 async fn http_server_and_auth_spans_are_router_wide_for_a_management_deploy_request() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -731,7 +696,6 @@ async fn http_server_and_auth_spans_are_router_wide_for_a_management_deploy_requ
 /// leg of the chain was already wired by B.5a, so it is a REGRESSION guard
 /// (may already be green), not a new-behavior pin — the review's I4 finding
 /// was precisely that no assertion existed to catch a future break here.
-#[tokio::test]
 async fn auth_span_is_a_child_of_http_server_for_an_ordinary_verb_dispatch() {
     require_js_runner!();
     let st = js_state();
@@ -765,7 +729,6 @@ async fn auth_span_is_a_child_of_http_server_for_an_ordinary_verb_dispatch() {
 //     `server.address`).
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn http_request_method_falls_back_to_other_for_a_non_standard_method() {
     require_js_runner!();
     let st = js_state();
@@ -800,7 +763,6 @@ async fn http_request_method_falls_back_to_other_for_a_non_standard_method() {
     );
 }
 
-#[tokio::test]
 async fn url_scheme_is_absent_for_a_non_http_https_scheme() {
     require_js_runner!();
     let st = js_state();
@@ -823,6 +785,18 @@ async fn url_scheme_is_absent_for_a_non_http_https_scheme() {
         !servers[0].fields.contains_key("url.scheme"),
         "a bogus scheme must leave url.scheme ABSENT, never recorded verbatim; got {:?}",
         servers[0].fields
+    );
+}
+
+#[test]
+fn async_operation_continuation_auth_child_method_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace,
+        http_server_and_auth_spans_are_router_wide_for_a_management_deploy_request,
+        auth_span_is_a_child_of_http_server_for_an_ordinary_verb_dispatch,
+        http_request_method_falls_back_to_other_for_a_non_standard_method,
+        url_scheme_is_absent_for_a_non_http_https_scheme,
     );
 }
 
@@ -854,7 +828,6 @@ fn assert_auth_span_is_a_child_of_http_server(layer: &CaptureLayer, what: &str) 
     );
 }
 
-#[tokio::test]
 async fn sub_token_mint_gets_exactly_one_auth_span_child_of_http_server() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -864,7 +837,6 @@ async fn sub_token_mint_gets_exactly_one_auth_span_child_of_http_server() {
     assert_auth_span_is_a_child_of_http_server(&layer, "POST /v1/tokens/sub (sub-token mint)");
 }
 
-#[tokio::test]
 async fn schedule_create_gets_exactly_one_auth_span_child_of_http_server() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -874,7 +846,6 @@ async fn schedule_create_gets_exactly_one_auth_span_child_of_http_server() {
     assert_auth_span_is_a_child_of_http_server(&layer, "POST /v1/schedules (schedule create)");
 }
 
-#[tokio::test]
 async fn subscription_create_gets_exactly_one_auth_span_child_of_http_server() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -893,7 +864,6 @@ async fn subscription_create_gets_exactly_one_auth_span_child_of_http_server() {
 //     pin below is a paired control for the two "absent" pins.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn server_address_is_absent_for_an_oversized_host_header() {
     require_js_runner!();
     let st = js_state_with_hosts(&["*"]);
@@ -916,7 +886,6 @@ async fn server_address_is_absent_for_an_oversized_host_header() {
     );
 }
 
-#[tokio::test]
 async fn server_address_is_absent_for_a_host_header_carrying_userinfo() {
     require_js_runner!();
     let st = js_state_with_hosts(&["*"]);
@@ -938,7 +907,18 @@ async fn server_address_is_absent_for_a_host_header_carrying_userinfo() {
     );
 }
 
-#[tokio::test]
+#[test]
+fn sub_token_mint_gets_exactly_absent_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sub_token_mint_gets_exactly_one_auth_span_child_of_http_server,
+        schedule_create_gets_exactly_one_auth_span_child_of_http_server,
+        subscription_create_gets_exactly_one_auth_span_child_of_http_server,
+        server_address_is_absent_for_an_oversized_host_header,
+        server_address_is_absent_for_a_host_header_carrying_userinfo,
+    );
+}
+
 async fn server_address_is_recorded_verbatim_for_a_valid_host_header() {
     require_js_runner!();
     let st = js_state();
@@ -964,7 +944,6 @@ async fn server_address_is_recorded_verbatim_for_a_valid_host_header() {
 //    presented; `restact.caller.kind` always present.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn auth_span_records_hs256_mechanism_when_a_bearer_is_presented() {
     require_js_runner!();
     let st = js_auth_state();
@@ -1003,7 +982,6 @@ async fn auth_span_records_hs256_mechanism_when_a_bearer_is_presented() {
     );
 }
 
-#[tokio::test]
 async fn auth_span_records_trusted_header_mechanism_when_presented() {
     require_js_runner!();
     let st = js_trusted_header_state();
@@ -1033,7 +1011,6 @@ async fn auth_span_records_trusted_header_mechanism_when_presented() {
     );
 }
 
-#[tokio::test]
 async fn auth_span_has_no_mechanism_field_for_an_anonymous_caller() {
     require_js_runner!();
     let st = js_state();
@@ -1068,7 +1045,6 @@ async fn auth_span_has_no_mechanism_field_for_an_anonymous_caller() {
 //    fuel-exhausted, and depth 0/1 for a composed call.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn invoke_span_records_the_deployed_route_pattern_never_the_concrete_path() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -1098,7 +1074,18 @@ async fn invoke_span_records_the_deployed_route_pattern_never_the_concrete_path(
     );
 }
 
-#[tokio::test]
+#[test]
+fn server_address_recorded_records_trusted_mechanism_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        server_address_is_recorded_verbatim_for_a_valid_host_header,
+        auth_span_records_hs256_mechanism_when_a_bearer_is_presented,
+        auth_span_records_trusted_header_mechanism_when_presented,
+        auth_span_has_no_mechanism_field_for_an_anonymous_caller,
+        invoke_span_records_the_deployed_route_pattern_never_the_concrete_path,
+    );
+}
+
 async fn invoke_outcome_is_ok_on_success() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -1113,7 +1100,6 @@ async fn invoke_outcome_is_ok_on_success() {
     assert_eq!(invokes[0].fields.get("restact.invoke.outcome").map(String::as_str), Some("ok"));
 }
 
-#[tokio::test]
 async fn invoke_outcome_is_verb_error_on_a_thrown_guest_exception() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -1139,7 +1125,6 @@ async fn invoke_outcome_is_verb_error_on_a_thrown_guest_exception() {
     );
 }
 
-#[tokio::test]
 async fn invoke_outcome_is_policy_denied_for_an_owner_only_verb_invoked_by_a_non_owner() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -1167,7 +1152,6 @@ async fn invoke_outcome_is_policy_denied_for_an_owner_only_verb_invoked_by_a_non
     );
 }
 
-#[tokio::test]
 async fn invoke_outcome_is_fuel_exhausted_on_a_busy_loop() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -1187,7 +1171,6 @@ async fn invoke_outcome_is_fuel_exhausted_on_a_busy_loop() {
     );
 }
 
-#[tokio::test]
 async fn invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -1245,6 +1228,18 @@ async fn invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation() {
     );
 }
 
+#[test]
+fn invoke_outcome_success_verb_policy_fuel_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        invoke_outcome_is_ok_on_success,
+        invoke_outcome_is_verb_error_on_a_thrown_guest_exception,
+        invoke_outcome_is_policy_denied_for_an_owner_only_verb_invoked_by_a_non_owner,
+        invoke_outcome_is_fuel_exhausted_on_a_busy_loop,
+        invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation,
+    );
+}
+
 // ═════════════════════════════════════════════════════════════════════════
 // 4. `restact.egress.call` — the `validate` refusal arm records
 //    `__unvalidated__`, never the caller-supplied connector bytes.
@@ -1279,7 +1274,6 @@ async fn egress_probe(app: axum::Router, bearer: Option<&str>) -> (StatusCode, S
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
-#[tokio::test]
 async fn egress_call_records_unvalidated_connector_on_the_validate_refusal_arm() {
     let (layer, _guard) = install_capture();
     let st = crate::tests::http_tests::fresh_state_egress_configured();
@@ -1317,7 +1311,6 @@ async fn egress_call_records_unvalidated_connector_on_the_validate_refusal_arm()
 //    of whatever span (if any) happens to be ambient on that pooled thread.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn spawn_blocking_carries_the_calling_span_into_the_blocking_closure() {
     let (layer, _guard) = install_capture();
     let limiter = Arc::new(tokio::sync::Semaphore::new(4));
@@ -1380,7 +1373,6 @@ async fn spawn_blocking_carries_the_calling_span_into_the_blocking_closure() {
 //     event is NOT.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[test]
 fn export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_level() {
     let (layer, _guard) = install_capture();
 
@@ -1428,7 +1420,6 @@ fn export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_le
 /// confirms `export_filter()` admits both by the generic `"restact."`-prefix
 /// rule (D4), the same rule that already admits `restact.access`/
 /// `restact.sse`, with no filter code change needed for this cluster.
-#[test]
 fn export_filter_admits_the_cluster_1_registrations_and_events_targets() {
     let (layer, _guard) = install_capture();
 
@@ -1467,7 +1458,6 @@ fn export_filter_admits_the_cluster_1_registrations_and_events_targets() {
 /// `TARGET_GUEST_DOT_PREFIX`), while its host-text sibling,
 /// `TARGET_REGISTRATIONS`, is still admitted by the generic `"restact."`
 /// prefix rule the same as every other cluster-1/2 target on this page.
-#[test]
 fn export_filter_rejects_the_guest_registrations_target_but_admits_its_host_sibling() {
     let (layer, _guard) = install_capture();
 
@@ -1506,7 +1496,6 @@ fn export_filter_rejects_the_guest_registrations_target_but_admits_its_host_sibl
 /// targeting `restact.registrations` instead of `restact.store.pg` — are
 /// already covered by `export_filter_admits_the_cluster_1_registrations_and_events_targets`
 /// above, since they share that same target.)
-#[test]
 fn export_filter_admits_the_cluster_2_store_target() {
     let (layer, _guard) = install_capture();
 
@@ -1521,6 +1510,16 @@ fn export_filter_admits_the_cluster_2_store_target() {
         events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("store_probe")),
         "an event targeted restact.store must be admitted by export_filter's \
          \"restact.\"-prefix rule: {events:?}"
+    );
+}
+
+#[test]
+fn export_filter_admits_cluster_rejects_store_cases() {
+    crate::tests::test_support::run_cases!(
+        export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_level,
+        export_filter_admits_the_cluster_1_registrations_and_events_targets,
+        export_filter_rejects_the_guest_registrations_target_but_admits_its_host_sibling,
+        export_filter_admits_the_cluster_2_store_target,
     );
 }
 
@@ -1557,7 +1556,6 @@ fn export_filter_admits_the_cluster_2_store_pg_target() {
 /// `eprintln!` today (no such event exists to drive this for real), so this
 /// synthesizes the future shape (the reserved target name D6 reserves for
 /// it) to pin the exclusion ahead of stage C ever minting it.
-#[test]
 fn export_filter_rejects_the_reserved_guest_log_target_even_though_it_is_restact_prefixed() {
     let (layer, _guard) = install_capture();
 
@@ -1587,7 +1585,6 @@ fn export_filter_rejects_the_reserved_guest_log_target_even_though_it_is_restact
 /// through to the generic `"restact."`-prefix rule and be exported. Fixed:
 /// `export_filter` also excludes anything under a `restact.guest.`/
 /// `restact.guest_` prefix.
-#[test]
 fn export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form() {
     // `tracing`'s `target:` must be a string literal (it feeds a static
     // callsite), so the two forms get their own literal blocks rather than
@@ -1680,7 +1677,6 @@ fn export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form() {
 /// SAME change; see this task's report for the flag on this ambiguity.
 const FACADE_PATH: &str = "src/telemetry/facade.rs";
 
-#[test]
 fn no_restact_dotted_literal_exists_outside_the_facade_file() {
     let host_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let facade_abs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FACADE_PATH);
@@ -1760,16 +1756,12 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
 /// appear in TODAY — the helper's own body, the six named ad-hoc wrappers
 /// that predate the helper and mint their own `restact.auth` span by hand
 /// (`list_objects_handler_inner`, `handle_v1_inner`, `upload_module`,
-/// `list_operations_inner`, `get_operation_inner`, `cancel_operation_inner`),
-/// and MCP's `call_tool_core` BY NAME (not by file — a second, unrelated
-/// direct call anywhere else in `mcp_facet.rs` is not exempt merely for
-/// living in that file), which cannot use the helper at all — its call
-/// runs already-current under `restact.mcp.call_tool`, not `restact.auth`.
-/// A FUTURE authenticating call site belongs in `authenticate_in_span`;
+/// `list_operations_inner`, `get_operation_inner`, `cancel_operation_inner`).
+/// The MCP facet authenticates through the helper like every other surface
+/// (ADR-0188 D8), so it has no entry. A FUTURE authenticating call site belongs in `authenticate_in_span`;
 /// widening this allowlist instead of using it is the signal that it did
 /// not.
-#[test]
-fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp() {
+fn no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers() {
     let host_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     const ALLOWED_FNS: &[&str] = &[
         "authenticate_in_span", // the helper's own body
@@ -1779,7 +1771,6 @@ fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp()
         "list_operations_inner",
         "get_operation_inner",
         "cancel_operation_inner",
-        "call_tool_core", // MCP — exempt by NAME, not by file (see doc comment above); `call_tool_impl` is its rmcp adapter
     ];
 
     let mut offenders = Vec::new();
@@ -1811,9 +1802,19 @@ fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp()
     assert!(
         offenders.is_empty(),
         "a call to authenticate_request() was found outside authenticate_in_span, the \
-         named ad-hoc wrappers, and MCP's call_tool_core — a new authenticating call site \
+         named ad-hoc wrappers — a new authenticating call site \
          belongs in authenticate_in_span instead:\n{}",
         offenders.join("\n")
+    );
+}
+
+#[test]
+fn export_filter_rejects_guest_dotted_request_cases() {
+    crate::tests::test_support::run_cases!(
+        export_filter_rejects_the_reserved_guest_log_target_even_though_it_is_restact_prefixed,
+        export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form,
+        no_restact_dotted_literal_exists_outside_the_facade_file,
+        no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers,
     );
 }
 
@@ -1859,7 +1860,6 @@ fn fn_name_from_signature(line: &str) -> Option<String> {
 /// predecessor hiding behind an unrecognized shape would silently attribute
 /// a direct `authenticate_request(` call to the WRONG enclosing function in
 /// the structural pin above (or to none at all), defeating it.
-#[test]
 fn fn_name_from_signature_recognizes_every_visibility_and_qualifier_shape() {
     let cases: &[(&str, &str)] = &[
         ("fn plain_fn(a: u32) {", "plain_fn"),
@@ -1891,7 +1891,6 @@ fn fn_name_from_signature_recognizes_every_visibility_and_qualifier_shape() {
 /// walker's OWN algorithm (byte-for-byte copied from the test above — it
 /// has no standalone callable form today) over an in-memory fixture
 /// reproducing exactly that shape, and asserts the offender IS found.
-#[test]
 fn structural_pin_detects_a_restact_literal_after_a_commented_mod_close() {
     let fixture = concat!(
         "#[cfg(test)]\n",
@@ -2019,7 +2018,6 @@ fn assert_jwt_segments_absent(haystack: &str, jwt: &str, what: &str) {
     }
 }
 
-#[tokio::test]
 async fn battery_bearer_token_never_leaks_into_any_captured_field() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -2038,7 +2036,6 @@ async fn battery_bearer_token_never_leaks_into_any_captured_field() {
     assert!(haystack.contains("alice"), "expected enduser.id=alice present: {haystack}");
 }
 
-#[tokio::test]
 async fn battery_request_body_and_verb_result_never_leak() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -2062,7 +2059,6 @@ async fn battery_request_body_and_verb_result_never_leak() {
     assert_eq!(invokes[0].fields.get("restact.invoke.outcome").map(String::as_str), Some("ok"));
 }
 
-#[tokio::test]
 async fn battery_guest_error_message_never_leaks() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -2086,7 +2082,18 @@ async fn battery_guest_error_message_never_leaks() {
     );
 }
 
-#[tokio::test]
+#[test]
+fn egress_call_records_carries_token_body_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        egress_call_records_unvalidated_connector_on_the_validate_refusal_arm,
+        spawn_blocking_carries_the_calling_span_into_the_blocking_closure,
+        battery_bearer_token_never_leaks_into_any_captured_field,
+        battery_request_body_and_verb_result_never_leak,
+        battery_guest_error_message_never_leaks,
+    );
+}
+
 async fn battery_guest_log_line_never_leaks() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -2107,7 +2114,6 @@ async fn battery_guest_log_line_never_leaks() {
     assert_eq!(invokes[0].fields.get("restact.invoke.outcome").map(String::as_str), Some("ok"));
 }
 
-#[tokio::test]
 async fn battery_concrete_object_path_never_leaks() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -2132,7 +2138,6 @@ async fn battery_concrete_object_path_never_leaks() {
     );
 }
 
-#[tokio::test]
 async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     const PLANTED: &str = "SECRET-VALUE-SENTINEL-sk-1122334455";
     let (layer, _guard) = install_capture();
@@ -2320,7 +2325,6 @@ fn js_fs_state() -> (Arc<AppState>, tempfile::TempDir) {
 //    `restact.policy.reason` ∈ {object-binding, policy, sub-token-scope}.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn policy_span_records_allow_when_the_owner_reads_its_own_governed_object() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -2362,7 +2366,6 @@ async fn policy_span_records_allow_when_the_owner_reads_its_own_governed_object(
     );
 }
 
-#[tokio::test]
 async fn policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner_only_object() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -2403,7 +2406,18 @@ async fn policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner
     );
 }
 
-#[tokio::test]
+#[test]
+fn battery_guest_line_object_value_records_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        battery_guest_log_line_never_leaks,
+        battery_concrete_object_path_never_leaks,
+        battery_secret_value_never_leaks_through_a_real_backend_splice,
+        policy_span_records_allow_when_the_owner_reads_its_own_governed_object,
+        policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner_only_object,
+    );
+}
+
 async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_read() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -2463,7 +2477,6 @@ async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_rea
 /// call site's existing (pre-B.5, ADR-0092) span scope does not produce;
 /// widening that scope to make `restact.auth` the parent here too is a
 /// separate, larger change than carrying a `spawn_blocking` hop.
-#[tokio::test]
 async fn sub_token_mint_attenuation_read_gate_is_not_an_orphan_root() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -2501,7 +2514,6 @@ async fn sub_token_mint_attenuation_read_gate_is_not_an_orphan_root() {
     );
 }
 
-#[tokio::test]
 async fn policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto_an_absent_object() {
     require_js_runner!();
     let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::Strict);
@@ -2586,21 +2598,14 @@ async fn hidden_object_deploy_span_reason(binding: crate::policy::ObjectBinding)
     );
 }
 
-#[tokio::test]
 async fn policy_span_records_deny_reason_policy_for_a_strict_deploy_onto_a_hidden_object() {
     hidden_object_deploy_span_reason(crate::policy::ObjectBinding::Strict).await;
-}
-
-#[tokio::test]
-async fn policy_span_records_deny_reason_policy_for_an_auto_create_deploy_onto_a_hidden_object() {
-    hidden_object_deploy_span_reason(crate::policy::ObjectBinding::AutoCreate).await;
 }
 
 /// The object-level WRITE gate (`data.rs:1241`,
 /// "may not write '{path}'") mints a restact.policy span too —
 /// every deny-reason pin above only ever drove a READ gate (or the
 /// object-binding deploy gate).
-#[tokio::test]
 async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -2637,9 +2642,20 @@ async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
     );
 }
 
+#[test]
+fn policy_span_records_mint_deny_reason_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_read,
+        sub_token_mint_attenuation_read_gate_is_not_an_orphan_root,
+        policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto_an_absent_object,
+        policy_span_records_deny_reason_policy_for_a_strict_deploy_onto_a_hidden_object,
+        policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read,
+    );
+}
+
 /// The object-level DELETE gate (`data.rs:379`,
 /// "may not delete object") mints a restact.policy span too.
-#[tokio::test]
 async fn policy_span_is_recorded_for_a_denied_delete() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -2679,7 +2695,6 @@ async fn policy_span_is_recorded_for_a_denied_delete() {
 /// (`check_object_write`) and the delete gate — a denied BLOB PUT
 /// (`data.rs:1253`, `object_put_blob`'s object-level write check) still
 /// minted no `restact.policy` span at all.
-#[tokio::test]
 async fn policy_span_is_recorded_for_a_denied_blob_put() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -2730,7 +2745,6 @@ async fn policy_span_is_recorded_for_a_denied_blob_put() {
 /// (`read:["public"]`) but may not MANAGE its `$policy` (`write:["owner"]`)
 /// — the manage-authority gate denies him even though the object is
 /// publicly readable.
-#[tokio::test]
 async fn policy_span_is_recorded_for_a_denied_policy_meta_read() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -2773,7 +2787,6 @@ async fn policy_span_is_recorded_for_a_denied_policy_meta_read() {
 /// — the decision (`effective.allows_write(principal)`) does not depend on
 /// `name` at all. Fixed: exactly one span for the whole PUT, regardless of
 /// how many undeclared properties it carries.
-#[tokio::test]
 async fn one_policy_span_per_put_regardless_of_property_count() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
@@ -2819,7 +2832,6 @@ async fn one_policy_span_per_put_regardless_of_property_count() {
 /// that arm, then checks `restact.invoke`'s parent BY ID against it (not
 /// just by name — `parent_name` alone can't tell a policy span for this
 /// request apart from one for another).
-#[tokio::test]
 async fn invoke_span_is_a_child_of_the_verb_arm_policy_span() {
     require_js_runner!();
     let st = js_state();
@@ -2854,13 +2866,24 @@ async fn invoke_span_is_a_child_of_the_verb_arm_policy_span() {
     );
 }
 
+#[test]
+fn policy_span_recorded_denied_meta_regardless_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        policy_span_is_recorded_for_a_denied_delete,
+        policy_span_is_recorded_for_a_denied_blob_put,
+        policy_span_is_recorded_for_a_denied_policy_meta_read,
+        one_policy_span_per_put_regardless_of_property_count,
+        invoke_span_is_a_child_of_the_verb_arm_policy_span,
+    );
+}
+
 // ═════════════════════════════════════════════════════════════════════════
 // 9. `restact.store.op` — `restact.store.backend` (`fs`/`pg`),
 //    `restact.store.op` (`get`/`put`/`cas`/`delete`/`list`); the concrete
 //    object id never appears in any captured field or event.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn store_op_records_get_with_fs_backend_and_never_the_concrete_object_id() {
     const SENTINEL: &str = "storeop-get-SENTINEL-4471";
     let path = format!("/v1/spans/{SENTINEL}");
@@ -2878,7 +2901,6 @@ async fn store_op_records_get_with_fs_backend_and_never_the_concrete_object_id()
     assert_sentinel_absent_every_form(&layer.all_text(), SENTINEL, "concrete object id (GET)");
 }
 
-#[tokio::test]
 async fn store_op_records_put_with_fs_backend_and_never_the_concrete_object_id() {
     const SENTINEL: &str = "storeop-put-SENTINEL-5582";
     let path = format!("/v1/spans/{SENTINEL}");
@@ -2895,7 +2917,6 @@ async fn store_op_records_put_with_fs_backend_and_never_the_concrete_object_id()
     assert_sentinel_absent_every_form(&layer.all_text(), SENTINEL, "concrete object id (PUT)");
 }
 
-#[tokio::test]
 async fn store_op_records_cas_for_an_if_match_gated_write() {
     const SENTINEL: &str = "storeop-cas-SENTINEL-6693";
     let path = format!("/v1/spans/{SENTINEL}");
@@ -2918,7 +2939,6 @@ async fn store_op_records_cas_for_an_if_match_gated_write() {
     assert_sentinel_absent_every_form(&layer.all_text(), SENTINEL, "concrete object id (CAS)");
 }
 
-#[tokio::test]
 async fn store_op_records_delete_with_fs_backend_and_never_the_concrete_object_id() {
     const SENTINEL: &str = "storeop-delete-SENTINEL-7714";
     let path = format!("/v1/spans/{SENTINEL}");
@@ -2935,7 +2955,6 @@ async fn store_op_records_delete_with_fs_backend_and_never_the_concrete_object_i
     assert_sentinel_absent_every_form(&layer.all_text(), SENTINEL, "concrete object id (DELETE)");
 }
 
-#[tokio::test]
 async fn store_op_records_list_for_the_object_collection_endpoint() {
     const SENTINEL: &str = "storeop-list-SENTINEL-8825";
     let path = format!("/v1/spans/{SENTINEL}");
@@ -2963,7 +2982,18 @@ async fn store_op_records_list_for_the_object_collection_endpoint() {
     );
 }
 
-#[tokio::test]
+#[test]
+fn store_op_records_backend_concrete_match_delete_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        store_op_records_get_with_fs_backend_and_never_the_concrete_object_id,
+        store_op_records_put_with_fs_backend_and_never_the_concrete_object_id,
+        store_op_records_cas_for_an_if_match_gated_write,
+        store_op_records_delete_with_fs_backend_and_never_the_concrete_object_id,
+        store_op_records_list_for_the_object_collection_endpoint,
+    );
+}
+
 async fn store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -3001,7 +3031,6 @@ async fn store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb() {
 /// this dedicated test is kept as its own standalone regression guard for
 /// the encoded forms specifically (base64/percent-encoded/prefix), separate
 /// from each op's own paired-presence assertions.
-#[tokio::test]
 async fn store_op_concrete_object_id_never_leaks_in_any_encoded_form() {
     const SENTINEL: &str = "storeop-battery-SENTINEL-9931";
     let path = format!("/v1/spans/{SENTINEL}");
@@ -3023,7 +3052,6 @@ async fn store_op_concrete_object_id_never_leaks_in_any_encoded_form() {
 //    object binds a verb (paired negative control).
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn verb_deploy_span_wraps_upload_module() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -3039,7 +3067,6 @@ async fn verb_deploy_span_wraps_upload_module() {
     );
 }
 
-#[tokio::test]
 async fn verb_property_span_wraps_a_props_write() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
@@ -3057,7 +3084,6 @@ async fn verb_property_span_wraps_a_props_write() {
     assert_eq!(props.len(), 1, "captured: {:?}", layer.spans());
 }
 
-#[tokio::test]
 async fn verb_rollback_span_wraps_the_rollback_post_arm() {
     require_js_runner!();
     let st = js_auth_state();
@@ -3089,11 +3115,23 @@ async fn verb_rollback_span_wraps_the_rollback_post_arm() {
     assert_eq!(rollbacks.len(), 1, "captured: {:?}", layer.spans());
 }
 
-#[tokio::test]
+#[test]
+fn store_op_child_concrete_span_wraps_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb,
+        store_op_concrete_object_id_never_leaks_in_any_encoded_form,
+        verb_deploy_span_wraps_upload_module,
+        verb_property_span_wraps_a_props_write,
+        verb_rollback_span_wraps_the_rollback_post_arm,
+    );
+}
+
 async fn object_delete_span_recorded_when_the_deleted_object_binds_a_verb() {
     require_js_runner!();
-    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::Strict);
     crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
+    assert_eq!(put_plain(&st, "/v1/spansObjDel", r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
     deploy_js(&st, "verb=spansObjDel:act&kind=action", "function invoke(i){ return i; }").await;
     assert_eq!(get(&st, "/v1/spansObjDel:act/code").await.0, StatusCode::OK);
 
@@ -3109,9 +3147,8 @@ async fn object_delete_span_recorded_when_the_deleted_object_binds_a_verb() {
     );
 }
 
-#[tokio::test]
 async fn object_delete_span_not_recorded_when_the_deleted_object_is_plain() {
-    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::Strict);
     assert_eq!(put_plain(&st, "/v1/spansObjDelPlain", r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
@@ -3145,7 +3182,6 @@ async fn object_delete_span_not_recorded_when_the_deleted_object_is_plain() {
 //    result never leak).
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn schedule_fire_span_is_a_root_span_per_tick() {
     require_js_runner!();
     let st = js_state();
@@ -3182,7 +3218,6 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
 
 /// The facade mints both firing spans as ROOTS: inside an entered ambient span neither has a
 /// parent (a recording layer sees the parent at `on_new_span`).
-#[test]
 fn firing_spans_have_no_parent_inside_an_entered_ambient_span() {
     let (layer, _guard) = install_capture();
     let ambient = tracing::info_span!(target: "restact.test_probe", "firing_ambient_probe");
@@ -3200,7 +3235,6 @@ fn firing_spans_have_no_parent_inside_an_entered_ambient_span() {
 /// `fire`, `registrations.rs`) mints its own root span too, alongside
 /// its schedule sibling directly above — the ADR's D4 lists both under
 /// "Other roots".
-#[tokio::test]
 async fn subscription_deliver_span_is_a_root_span_per_delivery() {
     require_js_runner!();
     let st = js_state();
@@ -3255,7 +3289,17 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
     );
 }
 
-#[tokio::test]
+#[test]
+fn object_delete_span_recorded_root_delivery_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        object_delete_span_recorded_when_the_deleted_object_binds_a_verb,
+        object_delete_span_not_recorded_when_the_deleted_object_is_plain,
+        schedule_fire_span_is_a_root_span_per_tick,
+        subscription_deliver_span_is_a_root_span_per_delivery,
+    );
+}
+
 async fn mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_result() {
     require_js_runner!();
     const ARG_SENTINEL: &str = "MCP-ARG-SENTINEL-3344";
@@ -3299,12 +3343,8 @@ async fn mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_resul
     assert_sentinel_absent_every_form(&haystack, RESULT_SENTINEL, "mcp tool result");
 }
 
-/// The MCP pin above never checks the PARENT
-/// of `restact.mcp.call_tool`, so D4's claim that it is a "child of
-/// http.server ONLY" (no intervening restact.auth span — auth records onto
-/// the mcp_call_tool span itself, per the M9 comment on
-/// `record_auth_success`) is unpinned.
-#[tokio::test]
+/// `restact.mcp.call_tool` is a child of `http.server`, and the facet's one
+/// `restact.auth` span (ADR-0188 D8) is a child of `restact.mcp.call_tool`.
 async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
     require_js_runner!();
     let st = crate::tests::http_tests::with_mcp_enabled(js_state());
@@ -3339,15 +3379,16 @@ async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
     assert_eq!(
         calls[0].parent,
         Some(servers[0].id),
-        "Minor 10: restact.mcp.call_tool must be a child of http.server ONLY — no intervening \
-         restact.auth span; http.server.id={}, call_tool.parent={:?}",
+        "restact.mcp.call_tool must be a child of http.server; http.server.id={}, call_tool.parent={:?}",
         servers[0].id,
         calls[0].parent
     );
-    assert!(
-        layer.spans_named("restact.auth").is_empty(),
-        "no separate restact.auth span should exist on the MCP path (auth records onto \
-         restact.mcp.call_tool itself); captured: {:?}",
+    let auths = layer.spans_named("restact.auth");
+    assert_eq!(auths.len(), 1, "one restact.auth span on the MCP path; captured: {:?}", layer.spans());
+    assert_eq!(
+        auths[0].parent,
+        Some(calls[0].id),
+        "restact.auth must be a child of restact.mcp.call_tool; captured: {:?}",
         layer.spans()
     );
 }
@@ -3356,7 +3397,6 @@ async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
 // 12. SSE subscribe: an EVENT, never a span.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscribe_without_the_topic() {
     const TOPIC_SENTINEL: &str = "sse-topic-SENTINEL-9911";
     let path = format!("/v1/spans/{TOPIC_SENTINEL}");
@@ -3397,7 +3437,6 @@ async fn sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscr
 /// guard for the encoded forms specifically (base64/percent-encoded/
 /// prefix), separate from the pin above — the pin above also uses the
 /// every-form battery (`assert_sentinel_absent_every_form`).
-#[tokio::test]
 async fn sse_subscribe_topic_never_leaks_in_any_encoded_form() {
     const TOPIC_SENTINEL: &str = "sse-topic-battery-SENTINEL-2244";
     let path = format!("/v1/spans/{TOPIC_SENTINEL}");
@@ -3417,6 +3456,17 @@ async fn sse_subscribe_topic_never_leaks_in_any_encoded_form() {
     assert_sentinel_absent_every_form(&layer.all_text(), TOPIC_SENTINEL, "SSE topic/object path");
 }
 
+#[test]
+fn mcp_call_tool_span_creates_topic_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_result,
+        mcp_call_tool_span_is_a_child_of_http_server_only,
+        sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscribe_without_the_topic,
+        sse_subscribe_topic_never_leaks_in_any_encoded_form,
+    );
+}
+
 // ═════════════════════════════════════════════════════════════════════════
 // 13. `restact.agent.turn_id` on the `restact.auth` span: accepted from
 //    `X-Restact-Turn-Id` (orchestrator ruling — the ADR names no header)
@@ -3427,7 +3477,6 @@ async fn sse_subscribe_topic_never_leaks_in_any_encoded_form() {
 
 const TURN_ID_HEADER: &str = "x-restact-turn-id";
 
-#[tokio::test]
 async fn turn_id_is_recorded_with_the_exact_value_for_a_non_anonymous_caller() {
     require_js_runner!();
     let st = js_auth_state();
@@ -3459,7 +3508,6 @@ async fn turn_id_is_recorded_with_the_exact_value_for_a_non_anonymous_caller() {
     );
 }
 
-#[tokio::test]
 async fn turn_id_is_absent_for_a_value_that_fails_the_grammar() {
     require_js_runner!();
     let st = js_auth_state();
@@ -3489,7 +3537,6 @@ async fn turn_id_is_absent_for_a_value_that_fails_the_grammar() {
     assert_eq!(auths[0].fields.get("restact.caller.kind").map(String::as_str), Some("user"));
 }
 
-#[tokio::test]
 async fn turn_id_is_absent_for_a_value_over_64_characters() {
     require_js_runner!();
     let st = js_auth_state();
@@ -3523,7 +3570,6 @@ async fn turn_id_is_absent_for_a_value_over_64_characters() {
     );
 }
 
-#[tokio::test]
 async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present() {
     require_js_runner!();
     let st = js_state();
@@ -3551,6 +3597,17 @@ async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present(
     assert_eq!(auths[0].fields.get("restact.caller.kind").map(String::as_str), Some("anonymous"));
 }
 
+#[test]
+fn turn_id_is_recorded_absent_value_anonymous_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        turn_id_is_recorded_with_the_exact_value_for_a_non_anonymous_caller,
+        turn_id_is_absent_for_a_value_that_fails_the_grammar,
+        turn_id_is_absent_for_a_value_over_64_characters,
+        turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present,
+    );
+}
+
 // ═════════════════════════════════════════════════════════════════════════
 // B.6 step 0 — span-VOLUME measurement the reviews asked for (B.5 review
 // Minor 12): `object_list.rs`'s `GET /v1` mints one `restact.policy` span per
@@ -3562,7 +3619,6 @@ async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present(
 // pre-conversion baseline row.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
     // `install_capture()` must start AFTER the 50 seed PUTs (this file's own
     // convention, `:275` above) — installing it first is only honest today
@@ -3639,7 +3695,6 @@ async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
 // constants and swapped these two tests' string literals for the named
 // constants below, matching cluster 1/2's convention and closing the
 // compile-time coupling for real.
-#[test]
 fn export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets() {
     let (layer, _guard) = install_capture();
 
@@ -3666,13 +3721,22 @@ fn export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets() {
     );
 }
 
+#[test]
+fn fn_name_signature_detects_have_admits_cases() {
+    crate::tests::test_support::run_cases!(
+        fn_name_from_signature_recognizes_every_visibility_and_qualifier_shape,
+        structural_pin_detects_a_restact_literal_after_a_commented_mod_close,
+        firing_spans_have_no_parent_inside_an_entered_ambient_span,
+        export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets,
+    );
+}
+
 /// ADR-0100 D4's never-list: the two audit lines' guest-authored-text
 /// targets, `restact.guest.audit.egress`/`restact.guest.audit.llm`, must be
 /// REJECTED by `export_filter()` (both ride the `restact.guest.` prefix,
 /// which the D6/D4 never-list excludes wholesale — see `TARGET_GUEST_DOT_PREFIX`
 /// above), while their plain cluster-4 sibling target, `restact.egress`, is
 /// still admitted by the generic `"restact."`-prefix rule.
-#[test]
 fn export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling() {
     let (layer, _guard) = install_capture();
 
@@ -3731,7 +3795,6 @@ fn export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling()
 // either one narrows what a future change can be caught by; deleting the
 // bare-literal test in particular removes the ONLY test that would notice
 // `TARGET_GUEST`'s value drifting out from under every caller.
-#[test]
 fn export_filter_admits_the_cluster_5_wasm_and_telemetry_targets() {
     let (layer, _guard) = install_capture();
 
@@ -3776,7 +3839,6 @@ fn export_filter_admits_the_cluster_5_wasm_and_telemetry_targets() {
 /// constant, not a bare literal (see this section's header comment for why
 /// that is a DIFFERENT pin — a wiring check, not a value-drift check — than
 /// the pre-existing bare-literal test above, not a strictly stronger one).
-#[test]
 fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_sibling() {
     let (layer, _guard) = install_capture();
 
@@ -3850,7 +3912,6 @@ fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_
 // `export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_
 // host_sibling` precedent for "one representative guest target, not
 // something this cluster actually mints".
-#[test]
 fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_literals() {
     let (layer, _guard) = install_capture();
 
@@ -3877,6 +3938,16 @@ fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_l
     );
 }
 
+#[test]
+fn export_filter_rejects_admits_guest_cluster_cases() {
+    crate::tests::test_support::run_cases!(
+        export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling,
+        export_filter_admits_the_cluster_5_wasm_and_telemetry_targets,
+        export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_sibling,
+        export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_literals,
+    );
+}
+
 /// The constant-based sibling of the probe above — the VALUE-drift catch
 /// (the distinction: a value-drift catch vs. a wiring catch;
 /// This corrects this section's earlier, inverted labeling
@@ -3888,7 +3959,6 @@ fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_l
 /// `"restact.guest.boot"`) turns THIS probe RED, while the bare-literal
 /// probe above — which never reads the constant at all — stays green and
 /// misses it (measured live by the M6 mutation).
-#[test]
 fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_constants() {
     let (layer, _guard) = install_capture();
 
@@ -3929,12 +3999,11 @@ fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_consta
 /// general D6/D4 prefix exclusion for a `restact.guest.auth` target this
 /// cluster's own `auth: OIDC rejected token: {e}` site could have needed
 /// had rule 8 applied to it (the pin file's header table traces why it does
-/// not — `OidcError`'s `Display` never echoes claims/iss/aud/kid/token
-/// bytes), paired with the real `TARGET_AUTH` host sibling as a live
+/// not — `OidcError`'s `Display` never echoes claims/iss/aud/kid, and of
+/// the token at most one base64url signature character), paired with the real `TARGET_AUTH` host sibling as a live
 /// control (same shape as cluster 5's own
 /// `export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_
 /// host_sibling`).
-#[test]
 fn export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_host_sibling() {
     let (layer, _guard) = install_capture();
 
@@ -3972,12 +4041,11 @@ fn export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_ho
 // precedent puts exactly this shape of caller-bytes-carrying audit line on
 // a `restact.guest.audit.*` target; this SUPERSEDES the pin file's own
 // original `TARGET_SECRETS_AUDIT` host-target judgment call), and
-// `TARGET_GUEST_BOOT` ("restact.guest.boot", rule 8: `bootstrap.rs`'s two
-// example-verb bootstrap-failure sites, whose `{e}` can carry
+// `TARGET_GUEST_BOOT` ("restact.guest.boot", rule 8: the seed apply's
+// prepare-phase failures, whose `{e}` can carry
 // `InvokeError::Guest`'s own interpreter-produced text). `TARGET_BOOT` is
 // REUSED (cluster 6 already probes it above; this cluster adds no new
 // admit-only probe for it beyond the paired-control uses below).
-#[test]
 fn export_filter_admits_the_cluster_7a_secrets_target_via_bare_literal() {
     let (layer, _guard) = install_capture();
 
@@ -4002,7 +4070,6 @@ fn export_filter_admits_the_cluster_7a_secrets_target_via_bare_literal() {
 /// probe RED while the bare-literal probe stays green and misses it --
 /// cluster 6's own M6 mutation demonstrated this live). Needs `facade.rs`
 /// to mint the constant to compile at all.
-#[test]
 fn export_filter_admits_the_cluster_7a_secrets_target_via_constant() {
     let (layer, _guard) = install_capture();
 
@@ -4021,6 +4088,16 @@ fn export_filter_admits_the_cluster_7a_secrets_target_via_constant() {
     );
 }
 
+#[test]
+fn export_filter_admits_rejects_cluster_secrets_cases() {
+    crate::tests::test_support::run_cases!(
+        export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_constants,
+        export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_host_sibling,
+        export_filter_admits_the_cluster_7a_secrets_target_via_bare_literal,
+        export_filter_admits_the_cluster_7a_secrets_target_via_constant,
+    );
+}
+
 /// Ruling 2026-09-23: the D8 audit line's `path`
 /// argument is the concrete object path the caller asked to mount, so per
 /// rule 8/D4 it rides `restact.guest.audit.secrets`, REJECTED by
@@ -4029,7 +4106,6 @@ fn export_filter_admits_the_cluster_7a_secrets_target_via_constant() {
 /// shape as cluster 4's own guest-audit-vs-host-sibling pair above).
 /// Bare-literal probe: a WIRING catch against `export_filter()`'s own
 /// admission rule, independent of whatever `facade.rs`'s constant holds.
-#[test]
 fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_bare_literal_but_admits_its_host_sibling(
 ) {
     let (layer, _guard) = install_capture();
@@ -4062,7 +4138,6 @@ fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_bare_lite
 /// line to an exporter) turns THIS probe RED, while the bare-literal probe
 /// above -- which never reads the constant at all -- stays green and
 /// misses it.
-#[test]
 fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_constant() {
     let (layer, _guard) = install_capture();
 
@@ -4081,14 +4156,13 @@ fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_constant(
     );
 }
 
-/// Rule 8: `bootstrap.rs`'s two example-verb bootstrap-failure sites carry
-/// `InvokeError::Guest`'s own interpreter-produced text (the pin file's
+/// Rule 8: the seed apply's prepare-phase failure site (ADR-0193 D12) carries
+/// a guest's own interpreter- or validator-produced text (the pin file's
 /// header table traces and live-drives this for the JS example) and so
 /// must ride `restact.guest.boot`, excluded wholesale by the `restact.guest.`
 /// prefix -- re-confirmed here with the real `TARGET_BOOT` host sibling as
 /// a paired control (matching clusters 5's and 6's own guest-vs-host-sibling
 /// precedent). Bare-literal probe: a WIRING catch.
-#[test]
 fn export_filter_rejects_the_cluster_7a_guest_boot_target_but_admits_its_host_sibling() {
     let (layer, _guard) = install_capture();
 
@@ -4118,7 +4192,6 @@ fn export_filter_rejects_the_cluster_7a_guest_boot_target_but_admits_its_host_si
 /// currently holds, so a future drift of it OUT of the `restact.guest.`
 /// prefix turns THIS probe RED while the bare-literal probe above -- which
 /// never reads the constant at all -- stays green and misses it.
-#[test]
 fn export_filter_rejects_the_cluster_7a_guest_boot_target_via_constant() {
     let (layer, _guard) = install_capture();
 
@@ -4137,6 +4210,16 @@ fn export_filter_rejects_the_cluster_7a_guest_boot_target_via_constant() {
     );
 }
 
+#[test]
+fn export_filter_rejects_the_audit_secrets_boot_target_cases() {
+    crate::tests::test_support::run_cases!(
+        export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_bare_literal_but_admits_its_host_sibling,
+        export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_constant,
+        export_filter_rejects_the_cluster_7a_guest_boot_target_but_admits_its_host_sibling,
+        export_filter_rejects_the_cluster_7a_guest_boot_target_via_constant,
+    );
+}
+
 // =========================================================================
 // D9 - telemetry: caller_kind `delegated`, two auth-span attributes
 // =========================================================================
@@ -4148,7 +4231,6 @@ fn export_filter_rejects_the_cluster_7a_guest_boot_target_via_constant() {
 /// ordinary bearer records `user` and neither new attribute. Red today:
 /// `caller.kind` is `user` and the attributes are absent. Never a metric
 /// attribute: see `tests/adr0100_deleg_attrs_not_metric.rs`.
-#[tokio::test]
 async fn deleg_traces_the_auth_span_carries_delegated_kind_actor_and_grant_id() {
     let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
     let st = crate::tests::delegation_advert_tests::on(&store);
@@ -4183,7 +4265,6 @@ async fn deleg_traces_the_auth_span_carries_delegated_kind_actor_and_grant_id() 
 /// it had authenticated; it records the rejected outcome like any failed auth
 /// and never `delegated`. Red today only through the first, positive half (the
 /// live token must record `delegated`); the refusal half is green.
-#[tokio::test]
 async fn deleg_traces_a_refused_delegated_token_never_records_delegated() {
     let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
     let st = crate::tests::delegation_advert_tests::on(&store);
@@ -4212,7 +4293,6 @@ async fn deleg_traces_a_refused_delegated_token_never_records_delegated() {
 // span, so a refused request is traced like any other.
 // ═════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
 async fn refused_request_records_one_http_server_span() {
     let st = crate::tests::http_tests::fresh_state();
     let (layer, _guard) = install_capture();
@@ -4226,5 +4306,16 @@ async fn refused_request_records_one_http_server_span() {
         Some("403"),
         "the refusal must be recorded on the span; got {:?}",
         servers[0].fields
+    );
+}
+
+#[test]
+fn b6_step0_span_auth_refused_records_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        b6_step0_span_volume_get_v1_listing_of_fifty_objects,
+        deleg_traces_the_auth_span_carries_delegated_kind_actor_and_grant_id,
+        deleg_traces_a_refused_delegated_token_never_records_delegated,
+        refused_request_records_one_http_server_span,
     );
 }

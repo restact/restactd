@@ -30,6 +30,16 @@ path = "src/lib.rs"
 name = "restactd"
 path = "src/main.rs"
 
+# Its own main: the isolation worker is a re-exec of the test binary (tests/native_block_on_2059.rs).
+[[test]]
+name = "native_block_on_2059"
+harness = false
+
+# Same shape: the isolation worker is a re-exec of the test binary (tests/native_forged_codes_2075.rs).
+[[test]]
+name = "native_forged_codes_2075"
+harness = false
+
 [features]
 default = []
 # PostgreSQL backend for active-active scaling (ADR-0050); selected by `RESTACT_DATABASE_URL`.
@@ -74,9 +84,10 @@ futures-util = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 # RFC 8785 number formatting; already in the tree, adds no crate.
 ryu = "1"
-serde_json = "1"
+# float_roundtrip: a schema number is reflected as the binary64 its text names, not one ULP off.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # YAML `RESTACT_OPENAPI_SPEC` (ADR-0055); pure Rust, unlike serde_yaml (`unsafe-libyaml`, RUSTSEC-2024-0449).
-serde-saphyr = { version = "~2.1", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "~2.2", default-features = false, features = ["deserialize"] }
 
 # ADR-0100: no `tracing-log`, or `ureq`'s debug request logs (secret headers) would reach stderr; keep it off.
 tracing = "0.1"
@@ -107,16 +118,16 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 rustls-platform-verifier = { version = "0.7", optional = true }
 
 # WebAssembly execution. Default features minus `cache` (ADR-0119 D1); keep equal to wasmtime's defaults minus `cache`.
-wasmtime = { version = "50.0.3", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
+wasmtime = { version = "51.0.1", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 # Sealed compile-cache entries (ADR-0119 D7); holds the one reviewed `unsafe`, so this crate keeps `forbid`.
 restact-cwasm.workspace = true
-wasmtime-wasi = "50.0.3"
+wasmtime-wasi = "51.0.1"
 # The census decodes Wasmtime's artifact metadata (ADR-0168); same version as wasmtime, so one copy is in the lock.
-wasmtime-environ = { version = "50.0.3", default-features = false, features = ["component-model"] }
+wasmtime-environ = { version = "51.0.1", default-features = false, features = ["component-model"] }
 # The census decodes that metadata with the same format crate Wasmtime uses.
 postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 # Counts an upload's defined functions before it is compiled (ADR-0082); the version wasmtime already pulls in.
-wasmparser = { version = "0.261", default-features = false, features = ["std", "component-model"] }
+wasmparser = { version = "0.263", default-features = false, features = ["std", "component-model"] }
 anyhow = "1"
 
 # Upload content addressing.
@@ -129,7 +140,7 @@ hmac = "0.13"
 base64 = "0.23"
 # CSPRNG so async-operation ids are unguessable; already in the tree, adds no crate.
 getrandom = "0.4"
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip"] }
 # ChaCha20-Poly1305 for sealed page tokens (ADR-0071); already in the tree, adds no crate.
 ring = "0.17"
@@ -163,7 +174,7 @@ rustix = { version = "1", features = ["event", "fs", "process"] }
 
 # Landlock confinement of the isolation worker (ADR-0177); Linux only, safe wrapper over the raw syscalls.
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock = "=0.4.7"
+landlock = "=0.4.8"
 # The worker's socket() filter, built as data and installed with seccomp(2); no serde, no JSON policy parsing.
 seccompiler = { version = "=0.5.0", default-features = false }
 # Syscall numbers and socket constants for that filter; already in the tree through seccompiler.

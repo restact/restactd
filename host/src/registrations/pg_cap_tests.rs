@@ -126,6 +126,7 @@ fn seed(nodes: &[&Node], owner: &str, kind: &str, tag: &str) -> String {
     // Per owner, so cells running at once on one database never overwrite each other's seeded rows.
     let id = format!("t1797-{owner}-{tag}");
     let rec = RegistrationRecord {
+        target_owner: None,
         id: id.clone(),
         kind: kind.to_string(),
         owner: owner.to_string(),

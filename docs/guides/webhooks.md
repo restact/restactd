@@ -2,7 +2,7 @@
 
 A webhook sender such as GitHub, Stripe or Slack calls a URL without credentials and signs the request body with a key it shares with you. restactd can check that signature before your verb runs, so the verb never holds the key and no other entry point can skip the check. This guide builds a receiver for GitHub events that queues work, drains the queue on a schedule, and then covers the signing recipes for the other schemes, what a sender sees when it retries, and the limits you will meet.
 
-The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects) deployed with `verify` and `verify_secret`. The host checks the delivery in this order: the body size, the route, your `execute` policy, the scheme's header fields, the key, the signature, the replay guard, and the owner's webhook account. Only then does the verb run. The rules are in the [HTTP Verbs draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-http-verbs-00.md).
+The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects) deployed with `verify` and `verify_secret`. The host checks the delivery in this order: the body size, the route, your `execute` policy, the scheme's header fields, the key, the signature, the replay guard, and the owner's webhook account. Only then does the verb run. The rules are in the [HTTP Verbs draft](https://github.com/restact/restact/blob/main/draft-byrd-restact-http-verbs-00.md).
 
 ## Prerequisites
 
@@ -13,7 +13,7 @@ A minimal start, with an empty secrets file the host can use (the egress guide's
 ```sh
 mkdir -p secrets && chmod 700 secrets
 echo '{}' > secrets/secrets.json && chmod 600 secrets/secrets.json
-export RESTACT_JWT_SECRET=$(openssl rand -base64 32)
+export RESTACT_JWT_SECRET=$(openssl rand -base64 48)
 RESTACT_DATA_DIR=./data \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
 RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
@@ -80,7 +80,7 @@ curl -gX POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/javascrip
   'http://localhost:8080/v1/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true&verify=github&verify_secret=ws/1/secrets/github-acme&exec=public&runs_as=owner&llm=deny'
 ```
 
-The response is `201`, and its `http.verify` member names the scheme, the secret reference and the principal that accepted the deliveries. `llm=deny` is required on a host with mediated egress and harmless elsewhere. `runs_as=owner` lets the verb write under the owner's authority. Without it the verb runs as the anonymous principal and can write only where `anonymous` may.
+The response is `201`, and its `http.verify` member names the scheme, the secret reference and the principal that accepted the deliveries. `llm=deny` is required on a host with mediated egress and harmless elsewhere. `runs_as=owner` lets the verb write under the owner's authority. Without it the verb runs as the anonymous principal and can write only where `anonymous` may. A function or action the receiver composes runs with that owner's authority too, so it starts only when its own owner wrote its current code with their own credential and belongs to the receiver's owner or to an owner the receiver's owner recorded for that exact call (see [Lent authority](../http-api.md#lent-authority)).
 
 The verb reads the identifiers from the body and not from `X-GitHub-Delivery` or `X-GitHub-Event`. Those two header fields are not part of what GitHub signs, so anyone who holds a delivery can change them. Key a work item by something inside the signed content.
 
@@ -223,7 +223,7 @@ stripe trigger invoice.paid
 
 ### Standard Webhooks
 
-The signed content is the message id, `.`, the timestamp, `.` and the body. The headers are `webhook-id`, `webhook-timestamp` and `webhook-signature: v1,<base64>`. The stored value is `whsec_` followed by the base64 of the key, or that base64 alone, and the key is the decoded bytes. The signature is padded base64 of the raw 32-byte MAC, so the key goes to openssl as hex:
+The signed content is the message id, `.`, the timestamp, `.` and the body. The headers are `webhook-id`, `webhook-timestamp` and `webhook-signature: v1,<base64>`, and an empty `webhook-id` is refused as `malformed-header`. The stored value is `whsec_` followed by the base64 of the key, or that base64 alone, and the key is the decoded bytes. The signature is padded base64 of the raw 32-byte MAC, so the key goes to openssl as hex:
 
 ```sh
 WHSEC='whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'

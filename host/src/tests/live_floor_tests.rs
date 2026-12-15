@@ -391,6 +391,7 @@ async fn t7_a_subscription_skips_an_event_a_regrant_overtook() {
         let mut fx = Fx::on(b.store.clone(), false);
         let regs = Arc::new(crate::registrations::RegState::new(b.store.clone(), true, 1, 1000, 1000, 0));
         let rec = crate::store::RegistrationRecord {
+            target_owner: None,
             id: format!("t7-{n}"),
             kind: "subscription".into(),
             owner: "bob".into(),

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+x=$(( 1 << n ))
+sleep 1 &
+wait # OFFENSE

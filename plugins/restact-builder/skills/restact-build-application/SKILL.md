@@ -41,12 +41,12 @@ must never roll backward on a re-seed (keep `max(live, seed)`).
 ## Why object-first — strict binding
 
 Under `RESTACT_OBJECT_BINDING=strict` a verb may be deployed **only on an object that already
-exists AND is owned by the deployer** (ADR-0030); `auto-create` creates a missing object,
-`implicit` (default) treats the planes as independent. Object-first ordering works under **all
-three** — so write the seed object-first even if you target `implicit` today, and it stays
+exists AND is owned by the deployer, who may write it** (ADR-0030);
+`implicit` treats the planes as independent. Object-first ordering works under **both**
+modes — so write the seed object-first even if you target `implicit` today, and it stays
 portable. Everything the seed creates is owned by the seeding principal, so that principal can
 bind the shared prototype verbs; per-object verbs bind to their concrete nouns, which exist by
-then. `DELETE /v1/<obj>` cascades to every verb anchored at the object + shared state in the coupled modes.
+then. `DELETE /v1/<obj>` cascades to every verb anchored at the object + shared state under `strict`.
 
 ## Shared-library concatenation for script verbs
 
@@ -67,7 +67,7 @@ Keep the library free of a trailing `invoke` so the verb file supplies it. See
 
 If the host advertises `admin-reset` (enabled by `RESTACT_ADMIN_RESET=<matcher>`), a clean
 re-seed is: probe discovery for the token → `POST /admin/reset` as an admitted principal (wipes
-ALL tenant state, re-runs the startup bootstrap) → re-run the idempotent seed onto the clean
+ALL tenant state, re-runs the startup wiring and `RESTACT_SEED_DIRS` seeding) → re-run the idempotent seed onto the clean
 slate. Without the feature, the seed's own idempotency is the only reset — groom strays with
 individual `DELETE`s. Treat the seed script + its object data file as the app's restorable
 checkpoint (stamp the data file with a format version so a stale/foreign file is refused).

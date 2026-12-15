@@ -418,6 +418,51 @@ pub enum Burn {
     Mixed,
 }
 
+/// The inner memory cap in pages (`limits.max_inner_memory` of wasm-runner.json, 512 MiB), which each bulk fixture is sized to.
+pub const BULK_PAGES: u32 = 8192;
+
+/// The one bulk operation a `bulk` fixture does (ADR-0162's H6): Wasmtime charges fuel for these after they run, so
+/// each runs to completion with no fuel check.
+#[derive(Clone, Copy)]
+pub enum Bulk {
+    /// `memory.fill` of the whole memory (512 MiB less the first KiB).
+    Fill,
+    /// An overlapping `memory.copy` of 512 MiB less 64 KiB.
+    Copy,
+    /// One `memory.grow` from 1 page to the cap.
+    Grow,
+    /// No operation: a memory whose initial size is the cap, so the instantiation does the work.
+    Instantiate,
+}
+
+/// A verb that does exactly one bulk operation on a 512 MiB memory and returns an empty `ok`.
+pub fn bulk(op: Bulk) -> Vec<u8> {
+    let (pages, op) = match op {
+        Bulk::Fill => (BULK_PAGES, format!("(memory.fill (i32.const 1024) (i32.const 171) (i32.const {}))", BULK_PAGES as u64 * 65_536 - 1024)),
+        Bulk::Copy => (BULK_PAGES, format!("(memory.copy (i32.const 65536) (i32.const 0) (i32.const {}))", (BULK_PAGES as u64 - 1) * 65_536)),
+        // A refused grow returns -1; the fixture traps then, so a refusal is never timed as a success.
+        Bulk::Grow => (1, format!("(if (i32.eq (memory.grow (i32.const {})) (i32.const -1)) (then unreachable))", BULK_PAGES - 1)),
+        Bulk::Instantiate => (BULK_PAGES, String::new()),
+    };
+    raw(&format!(
+        r#"(core module $x
+  (memory (export "memory") {pages})
+  (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+  (func (export "invoke") (param i32 i32) (result i32)
+    {op}
+    (i32.store8 (i32.const 512) (i32.const 0))
+    (i32.store (i32.const 516) (i32.const 0))
+    (i32.store (i32.const 520) (i32.const 0))
+    i32.const 512))
+(core instance $i (instantiate $x))
+(type $err0 (record (field "code" string) (field "message" string)))
+(export $err "invocation-error" (type $err0))
+(type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+(func (export "invoke") (type $f)
+  (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))"#
+    ))
+}
+
 /// Defined functions summed over every core module in `wasm`, each module once.
 pub fn defined_functions(wasm: &[u8]) -> u64 {
     use wasmparser::{Parser, Payload};

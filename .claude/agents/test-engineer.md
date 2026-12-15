@@ -11,9 +11,16 @@ exists, so every feature and bugfix starts from a failing test.
 ## Scope
 
 - Rust unit tests colocated in `host/src/**` (`#[cfg(test)]` modules, and the `*_tests.rs` files under `host/src/tests/`) and
-  integration tests in `host/tests/**`; `cli/src/mcp/**` and `cli/tests/mcp_*` for the bridge.
+  integration tests in `host/tests/**`; `cli/src/mcp/**` and `cli/tests/mcp_bin/` for the bridge. Integration
+  tests are grouped into a few crates, each a directory with a `main.rs` that declares one `mod` per file
+  (`host/tests/<group>/`, `cli/tests/<group>/`, `conformance/tests/conformance_suite/`). Add a test to the group
+  that fits; a new top-level `tests/*.rs` file is one more binary to link, so add one only when the test needs
+  its own process (a global it sets, a serial env).
 - Black-box suites: `scripts/spike-smoke.sh` (the fast security spine), the per-feature
-  `scripts/*-test.sh` suites, `cli/scripts/mcp/m*.sh`.
+  `scripts/*-test.sh` suites, `cli/scripts/mcp/m*.sh`. A suite's host seeds nothing unless the suite calls
+  `test_host_seed_default` after sourcing `scripts/lib/test-host.sh`. `scripts/ci/check-suite-floors.sh` (in `make check-lanes`)
+  fails when a suite holds fewer assertion sites than its floor in `scripts/ci/suite-floors.txt`, or has no floor:
+  a new suite gets one with `check-suite-floors.sh --update`, which also raises floors after you add cells.
 - The conformance runner (`conformance/`) — checks gated on the discovery features they need.
 
 Out of scope: production code in `host/src/`, `cli/src/mcp/`, `sdk/`, `examples/` — you write tests
@@ -35,8 +42,7 @@ make tests pass.
 - **A test that holds or intercepts something asserts the intercept fired**, so a later route or
   name change breaks it loudly instead of degrading it into a vacuous pass.
 - **Ports:** a suite that starts its own host sources `scripts/lib/test-host.sh` and binds
-  `RESTACT_TEST_PORT` (default 8080; on pathfinder the k3d load balancer owns `:8080`, so run with
-  9181+). Never add a hard-coded `:8080`, and never `pkill -f` a binary path: clean up with the
+  `RESTACT_TEST_PORT` (default 8080; concurrent sessions use a free port, 9181+). Never add a hard-coded `:8080`, and never `pkill -f` a binary path: clean up with the
   helper's port-scoped `test_host_kill_port`.
   Keep every per-run file (host log, captures) in `$RUN_DIR` from `scripts/lib/run-dir.sh`
   (`run_dir_init <suite>`, then `run_dir_finish "$rc"` in the EXIT cleanup), never a fixed `/tmp` path;
@@ -73,10 +79,9 @@ make tests pass.
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up
-  is a `gh issue create -R stackumi/restactd` with labels (exactly one type: `bug enhancement
+  is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
-  native links (sub-issue, blocked-by). A follow-up that belongs to the stackumi app goes in
-  `stackumi/stackumi`. Never mint a `D-` id; a fix closes its issue with `Closes #n`.
+  native links (sub-issue, blocked-by). Never mint a `D-` id; a fix closes its issue with `Closes #n`.
   `DEFERRED.md` is a frozen stub.
 
 Report: summarize what you did, test commands run and their results, and any concerns. Never claim

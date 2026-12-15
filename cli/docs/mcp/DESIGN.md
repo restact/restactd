@@ -9,8 +9,8 @@ nothing and granting nothing. Its whole authority is the bearer token it forward
 end to end, from the first `tools/list` to the verb an agent forges and calls a moment later.
 
 This file records the decisions behind that translation, grouped by the milestone that added them.
-The milestone numbers match the black-box suites in `cli/scripts/mcp/` (`m0-bridge.sh`,
-`m1-resources.sh` and so on), and the code comments cite sections the same way (`DESIGN.md M5, D6`).
+The milestone numbers are the section headers inside the black-box suites in `cli/scripts/mcp/` (`m0-core.sh`,
+`m4-transport.sh`, `m7-data-blobs.sh`, `m9-admin-reg.sh`, `m10-auth-delegation.sh`, `m14-http-verbs.sh`; each file's `MCP_SECTIONS` lists them), and the code comments cite sections the same way (`DESIGN.md M5, D6`).
 
 ## M0 — bridge core
 
@@ -231,7 +231,7 @@ feature list rather than assuming either capability exists.
 
 - `object-listing` absent → `resources/list` degrades to an empty list, not an error. A host that
   only implements the small core (function-as-a-service, no object data plane at all — the draft
-  explicitly allows a server to omit it, see [the draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
+  explicitly allows a server to omit it, see [the draft](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md)
   around the object-collection-listing section) is still a valid bridge target; it just exposes no
   resources.
 - `data-plane` absent → `resources/read` fails with a clear error naming the missing feature,
@@ -254,7 +254,7 @@ MCP's `resources/list` has no page-size parameter — only an opaque `cursor` in
 `nextCursor` out (the client never chooses a page size). The host's `GET /v1`, by contrast, takes
 an explicit `pageSize` and defaults to 1000 objects per page. `RESTACT_MCP_PAGE_SIZE` (optional) lets
 an operator set the `pageSize` the bridge sends on every `GET /v1`, independent of what any given
-MCP client asks for — mainly so the black-box suite (`scripts/m1-resources.sh`) can force
+MCP client asks for — mainly so the black-box suite (`cli/scripts/mcp/m0-core.sh`'s M1 rounds) can force
 multi-page listings deterministically without seeding 1000 objects. The host's `nextPageToken` and
 MCP's `nextCursor`/`cursor` carry the identical opaque value **verbatim** in both directions — the
 bridge treats the cursor as a token to echo, never something to parse or reconstruct, the same
@@ -284,7 +284,7 @@ reference host's data-plane `GET` handler has no 401/403 branch at all — `obje
 `object_get_repr` return the identical `None` for "no data ever stored here" and "data stored, but
 this caller may not read it" (`host/src/executors.rs`), specifically so a caller who lacks read
 authority can't distinguish "forbidden" from "doesn't exist" and enumerate objects by their error
-codes. `scripts/m1-resources.sh`'s JWT round exercises exactly this: an anonymous read of an
+codes. `cli/scripts/mcp/m0-core.sh`'s M1 rounds's JWT round exercises exactly this: an anonymous read of an
 owner-read-restricted object comes back `-32002` — the same code as a genuinely missing object —
 and the assertion is that the bridge still turns it into a clean protocol error and stays alive,
 not that it gets a bespoke unauthorized-read signal (there isn't one to get).
@@ -449,7 +449,7 @@ bridge: CallToolResult { content: [text naming "demo:shout" and "demo__shout"] }
 ## M3 — the demo
 
 M3 adds no new bridge behavior — no `cli/src/mcp/` change lands with it. It is the README's motivating
-scenario, scripted end to end (`scripts/m3-demo.sh`): an agent
+scenario, scripted end to end (`cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`): an agent
 is asked an aggregate question the current verb catalog can't answer, forges a small JS verb that
 reads the object data it needs, and answers — composing M1 (resources = the raw data) and M2 (the
 forge) rather than introducing a third mapping. (A walkthrough of the same scenario that a person can
@@ -458,7 +458,7 @@ run, against a real book library rather than the 8-book seed below, is the repos
 
 ### The seed data and the gap
 
-`scripts/m3-demo.sh`'s inline seed step seeds 8 `library/book/<n>` objects (`{title, pages}`, `pages` a numeric
+`cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`'s inline seed step seeds 8 `library/book/<n>` objects (`{title, pages}`, `pages` a numeric
 string). Before any deploy, `tools/list` has no
 tool for "how many pages total" — the host only has per-book data, no aggregate verb — and
 `resources/list` shows exactly those 8 objects as MCP resources (M1). That gap is the demo's setup:
@@ -525,7 +525,7 @@ agent:  tools/call delete_verb {object:"library", verb:"totalPages"}    -- clean
 
 ### Recorded residuals
 
-- **The seed data is fixed, not randomized.** `scripts/m3-demo.sh`'s inline seed step's 8 books have deterministic
+- **The seed data is fixed, not randomized.** `cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`'s inline seed step's 8 books have deterministic
   page counts (`n*100`) precisely so the suite can assert the **exact** sum (3600) rather
   than "some plausible number" — a residual shared with every other milestone suite's preference for
   exact assertions over fuzzy ones, not new to M3.
@@ -616,7 +616,8 @@ seen caller's token. The real operational risk is the *opposite* direction: a no
 any network caller that simply omits the header acts with that env identity. Operators binding
 non-loopback should treat an env bearer as "default identity for anyone who can reach this port,"
 not as a private secret the bridge protects on their behalf — the bridge forwards headers
-verbatim and never mints, validates, or exchanges tokens itself.
+verbatim and never mints, validates, or exchanges tokens itself. The one exception is a stdio bridge on a
+`restact` grant context, which exchanges the grant for its own short-lived token; a listening bridge never does.
 
 Loopback is no boundary either: every local user and process can connect to a listener. So
 `RESTACT_MCP_LISTEN` together with `RESTACT_MCP_FILE_ROOT` or a fallback bearer (`RESTACT_MCP_BEARER`
@@ -906,7 +907,7 @@ as if it were something. Both deploy paths (`POST /v1/modules` for a new route, 
 a redeploy) now normalize to the same rule: `structuredContent` always carries `route` and `tool`;
 `host` appears **only** when the host's response body is actually meaningful (non-empty). A
 204-empty-body redeploy now yields exactly `{"route": "...", "tool": "..."}`, with no `host` key at
-all — verified directly by `scripts/m5-affordances.sh`'s redeploy assert, which checks for the
+all — verified directly by `cli/scripts/mcp/m0-core.sh`'s M5 section's redeploy assert, which checks for the
 key's absence, not merely a falsy value.
 
 ### D10 — resource templates: the data-plane URL shape, once per host
@@ -930,7 +931,7 @@ invalid-input`, `detail: "verb name 'Bad-Name' is not a valid identifier (camelC
 `422 invalid-source` case M2 already covers. The bridge does no verb-name pre-validation of its own
 (an explicit non-goal — the host is authoritative on what names it accepts, and duplicating that
 rule bridge-side risks the two drifting), so this surfaces through the same M0-established
-problem-to-tool-error path as any other host refusal; `scripts/m5-affordances.sh` pins this exact
+problem-to-tool-error path as any other host refusal; `cli/scripts/mcp/m0-core.sh`'s M5 section pins this exact
 `400`/`invalid-input` shape as its own assert, separate from the 422 case.
 
 ### Request-flow trace: an enriched `tools/list`, then the guide
@@ -1003,7 +1004,7 @@ surfaced three confirmed problems M5 itself didn't catch, all fixed in one follo
    (~line 830): `children` is built by filtering `self.object_paths()` (every FULL path already in
    the store) by `strip_prefix(&prefix)`, then collecting the surviving `p` — the untruncated
    original path — never the stripped suffix. The working demo verb
-   (`scripts/m3-demo.sh`'s `TOTAL_PAGES_JS`) already used children directly and correctly; the
+   (`cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`'s `TOTAL_PAGES_JS`) already used children directly and correctly; the
    guide's own worked example simply disagreed with the guide's own working demo. Fixed: the
    example now passes each child straight to `getAt`, renamed its property to `pages` to match the
    demo domain, and the gotchas bullet states the "full object paths" reading explicitly, citing
@@ -1107,7 +1108,7 @@ known, separately tracked spec gap (SPEC-GAPS (a)), not something M6 works aroun
 tool enriched from the reference host's OWN advertised document can look identical in SHAPE to the
 bridge's pre-M6 unenriched fallback; the reliable "did enrichment actually happen" signal is
 `outputSchema`'s mere PRESENCE (`tools::build_catalog` only ever sets it when some document
-described a 200 response at all), not its shape — `scripts/m6-advertised-openapi.sh`'s round 1
+described a 200 response at all), not its shape — `cli/scripts/mcp/m0-core.sh`'s M6 section's round 1
 asserts presence for exactly this reason, and its round 2 (env override) instead asserts a REAL
 non-permissive shape from `scripts/fixtures/m5.openapi.yaml`, precisely because an operator-
 supplied document CAN describe real shapes where the reference host's own generated one cannot yet.
@@ -1155,12 +1156,12 @@ bridge: Tool { name: "demo__greet", outputSchema: <now present>, ... }
   invoke it (ADR-0139), and its `/openapi.json` follows the same rule, so the shared per-host
   document (fetched with no bearer, kept in `docs`) is the anonymous view: safe to share, and
   missing every verb a caller alone can see. When a request has a bearer, the host has no operator
-  override, and the advertised URL has the host's own origin (scheme, host and port),
+  override, and the advertised URL resolves under the base URL (same origin, and a path equal to or under its prefix),
   `openapi::fetch_for_caller` fetches that URL with the caller's bearer for this request only.
   The result is never written to `docs`. `refresh_catalog_for` does this on every catalog build
   of the target host for `tools/list` and for a dynamic tool call, so a call sees the same
   `outputSchema` `tools/list` advertised; `invoke_verb` shapes its result without a schema and
-  skips the fetch. The fetch uses `RESTACT_MCP_REQUEST_TIMEOUT_SECS` (30 s when unset). A cross-origin advertised URL, the conventional probe and any
+  skips the fetch. The fetch uses `RESTACT_MCP_REQUEST_TIMEOUT_SECS` (30 s when unset). A cross-origin or out-of-prefix advertised URL, the conventional probe and any
   `RESTACT_MCP_OPENAPI[_<NAME>]` value stay bearer-free: the bearer goes only to the host it
   belongs to. A failed per-caller fetch logs one stderr line per host (not per call) and falls back
   to the shared document; it never fails the call. There is no per-bearer cache: the fetch costs one request
@@ -1450,7 +1451,8 @@ default open with their M2/M7 meaning:
 | `get_verb`, `verb_history`, `get_policy`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
 | `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
 | `deploy_verb` `runs_as`/`invoker`/`exec` and `verify: "none"`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
-| `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
+| `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature; a foreign stateful target is also refused under `refuse` and `read-only` (D34) |
+| a stateful action another principal owns (or not provably the caller's) | `FOREIGN_ACTIONS` (default `read-only`, D34) |
 | `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 | `get_blob` | `FILE_ROOT` |
 | `get_blob` `overwrite: true` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
@@ -1746,7 +1748,7 @@ spelling the caller never checked. `cli/src/host.rs` re-runs it, so a call site 
 wire. This is a recorded narrowing like D24's.
 
 **Black box.** The reference host advertises `binary-values` unconditionally (ADR-0053), so the
-"not advertised" direction is unit-tested against a mock host only; `scripts/m9-blobs.sh` covers the
+"not advertised" direction is unit-tested against a mock host only; `cli/scripts/mcp/m7-data-blobs.sh` covers the
 rest against the real host.
 
 ### D27 — registrations and operations: named collections, the registration token
@@ -1990,3 +1992,23 @@ fresh server, so the state is one `Arc` shared by every server of the process: a
 reaches the stream another POST holds open. The notification carries no data, so sharing it across
 callers discloses only the timing of a tool-list change, which discovery already exposes; each
 client re-lists under its own bearer.
+
+### D34 — another principal's stateful actions: `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190, restactd#1844)
+
+**Decision.** The bridge runs a caller's own actions as they are and gates every other stateful action. `RESTACT_MCP_FOREIGN_ACTIONS`
+is `refuse`, `read-only` (the default) or `allow`, parsed strictly; an error names the variable, never the value. It lives in
+`cli/src/mcp/foreign.rs`, and the two layers are D22's: `tools/list` hides or marks (advisory), and the call-time check decides
+from the discovery fetched for that call with the call's own bearer.
+
+- **Gated** are actions with a bearer that are stateful (an interface outside `host`, `identity`, `request`, `response`, or no
+  `capabilities`) and not provably the caller's. Functions, inert actions and anonymous calls are never gated.
+- **Provably the caller's** is the discovery entry's `ownedByCaller` being JSON `true` (feature `verb-owned-by-caller`) and the
+  action not composing. No marker (or an unadvertised token), a percent-encoded route, a route with an empty object segment, a duplicate or tied entry, or no entry at all is foreign.
+- **`refuse`** refuses the call and hides the tool. **`read-only`** sends the call with `Restact-Write-Scope: none` when the host
+  advertises `invocation-write-scope`, listing the tool with a note; without the token it refuses and hides. A foreign
+  `runs_as=owner` action is refused locally. On a host with the token `put_object` and `delete_object` are always scoped to their own
+  target path and the paths under it (a data request names no verb); without it they are refused only when a listed foreign
+  accessor resolves, and under `refuse` a listed foreign accessor is refused even then. Registrations of a foreign target are refused.
+- The write-scope echo is checked: a missing echo adds a warning, a 403 under a scope adds a note.
+- The marker names are the draft's (restact/restact#241) and are two constants. The shadow race and an inherited
+  verb's false positive wait for the host's pin (#390); an inherited accessor with no token is not refused.

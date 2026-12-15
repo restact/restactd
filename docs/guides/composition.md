@@ -89,7 +89,7 @@ The kind of each edge is recorded when the caller is written (a deploy, a code r
 
 ## One budget for the whole tree
 
-Every verb in a call tree draws from the same pool of compute, so a request cannot get more compute by splitting work across verbs. Wall-clock time is shared the same way: the whole tree must finish within the root verb's time limit (a tree that overruns ends with `504`), and a composed verb runs in what remains of it, within its own limit if that is smaller. Memory is different: each verb instance has its own cap. In addition, `RESTACT_REQUEST_TIMEOUT_MS` (60 seconds by default) bounds the request as a whole. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
+Every verb in a call tree draws from the same pool of compute, so a request cannot get more compute by splitting work across verbs. A frame that traps is charged to the quota for the fuel it could have burned, up to 120 fuel per nanosecond of its own run time and never more than its grant. Wall-clock time is shared the same way: the whole tree must finish within the root verb's time limit (a tree that overruns ends with `504`), and a composed verb runs in what remains of it, within its own limit if that is smaller. Memory is different: each verb instance has its own cap. In addition, `RESTACT_REQUEST_TIMEOUT_MS` (60 seconds by default) bounds the request as a whole. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
 
 This pair makes the point. `bud:burn` loops `input` times, and `bud:tree` calls it four times:
 
@@ -129,7 +129,7 @@ curl -g 'localhost:8080/v1/fan:many?input=17'
 
 ## The caller's identity follows the chain
 
-Each verb in the tree runs as the original caller, not as the verb above it and not as the verb's owner (unless the verb is deployed with `runs_as=owner`; see [Identity and authority](../concepts/identity-and-authority.md)). A callee cannot see or change anything the caller could not.
+Each verb in the tree runs as the original caller, not as the verb above it and not as the verb's owner (unless the verb is deployed with `runs_as=owner`; see [Identity and authority](../concepts/identity-and-authority.md)). A callee cannot see or change anything the caller could not. Below a `runs_as=owner` verb, below a lifecycle hook's root, and in a schedule or subscription firing, the authority is lent, and a verb there that does not run as its owner starts only when its own owner wrote its current code with their own credential and belongs to an owner the lender chose: the lender itself, or the owner the calling verb recorded for that exact `calls` entry when it was last written. A `*:name` pattern that lands on another principal's verb, and a more specific definition of a declared route that another principal's object holds, are refused with `503`. A shared library reached that way gets no wider reach of its own: its `*:name` calls run only the lender's verbs, since a pattern records no owner, so a library that dispatches to its own owner's verbs declares exact routes or has those verbs run as their owner (see [Identity and authority](../concepts/identity-and-authority.md#running-as-the-owner)).
 
 An authenticated host uses strict binding, so create the parents first:
 

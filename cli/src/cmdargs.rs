@@ -280,3 +280,63 @@ mod with_query_tests {
         assert_eq!(q, "/p?calls=a%26b%23c");
     }
 }
+
+/// The most members a `Restact-Write-Scope` list may hold (draft core §Invocation write scope).
+pub const MAX_WRITE_SCOPE_MEMBERS: usize = 16;
+
+/// The most bytes of an object path a host addresses.
+const MAX_SCOPE_PATH_BYTES: usize = 1024;
+
+/// One write-scope member: an object path as written after `/v1/`, in the plain form every other PATH
+/// argument takes, with concrete segments and no verb. It is percent-encoded like `put`'s path, so the
+/// header holds printable ASCII and the host's one decode yields the path the user named. A trailing `/`
+/// is refused, not dropped: the host refuses it, and dropping it would widen the scope to the object itself.
+pub fn write_scope_member(raw: &str) -> Result<String, String> {
+    let bad = |why: &str| format!("a --write-scope path ({raw:?}) {why}; nothing was sent");
+    if raw.is_empty() {
+        return Err(bad("is empty"));
+    }
+    check_data_path("--write-scope", raw, PATH_HINT)?;
+    if raw.contains(['*', '{', '}']) {
+        return Err(bad("must name concrete objects: no '*' or '{...}'"));
+    }
+    if raw.len() > MAX_SCOPE_PATH_BYTES {
+        return Err(bad("is longer than 1024 bytes"));
+    }
+    if raw.ends_with('/') {
+        let suggested = raw.trim_end_matches('/');
+        return Err(bad(&format!(
+            "ends with '/', which the host refuses; a scope is a prefix by segment already, so write {suggested:?}"
+        )));
+    }
+    if raw.split('/').any(|s| s.is_empty() || s.starts_with('@')) {
+        return Err(bad("is not an object path (no leading '/', no empty or '@' segment)"));
+    }
+    Ok(encode_path(raw))
+}
+
+/// The `Restact-Write-Scope` value: an RFC 9651 List of Strings, or the Token `none`. `None` when no
+/// scope was asked for.
+pub fn write_scope_value(paths: &[String], none: bool) -> Result<Option<String>, String> {
+    if none {
+        return if paths.is_empty() {
+            Ok(Some("none".to_string()))
+        } else {
+            Err("--write-scope-none cannot be combined with --write-scope".to_string())
+        };
+    }
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    if paths.len() > MAX_WRITE_SCOPE_MEMBERS {
+        return Err(format!(
+            "--write-scope takes at most {MAX_WRITE_SCOPE_MEMBERS} paths, got {}; nothing was sent",
+            paths.len()
+        ));
+    }
+    let members = paths
+        .iter()
+        .map(|p| write_scope_member(p).map(|m| format!("\"{m}\"")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(members.join(", ")))
+}

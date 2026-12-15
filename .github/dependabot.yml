@@ -17,7 +17,7 @@
 # release" attack window. Security updates for KNOWN advisories are still raised
 # promptly (the cooldown governs routine version bumps).
 #
-# PR volume: every heavy CI run costs ~70 minutes on the one arc-restact runner, so the
+# PR volume: every heavy CI run costs ~70 minutes of runner time, so the
 # low-risk ecosystems (example verbs, docs-site npm, GitHub Actions, Docker, Compose, pip)
 # share ONE weekly multi-ecosystem PR (`weekly-tooling`). The host workspace and the
 # runner TCBs keep their own PRs: a bump there is reviewed on its own. A member entry
@@ -71,8 +71,9 @@ updates:
   # --- Rust: the pinned TCBs + guest SDK -----------------------------------
   # The JS runner (rquickjs/QuickJS), the Python runner (monty and its three sibling
   # crates, exact `=` pins from crates.io), and `restact-sdk` are deliberately pinned —
-  # `wit-bindgen`/`wit-bindgen-rt` are frozen at 0.44 (the WIT ABI + the
-  # `pub_export_macro` fix, ADR-0036), and a bump is a conscious TCB change. Ignore
+  # `wit-bindgen-rt` is frozen at 0.44 (the WIT ABI + the `pub_export_macro` fix, ADR-0036),
+  # and the SDK's `wit-bindgen` and `wit-bindgen-rust` move together by hand: the generated
+  # code links only against the same runtime version. A bump is a conscious TCB change. Ignore
   # minor and major updates for those crates and the interpreters here (security updates still
   # flow); patch bumps get normal, cooled-down PRs the maintainer reviews.
   - package-ecosystem: "cargo"
@@ -99,6 +100,8 @@ updates:
       - dependency-name: "wit-bindgen"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "wit-bindgen-rt"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "wit-bindgen-rust"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       # The runner TCBs: a bump of the embedded interpreters is a deliberate, surface-reviewed PR.
       - dependency-name: "rquickjs*"
@@ -127,6 +130,7 @@ updates:
       - "/examples/http-probe-gated"
       - "/examples/netizen"
       - "/examples/obj-probe-sdk"
+      - "/examples/obj-probe-wscope-sdk"
       - "/examples/summarize"
       - "/examples/summarize-sdk"
       - "/examples/word-count"

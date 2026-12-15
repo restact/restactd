@@ -22,6 +22,18 @@ use crate::tests::set_subject_tests::{have_probe, have_runner, lanes, root_path,
 /// The refusal a verb author reads: fixed, naming no principal.
 const CONSENT: &str = "set-subject needs the caller's consent to store their identity: the caller's credential must carry the identity:disclose scope (a delegated credential cannot give it); a verb deployed with runs_as=owner stores its owner's subject instead";
 
+/// The refusal a lent frame gets for a verb of an owner its lender did not choose (restactd#2156): fixed, naming no principal.
+const REACH: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner";
+
+fn assert_reach_refusal(line: &str, fx: &Fx, label: &str) {
+    let (code, msg) = split(line);
+    assert_eq!(code, "unavailable", "{label}: {line}");
+    assert_eq!(msg, REACH, "{label}: the fixed reach message");
+    for who in [&fx.alice_s, &fx.bob_s, &fx.carol_s, &fx.eve_s, &fx.fay_s] {
+        assert!(!msg.contains(who.as_str()), "{label}: the message names a principal");
+    }
+}
+
 fn assert_consent_refusal(line: &str, fx: &Fx, label: &str) {
     let (code, msg) = split(line);
     assert_eq!(code, "forbidden", "{label}: {line}");
@@ -227,13 +239,23 @@ async fn behaviour(process: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_behaviour_in_process() {
+async fn set_subject_consent_core_and_disclosing_in_process() {
     behaviour(false).await;
+    disclosing(false).await;
+    javascript_and_python(false).await;
+    for lang in ["js", "py"] {
+        scripted_own_verb(false, lang).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_behaviour_under_process_isolation() {
+async fn set_subject_consent_core_and_disclosing_under_process_isolation() {
     behaviour(true).await;
+    disclosing(true).await;
+    javascript_and_python(true).await;
+    for lang in ["js", "py"] {
+        scripted_own_verb(true, lang).await;
+    }
 }
 
 /// A host that discloses real subjects needs no consent: the unscoped caller stores their real subject.
@@ -248,16 +270,6 @@ async fn disclosing(process: bool) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_not_needed_when_the_host_discloses_in_process() {
-    disclosing(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_not_needed_when_the_host_discloses_under_process_isolation() {
-    disclosing(true).await;
-}
-
 
 // ---- the exemption is "the frame is on an owner-rooted chain" -------------------------------
 
@@ -268,8 +280,8 @@ async fn deploy_probe_as(fx: &Fx, who: &str, verb: &str, extra: &str) {
     assert_eq!(r.status, StatusCode::CREATED, "deploy {verb}: {}", r.text);
 }
 
-/// An owner frame stores the owner's subject below it for the owner's own verb, and is refused for a third party's
-/// verb (the synthesized principal holds no scope).
+/// An owner frame stores the owner's subject below it for the owner's own verb, and a third party's verb reached
+/// by a *:bobrun pattern is refused before it runs (its owner is neither the lender nor chosen by her record).
 async fn owner_frame_composing_verbs(fx: &Fx, n: &str) {
     deploy_probe_as(fx, &fx.alice, "ownerx", "&runs_as=owner&calls=*:run,*:bobrun").await;
     deploy_probe_as(fx, &fx.bob, "bobrun", "").await;
@@ -280,10 +292,22 @@ async fn owner_frame_composing_verbs(fx: &Fx, n: &str) {
     let out = fx.run(Some(&fx.eve), "ownerx", &third, &format!("call {third}:bobrun setsubject for\ncall {third}:bobrun setsubjectat {own} for")).await;
     assert_eq!(out.len(), 2, "[{n}] {out:?}");
     for l in &out {
-        assert_consent_refusal(l, fx, &format!("[{n}] a third party's verb below an owner frame"));
+        assert_reach_refusal(l, fx, &format!("[{n}] a third party's verb reached by a pattern below an owner frame"));
     }
     assert!(fx.for_of(&third).await.is_none(), "[{n}] nothing stored for the third party's verb");
     assert_eq!(fx.for_of(&own).await.unwrap_or_default(), fx.alice_s, "[{n}] and the foreign write did not overwrite");
+}
+
+/// The same third-party verb reached by an exact edge alice's record named (pinned at her write) runs, so the
+/// consent check still decides: a frame running another owner's verb needs the scope even below an owner frame.
+async fn pinned_edge_keeps_consent(fx: &Fx, n: &str) {
+    deploy_probe_as(fx, &fx.bob, "bobrun", "").await;
+    let third = seeded(fx, "pe-third", ANON_RW).await;
+    deploy_probe_as(fx, &fx.alice, "ownerp", &format!("&runs_as=owner&calls={third}:bobrun")).await;
+    let out = fx.run(Some(&fx.eve), "ownerp", &third, &format!("call {third}:bobrun setsubject for")).await;
+    assert_eq!(out.len(), 1, "[{n}] {out:?}");
+    assert_consent_refusal(&out[0], fx, &format!("[{n}] a pinned third-party verb below an owner frame (it ran: else the cell is vacuous)"));
+    assert!(fx.for_of(&third).await.is_none(), "[{n}] nothing stored for the third party's verb");
 }
 
 /// After composing a runs_as=owner verb, the caller's own frame is still the unscoped caller.
@@ -364,6 +388,7 @@ async fn exemption(process: bool, cell: &str) {
                 "own" => own_verb_needs_no_consent(&fx, &n).await,
                 "steer" => third_party_steers_owner_verb(&fx, &n).await,
                 "chain" => owner_chain_stores(&fx, &n).await,
+                "pinned" => pinned_edge_keeps_consent(&fx, &n).await,
                 "deleg_runs_as_owner" => delegated_runs_as_owner(&fx, &n).await,
                 "deleg_root_own" => delegated_root_own_verb(&fx, &n).await,
                 _ => owner_frame_composing_verbs(&fx, &n).await,
@@ -372,84 +397,30 @@ async fn exemption(process: bool, cell: &str) {
     }
 }
 
+const EXEMPTION_CELLS: &[&str] = &[
+    "hook",
+    "compose",
+    "own",
+    "owner_frame",
+    "pinned",
+    "steer",
+    "chain",
+    "deleg_runs_as_owner",
+    "deleg_root_own",
+];
+
 #[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_caller_after_a_hook_is_still_refused_in_process() {
-    exemption(false, "hook").await;
+async fn set_subject_consent_exemptions_in_process() {
+    for &cell in EXEMPTION_CELLS {
+        exemption(false, cell).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_caller_after_a_hook_is_still_refused_under_process_isolation() {
-    exemption(true, "hook").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_caller_after_an_owner_compose_is_still_refused_in_process() {
-    exemption(false, "compose").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_caller_after_an_owner_compose_is_still_refused_under_process_isolation() {
-    exemption(true, "compose").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_caller_may_store_through_their_own_verb_in_process() {
-    exemption(false, "own").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_caller_may_store_through_their_own_verb_under_process_isolation() {
-    exemption(true, "own").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_an_owner_frame_is_refused_a_third_partys_verb_in_process() {
-    exemption(false, "owner_frame").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_an_owner_frame_is_refused_a_third_partys_verb_under_process_isolation() {
-    exemption(true, "owner_frame").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_third_partys_verb_above_the_owners_verb_cannot_steer_it_in_process() {
-    exemption(false, "steer").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_third_partys_verb_above_the_owners_verb_cannot_steer_it_under_process_isolation() {
-    exemption(true, "steer").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_an_owner_rooted_chain_stores_the_owners_subject_in_process() {
-    exemption(false, "chain").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_an_owner_rooted_chain_stores_the_owners_subject_under_process_isolation() {
-    exemption(true, "chain").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_delegated_caller_of_a_runs_as_owner_verb_stores_the_owners_subject_in_process() {
-    exemption(false, "deleg_runs_as_owner").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_delegated_caller_of_a_runs_as_owner_verb_stores_the_owners_subject_under_process_isolation() {
-    exemption(true, "deleg_runs_as_owner").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_delegated_caller_of_the_grantors_own_verb_stores_the_grantors_subject_in_process() {
-    exemption(false, "deleg_root_own").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_a_delegated_caller_of_the_grantors_own_verb_stores_the_grantors_subject_under_process_isolation() {
-    exemption(true, "deleg_root_own").await;
+async fn set_subject_consent_exemptions_under_process_isolation() {
+    for &cell in EXEMPTION_CELLS {
+        exemption(true, cell).await;
+    }
 }
 
 // ---- JavaScript and Python -----------------------------------------------------------------------
@@ -491,16 +462,6 @@ async fn javascript_and_python(process: bool) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_javascript_and_python() {
-    javascript_and_python(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_javascript_and_python_under_process_isolation() {
-    javascript_and_python(true).await;
-}
-
 /// Python and JavaScript verbs owned by the caller store their own subject without the scope, under isolation too.
 async fn scripted_own_verb(process: bool, only: &str) {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
@@ -531,24 +492,4 @@ async fn scripted_own_verb(process: bool, only: &str) {
             assert_eq!(fx.for_of(&other).await.unwrap_or_default(), fx.eve_s, "[{n}] {lang}: the owner's own subject, foreign");
         }
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_js_own_verb_in_process() {
-    scripted_own_verb(false, "js").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_js_own_verb_under_process_isolation() {
-    scripted_own_verb(true, "js").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_py_own_verb_in_process() {
-    scripted_own_verb(false, "py").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_py_own_verb_under_process_isolation() {
-    scripted_own_verb(true, "py").await;
 }

@@ -31,8 +31,8 @@ answer a caller as if the host had refused the request.
   attempted code. A code the registry does not reserve stays the verb's own.
 - A host-attested refusal keeps its status and headers. The host records every error it hands a
   guest, and every refusal a native verb or a script runner raises, in the request tree's record
-  (`TreeRefusals`). A guest-returned code is honoured only when the record holds it, and then with
-  the host's recorded detail. The check runs at each frame's boundary and at the root, so a callee's
+  (`TreeRefusals`). A native's `quota` and `timeout` are not recorded (ADR-0052's amendment). A
+  guest-returned code is honoured only when the record holds it, and then with the host's recorded detail. The check runs at each frame's boundary and at the root, so a callee's
   forgery never reaches its caller.
 - The JS and Python runners honour a hand-built tag for the codes they mint themselves
   (`cpu-budget`, `memory-limit`, `internal` and `invalid-verb-response`, which a runner mints when a

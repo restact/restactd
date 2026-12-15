@@ -2,11 +2,11 @@
 
 `restact-conformance` is a black-box test runner for REST:ACT servers. It reads a server's discovery document, checks the behavior every server must have, then checks each optional feature the server advertises. Use it to test restactd, or to test a server you are building.
 
-The source is in [`conformance/`](../../conformance/). The suite is the executable form of the requirements in the [REST:ACT specification](https://github.com/stackumi/restact), and it also serves as the integration test for the reference host.
+The source is in [`conformance/`](../../conformance/). The suite is the executable form of the requirements in the [REST:ACT specification](https://github.com/restact/restact), and it also serves as the integration test for the reference host.
 
 ## Run it against restactd
 
-From a checkout, one script builds the host, the runner and the fixture verbs, then runs the suite against both executor backends, the in-process executor and the per-request process-isolation worker, and then two object-binding legs, `strict` in-process and `auto-create` under process isolation. `RESTACT_CONFORMANCE_LEGS` (`inproc`, `iso`, `objbind` or `all`) picks the legs, and `RESTACT_CONFORMANCE_PORT` sets the port the host binds.
+From a checkout, one script builds the host, the runner and the fixture verbs, then runs the suite against both executor backends, the in-process executor and the per-request process-isolation worker, and then two object-binding legs, `strict` in-process and again under process isolation. `RESTACT_CONFORMANCE_LEGS` (`inproc`, `iso`, `objbind` or `all`) picks the legs, and `RESTACT_CONFORMANCE_PORT` sets the port the host binds.
 
 ```sh
 ./scripts/conformance-test.sh
@@ -27,6 +27,9 @@ RESTACT_FIX_DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm \
 RESTACT_FIX_WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm \
 RESTACT_FIX_NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm \
 RESTACT_FIX_HTTP=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm \
+RESTACT_FIX_OBJPROBE=examples/obj-probe-wscope-sdk/target/wasm32-wasip2/release/obj_probe_wscope_sdk.wasm \
+RESTACT_FIX_OBJPROBE_EVENT=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm \
+RESTACT_FIX_BYTES=examples/bytes-sdk/target/wasm32-wasip2/release/bytes_sdk.wasm \
 ./target/debug/restact-conformance
 ```
 
@@ -41,6 +44,9 @@ The runner deploys fixture verbs through `POST /v1/modules` before it checks any
 | `RESTACT_CONFORMANCE_NO_SETUP` | Set to `1` to skip fixture deployment and use verbs already deployed. |
 | `RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET` | Paths to the fixture components. Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the layout of the release tarball); a variable that is set always wins. A check that needs one is skipped, with the reason, if the variable is unset (with no such directory) or the file is unreadable. |
 | `RESTACT_FIX_HTTP` | The HTTP-verb probe component (`examples/http-probe`, built by `scripts/build-examples.sh`; the tarball carries it as `http_probe.wasm`), with the same fallback. It imports `types`, `request`, `response`, `compose.invoke` and `object.set` / `object.set-at`, and nothing behind another token (no `event`, no other `object` function), so a server must grant composition and object access as well as advertise `verb-http-handler` to accept it. The `HTTPV-*` checks need it; they are skipped when neither is available. |
+| `RESTACT_FIX_OBJPROBE` | The write-scope probe (`examples/obj-probe-wscope-sdk`, built by `scripts/build-examples.sh`; the tarball carries it as `obj_probe_wscope_sdk.wasm`), with the same fallback. It imports `object.set`, `set-at`, `get` and `get-at` and the ambient `identity`, and nothing behind another token (no `event`, no `get-bytes`), so a server without those tokens still accepts it. Every `OPT/WSCOPE-*` check that drives a Wasm verb needs it, except `OPT/WSCOPE-PUBLISH` and the two set-bytes checks; they are skipped when neither is available. |
+| `RESTACT_FIX_OBJPROBE_EVENT` | The object-and-event probe (`examples/obj-probe-sdk`, built by `scripts/build-examples.sh`; the tarball carries it as `obj_probe_sdk.wasm`), with the same fallback. It imports `event`, so only `OPT/WSCOPE-PUBLISH` deploys it; that check is skipped, naming the variable, when it is unavailable. |
+| `RESTACT_FIX_BYTES` | The binary-value writer (`examples/bytes-sdk`, built by `scripts/build-examples.sh`; the tarball carries it as `bytes_sdk.wasm`), with the same fallback. The `OPT/WSCOPE-*` checks that write bytes need it and are skipped when it is unavailable. |
 | `RESTACT_FIX_COUNTER` | A JavaScript fixture, with the same fallback to `counter.js`. Checks that need it are skipped when neither is available. |
 | `RESTACT_CONFORMANCE_ONLY` | A comma-separated list of check-id prefixes. Only checks whose id starts with one of them run. |
 | `RESTACT_CONFORMANCE_TIMING` | Set to `1` or `true` to append ` [N ms]` to every check line and list the ten slowest checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run shows 0 ms. The output is unchanged when the variable is unset or has any other value. |
@@ -59,7 +65,7 @@ The authorization checks need one token per subject, signed so the server accept
 | `RESTACT_TOKEN_CLIENT` | A subject that starts with `client:`, for the delegated client-actor checks. |
 | `RESTACT_TOKEN_DELEGATED_AUD` | Alice's subject with `aud: ["restact-delegated"]`, validly signed and unexpired. `CORE/RESERVED-DELEG-AUD-01` expects a server that does not advertise `delegated-tokens` to refuse it with `401`; it skips on a server that advertises the feature, or when the variable is unset. |
 | `RESTACT_TOKEN_DELEG_REG`, `RESTACT_TOKEN_DELEG_DOOR` | Optional separate owner tokens for the two delegated registration checks. Without them those checks reuse the shared token and wait 61 seconds first, to stay under the grant routes' rate limit of 30 writes per subject per minute. |
-| `RESTACT_CONFORMANCE_SECRETS_PATH` | A path under the secrets mount, for the secret-value check. |
+| `RESTACT_CONFORMANCE_SECRETS_PATH` | A path under the secrets mount, for the secret-value check and the born-owner-only check (`OPT/SECRETS-BIRTH-POLICY`). |
 
 ## How checks are gated
 
@@ -118,11 +124,11 @@ Every check id maps to one document of the specification, except the few `restac
 | Core (`draft-byrd-restact-protocol-00`) | Yes | Addressing, verb resolution, HTTP method semantics, errors, resource limits, composition, consistency, caller and execution identity, native representation, verb declaration (deployment profile), verb properties, ownership, grammar, the capability model, base URL, the object-data noun, discovery, asynchronous operations and authorization policy. This is the `--profile core` set. |
 | Objects | Yes | Declared data properties, object binding, accessor verbs, object listing, object data access, conditional verb management and binary values. |
 | Events | Yes | Publishing events, verb subscriptions, triggers and schedules, registration resources and delivery over server-sent events. |
-| Delegation | Yes | Delegated tokens, client actors, grants, operator ownership recovery, path-scoped sub-tokens and the provenance facet. They need the per-subject tokens above, so they skip without them. |
+| Delegation | Yes | Delegated tokens, client actors, grants, operator ownership recovery, path-scoped sub-tokens and the provenance facet. They need the per-subject tokens above, so they skip without them. Where the server advertises `mcp-facet`, the checks also cover the `/mcp` facet: a sub-token is refused on every tool, and, with `mcp-delegated-tokens`, a delegated token is bound as over HTTP (read-only, write and revoked grants); without it a delegated token is refused `403` `delegation-bound` there. |
 | HTTP Verbs | Yes | Verb HTTP handlers: request access, status, headers, content type, the commit predicate, and webhook verification schemes. The webhook checks need a secrets mount and run only in their own leg. |
 | restactd's own behavior | A few | Four checks of reference-host behavior that no draft defines yet: admin reset, operations listing, and two event-subscription rules. |
 | Connectors | None | No check is defined by this draft. |
-| Presentation | None | No check is defined by this draft. |
+| Presentation | Yes | The view role in discovery (a function whose `produces` is the UI type by type and subtype, a reserved name excluded) and the refusal of an action that declares the UI type. |
 | MCP | None | The `restact mcp` bridge has its own black-box suites, which are not part of this runner. |
 
 The per-check table is `CHECK_DOCS` in [`conformance/src/checkdocs.rs`](../../conformance/src/checkdocs.rs); the runner prints each check's document and section next to its id.
@@ -132,7 +138,7 @@ The per-check table is `CHECK_DOCS` in [`conformance/src/checkdocs.rs`](../../co
 | Leg | What runs |
 |---|---|
 | In-process executor and process-isolation worker | Every check, with HS256 tokens for the subjects above, then `--profile core` again, then `--profile core` on a host with eventing and delegation switched off. |
-| Strict binding (in-process) and auto-create binding (process isolation) | Only the object-binding, fresh-key, cascade and ancestor-claim checks. |
+| Strict binding (in-process and process isolation) | Only the object-binding, fresh-key, cascade and ancestor-claim checks. |
 | Webhook verification, both backends | Only the webhook checks and the discovery check that lists the schemes. |
 | HTTP verbs switched off, both backends | Only the check that the `verb-http-handler` token is absent. |
 | Disclosing host, both backends | Only the identity checks, on a host that discloses the real subject. |

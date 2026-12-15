@@ -14,6 +14,9 @@ pub(crate) const TABLE_VAR: &str = "RESTACT_WASM_MAX_TABLE_ELEMENTS";
 const STREAM_CEILING: usize = 64 * 1024;
 /// The WASI-specified limit of `blocking-write-and-flush`.
 const BLOCKING_CEILING: usize = 4096;
+/// Smallest `get-random-bytes` cap. The JS runner draws 56 bytes per runtime and 8 per context for its keyed hash and
+/// Math.random, and a cap below that traps every JS call; 256 is getentropy's chunk size, kept as margin.
+const RANDOM_FLOOR: u64 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WasiLimits {
@@ -77,7 +80,7 @@ impl WasiLimits {
             to_usize(var, parse_one(&get, var, default as u64, min, max)?)
         };
         Ok(Self {
-            random_bytes: parse_one(&get, RANDOM_VAR, d.random_bytes, 1, None)?,
+            random_bytes: parse_one(&get, RANDOM_VAR, d.random_bytes, RANDOM_FLOOR, None)?,
             handles: usz(HANDLES_VAR, d.handles, 2, None)?,
             poll_list: usz(POLL_VAR, d.poll_list, 1, None)?,
             stream_write_bytes: usz(STREAM_VAR, d.stream_write_bytes, 1, Some(STREAM_CEILING as u64))?,

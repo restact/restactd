@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+(( y = x << s ))
+sleep 1 &
+wait # OFFENSE

@@ -12,7 +12,7 @@
 //! Every behaviour test loops [`backends`] (Mem, Fs and, under `--features postgres` with
 //! `RESTACT_DATABASE_URL`, PostgreSQL). Tests needing a declared property or a lifecycle hook
 //! need the JS runner and print a SKIP without it. Process isolation is exercised black-box in
-//! `scripts/remove-test.sh`.
+//! `scripts/cas-test.sh`.
 
 use crate::store::AttrsExt;
 use std::sync::Arc;
@@ -203,7 +203,6 @@ struct Trace {
 // Discovery and schema
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn pn_discovery_advertises_put_null_removes() {
     for b in backends() {
         let fx = Fx::new(b.store.clone(), false, false, None).await;
@@ -230,7 +229,6 @@ fn pn_schema_declares_put_null_removes() {
 // Basic removal
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn pn_null_removes_the_property_and_the_other_members_are_set() {
     for b in backends() {
         let n = b.name;
@@ -251,7 +249,6 @@ async fn pn_null_removes_the_property_and_the_other_members_are_set() {
 
 /// A `null` for a property that is not set changes nothing for it, and the PUT around it is
 /// recorded exactly as `PUT {}` is.
-#[tokio::test]
 async fn pn_null_for_an_absent_property_behaves_as_an_empty_put() {
     for b in backends() {
         let n = b.name;
@@ -269,7 +266,6 @@ async fn pn_null_for_an_absent_property_behaves_as_an_empty_put() {
     }
 }
 
-#[tokio::test]
 async fn pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object() {
     for b in backends() {
         let n = b.name;
@@ -288,7 +284,17 @@ async fn pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object() {
     }
 }
 
-#[tokio::test]
+#[test]
+fn pn_discovery_advertises_removes_absent_null_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_discovery_advertises_put_null_removes,
+        pn_null_removes_the_property_and_the_other_members_are_set,
+        pn_null_for_an_absent_property_behaves_as_an_empty_put,
+        pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object,
+    );
+}
+
 async fn pn_removing_the_last_data_member_leaves_the_object_readable() {
     for b in backends() {
         let n = b.name;
@@ -307,7 +313,6 @@ async fn pn_removing_the_last_data_member_leaves_the_object_readable() {
 }
 
 /// A removal is a change of the representation, so the validator moves.
-#[tokio::test]
 async fn pn_an_effective_removal_changes_the_etag() {
     for b in backends() {
         let n = b.name;
@@ -324,7 +329,6 @@ async fn pn_an_effective_removal_changes_the_etag() {
 // Authority, exactly as for setting
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn pn_a_caller_without_write_cannot_remove() {
     for b in backends() {
         let n = b.name;
@@ -345,7 +349,6 @@ async fn pn_a_caller_without_write_cannot_remove() {
 }
 
 /// A refused member refuses the whole PUT: no set lands beside it.
-#[tokio::test]
 async fn pn_a_refused_removal_refuses_the_whole_put() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -368,7 +371,17 @@ async fn pn_a_refused_removal_refuses_the_whole_put() {
     }
 }
 
-#[tokio::test]
+#[test]
+fn pn_removing_last_effective_caller_refused_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_removing_the_last_data_member_leaves_the_object_readable,
+        pn_an_effective_removal_changes_the_etag,
+        pn_a_caller_without_write_cannot_remove,
+        pn_a_refused_removal_refuses_the_whole_put,
+    );
+}
+
 async fn pn_a_shared_scope_property_cannot_be_removed_through_the_data_plane() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -387,7 +400,6 @@ async fn pn_a_shared_scope_property_cannot_be_removed_through_the_data_plane() {
     }
 }
 
-#[tokio::test]
 async fn pn_a_set_final_property_cannot_be_removed_and_an_unset_one_is_a_no_op() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -422,7 +434,6 @@ async fn pn_a_set_final_property_cannot_be_removed_and_an_unset_one_is_a_no_op()
     }
 }
 
-#[tokio::test]
 async fn pn_owner_and_other_dollar_names_cannot_be_nulled() {
     for b in backends() {
         let n = b.name;
@@ -445,7 +456,6 @@ async fn pn_owner_and_other_dollar_names_cannot_be_nulled() {
 
 /// The non-reader rule: a `null` PUT to an existing object the caller may neither read nor write
 /// gets the answer the same request gets at a free path under the same anchor.
-#[tokio::test]
 async fn pn_a_non_reader_null_put_is_answered_as_at_a_free_path() {
     for b in backends() {
         let n = b.name;
@@ -467,9 +477,19 @@ async fn pn_a_non_reader_null_put_is_answered_as_at_a_free_path() {
     }
 }
 
+#[test]
+fn pn_a_shared_final_other_reader_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_shared_scope_property_cannot_be_removed_through_the_data_plane,
+        pn_a_set_final_property_cannot_be_removed_and_an_unset_one_is_a_no_op,
+        pn_owner_and_other_dollar_names_cannot_be_nulled,
+        pn_a_non_reader_null_put_is_answered_as_at_a_free_path,
+    );
+}
+
 /// A non-reader's `$policy: null` on an owner-only object is answered 404 (the A3 free-path
 /// answer) and changes nothing.
-#[tokio::test]
 async fn pn_a_non_reader_policy_null_on_an_owner_only_object_is_404_and_changes_nothing() {
     for b in backends() {
         let n = b.name;
@@ -489,7 +509,6 @@ async fn pn_a_non_reader_policy_null_on_an_owner_only_object_is_404_and_changes_
 
 /// Authority is decided before the removal: bob may write the governed descendant, so a plain
 /// write lands, but the same write carrying `$policy: null` needs the anchor owner.
-#[tokio::test]
 async fn pn_policy_null_on_a_governed_descendant_is_refused_beside_a_write_bob_may_make() {
     for b in backends() {
         let n = b.name;
@@ -510,7 +529,6 @@ async fn pn_policy_null_on_a_governed_descendant_is_refused_beside_a_write_bob_m
 
 /// At a free path a removal is authorized exactly as a write of that member: a declared write
 /// ACL that refuses the set refuses the removal, and an empty PUT is unaffected.
-#[tokio::test]
 async fn pn_a_declared_write_acl_refuses_a_removal_at_a_free_path() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -530,7 +548,6 @@ async fn pn_a_declared_write_acl_refuses_a_removal_at_a_free_path() {
 
 /// On a governed-creation host a top-level marked anchor has no ancestor anchor, so removing
 /// its policy leaves nothing to govern it: refused. Rewriting it is fine.
-#[tokio::test]
 async fn pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -545,9 +562,19 @@ async fn pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused
     }
 }
 
+#[test]
+fn pn_a_reader_null_declared_level_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_non_reader_policy_null_on_an_owner_only_object_is_404_and_changes_nothing,
+        pn_policy_null_on_a_governed_descendant_is_refused_beside_a_write_bob_may_make,
+        pn_a_declared_write_acl_refuses_a_removal_at_a_free_path,
+        pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused,
+    );
+}
+
 /// The ADR's motivating case: removing an `inherit` property through the data plane makes the
 /// object fall back to the ancestor's value, and to the declared default where there is none.
-#[tokio::test]
 async fn pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_default() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -578,7 +605,6 @@ async fn pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_def
 // ---------------------------------------------------------------------------------------------
 
 /// An owner removes an ungoverned object's policy; the default then applies (public read).
-#[tokio::test]
 async fn pn_policy_null_removes_an_ungoverned_policy_and_the_default_applies() {
     for b in backends() {
         let n = b.name;
@@ -595,7 +621,6 @@ async fn pn_policy_null_removes_an_ungoverned_policy_and_the_default_applies() {
     }
 }
 
-#[tokio::test]
 async fn pn_policy_null_needs_the_authority_a_rewrite_needs() {
     for b in backends() {
         let n = b.name;
@@ -612,7 +637,6 @@ async fn pn_policy_null_needs_the_authority_a_rewrite_needs() {
 }
 
 /// A governed descendant: removal is the anchor owner's manage act, not a writer's.
-#[tokio::test]
 async fn pn_policy_null_on_a_governed_descendant_needs_the_anchor_owner() {
     for b in backends() {
         let n = b.name;
@@ -636,9 +660,19 @@ async fn pn_policy_null_on_a_governed_descendant_needs_the_anchor_owner() {
     }
 }
 
+#[test]
+fn pn_removing_inherit_null_needs_governed_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_default,
+        pn_policy_null_removes_an_ungoverned_policy_and_the_default_applies,
+        pn_policy_null_needs_the_authority_a_rewrite_needs,
+        pn_policy_null_on_a_governed_descendant_needs_the_anchor_owner,
+    );
+}
+
 /// A marked anchor's own policy: its own owner removes it, a mere writer may not, and the
 /// anchor's policy-less descendants stop being governed.
-#[tokio::test]
 async fn pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descendants() {
     for b in backends() {
         let n = b.name;
@@ -663,7 +697,6 @@ async fn pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descend
 }
 
 /// D4's third refusal: on a host with governed creation, a path no governing anchor reaches.
-#[tokio::test]
 async fn pn_policy_null_where_governed_creation_needs_a_policy_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -692,7 +725,6 @@ async fn pn_policy_null_where_governed_creation_needs_a_policy_is_refused() {
 }
 
 /// Elsewhere a lone `$policy: null` at a free path creates an empty object with no policy of its own.
-#[tokio::test]
 async fn pn_policy_null_alone_at_a_free_path_creates_an_empty_owned_object() {
     for b in backends() {
         let n = b.name;
@@ -706,12 +738,21 @@ async fn pn_policy_null_alone_at_a_free_path_creates_an_empty_owned_object() {
     }
 }
 
+#[test]
+fn pn_policy_null_marked_where_alone_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descendants,
+        pn_policy_null_where_governed_creation_needs_a_policy_is_refused,
+        pn_policy_null_alone_at_a_free_path_creates_an_empty_owned_object,
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Change semantics (D5, D6)
 // ---------------------------------------------------------------------------------------------
 
 /// `null` mixed with sets is one write: one stamp naming the writer, one change event, one hook.
-#[tokio::test]
 async fn pn_a_mixed_put_is_one_stamp_one_event_one_hook() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -737,7 +778,6 @@ async fn pn_a_mixed_put_is_one_stamp_one_event_one_hook() {
 }
 
 /// A removal alone fires onChange and never onCreate or onDelete, and the object stays.
-#[tokio::test]
 async fn pn_an_effective_removal_fires_on_change_only() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -759,7 +799,6 @@ async fn pn_an_effective_removal_fires_on_change_only() {
 
 /// A PUT whose removals all hit absent properties is recorded as `PUT {}` is (ADR-0127 D2): the
 /// same stamp, event and hook a twin `PUT {}` leaves. A REFUSED one records nothing.
-#[tokio::test]
 async fn pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is_not() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -785,13 +824,22 @@ async fn pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is
     }
 }
 
+#[test]
+fn pn_a_mixed_effective_removal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_mixed_put_is_one_stamp_one_event_one_hook,
+        pn_an_effective_removal_fires_on_change_only,
+        pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is_not,
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Persistence
 // ---------------------------------------------------------------------------------------------
 
 /// A removal through one host state is what a second host state sharing the same store handle
 /// reads. (One store Arc, so this does not exercise two nodes.)
-#[tokio::test]
 async fn pn_a_removal_is_seen_by_a_second_state_sharing_one_store() {
     for b in backends() {
         let n = b.name;
@@ -809,7 +857,6 @@ async fn pn_a_removal_is_seen_by_a_second_state_sharing_one_store() {
 }
 
 /// A removal survives a restart on the filesystem store.
-#[tokio::test]
 async fn pn_a_removal_survives_a_restart_on_the_filesystem_store() {
     let dir = tempfile::tempdir().expect("tempdir");
     let o;
@@ -829,13 +876,12 @@ async fn pn_a_removal_survives_a_restart_on_the_filesystem_store() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Behaviours stackumi depends on, each pinned on its own
+// Behaviours an embedder depends on, each pinned on its own
 // ---------------------------------------------------------------------------------------------
 
 /// D2 atomicity, the success shape: one PUT that sets `secretRefs` and removes the legacy
 /// `secretRef` is one write. `secretRefs` is a string here because D2 keeps "anything that is not
 /// a string or null is 400" (an array member is asserted refused below).
-#[tokio::test]
 async fn pn_a_put_setting_secret_refs_and_nulling_secret_ref_is_one_write() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -865,9 +911,18 @@ async fn pn_a_put_setting_secret_refs_and_nulling_secret_ref_is_one_write() {
     }
 }
 
+#[test]
+fn pn_a_removal_survives_setting_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_removal_is_seen_by_a_second_state_sharing_one_store,
+        pn_a_removal_survives_a_restart_on_the_filesystem_store,
+        pn_a_put_setting_secret_refs_and_nulling_secret_ref_is_one_write,
+    );
+}
+
 /// D2 atomicity, the refusal shape: whichever member is refused (bad type, authority, `final`,
 /// `$owner`), every other member, set or removed, is left exactly as it was.
-#[tokio::test]
 async fn pn_one_refused_member_leaves_every_other_member_untouched() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -902,8 +957,7 @@ async fn pn_one_refused_member_leaves_every_other_member_untouched() {
     }
 }
 
-/// A `null` on a top-level member removes it (stackumi's dead `nextLedgerSeq` copy).
-#[tokio::test]
+/// A `null` on a top-level member removes it (an embedder's dead `nextLedgerSeq` copy).
 async fn pn_null_on_a_top_level_member_removes_it() {
     for b in backends() {
         let n = b.name;
@@ -924,7 +978,6 @@ async fn pn_null_on_a_top_level_member_removes_it() {
 ///
 /// The bounds are decided before existence (ADR-0127 D1 step 3, ruled 2026-10-29), so the two
 /// answers are equal.
-#[tokio::test]
 async fn pn_a_bounded_credential_gets_the_same_answer_at_a_free_path_and_an_existing_object() {
     for b in backends() {
         let n = b.name;
@@ -947,4 +1000,14 @@ async fn pn_a_bounded_credential_gets_the_same_answer_at_a_free_path_and_an_exis
         assert_eq!(fx.members(&format!("{inside}/exists")).await, json!({"k":"v"}), "[{n}] nothing removed");
         assert_eq!(fx.get(Some(&fx.alice), &format!("{inside}/free")).await.status, StatusCode::NOT_FOUND, "[{n}] nothing created");
     }
+}
+
+#[test]
+fn pn_one_refused_level_bounded_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_one_refused_member_leaves_every_other_member_untouched,
+        pn_null_on_a_top_level_member_removes_it,
+        pn_a_bounded_credential_gets_the_same_answer_at_a_free_path_and_an_existing_object,
+    );
 }

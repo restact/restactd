@@ -5,6 +5,9 @@ summary: >-
 ---
 # ADR-0045 — Schedules and topic subscriptions as registered resources
 
+Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): a firing's target and what it composes run only code their owners wrote with full authority.
+Amended by [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): a registration records its target's owner at create, and a firing runs a target or composed verb only if its owner is the registrant or a recorded one.
+
 Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): with `RESTACT_DISABLE_EVENTS` set, a delete still records its onDelete boundary when the filesystem durable log or PostgreSQL keeps the event history.
 
 ## Context

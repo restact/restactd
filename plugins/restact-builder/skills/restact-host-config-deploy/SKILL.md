@@ -1,6 +1,6 @@
 ---
 name: restact-host-config-deploy
-description: Configure and deploy a REST:ACT host. Use when setting RESTACT_ environment variables, choosing a security posture, deploying restact via Docker, running the PostgreSQL active-active cluster, or working through the production checklist. Covers the config decision tree (local demo → durable+auth → hardened exposed → behind a reverse proxy → OIDC/JWKS → Postgres cluster), the critical anonymous-open default warning (no RESTACT_JWT_SECRET means anyone can upload/replace/delete any verb), storage and isolation and quota knobs, CORS, the ghcr.io/stackumi/restactd image, docker-compose.postgres.yml, and /readyz vs /healthz probes.
+description: Configure and deploy a REST:ACT host. Use when setting RESTACT_ environment variables, choosing a security posture, deploying restact via Docker, running the PostgreSQL active-active cluster, or working through the production checklist. Covers the config decision tree (local demo → durable+auth → hardened exposed → behind a reverse proxy → OIDC/JWKS → Postgres cluster), the critical anonymous-open default warning (no RESTACT_JWT_SECRET means anyone can upload/replace/delete any verb), storage and isolation and quota knobs, CORS, the ghcr.io/restact/restactd image, docker-compose.postgres.yml, and /readyz vs /healthz probes.
 ---
 
 # Configuring and deploying a REST:ACT host
@@ -32,9 +32,10 @@ cargo run -p restactd
 
 **2. Durable + authenticated** (still localhost) — survives restart; auth on.
 ```sh
-RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes cargo run -p restactd
+SECRET=$(openssl rand -base64 48)   # keep it: restactd token mint needs the same value
+RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET="$SECRET" cargo run -p restactd
 ```
-The secret must be at least 32 bytes (`openssl rand -base64 32`); shorter is refused at boot.
+The secret must be at least 32 bytes (`openssl rand -base64 48`); shorter is refused at boot, and so is the well-known example value `replace-with-at-least-32-random-bytes`.
 
 **3. Hardened, exposed** — bind public, isolate per request, cap denial-of-wallet.
 ```sh
@@ -90,7 +91,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   ancestors, changed same-level precedence pairs and orphan definitions, then a `done (...)` line; exit 0 clean,
   3 findings, 1 cannot complete (half-restored store), 2 usage or not a store root. Run it with the server's environment
   and working directory: claims and orphans are listed only when the guard is on there, and what the host's own
-  bootstrap wrote is shown as `host-bootstrap` and not counted. Remedy: `POST /admin/reown`, or `restactd reown` when the
+  seeding wrote is shown as `host-bootstrap` and not counted. Remedy: `POST /admin/reown`, or `restactd reown` when the
   server is stopped.
 - **Reown offline:** `restactd reown --from S --to S --path P [--subtree] [--dry-run] [--yes] [--json] [--no-secrets]` is the
   offline door to `POST /admin/reown`: same engine, no bearer, no `RESTACT_ADMIN_REOWN`. A real move takes the data-directory
@@ -108,8 +109,8 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   no credentials reflected, so `*` grants no new authority; the same list gates browser cross-origin
   `POST`/`PUT`/`PATCH`/`DELETE` and, while the facet is mounted, `/mcp`; a cross-site form or `text/plain` POST is refused
   even under `*`).
-- **Feature switches:** `RESTACT_OBJECT_BINDING` (implicit/auto-create/strict — also what authorizes
-  *defining* a verb on a multi-tenant host: only the coupled modes require owning the object the
+- **Feature switches:** `RESTACT_OBJECT_BINDING` (implicit/strict — also what authorizes
+  *defining* a verb on a multi-tenant host: only `strict` requires owning the object the
   route binds to, and a `{id}` route is gated on its deepest concrete ancestor) ·
   `RESTACT_ACCESSOR_DISPATCH` · `RESTACT_LIFECYCLE_HOOKS` · `RESTACT_DISABLE_EVENTS` ·
   `RESTACT_DISABLE_SCHEDULES` · `RESTACT_CONSISTENCY` · `RESTACT_ADMIN_RESET` · `RESTACT_ADMIN_REOWN`. One feature has no

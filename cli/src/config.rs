@@ -100,6 +100,10 @@ impl Credentials {
     pub fn remove(&mut self, context: &str) {
         self.contexts.remove(context);
     }
+
+    pub fn has_tokens(&self) -> bool {
+        !self.contexts.is_empty()
+    }
 }
 
 fn non_empty(v: Option<&str>) -> Option<&str> {
@@ -146,10 +150,10 @@ pub fn owner_is_trusted(file_uid: u32, effective_uid: u32) -> bool {
 }
 
 /// A file opened and read once, with the permission bits of the handle it was read from.
-struct Opened {
-    text: String,
-    mode: u32,
-    owner_is_self: bool,
+pub(crate) struct Opened {
+    pub(crate) text: String,
+    pub(crate) mode: u32,
+    pub(crate) owner_is_self: bool,
 }
 
 /// What `config.toml`'s handle showed, for [`check_config_file`].
@@ -163,7 +167,7 @@ pub struct FileMeta {
 /// capped at 1 MiB. `Ok(None)` means the file does not exist. With `strict`, the last component
 /// may not be a symlink and the file must belong to the current user; without it the symlink is
 /// followed and the owner is only reported. The caller checks the mode.
-fn open_checked(path: &Path, what: &str, strict: bool) -> Result<Option<Opened>> {
+pub(crate) fn open_checked(path: &Path, what: &str, strict: bool) -> Result<Option<Opened>> {
     use std::io::Read as _;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -308,7 +312,7 @@ pub fn load_credentials(path: &Path) -> Result<Credentials> {
 }
 
 /// Create `dir` (and parents) with mode 0700 when missing.
-fn ensure_dir(dir: &Path) -> Result<()> {
+pub(crate) fn ensure_dir(dir: &Path) -> Result<()> {
     if dir.as_os_str().is_empty() || dir.is_dir() {
         return Ok(());
     }
@@ -325,7 +329,44 @@ fn ensure_dir(dir: &Path) -> Result<()> {
 
 /// Write `bytes` to `path` through a temp file in the same directory, so a reader never sees a
 /// half-written file and the final mode is set before any content lands.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let (tmp, f) = write_temp(path, bytes)?;
+    let result = (|| -> std::io::Result<()> {
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        sync_dir(path)
+    })();
+    finish_temp(path, &tmp, result)
+}
+
+/// A file renamed into place whose data and directory entry may not be on disk yet.
+pub(crate) struct Unsynced {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Unsynced {
+    /// Make the file and its directory entry durable.
+    pub(crate) fn sync(self) -> Result<()> {
+        self.file
+            .sync_all()
+            .and_then(|()| sync_dir(&self.path))
+            .map_err(|e| anyhow!("cannot write {}: {e}", self.path.display()))
+    }
+}
+
+/// [`write_atomic`] with the syncs left to the caller: other processes see the new file at once,
+/// and it is durable only after [`Unsynced::sync`]. For a writer that must not hold a lock across
+/// the syncs (the grant refresh, ADR-0192).
+pub(crate) fn write_visible(path: &Path, bytes: &[u8]) -> Result<Unsynced> {
+    let (tmp, file) = write_temp(path, bytes)?;
+    let result = std::fs::rename(&tmp, path);
+    finish_temp(path, &tmp, result)?;
+    Ok(Unsynced { file, path: path.to_path_buf() })
+}
+
+/// `.NAME.PID.tmp` beside `path`, mode 0600, holding `bytes`.
+fn write_temp(path: &Path, bytes: &[u8]) -> Result<(PathBuf, std::fs::File)> {
     use std::io::Write as _;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     ensure_dir(dir)?;
@@ -341,16 +382,25 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let result = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(anyhow!("cannot write {}: {e}", path.display()));
-    }
+    let result = opts.open(&tmp).and_then(|mut f| f.write_all(bytes).map(|()| f));
+    let f = finish_temp(path, &tmp, result)?;
+    Ok((tmp, f))
+}
+
+/// On an error, remove the temp file and name `path` in the message.
+fn finish_temp<T>(path: &Path, tmp: &Path, result: std::io::Result<T>) -> Result<T> {
+    result.map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        anyhow!("cannot write {}: {e}", path.display())
+    })
+}
+
+/// The rename is durable only once the directory entry is.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

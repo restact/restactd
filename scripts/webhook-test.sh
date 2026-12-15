@@ -142,7 +142,7 @@ restart_host() { stop_host; launch_host "$@"; }   # restart_host <iso> [KEY=VAL.
 launch_host() {
   local iso="$1"; shift
   local isoenv=(); [ -n "$iso" ] && isoenv=(RESTACT_ISOLATION=process)
-  env RESTACT_JWT_SECRET="$JWT_SECRET" RESTACT_DATA_DIR="$DATA/store" RESTACT_EXAMPLES=0 \
+  env RESTACT_JWT_SECRET="$JWT_SECRET" RESTACT_DATA_DIR="$DATA/store" RESTACT_SEED_DIRS= \
       RESTACT_SECRETS_URL="file:$SECFILE" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
       RESTACT_WEBHOOK_VERIFICATION=on RESTACT_VERB_HTTP_HANDLERS=on RESTACT_OBJECT_BINDING=implicit \
       ${isoenv[@]+"${isoenv[@]}"} "$@" ./target/debug/restactd >"$LOG" 2>&1 &
@@ -243,8 +243,19 @@ main_cells() { # main_cells <label> <iso>
   chk "[$p] none of the refused deliveries ran" "$(count rf)" 0
   ghdl rf:recv "$BF"; expect_status "[$p] control: the correctly signed body runs" 200
 
+  say "[$p] a method the verb does not accept is 405 before verification"
+  local meth
+  for meth in GET PUT DELETE; do
+    RS="$(curl -gs --max-time 30 -o "$RUN_DIR/rm.body" -D "$RUN_DIR/rm.hdr" -w '%{http_code}' -X "$meth" "$B/v1/rf:recv")"
+    RH="$(tr '[:upper:]' '[:lower:]' < "$RUN_DIR/rm.hdr" | tr -d '\r')"; RB="$(cat "$RUN_DIR/rm.body")"
+    expect_status "[$p] $meth with no signature" 405
+    has "[$p] $meth names POST in Allow" 'allow: post' "$RH"
+    hasnt "[$p] $meth is not a signature refusal" 'signature-invalid' "$RB"
+  done
+  chk "[$p] none of the refused methods ran the verb" "$(count rf)" 1
+
   route sl slack "$RUN" || return 1
-  nb; local now ts; now="$(date +%s)"
+  nb; local now ts; now="$(date +%s)"  # wallclock-ok: a signed request timestamp the host checks against its own clock
   ts=$((now - 1000)); dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"
   expect_status "[$p] a stale slack timestamp" 403; has "[$p] reason stale-timestamp" 'stale-timestamp' "$RB"
   ts=$((now + 1000)); dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"
@@ -252,7 +263,7 @@ main_cells() { # main_cells <label> <iso>
   dl /v1/sl:recv "$BF" -H 'x-slack-request-timestamp: 12x' -H "x-slack-signature: $(slack_sig "$KEY" "$now" "$BF")"
   expect_status "[$p] a non-numeric slack timestamp" 403; has "[$p] reason malformed-header" 'malformed-header' "$RB"
   chk "[$p] none of the slack refusals ran" "$(count sl)" 0
-  ts="$(date +%s)"; dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"
+  ts="$(date +%s)"; dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"  # wallclock-ok: a signed request timestamp the host checks against its own clock
   expect_status "[$p] control: a current slack timestamp runs" 200; chk "[$p] one slack write" "$(count sl)" 1
 
   nb; ghdl rf/child:recv "$BF"
@@ -333,20 +344,20 @@ s = socket.create_connection(("127.0.0.1", port))
 h = (f"POST {path} HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n"
      "x-hub-signature-256: sha256=" + "0" * 64 + "\r\nx-github-event: push\r\n\r\n")
 s.sendall(h.encode())
-t0 = time.time(); seen = b""
-while time.time() - t0 < 20:
+t0 = time.monotonic(); seen = b""
+while time.monotonic() - t0 < 20:
     r, _, _ = select.select([s], [], [], 0.25)
     if r:
         d = s.recv(4096)
         if not d:
-            print(f"CUT {time.time()-t0:.1f} EOF"); sys.exit(0)
+            print(f"CUT {time.monotonic()-t0:.1f} EOF"); sys.exit(0)
         seen += d
-        print(f"CUT {time.time()-t0:.1f} {seen.split(chr(13).encode())[0].decode()}"); sys.exit(0)
+        print(f"CUT {time.monotonic()-t0:.1f} {seen.split(chr(13).encode())[0].decode()}"); sys.exit(0)
     try:
         s.sendall(b"x")
     except OSError:
-        print(f"CUT {time.time()-t0:.1f} EPIPE"); sys.exit(0)
-print(f"OPEN {time.time()-t0:.1f}")
+        print(f"CUT {time.monotonic()-t0:.1f} EPIPE"); sys.exit(0)
+print(f"OPEN {time.monotonic()-t0:.1f}")
 PY
 
 limit_cells() { # limit_cells <label> <iso>
@@ -464,7 +475,7 @@ boot_cell() {
   say "Boot: the switch refuses an in-memory store"
   stop_host
   local out rc
-  out="$(env -u RESTACT_DATA_DIR RESTACT_JWT_SECRET="$JWT_SECRET" RESTACT_EXAMPLES=0 \
+  out="$(env -u RESTACT_DATA_DIR RESTACT_JWT_SECRET="$JWT_SECRET" RESTACT_SEED_DIRS= \
       RESTACT_SECRETS_URL="file:$RUN_DIR/mem-secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
       RESTACT_WEBHOOK_VERIFICATION=on RESTACT_VERB_HTTP_HANDLERS=on timeout 30 ./target/debug/restactd 2>&1 </dev/null)"; rc=$?
   { [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; } && ok "the boot is refused (exit $rc)" || bad "a webhook host over Mem must refuse to start, exit $rc"

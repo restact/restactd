@@ -67,7 +67,7 @@ fn run_frames_flagged(max_memory: usize, payloads: Vec<Vec<u8>>) -> Option<Vec<(
         state.wasi = clocks::verb_wasi_ctx(&crate::wasi_limits::WasiLimits::default());
         state.pool = Arc::new(AtomicU64::new(fuel));
         state.max_memory = max_memory;
-        let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
+        let (r, store, _) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
         let left = store.get_fuel().unwrap_or(0);
         assert!(left > fuel / 2, "the script must cost a small part of the fuel, so only the runner can trip: {left} left");
         out.push((r, store.data().oom));
@@ -278,8 +278,9 @@ fn repeat_char(c: char, n: usize) -> Vec<u8> {
 fn the_worst_measured_input_fits_a_quarter_under_the_maximum() {
     let len = "function invoke(i){ return String(i.length); }";
     let echo = "function invoke(i){ return i; }";
-    // Fills the heap to its cap with 64 KiB typed arrays, frees two, then echoes CJK input: the worst valid-UTF-8 HTTP case.
-    let cjk_fill = "function invoke(i){ var k = []; try { for (var n = 0; n < 1000; n++) k.push(new Uint8Array(65536)); } catch (e) {} k.pop(); k.pop(); return i; }";
+    // Fills the heap to within a few arrays of its cap with 64 KiB typed arrays (running out is uncatchable), frees two,
+    // then echoes CJK input: the worst valid-UTF-8 HTTP case.
+    let cjk_fill = "function invoke(i){ var k = []; try { for (var n = 0; n < 248; n++) k.push(new Uint8Array(65536)); } catch (e) {} k.pop(); k.pop(); return i; }";
     // 46 MiB of UTF-8 (two bytes a character) and 12 MiB of UTF-8 (three bytes a character).
     let latin = repeat_char('\u{e9}', 23 * MIB);
     let bad_utf8 = vec![0xFFu8; 12032 * 1024];
@@ -307,6 +308,18 @@ fn the_worst_measured_input_fits_a_quarter_under_the_maximum() {
     check("invalid utf-8", &r[1], b"12320768");
     check("ascii 23 MiB", &r[2], &ascii);
     check("cjk 12 MiB", &r[3], &cjk);
+}
+
+/// The fill above sits near the cap: 8 more arrays of the same size end the call in memory-limit, so a heap that gets
+/// cheaper per array, or a cap that moves, shows here rather than leaving the guard passing with room to spare.
+#[test]
+fn the_fill_the_guard_uses_is_near_the_heap_cap() {
+    let fill = "function invoke(i){ var k = []; for (var n = 0; n < 256; n++) k.push(new Uint8Array(65536)); return i; }";
+    let cjk = repeat_char('\u{4e00}', 4 * MIB);
+    let Some(r) = run_frames_in(128 * MIB, vec![frame::frame(frame::FRAME_RUN, fill.as_bytes(), &cjk)]) else {
+        return;
+    };
+    assert_out_of_memory(&r[0], "256 arrays of 64 KiB");
 }
 
 /// An input whose copies outgrow the runner's declared maximum is the verb's memory limit (507), not a
@@ -350,4 +363,65 @@ fn a_forged_out_of_memory_text_stays_a_script_error() {
         let (code, message) = guest_code(out);
         assert_eq!(code, "script-error", "{message}");
     }
+}
+
+/// Call `payloads` in order on ONE instance of the pre-instantiated runner, so they share its linear
+/// memory. None when the runner is not built.
+fn run_frames_on_one_instance(payloads: Vec<Vec<u8>>) -> Option<Vec<Outcome>> {
+    let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let Ok(runner) = std::fs::read(js) else {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+        return None;
+    };
+    let (_store, exec) = super::store_read_fault_tests::setup_on(Arc::new(MemStore::new()));
+    let sha = exec.register_script_runtime("text/javascript", &runner).expect("register js runner");
+    let ctx = exec.ctx();
+    let pre = ctx.pre_for_sha(&sha).expect("pre-instantiate the runner");
+    let fuel = 100_000_000_000;
+    let deadline = (30_000 / ctx.tick_ms).max(1);
+    let mut state = super::store_read_fault_tests::frame(&exec, "alice");
+    state.wasi = clocks::verb_wasi_ctx(&crate::wasi_limits::WasiLimits::default());
+    state.pool = Arc::new(AtomicU64::new(fuel));
+    state.max_memory = 64 * MIB;
+    state.wall.arm(deadline, ctx.tick_ms);
+    let mut store = Store::new(&ctx.engine, state);
+    store.limiter(|s| s);
+    store.set_epoch_deadline(deadline);
+    store.set_fuel(fuel).expect("fuel");
+    let plugin = pre.instantiate(&mut store).expect("instantiate the runner once");
+    let mut out = Vec::new();
+    for payload in payloads {
+        out.push(match plugin.call_invoke(&mut store, &payload).expect("the call does not trap") {
+            Ok(bytes) => Ok(bytes),
+            Err(g) => Err(guest_error(g.code, g.message)),
+        });
+    }
+    Some(out)
+}
+
+/// A runner instance serves one call: the second `invoke` on it is refused `internal` (RUN, then
+/// VALIDATE), and a fresh instance afterwards serves its first call, so no embedder can run a second
+/// call over memory a refused allocation may have corrupted.
+#[test]
+fn a_second_call_on_one_runner_instance_is_refused_and_a_fresh_instance_serves() {
+    let Some(same) = run_frames_on_one_instance(vec![
+        uncapped_frame(frame::FRAME_RUN, TRIVIAL),
+        uncapped_frame(frame::FRAME_RUN, TRIVIAL),
+        uncapped_frame(frame::FRAME_VALIDATE, TRIVIAL),
+    ]) else {
+        return;
+    };
+    assert!(same[0].is_ok(), "control: the first call on the instance runs: {:?}", same[0]);
+    let (code, message) = guest_code(&same[1]);
+    assert_eq!(code, "internal", "the second RUN on one instance: {message}");
+    assert_eq!(message, "a runner instance serves one call");
+    let (code, message) = guest_code(&same[2]);
+    assert_eq!(code, "internal", "a VALIDATE after a call on one instance: {message}");
+    assert_eq!(message, "a runner instance serves one call");
+
+    let Some(fresh) = run_frames(vec![uncapped_frame(frame::FRAME_RUN, TRIVIAL), uncapped_frame(frame::FRAME_RUN, TRIVIAL)]) else {
+        return;
+    };
+    assert!(fresh.iter().all(Result::is_ok), "a fresh instance serves its call again: {fresh:?}");
 }

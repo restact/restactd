@@ -32,7 +32,7 @@ restactd#252. **Feature token:** none (D8). **No
 - [ADR-0071](0071-verb-object-query.md) A4: the store's page-token key also seeds the object-tag
   key (D2).
 
-**Standard changes**, each needing a maintainer's approval on the stackumi/restact PR: the draft
+**Standard changes**, each needing a maintainer's approval on the restact/restact PR: the draft
 text under "Standard text". The ruling covers the direction; the wording, the non-disclosure MUST
 and the binary sentence are new.
 
@@ -43,7 +43,7 @@ caller-readable member map. That map never holds `$owner` or `$policy` (ADR-0023
 §Native representation). So a `PUT` that only sets `$policy`, a `"$policy": null` removal
 (`put-null-removes`, ADR-0127) and an operator reassignment of `$owner` (ADR-0111 D3, ADR-0131)
 leave every caller's tag unchanged, and `If-Match` cannot see them. A policy editor that reads
-`?meta=policy`, edits and writes back (stackumi's `objectPolicyEditor.ts`; the bridge's `get_policy`
+`?meta=policy`, edits and writes back (an embedder's policy editor; the bridge's `get_policy`
 then `put_object`) silently overwrites a concurrent manager's change.
 
 Where a tag is made or compared today: the JSON `GET` (`data_plane.rs`, from the readable map), the
@@ -161,7 +161,7 @@ there; the isolation worker already loads it. No invariant in `CLAUDE.md` is wea
 
 ## Standard text
 
-Against stackumi/restact `main` (f045aff).
+Against restact/restact `main` (f045aff).
 
 1. **`draft-byrd-restact-protocol-00.md` §Consistency, the `conditional` bullet.** Replace
 
@@ -249,8 +249,8 @@ No registry row changes: `conditional-requests` and `binary-values` already say 
 
 ## Consequences
 
-- Every object tag changes once at upgrade (D10). stackumi's cached tags (`client/src/facetHttp.ts`)
-  miss once.
+- Every object tag changes once at upgrade (D10). A client's cached tags miss
+  once.
 - A member writer's `If-Match` now also fails when a manager changed the policy, or the operator
   reassigned the owner, since it was read: a spurious `412` for that writer, who re-reads and retries.
 - A binary tag is not the content hash: the same bytes at two paths, or under two content types,
@@ -270,8 +270,8 @@ No registry row changes: `conditional-requests` and `binary-values` already say 
   order for `get_object`, `get_policy` and `put_object`.
 - **`plugins/`:** the `restact-data-plane` cheat-sheets drop "the binary ETag is the content hash"
   and gain the D7 order.
-- **stackumi:** `objectPolicyEditor.ts` adopts the D7 order after the restact pin bump (a
-  downstream issue).
+- **Embedders:** a policy editor adopts the D7 order after the restact pin bump (a downstream
+  issue).
 
 ## Residual risk
 
@@ -344,16 +344,16 @@ Black-box:
 
 15. `scripts/cas-test.sh`: cells 1 and 2 over curl, and the D7 sequence (`GET` object, `GET
     ?meta=policy&raw=1`, `PUT $policy` with `If-Match`) answering `204`.
-16. `scripts/remove-test.sh`: cell 3.
+16. `scripts/cas-test.sh`: cell 3.
 17. `scripts/binary-test.sh`: cell 9. Rewrite the check near line 293, which compares two paths'
     tags, to compare one path's tag after a verb write and after a `PUT` of the same bytes and
     type; rewrite the check near line 409 to drop the exact `sha256('{}')` and keep "not the
     content hash".
-18. `scripts/persistence-test.sh`: a JSON and a binary object keep their tags across a restart over
+18. `scripts/checkpoint-test.sh`: a JSON and a binary object keep their tags across a restart over
     the same data directory.
 19. `scripts/postgres-test.sh`: nodes A and B serve one tag for one object and caller; B commits a
     `PUT` with A's tag; after a `$policy` write on A, B's tag changes and A's old tag is `412` on B.
-20. `cli/scripts/mcp/m7-data-tools.sh`: `get_object`'s etag, then `put_object {"$policy":…}`, then
+20. `cli/scripts/mcp/m7-data-blobs.sh`: `get_object`'s etag, then `put_object {"$policy":…}`, then
     a member `put_object` with the old etag as `if_match` → a tool error carrying the `412`.
 
 Conformance (`conformance/src/main.rs`, run by `scripts/conformance-test.sh` on both backends; each
@@ -370,7 +370,7 @@ check deletes what it creates):
 ## Implementation plan
 
 1. **Approval** (orchestrator): the maintainer accepts this ADR, including D2, D5 and D7, and the
-   Standard text for a stackumi/restact PR.
+   Standard text for a restact/restact PR.
 2. **Tests** (test-engineer): cells 1-14 and 21-24. Done when each fails for the stated reason.
 3. **Black-box tests** (test-engineer): cells 15-20.
 4. **Host** (host-engineer): `page_token.rs` (derive `k_tag` in `from_bytes`; a tag method);
@@ -386,8 +386,8 @@ check deletes what it creates):
    paragraph), `docs/building-applications.md`, the `restact-data-plane` skill's `SKILL.md` and
    `references/objects.md`, `cli/docs/mcp/README.md`; then `make plugins-sync`, the re-bless,
    `make plugins-check` and `make adr-check`.
-7. **Spec PR** (orchestrator): the Standard text on stackumi/restact.
-8. **Issues** (orchestrator): the recreate window (restactd) and the editor change (stackumi).
+7. **Spec PR** (orchestrator): the Standard text on restact/restact.
+8. **Issues** (orchestrator): the recreate window (restactd) and the editor change (downstream).
 
 ## References
 

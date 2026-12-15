@@ -14,7 +14,7 @@
 # The pinned base is the same ref and digest as the root Dockerfile's runtime-base. The binary is the
 # manylinux build (glibc 2.28 or later), which runs on this base's glibc.
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:08476c244888bfb425bae1ae4dd7c17f093e972aab8426883d97f3c6f280f7c1
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 
 ARG FLAVOUR
 ARG TARGETARCH
@@ -47,7 +47,7 @@ ENV HOME=/home/nonroot \
 
 EXPOSE 8080
 
-LABEL org.opencontainers.image.source="https://github.com/stackumi/restactd" \
+LABEL org.opencontainers.image.source="https://github.com/restact/restactd" \
       org.opencontainers.image.version="${RESTACT_RELEASE_VERSION}" \
       org.opencontainers.image.revision="${RESTACT_BUILD_COMMIT}" \
       org.opencontainers.image.licenses="Apache-2.0" \

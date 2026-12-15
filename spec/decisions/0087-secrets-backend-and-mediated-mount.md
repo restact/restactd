@@ -196,7 +196,8 @@ R1. **The `value` member is never persisted** — in any store, any log, any eve
     `check_creation_gate`, `secret_mount_put` and `write_object_props_pre` share): a NEW object
     under the mount gets R4's birth stamp in its creating write whatever the body — value-less
     `{}`, other members, `If-Match`, or verb-tier synchronous `set-at`/`set-at-if`. A creating
-    write carrying its OWN `$policy` stands. The stamp is inserted before the creation-admission
+    write carrying its OWN `$policy` is refused unless that policy is owner-only (see the 2026-11-29
+    amendment below). The stamp is inserted before the creation-admission
     and manage gates, so a value-less create is exactly as gated as a value-bearing one.
     A BUFFERED verb write (bound `object.set`, or the atomic-invocation foreign `set-at`) can
     neither stamp nor clear the manage gate, so it never creates a mount object: it is refused AT
@@ -232,8 +233,8 @@ R5. **Mutation-path exclusivity fails closed.** Mount configured + backend unrea
     at the slot pattern or at an ancestor: no guest ever holds a slot's value, so the data plane is
     the only writer and the visible surface is the native one. A `value` member stored at a mount
     path before the mount was configured is never returned by a read path, is never inherited by
-    a descendant, and never orders a query page (while a mount is configured, ordering by `value`
-    falls back to path order); the next mediated write drops it. Binary content stored at a mount path
+    a descendant, and never orders a query page (while a mount is configured, a mount-slot row orders by `value` as a row
+    where it is absent, with order value `text("")`); the next mediated write drops it. Binary content stored at a mount path
     before the mount was configured is likewise never served by any read path, and the next mediated
     write drops its reference.
 R6. **Lifecycle events fire as for any data-plane mutation** (Events draft §Publishing events):
@@ -374,3 +375,25 @@ a stated capability difference between backends (the one D2b exception).
 - Interacting decisions: ADR-0085 (governed-creation gate; D6), ADR-0062/ADR-0064
   (manage-tightening; D6), ADR-0031 (default-public baseline R4 removes at birth), ADR-0051
   (non-preclusion only), ADR-0094 (`resolve()`'s consumer), ADR-0111 (ownership fixed).
+
+## Amendment (2026-11-29, restactd#1850): a creating write may not widen the born policy
+
+Ruled by Nathan Byrd, 2026-11-29 (restactd#1850, restact/restact#233; spec text restact/restact#238).
+
+R1's rule that a creating write carrying its own `$policy` stands is replaced. A creating write at a mount
+path, with or without `value`, is refused `400` `invalid-input` when its `$policy` is broader than
+owner-only, and nothing is created. A creating write with no `$policy` still gets R4's owner-only stamp, `$`
+members beside `value` are still refused, and the owner can widen the policy after birth with an ordinary
+`$policy` write.
+
+Owner-only is judged by what the stored record would grant: `read`, `write` and `delete` each admit only
+`owner`. An `inherit` mark is not judged: it widens no access to the reference itself. A list left out or
+empty falls back to the object default, so a record without a `read` list grants public read and is
+broader. R4's own stamp stays unmarked; a caller's owner-only policy carrying an `inherit` mark stands.
+
+The refusal names the rule and no principal. The engine decides it in `write_object_props_held`, under the
+object's write lock and after the authorization gates, from the stored state it just read, so a concurrent
+first write cannot turn a create into an update. A caller who may not read a stored reference is answered as
+at an empty path, by the same refusal, so a broader policy is `400` whether or not the name exists, and an
+owner-only one stays `404`. The verb tier cannot reach it: `$policy` is reserved there.
+Conformance covers it as `OPT/SECRETS-BIRTH-POLICY`, gated on `secrets-management`.

@@ -10,12 +10,27 @@ use axum::{
     body::Body,
     http::{
         header::{ALLOW, CONTENT_TYPE, ETAG},
-        HeaderValue, StatusCode,
+        HeaderValue, StatusCode, Uri,
     },
     response::Response,
 };
 
 use crate::wasm_exec::InvokeError;
+
+pub(crate) async fn healthz() -> &'static str {
+    "ok\n"
+}
+
+/// The 404 for a path nothing routes (ADR-0194 D2): `problem+json` naming the request path. The router's fallback,
+/// the dark admin and delegation routes and the reserved paths all answer it, so a client cannot tell them apart.
+pub(crate) fn not_found_response(req_path: &str) -> Response {
+    problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at {req_path}"), req_path)
+}
+
+/// Axum-handler form of [`not_found_response`], mountable as a fallback.
+pub(crate) async fn not_found(uri: Uri) -> Response {
+    not_found_response(uri.path())
+}
 
 pub(crate) fn options_response(methods: &[&str]) -> Response {
     let mut resp = Response::new(Body::empty());
@@ -337,6 +352,20 @@ pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str
     resp
 }
 
+/// A failed blocking task (a tokio `JoinError`, whose text carries the panic message) goes to the log under
+/// `$target`; the expression is the fixed detail a response may carry, never the failure.
+macro_rules! task_failed {
+    ($target:expr, $what:literal, $join:expr) => {{
+        tracing::error!(target: $target, "{} task failed: {}", $what, $join);
+        concat!("the ", $what, " task failed")
+    }};
+    ($target:expr, $what:literal, $route:expr, $join:expr) => {{
+        tracing::error!(target: $target, route = $route, "{} task failed: {}", $what, $join);
+        concat!("the ", $what, " task failed")
+    }};
+}
+pub(crate) use task_failed;
+
 /// The detail of the host-saturated refusal, shared with the embedder seam.
 pub(crate) const WASM_SATURATED_DETAIL: &str = "too many verbs executing; retry later";
 
@@ -490,8 +519,8 @@ pub(crate) fn media_base(ct: &str) -> String {
 /// The strict Content-Security-Policy on every served verb output, stored blob and stored verb source: no script,
 /// no plugins, no frames loaded, no form submission, inline style and remote images only.
 /// `frame-ancestors` does not fall back to `default-src`, so it is spelled out: only a page on
-/// the host's own origin may frame the response (the built-in site's docs page frames
-/// `docs:renderHTML` output in a sandboxed iframe), and every other origin is refused.
+/// the host's own origin may frame the response, so an embedder serving its UI from that origin can show a
+/// verb's HTML in a sandboxed iframe, and every other origin is refused (ADR-0194 D6).
 /// The bare `sandbox` gives the response an opaque origin (no same-origin storage or cookies)
 /// and blocks `<meta http-equiv=refresh>` navigation, which no other directive covers (ADR-0023).
 pub(crate) const STRICT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; \
@@ -519,14 +548,20 @@ pub(crate) fn is_script_capable_media_type(ct: &str) -> bool {
 /// `nosniff`, the strict CSP, and `Content-Disposition: attachment` for a script-capable type
 /// other than HTML (HTML stays inline: docs pages, render-html). A value that is not exactly one
 /// media type (a comma list, a slash-less value) fails closed: a browser may read it as a
-/// script-capable type the classifier did not see, so it is an attachment too. Callers must not
+/// script-capable type the classifier did not see, so it is an attachment too, and so is one
+/// that is not ASCII or that `HeaderValue` refuses: the caller then sends a fallback type, so
+/// nothing vouches for what the verb meant. Callers pass the type the verb CHOSE and must not
 /// insert these headers themselves.
 pub(crate) fn harden_verb_output_headers(headers: &mut axum::http::HeaderMap, content_type: &str) {
     use axum::http::HeaderValue;
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.insert("content-security-policy", HeaderValue::from_static(STRICT_CSP));
     let base = media_base(content_type);
-    if !is_single_media_type(content_type) || (base != "text/html" && is_script_capable_media_type(&base)) {
+    if !is_single_media_type(content_type)
+        || !content_type.is_ascii()
+        || HeaderValue::from_str(content_type).is_err()
+        || (base != "text/html" && is_script_capable_media_type(&base))
+    {
         headers.insert(
             axum::http::header::CONTENT_DISPOSITION,
             HeaderValue::from_static("attachment"),
@@ -700,6 +735,8 @@ mod tests {
         assert!(attached("text/html,image/svg+xml,"));
         assert!(attached("svg"));
         assert!(attached("image/svg+xml;x=\u{e9}"));
+        // Inline as a type, so only the rule for a value HeaderValue refuses makes this an attachment.
+        assert!(attached("text/html;x=\u{e9}"));
         assert!(attached("application/xml"));
         assert!(!attached("text/html"));
         assert!(!attached("TEXT/HTML; charset=utf-8"));
@@ -712,7 +749,7 @@ mod tests {
         assert_eq!(colon_verb(":bulkImport"), ":bulkImport");
         // Splits on the LAST colon, like the route grammar.
         assert_eq!(colon_verb("a:b:c"), ":c");
-        // MIN-9: no colon (a bare-object data-plane path, or a site-asset name) → no
+        // No colon (a bare-object data-plane path, or any unrouted path) → no
         // verb, so restact_verb is empty rather than echoing a non-verb path.
         assert_eq!(colon_verb("index.html"), "");
         assert_eq!(colon_verb("room/1"), "");

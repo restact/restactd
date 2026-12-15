@@ -11,7 +11,7 @@ set -eu
 report="${1:?usage: update-pins-issue.sh REPORT-FILE [PRODUCER-EXIT]}"
 rc="${2:-0}"
 title="Pins behind the cooldown rule"
-repo="${GITHUB_REPOSITORY:-stackumi/restactd}"
+repo="${GITHUB_REPOSITORY:-restact/restactd}"
 body="$(mktemp "${TMPDIR:-/tmp}/update-pins-issue.XXXXXX")"
 trap 'rm -f "$body"' EXIT
 incomplete=0

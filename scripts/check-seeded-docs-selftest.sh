@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Self-test of check-seeded-docs.py: a clean fixture and the real tree pass; a listed page with no
-# docs/<stem>.md, an extra row in site/docs.html and a seed-docs.sh loop that differs each fail and
-# name the page.
+# docs/<stem>.md, a manifest title that drifted from the page's first heading, an entry that reads another file than its page, a page
+# with no heading and a page listed twice each fail and name the page; a manifest that is not JSON exits 2.
 #
-# Interface the gate must keep: `python3 scripts/check-seeded-docs.py [REPO_ROOT]` reads SEEDED_DOCS
-# from REPO_ROOT/host/src/bootstrap.rs, the DOCS rows of REPO_ROOT/site/docs.html and the `for ... in`
-# list of REPO_ROOT/scripts/seed-docs.sh. Exit 0 clean, 1 on a defect (named on stderr), 2 on a
-# layout error (a file or list that cannot be found, an empty list, or a usage error).
+# Interface the gate must keep: `python3 scripts/check-seeded-docs.py [REPO_ROOT]` reads the `docs/<stem>`
+# object entries of REPO_ROOT/docs/restact-seed.json (ADR-0193).
+# Each listed page must exist as REPO_ROOT/docs/<stem>.md and carry the title "<first '# ' heading> — REST:ACT".
+# Exit 0 clean, 1 on a defect (named on stderr), 2 on a layout error (a file that cannot be found,
+# a manifest with no page entry, or a usage error).
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 g="$here/check-seeded-docs.py"
@@ -24,23 +25,16 @@ expect_fail() {
 }
 
 fixture() {
-  rm -rf "${t:?}/host" "$t/docs" "$t/site" "$t/scripts"
-  mkdir -p "$t/host/src" "$t/docs" "$t/site" "$t/scripts"
-  printf '%s\n' 'pub(crate) const SEEDED_DOCS: &[&str] = &["README", "cli", "http-api"];' > "$t/host/src/bootstrap.rs"
-  for s in README cli http-api; do echo "# $s" > "$t/docs/$s.md"; done
-  cat > "$t/site/docs.html" <<'H'
-    const DOCS = [
-      ["README", "Overview", "d"],
-      ["cli",
-       "CLI", "d"],
-      ["http-api", "HTTP API", "d"],
-    ];
-H
-  cat > "$t/scripts/seed-docs.sh" <<'S'
-for name in README cli http-api; do
-  :
-done
-S
+  rm -rf "${t:?}/docs"
+  mkdir -p "$t/docs"
+  for s in README cli http-api; do printf '# Page %s\n' "$s" > "$t/docs/$s.md"; done
+  cat > "$t/docs/restact-seed.json" <<'M'
+{"restact_seed": 1, "entries": [
+  {"object": "docs/README", "text": {"document": "README.md"}, "members": {"title": "Page README — REST:ACT"}, "optional": true},
+  {"object": "docs/cli", "text": {"document": "cli.md"}, "members": {"title": "Page cli — REST:ACT"}, "optional": true},
+  {"object": "docs/http-api", "text": {"document": "http-api.md"}, "members": {"title": "Page http-api — REST:ACT"}, "optional": true}
+]}
+M
 }
 
 fixture
@@ -49,23 +43,26 @@ rc=$(run); [ "$rc" = 0 ] || bad "clean fixture must pass, got $rc: $(cat "$t/err
 fixture; rm "$t/docs/cli.md"
 expect_fail "a listed page with no file" cli
 
-fixture; sed -i 's|\["http-api", "HTTP API", "d"\],|["http-api", "HTTP API", "d"], ["extra-page", "X", "d"],|' "$t/site/docs.html"
-expect_fail "an extra row in site/docs.html" extra-page
+fixture; printf '# Renamed heading\n' > "$t/docs/cli.md"
+expect_fail "a title that drifted from the page's heading" cli
 
-fixture; sed -i 's|^for name in .*; do|for name in README cli http-api stray; do|' "$t/scripts/seed-docs.sh"
-expect_fail "a seed-docs.sh loop that differs" stray
+fixture; sed -i 's|"document": "cli.md"|"document": "other.md"|' "$t/docs/restact-seed.json"
+expect_fail "an entry that reads another file than its page" cli
 
-fixture; sed -i 's|^for name in .*; do|for name in README cli; do|' "$t/scripts/seed-docs.sh"
-expect_fail "a seed-docs.sh loop missing a page" http-api
+fixture; printf 'no heading here\n' > "$t/docs/cli.md"
+expect_fail "a page with no '# ' heading" cli
 
-fixture; echo 'fn main() {}' > "$t/host/src/bootstrap.rs"
-rc=$(run); [ "$rc" = 2 ] || bad "no SEEDED_DOCS must exit 2, got $rc"
+fixture; sed -i '3a\  {"object": "docs/cli", "text": {"document": "cli.md"}, "members": {"title": "Page cli — REST:ACT"}, "optional": true},' "$t/docs/restact-seed.json"
+expect_fail "a page listed twice" cli
 
-fixture
-printf '%s\n' 'pub(crate) const SEEDED_DOCS: &[&str] = &[];' > "$t/host/src/bootstrap.rs"
-printf '    const DOCS = [\n    ];\n' > "$t/site/docs.html"
-sed -i 's|^for name in .*; do|for name in ; do|' "$t/scripts/seed-docs.sh"
-rc=$(run); [ "$rc" = 2 ] || bad "an empty SEEDED_DOCS must exit 2, not pass vacuously; got $rc"
+fixture; echo '{"restact_seed": 1, "entries": [' > "$t/docs/restact-seed.json"
+rc=$(run); [ "$rc" = 2 ] || bad "a manifest that is not JSON must exit 2, got $rc"
+
+fixture; echo '{"restact_seed": 1, "entries": [{"verb": "x:y", "module": "x.js"}]}' > "$t/docs/restact-seed.json"
+rc=$(run); [ "$rc" = 2 ] || bad "a manifest with no docs/<stem> entry must exit 2, got $rc"
+
+fixture; rm "$t/docs/restact-seed.json"
+rc=$(run); [ "$rc" = 2 ] || bad "no manifest must exit 2, got $rc"
 
 rc=$(python3 "$g" "$t" extra >/dev/null 2>&1; echo $?); [ "$rc" = 2 ] || bad "an extra argument must exit 2, got $rc"
 

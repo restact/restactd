@@ -45,7 +45,9 @@ interface llm {
     /// is set. `max-output-tokens` is clamped to the host ceiling, never raised
     /// past it. The Connectors draft's §Model Completion includes these bounds:
     /// at most 64 messages and 64 KiB per request, and at most 4 calls per
-    /// invocation tree.
+    /// invocation tree. A finite `temperature` goes to the provider as
+    /// given and is never dropped silently; the reference host refuses a non-finite
+    /// one with `invalid-input`.
     record completion-request {
         connector: string,
         system: option<string>,

@@ -46,6 +46,7 @@ fn decl(headers: &[&str], produces: &[&str], redirects: Redirects) -> HttpDecl {
 /// A synthetic wasm verb whose component imports exactly `imports`.
 fn wasm_verb(imports: &[&str], http: Option<HttpDecl>) -> VerbInfo {
     VerbInfo {
+        owner_authored: false,
         http,
         route: "t11:probe".to_string(),
         name: "probe".to_string(),
@@ -103,7 +104,6 @@ fn world_and_interfaces(vi: &VerbInfo) -> (String, Vec<String>) {
 
 // ---- the world table ------------------------------------------------------------------------
 
-#[test]
 fn an_http_component_reports_the_http_handler_world_that_extends_its_base() {
     let cases: [(&[&str], &str); 5] = [
         (&["host", "request", "response"], "plugin-http-handler"),
@@ -129,7 +129,6 @@ fn an_http_component_reports_the_http_handler_world_that_extends_its_base() {
     }
 }
 
-#[test]
 fn an_http_component_with_no_extending_world_reports_its_base_world_unchanged() {
     let cases: [(&[&str], &str); 4] = [
         (&["host", "compose", "request", "response"], "plugin-compose"),
@@ -147,7 +146,6 @@ fn an_http_component_with_no_extending_world_reports_its_base_world_unchanged() 
 
 /// A component that imports `request` and `response` itself and an HTTP declaration that adds them again
 /// must not list either twice.
-#[test]
 fn a_component_importing_request_and_response_lists_each_once() {
     let (_, ifaces) = world_and_interfaces(&wasm_verb(&["host", "request", "response"], http()));
     for i in ["rest-act:plugin/request", "rest-act:plugin/response"] {
@@ -155,7 +153,6 @@ fn a_component_importing_request_and_response_lists_each_once() {
     }
 }
 
-#[test]
 fn an_http_verb_lists_request_and_response_even_when_the_component_imports_neither() {
     let (world, ifaces) = world_and_interfaces(&wasm_verb(&["host"], http()));
     assert_eq!(world, "plugin-http-handler");
@@ -180,7 +177,6 @@ fn an_http_script_verb_reports_the_world_its_grants_select() {
     }
 }
 
-#[test]
 fn a_verb_that_is_not_an_http_verb_keeps_its_world_and_lists_neither_interface() {
     let cases = [
         (wasm_verb(&["host", "identity", "object", "request", "response"], None), "plugin-object"),
@@ -203,7 +199,6 @@ fn a_verb_that_is_not_an_http_verb_keeps_its_world_and_lists_neither_interface()
 
 // ---- the descriptor's httpVerb --------------------------------------------------------------
 
-#[test]
 fn the_descriptor_carries_the_declaration_with_the_produces_type_first() {
     let mut vi = script_verb(&[], Some(decl(&["x-b", "x-a"], &["text/csv", "text/html", "application/xml"], Redirects::SameOrigin)));
     vi.produces = Some("text/html".to_string());
@@ -222,7 +217,6 @@ fn the_descriptor_carries_the_declaration_with_the_produces_type_first() {
 }
 
 /// ADR-0161 D24: a verify-gated verb's descriptor names the scheme and nothing else of the gate.
-#[test]
 fn a_verify_gated_descriptor_names_the_scheme_and_nothing_else_of_the_gate() {
     let mut d = decl(&["x-github-event"], &[], Redirects::None);
     d.verify = Some(crate::http_verb::VerifyDecl {
@@ -243,7 +237,6 @@ fn a_verify_gated_descriptor_names_the_scheme_and_nothing_else_of_the_gate() {
     }
 }
 
-#[test]
 fn a_descriptor_with_no_declared_fields_still_carries_the_required_members() {
     let d = crate::discovery::verb_descriptor_json(&wasm_verb(&["host"], http()));
     let h = &d["httpVerb"];
@@ -254,7 +247,6 @@ fn a_descriptor_with_no_declared_fields_still_carries_the_required_members() {
 
 /// The x-restact schema is the contract: its `$defs.verb`, `httpVerb` and `world` are strict, so the
 /// emitted members must be declared, required members present, and the enums respected.
-#[test]
 fn an_http_verb_descriptor_satisfies_the_x_restact_schema() {
     let schema = schema();
     let verb_props = schema["$defs"]["verb"]["properties"].as_object().expect("verb props");
@@ -304,7 +296,6 @@ fn an_http_verb_descriptor_satisfies_the_x_restact_schema() {
 
 // ---- service.httpVerbs ----------------------------------------------------------------------
 
-#[test]
 fn the_ceiling_is_advertised_sorted_and_only_when_the_switch_is_on() {
     let on = state_with(Some(HttpVerbsConfig::for_test(&["x-b", "accept", "x-a"], &[], false)));
     let svc = crate::discovery::service_config_json(&on);
@@ -318,7 +309,6 @@ fn the_ceiling_is_advertised_sorted_and_only_when_the_switch_is_on() {
     assert!(!names(&svc["features"]).contains(&"verb-http-handler".to_string()));
 }
 
-#[test]
 fn the_advertised_ceiling_never_lists_a_denied_name() {
     // The default ceiling, built through the real parse, never reaches the deny.
     let vals = crate::http_verb::EnvValues { handlers: Some("1"), ..Default::default() };
@@ -339,7 +329,6 @@ fn the_advertised_ceiling_never_lists_a_denied_name() {
 
 /// A header this server reads identity from is on the deny, so discovery never offers it to a verb author:
 /// not an operator-named one, and not a default name an operator has turned into one.
-#[test]
 fn the_advertised_ceiling_never_lists_a_header_the_server_reads_identity_from() {
     use crate::http_verb::IdentityHeader;
     let identity = ["X-Auth-Subject", "Accept-Language"]
@@ -355,7 +344,6 @@ fn the_advertised_ceiling_never_lists_a_header_the_server_reads_identity_from() 
     }
 }
 
-#[test]
 fn service_http_verbs_satisfies_the_x_restact_schema() {
     let schema = schema();
     let def = &schema["$defs"]["httpVerbs"];
@@ -420,7 +408,6 @@ fn http_state() -> Arc<AppState> {
 /// Statuses the draft refuses outright, which an operation must never list.
 const REFUSED: [&str; 13] = ["100", "101", "206", "304", "301", "307", "308", "401", "407", "412", "416", "429", "500"];
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_same_origin_function_lists_302_and_a_function_without_a_grant_does_not() {
     let st = http_state();
     let p = uniq("t11");
@@ -444,7 +431,6 @@ async fn a_same_origin_function_lists_302_and_a_function_without_a_grant_does_no
     assert!(s.contains(&"200".to_string()), "control: {s:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_action_with_a_redirect_grant_lists_303_not_302() {
     let st = http_state();
     let p = uniq("t11");
@@ -462,7 +448,6 @@ async fn an_action_with_a_redirect_grant_lists_303_not_302() {
     assert!(s.contains(&"201".to_string()), "control: {s:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn declared_request_headers_are_header_parameters_and_undeclared_ones_are_not() {
     let st = http_state();
     let p = uniq("t11");
@@ -475,7 +460,6 @@ async fn declared_request_headers_are_header_parameters_and_undeclared_ones_are_
     assert!(hp["schema"].is_object(), "{hp}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_verb_that_is_not_an_http_verb_keeps_its_operation_unchanged() {
     let st = http_state();
     let p = uniq("t11");
@@ -488,7 +472,6 @@ async fn a_verb_that_is_not_an_http_verb_keeps_its_operation_unchanged() {
 
 /// An accessor verb's operation lists only the statuses its name admits (ADR-0161 D24; the draft's Status
 /// section): `201` from `create`, `204` from `create`, `update`, `set` and `delete`.
-#[tokio::test(flavor = "multi_thread")]
 async fn an_accessor_operation_lists_only_the_statuses_its_name_admits() {
     let st = http_state();
     let p = uniq("t11acc");
@@ -513,7 +496,6 @@ async fn an_accessor_operation_lists_only_the_statuses_its_name_admits() {
 
 /// OpenAPI 3.1 ignores a header parameter named `Accept`, `Content-Type` or `Authorization`, so listing one
 /// documents nothing; the media types ride in the content objects instead.
-#[tokio::test(flavor = "multi_thread")]
 async fn accept_and_content_type_are_not_header_parameters() {
     let st = state_with(Some(HttpVerbsConfig::for_test(&["accept", "content-type", "x-a"], &[], false)));
     let p = uniq("t11");
@@ -529,7 +511,6 @@ async fn accept_and_content_type_are_not_header_parameters() {
 }
 
 /// A redirect response names where its target comes from.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_redirect_response_declares_a_location_header() {
     let st = http_state();
     let p = uniq("t11");
@@ -538,4 +519,42 @@ async fn a_redirect_response_declares_a_location_header() {
         let h = op["responses"][code]["headers"].as_object().unwrap_or_else(|| panic!("{code} declares `headers`: {}", op["responses"][code]));
         assert!(h.keys().any(|k| k.eq_ignore_ascii_case("location")), "{code} declares Location: {h:?}");
     }
+}
+
+#[test]
+fn http_verb_world_and_interface_reporting_cases() {
+    crate::tests::test_support::run_cases!(
+        an_http_component_reports_the_http_handler_world_that_extends_its_base,
+        an_http_component_with_no_extending_world_reports_its_base_world_unchanged,
+        a_component_importing_request_and_response_lists_each_once,
+        an_http_verb_lists_request_and_response_even_when_the_component_imports_neither,
+        a_verb_that_is_not_an_http_verb_keeps_its_world_and_lists_neither_interface,
+    );
+}
+
+#[test]
+fn http_verb_descriptor_and_ceiling_schema_cases() {
+    crate::tests::test_support::run_cases!(
+        the_descriptor_carries_the_declaration_with_the_produces_type_first,
+        a_verify_gated_descriptor_names_the_scheme_and_nothing_else_of_the_gate,
+        a_descriptor_with_no_declared_fields_still_carries_the_required_members,
+        an_http_verb_descriptor_satisfies_the_x_restact_schema,
+        the_ceiling_is_advertised_sorted_and_only_when_the_switch_is_on,
+        the_advertised_ceiling_never_lists_a_denied_name,
+        the_advertised_ceiling_never_lists_a_header_the_server_reads_identity_from,
+        service_http_verbs_satisfies_the_x_restact_schema,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_verb_openapi_redirects_and_parameters_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_same_origin_function_lists_302_and_a_function_without_a_grant_does_not,
+        an_action_with_a_redirect_grant_lists_303_not_302,
+        declared_request_headers_are_header_parameters_and_undeclared_ones_are_not,
+        a_verb_that_is_not_an_http_verb_keeps_its_operation_unchanged,
+        an_accessor_operation_lists_only_the_statuses_its_name_admits,
+        accept_and_content_type_are_not_header_parameters,
+        a_redirect_response_declares_a_location_header,
+    );
 }

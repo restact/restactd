@@ -65,10 +65,9 @@ The binding mode decides whether an object and its verbs are coupled. The operat
 | Mode | Deploying a verb on an object that does not exist |
 |---|---|
 | `implicit` | allowed; object and verbs are independent |
-| `auto-create` | allowed; the object is created, owned by the deployer |
 | `strict` | refused with `409`; create the object first |
 
-In the coupled modes (`auto-create` and `strict`) you also need to own an existing object to deploy a verb onto it, and `DELETE /v1/<obj>` removes every verb anchored at the object (those bound to it and the `{id}` patterns beneath it) along with its data. If any of them isn't yours to remove, the whole delete is refused with `403`. A server with authentication configured defaults to `strict`; one without defaults to `implicit`. See [Configuration](../configuration.md).
+Under `strict` you also need to own an existing object, and be allowed to write it, to deploy a verb onto it, and `DELETE /v1/<obj>` removes every verb anchored at the object (those bound to it and the `{id}` patterns beneath it) along with its data. If any of them isn't yours to remove, the whole delete is refused with `403`. A server with authentication configured defaults to `strict`; one without defaults to `implicit`. See [Configuration](../configuration.md).
 
 ## Accessor verbs
 
@@ -78,4 +77,4 @@ An accessor's `execute` policy governs only the method it serves. Every other pa
 
 ## Native verbs
 
-A verb can also be a function in the host's own Rust code, registered by a program that embeds restactd. A native verb is addressed, composed and authorised exactly like an uploaded one, and it is trusted code, so it consumes no fuel. An uploaded verb at the same route replaces the native default, and removing the upload brings the native one back. See [Embed restactd in a Rust app](../building-applications.md).
+A verb can also be a function in the host's own Rust code, registered by a program that embeds restactd. A native verb is addressed, composed and authorised exactly like an uploaded one, and it is trusted code, so it consumes no fuel. A native verb's own route cannot be written, and an uploaded verb at a more specific route overrides it only when the embedder opted that native in with `Shadow::Allow`; removing the upload brings the native one back. See [Embed restactd in a Rust app](../building-applications.md).

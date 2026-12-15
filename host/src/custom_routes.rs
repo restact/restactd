@@ -126,9 +126,9 @@ impl RouteExecutor {
     /// `principal` pays one call; the stored bytes are charged to the row's `$owner` against
     /// `RESTACT_QUOTA_STORAGE_BYTES` (ADR-0152), as a data-plane blob `PUT` does. An over-cap write
     /// is refused `quota` and stores nothing.
-    /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
-    /// inner whitespace) or holds a control character is refused `invalid-input`; an empty one
-    /// is stored as `application/octet-stream`.
+    /// A non-empty `content_type` that is not exactly one ASCII media type (a comma list, no
+    /// slash, inner whitespace, a non-ASCII character) or holds a control character is refused
+    /// `invalid-input`; an empty one is stored as `application/octet-stream`.
     pub fn object_put_blob(
         &self,
         path: &str,
@@ -437,7 +437,7 @@ pub(crate) fn custom_route_handler(
                 let resp = match tokio::task::spawn_blocking(move || {
                     tracing::dispatcher::with_default(&carry_dispatch, || {
                         let _entered = carry_span.enter();
-                        crate::wasm_exec::with_request_deadline(deadline, || handler(rc))
+                        crate::wasm_exec::on_blocking_pool(|| crate::wasm_exec::with_request_deadline(deadline, || handler(rc)))
                     })
                 })
                 .await

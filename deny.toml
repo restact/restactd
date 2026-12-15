@@ -24,25 +24,6 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # Security advisories (vulnerabilities/unsound) error by default. Add an entry
 # here only with a written justification when a fix is genuinely unavailable.
 ignore = [
-    # NOT APPLICABLE to our usage. The Marvin Attack is an RSA *private-key
-    # decryption* timing sidechannel in the pure-Rust `rsa` crate (no patched
-    # release yet). It is pulled in only by `jsonwebtoken`'s `rust_crypto` backend
-    # (chosen so the JWT/JWKS path is fully C-free — no `ring`/`aws-lc`). Our OIDC
-    # code (ADR-0026 Phase 2, `host/src/oidc.rs`) does **signature VERIFICATION
-    # with PUBLIC keys** fetched from a JWKS — we never hold or use an RSA private
-    # key, so the private-key timing channel cannot be exercised. DROP THIS ENTRY
-    # once the `rsa` crate ships a fixed release (track RustCrypto/RSA#626); see the
-    # `rsa`/Marvin note in CLAUDE.md.
-    "RUSTSEC-2023-0071",
-    # NOT APPLICABLE to our usage, by the same reasoning as the entry above. A
-    # timing side channel in `crypto-bigint` 0.5's constant-time arithmetic,
-    # reachable only through `jsonwebtoken`'s `rust_crypto` backend (p256/p384 →
-    # elliptic-curve 0.13, which requires crypto-bigint 0.5; the fix is 0.7.6).
-    # The host's only EC use is ES256 signature VERIFICATION against PUBLIC JWKS
-    # keys; it never holds an EC private key, so no secret integer reaches the
-    # affected operations. DROP THIS ENTRY once jsonwebtoken moves to p256 0.14 /
-    # elliptic-curve 0.14.
-    "RUSTSEC-2026-0387",
     # Informational, not a vulnerability: `chrono` is unmaintained and has no
     # patched release. Nothing here names it. `rmcp` (host and client; 3.9.0 and
     # 3.10.0) and `monty` with `monty-types` (the Python runner; 1.4.0 to 1.6.0)

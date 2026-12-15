@@ -10,7 +10,7 @@ publish = false
 wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
 # Embedded QuickJS, pinned exactly; features stay `std` (check with `cargo tree -e features --target wasm32-wasip2` on a bump).
 # Never call `set_memory_limit`: the heap cap is the counting allocator's (src/heap.rs, ADR-0179).
-rquickjs = { version = "=0.14.0", default-features = false, features = ["std"] }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }
 
 [lib]
 crate-type = ["cdylib"]

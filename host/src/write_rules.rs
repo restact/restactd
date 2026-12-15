@@ -1,0 +1,475 @@
+//! The checks a write shares across its doors (ADR-0193 D15): `POST /v1/modules`, the data-plane
+//! `PUT` and startup seeding all refuse the same input for the same reason, so one rule has one body.
+//!
+//! What stays in each handler is what only that door has: the caller's authority, M3, raw-query decoding,
+//! quotas, preconditions and the binding gate's HTTP mapping. The constructor reads the environment (the
+//! per-verb ceilings), so this file is server-only (`SERVER_ONLY_SOURCES`).
+
+use crate::*;
+
+use crate::policy::Subject;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A refused write: the answer a handler gives, and the text a seed plan reports.
+pub(crate) struct Refusal {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    pub(crate) detail: String,
+    /// The `instance` of the problem document (the route or object path, or empty).
+    pub(crate) instance: String,
+}
+
+impl Refusal {
+    fn invalid(detail: impl Into<String>, instance: &str) -> Self {
+        Refusal { status: StatusCode::BAD_REQUEST, code: "invalid-input", detail: detail.into(), instance: instance.to_string() }
+    }
+
+    pub(crate) fn into_response(self) -> Response {
+        problem(self.status, self.code, self.detail, &self.instance)
+    }
+}
+
+/// The bound on a declared verb `description` (ADR-0102 D1): a constant, not a configuration knob, since the
+/// schema itself carries no `maxLength` (another server may accept longer text and still validate).
+const MAX_DESCRIPTION_BYTES: usize = 1024;
+
+/// The most `calls` entries one upload may declare, counted as supplied (non-empty after trim, before
+/// de-duplication). Each entry is also bounded by `RESTACT_MAX_ROUTE_BYTES`.
+const MAX_DECLARED_CALLS: usize = 256;
+
+/// The longest `produces` value, in bytes as received (query-decoded).
+pub(crate) const MAX_PRODUCES_BYTES: usize = 256;
+
+/// The settings a write is judged by. Built from the running server (`from_state`), per request, so a
+/// ceiling changed in the environment applies to the next upload.
+pub(crate) struct WriteRules {
+    /// `RESTACT_MAX_ROUTE_BYTES`.
+    pub(crate) max_route_bytes: usize,
+    /// The `RESTACT_MAX_VERB_*` ceilings an uploader-requested limit is clamped to.
+    ceiling: Limits,
+    /// Whether the host offers `llm-connector`, which a script verb needs to be granted `llm`.
+    llm_connector: bool,
+    /// The secrets-mount pattern (ADR-0087), if one is configured.
+    pub(crate) secrets_mount: Option<String>,
+    /// The object-binding mode.
+    pub(crate) binding: ObjectBinding,
+}
+
+/// The effective capability grants a deploy declares.
+pub(crate) struct Grants {
+    pub(crate) compose: bool,
+    pub(crate) data: bool,
+    pub(crate) event: bool,
+    pub(crate) llm: bool,
+}
+
+/// The members of an object write, split into values to set and names to remove.
+pub(crate) struct Members {
+    pub(crate) incoming: BTreeMap<String, serde_json::Value>,
+    pub(crate) removals: BTreeSet<String>,
+}
+
+/// The server-side ceiling for uploader-requested per-verb limits (M1), read from the environment
+/// (`RESTACT_MAX_VERB_FUEL` / `RESTACT_MAX_VERB_MEMORY_MB` / `RESTACT_MAX_VERB_WALL_MS`) with the published defaults.
+fn verb_limit_ceiling() -> Limits {
+    let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+    Limits {
+        fuel: env_u64("RESTACT_MAX_VERB_FUEL", crate::wasm_exec::DEFAULT_MAX_VERB_FUEL),
+        // The same value sizes the pooling allocator's per-slot reservation, so a clamp-approved grant is
+        // always one the pool can back.
+        memory_bytes: crate::wasm_exec::max_verb_memory_bytes(),
+        wall_clock_ms: env_u64("RESTACT_MAX_VERB_WALL_MS", crate::wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
+    }
+}
+
+/// Parse the `kind` upload param; defaults to `action`, and so does any other value.
+pub(crate) fn parse_kind(s: Option<&str>) -> VerbKind {
+    match s {
+        Some("function") => VerbKind::Function,
+        _ => VerbKind::Action,
+    }
+}
+
+/// A route's object path must be canonical. The registry ignores empty segments, so
+/// `/x`, `x/`, `a//b` and `/` (also after percent decoding) all alias a different spelling's registration; refuse
+/// them on the verb-defining and verb-property routes, for every caller. The empty object path (the service
+/// root, `:verb`) is canonical.
+pub(crate) fn non_canonical_object_path(route: &str) -> bool {
+    let (object_path, _verb) = crate::wasm_exec::split_route(route);
+    !object_path.is_empty()
+        && object_path
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == ".." || s.starts_with('@'))
+}
+
+pub(crate) fn check_canonical_route(route: &str) -> Result<(), Refusal> {
+    if non_canonical_object_path(route) {
+        return Err(Refusal::invalid(
+            "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'",
+            route,
+        ));
+    }
+    Ok(())
+}
+
+/// The route bound (#862), in decoded UTF-8 bytes of the longer of the request route and its stored (`{x}` -> `{id}`)
+/// form: every discovery surface repeats the route.
+fn route_len(route: &str) -> usize {
+    route.len().max(crate::registry::canonical_route(route).len())
+}
+
+/// A declared entry in the one spelling a discovery entry writes: the `/a/:x` alias joined as a route's is, then the
+/// object path without empty segments (so `a/:x` and `/a:x` are `a:x`), `:`, the verb name. A `*:` pattern
+/// (`*/:x` joins to `*:x`) and an entry with no `:` are otherwise left as written; `{x}` is kept, since on a
+/// concrete entry it names an object (ADR-0043).
+pub(crate) fn canonical_call_entry(e: &str) -> String {
+    let e = &*crate::registry::join_verb_alias(e);
+    if e.starts_with('*') || !e.contains(':') {
+        return e.to_string();
+    }
+    let (path, verb) = crate::wasm_exec::split_route(e);
+    let path: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    format!("{}:{verb}", path.join("/"))
+}
+
+/// Whether `s` begins with a URI scheme and `://` (RFC 3986 scheme grammar, any letter case).
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once("://") else { return false };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Bound the declared `produces` value; never truncates.
+pub(crate) fn check_produces_len(produces: Option<&str>, verb: &str) -> Result<(), Refusal> {
+    match produces {
+        Some(pr) if pr.len() > MAX_PRODUCES_BYTES => {
+            Err(Refusal::invalid(format!("produces exceeds {MAX_PRODUCES_BYTES} bytes (got {})", pr.len()), verb))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `produces` is a header value naming exactly one ASCII media type, so a bad value fails visibly at deploy (a 201 and a
+/// silently dropped header otherwise).
+pub(crate) fn check_produces_media(produces: &str, verb: &str) -> Result<(), Refusal> {
+    // Exactly one media type (#977): a list or a slash-less value could be read by a browser as a
+    // script-capable type the host's classifier did not see. It runs first so a non-ASCII value gets
+    // this message, not the bare header-value one.
+    if !produces.is_ascii() || !crate::http_util::is_single_media_type(produces) {
+        return Err(Refusal::invalid(
+            "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)",
+            verb,
+        ));
+    }
+    // A control character in a parameter passes the type test above but is not a header value.
+    if HeaderValue::from_str(produces).is_err() {
+        return Err(Refusal::invalid("produces is not a valid media type", verb));
+    }
+    Ok(())
+}
+
+/// Only a function may answer with the presentation media type, by `produces` or any `http_produces` entry
+/// (restact#279). Shared by the deploy handler and the seed plan, which deploy without it.
+pub(crate) fn check_presentation_kind(kind: VerbKind, produces: Option<&str>, http_produces: &[String], verb: &str) -> Result<(), Refusal> {
+    if kind != VerbKind::Action {
+        return Ok(());
+    }
+    let ui = crate::discovery::is_presentation_type;
+    let param = if produces.is_some_and(ui) {
+        "produces"
+    } else if http_produces.iter().any(|t| ui(t)) {
+        "http_produces"
+    } else {
+        return Ok(());
+    };
+    Err(Refusal::invalid(
+        format!("{param} names {}, which only a function may answer with (kind=function)", crate::discovery::PRESENTATION_MEDIA_TYPE),
+        verb,
+    ))
+}
+
+/// Bound a decoded verb description; over the bound is refused, never truncated (the deployer's own text).
+pub(crate) fn check_description_len(description: &str, verb: &str) -> Result<(), Refusal> {
+    if description.len() > MAX_DESCRIPTION_BYTES {
+        return Err(Refusal::invalid(
+            format!("description exceeds {MAX_DESCRIPTION_BYTES} bytes (got {})", description.len()),
+            verb,
+        ));
+    }
+    Ok(())
+}
+
+/// ADR-0108 D1/D2: `exec` is strict (`public` | `owner`, anything else refused) and sets `execute` only.
+pub(crate) fn parse_exec(exec: Option<&str>, verb: &str) -> Result<Option<Subject>, Refusal> {
+    match exec {
+        None => Ok(None),
+        Some("public") => Ok(Some(Subject::Public)),
+        Some("owner") => Ok(Some(Subject::Owner)),
+        Some(other) => Err(Refusal::invalid(format!("exec must be 'public' or 'owner' (got '{other}')"), verb)),
+    }
+}
+
+/// The members of an object write (the data plane's per-member rules): `$policy` validated and stored canonical
+/// (ADR-0031), `$owner` a restatement (ADR-0111 D1, decided in `check_object_write`), every other `$`/`@` name refused
+/// (ADR-0023), a top-level `null` a removal, every value normalised (ADR-0136 D6). A removal needs the authority that
+/// sets the member, and the authority to set `$policy` is the object's write policy, both enforced in `object_put`.
+pub(crate) fn check_members(obj: &serde_json::Map<String, serde_json::Value>, object_path: &str) -> Result<Members, Refusal> {
+    let mut incoming = BTreeMap::new();
+    let mut removals = BTreeSet::new();
+    for (k, v) in obj {
+        if k == "$policy" && v.is_null() {
+            removals.insert(k.clone());
+            continue;
+        }
+        if k == "$policy" {
+            if let Some(m) = store::policy_unknown_member(v) {
+                return Err(Refusal::invalid(
+                    format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"),
+                    object_path,
+                ));
+            }
+            let rec: store::ObjectPolicyRecord = match serde_json::from_value(v.clone()) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Err(Refusal::invalid(
+                        format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}"),
+                        object_path,
+                    ))
+                }
+            };
+            if !rec.all_tokens_valid() {
+                return Err(Refusal::invalid(
+                    "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)",
+                    object_path,
+                ));
+            }
+            incoming.insert(k.clone(), serde_json::Value::from(serde_json::to_string(&rec).unwrap_or_default()));
+            continue;
+        }
+        if k == "$owner" {
+            match v.as_str().map(str::trim) {
+                Some(s) if !s.is_empty() => {
+                    incoming.insert(k.clone(), s.into());
+                    continue;
+                }
+                _ => return Err(Refusal::invalid("'$owner' must be a non-empty subject string", object_path)),
+            }
+        }
+        if crate::wasm_exec::props::is_reserved_property(k) {
+            return Err(Refusal::invalid(format!("'{k}' is in a reserved namespace and cannot be set"), object_path));
+        }
+        if v.is_null() {
+            removals.insert(k.clone());
+            continue;
+        }
+        match crate::canonical_json::normalize_value(v.clone()) {
+            Ok(nv) => {
+                incoming.insert(k.clone(), nv);
+            }
+            Err(e) => return Err(Refusal::invalid(format!("property '{k}': {e}"), object_path)),
+        }
+    }
+    Ok(Members { incoming, removals })
+}
+
+/// A client-addressable object path: within the cap, not empty, no reserved `@` segment. The detail names the cap,
+/// never the path.
+pub(crate) fn check_object_path(object_path: &str) -> Result<(), Refusal> {
+    if is_addressable_object_path(object_path) {
+        return Ok(());
+    }
+    Err(Refusal::invalid(
+        if object_path.len() > MAX_OBJECT_PATH_BYTES {
+            path_cap_detail()
+        } else {
+            "object path is empty or uses the reserved '@' namespace".into()
+        },
+        "",
+    ))
+}
+
+/// The route bound (#862). Applied where a route can be created (deploy, `PUT :code`/`:policy`), never to stored
+/// verbs, reads or deletes, so an over-long stored verb still loads and can go.
+pub(crate) fn check_route_len(max: usize, route: &str) -> Result<(), Refusal> {
+    // The object part is capped whatever the operator's route bound: a longer one could be deployed but
+    // never addressed again. Counted as the route bound is: the longer of the request spelling and the
+    // stored `{id}` form.
+    let stored = crate::registry::canonical_route(route);
+    if crate::wasm_exec::split_route(route).0.len().max(crate::wasm_exec::split_route(&stored).0.len()) > MAX_OBJECT_PATH_BYTES {
+        return Err(Refusal::invalid(path_cap_detail(), ""));
+    }
+    let n = route_len(route);
+    if n > max {
+        return Err(Refusal::invalid(format!("route exceeds {max} bytes (got {n})"), route));
+    }
+    Ok(())
+}
+
+impl WriteRules {
+    pub(crate) fn from_state(state: &AppState) -> Self {
+        WriteRules {
+            max_route_bytes: state.max_route_bytes,
+            ceiling: verb_limit_ceiling(),
+            llm_connector: crate::egress::llm_connector_available(state.egress.as_ref()),
+            secrets_mount: state.secrets_mount.clone(),
+            binding: state.object_binding,
+        }
+    }
+
+    /// Rules for an offline command, from the server's own environment (ADR-0193 D7). `llm-connector` cannot be known
+    /// offline, so a script verb keeps the `llm` grant it asks for; the audit tolerates a narrower stored one.
+    pub(crate) fn from_env(binding: ObjectBinding) -> Result<Self, String> {
+        Ok(WriteRules {
+            max_route_bytes: crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref())?,
+            ceiling: verb_limit_ceiling(),
+            llm_connector: true,
+            secrets_mount: crate::secrets::secrets_mount_pattern_from_env(),
+            binding,
+        })
+    }
+
+    /// Rules for a unit test: no connector, the default ceilings and a 512-byte route bound.
+    #[cfg(test)]
+    pub(crate) fn for_tests(binding: ObjectBinding, secrets_mount: Option<&str>) -> Self {
+        WriteRules {
+            max_route_bytes: 512,
+            ceiling: verb_limit_ceiling(),
+            llm_connector: false,
+            secrets_mount: secrets_mount.map(String::from),
+            binding,
+        }
+    }
+
+    /// [`check_route_len`] at this host's `RESTACT_MAX_ROUTE_BYTES`.
+    pub(crate) fn check_route_len(&self, route: &str) -> Result<(), Refusal> {
+        check_route_len(self.max_route_bytes, route)
+    }
+
+    /// Whether `path` is an object the secrets mount names (ADR-0087), or lies below one. A seed that wrote a
+    /// `value` member there would store it in plain text, public-read.
+    fn at_or_below_secrets_mount(&self, path: &str) -> bool {
+        let Some(pattern) = self.secrets_mount.as_deref() else { return false };
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        (1..=segments.len()).any(|n| crate::secrets::mount_matches(pattern, &segments[..n].join("/")))
+    }
+
+    /// A seed's object path: what the data plane accepts, and no control character or `:` either (a seed is a
+    /// fixed list an operator reads, so the data plane's tolerance of them buys nothing), and never at or below the
+    /// secrets mount. The data plane keeps accepting control characters (ADR-0028).
+    pub(crate) fn check_seed_object_path(&self, path: &str) -> Result<(), Refusal> {
+        check_object_path(path)?;
+        if path.chars().any(char::is_control) {
+            return Err(Refusal::invalid("object path may not contain a control character", ""));
+        }
+        if path.contains(':') {
+            return Err(Refusal::invalid("object path may not contain ':'", ""));
+        }
+        if self.at_or_below_secrets_mount(path) {
+            return Err(Refusal::invalid("object path is at or below the secrets mount", ""));
+        }
+        Ok(())
+    }
+
+    /// A seed's verb route: canonical, within the route bound, naming a verb on a concrete object path (the root
+    /// scope and a leading wildcard are operator-gated over HTTP and are never seeded), on an anchor an object entry
+    /// could name.
+    pub(crate) fn check_seed_route(&self, route: &str) -> Result<(), Refusal> {
+        if route.chars().any(char::is_control) {
+            return Err(Refusal::invalid("route may not contain a control character", ""));
+        }
+        check_canonical_route(route)?;
+        self.check_route_len(route)?;
+        let (object_path, verb) = crate::wasm_exec::split_route(route);
+        if !route.contains(':') || verb.is_empty() {
+            return Err(Refusal::invalid("a verb route is '<object path>:<verb>'", ""));
+        }
+        if object_path.is_empty() {
+            return Err(Refusal::invalid("a verb at the root scope cannot be seeded", ""));
+        }
+        let first = object_path.split('/').next().unwrap_or("");
+        if first.starts_with('{') || first == "*" {
+            return Err(Refusal::invalid("a verb anchored at a leading wildcard cannot be seeded", ""));
+        }
+        // The anchor is an object path: whatever an object entry may not be, a verb's anchor may not be (`a:b:c` is
+        // the verb `c` on `a:b`, which an object entry could not name).
+        self.check_seed_object_path(object_path)
+    }
+
+    /// The declared `calls`: no URI scheme (the grammar reserves that form for calls to other servers, so a scheme
+    /// entry names no verb here), each entry within the route bound, and at most 256 of them.
+    pub(crate) fn check_calls(&self, entries: &[String], verb: &str) -> Result<(), Refusal> {
+        if let Some(e) = entries.iter().find(|e| has_uri_scheme(e)) {
+            let shown: String = e.chars().take(64).collect();
+            return Err(Refusal::invalid(
+                format!("calls entry '{shown}' begins with a URI scheme; a calls entry names a route on this host"),
+                verb,
+            ));
+        }
+        let max = self.max_route_bytes;
+        let mut count = 0usize;
+        for e in entries {
+            count += 1;
+            if e.len() > max {
+                return Err(Refusal::invalid(format!("calls entry exceeds {max} bytes (got {})", e.len()), verb));
+            }
+        }
+        if count > MAX_DECLARED_CALLS {
+            return Err(Refusal::invalid(format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})"), verb));
+        }
+        Ok(())
+    }
+
+    /// M1.1: each uploader-requested limit is clamped to the server ceiling, so a malicious upload cannot
+    /// self-grant unbounded fuel, memory or wall time. `mem_mb` is attacker-controlled: an overflowing byte
+    /// count is refused rather than wrapped (M1.2).
+    pub(crate) fn limits(&self, fuel: Option<u64>, mem_mb: Option<usize>, wall_ms: Option<u64>, verb: &str) -> Result<Limits, Refusal> {
+        let d = Limits::default();
+        let memory_bytes = match mem_mb {
+            Some(m) => match m.checked_mul(1024 * 1024) {
+                Some(b) => b,
+                None => return Err(Refusal::invalid(format!("mem_mb={m} overflows the byte count"), verb)),
+            },
+            None => d.memory_bytes,
+        };
+        Ok(Limits { fuel: fuel.unwrap_or(d.fuel), memory_bytes, wall_clock_ms: wall_ms.unwrap_or(d.wall_clock_ms) }.clamped_to(&self.ceiling))
+    }
+
+    /// Each grant parameter is exactly `allow` or `deny`: a typo must not grant a capability the deployer meant to
+    /// withhold. A script verb is granted `llm` only on a host that offers `llm-connector`; the rule lives here, where
+    /// the grant is declared, so a later policy or code write keeps whatever was stored.
+    pub(crate) fn grants(
+        &self,
+        compose: Option<&str>,
+        object: Option<&str>,
+        event: Option<&str>,
+        llm: Option<&str>,
+        lang: Option<&str>,
+        verb: &str,
+    ) -> Result<Grants, Refusal> {
+        for (name, value) in [("compose", compose), ("object", object), ("event", event), ("llm", llm)] {
+            if let Some(other) = value.filter(|v| !matches!(*v, "allow" | "deny")) {
+                let shown: String = other.chars().flat_map(char::escape_default).take(64).collect();
+                return Err(Refusal::invalid(format!("{name} must be 'allow' or 'deny' (got '{shown}')"), verb));
+            }
+        }
+        Ok(Grants {
+            compose: compose != Some("deny"),
+            data: object != Some("deny"),
+            event: event != Some("deny"),
+            llm: llm != Some("deny") && (lang.unwrap_or("application/wasm") == "application/wasm" || self.llm_connector),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_call_entry;
+
+    /// A pattern written in the alias spelling, `*/:x`, is the pattern `*:x`; the concrete rows are guards.
+    #[test]
+    fn call_entries_join_the_verb_alias() {
+        for (raw, want) in [("a/:x", "a:x"), ("/a/b/:x", "a/b:x"), ("*/:x", "*:x"), ("*:x", "*:x"), ("a:x", "a:x"), ("x", "x")] {
+            assert_eq!(canonical_call_entry(raw), want, "{raw:?}");
+        }
+    }
+}

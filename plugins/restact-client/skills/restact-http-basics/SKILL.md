@@ -62,8 +62,12 @@ neither document answers.
 > line. Point it at a server with `--url <base-url>` or `RESTACT_URL`, and give
 > it a token in `RESTACT_TOKEN` (never on the command line). If `restact` is not
 > on `PATH`, install it with
-> `cargo install --locked --git https://github.com/stackumi/restactd restact`.
+> `cargo install --locked --git https://github.com/restact/restactd restact`.
 > The plugin's MCP bootstrap caches the same build under `~/.cache/restact/restact/`.
+
+> An agent should run on a grant context, not a stored full token. The user creates the grant in their own
+> terminal (`restact grant create AGENT`, read-only unless `--write`); the agent never runs `restact grant`
+> commands, and works through the bridge's tools (see `restact-auth-tokens`).
 
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
 > `restact context add NAME --url http://… --allow-plaintext`,
@@ -95,8 +99,9 @@ taken from discovery, input placement, problem+json decoding). A function is a
 
 ```sh
 restact call docs:wordCount --query input='some text'      # function (GET)
-restact call demo:run --input 'echo hi'                    # action (POST); demo:run exists only on a host started with RESTACT_EXAMPLES=1
+restact call demo:run --input 'echo hi'                    # action (POST); demo:run exists only on a host whose RESTACT_SEED_DIRS names examples/
 restact call notes:publish --idempotency-key k1            # retry-safe
+restact call ws/1:summarize --write-scope ws/1             # bound every write of the call to ws/1 (or --write-scope-none)
 restact call docs:render --accept text/html -o out.html    # pick the Accept type, save the body
 restact call hooks:recv --input x --header x-event-type=push  # only headers the verb declares
 ```

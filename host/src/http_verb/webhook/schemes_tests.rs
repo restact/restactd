@@ -97,75 +97,87 @@ fn st_header(t: &str, extra: &str) -> String {
     format!("t={t},v1={ST_SIG}{extra}")
 }
 
+/// The name a variant answers to, by an exhaustive match so a new variant fails to compile until it is listed here.
+fn name_of(s: Scheme) -> &'static str {
+    match s {
+        Scheme::Github => "github",
+        Scheme::Stripe => "stripe",
+        Scheme::Slack => "slack",
+        Scheme::StandardWebhooks => "standard-webhooks",
+    }
+}
+
+// ---- registry vectors, scheme names, reasons, prefixes ----
+
 // ---- registry vectors ----
-
+/// `scheme_names_resolve`: `hmac-sha256` is a primitive of another registry; no scheme takes it.
 #[test]
-fn github_vector_recomputes() {
+fn registry_vectors_names_reasons_and_prefixes() {
+    // All four scheme vectors recompute.
     assert_eq!(run(Scheme::Github, GH_KEY, &github(GH_SIG), b"Hello, World!", NOW), Ok(()));
+    assert_eq!(run(Scheme::Slack, SLACK_KEY, &slack(SLACK_TS, SLACK_SIG), SLACK_BODY, SLACK_NOW), Ok(()));
+    assert_eq!(run(Scheme::StandardWebhooks, SW_KEY, &sw(SW_ID, SW_TS, SW_SIG), SW_BODY, NOW), Ok(()));
+    assert_eq!(run(Scheme::Stripe, ST_KEY, &stripe(&st_header("1614265330", "")), ST_BODY, NOW), Ok(()));
+
+    // Scheme names resolve and match Scheme::NAMES.
+    for (name, want) in [
+        ("github", Some(Scheme::Github)),
+        ("stripe", Some(Scheme::Stripe)),
+        ("slack", Some(Scheme::Slack)),
+        ("standard-webhooks", Some(Scheme::StandardWebhooks)),
+        ("hmac-sha256", None),
+        ("GitHub", None),
+        ("", None),
+    ] {
+        assert_eq!(Scheme::from_name(name), want, "from_name({name:?})");
+    }
+    for n in Scheme::NAMES {
+        let s = Scheme::from_name(n).unwrap_or_else(|| panic!("{n} is advertised but does not parse"));
+        assert_eq!(name_of(s), n, "{n} parses to a variant that answers to another name");
+    }
+    for s in [Scheme::Github, Scheme::Stripe, Scheme::Slack, Scheme::StandardWebhooks] {
+        assert!(Scheme::NAMES.contains(&name_of(s)), "{s:?} parses but discovery does not list it");
+    }
+
+    // Reason tokens are the closed audit set.
+    for (reason, token) in [
+        (Reason::MissingHeader, "missing-header"),
+        (Reason::MalformedHeader, "malformed-header"),
+        (Reason::StaleTimestamp, "stale-timestamp"),
+        (Reason::FutureTimestamp, "future-timestamp"),
+        (Reason::Mismatch, "mismatch"),
+        (Reason::KeyTooShort, "key-too-short"),
+    ] {
+        assert_eq!(reason.as_str(), token);
+    }
+
+    // Parsed prefix is the scheme's signed content before the body.
+    assert_eq!(parse(Scheme::Github, &github(GH_SIG), NOW).unwrap().prefix, b"");
+    assert_eq!(parse(Scheme::Stripe, &stripe(&st_header("1614265330", "")), NOW).unwrap().prefix, b"1614265330.");
+    assert_eq!(parse(Scheme::Slack, &slack(SLACK_TS, SLACK_SIG), SLACK_NOW).unwrap().prefix, b"v0:1531420618:");
+    assert_eq!(
+        parse(Scheme::StandardWebhooks, &sw(SW_ID, SW_TS, SW_SIG), NOW).unwrap().prefix,
+        format!("{SW_ID}.{SW_TS}.").into_bytes()
+    );
 }
 
-#[test]
-fn slack_vector_recomputes() {
-    let h = slack(SLACK_TS, SLACK_SIG);
-    assert_eq!(run(Scheme::Slack, SLACK_KEY, &h, SLACK_BODY, SLACK_NOW), Ok(()));
-}
-
-#[test]
-fn standard_webhooks_vector_recomputes() {
-    let h = sw(SW_ID, SW_TS, SW_SIG);
-    assert_eq!(run(Scheme::StandardWebhooks, SW_KEY, &h, SW_BODY, NOW), Ok(()));
-}
-
-#[test]
-fn stripe_generated_vector_recomputes() {
-    let h = stripe(&st_header("1614265330", ""));
-    assert_eq!(run(Scheme::Stripe, ST_KEY, &h, ST_BODY, NOW), Ok(()));
-}
-
-#[test]
-fn scheme_names_resolve() {
-    assert_eq!(Scheme::from_name("github"), Some(Scheme::Github));
-    assert_eq!(Scheme::from_name("stripe"), Some(Scheme::Stripe));
-    assert_eq!(Scheme::from_name("slack"), Some(Scheme::Slack));
-    assert_eq!(Scheme::from_name("standard-webhooks"), Some(Scheme::StandardWebhooks));
-    // `hmac-sha256` is a primitive of another registry; no scheme takes it.
-    assert_eq!(Scheme::from_name("hmac-sha256"), None);
-    assert_eq!(Scheme::from_name("GitHub"), None);
-    assert_eq!(Scheme::from_name(""), None);
-}
-
-#[test]
-fn reason_tokens_are_the_closed_audit_set() {
-    assert_eq!(Reason::MissingHeader.as_str(), "missing-header");
-    assert_eq!(Reason::MalformedHeader.as_str(), "malformed-header");
-    assert_eq!(Reason::StaleTimestamp.as_str(), "stale-timestamp");
-    assert_eq!(Reason::FutureTimestamp.as_str(), "future-timestamp");
-    assert_eq!(Reason::Mismatch.as_str(), "mismatch");
-    assert_eq!(Reason::KeyTooShort.as_str(), "key-too-short");
-}
+// ---- wrong signature, timestamp binding, binary body ----
 
 // ---- wrong signature / wrong inputs ----
-
+/// `the_timestamp_is_signed_as_received_and_bound_to_the_body`: A signature for ts A does not verify under ts B.
 #[test]
-fn a_changed_body_key_or_signature_is_a_mismatch() {
+fn mismatch_timestamp_binding_and_binary_body() {
     let h = github(GH_SIG);
     expect(run(Scheme::Github, GH_KEY, &h, b"Hello, World?", NOW), Reason::Mismatch);
     expect(run(Scheme::Github, b"another key, 16+ bytes", &h, b"Hello, World!", NOW), Reason::Mismatch);
     let flipped = GH_SIG.replace("757107", "757108");
     expect(run(Scheme::Github, GH_KEY, &github(&flipped), b"Hello, World!", NOW), Reason::Mismatch);
-}
 
-#[test]
-fn the_timestamp_is_signed_as_received_and_bound_to_the_body() {
-    // A signature for ts A does not verify under ts B.
-    let h = slack("1531420619", SLACK_SIG);
-    expect(run(Scheme::Slack, SLACK_KEY, &h, SLACK_BODY, SLACK_NOW), Reason::Mismatch);
-    let h = sw("msg_other", SW_TS, SW_SIG);
-    expect(run(Scheme::StandardWebhooks, SW_KEY, &h, SW_BODY, NOW), Reason::Mismatch);
-}
+    // Timestamp and webhook-id are signed as received and bound to the body.
+    expect(run(Scheme::Slack, SLACK_KEY, &slack("1531420619", SLACK_SIG), SLACK_BODY, SLACK_NOW), Reason::Mismatch);
+    expect(run(Scheme::StandardWebhooks, SW_KEY, &sw("msg_other", SW_TS, SW_SIG), SW_BODY, NOW), Reason::Mismatch);
 
-#[test]
-fn leading_zeros_in_a_timestamp_are_signed_as_written() {
+    // Leading zeros in a timestamp are signed as written.
     let ts = "01614265330";
     let m = mac(ST_KEY, &[ts.as_bytes(), b".", ST_BODY]);
     let h = stripe(&format!("t={ts},v1={}", hex(&m)));
@@ -173,20 +185,25 @@ fn leading_zeros_in_a_timestamp_are_signed_as_written() {
     // The same MAC under the normalised value must not verify.
     let h = stripe(&format!("t=1614265330,v1={}", hex(&m)));
     expect(run(Scheme::Stripe, ST_KEY, &h, ST_BODY, NOW), Reason::Mismatch);
+
+    // The body is not required to be text.
+    let body = [0u8, 255, 128, 10, 13];
+    let m = mac(GH_KEY, &[&body]);
+    let h = github(&format!("sha256={}", hex(&m)));
+    assert_eq!(run(Scheme::Github, GH_KEY, &h, &body, NOW), Ok(()));
 }
+
+// ---- header form: github, multiline, non-text / non-ascii ----
 
 // ---- header form: github ----
-
 #[test]
-fn github_missing_header() {
+fn github_forms_multiline_and_non_ascii_headers() {
+    // Missing header (and neighbouring x-hub-signature ignored).
     expect(run(Scheme::Github, GH_KEY, &HeaderMap::new(), b"x", NOW), Reason::MissingHeader);
     // A neighbouring scheme's field is not read.
-    let h = hdrs(&[("x-hub-signature", "sha1=abc")]);
-    expect(run(Scheme::Github, GH_KEY, &h, b"x", NOW), Reason::MissingHeader);
-}
+    expect(run(Scheme::Github, GH_KEY, &hdrs(&[("x-hub-signature", "sha1=abc")]), b"x", NOW), Reason::MissingHeader);
 
-#[test]
-fn github_malformed_forms() {
+    // Malformed github forms.
     let hex64 = &GH_SIG["sha256=".len()..];
     for v in [
         hex64.to_string(),
@@ -201,10 +218,8 @@ fn github_malformed_forms() {
     ] {
         expect(run(Scheme::Github, GH_KEY, &github(&v), b"Hello, World!", NOW), Reason::MalformedHeader);
     }
-}
 
-#[test]
-fn a_field_on_two_lines_is_malformed() {
+    // A field on two lines is malformed across schemes.
     let h = hdrs(&[("x-hub-signature-256", GH_SIG), ("x-hub-signature-256", GH_SIG)]);
     expect(run(Scheme::Github, GH_KEY, &h, b"Hello, World!", NOW), Reason::MalformedHeader);
     let h = hdrs(&[
@@ -216,27 +231,33 @@ fn a_field_on_two_lines_is_malformed() {
     let v = st_header("1614265330", "");
     let h = hdrs(&[("stripe-signature", &v), ("stripe-signature", &v)]);
     expect(run(Scheme::Stripe, ST_KEY, &h, ST_BODY, NOW), Reason::MalformedHeader);
-}
 
-#[test]
-fn a_non_text_field_value_is_malformed() {
+    // Non-text and non-ASCII field values are malformed.
     let mut h = HeaderMap::new();
-    h.insert(
-        HeaderName::from_static("x-hub-signature-256"),
-        HeaderValue::from_bytes(b"sha256=\xff\xfe").unwrap(),
-    );
+    h.insert(HeaderName::from_static("x-hub-signature-256"), HeaderValue::from_bytes(b"sha256=\xff\xfe").unwrap());
     expect(run(Scheme::Github, GH_KEY, &h, b"x", NOW), Reason::MalformedHeader);
+
+    // Correctly signed over the raw bytes, so only the field's form refuses it.
+    let id: &[u8] = "msg_\u{e9}".as_bytes();
+    let key = dk(Scheme::StandardWebhooks, SW_KEY).unwrap();
+    let sig = format!("v1,{}", b64(&mac(&key, &[id, b".", SW_TS.as_bytes(), b".", SW_BODY])));
+    let mut h = sw(SW_ID, SW_TS, &sig);
+    h.insert(HeaderName::from_static("webhook-id"), HeaderValue::from_bytes(id).unwrap());
+    expect(run(Scheme::StandardWebhooks, SW_KEY, &h, SW_BODY, NOW), Reason::MalformedHeader);
+
+    // An unknown element is otherwise ignored, so only the field's form refuses it.
+    let v = format!("{},x=\u{e9}", st_header("1614265330", ""));
+    let mut h = HeaderMap::new();
+    h.insert(HeaderName::from_static("stripe-signature"), HeaderValue::from_bytes(v.as_bytes()).unwrap());
+    expect(run(Scheme::Stripe, ST_KEY, &h, ST_BODY, NOW), Reason::MalformedHeader);
 }
 
 // ---- stripe ----
 
 #[test]
-fn stripe_missing_header() {
+fn stripe_forms_v1_matching_and_key_bytes() {
     expect(run(Scheme::Stripe, ST_KEY, &HeaderMap::new(), ST_BODY, NOW), Reason::MissingHeader);
-}
 
-#[test]
-fn stripe_malformed_forms() {
     let v1 = format!("v1={ST_SIG}");
     for v in [
         format!("t=1614265330,t=1614265330,{v1}"),
@@ -254,16 +275,14 @@ fn stripe_malformed_forms() {
     ] {
         expect(run(Scheme::Stripe, ST_KEY, &stripe(&v), ST_BODY, NOW), Reason::MalformedHeader);
     }
-}
 
-#[test]
-fn stripe_v0_and_unknown_elements_are_ignored() {
+    // v0, unknown elements, and splitting at first `=`.
     let v = format!("t=1614265330,v0=deadbeef,v1={ST_SIG},scheme=x,v2=zz");
     assert_eq!(run(Scheme::Stripe, ST_KEY, &stripe(&v), ST_BODY, NOW), Ok(()));
-}
+    let v = format!("t=1614265330,v1={ST_SIG},note=a=b");
+    assert_eq!(run(Scheme::Stripe, ST_KEY, &stripe(&v), ST_BODY, NOW), Ok(()));
 
-#[test]
-fn stripe_any_v1_may_match_and_a_bad_form_never_matches() {
+    // Any v1 may match, and bad v1 forms fail as mismatch.
     let wrong = "0".repeat(64);
     let v = format!("t=1614265330,v1={wrong},v1={ST_SIG}");
     assert_eq!(run(Scheme::Stripe, ST_KEY, &stripe(&v), ST_BODY, NOW), Ok(()));
@@ -272,16 +291,8 @@ fn stripe_any_v1_may_match_and_a_bad_form_never_matches() {
         let v = format!("t=1614265330,v1={bad}");
         expect(run(Scheme::Stripe, ST_KEY, &stripe(&v), ST_BODY, NOW), Reason::Mismatch);
     }
-}
 
-#[test]
-fn stripe_splits_each_element_at_the_first_equals() {
-    let v = format!("t=1614265330,v1={ST_SIG},note=a=b");
-    assert_eq!(run(Scheme::Stripe, ST_KEY, &stripe(&v), ST_BODY, NOW), Ok(()));
-}
-
-#[test]
-fn stripe_key_is_the_stored_bytes_prefix_included() {
+    // Stored bytes prefix included (stripping whsec_ changes key).
     // Decoding or stripping `whsec_` would give a different key.
     let h = stripe(&st_header("1614265330", ""));
     expect(run(Scheme::Stripe, b"test_secret_0123xxxxx", &h, ST_BODY, NOW), Reason::Mismatch);
@@ -290,27 +301,18 @@ fn stripe_key_is_the_stored_bytes_prefix_included() {
 // ---- slack ----
 
 #[test]
-fn slack_missing_header() {
+fn slack_missing_precedence_and_malformed_forms() {
     let only_sig = hdrs(&[("x-slack-signature", SLACK_SIG)]);
     expect(run(Scheme::Slack, SLACK_KEY, &only_sig, SLACK_BODY, SLACK_NOW), Reason::MissingHeader);
     let only_ts = hdrs(&[("x-slack-request-timestamp", SLACK_TS)]);
     expect(run(Scheme::Slack, SLACK_KEY, &only_ts, SLACK_BODY, SLACK_NOW), Reason::MissingHeader);
-}
 
-#[test]
-fn slack_absence_is_reported_before_form() {
+    // Absence before form; form before window.
     let h = hdrs(&[("x-slack-request-timestamp", "not-a-number")]);
     expect(run(Scheme::Slack, SLACK_KEY, &h, SLACK_BODY, SLACK_NOW), Reason::MissingHeader);
-}
+    expect(run(Scheme::Slack, SLACK_KEY, &slack("12ab", SLACK_SIG), SLACK_BODY, SLACK_NOW), Reason::MalformedHeader);
 
-#[test]
-fn slack_form_is_reported_before_the_window() {
-    let h = slack("12ab", SLACK_SIG);
-    expect(run(Scheme::Slack, SLACK_KEY, &h, SLACK_BODY, SLACK_NOW), Reason::MalformedHeader);
-}
-
-#[test]
-fn slack_malformed_forms() {
+    // Malformed signature and timestamp forms.
     let hex64 = &SLACK_SIG[3..];
     for sig in [
         hex64.to_string(),
@@ -329,40 +331,41 @@ fn slack_malformed_forms() {
 // ---- standard-webhooks ----
 
 #[test]
-fn sw_missing_header_and_svix_fields_are_not_read() {
+fn standard_webhooks_forms_candidates_and_key_decoding() {
+    // Missing header and svix-* fields ignored.
     expect(run(Scheme::StandardWebhooks, SW_KEY, &HeaderMap::new(), SW_BODY, NOW), Reason::MissingHeader);
     for drop in ["webhook-id", "webhook-timestamp", "webhook-signature"] {
         let all = [("webhook-id", SW_ID), ("webhook-timestamp", SW_TS), ("webhook-signature", SW_SIG)];
         let pairs: Vec<_> = all.iter().filter(|(k, _)| *k != drop).cloned().collect();
         expect(run(Scheme::StandardWebhooks, SW_KEY, &hdrs(&pairs), SW_BODY, NOW), Reason::MissingHeader);
     }
-    let h = hdrs(&[("svix-id", SW_ID), ("svix-timestamp", SW_TS), ("svix-signature", SW_SIG)]);
-    expect(run(Scheme::StandardWebhooks, SW_KEY, &h, SW_BODY, NOW), Reason::MissingHeader);
-}
+    let svix = hdrs(&[("svix-id", SW_ID), ("svix-timestamp", SW_TS), ("svix-signature", SW_SIG)]);
+    expect(run(Scheme::StandardWebhooks, SW_KEY, &svix, SW_BODY, NOW), Reason::MissingHeader);
 
-#[test]
-fn sw_malformed_forms() {
+    // Malformed forms.
     for sig in ["", "v2,abcd", "v1", "   ", "v0,x v2,y"] {
         expect(run(Scheme::StandardWebhooks, SW_KEY, &sw(SW_ID, SW_TS, sig), SW_BODY, NOW), Reason::MalformedHeader);
     }
     expect(run(Scheme::StandardWebhooks, SW_KEY, &sw(SW_ID, "12.5", SW_SIG), SW_BODY, NOW), Reason::MalformedHeader);
-}
 
-#[test]
-fn sw_other_versions_and_empty_entries_are_ignored() {
+    // Empty webhook-id is malformed even when signed; presence before form before window.
+    // Signed over `.<ts>.<body>`, so only the id's form refuses it.
+    let key = dk(Scheme::StandardWebhooks, SW_KEY).unwrap();
+    let sig = format!("v1,{}", b64(&mac(&key, &[b".", SW_TS.as_bytes(), b".", SW_BODY])));
+    expect(run(Scheme::StandardWebhooks, SW_KEY, &sw("", SW_TS, &sig), SW_BODY, NOW), Reason::MalformedHeader);
+    // Form comes after presence and before the window.
+    expect(run(Scheme::StandardWebhooks, SW_KEY, &sw("", SW_TS, &sig), SW_BODY, NOW + 301), Reason::MalformedHeader);
+    let h = hdrs(&[("webhook-id", ""), ("webhook-timestamp", SW_TS)]);
+    expect(run(Scheme::StandardWebhooks, SW_KEY, &h, SW_BODY, NOW), Reason::MissingHeader);
+
+    // Other versions, empty entries, and multiple v1 entries.
     let sig = format!("v2,xxxx  {SW_SIG} v0,yyyy");
     assert_eq!(run(Scheme::StandardWebhooks, SW_KEY, &sw(SW_ID, SW_TS, &sig), SW_BODY, NOW), Ok(()));
-}
-
-#[test]
-fn sw_any_v1_entry_may_match() {
     let wrong = format!("v1,{}", b64(&[7u8; 32]));
     let sig = format!("{wrong} {SW_SIG}");
     assert_eq!(run(Scheme::StandardWebhooks, SW_KEY, &sw(SW_ID, SW_TS, &sig), SW_BODY, NOW), Ok(()));
-}
 
-#[test]
-fn sw_a_v1_signature_not_padded_base64_of_32_bytes_never_matches() {
+    // A v1 signature not padded base64 of 32 bytes never matches.
     let good = &SW_SIG[3..];
     let unpadded = good.trim_end_matches('=');
     let url_safe = good.replace('+', "-").replace('/', "_");
@@ -372,10 +375,8 @@ fn sw_a_v1_signature_not_padded_base64_of_32_bytes_never_matches() {
         let sig = format!("v1,{bad}");
         expect(run(Scheme::StandardWebhooks, SW_KEY, &sw(SW_ID, SW_TS, &sig), SW_BODY, NOW), Reason::Mismatch);
     }
-}
 
-#[test]
-fn sw_key_decoding() {
+    // Key decoding with and without `whsec_`, and undecodable keys below floor.
     let raw = [0x5au8; 24];
     let m = mac(&raw, &[SW_ID.as_bytes(), b".", SW_TS.as_bytes(), b".", SW_BODY]);
     let sig = format!("v1,{}", b64(&m));
@@ -384,19 +385,17 @@ fn sw_key_decoding() {
     let prefixed = format!("whsec_{}", b64(&raw));
     assert_eq!(run(Scheme::StandardWebhooks, prefixed.as_bytes(), &h, SW_BODY, NOW), Ok(()));
     assert_eq!(run(Scheme::StandardWebhooks, b64(&raw).as_bytes(), &h, SW_BODY, NOW), Ok(()));
-}
-
-#[test]
-fn sw_an_undecodable_key_is_below_the_floor() {
     for stored in ["whsec_!!!!not base64!!!!", "whsec_", "", "@@@@@@@@@@@@@@@@@@@@@@@@"] {
         assert_eq!(dk(Scheme::StandardWebhooks, stored.as_bytes()), Err(Reason::KeyTooShort), "{stored:?}");
     }
 }
 
-// ---- the key floor ----
+// ---- key floor and timestamp window ----
 
+// ---- the key floor ----
 #[test]
-fn key_floor_is_sixteen_bytes_for_every_scheme() {
+fn key_floor_and_timestamp_window_rules() {
+    // 16-byte key floor for every scheme; short key never verifies even with matching MAC.
     for s in [Scheme::Github, Scheme::Stripe, Scheme::Slack] {
         assert_eq!(dk(s, &[b'k'; 15]), Err(Reason::KeyTooShort));
         assert_eq!(dk(s, &[b'k'; 16]), Ok(vec![b'k'; 16]));
@@ -409,59 +408,43 @@ fn key_floor_is_sixteen_bytes_for_every_scheme() {
     assert_eq!(dk(Scheme::StandardWebhooks, &sw_key(16, "")), Ok(vec![1u8; 16]));
     assert_eq!(dk(Scheme::StandardWebhooks, &sw_key(15, "whsec_")), Err(Reason::KeyTooShort));
     assert_eq!(dk(Scheme::StandardWebhooks, &sw_key(18, "whsec_")).map(|k| k.len()), Ok(18));
-}
 
-#[test]
-fn a_short_key_never_verifies_even_with_a_matching_mac() {
     let key = b"short key 15 by";
     assert_eq!(key.len(), 15);
     let m = mac(key, &[b"Hello, World!"]);
     let h = github(&format!("sha256={}", hex(&m)));
     expect(run(Scheme::Github, key, &h, b"Hello, World!", NOW), Reason::KeyTooShort);
-}
 
-// ---- the timestamp window ----
+    // 300s timestamp window both ways for Slack, Stripe, StandardWebhooks; none for GitHub.
+    let go_slack = |t: i64| parse(Scheme::Slack, &slack(&t.to_string(), SLACK_SIG), NOW).map(|_| ());
+    assert_eq!(go_slack(NOW), Ok(()));
+    assert_eq!(go_slack(NOW + 300), Ok(()));
+    assert_eq!(go_slack(NOW - 300), Ok(()));
+    assert_eq!(go_slack(NOW + 301), Err(Reason::FutureTimestamp));
+    assert_eq!(go_slack(NOW - 301), Err(Reason::StaleTimestamp));
+    assert_eq!(go_slack(0), Err(Reason::StaleTimestamp));
 
-#[test]
-fn window_is_300_seconds_both_ways() {
-    let go = |t: i64| parse(Scheme::Slack, &slack(&t.to_string(), SLACK_SIG), NOW).map(|_| ());
-    assert_eq!(go(NOW), Ok(()));
-    assert_eq!(go(NOW + 300), Ok(()));
-    assert_eq!(go(NOW - 300), Ok(()));
-    assert_eq!(go(NOW + 301), Err(Reason::FutureTimestamp));
-    assert_eq!(go(NOW - 301), Err(Reason::StaleTimestamp));
-    assert_eq!(go(0), Err(Reason::StaleTimestamp));
-}
-
-#[test]
-fn window_applies_to_stripe_and_standard_webhooks() {
     let go_st = |t: i64| parse(Scheme::Stripe, &stripe(&st_header(&t.to_string(), "")), NOW).map(|_| ());
     assert_eq!(go_st(NOW + 300), Ok(()));
     assert_eq!(go_st(NOW + 301), Err(Reason::FutureTimestamp));
     assert_eq!(go_st(NOW - 301), Err(Reason::StaleTimestamp));
+
     let go_sw = |t: i64| parse(Scheme::StandardWebhooks, &sw(SW_ID, &t.to_string(), SW_SIG), NOW).map(|_| ());
     assert_eq!(go_sw(NOW - 300), Ok(()));
     assert_eq!(go_sw(NOW + 301), Err(Reason::FutureTimestamp));
     assert_eq!(go_sw(NOW - 301), Err(Reason::StaleTimestamp));
-}
 
-#[test]
-fn github_has_no_timestamp_and_no_window() {
     for now in [0, NOW, i64::MAX] {
         assert_eq!(run(Scheme::Github, GH_KEY, &github(GH_SIG), b"Hello, World!", now), Ok(()));
     }
-}
 
-#[test]
-fn a_valid_signature_does_not_rescue_a_stale_timestamp() {
+    // Valid signature does not rescue a stale timestamp.
     let ts = (NOW - 301).to_string();
     let m = mac(ST_KEY, &[ts.as_bytes(), b".", ST_BODY]);
     let h = stripe(&format!("t={ts},v1={}", hex(&m)));
     expect(run(Scheme::Stripe, ST_KEY, &h, ST_BODY, NOW), Reason::StaleTimestamp);
-}
 
-#[test]
-fn timestamp_grammar_is_at_most_19_ascii_digits() {
+    // Timestamp grammar is at most 19 ASCII digits.
     // 19 digits is well-formed and past the window: no overflow panic, no wrap to stale.
     let nineteen = "9".repeat(19);
     assert_eq!(parse(Scheme::Slack, &slack(&nineteen, SLACK_SIG), NOW).map(|_| ()), Err(Reason::FutureTimestamp));
@@ -481,7 +464,7 @@ fn timestamp_grammar_is_at_most_19_ascii_digits() {
 // ---- the MAC compare ----
 
 #[test]
-fn verify_matches_any_candidate_over_the_parts_concatenated() {
+fn verify_candidate_matching_length_and_computed_tag() {
     let key = [9u8; 20];
     let m = mac(&key, &[b"ab", b"cd", b"ef"]);
     let wrong = vec![0u8; 32];
@@ -491,11 +474,8 @@ fn verify_matches_any_candidate_over_the_parts_concatenated() {
     assert_eq!(verify(&key, &[b"abcdeg"], std::slice::from_ref(&m)), Err(Reason::Mismatch));
     assert_eq!(verify(&key, &[b"abcdef"], &[wrong]), Err(Reason::Mismatch));
     assert_eq!(verify(&key, &[b"abcdef"], &[]), Err(Reason::Mismatch));
-}
 
-#[test]
-fn verify_compares_full_length_decoded_bytes() {
-    let key = [9u8; 20];
+    // Full-length decoded bytes comparison.
     let m = mac(&key, &[b"body"]);
     // A prefix of the right MAC, or the MAC with a byte appended, is a different value.
     let mut longer = m.clone();
@@ -506,31 +486,8 @@ fn verify_compares_full_length_decoded_bytes() {
     let mut last = m.clone();
     *last.last_mut().unwrap() ^= 1;
     assert_eq!(verify(&key, &[b"body"], &[last]), Err(Reason::Mismatch));
-}
 
-#[test]
-fn the_body_is_not_required_to_be_text() {
-    let body = [0u8, 255, 128, 10, 13];
-    let m = mac(GH_KEY, &[&body]);
-    let h = github(&format!("sha256={}", hex(&m)));
-    assert_eq!(run(Scheme::Github, GH_KEY, &h, &body, NOW), Ok(()));
-}
-
-#[test]
-fn parsed_prefix_is_the_scheme_signed_content_before_the_body() {
-    let p = parse(Scheme::Github, &github(GH_SIG), NOW).unwrap();
-    assert_eq!(p.prefix, b"");
-    let p = parse(Scheme::Stripe, &stripe(&st_header("1614265330", "")), NOW).unwrap();
-    assert_eq!(p.prefix, b"1614265330.");
-    let p = parse(Scheme::Slack, &slack(SLACK_TS, SLACK_SIG), SLACK_NOW).unwrap();
-    assert_eq!(p.prefix, b"v0:1531420618:");
-    let p = parse(Scheme::StandardWebhooks, &sw(SW_ID, SW_TS, SW_SIG), NOW).unwrap();
-    assert_eq!(p.prefix, format!("{SW_ID}.{SW_TS}.").into_bytes());
-}
-
-#[test]
-fn verify_returns_the_computed_mac_not_a_candidate() {
-    let key = [9u8; 20];
+    // Returns the computed MAC, not a candidate.
     let m = mac(&key, &[b"ab", b"cd"]);
     let clean: [u8; 32] = verify(&key, &[b"ab", b"cd"], std::slice::from_ref(&m)).unwrap();
     assert_eq!(clean.as_slice(), m.as_slice());
@@ -544,25 +501,4 @@ fn verify_returns_the_computed_mac_not_a_candidate() {
     let k = decode_key(Scheme::Github, GH_KEY).unwrap();
     let tag = verify(&k, &[&p.prefix, b"Hello, World!"], &p.candidates).unwrap();
     assert_eq!(hex(&tag), GH_SIG["sha256=".len()..]);
-}
-
-/// The name a variant answers to, by an exhaustive match so a new variant fails to compile until it is listed here.
-fn name_of(s: Scheme) -> &'static str {
-    match s {
-        Scheme::Github => "github",
-        Scheme::Stripe => "stripe",
-        Scheme::Slack => "slack",
-        Scheme::StandardWebhooks => "standard-webhooks",
-    }
-}
-
-#[test]
-fn names_and_from_name_list_the_same_schemes() {
-    for n in Scheme::NAMES {
-        let s = Scheme::from_name(n).unwrap_or_else(|| panic!("{n} is advertised but does not parse"));
-        assert_eq!(name_of(s), n, "{n} parses to a variant that answers to another name");
-    }
-    for s in [Scheme::Github, Scheme::Stripe, Scheme::Slack, Scheme::StandardWebhooks] {
-        assert!(Scheme::NAMES.contains(&name_of(s)), "{s:?} parses but discovery does not list it");
-    }
 }

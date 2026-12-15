@@ -3,59 +3,43 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # HTTP-shaped verbs (ADR-0161) wired through serve(), on both executor backends (in-process and
-# RESTACT_ISOLATION=process). Two groups share one host setup, port handling and cleanup.
-#
-# Request-header ceiling (JavaScript verbs; needs the JS runner, RESTACT_REQUIRE_JS=1 fails without it):
-#   (a) a boot with RESTACT_TRUSTED_IDENTITY_HEADER and the same name in RESTACT_VERB_HTTP_REQUEST_HEADERS
-#       is refused, and the refusal names the variable (a client could otherwise forge the identity);
-#   (b) with the ceiling unset, a deploy declaring request_headers=x-remote-user (the trusted identity
-#       header) answers 400 with the shared "not in this server's request-header allowlist" detail;
-#   (c) controls: a header on the ceiling deploys (201), so the 400 is the ceiling's;
-#   (d) request header access (ADR-0161 D12, D13): a declared field is read, an undeclared one is invalid-input
-#       naming request_headers, a composed child, a lifecycle hook and an accessor see none, a repeated field or a
-#       byte outside visible ASCII is 400, a stored name the ceiling dropped is 501, and the switch alone carries
-#       the default ceiling. A stored record naming `cookie` or the OIDC token header cannot be produced by a deploy,
-#       so those two cells run in-crate (wasm_exec/http_request_tests.rs).
-# The verbs of (a) to (d) are JavaScript.
-#
-# The probe verb over HTTP (ADR-0161 D10, D13, D21; examples/http-probe), in-process and under isolation:
-#   (e) the status and Location the verb sets reach the client (201, 303 under a grant);
-#   (f) a status of 400 or more discards the write set, and a status below 400 commits it;
-#   (g) a status of 400 or more publishes no event, and one below 400 does (the control);
-#       (An Idempotency-Key replay needs a caller with an identity, so it is in http-verb-edge-test.sh.)
-#
-# A script verb's `handle` (ADR-0161 D9), JavaScript and Python, in-process and under isolation:
-#   (i) a bad return (an unknown key such as `statusCode`) is a 500 invalid-verb-response with a bounded detail;
-#   (j) a caught refused setter is still a 500;
-#   (k) a returned member replaces an earlier setter's value;
-#   (l) a returned undefined/None status leaves the setter's.
-#
-# What an HTTP verb's outcome means when another verb composes it and when a registration fires it
-# (ADR-0161 D15), on both executor backends (in-process and RESTACT_ISOLATION=process).
-#
-#   (1) a composed HTTP function answering 400, 415, 422, 403, 404, 410 or 409 reaches its caller as the
-#       draft's code (invalid-input, forbidden, not-found, conflict) with a message naming the status;
-#       one answering below 400, and a 302 under a redirect grant, returns its body;
-#   (2) a schedule or a subscription whose target answers 422 or 409 records a failed firing with the
-#       mapped code; the same target answering 200 records ok (the control, which proves it fired);
-#   (3) a lifecycle hook answering 422 is logged as not fired, and the write that fired it stands.
-# The verbs are Python source verbs (a `handle` sets the status), so this suite needs the Python runner;
-# RESTACT_REQUIRE_PY=1 turns its absence into a failure. Accessor dispatch is in accessor-test.sh.
+# RESTACT_ISOLATION=process):
+#   (1) Request-header ceiling & access (JS): boot refusal with trusted identity header, deploy refusal
+#       when unset, declared header read/trimmed/absent, undeclared 422, repeated/non-ASCII 400, composed
+#       child/hook/accessor see none, stored header dropped from ceiling -> 501, default ceiling;
+#   (2) Core open-host HTTP verb matrix (shared host per backend):
+#       - Composition + schedules + subscriptions + lifecycle hooks (Python handle);
+#       - Probe verb (examples/http-probe + http-probe-gated): 201+Location, 303+grant/no-grant 500,
+#         >=400 discards writes & suppresses events;
+#       - Script `handle` (JS + Python): unknown key, megabyte key bounded detail, caught refused setter
+#         still 500, returned status replaces setter, undefined/None leaves setter;
+#       - SDK HTTP verb (examples/http-sdk): deploy http=true -> 201, omit http=true -> 400, plus switch-off
+#         403 disallowed-import & 400 invalid-input;
+#   (3) Idempotency-Key claim fate for HTTP verbs (HS256 auth, clock-probe-sdk + http-probe):
+#       disconnect mid-run -> 409 then replay, error releases claim, keyed 201 replays status/header/body,
+#       other caller own run, keyed 4xx released, SIGKILLed worker keeps 409 (isolation), wall-limit stop
+#       near worker deadline releases key (isolation). Supports optional RESTACT_DATABASE_URL.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 2
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 PY_RUNNER="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm}"
+JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+HPROBE=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm
+HPROBE_GATED=examples/http-probe-gated/target/wasm32-wasip1/release/http_probe_gated.wasm
+HTTP_SDK=examples/http-sdk/target/wasm32-wasip2/release/http_sdk.wasm
+CLOCK=examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000
 JA='Content-Type: application/json'
-JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+PY='Content-Type: text/x-python'
 HANDLE='function handle(i){ return {status: 201, body: "ok"}; }'
 DETAIL="not in this server's request-header allowlist"
-PY='Content-Type: text/x-python'
+SECRET="edge-test-secret-$$-padding-to-32-bytes"
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init http-verbs; LOG="$RUN_DIR/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -63,8 +47,33 @@ ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d: wanted $w, got $c"; }
 
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() {
+  local h p sig exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$1\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+
+pg_sql() {
+  if command -v psql >/dev/null 2>&1; then
+    psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  else
+    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  fi
+}
+pg_fresh_db() {
+  local base="${PG_ADMIN_URL%%\?*}" q=''
+  [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  PG_N=$((PG_N+1)); PG_DB="ve$$_$PG_N"
+  pg_sql "CREATE DATABASE $PG_DB" >/dev/null || return 1
+  PG_URL="${base%/*}/$PG_DB$q"
+}
+
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; test_host_kill_port; }
-cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 have_py=1; have_js=1
@@ -73,21 +82,26 @@ if [ ! -f "$PY_RUNNER" ]; then
   echo "skip: Python runner not built (scripts/build-py-runner.sh)"; have_py=0
 fi
 if [ ! -f "$JS_RUNNER" ]; then
-  # RESTACT_REQUIRE_JS=1 (CI) turns a missing runner into a failure, not a skip.
   if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then echo "FAIL: JS runner not built ($JS_RUNNER) but RESTACT_REQUIRE_JS=1: scripts/build-js-runner.sh" >&2; exit 1; fi
   echo "skip: JS runner not built (scripts/build-js-runner.sh)"; have_js=0
 fi
 
-say "Build host"
-cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+say "Build host + guests"
+if [ -n "$PG_ADMIN_URL" ]; then
+  command -v docker >/dev/null 2>&1 || command -v psql >/dev/null 2>&1 || { echo "RESTACT_DATABASE_URL is set but neither psql nor docker is available"; exit 2; }
+  cargo build -p restactd --features postgres >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+else
+  cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+fi
 build_guest component http-probe || { echo "http-probe build failed"; exit 2; }
 build_guest component http-probe-gated || { echo "http-probe-gated build failed"; exit 2; }
-HPROBE=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm
-HPROBE_GATED=examples/http-probe-gated/target/wasm32-wasip1/release/http_probe_gated.wasm   # also has publish (events)
+build_guest sdk http-sdk || { echo "http-sdk build failed"; exit 2; }
+build_guest sdk clock-probe-sdk || { echo "clock-probe-sdk build failed"; exit 2; }
+[ -f "$HTTP_SDK" ] || { echo "FAIL no component at $HTTP_SDK"; exit 1; }
 
 fresh_data() { [ -n "$DATA" ] && rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-http-verbs.XXXXXX")"; }
 
-start_host_idhdr() { # start_host KEY=VAL...
+start_host_idhdr() { # start_host_idhdr KEY=VAL...
   stop_host
   env RESTACT_DATA_DIR="$DATA" RESTACT_VERB_HTTP_HANDLERS=on RESTACT_OBJECT_BINDING=implicit RESTACT_TRUSTED_IDENTITY_HEADER=X-Remote-User "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -95,19 +109,38 @@ start_host_idhdr() { # start_host KEY=VAL...
   bad "host failed to start (see $LOG)"; return 1
 }
 
-deploy_js() { # deploy <verb> <extra query> -> body, newline, status
+start_host() { # start_host [KEY=VAL...]
+  stop_host
+  fresh_data
+  env RESTACT_DATA_DIR="$DATA" RESTACT_VERB_HTTP_HANDLERS=1 RESTACT_PY_RUNNER_WASM="$PY_RUNNER" RESTACT_OBJECT_BINDING=implicit \
+      RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to start (see $LOG)"; return 1
+}
+
+start_host_edge() { # start_host_edge KEY=VAL...
+  stop_host
+  local store=()
+  [ -n "$PG_ADMIN_URL" ] && { pg_fresh_db || { bad "could not create a database"; return 1; }; store=(RESTACT_DATABASE_URL="$PG_URL" RESTACT_PG_ALLOW_PLAINTEXT=1); }
+  env "${store[@]}" RESTACT_DATA_DIR="$DATA" RESTACT_VERB_HTTP_HANDLERS=1 RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit \
+      RESTACT_WORKER_TIMEOUT_MS=60000 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to start (see $LOG)"; return 1
+}
+
+deploy_js() {
   curl -gs -w '\n%{http_code}' -X POST -H 'X-Remote-User: alice' -H 'Content-Type: text/javascript' --data-binary "$HANDLE" \
     "$B/v1/modules?verb=$1&kind=action&lang=text/javascript&http=true&exec=public&wall_ms=30000$2"
 }
-
-deploy_src() { # deploy_src <verb> <kind> <extra query> <source> -> body, newline, status
+deploy_src() {
   curl -gs -w '\n%{http_code}' -X POST -H 'X-Remote-User: alice' -H 'Content-Type: text/javascript' --data-binary "$4" \
     "$B/v1/modules?verb=$1&kind=$2&lang=text/javascript&http=true&exec=public&wall_ms=30000$3"
 }
-
-# call <method> <path> [curl args...] -> body, newline, status
 call() { local m="$1" u="$2"; shift 2; curl -gs -w '\n%{http_code}' -X "$m" -H 'X-Remote-User: alice' -H 'Content-Type: application/json' "$@" "$B$u"; }
 status_of() { printf '%s' "${1##*$'\n'}"; }
+body_of() { printf '%s' "${1%$'\n'*}"; }
 
 expect() { # expect <label> <want status> <want substring or ''> <not-substring or ''> <response>
   local s; s="$(status_of "$5")"
@@ -116,9 +149,10 @@ expect() { # expect <label> <want status> <want substring or ''> <not-substring 
   [ -z "$4" ] || { case "$5" in *"$4"*) bad "$1: must not carry '$4': '$5'";; *) ok "$1: does not carry '$4'";; esac; }
 }
 
-request_matrix() { # request_matrix <label> [KEY=VAL...]
+# ---- (1) Request-header ceiling & access --------------------------------------------------------
+request_and_ceiling_matrix() { # request_and_ceiling_matrix <label> [KEY=VAL...]
   local p="$1"; shift
-  say "[$p] request header access"
+  say "[$p] request header access + ceiling enforcement"
   fresh_data
   start_host_idhdr RESTACT_VERB_HTTP_REQUEST_HEADERS=x-custom "$@" || return 1
   local r hdl
@@ -140,7 +174,6 @@ request_matrix() { # request_matrix <label> [KEY=VAL...]
   r="$(call POST /v1/hdr:read -H $'x-other: a\x80b' -H 'x-github-event: push' -d '{}')"
   expect "[$p] control: the same byte in an undeclared field is ignored" 200 'ev=push' '' "$r"
 
-  # A composed child reads none, the root reads the value.
   r="$(deploy_src hdr:child function '&request_headers=x-github-event' 'function handle(i){ return {body: String(request.header("x-github-event"))}; } function invoke(i){ return String(request.header("x-github-event")); }')"
   expect "[$p] deploy the child" 201 '' '' "$r"
   r="$(deploy_src hdr:parent action '&request_headers=x-github-event&calls=hdr:child' 'function handle(i){ return {body: "p=" + request.header("x-github-event") + ";c=" + compose("hdr:child", "")}; }')"
@@ -150,7 +183,6 @@ request_matrix() { # request_matrix <label> [KEY=VAL...]
   case "${r#*;c=}" in *null*) ok "[$p] the composed child reads none";; *) bad "[$p] the composed child must read none: '$r'";; esac
   case "${r#*;c=}" in *push*) bad "[$p] the composed child saw the request's value: '$r'";; *) ok "[$p] the child never saw the value";; esac
 
-  # A lifecycle hook that a write in the HTTP verb fires reads none.
   r="$(deploy_src 'hk/%7Bid%7D:onCreate' action '&request_headers=x-github-event&object=allow' 'function invoke(i){ var v; try { v = String(request.header("x-github-event")); } catch (e) { v = "ERR"; } obj.setAt("hooklog", "seen", v); return "ok"; }')"
   expect "[$p] deploy the hook" 201 '' '' "$r"
   r="$(deploy_src hdr:writer action '&request_headers=x-github-event&object=allow' 'function handle(i){ obj.setAt("hk/w1", "k", "v"); return {body: "self=" + request.header("x-github-event")}; }')"
@@ -160,44 +192,23 @@ request_matrix() { # request_matrix <label> [KEY=VAL...]
   r="$(call GET /v1/hooklog)"
   expect "[$p] the hook ran (the intercept fired) and read none" 200 'null' 'push' "$r"
 
-  # An HTTP accessor is not a route entry: a PUT carrying the field reaches it with no request fields.
   r="$(deploy_src 'acc/%7Bid%7D:update' action '&request_headers=x-github-event' 'function handle(i){ return {body: "acc=" + request.header("x-github-event")}; }')"
   expect "[$p] deploy the HTTP accessor" 201 '' '' "$r"
   r="$(call PUT /v1/acc/1 -H 'x-github-event: push' -d '{"k":"v"}')"
   expect "[$p] an accessor reads none on a PUT carrying the field" 200 'acc=null' 'push' "$r"
 
-  # A stored name the ceiling no longer holds: restart without x-custom.
   r="$(deploy_src hdr:custom action '&request_headers=x-custom' 'function handle(i){ return {body: "c=" + request.header("x-custom")}; }')"
   expect "[$p] deploy a verb declaring x-custom (the ceiling holds it)" 201 '' '' "$r"
   r="$(call POST /v1/hdr:custom -H 'x-custom: v1' -d '{}')"; expect "[$p] control: x-custom is read while the ceiling holds it" 200 'c=v1' '' "$r"
+
+  # Restart without RESTACT_VERB_HTTP_REQUEST_HEADERS: tests both dropped-header 501 AND default ceiling/identity-header refusal.
   start_host_idhdr "$@" || return 1
   r="$(call POST /v1/hdr:custom -H 'x-custom: v-secret' -d '{}')"
   expect "[$p] after a restart without x-custom in the ceiling the verb is 501 naming it" 501 'x-custom' 'v-secret' "$r"
   case "$r" in *RESTACT_VERB_HTTP_REQUEST_HEADERS*) ok "[$p] the 501 names the variable";; *) bad "[$p] the 501 must name RESTACT_VERB_HTTP_REQUEST_HEADERS: '$r'";; esac
   if grep -E 'warning:' "$LOG" | grep 'x-custom' | grep -q 'hdr:custom'; then ok "[$p] the boot warning names the verb and x-custom"; else bad "[$p] no boot 'warning:' line naming hdr:custom and x-custom in $LOG"; fi
 
-  # The switch alone carries the default ceiling: no ceiling variable is set.
-  r="$(deploy_src hdr:stripe action '&request_headers=stripe-signature' 'function handle(i){ return {body: "s=" + request.header("stripe-signature")}; }')"
-  expect "[$p] deploy a verb declaring stripe-signature" 201 '' '' "$r"
-  r="$(call POST /v1/hdr:stripe -H 'stripe-signature: t=1,v1=abc' -d '{}')"
-  expect "[$p] with only the switch on a declared stripe-signature is read" 200 's=t=1,v1=abc' '' "$r"
-  stop_host
-}
-
-matrix_ceiling() { # matrix_ceiling <label> [KEY=VAL...]
-  local p="$1"; shift
-  say "[$p] the identity header may not be on the ceiling"
-  fresh_data
-  local rc out
-  out="$(env RESTACT_DATA_DIR="$DATA" RESTACT_VERB_HTTP_HANDLERS=on RESTACT_TRUSTED_IDENTITY_HEADER=X-Remote-User \
-    RESTACT_VERB_HTTP_REQUEST_HEADERS=x-remote-user "$@" timeout 30 ./target/debug/restactd 2>&1 </dev/null)"; rc=$?
-  [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && ok "[$p] the boot is refused (exit $rc)" || bad "[$p] a boot naming the identity header on the ceiling must refuse, exit $rc: $out"
-  case "$out" in *RESTACT_VERB_HTTP_REQUEST_HEADERS*) ok "[$p] the refusal names the variable";; *) bad "[$p] the refusal does not name RESTACT_VERB_HTTP_REQUEST_HEADERS: $out";; esac
-
-  say "[$p] with the ceiling unset a verb may not declare the identity header"
-  fresh_data
-  start_host_idhdr "$@" || return 1
-  local r s
+  local s
   r="$(deploy_js ok:plain '')"; s="${r##*$'\n'}"
   [ "$s" = 201 ] && ok "[$p] control: an HTTP script verb deploys ($s)" || bad "[$p] control: the script verb should deploy, got '$r'"
   r="$(deploy_js ok:hdr '&request_headers=x-remote-user')"; s="${r##*$'\n'}"
@@ -205,30 +216,18 @@ matrix_ceiling() { # matrix_ceiling <label> [KEY=VAL...]
   case "$r" in *"$DETAIL"*) ok "[$p] the detail is the shared allowlist sentence";; *) bad "[$p] the 400 does not carry '$DETAIL': $r";; esac
   r="$(deploy_js ok:accept '&request_headers=accept')"; s="${r##*$'\n'}"
   [ "$s" = 201 ] && ok "[$p] control: a default-ceiling header deploys ($s)" || bad "[$p] control: request_headers=accept should deploy, got '$r'"
+
+  r="$(deploy_src hdr:stripe action '&request_headers=stripe-signature' 'function handle(i){ return {body: "s=" + request.header("stripe-signature")}; }')"
+  expect "[$p] deploy a verb declaring stripe-signature" 201 '' '' "$r"
+  r="$(call POST /v1/hdr:stripe -H 'stripe-signature: t=1,v1=abc' -d '{}')"
+  expect "[$p] with only the switch on a declared stripe-signature is read" 200 's=t=1,v1=abc' '' "$r"
   stop_host
 }
 
-start_host() { # start_host [KEY=VAL...]
-  stop_host
-  [ -n "$DATA" ] && rm -rf "$DATA"
-  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-http-verbs.XXXXXX")"
-  env RESTACT_DATA_DIR="$DATA" RESTACT_VERB_HTTP_HANDLERS=1 RESTACT_PY_RUNNER_WASM="$PY_RUNNER" RESTACT_OBJECT_BINDING=implicit \
-      RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
-  HOST=$!
-  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
-  bad "host failed to start (see $LOG)"; return 1
-}
-
-# dep <desc> <route> <kind> <source> [extra query]
+# ---- (2) Open-host combined matrix (composition/registrations/hooks + http-probe + handle + http-sdk) ---
 dep() { local d="$1" verb="$2" kind="$3" src="$4"; shift 4; code "$d" 201 -X POST -H "$PY" --data-binary "$src" "$B/v1/modules?verb=$verb&kind=$kind&lang=text/x-python&$WALL$*"; }
-
-# A handle that answers STATUS with a body.
 answering() { printf "def handle(i):\n    return {'status': %s, 'body': 'kid-body'}\n" "$1"; }
-
-# A caller of ROUTE that returns what the composed call returned, or the error it raised.
 caller_of() { printf "def invoke(i):\n    try:\n        return 'OK:' + compose('%s', '')\n    except Exception as e:\n        return 'ERR:' + str(e)\n" "$1"; }
-
-# wait_outcome <kind> <id> -> the record once it holds a lastOutcome
 wait_outcome() {
   local out=
   for _ in $(seq 1 80); do
@@ -238,136 +237,16 @@ wait_outcome() {
   done
   printf '%s' "$out"
 }
-
-expect_failed() { # expect_failed <desc> <record> <code>
+expect_failed() {
   case "$2" in *'"lastOutcome":"error"'*) ok "$1 is a failed firing";; *) bad "$1 is not a failed firing: $2";; esac
   case "$2" in *"\"code\":\"$3\""*) ok "$1 records $3";; *) bad "$1 does not record $3: $2";; esac
 }
-
-matrix() {
-  local p="$1" iso="$2" kid st want out
-  start_host ${iso:+RESTACT_ISOLATION=process} || return 1
-
-  say "[$p] composition: an HTTP child's status of 400 or more is the table's error"
-  for row in 400:invalid-input 415:invalid-input 422:invalid-input 403:forbidden 404:not-found 410:not-found 409:conflict; do
-    st="${row%%:*}"; want="${row#*:}"
-    dep "[$p] deploy the child answering $st" "cc$st:view" function "$(answering "$st")" '&exec=public&http=true'
-    dep "[$p] deploy its caller" "cp$st:run" action "$(caller_of "cc$st:view")" "&exec=public&calls=cc$st:view"
-    out="$(curl -gs -X POST --data x "$B/v1/cp$st:run")"
-    case "$out" in ERR:*) ok "[$p] $st: the caller saw an error";; *) bad "[$p] $st: the caller did not see an error: $out";; esac
-    case "$out" in *"$want"*) ok "[$p] $st maps to $want";; *) bad "[$p] $st: wanted $want in: $out";; esac
-    case "$out" in *"$st"*) ok "[$p] $st: the message names the status";; *) bad "[$p] $st: the message does not name the status: $out";; esac
-    case "$out" in *kid-body*) bad "[$p] $st: a failed child's body reached its caller: $out";; *) ok "[$p] $st: the failed child's body did not pass up";; esac
-  done
-
-  say "[$p] composition: below 400 the body is returned"
-  dep "[$p] deploy the 200 child" 'cc200:view' function "$(answering 200)" '&exec=public&http=true'
-  dep "[$p] deploy its caller" 'cp200:run' action "$(caller_of cc200:view)" '&exec=public&calls=cc200:view'
-  out="$(curl -gs -X POST --data x "$B/v1/cp200:run")"
-  [ "$out" = "OK:kid-body" ] && ok "[$p] control: a 200 child returns its body" || bad "[$p] control: wanted OK:kid-body, got $out"
-  dep "[$p] deploy a redirecting child" 'cc302:view' function "def handle(i):
-    return {'status': 302, 'headers': {'Location': '/elsewhere'}, 'body': 'moved'}" '&exec=public&http=true&redirects=same-origin'
-  dep "[$p] deploy its caller" 'cp302:run' action "$(caller_of cc302:view)" '&exec=public&calls=cc302:view'
-  out="$(curl -gs -X POST --data x "$B/v1/cp302:run")"
-  [ "$out" = "OK:moved" ] && ok "[$p] a composed 302 returns its body as a success" || bad "[$p] a composed 302: wanted OK:moved, got $out"
-
-  say "[$p] a schedule firing an HTTP verb"
-  dep "[$p] deploy the 422 target" 'sc422:run' action "$(answering 422)" '&exec=public&http=true'
-  dep "[$p] deploy the 200 target" 'sc200:run' action "$(answering 200)" '&exec=public&http=true'
-  local sid
-  sid="$(curl -gs -X POST -H "$JA" -d '{"target":"sc200:run","intervalSeconds":1}' "$B/v1/schedules" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
-  [ -n "$sid" ] && ok "[$p] the control schedule registers" || bad "[$p] the control schedule did not register"
-  out="$(wait_outcome schedules "$sid")"
-  case "$out" in *'"lastOutcome":"ok"'*) ok "[$p] control: a target answering 200 fired ok";; *) bad "[$p] control: the 200 target did not fire ok: $out";; esac
-  curl -gs -X DELETE "$B/v1/schedules/$sid" >/dev/null
-  sid="$(curl -gs -X POST -H "$JA" -d '{"target":"sc422:run","intervalSeconds":1}' "$B/v1/schedules" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
-  [ -n "$sid" ] && ok "[$p] the schedule on the 422 target registers" || bad "[$p] the 422 schedule did not register"
-  expect_failed "[$p] a schedule whose target answers 422" "$(wait_outcome schedules "$sid")" invalid-input
-  curl -gs -X DELETE "$B/v1/schedules/$sid" >/dev/null
-
-  say "[$p] a subscription delivering to an HTTP verb"
-  dep "[$p] deploy the 409 target" 'sb409:run' action "$(answering 409)" '&exec=public&http=true'
-  code "[$p] seed the topic object" 201 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/sbt/1"
-  local subid
-  subid="$(curl -gs -X POST -H "$JA" -d '{"target":"sb409:run","topic":"sbt/1"}' "$B/v1/subscriptions" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
-  [ -n "$subid" ] && ok "[$p] the subscription registers" || bad "[$p] the subscription did not register"
-  code "[$p] a write publishes the event" 204 -X PUT -H "$JA" -d '{"v":"1"}' "$B/v1/sbt/1"
-  expect_failed "[$p] a subscription whose target answers 409" "$(wait_outcome subscriptions "$subid")" conflict
-  curl -gs -X DELETE "$B/v1/subscriptions/$subid" >/dev/null
-
-  say "[$p] a lifecycle hook answering 422"
-  dep "[$p] deploy hk/{id}:onCreate answering 422" 'hk/%7Bid%7D:onCreate' action "$(answering 422)" '&exec=public&http=true&object=allow'
-  code "[$p] the write that fires it still succeeds" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/hk/1"
-  local seen=
-  for _ in $(seq 1 40); do
-    grep -E '\[hook [^]]*onCreate\] not fired' "$LOG" 2>/dev/null | grep -q 'invalid-input' && { seen=1; break; }
-    sleep 0.25
-  done
-  [ -n "$seen" ] && ok "[$p] the hook is logged as not fired with invalid-input" || bad "[$p] no 'not fired ... invalid-input' hook line in the host log"
-  code "[$p] the write stands" 200 "$B/v1/hk/1"
-}
-
-
-# ---- the probe verb over HTTP (e)-(g) ---------------------------------------------------------------
-
-# pdep <desc> <route> <kind> <extra query>: upload the probe component as an HTTP verb; pdep_with <wasm> does the same with another component.
 pdep_with() { local w="$1" d="$2" verb="$3" kind="$4"; shift 4; code "$d" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$w" "$B/v1/modules?verb=$verb&kind=$kind&http=true$*"; }
 pdep() { pdep_with "$HPROBE" "$@"; }
-# pcall <route> <ops json> [curl args] -> body, newline, status
 pcall() { local r="$1" ops="$2"; shift 2; curl -gs -w '\n%{http_code}' -X POST -H "$JA" --data-binary "$ops" "$@" "$B/v1/$r"; }
 pbody() { printf '%s' "${1%$'\n'*}"; }
-
-probe_matrix() { # probe_matrix <label> <iso>
-  local p="$1" iso="$2" r hdrs ops
-  start_host ${iso:+RESTACT_ISOLATION=process} || return 1
-
-  say "[$p] the status and Location the verb sets"
-  pdep "[$p] deploy the probe action" 'pt:act' action '&exec=public&redirects=same-origin'
-  ops='[{"op":"set-status","value":201},{"op":"set-header","name":"Location","value":"/pt/1"},{"op":"body","value":"made"}]'
-  hdrs="$(curl -gs -D - -o /dev/null -X POST -H "$JA" --data-binary "$ops" "$B/v1/pt:act")"
-  case "$hdrs" in HTTP/*" 201"*) ok "[$p] the verb's 201 is the response status";; *) bad "[$p] wanted 201, got: $hdrs";; esac
-  case "$hdrs" in *[Ll]ocation:\ /pt/1*) ok "[$p] the verb's Location reaches the client";; *) bad "[$p] no Location: /pt/1 in: $hdrs";; esac
-  r="$(pcall pt:act "$ops")"; [ "$(pbody "$r")" = made ] && ok "[$p] the verb's body is the response body" || bad "[$p] wanted body 'made', got '$r'"
-  ops='[{"op":"set-status","value":303},{"op":"set-header","name":"Location","value":"/pt/2"}]'
-  hdrs="$(curl -gs -D - -o /dev/null -X POST -H "$JA" --data-binary "$ops" "$B/v1/pt:act")"
-  case "$hdrs" in HTTP/*" 303"*) ok "[$p] a 303 under a same-origin grant is served";; *) bad "[$p] wanted 303, got: $hdrs";; esac
-  case "$hdrs" in *[Ll]ocation:\ /pt/2*) ok "[$p] the 303 carries its Location";; *) bad "[$p] no Location: /pt/2 in: $hdrs";; esac
-  pdep "[$p] deploy a probe with no redirect grant" 'ptn:act' action '&exec=public'
-  r="$(pcall ptn:act "$ops")"
-  expect "[$p] a 303 without a grant is refused" 500 'invalid-verb-response' '' "$r"
-
-  say "[$p] a status of 400 or more discards the write set"
-  pdep "[$p] deploy the discard probe" 'ptdc:act' action '&exec=public'
-  r="$(pcall ptdc:act '[{"op":"set","value":"committed-9"},{"op":"set-status","value":201}]')"
-  expect "[$p] control: a 201 write answers 201" 201 '' '' "$r"
-  r="$(curl -gs "$B/v1/ptdc")"
-  case "$r" in *committed-9*) ok "[$p] control: a status below 400 commits the write";; *) bad "[$p] control: the 201 write is not stored (the intercept is vacuous): $r";; esac
-  for st in 409 422; do
-    r="$(pcall ptdc:act "[{\"op\":\"set\",\"value\":\"discarded-$st\"},{\"op\":\"set-status\",\"value\":$st},{\"op\":\"body\",\"value\":\"no\"}]")"
-    expect "[$p] a write answering $st keeps the verb's status" "$st" '' '' "$r"
-    [ "$(pbody "$r")" = no ] && ok "[$p] a write answering $st keeps the verb's body" || bad "[$p] a write answering $st lost the verb's body: $r"
-    r="$(curl -gs "$B/v1/ptdc")"
-    case "$r" in *"discarded-$st"*) bad "[$p] a $st left its write behind: $r";; *) ok "[$p] a $st discards the write set";; esac
-  done
-
-  say "[$p] a status of 400 or more publishes no event"
-  code "[$p] create the topic object" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ptev/t"
-  pdep_with "$HPROBE_GATED" "[$p] deploy the publisher probe" 'ptev:act' action '&exec=public'
-  r="$(pcall ptev:act '[{"op":"publish","topic":"ptev/t","name":"dropped","data":"{}"},{"op":"set-status","value":409}]')"
-  expect "[$p] the 409 publisher answers 409" 409 '' '' "$r"
-  r="$(pcall ptev:act '[{"op":"publish","topic":"ptev/t","name":"kept","data":"{}"},{"op":"set-status","value":200}]')"
-  expect "[$p] control: the 200 publisher answers 200" 200 '' '' "$r"
-  r="$(curl -gsN -m 3 -H 'Accept: text/event-stream' "$B/v1/ptev/t" 2>/dev/null || true)"
-  case "$r" in *"event: kept"*) ok "[$p] control: a status below 400 publishes its event";; *) bad "[$p] control: the 200 event is not on the stream (the intercept is vacuous): $r";; esac
-  case "$r" in *"event: dropped"*) bad "[$p] a 409's event reached the stream: $r";; *) ok "[$p] a status of 400 or more publishes no event";; esac
-
-  stop_host
-}
-
-# ---- a script verb's `handle` (i)-(l) ---------------------------------------------------------------
-
-# hdep <desc> <route> <media type> <lang> <source>
 hdep() { code "$1" 201 -X POST -H "Content-Type: $3" --data-binary "$5" "$B/v1/modules?verb=$2&kind=action&lang=$4&http=true&exec=public&$WALL"; }
+deploy_sdk() { curl -gs -w ' %{http_code}' -X POST --data-binary @"$HTTP_SDK" "$B/v1/modules?verb=$1&kind=action&exec=public&wall_ms=30000$2"; }
 
 handle_cells() { # handle_cells <label> <tier: js|py>
   local p="$1" t="$2" r bad_src big_src caught_src replace_src undef_src
@@ -387,7 +266,7 @@ handle_cells() { # handle_cells <label> <tier: js|py>
     undef_src=$'def handle(i):\n    response.set_status(202)\n    return {\'status\': None, \'body\': \'x\'}\n'
   fi
   local lang="$mt"
-  say "[$p] $t handle: a bad return, a caught setter, a returned member over a setter"
+  say "[$p] $t handle: bad return, caught setter, returned member over setter"
   hdep "[$p/$t] deploy the unknown-key handle" "h$t-bad:act" "$mt" "$lang" "$bad_src"
   r="$(curl -gs -w '\n%{http_code}' -X POST -d x "$B/v1/h$t-bad:act")"
   expect "[$p/$t] an unknown key (statusCode) is a 500 invalid-verb-response" 500 'invalid-verb-response' '' "$r"
@@ -407,40 +286,246 @@ handle_cells() { # handle_cells <label> <tier: js|py>
   expect "[$p/$t] a returned undefined/None status leaves the setter's 202" 202 '' '' "$r"
 }
 
-handle_matrix() { # handle_matrix <label> <iso>
-  local p="$1" iso="$2"
+open_matrix() { # open_matrix <label> <iso>
+  local p="$1" iso="$2" st want out r hdrs ops sid subid seen
   start_host ${iso:+RESTACT_ISOLATION=process} || return 1
+
+  # --- Python composition, schedules, subscriptions, lifecycle hooks ---
+  if [ "$have_py" = 1 ]; then
+    say "[$p] composition: an HTTP child's status of 400 or more is the table's error"
+    for row in 400:invalid-input 415:invalid-input 422:invalid-input 403:forbidden 404:not-found 410:not-found 409:conflict; do
+      st="${row%%:*}"; want="${row#*:}"
+      dep "[$p] deploy the child answering $st" "cc$st:view" function "$(answering "$st")" '&exec=public&http=true'
+      dep "[$p] deploy its caller" "cp$st:run" action "$(caller_of "cc$st:view")" "&exec=public&calls=cc$st:view"
+      out="$(curl -gs -X POST --data x "$B/v1/cp$st:run")"
+      case "$out" in ERR:*) ok "[$p] $st: the caller saw an error";; *) bad "[$p] $st: the caller did not see an error: $out";; esac
+      case "$out" in *"$want"*) ok "[$p] $st maps to $want";; *) bad "[$p] $st: wanted $want in: $out";; esac
+      case "$out" in *"$st"*) ok "[$p] $st: the message names the status";; *) bad "[$p] $st: the message does not name the status: $out";; esac
+      case "$out" in *kid-body*) bad "[$p] $st: a failed child's body reached its caller: $out";; *) ok "[$p] $st: the failed child's body did not pass up";; esac
+    done
+
+    say "[$p] composition: below 400 the body is returned"
+    dep "[$p] deploy the 200 child" 'cc200:view' function "$(answering 200)" '&exec=public&http=true'
+    dep "[$p] deploy its caller" 'cp200:run' action "$(caller_of cc200:view)" '&exec=public&calls=cc200:view'
+    out="$(curl -gs -X POST --data x "$B/v1/cp200:run")"
+    [ "$out" = "OK:kid-body" ] && ok "[$p] control: a 200 child returns its body" || bad "[$p] control: wanted OK:kid-body, got $out"
+    dep "[$p] deploy a redirecting child" 'cc302:view' function "def handle(i):
+    return {'status': 302, 'headers': {'Location': '/elsewhere'}, 'body': 'moved'}" '&exec=public&http=true&redirects=same-origin'
+    dep "[$p] deploy its caller" 'cp302:run' action "$(caller_of cc302:view)" '&exec=public&calls=cc302:view'
+    out="$(curl -gs -X POST --data x "$B/v1/cp302:run")"
+    [ "$out" = "OK:moved" ] && ok "[$p] a composed 302 returns its body as a success" || bad "[$p] a composed 302: wanted OK:moved, got $out"
+
+    say "[$p] a schedule firing an HTTP verb"
+    dep "[$p] deploy the 422 target" 'sc422:run' action "$(answering 422)" '&exec=public&http=true'
+    dep "[$p] deploy the 200 target" 'sc200:run' action "$(answering 200)" '&exec=public&http=true'
+    sid="$(curl -gs -X POST -H "$JA" -d '{"target":"sc200:run","intervalSeconds":1}' "$B/v1/schedules" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+    [ -n "$sid" ] && ok "[$p] the control schedule registers" || bad "[$p] the control schedule did not register"
+    out="$(wait_outcome schedules "$sid")"
+    case "$out" in *'"lastOutcome":"ok"'*) ok "[$p] control: a target answering 200 fired ok";; *) bad "[$p] control: the 200 target did not fire ok: $out";; esac
+    curl -gs -X DELETE "$B/v1/schedules/$sid" >/dev/null
+    sid="$(curl -gs -X POST -H "$JA" -d '{"target":"sc422:run","intervalSeconds":1}' "$B/v1/schedules" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+    [ -n "$sid" ] && ok "[$p] the schedule on the 422 target registers" || bad "[$p] the 422 schedule did not register"
+    expect_failed "[$p] a schedule whose target answers 422" "$(wait_outcome schedules "$sid")" invalid-input
+    curl -gs -X DELETE "$B/v1/schedules/$sid" >/dev/null
+
+    say "[$p] a subscription delivering to an HTTP verb"
+    dep "[$p] deploy the 409 target" 'sb409:run' action "$(answering 409)" '&exec=public&http=true'
+    code "[$p] seed the topic object" 201 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/sbt/1"
+    subid="$(curl -gs -X POST -H "$JA" -d '{"target":"sb409:run","topic":"sbt/1"}' "$B/v1/subscriptions" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+    [ -n "$subid" ] && ok "[$p] the subscription registers" || bad "[$p] the subscription did not register"
+    code "[$p] a write publishes the event" 204 -X PUT -H "$JA" -d '{"v":"1"}' "$B/v1/sbt/1"
+    expect_failed "[$p] a subscription whose target answers 409" "$(wait_outcome subscriptions "$subid")" conflict
+    curl -gs -X DELETE "$B/v1/subscriptions/$subid" >/dev/null
+
+    say "[$p] a lifecycle hook answering 422"
+    dep "[$p] deploy hk/{id}:onCreate answering 422" 'hk/%7Bid%7D:onCreate' action "$(answering 422)" '&exec=public&http=true&object=allow'
+    code "[$p] the write that fires it still succeeds" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/hk/1"
+    seen=
+    for _ in $(seq 1 40); do
+      grep -E '\[hook [^]]*onCreate\] not fired' "$LOG" 2>/dev/null | grep -q 'invalid-input' && { seen=1; break; }
+      sleep 0.25
+    done
+    [ -n "$seen" ] && ok "[$p] the hook is logged as not fired with invalid-input" || bad "[$p] no 'not fired ... invalid-input' hook line in the host log"
+    code "[$p] the write stands" 200 "$B/v1/hk/1"
+  fi
+
+  # --- Probe verb over HTTP ---
+  say "[$p] probe verb: status, Location, >=400 discard, events"
+  pdep "[$p] deploy the probe action" 'pt:act' action '&exec=public&redirects=same-origin'
+  ops='[{"op":"set-status","value":201},{"op":"set-header","name":"Location","value":"/pt/1"},{"op":"body","value":"made"}]'
+  hdrs="$(curl -gs -D - -o /dev/null -X POST -H "$JA" --data-binary "$ops" "$B/v1/pt:act")"
+  case "$hdrs" in HTTP/*" 201"*) ok "[$p] the verb's 201 is the response status";; *) bad "[$p] wanted 201, got: $hdrs";; esac
+  case "$hdrs" in *[Ll]ocation:\ /pt/1*) ok "[$p] the verb's Location reaches the client";; *) bad "[$p] no Location: /pt/1 in: $hdrs";; esac
+  r="$(pcall pt:act "$ops")"; [ "$(pbody "$r")" = made ] && ok "[$p] the verb's body is the response body" || bad "[$p] wanted body 'made', got '$r'"
+  ops='[{"op":"set-status","value":303},{"op":"set-header","name":"Location","value":"/pt/2"}]'
+  hdrs="$(curl -gs -D - -o /dev/null -X POST -H "$JA" --data-binary "$ops" "$B/v1/pt:act")"
+  case "$hdrs" in HTTP/*" 303"*) ok "[$p] a 303 under a same-origin grant is served";; *) bad "[$p] wanted 303, got: $hdrs";; esac
+  case "$hdrs" in *[Ll]ocation:\ /pt/2*) ok "[$p] the 303 carries its Location";; *) bad "[$p] no Location: /pt/2 in: $hdrs";; esac
+  pdep "[$p] deploy a probe with no redirect grant" 'ptn:act' action '&exec=public'
+  r="$(pcall ptn:act "$ops")"
+  expect "[$p] a 303 without a grant is refused" 500 'invalid-verb-response' '' "$r"
+
+  pdep "[$p] deploy the discard probe" 'ptdc:act' action '&exec=public'
+  r="$(pcall ptdc:act '[{"op":"set","value":"committed-9"},{"op":"set-status","value":201}]')"
+  expect "[$p] control: a 201 write answers 201" 201 '' '' "$r"
+  r="$(curl -gs "$B/v1/ptdc")"
+  case "$r" in *committed-9*) ok "[$p] control: a status below 400 commits the write";; *) bad "[$p] control: the 201 write is not stored (the intercept is vacuous): $r";; esac
+  for st in 409 422; do
+    r="$(pcall ptdc:act "[{\"op\":\"set\",\"value\":\"discarded-$st\"},{\"op\":\"set-status\",\"value\":$st},{\"op\":\"body\",\"value\":\"no\"}]")"
+    expect "[$p] a write answering $st keeps the verb's status" "$st" '' '' "$r"
+    [ "$(pbody "$r")" = no ] && ok "[$p] a write answering $st keeps the verb's body" || bad "[$p] a write answering $st lost the verb's body: $r"
+    r="$(curl -gs "$B/v1/ptdc")"
+    case "$r" in *"discarded-$st"*) bad "[$p] a $st left its write behind: $r";; *) ok "[$p] a $st discards the write set";; esac
+  done
+
+  code "[$p] create the topic object" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ptev/t"
+  pdep_with "$HPROBE_GATED" "[$p] deploy the publisher probe" 'ptev:act' action '&exec=public'
+  r="$(pcall ptev:act '[{"op":"publish","topic":"ptev/t","name":"dropped","data":"{}"},{"op":"set-status","value":409}]')"
+  expect "[$p] the 409 publisher answers 409" 409 '' '' "$r"
+  r="$(pcall ptev:act '[{"op":"publish","topic":"ptev/t","name":"kept","data":"{}"},{"op":"set-status","value":200}]')"
+  expect "[$p] control: the 200 publisher answers 200" 200 '' '' "$r"
+  r="$(curl -gsN -m 3 -H 'Accept: text/event-stream' "$B/v1/ptev/t" 2>/dev/null || true)"
+  case "$r" in *"event: kept"*) ok "[$p] control: a status below 400 publishes its event";; *) bad "[$p] control: the 200 event is not on the stream (the intercept is vacuous): $r";; esac
+  case "$r" in *"event: dropped"*) bad "[$p] a 409's event reached the stream: $r";; *) ok "[$p] a status of 400 or more publishes no event";; esac
+
+  # --- Script `handle` (JS + Python) ---
   [ "$have_js" = 1 ] && handle_cells "$p" js
   [ "$have_py" = 1 ] && handle_cells "$p" py
+
+  # --- SDK HTTP verb (examples/http-sdk) ---
+  say "[$p] examples/http-sdk (switch on)"
+  out="$(deploy_sdk hs:make '&http=true&produces=text/plain')"
+  case "$out" in *' 201') ok "[$p] http-sdk switch on: deploy http=true -> 201";; *) bad "[$p] http-sdk switch on: deploy wanted 201, got $out";; esac
+  hdrs="$(curl -gsi -X POST --data-binary 'x' "$B/v1/hs:make")"
+  case "$hdrs" in HTTP/*' 201'*) ok "[$p] http-sdk POST hs:make answers 201";; *) bad "[$p] http-sdk POST hs:make wanted 201, got: $(echo "$hdrs" | head -1)";; esac
+  out="$(deploy_sdk hs:plain '')"
+  case "$out" in *"'http'"*invalid-input*' 400'|*'(http=true)'*invalid-input*' 400') ok "[$p] http-sdk without http=true is refused 400 invalid-input naming http";; *) bad "[$p] http-sdk without http=true: wanted 400 invalid-input naming http, got $out";; esac
+  hdrs="$(curl -gsi -X POST --data-binary 'x' "$B/v1/hs:plain")"
+  case "$hdrs" in HTTP/*' 201'*) bad "[$p] undeclared hs:plain answered 201";; *) ok "[$p] undeclared hs:plain does not answer 201";; esac
+
   stop_host
 }
 
-if [ "$have_js" = 1 ]; then
-  say "Request-header ceiling: in-process"
-  matrix_ceiling in-proc
-  say "Request-header ceiling: process isolation"
-  matrix_ceiling iso RESTACT_ISOLATION=process
-fi
-if [ "$have_py" = 1 ]; then
-  say "Backend: in-process"
-  matrix inproc ""
-  say "Backend: process isolation"
-  matrix process 1
-fi
+# ---- (3) Idempotency-Key claim fate for HTTP verbs ----------------------------------------------
+edge_run() { curl -gs -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $1" -H "Idempotency-Key: $2" --data-binary "sleep:$3" "$B/v1/ik:sleep"; }
+
+edge_matrix() { # edge_matrix <label> <iso> [KEY=VAL...]
+  local p="$1" iso="$2"; shift 2
+  fresh_data
+  start_host_edge ${iso:+RESTACT_ISOLATION=process} "$@" || return 1
+  local A; A="$(mint alice)"
+  code "[$p] deploy the sleeper as an HTTP action" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=ik:sleep&kind=action&exec=public&http=true&wall_ms=30000"
+  code "[$p] deploy a short-walled copy" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=ik:short&kind=action&exec=public&http=true&wall_ms=300"
+
+  say "[$p] disconnect mid-run keeps claim; commit is then replayed"
+  curl -gs -o /dev/null -m 0.4 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: kd' --data-binary 'sleep:2000' "$B/v1/ik:sleep"
+  local r i; r="$(edge_run "$A" kd 10)"
+  [ "$(status_of "$r")" = 409 ] && ok "[$p] a resend during the run -> 409" || bad "[$p] a resend during the run: wanted 409, got '$r'"
+  for i in $(seq 1 100); do
+    r="$(edge_run "$A" kd 10)"
+    [ "$(status_of "$r")" != 409 ] && break; sleep 0.2
+  done
+  [ "$(status_of "$r")" = 200 ] && [ "$(body_of "$r")" = slept:2000 ] && ok "[$p] the resend replays the stored response" || bad "[$p] wanted the stored slept:2000 (200), got '$r'"
+
+  say "[$p] an error result releases the claim"
+  r="$(curl -gs -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ke' --data-binary 'sleep:3000' "$B/v1/ik:short")"
+  [ "$(status_of "$r")" -ge 400 ] && ok "[$p] control: the first run errors ($(status_of "$r"))" || bad "[$p] control: the first run should error, got '$r'"
+  r="$(curl -gs -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ke' --data-binary 'sleep:10' "$B/v1/ik:short")"
+  [ "$(status_of "$r")" = 200 ] && [ "$(body_of "$r")" = slept:10 ] && ok "[$p] the resend ran" || bad "[$p] the resend of an errored key: wanted a run, got '$r'"
+
+  say "[$p] keyed http-probe: 201 replays status/header/body; 4xx is not stored"
+  local B2 ops hdrs; B2="$(mint bob)"
+  code "[$p] deploy the probe as an HTTP action" 201 -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/wasm' --data-binary @"$HPROBE" "$B/v1/modules?verb=pk:act&kind=action&exec=public&http=true"
+  ops='[{"op":"set","value":"v1"},{"op":"set-status","value":201},{"op":"set-header","name":"Content-Language","value":"fr"},{"op":"body","value":"first"}]'
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H "$JA" -H 'Idempotency-Key: pk1' --data-binary "$ops" "$B/v1/pk:act")"
+  { [ "$(status_of "$r")" = 201 ] && [ "$(body_of "$r")" = first ]; } && ok "[$p] the first keyed call ran (201)" || bad "[$p] the first keyed call: wanted 201 first, got '$r'"
+  ops='[{"op":"set","value":"v2"},{"op":"set-status","value":200},{"op":"body","value":"second"}]'
+  hdrs="$(curl -gs -D - -X POST -H "Authorization: Bearer $A" -H "$JA" -H 'Idempotency-Key: pk1' --data-binary "$ops" "$B/v1/pk:act")"
+  case "$hdrs" in HTTP/*" 201"*) ok "[$p] the replay answers the stored 201";; *) bad "[$p] the replay must answer 201: $hdrs";; esac
+  case "$hdrs" in *[Cc]ontent-[Ll]anguage:\ fr*) ok "[$p] the replay carries the stored header";; *) bad "[$p] the replay lost Content-Language: fr: $hdrs";; esac
+  case "$hdrs" in *first*) ok "[$p] the replay carries the stored body";; *) bad "[$p] the replay lost its body: $hdrs";; esac
+  case "$hdrs" in *second*) bad "[$p] the replay ran the verb again: $hdrs";; *) ok "[$p] the replay ran no code";; esac
+  r="$(curl -gs -H "Authorization: Bearer $A" "$B/v1/pk")"
+  case "$r" in *v1*) ok "[$p] exactly the first write is stored";; *) bad "[$p] the stored value is not v1: $r";; esac
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $B2" -H "$JA" -H 'Idempotency-Key: pk1' --data-binary '[{"op":"set-status","value":202},{"op":"body","value":"bobs"}]' "$B/v1/pk:act")"
+  { [ "$(status_of "$r")" = 202 ] && [ "$(body_of "$r")" = bobs ]; } && ok "[$p] another caller's use of the key is its own run" || bad "[$p] bob's call must run (202 bobs), got '$r'"
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H "$JA" -H 'Idempotency-Key: pk2' --data-binary '[{"op":"set-status","value":409},{"op":"body","value":"refused"}]' "$B/v1/pk:act")"
+  { [ "$(status_of "$r")" = 409 ] && [ "$(body_of "$r")" = refused ]; } && ok "[$p] a keyed 409 answers the verb's own status and body" || bad "[$p] a keyed 409: wanted 409 refused, got '$r'"
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H "$JA" -H 'Idempotency-Key: pk2' --data-binary '[{"op":"set-status","value":201},{"op":"body","value":"ran"}]' "$B/v1/pk:act")"
+  { [ "$(status_of "$r")" = 201 ] && [ "$(body_of "$r")" = ran ]; } && ok "[$p] the 409 released the key, so the resend ran" || bad "[$p] a 4xx must not be replayed; wanted 201 ran, got '$r'"
+
+  if [ -n "$iso" ]; then
+    say "[$p] a worker lost with no reply leaves the key accepted (SIGKILL)"
+    start_host_edge RESTACT_ISOLATION=process "$@" || return 1
+    code "[$p] deploy the sleeper again" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=ik:sleep&kind=action&exec=public&http=true&wall_ms=30000"
+    edge_run "$A" kk 20000 >"$RUN_DIR/kk.out" 2>&1 &
+    local rp=$! w=
+    for i in $(seq 1 100); do w="$(pgrep -P "$HOST" | head -1)"; [ -n "$w" ] && break; sleep 0.1; done
+    [ -n "$w" ] && ok "[$p] control: a worker is running the verb (pid $w)" || bad "[$p] control: no worker child of the host appeared"
+    [ -n "$w" ] && kill -9 "$w"
+    wait "$rp"
+    r="$(cat "$RUN_DIR/kk.out")"
+    [ "$(status_of "$r")" -ge 400 ] && ok "[$p] control: the killed run answered an error ($(status_of "$r"))" || bad "[$p] control: wanted an error from the killed run, got '$r'"
+    r="$(edge_run "$A" kk 10)"
+    [ "$(status_of "$r")" = 409 ] && ok "[$p] the resend is refused, not run again (409)" || bad "[$p] the resend of a lost run: wanted 409, got '$r'"
+    printf '%s' "$(body_of "$r")" | grep -q 'lost before it answered' && ok "[$p] the refusal says the first request was lost" || bad "[$p] the 409 does not name a lost request: '$r'"
+    r="$(edge_run "$A" kk2 10)"
+    [ "$(status_of "$r")" = 200 ] && ok "[$p] control: a new key runs" || bad "[$p] control: a new key should run, got '$r'"
+
+    say "[$p] a wall-limit stop near the worker deadline releases the key"
+    start_host_edge RESTACT_ISOLATION=process RESTACT_WORKER_TIMEOUT_MS=3000 "$@" || return 1
+    code "[$p] deploy a near-deadline copy" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=ik:near&kind=action&exec=public&http=true&wall_ms=2700"
+    r="$(curl -gs -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: kn' --data-binary 'sleep:20000' "$B/v1/ik:near")"
+    { [ "$(status_of "$r")" -ge 400 ] && [ "$(status_of "$r")" != 409 ]; } && ok "[$p] control: the run stopped on its limit ($(status_of "$r"))" || bad "[$p] control: wanted a limit stop, got '$r'"
+    r="$(curl -gs -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: kn' --data-binary 'sleep:10' "$B/v1/ik:near")"
+    { [ "$(status_of "$r")" = 200 ] && [ "$(body_of "$r")" = slept:10 ]; } && ok "[$p] the resend ran: the stop released the key" || bad "[$p] a limit stop must release the key, got '$r'"
+  fi
+  stop_host
+}
+
+# ---- Run all groups -----------------------------------------------------------------------------
+say "Boot refusal (parent-side, once) and the http-sdk switch-off refusals (both backends)"
+fresh_data
+out="$(env RESTACT_DATA_DIR="$DATA" RESTACT_VERB_HTTP_HANDLERS=on RESTACT_TRUSTED_IDENTITY_HEADER=X-Remote-User \
+  RESTACT_VERB_HTTP_REQUEST_HEADERS=x-remote-user timeout 30 ./target/debug/restactd 2>&1 </dev/null)"; rc=$?
+[ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && ok "[boot] identity header on ceiling refuses boot (exit $rc)" || bad "[boot] identity header on ceiling must refuse, exit $rc: $out"
+case "$out" in *RESTACT_VERB_HTTP_REQUEST_HEADERS*) ok "[boot] the refusal names RESTACT_VERB_HTTP_REQUEST_HEADERS";; *) bad "[boot] refusal lacks RESTACT_VERB_HTTP_REQUEST_HEADERS: $out";; esac
+
+http_sdk_off() { # http_sdk_off <label> [KEY=VAL...]
+  local lab="$1"; shift
+  start_host RESTACT_VERB_HTTP_HANDLERS=0 "$@" && {
+    out="$(deploy_sdk hs:make '')"
+    case "$out" in *' 403') ok "[http-sdk/off/$lab] switch off: component refused 403 at deploy";; *) bad "[http-sdk/off/$lab] wanted 403, got $out";; esac
+    case "$out" in *disallowed-import*) ok "[http-sdk/off/$lab] ... as disallowed-import";; *) bad "[http-sdk/off/$lab] refusal not disallowed-import: $out";; esac
+    case "$out" in *rest-act:plugin/request*|*rest-act:plugin/response*) ok "[http-sdk/off/$lab] ... naming request/response import";; *) bad "[http-sdk/off/$lab] refusal names neither request nor response: $out";; esac
+    out="$(deploy_sdk hs:make '&http=true&produces=text/plain')"
+    case "$out" in *"'http'"*invalid-input*' 400') ok "[http-sdk/off/$lab] switch off: http=true refused 400 invalid-input naming 'http'";; *) bad "[http-sdk/off/$lab] http=true wanted 400 invalid-input naming 'http', got $out";; esac
+    stop_host
+  }
+}
+http_sdk_off in-process
+http_sdk_off process RESTACT_ISOLATION=process
+
+say "Open-host HTTP verbs matrix: in-process"
+open_matrix inproc ""
+say "Open-host HTTP verbs matrix: process isolation"
+open_matrix process 1
 
 if [ "$have_js" = 1 ]; then
-  say "Request header access: in-process"
-  request_matrix in-proc
-  say "Request header access: process isolation"
-  request_matrix iso RESTACT_ISOLATION=process
+  say "Request header access & ceiling: in-process"
+  request_and_ceiling_matrix in-proc
+  say "Request header access & ceiling: process isolation"
+  request_and_ceiling_matrix iso RESTACT_ISOLATION=process
 fi
-say "Probe verb over HTTP: in-process"
-probe_matrix probe-inproc ""
-say "Probe verb over HTTP: process isolation"
-probe_matrix probe-iso 1
-say "Script handle: in-process"
-handle_matrix handle-inproc ""
-say "Script handle: process isolation"
-handle_matrix handle-iso 1
+
+if command -v openssl >/dev/null 2>&1; then
+  say "Idempotency-Key claim fate: in-process"
+  edge_matrix edge-inproc ""
+  say "Idempotency-Key claim fate: process isolation"
+  edge_matrix edge-iso 1
+else
+  echo "  (skip) edge_matrix needs openssl to mint JWTs"
+fi
+
 printf '\n\033[1;34m==>\033[0m Results: \033[32m%d passed\033[0m, \033[31m%d failed\033[0m\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

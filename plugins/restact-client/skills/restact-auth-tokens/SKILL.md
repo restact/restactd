@@ -45,16 +45,25 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
   `PUT`/`PATCH`/`DELETE`) is `401` for anonymous callers.
 - Pass tokens as `Authorization: Bearer <jwt>`. The `restact` CLI reads the token from
   the `RESTACT_TOKEN` env var (never from an argument).
+- The recommended setup for an agent is a grant, which gives it less authority than the user. The user
+  creates it in their own terminal with `restact grant create AGENT` (read-only unless `--write`); the agent never
+  runs `restact grant` commands. A shell confined away from `~/.config/restact` cannot run `--context AGENT` commands,
+  so the agent works through the bridge's tools: `restact --context AGENT mcp`, or the bundled bridge launched with
+  `RESTACT_CONTEXT=AGENT`. The bridge exchanges the grant for a 15-minute token itself. `RESTACT_TOKEN` or
+  `RESTACT_MCP_BEARER` on a grant context is refused. A `403` `delegation-bound` on a deploy or a write means the
+  grant is read-only: ask the user to run `restact grant set AGENT --write`. The grant narrows the agent only if its
+  shell cannot read the user's own token (`~/.config/restact`); the harness settings that block that read are in
+  [Keep your own token away from the agent](https://github.com/restact/restactd/blob/main/docs/guides/ai-agents.md#keep-your-own-token-away-from-the-agent).
 
 ## Minting an HS256 token (dev / self-hosted servers)
 
 Only possible when you know the server's shared secret (`RESTACT_JWT_SECRET`).
 `restactd token mint` reads it from that environment variable (never from an
 argument) and prints the token alone. It ships with the `restactd` host; install
-it with `cargo install --locked --git https://github.com/stackumi/restactd restactd`.
+it with `cargo install --locked --git https://github.com/restact/restactd restactd`.
 
 ```sh
-export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
+export RESTACT_JWT_SECRET="<the host's secret>"   # the same value the host runs with; `openssl rand -base64 48` makes one
 restactd token mint --sub alice                       # plain user
 restactd token mint --sub wizard --role admin         # role:admin
 restactd token mint --sub b1 --group builders --scope write:docs \

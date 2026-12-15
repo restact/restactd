@@ -24,10 +24,12 @@
 //! that ran, which comes back on the worker's reply and is recorded on the parent's context.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::auth::Principal;
+use crate::policy::ReadersResolver;
 use crate::sync::LockExt;
 
 /// Safety valve on the read-set collector (ADR-0083): the number of DISTINCT object
@@ -43,6 +45,17 @@ use crate::sync::LockExt;
 /// much larger indicates the pathological case where the header is dropped instead
 /// (see `read_set_headers` in `invoke.rs`).
 const MAX_TRACKED_READS: usize = 4096;
+
+/// Safety valve on the `readers:` memo: the distinct (principal, path) answers one request remembers. Past it
+/// a new pair is asked every time; stored pairs keep answering.
+const MAX_MEMOIZED_READERS: usize = 4096;
+
+/// The `readers:<path>` answers one request has already decided, per principal.
+#[derive(Default)]
+struct ReadersMemo {
+    by_principal: Vec<(Principal, HashMap<String, bool>)>,
+    entries: usize,
+}
 
 /// A status and the header fields to send with it.
 pub(crate) type HttpResponse = (u16, Vec<(String, String)>);
@@ -87,6 +100,9 @@ pub struct RequestContext {
     /// Set only by the host's fence check (ADR-0016), never from a guest, so an isolation worker can report it
     /// as a typed field.
     store_fault: Mutex<Option<(String, crate::registry::CodeFault)>>,
+    /// `readers:<path>` answers, keyed by the whole principal asked about and the path (restactd#206).
+    /// Lives and dies with this context, so no request sees another's answers.
+    readers_memo: Mutex<ReadersMemo>,
 }
 
 impl RequestContext {
@@ -102,6 +118,7 @@ impl RequestContext {
             redirect_origins: Vec::new(),
             unknown_outcome: AtomicBool::new(false),
             store_fault: Mutex::new(None),
+            readers_memo: Mutex::new(ReadersMemo::default()),
         }
     }
 
@@ -129,6 +146,28 @@ impl RequestContext {
 
     pub(crate) fn store_fault(&self) -> Option<(String, crate::registry::CodeFault)> {
         self.store_fault.lock_safe().clone()
+    }
+
+    fn readers_memo_get(&self, path: &str, principal: &Principal) -> Option<bool> {
+        let m = self.readers_memo.lock_safe();
+        m.by_principal.iter().find(|(p, _)| p == principal)?.1.get(path).copied()
+    }
+
+    fn readers_memo_put(&self, path: &str, principal: &Principal, answer: bool) {
+        let mut m = self.readers_memo.lock_safe();
+        if m.entries >= MAX_MEMOIZED_READERS {
+            return;
+        }
+        let slot = match m.by_principal.iter().position(|(p, _)| p == principal) {
+            Some(i) => i,
+            None => {
+                m.by_principal.push((principal.clone(), HashMap::new()));
+                m.by_principal.len() - 1
+            }
+        };
+        if m.by_principal[slot].1.insert(path.to_string(), answer).is_none() {
+            m.entries += 1;
+        }
     }
 
     /// A request header value by name (case-insensitive), if present.
@@ -219,6 +258,24 @@ pub(crate) fn mark_store_fault(route: &str, fault: crate::registry::CodeFault) {
     }
 }
 
+/// The `readers:<path>` resolver for one request's invocation gates: one ask per (principal, path), a failed
+/// walk remembered as a deny, and no memo without a live request (ADR-0108 D7, "Cost").
+pub(crate) struct RequestScopedReaders<'a>(pub &'a dyn ReadersResolver);
+
+impl ReadersResolver for RequestScopedReaders<'_> {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+        let Some(ctx) = current() else {
+            return self.0.principal_can_read(path, principal);
+        };
+        if let Some(v) = ctx.readers_memo_get(path, principal) {
+            return v;
+        }
+        let v = self.0.principal_can_read(path, principal);
+        ctx.readers_memo_put(path, principal, v);
+        v
+    }
+}
+
 thread_local! {
     static CURRENT: RefCell<Option<Arc<RequestContext>>> = const { RefCell::new(None) };
 }
@@ -260,6 +317,76 @@ mod tests {
         let (paths, capped) = ctx.read_paths();
         assert_eq!(paths, vec!["a/1".to_string(), "b/2".to_string()]);
         assert!(!capped);
+    }
+
+    /// Answers `true` for subject "alice" and counts the asks per path.
+    struct CountingReaders(Mutex<Vec<String>>);
+    impl ReadersResolver for CountingReaders {
+        fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+            self.0.lock_safe().push(path.to_string());
+            principal.subject.as_deref() == Some("alice")
+        }
+    }
+
+    fn who(subject: &str) -> Principal {
+        Principal { subject: Some(subject.to_string()), ..Default::default() }
+    }
+
+    #[test]
+    fn readers_memo_answers_each_principal_and_path_once_per_request() {
+        let inner = CountingReaders(Mutex::new(Vec::new()));
+        let memo = RequestScopedReaders(&inner);
+        let mut owner_hop = who("alice");
+        owner_hop.roles.push("editor".to_string());
+        let ctx = Arc::new(RequestContext::new("GET", Vec::new()));
+        with_request(ctx, || {
+            for _ in 0..3 {
+                assert!(memo.principal_can_read("a/x", &who("alice")));
+                assert!(!memo.principal_can_read("a/x", &who("bob")), "bob is not answered from alice's entry");
+                // The same subject with other attributes (a runs_as=owner hop) is another principal.
+                assert!(memo.principal_can_read("a/x", &owner_hop));
+                assert!(memo.principal_can_read("a/y", &who("alice")));
+            }
+        });
+        let asked = inner.0.lock_safe().clone();
+        assert_eq!(asked, ["a/x", "a/x", "a/x", "a/y"], "one ask per distinct (principal, path)");
+    }
+
+    #[test]
+    fn readers_memo_caps_at_max_memoized_readers_and_stored_pairs_keep_answering() {
+        let inner = CountingReaders(Mutex::new(Vec::new()));
+        let memo = RequestScopedReaders(&inner);
+        with_request(Arc::new(RequestContext::new("GET", Vec::new())), || {
+            for i in 0..MAX_MEMOIZED_READERS {
+                assert!(memo.principal_can_read(&format!("a/{i}"), &who("alice")));
+            }
+            assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS);
+            // A stored pair answers from the memo.
+            assert!(memo.principal_can_read("a/0", &who("alice")));
+            assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS, "a stored pair is not asked again");
+            // A pair past the cap is asked every time, and still answered.
+            assert!(memo.principal_can_read("a/over", &who("alice")));
+            assert!(memo.principal_can_read("a/over", &who("alice")));
+            assert!(!memo.principal_can_read("a/over", &who("bob")));
+            assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS + 3, "past the cap each ask walks");
+        });
+    }
+
+    #[test]
+    fn readers_memo_never_outlives_its_request() {
+        let inner = CountingReaders(Mutex::new(Vec::new()));
+        let memo = RequestScopedReaders(&inner);
+        for _ in 0..2 {
+            with_request(Arc::new(RequestContext::new("GET", Vec::new())), || {
+                assert!(memo.principal_can_read("a/x", &who("alice")));
+                assert!(memo.principal_can_read("a/x", &who("alice")));
+            });
+        }
+        assert_eq!(inner.0.lock_safe().len(), 2, "each request asks once");
+        // No live request: nothing is remembered.
+        assert!(memo.principal_can_read("a/x", &who("alice")));
+        assert!(memo.principal_can_read("a/x", &who("alice")));
+        assert_eq!(inner.0.lock_safe().len(), 4);
     }
 
     #[test]

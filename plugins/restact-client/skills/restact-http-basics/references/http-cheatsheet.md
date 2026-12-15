@@ -31,14 +31,16 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 | Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=`; both at once is `400 invalid-input` |
 | Run an action | `POST /v1/<obj>:<action>` | side-effecting. Input = request body |
 | Wrong method | → `405` with an `Allow` header | functions are GET-only, actions POST-only |
+| Bound the writes | `Restact-Write-Scope: "ws/1", "ws/2/notes"` (RFC 9651 List of 1-16 Strings, each an object path after `/v1/`, held by segment: `ws/1` holds `ws/1/a`, not `ws/10`) or the Token `none`; feature `invocation-write-scope`. A write anywhere in the call tree outside it, or entering another owner's `runs_as=owner` verb, or a connector the caller does not own → `403 forbidden`; a bad field, or the field on any other route → `400`. Echoed on the response; replays carry the original's. `restact call --write-scope P` / `--write-scope-none` |
 | Long-running | → `202` + `Location: /operations/{id}` | see async below. An HTTP verb's own `202` is not this operation |
 
 Output `Content-Type` is the verb's declared `produces` (default
 `application/octet-stream`). A function whose `produces` is
-`application/vnd.restact.ui+json` is a **presentation verb** (feature
-`presentation-verbs`, ADR-0056): its output is a declarative UI document a
-catalog-aware client renders; such verbs carry `role: "view"` in their
-discovery descriptor.
+`application/vnd.restact.ui+json` (by type and subtype, ignoring case and
+parameters) is a **presentation verb** (feature `presentation-verbs`): its
+output is a declarative UI document a catalog-aware client renders; such
+verbs carry `role: "view"` in their discovery descriptor. Deploying an action
+with that `produces` or `http_produces` type is `400 invalid-input`.
 
 ## HTTP verbs (feature `verb-http-handler`)
 
@@ -74,7 +76,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 |---|---|---|
 | Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges typed properties (any JSON value), a top-level `null` member removes one; per-property write ACL + `final` honored |
 | Read object data | `GET /v1/<obj>` | properties the caller may read; no stored data → `404` |
-| Delete object | `DELETE /v1/<obj>` | in coupled binding modes cascades to anchored verbs |
+| Delete object | `DELETE /v1/<obj>` | under `strict` binding cascades to anchored verbs |
 | Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over); sits beside the object's JSON properties, neither `PUT` touches the other; a compiled verb writes one with `set-bytes` (`object-binary-write`) |
 | List objects | `GET /v1?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
 | List under a prefix | `GET /v1?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
@@ -88,10 +90,10 @@ Rules that bite:
 - Client-writable `$` fields: **only** `$policy` (`{read,write,delete}`
   matcher lists) and `$owner` (fixed: only a restatement of the current owner is accepted, else `403`).
   Any other `$`/`@` field → `400`.
-- A JSON request body that repeats a member name at any depth → `400 invalid-input`, after authentication and before any authorization or lookup (anonymous mutation on an auth-configured host is `401` first). Verb input is not checked.
+- A JSON request body that repeats a member name at any depth → `400 invalid-input`, after authentication and before any authorization or lookup (anonymous mutation on an auth-configured host is `401` first). Verb input is not checked. A member (or property) named `$serde_json::private::RawValue` is `400 invalid-input` in every JSON body the host parses, `/mcp` included.
 - A data-plane write body must carry a media type: a non-empty `PUT` with no, a blank or a malformed `Content-Type` (or more than one) → `415`, except on a path an `:update` accessor serves, which gets the body unparsed. A body-inspecting proxy in front must read bodies the same way (decoded JSON escapes, repeated names refused); see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
 - `POST`/`DELETE` on a plain data object with no accessor verb → `405`.
-- Per-object caps: ~1024 properties / 1 MiB (`413` beyond).
+- Per-object caps: ~1024 properties / 1 MiB (`413` beyond); a JSON document over ~1M values or ~65k non-empty objects is `400`.
 
 ## Management plane (feature `code-management`)
 
@@ -131,7 +133,7 @@ Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
 | Poll an operation | `GET /operations/{id}` → AIP-151 `{done, result?, error?, metadata}` |
 | List own operations | `GET /operations` (feature `operations-listing`; owner-scoped; with auth configured an anonymous caller gets no operations: respond-async ignored, list empty, `GET` 404, `DELETE` 401) |
 | Cancel | `DELETE /operations/{id}` |
-| Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; a repeat while the first is still running (even if its client timed out) → `409`, then a replay (under process isolation a worker lost without a reply, or a store fault at the commit when the host can't tell what was written, leaves the key at `409`; send a new key); `503` `unavailable` while the whole server's table of in-flight keys is full, `429` `quota` (`Retry-After: 1`) while the caller holds its share of them (retry with backoff) |
+| Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; a repeat while the first is still running (even if its client timed out) → `409`, then a replay (under process isolation a worker lost without a reply, or a store fault at the commit when the host can't tell what was written, leaves the key at `409`: read back the state the call would have changed and send a new key only if the write is missing); a synchronous run that ended in an error normally keeps no result, so a repeat with the same key runs again; `503` `unavailable` while the whole server's table of in-flight keys is full, `429` `quota` (`Retry-After: 1`) while the caller holds its share of them (retry with backoff) |
 | Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`); `PUT` + `If-None-Match: *` = create-only (exists → `412`); an action (`POST …:action`) or an accessor-served write with either header is `400 invalid-input`, never ignored |
 
 ## Schedules & subscriptions (features `schedules`, `verb-subscriptions`)
@@ -154,5 +156,5 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 | Allowed methods for a verb (`204` + `Allow`) | `OPTIONS /v1/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
-| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; `503` (`Retry-After`) when the host is busy compiling, nothing was changed, so run it again; on PostgreSQL stop the other nodes and have no management writes in flight) |
+| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; `503` (`Retry-After`) when running invocations do not drain in 10 s or the host is busy compiling, nothing was changed, so run it again (always `503` when `RESTACT_MAX_WASM_INFLIGHT` is `0` or above `4294967295`); on PostgreSQL stop the other nodes and have no management writes in flight) |
 | Operator ownership recovery | `POST /admin/reown` (feature `admin-reown`; `404` unless `RESTACT_ADMIN_REOWN=sub:<id>` is set). Ownership is otherwise fixed; this is the only way an owner changes |

@@ -22,15 +22,14 @@ an OIDC/JWKS bearer, an HS256 bearer, and the HS256 path-scoped sub-token. All f
 `Principal`, and its subject is a flat string. A `sub:` matcher, an `$owner`, a `prop:` value and
 provenance compare it byte for byte, whichever path produced it.
 
-An embedder that mints HS256 subjects in a namespace gives the namespace meaning. stackumi mints
-`agent:<workspace>:<slug>` for the agents it runs. Its policies, its verbs (`ws_agentRest.js`,
-`ws_agentResume.js`) and its UI (`principals.ts`, `admitsAgent.ts`, `taskScope.ts`) treat any subject
-that starts with `agent:` as one of those agents. The OIDC path takes the subject from a configurable
-claim (`RESTACT_OIDC_SUBJECT_CLAIM`); the trusted header takes whatever the proxy forwards. If an
-operator maps the claim to `preferred_username` on an IdP with self-registration, or runs the host
-behind a proxy that forwards a username, a user can register `agent:w1:helper` and authenticate as
-that agent. They then own what the agent owns, pass its `sub:` grants, and look like the agent to
-every verb and screen that classifies by prefix.
+An embedder that mints HS256 subjects in a namespace gives the namespace meaning. An embedder that
+mints `agent:<workspace>:<slug>` for the agents it runs, for example, has policies, verbs and UI
+that treat any subject that starts with `agent:` as one of those agents. The OIDC path takes the
+subject from a configurable claim (`RESTACT_OIDC_SUBJECT_CLAIM`); the trusted header takes whatever
+the proxy forwards. If an operator maps the claim to `preferred_username` on an IdP with
+self-registration, or runs the host behind a proxy that forwards a username, a user can register
+`agent:w1:helper` and authenticate as that agent. They then own what the agent owns, pass its `sub:`
+grants, and look like the agent to every verb and screen that classifies by prefix.
 
 Two reservations exist today in `reserved_subject_refused` (`host/src/edge_auth.rs`), on every ordinary
 path: the exact subject `anonymous` (restact#276), and the prefix `client:` while the host advertises
@@ -225,9 +224,9 @@ item 3).
   namespaces. It cannot reserve a namespace without `:`, and once an operator has to admit a colon
   IdP nothing is left: the embedder's namespace is open again. It stays as the default layer (D4).
 - **Namespace every external subject** (`oidc:<sub>`, or `<iss>#<sub>`). Ends overlap for good, but
-  every OIDC and proxy principal changes, and with it every `sub:` policy, `$owner`, `prop:` value and
-  stackumi's subject pattern. The new prefix is one more namespace to reserve against HS256. Too large
-  for this fix; a later ADR can still do it.
+  every OIDC and proxy principal changes, and with it every `sub:` policy, `$owner`, `prop:` value
+  and every embedder's subject pattern. The new prefix is one more namespace to reserve against
+  HS256. Too large for this fix; a later ADR can still do it.
 - **Rewrite only a refused subject** (escape or replace the `:`). A silent identity change: the user
   becomes a principal neither they nor the operator named.
 - **Downgrade a refused subject to anonymous everywhere.** Contradicts ADR-0026's fail-closed OIDC
@@ -273,36 +272,26 @@ item 3).
   `./plugins/tools/sync-vendored.sh --update-lock`). The root `CLAUDE.md` postures list gains a bullet
   for D4. ADR-0026 and ADR-0052 get amendment notes when the implementation lands, not before.
 
-### Downstream: stackumi
+### Downstream
 
-stackumi is the embedder behind #325. Before it relies on the reservation it confirms:
+An embedder that relies on the reservation first confirms that every subject in the reserved
+namespace reaches restactd as an HS256 bearer: its token mints, its service bearers, its seeding
+scripts, and any `actor_token` in the delegation exchange. No posture may forward such a subject
+through `RESTACT_TRUSTED_IDENTITY_HEADER` or get one from a `RESTACT_OIDC_*` IdP. An OIDC broker
+that verifies the IdP token and mints HS256 needs no allowance, as long as the ids it mints cannot
+fall in the namespace. Under direct OIDC the embedder checks which claim it maps and whether its
+IdPs issue `:` or whitespace; one that does (tsidp issues `userid:<n>`) needs
+`RESTACT_EXTERNAL_SUBJECT_ALLOW`. After bumping its restactd pin, it calls
+`.reserve_subject_prefix("agent:")` (or its own prefix) on the `HostBuilder` on every posture. The
+colon default already refuses `agent:` from external sources; the prefix is what still holds if an
+operator sets `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`.
 
-1. Every `agent:` subject reaches restactd as an HS256 bearer: the `/demo/token` mint
-   (`src/demo_users.rs`, `mint_with_roles`), the sidecar's bearer (`agent/src/agentBearer.ts`, through
-   the hop-gated `/demo/token`), every seeding script, and the agent's `actor_token` in the delegation
-   exchange.
-2. No posture forwards an `agent:` subject through `RESTACT_TRUSTED_IDENTITY_HEADER` or gets one from
-   a `RESTACT_OIDC_*` IdP.
-3. Brokered OIDC (stackumi ADR-0041, `src/oidc_broker.rs`) needs no allowance: the broker verifies
-   the IdP token and mints HS256 for an allowlisted id, and `id_is_valid` (`^[A-Za-z0-9_-]{1,64}$`)
-   cannot produce `agent:`. It already refuses to start beside `RESTACT_OIDC_*` or the trusted
-   header. A brokered agent, if ever added, would be minted over HS256, which D1 exempts.
-4. Under direct OIDC (stackumi ADR-0025, `src/oidc_config.rs`), which claim it maps, and whether its
-   IdPs issue `:` or whitespace. Casdoor's `sub` is a UUID and passes. tsidp issues `userid:<n>` and
-   would need `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon` if it were ever used directly instead of through
-   the broker.
-5. After bumping its restactd pin, it calls `.reserve_subject_prefix("agent:")` on the `HostBuilder`
-   in `main.rs` on every posture. The colon default already refuses `agent:` from external sources;
-   the prefix is what still holds if an operator sets `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`.
-6. stackumi ADR-0023 decision 2 ("agent impersonation impossible") cites this reservation as the
-   mechanism.
-
-If item 2 finds a legitimate external path for `agent:` subjects, stackumi moves that path to HS256.
-This ADR deliberately has no per-prefix exception for an external source.
+A legitimate external path for subjects in the namespace moves to HS256. This ADR deliberately has
+no per-prefix exception for an external source.
 
 ## Test plan
 
-New unit file `host/src/tests/reserved_external_subject_tests.rs`, tests prefixed `rxs_`. Its helpers come
+New unit file `host/src/tests/reserved_external_subject_tests.rs`, tests prefixed `rxs_`. The file runs the cells below as cases under three `#[test]` entry points, `rxs_classifier_parsing_and_formatting_rules`, `rxs_oidc_trusted_header_and_hs256_rules` and `rxs_builtin_mcp_exchange_and_webhook_rules`; a case's name is its function in that file, which may differ from the row name below. Its helpers come
 from `sec_principal_tests.rs` (the `Cfg { oidc: Option<String> }` with `build`, `stock`,
 `trusted_x_user`, `assert_probe_refused`, `assert_probe_served`, and `OidcKey`, a runtime ES256 key
 with `token(sub)`), moved into a shared `pub(crate)` test-support module. `Cfg` gains
@@ -316,7 +305,7 @@ with `token(sub)`), moved into a shared `pub(crate)` test-support module. `Cfg` 
 | `rxs_oidc_colon_refused_by_default` | no prefix, no allow | OIDC `agent:ws:slug` refused |
 | `rxs_trusted_header_reserved_prefix_is_refused` | prefix `agent:`, allow `colon` | header `agent:ws:slug` and `  agent:ws:slug  ` refused |
 | `rxs_hs256_reserved_prefix_is_served` | prefix `agent:` | HS256 `agent:ws:slug` served |
-| `rxs_hs256_served_beside_oidc` | OIDC on, prefix `agent:` | HS256 `agent:ws:slug` on the OIDC header served (benign fall-through; stackumi's direct-OIDC posture) |
+| `rxs_hs256_served_beside_oidc` | OIDC on, prefix `agent:` | HS256 `agent:ws:slug` on the OIDC header served (benign fall-through; an embedder's direct-OIDC posture) |
 | `rxs_sub_token_reserved_prefix_is_served` | prefix `agent:` | HS256 `agent:ws:slug` creates an object, then a (read-only) sub-token it mints `GET`s it: `200` |
 | `rxs_mcp_facet_reserved_prefix` | prefix `agent:`, OIDC on | `POST /mcp` `tools/call list_verbs`: OIDC `agent:ws:slug` gives `isError: true`, `restact_code` `unauthorized`; HS256 `agent:ws:slug` succeeds |
 | `rxs_exchange_actor_token_reserved_prefix` | grant whose actor is `agent:ws:slug`, set up as in `d8cs_exchange_actor_token_with_client_subject_is_refused` | OIDC actor_token: `401`, body equal to `invalid_grant`'s; HS256 actor_token: `200` with a token |
@@ -404,7 +393,7 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
    logs, fail closed outside the task-local).
 4. **docs-keeper**: the Docs bullet under Consequences, the ADR-0026 and ADR-0052 notes,
    `make adr-check`, `make plugins-check`.
-5. **stackumi** (blocked by the release carrying step 2): Downstream.
+5. **Embedders** (blocked by the release carrying step 2): Downstream.
 
 ## Channel reach
 
@@ -417,7 +406,7 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
 - **Remote `/mcp` facet:** D2.
 - **`plugins/` skills:** the config cheat-sheet gains the two variables; the client scripts are
   unchanged.
-- **stackumi (embedder):** Downstream, above.
+- **Embedders:** Downstream, above.
 
 ## Residual risk
 
@@ -448,7 +437,7 @@ Settled on PR #409:
 1. The combined rule: the reserved-prefix floor (D3) plus the default refusal of `:` (D4).
 2. Interior whitespace is refused by default (D4).
 3. Control characters are refused on HS256 too (D7).
-4. restact#325 stays the restactd implementation issue; the stackumi side is tracked downstream.
+4. restact#325 stays the restactd implementation issue; the embedder side is tracked downstream.
 5. External subjects refuse format characters (Cf) and U+FF1A by default; U+FF1A follows the colon
    rule (D1, D4). This ADR gives Cf no opt-out, as above.
 6. Custom routes answer `401` for a credential that is sent but fails (restact#419; amends ADR-0094
@@ -457,7 +446,7 @@ Settled on PR #409:
 ## References
 
 restact#325, restact#276, restact#419, PR #409; ADR-0017, ADR-0026, ADR-0052 §3, ADR-0092,
-ADR-0094 (A1), ADR-0109 (D4, D8, D12); stackumi ADR-0023, ADR-0025, ADR-0041. Issuer sources: GitHub
+ADR-0094 (A1), ADR-0109 (D4, D8, D12). Issuer sources: GitHub
 Actions OIDC subject claim docs; GitLab CI ID token docs; Kubernetes `serviceaccount.MakeUsername`;
 Keycloak `StorageId`; Tailscale `tailcfg.UserID.String`, tsidp `server/token.go`; Casdoor
 `object/token_jwt.go`; SPIFFE JWT-SVID; Auth0 user ID format; Microsoft Entra ID token claims.

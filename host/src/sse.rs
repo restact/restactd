@@ -283,7 +283,7 @@ pub(crate) async fn sse_subscribe(
                 read_permit = p;
                 v
             }
-            Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe gate task failed: {j}"), topic),
+            Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe gate", j).to_string(), topic),
         };
         match verdict {
             Ok(true) => {}
@@ -345,7 +345,7 @@ pub(crate) async fn sse_subscribe(
     let (bus, t) = (state.event_bus.clone(), topic.to_string());
     let (live, read_permit) = match crate::invoke::run_blocking_read_keeping(read_permit, move || bus.subscribe_live(&t, after)).await {
         Ok(r) => r,
-        Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe task failed: {j}"), topic),
+        Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe", j).to_string(), topic),
     };
     let Ok(crate::events::LiveSubscription { replay, rx, gap, head: snapshot_head, pre_head }) = live else {
         return head_unavailable_problem(topic);
@@ -366,7 +366,7 @@ pub(crate) async fn sse_subscribe(
     .await
     {
         Ok(r) => r,
-        Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe floor task failed: {j}"), topic),
+        Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe floor", j).to_string(), topic),
     };
     let (readable, floor) = checked;
     match readable {
@@ -497,7 +497,7 @@ pub(crate) async fn sse_subscribe(
             let (bus, t) = (state.event_bus.clone(), topic.to_string());
             let sub = match crate::invoke::run_blocking_read(read_permit, move || bus.subscribe_subtree_live(&t)).await {
                 Ok(r) => r,
-                Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe task failed: {j}"), topic),
+                Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subtree subscribe", j).to_string(), topic),
             };
             let Ok((subtree_rx, subtree_head)) = sub else {
                 return head_unavailable_problem(topic);

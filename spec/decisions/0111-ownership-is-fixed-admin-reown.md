@@ -11,7 +11,7 @@ summary: >-
 The per-verb section of D3 and Consequence 7 spans PostgreSQL nodes and takes the anchor lock per verb: [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): the object owner write records a replay mark.
 
-Driven by [restact#254](https://github.com/stackumi/restactd/issues/254). Feature token `admin-reown`
+Driven by [restact#254](https://github.com/restact/restactd/issues/254). Feature token `admin-reown`
 (optional; advertised only when `RESTACT_ADMIN_REOWN` configures the route; the removal of transfer takes
 no token, D6). Env flag `RESTACT_ADMIN_REOWN` (off by default; `sub:` matchers only). Record shape:
 `DeploymentRecord` gains `paused: bool` (serde default `false`, skipped when `false`); an older record
@@ -513,9 +513,20 @@ sentence above that a named caller is admitted when the object's `write` policy 
 longer holds for `$policy`. An ownerless object is owned by `anonymous`, so no authenticated caller
 sets it. A refusal is `403` to a caller who may read the object and `404` to one who may not.
 
+## Amendment (2026-12-14): the size of a merged verb policy
+
+A verb-policy write names any of `read`, `execute` and `write`, and an action it omits keeps its stored
+value ([ADR-0108](0108-verbs-private-by-default.md) D14). Each named action is checked when it is written: at most 64 matchers of at most 512 bytes,
+refused `400 invalid-input`. A stored action passed the same check, so the merged policy can never be
+larger than three full actions, about 96 KiB of matcher text, whatever sequence of partial writes built
+it. restactd therefore has no size cap on the merged policy, and the core errors table's
+`413 payload-too-large` row for "the stored state the request would produce" does not apply to it. The
+two per-action limits are limits on the policy's shape, not server size caps, and stay `400`. A unit
+cell pins the bound: a partial write that fills the third action at the limit is accepted.
+
 ## References
 
-- [restact#254](https://github.com/stackumi/restactd/issues/254).
+- [restact#254](https://github.com/restact/restactd/issues/254).
 - ADR-0030 (object binding), ADR-0031/0062 (object policy and inheritance), ADR-0033 (`set-at`),
   ADR-0034, ADR-0044, ADR-0045, ADR-0047 (`/admin/reset`, the gate template), ADR-0050 (PostgreSQL
   peers), ADR-0060, ADR-0084, ADR-0087 (secrets mount),

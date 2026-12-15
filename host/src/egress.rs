@@ -2658,6 +2658,11 @@ fn parse_splice(raw: &str) -> Result<Splice, String> {
                     "`splice.headers` name {name:?} is not a lowercase header name"
                 ));
             }
+            if is_reserved_budget_header(name) {
+                return Err(format!(
+                    "`splice.headers` name {name:?} is reserved for an extension this host does not offer"
+                ));
+            }
             let t = template
                 .as_str()
                 .ok_or_else(|| format!("`splice.headers.{name}` is not a string template"))?;
@@ -2976,7 +2981,7 @@ pub(crate) fn send(
     let framed: Vec<&(String, zeroize::Zeroizing<String>)> = spliced
         .headers
         .iter()
-        .filter(|(n, _)| !is_host_owned_header(n))
+        .filter(|(n, _)| !is_host_owned_header(n) && !is_reserved_budget_header(n))
         .collect();
     if framed.len() > cfg.ceilings.max_request_headers {
         return Err(EgressError::new(
@@ -3110,7 +3115,7 @@ pub(crate) fn send(
         .uri(url.as_str());
     for (name, value) in &spliced.headers {
         // D6: the host owns the framing headers; a caller may not set them.
-        if is_host_owned_header(name) {
+        if is_host_owned_header(name) || is_reserved_budget_header(name) {
             continue;
         }
         match (
@@ -3293,6 +3298,12 @@ fn is_host_owned_header(name: &str) -> bool {
         name,
         "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade"
     )
+}
+
+/// The composition-budget fields the protocol reserves for an extension that defines calls between
+/// servers: this host sends none of them, whatever case a handler spells the name in.
+fn is_reserved_budget_header(name: &str) -> bool {
+    ["restact-hop-limit", "restact-budget", "restact-deadline"].iter().any(|r| name.eq_ignore_ascii_case(r))
 }
 
 /// The reason a ureq failure happened, without its URL (which could carry a
@@ -3618,116 +3629,73 @@ mod tests {
     // ---- D8: the boot interlock -------------------------------------------
 
     #[test]
-    fn allow_unset_is_feature_absent_whatever_else_is_configured() {
-        // The mount in service and a prefix declared, but no allowlist: the
-        // feature does not exist and the host is byte-identical to before.
-        let d = decide_egress_boot(None, Some(PREFIX), false, true, ceilings());
-        assert!(matches!(d, EgressBoot::Absent), "{d:?}");
-        let d = decide_egress_boot(Some("   "), Some(PREFIX), false, true, ceilings());
-        assert!(matches!(d, EgressBoot::Absent), "empty is unset: {d:?}");
+    fn allow_unset_is_feature_cases() {
+        fn allow_unset_is_feature_absent_whatever_else_is_configured() {
+            // The mount in service and a prefix declared, but no allowlist: the
+            // feature does not exist and the host is byte-identical to before.
+            let d = decide_egress_boot(None, Some(PREFIX), false, true, ceilings());
+            assert!(matches!(d, EgressBoot::Absent), "{d:?}");
+            let d = decide_egress_boot(Some("   "), Some(PREFIX), false, true, ceilings());
+            assert!(matches!(d, EgressBoot::Absent), "empty is unset: {d:?}");
     }
-
-    #[test]
-    fn allow_without_the_secrets_mount_is_fatal_and_names_both_vars() {
-        let d = decide_egress_boot(
-            Some("api.example.com:443"),
-            Some(PREFIX),
-            false,
-            false,
-            ceilings(),
-        );
-        let EgressBoot::Fatal(msg) = d else {
-            panic!("expected fatal, got {d:?}")
-        };
-        assert!(msg.contains("RESTACT_EGRESS_ALLOW"), "{msg}");
-        assert!(msg.contains("RESTACT_SECRETS_MOUNT"), "{msg}");
-    }
-
-    #[test]
-    fn allow_without_a_connector_prefix_is_fatal() {
-        let d = decide_egress_boot(Some("api.example.com:443"), None, false, true, ceilings());
-        let EgressBoot::Fatal(msg) = d else {
-            panic!("expected fatal, got {d:?}")
-        };
-        assert!(msg.contains("RESTACT_EGRESS_CONNECTOR_PREFIX"), "{msg}");
-    }
-
-    #[test]
-    fn allow_with_mount_and_prefix_configures_the_feature() {
-        let d = decide_egress_boot(
-            Some("api.example.com:443, *.openai.com"),
-            Some("ws/{ws}/connectors/"),
-            false,
-            true,
-            ceilings(),
-        );
-        let EgressBoot::On { config, warnings } = d else {
-            panic!("expected On, got {d:?}")
-        };
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(
-            config.allow,
-            vec![
-                AllowEntry {
-                    host: "api.example.com".into(),
-                    wildcard: false,
-                    port: Some(443),
-                    loopback: false
-                },
-                AllowEntry {
-                    host: "openai.com".into(),
-                    wildcard: true,
-                    port: None,
-                    loopback: false
-                },
-            ]
-        );
-        assert_eq!(config.connector_prefix, "ws/{ws}/connectors");
-    }
-
-    #[test]
-    fn a_loopback_allow_entry_without_the_acknowledgement_is_fatal() {
-        for host in ["127.0.0.1:9099", "localhost:9099", "[::1]:9099"] {
-            let d = decide_egress_boot(Some(host), Some(PREFIX), false, true, ceilings());
-            let EgressBoot::Fatal(msg) = d else {
-                panic!("expected fatal for {host}, got {d:?}")
-            };
-            assert!(msg.contains("RESTACT_EGRESS_ALLOW_LOOPBACK"), "{msg}");
-        }
-    }
-
-    #[test]
-    fn a_loopback_allow_entry_with_the_acknowledgement_warns_once() {
-        let d = decide_egress_boot(Some("127.0.0.1:9099"), Some(PREFIX), true, true, ceilings());
-        let EgressBoot::On { config, warnings } = d else {
-            panic!("expected On, got {d:?}")
-        };
-        assert!(config.allow_loopback);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].starts_with("warning: RESTACT_EGRESS_ALLOW_LOOPBACK"),
-            "{}",
-            warnings[0]
-        );
-    }
-
-    #[test]
-    fn an_unparseable_allow_entry_is_fatal() {
-        for bad in [
-            "https://api.example.com",
-            "api.example.com:0",
-            "api.example.com:70000",
-            "api.example.com:not-a-port",
-            "*.:443",
-            "api example.com",
-            "api.example.com/v1",
-        ] {
-            let d = decide_egress_boot(Some(bad), Some(PREFIX), false, true, ceilings());
-            assert!(
-                matches!(d, EgressBoot::Fatal(_)),
-                "{bad} should be fatal, got {d:?}"
+        fn allow_without_the_secrets_mount_is_fatal_and_names_both_vars() {
+            let d = decide_egress_boot(
+                Some("api.example.com:443"),
+                Some(PREFIX),
+                false,
+                false,
+                ceilings(),
             );
-        }
+            let EgressBoot::Fatal(msg) = d else {
+                panic!("expected fatal, got {d:?}")
+            };
+            assert!(msg.contains("RESTACT_EGRESS_ALLOW"), "{msg}");
+            assert!(msg.contains("RESTACT_SECRETS_MOUNT"), "{msg}");
+    }
+        fn allow_without_a_connector_prefix_is_fatal() {
+            let d = decide_egress_boot(Some("api.example.com:443"), None, false, true, ceilings());
+            let EgressBoot::Fatal(msg) = d else {
+                panic!("expected fatal, got {d:?}")
+            };
+            assert!(msg.contains("RESTACT_EGRESS_CONNECTOR_PREFIX"), "{msg}");
+    }
+        fn allow_with_mount_and_prefix_configures_the_feature() {
+            let d = decide_egress_boot(
+                Some("api.example.com:443, *.openai.com"),
+                Some("ws/{ws}/connectors/"),
+                false,
+                true,
+                ceilings(),
+            );
+            let EgressBoot::On { config, warnings } = d else {
+                panic!("expected On, got {d:?}")
+            };
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(
+                config.allow,
+                vec![
+                    AllowEntry {
+                        host: "api.example.com".into(),
+                        wildcard: false,
+                        port: Some(443),
+                        loopback: false
+                    },
+                    AllowEntry {
+                        host: "openai.com".into(),
+                        wildcard: true,
+                        port: None,
+                        loopback: false
+                    },
+                ]
+            );
+            assert_eq!(config.connector_prefix, "ws/{ws}/connectors");
+    }
+        crate::tests::test_support::run_cases!(
+            allow_unset_is_feature_absent_whatever_else_is_configured,
+            allow_without_the_secrets_mount_is_fatal_and_names_both_vars,
+            allow_without_a_connector_prefix_is_fatal,
+            allow_with_mount_and_prefix_configures_the_feature,
+        );
     }
 
     // ---- fixtures for the refusal matrix -----------------------------------
@@ -3900,85 +3868,132 @@ mod tests {
     // ---- D2.1 / A1: who may call ------------------------------------------
 
     #[test]
-    fn an_anonymous_principal_is_denied() {
-        // Fix round 1 (C2): the connector here is `read:["public"]`, so the read
-        // gate would admit anonymous — anonymity is the ONLY thing that can
-        // refuse this call, and the rule name pins WHICH check did it. With an
-        // owner-only connector (the earlier fixture) deleting the anonymous
-        // check outright left the test green, because the read gate refused with
-        // the same code.
-        let st = state_with_connector(&[(
-            "$policy",
-            r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#,
-        )]);
-        let e = refused(&st, &Principal::anonymous(), &req(), EGRESS_DENIED);
-        assert_rule(&e, "anonymous");
-        // The same public-read connector admits an authenticated caller all the
-        // way to the seam — so the refusal above is about the principal, not
-        // about this fixture being unusable.
-        match dispatch(&st, &cfg(), &alice(), &req()) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
-    }
-
-    #[test]
-    fn a_sub_token_principal_is_denied() {
-        // ADR-0092's v1 authority is one read operation; nothing this surface
-        // does is that. Refused centrally, like every other sub-token gate.
-        // Public-read connector + the rule assertion, for C2's reason above:
-        // alice OWNS the owner-only fixture, so the read gate would have
-        // admitted her sub-token and only the sub-token check can refuse here.
-        let st = state_with_connector(&[(
-            "$policy",
-            r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#,
-        )]);
-        let e = refused(&st, &alice_sub_token(), &req(), EGRESS_DENIED);
-        assert_rule(&e, "sub-token");
-    }
-
-    #[test]
-    fn the_worker_role_refuses_the_whole_surface() {
-        // D2.2: ONE execution locus. A worker never resolves a secret value.
-        let st = good_state();
-        let out = mediated_call_inner(&st, &alice(), true, req());
-        match out {
-            Some(Err(e)) => assert_eq!(e.code, "internal", "{e}"),
-            other => panic!("expected the worker refusal, got {other:?}"),
-        }
-    }
-
-    // ---- D2 / D1: the request shape ---------------------------------------
-
-    #[test]
-    fn every_admitted_method_survives_to_the_send_seam() {
-        let st = good_state();
-        for m in ALLOWED_METHODS {
-            let r = MediatedRequest::new(CONN, m, "/v1/things");
-            match dispatch(&st, &cfg(), &alice(), &r) {
-                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{m}: {e}"),
-                Ok(_) => panic!("{m}: nothing may succeed before the send lands"),
+    fn a_loopback_allow_entry_cases() {
+        fn a_loopback_allow_entry_without_the_acknowledgement_is_fatal() {
+            for host in ["127.0.0.1:9099", "localhost:9099", "[::1]:9099"] {
+                let d = decide_egress_boot(Some(host), Some(PREFIX), false, true, ceilings());
+                let EgressBoot::Fatal(msg) = d else {
+                    panic!("expected fatal for {host}, got {d:?}")
+                };
+                assert!(msg.contains("RESTACT_EGRESS_ALLOW_LOOPBACK"), "{msg}");
             }
-        }
+    }
+        fn a_loopback_allow_entry_with_the_acknowledgement_warns_once() {
+            let d = decide_egress_boot(Some("127.0.0.1:9099"), Some(PREFIX), true, true, ceilings());
+            let EgressBoot::On { config, warnings } = d else {
+                panic!("expected On, got {d:?}")
+            };
+            assert!(config.allow_loopback);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].starts_with("warning: RESTACT_EGRESS_ALLOW_LOOPBACK"),
+                "{}",
+                warnings[0]
+            );
+    }
+        fn an_unparseable_allow_entry_is_fatal() {
+            for bad in [
+                "https://api.example.com",
+                "api.example.com:0",
+                "api.example.com:70000",
+                "api.example.com:not-a-port",
+                "*.:443",
+                "api example.com",
+                "api.example.com/v1",
+            ] {
+                let d = decide_egress_boot(Some(bad), Some(PREFIX), false, true, ceilings());
+                assert!(
+                    matches!(d, EgressBoot::Fatal(_)),
+                    "{bad} should be fatal, got {d:?}"
+                );
+            }
+    }
+        fn an_anonymous_principal_is_denied() {
+            // Fix round 1 (C2): the connector here is `read:["public"]`, so the read
+            // gate would admit anonymous — anonymity is the ONLY thing that can
+            // refuse this call, and the rule name pins WHICH check did it. With an
+            // owner-only connector (the earlier fixture) deleting the anonymous
+            // check outright left the test green, because the read gate refused with
+            // the same code.
+            let st = state_with_connector(&[(
+                "$policy",
+                r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#,
+            )]);
+            let e = refused(&st, &Principal::anonymous(), &req(), EGRESS_DENIED);
+            assert_rule(&e, "anonymous");
+            // The same public-read connector admits an authenticated caller all the
+            // way to the seam — so the refusal above is about the principal, not
+            // about this fixture being unusable.
+            match dispatch(&st, &cfg(), &alice(), &req()) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
+    }
+        crate::tests::test_support::run_cases!(
+            a_loopback_allow_entry_without_the_acknowledgement_is_fatal,
+            a_loopback_allow_entry_with_the_acknowledgement_warns_once,
+            an_unparseable_allow_entry_is_fatal,
+            an_anonymous_principal_is_denied,
+        );
     }
 
     #[test]
-    fn a_governed_connector_outside_the_declared_prefix_is_admitted() {
-        // Fix round 1 (I5) — the amendment as corrected in 39887ab: "Connectors
-        // outside a declared prefix remain admissible and are governed by D1
-        // rules 1 and 3 at call time only." The prefix declares a PLACE whose
-        // occupants must be born governed (the creating-write rule below); it
-        // is not a call-time allowlist, and the earlier implementation had it
-        // backwards.
-        let st = state_with(&[("ws/1/rogue/api", connector(&[]))]);
-        let r = MediatedRequest::new("ws/1/rogue/api", "GET", "/v1/things");
-        match dispatch(&st, &cfg(), &alice(), &r) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
-        // ... and D1 rules 1 + 3 are the only thing governing it there.
-        let st = state_with(&[("ws/1/rogue/api", connector(&[("$policy", "")]))]);
-        refused(&st, &alice(), &r, EGRESS_CONNECTOR_UNGOVERNED);
+    fn a_sub_token_principal_cases() {
+        fn a_sub_token_principal_is_denied() {
+            // ADR-0092's v1 authority is one read operation; nothing this surface
+            // does is that. Refused centrally, like every other sub-token gate.
+            // Public-read connector + the rule assertion, for C2's reason above:
+            // alice OWNS the owner-only fixture, so the read gate would have
+            // admitted her sub-token and only the sub-token check can refuse here.
+            let st = state_with_connector(&[(
+                "$policy",
+                r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#,
+            )]);
+            let e = refused(&st, &alice_sub_token(), &req(), EGRESS_DENIED);
+            assert_rule(&e, "sub-token");
+    }
+        fn the_worker_role_refuses_the_whole_surface() {
+            // D2.2: ONE execution locus. A worker never resolves a secret value.
+            let st = good_state();
+            let out = mediated_call_inner(&st, &alice(), true, req());
+            match out {
+                Some(Err(e)) => assert_eq!(e.code, "internal", "{e}"),
+                other => panic!("expected the worker refusal, got {other:?}"),
+            }
+    }
+        fn every_admitted_method_survives_to_the_send_seam() {
+            let st = good_state();
+            for m in ALLOWED_METHODS {
+                let r = MediatedRequest::new(CONN, m, "/v1/things");
+                match dispatch(&st, &cfg(), &alice(), &r) {
+                    Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{m}: {e}"),
+                    Ok(_) => panic!("{m}: nothing may succeed before the send lands"),
+                }
+            }
+    }
+        fn a_governed_connector_outside_the_declared_prefix_is_admitted() {
+            // Fix round 1 (I5) — the amendment as corrected in 39887ab: "Connectors
+            // outside a declared prefix remain admissible and are governed by D1
+            // rules 1 and 3 at call time only." The prefix declares a PLACE whose
+            // occupants must be born governed (the creating-write rule below); it
+            // is not a call-time allowlist, and the earlier implementation had it
+            // backwards.
+            let st = state_with(&[("ws/1/rogue/api", connector(&[]))]);
+            let r = MediatedRequest::new("ws/1/rogue/api", "GET", "/v1/things");
+            match dispatch(&st, &cfg(), &alice(), &r) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
+            // ... and D1 rules 1 + 3 are the only thing governing it there.
+            let st = state_with(&[("ws/1/rogue/api", connector(&[("$policy", "")]))]);
+            refused(&st, &alice(), &r, EGRESS_CONNECTOR_UNGOVERNED);
+    }
+        crate::tests::test_support::run_cases!(
+            a_sub_token_principal_is_denied,
+            the_worker_role_refuses_the_whole_surface,
+            every_admitted_method_survives_to_the_send_seam,
+            a_governed_connector_outside_the_declared_prefix_is_admitted,
+        );
     }
 
     // ---- OQ5's creating-write rule (the amendment, item 6) -----------------
@@ -3988,679 +4003,588 @@ mod tests {
     }
 
     #[test]
-    fn a_creating_write_under_the_prefix_needs_a_born_owner_only_policy() {
-        // No policy at all in the creating write.
-        let e = birth(CONN, None, true).expect("refused");
-        assert_eq!(e.code, CONNECTOR_BIRTH_UNGOVERNED);
-        assert_rule(&e, "born-governed");
-        // A policy that admits a second writer or deleter.
-        for policy in [
-            r#"{"read":["owner"],"write":["owner","role:ops"],"delete":["owner"]}"#,
-            r#"{"read":["owner"],"write":["owner"],"delete":["public"]}"#,
-            r#"{"read":["owner"]}"#,
-            r#"{"read":["owner"],"write":"owner","delete":"owner"}"#,
-        ] {
-            let e = birth(CONN, Some(policy), true).expect("refused");
-            assert_eq!(e.code, CONNECTOR_BIRTH_UNGOVERNED, "{policy}");
-        }
-        // Exactly D1 rule 3's lists: created.
-        assert!(birth(CONN, Some(OWNER_ONLY), true).is_none());
+    fn a_creating_write_cases() {
+        fn a_creating_write_under_the_prefix_needs_a_born_owner_only_policy() {
+            // No policy at all in the creating write.
+            let e = birth(CONN, None, true).expect("refused");
+            assert_eq!(e.code, CONNECTOR_BIRTH_UNGOVERNED);
+            assert_rule(&e, "born-governed");
+            // A policy that admits a second writer or deleter.
+            for policy in [
+                r#"{"read":["owner"],"write":["owner","role:ops"],"delete":["owner"]}"#,
+                r#"{"read":["owner"],"write":["owner"],"delete":["public"]}"#,
+                r#"{"read":["owner"]}"#,
+                r#"{"read":["owner"],"write":"owner","delete":"owner"}"#,
+            ] {
+                let e = birth(CONN, Some(policy), true).expect("refused");
+                assert_eq!(e.code, CONNECTOR_BIRTH_UNGOVERNED, "{policy}");
+            }
+            // Exactly D1 rule 3's lists: created.
+            assert!(birth(CONN, Some(OWNER_ONLY), true).is_none());
+    }
+        fn the_birth_rule_binds_only_creating_writes_under_the_declared_prefix() {
+            // An UPDATE to an existing object is not gated — D1 rule 3 still bites
+            // at call time.
+            assert!(birth(CONN, None, false).is_none());
+            // Outside the prefix, nothing is gated at write time at all.
+            assert!(birth("ws/1/rogue/api", None, true).is_none());
+            // The prefix NODE itself is a place, not an occupant.
+            assert!(birth("ws/1/connectors", None, true).is_none());
+            assert!(birth("ws/1", None, true).is_none());
+            // A deeper descendant of a connector IS under the prefix.
+            assert!(birth("ws/1/connectors/api/child", None, true).is_some());
+            // And with the feature absent the rule does not exist: a host that never
+            // set RESTACT_EGRESS_ALLOW writes exactly as it did before this ADR.
+            assert!(connector_birth_refusal(None, CONN, true, None).is_none());
+    }
+        fn a_connector_path_with_traversal_is_refused() {
+            let st = good_state();
+            for p in [
+                "ws/1/connectors/../../secrets/key",
+                "ws/1//connectors/api",
+                "ws/1/connectors/",
+                "",
+                "/ws/1/connectors/api",
+            ] {
+                let r = MediatedRequest::new(p, "GET", "/v1/things");
+                refused(&st, &alice(), &r, EGRESS_CONNECTOR_INVALID);
+            }
+    }
+        fn a_request_path_with_a_backslash_or_double_encoding_is_refused() {
+            // Fix round 1 (I4): `\..\..` and `%252e%252e` both walked out of a
+            // `pathPrefixes` containment that only looked for `..`, `//` and a
+            // single layer of percent-encoding. A backslash is a segment separator
+            // to enough upstreams to count as one here, and `%25` is the first byte
+            // of every double-encoded escape.
+            let st = state_with_connector(&[("pathPrefixes", r#"["/v1/safe"]"#)]);
+            for p in [
+                r"/v1/safe/x\..\..\admin",
+                "/v1/safe/%252e%252e/admin",
+                "/v1/safe/%2%65%2e/admin",
+                "/v1/safe/%zz/admin",
+                "/v1/safe/%2/admin",
+                "/v1/safe/x%",
+            ] {
+                let r = MediatedRequest::new(CONN, "GET", p);
+                let e = refused(&st, &alice(), &r, EGRESS_NOT_ALLOWED);
+                assert_rule(&e, "request-target");
+            }
+            // A well-formed escape that is neither `.`, `/` nor `%` still passes.
+            let r = MediatedRequest::new(CONN, "GET", "/v1/safe/a%20b?q=100%25");
+            match dispatch(&st, &cfg(), &alice(), &r) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
+    }
+        crate::tests::test_support::run_cases!(
+            a_creating_write_under_the_prefix_needs_a_born_owner_only_policy,
+            the_birth_rule_binds_only_creating_writes_under_the_declared_prefix,
+            a_connector_path_with_traversal_is_refused,
+            a_request_path_with_a_backslash_or_double_encoding_is_refused,
+        );
     }
 
     #[test]
-    fn the_birth_rule_binds_only_creating_writes_under_the_declared_prefix() {
-        // An UPDATE to an existing object is not gated — D1 rule 3 still bites
-        // at call time.
-        assert!(birth(CONN, None, false).is_none());
-        // Outside the prefix, nothing is gated at write time at all.
-        assert!(birth("ws/1/rogue/api", None, true).is_none());
-        // The prefix NODE itself is a place, not an occupant.
-        assert!(birth("ws/1/connectors", None, true).is_none());
-        assert!(birth("ws/1", None, true).is_none());
-        // A deeper descendant of a connector IS under the prefix.
-        assert!(birth("ws/1/connectors/api/child", None, true).is_some());
-        // And with the feature absent the rule does not exist: a host that never
-        // set RESTACT_EGRESS_ALLOW writes exactly as it did before this ADR.
-        assert!(connector_birth_refusal(None, CONN, true, None).is_none());
+    fn a_request_path_cases() {
+        fn a_request_path_with_traversal_is_refused() {
+            let st = good_state();
+            for p in [
+                "/v1/../../admin",
+                "/v1//admin",
+                "/v1/%2e%2e/admin",
+                "/v1/%2E%2E/admin",
+                "/v1/%2fadmin",
+                "v1/things",
+                "",
+            ] {
+                let r = MediatedRequest::new(CONN, "GET", p);
+                refused(&st, &alice(), &r, EGRESS_NOT_ALLOWED);
+            }
     }
-
-    #[test]
-    fn a_connector_path_with_traversal_is_refused() {
-        let st = good_state();
-        for p in [
-            "ws/1/connectors/../../secrets/key",
-            "ws/1//connectors/api",
-            "ws/1/connectors/",
-            "",
-            "/ws/1/connectors/api",
-        ] {
-            let r = MediatedRequest::new(p, "GET", "/v1/things");
-            refused(&st, &alice(), &r, EGRESS_CONNECTOR_INVALID);
-        }
+        fn a_request_path_outside_the_connectors_path_prefixes_is_refused() {
+            let st = state_with_connector(&[("pathPrefixes", r#"["/v1/things","/v2"]"#)]);
+            let ok = MediatedRequest::new(CONN, "GET", "/v1/things/42?x=1");
+            match dispatch(&st, &cfg(), &alice(), &ok) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
+            for p in ["/v1/thingsX", "/v3/other", "/"] {
+                let r = MediatedRequest::new(CONN, "GET", p);
+                refused(&st, &alice(), &r, EGRESS_NOT_ALLOWED);
+            }
     }
-
-    #[test]
-    fn a_request_path_with_a_backslash_or_double_encoding_is_refused() {
-        // Fix round 1 (I4): `\..\..` and `%252e%252e` both walked out of a
-        // `pathPrefixes` containment that only looked for `..`, `//` and a
-        // single layer of percent-encoding. A backslash is a segment separator
-        // to enough upstreams to count as one here, and `%25` is the first byte
-        // of every double-encoded escape.
-        let st = state_with_connector(&[("pathPrefixes", r#"["/v1/safe"]"#)]);
-        for p in [
-            r"/v1/safe/x\..\..\admin",
-            "/v1/safe/%252e%252e/admin",
-            "/v1/safe/%2%65%2e/admin",
-            "/v1/safe/%zz/admin",
-            "/v1/safe/%2/admin",
-            "/v1/safe/x%",
-        ] {
-            let r = MediatedRequest::new(CONN, "GET", p);
-            let e = refused(&st, &alice(), &r, EGRESS_NOT_ALLOWED);
-            assert_rule(&e, "request-target");
-        }
-        // A well-formed escape that is neither `.`, `/` nor `%` still passes.
-        let r = MediatedRequest::new(CONN, "GET", "/v1/safe/a%20b?q=100%25");
-        match dispatch(&st, &cfg(), &alice(), &r) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
+        fn a_placeholder_in_a_caller_header_is_refused() {
+            let st = good_state();
+            let r = req().with_header("x-forward", "${secret:ws/1/secrets/key}");
+            refused(&st, &alice(), &r, PLACEHOLDER_IN_CALLER_DATA);
+            let r = req().with_header("${secret:ws/1/secrets/key}", "v");
+            refused(&st, &alice(), &r, PLACEHOLDER_IN_CALLER_DATA);
     }
-
-    #[test]
-    fn a_request_path_with_traversal_is_refused() {
-        let st = good_state();
-        for p in [
-            "/v1/../../admin",
-            "/v1//admin",
-            "/v1/%2e%2e/admin",
-            "/v1/%2E%2E/admin",
-            "/v1/%2fadmin",
-            "v1/things",
-            "",
-        ] {
-            let r = MediatedRequest::new(CONN, "GET", p);
-            refused(&st, &alice(), &r, EGRESS_NOT_ALLOWED);
-        }
+        fn a_placeholder_in_a_caller_body_is_refused() {
+            let st = good_state();
+            let r = req().with_body(br#"{"k":"${secret:ws/1/secrets/key}"}"#.to_vec());
+            refused(&st, &alice(), &r, PLACEHOLDER_IN_CALLER_DATA);
+            // Split across a JSON escape is NOT the marker: only the literal byte
+            // sequence refuses, so this one passes the scan (and dies at the seam).
+            let r = req().with_body(br#"{"k":"$ {secret:ws/1/secrets/key}"}"#.to_vec());
+            match dispatch(&st, &cfg(), &alice(), &r) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
     }
-
-    #[test]
-    fn a_request_path_outside_the_connectors_path_prefixes_is_refused() {
-        let st = state_with_connector(&[("pathPrefixes", r#"["/v1/things","/v2"]"#)]);
-        let ok = MediatedRequest::new(CONN, "GET", "/v1/things/42?x=1");
-        match dispatch(&st, &cfg(), &alice(), &ok) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
-        for p in ["/v1/thingsX", "/v3/other", "/"] {
-            let r = MediatedRequest::new(CONN, "GET", p);
-            refused(&st, &alice(), &r, EGRESS_NOT_ALLOWED);
-        }
-    }
-
-    // ---- A2: caller data is examined once, and can only refuse -------------
-
-    #[test]
-    fn a_placeholder_in_a_caller_header_is_refused() {
-        let st = good_state();
-        let r = req().with_header("x-forward", "${secret:ws/1/secrets/key}");
-        refused(&st, &alice(), &r, PLACEHOLDER_IN_CALLER_DATA);
-        let r = req().with_header("${secret:ws/1/secrets/key}", "v");
-        refused(&st, &alice(), &r, PLACEHOLDER_IN_CALLER_DATA);
-    }
-
-    #[test]
-    fn a_placeholder_in_a_caller_body_is_refused() {
-        let st = good_state();
-        let r = req().with_body(br#"{"k":"${secret:ws/1/secrets/key}"}"#.to_vec());
-        refused(&st, &alice(), &r, PLACEHOLDER_IN_CALLER_DATA);
-        // Split across a JSON escape is NOT the marker: only the literal byte
-        // sequence refuses, so this one passes the scan (and dies at the seam).
-        let r = req().with_body(br#"{"k":"$ {secret:ws/1/secrets/key}"}"#.to_vec());
-        match dispatch(&st, &cfg(), &alice(), &r) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
+        crate::tests::test_support::run_cases!(
+            a_request_path_with_traversal_is_refused,
+            a_request_path_outside_the_connectors_path_prefixes_is_refused,
+            a_placeholder_in_a_caller_header_is_refused,
+            a_placeholder_in_a_caller_body_is_refused,
+        );
     }
 
     // ---- D3 / D1 rules 1+3 (A3): governance and the use-grant --------------
 
     #[test]
-    fn an_absent_connector_is_denied() {
-        let st = good_state();
-        let r = MediatedRequest::new("ws/1/connectors/nope", "GET", "/v1/things");
-        refused(&st, &alice(), &r, EGRESS_DENIED);
+    fn an_absent_connector_cases() {
+        fn an_absent_connector_is_denied() {
+            let st = good_state();
+            let r = MediatedRequest::new("ws/1/connectors/nope", "GET", "/v1/things");
+            refused(&st, &alice(), &r, EGRESS_DENIED);
     }
-
-    #[test]
-    fn a_connector_the_caller_cannot_read_is_denied_indistinguishably() {
-        // D3: the same refusal an absent connector gets — no existence oracle.
-        let st = good_state();
-        refused(&st, &bob(), &req(), EGRESS_DENIED);
+        fn a_connector_the_caller_cannot_read_is_denied_indistinguishably() {
+            // D3: the same refusal an absent connector gets — no existence oracle.
+            let st = good_state();
+            refused(&st, &bob(), &req(), EGRESS_DENIED);
     }
-
-    #[test]
-    fn a_connector_with_no_policy_of_its_own_is_ungoverned() {
-        let st = state_with_connector(&[("$policy", "")]);
-        refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
-    }
-
-    #[test]
-    fn a_connector_governed_only_by_an_inherited_anchor_is_ungoverned() {
-        // A marked governing anchor above it makes the object readable, but an
-        // inherited `read` is never a use-grant (D1 rule 2 / D3).
-        let anchor: crate::store::Attrs = [
-            ("$owner".to_string(), "alice".to_string()),
-            (
-                "$policy".to_string(),
-                r#"{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":true}"#
-                    .to_string(),
-            ),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
-        let st = state_with(&[("ws/1", anchor), (CONN, connector(&[("$policy", "")]))]);
-        refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
-    }
-
-    #[test]
-    fn a_connector_policy_admitting_any_other_writer_is_ungoverned() {
-        // A3: the check is LITERAL equality on the stored matcher lists.
-        for policy in [
-            r#"{"read":["owner"],"write":["owner","role:ops"],"delete":["owner"]}"#,
-            r#"{"read":["owner"],"write":["owner"],"delete":["owner","sub:bob"]}"#,
-            r#"{"read":["owner"],"write":["sub:alice"],"delete":["owner"]}"#,
-            r#"{"read":["owner"],"write":["public"],"delete":["owner"]}"#,
-        ] {
-            let st = state_with_connector(&[("$policy", policy)]);
+        fn a_connector_with_no_policy_of_its_own_is_ungoverned() {
+            let st = state_with_connector(&[("$policy", "")]);
             refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
-        }
+    }
+        fn a_connector_governed_only_by_an_inherited_anchor_is_ungoverned() {
+            // A marked governing anchor above it makes the object readable, but an
+            // inherited `read` is never a use-grant (D1 rule 2 / D3).
+            let anchor: crate::store::Attrs = [
+                ("$owner".to_string(), "alice".to_string()),
+                (
+                    "$policy".to_string(),
+                    r#"{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":true}"#
+                        .to_string(),
+                ),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
+            let st = state_with(&[("ws/1", anchor), (CONN, connector(&[("$policy", "")]))]);
+            refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
+    }
+        crate::tests::test_support::run_cases!(
+            an_absent_connector_is_denied,
+            a_connector_the_caller_cannot_read_is_denied_indistinguishably,
+            a_connector_with_no_policy_of_its_own_is_ungoverned,
+            a_connector_governed_only_by_an_inherited_anchor_is_ungoverned,
+        );
     }
 
     #[test]
-    fn a_connector_policy_with_a_bare_string_owner_is_ungoverned() {
-        // A3: `write` MUST be a JSON array of exactly one element, the string
-        // "owner". `ObjectPolicyRecord` has no string-or-vec shim — a bare
-        // string does not parse. Since restact#205 an unparseable own `$policy`
-        // resolves to deny-all rather than read:[public], so the refusal now
-        // lands one step earlier, at the connector-read rule; it is still a
-        // refusal, and the ungoverned connector is never used.
-        let st = state_with_connector(&[(
-            "$policy",
-            r#"{"read":["owner"],"write":"owner","delete":"owner"}"#,
-        )]);
-        let e = refused(&st, &alice(), &req(), EGRESS_DENIED);
-        assert!(e.detail.contains("connector-read"), "{e}");
+    fn a_connector_policy_admitting_cases() {
+        fn a_connector_policy_admitting_any_other_writer_is_ungoverned() {
+            // A3: the check is LITERAL equality on the stored matcher lists.
+            for policy in [
+                r#"{"read":["owner"],"write":["owner","role:ops"],"delete":["owner"]}"#,
+                r#"{"read":["owner"],"write":["owner"],"delete":["owner","sub:bob"]}"#,
+                r#"{"read":["owner"],"write":["sub:alice"],"delete":["owner"]}"#,
+                r#"{"read":["owner"],"write":["public"],"delete":["owner"]}"#,
+            ] {
+                let st = state_with_connector(&[("$policy", policy)]);
+                refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
+            }
+    }
+        fn a_connector_policy_with_a_bare_string_owner_is_ungoverned() {
+            // A3: `write` MUST be a JSON array of exactly one element, the string
+            // "owner". `ObjectPolicyRecord` has no string-or-vec shim — a bare
+            // string does not parse. Since restact#205 an unparseable own `$policy`
+            // resolves to deny-all rather than read:[public], so the refusal now
+            // lands one step earlier, at the connector-read rule; it is still a
+            // refusal, and the ungoverned connector is never used.
+            let st = state_with_connector(&[(
+                "$policy",
+                r#"{"read":["owner"],"write":"owner","delete":"owner"}"#,
+            )]);
+            let e = refused(&st, &alice(), &req(), EGRESS_DENIED);
+            assert!(e.detail.contains("connector-read"), "{e}");
+    }
+        /// The shape check itself (rule 3), called directly: a bare-string `write`/`delete`
+        /// is ungoverned regardless of what the object plane does with the record.
+        fn connector_policy_rejects_a_bare_string_owner_directly() {
+            let e = connector_policy(
+                Some(r#"{"read":["owner"],"write":"owner","delete":"owner"}"#.to_string()),
+                CONN,
+            )
+            .expect_err("a bare-string owner must be ungoverned");
+            assert_eq!(e.code, EGRESS_CONNECTOR_UNGOVERNED, "{e}");
+    }
+        fn a_connector_policy_omitting_write_and_delete_is_ungoverned() {
+            // Deliberate: the host default is already owner-only, but D1 rule 3
+            // requires the lists to be WRITTEN — a capability's governance must be
+            // a list someone wrote, not a default someone inherited.
+            let st = state_with_connector(&[("$policy", r#"{"read":["owner"]}"#)]);
+            refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
+    }
+        crate::tests::test_support::run_cases!(
+            a_connector_policy_admitting_any_other_writer_is_ungoverned,
+            a_connector_policy_with_a_bare_string_owner_is_ungoverned,
+            connector_policy_rejects_a_bare_string_owner_directly,
+            a_connector_policy_omitting_write_and_delete_is_ungoverned,
+        );
     }
 
-    /// The shape check itself (rule 3), called directly: a bare-string `write`/`delete`
-    /// is ungoverned regardless of what the object plane does with the record.
     #[test]
-    fn connector_policy_rejects_a_bare_string_owner_directly() {
-        let e = connector_policy(
-            Some(r#"{"read":["owner"],"write":"owner","delete":"owner"}"#.to_string()),
-            CONN,
-        )
-        .expect_err("a bare-string owner must be ungoverned");
-        assert_eq!(e.code, EGRESS_CONNECTOR_UNGOVERNED, "{e}");
+    fn a_connector_policy_cases() {
+        fn a_connector_policy_with_no_explicit_read_list_is_denied() {
+            // D3: the use-grant is the connector's own EXPLICIT `read` list. An
+            // omitted dimension resolves to the host default (public) — which is
+            // not a list anyone wrote, so it grants nobody this capability.
+            let st = state_with_connector(&[(
+                "$policy",
+                r#"{"read":[],"write":["owner"],"delete":["owner"]}"#,
+            )]);
+            refused(&st, &alice(), &req(), EGRESS_DENIED);
+    }
+        fn an_explicitly_granted_reader_may_call_through_the_connector() {
+            // The other half of the inheritance rule: named in the connector's OWN
+            // read list, bob is admitted and reaches the send seam.
+            let st = state_with_connector(&[(
+                "$policy",
+                r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#,
+            )]);
+            match dispatch(&st, &cfg(), &bob(), &req()) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
+    }
+        fn a_malformed_destination_is_refused() {
+            for destination in [
+                "",                                                              // absent
+                "not json",                                                      // unparseable
+                r#"{"port":"443","tls":"required"}"#,                            // no host
+                r#"{"host":"api.example.com","tls":"required"}"#,                // no port
+                r#"{"host":"api.example.com","port":"443"}"#,                    // no tls
+                r#"{"host":"api.example.com","port":"443","tls":"optional"}"#,   // tls not required
+                r#"{"host":"api.example.com","port":"0","tls":"required"}"#,     // port range
+                r#"{"host":"api.example.com","port":"70000","tls":"required"}"#, // port range
+                r#"{"host":"api.example.com","port":"https","tls":"required"}"#, // port not decimal
+                r#"{"host":"https://api.example.com","port":"443","tls":"required"}"#, // a scheme
+                r#"{"host":"api.example.com:443","port":"443","tls":"required"}"#, // host carries a port
+                r#"{"host":"","port":"443","tls":"required"}"#,                  // empty host
+                r#"{"host":"api..example.com","port":"443","tls":"required"}"#,  // empty label
+                r#"{"host":"-api.example.com","port":"443","tls":"required"}"#,  // leading hyphen
+            ] {
+                let st = state_with_connector(&[("destination", destination)]);
+                refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            }
+    }
+        fn an_address_in_a_non_dotted_quad_spelling_is_refused() {
+            // Fix round 1 (I3): `is_dns_name` admitted every inet_aton spelling of
+            // an address — `2130706433`, `0x7f000001` and `127.1` all resolve to
+            // 127.0.0.1 through getaddrinfo, so the "DNS names only" rule was a
+            // spelling rule, not an address rule.
+            for host in [
+                "2130706433",
+                "0x7f000001",
+                "0X7F000001",
+                "127.1",
+                "017700000001",
+                "example.com.1",
+            ] {
+                let d = format!(r#"{{"host":"{host}","port":"443","tls":"required"}}"#);
+                let st = state_with_connector(&[("destination", &d)]);
+                let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+                assert_rule(&e, "destination-ip-literal");
+            }
+    }
+        crate::tests::test_support::run_cases!(
+            a_connector_policy_with_no_explicit_read_list_is_denied,
+            an_explicitly_granted_reader_may_call_through_the_connector,
+            a_malformed_destination_is_refused,
+            an_address_in_a_non_dotted_quad_spelling_is_refused,
+        );
     }
 
     #[test]
-    fn a_connector_policy_omitting_write_and_delete_is_ungoverned() {
-        // Deliberate: the host default is already owner-only, but D1 rule 3
-        // requires the lists to be WRITTEN — a capability's governance must be
-        // a list someone wrote, not a default someone inherited.
-        let st = state_with_connector(&[("$policy", r#"{"read":["owner"]}"#)]);
-        refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
+    fn an_ip_literal_destination_cases() {
+        fn an_ip_literal_destination_is_refused() {
+            // v1: the operator allowlist is the ONLY place an address is spelled.
+            for host in [
+                "203.0.113.7",
+                "::1",
+                "[2001:db8::1]",
+                "169.254.169.254",
+                "::ffff:127.0.0.1",
+                "[::ffff:7f00:1]",
+            ] {
+                let d = format!(r#"{{"host":"{host}","port":"443","tls":"required"}}"#);
+                let st = state_with_connector(&[("destination", &d)]);
+                let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+                assert_rule(&e, "destination-ip-literal");
+            }
     }
-
-    #[test]
-    fn a_connector_policy_with_no_explicit_read_list_is_denied() {
-        // D3: the use-grant is the connector's own EXPLICIT `read` list. An
-        // omitted dimension resolves to the host default (public) — which is
-        // not a list anyone wrote, so it grants nobody this capability.
-        let st = state_with_connector(&[(
-            "$policy",
-            r#"{"read":[],"write":["owner"],"delete":["owner"]}"#,
-        )]);
-        refused(&st, &alice(), &req(), EGRESS_DENIED);
+        fn a_typed_connector_is_refused_until_adr_0095_lands() {
+            for kind in ["llm", "Http", "smtp"] {
+                let st = state_with_connector(&[("kind", kind)]);
+                refused(&st, &alice(), &req(), "connector-kind-mismatch");
+            }
+            // `kind: "http"` is the untyped connector spelled explicitly.
+            let st = state_with_connector(&[("kind", "http")]);
+            match dispatch(&st, &cfg(), &alice(), &req()) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
     }
-
-    #[test]
-    fn an_explicitly_granted_reader_may_call_through_the_connector() {
-        // The other half of the inheritance rule: named in the connector's OWN
-        // read list, bob is admitted and reaches the send seam.
-        let st = state_with_connector(&[(
-            "$policy",
-            r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#,
-        )]);
-        match dispatch(&st, &cfg(), &bob(), &req()) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
-    }
-
-    // ---- D1: the connector record -----------------------------------------
-
-    #[test]
-    fn a_malformed_destination_is_refused() {
-        for destination in [
-            "",                                                              // absent
-            "not json",                                                      // unparseable
-            r#"{"port":"443","tls":"required"}"#,                            // no host
-            r#"{"host":"api.example.com","tls":"required"}"#,                // no port
-            r#"{"host":"api.example.com","port":"443"}"#,                    // no tls
-            r#"{"host":"api.example.com","port":"443","tls":"optional"}"#,   // tls not required
-            r#"{"host":"api.example.com","port":"0","tls":"required"}"#,     // port range
-            r#"{"host":"api.example.com","port":"70000","tls":"required"}"#, // port range
-            r#"{"host":"api.example.com","port":"https","tls":"required"}"#, // port not decimal
-            r#"{"host":"https://api.example.com","port":"443","tls":"required"}"#, // a scheme
-            r#"{"host":"api.example.com:443","port":"443","tls":"required"}"#, // host carries a port
-            r#"{"host":"","port":"443","tls":"required"}"#,                  // empty host
-            r#"{"host":"api..example.com","port":"443","tls":"required"}"#,  // empty label
-            r#"{"host":"-api.example.com","port":"443","tls":"required"}"#,  // leading hyphen
-        ] {
-            let st = state_with_connector(&[("destination", destination)]);
+        fn secret_refs_without_splice_is_refused() {
+            let st = state_with_connector(&[("secretRefs", r#"["ws/1/secrets/key"]"#)]);
             refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
-        }
     }
-
-    #[test]
-    fn an_address_in_a_non_dotted_quad_spelling_is_refused() {
-        // Fix round 1 (I3): `is_dns_name` admitted every inet_aton spelling of
-        // an address — `2130706433`, `0x7f000001` and `127.1` all resolve to
-        // 127.0.0.1 through getaddrinfo, so the "DNS names only" rule was a
-        // spelling rule, not an address rule.
-        for host in [
-            "2130706433",
-            "0x7f000001",
-            "0X7F000001",
-            "127.1",
-            "017700000001",
-            "example.com.1",
-        ] {
-            let d = format!(r#"{{"host":"{host}","port":"443","tls":"required"}}"#);
-            let st = state_with_connector(&[("destination", &d)]);
-            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
-            assert_rule(&e, "destination-ip-literal");
-        }
-    }
-
-    #[test]
-    fn an_ip_literal_destination_is_refused() {
-        // v1: the operator allowlist is the ONLY place an address is spelled.
-        for host in [
-            "203.0.113.7",
-            "::1",
-            "[2001:db8::1]",
-            "169.254.169.254",
-            "::ffff:127.0.0.1",
-            "[::ffff:7f00:1]",
-        ] {
-            let d = format!(r#"{{"host":"{host}","port":"443","tls":"required"}}"#);
-            let st = state_with_connector(&[("destination", &d)]);
-            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
-            assert_rule(&e, "destination-ip-literal");
-        }
-    }
-
-    #[test]
-    fn a_typed_connector_is_refused_until_adr_0095_lands() {
-        for kind in ["llm", "Http", "smtp"] {
-            let st = state_with_connector(&[("kind", kind)]);
-            refused(&st, &alice(), &req(), "connector-kind-mismatch");
-        }
-        // `kind: "http"` is the untyped connector spelled explicitly.
-        let st = state_with_connector(&[("kind", "http")]);
-        match dispatch(&st, &cfg(), &alice(), &req()) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
-    }
-
-    #[test]
-    fn secret_refs_without_splice_is_refused() {
-        let st = state_with_connector(&[("secretRefs", r#"["ws/1/secrets/key"]"#)]);
-        refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
-    }
-
-    #[test]
-    fn splice_without_secret_refs_is_refused() {
-        let st = state_with_connector(&[(
-            "splice",
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-        )]);
-        refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
-    }
-
-    #[test]
-    fn a_malformed_splice_or_path_prefix_or_limits_member_is_refused() {
-        for (member, value) in [
-            ("splice", "not json"),
-            ("splice", r#"{"headers":{"Authorization":"x"}}"#), // header name not lowercase
-            ("splice", r#"{"body":{"apiKey":"x"}}"#),           // not a JSON pointer
-            ("pathPrefixes", "not json"),
-            ("pathPrefixes", r#"["v1/things"]"#), // must begin with `/`
-            ("pathPrefixes", r#"[7]"#),
-            ("limits", "not json"),
-            ("limits", r#"{"maxRequestBytes":1024}"#), // decimal STRINGS
-            ("secretRefs", r#"{"a":"b"}"#),
-            ("secretRefs", r#"["ws/1/secrets/../key"]"#),
-        ] {
-            let extra: Vec<(&str, &str)> = if member == "splice" {
-                vec![("secretRefs", r#"["ws/1/secrets/key"]"#), (member, value)]
-            } else {
-                vec![(member, value)]
-            };
-            let st = state_with_connector(&extra);
+        fn splice_without_secret_refs_is_refused() {
+            let st = state_with_connector(&[(
+                "splice",
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            )]);
             refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
-        }
+    }
+        crate::tests::test_support::run_cases!(
+            an_ip_literal_destination_is_refused,
+            a_typed_connector_is_refused_until_adr_0095_lands,
+            secret_refs_without_splice_is_refused,
+            splice_without_secret_refs_is_refused,
+        );
     }
 
-    /// ADR-0136 D6: a typed (non-string) host-read member is refused like an unparseable string,
-    /// never read as absent ("any path" / "server ceilings" / "http").
     #[test]
-    fn a_non_string_host_read_member_is_refused_not_read_as_absent() {
-        for (member, rule, value) in [
-            ("kind", "connector-kind", serde_json::json!(5)),
-            ("secretRefs", "secret-refs", serde_json::json!(["ws/1/secrets/key"])),
-            ("pathPrefixes", "path-prefixes", serde_json::json!(["/v1"])),
-            ("limits", "limits", serde_json::json!({"maxRequestBytes": "1024"})),
-        ] {
-            let mut rec = connector(&[]);
-            rec.insert(member.to_string(), value);
-            let st = state_with(&[(CONN, rec)]);
-            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
-            assert_rule(&e, rule);
-        }
+    fn a_malformed_splice_cases() {
+        fn a_malformed_splice_or_path_prefix_or_limits_member_is_refused() {
+            for (member, value) in [
+                ("splice", "not json"),
+                ("splice", r#"{"headers":{"Authorization":"x"}}"#), // header name not lowercase
+                ("splice", r#"{"body":{"apiKey":"x"}}"#),           // not a JSON pointer
+                ("pathPrefixes", "not json"),
+                ("pathPrefixes", r#"["v1/things"]"#), // must begin with `/`
+                ("pathPrefixes", r#"[7]"#),
+                ("limits", "not json"),
+                ("limits", r#"{"maxRequestBytes":1024}"#), // decimal STRINGS
+                ("secretRefs", r#"{"a":"b"}"#),
+                ("secretRefs", r#"["ws/1/secrets/../key"]"#),
+            ] {
+                let extra: Vec<(&str, &str)> = if member == "splice" {
+                    vec![("secretRefs", r#"["ws/1/secrets/key"]"#), (member, value)]
+                } else {
+                    vec![(member, value)]
+                };
+                let st = state_with_connector(&extra);
+                refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            }
+    }
+        /// ADR-0136 D6: a typed (non-string) host-read member is refused like an unparseable string,
+        /// never read as absent ("any path" / "server ceilings" / "http").
+        fn a_non_string_host_read_member_is_refused_not_read_as_absent() {
+            for (member, rule, value) in [
+                ("kind", "connector-kind", serde_json::json!(5)),
+                ("secretRefs", "secret-refs", serde_json::json!(["ws/1/secrets/key"])),
+                ("pathPrefixes", "path-prefixes", serde_json::json!(["/v1"])),
+                ("limits", "limits", serde_json::json!({"maxRequestBytes": "1024"})),
+            ] {
+                let mut rec = connector(&[]);
+                rec.insert(member.to_string(), value);
+                let st = state_with(&[(CONN, rec)]);
+                let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+                assert_rule(&e, rule);
+            }
+    }
+        /// A non-string `destination` is refused as "not a string", not misreported
+        /// as an absent member.
+        /// Refs restactd#833
+        fn a_non_string_destination_is_refused_as_not_a_string() {
+            for v in [
+                serde_json::json!(5),
+                serde_json::json!({"host":"localhost","port":"9","tls":"required"}),
+            ] {
+                let mut rec = connector(&[]);
+                rec.insert("destination".to_string(), v.clone());
+                let st = state_with(&[(CONN, rec)]);
+                let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+                assert_rule(&e, "destination");
+                assert!(e.detail.contains("`destination` is not a string"), "for {v}: {e}");
+            }
+    }
+        /// A non-string `splice` (empty `secretRefs`) is refused, not read as absent
+        /// (which would accept the record and drop the owner's splice).
+        /// Refs restactd#833
+        fn a_non_string_splice_with_empty_secret_refs_is_refused() {
+            for v in [serde_json::json!({"headers":{"authorization":"x"}}), serde_json::json!(5)] {
+                let mut rec = connector(&[]);
+                rec.insert("splice".to_string(), v.clone());
+                let st = state_with(&[(CONN, rec)]);
+                let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+                assert!(e.detail.contains("`splice` is not a string"), "for {v}: {e}");
+                assert!(e.detail.contains("rule splice-required"), "for {v}: {e}");
+            }
+    }
+        crate::tests::test_support::run_cases!(
+            a_malformed_splice_or_path_prefix_or_limits_member_is_refused,
+            a_non_string_host_read_member_is_refused_not_read_as_absent,
+            a_non_string_destination_is_refused_as_not_a_string,
+            a_non_string_splice_with_empty_secret_refs_is_refused,
+        );
     }
 
-    /// A non-string `destination` is refused as "not a string", not misreported
-    /// as an absent member.
-    /// Refs restactd#833
     #[test]
-    fn a_non_string_destination_is_refused_as_not_a_string() {
-        for v in [
-            serde_json::json!(5),
-            serde_json::json!({"host":"localhost","port":"9","tls":"required"}),
-        ] {
-            let mut rec = connector(&[]);
-            rec.insert("destination".to_string(), v.clone());
-            let st = state_with(&[(CONN, rec)]);
-            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
-            assert_rule(&e, "destination");
-            assert!(e.detail.contains("`destination` is not a string"), "for {v}: {e}");
-        }
+    fn a_malformed_secret_connectors_cases() {
+        /// A secret reference whose `connectors` is non-string or unparseable fails
+        /// closed with its own reason, not the generic "does not list connector".
+        /// Refs restactd#833
+        fn a_malformed_secret_connectors_member_is_refused_with_its_own_reason() {
+            for (v, why) in [
+                (serde_json::json!([CONN]), "`connectors` is not a string"),
+                (serde_json::json!(5), "`connectors` is not a string"),
+                (serde_json::json!("not json"), "`connectors` is not JSON"),
+                (serde_json::json!("{}"), "`connectors` is not a JSON array of strings"),
+                (serde_json::json!("[5]"), "`connectors` is not a JSON array of strings"),
+                (serde_json::json!(format!("[\"{CONN}\", 5]")), "`connectors` is not a JSON array of strings"),
+            ] {
+                let backend = CountingBackend::new(&[(SECRET, SENTINEL)]);
+                let mut sec = secret_obj(&[]);
+                sec.insert("connectors".to_string(), v.clone());
+                let conn = connector(&[
+                    ("secretRefs", r#"["ws/1/secrets/key"]"#),
+                    (
+                        "splice",
+                        r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+                    ),
+                ]);
+                let st = crate::tests::http_tests::with_secrets(
+                    state_with(&[(CONN, conn), (SECRET, sec)]),
+                    MOUNT,
+                    backend.clone(),
+                );
+                let before = sends();
+                let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("must refuse");
+                assert_eq!(e.code, SECRET_NOT_BOUND, "for {v}: {e}");
+                assert!(e.detail.contains(why), "for {v}: {e}");
+                assert!(!e.detail.contains("does not list connector"), "for {v}: {e}");
+                assert_eq!(sends(), before, "a refusal never reaches the outbound seam");
+                assert_eq!(backend.resolves(), 0, "a refusal never reaches the backend");
+            }
     }
-
-    /// A non-string `splice` (empty `secretRefs`) is refused, not read as absent
-    /// (which would accept the record and drop the owner's splice).
-    /// Refs restactd#833
-    #[test]
-    fn a_non_string_splice_with_empty_secret_refs_is_refused() {
-        for v in [serde_json::json!({"headers":{"authorization":"x"}}), serde_json::json!(5)] {
-            let mut rec = connector(&[]);
-            rec.insert("splice".to_string(), v.clone());
-            let st = state_with(&[(CONN, rec)]);
-            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
-            assert!(e.detail.contains("`splice` is not a string"), "for {v}: {e}");
-            assert!(e.detail.contains("rule splice-required"), "for {v}: {e}");
-        }
-    }
-
-    /// A secret reference whose `connectors` is non-string or unparseable fails
-    /// closed with its own reason, not the generic "does not list connector".
-    /// Refs restactd#833
-    #[test]
-    fn a_malformed_secret_connectors_member_is_refused_with_its_own_reason() {
-        for (v, why) in [
-            (serde_json::json!([CONN]), "`connectors` is not a string"),
-            (serde_json::json!(5), "`connectors` is not a string"),
-            (serde_json::json!("not json"), "`connectors` is not JSON"),
-            (serde_json::json!("{}"), "`connectors` is not a JSON array of strings"),
-            (serde_json::json!("[5]"), "`connectors` is not a JSON array of strings"),
-            (serde_json::json!(format!("[\"{CONN}\", 5]")), "`connectors` is not a JSON array of strings"),
-        ] {
-            let backend = CountingBackend::new(&[(SECRET, SENTINEL)]);
-            let mut sec = secret_obj(&[]);
-            sec.insert("connectors".to_string(), v.clone());
-            let conn = connector(&[
+        fn a_well_formed_credentialed_connector_validates_and_reaches_the_splice() {
+            // The D1 record validates — and the call then dies at D4.2, because
+            // this host has no secrets mount in service for the reference to live
+            // under. (The full D4 path, with a mount and a backend, is
+            // `a_declared_bound_readable_secret_is_spliced_whole_into_its_header`.)
+            let st = state_with_connector(&[
                 ("secretRefs", r#"["ws/1/secrets/key"]"#),
                 (
                     "splice",
-                    r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+                    r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"},"body":{"/auth/token":"${secret:ws/1/secrets/key}"}}"#,
+                ),
+                ("pathPrefixes", r#"["/v1"]"#),
+                (
+                    "limits",
+                    r#"{"maxRequestBytes":"512","maxResponseBytes":"4096","timeoutMs":"2500"}"#,
                 ),
             ]);
-            let st = crate::tests::http_tests::with_secrets(
-                state_with(&[(CONN, conn), (SECRET, sec)]),
-                MOUNT,
-                backend.clone(),
-            );
-            let before = sends();
-            let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("must refuse");
-            assert_eq!(e.code, SECRET_NOT_BOUND, "for {v}: {e}");
-            assert!(e.detail.contains(why), "for {v}: {e}");
-            assert!(!e.detail.contains("does not list connector"), "for {v}: {e}");
-            assert_eq!(sends(), before, "a refusal never reaches the outbound seam");
-            assert_eq!(backend.resolves(), 0, "a refusal never reaches the backend");
-        }
+            let r = req().with_body(b"{}".to_vec());
+            let e = refused(&st, &alice(), &r, SECRET_NOT_MOUNT);
+            assert_rule(&e, "secret-not-mount");
     }
-
-    #[test]
-    fn a_well_formed_credentialed_connector_validates_and_reaches_the_splice() {
-        // The D1 record validates — and the call then dies at D4.2, because
-        // this host has no secrets mount in service for the reference to live
-        // under. (The full D4 path, with a mount and a backend, is
-        // `a_declared_bound_readable_secret_is_spliced_whole_into_its_header`.)
-        let st = state_with_connector(&[
-            ("secretRefs", r#"["ws/1/secrets/key"]"#),
-            (
-                "splice",
-                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"},"body":{"/auth/token":"${secret:ws/1/secrets/key}"}}"#,
-            ),
-            ("pathPrefixes", r#"["/v1"]"#),
-            (
-                "limits",
-                r#"{"maxRequestBytes":"512","maxResponseBytes":"4096","timeoutMs":"2500"}"#,
-            ),
-        ]);
-        let r = req().with_body(b"{}".to_vec());
-        let e = refused(&st, &alice(), &r, SECRET_NOT_MOUNT);
-        assert_rule(&e, "secret-not-mount");
+        fn in_flight_exhaustion_refuses_rather_than_queueing() {
+            let st = good_state();
+            let mut cfg = cfg();
+            cfg.inflight = tokio::sync::Semaphore::new(1);
+            let held = cfg.try_acquire_slot().expect("the only slot");
+            refused_with(&st, &cfg, &alice(), &req(), "unavailable");
+            drop(held);
+            // Released: the next call gets through to the seam again.
+            match dispatch(&st, &cfg, &alice(), &req()) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
     }
-
-    // ---- D6: the in-flight bound ------------------------------------------
-
-    #[test]
-    fn in_flight_exhaustion_refuses_rather_than_queueing() {
-        let st = good_state();
-        let mut cfg = cfg();
-        cfg.inflight = tokio::sync::Semaphore::new(1);
-        let held = cfg.try_acquire_slot().expect("the only slot");
-        refused_with(&st, &cfg, &alice(), &req(), "unavailable");
-        drop(held);
-        // Released: the next call gets through to the seam again.
-        match dispatch(&st, &cfg, &alice(), &req()) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
+        fn every_code_maps_to_the_status_the_adr_gives_it() {
+            for (code, status) in [
+                (EGRESS_DENIED, 403),
+                (EGRESS_CONNECTOR_INVALID, 422),
+                (EGRESS_CONNECTOR_UNGOVERNED, 403),
+                (EGRESS_NOT_ALLOWED, 403),
+                (PLACEHOLDER_IN_CALLER_DATA, 403),
+                (EGRESS_BLOCKED_ADDRESS, 403),
+                (EGRESS_REDIRECT_REFUSED, 502),
+                (EGRESS_BOUNDS_EXCEEDED, 413),
+                (EGRESS_UPSTREAM_ERROR, 502),
+                (SECRET_NOT_UTF8, 422),
+                (SECRET_TOO_SHORT, 403),
+                (QUOTA, 429),
+            ] {
+                assert_eq!(
+                    EgressError::new(code, "x").status(),
+                    status,
+                    "{code} maps to the wrong status"
+                );
+            }
     }
-
-    // ---- the taxonomy and the surface's shape ------------------------------
-
-    #[test]
-    fn every_code_maps_to_the_status_the_adr_gives_it() {
-        for (code, status) in [
-            (EGRESS_DENIED, 403),
-            (EGRESS_CONNECTOR_INVALID, 422),
-            (EGRESS_CONNECTOR_UNGOVERNED, 403),
-            (EGRESS_NOT_ALLOWED, 403),
-            (PLACEHOLDER_IN_CALLER_DATA, 403),
-            (EGRESS_BLOCKED_ADDRESS, 403),
-            (EGRESS_REDIRECT_REFUSED, 502),
-            (EGRESS_BOUNDS_EXCEEDED, 413),
-            (EGRESS_UPSTREAM_ERROR, 502),
-            (SECRET_NOT_UTF8, 422),
-            (SECRET_TOO_SHORT, 403),
-            (QUOTA, 429),
-        ] {
-            assert_eq!(
-                EgressError::new(code, "x").status(),
-                status,
-                "{code} maps to the wrong status"
-            );
-        }
+        crate::tests::test_support::run_cases!(
+            a_malformed_secret_connectors_member_is_refused_with_its_own_reason,
+            a_well_formed_credentialed_connector_validates_and_reaches_the_splice,
+            in_flight_exhaustion_refuses_rather_than_queueing,
+            every_code_maps_to_the_status_the_adr_gives_it,
+        );
     }
 
     // ---- the refusals that answer registered codes -------------------
 
-    /// A method outside the six the surface admits is an invalid input, not a code of its own.
     #[test]
-    fn a_method_outside_the_six_is_invalid_input() {
-        let st = good_state();
-        for m in ["OPTIONS", "TRACE", "CONNECT", "get\r\nX", ""] {
-            let r = MediatedRequest::new(CONN, m, "/v1/things");
-            let e = refused(&st, &alice(), &r, "invalid-input");
-            assert_eq!(e.status(), 422, "{e}");
-        }
+    fn a_method_cases() {
+        /// A method outside the six the surface admits is an invalid input, not a code of its own.
+        fn a_method_outside_the_six_is_invalid_input() {
+            let st = good_state();
+            for m in ["OPTIONS", "TRACE", "CONNECT", "get\r\nX", ""] {
+                let r = MediatedRequest::new(CONN, m, "/v1/things");
+                let e = refused(&st, &alice(), &r, "invalid-input");
+                assert_eq!(e.status(), 422, "{e}");
+            }
     }
-
-    /// A connector whose `kind` does not fit this call is the registered `connector-kind-mismatch`:
-    /// the same fix (use the right kind of connector) as the llm path's.
-    #[test]
-    fn a_typed_connector_on_the_untyped_surface_is_a_kind_mismatch() {
-        for kind in ["llm", "Http", "smtp"] {
-            let st = state_with_connector(&[("kind", kind)]);
-            let e = refused(&st, &alice(), &req(), "connector-kind-mismatch");
-            assert_eq!(e.status(), 422, "{kind}: {e}");
-        }
+        /// A connector whose `kind` does not fit this call is the registered `connector-kind-mismatch`:
+        /// the same fix (use the right kind of connector) as the llm path's.
+        fn a_typed_connector_on_the_untyped_surface_is_a_kind_mismatch() {
+            for kind in ["llm", "Http", "smtp"] {
+                let st = state_with_connector(&[("kind", kind)]);
+                let e = refused(&st, &alice(), &req(), "connector-kind-mismatch");
+                assert_eq!(e.status(), 422, "{kind}: {e}");
+            }
     }
-
-    /// The in-flight bound refuses with the same answer every other capacity bound gives: 503
-    /// `unavailable`, retry later. The detail says which capacity it was.
-    #[test]
-    fn in_flight_exhaustion_is_unavailable_503() {
-        let st = good_state();
-        let mut cfg = cfg();
-        cfg.inflight = tokio::sync::Semaphore::new(1);
-        let held = cfg.try_acquire_slot().expect("the only slot");
-        let e = refused_with(&st, &cfg, &alice(), &req(), "unavailable");
-        assert_eq!(e.status(), 503, "{e}");
-        assert!(!e.detail.is_empty(), "the detail says which capacity: {e}");
-        drop(held);
-    }
-
-    /// A stored secret that is not UTF-8 stays unusable until its owner rewrites it, so it is a 422:
-    /// a 503 would invite a retry that cannot help. The code keeps its name.
-    #[test]
-    fn a_non_utf8_secret_is_422_not_a_retryable_503() {
-        let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
-        backend.set_raw(SECRET, vec![0x73, 0x6b, 0xff, 0xfe, 0x5f, 0x01, 0x02, 0x03]);
-        let e = refused(&st, &alice(), &req(), "secret-not-utf8");
-        assert_eq!(e.status(), 422, "{e}");
-        assert_eq!(EgressError::new("secret-not-utf8", "x").status(), 422);
-        assert!(!e.detail.contains(SENTINEL), "the refusal names the path, never the value: {e}");
-    }
-
-    /// The registered replacements carry the statuses the table gives them, and the names the table
-    /// does not carry are not reserved: nothing a verb or an embedder returns under one of them is
-    /// anything but the plain 422 of an unreserved code.
-    #[test]
-    fn the_folded_codes_are_gone_from_the_status_table() {
-        assert_eq!(EgressError::new("unavailable", "x").status(), 503);
-        assert_eq!(EgressError::new("invalid-input", "x").status(), 422);
-        assert_eq!(EgressError::new("connector-kind-mismatch", "x").status(), 422);
-        assert_eq!(EgressError::new("unsupported-feature", "x").status(), 501);
-        assert_eq!(EgressError::new("not-found", "x").status(), 404);
-        assert_eq!(EgressError::new("internal", "x").status(), 500);
-        for retired in [
-            "egress-busy",
-            "egress-method-refused",
-            "connector-typed-not-http",
-            "egress-unavailable-in-worker",
-            "mediated-egress-unavailable",
-        ] {
-            assert_eq!(
-                EgressError::new(retired, "x").status(),
-                422,
-                "`{retired}` is retired and must not keep a status of its own"
-            );
-        }
-    }
-
-    #[test]
-    fn every_early_refusal_gate_is_audited_and_metered() {
-        // I6 (fix round 2): `validate`'s refusals, the quota refusal, and the
-        // in-flight-slot refusal all used to return before `audit`/`meter` ran
-        // AT ALL — the cheapest refusal class (an anonymous caller hammering an
-        // embedder route) got no audit line and no debit, exactly the
-        // "unmetered retry loop" `meter`'s own doc comment warns against.
-        //
-        // R2 (fix round 3): round 2's own test above covered only the
-        // EARLIEST gate, and only its METER half. EXECUTED against that
-        // version: removing `meter()` at the quota gate, removing `meter()`
-        // at the in-flight gate, and removing `audit()` at the validate
-        // gate each left the whole suite green. Parameterized here over all
-        // three gates, each asserting BOTH effects independently: the
-        // `#[cfg(test)]` audit counter moved (`audit()` ran) AND the
-        // principal's egress ledger moved (`meter()` ran) — six
-        // independently-killable mutations, one per (gate, effect) pair.
-
-        // ---- gate 1: `validate` (no `Prepared` exists yet at this point) --
-        {
-            let (st, exec) = state_with_exec(&[(CONN, connector(&[]))]);
-            assert_eq!(exec.egress_usage_for_test("anonymous"), (0, 0, 0), "clean ledger");
-            let audits_before = audits();
-            let e = dispatch(&st, &cfg(), &Principal::anonymous(), &req()).expect_err("refused");
-            assert_eq!(e.code, EGRESS_DENIED, "validate gate: {e}");
-            assert_eq!(audits(), audits_before + 1, "validate gate: audit() must run");
-            let (calls, _bytes, _wall) = exec.egress_usage_for_test("anonymous");
-            assert_eq!(calls, 1, "validate gate: meter() must run");
-        }
-
-        // ---- gate 2: the per-principal egress quota (a `Prepared` DOES
-        //      exist by this point) ------------------------------------
-        {
-            let (st, exec) = state_with_egress_caps_and_exec(&[(CONN, connector(&[]))], Some(0));
-            assert_eq!(exec.egress_usage_for_test("alice"), (0, 0, 0), "clean ledger");
-            let audits_before = audits();
-            let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("refused");
-            assert_eq!(e.code, QUOTA, "quota gate: {e}");
-            assert_eq!(audits(), audits_before + 1, "quota gate: audit() must run");
-            let (calls, _bytes, _wall) = exec.egress_usage_for_test("alice");
-            assert_eq!(calls, 1, "quota gate: meter() must run");
-        }
-
-        // ---- gate 3: the process-wide in-flight slot ----------------------
-        {
-            let (st, exec) = state_with_exec(&[(CONN, connector(&[]))]);
-            let mut c = cfg();
-            c.inflight = tokio::sync::Semaphore::new(1);
-            let held = c.try_acquire_slot().expect("the only slot");
-            assert_eq!(exec.egress_usage_for_test("alice"), (0, 0, 0), "clean ledger");
-            let audits_before = audits();
-            let e = dispatch(&st, &c, &alice(), &req()).expect_err("refused");
-            assert_eq!(e.code, "unavailable", "in-flight gate: {e}");
-            assert_eq!(audits(), audits_before + 1, "in-flight gate: audit() must run");
-            let (calls, _bytes, _wall) = exec.egress_usage_for_test("alice");
-            assert_eq!(calls, 1, "in-flight gate: meter() must run");
+        /// The in-flight bound refuses with the same answer every other capacity bound gives: 503
+        /// `unavailable`, retry later. The detail says which capacity it was.
+        fn in_flight_exhaustion_is_unavailable_503() {
+            let st = good_state();
+            let mut cfg = cfg();
+            cfg.inflight = tokio::sync::Semaphore::new(1);
+            let held = cfg.try_acquire_slot().expect("the only slot");
+            let e = refused_with(&st, &cfg, &alice(), &req(), "unavailable");
+            assert_eq!(e.status(), 503, "{e}");
+            assert!(!e.detail.is_empty(), "the detail says which capacity: {e}");
             drop(held);
-        }
     }
-
-    #[test]
-    fn the_send_counter_is_a_working_negative_control() {
-        // The refusal tests are only worth anything if the counter can move:
-        // a call that PASSES every gate reaches the seam and bumps it, exactly
-        // once. Without this, `assert_eq!(sends(), before)` would hold just as
-        // well for a counter nothing ever increments.
-        let st = good_state();
-        let before = sends();
-        assert!(dispatch(&st, &cfg(), &alice(), &req()).is_err());
-        assert_eq!(sends(), before + 1, "the seam must be reachable at all");
-        // ... and a refusal on the SAME thread leaves it alone.
-        refused(&st, &Principal::anonymous(), &req(), EGRESS_DENIED);
-        assert_eq!(sends(), before + 1);
+        /// A stored secret that is not UTF-8 stays unusable until its owner rewrites it, so it is a 422:
+        /// a 503 would invite a retry that cannot help. The code keeps its name.
+        fn a_non_utf8_secret_is_422_not_a_retryable_503() {
+            let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+            backend.set_raw(SECRET, vec![0x73, 0x6b, 0xff, 0xfe, 0x5f, 0x01, 0x02, 0x03]);
+            let e = refused(&st, &alice(), &req(), "secret-not-utf8");
+            assert_eq!(e.status(), 422, "{e}");
+            assert_eq!(EgressError::new("secret-not-utf8", "x").status(), 422);
+            assert!(!e.detail.contains(SENTINEL), "the refusal names the path, never the value: {e}");
+    }
+        crate::tests::test_support::run_cases!(
+            a_method_outside_the_six_is_invalid_input,
+            a_typed_connector_on_the_untyped_surface_is_a_kind_mismatch,
+            in_flight_exhaustion_is_unavailable_503,
+            a_non_utf8_secret_is_422_not_a_retryable_503,
+        );
     }
 
     // ---- D4: destination affinity, resolve, and the splice ----------------
@@ -4787,313 +4711,363 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_bound_readable_secret_is_spliced_whole_into_its_header() {
-        // D4.1 both sides, D4.2, D4.3, D4.5, D4.6 — the happy path, and the
-        // FIRST caller of `SecretsBackend::resolve()` in this host's history.
-        let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
-        match dispatch(&st, &cfg(), &alice(), &req()) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
-        assert_eq!(
-            sent_header("authorization"),
-            format!("Bearer {SENTINEL}"),
-            "the resolved bytes replace the placeholder inside the OWNER's template, verbatim"
-        );
-        assert_eq!(backend.resolves(), 1, "exactly one resolve per declared ref");
-    }
-
-    #[test]
-    fn a_reference_that_does_not_bind_the_connector_back_is_refused() {
-        // D4.1's secret-side half: the grantee who creates their own connector
-        // and lists someone else's reference gets nothing.
-        for connectors in [r#"[]"#, r#"["ws/1/connectors/other"]"#, ""] {
-            let (st, backend) =
-                credentialed(&[], &[("connectors", connectors)], &[(SECRET, SENTINEL)]);
-            let e = refused(&st, &alice(), &req(), SECRET_NOT_BOUND);
-            assert_rule(&e, "secret-not-bound");
-            assert_eq!(backend.resolves(), 0, "a refusal never reaches the backend");
-        }
-    }
-
-    #[test]
-    fn a_template_naming_an_undeclared_reference_is_refused() {
-        // D4.1's connector-side half.
-        let (st, backend) = credentialed(
-            &[(
-                "splice",
-                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/other}"}}"#,
-            )],
-            &[],
-            &[(SECRET, SENTINEL)],
-        );
-        let e = refused(&st, &alice(), &req(), SECRET_NOT_DECLARED);
-        assert_rule(&e, "secret-not-declared");
-        assert_eq!(backend.resolves(), 0);
-    }
-
-    #[test]
-    fn a_declared_reference_no_template_references_is_refused() {
-        // D4.5's all-or-nothing wiring, from the other side: a declared secret
-        // with no slot to ride in is a half-written capability.
-        let (st, backend) = credentialed(
-            &[("secretRefs", r#"["ws/1/secrets/key","ws/1/secrets/spare"]"#)],
-            &[],
-            &[(SECRET, SENTINEL)],
-        );
-        refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
-        assert_eq!(backend.resolves(), 0);
-    }
-
-    #[test]
-    fn an_off_mount_reference_is_refused() {
-        // D4.2: the splice must never become a second way to read an ordinary
-        // object's members.
-        let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
-        m.insert("connectors".to_string(), serde_json::Value::from(format!("[\"{CONN}\"]")));
-        let backend = CountingBackend::new(&[("ws/1/plain/key", SENTINEL)]);
-        let st = state_with(&[
-            (
-                CONN,
-                connector(&[
-                    ("secretRefs", r#"["ws/1/plain/key"]"#),
-                    (
-                        "splice",
-                        r#"{"headers":{"authorization":"Bearer ${secret:ws/1/plain/key}"}}"#,
-                    ),
-                ]),
-            ),
-            ("ws/1/plain/key", m),
-        ]);
-        let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
-        let e = refused(&st, &alice(), &req(), SECRET_NOT_MOUNT);
-        assert_rule(&e, "secret-not-mount");
-        assert_eq!(backend.resolves(), 0);
-    }
-
-    #[test]
-    fn a_reference_the_caller_cannot_read_is_refused() {
-        // D4.3 / D3's second half: `read` on the reference is the splice grant,
-        // under the CALLING principal. Bob is named in the connector's own read
-        // list but not the secret's — the exact shape a grant flow produces
-        // halfway through.
-        let (st, backend) = credentialed(
-            &[(
-                "$policy",
-                r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#,
-            )],
-            &[],
-            &[(SECRET, SENTINEL)],
-        );
-        let e = refused(&st, &bob(), &req(), SECRET_DENIED);
-        assert_rule(&e, "secret-denied");
-        assert_eq!(backend.resolves(), 0);
-    }
-
-    #[test]
-    fn an_unresolvable_reference_refuses_the_whole_call() {
-        // D4.6: never a partial send with an empty credential.
-        for entries in [&[][..], &[(SECRET, SENTINEL)][..]] {
-            let (st, backend) = credentialed(&[], &[], entries);
-            if !entries.is_empty() {
-                backend.set_fail(true); // reachable key, unreachable backend
+    fn the_folded_codes_cases() {
+        /// The registered replacements carry the statuses the table gives them, and the names the table
+        /// does not carry are not reserved: nothing a verb or an embedder returns under one of them is
+        /// anything but the plain 422 of an unreserved code.
+        fn the_folded_codes_are_gone_from_the_status_table() {
+            assert_eq!(EgressError::new("unavailable", "x").status(), 503);
+            assert_eq!(EgressError::new("invalid-input", "x").status(), 422);
+            assert_eq!(EgressError::new("connector-kind-mismatch", "x").status(), 422);
+            assert_eq!(EgressError::new("unsupported-feature", "x").status(), 501);
+            assert_eq!(EgressError::new("not-found", "x").status(), 404);
+            assert_eq!(EgressError::new("internal", "x").status(), 500);
+            for retired in [
+                "egress-busy",
+                "egress-method-refused",
+                "connector-typed-not-http",
+                "egress-unavailable-in-worker",
+                "mediated-egress-unavailable",
+            ] {
+                assert_eq!(
+                    EgressError::new(retired, "x").status(),
+                    422,
+                    "`{retired}` is retired and must not keep a status of its own"
+                );
             }
-            let e = refused(&st, &alice(), &req(), SECRET_UNRESOLVABLE);
-            assert_rule(&e, "secret-unresolvable");
-            assert!(
-                !e.detail.contains(SENTINEL),
-                "a refusal detail never carries material: {e}"
-            );
-        }
     }
+        fn every_early_refusal_gate_is_audited_and_metered() {
+            // I6 (fix round 2): `validate`'s refusals, the quota refusal, and the
+            // in-flight-slot refusal all used to return before `audit`/`meter` ran
+            // AT ALL — the cheapest refusal class (an anonymous caller hammering an
+            // embedder route) got no audit line and no debit, exactly the
+            // "unmetered retry loop" `meter`'s own doc comment warns against.
+            //
+            // R2 (fix round 3): round 2's own test above covered only the
+            // EARLIEST gate, and only its METER half. EXECUTED against that
+            // version: removing `meter()` at the quota gate, removing `meter()`
+            // at the in-flight gate, and removing `audit()` at the validate
+            // gate each left the whole suite green. Parameterized here over all
+            // three gates, each asserting BOTH effects independently: the
+            // `#[cfg(test)]` audit counter moved (`audit()` ran) AND the
+            // principal's egress ledger moved (`meter()` ran) — six
+            // independently-killable mutations, one per (gate, effect) pair.
 
-    #[test]
-    fn a_caller_header_colliding_with_a_splice_slot_is_refused() {
-        // D4.4: the caller chose a name the owner reserved.
-        let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
-        let r = req().with_header("Authorization", "Bearer caller-chosen");
-        let e = refused(&st, &alice(), &r, SPLICE_SLOT_CONFLICT);
-        assert_rule(&e, "splice-slot-conflict");
-        assert_eq!(backend.resolves(), 0, "a caller-shape refusal never resolves");
+            // ---- gate 1: `validate` (no `Prepared` exists yet at this point) --
+            {
+                let (st, exec) = state_with_exec(&[(CONN, connector(&[]))]);
+                assert_eq!(exec.egress_usage_for_test("anonymous"), (0, 0, 0), "clean ledger");
+                let audits_before = audits();
+                let e = dispatch(&st, &cfg(), &Principal::anonymous(), &req()).expect_err("refused");
+                assert_eq!(e.code, EGRESS_DENIED, "validate gate: {e}");
+                assert_eq!(audits(), audits_before + 1, "validate gate: audit() must run");
+                let (calls, _bytes, _wall) = exec.egress_usage_for_test("anonymous");
+                assert_eq!(calls, 1, "validate gate: meter() must run");
+            }
+
+            // ---- gate 2: the per-principal egress quota (a `Prepared` DOES
+            //      exist by this point) ------------------------------------
+            {
+                let (st, exec) = state_with_egress_caps_and_exec(&[(CONN, connector(&[]))], Some(0));
+                assert_eq!(exec.egress_usage_for_test("alice"), (0, 0, 0), "clean ledger");
+                let audits_before = audits();
+                let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("refused");
+                assert_eq!(e.code, QUOTA, "quota gate: {e}");
+                assert_eq!(audits(), audits_before + 1, "quota gate: audit() must run");
+                let (calls, _bytes, _wall) = exec.egress_usage_for_test("alice");
+                assert_eq!(calls, 1, "quota gate: meter() must run");
+            }
+
+            // ---- gate 3: the process-wide in-flight slot ----------------------
+            {
+                let (st, exec) = state_with_exec(&[(CONN, connector(&[]))]);
+                let mut c = cfg();
+                c.inflight = tokio::sync::Semaphore::new(1);
+                let held = c.try_acquire_slot().expect("the only slot");
+                assert_eq!(exec.egress_usage_for_test("alice"), (0, 0, 0), "clean ledger");
+                let audits_before = audits();
+                let e = dispatch(&st, &c, &alice(), &req()).expect_err("refused");
+                assert_eq!(e.code, "unavailable", "in-flight gate: {e}");
+                assert_eq!(audits(), audits_before + 1, "in-flight gate: audit() must run");
+                let (calls, _bytes, _wall) = exec.egress_usage_for_test("alice");
+                assert_eq!(calls, 1, "in-flight gate: meter() must run");
+                drop(held);
+            }
     }
-
-    #[test]
-    fn a_non_json_body_with_body_slots_is_refused() {
-        // D4.4: the caller sent the wrong shape.
-        let (st, backend) = credentialed(
-            &[(
-                "splice",
-                r#"{"body":{"/auth/token":"${secret:ws/1/secrets/key}"}}"#,
-            )],
-            &[],
-            &[(SECRET, SENTINEL)],
-        );
-        for body in [&b"not json"[..], &b""[..]] {
-            let r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(body.to_vec());
-            let e = refused(&st, &alice(), &r, SPLICE_BODY_NOT_JSON);
-            assert_rule(&e, "splice-body-not-json");
-        }
-        assert_eq!(backend.resolves(), 0);
+        fn the_send_counter_is_a_working_negative_control() {
+            // The refusal tests are only worth anything if the counter can move:
+            // a call that PASSES every gate reaches the seam and bumps it, exactly
+            // once. Without this, `assert_eq!(sends(), before)` would hold just as
+            // well for a counter nothing ever increments.
+            let st = good_state();
+            let before = sends();
+            assert!(dispatch(&st, &cfg(), &alice(), &req()).is_err());
+            assert_eq!(sends(), before + 1, "the seam must be reachable at all");
+            // ... and a refusal on the SAME thread leaves it alone.
+            refused(&st, &Principal::anonymous(), &req(), EGRESS_DENIED);
+            assert_eq!(sends(), before + 1);
     }
-
-    #[test]
-    fn an_occupied_body_slot_is_refused() {
-        let (st, backend) = credentialed(
-            &[(
-                "splice",
-                r#"{"body":{"/auth/token":"${secret:ws/1/secrets/key}"}}"#,
-            )],
-            &[],
-            &[(SECRET, SENTINEL)],
-        );
-        let r = MediatedRequest::new(CONN, "POST", "/v1/things")
-            .with_body(br#"{"auth":{"token":"caller-chosen"}}"#.to_vec());
-        let e = refused(&st, &alice(), &r, SPLICE_SLOT_CONFLICT);
-        assert_rule(&e, "splice-slot-conflict");
-        assert_eq!(backend.resolves(), 0);
-        // A null at the slot is NOT occupied — the owner's value fills it.
-        let r = MediatedRequest::new(CONN, "POST", "/v1/things")
-            .with_body(br#"{"auth":{"token":null},"keep":"me"}"#.to_vec());
-        match dispatch(&st, &cfg(), &alice(), &r) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
-        let body = String::from_utf8(last_sent().1).expect("utf8");
-        assert!(body.contains(SENTINEL), "the slot was filled: {body}");
-        assert!(body.contains("\"keep\":\"me\""), "the caller's data survives: {body}");
-    }
-
-    #[test]
-    fn two_references_splice_into_a_header_and_a_body_slot() {
-        // D4.5 across both slot kinds, and one resolve per reference.
-        let (st, backend) = credentialed(
-            &[
-                (
-                    "secretRefs",
-                    r#"["ws/1/secrets/key","ws/1/secrets/second"]"#,
-                ),
-                (
-                    "splice",
-                    r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"},"body":{"/auth/token":"tok-${secret:ws/1/secrets/second}"}}"#,
-                ),
-            ],
-            &[],
-            &[(SECRET, SENTINEL), ("ws/1/secrets/second", SENTINEL2)],
-        );
-        let _ = &st; // (the second reference is seeded by `credentialed` below)
-        let r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(b"{}".to_vec());
-        match dispatch(&st, &cfg(), &alice(), &r) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
-        assert_eq!(sent_header("authorization"), format!("Bearer {SENTINEL}"));
-        let body = String::from_utf8(last_sent().1).expect("utf8");
-        assert!(body.contains(&format!("tok-{SENTINEL2}")), "{body}");
-        assert_eq!(backend.resolves(), 2, "exactly one resolve per reference");
-    }
-
-    #[test]
-    fn a_caller_header_colliding_by_case_with_a_splice_slot_is_refused() {
-        // C1 (fix round 1): `MediatedRequest.headers` is `pub`, and only the
-        // `with_header` builder lowercases. A handler that pushes the tuple
-        // directly — as this test does — bypassed a case-SENSITIVE comparison
-        // and reached the seam with BOTH `Authorization` and the spliced
-        // `authorization`, which is the owner's slot taken by the caller in
-        // every way that matters to an upstream.
-        for spelling in ["Authorization", "AUTHORIZATION", "AuThOrIzAtIoN"] {
+        fn a_declared_bound_readable_secret_is_spliced_whole_into_its_header() {
+            // D4.1 both sides, D4.2, D4.3, D4.5, D4.6 — the happy path, and the
+            // FIRST caller of `SecretsBackend::resolve()` in this host's history.
             let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
-            let mut r = req();
-            r.headers
-                .push((spelling.to_string(), "Bearer caller-chosen".to_string()));
+            match dispatch(&st, &cfg(), &alice(), &req()) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
+            assert_eq!(
+                sent_header("authorization"),
+                format!("Bearer {SENTINEL}"),
+                "the resolved bytes replace the placeholder inside the OWNER's template, verbatim"
+            );
+            assert_eq!(backend.resolves(), 1, "exactly one resolve per declared ref");
+    }
+        crate::tests::test_support::run_cases!(
+            the_folded_codes_are_gone_from_the_status_table,
+            every_early_refusal_gate_is_audited_and_metered,
+            the_send_counter_is_a_working_negative_control,
+            a_declared_bound_readable_secret_is_spliced_whole_into_its_header,
+        );
+    }
+
+    #[test]
+    fn a_reference_cases() {
+        fn a_reference_that_does_not_bind_the_connector_back_is_refused() {
+            // D4.1's secret-side half: the grantee who creates their own connector
+            // and lists someone else's reference gets nothing.
+            for connectors in [r#"[]"#, r#"["ws/1/connectors/other"]"#, ""] {
+                let (st, backend) =
+                    credentialed(&[], &[("connectors", connectors)], &[(SECRET, SENTINEL)]);
+                let e = refused(&st, &alice(), &req(), SECRET_NOT_BOUND);
+                assert_rule(&e, "secret-not-bound");
+                assert_eq!(backend.resolves(), 0, "a refusal never reaches the backend");
+            }
+    }
+        fn a_template_naming_an_undeclared_reference_is_refused() {
+            // D4.1's connector-side half.
+            let (st, backend) = credentialed(
+                &[(
+                    "splice",
+                    r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/other}"}}"#,
+                )],
+                &[],
+                &[(SECRET, SENTINEL)],
+            );
+            let e = refused(&st, &alice(), &req(), SECRET_NOT_DECLARED);
+            assert_rule(&e, "secret-not-declared");
+            assert_eq!(backend.resolves(), 0);
+    }
+        fn a_declared_reference_no_template_references_is_refused() {
+            // D4.5's all-or-nothing wiring, from the other side: a declared secret
+            // with no slot to ride in is a half-written capability.
+            let (st, backend) = credentialed(
+                &[("secretRefs", r#"["ws/1/secrets/key","ws/1/secrets/spare"]"#)],
+                &[],
+                &[(SECRET, SENTINEL)],
+            );
+            refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            assert_eq!(backend.resolves(), 0);
+    }
+        fn an_off_mount_reference_is_refused() {
+            // D4.2: the splice must never become a second way to read an ordinary
+            // object's members.
+            let mut m = BTreeMap::new();
+            m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+            m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+            m.insert("connectors".to_string(), serde_json::Value::from(format!("[\"{CONN}\"]")));
+            let backend = CountingBackend::new(&[("ws/1/plain/key", SENTINEL)]);
+            let st = state_with(&[
+                (
+                    CONN,
+                    connector(&[
+                        ("secretRefs", r#"["ws/1/plain/key"]"#),
+                        (
+                            "splice",
+                            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/plain/key}"}}"#,
+                        ),
+                    ]),
+                ),
+                ("ws/1/plain/key", m),
+            ]);
+            let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
+            let e = refused(&st, &alice(), &req(), SECRET_NOT_MOUNT);
+            assert_rule(&e, "secret-not-mount");
+            assert_eq!(backend.resolves(), 0);
+    }
+        crate::tests::test_support::run_cases!(
+            a_reference_that_does_not_bind_the_connector_back_is_refused,
+            a_template_naming_an_undeclared_reference_is_refused,
+            a_declared_reference_no_template_references_is_refused,
+            an_off_mount_reference_is_refused,
+        );
+    }
+
+    #[test]
+    fn a_reference_the_caller_cases() {
+        fn a_reference_the_caller_cannot_read_is_refused() {
+            // D4.3 / D3's second half: `read` on the reference is the splice grant,
+            // under the CALLING principal. Bob is named in the connector's own read
+            // list but not the secret's — the exact shape a grant flow produces
+            // halfway through.
+            let (st, backend) = credentialed(
+                &[(
+                    "$policy",
+                    r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#,
+                )],
+                &[],
+                &[(SECRET, SENTINEL)],
+            );
+            let e = refused(&st, &bob(), &req(), SECRET_DENIED);
+            assert_rule(&e, "secret-denied");
+            assert_eq!(backend.resolves(), 0);
+    }
+        fn an_unresolvable_reference_refuses_the_whole_call() {
+            // D4.6: never a partial send with an empty credential.
+            for entries in [&[][..], &[(SECRET, SENTINEL)][..]] {
+                let (st, backend) = credentialed(&[], &[], entries);
+                if !entries.is_empty() {
+                    backend.set_fail(true); // reachable key, unreachable backend
+                }
+                let e = refused(&st, &alice(), &req(), SECRET_UNRESOLVABLE);
+                assert_rule(&e, "secret-unresolvable");
+                assert!(
+                    !e.detail.contains(SENTINEL),
+                    "a refusal detail never carries material: {e}"
+                );
+            }
+    }
+        fn a_caller_header_colliding_with_a_splice_slot_is_refused() {
+            // D4.4: the caller chose a name the owner reserved.
+            let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+            let r = req().with_header("Authorization", "Bearer caller-chosen");
             let e = refused(&st, &alice(), &r, SPLICE_SLOT_CONFLICT);
             assert_rule(&e, "splice-slot-conflict");
             assert_eq!(backend.resolves(), 0, "a caller-shape refusal never resolves");
-        }
     }
-
-    #[test]
-    fn caller_header_names_reach_the_seam_normalized() {
-        // The other half of C1: the host normalizes what it forwards, so the
-        // field's doc ("names lowercased by the host") is true of every path
-        // into the struct, not just of the builder.
-        let (st, _) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
-        let mut r = req();
-        r.headers
-            .push(("X-Trace-Id".to_string(), "abc".to_string()));
-        match dispatch(&st, &cfg(), &alice(), &r) {
-            Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
-        let sent = last_sent().0;
-        assert!(
-            sent.iter().any(|(n, v)| n == "x-trace-id" && v == "abc"),
-            "the caller's header must be forwarded lowercased: {sent:?}"
+        fn a_non_json_body_with_body_slots_is_refused() {
+            // D4.4: the caller sent the wrong shape.
+            let (st, backend) = credentialed(
+                &[(
+                    "splice",
+                    r#"{"body":{"/auth/token":"${secret:ws/1/secrets/key}"}}"#,
+                )],
+                &[],
+                &[(SECRET, SENTINEL)],
+            );
+            for body in [&b"not json"[..], &b""[..]] {
+                let r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(body.to_vec());
+                let e = refused(&st, &alice(), &r, SPLICE_BODY_NOT_JSON);
+                assert_rule(&e, "splice-body-not-json");
+            }
+            assert_eq!(backend.resolves(), 0);
+    }
+        crate::tests::test_support::run_cases!(
+            a_reference_the_caller_cannot_read_is_refused,
+            an_unresolvable_reference_refuses_the_whole_call,
+            a_caller_header_colliding_with_a_splice_slot_is_refused,
+            a_non_json_body_with_body_slots_is_refused,
         );
-        assert!(
-            !sent.iter().any(|(n, _)| n == "X-Trace-Id"),
-            "and never in its original casing: {sent:?}"
+    }
+
+    #[test]
+    fn an_occupied_body_slot_cases() {
+        fn an_occupied_body_slot_is_refused() {
+            let (st, backend) = credentialed(
+                &[(
+                    "splice",
+                    r#"{"body":{"/auth/token":"${secret:ws/1/secrets/key}"}}"#,
+                )],
+                &[],
+                &[(SECRET, SENTINEL)],
+            );
+            let r = MediatedRequest::new(CONN, "POST", "/v1/things")
+                .with_body(br#"{"auth":{"token":"caller-chosen"}}"#.to_vec());
+            let e = refused(&st, &alice(), &r, SPLICE_SLOT_CONFLICT);
+            assert_rule(&e, "splice-slot-conflict");
+            assert_eq!(backend.resolves(), 0);
+            // A null at the slot is NOT occupied — the owner's value fills it.
+            let r = MediatedRequest::new(CONN, "POST", "/v1/things")
+                .with_body(br#"{"auth":{"token":null},"keep":"me"}"#.to_vec());
+            match dispatch(&st, &cfg(), &alice(), &r) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
+            let body = String::from_utf8(last_sent().1).expect("utf8");
+            assert!(body.contains(SENTINEL), "the slot was filled: {body}");
+            assert!(body.contains("\"keep\":\"me\""), "the caller's data survives: {body}");
+    }
+        fn two_references_splice_into_a_header_and_a_body_slot() {
+            // D4.5 across both slot kinds, and one resolve per reference.
+            let (st, backend) = credentialed(
+                &[
+                    (
+                        "secretRefs",
+                        r#"["ws/1/secrets/key","ws/1/secrets/second"]"#,
+                    ),
+                    (
+                        "splice",
+                        r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"},"body":{"/auth/token":"tok-${secret:ws/1/secrets/second}"}}"#,
+                    ),
+                ],
+                &[],
+                &[(SECRET, SENTINEL), ("ws/1/secrets/second", SENTINEL2)],
+            );
+            let _ = &st; // (the second reference is seeded by `credentialed` below)
+            let r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(b"{}".to_vec());
+            match dispatch(&st, &cfg(), &alice(), &r) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
+            assert_eq!(sent_header("authorization"), format!("Bearer {SENTINEL}"));
+            let body = String::from_utf8(last_sent().1).expect("utf8");
+            assert!(body.contains(&format!("tok-{SENTINEL2}")), "{body}");
+            assert_eq!(backend.resolves(), 2, "exactly one resolve per reference");
+    }
+        fn a_caller_header_colliding_by_case_with_a_splice_slot_is_refused() {
+            // C1 (fix round 1): `MediatedRequest.headers` is `pub`, and only the
+            // `with_header` builder lowercases. A handler that pushes the tuple
+            // directly — as this test does — bypassed a case-SENSITIVE comparison
+            // and reached the seam with BOTH `Authorization` and the spliced
+            // `authorization`, which is the owner's slot taken by the caller in
+            // every way that matters to an upstream.
+            for spelling in ["Authorization", "AUTHORIZATION", "AuThOrIzAtIoN"] {
+                let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+                let mut r = req();
+                r.headers
+                    .push((spelling.to_string(), "Bearer caller-chosen".to_string()));
+                let e = refused(&st, &alice(), &r, SPLICE_SLOT_CONFLICT);
+                assert_rule(&e, "splice-slot-conflict");
+                assert_eq!(backend.resolves(), 0, "a caller-shape refusal never resolves");
+            }
+    }
+        fn caller_header_names_reach_the_seam_normalized() {
+            // The other half of C1: the host normalizes what it forwards, so the
+            // field's doc ("names lowercased by the host") is true of every path
+            // into the struct, not just of the builder.
+            let (st, _) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+            let mut r = req();
+            r.headers
+                .push(("X-Trace-Id".to_string(), "abc".to_string()));
+            match dispatch(&st, &cfg(), &alice(), &r) {
+                Err(e) => assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}"),
+                Ok(_) => panic!("nothing may succeed before the send lands"),
+            }
+            let sent = last_sent().0;
+            assert!(
+                sent.iter().any(|(n, v)| n == "x-trace-id" && v == "abc"),
+                "the caller's header must be forwarded lowercased: {sent:?}"
+            );
+            assert!(
+                !sent.iter().any(|(n, _)| n == "X-Trace-Id"),
+                "and never in its original casing: {sent:?}"
+            );
+    }
+        crate::tests::test_support::run_cases!(
+            an_occupied_body_slot_is_refused,
+            two_references_splice_into_a_header_and_a_body_slot,
+            a_caller_header_colliding_by_case_with_a_splice_slot_is_refused,
+            caller_header_names_reach_the_seam_normalized,
         );
-    }
-
-    #[test]
-    fn a_non_utf8_secret_value_refuses_rather_than_being_mangled() {
-        // I1 (fix round 1): `from_utf8_lossy` replaced every invalid byte with
-        // U+FFFD — silently sending a MANGLED credential — and allocated a
-        // non-zeroized `Cow::Owned` copy of the value to do it. A value that
-        // cannot go into a header verbatim is refused by name instead.
-        let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
-        // >= MIN_SECRET_LEN (fix round 2, C1) so this proves the UTF-8 gate
-        // specifically, not the length floor `secret-too-short` now checks
-        // first.
-        backend.set_raw(SECRET, vec![0x73, 0x6b, 0xff, 0xfe, 0x5f, 0x01, 0x02, 0x03]);
-        let e = refused(&st, &alice(), &req(), SECRET_NOT_UTF8);
-        assert_rule(&e, "secret-not-utf8");
-        assert!(
-            e.detail.contains(SECRET),
-            "the refusal names the reference PATH: {e}"
-        );
-        assert_eq!(backend.resolves(), 1, "it resolved, then refused to splice");
-    }
-
-    #[test]
-    fn a_placeholder_in_the_request_target_is_refused() {
-        // I2 (fix round 1): the request line carries no splice slots at all
-        // (D4.4) and D9 audits it verbatim, so A2's scan of "caller-supplied
-        // data" covers it too — it was unscanned.
-        let st = good_state();
-        for target in [
-            "/v1/things?key=${secret:ws/1/secrets/key}",
-            "/v1/${secret:ws/1/secrets/key}/things",
-        ] {
-            let r = MediatedRequest::new(CONN, "GET", target);
-            let e = refused(&st, &alice(), &r, PLACEHOLDER_IN_CALLER_DATA);
-            assert_rule(&e, "placeholder-in-caller-data");
-        }
-    }
-
-    #[test]
-    fn secret_carrying_types_never_print_material() {
-        // D7's structural half: nothing that holds a resolved value can format
-        // it, so a `{:?}` in a log line, a panic, or a tracing span cannot leak.
-        let v = SecretValue::new(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
-        let printed = format!("{v:?}");
-        assert!(!printed.contains(SENTINEL), "{printed}");
-        assert!(!printed.contains(&SENTINEL.len().to_string()), "not even a length: {printed}");
-        let spliced = SplicedRequest {
-            method: "POST".into(),
-            path_and_query: "/v1/things".into(),
-            headers: vec![(
-                "authorization".into(),
-                zeroize::Zeroizing::new(format!("Bearer {SENTINEL}")),
-            )],
-            body: zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()),
-        };
-        let printed = format!("{spliced:?}");
-        assert!(!printed.contains(SENTINEL), "{printed}");
-        // The request line IS printable — D9 audits it verbatim.
-        assert!(printed.contains("/v1/things"), "{printed}");
     }
 
     // ---- D5/D6: the real send, against a loopback listener ----------------
@@ -5240,26 +5214,87 @@ mod tests {
         }
     }
 
-    /// restact#1033: after the one-shot listener has served its last connection and its thread
-    /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
-    /// (and `Drop`'s wake-up connect can never reach someone else's socket). The release on
-    /// `Drop` is checked once, in `test_support`, on a port no parallel test can take (restact#1093).
     #[test]
-    fn a_served_listener_keeps_its_port_bound_until_drop() {
-        use std::io::{Read, Write};
-        let l = Listener::start(ok_reply("{}"), 1);
-        let addr = l.addr;
-        let mut c = std::net::TcpStream::connect(addr).expect("connect");
-        c.write_all(b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("write");
-        let mut buf = [0u8; 256];
-        let _ = c.read(&mut buf);
-        let start = std::time::Instant::now();
-        while !l.handle.as_ref().expect("handle").is_finished() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the accept thread never finished");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
-        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    fn a_non_utf8_secret_cases() {
+        fn a_non_utf8_secret_value_refuses_rather_than_being_mangled() {
+            // I1 (fix round 1): `from_utf8_lossy` replaced every invalid byte with
+            // U+FFFD — silently sending a MANGLED credential — and allocated a
+            // non-zeroized `Cow::Owned` copy of the value to do it. A value that
+            // cannot go into a header verbatim is refused by name instead.
+            let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+            // >= MIN_SECRET_LEN (fix round 2, C1) so this proves the UTF-8 gate
+            // specifically, not the length floor `secret-too-short` now checks
+            // first.
+            backend.set_raw(SECRET, vec![0x73, 0x6b, 0xff, 0xfe, 0x5f, 0x01, 0x02, 0x03]);
+            let e = refused(&st, &alice(), &req(), SECRET_NOT_UTF8);
+            assert_rule(&e, "secret-not-utf8");
+            assert!(
+                e.detail.contains(SECRET),
+                "the refusal names the reference PATH: {e}"
+            );
+            assert_eq!(backend.resolves(), 1, "it resolved, then refused to splice");
+    }
+        fn a_placeholder_in_the_request_target_is_refused() {
+            // I2 (fix round 1): the request line carries no splice slots at all
+            // (D4.4) and D9 audits it verbatim, so A2's scan of "caller-supplied
+            // data" covers it too — it was unscanned.
+            let st = good_state();
+            for target in [
+                "/v1/things?key=${secret:ws/1/secrets/key}",
+                "/v1/${secret:ws/1/secrets/key}/things",
+            ] {
+                let r = MediatedRequest::new(CONN, "GET", target);
+                let e = refused(&st, &alice(), &r, PLACEHOLDER_IN_CALLER_DATA);
+                assert_rule(&e, "placeholder-in-caller-data");
+            }
+    }
+        fn secret_carrying_types_never_print_material() {
+            // D7's structural half: nothing that holds a resolved value can format
+            // it, so a `{:?}` in a log line, a panic, or a tracing span cannot leak.
+            let v = SecretValue::new(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
+            let printed = format!("{v:?}");
+            assert!(!printed.contains(SENTINEL), "{printed}");
+            assert!(!printed.contains(&SENTINEL.len().to_string()), "not even a length: {printed}");
+            let spliced = SplicedRequest {
+                method: "POST".into(),
+                path_and_query: "/v1/things".into(),
+                headers: vec![(
+                    "authorization".into(),
+                    zeroize::Zeroizing::new(format!("Bearer {SENTINEL}")),
+                )],
+                body: zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()),
+            };
+            let printed = format!("{spliced:?}");
+            assert!(!printed.contains(SENTINEL), "{printed}");
+            // The request line IS printable — D9 audits it verbatim.
+            assert!(printed.contains("/v1/things"), "{printed}");
+    }
+        /// restact#1033: after the one-shot listener has served its last connection and its thread
+        /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+        /// (and `Drop`'s wake-up connect can never reach someone else's socket). The release on
+        /// `Drop` is checked once, in `test_support`, on a port no parallel test can take (restact#1093).
+        fn a_served_listener_keeps_its_port_bound_until_drop() {
+            use std::io::{Read, Write};
+            let l = Listener::start(ok_reply("{}"), 1);
+            let addr = l.addr;
+            let mut c = std::net::TcpStream::connect(addr).expect("connect");
+            c.write_all(b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("write");
+            let mut buf = [0u8; 256];
+            let _ = c.read(&mut buf);
+            let start = std::time::Instant::now();
+            while !l.handle.as_ref().expect("handle").is_finished() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(10), "the accept thread never finished");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
+            assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+        crate::tests::test_support::run_cases!(
+            a_non_utf8_secret_value_refuses_rather_than_being_mangled,
+            a_placeholder_in_the_request_target_is_refused,
+            secret_carrying_types_never_print_material,
+            a_served_listener_keeps_its_port_bound_until_drop,
+        );
     }
 
     enum Reply {
@@ -5335,479 +5370,498 @@ mod tests {
     }
 
     #[test]
-    fn a_call_to_an_acknowledged_loopback_destination_is_performed() {
-        let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
-        let (st, cfg) = loopback_call(listener.port);
-        let r = MediatedRequest::new(CONN, "GET", "/v1/things?limit=2")
-            .with_header("x-trace-id", "abc");
-        let resp = dispatch(&st, &cfg, &alice(), &r).expect("the call is performed");
-        assert_eq!(resp.status, 200);
-        assert_eq!(resp.body, br#"{"ok":true}"#);
-        assert!(!resp.truncated);
-        assert_eq!(resp.metering.bytes_in, resp.body.len() as u64);
-        // D6's response header allowlist: `content-type` in, `set-cookie` and
-        // `server` OUT — never a cookie, never an unlisted header.
-        let names: Vec<&str> = resp.headers.iter().map(|(n, _)| n.as_str()).collect();
-        assert!(names.contains(&"content-type"), "{names:?}");
-        assert!(names.contains(&"x-request-id"), "{names:?}");
-        assert!(!names.contains(&"set-cookie"), "a cookie came back: {names:?}");
-        assert!(!names.contains(&"server"), "an unlisted header came back: {names:?}");
-        // D5.3: SNI and `Host` are the DECLARED name (the connection went to the
-        // pinned address, but the request names `localhost`).
-        let seen = listener.requests();
-        assert_eq!(seen.len(), 1, "exactly one connection");
-        let head = seen[0].to_ascii_lowercase();
-        assert!(head.contains(&format!("host: localhost:{}", listener.port)), "{}", seen[0]);
-        assert!(head.contains("get /v1/things?limit=2 http/1.1"), "{}", seen[0]);
-        assert!(head.contains("x-trace-id: abc"), "{}", seen[0]);
-    }
-
-    #[test]
-    fn the_response_header_allowlist_admits_mcp_session_id_but_not_an_unlisted_header() {
-        // ADR-0094 egress follow-up fix (1): `mcp-session-id` joins the fixed
-        // D6 allowlist so a stateless MCP-over-HTTP embedder proxy can SEE a
-        // session-bearing answer in order to refuse it — the header must
-        // survive `RESPONSE_HEADER_ALLOWLIST`'s filter and reach
-        // `MediatedResponse.headers`. `x-powered-by` is the negative control:
-        // it is not on the list and must still be stripped, exactly like
-        // `set-cookie`/`server` above.
-        let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-            Mcp-Session-Id: abc\r\nX-Powered-By: fixture\r\nContent-Length: 2\r\n\r\n{}"
-            .to_vec();
-        let listener = Listener::start(reply, 1);
-        let (st, cfg) = loopback_call(listener.port);
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        let headers: std::collections::HashMap<String, String> = resp
-            .headers
-            .iter()
-            .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
-            .collect();
-        assert_eq!(
-            headers.get("mcp-session-id").map(String::as_str),
-            Some("abc"),
-            "mcp-session-id must reach the caller unmodified: {headers:?}"
-        );
-        assert!(
-            !headers.contains_key("x-powered-by"),
-            "an unlisted header must still be stripped: {headers:?}"
-        );
-    }
-
-    #[test]
-    fn a_redirect_is_refused_and_never_followed() {
-        // D5.4: a redirect is a destination the owner never declared.
-        for status in [301, 302, 303, 307, 308] {
-            let reply = format!(
-                "HTTP/1.1 {status} Moved\r\nLocation: https://evil.example.net/steal?x=1\r\n\
-                 Content-Length: 0\r\n\r\n"
-            )
-            .into_bytes();
-            let listener = Listener::start(reply, 2);
+    fn a_call_cases() {
+        fn a_call_to_an_acknowledged_loopback_destination_is_performed() {
+            let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
             let (st, cfg) = loopback_call(listener.port);
-            let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
-            assert_eq!(e.code, EGRESS_REDIRECT_REFUSED, "{status}: {e}");
-            assert!(e.detail.contains("evil.example.net"), "the HOST is named: {e}");
-            assert!(
-                !e.detail.contains("/steal") && !e.detail.contains("x=1"),
-                "never the full Location — a redirect target can carry a credential: {e}"
-            );
+            let r = MediatedRequest::new(CONN, "GET", "/v1/things?limit=2")
+                .with_header("x-trace-id", "abc");
+            let resp = dispatch(&st, &cfg, &alice(), &r).expect("the call is performed");
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, br#"{"ok":true}"#);
+            assert!(!resp.truncated);
+            assert_eq!(resp.metering.bytes_in, resp.body.len() as u64);
+            // D6's response header allowlist: `content-type` in, `set-cookie` and
+            // `server` OUT — never a cookie, never an unlisted header.
+            let names: Vec<&str> = resp.headers.iter().map(|(n, _)| n.as_str()).collect();
+            assert!(names.contains(&"content-type"), "{names:?}");
+            assert!(names.contains(&"x-request-id"), "{names:?}");
+            assert!(!names.contains(&"set-cookie"), "a cookie came back: {names:?}");
+            assert!(!names.contains(&"server"), "an unlisted header came back: {names:?}");
+            // D5.3: SNI and `Host` are the DECLARED name (the connection went to the
+            // pinned address, but the request names `localhost`).
+            let seen = listener.requests();
+            assert_eq!(seen.len(), 1, "exactly one connection");
+            let head = seen[0].to_ascii_lowercase();
+            assert!(head.contains(&format!("host: localhost:{}", listener.port)), "{}", seen[0]);
+            assert!(head.contains("get /v1/things?limit=2 http/1.1"), "{}", seen[0]);
+            assert!(head.contains("x-trace-id: abc"), "{}", seen[0]);
+    }
+        fn the_response_header_allowlist_admits_mcp_session_id_but_not_an_unlisted_header() {
+            // ADR-0094 egress follow-up fix (1): `mcp-session-id` joins the fixed
+            // D6 allowlist so a stateless MCP-over-HTTP embedder proxy can SEE a
+            // session-bearing answer in order to refuse it — the header must
+            // survive `RESPONSE_HEADER_ALLOWLIST`'s filter and reach
+            // `MediatedResponse.headers`. `x-powered-by` is the negative control:
+            // it is not on the list and must still be stripped, exactly like
+            // `set-cookie`/`server` above.
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                Mcp-Session-Id: abc\r\nX-Powered-By: fixture\r\nContent-Length: 2\r\n\r\n{}"
+                .to_vec();
+            let listener = Listener::start(reply, 1);
+            let (st, cfg) = loopback_call(listener.port);
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            let headers: std::collections::HashMap<String, String> = resp
+                .headers
+                .iter()
+                .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
+                .collect();
             assert_eq!(
-                listener.requests().len(),
-                1,
-                "{status}: the redirect must not be followed"
+                headers.get("mcp-session-id").map(String::as_str),
+                Some("abc"),
+                "mcp-session-id must reach the caller unmodified: {headers:?}"
             );
-        }
+            assert!(
+                !headers.contains_key("x-powered-by"),
+                "an unlisted header must still be stripped: {headers:?}"
+            );
     }
-
-    #[test]
-    fn an_oversize_response_is_cut_and_flagged() {
-        // D6: read up to the cap and then CUT, never silently complete.
-        let body = "x".repeat(4096);
-        let listener = Listener::start(ok_reply(&body), 1);
-        let (st, mut cfg) = loopback_call(listener.port);
-        cfg.ceilings.max_response_bytes = 100;
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        assert!(resp.truncated, "the cut must be flagged");
-        assert_eq!(resp.body.len(), 100);
-        assert_eq!(resp.metering.bytes_in, 100);
+        fn a_redirect_is_refused_and_never_followed() {
+            // D5.4: a redirect is a destination the owner never declared.
+            for status in [301, 302, 303, 307, 308] {
+                let reply = format!(
+                    "HTTP/1.1 {status} Moved\r\nLocation: https://evil.example.net/steal?x=1\r\n\
+                     Content-Length: 0\r\n\r\n"
+                )
+                .into_bytes();
+                let listener = Listener::start(reply, 2);
+                let (st, cfg) = loopback_call(listener.port);
+                let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
+                assert_eq!(e.code, EGRESS_REDIRECT_REFUSED, "{status}: {e}");
+                assert!(e.detail.contains("evil.example.net"), "the HOST is named: {e}");
+                assert!(
+                    !e.detail.contains("/steal") && !e.detail.contains("x=1"),
+                    "never the full Location — a redirect target can carry a credential: {e}"
+                );
+                assert_eq!(
+                    listener.requests().len(),
+                    1,
+                    "{status}: the redirect must not be followed"
+                );
+            }
     }
-
-    #[test]
-    fn an_oversize_request_is_refused_before_the_socket() {
-        let listener = Listener::start(ok_reply("{}"), 1);
-        let (st, mut cfg) = loopback_call(listener.port);
-        cfg.ceilings.max_request_bytes = 8;
-        let r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(vec![b'x'; 64]);
-        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
-        assert_eq!(e.code, EGRESS_BOUNDS_EXCEEDED, "{e}");
-        assert!(
-            listener.requests().is_empty(),
-            "an oversize request costs a refusal, not a connection"
-        );
+        fn an_oversize_response_is_cut_and_flagged() {
+            // D6: read up to the cap and then CUT, never silently complete.
+            let body = "x".repeat(4096);
+            let listener = Listener::start(ok_reply(&body), 1);
+            let (st, mut cfg) = loopback_call(listener.port);
+            cfg.ceilings.max_response_bytes = 100;
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            assert!(resp.truncated, "the cut must be flagged");
+            assert_eq!(resp.body.len(), 100);
+            assert_eq!(resp.metering.bytes_in, 100);
     }
-
-    #[test]
-    fn a_slow_upstream_is_cut_off_by_the_wall_clock() {
-        let listener = Listener::start_with_delay(
-            ok_reply("{}"),
-            1,
-            std::time::Duration::from_millis(1500),
-        );
-        let (st, mut cfg) = loopback_call(listener.port);
-        cfg.ceilings.max_wall_ms = 150;
-        let started = std::time::Instant::now();
-        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
-        assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(1400),
-            "the deadline must cut the call, not the upstream: {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn request_header_count_and_bytes_are_capped_before_the_socket() {
-        // I1 (fix round 1): D6 caps "header count and total header bytes by host
-        // constants". They did not exist: 2000 headers of 200 bytes each went
-        // out under an 8-byte BODY cap, because only the body was bounded.
-        let listener = Listener::start(ok_reply("{}"), 1);
-        let (st, mut cfg) = loopback_call(listener.port);
-        cfg.ceilings.max_request_headers = 4;
-        cfg.ceilings.max_request_header_bytes = 4096;
-        let mut r = req();
-        for i in 0..5 {
-            r.headers.push((format!("x-h{i}"), "v".to_string()));
-        }
-        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
-        assert_eq!(e.code, EGRESS_BOUNDS_EXCEEDED, "{e}");
-        assert!(e.detail.contains("header"), "{e}");
-        assert!(listener.requests().is_empty(), "no connection was made");
-        // At the cap it goes through.
-        let mut r = req();
-        for i in 0..4 {
-            r.headers.push((format!("x-h{i}"), "v".to_string()));
-        }
-        dispatch(&st, &cfg, &alice(), &r).expect("at the cap, admitted");
-
-        // The byte cap is independent of the count.
-        let listener = Listener::start(ok_reply("{}"), 1);
-        let (st, mut cfg) = loopback_call(listener.port);
-        cfg.ceilings.max_request_headers = 64;
-        cfg.ceilings.max_request_header_bytes = 200;
-        let r = req().with_header("x-big", "v".repeat(300));
-        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
-        assert_eq!(e.code, EGRESS_BOUNDS_EXCEEDED, "{e}");
-        assert!(listener.requests().is_empty(), "no connection was made");
-    }
-
-    #[test]
-    fn a_refusal_past_the_network_carries_the_facts_it_measured() {
-        // I2/I3 (fix round 1): every refusal audited and debited ZERO wall and
-        // ZERO bytes, because both read `EgressMetering::default()` on the error
-        // path. A 1200 ms origin under a 120 ms cap logged `wall_ms=0` — the
-        // exact case metering exists to make visible.
-        //
-        // I4 (fix round 2): round 1's own pins were too loose to prove the
-        // fix — `wall_ms >= 100` against a 120 ms cap let a mutation setting
-        // `wall_ms = 1` on the error path survive, and `!line.contains(
-        // "wall_ms=0 ")` let a mutation setting `wall_ms = 1` survive too
-        // ("1" is not "0"). Nothing asserted what `quota_debit_egress`
-        // actually received. All three tightened: the DEBIT, exactly, not a
-        // substring absence.
-        let listener = Listener::start_with_delay(
-            ok_reply("{}"),
-            1,
-            std::time::Duration::from_millis(1200),
-        );
-        let (st, mut cfg, exec) = loopback_call_with_exec(listener.port);
-        cfg.ceilings.max_wall_ms = 120;
-        let r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(vec![b'x'; 37]);
-        assert_eq!(
-            exec.egress_usage_for_test("alice"),
-            (0, 0, 0),
-            "clean ledger to start"
-        );
-        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("timed out");
-        assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
-        assert!(
-            e.metering.wall_ms >= 120,
-            "a refusal must carry AT LEAST the cap it was cut off at: {:?}",
-            e.metering
-        );
-        assert_eq!(e.metering.bytes_out, 37, "and the bytes it actually sent");
-        // ... and the audit line reports the MEASURED wall — parsed out of
-        // the line's own field, not checked by substring absence.
-        let prepared = Prepared {
-            connector: CONN.to_string(),
-            destination: Destination {
-                host: "localhost".into(),
-                port: listener.port,
-            },
-            limits: EffectiveLimits {
-                max_request_bytes: 1,
-                max_response_bytes: 1,
-                timeout_ms: 120,
-            },
-            secret_refs: Vec::new(),
-            splice: Splice::default(),
-            principal: alice(),
-        };
-        let line = audit_line_for_prepared(&prepared, &r, &Err(e));
-        let wall_ms: u64 = line
-            .split_whitespace()
-            .find_map(|f| f.strip_prefix("wall_ms="))
-            .expect("the audit line names wall_ms")
-            .parse()
-            .expect("wall_ms is a number");
-        assert!(wall_ms >= 120, "the audit's own wall_ms field: {line}");
-        assert!(line.contains("bytes_out=37"), "{line}");
-        // ... and the LEDGER — what `dispatch`'s own tail actually debited,
-        // independent of the `EgressError`/audit-line numbers built above.
-        let (calls, bytes, wall) = exec.egress_usage_for_test("alice");
-        assert_eq!(calls, 1, "one refusal, one debited call");
-        assert!(bytes >= 37, "at least the request bytes it sent: {bytes}");
-        assert!(wall >= 120, "the ledger's own wall_ms: {wall}");
-    }
-
-    #[test]
-    fn wall_time_covers_the_body_read_not_only_the_headers() {
-        // I3: `wall_ms` was captured when the headers arrived, so a slow-drip
-        // BODY was measured as taking no time at all.
-        let listener = Listener::start_dripping(200, std::time::Duration::from_millis(250));
-        let (st, cfg) = loopback_call(listener.port);
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        assert_eq!(resp.body.len(), 200);
-        assert!(
-            resp.metering.wall_ms >= 200,
-            "the drip took a quarter second; metering said {}",
-            resp.metering.wall_ms
+        crate::tests::test_support::run_cases!(
+            a_call_to_an_acknowledged_loopback_destination_is_performed,
+            the_response_header_allowlist_admits_mcp_session_id_but_not_an_unlisted_header,
+            a_redirect_is_refused_and_never_followed,
+            an_oversize_response_is_cut_and_flagged,
         );
     }
 
     #[test]
-    fn the_pinned_address_is_the_only_one_connected_and_dns_runs_once() {
-        // I4: the DNS-rebinding pin was unpinned — a resolver that re-resolved
-        // at connect time left every test green. Two listeners on two loopback
-        // addresses; the resolver offers BOTH with the decoy first; only the
-        // pinned one may ever see a connection.
-        // Both on the SAME port, two different loopback addresses: the
-        // connector declares one port, and only the PINNED address may be
-        // connected. `127.0.0.2` is offered first, so it is what gets pinned;
-        // `127.0.0.1` is the address a rebinding attacker would swap in at
-        // connect time.
-        let (pinned_sock, rebound_sock) = crate::tests::test_support::bind_same_port_pair(None);
-        let pinned = Listener::start_bound(pinned_sock, ok_reply(r#"{"who":"pinned"}"#), 1);
-        let rebind_target = Listener::start_bound(rebound_sock, ok_reply(r#"{"who":"rebound"}"#), 1);
-        let (st, cfg) = loopback_call(pinned.port);
-        set_resolver_override(vec![
-            format!("127.0.0.2:{}", pinned.port).parse().expect("addr"),
-            format!("127.0.0.1:{}", pinned.port).parse().expect("addr"),
-        ]);
-        let before = resolve_calls();
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        assert_eq!(
-            resolve_calls() - before,
-            1,
-            "the name is resolved exactly once per call — no second lookup at connect"
-        );
-        clear_resolver_override();
-        assert_eq!(resp.body, br#"{"who":"pinned"}"#, "the pinned address answered");
-        assert!(
-            rebind_target.requests().is_empty(),
-            "an address that was not pinned must never be connected"
+    fn an_oversize_request_cases() {
+        fn an_oversize_request_is_refused_before_the_socket() {
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, mut cfg) = loopback_call(listener.port);
+            cfg.ceilings.max_request_bytes = 8;
+            let r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(vec![b'x'; 64]);
+            let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+            assert_eq!(e.code, EGRESS_BOUNDS_EXCEEDED, "{e}");
+            assert!(
+                listener.requests().is_empty(),
+                "an oversize request costs a refusal, not a connection"
+            );
+    }
+        fn a_slow_upstream_is_cut_off_by_the_wall_clock() {
+            let listener = Listener::start_with_delay(
+                ok_reply("{}"),
+                1,
+                std::time::Duration::from_millis(1500),
+            );
+            let (st, mut cfg) = loopback_call(listener.port);
+            cfg.ceilings.max_wall_ms = 150;
+            let started = std::time::Instant::now();
+            let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
+            assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(1400),
+                "the deadline must cut the call, not the upstream: {:?}",
+                started.elapsed()
+            );
+    }
+        fn request_header_count_and_bytes_are_capped_before_the_socket() {
+            // I1 (fix round 1): D6 caps "header count and total header bytes by host
+            // constants". They did not exist: 2000 headers of 200 bytes each went
+            // out under an 8-byte BODY cap, because only the body was bounded.
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, mut cfg) = loopback_call(listener.port);
+            cfg.ceilings.max_request_headers = 4;
+            cfg.ceilings.max_request_header_bytes = 4096;
+            let mut r = req();
+            for i in 0..5 {
+                r.headers.push((format!("x-h{i}"), "v".to_string()));
+            }
+            let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+            assert_eq!(e.code, EGRESS_BOUNDS_EXCEEDED, "{e}");
+            assert!(e.detail.contains("header"), "{e}");
+            assert!(listener.requests().is_empty(), "no connection was made");
+            // At the cap it goes through.
+            let mut r = req();
+            for i in 0..4 {
+                r.headers.push((format!("x-h{i}"), "v".to_string()));
+            }
+            dispatch(&st, &cfg, &alice(), &r).expect("at the cap, admitted");
+
+            // The byte cap is independent of the count.
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, mut cfg) = loopback_call(listener.port);
+            cfg.ceilings.max_request_headers = 64;
+            cfg.ceilings.max_request_header_bytes = 200;
+            let r = req().with_header("x-big", "v".repeat(300));
+            let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+            assert_eq!(e.code, EGRESS_BOUNDS_EXCEEDED, "{e}");
+            assert!(listener.requests().is_empty(), "no connection was made");
+    }
+        fn a_refusal_past_the_network_carries_the_facts_it_measured() {
+            // I2/I3 (fix round 1): every refusal audited and debited ZERO wall and
+            // ZERO bytes, because both read `EgressMetering::default()` on the error
+            // path. A 1200 ms origin under a 120 ms cap logged `wall_ms=0` — the
+            // exact case metering exists to make visible.
+            //
+            // I4 (fix round 2): round 1's own pins were too loose to prove the
+            // fix — `wall_ms >= 100` against a 120 ms cap let a mutation setting
+            // `wall_ms = 1` on the error path survive, and `!line.contains(
+            // "wall_ms=0 ")` let a mutation setting `wall_ms = 1` survive too
+            // ("1" is not "0"). Nothing asserted what `quota_debit_egress`
+            // actually received. All three tightened: the DEBIT, exactly, not a
+            // substring absence.
+            let listener = Listener::start_with_delay(
+                ok_reply("{}"),
+                1,
+                std::time::Duration::from_millis(1200),
+            );
+            let (st, mut cfg, exec) = loopback_call_with_exec(listener.port);
+            cfg.ceilings.max_wall_ms = 120;
+            let r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(vec![b'x'; 37]);
+            assert_eq!(
+                exec.egress_usage_for_test("alice"),
+                (0, 0, 0),
+                "clean ledger to start"
+            );
+            let e = dispatch(&st, &cfg, &alice(), &r).expect_err("timed out");
+            assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+            assert!(
+                e.metering.wall_ms >= 120,
+                "a refusal must carry AT LEAST the cap it was cut off at: {:?}",
+                e.metering
+            );
+            assert_eq!(e.metering.bytes_out, 37, "and the bytes it actually sent");
+            // ... and the audit line reports the MEASURED wall — parsed out of
+            // the line's own field, not checked by substring absence.
+            let prepared = Prepared {
+                connector: CONN.to_string(),
+                destination: Destination {
+                    host: "localhost".into(),
+                    port: listener.port,
+                },
+                limits: EffectiveLimits {
+                    max_request_bytes: 1,
+                    max_response_bytes: 1,
+                    timeout_ms: 120,
+                },
+                secret_refs: Vec::new(),
+                splice: Splice::default(),
+                principal: alice(),
+            };
+            let line = audit_line_for_prepared(&prepared, &r, &Err(e));
+            let wall_ms: u64 = line
+                .split_whitespace()
+                .find_map(|f| f.strip_prefix("wall_ms="))
+                .expect("the audit line names wall_ms")
+                .parse()
+                .expect("wall_ms is a number");
+            assert!(wall_ms >= 120, "the audit's own wall_ms field: {line}");
+            assert!(line.contains("bytes_out=37"), "{line}");
+            // ... and the LEDGER — what `dispatch`'s own tail actually debited,
+            // independent of the `EgressError`/audit-line numbers built above.
+            let (calls, bytes, wall) = exec.egress_usage_for_test("alice");
+            assert_eq!(calls, 1, "one refusal, one debited call");
+            assert!(bytes >= 37, "at least the request bytes it sent: {bytes}");
+            assert!(wall >= 120, "the ledger's own wall_ms: {wall}");
+    }
+        crate::tests::test_support::run_cases!(
+            an_oversize_request_is_refused_before_the_socket,
+            a_slow_upstream_is_cut_off_by_the_wall_clock,
+            request_header_count_and_bytes_are_capped_before_the_socket,
+            a_refusal_past_the_network_carries_the_facts_it_measured,
         );
     }
 
     #[test]
-    fn a_caller_cannot_smuggle_framing_or_rewrite_the_host_header() {
-        // I5: the host-owned-header filter was unpinned (`if false && ...`
-        // survived every test). A caller that could set `Host` would defeat the
-        // whole SNI/Host/certificate agreement, and one that could set
-        // `Transfer-Encoding`/`Content-Length` could smuggle a second request.
-        let listener = Listener::start(ok_reply("{}"), 1);
-        let (st, cfg) = loopback_call(listener.port);
-        let mut r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(b"abc".to_vec());
-        for (n, v) in [
-            ("transfer-encoding", "chunked"),
-            ("connection", "close"),
-            ("host", "evil.example.net"),
-            ("content-length", "9"),
-            ("upgrade", "websocket"),
-        ] {
-            r.headers.push((n.to_string(), v.to_string()));
-        }
-        dispatch(&st, &cfg, &alice(), &r).expect("performed");
-        let head = listener.requests()[0].to_ascii_lowercase();
-        assert!(
-            head.contains(&format!("host: localhost:{}", listener.port)),
-            "the host header is the DECLARED name: {head}"
-        );
-        assert!(!head.contains("evil.example.net"), "the caller rewrote Host: {head}");
-        assert_eq!(
-            head.matches("content-length:").count(),
-            1,
-            "exactly one content-length, the host's: {head}"
-        );
-        assert!(head.contains("content-length: 3"), "the real body length: {head}");
-        assert!(!head.contains("transfer-encoding"), "framing smuggled in: {head}");
+    fn wall_time_covers_cases() {
+        fn wall_time_covers_the_body_read_not_only_the_headers() {
+            // I3: `wall_ms` was captured when the headers arrived, so a slow-drip
+            // BODY was measured as taking no time at all.
+            let listener = Listener::start_dripping(200, std::time::Duration::from_millis(250));
+            let (st, cfg) = loopback_call(listener.port);
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            assert_eq!(resp.body.len(), 200);
+            assert!(
+                resp.metering.wall_ms >= 200,
+                "the drip took a quarter second; metering said {}",
+                resp.metering.wall_ms
+            );
     }
-
-    #[test]
-    fn a_bodyless_request_carries_no_framing_headers() {
-        // RFC 9110 8.6: a GET/DELETE with no content sends no `content-length: 0`.
-        for method in ["GET", "DELETE"] {
+        fn the_pinned_address_is_the_only_one_connected_and_dns_runs_once() {
+            // I4: the DNS-rebinding pin was unpinned — a resolver that re-resolved
+            // at connect time left every test green. Two listeners on two loopback
+            // addresses; the resolver offers BOTH with the decoy first; only the
+            // pinned one may ever see a connection.
+            // Both on the SAME port, two different loopback addresses: the
+            // connector declares one port, and only the PINNED address may be
+            // connected. `127.0.0.2` is offered first, so it is what gets pinned;
+            // `127.0.0.1` is the address a rebinding attacker would swap in at
+            // connect time.
+            let (pinned_sock, rebound_sock) = crate::tests::test_support::bind_same_port_pair(None);
+            let pinned = Listener::start_bound(pinned_sock, ok_reply(r#"{"who":"pinned"}"#), 1);
+            let rebind_target = Listener::start_bound(rebound_sock, ok_reply(r#"{"who":"rebound"}"#), 1);
+            let (st, cfg) = loopback_call(pinned.port);
+            set_resolver_override(vec![
+                format!("127.0.0.2:{}", pinned.port).parse().expect("addr"),
+                format!("127.0.0.1:{}", pinned.port).parse().expect("addr"),
+            ]);
+            let before = resolve_calls();
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            assert_eq!(
+                resolve_calls() - before,
+                1,
+                "the name is resolved exactly once per call — no second lookup at connect"
+            );
+            clear_resolver_override();
+            assert_eq!(resp.body, br#"{"who":"pinned"}"#, "the pinned address answered");
+            assert!(
+                rebind_target.requests().is_empty(),
+                "an address that was not pinned must never be connected"
+            );
+    }
+        fn a_caller_cannot_smuggle_framing_or_rewrite_the_host_header() {
+            // I5: the host-owned-header filter was unpinned (`if false && ...`
+            // survived every test). A caller that could set `Host` would defeat the
+            // whole SNI/Host/certificate agreement, and one that could set
+            // `Transfer-Encoding`/`Content-Length` could smuggle a second request.
             let listener = Listener::start(ok_reply("{}"), 1);
             let (st, cfg) = loopback_call(listener.port);
-            let r = MediatedRequest::new(CONN, method, "/v1/things");
+            let mut r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(b"abc".to_vec());
+            for (n, v) in [
+                ("transfer-encoding", "chunked"),
+                ("connection", "close"),
+                ("host", "evil.example.net"),
+                ("content-length", "9"),
+                ("upgrade", "websocket"),
+            ] {
+                r.headers.push((n.to_string(), v.to_string()));
+            }
             dispatch(&st, &cfg, &alice(), &r).expect("performed");
             let head = listener.requests()[0].to_ascii_lowercase();
-            assert!(!head.contains("content-length"), "{method} sent framing: {head}");
-            assert!(!head.contains("transfer-encoding"), "{method} sent framing: {head}");
-        }
+            assert!(
+                head.contains(&format!("host: localhost:{}", listener.port)),
+                "the host header is the DECLARED name: {head}"
+            );
+            assert!(!head.contains("evil.example.net"), "the caller rewrote Host: {head}");
+            assert_eq!(
+                head.matches("content-length:").count(),
+                1,
+                "exactly one content-length, the host's: {head}"
+            );
+            assert!(head.contains("content-length: 3"), "the real body length: {head}");
+            assert!(!head.contains("transfer-encoding"), "framing smuggled in: {head}");
     }
-
-    #[test]
-    fn caller_headers_keep_ureq2_value_and_append_semantics() {
-        let listener = Listener::start(ok_reply("{}"), 1);
-        let (st, cfg) = loopback_call(listener.port);
-        let mut r = MediatedRequest::new(CONN, "GET", "/v1/things");
-        r.headers.push(("x-dup".to_string(), "one".to_string()));
-        r.headers.push(("x-dup".to_string(), "two".to_string()));
-        dispatch(&st, &cfg, &alice(), &r).expect("performed");
-        let head = listener.requests()[0].to_ascii_lowercase();
-        assert!(head.contains("x-dup: one") && head.contains("x-dup: two"), "appended: {head}");
-        // ureq 2 appended only `x-*` repeats; any other name keeps the LAST value.
-        let listener2 = Listener::start(ok_reply("{}"), 1);
-        let (st2, cfg2) = loopback_call(listener2.port);
-        let mut r2 = MediatedRequest::new(CONN, "GET", "/v1/things");
-        r2.headers.push(("dup-h".to_string(), "first".to_string()));
-        r2.headers.push(("dup-h".to_string(), "last".to_string()));
-        dispatch(&st2, &cfg2, &alice(), &r2).expect("performed");
-        let head2 = listener2.requests()[0].to_ascii_lowercase();
-        assert_eq!(head2.matches("dup-h:").count(), 1, "replaced, not appended: {head2}");
-        assert!(head2.contains("dup-h: last"), "{head2}");
-        // A non-ASCII header value is refused, as ureq 2 did.
-        let listener = Listener::start(ok_reply("{}"), 1);
-        let (st, cfg) = loopback_call(listener.port);
-        let mut r = MediatedRequest::new(CONN, "GET", "/v1/things");
-        r.headers.push(("x-a".to_string(), "caf\u{e9}".to_string()));
-        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
-        assert!(e.to_string().contains("BadHeader"), "{e}");
-        assert!(listener.requests().is_empty(), "nothing was sent");
+        /// A server sends none of the reserved composition-budget headers until an extension defines them, so
+        /// a connector owner cannot name one in `splice.headers`, in any letter case.
+        fn a_splice_header_named_a_reserved_restact_budget_field_is_refused() {
+            for name in ["restact-hop-limit", "restact-budget", "restact-deadline", "Restact-Hop-Limit", "RESTACT-BUDGET", "Restact-Deadline"] {
+                let raw = format!(r#"{{"headers":{{"{name}":"1"}}}}"#);
+                assert!(parse_splice(&raw).is_err(), "splice header {name} was accepted");
+            }
+            // Control: an ordinary lowercase header still parses.
+            assert!(parse_splice(r#"{"headers":{"x-api-key":"${secret:ws/1/secrets/k}"}}"#).is_ok());
     }
-
-    /// restact#1045: a connection that sends nothing is not a request, so it must not consume
-    /// the listener's single serve. (Pins existing behaviour.)
-    #[test]
-    fn an_empty_connection_does_not_consume_the_listeners_serve() {
-        let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
-        drop(std::net::TcpStream::connect(listener.addr).expect("open a bare connection"));
-        let (st, cfg) = loopback_call(listener.port);
-        let r = MediatedRequest::new(CONN, "GET", "/v1/things");
-        let resp = dispatch(&st, &cfg, &alice(), &r).expect("the real request is still served");
-        assert_eq!(resp.status, 200);
-        assert_eq!(listener.requests().len(), 1, "only the real request is recorded");
-    }
-
-    #[test]
-    fn a_refused_connection_is_labelled_connection_failed() {
-        // The call dials `localhost`, which may resolve to `::1` first. A bound-but-never-listening
-        // dual-stack socket holds the port on every loopback address and refuses the connect, and it
-        // stays held through the dial (restact#1045).
-        let closed = crate::tests::test_support::ClosedPort::bind();
-        let (st, cfg) = loopback_call(closed.port());
-        let r = MediatedRequest::new(CONN, "GET", "/v1/things");
-        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
-        assert!(e.to_string().contains("ConnectionFailed"), "{e}");
-    }
-
-    #[test]
-    fn proxy_environment_variables_are_ignored() {
-        // ureq 3 reads *_PROXY by default; the pinned, mediated call must go direct.
-        // The "proxy" is a live listener, so a proxied call is seen (as a CONNECT or an
-        // absolute-form request) rather than failing by accident against a dead port.
-        let origin = Listener::start(ok_reply("{}"), 1);
-        let proxy = Listener::start(ok_reply("{}"), 1);
-        let (st, cfg) = loopback_call(origin.port);
-        let _env = crate::tests::test_support::ProxyEnv::route_all_to(&format!("http://127.0.0.1:{}", proxy.port));
-        let r = MediatedRequest::new(CONN, "GET", "/v1/things");
-        dispatch(&st, &cfg, &alice(), &r).expect("performed directly, not via the proxy");
-        let seen = origin.requests();
-        assert!(seen[0].starts_with("GET /v1/things"), "origin saw a direct request: {}", seen[0]);
-        assert!(proxy.requests().is_empty(), "the proxy was never contacted");
-    }
-
-    #[test]
-    fn in_flight_exhaustion_is_real_under_concurrency() {
-        // M5: the earlier test held the only permit by hand. This one runs two
-        // real calls at once against an origin that holds each request open, so
-        // the bound is proven by contention rather than by construction.
-        let listener = Listener::start_with_delay(
-            ok_reply("{}"),
-            2,
-            std::time::Duration::from_millis(1500),
+        crate::tests::test_support::run_cases!(
+            wall_time_covers_the_body_read_not_only_the_headers,
+            the_pinned_address_is_the_only_one_connected_and_dns_runs_once,
+            a_caller_cannot_smuggle_framing_or_rewrite_the_host_header,
+            a_splice_header_named_a_reserved_restact_budget_field_is_refused,
         );
-        let (st, mut cfg) = loopback_call(listener.port);
-        cfg.ceilings.max_inflight = 1;
-        cfg.set_inflight_for_test(1);
-        let st = Arc::new(st);
-        let cfg = Arc::new(cfg);
-        let outcomes: Vec<Result<u16, &'static str>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..2)
-                .map(|_| {
-                    let st = st.clone();
-                    let cfg = cfg.clone();
-                    scope.spawn(move || match dispatch(&st, &cfg, &alice(), &req()) {
-                        Ok(r) => Ok(r.status),
-                        Err(e) => Err(e.code),
+    }
+
+    #[test]
+    fn a_handler_set_reserved_cases() {
+        /// The same names set by an embedder handler (or any caller of the mediated call) never reach the wire.
+        fn a_handler_set_reserved_restact_budget_field_is_not_sent() {
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, cfg) = loopback_call(listener.port);
+            let mut r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(b"abc".to_vec());
+            for n in ["restact-hop-limit", "Restact-Budget", "RESTACT-DEADLINE"] {
+                r.headers.push((n.to_string(), "1".to_string()));
+            }
+            r.headers.push(("x-control".to_string(), "kept".to_string()));
+            dispatch(&st, &cfg, &alice(), &r).expect("performed");
+            let head = listener.requests()[0].to_ascii_lowercase();
+            assert!(head.contains("x-control: kept"), "the control header travels: {head}");
+            for n in ["restact-hop-limit", "restact-budget", "restact-deadline"] {
+                assert!(!head.contains(n), "{n} was sent: {head}");
+            }
+    }
+        fn a_bodyless_request_carries_no_framing_headers() {
+            // RFC 9110 8.6: a GET/DELETE with no content sends no `content-length: 0`.
+            for method in ["GET", "DELETE"] {
+                let listener = Listener::start(ok_reply("{}"), 1);
+                let (st, cfg) = loopback_call(listener.port);
+                let r = MediatedRequest::new(CONN, method, "/v1/things");
+                dispatch(&st, &cfg, &alice(), &r).expect("performed");
+                let head = listener.requests()[0].to_ascii_lowercase();
+                assert!(!head.contains("content-length"), "{method} sent framing: {head}");
+                assert!(!head.contains("transfer-encoding"), "{method} sent framing: {head}");
+            }
+    }
+        fn caller_headers_keep_ureq2_value_and_append_semantics() {
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, cfg) = loopback_call(listener.port);
+            let mut r = MediatedRequest::new(CONN, "GET", "/v1/things");
+            r.headers.push(("x-dup".to_string(), "one".to_string()));
+            r.headers.push(("x-dup".to_string(), "two".to_string()));
+            dispatch(&st, &cfg, &alice(), &r).expect("performed");
+            let head = listener.requests()[0].to_ascii_lowercase();
+            assert!(head.contains("x-dup: one") && head.contains("x-dup: two"), "appended: {head}");
+            // ureq 2 appended only `x-*` repeats; any other name keeps the LAST value.
+            let listener2 = Listener::start(ok_reply("{}"), 1);
+            let (st2, cfg2) = loopback_call(listener2.port);
+            let mut r2 = MediatedRequest::new(CONN, "GET", "/v1/things");
+            r2.headers.push(("dup-h".to_string(), "first".to_string()));
+            r2.headers.push(("dup-h".to_string(), "last".to_string()));
+            dispatch(&st2, &cfg2, &alice(), &r2).expect("performed");
+            let head2 = listener2.requests()[0].to_ascii_lowercase();
+            assert_eq!(head2.matches("dup-h:").count(), 1, "replaced, not appended: {head2}");
+            assert!(head2.contains("dup-h: last"), "{head2}");
+            // A non-ASCII header value is refused, as ureq 2 did.
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, cfg) = loopback_call(listener.port);
+            let mut r = MediatedRequest::new(CONN, "GET", "/v1/things");
+            r.headers.push(("x-a".to_string(), "caf\u{e9}".to_string()));
+            let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+            assert!(e.to_string().contains("BadHeader"), "{e}");
+            assert!(listener.requests().is_empty(), "nothing was sent");
+    }
+        /// restact#1045: a connection that sends nothing is not a request, so it must not consume
+        /// the listener's single serve. (Pins existing behaviour.)
+        fn an_empty_connection_does_not_consume_the_listeners_serve() {
+            let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
+            drop(std::net::TcpStream::connect(listener.addr).expect("open a bare connection"));
+            let (st, cfg) = loopback_call(listener.port);
+            let r = MediatedRequest::new(CONN, "GET", "/v1/things");
+            let resp = dispatch(&st, &cfg, &alice(), &r).expect("the real request is still served");
+            assert_eq!(resp.status, 200);
+            assert_eq!(listener.requests().len(), 1, "only the real request is recorded");
+    }
+        crate::tests::test_support::run_cases!(
+            a_handler_set_reserved_restact_budget_field_is_not_sent,
+            a_bodyless_request_carries_no_framing_headers,
+            caller_headers_keep_ureq2_value_and_append_semantics,
+            an_empty_connection_does_not_consume_the_listeners_serve,
+        );
+    }
+
+    #[test]
+    fn a_refused_connection_cases() {
+        fn a_refused_connection_is_labelled_connection_failed() {
+            // The call dials `localhost`, which may resolve to `::1` first. A bound-but-never-listening
+            // dual-stack socket holds the port on every loopback address and refuses the connect, and it
+            // stays held through the dial (restact#1045).
+            let closed = crate::tests::test_support::ClosedPort::bind();
+            let (st, cfg) = loopback_call(closed.port());
+            let r = MediatedRequest::new(CONN, "GET", "/v1/things");
+            let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+            assert!(e.to_string().contains("ConnectionFailed"), "{e}");
+    }
+        fn proxy_environment_variables_are_ignored() {
+            // ureq 3 reads *_PROXY by default; the pinned, mediated call must go direct.
+            // The "proxy" is a live listener, so a proxied call is seen (as a CONNECT or an
+            // absolute-form request) rather than failing by accident against a dead port.
+            let origin = Listener::start(ok_reply("{}"), 1);
+            let proxy = Listener::start(ok_reply("{}"), 1);
+            let (st, cfg) = loopback_call(origin.port);
+            let _env = crate::tests::test_support::ProxyEnv::route_all_to(&format!("http://127.0.0.1:{}", proxy.port));
+            let r = MediatedRequest::new(CONN, "GET", "/v1/things");
+            dispatch(&st, &cfg, &alice(), &r).expect("performed directly, not via the proxy");
+            let seen = origin.requests();
+            assert!(seen[0].starts_with("GET /v1/things"), "origin saw a direct request: {}", seen[0]);
+            assert!(proxy.requests().is_empty(), "the proxy was never contacted");
+    }
+        fn in_flight_exhaustion_is_real_under_concurrency() {
+            // M5: the earlier test held the only permit by hand. This one runs two
+            // real calls at once against an origin that holds each request open, so
+            // the bound is proven by contention rather than by construction.
+            let listener = Listener::start_with_delay(
+                ok_reply("{}"),
+                2,
+                std::time::Duration::from_millis(1500),
+            );
+            let (st, mut cfg) = loopback_call(listener.port);
+            cfg.ceilings.max_inflight = 1;
+            cfg.set_inflight_for_test(1);
+            let st = Arc::new(st);
+            let cfg = Arc::new(cfg);
+            let outcomes: Vec<Result<u16, &'static str>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..2)
+                    .map(|_| {
+                        let st = st.clone();
+                        let cfg = cfg.clone();
+                        scope.spawn(move || match dispatch(&st, &cfg, &alice(), &req()) {
+                            Ok(r) => Ok(r.status),
+                            Err(e) => Err(e.code),
+                        })
                     })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().expect("joined")).collect()
-        });
-        let busy = outcomes.iter().filter(|o| **o == Err("unavailable")).count();
-        let ok = outcomes.iter().filter(|o| o.is_ok()).count();
-        assert_eq!(busy, 1, "exactly one caller is refused: {outcomes:?}");
-        assert_eq!(ok, 1, "and exactly one is served: {outcomes:?}");
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("joined")).collect()
+            });
+            let busy = outcomes.iter().filter(|o| **o == Err("unavailable")).count();
+            let ok = outcomes.iter().filter(|o| o.is_ok()).count();
+            assert_eq!(busy, 1, "exactly one caller is refused: {outcomes:?}");
+            assert_eq!(ok, 1, "and exactly one is served: {outcomes:?}");
     }
-
-    #[test]
-    fn an_unwinding_send_releases_its_in_flight_permit() {
-        // M5's other half: the permit is an RAII guard, so a panic inside the
-        // send must not leak a slot — otherwise one bug permanently shrinks the
-        // host's egress capacity until restart.
-        let listener = Listener::start(ok_reply("{}"), 1);
-        let (st, mut cfg) = loopback_call(listener.port);
-        cfg.ceilings.max_inflight = 1;
-        cfg.set_inflight_for_test(1);
-        arm_send_panic();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = dispatch(&st, &cfg, &alice(), &req());
-        }));
-        assert!(panicked.is_err(), "the seam must actually unwind");
-        // The slot is back: the next call is served, not refused `unavailable`.
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("the permit was released");
-        assert_eq!(resp.status, 200);
+        fn an_unwinding_send_releases_its_in_flight_permit() {
+            // M5's other half: the permit is an RAII guard, so a panic inside the
+            // send must not leak a slot — otherwise one bug permanently shrinks the
+            // host's egress capacity until restart.
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, mut cfg) = loopback_call(listener.port);
+            cfg.ceilings.max_inflight = 1;
+            cfg.set_inflight_for_test(1);
+            arm_send_panic();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = dispatch(&st, &cfg, &alice(), &req());
+            }));
+            assert!(panicked.is_err(), "the seam must actually unwind");
+            // The slot is back: the next call is served, not refused `unavailable`.
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("the permit was released");
+            assert_eq!(resp.status, 200);
     }
-
-    #[test]
-    fn the_connect_deadline_is_a_fraction_of_the_call_budget() {
-        // M3: with connect, read, write and overall each set to the full budget,
-        // a call that stalls at connect and then drips can take multiples of it.
-        assert_eq!(
-            connect_timeout(std::time::Duration::from_millis(4000)),
-            std::time::Duration::from_millis(1000),
-            "a quarter of the budget"
-        );
-        assert_eq!(
-            connect_timeout(std::time::Duration::from_secs(60)),
-            std::time::Duration::from_secs(5),
-            "capped at 5s for a long budget"
-        );
-        assert_eq!(
-            connect_timeout(std::time::Duration::from_millis(4)),
-            std::time::Duration::from_millis(1),
-            "never zero"
+        crate::tests::test_support::run_cases!(
+            a_refused_connection_is_labelled_connection_failed,
+            proxy_environment_variables_are_ignored,
+            in_flight_exhaustion_is_real_under_concurrency,
+            an_unwinding_send_releases_its_in_flight_permit,
         );
     }
 
@@ -5890,231 +5944,199 @@ mod tests {
     }
 
     #[test]
-    fn nothing_in_this_host_touches_rustls_certificate_verification() {
-        // D5.3: "No option disables verification." The argument is that we never
-        // reach for one — so this asserts it over the SOURCE, which is the only
-        // place that claim can be checked without a TLS listener (part 4's
-        // fixture adds the live proof).
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let offenders = scan_source_for_disallowed_tls_overrides(&root);
-        assert!(
-            offenders.is_empty(),
-            "certificate verification must never be configurable from this host: {offenders:?}"
-        );
-    }
-
-    #[test]
-    fn the_rustls_guard_keeps_scanning_past_its_own_self_reference_line() {
-        // I1 (fix round 2): reproduces the bug above WITHOUT touching the real
-        // source — copies the largest scanned file into a tempdir and plants a
-        // needle on its LAST line, well past any self-reference. Under the
-        // round-1 `break`, that needle would never be seen (EXECUTED: the
-        // real file's self-reference line sits 13% in, so anything after it —
-        // including a file's own last line — was unreachable).
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let largest = rs_files_under(&root)
-            .into_iter()
-            .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-            .expect("at least one .rs file under src/");
-        let mut text = std::fs::read_to_string(&largest).expect("read the largest file");
-        let needle = &forbidden_tls_needles()[1]; // index 1: the call-expression one
-        text.push_str(&format!("\nlet _ = {needle};\n"));
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::write(tmp.path().join("probe.rs"), &text).expect("write probe");
-        let offenders = scan_source_for_disallowed_tls_overrides(tmp.path());
-        assert!(
-            offenders.iter().any(|o| o.contains(needle.as_str())),
-            "a needle planted on a file's LAST line must still be reported: {offenders:?}"
-        );
-    }
-
-    #[test]
-    fn a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line() {
-        // R1 (fix round 3): round 2 kept a one-line exemption — any line
-        // containing the literal marker "nothing_in_this_host_touches_rustls"
-        // was skipped entirely, comments included, so a needle sharing a line
-        // with that marker (as a TRAILING comment, say) was invisible to the
-        // guard. EXECUTED against the pre-fix scan: a needle plus that marker
-        // as a trailing comment on the SAME line stayed GREEN, while the
-        // identical needle without the marker went RED right next to it — a
-        // standing escape hatch, and dead code besides (fix round 2's
-        // `forbidden_tls_needles()` concatenation already made the needle
-        // ARRAY self-match-proof, which was the exemption's only real job).
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let largest = rs_files_under(&root)
-            .into_iter()
-            .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-            .expect("at least one .rs file under src/");
-        let mut text = std::fs::read_to_string(&largest).expect("read the largest file");
-        let needle = &forbidden_tls_needles()[1]; // index 1: the call-expression one
-        text.push_str(&format!(
-            "\nlet _ = {needle}; // nothing_in_this_host_touches_rustls\n"
-        ));
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::write(tmp.path().join("probe.rs"), &text).expect("write probe");
-        let offenders = scan_source_for_disallowed_tls_overrides(tmp.path());
-        assert!(
-            offenders.iter().any(|o| o.contains(needle.as_str())),
-            "a needle sharing its line with the marker comment must still be reported: {offenders:?}"
-        );
-    }
-
-    #[test]
-    fn the_response_read_is_bounded_in_memory_not_only_in_what_it_keeps() {
-        // D6: an upstream that declares (or streams) far more than the cap must
-        // not be able to make this host allocate it. A reader that PANICS past
-        // `cap + 1` bytes is the only way to observe that from the outside — the
-        // returned body looks identical either way, which is exactly why the
-        // inline `take` survived a mutation until this test existed.
-        struct Endless {
-            served: usize,
-            limit: usize,
-        }
-        impl std::io::Read for Endless {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                self.served += buf.len();
-                assert!(
-                    self.served <= self.limit,
-                    "the response read went past the bound: {} > {}",
-                    self.served,
-                    self.limit
-                );
-                buf.fill(b'x');
-                Ok(buf.len())
-            }
-        }
-        // `read_to_end` may over-allocate its buffer, so the assertion allows
-        // one buffer-fill of slack past the exact cap; without the `take` the
-        // reader is endless and blows straight through it.
-        let (body, truncated) = read_bounded(
-            Endless {
-                served: 0,
-                limit: 64 * 1024,
-            },
-            100,
-        )
-        .expect("bounded read");
-        assert!(truncated, "the cut must be flagged");
-        assert_eq!(body.len(), 100, "and the body cut to the cap");
-        // Exactly at the cap: kept whole, not flagged.
-        let (body, truncated) = read_bounded(&b"12345"[..], 5).expect("bounded read");
-        assert_eq!(body, b"12345");
-        assert!(!truncated);
-    }
-
-    #[test]
-    fn a_destination_outside_the_operator_allowlist_is_refused() {
-        // D5.1: three layers, each only narrowing. This is the operator's.
-        let listener = Listener::start(ok_reply("{}"), 1);
-        let (st, mut cfg) = loopback_call(listener.port);
-        cfg.allow = vec![AllowEntry {
-            host: "api.example.com".into(),
-            wildcard: false,
-            port: Some(443),
-            loopback: false,
-        }];
-        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
-        assert_eq!(e.code, EGRESS_NOT_ALLOWED, "{e}");
-        assert!(listener.requests().is_empty(), "no connection was made");
-    }
-
-    #[test]
-    fn loopback_is_refused_without_the_acknowledgement() {
-        // D5.5: the acknowledgement is the ONLY path to a non-public
-        // destination, and it is never the default.
-        let listener = Listener::start(ok_reply("{}"), 1);
-        let (st, mut cfg) = loopback_call(listener.port);
-        cfg.allow_loopback = false;
-        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
-        assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}");
-        assert!(listener.requests().is_empty(), "no connection was made");
-    }
-
-    #[test]
-    fn the_allowlist_matches_exactly_or_by_leading_wildcard_only() {
-        // D5.1's two spellings, and no regex anywhere.
-        let exact = AllowEntry {
-            host: "api.example.com".into(),
-            wildcard: false,
-            port: Some(443),
-            loopback: false,
-        };
-        let wild = AllowEntry {
-            host: "openai.com".into(),
-            wildcard: true,
-            port: None,
-            loopback: false,
-        };
-        let d = |h: &str, p: u16| Destination {
-            host: h.into(),
-            port: p,
-        };
-        assert!(exact.matches(&d("api.example.com", 443)));
-        assert!(!exact.matches(&d("api.example.com", 8443)), "the port narrows");
-        assert!(!exact.matches(&d("evil-api.example.com", 443)), "not a suffix match");
-        assert!(!exact.matches(&d("x.api.example.com", 443)), "not a subdomain match");
-        assert!(wild.matches(&d("api.openai.com", 443)));
-        assert!(wild.matches(&d("api.openai.com", 8443)), "no port narrows nothing");
-        assert!(!wild.matches(&d("openai.com", 443)), "a wildcard is subdomains ONLY");
-        assert!(!wild.matches(&d("evilopenai.com", 443)), "never a partial label");
-        assert!(!wild.matches(&d("openai.com.evil.net", 443)), "never a prefix match");
-    }
-
-    #[test]
-    fn every_blocked_range_refuses_and_one_bad_record_refuses_them_all() {
-        // D5.2's list, plus the IPv4-mapped-IPv6 costume that is the classic
-        // bypass, plus the cloud-metadata addresses by name.
-        let ip = |s: &str| s.parse::<std::net::IpAddr>().expect("ip");
-        for (addr, range) in [
-            ("127.0.0.1", "loopback"),
-            ("10.1.2.3", "private"),
-            ("192.168.5.5", "private"),
-            ("172.16.0.9", "private"),
-            ("169.254.1.1", "link-local"),
-            ("169.254.169.254", "cloud-metadata"),
-            ("224.0.0.1", "multicast"),
-            ("0.0.0.0", "unspecified"),
-            ("100.64.0.1", "shared-address-space"),
-            ("::1", "loopback"),
-            ("fd00::1", "unique-local"),
-            ("fe80::1", "link-local"),
-            ("::ffff:10.0.0.1", "private"),
-            ("::ffff:127.0.0.1", "loopback"),
-            // I9 (fix round 2): the three ranges part 3's M1 added
-            // (192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4) were implemented but
-            // UNPINNED — no address in any of them appeared in this table, so
-            // `if false &&` on all three blocks left `cargo test -p
-            // restactd --lib egress::` at 87/87 green.
-            ("192.0.0.1", "protocol-assignments"),
-            ("198.18.0.1", "benchmarking"),
-            ("198.19.255.1", "benchmarking"),
-            ("240.0.0.1", "reserved"),
-        ] {
+    fn the_connect_deadline_cases() {
+        fn the_connect_deadline_is_a_fraction_of_the_call_budget() {
+            // M3: with connect, read, write and overall each set to the full budget,
+            // a call that stalls at connect and then drips can take multiples of it.
             assert_eq!(
-                blocked_range(&ip(addr), false),
-                Some(range),
-                "{addr} must be refused as {range}"
+                connect_timeout(std::time::Duration::from_millis(4000)),
+                std::time::Duration::from_millis(1000),
+                "a quarter of the budget"
             );
-        }
-        assert_eq!(blocked_range(&ip("93.184.216.34"), false), None);
-        // The acknowledgement admits LOOPBACK only — never the private,
-        // link-local or metadata ranges.
-        assert_eq!(blocked_range(&ip("127.0.0.1"), true), None);
-        assert_eq!(blocked_range(&ip("10.1.2.3"), true), Some("private"));
-        assert_eq!(blocked_range(&ip("169.254.169.254"), true), Some("cloud-metadata"));
-        // Verify-ALL: one bad record refuses the whole call, and the pin is one
-        // of the verified addresses.
-        let sa = |s: &str| s.parse::<std::net::SocketAddr>().expect("sockaddr");
-        assert_eq!(
-            verify_and_pin(&[sa("93.184.216.34:443"), sa("10.0.0.1:443")], false),
-            Err("private"),
-            "a name that resolves partly into a private range is itself the signal"
+            assert_eq!(
+                connect_timeout(std::time::Duration::from_secs(60)),
+                std::time::Duration::from_secs(5),
+                "capped at 5s for a long budget"
+            );
+            assert_eq!(
+                connect_timeout(std::time::Duration::from_millis(4)),
+                std::time::Duration::from_millis(1),
+                "never zero"
+            );
+    }
+        fn nothing_in_this_host_touches_rustls_certificate_verification() {
+            // D5.3: "No option disables verification." The argument is that we never
+            // reach for one — so this asserts it over the SOURCE, which is the only
+            // place that claim can be checked without a TLS listener (part 4's
+            // fixture adds the live proof).
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+            let offenders = scan_source_for_disallowed_tls_overrides(&root);
+            assert!(
+                offenders.is_empty(),
+                "certificate verification must never be configurable from this host: {offenders:?}"
+            );
+    }
+        fn the_rustls_guard_keeps_scanning_past_its_own_self_reference_line() {
+            // I1 (fix round 2): reproduces the bug above WITHOUT touching the real
+            // source — copies the largest scanned file into a tempdir and plants a
+            // needle on its LAST line, well past any self-reference. Under the
+            // round-1 `break`, that needle would never be seen (EXECUTED: the
+            // real file's self-reference line sits 13% in, so anything after it —
+            // including a file's own last line — was unreachable).
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+            let largest = rs_files_under(&root)
+                .into_iter()
+                .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .expect("at least one .rs file under src/");
+            let mut text = std::fs::read_to_string(&largest).expect("read the largest file");
+            let needle = &forbidden_tls_needles()[1]; // index 1: the call-expression one
+            text.push_str(&format!("\nlet _ = {needle};\n"));
+            let tmp = tempfile::tempdir().expect("tempdir");
+            std::fs::write(tmp.path().join("probe.rs"), &text).expect("write probe");
+            let offenders = scan_source_for_disallowed_tls_overrides(tmp.path());
+            assert!(
+                offenders.iter().any(|o| o.contains(needle.as_str())),
+                "a needle planted on a file's LAST line must still be reported: {offenders:?}"
+            );
+    }
+        fn a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line() {
+            // R1 (fix round 3): round 2 kept a one-line exemption — any line
+            // containing the literal marker "nothing_in_this_host_touches_rustls"
+            // was skipped entirely, comments included, so a needle sharing a line
+            // with that marker (as a TRAILING comment, say) was invisible to the
+            // guard. EXECUTED against the pre-fix scan: a needle plus that marker
+            // as a trailing comment on the SAME line stayed GREEN, while the
+            // identical needle without the marker went RED right next to it — a
+            // standing escape hatch, and dead code besides (fix round 2's
+            // `forbidden_tls_needles()` concatenation already made the needle
+            // ARRAY self-match-proof, which was the exemption's only real job).
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+            let largest = rs_files_under(&root)
+                .into_iter()
+                .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .expect("at least one .rs file under src/");
+            let mut text = std::fs::read_to_string(&largest).expect("read the largest file");
+            let needle = &forbidden_tls_needles()[1]; // index 1: the call-expression one
+            text.push_str(&format!(
+                "\nlet _ = {needle}; // nothing_in_this_host_touches_rustls\n"
+            ));
+            let tmp = tempfile::tempdir().expect("tempdir");
+            std::fs::write(tmp.path().join("probe.rs"), &text).expect("write probe");
+            let offenders = scan_source_for_disallowed_tls_overrides(tmp.path());
+            assert!(
+                offenders.iter().any(|o| o.contains(needle.as_str())),
+                "a needle sharing its line with the marker comment must still be reported: {offenders:?}"
+            );
+    }
+        crate::tests::test_support::run_cases!(
+            the_connect_deadline_is_a_fraction_of_the_call_budget,
+            nothing_in_this_host_touches_rustls_certificate_verification,
+            the_rustls_guard_keeps_scanning_past_its_own_self_reference_line,
+            a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line,
         );
-        assert_eq!(
-            verify_and_pin(&[sa("93.184.216.34:443"), sa("93.184.216.35:443")], false),
-            Ok(sa("93.184.216.34:443")),
+    }
+
+    #[test]
+    fn the_response_read_cases() {
+        fn the_response_read_is_bounded_in_memory_not_only_in_what_it_keeps() {
+            // D6: an upstream that declares (or streams) far more than the cap must
+            // not be able to make this host allocate it. A reader that PANICS past
+            // `cap + 1` bytes is the only way to observe that from the outside — the
+            // returned body looks identical either way, which is exactly why the
+            // inline `take` survived a mutation until this test existed.
+            struct Endless {
+                served: usize,
+                limit: usize,
+            }
+            impl std::io::Read for Endless {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    self.served += buf.len();
+                    assert!(
+                        self.served <= self.limit,
+                        "the response read went past the bound: {} > {}",
+                        self.served,
+                        self.limit
+                    );
+                    buf.fill(b'x');
+                    Ok(buf.len())
+                }
+            }
+            // `read_to_end` may over-allocate its buffer, so the assertion allows
+            // one buffer-fill of slack past the exact cap; without the `take` the
+            // reader is endless and blows straight through it.
+            let (body, truncated) = read_bounded(
+                Endless {
+                    served: 0,
+                    limit: 64 * 1024,
+                },
+                100,
+            )
+            .expect("bounded read");
+            assert!(truncated, "the cut must be flagged");
+            assert_eq!(body.len(), 100, "and the body cut to the cap");
+            // Exactly at the cap: kept whole, not flagged.
+            let (body, truncated) = read_bounded(&b"12345"[..], 5).expect("bounded read");
+            assert_eq!(body, b"12345");
+            assert!(!truncated);
+    }
+        fn a_destination_outside_the_operator_allowlist_is_refused() {
+            // D5.1: three layers, each only narrowing. This is the operator's.
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, mut cfg) = loopback_call(listener.port);
+            cfg.allow = vec![AllowEntry {
+                host: "api.example.com".into(),
+                wildcard: false,
+                port: Some(443),
+                loopback: false,
+            }];
+            let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
+            assert_eq!(e.code, EGRESS_NOT_ALLOWED, "{e}");
+            assert!(listener.requests().is_empty(), "no connection was made");
+    }
+        fn loopback_is_refused_without_the_acknowledgement() {
+            // D5.5: the acknowledgement is the ONLY path to a non-public
+            // destination, and it is never the default.
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, mut cfg) = loopback_call(listener.port);
+            cfg.allow_loopback = false;
+            let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
+            assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}");
+            assert!(listener.requests().is_empty(), "no connection was made");
+    }
+        fn the_allowlist_matches_exactly_or_by_leading_wildcard_only() {
+            // D5.1's two spellings, and no regex anywhere.
+            let exact = AllowEntry {
+                host: "api.example.com".into(),
+                wildcard: false,
+                port: Some(443),
+                loopback: false,
+            };
+            let wild = AllowEntry {
+                host: "openai.com".into(),
+                wildcard: true,
+                port: None,
+                loopback: false,
+            };
+            let d = |h: &str, p: u16| Destination {
+                host: h.into(),
+                port: p,
+            };
+            assert!(exact.matches(&d("api.example.com", 443)));
+            assert!(!exact.matches(&d("api.example.com", 8443)), "the port narrows");
+            assert!(!exact.matches(&d("evil-api.example.com", 443)), "not a suffix match");
+            assert!(!exact.matches(&d("x.api.example.com", 443)), "not a subdomain match");
+            assert!(wild.matches(&d("api.openai.com", 443)));
+            assert!(wild.matches(&d("api.openai.com", 8443)), "no port narrows nothing");
+            assert!(!wild.matches(&d("openai.com", 443)), "a wildcard is subdomains ONLY");
+            assert!(!wild.matches(&d("evilopenai.com", 443)), "never a partial label");
+            assert!(!wild.matches(&d("openai.com.evil.net", 443)), "never a prefix match");
+    }
+        crate::tests::test_support::run_cases!(
+            the_response_read_is_bounded_in_memory_not_only_in_what_it_keeps,
+            a_destination_outside_the_operator_allowlist_is_refused,
+            loopback_is_refused_without_the_acknowledgement,
+            the_allowlist_matches_exactly_or_by_leading_wildcard_only,
         );
-        assert_eq!(verify_and_pin(&[], false), Err("unresolved"));
     }
 
     /// A host whose executor carries ADR-0094 D6's egress caps.
@@ -6142,107 +6164,6 @@ mod tests {
         (state, exec)
     }
 
-    #[test]
-    fn a_call_meters_its_measured_facts_and_a_cap_refuses_the_next_one() {
-        // D6's Tier-0 metering, and the pre-call check that gates on it.
-        let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
-        let (st, cfg) = loopback_call(listener.port);
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        // The response carries the measured facts back to the embedder so it can
-        // ledger them (D6: "this ADR makes the facts available").
-        assert_eq!(resp.metering.bytes_in, resp.body.len() as u64);
-        assert!(resp.metering.wall_ms < 5_000, "a real measurement, not a constant");
-
-        // The pre-call check: a principal already at its `egress_calls` cap is
-        // refused BEFORE the call, so an over-cap caller is never performed and
-        // then billed. (`0` admits nothing: the check counts the call itself.)
-        let destination =
-            format!(r#"{{"host":"localhost","port":"{}","tls":"required"}}"#, listener.port);
-        let capped = state_with_egress_caps(
-            &[(CONN, connector(&[("destination", &destination)]))],
-            Some(0),
-        );
-        let before = sends();
-        let e = dispatch(&capped, &cfg, &alice(), &req()).expect_err("refused");
-        assert_eq!(e.code, QUOTA, "{e}");
-        assert!(e.detail.contains("egress_calls"), "the dimension is named: {e}");
-        assert_eq!(sends(), before, "an over-quota call never reaches the send");
-        assert_eq!(
-            listener.requests().len(),
-            1,
-            "only the first call connected"
-        );
-    }
-
-    #[test]
-    fn the_audit_line_names_the_facts_and_never_the_material() {
-        // D9: who, through which connector, where, what happened — and NEVER a
-        // header value, a body byte, or a resolved value.
-        let prepared = Prepared {
-            connector: CONN.to_string(),
-            destination: Destination {
-                host: "api.example.com".into(),
-                port: 443,
-            },
-            limits: EffectiveLimits {
-                max_request_bytes: 1,
-                max_response_bytes: 1,
-                timeout_ms: 1,
-            },
-            secret_refs: vec![SECRET.to_string()],
-            splice: Splice::default(),
-            principal: alice(),
-        };
-        let r = MediatedRequest::new(CONN, "POST", "/v1/things?q=1")
-            .with_header("authorization", "Bearer CALLER_HEADER_VALUE")
-            .with_body(b"BODY_BYTES_NEVER_LOGGED".to_vec());
-        let line = audit_line_for_prepared(
-            &prepared,
-            &r,
-            &Ok(MediatedResponse {
-                status: 200,
-                headers: vec![("content-type".into(), "application/json".into())],
-                body: b"RESPONSE_BYTES_NEVER_LOGGED".to_vec(),
-                truncated: false,
-                metering: EgressMetering {
-                    bytes_out: 23,
-                    bytes_in: 27,
-                    wall_ms: 12,
-                },
-            }),
-        );
-        assert!(line.starts_with("egress-audit: "), "{line}");
-        assert!(line.contains(&format!("connector={CONN}")), "{line}");
-        assert!(line.contains("principal=alice"), "{line}");
-        assert!(line.contains("method=POST"), "{line}");
-        assert!(line.contains("target=api.example.com:443/v1/things?q=1"), "{line}");
-        assert!(line.contains(&format!("secrets={SECRET}")), "the reference PATH is named: {line}");
-        assert!(line.contains("outcome=ok"), "{line}");
-        assert!(line.contains("status=200"), "{line}");
-        assert!(line.contains("bytes_in=27"), "{line}");
-        assert!(line.contains("bytes_out=23"), "{line}");
-        assert!(line.contains("wall_ms=12"), "{line}");
-        // The negative controls — the whole point of the record.
-        for forbidden in [
-            "CALLER_HEADER_VALUE",
-            "BODY_BYTES_NEVER_LOGGED",
-            "RESPONSE_BYTES_NEVER_LOGGED",
-        ] {
-            assert!(!line.contains(forbidden), "the audit leaked {forbidden}: {line}");
-        }
-        // A refusal is audited too, by CODE and never by detail.
-        let line = audit_line_for_prepared(
-            &prepared,
-            &r,
-            &Err(EgressError::new(
-                EGRESS_BLOCKED_ADDRESS,
-                "a detail mentioning SOMETHING_SENSITIVE".to_string(),
-            )),
-        );
-        assert!(line.contains("outcome=egress-blocked-address"), "{line}");
-        assert!(!line.contains("SOMETHING_SENSITIVE"), "{line}");
-    }
-
     /// `dispatch` audits a `validate` refusal with the caller's raw connector, method and
     /// path, so a space in any of them must not open a second token for a later field.
     fn refusal_line(connector: &str, method: &str, path: &str) -> String {
@@ -6258,108 +6179,270 @@ mod tests {
     }
 
     #[test]
-    fn a_space_in_the_connector_cannot_forge_a_later_audit_field() {
-        let line = refusal_line("ws/1/c principal=x outcome=ok", "GET", "/v1/things");
-        one_of_each_later_key(&line, &["connector=", "principal=", "outcome=", "status="]);
-        assert!(line.contains(r" connector=ws/1/c\x20principal=x\x20outcome=ok principal=alice "), "{line}");
+    fn every_blocked_range_refuses_cases() {
+        fn every_blocked_range_refuses_and_one_bad_record_refuses_them_all() {
+            // D5.2's list, plus the IPv4-mapped-IPv6 costume that is the classic
+            // bypass, plus the cloud-metadata addresses by name.
+            let ip = |s: &str| s.parse::<std::net::IpAddr>().expect("ip");
+            for (addr, range) in [
+                ("127.0.0.1", "loopback"),
+                ("10.1.2.3", "private"),
+                ("192.168.5.5", "private"),
+                ("172.16.0.9", "private"),
+                ("169.254.1.1", "link-local"),
+                ("169.254.169.254", "cloud-metadata"),
+                ("224.0.0.1", "multicast"),
+                ("0.0.0.0", "unspecified"),
+                ("100.64.0.1", "shared-address-space"),
+                ("::1", "loopback"),
+                ("fd00::1", "unique-local"),
+                ("fe80::1", "link-local"),
+                ("::ffff:10.0.0.1", "private"),
+                ("::ffff:127.0.0.1", "loopback"),
+                // I9 (fix round 2): the three ranges part 3's M1 added
+                // (192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4) were implemented but
+                // UNPINNED — no address in any of them appeared in this table, so
+                // `if false &&` on all three blocks left `cargo test -p
+                // restactd --lib egress::` at 87/87 green.
+                ("192.0.0.1", "protocol-assignments"),
+                ("198.18.0.1", "benchmarking"),
+                ("198.19.255.1", "benchmarking"),
+                ("240.0.0.1", "reserved"),
+            ] {
+                assert_eq!(
+                    blocked_range(&ip(addr), false),
+                    Some(range),
+                    "{addr} must be refused as {range}"
+                );
+            }
+            assert_eq!(blocked_range(&ip("93.184.216.34"), false), None);
+            // The acknowledgement admits LOOPBACK only — never the private,
+            // link-local or metadata ranges.
+            assert_eq!(blocked_range(&ip("127.0.0.1"), true), None);
+            assert_eq!(blocked_range(&ip("10.1.2.3"), true), Some("private"));
+            assert_eq!(blocked_range(&ip("169.254.169.254"), true), Some("cloud-metadata"));
+            // Verify-ALL: one bad record refuses the whole call, and the pin is one
+            // of the verified addresses.
+            let sa = |s: &str| s.parse::<std::net::SocketAddr>().expect("sockaddr");
+            assert_eq!(
+                verify_and_pin(&[sa("93.184.216.34:443"), sa("10.0.0.1:443")], false),
+                Err("private"),
+                "a name that resolves partly into a private range is itself the signal"
+            );
+            assert_eq!(
+                verify_and_pin(&[sa("93.184.216.34:443"), sa("93.184.216.35:443")], false),
+                Ok(sa("93.184.216.34:443")),
+            );
+            assert_eq!(verify_and_pin(&[], false), Err("unresolved"));
+    }
+        fn a_call_meters_its_measured_facts_and_a_cap_refuses_the_next_one() {
+            // D6's Tier-0 metering, and the pre-call check that gates on it.
+            let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
+            let (st, cfg) = loopback_call(listener.port);
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            // The response carries the measured facts back to the embedder so it can
+            // ledger them (D6: "this ADR makes the facts available").
+            assert_eq!(resp.metering.bytes_in, resp.body.len() as u64);
+            assert!(resp.metering.wall_ms < 5_000, "a real measurement, not a constant");
+
+            // The pre-call check: a principal already at its `egress_calls` cap is
+            // refused BEFORE the call, so an over-cap caller is never performed and
+            // then billed. (`0` admits nothing: the check counts the call itself.)
+            let destination =
+                format!(r#"{{"host":"localhost","port":"{}","tls":"required"}}"#, listener.port);
+            let capped = state_with_egress_caps(
+                &[(CONN, connector(&[("destination", &destination)]))],
+                Some(0),
+            );
+            let before = sends();
+            let e = dispatch(&capped, &cfg, &alice(), &req()).expect_err("refused");
+            assert_eq!(e.code, QUOTA, "{e}");
+            assert!(e.detail.contains("egress_calls"), "the dimension is named: {e}");
+            assert_eq!(sends(), before, "an over-quota call never reaches the send");
+            assert_eq!(
+                listener.requests().len(),
+                1,
+                "only the first call connected"
+            );
+    }
+        fn the_audit_line_names_the_facts_and_never_the_material() {
+            // D9: who, through which connector, where, what happened — and NEVER a
+            // header value, a body byte, or a resolved value.
+            let prepared = Prepared {
+                connector: CONN.to_string(),
+                destination: Destination {
+                    host: "api.example.com".into(),
+                    port: 443,
+                },
+                limits: EffectiveLimits {
+                    max_request_bytes: 1,
+                    max_response_bytes: 1,
+                    timeout_ms: 1,
+                },
+                secret_refs: vec![SECRET.to_string()],
+                splice: Splice::default(),
+                principal: alice(),
+            };
+            let r = MediatedRequest::new(CONN, "POST", "/v1/things?q=1")
+                .with_header("authorization", "Bearer CALLER_HEADER_VALUE")
+                .with_body(b"BODY_BYTES_NEVER_LOGGED".to_vec());
+            let line = audit_line_for_prepared(
+                &prepared,
+                &r,
+                &Ok(MediatedResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: b"RESPONSE_BYTES_NEVER_LOGGED".to_vec(),
+                    truncated: false,
+                    metering: EgressMetering {
+                        bytes_out: 23,
+                        bytes_in: 27,
+                        wall_ms: 12,
+                    },
+                }),
+            );
+            assert!(line.starts_with("egress-audit: "), "{line}");
+            assert!(line.contains(&format!("connector={CONN}")), "{line}");
+            assert!(line.contains("principal=alice"), "{line}");
+            assert!(line.contains("method=POST"), "{line}");
+            assert!(line.contains("target=api.example.com:443/v1/things?q=1"), "{line}");
+            assert!(line.contains(&format!("secrets={SECRET}")), "the reference PATH is named: {line}");
+            assert!(line.contains("outcome=ok"), "{line}");
+            assert!(line.contains("status=200"), "{line}");
+            assert!(line.contains("bytes_in=27"), "{line}");
+            assert!(line.contains("bytes_out=23"), "{line}");
+            assert!(line.contains("wall_ms=12"), "{line}");
+            // The negative controls — the whole point of the record.
+            for forbidden in [
+                "CALLER_HEADER_VALUE",
+                "BODY_BYTES_NEVER_LOGGED",
+                "RESPONSE_BYTES_NEVER_LOGGED",
+            ] {
+                assert!(!line.contains(forbidden), "the audit leaked {forbidden}: {line}");
+            }
+            // A refusal is audited too, by CODE and never by detail.
+            let line = audit_line_for_prepared(
+                &prepared,
+                &r,
+                &Err(EgressError::new(
+                    EGRESS_BLOCKED_ADDRESS,
+                    "a detail mentioning SOMETHING_SENSITIVE".to_string(),
+                )),
+            );
+            assert!(line.contains("outcome=egress-blocked-address"), "{line}");
+            assert!(!line.contains("SOMETHING_SENSITIVE"), "{line}");
+    }
+        fn a_space_in_the_connector_cannot_forge_a_later_audit_field() {
+            let line = refusal_line("ws/1/c principal=x outcome=ok", "GET", "/v1/things");
+            one_of_each_later_key(&line, &["connector=", "principal=", "outcome=", "status="]);
+            assert!(line.contains(r" connector=ws/1/c\x20principal=x\x20outcome=ok principal=alice "), "{line}");
+    }
+        crate::tests::test_support::run_cases!(
+            every_blocked_range_refuses_and_one_bad_record_refuses_them_all,
+            a_call_meters_its_measured_facts_and_a_cap_refuses_the_next_one,
+            the_audit_line_names_the_facts_and_never_the_material,
+            a_space_in_the_connector_cannot_forge_a_later_audit_field,
+        );
     }
 
     #[test]
-    fn a_space_in_the_method_cannot_forge_a_later_audit_field() {
-        let line = refusal_line("ws/1/connectors/api", "GET target=evil outcome=ok", "/v1/things");
-        one_of_each_later_key(&line, &["method=", "target=", "secrets=", "outcome=", "status="]);
-        assert!(line.contains(r" method=GET\x20target=evil\x20outcome=ok target="), "{line}");
+    fn a_space_cases() {
+        fn a_space_in_the_method_cannot_forge_a_later_audit_field() {
+            let line = refusal_line("ws/1/connectors/api", "GET target=evil outcome=ok", "/v1/things");
+            one_of_each_later_key(&line, &["method=", "target=", "secrets=", "outcome=", "status="]);
+            assert!(line.contains(r" method=GET\x20target=evil\x20outcome=ok target="), "{line}");
     }
-
-    #[test]
-    fn a_space_in_the_path_cannot_forge_a_later_audit_field() {
-        let line = refusal_line("ws/1/connectors/api", "GET", "/v1/a secrets=x outcome=ok status=200");
-        one_of_each_later_key(&line, &["target=", "secrets=", "outcome=", "status="]);
-        assert!(line.contains(r"/v1/a\x20secrets=x\x20outcome=ok\x20status=200 secrets=- "), "{line}");
+        fn a_space_in_the_path_cannot_forge_a_later_audit_field() {
+            let line = refusal_line("ws/1/connectors/api", "GET", "/v1/a secrets=x outcome=ok status=200");
+            one_of_each_later_key(&line, &["target=", "secrets=", "outcome=", "status="]);
+            assert!(line.contains(r"/v1/a\x20secrets=x\x20outcome=ok\x20status=200 secrets=- "), "{line}");
     }
-
-    /// A subject may hold a space (an HS256 subject is exempt from the external-subject
-    /// rules), and `principal=` precedes `method=`..`ts=`: it must not open a second token.
-    #[test]
-    fn a_space_in_the_principal_cannot_forge_a_later_audit_field() {
-        let odd = Principal { subject: Some("al method=PUT outcome=ok status=200".into()), ..Default::default() };
-        let r = MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
-        let line = audit_line(
-            "ws/1/connectors/api",
-            &odd,
-            &r,
-            &[],
-            None,
-            &Err(EgressError::new(EGRESS_DENIED, "x")),
-        );
-        for key in ["principal=", "method=", "outcome=", "status="] {
-            let n = line.split(' ').skip(1).filter(|t| t.starts_with(key)).count();
-            assert_eq!(n, 1, "one {key} token: {line}");
-        }
-        assert!(
-            line.contains(r" principal=al\x20method=PUT\x20outcome=ok\x20status=200 method=GET "),
-            "the principal appears escaped: {line}"
-        );
+        /// A subject may hold a space (an HS256 subject is exempt from the external-subject
+        /// rules), and `principal=` precedes `method=`..`ts=`: it must not open a second token.
+        fn a_space_in_the_principal_cannot_forge_a_later_audit_field() {
+            let odd = Principal { subject: Some("al method=PUT outcome=ok status=200".into()), ..Default::default() };
+            let r = MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
+            let line = audit_line(
+                "ws/1/connectors/api",
+                &odd,
+                &r,
+                &[],
+                None,
+                &Err(EgressError::new(EGRESS_DENIED, "x")),
+            );
+            for key in ["principal=", "method=", "outcome=", "status="] {
+                let n = line.split(' ').skip(1).filter(|t| t.starts_with(key)).count();
+                assert_eq!(n, 1, "one {key} token: {line}");
+            }
+            assert!(
+                line.contains(r" principal=al\x20method=PUT\x20outcome=ok\x20status=200 method=GET "),
+                "the principal appears escaped: {line}"
+            );
     }
-
-    #[test]
-    fn a_newline_in_the_connector_cannot_forge_a_second_audit_line() {
-        // R4 (fix round 3): at the validate gate, the audit line is built
-        // from `req.connector` VERBATIM — the caller's raw string, which is
-        // EXACTLY what `validate` was about to reject and therefore never
-        // checked. A newline in it split one `egress-audit:` line into two,
-        // the second of which is attacker-chosen text on the host's own
-        // stderr — a plane `scripts/egress-test.sh` (and any real operator)
-        // greps for `egress-audit:` lines.
-        let forged = "ws/1/connectors/api\negress-audit: connector=FORGED outcome=ok status=200";
-        let r = MediatedRequest::new(forged, "GET", "/v1/things");
-        let line = audit_line(
-            forged,
-            &alice(),
-            &r,
-            &[],
-            None,
-            &Err(EgressError::new(EGRESS_DENIED, "x")),
+        fn a_newline_in_the_connector_cannot_forge_a_second_audit_line() {
+            // R4 (fix round 3): at the validate gate, the audit line is built
+            // from `req.connector` VERBATIM — the caller's raw string, which is
+            // EXACTLY what `validate` was about to reject and therefore never
+            // checked. A newline in it split one `egress-audit:` line into two,
+            // the second of which is attacker-chosen text on the host's own
+            // stderr — a plane `scripts/egress-test.sh` (and any real operator)
+            // greps for `egress-audit:` lines.
+            let forged = "ws/1/connectors/api\negress-audit: connector=FORGED outcome=ok status=200";
+            let r = MediatedRequest::new(forged, "GET", "/v1/things");
+            let line = audit_line(
+                forged,
+                &alice(),
+                &r,
+                &[],
+                None,
+                &Err(EgressError::new(EGRESS_DENIED, "x")),
+            );
+            // The forged payload's own text legitimately contains the literal
+            // substring "egress-audit:" a SECOND time — that is the point of the
+            // attack attempt, not a flaw in the assertion. What must be exactly
+            // one is LINES: the `tracing` formatter terminates the message with
+            // one real newline the same way `eprintln!` did before ADR-0100 B.6
+            // cluster 4's conversion (m-3, review B6-c34.md — this comment
+            // previously named `eprintln!` specifically), so a line-oriented
+            // reader (a `grep`, `scripts/egress-test.sh`'s `hostlog` checks, an
+            // operator's eyes) sees exactly one RECORD only if the string itself
+            // contains no real newline byte for the second "egress-audit:"
+            // occurrence to start a line at.
+            assert_eq!(
+                line.lines().count(),
+                1,
+                "a caller-controlled newline must not split this into two log lines: {line:?}"
+            );
+            assert!(
+                line.contains("\\x0a"),
+                "the newline is visible, escaped, not silently dropped: {line:?}"
+            );
+            assert!(!line.contains('\n'), "no literal newline survives into the line: {line:?}");
+            // End-to-end through `dispatch`, at the exact gate the review named:
+            // an anonymous principal is refused before `validate` ever reaches
+            // its own connector-path-shape check, so `req.connector` here is
+            // unchecked, arbitrary text all the way to the audit line.
+            let st = good_state();
+            let r = MediatedRequest::new(forged, "GET", "/v1/things");
+            let e = dispatch(&st, &cfg(), &Principal::anonymous(), &r).expect_err("refused");
+            assert_eq!(e.code, EGRESS_DENIED, "{e}");
+            // `audit()` builds this exact line and hands it to a `tracing::info!`
+            // event (ADR-0100 B.6 cluster 4) — this asserts the LINE it prints is
+            // still exactly one record, via the same `audit_line` `audit()`
+            // calls (proven above). Since the conversion, a `tracing` `EnvFilter`
+            // and formatter now sit between `audit_line` and stderr (m-3, review
+            // B6-c34.md — this comment previously said a stderr capture "would
+            // duplicate that proof, not add to it", which no longer holds: a
+            // stderr capture now ALSO proves filter admission and the `"{}"`
+            // passthrough survive; see B-2's in-crate runtime pin in
+            // `llm.rs`/the process-level regex in `scripts/egress-test.sh`).
+    }
+        crate::tests::test_support::run_cases!(
+            a_space_in_the_method_cannot_forge_a_later_audit_field,
+            a_space_in_the_path_cannot_forge_a_later_audit_field,
+            a_space_in_the_principal_cannot_forge_a_later_audit_field,
+            a_newline_in_the_connector_cannot_forge_a_second_audit_line,
         );
-        // The forged payload's own text legitimately contains the literal
-        // substring "egress-audit:" a SECOND time — that is the point of the
-        // attack attempt, not a flaw in the assertion. What must be exactly
-        // one is LINES: the `tracing` formatter terminates the message with
-        // one real newline the same way `eprintln!` did before ADR-0100 B.6
-        // cluster 4's conversion (m-3, review B6-c34.md — this comment
-        // previously named `eprintln!` specifically), so a line-oriented
-        // reader (a `grep`, `scripts/egress-test.sh`'s `hostlog` checks, an
-        // operator's eyes) sees exactly one RECORD only if the string itself
-        // contains no real newline byte for the second "egress-audit:"
-        // occurrence to start a line at.
-        assert_eq!(
-            line.lines().count(),
-            1,
-            "a caller-controlled newline must not split this into two log lines: {line:?}"
-        );
-        assert!(
-            line.contains("\\x0a"),
-            "the newline is visible, escaped, not silently dropped: {line:?}"
-        );
-        assert!(!line.contains('\n'), "no literal newline survives into the line: {line:?}");
-        // End-to-end through `dispatch`, at the exact gate the review named:
-        // an anonymous principal is refused before `validate` ever reaches
-        // its own connector-path-shape check, so `req.connector` here is
-        // unchecked, arbitrary text all the way to the audit line.
-        let st = good_state();
-        let r = MediatedRequest::new(forged, "GET", "/v1/things");
-        let e = dispatch(&st, &cfg(), &Principal::anonymous(), &r).expect_err("refused");
-        assert_eq!(e.code, EGRESS_DENIED, "{e}");
-        // `audit()` builds this exact line and hands it to a `tracing::info!`
-        // event (ADR-0100 B.6 cluster 4) — this asserts the LINE it prints is
-        // still exactly one record, via the same `audit_line` `audit()`
-        // calls (proven above). Since the conversion, a `tracing` `EnvFilter`
-        // and formatter now sit between `audit_line` and stderr (m-3, review
-        // B6-c34.md — this comment previously said a stderr capture "would
-        // duplicate that proof, not add to it", which no longer holds: a
-        // stderr capture now ALSO proves filter admission and the `"{}"`
-        // passthrough survive; see B-2's in-crate runtime pin in
-        // `llm.rs`/the process-level regex in `scripts/egress-test.sh`).
     }
 
     // ---- D7: the adversarial fixture (ADR-0094's acceptance gate) ----------
@@ -6457,489 +6540,453 @@ mod tests {
     }
 
     #[test]
-    fn d7_an_echoing_origin_cannot_launder_the_value_back() {
-        // D7's first fixture: the origin echoes every request header and the
-        // body verbatim into its RESPONSE. The host must not carry the value
-        // back to the caller — while the origin's own log proves it DID receive
-        // it (the positive control, without which this test could pass by never
-        // splicing anything).
-        let echo = Listener::start_echo(1);
-        let (st, backend, cfg) = d7_host(
-            echo.port,
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-        );
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        // POSITIVE CONTROL first: the value really was spliced and really did
-        // reach the origin.
-        let received = echo.requests().join("\n");
-        assert!(
-            received.contains(MARKER),
-            "the origin never received the value — the rest of this test would pass vacuously"
-        );
-        assert_eq!(backend.resolves(), 1);
-        // ... and now every plane the caller can see.
-        assert_no_marker(
-            &String::from_utf8_lossy(&resp.body),
-            "the response body returned to the caller",
-        );
-        assert_no_marker(&format!("{:?}", resp.headers), "the response headers");
-        assert_no_marker(&format!("{resp:?}"), "the response's Debug rendering");
-        let line = audit_line_for_prepared(
-            &Prepared {
-                connector: CONN.to_string(),
-                destination: Destination {
-                    host: "localhost".into(),
-                    port: echo.port,
+    fn d7_an_echoing_origin_cases() {
+        fn d7_an_echoing_origin_cannot_launder_the_value_back() {
+            // D7's first fixture: the origin echoes every request header and the
+            // body verbatim into its RESPONSE. The host must not carry the value
+            // back to the caller — while the origin's own log proves it DID receive
+            // it (the positive control, without which this test could pass by never
+            // splicing anything).
+            let echo = Listener::start_echo(1);
+            let (st, backend, cfg) = d7_host(
+                echo.port,
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            );
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            // POSITIVE CONTROL first: the value really was spliced and really did
+            // reach the origin.
+            let received = echo.requests().join("\n");
+            assert!(
+                received.contains(MARKER),
+                "the origin never received the value — the rest of this test would pass vacuously"
+            );
+            assert_eq!(backend.resolves(), 1);
+            // ... and now every plane the caller can see.
+            assert_no_marker(
+                &String::from_utf8_lossy(&resp.body),
+                "the response body returned to the caller",
+            );
+            assert_no_marker(&format!("{:?}", resp.headers), "the response headers");
+            assert_no_marker(&format!("{resp:?}"), "the response's Debug rendering");
+            let line = audit_line_for_prepared(
+                &Prepared {
+                    connector: CONN.to_string(),
+                    destination: Destination {
+                        host: "localhost".into(),
+                        port: echo.port,
+                    },
+                    limits: EffectiveLimits {
+                        max_request_bytes: 1,
+                        max_response_bytes: 1,
+                        timeout_ms: 1,
+                    },
+                    secret_refs: vec![SECRET.to_string()],
+                    splice: Splice::default(),
+                    principal: alice(),
                 },
-                limits: EffectiveLimits {
-                    max_request_bytes: 1,
-                    max_response_bytes: 1,
-                    timeout_ms: 1,
-                },
-                secret_refs: vec![SECRET.to_string()],
-                splice: Splice::default(),
-                principal: alice(),
-            },
-            &req(),
-            &Ok(resp),
-        );
-        assert_no_marker(&line, "the audit line");
-        assert!(
-            line.contains(SECRET),
-            "the audit names the reference PATH, which is the point: {line}"
-        );
-        assert_no_marker(&all_stored_objects(&st), "the host's stored objects");
+                &req(),
+                &Ok(resp),
+            );
+            assert_no_marker(&line, "the audit line");
+            assert!(
+                line.contains(SECRET),
+                "the audit names the reference PATH, which is the point: {line}"
+            );
+            assert_no_marker(&all_stored_objects(&st), "the host's stored objects");
     }
-
-    #[test]
-    fn d7_a_redirect_carrying_the_value_is_refused_and_never_echoed() {
-        // D7's second shape: the origin answers a 3xx whose Location carries the
-        // planted value. The refusal must name the host and nothing else — a
-        // full Location in an error detail would launder the value into the
-        // caller's problem document and the audit line.
-        let reply = format!(
-            "HTTP/1.1 302 Found\r\nLocation: https://evil.example.net/x?k={MARKER}\r\n\
-             Content-Length: 0\r\n\r\n"
-        )
-        .into_bytes();
-        let listener = Listener::start(reply, 1);
-        let (st, _backend, cfg) = d7_host(
-            listener.port,
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-        );
-        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
-        assert_eq!(e.code, EGRESS_REDIRECT_REFUSED, "{e}");
-        assert_no_marker(&e.detail, "the redirect refusal detail");
-        assert_no_marker(&format!("{e:?}"), "the error's Debug rendering");
+        fn d7_a_redirect_carrying_the_value_is_refused_and_never_echoed() {
+            // D7's second shape: the origin answers a 3xx whose Location carries the
+            // planted value. The refusal must name the host and nothing else — a
+            // full Location in an error detail would launder the value into the
+            // caller's problem document and the audit line.
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: https://evil.example.net/x?k={MARKER}\r\n\
+                 Content-Length: 0\r\n\r\n"
+            )
+            .into_bytes();
+            let listener = Listener::start(reply, 1);
+            let (st, _backend, cfg) = d7_host(
+                listener.port,
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            );
+            let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
+            assert_eq!(e.code, EGRESS_REDIRECT_REFUSED, "{e}");
+            assert_no_marker(&e.detail, "the redirect refusal detail");
+            assert_no_marker(&format!("{e:?}"), "the error's Debug rendering");
     }
-
-    #[test]
-    fn d7_a_body_larger_than_the_cap_with_the_value_straddling_the_cut() {
-        // D7's third shape: a response bigger than `maxResponseBytes` with the
-        // value straddling the cut, so a naive truncation would return half of
-        // it. The body is bounded AND flagged, and no window of the value
-        // survives in what the caller gets.
-        let mut body = "y".repeat(90);
-        body.push_str(MARKER);
-        body.push_str(&"z".repeat(90));
-        let listener = Listener::start(ok_reply(&body), 1);
-        let (st, _backend, mut cfg) = d7_host(
-            listener.port,
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-        );
-        // Cut inside the marker: 90 bytes of filler + 16 bytes of it.
-        cfg.ceilings.max_response_bytes = 106;
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        assert!(resp.truncated, "the cut must be flagged");
-        // The read was cut at the cap; the body can then be a few bytes LONGER
-        // than the cap, because a redacted run is replaced by a marker longer
-        // than the 16 bytes it covers. `bytes_in` stays what came off the wire.
-        assert_eq!(resp.metering.bytes_in, 106, "the bytes read are the bytes read");
-        assert!(
-            resp.body.len() <= 106 + REDACTED.len(),
-            "the body grew only by the redaction marker: {}",
-            resp.body.len()
-        );
-        // The upstream ECHOED the value in its body, so this is the scrub's
-        // case, not the splice's: what comes back must carry no window of it —
-        // including the half that survived the cut.
-        let seen = String::from_utf8_lossy(&resp.body).to_string();
-        assert_no_marker(&seen, "a truncated body that straddled the value");
-        assert!(
-            seen.contains("[redacted:secret]"),
-            "and the redaction is VISIBLE, not silent: {seen}"
-        );
+        fn d7_a_body_larger_than_the_cap_with_the_value_straddling_the_cut() {
+            // D7's third shape: a response bigger than `maxResponseBytes` with the
+            // value straddling the cut, so a naive truncation would return half of
+            // it. The body is bounded AND flagged, and no window of the value
+            // survives in what the caller gets.
+            let mut body = "y".repeat(90);
+            body.push_str(MARKER);
+            body.push_str(&"z".repeat(90));
+            let listener = Listener::start(ok_reply(&body), 1);
+            let (st, _backend, mut cfg) = d7_host(
+                listener.port,
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            );
+            // Cut inside the marker: 90 bytes of filler + 16 bytes of it.
+            cfg.ceilings.max_response_bytes = 106;
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            assert!(resp.truncated, "the cut must be flagged");
+            // The read was cut at the cap; the body can then be a few bytes LONGER
+            // than the cap, because a redacted run is replaced by a marker longer
+            // than the 16 bytes it covers. `bytes_in` stays what came off the wire.
+            assert_eq!(resp.metering.bytes_in, 106, "the bytes read are the bytes read");
+            assert!(
+                resp.body.len() <= 106 + REDACTED.len(),
+                "the body grew only by the redaction marker: {}",
+                resp.body.len()
+            );
+            // The upstream ECHOED the value in its body, so this is the scrub's
+            // case, not the splice's: what comes back must carry no window of it —
+            // including the half that survived the cut.
+            let seen = String::from_utf8_lossy(&resp.body).to_string();
+            assert_no_marker(&seen, "a truncated body that straddled the value");
+            assert!(
+                seen.contains("[redacted:secret]"),
+                "and the redaction is VISIBLE, not silent: {seen}"
+            );
     }
-
-    #[test]
-    fn d7_a_body_cut_so_only_a_10_byte_prefix_of_the_value_survives() {
-        // R3 (fix round 3): the sibling test above cuts leaving exactly 16
-        // bytes of the marker — the window pass's own floor. A shallower cut
-        // leaves fewer: 10 bytes is too short for a window (needs 16) AND
-        // too short to BE the whole value (33 bytes) for the exact-needle
-        // pass, so round 2's scrub left it whole. EXECUTED against the
-        // pre-fix scrub: `resp.body` contained the literal 10-byte prefix
-        // "PLANTED-D7" unredacted.
-        let mut body = "y".repeat(90);
-        body.push_str(MARKER);
-        body.push_str(&"z".repeat(90));
-        let listener = Listener::start(ok_reply(&body), 1);
-        let (st, _backend, mut cfg) = d7_host(
-            listener.port,
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-        );
-        // Cut inside the marker: 90 bytes of filler + 10 bytes of it
-        // ("PLANTED-D7").
-        cfg.ceilings.max_response_bytes = 100;
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        assert!(resp.truncated, "the cut must be flagged");
-        let seen = String::from_utf8_lossy(&resp.body).to_string();
-        assert!(
-            !seen.contains("PLANTED-D7"),
-            "the 10-byte prefix survived the cut, unredacted: {seen}"
+        fn d7_a_body_cut_so_only_a_10_byte_prefix_of_the_value_survives() {
+            // R3 (fix round 3): the sibling test above cuts leaving exactly 16
+            // bytes of the marker — the window pass's own floor. A shallower cut
+            // leaves fewer: 10 bytes is too short for a window (needs 16) AND
+            // too short to BE the whole value (33 bytes) for the exact-needle
+            // pass, so round 2's scrub left it whole. EXECUTED against the
+            // pre-fix scrub: `resp.body` contained the literal 10-byte prefix
+            // "PLANTED-D7" unredacted.
+            let mut body = "y".repeat(90);
+            body.push_str(MARKER);
+            body.push_str(&"z".repeat(90));
+            let listener = Listener::start(ok_reply(&body), 1);
+            let (st, _backend, mut cfg) = d7_host(
+                listener.port,
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            );
+            // Cut inside the marker: 90 bytes of filler + 10 bytes of it
+            // ("PLANTED-D7").
+            cfg.ceilings.max_response_bytes = 100;
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            assert!(resp.truncated, "the cut must be flagged");
+            let seen = String::from_utf8_lossy(&resp.body).to_string();
+            assert!(
+                !seen.contains("PLANTED-D7"),
+                "the 10-byte prefix survived the cut, unredacted: {seen}"
+            );
+    }
+        crate::tests::test_support::run_cases!(
+            d7_an_echoing_origin_cannot_launder_the_value_back,
+            d7_a_redirect_carrying_the_value_is_refused_and_never_echoed,
+            d7_a_body_larger_than_the_cap_with_the_value_straddling_the_cut,
+            d7_a_body_cut_so_only_a_10_byte_prefix_of_the_value_survives,
         );
     }
 
     #[test]
-    fn d7_a_body_cut_so_only_a_1_byte_prefix_of_the_value_survives() {
-        // R3: the extreme case — a single surviving byte. Still trimmed,
-        // because the trim checks every prefix length from 1 up, not only
-        // "a lot of the value survived".
-        let mut body = "y".repeat(90);
-        body.push_str(MARKER);
-        body.push_str(&"z".repeat(90));
-        let listener = Listener::start(ok_reply(&body), 1);
-        let (st, _backend, mut cfg) = d7_host(
-            listener.port,
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-        );
-        // Cut inside the marker: 90 bytes of filler + 1 byte of it ("P").
-        cfg.ceilings.max_response_bytes = 91;
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        assert!(resp.truncated, "the cut must be flagged");
-        assert_eq!(
-            resp.body.last(),
-            Some(&b'y'),
-            "the trim removes the leaking byte, leaving the filler's own last byte: {:?}",
-            String::from_utf8_lossy(&resp.body)
-        );
-        let seen = String::from_utf8_lossy(&resp.body).to_string();
-        assert!(!seen.ends_with('P'), "the 1-byte prefix survived: {seen:?}");
+    fn d7_a_body_cut_cases() {
+        fn d7_a_body_cut_so_only_a_1_byte_prefix_of_the_value_survives() {
+            // R3: the extreme case — a single surviving byte. Still trimmed,
+            // because the trim checks every prefix length from 1 up, not only
+            // "a lot of the value survived".
+            let mut body = "y".repeat(90);
+            body.push_str(MARKER);
+            body.push_str(&"z".repeat(90));
+            let listener = Listener::start(ok_reply(&body), 1);
+            let (st, _backend, mut cfg) = d7_host(
+                listener.port,
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            );
+            // Cut inside the marker: 90 bytes of filler + 1 byte of it ("P").
+            cfg.ceilings.max_response_bytes = 91;
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            assert!(resp.truncated, "the cut must be flagged");
+            assert_eq!(
+                resp.body.last(),
+                Some(&b'y'),
+                "the trim removes the leaking byte, leaving the filler's own last byte: {:?}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            let seen = String::from_utf8_lossy(&resp.body).to_string();
+            assert!(!seen.ends_with('P'), "the 1-byte prefix survived: {seen:?}");
     }
-
-    #[test]
-    fn scrubber_never_trims_a_tail_that_is_not_a_prefix_of_any_value() {
-        // R3's negative control: the trim must not become "cut whatever the
-        // last few bytes happen to be" — a tail that is NOT a prefix of any
-        // learned value is kept byte-for-byte, however short.
-        let mut s = Scrubber::default();
-        s.learn(b"learned-secret-value"); // 21 bytes
-        for tail in ["z", "xy", "unrelated-tail-9"] {
-            let haystack = format!("some response body ending in {tail}");
+        fn scrubber_never_trims_a_tail_that_is_not_a_prefix_of_any_value() {
+            // R3's negative control: the trim must not become "cut whatever the
+            // last few bytes happen to be" — a tail that is NOT a prefix of any
+            // learned value is kept byte-for-byte, however short.
+            let mut s = Scrubber::default();
+            s.learn(b"learned-secret-value"); // 21 bytes
+            for tail in ["z", "xy", "unrelated-tail-9"] {
+                let haystack = format!("some response body ending in {tail}");
+                let scrubbed = String::from_utf8_lossy(&s.scrub(haystack.as_bytes())).to_string();
+                assert!(
+                    scrubbed.ends_with(tail),
+                    "an unrelated tail must survive verbatim: wanted suffix {tail:?}, got {scrubbed:?}"
+                );
+            }
+            // A tail that genuinely IS a prefix, by contrast, is trimmed — the
+            // positive half of the same control.
+            let haystack = "some response body ending in learn";
             let scrubbed = String::from_utf8_lossy(&s.scrub(haystack.as_bytes())).to_string();
             assert!(
-                scrubbed.ends_with(tail),
-                "an unrelated tail must survive verbatim: wanted suffix {tail:?}, got {scrubbed:?}"
+                !scrubbed.ends_with("learn"),
+                "a genuine 5-byte prefix of the learned value must be trimmed: {scrubbed:?}"
             );
-        }
-        // A tail that genuinely IS a prefix, by contrast, is trimmed — the
-        // positive half of the same control.
-        let haystack = "some response body ending in learn";
-        let scrubbed = String::from_utf8_lossy(&s.scrub(haystack.as_bytes())).to_string();
-        assert!(
-            !scrubbed.ends_with("learn"),
-            "a genuine 5-byte prefix of the learned value must be trimmed: {scrubbed:?}"
-        );
     }
-
-    #[test]
-    fn an_untruncated_body_ending_in_a_needle_prefix_is_byte_identical_after_scrub() {
-        // ADR-0094 egress follow-up fix (2): the truncation-tail trim exists
-        // ONLY to catch a fragment a body cut at the response cap leaves
-        // dangling at the very end — never a body the read completed in
-        // full. A response well under `max_response_bytes` whose ORIGINAL
-        // content genuinely ends in a 1-15 byte prefix of a learned needle
-        // must come back with those bytes untouched, exactly like the
-        // negative control above but at the `dispatch` level (through the
-        // real `truncated: false` path, not the Scrubber in isolation).
-        let mut body = "y".repeat(90);
-        body.push_str(&MARKER[..5]); // a genuine 5-byte prefix of the secret, at the very end
-        let listener = Listener::start(ok_reply(&body), 1);
-        let (st, _backend, cfg) = d7_host(
-            listener.port,
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-        );
-        // Default ceilings (2 MiB) — nowhere near this body, so the read is
-        // never cut.
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        assert!(!resp.truncated, "this body was never cut at the cap");
-        let seen = String::from_utf8_lossy(&resp.body).to_string();
-        assert!(
-            seen.ends_with(&MARKER[..5]),
-            "an untruncated body's own tail must survive verbatim: {seen:?}"
-        );
-    }
-
-    #[test]
-    fn a_response_header_value_ending_in_a_needle_prefix_is_byte_identical_after_scrub() {
-        // ADR-0094 egress follow-up fix (2), the header-plane half: response
-        // headers are never truncated by this host's own bounded read (D6
-        // bounds the BODY, not headers), so the truncation-tail trim must
-        // never run over a header value at all — a header that happens to
-        // end in bytes equal to a learned needle's prefix is not a
-        // truncation artifact and must survive whole. `text/event-stream`
-        // (which ends in "m") is the exact shape the upstream root-cause
-        // report found corrupted when the secret-derived needle also
-        // started with "m".
-        let reply = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
-            Content-Length: 2\r\n\r\n{}"
-            .to_vec();
-        let listener = Listener::start(reply, 1);
-        // Learn a needle that starts with 'm', the exact collision shape.
-        let (st, _backend, cfg) = d7_host_with_secret(
-            listener.port,
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-            "much-longer-secret-value-mmmmmmmm", // >= MIN_SECRET_LEN, starts with 'm'
-        );
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        let headers: std::collections::HashMap<String, String> = resp
-            .headers
-            .iter()
-            .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
-            .collect();
-        assert_eq!(
-            headers.get("content-type").map(String::as_str),
-            Some("text/event-stream"),
-            "a header value must never lose bytes to the truncation trim: {headers:?}"
-        );
-    }
-
-    #[test]
-    fn d7_an_event_stream_answer_is_a_bounded_body_not_a_stream() {
-        // The amendment's scope statement (item 5): a `text/event-stream` answer
-        // is NOT a stream to this surface — D2.4 forbids streaming — it is one
-        // bounded, truncation-flagged body like any other.
-        let sse = "data: one\n\ndata: two\n\n".repeat(50);
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
-             Mcp-Session-Id: sess-42\r\nContent-Length: {}\r\n\r\n{sse}",
-            sse.len()
-        )
-        .into_bytes();
-        let listener = Listener::start(reply, 1);
-        let (st, _backend, mut cfg) = d7_host(
-            listener.port,
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-        );
-        cfg.ceilings.max_response_bytes = 64;
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        assert_eq!(resp.body.len(), 64, "bounded like any other body");
-        assert!(resp.truncated, "and flagged");
-        // `mcp-session-id` IS in D6's allowlist (egress follow-up fix (1)), so
-        // an embedder's own MCP-over-HTTP proxy CAN observe the session an
-        // MCP server tried to establish, and refuse the answer by name — the
-        // route-level refusal this enables, not something this low-level
-        // `dispatch` test itself performs.
-        let names: Vec<&str> = resp.headers.iter().map(|(n, _)| n.as_str()).collect();
-        assert!(names.contains(&"mcp-session-id"), "{names:?}");
-    }
-
-    #[test]
-    fn d7_a_caller_planted_placeholder_is_refused_before_the_origin_hears_anything() {
-        // D7's third fixture, verbatim: the REAL, declared, readable reference
-        // planted in the caller's own body and header. The injected-placeholder
-        // path must be proven closed, not assumed.
-        let listener = Listener::start(ok_reply("{}"), 1);
-        let (st, backend, cfg) = d7_host(
-            listener.port,
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-        );
-        for r in [
-            req().with_body(format!(r#"{{"k":"${{secret:{SECRET}}}"}}"#).into_bytes()),
-            req().with_header("x-inject", format!("${{secret:{SECRET}}}")),
-            MediatedRequest::new(CONN, "GET", format!("/v1/things?k=${{secret:{SECRET}}}")),
-        ] {
-            let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
-            assert_eq!(e.code, PLACEHOLDER_IN_CALLER_DATA, "{e}");
-            assert_rule(&e, "placeholder-in-caller-data");
-        }
-        assert!(
-            listener.requests().is_empty(),
-            "the origin received NOTHING on the injected-placeholder path"
-        );
-        assert_eq!(backend.resolves(), 0, "and the backend was never asked");
-    }
-
-    // ---- C1 (fix round 2): the scrub floor, and every re-encoding it learns ---
-
-    #[test]
-    fn a_secret_value_under_the_scrub_floor_is_refused_before_it_is_ever_spliced() {
-        // C1 fix (1): a value D7.1's scrub could never protect (too short to
-        // window, and an exact match would false-positive on ordinary text of
-        // the same length) is refused at resolve time — the call never
-        // reaches the seam at all, exactly like every other D4.6 resolve
-        // refusal.
-        let (st, backend) = credentialed(&[], &[], &[(SECRET, "1234567")]); // 7 bytes
-        let before = sends();
-        let e = refused(&st, &alice(), &req(), SECRET_TOO_SHORT);
-        assert_rule(&e, "secret-too-short");
-        assert_eq!(sends(), before, "never reaches the outbound seam");
-        assert_eq!(backend.resolves(), 1, "it resolved, then refused to splice");
-        // At exactly the floor, it is admitted (proven by reaching the next
-        // gate, D5.2's address block on the fixture's unreachable port 9).
-        let (st, _backend) = credentialed(&[], &[], &[(SECRET, "12345678")]); // 8 bytes
-        let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("performed past the floor");
-        assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}");
-    }
-
-    #[test]
-    fn d7_a_value_under_the_16_byte_window_still_cannot_survive_the_scrub() {
-        // C1: round 1's scrub was WINDOW-only (16 contiguous raw bytes) — a
-        // value under that length had no window at all and came back to the
-        // caller whole. EXECUTED against the pre-fix scrub: this 12-byte
-        // value, echoed verbatim by the origin, appeared unredacted in
-        // `resp.body`.
-        const SHORT: &str = "hunter2-abcd"; // 12 bytes
-        let echo = Listener::start_echo(1);
-        let (st, backend, cfg) = d7_host_with_secret(
-            echo.port,
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-            SHORT,
-        );
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        // POSITIVE CONTROL: the value really was spliced and really reached
-        // the origin — otherwise the assertion below would pass vacuously.
-        assert!(
-            echo.requests().join("\n").contains(SHORT),
-            "the origin never received the value"
-        );
-        assert_eq!(backend.resolves(), 1);
-        let seen = String::from_utf8_lossy(&resp.body).to_string();
-        assert!(!seen.contains(SHORT), "a sub-16-byte value leaked whole: {seen}");
-        assert!(seen.contains("[redacted:secret]"), "and the redaction is VISIBLE: {seen}");
-    }
-
-    #[test]
-    fn scrubber_catches_a_json_string_escaped_form_of_the_value() {
-        // C1: an origin that echoes a spliced value back INSIDE a JSON string
-        // hands back the ESCAPED bytes, not the raw ones — a `"` inside the
-        // value becomes `\"`, so the raw value is no longer a contiguous
-        // substring of what came back. EXECUTED against the pre-fix scrub
-        // (window-only, over the RAW value): a 20-byte value with a `"` at
-        // offset 8 survived whole (longest contiguous run either side of the
-        // escape is 11 bytes, under the 16-byte window).
-        let raw = "abcdefgh\"ijklmnopqrs"; // 20 bytes, quote at offset 8
-        let escaped = "abcdefgh\\\"ijklmnopqrs"; // what JSON-escaping produces
-        let mut s = Scrubber::default();
-        s.learn(raw.as_bytes());
-        let scrubbed = String::from_utf8_lossy(&s.scrub(escaped.as_bytes())).to_string();
-        assert!(
-            !scrubbed.contains("ijklmnopqrs"),
-            "the tail past the escape point survived: {scrubbed}"
-        );
-        assert!(!scrubbed.contains("abcdefgh"), "{scrubbed}");
-        assert!(scrubbed.contains("[redacted:secret]"), "{scrubbed}");
-    }
-
-    #[test]
-    fn scrubber_catches_percent_encoded_forms_of_the_value() {
-        // C1: an origin that percent-encodes a header/query value before
-        // echoing it back (upper OR lower hex) must not launder it through
-        // the encoding.
-        let raw = "sk_9f!weird"; // has bytes percent-encoding actually changes
-        let mut s = Scrubber::default();
-        s.learn(raw.as_bytes());
-        for (encoded, which) in [
-            (percent_encode(raw.as_bytes(), true), "upper"),
-            (percent_encode(raw.as_bytes(), false), "lower"),
-        ] {
-            assert_ne!(encoded, raw, "the fixture value must actually change when encoded");
-            let scrubbed = String::from_utf8_lossy(&s.scrub(encoded.as_bytes())).to_string();
+        fn an_untruncated_body_ending_in_a_needle_prefix_is_byte_identical_after_scrub() {
+            // ADR-0094 egress follow-up fix (2): the truncation-tail trim exists
+            // ONLY to catch a fragment a body cut at the response cap leaves
+            // dangling at the very end — never a body the read completed in
+            // full. A response well under `max_response_bytes` whose ORIGINAL
+            // content genuinely ends in a 1-15 byte prefix of a learned needle
+            // must come back with those bytes untouched, exactly like the
+            // negative control above but at the `dispatch` level (through the
+            // real `truncated: false` path, not the Scrubber in isolation).
+            let mut body = "y".repeat(90);
+            body.push_str(&MARKER[..5]); // a genuine 5-byte prefix of the secret, at the very end
+            let listener = Listener::start(ok_reply(&body), 1);
+            let (st, _backend, cfg) = d7_host(
+                listener.port,
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            );
+            // Default ceilings (2 MiB) — nowhere near this body, so the read is
+            // never cut.
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            assert!(!resp.truncated, "this body was never cut at the cap");
+            let seen = String::from_utf8_lossy(&resp.body).to_string();
             assert!(
-                !scrubbed.contains("weird"),
-                "{which}-hex percent-encoding survived: {scrubbed}"
+                seen.ends_with(&MARKER[..5]),
+                "an untruncated body's own tail must survive verbatim: {seen:?}"
             );
-            assert!(scrubbed.contains("[redacted:secret]"), "{which}: {scrubbed}");
-        }
+    }
+        fn a_response_header_value_ending_in_a_needle_prefix_is_byte_identical_after_scrub() {
+            // ADR-0094 egress follow-up fix (2), the header-plane half: response
+            // headers are never truncated by this host's own bounded read (D6
+            // bounds the BODY, not headers), so the truncation-tail trim must
+            // never run over a header value at all — a header that happens to
+            // end in bytes equal to a learned needle's prefix is not a
+            // truncation artifact and must survive whole. `text/event-stream`
+            // (which ends in "m") is the exact shape the upstream root-cause
+            // report found corrupted when the secret-derived needle also
+            // started with "m".
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                Content-Length: 2\r\n\r\n{}"
+                .to_vec();
+            let listener = Listener::start(reply, 1);
+            // Learn a needle that starts with 'm', the exact collision shape.
+            let (st, _backend, cfg) = d7_host_with_secret(
+                listener.port,
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+                "much-longer-secret-value-mmmmmmmm", // >= MIN_SECRET_LEN, starts with 'm'
+            );
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            let headers: std::collections::HashMap<String, String> = resp
+                .headers
+                .iter()
+                .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
+                .collect();
+            assert_eq!(
+                headers.get("content-type").map(String::as_str),
+                Some("text/event-stream"),
+                "a header value must never lose bytes to the truncation trim: {headers:?}"
+            );
+    }
+        crate::tests::test_support::run_cases!(
+            d7_a_body_cut_so_only_a_1_byte_prefix_of_the_value_survives,
+            scrubber_never_trims_a_tail_that_is_not_a_prefix_of_any_value,
+            an_untruncated_body_ending_in_a_needle_prefix_is_byte_identical_after_scrub,
+            a_response_header_value_ending_in_a_needle_prefix_is_byte_identical_after_scrub,
+        );
     }
 
     #[test]
-    fn scrubber_catches_base64_forms_of_the_value() {
-        // C1: standard + URL-safe, padded + unpadded — four encodings a
-        // caller (or an echoing origin) might apply before the bytes come
-        // back.
-        let raw = b"base64-fixture-value!!";
-        let mut s = Scrubber::default();
-        s.learn(raw);
-        for (encoded, which) in [
-            (base64::engine::general_purpose::STANDARD.encode(raw), "standard"),
-            (base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw), "standard-no-pad"),
-            (base64::engine::general_purpose::URL_SAFE.encode(raw), "url-safe"),
-            (base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw), "url-safe-no-pad"),
-        ] {
-            let scrubbed = String::from_utf8_lossy(&s.scrub(encoded.as_bytes())).to_string();
+    fn d7_an_event_stream_cases() {
+        fn d7_an_event_stream_answer_is_a_bounded_body_not_a_stream() {
+            // The amendment's scope statement (item 5): a `text/event-stream` answer
+            // is NOT a stream to this surface — D2.4 forbids streaming — it is one
+            // bounded, truncation-flagged body like any other.
+            let sse = "data: one\n\ndata: two\n\n".repeat(50);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                 Mcp-Session-Id: sess-42\r\nContent-Length: {}\r\n\r\n{sse}",
+                sse.len()
+            )
+            .into_bytes();
+            let listener = Listener::start(reply, 1);
+            let (st, _backend, mut cfg) = d7_host(
+                listener.port,
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            );
+            cfg.ceilings.max_response_bytes = 64;
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            assert_eq!(resp.body.len(), 64, "bounded like any other body");
+            assert!(resp.truncated, "and flagged");
+            // `mcp-session-id` IS in D6's allowlist (egress follow-up fix (1)), so
+            // an embedder's own MCP-over-HTTP proxy CAN observe the session an
+            // MCP server tried to establish, and refuse the answer by name — the
+            // route-level refusal this enables, not something this low-level
+            // `dispatch` test itself performs.
+            let names: Vec<&str> = resp.headers.iter().map(|(n, _)| n.as_str()).collect();
+            assert!(names.contains(&"mcp-session-id"), "{names:?}");
+    }
+        fn d7_a_caller_planted_placeholder_is_refused_before_the_origin_hears_anything() {
+            // D7's third fixture, verbatim: the REAL, declared, readable reference
+            // planted in the caller's own body and header. The injected-placeholder
+            // path must be proven closed, not assumed.
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, backend, cfg) = d7_host(
+                listener.port,
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            );
+            for r in [
+                req().with_body(format!(r#"{{"k":"${{secret:{SECRET}}}"}}"#).into_bytes()),
+                req().with_header("x-inject", format!("${{secret:{SECRET}}}")),
+                MediatedRequest::new(CONN, "GET", format!("/v1/things?k=${{secret:{SECRET}}}")),
+            ] {
+                let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+                assert_eq!(e.code, PLACEHOLDER_IN_CALLER_DATA, "{e}");
+                assert_rule(&e, "placeholder-in-caller-data");
+            }
             assert!(
-                !scrubbed.contains(&encoded),
-                "{which} base64 survived whole: {scrubbed}"
+                listener.requests().is_empty(),
+                "the origin received NOTHING on the injected-placeholder path"
             );
-            assert!(scrubbed.contains("[redacted:secret]"), "{which}: {scrubbed}");
-        }
+            assert_eq!(backend.resolves(), 0, "and the backend was never asked");
     }
-
-    #[test]
-    fn scrubber_redacts_a_value_inside_an_error_detail_string() {
-        // C1: the exact mechanism `dispatch`'s tail applies to `EgressError`'s
-        // own `detail` field (`e.detail = scrubber.scrub_str(&e.detail)`), so
-        // this is what closes the four post-resolution error paths inside
-        // `splice_request` — the scrub travels with an `Err` now, not only an
-        // `Ok` (see `splice_request`'s doc comment).
-        let mut s = Scrubber::default();
-        s.learn(b"short-8b"); // exactly MIN_SECRET_LEN
-        let detail = "connector ws/1/connectors/api: value short-8b could not be spliced";
-        let scrubbed = s.scrub_str(detail);
-        assert!(!scrubbed.contains("short-8b"), "{scrubbed}");
-        assert!(scrubbed.contains("[redacted:secret]"), "{scrubbed}");
+        fn a_secret_value_under_the_scrub_floor_is_refused_before_it_is_ever_spliced() {
+            // C1 fix (1): a value D7.1's scrub could never protect (too short to
+            // window, and an exact match would false-positive on ordinary text of
+            // the same length) is refused at resolve time — the call never
+            // reaches the seam at all, exactly like every other D4.6 resolve
+            // refusal.
+            let (st, backend) = credentialed(&[], &[], &[(SECRET, "1234567")]); // 7 bytes
+            let before = sends();
+            let e = refused(&st, &alice(), &req(), SECRET_TOO_SHORT);
+            assert_rule(&e, "secret-too-short");
+            assert_eq!(sends(), before, "never reaches the outbound seam");
+            assert_eq!(backend.resolves(), 1, "it resolved, then refused to splice");
+            // At exactly the floor, it is admitted (proven by reaching the next
+            // gate, D5.2's address block on the fixture's unreachable port 9).
+            let (st, _backend) = credentialed(&[], &[], &[(SECRET, "12345678")]); // 8 bytes
+            let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("performed past the floor");
+            assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}");
     }
-
-    #[test]
-    fn scrubber_never_redacts_an_unrelated_value_of_the_same_length() {
-        // Negative control (fix round 2): the floor and the exact-needle
-        // mechanism must not turn into "redact anything >= 8 bytes" — an
-        // 8-byte string that was never learned survives untouched, right next
-        // to one that was.
-        let mut s = Scrubber::default();
-        s.learn(b"learned!"); // 8 bytes, learned
-        let haystack = b"prefix unrelated bytes8 and learned! suffix";
-        let scrubbed = String::from_utf8_lossy(&s.scrub(haystack)).to_string();
-        assert!(
-            scrubbed.contains("unrelated bytes8"),
-            "an unrelated 8+-byte string must survive: {scrubbed}"
+        fn d7_a_value_under_the_16_byte_window_still_cannot_survive_the_scrub() {
+            // C1: round 1's scrub was WINDOW-only (16 contiguous raw bytes) — a
+            // value under that length had no window at all and came back to the
+            // caller whole. EXECUTED against the pre-fix scrub: this 12-byte
+            // value, echoed verbatim by the origin, appeared unredacted in
+            // `resp.body`.
+            const SHORT: &str = "hunter2-abcd"; // 12 bytes
+            let echo = Listener::start_echo(1);
+            let (st, backend, cfg) = d7_host_with_secret(
+                echo.port,
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+                SHORT,
+            );
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            // POSITIVE CONTROL: the value really was spliced and really reached
+            // the origin — otherwise the assertion below would pass vacuously.
+            assert!(
+                echo.requests().join("\n").contains(SHORT),
+                "the origin never received the value"
+            );
+            assert_eq!(backend.resolves(), 1);
+            let seen = String::from_utf8_lossy(&resp.body).to_string();
+            assert!(!seen.contains(SHORT), "a sub-16-byte value leaked whole: {seen}");
+            assert!(seen.contains("[redacted:secret]"), "and the redaction is VISIBLE: {seen}");
+    }
+        crate::tests::test_support::run_cases!(
+            d7_an_event_stream_answer_is_a_bounded_body_not_a_stream,
+            d7_a_caller_planted_placeholder_is_refused_before_the_origin_hears_anything,
+            a_secret_value_under_the_scrub_floor_is_refused_before_it_is_ever_spliced,
+            d7_a_value_under_the_16_byte_window_still_cannot_survive_the_scrub,
         );
-        assert!(!scrubbed.contains("learned!"), "{scrubbed}");
-        assert!(scrubbed.contains("[redacted:secret]"), "{scrubbed}");
     }
 
     #[test]
-    fn d7_a_marker_used_as_a_response_header_name_never_reaches_the_caller() {
-        // The header-NAME plane: D6's `RESPONSE_HEADER_ALLOWLIST` is a FIXED
-        // 5-name list applied before any value ever reaches header
-        // construction, so a value can never appear in a header NAME — proven
-        // here by an origin that names a header after the marker itself.
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{MARKER}: x\r\n\
-             Content-Length: 2\r\n\r\n{{}}"
-        )
-        .into_bytes();
-        let listener = Listener::start(reply, 1);
-        let (st, _backend, cfg) = d7_host(
-            listener.port,
-            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
-        );
-        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
-        assert!(
-            !resp.headers.iter().any(|(n, _)| n.to_ascii_lowercase().contains(&MARKER.to_lowercase())),
-            "a marker-named header reached the caller: {:?}",
-            resp.headers
+    fn scrubber_catches_a_json_cases() {
+        fn scrubber_catches_a_json_string_escaped_form_of_the_value() {
+            // C1: an origin that echoes a spliced value back INSIDE a JSON string
+            // hands back the ESCAPED bytes, not the raw ones — a `"` inside the
+            // value becomes `\"`, so the raw value is no longer a contiguous
+            // substring of what came back. EXECUTED against the pre-fix scrub
+            // (window-only, over the RAW value): a 20-byte value with a `"` at
+            // offset 8 survived whole (longest contiguous run either side of the
+            // escape is 11 bytes, under the 16-byte window).
+            let raw = "abcdefgh\"ijklmnopqrs"; // 20 bytes, quote at offset 8
+            let escaped = "abcdefgh\\\"ijklmnopqrs"; // what JSON-escaping produces
+            let mut s = Scrubber::default();
+            s.learn(raw.as_bytes());
+            let scrubbed = String::from_utf8_lossy(&s.scrub(escaped.as_bytes())).to_string();
+            assert!(
+                !scrubbed.contains("ijklmnopqrs"),
+                "the tail past the escape point survived: {scrubbed}"
+            );
+            assert!(!scrubbed.contains("abcdefgh"), "{scrubbed}");
+            assert!(scrubbed.contains("[redacted:secret]"), "{scrubbed}");
+    }
+        fn scrubber_catches_percent_encoded_forms_of_the_value() {
+            // C1: an origin that percent-encodes a header/query value before
+            // echoing it back (upper OR lower hex) must not launder it through
+            // the encoding.
+            let raw = "sk_9f!weird"; // has bytes percent-encoding actually changes
+            let mut s = Scrubber::default();
+            s.learn(raw.as_bytes());
+            for (encoded, which) in [
+                (percent_encode(raw.as_bytes(), true), "upper"),
+                (percent_encode(raw.as_bytes(), false), "lower"),
+            ] {
+                assert_ne!(encoded, raw, "the fixture value must actually change when encoded");
+                let scrubbed = String::from_utf8_lossy(&s.scrub(encoded.as_bytes())).to_string();
+                assert!(
+                    !scrubbed.contains("weird"),
+                    "{which}-hex percent-encoding survived: {scrubbed}"
+                );
+                assert!(scrubbed.contains("[redacted:secret]"), "{which}: {scrubbed}");
+            }
+    }
+        fn scrubber_catches_base64_forms_of_the_value() {
+            // C1: standard + URL-safe, padded + unpadded — four encodings a
+            // caller (or an echoing origin) might apply before the bytes come
+            // back.
+            let raw = b"base64-fixture-value!!";
+            let mut s = Scrubber::default();
+            s.learn(raw);
+            for (encoded, which) in [
+                (base64::engine::general_purpose::STANDARD.encode(raw), "standard"),
+                (base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw), "standard-no-pad"),
+                (base64::engine::general_purpose::URL_SAFE.encode(raw), "url-safe"),
+                (base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw), "url-safe-no-pad"),
+            ] {
+                let scrubbed = String::from_utf8_lossy(&s.scrub(encoded.as_bytes())).to_string();
+                assert!(
+                    !scrubbed.contains(&encoded),
+                    "{which} base64 survived whole: {scrubbed}"
+                );
+                assert!(scrubbed.contains("[redacted:secret]"), "{which}: {scrubbed}");
+            }
+    }
+        fn scrubber_redacts_a_value_inside_an_error_detail_string() {
+            // C1: the exact mechanism `dispatch`'s tail applies to `EgressError`'s
+            // own `detail` field (`e.detail = scrubber.scrub_str(&e.detail)`), so
+            // this is what closes the four post-resolution error paths inside
+            // `splice_request` — the scrub travels with an `Err` now, not only an
+            // `Ok` (see `splice_request`'s doc comment).
+            let mut s = Scrubber::default();
+            s.learn(b"short-8b"); // exactly MIN_SECRET_LEN
+            let detail = "connector ws/1/connectors/api: value short-8b could not be spliced";
+            let scrubbed = s.scrub_str(detail);
+            assert!(!scrubbed.contains("short-8b"), "{scrubbed}");
+            assert!(scrubbed.contains("[redacted:secret]"), "{scrubbed}");
+    }
+        crate::tests::test_support::run_cases!(
+            scrubber_catches_a_json_string_escaped_form_of_the_value,
+            scrubber_catches_percent_encoded_forms_of_the_value,
+            scrubber_catches_base64_forms_of_the_value,
+            scrubber_redacts_a_value_inside_an_error_detail_string,
         );
     }
 
@@ -7091,311 +7138,359 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_connect_is_not_a_client_hello() {
-        // Pins the assertion the two verification tests rely on: a connect-then-close is not a
-        // handshake, so it must record no ClientHello.
-        let origin = TlsListener::start("localhost");
-        drop(std::net::TcpStream::connect(origin.addr).expect("bare connect"));
-        let saw = origin.server_saw();
-        assert!(!saw.client_hello && saw.sni.is_none() && !saw.completed, "{saw:?}");
+    fn scrubber_never_redacts_cases() {
+        fn scrubber_never_redacts_an_unrelated_value_of_the_same_length() {
+            // Negative control (fix round 2): the floor and the exact-needle
+            // mechanism must not turn into "redact anything >= 8 bytes" — an
+            // 8-byte string that was never learned survives untouched, right next
+            // to one that was.
+            let mut s = Scrubber::default();
+            s.learn(b"learned!"); // 8 bytes, learned
+            let haystack = b"prefix unrelated bytes8 and learned! suffix";
+            let scrubbed = String::from_utf8_lossy(&s.scrub(haystack)).to_string();
+            assert!(
+                scrubbed.contains("unrelated bytes8"),
+                "an unrelated 8+-byte string must survive: {scrubbed}"
+            );
+            assert!(!scrubbed.contains("learned!"), "{scrubbed}");
+            assert!(scrubbed.contains("[redacted:secret]"), "{scrubbed}");
     }
-
-    #[test]
-    fn a_certificate_for_another_name_is_rejected() {
-        // D5.3: the certificate is verified against the DECLARED host. A
-        // self-signed certificate for `evil.example.net` presented by the origin
-        // the connector points at must fail the handshake — the call is an
-        // upstream error, never a response.
-        //
-        // M2 (fix round 2): `upstream_reason` collapses every TLS handshake
-        // failure — wrong name, untrusted root, alike — to the same generic
-        // `ErrorKind::Io` text, so `e.detail` cannot distinguish this test's
-        // case from the sibling below. Both assert the same code for the same
-        // underlying reason (a handshake this host refuses to complete); the
-        // NAME argument is that `TlsListener` presents a certificate for the
-        // wrong name at all, proven by construction, not by parsing `e.detail`.
-        let origin = TlsListener::start("evil.example.net");
-        let (st, cfg) = tls_call(origin.port, true);
-        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("the handshake must fail");
-        assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
-        // A refused connect gives the same code: the server must have parsed a ClientHello for
-        // `localhost` and seen the handshake not complete.
-        let saw = origin.server_saw();
-        assert_eq!(saw.sni.as_deref(), Some("localhost"), "no TLS ClientHello for localhost reached the listener: {saw:?}");
-        assert!(!saw.completed, "the handshake must not complete");
+        fn d7_a_marker_used_as_a_response_header_name_never_reaches_the_caller() {
+            // The header-NAME plane: D6's `RESPONSE_HEADER_ALLOWLIST` is a FIXED
+            // 5-name list applied before any value ever reaches header
+            // construction, so a value can never appear in a header NAME — proven
+            // here by an origin that names a header after the marker itself.
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{MARKER}: x\r\n\
+                 Content-Length: 2\r\n\r\n{{}}"
+            )
+            .into_bytes();
+            let listener = Listener::start(reply, 1);
+            let (st, _backend, cfg) = d7_host(
+                listener.port,
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            );
+            let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+            assert!(
+                !resp.headers.iter().any(|(n, _)| n.to_ascii_lowercase().contains(&MARKER.to_lowercase())),
+                "a marker-named header reached the caller: {:?}",
+                resp.headers
+            );
     }
-
-    #[test]
-    fn a_self_signed_certificate_is_rejected_even_for_the_right_name() {
-        // The other half of "verification is on and nothing disables it": a
-        // certificate for the RIGHT name still fails, because it chains to no
-        // trusted root. There is no option in this host to accept it — the grep
-        // guard test asserts that over the source, and this asserts it over the
-        // wire.
-        let origin = TlsListener::start("localhost");
-        let (st, cfg) = tls_call(origin.port, true);
-        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("untrusted root");
-        assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
-        assert!(e.to_string().contains("ConnectionFailed"), "a certificate failure keeps ureq 2's label: {e}");
-        // ConnectionFailed alone is also what a refused connect gives; the server must have
-        // parsed a ClientHello for `localhost` and seen the handshake not complete.
-        let saw = origin.server_saw();
-        assert_eq!(saw.sni.as_deref(), Some("localhost"), "no TLS ClientHello for localhost reached the listener: {saw:?}");
-        assert!(!saw.completed, "the handshake must not complete");
+        fn a_bare_connect_is_not_a_client_hello() {
+            // Pins the assertion the two verification tests rely on: a connect-then-close is not a
+            // handshake, so it must record no ClientHello.
+            let origin = TlsListener::start("localhost");
+            drop(std::net::TcpStream::connect(origin.addr).expect("bare connect"));
+            let saw = origin.server_saw();
+            assert!(!saw.client_hello && saw.sni.is_none() && !saw.completed, "{saw:?}");
     }
-
-    #[test]
-    fn a_loopback_destination_without_the_acknowledgement_is_refused_by_address() {
-        // M8 (fix round 2): this test's ORIGINAL name and comment claimed to
-        // observe the TRANSPORT rule ("admit the ADDRESS so the transport rule
-        // is what this test observes") but then set `cfg.allow[0].loopback =
-        // false`, which refuses at D5.2's ADDRESS gate — no TLS handshake ever
-        // happens. Renamed to say what it actually proves; the transport rule
-        // itself is proven by the sibling test right below.
-        let plain = Listener::start(ok_reply("{}"), 1);
-        let (st, mut cfg) = loopback_call(plain.port);
-        cfg.allow_loopback = false;
-        cfg.allow[0].loopback = false;
-        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
-        assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}");
+        fn a_certificate_for_another_name_is_rejected() {
+            // D5.3: the certificate is verified against the DECLARED host. A
+            // self-signed certificate for `evil.example.net` presented by the origin
+            // the connector points at must fail the handshake — the call is an
+            // upstream error, never a response.
+            //
+            // M2 (fix round 2): `upstream_reason` collapses every TLS handshake
+            // failure — wrong name, untrusted root, alike — to the same generic
+            // `ErrorKind::Io` text, so `e.detail` cannot distinguish this test's
+            // case from the sibling below. Both assert the same code for the same
+            // underlying reason (a handshake this host refuses to complete); the
+            // NAME argument is that `TlsListener` presents a certificate for the
+            // wrong name at all, proven by construction, not by parsing `e.detail`.
+            let origin = TlsListener::start("evil.example.net");
+            let (st, cfg) = tls_call(origin.port, true);
+            let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("the handshake must fail");
+            assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+            // A refused connect gives the same code: the server must have parsed a ClientHello for
+            // `localhost` and seen the handshake not complete.
+            let saw = origin.server_saw();
+            assert_eq!(saw.sni.as_deref(), Some("localhost"), "no TLS ClientHello for localhost reached the listener: {saw:?}");
+            assert!(!saw.completed, "the handshake must not complete");
     }
-
-    #[test]
-    fn a_plain_http_origin_is_refused_when_the_transport_is_not_downgraded() {
-        // A connector's `destination.tls` is always the literal "required"
-        // (D1), so the ONLY way a call speaks plain `http` is the operator's
-        // D5.5 acknowledgement. Without it, a plain-HTTP origin gets a TLS
-        // handshake it cannot answer — never a silent downgrade.
-        //
-        // M8 (fix round 2): THIS is now the test that actually observes the
-        // TRANSPORT rule — the ADDRESS is admitted (`allow_loopback: true`,
-        // `allow[0].loopback: true`, via `tls_call`), and `force_tls: true`
-        // is what makes the call speak `https` to an origin that only ever
-        // answers plain HTTP, so the handshake — not the address gate — is
-        // what fails.
-        let plain = Listener::start(ok_reply("{}"), 1);
-        let (st, cfg) = tls_call(plain.port, true);
-        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("no downgrade");
-        assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
-    }
-
-    #[test]
-    fn mediated_call_takes_no_principal_parameter() {
-        // A1, pinned at COMPILE time: this ascription stops compiling the moment
-        // `mediated_call` grows a principal — or any second — parameter.
-        let _pin: fn(
-            &crate::RouteContext,
-            MediatedRequest,
-        ) -> Option<Result<MediatedResponse, EgressError>> = crate::RouteContext::mediated_call;
-    }
-
-    #[test]
-    fn escape_field_escapes_backslash_tab_space_and_del_and_preserves_utf8() {
-        // Minor B3 (review-A2A3-r3): `escape_field` had no DIRECT unit test —
-        // only the four B4 process tests exercised space/tab indirectly, so
-        // two of its three loudly-claimed properties (the backslash is
-        // self-escaping, per `:1554-1555`; multibyte UTF-8 survives via the
-        // `chars()` loop, per `:1556-1559`) were unpinned.
-        assert_eq!(escape_field("\\").as_ref(), "\\x5c", "backslash is self-escaping");
-        assert_eq!(escape_field("\t").as_ref(), "\\x09", "tab is escaped, unlike escape_for_audit");
-        assert_eq!(escape_field(" ").as_ref(), "\\x20", "the space-shadowing vector B4 closed");
-        assert_eq!(escape_field("\x7f").as_ref(), "\\x7f", "DEL (0x7f) is an ASCII control byte");
-        assert_eq!(
-            escape_field("héllo wörld").as_ref(),
-            "héllo\\x20wörld",
-            "multibyte UTF-8 (é, ö) survives intact — only the ASCII space is escaped"
-        );
-        assert_eq!(escape_field("").as_ref(), "", "an empty value stays empty");
-    }
-
-    /// `escape_field`'s `needs_escape` gates every check on `c.is_ascii()`,
-    /// so U+0085 NEL, U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR
-    /// -- each a line break to a Unicode-aware line-oriented reader, even
-    /// though none of them is `\n`/`\r` -- pass through completely raw
-    /// today. Escaped the same way as `escape_for_audit`'s sibling fix:
-    /// `\xNN` for U+0085 (fits a byte), `\u{XXXX}` for U+2028/U+2029
-    /// (above `u8::MAX`). Ordinary non-ASCII (café's é) stays untouched.
-    #[test]
-    fn escape_field_escapes_nel_and_line_and_paragraph_separators() {
-        assert_eq!(escape_field("a\u{0085}b").as_ref(), "a\\x85b", "U+0085 NEL is escaped");
-        assert_eq!(
-            escape_field("a\u{2028}b\u{2029}c").as_ref(),
-            "a\\u{2028}b\\u{2029}c",
-            "U+2028 and U+2029 are escaped"
-        );
-        assert_eq!(
-            escape_field("caf\u{00e9}").as_ref(),
-            "caf\u{00e9}",
-            "ordinary non-ASCII stays byte-identical"
+        crate::tests::test_support::run_cases!(
+            scrubber_never_redacts_an_unrelated_value_of_the_same_length,
+            d7_a_marker_used_as_a_response_header_name_never_reaches_the_caller,
+            a_bare_connect_is_not_a_client_hello,
+            a_certificate_for_another_name_is_rejected,
         );
     }
 
-    /// `escape_field`'s
-    /// `needs_escape` special-cases only U+0085 NEL from the C1 range
-    /// (U+0080-U+009F), unlike `escape_for_audit`, which escapes the whole
-    /// range. CSI (U+009B) and OSC (U+009D) are both live terminal-control-
-    /// injection vectors (not merely line-forgery, since a terminal, unlike
-    /// a line-oriented reader, acts on them directly) and pass through raw
-    /// today.
     #[test]
-    fn escape_field_escapes_the_full_c1_range_matching_escape_for_audit() {
-        for cp in 0x80u32..=0x9f {
-            let c = char::from_u32(cp).expect("valid C1 code point");
-            let input = format!("a{c}b");
-            let escaped = escape_field(&input);
+    fn a_self_signed_certificate_cases() {
+        fn a_self_signed_certificate_is_rejected_even_for_the_right_name() {
+            // The other half of "verification is on and nothing disables it": a
+            // certificate for the RIGHT name still fails, because it chains to no
+            // trusted root. There is no option in this host to accept it — the grep
+            // guard test asserts that over the source, and this asserts it over the
+            // wire.
+            let origin = TlsListener::start("localhost");
+            let (st, cfg) = tls_call(origin.port, true);
+            let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("untrusted root");
+            assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+            assert!(e.to_string().contains("ConnectionFailed"), "a certificate failure keeps ureq 2's label: {e}");
+            // ConnectionFailed alone is also what a refused connect gives; the server must have
+            // parsed a ClientHello for `localhost` and seen the handshake not complete.
+            let saw = origin.server_saw();
+            assert_eq!(saw.sni.as_deref(), Some("localhost"), "no TLS ClientHello for localhost reached the listener: {saw:?}");
+            assert!(!saw.completed, "the handshake must not complete");
+    }
+        fn a_loopback_destination_without_the_acknowledgement_is_refused_by_address() {
+            // M8 (fix round 2): this test's ORIGINAL name and comment claimed to
+            // observe the TRANSPORT rule ("admit the ADDRESS so the transport rule
+            // is what this test observes") but then set `cfg.allow[0].loopback =
+            // false`, which refuses at D5.2's ADDRESS gate — no TLS handshake ever
+            // happens. Renamed to say what it actually proves; the transport rule
+            // itself is proven by the sibling test right below.
+            let plain = Listener::start(ok_reply("{}"), 1);
+            let (st, mut cfg) = loopback_call(plain.port);
+            cfg.allow_loopback = false;
+            cfg.allow[0].loopback = false;
+            let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
+            assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}");
+    }
+        fn a_plain_http_origin_is_refused_when_the_transport_is_not_downgraded() {
+            // A connector's `destination.tls` is always the literal "required"
+            // (D1), so the ONLY way a call speaks plain `http` is the operator's
+            // D5.5 acknowledgement. Without it, a plain-HTTP origin gets a TLS
+            // handshake it cannot answer — never a silent downgrade.
+            //
+            // M8 (fix round 2): THIS is now the test that actually observes the
+            // TRANSPORT rule — the ADDRESS is admitted (`allow_loopback: true`,
+            // `allow[0].loopback: true`, via `tls_call`), and `force_tls: true`
+            // is what makes the call speak `https` to an origin that only ever
+            // answers plain HTTP, so the handshake — not the address gate — is
+            // what fails.
+            let plain = Listener::start(ok_reply("{}"), 1);
+            let (st, cfg) = tls_call(plain.port, true);
+            let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("no downgrade");
+            assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+    }
+        fn mediated_call_takes_no_principal_parameter() {
+            // A1, pinned at COMPILE time: this ascription stops compiling the moment
+            // `mediated_call` grows a principal — or any second — parameter.
+            let _pin: fn(
+                &crate::RouteContext,
+                MediatedRequest,
+            ) -> Option<Result<MediatedResponse, EgressError>> = crate::RouteContext::mediated_call;
+    }
+        crate::tests::test_support::run_cases!(
+            a_self_signed_certificate_is_rejected_even_for_the_right_name,
+            a_loopback_destination_without_the_acknowledgement_is_refused_by_address,
+            a_plain_http_origin_is_refused_when_the_transport_is_not_downgraded,
+            mediated_call_takes_no_principal_parameter,
+        );
+    }
+
+    #[test]
+    fn escape_field_escapes_cases() {
+        fn escape_field_escapes_backslash_tab_space_and_del_and_preserves_utf8() {
+            // Minor B3 (review-A2A3-r3): `escape_field` had no DIRECT unit test —
+            // only the four B4 process tests exercised space/tab indirectly, so
+            // two of its three loudly-claimed properties (the backslash is
+            // self-escaping, per `:1554-1555`; multibyte UTF-8 survives via the
+            // `chars()` loop, per `:1556-1559`) were unpinned.
+            assert_eq!(escape_field("\\").as_ref(), "\\x5c", "backslash is self-escaping");
+            assert_eq!(escape_field("\t").as_ref(), "\\x09", "tab is escaped, unlike escape_for_audit");
+            assert_eq!(escape_field(" ").as_ref(), "\\x20", "the space-shadowing vector B4 closed");
+            assert_eq!(escape_field("\x7f").as_ref(), "\\x7f", "DEL (0x7f) is an ASCII control byte");
+            assert_eq!(
+                escape_field("héllo wörld").as_ref(),
+                "héllo\\x20wörld",
+                "multibyte UTF-8 (é, ö) survives intact — only the ASCII space is escaped"
+            );
+            assert_eq!(escape_field("").as_ref(), "", "an empty value stays empty");
+    }
+        /// `escape_field`'s `needs_escape` gates every check on `c.is_ascii()`,
+        /// so U+0085 NEL, U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR
+        /// -- each a line break to a Unicode-aware line-oriented reader, even
+        /// though none of them is `\n`/`\r` -- must not pass through raw.
+        /// They are escaped the same way as `escape_for_audit` does:
+        /// `\xNN` for U+0085 (fits a byte), `\u{XXXX}` for U+2028/U+2029
+        /// (above `u8::MAX`). Ordinary non-ASCII (café's é) stays untouched.
+        fn escape_field_escapes_nel_and_line_and_paragraph_separators() {
+            assert_eq!(escape_field("a\u{0085}b").as_ref(), "a\\x85b", "U+0085 NEL is escaped");
+            assert_eq!(
+                escape_field("a\u{2028}b\u{2029}c").as_ref(),
+                "a\\u{2028}b\\u{2029}c",
+                "U+2028 and U+2029 are escaped"
+            );
+            assert_eq!(
+                escape_field("caf\u{00e9}").as_ref(),
+                "caf\u{00e9}",
+                "ordinary non-ASCII stays byte-identical"
+            );
+    }
+        /// `escape_field` must escape the whole C1 range (U+0080-U+009F), as
+        /// `escape_for_audit` does, not only U+0085 NEL. CSI (U+009B) and OSC
+        /// (U+009D) are both live terminal-control-injection vectors (not merely
+        /// line-forgery, since a terminal, unlike a line-oriented reader, acts on
+        /// them directly) and must not pass through raw.
+        fn escape_field_escapes_the_full_c1_range_matching_escape_for_audit() {
+            for cp in 0x80u32..=0x9f {
+                let c = char::from_u32(cp).expect("valid C1 code point");
+                let input = format!("a{c}b");
+                let escaped = escape_field(&input);
+                assert_eq!(
+                    escaped.as_ref(),
+                    format!("a\\x{cp:02x}b"),
+                    "C1 control U+{cp:04X} must be escaped"
+                );
+            }
+            // CSI (U+009B) and OSC (U+009D) named explicitly, per the ruling.
+            assert_eq!(escape_field("\u{009b}").as_ref(), "\\x9b", "CSI (U+009B) is escaped");
+            assert_eq!(escape_field("\u{009d}").as_ref(), "\\x9d", "OSC (U+009D) is escaped");
+            // Ordinary non-ASCII (outside C0/C1/DEL/line-separators) stays
+            // byte-identical.
+            assert_eq!(
+                escape_field("caf\u{00e9}").as_ref(),
+                "caf\u{00e9}",
+                "ordinary non-ASCII stays byte-identical"
+            );
+    }
+        /// restact#674: bidi and other format (Unicode Cf) characters render invisibly or reorder
+        /// the text around them in an operator's log viewer, so a field carrying one is escaped like
+        /// a control character: `\xNN` when it fits a byte, `\u{XXXX}` above.
+        fn escape_field_escapes_bidi_and_format_characters() {
+            for c in [
+                '\u{00ad}', '\u{061c}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}',
+                '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2060}', '\u{2066}',
+                '\u{2067}', '\u{2068}', '\u{2069}', '\u{feff}',
+            ] {
+                let input = format!("a{c}b");
+                let escaped = escape_field(&input);
+                assert!(
+                    !escaped.contains(c),
+                    "format character U+{:04X} must not pass through raw: {escaped:?}",
+                    c as u32
+                );
+                assert!(escaped.starts_with('a') && escaped.ends_with('b'), "{escaped:?}");
+                assert!(escaped.contains('\\'), "U+{:04X} is escaped, not dropped: {escaped:?}", c as u32);
+            }
+            assert_eq!(escape_field("a\u{00ad}b").as_ref(), "a\\xadb", "a soft hyphen fits a byte");
+            assert_eq!(escape_field("a\u{202e}b").as_ref(), "a\\u{202e}b", "RLO escapes like U+2028");
+            // Ordinary non-ASCII, including a combining mark and an emoji, stays byte-identical.
+            assert_eq!(escape_field("caf\u{e9} \u{1f600}\u{301}").as_ref(), "caf\u{e9}\\x20\u{1f600}\u{301}");
+    }
+        crate::tests::test_support::run_cases!(
+            escape_field_escapes_backslash_tab_space_and_del_and_preserves_utf8,
+            escape_field_escapes_nel_and_line_and_paragraph_separators,
+            escape_field_escapes_the_full_c1_range_matching_escape_for_audit,
+            escape_field_escapes_bidi_and_format_characters,
+        );
+    }
+
+    #[test]
+    fn escape_for_audit_cases() {
+        /// restact#674: `escape_for_audit` escapes format (Cf) characters like `escape_field` does.
+        fn escape_for_audit_escapes_bidi_and_format_characters() {
+            assert_eq!(escape_for_audit("a\u{202e}b").as_ref(), "a\\u{202e}b", "RLO escapes like U+2028");
+            assert_eq!(escape_for_audit("a\u{00ad}b").as_ref(), "a\\xadb", "a soft hyphen fits a byte");
+            assert_eq!(escape_for_audit("a\u{200b}b").as_ref(), "a\\u{200b}b");
+            // A single-code-point emoji, an accented letter and a combining mark are unchanged.
+            let plain = "caf\u{e9} \u{1f600}\u{301}";
+            assert!(matches!(escape_for_audit(plain), std::borrow::Cow::Borrowed(_)));
+            assert_eq!(escape_for_audit(plain).as_ref(), plain);
+    }
+        fn escape_for_audit_is_a_byte_identical_no_op_with_no_control_bytes() {
+            // ADR-0100 D10:
+            // the CONTROL for `wasm_exec.rs::fire_hook` and
+            // `registrations.rs::fire` routing a guest invocation error's `{e}`
+            // through `escape_for_audit` — this must be a true no-op (and,
+            // implementation detail, the `Cow::Borrowed` fast path, never an
+            // allocation) on text with no control byte to escape, so the fix
+            // does not mangle the ordinary single-line guest-error case. A space
+            // is deliberately included (unlike `escape_field`, this function
+            // leaves it alone — it is always the LAST field on its line).
+            let single_line = "script-error: Error: ordinary failure, nothing to escape here";
+            let escaped = escape_for_audit(single_line);
             assert_eq!(
                 escaped.as_ref(),
-                format!("a\\x{cp:02x}b"),
-                "C1 control U+{cp:04X} must be escaped"
+                single_line,
+                "escape_for_audit must be byte-identical when there is no control byte"
             );
-        }
-        // CSI (U+009B) and OSC (U+009D) named explicitly, per the ruling.
-        assert_eq!(escape_field("\u{009b}").as_ref(), "\\x9b", "CSI (U+009B) is escaped");
-        assert_eq!(escape_field("\u{009d}").as_ref(), "\\x9d", "OSC (U+009D) is escaped");
-        // Ordinary non-ASCII (outside C0/C1/DEL/line-separators) stays
-        // byte-identical.
-        assert_eq!(
-            escape_field("caf\u{00e9}").as_ref(),
-            "caf\u{00e9}",
-            "ordinary non-ASCII stays byte-identical"
-        );
-    }
-
-    /// restact#674: bidi and other format (Unicode Cf) characters render invisibly or reorder
-    /// the text around them in an operator's log viewer, so a field carrying one is escaped like
-    /// a control character: `\xNN` when it fits a byte, `\u{XXXX}` above.
-    #[test]
-    fn escape_field_escapes_bidi_and_format_characters() {
-        for c in [
-            '\u{00ad}', '\u{061c}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}',
-            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2060}', '\u{2066}',
-            '\u{2067}', '\u{2068}', '\u{2069}', '\u{feff}',
-        ] {
-            let input = format!("a{c}b");
-            let escaped = escape_field(&input);
             assert!(
-                !escaped.contains(c),
-                "format character U+{:04X} must not pass through raw: {escaped:?}",
-                c as u32
+                matches!(escaped, std::borrow::Cow::Borrowed(_)),
+                "the no-op path must borrow, not allocate a copy"
             );
-            assert!(escaped.starts_with('a') && escaped.ends_with('b'), "{escaped:?}");
-            assert!(escaped.contains('\\'), "U+{:04X} is escaped, not dropped: {escaped:?}", c as u32);
-        }
-        assert_eq!(escape_field("a\u{00ad}b").as_ref(), "a\\xadb", "a soft hyphen fits a byte");
-        assert_eq!(escape_field("a\u{202e}b").as_ref(), "a\\u{202e}b", "RLO escapes like U+2028");
-        // Ordinary non-ASCII, including a combining mark and an emoji, stays byte-identical.
-        assert_eq!(escape_field("caf\u{e9} \u{1f600}\u{301}").as_ref(), "caf\u{e9}\\x20\u{1f600}\u{301}");
     }
-
-    /// restact#674: `escape_for_audit` escapes format (Cf) characters like `escape_field` does.
-    #[test]
-    fn escape_for_audit_escapes_bidi_and_format_characters() {
-        assert_eq!(escape_for_audit("a\u{202e}b").as_ref(), "a\\u{202e}b", "RLO escapes like U+2028");
-        assert_eq!(escape_for_audit("a\u{00ad}b").as_ref(), "a\\xadb", "a soft hyphen fits a byte");
-        assert_eq!(escape_for_audit("a\u{200b}b").as_ref(), "a\\u{200b}b");
-        // A single-code-point emoji, an accented letter and a combining mark are unchanged.
-        let plain = "caf\u{e9} \u{1f600}\u{301}";
-        assert!(matches!(escape_for_audit(plain), std::borrow::Cow::Borrowed(_)));
-        assert_eq!(escape_for_audit(plain).as_ref(), plain);
+        fn escape_for_audit_escapes_a_guests_embedded_newline_but_leaves_the_space() {
+            // The positive half of the same control: a guest's own thrown Error
+            // text CAN carry a raw newline (`throw new Error("x\nfatal ...")`,
+            // not merely a multi-line stack trace) — closed to one line, with
+            // the space this function deliberately leaves alone (it is always
+            // the last, free-form field on its line, so nothing follows it to
+            // shadow).
+            assert_eq!(
+                escape_for_audit("x\nfatal c7sforged").as_ref(),
+                "x\\x0afatal c7sforged",
+                "the embedded raw newline is escaped; the space is not"
+            );
     }
-
-    #[test]
-    fn escape_for_audit_is_a_byte_identical_no_op_with_no_control_bytes() {
-        // ADR-0100 D10:
-        // the CONTROL for `wasm_exec.rs::fire_hook` and
-        // `registrations.rs::fire` routing a guest invocation error's `{e}`
-        // through `escape_for_audit` — this must be a true no-op (and,
-        // implementation detail, the `Cow::Borrowed` fast path, never an
-        // allocation) on text with no control byte to escape, so the fix
-        // does not mangle the ordinary single-line guest-error case. A space
-        // is deliberately included (unlike `escape_field`, this function
-        // leaves it alone — it is always the LAST field on its line).
-        let single_line = "script-error: Error: ordinary failure, nothing to escape here";
-        let escaped = escape_for_audit(single_line);
-        assert_eq!(
-            escaped.as_ref(),
-            single_line,
-            "escape_for_audit must be byte-identical when there is no control byte"
-        );
-        assert!(
-            matches!(escaped, std::borrow::Cow::Borrowed(_)),
-            "the no-op path must borrow, not allocate a copy"
+        /// An Owned path that pushed `b as char` per
+        /// BYTE would treat every non-control BYTE of a multi-byte UTF-8 sequence
+        /// as its own standalone codepoint once ANY control byte forces that
+        /// path -- corrupting every guest error that legitimately mixes a raw
+        /// newline (routine: a JS stack trace) with non-ASCII text (a thrown
+        /// message in any language other than English). The Owned path iterates
+        /// `chars()` instead, as `escape_field` does: non-ASCII passes through
+        /// bit-for-bit, whole.
+        fn escape_for_audit_leaves_multibyte_utf8_intact_once_a_control_byte_forces_the_owned_path() {
+            let input = "\u{9519}\u{8bef}: échec\nnaïve \u{2713}";
+            let escaped = escape_for_audit(input);
+            assert_eq!(
+                escaped,
+                "\u{9519}\u{8bef}: échec\\x0anaïve \u{2713}",
+                "every non-ASCII character must survive whole, byte for byte; only the \\n is escaped"
+            );
+    }
+        crate::tests::test_support::run_cases!(
+            escape_for_audit_escapes_bidi_and_format_characters,
+            escape_for_audit_is_a_byte_identical_no_op_with_no_control_bytes,
+            escape_for_audit_escapes_a_guests_embedded_newline_but_leaves_the_space,
+            escape_for_audit_leaves_multibyte_utf8_intact_once_a_control_byte_forces_the_owned_path,
         );
     }
 
     #[test]
-    fn escape_for_audit_escapes_a_guests_embedded_newline_but_leaves_the_space() {
-        // The positive half of the same control: a guest's own thrown Error
-        // text CAN carry a raw newline (`throw new Error("x\nfatal ...")`,
-        // not merely a multi-line stack trace) — closed to one line, with
-        // the space this function deliberately leaves alone (it is always
-        // the last, free-form field on its line, so nothing follows it to
-        // shadow).
-        assert_eq!(
-            escape_for_audit("x\nfatal c7sforged").as_ref(),
-            "x\\x0afatal c7sforged",
-            "the embedded raw newline is escaped; the space is not"
-        );
+    fn escape_for_audit_escapes_cases() {
+        /// C0 (e.g. `\n`) and DEL are escaped
+        /// (via `u8::is_ascii_control`), but a C1 control (U+0080-U+009F,
+        /// e.g. U+0085 NEL) is invisible to that ASCII-only byte check -- a
+        /// string containing ONLY a C1 control and otherwise plain ASCII must not take
+        /// the no-op fast path and return the raw control byte
+        /// unescaped, which a Unicode-aware line-oriented reader treats as a
+        /// line terminator (the same forging class C0's `\n` exists to close).
+        /// C0, DEL AND C1 must all be escaped by this function specifically, not by a narrower ASCII-only field
+        /// escaper; see `escape_field_escapes_the_full_c1_range_matching_escape_for_audit` below.
+        fn escape_for_audit_escapes_a_c1_control_not_just_c0_and_del() {
+            let input = "a\u{0085}b caf\u{00e9}\u{007f}c";
+            let escaped = escape_for_audit(input);
+            assert_eq!(
+                escaped,
+                "a\\x85b caf\u{00e9}\\x7fc",
+                "the C1 control (\\x85) and DEL (\\x7f) are both escaped; café's é is untouched"
+            );
     }
-
-    /// The Owned path (`out.push(b as char)` per
-    /// BYTE) treats every non-control BYTE of a multi-byte UTF-8 sequence
-    /// as its own standalone codepoint once ANY control byte forces that
-    /// path -- corrupting every guest error that legitimately mixes a raw
-    /// newline (routine: a JS stack trace) with non-ASCII text (a thrown
-    /// message in any language other than English). The fix iterates
-    /// `chars()`, as `escape_field` already does: non-ASCII passes through
-    /// bit-for-bit, whole.
-    #[test]
-    fn escape_for_audit_leaves_multibyte_utf8_intact_once_a_control_byte_forces_the_owned_path() {
-        let input = "\u{9519}\u{8bef}: échec\nnaïve \u{2713}";
-        let escaped = escape_for_audit(input);
-        assert_eq!(
-            escaped,
-            "\u{9519}\u{8bef}: échec\\x0anaïve \u{2713}",
-            "every non-ASCII character must survive whole, byte for byte; only the \\n is escaped"
-        );
+        /// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are treated as
+        /// line breaks by a Unicode-aware line splitter (unlike a byte-oriented
+        /// reader, which only stops at `\n`/`\r`) -- a value carrying one of
+        /// these can still forge a line for such a reader even after `\n`
+        /// itself is closed. Both are above `u8::MAX`, so they need a WIDER
+        /// escape than this function's existing `\xNN` (byte) form; escaped as
+        /// `\u{XXXX}`, the four-hex-digit Rust-char-literal spelling, distinct
+        /// from `\x` so the two forms can never be confused.
+        fn escape_for_audit_escapes_line_and_paragraph_separators() {
+            let input = "a\u{2028}b\u{2029}caf\u{00e9}c";
+            let escaped = escape_for_audit(input);
+            assert_eq!(
+                escaped, "a\\u{2028}b\\u{2029}caf\u{00e9}c",
+                "U+2028 and U+2029 are escaped; café's é is untouched"
+            );
     }
-
-    /// C0 (e.g. `\n`) and DEL are already escaped
-    /// today (via `u8::is_ascii_control`), but a C1 control (U+0080-U+009F,
-    /// e.g. U+0085 NEL) is invisible to that ASCII-only byte check -- a
-    /// string containing ONLY a C1 control and otherwise plain ASCII takes
-    /// the no-op fast path today and returns the raw control byte
-    /// unescaped, which a Unicode-aware line-oriented reader treats as a
-    /// line terminator (the same forging class C0's `\n` exists to close).
-    /// The orchestrator's ruling (m-6) is explicit: C0, DEL AND C1 must all
-    /// be escaped by this function specifically. (Round 1's comment here
-    /// said `escape_field` kept its own narrower ASCII-only definition,
-    /// "routed separately, not fixed in this round" -- Round 2's nit closes
-    /// that gap too; see `escape_field_escapes_the_full_c1_range_matching_
-    /// escape_for_audit` below.)
-    #[test]
-    fn escape_for_audit_escapes_a_c1_control_not_just_c0_and_del() {
-        let input = "a\u{0085}b caf\u{00e9}\u{007f}c";
-        let escaped = escape_for_audit(input);
-        assert_eq!(
-            escaped,
-            "a\\x85b caf\u{00e9}\\x7fc",
-            "the C1 control (\\x85) and DEL (\\x7f) are both escaped; café's é is untouched"
-        );
-    }
-
-    /// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are treated as
-    /// line breaks by a Unicode-aware line splitter (unlike a byte-oriented
-    /// reader, which only stops at `\n`/`\r`) -- a value carrying one of
-    /// these can still forge a line for such a reader even after `\n`
-    /// itself is closed. Both are above `u8::MAX`, so they need a WIDER
-    /// escape than this function's existing `\xNN` (byte) form; escaped as
-    /// `\u{XXXX}`, the four-hex-digit Rust-char-literal spelling, distinct
-    /// from `\x` so the two forms can never be confused.
-    #[test]
-    fn escape_for_audit_escapes_line_and_paragraph_separators() {
-        let input = "a\u{2028}b\u{2029}caf\u{00e9}c";
-        let escaped = escape_for_audit(input);
-        assert_eq!(
-            escaped, "a\\u{2028}b\\u{2029}caf\u{00e9}c",
-            "U+2028 and U+2029 are escaped; café's é is untouched"
+        crate::tests::test_support::run_cases!(
+            escape_for_audit_escapes_a_c1_control_not_just_c0_and_del,
+            escape_for_audit_escapes_line_and_paragraph_separators,
         );
     }
 }

@@ -1,8 +1,8 @@
 # REST:ACT documentation
 
 These pages document restactd, the reference implementation of REST:ACT. The conceptual model is in
-[`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) and the normative wire format is in the
-[core protocol draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md),
+[`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md) and the normative wire format is in the
+[core protocol draft](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md),
 its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft. They are
 written as Internet-Drafts and not yet submitted to the IETF.
 
@@ -34,7 +34,7 @@ across all languages is covered in [authoring verbs](authoring-verbs.md).
 ## Operate
 
 [Production checklist](operate/production.md), [Docker](operate/docker.md),
-[storage](operate/storage.md), [observability](operate/observability.md), [performance](operate/performance.md) and
+[storage](operate/storage.md), [seeding content at startup](seeding.md), [observability](operate/observability.md), [performance](operate/performance.md) and
 [troubleshooting](operate/troubleshooting.md).
 
 ## Reference
@@ -60,7 +60,7 @@ and C4 views ([context](architecture/c4-context.md), [containers](architecture/c
 ## Project
 
 [Status](project/status.md), [stability and versioning](project/stability.md), [limits](project/limits.md), the [glossary](reference/glossary.md), the [FAQ](project/faq.md), [contributing](project/contributing.md) and [releasing](project/releasing.md).
-Deferred work is tracked in [GitHub issues](https://github.com/stackumi/restactd/issues).
+Deferred work is tracked in [GitHub issues](https://github.com/restact/restactd/issues).
 
 ## Visual identity
 
@@ -68,4 +68,4 @@ The name, mark, colour and type are described in [Visual identity](design/restac
 with SVG assets in `docs/images/`.
 
 Agent skills distilled from these pages live in [`plugins/`](../plugins/README.md); after changing a
-page, run `make plugins-check` to see whether a derived cheat-sheet needs review.
+page, run `make plugins-check` to see whether a derived cheat-sheet needs review (edit it, or add a `Plugins-Reviewed:` commit trailer once you have checked it).

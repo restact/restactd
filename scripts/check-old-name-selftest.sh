@@ -32,7 +32,7 @@ gate() {
   printf '%s\n' "$content" > "$root/$name"; made+=("$name")
   GIT_INDEX_FILE="$tmpidx" git read-tree HEAD || { echo "cannot read HEAD into a temporary index"; exit 2; }
   GIT_INDEX_FILE="$tmpidx" git update-index --add -- "$name" || { echo "cannot stage $name"; exit 2; }
-  if [ "$whole" = 1 ]; then OUT="$(GIT_INDEX_FILE="$tmpidx" make --no-print-directory check-old-name 2>&1)"; RC=$?
+  if [ "$whole" = 1 ]; then OUT="$(GIT_INDEX_FILE="$tmpidx" ./scripts/check-old-name.sh 2>&1)"; RC=$?
   else OUT="$(GIT_INDEX_FILE="$tmpidx" ./scripts/check-old-name.sh "$name" 2>&1)"; RC=$?; fi
   rm -f "$root/$name"
 }
@@ -48,8 +48,9 @@ passes() { # passes <label> <name> <content>
 }
 
 # Baseline: the real tree passes (a gate that fails on a clean tree makes every row below vacuous).
+# Calls check-old-name.sh directly so test_rebrand.py is not re-run 2 extra times (check-old-name runs it).
 GIT_INDEX_FILE="$tmpidx" git read-tree HEAD
-OUT="$(GIT_INDEX_FILE="$tmpidx" make --no-print-directory check-old-name 2>&1)"; RC=$?
+OUT="$(GIT_INDEX_FILE="$tmpidx" ./scripts/check-old-name.sh 2>&1)"; RC=$?
 [ "$RC" -eq 0 ] && ok "baseline: the unmodified tree passes" || bad "baseline: the unmodified tree fails: $(printf '%s' "$OUT" | tail -3 | tr '\n' '|' | head -c 300)"
 
 # The rebrand tool's own unit self-test runs inside the gate, so it cannot drift unnoticed (restact#535).

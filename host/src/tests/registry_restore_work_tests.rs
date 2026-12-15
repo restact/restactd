@@ -25,6 +25,12 @@ const LARGE: usize = 2000;
 
 fn record(route: &str, sha: &str) -> DeploymentRecord {
     DeploymentRecord {
+        call_owners: Default::default(),
+        code_written_by: None,
+        code_full_authority: false,
+        code_written_delegated: false,
+        declarations_written_by: None,
+        props_written_by: None,
         route: route.to_string(),
         kind: "action".to_string(),
         sha256: sha.to_string(),

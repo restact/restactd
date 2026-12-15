@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0043 — `*:<verbName>` compose-call patterns (dynamic dispatch targets)
 
+Amended by [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): under lent authority a pattern edge reaches only the lender's own verbs, and an exact edge's owner is recorded when the caller is written.
+
 
 ## Context
 
@@ -56,7 +58,7 @@ a fixed verb name (the name follows the deployable-verb grammar `[a-z][a-zA-Z0-9
 - Coverage: conformance `COMPOSE/PATTERN-RAO` gated on `compose-patterns`, plus the host's unit and
   HTTP tests.
 
-## Amendment (2026-11-17, stackumi/restact#136): an edge's kind is recorded when the caller is written
+## Amendment (2026-11-17, restact/restact#136): an edge's kind is recorded when the caller is written
 
 The core draft fixes each edge's kind when the caller's record is written, not at each call. Resolving the callee
 on every call let whoever could redeploy a callee turn an action's declared call to a function into a side-effecting

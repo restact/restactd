@@ -8,6 +8,8 @@ use tokio::net::TcpListener;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_embedder_provider_installed_first_is_neither_replaced_nor_broken() {
+    // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider().install_default().unwrap();
     let before = std::sync::Arc::as_ptr(rustls::crypto::CryptoProvider::get_default().unwrap());
 

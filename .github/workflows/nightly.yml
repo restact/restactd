@@ -6,6 +6,9 @@
 #
 # image-pins: asks each registry whether every digest-pinned container image is still served, so a rebuilt
 # tag that drops its old digest turns the nightly red before a release or a docs build trips over it.
+#
+# quickjs-asan: the vendored QuickJS memory-limit cells under ASan and UBSan, every night whatever changed (ci.yml runs them on a change under
+# examples/js-runner/quickjs).
 name: nightly
 
 on:
@@ -20,21 +23,12 @@ permissions:
 jobs:
   pins:
     name: pins behind the cooldown rule
-    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
       issues: write
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
-        run: |
-          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
-          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -59,19 +53,33 @@ jobs:
 
   image-pins:
     name: image pins still resolve
-    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
-      # Same guard as the pins job above: a self-hosted runner serves only the private repository.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
-        run: |
-          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
-          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: check every pinned image digest is still served
         run: bash scripts/ci/check-image-pins-resolve.sh
+
+  quickjs-asan:
+    name: QuickJS memory-limit cells under ASan and UBSan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: clang with the ASan runtime
+        run: |
+          if echo 'int main(void){return 0;}' | clang -fsanitize=address,undefined -x c - -o "$RUNNER_TEMP/asan-probe" 2>/dev/null; then
+            exit 0
+          fi
+          # installed here until the runner image ships clang
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-rt-dev
+      - name: QuickJS memory-limit cells under ASan and UBSan (ADR-0182)
+        run: make quickjs-memlimit-asan

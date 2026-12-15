@@ -48,7 +48,7 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
   can also arrive mid-stream, when the stream reaches an event only after an edit that
   followed it (you paused reading, the server was busy, or it came through a multi-node log).
 - Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
-  `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it is unattested.
+  `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it, or whose `kind` you do not recognize, is unattested.
 - Streams are capped in number (`503` past the cap, or when the server cannot read its event log; retry) and in lifetime (the server
   ends them periodically; clients are expected to auto-reconnect —
   `EventSource` does).
