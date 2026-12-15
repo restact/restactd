@@ -714,13 +714,13 @@ async fn firings(w: &W) {
     w.obj(&at, &topic).await;
     w.must_deploy(&at, &format!("{j2}:run"), "kind=action&exec=owner", &job_src("alice-v1")).await;
     share_write(w, &at, &format!("{j2}:run"), &bob).await;
-    let uid = w.subscription(&at, &topic, &format!("{j2}:run")).await;
+    let rid = w.subscription(&at, &topic, &format!("{j2}:run")).await;
     w.deliver(&topic).await;
     assert_eq!(w.num(&at, &j2, "n").await, 1, "control: the subscription fires");
     put_code(w, &bt, &format!("{j2}:run"), &job_src("bob-v2"), "bob").await;
     w.deliver(&topic).await;
     assert_eq!(w.num(&at, &j2, "n").await, 1, "the replaced target did not run for the publish");
-    let rec = record(w, "subscriptions", &uid, &at).await;
+    let rec = record(w, "subscriptions", &rid, &at).await;
     assert_eq!(rec["lastOutcome"], "error", "{rec}");
     assert_eq!(rec["lastError"]["code"], "unavailable", "{rec}");
 

@@ -484,7 +484,7 @@ impl DeploymentRecord {
     /// code or policy write with no prior record leaves them unset.
     pub fn apply_writers(&mut self, prior: Option<&DeploymentRecord>, authored: Authored, writer: Option<&str>, delegated: bool) {
         let writer = writer.map(str::to_string);
-        // Both marks need the writer to be the owner now, so a verb reowned to its writer carries neither.
+        // Both marks need the writer to be the owner at this write, so a verb reowned to its writer carries neither.
         let by_owner = writer.as_deref() == Some(self.owner.as_str());
         let (full, by_delegate) = (by_owner && !delegated, by_owner && delegated);
         let Some(prior) = prior else {

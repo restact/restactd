@@ -69,8 +69,7 @@ for the tree (ADR-0147), carries no `Retry-After`, and names no route or princip
 its caller's compose error, which the caller may catch; a firing's root refusal is the firing's outcome (a
 host-minted `delegation-bound` is recorded as `skipped`, an `unavailable` as an `error`, ADR-0146). The skip
 covers every host-minted `delegation-bound` at a firing root, so ADR-0109 D6 c's refusal at a stamped
-`runs_as=owner` target, which a firing in the host process once recorded as an `error`, is a skip there too, as it
-already was under isolation.
+`runs_as=owner` target is a skip too, in the host process as under isolation.
 
 ### D3 — The record
 
@@ -161,7 +160,7 @@ These are the recommended options of the design review, recorded as made and fla
 - Amendment lines: ADR-0039 (a hook's subtree), ADR-0044 (the subtree rule), ADR-0045 (firings), ADR-0052 (natives
   exempt, shadowing uploads not), ADR-0060 (a grantee's replacement does not run under lent authority), ADR-0109 D6
   (code installed under delegation never runs below a lent frame unless it switches itself), ADR-0191 D7 (the writer
-  record gains the full-authority mark).
+  record gains the two code-writer marks).
 
 ## Channel reach (consumer ADR-0052)
 

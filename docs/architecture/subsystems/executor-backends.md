@@ -250,7 +250,8 @@ A schedule or subscription firing lends its registrant's authority to its target
 lent in a worker as in process. `WireRequest.firing` carries that fact: `wire_request` fills it from the thread-local
 `delegation::in_firing`, which `registrations::fire` sets around its one `Executor::invoke`, and it is omitted when
 false, so any other request is byte-identical to one sent before the rule. `run_worker` re-establishes it with
-`with_firing` around its invoke, and `run_tree` reads it once into the root frame. A hook tree needs no member: its
+`with_firing` around its invoke, and `tree_origin` reads it at the two invoke entries and hands the origin to
+`run_tree` for the root frame. A hook tree needs no member: its
 origin is passed by `fire_hook`, which runs in the process that made the write. The check reads
 `DeployedVerb.code_writer`, derived from the stored record's `code_full_authority` and `code_written_delegated`
 members when the registry indexes it, in the parent and in every worker; the store keeps both in the record's JSON.

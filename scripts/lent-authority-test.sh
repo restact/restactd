@@ -318,7 +318,11 @@ c17_firings() {
 # P6: the check reads the stored record, not the child's language, and the parent's language is no exemption.
 p6_python_parent() {
   local p="$1"
-  [ -f "$PY_RUNNER" ] || { say "[$p] P6 skipped: Python runner not built (scripts/build-py-runner.sh)"; return 0; }
+  if [ ! -f "$PY_RUNNER" ]; then
+    if [ "${RESTACT_REQUIRE_PY:-0}" = 1 ]; then bad "[$p] P6: Python runner missing but RESTACT_REQUIRE_PY=1 (scripts/build-py-runner.sh)"
+    else say "[$p] P6 skipped: Python runner not built (scripts/build-py-runner.sh)"; fi
+    return 0
+  fi
   say "[$p] P6 a Python runs_as=owner parent composing a grantee-written child"
   world "$p"
   req -H "$(auth "$A")" -X POST -H "$PYC" --data-binary "$(printf 'def invoke(i):\n    return compose("%s", "")' "$p-c:run")" \
