@@ -3464,12 +3464,21 @@ impl HostState {
         path: String,
         name: String,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        // Attenuation + deny-by-default, same as get/set. The read core (resolve +
+        // Attenuation + deny-by-default, same as get/set. For another path the read core (resolve +
         // ACL + scope + bounded inheritance) lives on `ExecCtx`, symmetric with
         // `object_set_at`, so it is the single source of truth shared with any other
         // caller and is unit-testable without a full `HostState`.
         if !self.effective.data {
             return Ok(None);
+        }
+        // The verb's OWN bound object is read through the bound `get` (buffer, `inherit` rule, read gate),
+        // as `set-at` of it routes to `set` (same literal comparison), so the two views of one key
+        // cannot differ at either consistency level or under isolation. An unaddressable path never matches,
+        // so it still reads the store's refusal.
+        if self.data.as_ref().is_some_and(|d| !d.object_path.is_empty() && d.object_path == path)
+            && is_addressable_object_path(&path)
+        {
+            return self.get_value(name);
         }
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with

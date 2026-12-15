@@ -189,7 +189,10 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
   containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
-  inheritance chain, gated by that object's read ACL. A property that is absent or not readable
+  inheritance chain, gated by that object's read ACL. Given the bound object's own concrete path
+  (what `path()` returns), it is `get`: the same read of this invocation's own writes, the same
+  `inherit` rule and the same read gate. Any other spelling of the path, such as one with a trailing
+  slash or the `{id}` route pattern, reads the stored object. A property that is absent or not readable
   returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
   `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
   bound object before the verb runs.

@@ -189,3 +189,10 @@ a positive control where the result is `none`) and `scripts/cas-test.sh` (`make
 cas-test`, part of `make suites`) on both executor backends. There is no conformance case:
 exercising the binding requires deploying a verb, and the conformance suite cannot assume a
 scripting tier.
+
+## Amendment (2026-12-15, restactd#1273): get-at of the bound path is the bound get
+
+`get-at` of the path `path()` returns reads as `get` does: this invocation's buffered writes and removals, the
+`inherit` rule for an object that does not exist yet (restact#539) and the same read gate, so a caller who may not
+read the object gets from it what `get` gives. The path is compared literally, as `set-at` compares it to route a
+write of the bound object to `set`; any other spelling reads the store. A `get-at` of any other path is unchanged.
