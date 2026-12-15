@@ -594,7 +594,10 @@ async fn w8_a_schedules_call_charges_its_registrant() {
     let bytes = wat_unique(840);
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let seeder = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).unwrap();
-    seeder.deploy(&target, &bytes, opts(Some("alice"))).expect("deploy the target as alice");
+    // Owned and written by alice: a firing runs only code its owner wrote (ADR-0196).
+    let mut owned = opts(Some("alice"));
+    owned.policy = crate::policy::Policy::default_for("alice");
+    seeder.deploy(&target, &bytes, owned).expect("deploy the target as alice");
     let (st, exec) = world(store, true);
     let body = format!(r#"{{"target":"{target}","intervalSeconds":10}}"#).into_bytes();
     let (status, text) = req(&st, "POST", "/v1/schedules", Some("carol"), "application/json", body).await;

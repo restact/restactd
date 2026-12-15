@@ -24,7 +24,6 @@ macro_rules! cell {
                 let Some(w) = W::new(b.store.clone()) else {
                     return;
                 };
-                eprintln!("[{}]", b.name);
                 $core(&w).await;
             }
         }
@@ -446,7 +445,6 @@ async fn lent_c12_a_switch_to_the_anonymous_principal_lends_nothing() {
         let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
         let w = W::from(finish(st, &store), store, None);
-        eprintln!("[{}]", b.name);
         let open = |m: &'static str, uri: String, body: String| {
             let w = &w;
             async move {
@@ -486,7 +484,6 @@ async fn lent_c13_a_child_with_no_recorded_writer_is_refused() {
         let Some(w) = W::new(b.store.clone()) else {
             return;
         };
-        eprintln!("[{}]", b.name);
         let l = world(&w, false).await;
         ran(&run(&w, None, &l.parent()).await, "alice-v1", "control");
         // The shape of a seeded record: nothing records who wrote its code (ADR-0191, ADR-0193).
@@ -495,6 +492,63 @@ async fn lent_c13_a_child_with_no_recorded_writer_is_refused() {
         w.store.put_deployment(&rec).expect("put");
         let w2 = w.reload();
         not_written_by_owner(&run(&w2, None, &l.parent()).await, "a record with no code writer (fail closed)");
+    }
+}
+
+// ---- C14 (b) a native that runs as its owner is a switch point ----------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lent_c14b_a_native_that_runs_as_its_owner_lends_to_what_it_composes() {
+    for b in bk() {
+        if !have_runner() {
+            return;
+        }
+        let (alice, at) = person("lnat");
+        let (bob, bt) = person("lnbob");
+        let child = uniq("lnc");
+        let child_route = format!("{child}:run");
+        let store = b.store.clone();
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let handler_target = child_route.clone();
+        let handler: crate::wasm_exec::NativeHandler = Arc::new(move |ctx: &mut crate::wasm_exec::NativeCtx| {
+            let out = match ctx.compose(&handler_target, Vec::new()) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
+                Err(e) => format!("{}|{}", e.code, e.message),
+            };
+            Ok(out.into_bytes())
+        });
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy {
+                owner: alice.clone(),
+                read: vec![crate::policy::Subject::Public],
+                execute: vec![crate::policy::Subject::Public],
+                write: vec![crate::policy::Subject::Owner],
+            },
+        );
+        spec.runs_as_owner = true;
+        spec.granted_compose = true;
+        spec.allowed_calls.insert(child_route.clone());
+        exec.register_native_verb("lnat/{id}:nat", spec, handler);
+        let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let w = W::from(finish(st, &store), store, None);
+        w.obj(&at, &child).await;
+        w.must_deploy(&at, &child_route, "kind=action&exec=owner", &fn_src("alice-v1")).await;
+        share_write(&w, &at, &child_route, &bob).await;
+        let carol = token(&uniq("carol"));
+        let call = |tok: String| {
+            let w = &w;
+            async move { run(w, Some(&tok), "lnat/1:nat").await }
+        };
+        let r = call(carol.clone()).await;
+        assert!(r.status == StatusCode::OK && r.text.contains("alice-v1"), "control: the native composes alice's child under her authority: {} {}", r.status, r.text);
+        put_code(&w, &bt, &child_route, &fn_src("bob-v2"), "bob").await;
+        let r = call(carol.clone()).await;
+        assert!(r.text.contains("unavailable|") && r.text.contains("code was not written by its owner"), "the child under the native's switch is refused: {} {}", r.status, r.text);
+        assert!(!r.text.contains("bob-v2"), "{}", r.text);
+        resave(&w, &at, &child_route).await;
+        let r = call(carol).await;
+        assert!(r.text.contains("bob-v2"), "re-saved: {}", r.text);
     }
 }
 

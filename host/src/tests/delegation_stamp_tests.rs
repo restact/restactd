@@ -3391,7 +3391,7 @@ async fn b1_an_off_node_skips_a_peers_live_registration() {
         let sw = uniq("sw");
         w.obj(&at, &sw).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&dt, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
+        w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
             .await;
         let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
         let a = off_node(&w.store);
@@ -3557,7 +3557,7 @@ async fn n1_a_node_without_a_signing_secret_skips_a_peers_live_registration() {
         let sw = uniq("sw");
         w.obj(&at, &sw).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&dt, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
+        w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
             .await;
         let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
         let exec = WasmtimeExecutor::new(w.store.clone()).expect("executor");
