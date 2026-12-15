@@ -525,7 +525,7 @@ STATIC_GATES += check-c4
 ci: host-doc
 
 .PHONY: ci-static
-ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (always runs): the guards that compile no crate and need no Docker
+ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (always runs): the guards that build no workspace crate (release-static compiles two throwaway probe crates) and need no Docker
 
 # Separate prerequisite lines keep the long `ci:` and `clippy-guests` recipes untouched.
 clippy-guests: clippy-wasm-runner

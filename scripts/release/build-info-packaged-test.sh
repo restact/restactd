@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# The version token of a packaged crate (ADR-0124 D2): a crate with the .cargo_vcs_info.json that only `cargo package`
-# writes reports its crate version, a source build reports `dev`. Builds the real host/ and cli/ build scripts into
-# a dependency-free probe crate (no network, no restactd build) and reads the line they stamp.
+# A packaged crate (.cargo_vcs_info.json beside the manifest) reports its crate version, a source build `dev` (ADR-0124 D2).
+# Runs the real host/ and cli/ build scripts in a dependency-free probe crate, offline.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"; R="$(cd "$here/../.." && pwd)"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/build-info-packaged-test.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
-fail=0; ok() { echo "ok   - $1"; }; bad() { echo "FAIL - $1"; fail=1; }
+fail=0; n=0; ok() { echo "ok   - $1"; }; bad() { echo "FAIL - $1"; fail=1; }
 SHA=2c46581a1b2c3d4e5f60718293a4b5c6d7e8f901
 
 probe() { # crate-dir -> $tmp/<crate-dir>: a copy of its build script around a main that prints the stamped line
@@ -16,8 +15,9 @@ probe() { # crate-dir -> $tmp/<crate-dir>: a copy of its build script around a m
 }
 run() { # crate-dir [VAR=value ...] -> OUT, RC
   d="$tmp/$1"; shift
+  n=$((n + 1)) # a fresh target per run: the build script watches the vcs file only while it exists
   OUT="$(cd "$d" && env -u RESTACT_RELEASE_VERSION -u RESTACT_BUILD_COMMIT -u RESTACT_BUILD_JS_RUNNER_SHA -u RESTACT_BUILD_PY_RUNNER_SHA \
-    CARGO_TARGET_DIR="$tmp/target" "$@" cargo run -q --offline 2>&1)"; RC=$?
+    CARGO_TARGET_DIR="$tmp/target-$n" "$@" cargo run -q --offline 2>&1)"; RC=$?
 }
 
 for c in host cli; do
@@ -31,7 +31,7 @@ for c in host cli; do
   run "$c" RESTACT_RELEASE_VERSION=0.1.0
   case "$OUT" in "0.1.0 commit="*) ok "$c: a packaged crate with a matching RESTACT_RELEASE_VERSION reports the crate version" ;; *) bad "$c: matching release variable; rc=$RC out: $OUT" ;; esac
   run "$c" RESTACT_RELEASE_VERSION=0.2.0
-  if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -q RESTACT_RELEASE_VERSION; then ok "$c: a packaged crate refuses a RESTACT_RELEASE_VERSION that differs"
-  else bad "$c: a differing release variable must fail the build, naming it; rc=$RC out: $OUT"; fi
+  if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -q RESTACT_RELEASE_VERSION && printf '%s' "$OUT" | grep -q 0.2.0 && printf '%s' "$OUT" | grep -q 0.1.0; then ok "$c: a packaged crate refuses a RESTACT_RELEASE_VERSION that differs"
+  else bad "$c: a differing release variable must fail the build, naming it and both versions; rc=$RC out: $OUT"; fi
 done
 exit "$fail"
