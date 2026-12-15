@@ -49,6 +49,11 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   binary), so `main` must call `restactd::run` before it writes anything to stdout. A binary that cannot (a test
   harness) names one that can, such as the stock `restactd`. The path is resolved once at boot, an unresolvable path
   refuses boot, and a binary that gives no probe answer refuses boot.
+- **Debug builds:** Cargo ignores a dependency's `[profile]`, so your crate does not get restactd's
+  `[profile.dev.package.*]` overrides (the Cranelift compile path at `opt-level = 3`). Without them a cold debug boot can
+  hit `RESTACT_COMPILE_CPU_SECONDS` (30 s) compiling the JS or Python runner: a boot warning, that tier off, `415` on
+  script uploads. Copy the block from restactd's root `Cargo.toml` into your workspace root (listed in
+  `docs/building-applications.md`). Release builds are unaffected.
 - `reserve_subject_prefix("agent:")` makes an OIDC or trusted-header subject that starts with the prefix
   fail `401`; an HS256 bearer is exempt, so it is how your own principals in that namespace
   authenticate. End the prefix with its separator. An empty prefix, or one holding whitespace or a
