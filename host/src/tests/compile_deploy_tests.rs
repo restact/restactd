@@ -961,9 +961,11 @@ async fn driver_panic_after_the_spawn(exe: fn(&Path) -> PathBuf, seed: usize) {
         ..RigOpts::default()
     });
     let (s1, s2) = (r.st.clone(), r.st.clone());
-    let first = tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(seed), Some(Duration::from_secs(30))).await });
+    let first =
+        tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(seed), Some(Duration::from_secs(30))).await });
     until("the first deploy holds the slot", Duration::from_secs(5), || gate.entered() == 1).await;
-    let second = tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(seed + 1), Some(Duration::from_secs(30))).await });
+    let second =
+        tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(seed + 1), Some(Duration::from_secs(30))).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
     gate.release();
     let first = first.await.unwrap();
