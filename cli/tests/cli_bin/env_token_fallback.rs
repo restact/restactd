@@ -4,8 +4,10 @@
 //! line on stderr (never stdout) names the held-back variable and `RESTACT_URL`, and the command
 //! otherwise runs anonymously.
 //!
-//! The fallback address is fixed, so the red rows bind a recording sink on 127.0.0.1:8080
-//! themselves. When something else holds the port they print a skip line and pass without
+//! The fallback address is fixed, so the red rows share one recording sink on 127.0.0.1:8080,
+//! bound once per test binary and never re-bound: a child forked by a concurrent test holds a
+//! copy of every open fd until it execs, so a dropped listener can stay in LISTEN and fail the
+//! next bind with EADDRINUSE. Each row resets the sink's served body and recorded heads. When something else holds the port they print a skip line and pass without
 //! asserting; run on a machine where 8080 is free (the same test also covers the control rows,
 //! which use a free port and always run). With `CI` set a held port is a failure, never a skip.
 //!
@@ -16,7 +18,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -30,6 +32,7 @@ static PORT_8080: Mutex<()> = Mutex::new(());
 struct Sink {
     port: u16,
     heads: Arc<Mutex<Vec<String>>>,
+    discovery: Arc<Mutex<Option<&'static str>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -46,7 +49,8 @@ impl Sink {
         let port = listener.local_addr().unwrap().port();
         let heads = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (h, s) = (heads.clone(), stop.clone());
+        let discovery = Arc::new(Mutex::new(discovery));
+        let (h, s, d) = (heads.clone(), stop.clone(), discovery.clone());
         let thread = std::thread::spawn(move || {
             while !s.load(std::sync::atomic::Ordering::SeqCst) {
                 match listener.accept() {
@@ -67,7 +71,8 @@ impl Sink {
                             .next()
                             .is_some_and(|l| l.contains("/.well-known/restact"));
                         h.lock().unwrap().push(head_text);
-                        let (status, body): (&str, &[u8]) = match (discovery, is_discovery) {
+                        let served = *d.lock().unwrap();
+                        let (status, body): (&str, &[u8]) = match (served, is_discovery) {
                             (Some(d), true) => ("200 OK", d.as_bytes()),
                             _ => ("404 Not Found", b"{}"),
                         };
@@ -82,7 +87,7 @@ impl Sink {
                 }
             }
         });
-        Some(Sink { port, heads, stop, thread: Some(thread) })
+        Some(Sink { port, heads, discovery, stop, thread: Some(thread) })
     }
 
     fn heads(&self) -> Vec<String> {
@@ -155,8 +160,13 @@ fn with_fallback_sink(f: impl FnOnce(&Sink)) {
 
 fn with_fallback_sink_discovery(discovery: Option<&'static str>, f: impl FnOnce(&Sink)) {
     let _g = PORT_8080.lock().unwrap_or_else(|e| e.into_inner());
-    match Sink::bind_with("127.0.0.1:8080", discovery) {
-        Some(sink) => f(&sink),
+    static FALLBACK: OnceLock<Option<Sink>> = OnceLock::new();
+    match FALLBACK.get_or_init(|| Sink::bind_with("127.0.0.1:8080", None)) {
+        Some(sink) => {
+            *sink.discovery.lock().unwrap() = discovery;
+            sink.heads.lock().unwrap().clear();
+            f(sink)
+        }
         None if std::env::var("CI").is_ok_and(|v| !v.is_empty()) => {
             panic!("127.0.0.1:8080 is held by another process; in CI the fallback must be observable")
         }
