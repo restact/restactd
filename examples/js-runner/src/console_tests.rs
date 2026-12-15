@@ -144,6 +144,12 @@ fn a_stopped_call_writes_no_line() {
         stopped("function invoke(i) { console.log('before', {toJSON() { while (true) {} }}); return 'ok'; }");
     assert_eq!(r.expect_err("stopped").code, "cpu-budget");
     assert!(got.is_empty(), "{got:?}");
+    // A toJSON that absorbs the trip and returns: formatting succeeds, and the stop check after it writes nothing.
+    let (r, got) = stopped(
+        "function invoke(i) { console.log('x', {toJSON() { __absorb(() => { while (true) {} }); return 'late'; }}); return 'ok'; }",
+    );
+    assert_eq!(r.expect_err("stopped").code, "cpu-budget");
+    assert!(got.is_empty(), "{got:?}");
     // A toJSON that runs the heap out.
     take();
     let e = run(

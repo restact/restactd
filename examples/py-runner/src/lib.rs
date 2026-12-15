@@ -1353,11 +1353,8 @@ struct TopLevel {
     binds_handle: bool,
 }
 
-/// The entry point a top-level `async def` in `src` makes unusable whichever mode the verb runs in (restactd#2196):
-/// `async def invoke` when the script binds no `handle` (mode 0x01 always calls `invoke`, and an HTTP verb calls it
-/// when there is no `handle`), and `async def handle` when it binds no `invoke` (then `handle` is the only entry). A
-/// decorated one may be wrapped into a plain function, so it is left to the call. The check cannot tell a verb's
-/// mode, so what it does not refuse is caught when the entry point returns ([`coroutine_refusal`]).
+/// The entry point a final, undecorated top-level `async def` leaves unusable in every mode (restactd#2196). The check
+/// cannot see the mode, so what it lets through is caught when the entry point returns ([`coroutine_refusal`]).
 fn async_entry(src: &str) -> Option<&'static str> {
     let t = top_level(src);
     if t.async_invoke && (t.async_handle || !t.binds_handle) {
@@ -1383,17 +1380,20 @@ fn top_level(src: &str) -> TopLevel {
             } else {
                 if let Some(name) = def_name(s) {
                     let is_async = s.starts_with(b"async");
+                    // The last top-level binding is the one the call sees.
                     if name == "invoke" {
                         t.binds_invoke = true;
-                        t.async_invoke |= is_async && !decorated;
+                        t.async_invoke = is_async && !decorated;
                     } else {
                         t.binds_handle = true;
-                        t.async_handle |= is_async && !decorated;
+                        t.async_handle = is_async && !decorated;
                     }
                 } else if assigns(s, b"invoke") {
                     t.binds_invoke = true;
+                    t.async_invoke = false;
                 } else if assigns(s, b"handle") {
                     t.binds_handle = true;
+                    t.async_handle = false;
                 }
                 decorated = false;
             }
@@ -3243,6 +3243,9 @@ mod tests {
             "async def handle(x):\n    return x\ndef invoke(i):\n    return 1\n",
             "async def invoke(i):\n    return 1\nhandle = make_handler()\n",
             "async def handle(r):\n    return {}\ninvoke: object = make_invoke()\n",
+            // A later binding is the one the call sees.
+            "async def invoke(i):\n    return 1\ninvoke = to_sync(invoke)\n",
+            "async def invoke(i):\n    return 1\ndef invoke(i):\n    return 2\n",
         ] {
             assert!(validate(src.as_bytes()).is_ok(), "{src}: {:?}", validate(src.as_bytes()));
         }
@@ -3258,9 +3261,11 @@ mod tests {
         assert_eq!(e.code, "script-error");
         assert!(e.message.contains("coroutine"), "{}", e.message);
         // An asyncio.gather future is refused the same way.
-        let e = run(b"import asyncio\nasync def one():\n    return 1\ndef invoke(i):\n    return asyncio.gather(one(), one())\n", b"")
-            .expect_err("a gather is not a result");
-        assert_eq!(e.code, "script-error");
+        let gather = b"import asyncio\nasync def one():\n    return 1\ndef invoke(i):\n    return asyncio.gather(one(), one())\n";
+        for http in [false, true] {
+            let e = super::run_in(gather, b"", http).expect_err("a gather is not a result");
+            assert_eq!(e.code, "script-error", "http={http}");
+        }
         // A coroutine inside a returned value is still only a repr.
         let out = run(b"async def work():\n    return 1\ndef invoke(i):\n    return [work()]\n", b"").unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), r#"[{"$repr":"<coroutine object work>"}]"#);

@@ -737,8 +737,7 @@ fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
     Some((code.to_string(), message.to_string()))
 }
 
-/// The most of a log line the runner hands the host. The host drops a line over its own, smaller cap whole; this bound
-/// keeps a line built from many arguments, which lives outside the script heap, from growing past it.
+/// The most of a log line the runner hands the host: built from many arguments, a line lives outside the script heap.
 const LOG_LINE_MAX_BYTES: usize = 64 * 1024;
 
 /// A logging global: any number of arguments of any type, each formatted by [`log_text`] and joined with a space,
@@ -752,14 +751,11 @@ fn log_fn<'js>(ctx: &Ctx<'js>, level: LogLevel) -> rquickjs::Result<Function<'js
                 if i > 0 {
                     line.push(' ');
                 }
-                line.push_str(&text);
-                if line.len() > LOG_LINE_MAX_BYTES {
-                    let mut end = LOG_LINE_MAX_BYTES;
-                    while !line.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    line.truncate(end);
+                let mut fits = text.len().min(LOG_LINE_MAX_BYTES.saturating_sub(line.len()));
+                while !text.is_char_boundary(fits) {
+                    fits -= 1;
                 }
+                line.push_str(&text[..fits]);
             }
         }
         live(&ctx)?;
@@ -768,10 +764,8 @@ fn log_fn<'js>(ctx: &Ctx<'js>, level: LogLevel) -> rquickjs::Result<Function<'js
     })
 }
 
-/// One logged value as text: a string as itself, an `Error` as `String(e)` and its stack, a function as
-/// `[Function: name]`, a symbol as `Symbol(description)`, any other object as its JSON, and anything else as
-/// `String(v)`. Formatting runs script (a `toJSON`, a getter, a `toString`), so a failure (one of those throwing, a
-/// cycle, the interrupt) stays raised and nothing is logged, the rule `js_to_pv` follows.
+/// One logged value as text (the formats are in docs/guides/javascript.md). Formatting runs script, so its failure stays
+/// raised and nothing is logged, the rule `js_to_pv` follows.
 fn log_text<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<String> {
     if let Some(s) = v.as_string() {
         return s.to_string();
