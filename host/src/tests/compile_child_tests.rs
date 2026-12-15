@@ -18,7 +18,7 @@
 //!   null itself and leaves the environment and arguments alone. `DriveOptions::new(deadline: Duration,
 //!   cpu_seconds: u32, artifact_cap: u64)` with public fields `cancel: Arc<AtomicBool>`, `lease: Option<Box<dyn
 //!   Any + Send>>` (dropped after the reap), `pid_sink: Option<Arc<AtomicU32>>` (set right after the spawn) and,
-//!   under `cfg(test)`, `panic_after_spawn: bool`. `Driven { status: Option<ExitStatus>, kill:
+//!   under `cfg(test)`, `panic_after_spawn: Option<StartCheck>` (`Arc<dyn Fn(u32) -> bool + Send + Sync>`, given the child's pid). `Driven { status: Option<ExitStatus>, kill:
 //!   Option<KillReason>, frame: FrameState, pid: Option<u32> }` with `class() -> Class`.
 //!   `write_ok_header(&mut impl Write, declared_len: u64)` writes an ok frame's header and nothing after it.
 //! - the real child: `CompileMode { InProcess, Child(ChildConfig) }`; `ChildConfig::new(exe: PathBuf)` with consuming
@@ -534,7 +534,7 @@ async fn compile_child_a_panic_after_the_spawn_reaps_the_child_before_the_lease_
     let mut o = opts(60_000);
     o.pid_sink = Some(pid.clone());
     o.lease = Some(lease);
-    o.panic_after_spawn = true;
+    o.panic_after_spawn = Some(Arc::new(|pid| !proc_gone(pid)));
 
     let joined = tokio::task::spawn_blocking(move || drive(sleeper(), b"", o)).await;
     let err = joined.expect_err("the injected panic reaches the join");

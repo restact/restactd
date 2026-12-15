@@ -31,8 +31,9 @@
 //!   after an ok frame is read and before the hand-off starts; `DuringHandoff` inside the hand-off (the cache write)
 //!   once it has started; `InClosure` inside the deploy's blocking closure after the charge is armed.
 //!   `WasmtimeExecutor::set_compile_stage_gate(&mut self, GateStage, Arc<StageGate>)`.
-//! - `WasmtimeExecutor::set_compile_panic_after_spawn(&mut self, Arc<AtomicBool>)`: the deploy's `DriveOptions`
-//!   panic after the spawn while the flag is set.
+//! - `WasmtimeExecutor::set_compile_panic_after_spawn(&mut self, Arc<AtomicBool>, StartCheck)`: while the flag is set
+//!   the deploy's `DriveOptions` panic once `StartCheck` (`Fn(child pid) -> bool`) says the child has started, or
+//!   after a bound with a message naming the unmet condition.
 //! - `WasmtimeExecutor::set_compile_spawn_errno(&mut self, i32)`: the deploy's driver reports that errno (11, EAGAIN)
 //!   as the spawn's failure instead of spawning.
 //! - `WasmtimeExecutor::compile_scheduler() -> Arc<Scheduler>` is not needed: the test builds the `Scheduler` and
@@ -347,6 +348,11 @@ fn sleeper_exe(dir: &Path) -> PathBuf {
     exe
 }
 
+/// Whether the child `pid` has written its `PIDS` line and the `COUNT` line after it, whichever deploy it served.
+fn spawn_counted(dir: &Path, pid: u32) -> bool {
+    pids(dir).iter().position(|p| *p == pid).is_some_and(|i| read_lines(&dir.join("COUNT")) > i)
+}
+
 /// `sleeper_exe` that is slow to reach its first write, as a child on a busy runner is.
 fn slow_start_sleeper_exe(dir: &Path) -> PathBuf {
     let exe = dir.join("slow-sleeper.sh");
@@ -456,7 +462,8 @@ fn exec_for(dir: &Path, o: &RigOpts, count_limit: Option<usize>) -> WasmtimeExec
         exec.set_compile_stage_gate(*stage, gate.clone());
     }
     if let Some(f) = &o.panic_after_spawn {
-        exec.set_compile_panic_after_spawn(f.clone());
+        let d = dir.to_path_buf();
+        exec.set_compile_panic_after_spawn(f.clone(), Arc::new(move |pid| spawn_counted(&d, pid)));
     }
     if let Some(e) = o.spawn_errno {
         exec.set_compile_spawn_errno(e);
