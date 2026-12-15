@@ -50,7 +50,10 @@ fn assert_refuses_boot_os(value: &std::ffi::OsStr) -> String {
     let e = String::from_utf8_lossy(&err.lock().expect("log")).into_owned();
     let status = status.unwrap_or_else(|| panic!("{VAR}={value:?} must refuse boot, not serve; stderr:\n{e}"));
     assert_eq!(status.code(), Some(1), "{VAR}={value:?} must exit 1; stderr:\n{e}");
-    assert!(e.contains(&format!("fatal: {VAR}")), "{VAR}={value:?}: stderr must carry one `fatal: {VAR}` line; stderr:\n{e}");
+    assert!(
+        e.contains(&format!("fatal: {VAR}")),
+        "{VAR}={value:?}: stderr must carry one `fatal: {VAR}` line; stderr:\n{e}"
+    );
     e
 }
 
@@ -90,7 +93,8 @@ fn boot_output(value: Option<&str>, isolation: bool) -> String {
     if isolation {
         c.env("RESTACT_ISOLATION", "process");
     }
-    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
+    let mut child =
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
     let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let text = || {
@@ -99,7 +103,10 @@ fn boot_output(value: Option<&str>, isolation: bool) -> String {
         t
     };
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && !text().contains("loaded components:") && child.try_wait().ok().flatten().is_none() {
+    while Instant::now() < deadline
+        && !text().contains("loaded components:")
+        && child.try_wait().ok().flatten().is_none()
+    {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
@@ -116,7 +123,8 @@ fn boot_line(output: &str) -> Option<&str> {
 fn a_default_boot_prints_the_loaded_components_line_with_the_default_bound_and_the_pinned_bytes() {
     crate::batch::each(&[false, true], |isolation| {
         let o = boot_output(None, isolation);
-        let line = boot_line(&o).unwrap_or_else(|| panic!("isolation={isolation}: no `loaded components:` boot line; output:\n{o}"));
+        let line = boot_line(&o)
+            .unwrap_or_else(|| panic!("isolation={isolation}: no `loaded components:` boot line; output:\n{o}"));
         let rest = line.split("loaded components: up to 536870912 bytes per process; runners pinned: ").nth(1);
         let pinned = rest.and_then(|r| r.split(" bytes").next());
         assert!(

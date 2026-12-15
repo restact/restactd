@@ -35,7 +35,9 @@ fn attrs(pairs: &[(&str, &str)]) -> crate::store::Attrs {
 
 impl Fx {
     fn seed(&self, path: &str, owner: &str, pairs: &[(&str, &str)]) {
-        self.exec.object_put(path, &principal(owner), attrs(pairs), None).unwrap_or_else(|e| panic!("seed {path}: {e:?}"));
+        self.exec
+            .object_put(path, &principal(owner), attrs(pairs), None)
+            .unwrap_or_else(|e| panic!("seed {path}: {e:?}"));
     }
 
     /// Bob's objects of every kind a stranger's write meets, and alice's own.
@@ -98,7 +100,11 @@ fn trapped(r: wasmtime::Result<std::result::Result<(), InvocationError>>) -> std
 /// Every target outside the scope answers the one refusal; nothing is read at any of them (the log is unchanged, and
 /// a fault armed on each is never hit); nothing is written or buffered; with no scope the same call reaches the
 /// targets that admit it; inside the scope it succeeds.
-fn foreign_site(atomic: bool, name: &str, op: impl Fn(&mut HostState, &str) -> std::result::Result<(), InvocationError>) {
+fn foreign_site(
+    atomic: bool,
+    name: &str,
+    op: impl Fn(&mut HostState, &str) -> std::result::Result<(), InvocationError>,
+) {
     let f = fx(atomic);
     f.seed_all();
     let mut st = f.alice(Some("\"ws/in\""));
@@ -157,7 +163,9 @@ fn set_at_creating_outside_the_scope_creates_nothing() {
 #[test]
 fn set_at_if_outside_the_scope_is_refused_before_any_read() {
     // The conditional level only: the atomic level refuses a compare-and-swap for every target (ADR-0046).
-    foreign_site(false, "set-at-if", |st, t| st.set_at_if_value(t.to_string(), "k".into(), json!("w"), Some(json!("v"))));
+    foreign_site(false, "set-at-if", |st, t| {
+        st.set_at_if_value(t.to_string(), "k".into(), json!("w"), Some(json!("v")))
+    });
 }
 
 #[test]
@@ -183,7 +191,11 @@ type SiteOp = Box<dyn Fn(&mut HostState) -> std::result::Result<(), InvocationEr
 fn bound_states() -> [(&'static str, Stored, bool); 3] {
     [
         ("stored", vec![("$owner", "bob"), ("k", "v")], false),
-        ("hidden", vec![("$owner", "bob"), ("k", "v"), ("$policy", r#"{"read":["sub:bob"],"write":["sub:bob"]}"#)], false),
+        (
+            "hidden",
+            vec![("$owner", "bob"), ("k", "v"), ("$policy", r#"{"read":["sub:bob"],"write":["sub:bob"]}"#)],
+            false,
+        ),
         ("absent", vec![], true),
     ]
 }
@@ -308,7 +320,8 @@ fn a_shared_scoped_member_is_decided_by_the_object_it_is_declared_on() {
         }
         let mut st = f.alice(Some("\"inv/o1\""));
         st.data = Some(bound("inv/o1", "inv/{id}", &[("$owner", "alice")], false));
-        st.set_value("other".into(), json!("1"), false).expect("an undeclared member lands on the bound object, inside the scope");
+        st.set_value("other".into(), json!("1"), false)
+            .expect("an undeclared member lands on the bound object, inside the scope");
     }
 }
 
@@ -351,12 +364,20 @@ fn a_publish_outside_the_scope_leaves_no_trace() {
                 assert!(h.take_events().is_empty(), "{case}: not buffered for the commit");
             }
             // The scope bounds the topic as it does an object: a prefix of it does not hold it, a boundary-sharing sibling neither.
-            refused(trapped(st.publish("ws/inside".into(), "changed".into(), "{}".into())), &format!("{case}: a sibling prefix"));
+            refused(
+                trapped(st.publish("ws/inside".into(), "changed".into(), "{}".into())),
+                &format!("{case}: a sibling prefix"),
+            );
             // Inside the scope the call is unchanged.
-            trapped(st.publish("ws/in/topic".into(), "changed".into(), "{}".into())).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            trapped(st.publish("ws/in/topic".into(), "changed".into(), "{}".into()))
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
             assert!(crate::events::invocation_event_bytes() > charged, "{case}: an admitted publish is charged");
             match st.http.as_mut() {
-                Some(h) => assert_eq!(h.take_events().len(), usize::from(enabled), "{case}: an HTTP frame buffers it, unless events are off"),
+                Some(h) => assert_eq!(
+                    h.take_events().len(),
+                    usize::from(enabled),
+                    "{case}: an HTTP frame buffers it, unless events are off"
+                ),
                 None if enabled => assert_ne!(f.exec.ctx().event_bus.replay_mark(), mark, "{case}: retained"),
                 None => assert_eq!(f.exec.ctx().event_bus.replay_mark(), mark, "{case}: events are off"),
             }
@@ -420,7 +441,10 @@ fn the_commit_refuses_a_buffered_write_outside_the_scope_before_any_lock() {
             assert!(matches!(&r, Err(InvokeError::Forbidden(m)) if m == REFUSAL), "{what}, atomic={atomic}: {r:?}");
             assert_eq!(f.store.get_attrs_log().len(), reads, "{what}: refused before the store is touched");
             assert!(f.store.get_attrs("ws/out/x").unwrap().is_empty(), "{what}: nothing was committed");
-            assert!(f.store.get_attrs("ws/out/{id}").unwrap().is_empty() && f.store.get_attrs("@shared/ws/out/{id}").unwrap().is_empty());
+            assert!(
+                f.store.get_attrs("ws/out/{id}").unwrap().is_empty()
+                    && f.store.get_attrs("@shared/ws/out/{id}").unwrap().is_empty()
+            );
         }
     }
 }
@@ -435,8 +459,13 @@ fn the_commit_admits_a_write_inside_the_scope_and_every_write_with_no_scope() {
             let mut d = bound("ws/in/x", "ws/in/x", &[], true);
             d.instance_attrs.insert("k".into(), json!("w"));
             d.wrote_instance.insert("k".into());
-            persist_object_data_checked(&f.exec.ctx, &d, &alice, atomic, scoped.then_some(&ts)).expect("inside the scope");
-            assert_eq!(f.store.get_attrs("ws/in/x").unwrap().get("k"), Some(&json!("w")), "atomic={atomic} scoped={scoped}");
+            persist_object_data_checked(&f.exec.ctx, &d, &alice, atomic, scoped.then_some(&ts))
+                .expect("inside the scope");
+            assert_eq!(
+                f.store.get_attrs("ws/in/x").unwrap().get("k"),
+                Some(&json!("w")),
+                "atomic={atomic} scoped={scoped}"
+            );
         }
         let f = fx(atomic);
         let mut d = bound("ws/out/x", "ws/out/x", &[], true);
@@ -471,7 +500,10 @@ fn a_refused_set_bytes_writes_no_blob() {
         f.seed_all();
         let mut st = f.alice(Some("\"ws/in\""));
         for t in OUTSIDE {
-            refused(trapped(st.set_bytes_at(t.to_string(), "image/png".into(), vec![1, 2, 3])), &format!("set-bytes-at {t} atomic={atomic}"));
+            refused(
+                trapped(st.set_bytes_at(t.to_string(), "image/png".into(), vec![1, 2, 3])),
+                &format!("set-bytes-at {t} atomic={atomic}"),
+            );
         }
         st.data = Some(bound("ws/out/theirs", "ws/out/theirs", &[("$owner", "bob"), ("k", "v")], false));
         refused(trapped(st.set_bytes("image/png".into(), vec![1, 2, 3])), &format!("set-bytes atomic={atomic}"));
@@ -484,7 +516,8 @@ fn a_refused_set_bytes_writes_no_blob() {
         let g = fx(atomic);
         g.seed_all();
         let mut inside = g.alice(Some("\"ws/in\""));
-        trapped(inside.set_bytes_at("ws/in/doc".to_string(), "image/png".into(), vec![1, 2, 3])).unwrap_or_else(|e| panic!("atomic={atomic}: inside the scope: {e:?}"));
+        trapped(inside.set_bytes_at("ws/in/doc".to_string(), "image/png".into(), vec![1, 2, 3]))
+            .unwrap_or_else(|e| panic!("atomic={atomic}: inside the scope: {e:?}"));
         assert!(
             matches!(g.store.get_blob_bounded(&sha, 100).unwrap(), crate::store::BlobRead::Found(_)),
             "atomic={atomic}: control: an admitted set-bytes-at stores its blob"
@@ -510,7 +543,9 @@ fn a_native_verbs_writes_are_scoped_like_a_guests() {
     let out: Outcomes = Default::default();
     let o = out.clone();
     let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
-        let note = |label: &str, r: std::result::Result<(), InvocationError>| o.lock().unwrap().push((label.to_string(), code_of(r)));
+        let note = |label: &str, r: std::result::Result<(), InvocationError>| {
+            o.lock().unwrap().push((label.to_string(), code_of(r)))
+        };
         note("set", ctx.set("k", "v1"));
         note("set-value", ctx.set_value("k", &json!(2)));
         note("set-at", ctx.set_at("ws/out/open", "k", "w"));
@@ -526,7 +561,11 @@ fn a_native_verbs_writes_are_scoped_like_a_guests() {
     spec.granted_data = true;
     spec.granted_event = true;
     f.exec.register_native_verb("nv/{id}:go", spec, handler);
-    let go = |sc: Option<&str>| with_invoke_write_scope(sc.map(scope), || f.exec.invoke("nv/1:go", Some(VerbKind::Action), &principal("alice"), Vec::new()));
+    let go = |sc: Option<&str>| {
+        with_invoke_write_scope(sc.map(scope), || {
+            f.exec.invoke("nv/1:go", Some(VerbKind::Action), &principal("alice"), Vec::new())
+        })
+    };
     let outcome = |label: &str| out.lock().unwrap().iter().find(|(l, _)| l == label).map(|(_, c)| c.clone()).unwrap();
 
     // The scope holds the bound object and nothing else: its own writes land, every write elsewhere is refused.
@@ -572,7 +611,10 @@ fn a_strangers_verb_composing_the_callers_own_runs_as_owner_verb_is_refused_at_t
     // Bob's verb, which runs as its caller and composes alice's.
     let o = out.clone();
     let stranger: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
-        let r = ctx.compose("al/1:own", Vec::new()).map(|_| ()).map_err(|e| InvocationError { code: e.code, message: e.message });
+        let r = ctx
+            .compose("al/1:own", Vec::new())
+            .map(|_| ())
+            .map_err(|e| InvocationError { code: e.code, message: e.message });
         o.lock().unwrap().push(("compose".to_string(), code_of(r)));
         Ok(b"done".to_vec())
     });
@@ -582,7 +624,11 @@ fn a_strangers_verb_composing_the_callers_own_runs_as_owner_verb_is_refused_at_t
     spec.granted_data = true;
     spec.allowed_calls.insert("*:own".to_string());
     f.exec.register_native_verb("st/{id}:go", spec, stranger);
-    let go = |sc: Option<&str>| with_invoke_write_scope(sc.map(scope), || f.exec.invoke("st/1:go", Some(VerbKind::Action), &principal("alice"), Vec::new()));
+    let go = |sc: Option<&str>| {
+        with_invoke_write_scope(sc.map(scope), || {
+            f.exec.invoke("st/1:go", Some(VerbKind::Action), &principal("alice"), Vec::new())
+        })
+    };
     let outcome = |label: &str| out.lock().unwrap().iter().find(|(l, _)| l == label).map(|(_, c)| c.clone()).unwrap();
 
     go(Some("\"ws/in\"")).expect("the stranger's verb runs");
@@ -617,8 +663,14 @@ fn a_hook_the_caller_registered_still_writes_outside_the_scope() {
     spec.granted_data = true;
     f.exec.register_native_verb("hk/{id}:onChange", spec, hook);
 
-    let r = with_invoke_write_scope(Some(scope("\"hk/1\"")), || f.exec.invoke("hk/1:go", Some(VerbKind::Action), &principal("alice"), Vec::new()));
+    let r = with_invoke_write_scope(Some(scope("\"hk/1\"")), || {
+        f.exec.invoke("hk/1:go", Some(VerbKind::Action), &principal("alice"), Vec::new())
+    });
     r.expect("the scoped write succeeds");
     assert_eq!(f.store.get_attrs("hk/1").unwrap().get("k"), Some(&json!("changed")));
-    assert_eq!(f.store.get_attrs("hooked/elsewhere").unwrap().get("k"), Some(&json!("by-hook")), "the hook wrote outside the scope");
+    assert_eq!(
+        f.store.get_attrs("hooked/elsewhere").unwrap().get("k"),
+        Some(&json!("by-hook")),
+        "the hook wrote outside the scope"
+    );
 }

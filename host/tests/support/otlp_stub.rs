@@ -30,10 +30,9 @@
 //! a different subset of this API, hence the module-level `dead_code` allow.
 #![allow(dead_code)]
 
-
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -53,10 +52,7 @@ pub struct Recorded {
 impl Recorded {
     pub fn header(&self, name: &str) -> Option<&str> {
         let name = name.to_ascii_lowercase();
-        self.headers
-            .iter()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| v.as_str())
+        self.headers.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str())
     }
 }
 
@@ -204,10 +200,7 @@ impl OtlpStub {
     pub fn summary(&self) -> String {
         let reqs = self.requests();
         if reqs.is_empty() {
-            return format!(
-                "<no requests; {} connection(s) accepted>",
-                self.connection_count()
-            );
+            return format!("<no requests; {} connection(s) accepted>", self.connection_count());
         }
         reqs.iter()
             .map(|r| format!("{} {} ({} body bytes)", r.method, r.path, r.body.len()))
@@ -352,10 +345,7 @@ pub fn attr_keys(span: &serde_json::Value) -> Vec<String> {
 /// `traceId` as lowercase hex (OTLP/JSON encodes trace and span ids as hex
 /// strings, not base64 — the OTLP spec's JSON-mapping exception).
 pub fn trace_id(span: &serde_json::Value) -> String {
-    span.get("traceId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
+    span.get("traceId").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase()
 }
 
 pub fn has_span_named(reqs: &[Recorded], name: &str) -> bool {
@@ -425,20 +415,12 @@ impl LogRec {
     /// JSON encodes this `fixed64` field as a decimal STRING, never a JSON
     /// number, hence the `as_str` parse rather than `as_u64`).
     pub fn time_unix_nano(&self) -> u64 {
-        self.rec
-            .get("timeUnixNano")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
+        self.rec.get("timeUnixNano").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0)
     }
 
     /// `traceId`, lowercase hex ("" when absent).
     pub fn trace_id(&self) -> String {
-        self.rec
-            .get("traceId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
+        self.rec.get("traceId").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase()
     }
 
     /// Every attribute key, in order.
@@ -469,14 +451,15 @@ pub fn log_records(reqs: &[Recorded]) -> Vec<LogRec> {
         let Some(j) = &r.json else { continue };
         for rl in j.get("resourceLogs").and_then(|v| v.as_array()).into_iter().flatten() {
             for sl in rl.get("scopeLogs").and_then(|v| v.as_array()).into_iter().flatten() {
-                let scope = sl
-                    .get("scope")
-                    .and_then(|s| s.get("name"))
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let scope =
+                    sl.get("scope").and_then(|s| s.get("name")).and_then(|n| n.as_str()).unwrap_or("").to_string();
                 for rec in sl.get("logRecords").and_then(|v| v.as_array()).into_iter().flatten() {
-                    out.push(LogRec { path: r.path.clone(), scope: scope.clone(), rec: rec.clone(), resource: rl.get("resource").cloned().unwrap_or_default() });
+                    out.push(LogRec {
+                        path: r.path.clone(),
+                        scope: scope.clone(),
+                        rec: rec.clone(),
+                        resource: rl.get("resource").cloned().unwrap_or_default(),
+                    });
                 }
             }
         }

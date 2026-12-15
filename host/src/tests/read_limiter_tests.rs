@@ -33,12 +33,18 @@ fn mint(sub: &str) -> String {
 /// A host over a recording store, with `doc` and `acl` objects and a deployed `gate:run` verb (owner
 /// alice). `authed` configures HS256; otherwise the host is open. The read limiter has `limit` permits
 /// and `share` anonymous slots.
-pub(crate) fn built(authed: bool, limit: usize, share: Option<usize>, wait: Duration) -> (Arc<AppState>, Arc<FaultStore>) {
+pub(crate) fn built(
+    authed: bool,
+    limit: usize,
+    share: Option<usize>,
+    wait: Duration,
+) -> (Arc<AppState>, Arc<FaultStore>) {
     let store = FaultStore::new(Arc::new(MemStore::new()) as Arc<dyn Store>);
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     let alice = registrant_principal("alice");
     for p in ["acl", "doc"] {
-        exec.object_put(p, &alice, std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]), None).expect("seed object");
+        exec.object_put(p, &alice, std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]), None)
+            .expect("seed object");
     }
     let opts = DeployOptions {
         http: None,
@@ -108,7 +114,8 @@ async fn send(st: &Arc<AppState>, method: &str, uri: &str, who: Option<&str>) ->
 }
 
 async fn tool(st: &Arc<AppState>, name: &str, arguments: Value) -> Value {
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let body =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
     let req = Request::builder()
         .method("POST")
         .uri("/mcp")
@@ -417,7 +424,13 @@ async fn s10_uncovered_routes_are_not_held_up() {
 // ---- the SSE subscribe gate --------------------------------------------------------------------
 
 async fn subscribe(st: &Arc<AppState>, uri: &str) -> Resp {
-    let req = Request::builder().method("GET").uri(uri).header(header::HOST, "localhost").header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
     // The stream is never polled: only the subscribe gate's answer matters.
     let (status, headers) = (resp.status(), resp.headers().clone());
@@ -434,7 +447,10 @@ async fn s11_subscribe_gate_reads_the_store_off_the_runtime_thread() {
     assert_eq!(r.status, StatusCode::OK);
     let rt = std::thread::current().id();
     let reads = store.recorded_reads();
-    assert!(reads.iter().any(|(op, p, _)| *op == "get_attrs" && p == "doc"), "the gate's read of `doc` was not recorded: {reads:?}");
+    assert!(
+        reads.iter().any(|(op, p, _)| *op == "get_attrs" && p == "doc"),
+        "the gate's read of `doc` was not recorded: {reads:?}"
+    );
     let on_rt: Vec<_> = reads.iter().filter(|(_, _, t)| *t == rt).map(|(op, p, _)| format!("{op}({p})")).collect();
     assert!(on_rt.is_empty(), "subscribe gate reads ran on the runtime thread: {on_rt:?}");
 }
@@ -456,7 +472,11 @@ async fn s12_subscribe_answers_503_when_the_read_limiter_is_full() {
 
 /// [`subscribe`] as `who`; a refusal's body is read, an opened stream is dropped unread.
 async fn subscribe_as(st: &Arc<AppState>, uri: &str, who: Option<&str>) -> Resp {
-    let mut b = Request::builder().method("GET").uri(uri).header(header::HOST, "localhost").header(header::ACCEPT, "text/event-stream");
+    let mut b = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT, "text/event-stream");
     if let Some(w) = who {
         b = b.header(header::AUTHORIZATION, format!("Bearer {}", mint(w)));
     }
@@ -515,7 +535,10 @@ fn assert_head_reads(probe: &HeadProbe, want: usize, what: &str) {
     let seen = probe.seen();
     assert_eq!(seen.len(), want, "{what}: the transport's head reads were not all seen: {seen:?}");
     assert!(seen.iter().all(|(t, _)| *t != rt), "{what}: a head read ran on the runtime thread: {seen:?}");
-    assert!(seen.iter().all(|(_, free)| *free == 0), "{what}: a head read ran without the subscribe's read permit: {seen:?}");
+    assert!(
+        seen.iter().all(|(_, free)| *free == 0),
+        "{what}: a head read ran without the subscribe's read permit: {seen:?}"
+    );
 }
 
 async fn s13_subscribe_head_read_runs_on_the_blocking_pool_under_the_permit() {
@@ -598,7 +621,11 @@ async fn s17_a_full_anonymous_share_answers_an_event_subscribe_429() {
     let r = subscribe_as(&st, "/v1/doc", None).await;
     assert!(t.elapsed() < Duration::from_secs(5), "refused at once, not after the wait: {:?}", t.elapsed());
     assert_quota(&r, "an anonymous subscribe");
-    assert_eq!(subscribe_as(&st, "/v1/doc", Some("alice")).await.status, StatusCode::OK, "an authenticated subscribe is spared");
+    assert_eq!(
+        subscribe_as(&st, "/v1/doc", Some("alice")).await.status,
+        StatusCode::OK,
+        "an authenticated subscribe is spared"
+    );
     drop(share);
 }
 
@@ -695,7 +722,11 @@ async fn a1_a_full_anonymous_share_answers_429_and_spares_authenticated_callers(
     let r = send(&st, "GET", "/v1", None).await;
     assert!(t.elapsed() < Duration::from_secs(5), "refused at once, not after the wait: {:?}", t.elapsed());
     assert_quota(&r, "a second anonymous listing");
-    assert_eq!(send(&st, "GET", "/v1", Some("alice")).await.status, StatusCode::OK, "an authenticated listing still runs");
+    assert_eq!(
+        send(&st, "GET", "/v1", Some("alice")).await.status,
+        StatusCode::OK,
+        "an authenticated listing still runs"
+    );
     park.release();
     assert_eq!(parked.await.unwrap().status, StatusCode::OK);
 }
@@ -807,7 +838,11 @@ async fn c3_a_cancelled_get_object_leaves_the_wasm_queue_and_reads_nothing() {
     store.record_reads();
     cancel(spawn_tool(&st, "get_object", json!({"path": "doc"}))).await;
     drop(held);
-    assert_eq!(st.wasm_limiter.available_permits(), 1, "the cancelled call was still queued and took the freed wasm permit");
+    assert_eq!(
+        st.wasm_limiter.available_permits(),
+        1,
+        "the cancelled call was still queued and took the freed wasm permit"
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(st.wasm_limiter.available_permits(), 1);
     assert_eq!(doc_reads(&store), 0, "a call cancelled before it held a permit read the object");
@@ -857,7 +892,10 @@ async fn c5_a_get_object_cancelled_after_its_wasm_permit_runs_to_the_end() {
     store.record_reads();
     let task = spawn_tool(&st, "get_object", json!({"path": "doc"}));
     let p = park.clone();
-    assert!(tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(5))).await.unwrap(), "the read never parked");
+    assert!(
+        tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(5))).await.unwrap(),
+        "the read never parked"
+    );
     task.abort();
     let _ = task.await;
     assert_eq!(st.wasm_limiter.available_permits(), 0, "the cancelled call's wasm permit stays with its running read");
@@ -880,9 +918,16 @@ async fn c6_an_invoke_verb_dropped_while_queued_still_takes_the_permit_and_runs(
     let _ = task.await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(held);
-    assert_eq!(st.wasm_limiter.available_permits(), 0, "the dropped call left the wasm queue instead of taking the freed permit");
+    assert_eq!(
+        st.wasm_limiter.available_permits(),
+        0,
+        "the dropped call left the wasm queue instead of taking the freed permit"
+    );
     let p = park.clone();
-    assert!(tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(5))).await.unwrap(), "the invocation never reached its execute check");
+    assert!(
+        tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(5))).await.unwrap(),
+        "the invocation never reached its execute check"
+    );
     park.release();
     until("the invocation to finish and the wasm permit to be free", || st.wasm_limiter.available_permits() == 1).await;
     let v = tool(&st, "invoke_verb", json!({"route": "gate:run"})).await;

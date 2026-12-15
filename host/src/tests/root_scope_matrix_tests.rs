@@ -36,10 +36,7 @@ fn have_runner() -> bool {
     false
 }
 
-const BINDINGS: [(ObjectBinding, &str); 2] = [
-    (ObjectBinding::Implicit, "implicit"),
-    (ObjectBinding::Strict, "strict"),
-];
+const BINDINGS: [(ObjectBinding, &str); 2] = [(ObjectBinding::Implicit, "implicit"), (ObjectBinding::Strict, "strict")];
 
 /// Routes as the URI spells them (braces percent-encoded).
 const ROUTES: [(&str, &str); 3] = [(":v", ":v"), ("{id}:v", "%7Bid%7D:v"), ("{id}/x:v", "%7Bid%7D/x:v")];
@@ -127,7 +124,10 @@ async fn delegated_ops(st: &Arc<AppState>) -> String {
 }
 
 fn subtoken_ops() -> String {
-    crate::auth::mint_hs256(&json!({"sub": "ops", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "scoped/", "exp": 9_999_999_999u64}), SECRET)
+    crate::auth::mint_hs256(
+        &json!({"sub": "ops", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "scoped/", "exp": 9_999_999_999u64}),
+        SECRET,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,10 +147,21 @@ async fn run(st: &Arc<AppState>, op: Op, enc: &str, who: Option<&str>) -> (u16, 
         // A fresh name per route so the defining cell is a creation, not a replacement.
         Op::Define => {
             let route = enc.replace(":v", ":d");
-            rq(router, "POST", &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript&exec=public"), who, &[], Some("text/javascript"), SRC).await
+            rq(
+                router,
+                "POST",
+                &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript&exec=public"),
+                who,
+                &[],
+                Some("text/javascript"),
+                SRC,
+            )
+            .await
         }
         Op::Replace => rq(router, "PUT", &format!("/v1/{enc}/code"), who, &[], Some("text/javascript"), SRC).await,
-        Op::Rollback => rq(router, "POST", &format!("/v1/{enc}/rollback"), who, &[], Some("application/json"), ROLLBACK).await,
+        Op::Rollback => {
+            rq(router, "POST", &format!("/v1/{enc}/rollback"), who, &[], Some("application/json"), ROLLBACK).await
+        }
         Op::Props => rq(router, "PUT", &format!("/v1/{enc}/props"), who, &[], Some("application/json"), PROPS).await,
     };
     (r.status.as_u16(), r.json["restact_code"].as_str().unwrap_or("").to_string())
@@ -234,7 +245,8 @@ async fn root_scope_is_operator_only_in_every_binding_mode() {
                     let want = operator_want(binding, route, op);
                     let got = run(&st, op, enc, Some(&token("ops"))).await;
                     if !check(got.clone(), want) {
-                        fails.push(format!("{name}/{bname} {route} {op:?} as the operator: got {got:?}, want {want:?}"));
+                        fails
+                            .push(format!("{name}/{bname} {route} {op:?} as the operator: got {got:?}, want {want:?}"));
                     }
                 }
             }
@@ -260,7 +272,14 @@ async fn root_scope_refusal_comes_before_the_strict_wildcard_conflict() {
         let ops = run(&st, Op::Define, enc, Some(&token("ops"))).await;
         assert_eq!(ops, (409, "object-binding".to_string()), "{enc}: operator define reaches the binding gate");
     }
-    let leaked: Vec<String> = st.store.deployments().expect("deployments").into_iter().map(|d| d.route).filter(|r| r.ends_with(":d")).collect();
+    let leaked: Vec<String> = st
+        .store
+        .deployments()
+        .expect("deployments")
+        .into_iter()
+        .map(|d| d.route)
+        .filter(|r| r.ends_with(":d"))
+        .collect();
     assert!(leaked.is_empty(), "a refused or conflicting define registered {leaked:?}");
 }
 
@@ -334,7 +353,11 @@ async fn root_scope_operator_list_naming_anonymous_confers_nothing() {
     for (route, enc) in ROUTES {
         for op in OPS {
             assert_eq!(run(&st, op, enc, None).await, (401, "unauthorized".to_string()), "{route} {op:?} anonymous");
-            assert_eq!(run(&st, op, enc, Some(&token("carol"))).await, (403, "forbidden".to_string()), "{route} {op:?} carol");
+            assert_eq!(
+                run(&st, op, enc, Some(&token("carol"))).await,
+                (403, "forbidden".to_string()),
+                "{route} {op:?} carol"
+            );
         }
     }
 }
@@ -347,14 +370,18 @@ async fn root_scope_operator_is_never_conferred_by_a_role_group_scope_or_claim_m
     }
     let mut fails = Vec::new();
     for (matcher, claim, val) in MATCHER_CASES {
-        let ops: &'static [&'static str] = Box::leak(vec![&*Box::leak(matcher.to_string().into_boxed_str())].into_boxed_slice());
+        let ops: &'static [&'static str] =
+            Box::leak(vec![&*Box::leak(matcher.to_string().into_boxed_str())].into_boxed_slice());
         let st = seeded(fresh_stores().remove(0).1, ObjectBinding::Implicit, Auth::On(Some(ops))).await;
-        let holder = token_with("dana", json!({ claim: serde_json::from_str::<serde_json::Value>(val).expect("json") }));
+        let holder =
+            token_with("dana", json!({ claim: serde_json::from_str::<serde_json::Value>(val).expect("json") }));
         for (route, enc) in &ROUTES[..2] {
             for op in OPS {
                 let got = run(&st, op, enc, Some(&holder)).await;
                 if got.0 != 403 {
-                    fails.push(format!("RESTACT_ADMIN_RESET={matcher} {route} {op:?} as a holder of it: got {got:?}, want 403"));
+                    fails.push(format!(
+                        "RESTACT_ADMIN_RESET={matcher} {route} {op:?} as a holder of it: got {got:?}, want 403"
+                    ));
                 }
             }
         }
@@ -392,7 +419,9 @@ async fn root_scope_operator_is_never_conferred_by_the_public_or_owner_matcher()
             for op in OPS {
                 let got = run(&st, op, enc, Some(&token("carol"))).await;
                 if got.0 != 403 {
-                    fails.push(format!("RESTACT_ADMIN_RESET={raw} {route} {op:?} as an ordinary caller: got {got:?}, want 403"));
+                    fails.push(format!(
+                        "RESTACT_ADMIN_RESET={raw} {route} {op:?} as an ordinary caller: got {got:?}, want 403"
+                    ));
                 }
             }
         }
@@ -450,7 +479,11 @@ async fn root_scope_operator_still_needs_write_on_a_verb_another_principal_owns(
             let got = run(&st, Op::Replace, enc, Some(&ops)).await;
             // A leading wildcard under a coupled mode is the binding gate's `409`, which also
             // refuses the operator; the unbound root and `implicit` reach the verb's own policy.
-            let want = if route.starts_with("{id}") && !matches!(binding, ObjectBinding::Implicit) { Want::Exact(409, "object-binding") } else { REFUSED };
+            let want = if route.starts_with("{id}") && !matches!(binding, ObjectBinding::Implicit) {
+                Want::Exact(409, "object-binding")
+            } else {
+                REFUSED
+            };
             if !check(got.clone(), want) {
                 fails.push(format!("{bname} {route} operator replace of carol's verb: got {got:?}, want {want:?}"));
             }
@@ -500,9 +533,31 @@ async fn root_scope_rollback_refusal_ignores_a_stale_expected_echo() {
         let st = seeded(fresh_stores().remove(0).1, binding, Auth::On(Some(&["sub:ops"]))).await;
         for (route, enc) in ROUTES {
             let router = || crate::grants::test_router(&st);
-            let carol = rq(router(), "POST", &format!("/v1/{enc}/rollback"), Some(&token("carol")), &[], Some("application/json"), stale).await;
-            assert_eq!((carol.status.as_u16(), carol.json["restact_code"].as_str().unwrap_or("")), (403, "forbidden"), "{bname} {route}: non-operator, stale echo");
-            let ops = rq(router(), "POST", &format!("/v1/{enc}/rollback"), Some(&token("ops")), &[], Some("application/json"), stale).await;
+            let carol = rq(
+                router(),
+                "POST",
+                &format!("/v1/{enc}/rollback"),
+                Some(&token("carol")),
+                &[],
+                Some("application/json"),
+                stale,
+            )
+            .await;
+            assert_eq!(
+                (carol.status.as_u16(), carol.json["restact_code"].as_str().unwrap_or("")),
+                (403, "forbidden"),
+                "{bname} {route}: non-operator, stale echo"
+            );
+            let ops = rq(
+                router(),
+                "POST",
+                &format!("/v1/{enc}/rollback"),
+                Some(&token("ops")),
+                &[],
+                Some("application/json"),
+                stale,
+            )
+            .await;
             assert_ne!(ops.status.as_u16(), 403, "{bname} {route}: the operator clears the gate: {}", ops.text);
         }
     }
@@ -519,9 +574,19 @@ async fn root_scope_operator_can_delete_a_root_verb_another_principal_owns() {
         for (route, enc) in ROUTES {
             let st = build(fresh_stores().remove(0).1, binding, Auth::On(Some(&["sub:ops"])));
             seed_owned(&st, route, "carol", SRC);
-            let got = rq(crate::grants::test_router(&st), "DELETE", &format!("/v1/{enc}/code"), Some(&token("ops")), &[], None, "").await;
+            let got = rq(
+                crate::grants::test_router(&st),
+                "DELETE",
+                &format!("/v1/{enc}/code"),
+                Some(&token("ops")),
+                &[],
+                None,
+                "",
+            )
+            .await;
             if got.status.as_u16() != 204 {
-                fails.push(format!("{bname} {route}: operator DELETE of carol's verb: got {} {}", got.status, got.text));
+                fails
+                    .push(format!("{bname} {route}: operator DELETE of carol's verb: got {} {}", got.status, got.text));
             }
             if st.exec.verb_policy(route).is_some() {
                 fails.push(format!("{bname} {route}: the verb is still registered after the operator's DELETE"));
@@ -576,7 +641,10 @@ async fn root_scope_upload_refusal_comes_before_the_replacement_checks() {
         )
         .await;
         if (got.status.as_u16(), got.json["restact_code"].as_str().unwrap_or("")) != (403, "forbidden") {
-            fails.push(format!("{route}: write-grantee non-operator re-deploy with exec: got {} {}", got.status, got.text));
+            fails.push(format!(
+                "{route}: write-grantee non-operator re-deploy with exec: got {} {}",
+                got.status, got.text
+            ));
         }
     }
     assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
@@ -601,18 +669,30 @@ async fn root_scope_operator_delete_is_refused_for_everyone_else() {
         for (matcher, list) in lists {
             let st = build(fresh_stores().remove(0).1, ObjectBinding::Implicit, Auth::On(Some(list)));
             seed_owned(&st, route, "carol", SRC);
-            let (_, claim, val) = MATCHER_CASES.iter().find(|c| c.0 == matcher).copied().unwrap_or(("public", "", "null"));
-            let holder = if claim.is_empty() { token("dana") } else { token_with("dana", json!({ claim: serde_json::from_str::<serde_json::Value>(val).expect("json") })) };
-            let got = rq(crate::grants::test_router(&st), "DELETE", &format!("/v1/{enc}/code"), Some(&holder), &[], None, "").await;
+            let (_, claim, val) =
+                MATCHER_CASES.iter().find(|c| c.0 == matcher).copied().unwrap_or(("public", "", "null"));
+            let holder = if claim.is_empty() {
+                token("dana")
+            } else {
+                token_with("dana", json!({ claim: serde_json::from_str::<serde_json::Value>(val).expect("json") }))
+            };
+            let got =
+                rq(crate::grants::test_router(&st), "DELETE", &format!("/v1/{enc}/code"), Some(&holder), &[], None, "")
+                    .await;
             if got.status.as_u16() == 204 || st.exec.verb_policy(route).is_none() {
-                fails.push(format!("{route}: a holder of '{matcher}' deleted carol's verb: got {} {}", got.status, got.text));
+                fails.push(format!(
+                    "{route}: a holder of '{matcher}' deleted carol's verb: got {} {}",
+                    got.status, got.text
+                ));
             }
         }
         let st = build(fresh_stores().remove(0).1, ObjectBinding::Implicit, Auth::On(Some(&["sub:ops"])));
         seed_owned(&st, route, "carol", SRC);
         let deleg = delegated_ops(&st).await;
         for (who, tok) in [("operator sub-token", subtoken_ops()), ("operator delegated", deleg)] {
-            let got = rq(crate::grants::test_router(&st), "DELETE", &format!("/v1/{enc}/code"), Some(&tok), &[], None, "").await;
+            let got =
+                rq(crate::grants::test_router(&st), "DELETE", &format!("/v1/{enc}/code"), Some(&tok), &[], None, "")
+                    .await;
             if got.status.as_u16() == 204 || st.exec.verb_policy(route).is_none() {
                 fails.push(format!("{route}: {who} deleted carol's verb: got {} {}", got.status, got.text));
             }

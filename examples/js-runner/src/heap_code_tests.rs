@@ -5,8 +5,8 @@
 
 use super::refusal_backstop_tests::probe;
 use super::{
-    new_runtime, run, run_mode, run_with_heap, run_with_tick_cap, validate_with_heap, InvocationError, MAX_INTERRUPT_TICKS,
-    MIN_SCRIPT_HEAP_BYTES, SCRIPT_HEAP_BYTES,
+    new_runtime, run, run_mode, run_with_heap, run_with_tick_cap, validate_with_heap, InvocationError,
+    MAX_INTERRUPT_TICKS, MIN_SCRIPT_HEAP_BYTES, SCRIPT_HEAP_BYTES,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -14,8 +14,10 @@ const MIB: usize = 1024 * 1024;
 /// Retains one-MiB chunks until the heap refuses one; uncaught.
 const BOMB: &[u8] = b"function invoke(i){ var a=[]; for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } return 'x'+a.length; }";
 /// Retains distinct one-MiB strings (distinct, so no rope or interning shortcut hides the cost).
-const STRINGS: &[u8] = b"function invoke(i){ var k=[]; for(var n=0;n<64;n++){ k.push('x'.repeat(1048576)+n); } return String(k.length); }";
-const CAUGHT: &str = "var a=[]; try { for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } } catch(e){} a=null;";
+const STRINGS: &[u8] =
+    b"function invoke(i){ var k=[]; for(var n=0;n<64;n++){ k.push('x'.repeat(1048576)+n); } return String(k.length); }";
+const CAUGHT: &str =
+    "var a=[]; try { for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } } catch(e){} a=null;";
 
 fn fail(r: Result<Vec<u8>, InvocationError>, what: &str) -> InvocationError {
     match r {
@@ -75,8 +77,15 @@ fn caught_and_absorbed_bombs_forged_tags_and_cpu_budget_precedence() {
     assert_memory_limit(&e, "caught bomb then return");
     assert_eq!(e.message, "script heap limit exceeded");
     // The catch clause's own store, read back: the answer above is the memory limit whether or not it ran.
-    let traced = format!("var trace = ''; function invoke(i){{ {} return 'recovered'; }}", CAUGHT.replace("catch(e){}", "catch(e){ trace += 'C'; }"));
-    assert_eq!(probe(&traced, SCRIPT_HEAP_BYTES, None, false, false), "refused=true tripped=false trace=", "the catch clause ran on a refusal");
+    let traced = format!(
+        "var trace = ''; function invoke(i){{ {} return 'recovered'; }}",
+        CAUGHT.replace("catch(e){}", "catch(e){ trace += 'C'; }")
+    );
+    assert_eq!(
+        probe(&traced, SCRIPT_HEAP_BYTES, None, false, false),
+        "refused=true tripped=false trace=",
+        "the catch clause ran on a refusal"
+    );
 
     let script = format!("function invoke(i){{ {CAUGHT} throw new Error('gave up'); }}");
     let e = fail(run(script.as_bytes(), b""), "caught bomb then throw");
@@ -99,7 +108,10 @@ fn caught_and_absorbed_bombs_forged_tags_and_cpu_budget_precedence() {
     // Tripped cpu-budget wins over a later recorded refusal.
     // Guard: a tripped interrupt bound wins over a recorded refusal. The refusal comes after the trip here: the runner ends a
     // script at a refusal, so a loop after one is stopped, not tripped (`a_script_stopped_by_a_refusal_never_trips_the_cpu_budget`).
-    let script = format!("function invoke(i){{ {} new ArrayBuffer(64 * 1048576); return 'escaped'; }}", super::refusal_backstop_tests::trip());
+    let script = format!(
+        "function invoke(i){{ {} new ArrayBuffer(64 * 1048576); return 'escaped'; }}",
+        super::refusal_backstop_tests::trip()
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = script.clone();
     std::thread::spawn(move || {

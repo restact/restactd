@@ -13,21 +13,20 @@ pub(crate) mod c8_support;
 pub(crate) mod c9_d5;
 #[path = "../support/c9_host.rs"]
 pub(crate) mod c9_host;
-#[path = "../support/openbao_stub.rs"]
-pub(crate) mod openbao_stub;
-#[path = "../support/otlp_stub.rs"]
-pub(crate) mod otlp_stub;
 #[path = "../common/drained.rs"]
 pub(crate) mod drained;
 #[path = "../common/fresh_process.rs"]
 pub(crate) mod fresh_process;
+#[path = "../support/openbao_stub.rs"]
+pub(crate) mod openbao_stub;
+#[path = "../support/otlp_stub.rs"]
+pub(crate) mod otlp_stub;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 #[path = "../common/site_pin.rs"]
 pub(crate) mod site_pin;
-
 
 mod adr0100_b6_c7b_print_allowlist;
 #[cfg(feature = "otel")]

@@ -24,7 +24,9 @@ fn guest(rel: &str) -> Option<Vec<u8>> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(rel);
     match std::fs::read(p) {
         Ok(v) => Some(v),
-        Err(_) if std::env::var("RESTACT_REQUIRE_SDK").as_deref() == Ok("1") => panic!("RESTACT_REQUIRE_SDK=1 but {rel} is not built"),
+        Err(_) if std::env::var("RESTACT_REQUIRE_SDK").as_deref() == Ok("1") => {
+            panic!("RESTACT_REQUIRE_SDK=1 but {rel} is not built")
+        }
         Err(_) => {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, rel);
             None
@@ -46,11 +48,16 @@ impl Host {
     /// Process isolation over a data directory; `exe` is the worker executable the parent spawns.
     fn isolated(kill_ms: u64, exe: impl FnOnce(&Path) -> PathBuf) -> Host {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
+        let store: Arc<dyn crate::store::Store> =
+            Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
         let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
-        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
         pe.set_confinement(None);
-        crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+        crate::store::FsStore::open(crate::store::fs_store_root(dir.path()))
+            .expect("worker store")
+            .page_token_key(&[7u8; 32])
+            .expect("page-token key");
         pe.with_test_compile_child();
         pe.set_exe(exe(dir.path()));
         pe.set_worker_timeout_ms(kill_ms);
@@ -99,15 +106,26 @@ async fn call(st: &Arc<AppState>, method: &str, uri: &str, key: Option<&str>, bo
 }
 
 /// `call` with extra request headers; the response headers are returned too.
-async fn call_with(st: &Arc<AppState>, method: &str, uri: &str, key: Option<&str>, extra: &[(&str, &str)], body: &str) -> (StatusCode, axum::http::HeaderMap, String) {
-    let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")));
+async fn call_with(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    key: Option<&str>,
+    extra: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut b =
+        Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")));
     if let Some(k) = key {
         b = b.header("idempotency-key", k);
     }
     for (k, v) in extra {
         b = b.header(*k, *v);
     }
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new())
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
     let (parts, body) = resp.into_parts();
     let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
     (parts.status, parts.headers, String::from_utf8_lossy(&bytes).to_string())
@@ -121,7 +139,8 @@ async fn deploy(st: &Arc<AppState>, verb: &str, wall_ms: u64, wasm: &[u8]) {
         .header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")))
         .header(header::CONTENT_TYPE, "application/wasm")
         .header(header::CONTENT_LENGTH, wasm.len());
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(wasm.to_vec())).unwrap()).await.unwrap();
+    let resp =
+        crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(wasm.to_vec())).unwrap()).await.unwrap();
     let s = resp.status();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     assert_eq!(s, StatusCode::CREATED, "deploy {verb}: {}", String::from_utf8_lossy(&body));
@@ -196,7 +215,10 @@ async fn a_wall_limit_stop_releases_the_key_on_both_backends() {
         let verb = "wl/{id}:run";
         deploy(&h.st, verb, wall_ms, &wasm).await;
         let (first, body) = call(&h.st, "POST", "/v1/wl/1:run", Some("k-wall"), "sleep:20000").await;
-        assert!(!first.is_success() && first != StatusCode::CONFLICT, "[{name}] the first run stops on its limit: {first} {body}");
+        assert!(
+            !first.is_success() && first != StatusCode::CONFLICT,
+            "[{name}] the first run stops on its limit: {first} {body}"
+        );
         let (second, body) = call(&h.st, "POST", "/v1/wl/1:run", Some("k-wall"), "sleep:10").await;
         assert_eq!(
             (second, body.as_str()),
@@ -213,7 +235,8 @@ async fn a_worker_that_finds_the_code_gone_releases_the_key() {
     let Some(wasm) = guest(CLOCK) else { return };
     let h = Host::isolated(30_000, |_| real_worker());
     deploy(&h.st, "gone/{id}:run", 30_000, &wasm).await;
-    let blob = crate::store::fs_store_root(&h.dir).join("blobs").join(format!("{}.wasm", crate::store::sha256_hex(&wasm)));
+    let blob =
+        crate::store::fs_store_root(&h.dir).join("blobs").join(format!("{}.wasm", crate::store::sha256_hex(&wasm)));
     assert!(blob.is_file(), "control: the blob is where the test removes it");
     std::fs::remove_file(&blob).unwrap();
 
@@ -222,7 +245,11 @@ async fn a_worker_that_finds_the_code_gone_releases_the_key() {
 
     std::fs::write(&blob, &wasm).unwrap();
     let (again, body) = call(&h.st, "POST", "/v1/gone/1:run", Some("k-gone"), "sleep:10").await;
-    assert_eq!((again, body.as_str()), (StatusCode::OK, "slept:10"), "the refusal released the key, so the retry runs: {body}");
+    assert_eq!(
+        (again, body.as_str()),
+        (StatusCode::OK, "slept:10"),
+        "the refusal released the key, so the retry runs: {body}"
+    );
 }
 
 // ---- the write scope on the replay of a lost run (ADR-0187) ---------------------------------------------
@@ -247,16 +274,32 @@ async fn a_scoped_run_whose_worker_is_lost_answers_the_resend_with_its_original_
     assert!(!first.is_success(), "the lost run answers an error: {first} {body}");
     assert_eq!(h.spawns(), 1);
 
-    for (what, extra) in [("a different scope", vec![("restact-write-scope", "\"other/x\"")]), ("no scope", vec![]), ("none", vec![("restact-write-scope", "none")])] {
+    for (what, extra) in [
+        ("a different scope", vec![("restact-write-scope", "\"other/x\"")]),
+        ("no scope", vec![]),
+        ("none", vec![("restact-write-scope", "none")]),
+    ] {
         let (again, headers, body) = call_with(&h.st, "POST", "/v1/ls/1:run", Some("k-ls"), &extra, "sleep:10").await;
         assert_eq!(again, StatusCode::CONFLICT, "the resend with {what}: {body}");
-        assert_eq!(echoed(&headers).as_deref(), Some("\"ls/1\""), "the 409 for the resend with {what} carries the lost run's scope");
+        assert_eq!(
+            echoed(&headers).as_deref(),
+            Some("\"ls/1\""),
+            "the 409 for the resend with {what} carries the lost run's scope"
+        );
     }
     assert_eq!(h.spawns(), 1, "no resend ran anything");
 
     // Control: a lost run that was not scoped has a 409 with no scope field, whatever the resend sends.
     call(&h.st, "POST", "/v1/ls/1:run", Some("k-plain"), "sleep:10").await;
-    let (again, headers, body) = call_with(&h.st, "POST", "/v1/ls/1:run", Some("k-plain"), &[("restact-write-scope", "\"other/x\"")], "sleep:10").await;
+    let (again, headers, body) = call_with(
+        &h.st,
+        "POST",
+        "/v1/ls/1:run",
+        Some("k-plain"),
+        &[("restact-write-scope", "\"other/x\"")],
+        "sleep:10",
+    )
+    .await;
     assert_eq!(again, StatusCode::CONFLICT, "{body}");
     assert_eq!(echoed(&headers), None, "an unscoped lost run's 409 carries no scope");
 }
@@ -273,7 +316,8 @@ async fn a_scoped_http_verb_run_whose_worker_is_lost_answers_the_resend_with_its
         .header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")))
         .header(header::CONTENT_TYPE, "application/wasm")
         .header(header::CONTENT_LENGTH, wasm.len());
-    let resp = crate::build_router(h.st.clone(), Vec::new()).oneshot(b.body(Body::from(wasm.clone())).unwrap()).await.unwrap();
+    let resp =
+        crate::build_router(h.st.clone(), Vec::new()).oneshot(b.body(Body::from(wasm.clone())).unwrap()).await.unwrap();
     let s = resp.status();
     let text = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     assert_eq!(s, StatusCode::CREATED, "deploy as an HTTP verb: {}", String::from_utf8_lossy(&text));
@@ -282,7 +326,9 @@ async fn a_scoped_http_verb_run_whose_worker_is_lost_answers_the_resend_with_its
     let (first, _, body) = call_with(&h.st, "POST", "/v1/lh/1:run", Some("k-lh"), &scoped, "sleep:10").await;
     assert!(!first.is_success(), "the lost run answers an error: {first} {body}");
     assert_eq!(h.spawns(), 1, "the HTTP verb ran in a worker");
-    let (again, headers, body) = call_with(&h.st, "POST", "/v1/lh/1:run", Some("k-lh"), &[("restact-write-scope", "\"other/x\"")], "sleep:10").await;
+    let (again, headers, body) =
+        call_with(&h.st, "POST", "/v1/lh/1:run", Some("k-lh"), &[("restact-write-scope", "\"other/x\"")], "sleep:10")
+            .await;
     assert_eq!(again, StatusCode::CONFLICT, "{body}");
     assert_eq!(echoed(&headers).as_deref(), Some("\"lh/1\""), "the HTTP-verb 409 carries the lost run's scope");
     assert_eq!(h.spawns(), 1, "the resend ran nothing");

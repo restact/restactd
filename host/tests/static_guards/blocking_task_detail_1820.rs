@@ -7,7 +7,6 @@
 //! error type whose Display reaches a response) is not followed, and braces inside string literals are
 //! counted by the test-module blanker.
 
-
 use std::path::{Path, PathBuf};
 
 /// A failure message built for a response names the task that failed.
@@ -26,7 +25,16 @@ const HOPS: &[&str] = &[
     "starting_hop",
 ];
 /// Constructors that carry text to a client or a stored error.
-const CARRIERS: &[&str] = &["problem(", "problem_value(", "Error::other(", "Error::new(", "Failed(", "DeployError::", "CheckpointError::", "structured_error("];
+const CARRIERS: &[&str] = &[
+    "problem(",
+    "problem_value(",
+    "Error::other(",
+    "Error::new(",
+    "Failed(",
+    "DeployError::",
+    "CheckpointError::",
+    "structured_error(",
+];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).expect("read dir").filter_map(Result::ok) {
@@ -36,7 +44,9 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
                 continue;
             }
             rs_files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") && !p.file_name().unwrap().to_string_lossy().ends_with("_tests.rs") {
+        } else if p.extension().is_some_and(|x| x == "rs")
+            && !p.file_name().unwrap().to_string_lossy().ends_with("_tests.rs")
+        {
             out.push(p);
         }
     }
@@ -46,7 +56,8 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// wherever it sits), so a test module's `format!` is not a site.
 fn production_lines(text: &str) -> Vec<String> {
     let raw: Vec<&str> = text.lines().collect();
-    let mut out: Vec<String> = raw.iter().map(|l| if l.trim_start().starts_with("//") { String::new() } else { (*l).to_string() }).collect();
+    let mut out: Vec<String> =
+        raw.iter().map(|l| if l.trim_start().starts_with("//") { String::new() } else { (*l).to_string() }).collect();
     let mut i = 0;
     while i < raw.len() {
         if raw[i].trim() == "#[cfg(test)]" && raw.get(i + 1).is_some_and(|n| n.trim_start().starts_with("mod ")) {
@@ -127,7 +138,8 @@ fn closure_binder(line: &str) -> Option<String> {
 
 /// How many lines the closure opened on line `at` runs, until its call's parentheses balance.
 fn closure_span(lines: &[String], at: usize) -> usize {
-    let start = [".map_err(|", ".unwrap_or_else(|", ".or_else(|"].iter().filter_map(|m| lines[at].find(m)).min().unwrap_or(0);
+    let start =
+        [".map_err(|", ".unwrap_or_else(|", ".or_else(|"].iter().filter_map(|m| lines[at].find(m)).min().unwrap_or(0);
     let mut depth: i32 = 0;
     for (n, l) in lines[at..].iter().enumerate() {
         let l = if n == 0 { &l[start..] } else { l.as_str() };
@@ -203,7 +215,8 @@ fn chain_reach(lines: &[String], at: usize) -> usize {
         if open <= 0 && !(t.is_empty() || t.starts_with('.') || t.starts_with('}') || t.starts_with(')')) {
             break;
         }
-        open += (l.matches(')').count() + l.matches('}').count()) as i32 - (l.matches('(').count() + l.matches('{').count()) as i32;
+        open += (l.matches(')').count() + l.matches('}').count()) as i32
+            - (l.matches('(').count() + l.matches('{').count()) as i32;
         n += 1;
     }
     1 + n
@@ -274,11 +287,15 @@ fn leaks(lines: &[String], k: usize, x: &str) -> bool {
         let call = format_call(lines, k);
         // A format! that wraps the logging macro is the fix, however its lines break.
         !is_log(&call)
-            && (call.contains(&format!("{{{x}}}")) || call.contains(&format!("{{{x}:")) || has_word(&call, x, ")") && call.contains(&format!(", {x})")) || call.contains(&format!(", {x},")))
+            && (call.contains(&format!("{{{x}}}"))
+                || call.contains(&format!("{{{x}:"))
+                || has_word(&call, x, ")") && call.contains(&format!(", {x})"))
+                || call.contains(&format!(", {x},")))
     };
     formatted
         || has_word(line, x, ".to_string()")
-        || (has_word(line, x, ")") || has_word(line, x, ",")) && (CARRIERS.iter().any(|c| line.contains(c)) || in_carrier_call(lines, k))
+        || (has_word(line, x, ")") || has_word(line, x, ","))
+            && (CARRIERS.iter().any(|c| line.contains(c)) || in_carrier_call(lines, k))
 }
 
 /// Every `file:line` that turns a failed blocking task into response text.
@@ -377,7 +394,8 @@ fn the_scan_follows_the_hop_whatever_the_name_or_the_shape() {
     assert_eq!(offending_sites("a.rs", ctor).len(), 1, "the failure passed to an error constructor is a site");
     let inner_result = "async fn f() {\n    match tokio::task::spawn_blocking(g).await {\n        Ok(Err(e)) => format!(\"store said {e}\"),\n        Ok(Ok(v)) => v,\n        Err(j) => { tracing::error!(\"{j}\"); fixed() }\n    }\n}\n";
     assert!(offending_sites("a.rs", inner_result).is_empty(), "the hop's own result is not the failure");
-    let no_hop = "async fn f() {\n    match store.get().await {\n        Err(e) => format!(\"read failed: {e}\"),\n    }\n}\n";
+    let no_hop =
+        "async fn f() {\n    match store.get().await {\n        Err(e) => format!(\"read failed: {e}\"),\n    }\n}\n";
     assert!(offending_sites("a.rs", no_hop).is_empty(), "an await that is no hop binds no failure");
 }
 
@@ -398,17 +416,27 @@ fn the_scan_does_not_miss_a_failure_an_unrelated_adapter_sits_beside() {
 
 fn the_scan_reads_a_closure_through_comments_and_chained_calls() {
     let comment = "async fn f() {\n    let r = tokio::task::spawn_blocking(g)\n        .await\n        // the failure's text\n        .map_err(|e| e.to_string());\n}\n";
-    assert_eq!(offending_sites("a.rs", comment).len(), 1, "a comment between the await and the closure does not hide it");
+    assert_eq!(
+        offending_sites("a.rs", comment).len(),
+        1,
+        "a comment between the await and the closure does not hide it"
+    );
     let mapped = "async fn f() {\n    let r = tokio::task::spawn_blocking(g)\n        .await\n        .map(|x| x)\n        .map_err(|e| e.to_string());\n}\n";
-    assert_eq!(offending_sites("a.rs", mapped).len(), 1, "a chained map between the await and the closure does not hide it");
+    assert_eq!(
+        offending_sites("a.rs", mapped).len(),
+        1,
+        "a chained map between the await and the closure does not hide it"
+    );
     let wrapped = "async fn f() {\n    match run_store_blocking(g).await {\n        Err(StartingHopError::Join(j)) => problem(S, \"internal\", j.to_string(), \"\"),\n        Ok(v) => v,\n    }\n}\n";
     assert_eq!(offending_sites("a.rs", wrapped).len(), 1, "a Join(..) wrapper binds the failure");
 }
 
 /// The targets whose events reach the exporter as bodies (`EXPORT_BODY_TARGETS`), by constant name.
 fn exported_body_targets() -> Vec<String> {
-    let text = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs")).expect("read facade.rs");
-    let at = text.find("EXPORT_BODY_TARGETS: &[&str] = &[").expect("EXPORT_BODY_TARGETS") + "EXPORT_BODY_TARGETS: &[&str] = &[".len();
+    let text = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs"))
+        .expect("read facade.rs");
+    let at = text.find("EXPORT_BODY_TARGETS: &[&str] = &[").expect("EXPORT_BODY_TARGETS")
+        + "EXPORT_BODY_TARGETS: &[&str] = &[".len();
     let list = &text[at..at + text[at..].find("];").expect("end of list")];
     list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
@@ -439,25 +467,41 @@ fn task_failed_never_names_an_exported_body_target() {
     let mut sites = Vec::new();
     for f in &files {
         let rel = f.strip_prefix(&src).unwrap().display().to_string();
-        sites.extend(task_failed_targets(&format!("host/src/{rel}"), &std::fs::read_to_string(f).expect("read source")));
+        sites
+            .extend(task_failed_targets(&format!("host/src/{rel}"), &std::fs::read_to_string(f).expect("read source")));
     }
     assert!(sites.len() > 10, "the scan found too few task_failed! sites: {sites:?}");
-    let bad: Vec<String> = sites.iter().filter(|(_, t)| exported.contains(t)).map(|(f, t)| format!("{f}: {t}")).collect();
+    let bad: Vec<String> =
+        sites.iter().filter(|(_, t)| exported.contains(t)).map(|(f, t)| format!("{f}: {t}")).collect();
     assert!(bad.is_empty(), "task_failed! names an exported body target:\n{}", bad.join("\n"));
-    let one = task_failed_targets("a.rs", "fn f() { let _ = crate::http_util::task_failed!(\n    crate::telemetry::facade::TARGET_SSE, \"x\", j); }\n");
-    assert_eq!(one, vec![("a.rs:1".to_string(), "TARGET_SSE".to_string())], "the extractor reads a target across lines");
+    let one = task_failed_targets(
+        "a.rs",
+        "fn f() { let _ = crate::http_util::task_failed!(\n    crate::telemetry::facade::TARGET_SSE, \"x\", j); }\n",
+    );
+    assert_eq!(
+        one,
+        vec![("a.rs:1".to_string(), "TARGET_SSE".to_string())],
+        "the extractor reads a target across lines"
+    );
 }
 
 fn the_scan_reads_the_same_whether_the_calls_break_across_lines() {
     // rustfmt puts a long call's arguments one per line; neither the fix nor the violation depends on that.
     let fixed = "async fn f() {\n    match tokio::task::spawn_blocking(g).await {\n        Err(join) => {\n            return Err(problem(\n                S,\n                \"internal\",\n                format!(\n                    \"the reset changed nothing; {}\",\n                    crate::http_util::task_failed!(T, \"seed plan\", ROUTE, join)\n                ),\n                ROUTE,\n            ))\n        }\n    }\n}\n";
-    assert!(offending_sites("a.rs", fixed).is_empty(), "a format! that wraps task_failed! over several lines is the fix");
+    assert!(
+        offending_sites("a.rs", fixed).is_empty(),
+        "a format! that wraps task_failed! over several lines is the fix"
+    );
     let leak = "async fn f() {\n    match tokio::task::spawn_blocking(g).await {\n        Err(join) => {\n            return Err(problem(\n                S,\n                \"internal\",\n                format!(\n                    \"the reset changed nothing; {}; {}\",\n                    ROUTE,\n                    other,\n                    join\n                ),\n                ROUTE,\n            ))\n        }\n    }\n}\n";
     assert_eq!(offending_sites("a.rs", leak).len(), 1, "an argument far down a format!'s lines is still the failure");
     let leak_inline = "async fn f() {\n    match tokio::task::spawn_blocking(g).await {\n        Err(join) => {\n            return Err(problem(\n                S,\n                \"internal\",\n                format!(\n                    \"scan {join}\"\n                ),\n                ROUTE,\n            ))\n        }\n    }\n}\n";
     assert_eq!(offending_sites("a.rs", leak_inline).len(), 1, "an inline interpolation in a split format! is a site");
     let arg_line = "async fn f() {\n    match tokio::task::spawn_blocking(g).await {\n        Err(j) => {\n            return Err(io::Error::other(\n                j,\n            ))\n        }\n    }\n}\n";
-    assert_eq!(offending_sites("a.rs", arg_line).len(), 1, "the failure on its own argument line of a carrier is a site");
+    assert_eq!(
+        offending_sites("a.rs", arg_line).len(),
+        1,
+        "the failure on its own argument line of a carrier is a site"
+    );
     // `Err(None)` is a pattern, not a name bound to the failure, and an arm far below the await is not its.
     let none_arm = "async fn f() {\n    let ran = tokio::task::spawn_blocking(g).await;\n    match ran {\n        Ok(Ok(())) => Ok(()),\n        Err(_) => Err(None),\n    }\n    match ping.await {\n        Err(None) => problem(S, \"unavailable\", \"readiness check failed\".into(), \"\"),\n    }\n}\n";
     assert!(offending_sites("a.rs", none_arm).is_empty(), "Err(None) binds nothing");
@@ -471,7 +515,11 @@ fn the_scan_closes_the_gaps_a_second_review_found() {
     let inner_await = "async fn f() {\n    match tokio::spawn(async move { g().await.map_err(|z| z) }).await {\n        Err(j) => problem(S, \"internal\", format!(\"scan {j}\"), \"\"),\n        Ok(v) => v,\n    }\n}\n";
     assert_eq!(offending_sites("a.rs", inner_await).len(), 1, "the last await on the line is the hop's");
     let inner_unwrap = "async fn f() {\n    match tokio::spawn(async move { g().await.unwrap_or(0) }).await {\n        Err(j) => problem(S, \"internal\", j.to_string(), \"\"),\n        Ok(v) => v,\n    }\n}\n";
-    assert_eq!(offending_sites("a.rs", inner_unwrap).len(), 1, "an adapter inside the spawned block is not the chain's");
+    assert_eq!(
+        offending_sites("a.rs", inner_unwrap).len(),
+        1,
+        "an adapter inside the spawned block is not the chain's"
+    );
     let one_line = "async fn f() {\n    match tokio::task::spawn_blocking(g).await { Ok(v) => v.unwrap_or(0), Err(j) => problem(S, \"internal\", j.to_string(), \"\") }\n}\n";
     assert_eq!(offending_sites("a.rs", one_line).len(), 1, "an adapter inside a one-line match is not the chain's");
     // A multi-line closure between the await and the adapter does not hide it.

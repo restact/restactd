@@ -25,7 +25,7 @@ use crate::tests::require_artifact::{missing, Artifact};
 pub(crate) mod probe {
     use super::*;
 
-    pub(super) fn value(e:&WasmtimeExecutor, sha: &str) -> Option<VerbPre> {
+    pub(super) fn value(e: &WasmtimeExecutor, sha: &str) -> Option<VerbPre> {
         let mut c = e.ctx.pre_cache.lock_safe();
         if c.contains(sha) {
             c.get(sha)
@@ -200,7 +200,11 @@ fn w2_eviction_frees_the_pre_and_a_held_copy_is_reused() {
     assert!(call(&e, "w2a:echo").contains("hi"));
     assert!(Arc::ptr_eq(&held, &probe::value(&e, &a).expect("a is an entry again")), "the revive returns the held Arc");
     let after = e.compile_cache_stats();
-    assert_eq!((after.hits, after.misses, after.rejected), (before.hits, before.misses, before.rejected), "a revive opens and compiles nothing");
+    assert_eq!(
+        (after.hits, after.misses, after.rejected),
+        (before.hits, before.misses, before.rejected),
+        "a revive opens and compiles nothing"
+    );
 }
 
 // ------------------------------------------------------------------------------------------ deleting the routes of a sha
@@ -266,7 +270,10 @@ fn peer_removal(reload: impl Fn(&WasmtimeExecutor, &str)) {
     node2.remove("w6p:echo").expect("node 2 knows the route").expect("removed");
     assert!(probe::contains(&node1, &a), "node 1 has not heard yet");
     reload(&node1, "w6p:echo");
-    assert!(!probe::contains(&node1, &a) && probe::is_ghost(&node1, &a), "a resync that removes the route drops the sha with a ghost");
+    assert!(
+        !probe::contains(&node1, &a) && probe::is_ghost(&node1, &a),
+        "a resync that removes the route drops the sha with a ghost"
+    );
 }
 
 #[test]
@@ -310,10 +317,16 @@ fn w6_removal_drops_the_sha_on_every_store() {
         let r = format!("{t}d:echo");
         e.deploy(&r, &da, opts()).expect("deploy");
         e.remove(&r).expect("deployed").expect("removed");
-        assert!(!probe::contains(&e, &a) && probe::is_ghost(&e, &a), "[{n}] the last route's removal drops the entry and leaves a ghost");
+        assert!(
+            !probe::contains(&e, &a) && probe::is_ghost(&e, &a),
+            "[{n}] the last route's removal drops the entry and leaves a ghost"
+        );
         assert_eq!(probe::retained_bytes(&e), 0, "[{n}] the charge goes with it");
         e.deploy(&r, &da, opts()).expect("redeploy");
-        assert!(probe::contains(&e, &a) && !probe::is_ghost(&e, &a), "[{n}] a redeploy of the same bytes warms the entry again");
+        assert!(
+            probe::contains(&e, &a) && !probe::is_ghost(&e, &a),
+            "[{n}] a redeploy of the same bytes warms the entry again"
+        );
         e.remove(&r).expect("deployed").expect("removed");
 
         // One sha on two routes stays until the last is deleted.
@@ -358,7 +371,10 @@ fn w6_a_resync_that_removes_a_route_drops_its_sha_on_every_store() {
             } else {
                 node1.reload_route(&r);
             }
-            assert!(!probe::contains(&node1, &a) && probe::is_ghost(&node1, &a), "[{n}] held={held}: a resync that removes the route drops the sha with a ghost");
+            assert!(
+                !probe::contains(&node1, &a) && probe::is_ghost(&node1, &a),
+                "[{n}] held={held}: a resync that removes the route drops the sha with a ghost"
+            );
         }
     }
 }
@@ -372,7 +388,10 @@ fn w6_a_peer_delete_and_redeploy_makes_the_next_call_a_reload_not_a_first_use() 
     let (all, mut spare) = crate::tests::grants_tests::backends_with_spare(1);
     let Some(b) = all.into_iter().find(|b| b.name == "postgres") else { return };
     let url = std::env::var("RESTACT_DATABASE_URL").expect("the postgres backend is live");
-    let node2_store: Arc<dyn VerbStore> = crate::pg::test_support::connect_in(spare.take().expect("units reserved with the backends"), &url).expect("connect node 2").store;
+    let node2_store: Arc<dyn VerbStore> =
+        crate::pg::test_support::connect_in(spare.take().expect("units reserved with the backends"), &url)
+            .expect("connect node 2")
+            .store;
     let (t, tmp) = (tag(), tempfile::tempdir().unwrap());
     let bytes = unique_bytes(&demo, &t);
     let a = sha_hex(&bytes);
@@ -449,25 +468,35 @@ fn runner_pins(media_type: &str, wasm: &[u8]) {
     let other = e.register_script_runtime(media_type, &distinct(wasm)).expect("re-register");
     assert_ne!(other, sha);
     assert!(probe::is_pinned(&e, &other), "{media_type}: the new runner is pinned");
-    assert!(!probe::is_pinned(&e, &sha) && !probe::contains(&e, &sha), "{media_type}: the old sha is unpinned and dropped");
+    assert!(
+        !probe::is_pinned(&e, &sha) && !probe::contains(&e, &sha),
+        "{media_type}: the old sha is unpinned and dropped"
+    );
     assert!(probe::is_ghost(&e, &sha), "{media_type}: dropped with a ghost");
     assert!(probe::pinned_bytes(&e) <= pinned_before + 1, "{media_type}: only one runner is pinned for the language");
 
     // Withdrawing the language unpins the runner too.
     e.withdraw_script_runtime(media_type);
-    assert!(!probe::is_pinned(&e, &other) && !probe::contains(&e, &other), "{media_type}: withdraw drops the pinned runner");
+    assert!(
+        !probe::is_pinned(&e, &other) && !probe::contains(&e, &other),
+        "{media_type}: withdraw drops the pinned runner"
+    );
     assert!(probe::is_ghost(&e, &other), "{media_type}: with a ghost");
     assert_eq!(probe::pinned_bytes(&e), 0, "{media_type}: nothing stays pinned");
 }
 
 #[test]
 fn u2_the_js_runner_is_pinned_by_registration_and_unpinned_by_re_registration_and_withdraw() {
-    let Some(wasm) = runner("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm", Artifact::Js) else { return };
+    let Some(wasm) = runner("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm", Artifact::Js) else {
+        return;
+    };
     runner_pins("text/javascript", &wasm);
 }
 
 #[test]
 fn u2_the_python_runner_is_pinned_by_registration_and_unpinned_by_re_registration_and_withdraw() {
-    let Some(wasm) = runner("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm", Artifact::Py) else { return };
+    let Some(wasm) = runner("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm", Artifact::Py) else {
+        return;
+    };
     runner_pins("text/x-python", &wasm);
 }

@@ -48,7 +48,10 @@ async fn send(st: &Arc<AppState>, method: &str, uri: &str, who: Option<&str>, ct
     if let Some(c) = ctype {
         b = b.header(header::CONTENT_TYPE, c);
     }
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new())
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     Out { status, body: String::from_utf8_lossy(&bytes).to_string() }
@@ -114,7 +117,8 @@ async fn management_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     store.panic_on_faults();
     store.fail_deployments();
-    let o = send(&st, "PUT", "/v1/gate:run/policy", Some("alice"), Some("application/json"), r#"{"read":["public"]}"#).await;
+    let o = send(&st, "PUT", "/v1/gate:run/policy", Some("alice"), Some("application/json"), r#"{"read":["public"]}"#)
+        .await;
     assert_fixed("management property write", &o, &store, "the management task failed");
 }
 
@@ -150,7 +154,8 @@ async fn deploy_task_failure_carries_no_failure_text() {
 // ---- the MCP facet ---------------------------------------------------------------------------
 
 async fn mcp_tool(st: &Arc<AppState>, name: &str, arguments: Value) -> (StatusCode, String) {
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let body =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
     let req = Request::builder()
         .method("POST")
         .uri("/mcp")
@@ -166,7 +171,12 @@ async fn mcp_tool(st: &Arc<AppState>, name: &str, arguments: Value) -> (StatusCo
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
-fn assert_tool_failed_without_text(what: &str, store: &FaultStore, (status, body): &(StatusCode, String), detail: &str) {
+fn assert_tool_failed_without_text(
+    what: &str,
+    store: &FaultStore,
+    (status, body): &(StatusCode, String),
+    detail: &str,
+) {
     assert!(store.injected() >= 1, "{what}: the injected panic never fired, so this proves nothing");
     for leak in LEAKS {
         assert!(!body.contains(leak), "{what}: the failed task's text ({leak}) reached the client: {status} {body}");
@@ -311,7 +321,15 @@ async fn admin_reown_task_failure_carries_no_failure_text() {
     assert!(made.status.is_success(), "setup: {} {}", made.status, made.body);
     store.panic_on_faults();
     store.fail_put_attrs("doc");
-    let o = send(&st, "POST", "/admin/reown", Some("ops"), Some("application/json"), r#"{"from":"alice","to":"bob","path":"doc"}"#).await;
+    let o = send(
+        &st,
+        "POST",
+        "/admin/reown",
+        Some("ops"),
+        Some("application/json"),
+        r#"{"from":"alice","to":"bob","path":"doc"}"#,
+    )
+    .await;
     assert_fixed("admin reown", &o, &store, "the reown task failed");
 }
 
@@ -321,25 +339,54 @@ async fn registration_create_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     store.panic_on_faults();
     store.fail_create_registration();
-    let o = send(&st, "POST", "/v1/schedules", Some("alice"), Some("application/json"), &json!({"target": "gate:run", "intervalSeconds": 10}).to_string()).await;
+    let o = send(
+        &st,
+        "POST",
+        "/v1/schedules",
+        Some("alice"),
+        Some("application/json"),
+        &json!({"target": "gate:run", "intervalSeconds": 10}).to_string(),
+    )
+    .await;
     assert!(store.injected() >= 1, "the injected panic never fired: {} {}", o.status, o.body);
     for leak in LEAKS {
-        assert!(!o.body.contains(leak), "registration create: the failed task's text ({leak}) reached the client: {} {}", o.status, o.body);
+        assert!(
+            !o.body.contains(leak),
+            "registration create: the failed task's text ({leak}) reached the client: {} {}",
+            o.status,
+            o.body
+        );
     }
     assert!(o.status.is_server_error(), "registration create keeps its server-error status: {} {}", o.status, o.body);
 }
 
 async fn registration_delete_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
-    let made = send(&st, "POST", "/v1/schedules", Some("alice"), Some("application/json"), &json!({"target": "gate:run", "intervalSeconds": 10}).to_string()).await;
+    let made = send(
+        &st,
+        "POST",
+        "/v1/schedules",
+        Some("alice"),
+        Some("application/json"),
+        &json!({"target": "gate:run", "intervalSeconds": 10}).to_string(),
+    )
+    .await;
     assert_eq!(made.status, StatusCode::CREATED, "setup: {}", made.body);
-    let id = serde_json::from_str::<Value>(&made.body).unwrap()["id"].as_str().expect("the created schedule's id").to_string();
+    let id = serde_json::from_str::<Value>(&made.body).unwrap()["id"]
+        .as_str()
+        .expect("the created schedule's id")
+        .to_string();
     store.panic_on_faults();
     store.fail_delete_registration();
     let o = send(&st, "DELETE", &format!("/v1/schedules/{id}"), Some("alice"), None, "").await;
     assert!(store.injected() >= 1, "the injected panic never fired: {} {}", o.status, o.body);
     for leak in LEAKS {
-        assert!(!o.body.contains(leak), "registration delete: the failed task's text ({leak}) reached the client: {} {}", o.status, o.body);
+        assert!(
+            !o.body.contains(leak),
+            "registration delete: the failed task's text ({leak}) reached the client: {} {}",
+            o.status,
+            o.body
+        );
     }
     assert!(o.status.is_server_error(), "registration delete keeps its server-error status: {} {}", o.status, o.body);
 }
@@ -384,7 +431,10 @@ async fn edge_auth_oidc_task_failure_carries_no_failure_text() {
     let resp = crate::build_router(st, Vec::new()).oneshot(req).await.unwrap();
     let status = resp.status();
     let body = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
-    assert!(fired.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the injected panic never fired, so this proves nothing: {status} {body}");
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the injected panic never fired, so this proves nothing: {status} {body}"
+    );
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "the OIDC hop fails closed as 500: {body}");
     let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     assert_eq!(v["restact_code"], "internal", "code changed: {body}");
@@ -413,7 +463,10 @@ async fn edge_auth_delegated_grant_task_failure_carries_no_failure_text() {
         .body(Body::empty())
         .unwrap();
     let resp = crate::grants::test_router(&st).oneshot(req).await.unwrap();
-    let o = Out { status: resp.status(), body: String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string() };
+    let o = Out {
+        status: resp.status(),
+        body: String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string(),
+    };
     assert_fixed("delegated grant read", &o, &store, "the auth task failed");
 }
 
@@ -424,7 +477,10 @@ fn checkpoint_host() -> (Arc<AppState>, Arc<FaultStore>, std::path::PathBuf) {
     let (st, store) = host(true);
     let mut inner = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     inner.checkpoint_policy = Some(crate::policy::parse_subjects(&["sub:ops".to_string()]));
-    let dir = std::env::temp_dir().join(format!("restact-1820-checkpoint-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+    let dir = std::env::temp_dir().join(format!(
+        "restact-1820-checkpoint-{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+    ));
     inner.checkpoint_dir = dir.clone();
     (Arc::new(inner), store, dir)
 }
@@ -454,7 +510,11 @@ async fn checkpoint_failure_names_nothing(panics: bool, detail: &str) {
     assert_eq!(ev["ok"], false, "{events:?}");
     assert_eq!(ev["error"], detail, "the event's error is fixed: {events:?}");
     for leak in LEAKS.iter().chain(&["/secret/data-dir", "injected checkpoint failure"]) {
-        assert!(!o.body.contains(leak) && !events[0].contains(leak), "checkpoint: the failure text ({leak}) reached a client: {} {events:?}", o.body);
+        assert!(
+            !o.body.contains(leak) && !events[0].contains(leak),
+            "checkpoint: the failure text ({leak}) reached a client: {} {events:?}",
+            o.body
+        );
     }
 }
 

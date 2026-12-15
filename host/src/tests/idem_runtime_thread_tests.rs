@@ -252,7 +252,11 @@ impl SharedState for RecShared {
         self.0.note("webhook_accept");
         self.0.inner.webhook_accept(id, token)
     }
-    fn webhook_release(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+    fn webhook_release(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        token: &crate::webhook_replay::HolderToken,
+    ) -> bool {
         self.0.note("webhook_release");
         self.0.inner.webhook_release(id, token)
     }
@@ -281,8 +285,12 @@ fn host(leg: &str, slot_cap: Option<u32>, wasm_cap: usize) -> Fx {
     let exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("executor");
     let runs = Arc::new(AtomicUsize::new(0));
     let c = runs.clone();
-    let spec = crate::wasm_exec::NativeVerbSpec::new(crate::wasm_exec::VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
-    let h: crate::wasm_exec::NativeHandler = Arc::new(move |_| Ok(format!("run-{}", c.fetch_add(1, Ordering::SeqCst)).into_bytes()));
+    let spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    let h: crate::wasm_exec::NativeHandler =
+        Arc::new(move |_| Ok(format!("run-{}", c.fetch_add(1, Ordering::SeqCst)).into_bytes()));
     exec.register_native_verb(ROUTE, spec, h);
     let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
     let rec = Rec::new();
@@ -325,7 +333,11 @@ async fn send(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, String) {
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
-fn keyed_post(st: &Arc<AppState>, key: &str, respond_async: bool) -> impl std::future::Future<Output = (StatusCode, String)> {
+fn keyed_post(
+    st: &Arc<AppState>,
+    key: &str,
+    respond_async: bool,
+) -> impl std::future::Future<Output = (StatusCode, String)> {
     let st = st.clone();
     let req = request("POST", &format!("/v1/{ROUTE}"), Some(key), respond_async);
     async move { send(&st, req).await }
@@ -386,13 +398,21 @@ async fn a_held_claim_leaves_the_runtime_serving_unrelated_requests() {
             "[{leg}] the claim parked the runtime thread until the {HOLD:?} fallback released it: no unrelated request ran while it was held"
         );
         assert!(probed < PROBE * 2, "[{leg}] unrelated requests took {probed:?} with a claim held");
-        let (s, _) = health.unwrap_or_else(|_| panic!("[{leg}] GET /healthz did not answer within {PROBE:?} while a claim was held"));
+        let (s, _) = health
+            .unwrap_or_else(|_| panic!("[{leg}] GET /healthz did not answer within {PROBE:?} while a claim was held"));
         assert_eq!(s, StatusCode::OK, "[{leg}] healthz");
-        let (s, b) = data.unwrap_or_else(|_| panic!("[{leg}] a data-plane GET did not answer within {PROBE:?} while a claim was held"));
+        let (s, b) = data.unwrap_or_else(|_| {
+            panic!("[{leg}] a data-plane GET did not answer within {PROBE:?} while a claim was held")
+        });
         assert!(s.as_u16() < 500, "[{leg}] the data-plane GET failed: {s} {b}");
 
-        let (s, b) = tokio::time::timeout(WAIT, post).await.expect("the keyed POST never answered after release").unwrap();
-        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "[{leg}] the keyed call answers once the gate is released");
+        let (s, b) =
+            tokio::time::timeout(WAIT, post).await.expect("the keyed POST never answered after release").unwrap();
+        assert_eq!(
+            (s, b.as_str()),
+            (StatusCode::OK, "run-0"),
+            "[{leg}] the keyed call answers once the gate is released"
+        );
         assert_eq!(fx.runs.load(Ordering::SeqCst), 1, "[{leg}] the action ran once");
     }
 }
@@ -413,7 +433,12 @@ async fn a_keyed_call_refused_at_the_principal_cap_releases_off_the_runtime_thre
     let rt = std::thread::current().id();
     for leg in LEGS {
         let fx = host(leg, Some(1), 256);
-        let held = fx.st.principal_inflight.try_acquire(&fx.st, &alice(), ROUTE).expect("first slot").expect("alice is capped");
+        let held = fx
+            .st
+            .principal_inflight
+            .try_acquire(&fx.st, &alice(), ROUTE)
+            .expect("first slot")
+            .expect("alice is capped");
         let (s, b) = keyed_post(&fx.st, "k-cap", false).await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "[{leg}] the cap is live, so the refusal is real: {b}");
         // The release is awaited before the answer, so it is already recorded and an immediate retry meets no stale claim.
@@ -422,7 +447,12 @@ async fn a_keyed_call_refused_at_the_principal_cap_releases_off_the_runtime_thre
 
         let (s, b) = keyed_post(&fx.st, "k-cap", false).await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "[{leg}] the released key runs at once: {b}");
-        assert_off_runtime(&fx.rec, rt, &format!("[{leg}] refused at the cap"), &["idem_claim", "idem_release", "idem_commit"]);
+        assert_off_runtime(
+            &fx.rec,
+            rt,
+            &format!("[{leg}] refused at the cap"),
+            &["idem_claim", "idem_release", "idem_commit"],
+        );
     }
 }
 
@@ -434,7 +464,12 @@ async fn a_keyed_async_start_makes_no_store_call_on_the_runtime_thread() {
         let (s, b) = keyed_post(&fx.st, "k-async", true).await;
         assert_eq!(s, StatusCode::ACCEPTED, "[{leg}] {b}");
         wait_for("the operation to settle", || fx.rec.has("op_settle") && fx.rec.has("idem_commit")).await;
-        assert_off_runtime(&fx.rec, rt, &format!("[{leg}] keyed respond-async"), &["idem_claim", "op_create", "op_settle", "idem_commit"]);
+        assert_off_runtime(
+            &fx.rec,
+            rt,
+            &format!("[{leg}] keyed respond-async"),
+            &["idem_claim", "op_create", "op_settle", "idem_commit"],
+        );
     }
 }
 
@@ -456,7 +491,12 @@ async fn a_keyed_call_aborted_waiting_for_a_wasm_permit_releases_off_the_runtime
 
         let (s, b) = retry_settled(&fx.st, "k-permit").await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "[{leg}] the key is free again: {b}");
-        assert_off_runtime(&fx.rec, rt, &format!("[{leg}] aborted at the wasm permit"), &["idem_claim", "idem_release", "idem_commit"]);
+        assert_off_runtime(
+            &fx.rec,
+            rt,
+            &format!("[{leg}] aborted at the wasm permit"),
+            &["idem_claim", "idem_release", "idem_commit"],
+        );
     }
 }
 
@@ -481,7 +521,12 @@ async fn a_keyed_call_aborted_mid_claim_leaves_its_key_free() {
 
         let (s, b) = retry_settled(&fx.st, "k-mid").await;
         assert_eq!(s, StatusCode::OK, "[{leg}] a retry after an abort mid-claim must run: {b}");
-        assert_off_runtime(&fx.rec, rt, &format!("[{leg}] aborted mid-claim"), &["idem_claim", "idem_release", "idem_commit"]);
+        assert_off_runtime(
+            &fx.rec,
+            rt,
+            &format!("[{leg}] aborted mid-claim"),
+            &["idem_claim", "idem_release", "idem_commit"],
+        );
     }
 }
 
@@ -499,7 +544,11 @@ async fn send_h(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, axum::ht
     (status, headers, String::from_utf8_lossy(&bytes).to_string())
 }
 
-fn post_as(st: &Arc<AppState>, who: &str, key: &str) -> impl std::future::Future<Output = (StatusCode, axum::http::HeaderMap, String)> {
+fn post_as(
+    st: &Arc<AppState>,
+    who: &str,
+    key: &str,
+) -> impl std::future::Future<Output = (StatusCode, axum::http::HeaderMap, String)> {
     let st = st.clone();
     let req = request_as(who, "POST", &format!("/v1/{ROUTE}"), Some(key), false);
     async move { send_h(&st, req).await }
@@ -512,9 +561,15 @@ fn assert_refused(r: &(StatusCode, axum::http::HeaderMap, String), status: Statu
 }
 
 /// Hold `n` claims, one per principal `<prefix>0..n`, and return their request tasks once every claim is at the gate.
-async fn hold_claims(fx: &Fx, prefix: &str, n: usize, tag: &str) -> Vec<tokio::task::JoinHandle<(StatusCode, axum::http::HeaderMap, String)>> {
+async fn hold_claims(
+    fx: &Fx,
+    prefix: &str,
+    n: usize,
+    tag: &str,
+) -> Vec<tokio::task::JoinHandle<(StatusCode, axum::http::HeaderMap, String)>> {
     let base = fx.rec.entered();
-    let tasks: Vec<_> = (0..n).map(|i| tokio::spawn(post_as(&fx.st, &format!("{prefix}{i}"), &format!("{tag}-{i}")))).collect();
+    let tasks: Vec<_> =
+        (0..n).map(|i| tokio::spawn(post_as(&fx.st, &format!("{prefix}{i}"), &format!("{tag}-{i}")))).collect();
     wait_for("every claim to reach the gate", || fx.rec.entered() >= base + n).await;
     assert!(
         !fx.rec.timed_out(),
@@ -531,7 +586,9 @@ async fn the_claim_limiter_bounds_claims_in_flight_and_refuses_the_next_with_503
     let held = hold_claims(&fx, "u", LIMITER, "k-a").await;
 
     let t = Instant::now();
-    let r = tokio::time::timeout(PROBE, post_as(&fx.st, "u-extra", "k-17")).await.expect("call 17 must be refused within 2 s, not wait on the full limiter");
+    let r = tokio::time::timeout(PROBE, post_as(&fx.st, "u-extra", "k-17"))
+        .await
+        .expect("call 17 must be refused within 2 s, not wait on the full limiter");
     assert_refused(&r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", "call 17 with the limiter full");
     assert!(t.elapsed() < PROBE, "the refusal took {:?}", t.elapsed());
 
@@ -542,13 +599,26 @@ async fn the_claim_limiter_bounds_claims_in_flight_and_refuses_the_next_with_503
     for h in held {
         let _ = h.await;
     }
-    let fresh: Vec<_> = (0..LIMITER).map(|i| tokio::spawn(post_as(&fx.st, &format!("u-new{i}"), &format!("k-b-{i}")))).collect();
+    let fresh: Vec<_> =
+        (0..LIMITER).map(|i| tokio::spawn(post_as(&fx.st, &format!("u-new{i}"), &format!("k-b-{i}")))).collect();
     for (i, h) in fresh.into_iter().enumerate() {
-        let r = tokio::time::timeout(PROBE + Duration::from_secs(1), h).await.expect("a call over the bound must be refused, not wait").unwrap();
-        assert_refused(&r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", &format!("fresh call {i} while the aborted claims still hold their permits"));
+        let r = tokio::time::timeout(PROBE + Duration::from_secs(1), h)
+            .await
+            .expect("a call over the bound must be refused, not wait")
+            .unwrap();
+        assert_refused(
+            &r,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            &format!("fresh call {i} while the aborted claims still hold their permits"),
+        );
     }
     fx.rec.release();
-    assert!(fx.rec.max_in_claim() <= LIMITER, "{} claims ran at once, over the limiter of {LIMITER}", fx.rec.max_in_claim());
+    assert!(
+        fx.rec.max_in_claim() <= LIMITER,
+        "{} claims ran at once, over the limiter of {LIMITER}",
+        fx.rec.max_in_claim()
+    );
     wait_for("the limiter to drain", || fx.rec.in_claim.load(Ordering::SeqCst) == 0).await;
 
     // Armed again: the bound is the same.
@@ -559,7 +629,11 @@ async fn the_claim_limiter_bounds_claims_in_flight_and_refuses_the_next_with_503
         let (s, _, b) = tokio::time::timeout(WAIT, h).await.expect("a held call must answer after release").unwrap();
         assert_eq!(s, StatusCode::OK, "{b}");
     }
-    assert!(fx.rec.max_in_claim() <= LIMITER, "{} claims ran at once, over the limiter of {LIMITER}", fx.rec.max_in_claim());
+    assert!(
+        fx.rec.max_in_claim() <= LIMITER,
+        "{} claims ran at once, over the limiter of {LIMITER}",
+        fx.rec.max_in_claim()
+    );
 }
 
 /// T7: a principal past its share waits about 1 s on its own slots and gets 429; others are unaffected; a healthy burst is served.
@@ -578,9 +652,14 @@ async fn a_principal_past_its_claim_share_gets_429_and_others_are_unaffected() {
         .expect("A's call past its share must be refused within 2.5 s");
     let waited = t.elapsed();
     assert_refused(&r, StatusCode::TOO_MANY_REQUESTS, "quota", "A's call past its share");
-    assert!(waited >= Duration::from_millis(900), "the share waits for the principal's own slots before refusing, got {waited:?}");
+    assert!(
+        waited >= Duration::from_millis(900),
+        "the share waits for the principal's own slots before refusing, got {waited:?}"
+    );
 
-    let r = tokio::time::timeout(PROBE, post_as(&fx.st, "pb", "k-b")).await.expect("principal B must be served while A's claims are held");
+    let r = tokio::time::timeout(PROBE, post_as(&fx.st, "pb", "k-b"))
+        .await
+        .expect("principal B must be served while A's claims are held");
     assert_eq!(r.0, StatusCode::OK, "B is unaffected by A's held claims: {}", r.2);
 
     fx.rec.release();
@@ -599,7 +678,11 @@ async fn a_principal_past_its_claim_share_gets_429_and_others_are_unaffected() {
 
 // ---- the asynchronous start's store calls (ADR-0183 D2, D3, D5, D6, D7) ----
 
-fn async_post(st: &Arc<AppState>, who: &str, key: Option<&str>) -> impl std::future::Future<Output = (StatusCode, axum::http::HeaderMap, String)> {
+fn async_post(
+    st: &Arc<AppState>,
+    who: &str,
+    key: Option<&str>,
+) -> impl std::future::Future<Output = (StatusCode, axum::http::HeaderMap, String)> {
     let st = st.clone();
     let req = request_as(who, "POST", &format!("/v1/{ROUTE}"), key, true);
     async move { send_h(&st, req).await }
@@ -607,8 +690,12 @@ fn async_post(st: &Arc<AppState>, who: &str, key: Option<&str>) -> impl std::fut
 
 /// Poll the operation a 202 body names, as `who`, until it is done, failing after `WAIT`.
 async fn wait_op_done(st: &Arc<AppState>, who: &str, accepted_body: &str, what: &str) {
-    let v: serde_json::Value = serde_json::from_str(accepted_body).unwrap_or_else(|_| panic!("{what}: a 202 body is JSON: {accepted_body}"));
-    let name = v["name"].as_str().unwrap_or_else(|| panic!("{what}: the 202 body names its operation: {accepted_body}")).to_string();
+    let v: serde_json::Value =
+        serde_json::from_str(accepted_body).unwrap_or_else(|_| panic!("{what}: a 202 body is JSON: {accepted_body}"));
+    let name = v["name"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{what}: the 202 body names its operation: {accepted_body}"))
+        .to_string();
     let t = Instant::now();
     loop {
         let (s, b) = send(st, request_as(who, "GET", &format!("/{name}"), None, false)).await;
@@ -653,12 +740,17 @@ async fn a_parked_operation_create_leaves_the_runtime_serving() {
             "[{leg}] the operation create parked the runtime thread until the {HOLD:?} fallback released it: no unrelated request ran while it was held"
         );
         assert!(probed < PROBE * 2, "[{leg}] unrelated requests took {probed:?} with an operation create held");
-        let (s, _) = health.unwrap_or_else(|_| panic!("[{leg}] GET /healthz did not answer within {PROBE:?} while an operation create was held"));
+        let (s, _) = health.unwrap_or_else(|_| {
+            panic!("[{leg}] GET /healthz did not answer within {PROBE:?} while an operation create was held")
+        });
         assert_eq!(s, StatusCode::OK, "[{leg}] healthz");
-        let (s, b) = data.unwrap_or_else(|_| panic!("[{leg}] a data-plane GET did not answer within {PROBE:?} while an operation create was held"));
+        let (s, b) = data.unwrap_or_else(|_| {
+            panic!("[{leg}] a data-plane GET did not answer within {PROBE:?} while an operation create was held")
+        });
         assert!(s.as_u16() < 500, "[{leg}] the data-plane GET failed: {s} {b}");
 
-        let (s, _, b) = tokio::time::timeout(WAIT, post).await.expect("the start never answered after release").unwrap();
+        let (s, _, b) =
+            tokio::time::timeout(WAIT, post).await.expect("the start never answered after release").unwrap();
         assert_eq!(s, StatusCode::ACCEPTED, "[{leg}] the start answers 202 once the gate is released: {b}");
         wait_op_done(&fx.st, "alice", &b, &format!("[{leg}]")).await;
     }
@@ -688,20 +780,45 @@ async fn a_start_aborted_at_its_operation_create_strands_neither_operation_nor_k
             if r.0 != StatusCode::CONFLICT {
                 break r;
             }
-            assert!(t.elapsed() < Duration::from_secs(3), "[{leg}] the key stayed claimed 3 s after its request was aborted: {}", r.2);
+            assert!(
+                t.elapsed() < Duration::from_secs(3),
+                "[{leg}] the key stayed claimed 3 s after its request was aborted: {}",
+                r.2
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        assert_eq!(first.0, StatusCode::ACCEPTED, "[{leg}] a resend after an abort at the operation create answers 202: {}", first.2);
-        let loc = first.1.get("location").and_then(|v| v.to_str().ok()).map(str::to_string).expect("a 202 carries a Location");
+        assert_eq!(
+            first.0,
+            StatusCode::ACCEPTED,
+            "[{leg}] a resend after an abort at the operation create answers 202: {}",
+            first.2
+        );
+        let loc = first
+            .1
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .expect("a 202 carries a Location");
 
         // Every operation that was created runs and settles.
-        wait_for("every created operation to settle", || fx.rec.ops_created.load(Ordering::SeqCst) == fx.rec.ops_settled.load(Ordering::SeqCst) && fx.rec.has("op_settle")).await;
+        wait_for("every created operation to settle", || {
+            fx.rec.ops_created.load(Ordering::SeqCst) == fx.rec.ops_settled.load(Ordering::SeqCst)
+                && fx.rec.has("op_settle")
+        })
+        .await;
         let created = fx.rec.ops_created.load(Ordering::SeqCst);
-        assert_eq!(created, 1, "[{leg}] either the aborted start's operation or the resend's exists, not both: {created} created");
+        assert_eq!(
+            created, 1,
+            "[{leg}] either the aborted start's operation or the resend's exists, not both: {created} created"
+        );
 
         let again = async_post(&fx.st, "alice", Some("k-g")).await;
         assert_eq!(again.0, StatusCode::ACCEPTED, "[{leg}] the key replays its 202: {}", again.2);
-        assert_eq!(again.1.get("location").and_then(|v| v.to_str().ok()), Some(loc.as_str()), "[{leg}] the replay names the same operation");
+        assert_eq!(
+            again.1.get("location").and_then(|v| v.to_str().ok()),
+            Some(loc.as_str()),
+            "[{leg}] the replay names the same operation"
+        );
     }
 }
 
@@ -714,7 +831,10 @@ async fn a_principal_past_its_share_of_held_async_starts_gets_429_and_others_are
     let base = fx.rec.entered();
     let a: Vec<_> = (0..SHARE).map(|_| tokio::spawn(async_post(&fx.st, "pa", None))).collect();
     wait_for("principal A's operation creates to reach the gate", || fx.rec.entered() >= base + SHARE).await;
-    assert!(!fx.rec.timed_out(), "an operation create parked the runtime thread until the {HOLD:?} fallback released it");
+    assert!(
+        !fx.rec.timed_out(),
+        "an operation create parked the runtime thread until the {HOLD:?} fallback released it"
+    );
 
     let t = Instant::now();
     let r = tokio::time::timeout(Duration::from_millis(2500), async_post(&fx.st, "pa", None))
@@ -722,9 +842,14 @@ async fn a_principal_past_its_share_of_held_async_starts_gets_429_and_others_are
         .expect("A's start past its share must be refused within 2.5 s");
     let waited = t.elapsed();
     assert_refused(&r, StatusCode::TOO_MANY_REQUESTS, "quota", "A's start past its share");
-    assert!(waited >= Duration::from_millis(900), "the share waits for the principal's own slots before refusing, got {waited:?}");
+    assert!(
+        waited >= Duration::from_millis(900),
+        "the share waits for the principal's own slots before refusing, got {waited:?}"
+    );
 
-    let r = tokio::time::timeout(PROBE, async_post(&fx.st, "pb", None)).await.expect("principal B must be served while A's starts are held");
+    let r = tokio::time::timeout(PROBE, async_post(&fx.st, "pb", None))
+        .await
+        .expect("principal B must be served while A's starts are held");
     assert_eq!(r.0, StatusCode::ACCEPTED, "B is unaffected by A's held starts: {}", r.2);
 
     fx.rec.release();
@@ -817,7 +942,11 @@ async fn wh_resend_settled(st: &Arc<AppState>, g: &Gated, tag: &str) -> R {
         if r.status != StatusCode::CONFLICT {
             return r;
         }
-        assert!(t.elapsed() < Duration::from_secs(3), "the delivery stayed claimed 3 s after its request ended: {}", r.text);
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "the delivery stayed claimed 3 s after its request ended: {}",
+            r.text
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -836,7 +965,12 @@ async fn a_verified_delivery_makes_no_webhook_store_call_on_the_runtime_thread()
         let r = wh_deliver(&rig.st, &g, "a").await;
         assert_eq!(r.status, StatusCode::OK, "[{be:?}] {}", r.text);
         assert!(r.text.contains("ran:1"), "[{be:?}] {}", r.text);
-        assert_off_runtime(&rec, rt, &format!("[{be:?}] a verified delivery"), &["webhook_claim", "webhook_start", "webhook_accept"]);
+        assert_off_runtime(
+            &rec,
+            rt,
+            &format!("[{be:?}] a verified delivery"),
+            &["webhook_claim", "webhook_start", "webhook_accept"],
+        );
     }
 }
 
@@ -856,14 +990,31 @@ async fn a_delivery_aborted_mid_claim_leaves_its_identity_claimable() {
         post.abort();
         let _ = post.await;
         rec.release();
-        assert!(!rec.timed_out(), "[{be:?}] the claim parked the runtime thread until the {HOLD:?} fallback released it");
+        assert!(
+            !rec.timed_out(),
+            "[{be:?}] the claim parked the runtime thread until the {HOLD:?} fallback released it"
+        );
         wait_for("the abandoned claim to complete", || rec.claims_done.load(Ordering::SeqCst) >= 1).await;
 
         let r = wh_resend_settled(&rig.st, &g, "b").await;
-        assert_eq!(r.status, StatusCode::OK, "[{be:?}] a resend after an abort mid-claim must run, not answer 409: {}", r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "[{be:?}] a resend after an abort mid-claim must run, not answer 409: {}",
+            r.text
+        );
         assert!(r.text.contains("ran:1"), "[{be:?}] {}", r.text);
-        assert!(rec.has("webhook_release"), "[{be:?}] the abandoned claim was released: {:?}", rec.calls.lock().unwrap());
-        assert_off_runtime(&rec, rt, &format!("[{be:?}] aborted mid-claim"), &["webhook_claim", "webhook_release", "webhook_accept"]);
+        assert!(
+            rec.has("webhook_release"),
+            "[{be:?}] the abandoned claim was released: {:?}",
+            rec.calls.lock().unwrap()
+        );
+        assert_off_runtime(
+            &rec,
+            rt,
+            &format!("[{be:?}] aborted mid-claim"),
+            &["webhook_claim", "webhook_release", "webhook_accept"],
+        );
     }
 }
 
@@ -877,12 +1028,23 @@ async fn a_delivery_the_claim_limiter_cannot_admit_is_refused_and_claims_nothing
         // The owner's account holds its whole share of the limiter.
         let mut held = Vec::new();
         for _ in 0..SHARE {
-            held.push(st.claim_limiter.admit_account(&CostAccount::webhook(OWNER)).await.unwrap_or_else(|_| panic!("[{be:?}] setup: a free share slot")));
+            held.push(
+                st.claim_limiter
+                    .admit_account(&CostAccount::webhook(OWNER))
+                    .await
+                    .unwrap_or_else(|_| panic!("[{be:?}] setup: a free share slot")),
+            );
         }
         let t = Instant::now();
-        let r = tokio::time::timeout(Duration::from_millis(2500), wh_deliver(st, &g, "c1")).await.expect("a delivery past its share is refused within 2.5 s");
+        let r = tokio::time::timeout(Duration::from_millis(2500), wh_deliver(st, &g, "c1"))
+            .await
+            .expect("a delivery past its share is refused within 2.5 s");
         assert_wh_refused(&r, StatusCode::TOO_MANY_REQUESTS, "quota", &format!("[{be:?}] past the account's share"));
-        assert!(t.elapsed() >= Duration::from_millis(900), "[{be:?}] the share waits for the account's own slots, got {:?}", t.elapsed());
+        assert!(
+            t.elapsed() >= Duration::from_millis(900),
+            "[{be:?}] the share waits for the account's own slots, got {:?}",
+            t.elapsed()
+        );
         assert!(!rec.has("webhook_claim"), "[{be:?}] a refused delivery claimed nothing");
         drop(held);
 
@@ -890,13 +1052,29 @@ async fn a_delivery_the_claim_limiter_cannot_admit_is_refused_and_claims_nothing
         let mut full = Vec::new();
         for p in 0..LIMITER / SHARE {
             for _ in 0..SHARE {
-                full.push(st.claim_limiter.admit(st, &Principal { subject: Some(format!("filler{p}")), ..Principal::default() }).await.unwrap_or_else(|_| panic!("[{be:?}] setup: a free permit")));
+                full.push(
+                    st.claim_limiter
+                        .admit(st, &Principal { subject: Some(format!("filler{p}")), ..Principal::default() })
+                        .await
+                        .unwrap_or_else(|_| panic!("[{be:?}] setup: a free permit")),
+                );
             }
         }
         let t = Instant::now();
-        let r = tokio::time::timeout(Duration::from_millis(2500), wh_deliver(st, &g, "c2")).await.expect("a delivery finding the limiter full is refused within 2.5 s");
-        assert_wh_refused(&r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", &format!("[{be:?}] with the limiter full"));
-        assert!(t.elapsed() >= Duration::from_millis(900), "[{be:?}] the claim waits for a permit before refusing, got {:?}", t.elapsed());
+        let r = tokio::time::timeout(Duration::from_millis(2500), wh_deliver(st, &g, "c2"))
+            .await
+            .expect("a delivery finding the limiter full is refused within 2.5 s");
+        assert_wh_refused(
+            &r,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            &format!("[{be:?}] with the limiter full"),
+        );
+        assert!(
+            t.elapsed() >= Duration::from_millis(900),
+            "[{be:?}] the claim waits for a permit before refusing, got {:?}",
+            t.elapsed()
+        );
         assert!(!rec.has("webhook_claim"), "[{be:?}] a refused delivery claimed nothing");
         drop(full);
 
@@ -909,11 +1087,25 @@ async fn a_delivery_the_claim_limiter_cannot_admit_is_refused_and_claims_nothing
 async fn a_delivery_refused_after_its_claim_has_released_it_before_it_answers() {
     for be in [Be::InProc, Be::Proc] {
         let Some((rig, rec, g)) = wh_host(be, Some(1)).await else { return };
-        let busy = rig.st.principal_inflight.try_slot_account(&CostAccount::webhook(OWNER)).expect("the owner's account has a free slot").expect("the account is capped");
+        let busy = rig
+            .st
+            .principal_inflight
+            .try_slot_account(&CostAccount::webhook(OWNER))
+            .expect("the owner's account has a free slot")
+            .expect("the account is capped");
         let r = wh_deliver(&rig.st, &g, "d").await;
-        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{be:?}] the account is at its cap, so the refusal is real: {}", r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "[{be:?}] the account is at its cap, so the refusal is real: {}",
+            r.text
+        );
         assert!(rec.has("webhook_claim"), "[{be:?}] the refusal came after the claim: {:?}", rec.calls.lock().unwrap());
-        assert!(rec.has("webhook_release"), "[{be:?}] the claim was released before the refusal was answered: {:?}", rec.calls.lock().unwrap());
+        assert!(
+            rec.has("webhook_release"),
+            "[{be:?}] the claim was released before the refusal was answered: {:?}",
+            rec.calls.lock().unwrap()
+        );
         drop(busy);
 
         // No retry loop: the release already happened.

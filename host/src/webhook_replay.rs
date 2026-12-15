@@ -288,7 +288,8 @@ impl ReplayTable {
             Retention::Until(t) => (t, None),
             Retention::For(s) => (now.saturating_add(s), Some(s)),
         };
-        self.entries.insert(*id, Entry { owner: *owner, state: EntryState::Pending(token.clone()), retain_until, retain_for });
+        self.entries
+            .insert(*id, Entry { owner: *owner, state: EntryState::Pending(token.clone()), retain_until, retain_for });
         *self.per_owner.entry(*owner).or_insert(0) += 1;
         let warn = self.recheck(owner);
         (WebhookClaim::Claimed(token), warn)

@@ -78,7 +78,8 @@ const LOG_PASSTHROUGH: &str = r#"function invoke(i){ log(i); return "ok"; }"#;
 /// `log("line"+k)` for k in 0..n, where n is the (decimal) action body —
 /// the rate/ceiling/invoker-key fixture. Each emitted line is individually
 /// countable in stderr by its exact text.
-const LOG_LOOP: &str = r#"function invoke(i){ var n=parseInt(i,10); for(var k=0;k<n;k++){ log("line"+k); } return String(n); }"#;
+const LOG_LOOP: &str =
+    r#"function invoke(i){ var n=parseInt(i,10); for(var k=0;k<n;k++){ log("line"+k); } return String(n); }"#;
 
 /// A trivial `:get` accessor, used only to exercise the accessor-dispatch
 /// `access_log` site (D10's table, `host/src/lib.rs:2748`).
@@ -88,11 +89,7 @@ const ACCESSOR_GET: &str = r#"function invoke(i){ return "{}"; }"#;
 //    pub(crate) and so invisible from this external integration-test crate) ──
 
 fn mint_hs256(secret: &str, sub: &str) -> String {
-    let exp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_secs()
-        + 3600;
+    let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_secs() + 3600;
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
     // serde_json properly escapes any control byte (including a literal `\n`)
     // in `sub` when serializing — this is how test 6 drives a newline into
@@ -115,8 +112,7 @@ fn js_runner_path() -> Option<PathBuf> {
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let default =
-        manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if default.exists() {
         Some(default)
     } else {
@@ -267,16 +263,10 @@ impl HostProc {
         }
     }
 
-    fn deploy_js(
-        &self,
-        route: &str,
-        kind: &str,
-        src: &str,
-        extra_qs: &[(&str, &str)],
-        bearer: Option<&str>,
-    ) -> u16 {
+    fn deploy_js(&self, route: &str, kind: &str, src: &str, extra_qs: &[(&str, &str)], bearer: Option<&str>) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let mut req = http().post(&url)
+        let mut req = http()
+            .post(&url)
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
@@ -322,13 +312,7 @@ impl HostProc {
     /// Like `post_route`, but with arbitrary extra request headers — used by
     /// the fix-round T-I5 pin to set `Prefer: respond-async`, which none of
     /// the other helpers expose.
-    fn post_route_headers(
-        &self,
-        route: &str,
-        body: &str,
-        extra_headers: &[(&str, &str)],
-        bearer: Option<&str>,
-    ) -> u16 {
+    fn post_route_headers(&self, route: &str, body: &str, extra_headers: &[(&str, &str)], bearer: Option<&str>) -> u16 {
         let url = format!("{}/v1/{route}", self.base);
         let mut req = http().post(&url);
         for (k, v) in extra_headers {
@@ -373,11 +357,7 @@ fn adr0100_d6_guest_log_escapes_newline_no_forged_notice_line() {
     // The attacker-controlled message: a literal newline, then text shaped
     // like an operator-facing marker line.
     let msg = "x\nnotice: forged";
-    assert_eq!(
-        host.post_route("escline:t1", msg, None),
-        200,
-        "invoking the passthrough verb should succeed"
-    );
+    assert_eq!(host.post_route("escline:t1", msg, None), 200, "invoking the passthrough verb should succeed");
     host.settle();
     let stderr = host.stderr_text();
 
@@ -395,10 +375,7 @@ fn adr0100_d6_guest_log_escapes_newline_no_forged_notice_line() {
     // (escape_for_audit maps 0x0A -> the literal text `\x0a`), never the raw
     // control byte.
     let escaped = "x\\x0anotice: forged";
-    let guest_lines: Vec<&str> = stderr
-        .lines()
-        .filter(|l| l.starts_with("[guest escline:t1 log"))
-        .collect();
+    let guest_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("[guest escline:t1 log")).collect();
     assert_eq!(
         guest_lines.len(),
         1,
@@ -432,10 +409,7 @@ fn guest_log_escapes_bidi_and_format_characters_in_the_message() {
 fn adr0100_d6_guest_log_over_byte_cap_is_dropped_whole_with_marker() {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "64")]);
-    assert_eq!(
-        host.deploy_js("bytecap:t2", "action", LOG_PASSTHROUGH, &[], None),
-        201
-    );
+    assert_eq!(host.deploy_js("bytecap:t2", "action", LOG_PASSTHROUGH, &[], None), 201);
     let msg = "A".repeat(100); // > 64 bytes, no control bytes (escaping is a no-op here)
     assert_eq!(host.post_route("bytecap:t2", &msg, None), 200);
     host.settle();
@@ -534,10 +508,7 @@ fn adr0100_d6_guest_log_rate_bucket_caps_burst_and_rate_limits_its_own_marker() 
     ctrl_host.settle();
     let ctrl = ctrl_host.stderr_text();
     let ctrl_landed = count_occurrences(&ctrl, "[guest ratelog:t3ctrl log");
-    assert_eq!(
-        ctrl_landed, 10,
-        "a burst well under the bucket must reach stderr in full; got {ctrl_landed}"
-    );
+    assert_eq!(ctrl_landed, 10, "a burst well under the bucket must reach stderr in full; got {ctrl_landed}");
     assert!(
         !ctrl.contains("route=ratelog:t3ctrl"),
         "the negative control must trigger no drop marker at all; full stderr:\n{ctrl}"
@@ -599,30 +570,12 @@ fn adr0100_d6_elevated_verb_drops_charge_the_invoker_not_the_owner() {
     let bob = mint_hs256(secret, "bob");
 
     // alice's own plain verb, alice-owned.
-    assert_eq!(
-        host.deploy_js("aliceplain:t5", "action", LOG_LOOP, &[], Some(&alice)),
-        201
-    );
+    assert_eq!(host.deploy_js("aliceplain:t5", "action", LOG_LOOP, &[], Some(&alice)), 201);
     // bob's own plain verb, bob-owned.
-    assert_eq!(
-        host.deploy_js("bobplain:t5", "action", LOG_LOOP, &[], Some(&bob)),
-        201
-    );
+    assert_eq!(host.deploy_js("bobplain:t5", "action", LOG_LOOP, &[], Some(&bob)), 201);
     // alice's ELEVATED verb (runs_as=owner), opened for bob to invoke.
-    assert_eq!(
-        host.deploy_js(
-            "elevated:t5",
-            "action",
-            LOG_LOOP,
-            &[("runs_as", "owner")],
-            Some(&alice)
-        ),
-        201
-    );
-    assert_eq!(
-        host.put_policy("elevated:t5", r#"{"execute":"public"}"#, Some(&alice)),
-        204
-    );
+    assert_eq!(host.deploy_js("elevated:t5", "action", LOG_LOOP, &[("runs_as", "owner")], Some(&alice)), 201);
+    assert_eq!(host.put_policy("elevated:t5", r#"{"execute":"public"}"#, Some(&alice)), 204);
 
     // bob invokes alice's elevated verb, logging enough lines (12) to exceed
     // his own burst=10 bucket — IF the limiter keys on `invoker` (bob), not
@@ -641,8 +594,8 @@ fn adr0100_d6_elevated_verb_drops_charge_the_invoker_not_the_owner() {
     let bob_elapsed = bob_start.elapsed();
     host.settle();
     let stderr = host.stderr_text();
-    let bob_landed = count_occurrences(&stderr, "[guest elevated:t5 log")
-        + count_occurrences(&stderr, "[guest bobplain:t5 log");
+    let bob_landed =
+        count_occurrences(&stderr, "[guest elevated:t5 log") + count_occurrences(&stderr, "[guest bobplain:t5 log");
     let bob_ceiling = 10 + bob_elapsed.as_secs_f64().floor() as usize;
     assert!(
         (10..=bob_ceiling).contains(&bob_landed),
@@ -723,10 +676,7 @@ fn adr0100_d6_guest_log_defaults_are_200_20_50_4096() {
     );
 
     // Default max bytes is 4096 -> a 4097-byte message must be dropped whole.
-    assert_eq!(
-        host.deploy_js("defaults:t9b", "action", LOG_PASSTHROUGH, &[], None),
-        201
-    );
+    assert_eq!(host.deploy_js("defaults:t9b", "action", LOG_PASSTHROUGH, &[], None), 201);
     let big = "B".repeat(4097);
     assert_eq!(host.post_route("defaults:t9b", &big, None), 200);
     host.settle();
@@ -786,10 +736,7 @@ fn adr0100_d10_access_log_escapes_newline_in_object_path() {
 fn adr0100_d10_access_log_escapes_newline_in_subject() {
     let runner = require_js_runner!();
     let secret = "test-secret-padding-to-32-bytes-or-more";
-    let host = HostProc::start(
-        &runner,
-        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)],
-    );
+    let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)]);
     let token = mint_hs256(secret, "bob\nforged-subject-line");
     let status = host.get_url("/v1/probe-subject/1", Some(&token));
     // A control character in an HS256 subject is refused on every ordinary path
@@ -841,7 +788,8 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     let put_status = {
         let url = format!("{}/v1/sitepin/obj", host.base);
         status_of(
-            http().put(&url)
+            http()
+                .put(&url)
                 .header("Content-Type", "application/json")
                 .header("Authorization", &format!("Bearer {alice}"))
                 .send(r#"{"v":"1"}"#),
@@ -900,16 +848,14 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     );
 
     // Site 6: POST /v1/schedules registration create (registrations.rs:423).
-    assert_eq!(
-        host.deploy_js("schedtgt:t7", "action", LOG_PASSTHROUGH, &[], Some(&alice)),
-        201
-    );
+    assert_eq!(host.deploy_js("schedtgt:t7", "action", LOG_PASSTHROUGH, &[], Some(&alice)), 201);
     let before4 = host.stderr_len();
     let sched_body = r#"{"target":"schedtgt:t7","intervalSeconds":10}"#;
     let sched_status = {
         let url = format!("{}/v1/schedules", host.base);
         status_of(
-            http().post(&url)
+            http()
+                .post(&url)
                 .header("Content-Type", "application/json")
                 .header("Authorization", &format!("Bearer {alice}"))
                 .send(sched_body),
@@ -927,11 +873,13 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     // Extract the created id for the delete site below.
     let sched_id = {
         let list_url = format!("{}/v1/schedules", host.base);
-        let body = http().get(&list_url)
+        let body = http()
+            .get(&list_url)
             .header("Authorization", &format!("Bearer {alice}"))
             .call()
             .expect("list schedules")
-            .into_body().read_to_string()
+            .into_body()
+            .read_to_string()
             .expect("utf8 body");
         let v: serde_json::Value = serde_json::from_str(&body).expect("json");
         v.get("items")
@@ -947,11 +895,7 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     if !sched_id.is_empty() {
         let before5 = host.stderr_len();
         let del_url = format!("{}/v1/schedules/{sched_id}", host.base);
-        let del_status = status_of(
-            http().delete(&del_url)
-                .header("Authorization", &format!("Bearer {alice}"))
-                .call(),
-        );
+        let del_status = status_of(http().delete(&del_url).header("Authorization", &format!("Bearer {alice}")).call());
         assert_eq!(del_status, 204, "alice deleting her own schedule should succeed");
         host.settle();
         let after5 = host.stderr_text();
@@ -969,7 +913,8 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     let before6 = host.stderr_len();
     let sub_url = format!("{}/tokens/sub", host.base);
     let sub_status = status_of(
-        http().post(&sub_url)
+        http()
+            .post(&sub_url)
             .header("Content-Type", "application/json")
             .header("Authorization", &format!("Bearer {alice}"))
             .send(r#"{"prefix":"sitepin","ttlSeconds":60}"#),
@@ -995,10 +940,7 @@ fn adr0100_d10_access_log_invocations_switch_gates_the_invocation_branch() {
 
     // (a) RED — both switches on: exactly one `access ` line for the invocation.
     {
-        let host = HostProc::start(
-            &runner,
-            &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_ACCESS_LOG_INVOCATIONS", "1")],
-        );
+        let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_ACCESS_LOG_INVOCATIONS", "1")]);
         assert_eq!(host.deploy_js("invlog:t8a", "action", LOG_PASSTHROUGH, &[], None), 201);
         let before = host.stderr_len();
         assert_eq!(host.post_route("invlog:t8a", "hi", None), 200);
@@ -1107,8 +1049,7 @@ fn adr0100_fix_t_b1_guest_log_names_the_deployed_pattern_and_cannot_forge_an_acc
     // No physical line may ever begin `access ` from a guest-log call alone
     // (RESTACT_ACCESS_LOG is not even set on this host) — that would be a
     // fabricated audit record in the "record of record" line.
-    let forged_access_lines: Vec<&str> =
-        stderr.lines().filter(|l| l.starts_with("access ")).collect();
+    let forged_access_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("access ")).collect();
     assert!(
         forged_access_lines.is_empty(),
         "a guest must never be able to forge an `access …` line via a newline in the \
@@ -1142,10 +1083,7 @@ fn adr0100_fix_t_b1_guest_log_names_the_deployed_pattern_and_cannot_forge_an_acc
 fn adr0100_fix_t_b2_marker_is_keyed_on_the_pattern_not_the_concrete_id() {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "8")]);
-    assert_eq!(
-        host.deploy_js("ws2/{id}:noisy", "action", LOG_PASSTHROUGH, &[], None),
-        201
-    );
+    assert_eq!(host.deploy_js("ws2/{id}:noisy", "action", LOG_PASSTHROUGH, &[], None), 201);
     // 8 distinct concrete ids, each individually over the byte cap (one
     // size-drop each) — one anonymous tenant, one deployed pattern.
     for i in 1..=8 {
@@ -1187,10 +1125,7 @@ fn adr0100_fix_t_i3_byte_cap_is_measured_on_the_escaped_form() {
     // byte) -> escaped line 145. Cap 100 sits between them, so the line is
     // over the cap ONLY when measured on the escaped form.
     let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "100")]);
-    assert_eq!(
-        host.deploy_js("i3fix:t", "action", LOG_PASSTHROUGH, &[], None),
-        201
-    );
+    assert_eq!(host.deploy_js("i3fix:t", "action", LOG_PASSTHROUGH, &[], None), 201);
     let msg = "\n".repeat(30);
     assert_eq!(host.post_route("i3fix:t", &msg, None), 200);
     host.settle();
@@ -1210,10 +1145,7 @@ fn adr0100_fix_t_i3_byte_cap_is_measured_on_the_escaped_form() {
     // Control: a message whose whole escaped line is under the cap lands
     // (prefix 29 bytes + 50 = 79 < 100).
     let ctrl_host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "100")]);
-    assert_eq!(
-        ctrl_host.deploy_js("i3fixctrl:t", "action", LOG_PASSTHROUGH, &[], None),
-        201
-    );
+    assert_eq!(ctrl_host.deploy_js("i3fixctrl:t", "action", LOG_PASSTHROUGH, &[], None), 201);
     let ctrl_msg = "A".repeat(50);
     assert_eq!(ctrl_host.post_route("i3fixctrl:t", &ctrl_msg, None), 200);
     ctrl_host.settle();
@@ -1266,14 +1198,8 @@ fn adr0100_fix_t_i4_two_patterns_one_tenant_produce_two_markers_naming_their_own
 
 fn adr0100_fix_t_i5_respond_async_invocation_still_logs_one_access_line() {
     let runner = require_js_runner!();
-    let host = HostProc::start(
-        &runner,
-        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_ACCESS_LOG_INVOCATIONS", "1")],
-    );
-    assert_eq!(
-        host.deploy_js("i5test:t", "action", LOG_PASSTHROUGH, &[], None),
-        201
-    );
+    let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_ACCESS_LOG_INVOCATIONS", "1")]);
+    assert_eq!(host.deploy_js("i5test:t", "action", LOG_PASSTHROUGH, &[], None), 201);
     let status = host.post_route_headers("i5test:t", "hi", &[("Prefer", "respond-async")], None);
     assert_eq!(status, 202, "a Prefer: respond-async POST should be accepted");
     host.settle();
@@ -1297,10 +1223,7 @@ fn adr0100_fix_t_i5_respond_async_invocation_still_logs_one_access_line() {
 // one `access ` line carrying that 400 (POST arm and accessor arm).
 fn an_over_long_idempotency_key_refusal_logs_one_access_line_on_both_arms() {
     let runner = require_js_runner!();
-    let host = HostProc::start(
-        &runner,
-        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_ACCESS_LOG_INVOCATIONS", "1")],
-    );
+    let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_ACCESS_LOG_INVOCATIONS", "1")]);
     let key256 = "k".repeat(256);
     assert_eq!(host.deploy_js("idemcap:t", "action", LOG_PASSTHROUGH, &[], None), 201);
     assert_eq!(host.deploy_js("idemacc/1:update", "action", LOG_PASSTHROUGH, &[], None), 201);
@@ -1320,7 +1243,11 @@ fn an_over_long_idempotency_key_refusal_logs_one_access_line_on_both_arms() {
     let before = host.stderr_len();
     let url = format!("{}/v1/idemacc/1", host.base);
     let st = status_of(
-        http().put(&url).header("Content-Type", "application/json").header("Idempotency-Key", &key256).send(r#"{"v":"1"}"#),
+        http()
+            .put(&url)
+            .header("Content-Type", "application/json")
+            .header("Idempotency-Key", &key256)
+            .send(r#"{"v":"1"}"#),
     );
     assert_eq!(st, 400, "an over-long key is refused on the accessor arm");
     host.settle();
@@ -1328,7 +1255,11 @@ fn an_over_long_idempotency_key_refusal_logs_one_access_line_on_both_arms() {
     let slice = &after[before.min(after.len())..];
     let lines: Vec<&str> = slice.lines().filter(|l| l.starts_with("access ")).collect();
     assert_eq!(lines.len(), 1, "the accessor-arm refusal must log exactly one access line:\n{slice}");
-    assert!(lines[0].contains("status=400") && lines[0].contains("path=/v1/idemacc/1"), "the line carries the 400: {}", lines[0]);
+    assert!(
+        lines[0].contains("status=400") && lines[0].contains("path=/v1/idemacc/1"),
+        "the line carries the 400: {}",
+        lines[0]
+    );
 }
 
 // ── T-M1 (Minor 1) — the conflated reason: a size-drop and several ─────────
@@ -1353,10 +1284,7 @@ fn adr0100_fix_t_m1_size_and_rate_drops_under_one_key_report_as_two_markers() {
             ("RESTACT_GUEST_LOG_CEILING_PER_SEC", "1000"),
         ],
     );
-    assert_eq!(
-        host.deploy_js("m1test:t", "action", LOG_SIZE_THEN_RATE, &[], None),
-        201
-    );
+    assert_eq!(host.deploy_js("m1test:t", "action", LOG_SIZE_THEN_RATE, &[], None), 201);
     // One invocation: first `log` call is 200 bytes (over the 50-byte cap ->
     // one `reason=size` drop, which spends no bucket token because the cap
     // is checked before the bucket); of the following 9 short calls the
@@ -1397,17 +1325,12 @@ fn adr0100_fix_t_r5_unparseable_or_zero_burst_warns_and_falls_back_to_default() 
 
     // "0" is not a valid value for any of the four knobs.
     let host_zero = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_BURST", "0")]);
-    assert_eq!(
-        host_zero.deploy_js("r5zero:t", "action", LOG_LOOP, &[], None),
-        201
-    );
+    assert_eq!(host_zero.deploy_js("r5zero:t", "action", LOG_LOOP, &[], None), 201);
     assert_eq!(host_zero.post_route("r5zero:t", "51", None), 200);
     host_zero.settle();
     let stderr_zero = host_zero.stderr_text();
     assert!(
-        stderr_zero
-            .lines()
-            .any(|l| l.starts_with("warning:") && l.contains("RESTACT_GUEST_LOG_BURST")),
+        stderr_zero.lines().any(|l| l.starts_with("warning:") && l.contains("RESTACT_GUEST_LOG_BURST")),
         "RESTACT_GUEST_LOG_BURST=0 should warn on stderr, naming the variable; \
          full stderr:\n{stderr_zero}"
     );
@@ -1421,17 +1344,12 @@ fn adr0100_fix_t_r5_unparseable_or_zero_burst_warns_and_falls_back_to_default() 
 
     // An unparseable value.
     let host_abc = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_BURST", "abc")]);
-    assert_eq!(
-        host_abc.deploy_js("r5abc:t", "action", LOG_LOOP, &[], None),
-        201
-    );
+    assert_eq!(host_abc.deploy_js("r5abc:t", "action", LOG_LOOP, &[], None), 201);
     assert_eq!(host_abc.post_route("r5abc:t", "51", None), 200);
     host_abc.settle();
     let stderr_abc = host_abc.stderr_text();
     assert!(
-        stderr_abc
-            .lines()
-            .any(|l| l.starts_with("warning:") && l.contains("RESTACT_GUEST_LOG_BURST")),
+        stderr_abc.lines().any(|l| l.starts_with("warning:") && l.contains("RESTACT_GUEST_LOG_BURST")),
         "RESTACT_GUEST_LOG_BURST=abc should warn on stderr, naming the variable; \
          full stderr:\n{stderr_abc}"
     );
@@ -1452,10 +1370,7 @@ fn adr0100_fix_t_r5_unparseable_or_zero_burst_warns_and_falls_back_to_default() 
 fn adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included() {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "64")]);
-    assert_eq!(
-        host.deploy_js("r6test:t", "action", LOG_PASSTHROUGH, &[], None),
-        201
-    );
+    assert_eq!(host.deploy_js("r6test:t", "action", LOG_PASSTHROUGH, &[], None), 201);
     // 60-byte, control-byte-free message: under the 64-byte cap by itself,
     // but `[guest r6test:t log info] ` (the prefix) pushes the
     // WHOLE line past 64 bytes.
@@ -1478,10 +1393,7 @@ fn adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included() {
     // Control: the same 60-byte message under a 200-byte cap (line height
     // ~86 bytes) lands, on a fresh host.
     let ctrl_host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "200")]);
-    assert_eq!(
-        ctrl_host.deploy_js("r6ctrl:t", "action", LOG_PASSTHROUGH, &[], None),
-        201
-    );
+    assert_eq!(ctrl_host.deploy_js("r6ctrl:t", "action", LOG_PASSTHROUGH, &[], None), 201);
     assert_eq!(ctrl_host.post_route("r6ctrl:t", &msg, None), 200);
     ctrl_host.settle();
     let ctrl_stderr = ctrl_host.stderr_text();
@@ -1516,12 +1428,7 @@ fn adr0100_fix_t_b4a_access_line_path_field_with_embedded_kv_pairs_stays_one_tok
     host.settle();
     let stderr = host.stderr_text();
     let access_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("access ")).collect();
-    assert_eq!(
-        access_lines.len(),
-        1,
-        "expected exactly one access line; got {}:\n{stderr}",
-        access_lines.len()
-    );
+    assert_eq!(access_lines.len(), 1, "expected exactly one access line; got {}:\n{stderr}", access_lines.len());
     let line = access_lines[0];
 
     // First-occurrence parsing: split on real spaces (the grammar's own
@@ -1558,25 +1465,14 @@ fn adr0100_fix_t_b4a_access_line_path_field_with_embedded_kv_pairs_stays_one_tok
 fn adr0100_fix_t_b4b_jwt_subject_with_embedded_status_stays_one_token_r8() {
     let runner = require_js_runner!();
     let secret = "test-secret-padding-to-32-bytes-or-more";
-    let host = HostProc::start(
-        &runner,
-        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)],
-    );
+    let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)]);
     let token = mint_hs256(secret, "root status=200");
     let status = host.get_url("/v1/b4bprobe/1", Some(&token));
-    assert!(
-        status == 404 || status == 200,
-        "unexpected status {status} probing the data plane"
-    );
+    assert!(status == 404 || status == 200, "unexpected status {status} probing the data plane");
     host.settle();
     let stderr = host.stderr_text();
     let access_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("access ")).collect();
-    assert_eq!(
-        access_lines.len(),
-        1,
-        "expected exactly one access line; got {}:\n{stderr}",
-        access_lines.len()
-    );
+    assert_eq!(access_lines.len(), 1, "expected exactly one access line; got {}:\n{stderr}", access_lines.len());
     let line = access_lines[0];
     let tokens: Vec<&str> = line.split(' ').collect();
     let subject_idx = tokens
@@ -1589,9 +1485,7 @@ fn adr0100_fix_t_b4b_jwt_subject_with_embedded_status_stays_one_token_r8() {
          `subject=root\\x20status=200`, not split into `subject=root` followed by a \
          forged-looking `status=200` token; full line:\n{line}"
     );
-    let real_status_token = tokens
-        .last()
-        .unwrap_or_else(|| panic!("access line has no tokens at all:\n{line}"));
+    let real_status_token = tokens.last().unwrap_or_else(|| panic!("access line has no tokens at all:\n{line}"));
     assert!(
         real_status_token.starts_with("status="),
         "the line's LAST token must be the real status=<code>, following the one-token \
@@ -1645,14 +1539,8 @@ fn adr0100_fix_t_b4c_marker_and_guest_line_route_field_stays_one_token_r8() {
     assert_eq!(host.post_route(route, "AAAAAAAAAAAAAAAAAAAA", None), 200);
     host.settle();
     let stderr = host.stderr_text();
-    let marker_lines: Vec<&str> =
-        stderr.lines().filter(|l| l.starts_with("telemetry: guest log dropped")).collect();
-    assert_eq!(
-        marker_lines.len(),
-        1,
-        "expected exactly one drop marker; got {}:\n{stderr}",
-        marker_lines.len()
-    );
+    let marker_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("telemetry: guest log dropped")).collect();
+    assert_eq!(marker_lines.len(), 1, "expected exactly one drop marker; got {}:\n{stderr}", marker_lines.len());
     assert!(
         marker_lines[0].contains(&format!("route={escaped_pattern} n=1 reason=size")),
         "R8: the marker's `route=` must be the ONE escaped token \
@@ -1665,21 +1553,12 @@ fn adr0100_fix_t_b4c_marker_and_guest_line_route_field_stays_one_token_r8() {
     // (b) A landed guest line, on a fresh host with no tiny cap, carries the
     // SAME escaped pattern in its `[guest <pattern> ...]` prefix.
     let landing_host = HostProc::start(&runner, &[]);
-    assert_eq!(
-        landing_host.deploy_js(pattern, "action", LOG_PASSTHROUGH, &[], None),
-        201
-    );
+    assert_eq!(landing_host.deploy_js(pattern, "action", LOG_PASSTHROUGH, &[], None), 201);
     assert_eq!(landing_host.post_route(route, "hi", None), 200);
     landing_host.settle();
     let landing_stderr = landing_host.stderr_text();
-    let guest_lines: Vec<&str> =
-        landing_stderr.lines().filter(|l| l.starts_with("[guest ")).collect();
-    assert_eq!(
-        guest_lines.len(),
-        1,
-        "expected exactly one guest line; got {}:\n{landing_stderr}",
-        guest_lines.len()
-    );
+    let guest_lines: Vec<&str> = landing_stderr.lines().filter(|l| l.starts_with("[guest ")).collect();
+    assert_eq!(guest_lines.len(), 1, "expected exactly one guest line; got {}:\n{landing_stderr}", guest_lines.len());
     assert!(
         guest_lines[0].starts_with(&format!("[guest {escaped_pattern} log")),
         "R8: the guest-log line's `[guest <pattern> ...]` prefix must carry the SAME \
@@ -1708,12 +1587,7 @@ fn adr0100_fix_t_b4d_tab_in_object_path_is_escaped_not_passed_through_r8() {
     host.settle();
     let stderr = host.stderr_text();
     let access_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("access ")).collect();
-    assert_eq!(
-        access_lines.len(),
-        1,
-        "expected exactly one access line; got {}:\n{stderr}",
-        access_lines.len()
-    );
+    assert_eq!(access_lines.len(), 1, "expected exactly one access line; got {}:\n{stderr}", access_lines.len());
     let line = access_lines[0];
     assert!(
         line.contains(r"path=/v1/a\x09tabbed"),

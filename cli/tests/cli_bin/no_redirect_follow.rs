@@ -84,7 +84,8 @@ async fn a_post_action_is_not_replayed_to_the_redirect_target() {
     for status in STATUSES {
         let host = redirecting_host(status).await;
         let c = client(&host);
-        let _ = bounded(c.with_bearer(None).invoke("demo:act", VerbKind::Action, Some(&json!({"k": "secret-body"})))).await;
+        let _ =
+            bounded(c.with_bearer(None).invoke("demo:act", VerbKind::Action, Some(&json!({"k": "secret-body"})))).await;
         assert_not_followed(&host, status, "POST");
         assert_eq!(non_discovery(&host)[0].method, "POST");
     }
@@ -95,7 +96,9 @@ async fn a_get_with_a_body_is_not_re_sent_to_the_redirect_target() {
     for status in STATUSES {
         let host = redirecting_host(status).await;
         let c = client(&host);
-        let _ = bounded(c.with_bearer(None).invoke("demo:greet", VerbKind::Function, Some(&json!({"k": "secret-body"})))).await;
+        let _ =
+            bounded(c.with_bearer(None).invoke("demo:greet", VerbKind::Function, Some(&json!({"k": "secret-body"}))))
+                .await;
         assert_not_followed(&host, status, "GET with body");
     }
 }
@@ -279,8 +282,7 @@ fn discovery_with_a_bearer_follows_no_redirect() {
     for status in [301u16, 302, 307, 308] {
         let host = rt.block_on(redirecting_discovery_host(status));
         let _ = bridge_calls(&host, vec![invoke_greet()]);
-        let moved: Vec<_> =
-            host.requests().into_iter().filter(|r| r.path.starts_with("/moved/")).collect();
+        let moved: Vec<_> = host.requests().into_iter().filter(|r| r.path.starts_with("/moved/")).collect();
         assert!(
             moved.iter().all(|r| r.header("authorization").is_none()),
             "{status}: the bearer reached the redirect target: {moved:?}"

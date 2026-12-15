@@ -270,25 +270,13 @@ pub(crate) async fn mint_sub_token(
             }
             // Fail closed: a store that cannot answer is not a licence to mint.
             Ok(Err(_)) | Err(_) => {
-                return problem(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
-                    "grant store unavailable".into(),
-                    ROUTE,
-                )
+                return problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "grant store unavailable".into(), ROUTE)
             }
         }
     }
     let req: MintRequest = match crate::strict_json::typed_from_slice(&body) {
         Ok(v) => v,
-        Err(e) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                format!("invalid JSON: {e}"),
-                ROUTE,
-            )
-        }
+        Err(e) => return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {e}"), ROUTE),
     };
     let prefix = match req.prefix {
         Some(p) if !p.is_empty() => p,
@@ -312,16 +300,10 @@ pub(crate) async fn mint_sub_token(
             "sub-token mint rate exceeded; wait for the window to roll over".into(),
             ROUTE,
         );
-        resp.headers_mut().insert(
-            axum::http::header::RETRY_AFTER,
-            axum::http::HeaderValue::from_static("60"),
-        );
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("60"));
         return resp;
     }
-    let ttl = req
-        .ttl_seconds
-        .map(|t| t.clamp(1, MAX_TTL_SECS))
-        .unwrap_or(DEFAULT_TTL_SECS);
+    let ttl = req.ttl_seconds.map(|t| t.clamp(1, MAX_TTL_SECS)).unwrap_or(DEFAULT_TTL_SECS);
     let secret = match state.jwt_secret.clone() {
         Some(s) => s,
         // No HS256 issuer configured at all — the mint endpoint can mint
@@ -391,12 +373,7 @@ pub(crate) async fn mint_sub_token(
         "exp": exp,
     });
     let token = crate::auth::mint_hs256(&claims, &secret);
-    crate::access_log(
-        "POST",
-        &format!("/{ROUTE}"),
-        principal.label(),
-        StatusCode::OK,
-    );
+    crate::access_log("POST", &format!("/{ROUTE}"), principal.label(), StatusCode::OK);
     crate::http_util::json_response(
         StatusCode::OK,
         serde_json::json!({
@@ -462,11 +439,7 @@ impl MintRateLimiter {
         };
         let now = Instant::now();
         if !map.contains_key(principal) && map.len() >= RATE_MAP_SWEEP_THRESHOLD {
-            map.retain(|_, s| {
-                s.window_start
-                    .map(|start| now.duration_since(start) < RATE_WINDOW)
-                    .unwrap_or(true)
-            });
+            map.retain(|_, s| s.window_start.map(|start| now.duration_since(start) < RATE_WINDOW).unwrap_or(true));
             if map.len() >= RATE_MAP_SWEEP_THRESHOLD {
                 // Still at capacity after sweeping every expired entry — refuse
                 // rather than grow the map past the bound. This makes an
@@ -477,10 +450,7 @@ impl MintRateLimiter {
             }
         }
         let state = map.entry(principal.to_string()).or_default();
-        let expired = state
-            .window_start
-            .map(|start| now.duration_since(start) >= RATE_WINDOW)
-            .unwrap_or(true);
+        let expired = state.window_start.map(|start| now.duration_since(start) >= RATE_WINDOW).unwrap_or(true);
         if expired {
             state.window_start = Some(now);
             state.count = 0;
@@ -555,10 +525,7 @@ pub(crate) fn null_origin_allowed(
             .headers
             .get(axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS)
             .and_then(|v| v.to_str().ok())
-            .map(|s| {
-                s.split(',')
-                    .any(|h| h.trim().eq_ignore_ascii_case("authorization"))
-            })
+            .map(|s| s.split(',').any(|h| h.trim().eq_ignore_ascii_case("authorization")))
             .unwrap_or(false);
         let declares_read_method = parts
             .headers
@@ -578,14 +545,10 @@ pub(crate) fn null_origin_allowed(
         return false;
     }
     let Some(secret) = secret else { return false };
-    let token = parts
-        .headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            let (scheme, rest) = s.split_once(' ')?;
-            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
-        });
+    let token = parts.headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|s| {
+        let (scheme, rest) = s.split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then_some(rest)
+    });
     let Some(token) = token else { return false };
     matches!(
         crate::auth::authenticate(Some(token), Some(secret), crate::store::now_unix(), max_ttl),
@@ -601,18 +564,12 @@ mod tests {
     fn scoped(prefix: &str) -> Principal {
         Principal {
             subject: Some("alice".into()),
-            sub_scope: Some(SubScope {
-                prefix: prefix.into(),
-                read_only: true,
-            }),
+            sub_scope: Some(SubScope { prefix: prefix.into(), read_only: true }),
             ..Principal::default()
         }
     }
     fn ordinary() -> Principal {
-        Principal {
-            subject: Some("alice".into()),
-            ..Principal::default()
-        }
+        Principal { subject: Some("alice".into()), ..Principal::default() }
     }
 
     const GET: Method = Method::GET;
@@ -658,9 +615,7 @@ mod tests {
             enforce_object_scope(&scoped("ws/1"), &GET, "ws/10", false, false, "r").is_some(),
             "ws/10 is a SIBLING of ws/1, not a descendant — must be denied"
         );
-        assert!(
-            enforce_object_scope(&scoped("ws/1"), &GET, "ws/1-private", false, false, "r").is_some()
-        );
+        assert!(enforce_object_scope(&scoped("ws/1"), &GET, "ws/1-private", false, false, "r").is_some());
         // A minter can still get a segment-boundary-safe scope by including
         // the trailing slash explicitly in the prefix it requests.
         assert!(enforce_object_scope(&scoped("ws/1/"), &GET, "ws/1/pages/2", false, false, "r").is_none());
@@ -726,10 +681,7 @@ mod tests {
     fn null_origin_allowed_preflight_declares_authorization_and_read_method() {
         let mut req = axum::http::Request::builder()
             .method("OPTIONS")
-            .header(
-                axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS,
-                "authorization,content-type",
-            )
+            .header(axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization,content-type")
             .header(axum::http::header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
             .body(())
             .unwrap();
@@ -746,10 +698,7 @@ mod tests {
     fn null_origin_allowed_preflight_rejects_mutating_method() {
         let mut req = axum::http::Request::builder()
             .method("OPTIONS")
-            .header(
-                axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS,
-                "authorization",
-            )
+            .header(axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
             .header(axum::http::header::ACCESS_CONTROL_REQUEST_METHOD, "PUT")
             .body(())
             .unwrap();
@@ -760,10 +709,7 @@ mod tests {
 
     #[test]
     fn null_origin_allowed_rejects_non_null_origin() {
-        let req = axum::http::Request::builder()
-            .method("GET")
-            .body(())
-            .unwrap();
+        let req = axum::http::Request::builder().method("GET").body(()).unwrap();
         let (parts, _) = req.into_parts();
         let origin = axum::http::HeaderValue::from_static("https://evil.example");
         assert!(!null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted(), None));
@@ -784,10 +730,8 @@ mod tests {
             &serde_json::json!({"aud": SUBTOKEN_AUD, "sub": "a", "prefix": "x", "exp": 9999999999u64}),
             &real_secret,
         );
-        let ordinary_token = crate::auth::mint_hs256(
-            &serde_json::json!({"sub": "a", "exp": 9999999999u64}),
-            &real_secret,
-        );
+        let ordinary_token =
+            crate::auth::mint_hs256(&serde_json::json!({"sub": "a", "exp": 9999999999u64}), &real_secret);
         // Right SHAPE (aud/prefix/exp all present), WRONG key — a forged/
         // stolen-shape token an attacker can construct without the secret.
         let bogus_signed_sub_token = crate::auth::mint_hs256(

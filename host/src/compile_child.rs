@@ -422,7 +422,8 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
     let backstop = opts.backstop();
     // Declared before the guard, so on an unwind the child is gone before the slot frees.
     let _lease = opts.lease;
-    let mut driven = Driven { status: None, kill: None, frame: FrameState::None, pid: None, wall_stop: None, spawn_failed: None };
+    let mut driven =
+        Driven { status: None, kill: None, frame: FrameState::None, pid: None, wall_stop: None, spawn_failed: None };
     #[cfg(test)]
     if let Some(s) = &opts.seams {
         s.pass(crate::compile_cache::GateStage::AfterGrant);
@@ -433,7 +434,8 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
     }
     // A test probe (debug builds only) reads the child's own stderr line, so the child writes to the server's.
     #[cfg(debug_assertions)]
-    let child_stderr = if std::env::var_os(crate::worker::TEST_PROBE_VAR).is_some() { Stdio::inherit() } else { Stdio::null() };
+    let child_stderr =
+        if std::env::var_os(crate::worker::TEST_PROBE_VAR).is_some() { Stdio::inherit() } else { Stdio::null() };
     #[cfg(not(debug_assertions))]
     let child_stderr = Stdio::null();
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(child_stderr);
@@ -486,8 +488,11 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
             .is_err();
     }
 
-    let (kill_after, kill_reason) =
-        if opts.deadline <= backstop { (opts.deadline, KillReason::Deadline) } else { (backstop, KillReason::WallBackstop) };
+    let (kill_after, kill_reason) = if opts.deadline <= backstop {
+        (opts.deadline, KillReason::Deadline)
+    } else {
+        (backstop, KillReason::WallBackstop)
+    };
     let mut guard = guard;
     let mut frame: Option<FrameState> = None;
     let mut kill = None;
@@ -857,7 +862,14 @@ pub(crate) struct CompileFailure {
 
 impl CompileFailure {
     pub(crate) fn in_process(e: &dyn std::fmt::Display) -> Self {
-        CompileFailure { class: Class::Refused, reason: Some(Refusal::Engine), detail: format!("{e:#}"), status: None, charge: None, limit: None }
+        CompileFailure {
+            class: Class::Refused,
+            reason: Some(Refusal::Engine),
+            detail: format!("{e:#}"),
+            status: None,
+            charge: None,
+            limit: None,
+        }
     }
 }
 
@@ -942,8 +954,17 @@ pub(crate) fn compile_in_child(
 
 /// The caller-facing failure for `class`: the child's own message for a refusal, a fixed sentence that
 /// names the limit for a breach.
-pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb: u64, cpu_s: u32, cap: u64, status: Option<String>) -> CompileFailure {
-    let charge = (reason == Some(Refusal::Charge)).then(|| crate::wasm_exec::component_charge::charged_bytes(&msg)).flatten();
+pub(crate) fn failure(
+    class: Class,
+    reason: Option<Refusal>,
+    msg: String,
+    mem_mb: u64,
+    cpu_s: u32,
+    cap: u64,
+    status: Option<String>,
+) -> CompileFailure {
+    let charge =
+        (reason == Some(Refusal::Charge)).then(|| crate::wasm_exec::component_charge::charged_bytes(&msg)).flatten();
     let detail = match (class, reason) {
         (Class::Memory, _) => {
             format!("compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = {mem_mb})")
@@ -954,7 +975,9 @@ pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb
         (Class::Refused, Some(Refusal::Artifact)) => {
             format!("the compiled component is larger than this host allows ({cap} bytes)")
         }
-        (Class::Refused, Some(Refusal::Charge)) => crate::wasm_exec::component_charge::ceiling_detail(crate::wasm_exec::component_charge::CEILING),
+        (Class::Refused, Some(Refusal::Charge)) => {
+            crate::wasm_exec::component_charge::ceiling_detail(crate::wasm_exec::component_charge::CEILING)
+        }
         (Class::Refused, _) => msg,
         (Class::Deadline | Class::Busy | Class::OomKilled, _) => "the host is busy compiling; retry later".to_string(),
         _ => "the host could not compile the component".to_string(),
@@ -1263,7 +1286,10 @@ fn set_limits(h: &Header) -> Result<(u64, i32), i32> {
         }
         let _ = std::fs::write("/proc/self/oom_score_adj", b"1000");
         if probe {
-            oom = std::fs::read_to_string("/proc/self/oom_score_adj").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            oom = std::fs::read_to_string("/proc/self/oom_score_adj")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
         }
         baseline = vm_data_kib().unwrap_or(0);
     }
@@ -1435,7 +1461,8 @@ fn compile_and_reply(h: &Header, bytes: &[u8], maps: std::io::Result<std::fs::Fi
     // ship, and a confined child that lost the file would otherwise skip the check silently.
     #[cfg(target_os = "linux")]
     {
-        let read = if seam("maps-unreadable") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { read_maps(maps) };
+        let read =
+            if seam("maps-unreadable") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { read_maps(maps) };
         let mut text = match read {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) => {
@@ -1533,10 +1560,10 @@ fn run_probe(h: &Header, baseline: u64, oom: i32) -> Result<(), i32> {
     drop(big);
     let (main_thread_ok, main_growth) = chunks_fit();
     let measurement_unavailable = [reserve_growth, main_growth, second_growth].iter().any(Option::is_none);
-    let [reserve_growth, main_growth, second_growth] = [reserve_growth, main_growth, second_growth].map(|g| g.unwrap_or(0));
-    let fingerprint = matches!(h.mode, Mode::ProbeLoose)
-        .then(|| child_engine(false).ok().map(|e| Fingerprint::of(&e)))
-        .flatten();
+    let [reserve_growth, main_growth, second_growth] =
+        [reserve_growth, main_growth, second_growth].map(|g| g.unwrap_or(0));
+    let fingerprint =
+        matches!(h.mode, Mode::ProbeLoose).then(|| child_engine(false).ok().map(|e| Fingerprint::of(&e))).flatten();
     // 9 = unknown: the dumpable flag is Linux-only (#1463).
     #[cfg(target_os = "linux")]
     let dumpable = rustix::process::dumpable_behavior().map_or(9, |d| d as u8);

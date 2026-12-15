@@ -33,9 +33,7 @@ use sha2::{Digest, Sha256};
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::http_util::{json_response, options_response, problem};
-use crate::store::{
-    now_unix, GrantActor, GrantRecord, GrantSnapshot, PendingCode, SecretRotation,
-};
+use crate::store::{now_unix, GrantActor, GrantRecord, GrantSnapshot, PendingCode, SecretRotation};
 
 /// `grantTtl.defaultSeconds` (D12 reference value): one hour.
 pub(crate) const GRANT_TTL_DEFAULT_SECS: u64 = 3600;
@@ -73,48 +71,26 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route(
             "/v1/tokens/grants",
-            post(create_grant)
-                .get(list_grants)
-                .options(options_collection)
-                .fallback(collection_not_allowed),
+            post(create_grant).get(list_grants).options(options_collection).fallback(collection_not_allowed),
         )
         .route(
             "/v1/tokens/grants/{id}",
-            get(get_grant)
-                .patch(patch_grant)
-                .delete(delete_grant)
-                .options(options_item)
-                .fallback(item_not_allowed),
+            get(get_grant).patch(patch_grant).delete(delete_grant).options(options_item).fallback(item_not_allowed),
         )
         // The exchange (D3) and the client-actor redeem (D8). The static
         // `redeem` segment wins over `{id}`.
-        .route(
-            "/v1/tokens/exchange",
-            post(exchange).options(options_post).fallback(post_not_allowed),
-        )
-        .route(
-            "/v1/tokens/grants/redeem",
-            post(redeem).options(options_post).fallback(post_not_allowed),
-        )
+        .route("/v1/tokens/exchange", post(exchange).options(options_post).fallback(post_not_allowed))
+        .route("/v1/tokens/grants/redeem", post(redeem).options(options_post).fallback(post_not_allowed))
         // The fallback 405 and the framework's 413 / path-rejection responses are `no-store`
         // too (D2: every response).
-        .layer(axum::middleware::map_response(|r: Response| async move {
-            ns(r)
-        }))
+        .layer(axum::middleware::map_response(|r: Response| async move { ns(r) }))
 }
 
 /// Is `subject` bound by D7: the actor of a LIVE grant it has EXCHANGED (ADR-0109
 /// E1)? Being named binds no one. The one predicate the grants `POST` /
 /// `PATCH` refusal uses, and the one the sub-token refusal must call.
-pub(crate) fn is_bound_actor(
-    store: &dyn crate::store::Store,
-    subject: &str,
-    now: u64,
-) -> std::io::Result<bool> {
-    Ok(store
-        .exchanged_grants_for_actor(subject)?
-        .iter()
-        .any(|g| g.binds_its_actor(now)))
+pub(crate) fn is_bound_actor(store: &dyn crate::store::Store, subject: &str, now: u64) -> std::io::Result<bool> {
+    Ok(store.exchanged_grants_for_actor(subject)?.iter().any(|g| g.binds_its_actor(now)))
 }
 
 /// The reserved delegation paths (D12, spec §Delegated tokens): object paths
@@ -143,8 +119,7 @@ pub(crate) const CLIENT_CODE_TTL_SECS: u64 = 120;
 /// The redeem's code-expiry check, and ONLY that check, reads "now" through this
 /// function, so a test can move the code clock without sleeping 120 s.
 #[cfg(test)]
-pub(crate) static CODE_CLOCK_SKEW_SECS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static CODE_CLOCK_SKEW_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) fn code_clock_now() -> u64 {
     let skew = {
         #[cfg(test)]
@@ -166,9 +141,9 @@ pub(crate) fn parse_delegation_switch(raw: Option<&str>) -> Result<bool, String>
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         None | Some("on") => Ok(true),
         Some("off") => Ok(false),
-        Some(other) => Err(format!(
-            "RESTACT_DELEGATION={other:?} is not recognised: set it to `on` or `off`, or leave it unset"
-        )),
+        Some(other) => {
+            Err(format!("RESTACT_DELEGATION={other:?} is not recognised: set it to `on` or `off`, or leave it unset"))
+        }
     }
 }
 
@@ -176,24 +151,19 @@ pub(crate) fn parse_delegation_switch(raw: Option<&str>) -> Result<bool, String>
 /// stored grant before returning. `Err` refuses boot (a bad value, or a
 /// revocation the store could not commit). An on boot never touches the store,
 /// so booting on again revives nothing an off boot revoked.
-pub(crate) fn boot_delegation_switch(
-    store: &dyn crate::store::Store,
-    raw: Option<&str>,
-) -> Result<bool, String> {
+pub(crate) fn boot_delegation_switch(store: &dyn crate::store::Store, raw: Option<&str>) -> Result<bool, String> {
     let enabled = parse_delegation_switch(raw)?;
     if !enabled {
-        store.delete_all_grants().map_err(|e| {
-            format!("RESTACT_DELEGATION=off: could not revoke the stored grants: {e}")
-        })?;
+        store
+            .delete_all_grants()
+            .map_err(|e| format!("RESTACT_DELEGATION=off: could not revoke the stored grants: {e}"))?;
     }
     Ok(enabled)
 }
 
 /// [`boot_delegation_switch`] over the process environment. A value that is not
 /// valid Unicode refuses boot like any other unrecognised one.
-pub(crate) fn boot_delegation_switch_from_env(
-    store: &dyn crate::store::Store,
-) -> Result<bool, String> {
+pub(crate) fn boot_delegation_switch_from_env(store: &dyn crate::store::Store) -> Result<bool, String> {
     match std::env::var("RESTACT_DELEGATION") {
         Ok(v) => boot_delegation_switch(store, Some(&v)),
         Err(std::env::VarError::NotPresent) => boot_delegation_switch(store, None),
@@ -223,60 +193,34 @@ pub(crate) fn test_router(state: &Arc<AppState>) -> axum::Router {
 
 /// Every grants response is `no-store` (D2), errors included.
 fn ns(mut resp: Response) -> Response {
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
 fn bad(detail: impl Into<String>) -> Response {
-    ns(problem(
-        StatusCode::BAD_REQUEST,
-        "invalid-input",
-        detail.into(),
-        ROUTE,
-    ))
+    ns(problem(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), ROUTE))
 }
 
 /// The one answer for absent, expired, revoked, not-live and not-yours (D2): a
 /// fixed body, so nothing distinguishes the cases.
 fn not_found() -> Response {
-    ns(problem(
-        StatusCode::NOT_FOUND,
-        "not-found",
-        "no such grant".into(),
-        ROUTE,
-    ))
+    ns(problem(StatusCode::NOT_FOUND, "not-found", "no such grant".into(), ROUTE))
 }
 
 /// A grant-store fault: the store cannot answer, so the caller may retry (503).
 fn store_unavailable(what: &str, e: impl std::fmt::Display) -> Response {
     tracing::warn!(target: crate::telemetry::facade::TARGET_STORE, "grants: {what}: {e}");
-    ns(problem(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        "grant store unavailable".into(),
-        ROUTE,
-    ))
+    ns(problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "grant store unavailable".into(), ROUTE))
 }
 
 /// A host fault that is not the store (task join, RNG): a retry is not a remedy (500).
 fn internal_fault(what: &str, e: impl std::fmt::Display) -> Response {
     tracing::warn!(target: crate::telemetry::facade::TARGET_MGMT, "grants: {what}: {e}");
-    ns(problem(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "internal",
-        "internal error".into(),
-        ROUTE,
-    ))
+    ns(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error".into(), ROUTE))
 }
 
 fn delegation_bound(detail: &str) -> Response {
-    ns(problem(
-        StatusCode::FORBIDDEN,
-        "delegation-bound",
-        detail.into(),
-        ROUTE,
-    ))
+    ns(problem(StatusCode::FORBIDDEN, "delegation-bound", detail.into(), ROUTE))
 }
 
 /// The wire form of a grant: built field by field, so the snapshot, the secret
@@ -327,9 +271,7 @@ async fn gate(
     mutating: bool,
     body: &[u8],
 ) -> Result<(Principal, String), Response> {
-    let (principal, deleg) = crate::authenticate_in_span(state, headers)
-        .await
-        .map_err(ns)?;
+    let (principal, deleg) = crate::authenticate_in_span(state, headers).await.map_err(ns)?;
     let Some(subject) = principal.subject.clone() else {
         return Err(ns(problem(
             StatusCode::UNAUTHORIZED,
@@ -349,15 +291,12 @@ async fn gate(
     }
     // A path-scoped sub-token is bound (D7): it may not manage grants at all.
     if principal.sub_scope.is_some() {
-        return Err(delegation_bound(
-            "a path-scoped sub-token may not manage delegation grants",
-        ));
+        return Err(delegation_bound("a path-scoped sub-token may not manage delegation grants"));
     }
     if mutating {
         let st = state.clone();
         let who = subject.clone();
-        let actor_of_live =
-            blocking(move || is_bound_actor(st.store.as_ref(), &who, now_unix())).await?;
+        let actor_of_live = blocking(move || is_bound_actor(st.store.as_ref(), &who, now_unix())).await?;
         if actor_of_live {
             return Err(delegation_bound(
                 "a principal that is the actor of a live grant it has exchanged may not create or renew grants",
@@ -448,18 +387,10 @@ fn parse_common(m: &Map<String, Value>) -> Result<Common, Response> {
         None => None,
         Some(Value::Null) => Some(None),
         Some(Value::String(s)) if s.chars().count() <= LABEL_MAX_CHARS => Some(Some(s.clone())),
-        Some(Value::String(_)) => {
-            return Err(bad(format!(
-                "'label' is at most {LABEL_MAX_CHARS} characters"
-            )))
-        }
+        Some(Value::String(_)) => return Err(bad(format!("'label' is at most {LABEL_MAX_CHARS} characters"))),
         Some(_) => return Err(bad("'label' must be a string")),
     };
-    Ok(Common {
-        read_only,
-        ttl,
-        label,
-    })
+    Ok(Common { read_only, ttl, label })
 }
 
 /// A fresh grant id: 192 random bits, URL-safe base64 (D1: at least 128). An
@@ -478,13 +409,11 @@ fn random_b64<const N: usize>() -> std::io::Result<String> {
 
 /// Hex SHA-256: how a one-time code and a grant secret are stored.
 fn sha256_hex(s: &str) -> String {
-    Sha256::digest(s.as_bytes())
-        .iter()
-        .fold(String::with_capacity(64), |mut acc, b| {
-            use std::fmt::Write;
-            let _ = write!(acc, "{b:02x}");
-            acc
-        })
+    Sha256::digest(s.as_bytes()).iter().fold(String::with_capacity(64), |mut acc, b| {
+        use std::fmt::Write;
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
 }
 
 /// Compare two equal-purpose digests without an early exit.
@@ -503,19 +432,14 @@ fn rate_limited(subject: &str) -> Option<Response> {
         "grant request rate exceeded; wait for the window to roll over".into(),
         ROUTE,
     );
-    resp.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
     Some(ns(resp))
 }
 
 // ---- handlers -----------------------------------------------------------------
 
 /// `POST /v1/tokens/grants` (D2): `201` with the grant.
-async fn create_grant(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
+async fn create_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let (principal, subject) = match gate(&state, &headers, true, &body).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -540,9 +464,7 @@ async fn create_grant(
     };
     let actor = match (&client, m.get("actor")) {
         (Some(_), _) => None,
-        (None, Some(Value::String(a))) if !a.is_empty() && a.chars().count() <= ACTOR_MAX_CHARS => {
-            Some(a.clone())
-        }
+        (None, Some(Value::String(a))) if !a.is_empty() && a.chars().count() <= ACTOR_MAX_CHARS => Some(a.clone()),
         _ => return bad("'actor' (a non-empty subject string) is required"),
     };
     // D1: an actor equal to the subject is refused.
@@ -574,11 +496,7 @@ async fn create_grant(
                 challenge: c.challenge,
                 expires_at: now.saturating_add(CLIENT_CODE_TTL_SECS),
             };
-            (
-                GrantActor::Client { id: format!("client:{cid}"), label: c.label },
-                Some(pending),
-                Some(code),
-            )
+            (GrantActor::Client { id: format!("client:{cid}"), label: c.label }, Some(pending), Some(code))
         }
         (None, None) => return bad("'actor' (a non-empty subject string) is required"),
     };
@@ -602,10 +520,7 @@ async fn create_grant(
     let stored = rec.clone();
     let made = blocking(move || {
         // Cap check + prune + insert in ONE atomic store write (M4, I1).
-        Ok(st
-            .store
-            .create_grant_record(&stored, now, PRUNE_PER_WRITE, MAX_LIVE_GRANTS_PER_SUBJECT)?
-            .is_some())
+        Ok(st.store.create_grant_record(&stored, now, PRUNE_PER_WRITE, MAX_LIVE_GRANTS_PER_SUBJECT)?.is_some())
     })
     .await;
     match made {
@@ -621,9 +536,7 @@ async fn create_grant(
         Ok(false) => ns(problem(
             StatusCode::TOO_MANY_REQUESTS,
             "quota",
-            format!(
-                "at most {MAX_LIVE_GRANTS_PER_SUBJECT} live grants per subject; revoke one first"
-            ),
+            format!("at most {MAX_LIVE_GRANTS_PER_SUBJECT} live grants per subject; revoke one first"),
             ROUTE,
         )),
         Err(r) => r,
@@ -632,11 +545,7 @@ async fn create_grant(
 
 /// `GET /v1/tokens/grants` (D2): the caller's own live grants, newest first,
 /// `pageSize` / `pageToken` / `nextPageToken` as draft §Collections defines.
-async fn list_grants(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-) -> Response {
+async fn list_grants(State(state): State<Arc<AppState>>, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
     let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -659,12 +568,7 @@ async fn list_grants(
     let who = subject.clone();
     let mut live = match blocking(move || {
         let now = now_unix();
-        Ok(st
-            .store
-            .grants_of_subject(&who)?
-            .into_iter()
-            .filter(|g| g.is_live(now))
-            .collect::<Vec<_>>())
+        Ok(st.store.grants_of_subject(&who)?.into_iter().filter(|g| g.is_live(now)).collect::<Vec<_>>())
     })
     .await
     {
@@ -672,18 +576,13 @@ async fn list_grants(
         Err(r) => return r,
     };
     // Newest first; the id breaks a tie so the order, and so the cursor, is total.
-    live.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    live.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
     let rest: Vec<&GrantRecord> = live
         .iter()
         .filter(|g| match &after {
             None => true,
             Some((created, id)) => {
-                (std::cmp::Reverse(g.created_at), g.id.as_str())
-                    > (std::cmp::Reverse(*created), id.as_str())
+                (std::cmp::Reverse(g.created_at), g.id.as_str()) > (std::cmp::Reverse(*created), id.as_str())
             }
         })
         .collect();
@@ -711,25 +610,12 @@ fn decode_cursor(t: &str) -> Option<(u64, String)> {
 /// The caller's own LIVE grant `id`, or `None`: absent, expired, not live (a
 /// stored `prefixes`) and not-the-caller's are one case, so the answer cannot
 /// tell them apart. Ownership is enforced by reading only the subject's records.
-fn own_live(
-    st: &AppState,
-    subject: &str,
-    id: &str,
-    now: u64,
-) -> std::io::Result<Option<GrantRecord>> {
-    Ok(st
-        .store
-        .grants_of_subject(subject)?
-        .into_iter()
-        .find(|g| g.id == id && g.is_live(now)))
+fn own_live(st: &AppState, subject: &str, id: &str, now: u64) -> std::io::Result<Option<GrantRecord>> {
+    Ok(st.store.grants_of_subject(subject)?.into_iter().find(|g| g.id == id && g.is_live(now)))
 }
 
 /// `GET /v1/tokens/grants/{id}` (D2).
-async fn get_grant(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
+async fn get_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -799,11 +685,7 @@ async fn patch_grant(
 
 /// `DELETE /v1/tokens/grants/{id}` (D2): `204`, the grant is revoked (its
 /// record is removed). Again, or for another's grant: `404`.
-async fn delete_grant(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
+async fn delete_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -820,12 +702,7 @@ async fn delete_grant(
     .await;
     match revoked {
         Ok(true) => {
-            crate::access_log(
-                "DELETE",
-                "/v1/tokens/grants",
-                &subject,
-                StatusCode::NO_CONTENT,
-            );
+            crate::access_log("DELETE", "/v1/tokens/grants", &subject, StatusCode::NO_CONTENT);
             ns(crate::http_util::empty_response(StatusCode::NO_CONTENT))
         }
         Ok(false) => not_found(),
@@ -848,28 +725,18 @@ fn parse_client(v: &Value) -> Result<ClientSpec, Response> {
         return Err(bad("'client' must be an object"));
     };
     let label = match c.get("label") {
-        Some(Value::String(l)) if !l.is_empty() && l.chars().count() <= LABEL_MAX_CHARS => {
-            l.clone()
-        }
-        _ => {
-            return Err(bad(format!(
-                "'client.label' is required, at most {LABEL_MAX_CHARS} characters"
-            )))
-        }
+        Some(Value::String(l)) if !l.is_empty() && l.chars().count() <= LABEL_MAX_CHARS => l.clone(),
+        _ => return Err(bad(format!("'client.label' is required, at most {LABEL_MAX_CHARS} characters"))),
     };
     if c.get("code_challenge_method").and_then(Value::as_str) != Some("S256") {
         return Err(bad("'client' needs a PKCE method of \"S256\""));
     }
     // An S256 challenge is the unpadded base64url of a 32-byte digest: 43 chars.
     let challenge = match c.get("code_challenge") {
-        Some(Value::String(ch))
-            if ch.len() == 43 && URL_SAFE_NO_PAD.decode(ch).is_ok_and(|b| b.len() == 32) =>
-        {
+        Some(Value::String(ch)) if ch.len() == 43 && URL_SAFE_NO_PAD.decode(ch).is_ok_and(|b| b.len() == 32) => {
             ch.clone()
         }
-        _ => {
-            return Err(bad("'client' needs the unpadded base64url SHA-256 of the PKCE verifier"))
-        }
+        _ => return Err(bad("'client' needs the unpadded base64url SHA-256 of the PKCE verifier")),
     };
     Ok(ClientSpec { label, challenge })
 }
@@ -946,12 +813,9 @@ impl FailLimiter {
     }
 }
 
-static EXCHANGE_SOURCE_FAILS: LazyLock<FailLimiter> =
-    LazyLock::new(|| FailLimiter::new(FAILS_PER_SOURCE));
-static EXCHANGE_ACTOR_FAILS: LazyLock<FailLimiter> =
-    LazyLock::new(|| FailLimiter::new(FAILS_PER_ACTOR));
-static REDEEM_SOURCE_FAILS: LazyLock<FailLimiter> =
-    LazyLock::new(|| FailLimiter::new(FAILS_PER_SOURCE));
+static EXCHANGE_SOURCE_FAILS: LazyLock<FailLimiter> = LazyLock::new(|| FailLimiter::new(FAILS_PER_SOURCE));
+static EXCHANGE_ACTOR_FAILS: LazyLock<FailLimiter> = LazyLock::new(|| FailLimiter::new(FAILS_PER_ACTOR));
+static REDEEM_SOURCE_FAILS: LazyLock<FailLimiter> = LazyLock::new(|| FailLimiter::new(FAILS_PER_SOURCE));
 
 /// A proof FAILED (D3 "Rate limits"). If its source key or its verified actor
 /// key has used up its failure budget, the answer is `429` instead of the
@@ -1215,10 +1079,7 @@ async fn exchange(State(state): State<Arc<AppState>>, req: axum::extract::Reques
                             Ok(s) => s,
                             Err(e) => return internal_fault("secret", e),
                         };
-                        let rot = SecretRotation {
-                            expected_hash: presented,
-                            new_hash: sha256_hex(&fresh),
-                        };
+                        let rot = SecretRotation { expected_hash: presented, new_hash: sha256_hex(&fresh) };
                         new_secret = Some(fresh);
                         Some(rot)
                     }
@@ -1304,19 +1165,16 @@ async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request)
             if failure_is_limited(&REDEEM_SOURCE_FAILS, &source, None) {
                 return quota_exceeded();
             }
-            return delegation_bound(
-                "a delegated token or a path-scoped sub-token may not redeem a client sign-in",
-            );
+            return delegation_bound("a delegated token or a path-scoped sub-token may not redeem a client sign-in");
         }
     }
     let (code, verifier) = match crate::strict_json::from_slice(&body) {
-        Ok(Value::Object(m)) => match (
-            m.get("code").and_then(Value::as_str),
-            m.get("code_verifier").and_then(Value::as_str),
-        ) {
-            (Some(c), Some(v)) if !c.is_empty() => (c.to_string(), v.to_string()),
-            _ => return invalid_request("'code' and 'code_verifier' are required strings"),
-        },
+        Ok(Value::Object(m)) => {
+            match (m.get("code").and_then(Value::as_str), m.get("code_verifier").and_then(Value::as_str)) {
+                (Some(c), Some(v)) if !c.is_empty() => (c.to_string(), v.to_string()),
+                _ => return invalid_request("'code' and 'code_verifier' are required strings"),
+            }
+        }
         _ => return invalid_request("the redeem body must be a JSON object"),
     };
     let fail = || {

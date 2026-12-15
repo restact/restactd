@@ -53,7 +53,8 @@ fn shape_examines_at_most_ten_thousand_children_in_path_order() {
 #[test]
 fn shape_children_match_on_mem_and_filesystem_stores() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let stores: Vec<Arc<dyn Store>> = vec![Arc::new(MemStore::new()), Arc::new(FsStore::open(dir.path()).expect("fs store"))];
+    let stores: Vec<Arc<dyn Store>> =
+        vec![Arc::new(MemStore::new()), Arc::new(FsStore::open(dir.path()).expect("fs store"))];
     let mut lists = Vec::new();
     for store in stores {
         seed(&store, "p", "alice", PUBLIC_READ);
@@ -82,7 +83,10 @@ fn the_bound_counts_children_the_principal_cannot_read() {
     let e = exec_over(store);
 
     let bob = e.ctx.object_shape_checked("p", &who("bob")).expect("shape").children;
-    assert!(bob.is_empty(), "bob reads none of the examined children, and the readable one lies past the bound: {bob:?}");
+    assert!(
+        bob.is_empty(),
+        "bob reads none of the examined children, and the readable one lies past the bound: {bob:?}"
+    );
     assert!(!bob.contains(&last));
 
     let alice = e.ctx.object_shape_checked("p", &who("alice")).expect("shape").children;

@@ -5,8 +5,8 @@
 //! clean, and every scenario deletes what it wrote. The ids (U1.., R1..) name the cells of the design's
 //! test plan.
 
-use crate::tests::BlobUnbounded;
 use crate::store::{sha256_hex, Attrs, BlobPin, FsStore, MemStore, Reclaimed, Store};
+use crate::tests::BlobUnbounded;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -171,8 +171,7 @@ pub(crate) mod sc {
     /// shows that an unreferenced data blob IS reclaimed in the same store.
     pub(crate) fn u4_code_is_never_reclaimed(open: Open, tag: &str) {
         let s = open(None);
-        let (data, code_first, data_first) =
-            (blob(tag, "data-only"), blob(tag, "code-first"), blob(tag, "data-first"));
+        let (data, code_first, data_first) = (blob(tag, "data-only"), blob(tag, "code-first"), blob(tag, "data-first"));
         let (p0, pa, pb) = (p(tag, "p0"), p(tag, "pa"), p(tag, "pb"));
         commit(&*s, &p0, &data, &pin(tag, "t0"));
         release(&*s, tag, Some("t0"));
@@ -264,8 +263,7 @@ pub(crate) mod sc {
         let path = p(tag, "p");
         s.put_data_blob(&h1.sha, &h1.bytes, &pin(tag, "t1")).unwrap();
         s.put_data_blob(&h2.sha, &h2.bytes, &pin(tag, "t1")).unwrap();
-        s.put_attrs_batch(&[(path.clone(), row(&h1)), (path.clone(), row(&h2)), (path.clone(), row(&h1))])
-            .unwrap();
+        s.put_attrs_batch(&[(path.clone(), row(&h1)), (path.clone(), row(&h2)), (path.clone(), row(&h1))]).unwrap();
         release(&*s, tag, Some("t1"));
         assert_gone(&*s, &h2, "H2 was named and dropped within the batch");
         assert_kept(&*s, &h1, "H1 is the final value of p");
@@ -314,11 +312,7 @@ pub(crate) mod sc {
         s.put_data_blob(&h3.sha, &h3.bytes, &pin(tag, "t4")).unwrap();
 
         let first = release(&*s, tag, Some("t1"));
-        assert_eq!(
-            first,
-            Reclaimed { blobs: 1, bytes: h1.bytes.len() as u64 },
-            "releasing t1 frees H1 and reports it"
-        );
+        assert_eq!(first, Reclaimed { blobs: 1, bytes: h1.bytes.len() as u64 }, "releasing t1 frees H1 and reports it");
         assert_gone(&*s, &h1, "released tree");
         assert_kept(&*s, &h2, "another tree's pin");
         let again = release(&*s, tag, Some("t1"));
@@ -384,9 +378,9 @@ pub(crate) mod sc {
         }));
         let (s1, p1) = (s.clone(), path.clone());
         let reclaimer = std::thread::spawn(move || s1.delete_attrs(&p1));
-        decided_rx.recv_timeout(WAIT).expect(
-            "the reclaim-decision hook never fired: dropping the last reference did not reach a reclaim",
-        );
+        decided_rx
+            .recv_timeout(WAIT)
+            .expect("the reclaim-decision hook never fired: dropping the last reference did not reach a reclaim");
         let (s2, h2, q2, t) = (s.clone(), h.clone(), q.clone(), pin(tag, "tw"));
         let writer = std::thread::spawn(move || -> std::io::Result<()> {
             s2.put_data_blob(&h2.sha, &h2.bytes, &t)?;
@@ -535,10 +529,9 @@ pub(crate) mod sc {
                             match s.put_attrs(path, &row(b)) {
                                 Ok(()) => match s.blob_unbounded(&b.sha) {
                                     Ok(Some(_)) => {}
-                                    other => fail(format!(
-                                        "{path}: committed {} but its bytes are gone ({other:?})",
-                                        b.sha
-                                    )),
+                                    other => {
+                                        fail(format!("{path}: committed {} but its bytes are gone ({other:?})", b.sha))
+                                    }
                                 },
                                 Err(e) => fail(format!("{path}: a pinned commit was refused: {e}")),
                             }
@@ -572,9 +565,7 @@ pub(crate) mod sc {
         assert_closed(&**s, &paths, "after the stress run");
         let referenced: BTreeSet<String> = paths
             .iter()
-            .filter_map(|path| {
-                s.get_attrs(path).unwrap().get("$blob").and_then(|v| v.as_str().map(str::to_string))
-            })
+            .filter_map(|path| s.get_attrs(path).unwrap().get("$blob").and_then(|v| v.as_str().map(str::to_string)))
             .collect();
         for b in blobs.iter() {
             assert_eq!(
@@ -816,7 +807,10 @@ fn call_sites(needle: &str) -> BTreeMap<String, usize> {
                 continue;
             }
             let src = production_source(&std::fs::read_to_string(&path).unwrap());
-            let n = src.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(needle) && !l.contains("self.put_blob(")).count();
+            let n = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//") && l.contains(needle) && !l.contains("self.put_blob("))
+                .count();
             if n > 0 {
                 out.insert(path.strip_prefix(root).unwrap().to_string_lossy().into_owned(), n);
             }
@@ -1225,7 +1219,14 @@ fn a_temp_file_name_parses_back_to_its_target_and_writer() {
     use crate::store::{parse_temp_file_name, temp_file_name};
     assert_eq!(parse_temp_file_name(&temp_file_name("objects.json", 7001, 12)), Some(("objects.json", 7001)));
     assert_eq!(parse_temp_file_name(&temp_file_name("a.b.wasm", 1, 0)), Some(("a.b.wasm", 1)));
-    for other in ["webhook-replay.log.tmp", "objects.json", "objects.json.x.1.tmp", ".1.2.tmp", "a.1.2.tmpx", "a.99999999999.1.tmp"] {
+    for other in [
+        "webhook-replay.log.tmp",
+        "objects.json",
+        "objects.json.x.1.tmp",
+        ".1.2.tmp",
+        "a.1.2.tmpx",
+        "a.99999999999.1.tmp",
+    ] {
         assert_eq!(parse_temp_file_name(other), None, "{other} is not a write_atomic temp name");
     }
 }

@@ -148,8 +148,7 @@ fn assert_version_line_precedes_banner(extra_env: &[(&str, &str)], label: &str) 
     let host = bound_port::BoundHost::start("127.0.0.1:0", extra_env);
     let stdout = host.stdout_text();
     let lines: Vec<&str> = stdout.lines().collect();
-    let matches: Vec<usize> =
-        lines.iter().enumerate().filter(|(_, l)| **l == want).map(|(i, _)| i).collect();
+    let matches: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| **l == want).map(|(i, _)| i).collect();
     assert_eq!(matches.len(), 1, "{label}: exactly one line equal to --version output {want:?}; stdout:\n{stdout}");
     let banner = lines
         .iter()
@@ -157,11 +156,7 @@ fn assert_version_line_precedes_banner(extra_env: &[(&str, &str)], label: &str) 
         .unwrap_or_else(|| panic!("{label}: banner missing; stdout:\n{stdout}"));
     assert!(matches[0] < banner, "{label}: version line comes before the banner; stdout:\n{stdout}");
     assert_eq!(matches[0], 0, "{label}: version line is the FIRST stdout line; stdout:\n{stdout}");
-    assert!(
-        !lines[banner].contains("restactd "),
-        "{label}: never appended to the banner line: {:?}",
-        lines[banner]
-    );
+    assert!(!lines[banner].contains("restactd "), "{label}: never appended to the banner line: {:?}", lines[banner]);
 }
 
 fn boot_prints_the_version_line_before_the_banner() {

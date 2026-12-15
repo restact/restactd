@@ -57,7 +57,8 @@ fn fixture() -> Fixture {
     let fp = Fingerprint::of(&engine);
     let per_compile = key(11);
     let cache = key(77);
-    let entry = seal(&per_compile, &fp, &DIGEST, &component(&engine, "alpha"), |_| Ok::<_, String>(Vec::new())).expect("seal");
+    let entry =
+        seal(&per_compile, &fp, &DIGEST, &component(&engine, "alpha"), |_| Ok::<_, String>(Vec::new())).expect("seal");
     Fixture { engine, fp, per_compile, cache, entry }
 }
 
@@ -78,7 +79,8 @@ fn reseal_in_place_handoff_and_double_reseal_refusal() {
     assert_ne!(&buf[HEADER_LEN..HEADER_LEN + TAG_LEN], &f.entry[HEADER_LEN..HEADER_LEN + TAG_LEN], "the tag changed");
 
     // Opens under cache key and no longer under per-compile key.
-    let (c, _) = open(&f.engine, &f.cache, &f.fp, &DIGEST, &buf, |_, _| Ok::<_, String>(())).expect("opens under the cache key");
+    let (c, _) =
+        open(&f.engine, &f.cache, &f.fp, &DIGEST, &buf, |_, _| Ok::<_, String>(())).expect("opens under the cache key");
     assert_eq!(exports(&c, &f.engine), vec!["alpha".to_string()]);
     assert_eq!(
         open(&f.engine, &f.per_compile, &f.fp, &DIGEST, &buf, |_, _| Ok::<_, String>(())).err(),
@@ -105,7 +107,8 @@ fn reseal_tamper_wrong_inputs_and_length_refusals() {
         let mut bad = f.entry.clone();
         bad[i] ^= 0x01;
         let before = bad.clone();
-        let err = reseal(&f.per_compile, &f.cache, &f.fp, &DIGEST, &mut bad).expect_err("a flipped byte must be refused");
+        let err =
+            reseal(&f.per_compile, &f.cache, &f.fp, &DIGEST, &mut bad).expect_err("a flipped byte must be refused");
         if i < HEADER_LEN {
             assert!(matches!(err, Error::Header | Error::Tag), "byte {i}: {err:?}");
         } else {
@@ -120,7 +123,8 @@ fn reseal_tamper_wrong_inputs_and_length_refusals() {
     assert_eq!(buf, f.entry);
 
     // An entry already under the cache key is not a child's output: reseal is not an identity for it.
-    let mut under_cache = seal(&f.cache, &f.fp, &DIGEST, &component(&f.engine, "alpha"), |_| Ok::<_, String>(Vec::new())).expect("seal");
+    let mut under_cache =
+        seal(&f.cache, &f.fp, &DIGEST, &component(&f.engine, "alpha"), |_| Ok::<_, String>(Vec::new())).expect("seal");
     let before = under_cache.clone();
     assert_eq!(reseal(&f.per_compile, &f.cache, &f.fp, &DIGEST, &mut under_cache), Err(Error::Tag));
     assert_eq!(under_cache, before);

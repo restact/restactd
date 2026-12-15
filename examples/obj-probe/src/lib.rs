@@ -72,12 +72,7 @@ fn err(code: &str, msg: &str) -> InvocationError {
 
 /// Render an object-shape (ADR-0033) into a deterministic, test-assertable line.
 fn fmt_shape(s: &object::ObjectShape) -> String {
-    format!(
-        "props=[{}] children=[{}] verbs=[{}]",
-        s.properties.join(","),
-        s.children.join(","),
-        s.verbs.join(",")
-    )
+    format!("props=[{}] children=[{}] verbs=[{}]", s.properties.join(","), s.children.join(","), s.verbs.join(","))
 }
 
 /// A content type argument: `-` is empty; otherwise as [`pct`].

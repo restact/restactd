@@ -35,22 +35,15 @@ pub(crate) async fn not_found(uri: Uri) -> Response {
 pub(crate) fn options_response(methods: &[&str]) -> Response {
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::NO_CONTENT;
-    resp.headers_mut().insert(
-        ALLOW,
-        HeaderValue::from_str(&methods.join(", ")).unwrap_or(HeaderValue::from_static("OPTIONS")),
-    );
+    resp.headers_mut()
+        .insert(ALLOW, HeaderValue::from_str(&methods.join(", ")).unwrap_or(HeaderValue::from_static("OPTIONS")));
     resp
 }
 
 /// The 405 for a fixed route: `Allow` reads the same slice the route's OPTIONS does, so they agree.
 pub(crate) fn not_allowed(methods: &[&str]) -> Response {
     let list = methods.join(", ");
-    let mut r = problem(
-        StatusCode::METHOD_NOT_ALLOWED,
-        "method-not-allowed",
-        format!("this path supports {list}"),
-        "",
-    );
+    let mut r = problem(StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed", format!("this path supports {list}"), "");
     if let Ok(hv) = HeaderValue::from_str(&list) {
         r.headers_mut().insert(ALLOW, hv);
     }
@@ -75,7 +68,8 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         // keeps the absence of a retry time too.
         InvokeError::Guest { code, message: text } | InvokeError::Remote { code, detail: text, .. }
             if code == "quota"
-                && (*text == crate::quota::QuotaHit::objects().detail() || *text == crate::quota::QuotaHit::storage().detail()) =>
+                && (*text == crate::quota::QuotaHit::objects().detail()
+                    || *text == crate::quota::QuotaHit::storage().detail()) =>
         {
             Some(None)
         }
@@ -117,7 +111,9 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         OutOfMemory => (StatusCode::INSUFFICIENT_STORAGE, "memory-limit".into(), "memory limit exceeded".into()),
         OutOfFuel => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "CPU budget exhausted".into()),
         // Shared-pool exhaustion is a compute-budget condition (frozen §Errors).
-        BudgetExhausted => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "shared request compute budget exhausted".into()),
+        BudgetExhausted => {
+            (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "shared request compute budget exhausted".into())
+        }
         // Cycle, depth, and fan-out are all composition-bound violations → 508.
         Composition(m) => (StatusCode::LOOP_DETECTED, "composition-cycle".into(), m),
         // An object or an unaddressable route: neutral text, never "no verb deployed" (ADR-0138 D7).
@@ -162,26 +158,75 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
 /// The `restact_code` values the draft's error table registers (plus `trap`). A registration
 /// records these as they are.
 const REGISTERED_CODES: &[&str] = &[
-    "timeout", "cpu-budget", "quota", "memory-limit", "composition-cycle", "disallowed-import",
-    "not-declared", "forbidden", "forbidden-side-effect", "invalid-call-graph", "unauthorized",
-    "unsupported-feature", "unsupported-consistency", "conflict", "precondition-failed",
-    "property-final", "object-too-large", "not-found", "verb-not-deployed", "method-not-allowed",
-    "object-binding", "invalid-filter", "invalid-component", "ancestor-claim", "verb-unlinkable",
-    "invalid-source", "invalid-input", "delegation-bound", "trap", "application-error",
+    "timeout",
+    "cpu-budget",
+    "quota",
+    "memory-limit",
+    "composition-cycle",
+    "disallowed-import",
+    "not-declared",
+    "forbidden",
+    "forbidden-side-effect",
+    "invalid-call-graph",
+    "unauthorized",
+    "unsupported-feature",
+    "unsupported-consistency",
+    "conflict",
+    "precondition-failed",
+    "property-final",
+    "object-too-large",
+    "not-found",
+    "verb-not-deployed",
+    "method-not-allowed",
+    "object-binding",
+    "invalid-filter",
+    "invalid-component",
+    "ancestor-claim",
+    "verb-unlinkable",
+    "invalid-source",
+    "invalid-input",
+    "delegation-bound",
+    "trap",
+    "application-error",
     // The `llm` discovery codes the draft registers.
-    "connector-kind-mismatch", "llm-provider-unsupported", "llm-model-not-allowed",
-    "llm-request-too-large", "llm-calls-exceeded", "budget-unconfigured", "budget-ungoverned",
-    "budget-exhausted", "typed-call-unavailable-under-isolation", "llm-upstream-error",
+    "connector-kind-mismatch",
+    "llm-provider-unsupported",
+    "llm-model-not-allowed",
+    "llm-request-too-large",
+    "llm-calls-exceeded",
+    "budget-unconfigured",
+    "budget-ungoverned",
+    "budget-exhausted",
+    "typed-call-unavailable-under-isolation",
+    "llm-upstream-error",
     // Core and connectors codes (restact#1088).
-    "unavailable", "internal", "unsupported-language", "payload-too-large", "cancelled",
-    "egress-denied", "egress-connector-ungoverned", "egress-not-allowed",
-    "egress-blocked-address", "egress-connector-invalid", "egress-bounds-exceeded",
-    "egress-redirect-refused", "egress-upstream-error", "connector-birth-ungoverned",
-    "splice-slot-conflict", "splice-body-not-json", "placeholder-in-caller-data",
-    "secret-not-declared", "secret-not-bound", "secret-not-mount", "secret-denied",
-    "secret-too-short", "secret-unresolvable", "secret-not-utf8",
+    "unavailable",
+    "internal",
+    "unsupported-language",
+    "payload-too-large",
+    "cancelled",
+    "egress-denied",
+    "egress-connector-ungoverned",
+    "egress-not-allowed",
+    "egress-blocked-address",
+    "egress-connector-invalid",
+    "egress-bounds-exceeded",
+    "egress-redirect-refused",
+    "egress-upstream-error",
+    "connector-birth-ungoverned",
+    "splice-slot-conflict",
+    "splice-body-not-json",
+    "placeholder-in-caller-data",
+    "secret-not-declared",
+    "secret-not-bound",
+    "secret-not-mount",
+    "secret-denied",
+    "secret-too-short",
+    "secret-unresolvable",
+    "secret-not-utf8",
     // The HTTP-verbs draft's codes.
-    "invalid-verb-response", "signature-invalid",
+    "invalid-verb-response",
+    "signature-invalid",
 ];
 
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
@@ -333,21 +378,16 @@ pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str
     let body = problem_value(status, code, detail, verb);
     let mut resp = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
     *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
     // MOD-E2: a `401` MUST carry a `WWW-Authenticate` challenge (RFC 9110 §11 / RFC
     // 6750). REST:ACT authenticates with a bearer token, so advertise `Bearer`.
     if status == StatusCode::UNAUTHORIZED {
-        resp.headers_mut().insert(
-            axum::http::header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("Bearer"),
-        );
+        resp.headers_mut().insert(axum::http::header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
     // A rate/budget rejection (`429`) and a body-read cut (`408`) carry an advisory `Retry-After`
     // (RFC 9110 §10.2.3). A `504` does not: a deadline the server enforced recurs on retry.
     if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT {
-        resp.headers_mut()
-            .insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
     resp
 }
@@ -371,12 +411,7 @@ pub(crate) const WASM_SATURATED_DETAIL: &str = "too many verbs executing; retry 
 
 /// 503 `unavailable` + `Retry-After`: the host is at its in-flight wasm cap.
 pub(crate) fn wasm_saturated_problem(verb: &str) -> Response {
-    let mut resp = problem(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        WASM_SATURATED_DETAIL.to_string(),
-        verb,
-    );
+    let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", WASM_SATURATED_DETAIL.to_string(), verb);
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     resp
 }
@@ -384,7 +419,12 @@ pub(crate) fn wasm_saturated_problem(verb: &str) -> Response {
 /// 503 `unavailable` + `Retry-After`: every blocking-read permit is taken and the wait ran out (ADR-0175).
 /// The detail names no number.
 pub(crate) fn reads_saturated_problem(instance: &str) -> Response {
-    let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "too many reads in progress; retry later".to_string(), instance);
+    let mut resp = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "too many reads in progress; retry later".to_string(),
+        instance,
+    );
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     resp
 }
@@ -468,16 +508,14 @@ pub(crate) fn validation_internal_problem(verb: &str, detail: &str) -> Response 
 pub(crate) fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
     let mut resp = Response::new(Body::from(serde_json::to_vec(&value).unwrap_or_default()));
     *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp
 }
 
 pub(crate) fn octet_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     resp
 }
 
@@ -562,10 +600,7 @@ pub(crate) fn harden_verb_output_headers(headers: &mut axum::http::HeaderMap, co
         || HeaderValue::from_str(content_type).is_err()
         || (base != "text/html" && is_script_capable_media_type(&base))
     {
-        headers.insert(
-            axum::http::header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment"),
-        );
+        headers.insert(axum::http::header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
     }
 }
 
@@ -623,7 +658,8 @@ mod tests {
             let rest = rest.strip_prefix('"')?;
             let end = rest.find('"')?;
             let lit = &rest[..end];
-            (!lit.is_empty() && lit.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).then(|| lit.to_string())
+            (!lit.is_empty() && lit.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+                .then(|| lit.to_string())
         }
         let sources: &[(&str, &str)] = &[
             ("http_util.rs", include_str!("http_util.rs")),
@@ -676,11 +712,26 @@ mod tests {
 
     #[test]
     fn a_worker_reply_takes_the_status_of_its_code_not_the_wires() {
-        let (s, c, _) = invoke_error_parts(InvokeError::Remote { status: 401, code: "invalid-input".into(), detail: "d".into(), over_limit: false });
+        let (s, c, _) = invoke_error_parts(InvokeError::Remote {
+            status: 401,
+            code: "invalid-input".into(),
+            detail: "d".into(),
+            over_limit: false,
+        });
         assert_eq!((s, c.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "invalid-input"));
-        let (s, _, _) = invoke_error_parts(InvokeError::Remote { status: 200, code: "internal".into(), detail: "d".into(), over_limit: false });
+        let (s, _, _) = invoke_error_parts(InvokeError::Remote {
+            status: 200,
+            code: "internal".into(),
+            detail: "d".into(),
+            over_limit: false,
+        });
         assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
-        let (s, _, _) = invoke_error_parts(InvokeError::Remote { status: 100, code: "unauthorized".into(), detail: "d".into(), over_limit: false });
+        let (s, _, _) = invoke_error_parts(InvokeError::Remote {
+            status: 100,
+            code: "unauthorized".into(),
+            detail: "d".into(),
+            over_limit: false,
+        });
         assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
 
@@ -760,7 +811,8 @@ mod tests {
     #[test]
     fn restact_status_maps_verb_unlinkable_to_500() {
         assert_eq!(restact_status("verb-unlinkable"), StatusCode::INTERNAL_SERVER_ERROR);
-        let (s, code, _) = invoke_error_parts(InvokeError::Refused { code: "verb-unlinkable".into(), detail: "x".into() });
+        let (s, code, _) =
+            invoke_error_parts(InvokeError::Refused { code: "verb-unlinkable".into(), detail: "x".into() });
         assert_eq!((s, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "verb-unlinkable"));
     }
 
@@ -817,39 +869,15 @@ mod tests {
         assert_eq!(restact_status("unsupported-consistency"), StatusCode::NOT_IMPLEMENTED);
         // ADR-0095 D7: the `llm` typed-connector's ONE-execution-locus refusal
         // — a standing gap in what this server does, so 501.
-        assert_eq!(
-            restact_status("typed-call-unavailable-under-isolation"),
-            StatusCode::NOT_IMPLEMENTED
-        );
+        assert_eq!(restact_status("typed-call-unavailable-under-isolation"), StatusCode::NOT_IMPLEMENTED);
         // D8's own `llm` typed-connector codes.
-        assert_eq!(
-            restact_status("budget-unconfigured"),
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
-        assert_eq!(
-            restact_status("llm-provider-unsupported"),
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
-        assert_eq!(
-            restact_status("connector-kind-mismatch"),
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
-        assert_eq!(
-            restact_status("llm-model-not-allowed"),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            restact_status("llm-request-too-large"),
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
-        assert_eq!(
-            restact_status("llm-calls-exceeded"),
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        assert_eq!(
-            restact_status("llm-upstream-error"),
-            StatusCode::BAD_GATEWAY
-        );
+        assert_eq!(restact_status("budget-unconfigured"), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(restact_status("llm-provider-unsupported"), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(restact_status("connector-kind-mismatch"), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(restact_status("llm-model-not-allowed"), StatusCode::FORBIDDEN);
+        assert_eq!(restact_status("llm-request-too-large"), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(restact_status("llm-calls-exceeded"), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(restact_status("llm-upstream-error"), StatusCode::BAD_GATEWAY);
         // ADR-0095 D8's budget-plane taxonomy (amendment §8).
         assert_eq!(restact_status("budget-unconfigured"), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(restact_status("budget-ungoverned"), StatusCode::FORBIDDEN);
@@ -866,7 +894,12 @@ mod tests {
 
     #[test]
     fn invoke_error_parts_maps_each_variant() {
-        let hit = crate::quota::QuotaHit { dimension: "calls", retry_after_secs: Some(60), pre_run: false, webhook_account: false };
+        let hit = crate::quota::QuotaHit {
+            dimension: "calls",
+            retry_after_secs: Some(60),
+            pre_run: false,
+            webhook_account: false,
+        };
         let (s, c, d) = invoke_error_parts(InvokeError::Quota(hit));
         assert_eq!((s, c.as_str()), (StatusCode::TOO_MANY_REQUESTS, "quota"));
         assert_eq!(d, "per-tenant calls quota exhausted; window resets in ~60s");
@@ -881,8 +914,7 @@ mod tests {
         assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::FORBIDDEN, "forbidden-side-effect", "nope"));
 
         // A guest error whose code is reserved adopts that code's status.
-        let (s, c, d) =
-            invoke_error_parts(InvokeError::Guest { code: "forbidden".into(), message: "no".into() });
+        let (s, c, d) = invoke_error_parts(InvokeError::Guest { code: "forbidden".into(), message: "no".into() });
         assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::FORBIDDEN, "forbidden", "no"));
 
         // A worker-mapped remote failure takes the status of its code, not the wire's.
@@ -897,7 +929,12 @@ mod tests {
         // The wire's status number never decides: a 400 `invalid-input` is the table's 422, and an
         // unregistered code is 422 whatever number it travels with.
         for (st, code) in [(400u16, "invalid-input"), (400, "out-of-stock")] {
-            let (s, ..) = invoke_error_parts(InvokeError::Remote { status: st, code: code.into(), detail: "d".into(), over_limit: false });
+            let (s, ..) = invoke_error_parts(InvokeError::Remote {
+                status: st,
+                code: code.into(),
+                detail: "d".into(),
+                over_limit: false,
+            });
             assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{st} {code}");
         }
         let (s, c, _) = invoke_error_parts(InvokeError::BadRequest("d".into()));
@@ -909,40 +946,96 @@ mod tests {
         assert_eq!(registration_error_code(InvokeError::Trap("x".into())), "trap");
         assert_eq!(registration_error_code(InvokeError::Timeout), "timeout");
         assert_eq!(registration_error_code(InvokeError::Guest { code: "quota".into(), message: "m".into() }), "quota");
-        assert_eq!(registration_error_code(InvokeError::Guest { code: "sold-out".into(), message: "m".into() }), "application-error");
         assert_eq!(
-            registration_error_code(InvokeError::Remote { status: 422, code: "sold-out".into(), detail: "d".into(), over_limit: false }),
+            registration_error_code(InvokeError::Guest { code: "sold-out".into(), message: "m".into() }),
             "application-error"
         );
-        assert_eq!(registration_error_code(InvokeError::Refused { code: "route-error".into(), detail: "d".into() }), "internal");
+        assert_eq!(
+            registration_error_code(InvokeError::Remote {
+                status: 422,
+                code: "sold-out".into(),
+                detail: "d".into(),
+                over_limit: false
+            }),
+            "application-error"
+        );
+        assert_eq!(
+            registration_error_code(InvokeError::Refused { code: "route-error".into(), detail: "d".into() }),
+            "internal"
+        );
         for code in ["script-runtime", "script-frame", "totally-made-up"] {
             assert_eq!(
-                registration_error_code(InvokeError::Remote { status: 500, code: code.into(), detail: "d".into(), over_limit: false }),
+                registration_error_code(InvokeError::Remote {
+                    status: 500,
+                    code: code.into(),
+                    detail: "d".into(),
+                    over_limit: false
+                }),
                 "application-error",
                 "{code}"
             );
         }
-        assert_eq!(registration_error_code(InvokeError::Guest { code: "route-error".into(), message: "m".into() }), "internal");
+        assert_eq!(
+            registration_error_code(InvokeError::Guest { code: "route-error".into(), message: "m".into() }),
+            "internal"
+        );
         // These names are no host's code, so a verb's use of one is its own.
-        for code in ["quota-exceeded", "store-error", "host-error", "too-large", "egress-busy", "egress-method-refused"] {
-            assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "application-error", "{code}");
+        for code in ["quota-exceeded", "store-error", "host-error", "too-large", "egress-busy", "egress-method-refused"]
+        {
+            assert_eq!(
+                registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }),
+                "application-error",
+                "{code}"
+            );
         }
-        for code in ["unavailable", "egress-denied", "secret-denied", "splice-slot-conflict", "cancelled", "llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation", "invalid-verb-response", "signature-invalid"] {
-            assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), code, "{code} is registered");
+        for code in [
+            "unavailable",
+            "egress-denied",
+            "secret-denied",
+            "splice-slot-conflict",
+            "cancelled",
+            "llm-upstream-error",
+            "budget-exhausted",
+            "connector-kind-mismatch",
+            "typed-call-unavailable-under-isolation",
+            "invalid-verb-response",
+            "signature-invalid",
+        ] {
+            assert_eq!(
+                registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }),
+                code,
+                "{code} is registered"
+            );
         }
         assert_eq!(registration_error_code(InvokeError::Unavailable("u".into())), "unavailable");
         assert_eq!(registration_error_code(InvokeError::Internal("i".into())), "internal");
-        assert_eq!(registration_error_code(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() }), "invalid-input");
+        assert_eq!(
+            registration_error_code(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() }),
+            "invalid-input"
+        );
         // Every variant the host mints on its own lands in the vocabulary.
-        let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false, webhook_account: false };
+        let hit = || crate::quota::QuotaHit {
+            dimension: "calls",
+            retry_after_secs: None,
+            pre_run: false,
+            webhook_account: false,
+        };
         for e in [
-            InvokeError::OutOfMemory, InvokeError::OutOfFuel, InvokeError::BudgetExhausted,
-            InvokeError::Composition("c".into()), InvokeError::NotFound, InvokeError::VerbNotDeployed,
-            InvokeError::MethodMismatch(VerbKind::Function), InvokeError::Unauthorized,
-            InvokeError::Forbidden("f".into()), InvokeError::PropertyFinal("p".into()),
-            InvokeError::PreconditionFailed("p".into()), InvokeError::Quota(hit()),
-            InvokeError::TooLarge("t".into()), InvokeError::FunctionSideEffect("s".into()),
-            ] {
+            InvokeError::OutOfMemory,
+            InvokeError::OutOfFuel,
+            InvokeError::BudgetExhausted,
+            InvokeError::Composition("c".into()),
+            InvokeError::NotFound,
+            InvokeError::VerbNotDeployed,
+            InvokeError::MethodMismatch(VerbKind::Function),
+            InvokeError::Unauthorized,
+            InvokeError::Forbidden("f".into()),
+            InvokeError::PropertyFinal("p".into()),
+            InvokeError::PreconditionFailed("p".into()),
+            InvokeError::Quota(hit()),
+            InvokeError::TooLarge("t".into()),
+            InvokeError::FunctionSideEffect("s".into()),
+        ] {
             let name = format!("{e:?}");
             assert_ne!(registration_error_code(e), "application-error", "{name} is a host code");
         }

@@ -128,11 +128,13 @@ impl Seed {
     fn entry_exists(&self, bytes: &[u8]) -> bool {
         let name = format!("{}.cwasm", crate::store::sha256_hex(bytes));
         fn walk(p: &Path, name: &str) -> bool {
-            std::fs::read_dir(p)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|e| if e.path().is_dir() { walk(&e.path(), name) } else { e.file_name() == *name })
+            std::fs::read_dir(p).into_iter().flatten().flatten().any(|e| {
+                if e.path().is_dir() {
+                    walk(&e.path(), name)
+                } else {
+                    e.file_name() == *name
+                }
+            })
         }
         walk(&self.home.path().join("cc"), &name)
     }
@@ -141,7 +143,9 @@ impl Seed {
 fn cache_cfg(home: &Path) -> crate::compile_cache::CompileCacheConfig {
     let root = home.join("cc");
     let lookup = move |k: &str| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.to_string_lossy().into_owned());
-    crate::compile_cache::CompileCacheConfig::resolve(lookup).expect("not fatal").expect("a fresh root enables the cache")
+    crate::compile_cache::CompileCacheConfig::resolve(lookup)
+        .expect("not fatal")
+        .expect("a fresh root enables the cache")
 }
 
 /// A host that has just restarted over a seed: nothing is in `pre_cache`.
@@ -160,11 +164,16 @@ fn restart_with(seed: Seed, cache: bool, cpu_s: u32, mem_mb: u64) -> Host {
     let dir = tempfile::tempdir().unwrap();
     let cfg = cache.then(|| cache_cfg(seed.home.path()));
     let mut exec = WasmtimeExecutor::new_with_compile_cache(seed.store.clone(), cfg).expect("executor");
-    let child = ChildConfig::new(stub_exe(dir.path())).memory_mb(mem_mb).cpu_seconds(cpu_s).deadline(Duration::from_secs(120));
+    let child =
+        ChildConfig::new(stub_exe(dir.path())).memory_mb(mem_mb).cpu_seconds(cpu_s).deadline(Duration::from_secs(120));
     exec.set_compile_mode(CompileMode::Child(child));
     let sched = Scheduler::new(1, cpu_s);
     exec.set_compile_scheduler(sched.clone());
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let st = crate::tests::http_tests::mk_state(
+        Arc::new(exec),
+        Some(crate::tests::grants_tests::SECRET.to_vec()),
+        Default::default(),
+    );
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(256));
     st.mcp_enabled = true;
@@ -217,7 +226,9 @@ impl Host {
         let (st, route) = (self.st.clone(), route.to_string());
         tokio::spawn(async move {
             let t = Instant::now();
-            let r = call(&st, "alice", "POST", &format!("/v1/{route}"), "application/octet-stream", Vec::new(), deadline).await;
+            let r =
+                call(&st, "alice", "POST", &format!("/v1/{route}"), "application/octet-stream", Vec::new(), deadline)
+                    .await;
             (r, t.elapsed())
         })
     }
@@ -225,8 +236,14 @@ impl Host {
     /// Wait for the n-th child to have been spawned; the cell's proof that the compile left the parent.
     async fn child_spawned(&self, n: usize, what: &str) {
         let c = self.dir.path().join("COUNT");
-        until(&format!("{what}: the compile child number {n} was never spawned (the parent compiled the stored bytes itself)"), Duration::from_secs(5), || read_lines(&c) >= n)
-            .await;
+        until(
+            &format!(
+                "{what}: the compile child number {n} was never spawned (the parent compiled the stored bytes itself)"
+            ),
+            Duration::from_secs(5),
+            || read_lines(&c) >= n,
+        )
+        .await;
     }
 }
 
@@ -283,7 +300,12 @@ async fn a_stored_components_first_use_never_falls_back_to_compiling_in_the_pare
         let h = restart(seed, false);
         h.flag("mode", mode);
         let r = h.invoke(&a, Some(Duration::from_secs(60))).await;
-        assert!(!ok(&r), "[{mode}] the parent compiled the stored bytes after the child failed: {} {}", r.status, r.text);
+        assert!(
+            !ok(&r),
+            "[{mode}] the parent compiled the stored bytes after the child failed: {} {}",
+            r.status,
+            r.text
+        );
         assert_eq!(h.spawned(), 1, "[{mode}] one child, no retry in the parent");
     }
 }
@@ -358,7 +380,13 @@ async fn the_request_deadline_kills_a_stored_components_compile_child() {
     let t = Instant::now();
     let r = h.invoke(&a, Some(Duration::from_millis(1500))).await;
     let took = t.elapsed();
-    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "the compile is cut at the request deadline: {} {}", r.status, r.text);
+    assert_eq!(
+        r.status,
+        StatusCode::GATEWAY_TIMEOUT,
+        "the compile is cut at the request deadline: {} {}",
+        r.status,
+        r.text
+    );
     assert!(took < Duration::from_secs(4), "answered at the deadline, not after the compile: {took:?}");
     assert_eq!(h.spawned(), 1);
     let pid = pids(h.dir.path())[0];
@@ -376,7 +404,12 @@ async fn a_composed_calls_lazy_compile_ends_at_the_roots_deadline() {
     let t = Instant::now();
     let r = h.invoke(&root, Some(Duration::from_millis(1500))).await;
     let took = t.elapsed();
-    assert!(!ok(&r), "the leaf's compile was cut at the root's deadline, not compiled by the parent: {} {}", r.status, r.text);
+    assert!(
+        !ok(&r),
+        "the leaf's compile was cut at the root's deadline, not compiled by the parent: {} {}",
+        r.status,
+        r.text
+    );
     assert!(took < Duration::from_secs(4), "the whole call ended at the root's deadline: {took:?}");
     assert_eq!(h.spawned(), 1, "exactly the leaf was compiled, in a child");
     let pid = pids(h.dir.path())[0];
@@ -405,7 +438,9 @@ async fn a_cached_shas_first_use_returns_while_another_shas_compile_is_blocked()
     let blocked = h.start(&a, Some(Duration::from_secs(60)));
     h.child_spawned(1, "sha A's first use").await;
     let t = Instant::now();
-    let other = tokio::time::timeout(Duration::from_secs(3), h.invoke(&b, Some(Duration::from_secs(60)))).await.expect("B's first use waited behind A's compile");
+    let other = tokio::time::timeout(Duration::from_secs(3), h.invoke(&b, Some(Duration::from_secs(60))))
+        .await
+        .expect("B's first use waited behind A's compile");
     assert!(ok(&other), "{} {}", other.status, other.text);
     assert!(t.elapsed() < Duration::from_secs(2), "B answered promptly: {:?}", t.elapsed());
     assert_eq!(h.spawned(), 1, "B was a cache hit: no second child");
@@ -537,14 +572,27 @@ async fn a_cpu_refusal_is_remembered_only_after_two_in_a_row_and_then_for_at_mos
         assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
         assert_eq!(h.spawned(), want, "the first two cpu refusals each compile (load may pass)");
         if want == 2 {
-            let secs: u64 = r.headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).expect("Retry-After in seconds");
-            assert!((50..=60).contains(&secs), "the refusal that creates the entry answers with the entry's life, not 1: {secs}");
+            let secs: u64 = r
+                .headers
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+                .expect("Retry-After in seconds");
+            assert!(
+                (50..=60).contains(&secs),
+                "the refusal that creates the entry answers with the entry's life, not 1: {secs}"
+            );
         }
     }
     let third = h.invoke(&a, Some(Duration::from_secs(60))).await;
     assert_eq!(third.status, StatusCode::SERVICE_UNAVAILABLE, "{}", third.text);
     assert_eq!(h.spawned(), 2, "two in a row are remembered: no third child");
-    let secs: u64 = third.headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).expect("Retry-After in seconds");
+    let secs: u64 = third
+        .headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .expect("Retry-After in seconds");
     assert!((1..=60).contains(&secs), "Retry-After is the entry's remaining life, at most 60 s: {secs}");
 }
 
@@ -556,7 +604,10 @@ fn lazy_negative_cache_keeps_refused_and_memory_ten_minutes() {
         c.record(k, class, t0);
         assert!(c.lookup(k, t0), "{class:?} is stored at once");
         assert!(c.lookup(k, t0 + Duration::from_secs(599)), "{class:?} lives ten minutes");
-        assert!(!c.lookup(k, t0 + Duration::from_secs(601)), "{class:?} expires after ten minutes (a lazy refusal is not for ever)");
+        assert!(
+            !c.lookup(k, t0 + Duration::from_secs(601)),
+            "{class:?} expires after ten minutes (a lazy refusal is not for ever)"
+        );
     }
 }
 
@@ -669,7 +720,11 @@ async fn a_mcp_tool_calls_lazy_compile_ends_at_the_request_deadline() {
     let r = tokio::time::timeout(Duration::from_secs(6), h.mcp_invoke(&a, Duration::from_millis(1500))).await;
     h.flag("go.1", "");
     let (status, text) = r.expect("the /mcp call answered at the request deadline; its compile outlived the request");
-    assert!(t.elapsed() < Duration::from_secs(3), "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}",
+        t.elapsed()
+    );
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("isError") && text.contains("timeout"), "the tool call reports the timeout: {text}");
     assert_eq!(h.spawned(), 1);
@@ -690,11 +745,23 @@ async fn a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadlin
     h.flag("gate.1", "");
     let uri = format!("/v1/{object}/o1");
     let t = Instant::now();
-    let put = call(&h.st, "alice", "PUT", &uri, "application/json", br#"{"k":"v"}"#.to_vec(), Some(Duration::from_millis(1500)));
+    let put = call(
+        &h.st,
+        "alice",
+        "PUT",
+        &uri,
+        "application/json",
+        br#"{"k":"v"}"#.to_vec(),
+        Some(Duration::from_millis(1500)),
+    );
     let r = tokio::time::timeout(Duration::from_secs(6), put).await;
     h.flag("go.1", "");
     r.expect("the write answered at the request deadline; its hook's compile outlived the request");
-    assert!(t.elapsed() < Duration::from_secs(3), "the hook's compile was cut at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "the hook's compile was cut at the request deadline (1.5 s), not at the child's own backstop: {:?}",
+        t.elapsed()
+    );
     h.child_spawned(1, "the hook's first use").await;
     let pid = pids(h.dir.path())[0];
     until("the hook's child gone after the deadline", Duration::from_secs(2), || gone(pid)).await;
@@ -735,7 +802,15 @@ async fn a_refused_and_an_aborted_compile_each_log_one_line_with_the_status_and_
         let line = &lines[0];
         let sha12 = &crate::store::sha256_hex(&bytes)[..12];
         let want_class = if mode == "refused" { "class=refused" } else { "class=memory" };
-        for part in [want_class, "origin=lazy", &format!("sha256={sha12} "), "limit_mb=128", "cpu_s=2", "elapsed_ms=", &format!("status={status}")] {
+        for part in [
+            want_class,
+            "origin=lazy",
+            &format!("sha256={sha12} "),
+            "limit_mb=128",
+            "cpu_s=2",
+            "elapsed_ms=",
+            &format!("status={status}"),
+        ] {
             assert!(line.contains(part), "[{mode}] the line names `{part}`: {line}");
         }
         for caller in [a.as_str(), "alice", "bad"] {
@@ -770,10 +845,14 @@ async fn a_lazy_compile_is_served_before_a_deploy_that_queued_earlier() {
     // A deploy holds the one slot; a second deploy queues behind it; then a lazy first use queues.
     h.flag("gate.1", "");
     let st = h.st.clone();
-    let holder = tokio::spawn(async move { deploy_at(&st, "alice", &route("hold"), &blocker_bytes, Some(Duration::from_secs(60))).await });
+    let holder = tokio::spawn(async move {
+        deploy_at(&st, "alice", &route("hold"), &blocker_bytes, Some(Duration::from_secs(60))).await
+    });
     h.child_spawned(1, "the deploy holding the slot").await;
     let st = h.st.clone();
-    let queued = tokio::spawn(async move { deploy_at(&st, "bob", &route("queued"), &deploy_bytes, Some(Duration::from_secs(60))).await });
+    let queued = tokio::spawn(async move {
+        deploy_at(&st, "bob", &route("queued"), &deploy_bytes, Some(Duration::from_secs(60))).await
+    });
     until("the second deploy waits in the deploy queue", Duration::from_secs(5), || h.sched.waiting() == 1).await;
     let lazy_call = h.start(&lazy, Some(Duration::from_secs(60)));
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -807,7 +886,9 @@ async fn a_refused_aborted_refusal_compile_cases() {
 /// The deploy path already compiles in the child, so it shows the stub's modes mean what the cells above assume.
 async fn the_stub_child_modes_classify_as_the_cells_expect() {
     let h = restart(Seed::new(false, &[]), false);
-    for (i, (mode, status)) in [("real", 201), ("refused", 400), ("abrt", 400), ("xcpu", 400), ("busy", 503)].into_iter().enumerate() {
+    for (i, (mode, status)) in
+        [("real", 201), ("refused", 400), ("abrt", 400), ("xcpu", 400), ("busy", 503)].into_iter().enumerate()
+    {
         h.flag("mode", mode);
         let r = deploy_at(&h.st, "alice", &route("d"), &wat_unique(900 + i), Some(Duration::from_secs(60))).await;
         assert_eq!(r.status.as_u16(), status, "[{mode}] {}", r.text);
@@ -829,7 +910,11 @@ async fn an_http_actions_lazy_compile_ends_at_the_request_deadline() {
     let r = tokio::time::timeout(Duration::from_secs(6), h.invoke(&a, Some(Duration::from_millis(1500)))).await;
     h.flag("go.1", "");
     let r = r.expect("the call answered at the request deadline; the HTTP verb's compile outlived the request");
-    assert!(t.elapsed() < Duration::from_secs(3), "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}",
+        t.elapsed()
+    );
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{} {}", r.status, r.text);
     assert_eq!(h.spawned(), 1);
     let pid = pids(h.dir.path())[0];
@@ -844,11 +929,16 @@ async fn an_http_functions_lazy_compile_ends_at_the_request_deadline() {
     h.flag("gate.1", "");
     let t = Instant::now();
     let uri = format!("/v1/{a}");
-    let get = call(&h.st, "alice", "GET", &uri, "application/octet-stream", Vec::new(), Some(Duration::from_millis(1500)));
+    let get =
+        call(&h.st, "alice", "GET", &uri, "application/octet-stream", Vec::new(), Some(Duration::from_millis(1500)));
     let r = tokio::time::timeout(Duration::from_secs(6), get).await;
     h.flag("go.1", "");
     let r = r.expect("the call answered at the request deadline; the HTTP verb's compile outlived the request");
-    assert!(t.elapsed() < Duration::from_secs(3), "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}",
+        t.elapsed()
+    );
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{} {}", r.status, r.text);
     assert_eq!(h.spawned(), 1);
     let pid = pids(h.dir.path())[0];
@@ -873,8 +963,13 @@ async fn a_mcp_tool_calls_http_verb_lazy_compile_ends_at_the_request_deadline() 
     let t = Instant::now();
     let r = tokio::time::timeout(Duration::from_secs(6), h.mcp_invoke(&a, Duration::from_millis(1500))).await;
     h.flag("go.1", "");
-    let (status, text) = r.expect("the /mcp call answered at the request deadline; the HTTP verb's compile outlived the request");
-    assert!(t.elapsed() < Duration::from_secs(3), "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    let (status, text) =
+        r.expect("the /mcp call answered at the request deadline; the HTTP verb's compile outlived the request");
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}",
+        t.elapsed()
+    );
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("isError") && text.contains("timeout"), "the tool call reports the timeout: {text}");
     assert_eq!(h.spawned(), 1);
@@ -887,8 +982,13 @@ async fn a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_
     let accessor = format!("{obj}:update");
     let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
     // The object exists before the accessor does, so this write is the data plane's own.
-    let pre = crate::tests::http_tests::mk_state(Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor")), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
-    let put = call(&pre, "alice", "PUT", &format!("/v1/{obj}"), "application/json", br#"{"k":"0"}"#.to_vec(), None).await;
+    let pre = crate::tests::http_tests::mk_state(
+        Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor")),
+        Some(crate::tests::grants_tests::SECRET.to_vec()),
+        Default::default(),
+    );
+    let put =
+        call(&pre, "alice", "PUT", &format!("/v1/{obj}"), "application/json", br#"{"k":"0"}"#.to_vec(), None).await;
     assert_eq!(put.status, StatusCode::CREATED, "seed {obj}: {}", put.text);
     let seed = seed_http(store, &[(&accessor, wat_unique(54), VerbKind::Action)]);
     let h = restart_http(seed);
@@ -896,11 +996,23 @@ async fn a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_
     h.flag("gate.1", "");
     let t = Instant::now();
     let uri = format!("/v1/{obj}");
-    let put = call(&h.st, "alice", "PUT", &uri, "application/json", br#"{"k":"9"}"#.to_vec(), Some(Duration::from_millis(1500)));
+    let put = call(
+        &h.st,
+        "alice",
+        "PUT",
+        &uri,
+        "application/json",
+        br#"{"k":"9"}"#.to_vec(),
+        Some(Duration::from_millis(1500)),
+    );
     let r = tokio::time::timeout(Duration::from_secs(6), put).await;
     h.flag("go.1", "");
     let r = r.expect("the write answered at the request deadline; the accessor's compile outlived the request");
-    assert!(t.elapsed() < Duration::from_secs(3), "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}",
+        t.elapsed()
+    );
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{} {}", r.status, r.text);
     h.child_spawned(1, "the accessor's first use").await;
     let pid = pids(h.dir.path())[0];

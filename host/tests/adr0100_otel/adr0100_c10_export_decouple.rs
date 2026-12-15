@@ -77,10 +77,12 @@ fn c10_pin1_restact_log_warn_does_not_narrow_export() {
     );
     let reqs = stub.requests();
     let recs = log_records(&reqs);
-    let access = recs
-        .iter()
-        .find(|r| r.scope == "restact.access")
-        .unwrap_or_else(|| panic!("no restact.access log record exported; scopes: {:?}", recs.iter().map(|r| r.scope.clone()).collect::<Vec<_>>()));
+    let access = recs.iter().find(|r| r.scope == "restact.access").unwrap_or_else(|| {
+        panic!(
+            "no restact.access log record exported; scopes: {:?}",
+            recs.iter().map(|r| r.scope.clone()).collect::<Vec<_>>()
+        )
+    });
     let tid = access.trace_id();
     assert!(
         !tid.is_empty() && tid.chars().any(|c| c != '0'),
@@ -98,10 +100,7 @@ fn c10_pin1_restact_log_warn_does_not_narrow_export() {
 /// INFO ceiling is fixed, not a mirror of `RESTACT_LOG`.
 fn c10_pin2_restact_log_debug_does_not_widen_export() {
     let stub = OtlpStub::start();
-    let mut host = HostProc::start(&[
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
-        ("RESTACT_LOG", "debug"),
-    ]);
+    let mut host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), ("RESTACT_LOG", "debug")]);
     let url = format!("{}/v1/@host/checkpoint", host.base);
     let resp = ureq::get(&url).header("Accept", "text/event-stream").call();
     assert!(resp.is_ok(), "SSE subscribe request failed: {resp:?}");
@@ -210,7 +209,9 @@ fn guest_log_excluded_under(label: &str, restact_log: &str) {
     );
     for r in log_records(&reqs) {
         assert!(
-            !(r.scope == "restact.guest" || r.scope.starts_with("restact.guest.") || r.scope.starts_with("restact.guest_")),
+            !(r.scope == "restact.guest"
+                || r.scope.starts_with("restact.guest.")
+                || r.scope.starts_with("restact.guest_")),
             "pin 3 (D6 carry) under RESTACT_LOG={restact_log}: a record was exported under the \
              guest target {:?}",
             r.scope

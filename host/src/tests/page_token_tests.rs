@@ -5,9 +5,7 @@
 //! `worker_key` only loads). The module does not exist yet; these tests fail to
 //! compile until it lands, which is the expected red.
 
-use crate::page_token::{
-    server_key, worker_key, PageTokenKey, QueryIdentity, TokenPlane,
-};
+use crate::page_token::{server_key, worker_key, PageTokenKey, QueryIdentity, TokenPlane};
 use crate::store::{Cursor, FsStore, Store};
 use crate::PageTokenError;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -78,9 +76,7 @@ fn plane_of(p: &TokenPlane) -> TokenPlane {
 fn a1_path_order_opens_with_order_value_equal_path() {
     let k = key(7);
     let id = QueryIdentity { order_by: None, ..base_id() };
-    let tok = k
-        .seal(TokenPlane::Listing, &id, &pos("anything", "p/1"))
-        .expect("seal");
+    let tok = k.seal(TokenPlane::Listing, &id, &pos("anything", "p/1")).expect("seal");
     let got = k.open(TokenPlane::Listing, &id, &tok).expect("open");
     assert_eq!(got, pos("p/1", "p/1"), "under path order the order value is the path");
 }
@@ -92,9 +88,7 @@ fn a2_tokens_are_url_safe_without_padding() {
     let k = key(7);
     let id = base_id();
     for i in 0..50 {
-        let tok = k
-            .seal(TokenPlane::Listing, &id, &pos(&format!("v{i}"), &format!("p/{i}")))
-            .unwrap();
+        let tok = k.seal(TokenPlane::Listing, &id, &pos(&format!("v{i}"), &format!("p/{i}"))).unwrap();
         assert!(!tok.is_empty());
         assert!(
             tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
@@ -124,9 +118,7 @@ fn a4_length_is_bucketed_in_64_byte_steps() {
     let k = key(7);
     let id = base_id();
     // plaintext = 4 + ov + 4 + path, zero-padded to a multiple of 64.
-    let len = |ov: &str, path: &str| {
-        k.seal(TokenPlane::Listing, &id, &pos(ov, path)).unwrap().len()
-    };
+    let len = |ov: &str, path: &str| k.seal(TokenPlane::Listing, &id, &pos(ov, path)).unwrap().len();
     let one = len("", "a");
     let forty = len("", &"a".repeat(40));
     assert_eq!(one, forty, "1 and 40 byte paths share the first 64-byte bucket");
@@ -149,10 +141,7 @@ fn a5_every_flipped_byte_is_refused() {
         let mut bad = raw.clone();
         bad[i] ^= 0x01;
         let bad = URL_SAFE_NO_PAD.encode(&bad);
-        assert!(
-            refused(k.open(TokenPlane::Listing, &id, &bad)),
-            "flipping decoded byte {i} must be refused"
-        );
+        assert!(refused(k.open(TokenPlane::Listing, &id, &bad)), "flipping decoded byte {i} must be refused");
     }
 }
 
@@ -164,16 +153,10 @@ fn a5_truncations_and_non_base64_are_refused() {
     let raw = decode(&tok);
     for n in [raw.len() - 1, 12, 0] {
         let cut = URL_SAFE_NO_PAD.encode(&raw[..n]);
-        assert!(
-            refused(k.open(TokenPlane::Listing, &id, &cut)),
-            "a token cut to {n} decoded bytes is refused"
-        );
+        assert!(refused(k.open(TokenPlane::Listing, &id, &cut)), "a token cut to {n} decoded bytes is refused");
     }
     for junk in ["!!", "a/2", "AAAA=", "p/1", "  ", "\u{e9}"] {
-        assert!(
-            refused(k.open(TokenPlane::Listing, &id, junk)),
-            "{junk:?} is not an issued token"
-        );
+        assert!(refused(k.open(TokenPlane::Listing, &id, junk)), "{junk:?} is not an issued token");
     }
 }
 
@@ -211,10 +194,7 @@ fn a7_each_binding_field_change_is_refused() {
         ("subject bob", TokenPlane::Listing, QueryIdentity { subject: Some("bob"), ..base_id() }),
     ];
     for (what, plane, id) in &variants {
-        assert!(
-            refused(k.open(plane_of(plane), id, &tok)),
-            "a token sealed for another {what} must be refused"
-        );
+        assert!(refused(k.open(plane_of(plane), id, &tok)), "a token sealed for another {what} must be refused");
     }
 
     // None vs Some(("","")) are different predicates.
@@ -279,15 +259,8 @@ fn a9_path_order_does_not_double_the_path() {
     let long_path = "b".repeat(50);
     let long = k.seal(TokenPlane::Listing, &id, &pos("x", &long_path)).unwrap();
     assert_eq!(short.len(), 124);
-    assert_eq!(
-        long.len(),
-        short.len(),
-        "a 50 byte path is one 64-byte bucket; carrying it twice would need a second"
-    );
-    assert_eq!(
-        k.open(TokenPlane::Listing, &id, &long).unwrap(),
-        pos(&long_path, &long_path)
-    );
+    assert_eq!(long.len(), short.len(), "a 50 byte path is one 64-byte bucket; carrying it twice would need a second");
+    assert_eq!(k.open(TokenPlane::Listing, &id, &long).unwrap(), pos(&long_path, &long_path));
 }
 
 // ---- B8: the two acquisition paths ------------------------------------------------------
@@ -300,14 +273,8 @@ fn b8_worker_key_only_loads_and_never_creates() {
         Ok(_) => panic!("a worker over a data dir with no key must fail"),
         Err(e) => e,
     };
-    assert!(
-        err.to_string().contains("page-token key"),
-        "the error names the page-token key: {err}"
-    );
-    assert!(
-        !dir.path().join("page-token.key").exists(),
-        "the worker path must not create the key"
-    );
+    assert!(err.to_string().contains("page-token key"), "the error names the page-token key: {err}");
+    assert!(!dir.path().join("page-token.key").exists(), "the worker path must not create the key");
 
     // The server creates it; afterwards the worker succeeds and the two agree.
     let server_store: Box<dyn Store> = Box::new(FsStore::open(dir.path()).unwrap());

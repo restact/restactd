@@ -31,7 +31,15 @@ fn start(isolation: bool) -> Option<HostProc> {
         env.push(("RESTACT_ISOLATION", "process"));
     }
     let host = HostProc::start(&env);
-    assert_eq!(c7a_host::status_of(http().put(&format!("{}/v1/{TOPIC}", host.base)).header("Content-Type", "application/json").send(r#"{"k":"v"}"#)), 201);
+    assert_eq!(
+        c7a_host::status_of(
+            http()
+                .put(&format!("{}/v1/{TOPIC}", host.base))
+                .header("Content-Type", "application/json")
+                .send(r#"{"k":"v"}"#)
+        ),
+        201
+    );
     assert_eq!(host.deploy_js("evt408:pub", "action", VERB), 201);
     Some(host)
 }
@@ -90,7 +98,8 @@ fn stream_survives(isolation: bool) {
     let Some(host) = start(isolation) else { return };
     let url = format!("{}/v1/{TOPIC}", host.base);
     let open = || {
-        let r = http().get(&url)
+        let r = http()
+            .get(&url)
             .header("Accept", "text/event-stream")
             .call()
             .unwrap_or_else(|e| panic!("subscribe: {e}\nhost stderr:\n{}", host.stderr_text()));
@@ -120,7 +129,9 @@ fn stream_survives(isolation: bool) {
         let mut got = false;
         while Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(l) if l == "<<EOF>>" => panic!("{label}: the SSE stream ended before the good event (isolation={isolation}): {seen:?}"),
+                Ok(l) if l == "<<EOF>>" => {
+                    panic!("{label}: the SSE stream ended before the good event (isolation={isolation}): {seen:?}")
+                }
                 Ok(l) => {
                     seen.push_str(&l);
                     seen.push('\n');
@@ -155,7 +166,5 @@ fn adr0120_event_name_validation_batch_01() {
 
 #[test]
 fn adr0120_event_name_validation_batch_02() {
-    batch!(
-        sse_client_still_receives_a_good_event_after_a_poisoned_publish_under_process_isolation,
-    );
+    batch!(sse_client_still_receives_a_good_event_after_a_poisoned_publish_under_process_isolation,);
 }

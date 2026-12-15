@@ -92,7 +92,8 @@ fn c7b_pin3_guest_log_text_and_drop_marker_never_exported() {
     }
     // No guest-target record, under any spelling of the reserved namespace.
     for r in &recs {
-        if r.scope == "restact.guest" || r.scope.starts_with("restact.guest.") || r.scope.starts_with("restact.guest_") {
+        if r.scope == "restact.guest" || r.scope.starts_with("restact.guest.") || r.scope.starts_with("restact.guest_")
+        {
             failures.push(format!(
                 "a record was exported under the guest target {:?} — the appender must carry D6's \
                  export_filter() (body={:?})",

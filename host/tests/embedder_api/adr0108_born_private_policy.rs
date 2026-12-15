@@ -30,8 +30,5 @@ fn default_for_keeps_its_public_profile() {
 
 #[test]
 fn adr0108_born_private_policy_batch_01() {
-    batch!(
-        owner_only_is_owner_only_for_every_action,
-        default_for_keeps_its_public_profile,
-    );
+    batch!(owner_only_is_owner_only_for_every_action, default_for_keeps_its_public_profile,);
 }

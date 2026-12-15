@@ -327,7 +327,9 @@ fn identity_key_exit(code: u8, msg: &str) -> std::process::ExitCode {
 fn run_identity_key_create(replace: bool) -> std::process::ExitCode {
     let (code, msg) = match identity_key::run(replace) {
         Ok(identity_key::Done::Created) => (0, "created the identity key".to_string()),
-        Ok(identity_key::Done::Replaced) => (0, "replaced the identity key; every identifier verbs have stored has changed".to_string()),
+        Ok(identity_key::Done::Replaced) => {
+            (0, "replaced the identity key; every identifier verbs have stored has changed".to_string())
+        }
         Ok(identity_key::Done::Present) => (3, "an identity key is already present; nothing changed".to_string()),
         Err(f) => (f.code, crate::datadir_lock::one_line(&f.msg)),
     };
@@ -396,11 +398,16 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
             Ok(reown::run(reown::Args { from, to, path, subtree, dry_run, yes, json, no_secrets }))
         }
         Ok(Cli { command: Some(Cmd::Audit { command: AuditCmd::Ancestry }), .. }) => Ok(run_audit_ancestry()),
-        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Create { replace } }), .. }) => Ok(run_identity_key_create(replace)),
-        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Mode { mode } }), .. }) => Ok(run_identity_key_mode(mode)),
-        Ok(Cli { command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }), .. }) => {
-            Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json))
+        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Create { replace } }), .. }) => {
+            Ok(run_identity_key_create(replace))
         }
+        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Mode { mode } }), .. }) => {
+            Ok(run_identity_key_mode(mode))
+        }
+        Ok(Cli {
+            command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }),
+            ..
+        }) => Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json)),
         Err(e) => {
             if e.use_stderr() {
                 eprint!("{}", e.render());

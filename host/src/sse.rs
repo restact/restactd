@@ -93,15 +93,8 @@ pub(crate) fn event_to_sse(
     if ev.name == "gap" && ev.seq == 0 {
         return event_to_sse_no_id(ev);
     }
-    let data = if ev.data.is_empty() {
-        "{}".to_string()
-    } else {
-        ev.data
-    };
-    Some(Ok(axum::response::sse::Event::default()
-        .id(ev.seq.to_string())
-        .event(ev.name)
-        .data(data)))
+    let data = if ev.data.is_empty() { "{}".to_string() } else { ev.data };
+    Some(Ok(axum::response::sse::Event::default().id(ev.seq.to_string()).event(ev.name).data(data)))
 }
 
 /// Render a SUBTREE-DELIVERED frame (ADR-0083 half 2): identical to [`event_to_sse`]
@@ -127,11 +120,7 @@ pub(crate) fn event_to_sse_no_id(
         );
         return None;
     }
-    let data = if ev.data.is_empty() {
-        "{}".to_string()
-    } else {
-        ev.data
-    };
+    let data = if ev.data.is_empty() { "{}".to_string() } else { ev.data };
     Some(Ok(axum::response::sse::Event::default().event(ev.name).data(data)))
 }
 
@@ -149,13 +138,8 @@ mod event_to_sse_frame_tests {
     async fn wire_bytes(ev: crate::events::Event) -> Vec<u8> {
         let sse_ev = event_to_sse(ev).unwrap().unwrap();
         let stream = stream::once(async move { Ok::<_, std::convert::Infallible>(sse_ev) });
-        let resp = Sse::new(stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
-        axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec()
+        let resp = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+        axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()
     }
 
     /// restact#669: the gap the bus signals itself (seq 0) is no part of any topic's history, so its frame
@@ -174,7 +158,13 @@ mod event_to_sse_frame_tests {
         let frame = String::from_utf8_lossy(&bytes);
         assert!(frame.contains("event: gap"), "{frame:?}");
         assert!(!frame.contains("id:"), "a seq-0 gap must not set the client's Last-Event-ID: {frame:?}");
-        let real = crate::events::Event { seq: 7, topic: "room/1".into(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+        let real = crate::events::Event {
+            seq: 7,
+            topic: "room/1".into(),
+            name: "onChange".into(),
+            data: "{}".into(),
+            ..Default::default()
+        };
         let frame = String::from_utf8_lossy(&wire_bytes(real).await).to_string();
         assert!(frame.contains("id: 7"), "control: an ordinary event carries its id: {frame:?}");
     }
@@ -278,22 +268,28 @@ pub(crate) async fn sse_subscribe(
             Err(resp) => return resp,
         };
         let (exec, who, t) = (state.exec.clone(), principal.clone(), topic.to_string());
-        let verdict = match crate::invoke::run_blocking_read_keeping(permit, move || exec.object_directly_readable_checked(&t, &who)).await {
+        let verdict = match crate::invoke::run_blocking_read_keeping(permit, move || {
+            exec.object_directly_readable_checked(&t, &who)
+        })
+        .await
+        {
             Ok((v, p)) => {
                 read_permit = p;
                 v
             }
-            Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe gate", j).to_string(), topic),
+            Err(j) => {
+                return problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe gate", j).to_string(),
+                    topic,
+                )
+            }
         };
         match verdict {
             Ok(true) => {}
             Ok(false) => {
-                return problem(
-                    StatusCode::NOT_FOUND,
-                    "not-found",
-                    format!("no readable topic at '{topic}'"),
-                    topic,
-                )
+                return problem(StatusCode::NOT_FOUND, "not-found", format!("no readable topic at '{topic}'"), topic)
             }
             Err(_) => return data_plane::store_fault_problem(topic),
         }
@@ -343,10 +339,18 @@ pub(crate) async fn sse_subscribe(
     // The snapshot reads the shared log's head (and its replay) on a cross-node transport, so it takes the
     // permit onto the blocking pool and gets it back for the later reads (ADR-0175).
     let (bus, t) = (state.event_bus.clone(), topic.to_string());
-    let (live, read_permit) = match crate::invoke::run_blocking_read_keeping(read_permit, move || bus.subscribe_live(&t, after)).await {
-        Ok(r) => r,
-        Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe", j).to_string(), topic),
-    };
+    let (live, read_permit) =
+        match crate::invoke::run_blocking_read_keeping(read_permit, move || bus.subscribe_live(&t, after)).await {
+            Ok(r) => r,
+            Err(j) => {
+                return problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe", j).to_string(),
+                    topic,
+                )
+            }
+        };
     let Ok(crate::events::LiveSubscription { replay, rx, gap, head: snapshot_head, pre_head }) = live else {
         return head_unavailable_problem(topic);
     };
@@ -357,7 +361,8 @@ pub(crate) async fn sse_subscribe(
     // after that (ADR-0158 D7): a change between the open check and the snapshot must not leave the subscriber
     // a replay of what was published after he lost read. Both are store reads, so they take the permit onto
     // the blocking pool; a `?scope=subtree` stream's own head read follows under the same permit.
-    let (exec, who, t, host_topic) = (state.exec.clone(), principal.clone(), topic.to_string(), crate::wasm_exec::is_host_topic(topic));
+    let (exec, who, t, host_topic) =
+        (state.exec.clone(), principal.clone(), topic.to_string(), crate::wasm_exec::is_host_topic(topic));
     let (checked, read_permit) = match crate::invoke::run_blocking_read_keeping(read_permit, move || {
         let readable = if host_topic { Ok(true) } else { exec.object_directly_readable_checked(&t, &who) };
         let floor = exec.replay_floor(&t);
@@ -366,12 +371,21 @@ pub(crate) async fn sse_subscribe(
     .await
     {
         Ok(r) => r,
-        Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe floor", j).to_string(), topic),
+        Err(j) => {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe floor", j).to_string(),
+                topic,
+            )
+        }
     };
     let (readable, floor) = checked;
     match readable {
         Ok(true) => {}
-        Ok(false) => return problem(StatusCode::NOT_FOUND, "not-found", format!("no readable topic at '{topic}'"), topic),
+        Ok(false) => {
+            return problem(StatusCode::NOT_FOUND, "not-found", format!("no readable topic at '{topic}'"), topic)
+        }
         Err(_) => return data_plane::store_fault_problem(topic),
     }
     let floor = match floor {
@@ -398,7 +412,8 @@ pub(crate) async fn sse_subscribe(
     // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
     let held_boundary = crate::events::has_incarnation_boundary(&replay);
     let start = crate::events::current_incarnation_start(&replay);
-    let gap_frame = ((floor_withheld || gap) && !held_boundary).then(|| Ok(axum::response::sse::Event::default().event("gap").data(gap_data())));
+    let gap_frame = ((floor_withheld || gap) && !held_boundary)
+        .then(|| Ok(axum::response::sse::Event::default().event("gap").data(gap_data())));
     // A HEAD sends no body, so it is never charged. The ring's retained events are charged now, with room or not
     // at all (ADR-0169 D6), and each event's share returns as it is formatted, one per poll, instead of the whole
     // replay being formatted up front.
@@ -422,13 +437,12 @@ pub(crate) async fn sse_subscribe(
         }
     }
     shares.resize_with(replay.len(), || None);
-    let replay_stream = tokio_stream::iter(gap_frame.into_iter().chain(replay.into_iter().zip(shares).filter_map(
-        |(ev, share)| {
+    let replay_stream =
+        tokio_stream::iter(gap_frame.into_iter().chain(replay.into_iter().zip(shares).filter_map(|(ev, share)| {
             let frame = event_to_sse(ev);
             drop(share);
             frame
-        },
-    )));
+        })));
     // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
     // below already does), so a reader revoked after open stops receiving the topic's
     // events. Host topics have no backing object and were decided at open. A topic's own
@@ -447,7 +461,8 @@ pub(crate) async fn sse_subscribe(
                 match r {
                     Ok(ev) => {
                         let below_floor = move |ev: &crate::events::Event| {
-                            bus.live_floor_refusal(ev, crate::events::live_head_for(ev, snapshot_head, pre_head)).is_some()
+                            bus.live_floor_refusal(ev, crate::events::live_head_for(ev, snapshot_head, pre_head))
+                                .is_some()
                         };
                         gate.gate_live(ev, below_floor).await
                     }
@@ -458,22 +473,20 @@ pub(crate) async fn sse_subscribe(
             }
         })
         .filter_map(move |g| match g {
-            Gated::Event(ev, verdict) => {
-                match verdict {
-                    Ok(()) => {
-                        in_floor_gap = false;
-                        event_to_sse(ev)
-                    }
-                    Err(crate::registrations::BELOW_FLOOR) => {
-                        if std::mem::replace(&mut in_floor_gap, true) {
-                            None
-                        } else {
-                            Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data())))
-                        }
-                    }
-                    Err(_) => None,
+            Gated::Event(ev, verdict) => match verdict {
+                Ok(()) => {
+                    in_floor_gap = false;
+                    event_to_sse(ev)
                 }
-            }
+                Err(crate::registrations::BELOW_FLOOR) => {
+                    if std::mem::replace(&mut in_floor_gap, true) {
+                        None
+                    } else {
+                        Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data())))
+                    }
+                }
+                Err(_) => None,
+            },
             // The subscriber fell behind and the bus dropped `n` events. Emit a `gap` signal (instead of
             // silently dropping it) so the client can reconnect with `Last-Event-ID` to replay the ring.
             // The count goes to the operator only: it includes events this stream's gate would have withheld
@@ -492,55 +505,65 @@ pub(crate) async fn sse_subscribe(
     // there (mirrors the read-ACL carve-out above). `false`/absent is the pre-M16
     // path exactly: no extra subscribe, no extra channel, no extra per-event work.
     type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
-    let subtree_live: std::pin::Pin<Box<dyn futures_util::Stream<Item = SseItem> + Send>> =
-        if subtree_scope && !crate::wasm_exec::is_host_topic(topic) {
-            let (bus, t) = (state.event_bus.clone(), topic.to_string());
-            let sub = match crate::invoke::run_blocking_read(read_permit, move || bus.subscribe_subtree_live(&t)).await {
-                Ok(r) => r,
-                Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subtree subscribe", j).to_string(), topic),
-            };
-            let Ok((subtree_rx, subtree_head)) = sub else {
-                return head_unavailable_problem(topic);
-            };
-            let subtree_bus = state.event_bus.clone();
-            // Per-delivery read-gate (ADR-0083's SUPPRESSED disclosure rule): checked against the WRITTEN
-            // descendant path (`ev.topic`), never against the subscribed anchor, since subscribe authority
-            // on `topic` does not imply read authority on everything under it. A host topic never reaches
-            // here, so the stream's gate has no host-topic shortcut to apply.
-            let subtree_gate = gate.clone();
-            Box::pin(
-                subtree_rx
-                    .into_stream()
-                    .then(move |r| {
-                        let (gate, bus) = (subtree_gate.clone(), subtree_bus.clone());
-                        async move {
-                            match r {
-                                Ok(ev) => {
-                                    let below_floor = move |ev: &crate::events::Event| bus.live_floor_refusal(ev, subtree_head).is_some();
-                                    gate.gate_live(ev, below_floor).await
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => Gated::Lagged(n),
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => Gated::Skip,
-                            }
-                        }
-                    })
-                    .filter_map(move |g| match g {
-                        Gated::Event(ev, verdict) => {
-                            // Suppressed: spec §event-sse's read gate applies per delivered object, so no frame
-                            // at all, not a coarsened stand-in (that would itself be a new disclosure channel).
-                            verdict.ok().and_then(|()| event_to_sse_no_id(ev))
-                        }
-                        Gated::Lagged(n) => {
-                            telemetry::facade::record_events_dropped(n);
-                            Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data())))
-                        }
-                        Gated::Failed => Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data()))),
-                        Gated::Skip => None,
-                    }),
-            )
-        } else {
-            Box::pin(futures_util::stream::empty())
+    let subtree_live: std::pin::Pin<Box<dyn futures_util::Stream<Item = SseItem> + Send>> = if subtree_scope
+        && !crate::wasm_exec::is_host_topic(topic)
+    {
+        let (bus, t) = (state.event_bus.clone(), topic.to_string());
+        let sub = match crate::invoke::run_blocking_read(read_permit, move || bus.subscribe_subtree_live(&t)).await {
+            Ok(r) => r,
+            Err(j) => {
+                return problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subtree subscribe", j)
+                        .to_string(),
+                    topic,
+                )
+            }
         };
+        let Ok((subtree_rx, subtree_head)) = sub else {
+            return head_unavailable_problem(topic);
+        };
+        let subtree_bus = state.event_bus.clone();
+        // Per-delivery read-gate (ADR-0083's SUPPRESSED disclosure rule): checked against the WRITTEN
+        // descendant path (`ev.topic`), never against the subscribed anchor, since subscribe authority
+        // on `topic` does not imply read authority on everything under it. A host topic never reaches
+        // here, so the stream's gate has no host-topic shortcut to apply.
+        let subtree_gate = gate.clone();
+        Box::pin(
+            subtree_rx
+                .into_stream()
+                .then(move |r| {
+                    let (gate, bus) = (subtree_gate.clone(), subtree_bus.clone());
+                    async move {
+                        match r {
+                            Ok(ev) => {
+                                let below_floor =
+                                    move |ev: &crate::events::Event| bus.live_floor_refusal(ev, subtree_head).is_some();
+                                gate.gate_live(ev, below_floor).await
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => Gated::Lagged(n),
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => Gated::Skip,
+                        }
+                    }
+                })
+                .filter_map(move |g| match g {
+                    Gated::Event(ev, verdict) => {
+                        // Suppressed: spec §event-sse's read gate applies per delivered object, so no frame
+                        // at all, not a coarsened stand-in (that would itself be a new disclosure channel).
+                        verdict.ok().and_then(|()| event_to_sse_no_id(ev))
+                    }
+                    Gated::Lagged(n) => {
+                        telemetry::facade::record_events_dropped(n);
+                        Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data())))
+                    }
+                    Gated::Failed => Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data()))),
+                    Gated::Skip => None,
+                }),
+        )
+    } else {
+        Box::pin(futures_util::stream::empty())
+    };
     // `take_until` is from `futures_util::StreamExt` (fully qualified so it does not shadow the in-scope
     // `tokio_stream::StreamExt` used for `chain`/`then`/`filter_map`/`map`).
     let bounded = futures_util::StreamExt::take_until(
@@ -555,9 +578,7 @@ pub(crate) async fn sse_subscribe(
         let _keep2 = &subscriber_guard;
         ev
     });
-    let mut resp = Sse::new(stream)
-        .keep_alive(KeepAlive::default())
-        .into_response();
+    let mut resp = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
     // Its replay is charged above and its live frames are bounded by the bus, so the layer passes it.
     resp.extensions_mut().insert(crate::response_budget::SelfCharged);
     // The stream's content is principal-dependent (read-ACL gated above), so mark
@@ -566,14 +587,8 @@ pub(crate) async fn sse_subscribe(
     // authenticated stream to another. Browsers don't cache event streams in
     // practice; the headers make the contract explicit for any cache in the path.
     let h = resp.headers_mut();
-    h.insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("private, no-store"),
-    );
-    h.insert(
-        axum::http::header::VARY,
-        axum::http::HeaderValue::from_static("Authorization"),
-    );
+    h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-store"));
+    h.insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Authorization"));
     resp
 }
 
@@ -616,7 +631,11 @@ impl EventGate {
     /// One live event through the stream's gate: the deletion floor before the wait and again after the read, a
     /// permit wait with no deadline, the read on the blocking pool (ADR-0175). That one closure runs the read
     /// check and then reads the authorization floor (ADR-0158 D7); a failed read withholds the event.
-    async fn gate_live(self: Arc<Self>, ev: crate::events::Event, below_floor: impl Fn(&crate::events::Event) -> bool) -> Gated {
+    async fn gate_live(
+        self: Arc<Self>,
+        ev: crate::events::Event,
+        below_floor: impl Fn(&crate::events::Event) -> bool,
+    ) -> Gated {
         if below_floor(&ev) {
             return Gated::Skip;
         }

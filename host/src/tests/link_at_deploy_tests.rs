@@ -23,10 +23,10 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use crate::executors::Executor;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::policy::Policy;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{FsStore, MemStore, Store};
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::{DeployError, DeployOptions, Limits, VerbKind, WasmtimeExecutor, HOST_INTERFACES};
 use crate::AppState;
 
@@ -116,7 +116,6 @@ fn tag() -> String {
     uniq("lk").chars().filter(char::is_ascii_alphanumeric).collect()
 }
 
-
 /// The world's `invoke` export, lifted from a trivial core module.
 pub(crate) const INVOKE_EXPORT: &str = r#"
   (core module $m
@@ -146,9 +145,17 @@ fn wasm(wat_src: &str) -> Vec<u8> {
 /// (fixture, token that must appear in the refusal naming the unresolved import)
 fn unlinkable() -> Vec<(&'static str, Vec<u8>, &'static str)> {
     vec![
-        ("unknown function in an allowed interface", wasm(UNKNOWN_FUNCTION_IN_ALLOWED_INTERFACE), "rest-act:plugin/host"),
+        (
+            "unknown function in an allowed interface",
+            wasm(UNKNOWN_FUNCTION_IN_ALLOWED_INTERFACE),
+            "rest-act:plugin/host",
+        ),
         ("wrong signature", wasm(WRONG_SIGNATURE), "rest-act:plugin/host"),
-        ("unknown interface under an allowed prefix", wasm(UNKNOWN_INTERFACE_UNDER_ALLOWED_PREFIX), "rest-act:plugin/no-such-interface"),
+        (
+            "unknown interface under an allowed prefix",
+            wasm(UNKNOWN_INTERFACE_UNDER_ALLOWED_PREFIX),
+            "rest-act:plugin/no-such-interface",
+        ),
     ]
 }
 
@@ -184,7 +191,10 @@ fn executors(store: Arc<dyn Store>) -> Vec<(&'static str, Arc<dyn Executor>, Opt
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
     pe.set_confinement(None);
     // The worker opens the data directory as its own store, which needs the server's key.
-    FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+    FsStore::open(crate::store::fs_store_root(dir.path()))
+        .expect("worker store")
+        .page_token_key(&[7u8; 32])
+        .expect("page-token key");
     // An unknown route is answered by a worker, which must be the real host binary, not the libtest harness.
     pe.with_test_compile_child();
     pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
@@ -266,7 +276,9 @@ fn deploy_accepts_well_formed_components_of_every_world() {
 }
 
 fn js_runner_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
 }
 
 fn runner_registration_refuses_a_component_that_does_not_link() {
@@ -274,7 +286,11 @@ fn runner_registration_refuses_a_component_that_does_not_link() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
         for (backend, exec, _keep) in executors(store.clone()) {
             let ctx = format!("{backend}/{case}");
-            assert_import_refusal(&exec.register_script_runtime("text/javascript", &bytes).map_err(|e| e.error), names, &ctx);
+            assert_import_refusal(
+                &exec.register_script_runtime("text/javascript", &bytes).map_err(|e| e.error),
+                names,
+                &ctx,
+            );
             assert!(
                 !exec.script_languages().iter().any(|l| l == "text/javascript"),
                 "{ctx}: the language must not be advertised"
@@ -290,7 +306,11 @@ fn runner_registration_refuses_a_component_without_the_world_export() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
         for (backend, exec, _keep) in executors(store.clone()) {
             let ctx = format!("{backend}/{case}");
-            assert_export_refusal(&exec.register_script_runtime("text/javascript", &bytes).map_err(|e| e.error), names, &ctx);
+            assert_export_refusal(
+                &exec.register_script_runtime("text/javascript", &bytes).map_err(|e| e.error),
+                names,
+                &ctx,
+            );
             assert!(!exec.script_languages().iter().any(|l| l == "text/javascript"), "{ctx}: not advertised");
         }
     }
@@ -299,7 +319,11 @@ fn runner_registration_refuses_a_component_without_the_world_export() {
 fn runner_registration_still_accepts_the_real_js_runner() {
     let path = js_runner_path();
     if !path.exists() {
-        assert_ne!(std::env::var("RESTACT_REQUIRE_JS").as_deref(), Ok("1"), "RESTACT_REQUIRE_JS=1 but js-runner.wasm unavailable");
+        assert_ne!(
+            std::env::var("RESTACT_REQUIRE_JS").as_deref(),
+            Ok("1"),
+            "RESTACT_REQUIRE_JS=1 but js-runner.wasm unavailable"
+        );
         eprintln!("  (skip) js-runner.wasm unavailable");
         return;
     }
@@ -343,7 +367,13 @@ fn state_with(store: Arc<dyn Store>, exec: Arc<dyn Executor>) -> Arc<AppState> {
     Arc::new(st)
 }
 
-async fn req(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, body: Option<&[u8]>) -> (StatusCode, Value, String) {
+async fn req(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: Option<&str>,
+    body: Option<&[u8]>,
+) -> (StatusCode, Value, String) {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -368,7 +398,12 @@ fn states() -> Vec<StateCell> {
     for be in backends() {
         for (name, exec, keep) in executors(be.store.clone()) {
             let st = state_with(be.store.clone(), exec);
-            out.push((format!("{}/{name}", be.name), st, be.store.clone(), vec![Box::new(keep) as Box<dyn std::any::Any>]));
+            out.push((
+                format!("{}/{name}", be.name),
+                st,
+                be.store.clone(),
+                vec![Box::new(keep) as Box<dyn std::any::Any>],
+            ));
         }
         // The backend (its tempdir, and the shared hold on a PostgreSQL database) lives as long
         // as the last of its states.
@@ -389,8 +424,14 @@ async fn http_deploy_refuses_a_component_that_does_not_link_with_disallowed_impo
         for (case, bytes, names) in unlinkable() {
             let ctx = format!("{ctx0}/{case}");
             let route = format!("{}:probe", tag());
-            let (s, body, text) =
-                req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&bytes)).await;
+            let (s, body, text) = req(
+                &st,
+                "POST",
+                &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+                Some(&alice),
+                Some(&bytes),
+            )
+            .await;
             assert_eq!(s, StatusCode::FORBIDDEN, "{ctx}: {text}");
             assert_eq!(body["restact_code"], "disallowed-import", "{ctx}: {text}");
             assert_names(&text, names, &ctx);
@@ -414,13 +455,22 @@ async fn http_deploy_refuses_a_component_without_the_world_export_with_invalid_c
         for (case, bytes, names) in missing_export() {
             let ctx = format!("{ctx0}/{case}");
             let route = format!("{}:probe", tag());
-            let (s, body, text) =
-                req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&bytes)).await;
+            let (s, body, text) = req(
+                &st,
+                "POST",
+                &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+                Some(&alice),
+                Some(&bytes),
+            )
+            .await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{ctx}: {text}");
             assert_eq!(body["restact_code"], "invalid-component", "{ctx}: {text}");
             assert_names(&text, names, &ctx);
             assert!(recorded(&store, &route).is_empty(), "{ctx}: nothing stored");
-            assert!(store.blob_unbounded(&crate::store::sha256_hex(&bytes)).unwrap().is_none(), "{ctx}: the bytes are not stored");
+            assert!(
+                store.blob_unbounded(&crate::store::sha256_hex(&bytes)).unwrap().is_none(),
+                "{ctx}: the bytes are not stored"
+            );
             let (s, _, text) = req(&st, "GET", &format!("/v1/{route}"), Some(&alice), None).await;
             assert_eq!(s, StatusCode::NOT_FOUND, "{ctx}: the refused verb must not resolve: {text}");
         }
@@ -433,12 +483,19 @@ async fn http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_
     let good_sha = crate::store::sha256_hex(&good);
     for (ctx0, st, store, _keep) in states() {
         let route = format!("{}:keep", tag());
-        let (s, _, text) =
-            req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&good)).await;
+        let (s, _, text) = req(
+            &st,
+            "POST",
+            &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+            Some(&alice),
+            Some(&good),
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{ctx0}: {text}");
-        let refused = unlinkable().into_iter().map(|c| (c, StatusCode::FORBIDDEN, "disallowed-import")).chain(
-            missing_export().into_iter().map(|c| (c, StatusCode::BAD_REQUEST, "invalid-component")),
-        );
+        let refused = unlinkable()
+            .into_iter()
+            .map(|c| (c, StatusCode::FORBIDDEN, "disallowed-import"))
+            .chain(missing_export().into_iter().map(|c| (c, StatusCode::BAD_REQUEST, "invalid-component")));
         for ((case, bytes, names), status, code) in refused {
             let ctx = format!("{ctx0}/{case}");
             let (s, body, text) = req(&st, "PUT", &format!("/v1/{route}/code"), Some(&alice), Some(&bytes)).await;
@@ -448,7 +505,10 @@ async fn http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_
             let recs = recorded(&store, &route);
             assert_eq!(recs.len(), 1, "{ctx}");
             assert_eq!(recs[0].sha256, good_sha, "{ctx}: the previously deployed code is untouched");
-            assert!(store.blob_unbounded(&crate::store::sha256_hex(&bytes)).unwrap().is_none(), "{ctx}: refused bytes not stored");
+            assert!(
+                store.blob_unbounded(&crate::store::sha256_hex(&bytes)).unwrap().is_none(),
+                "{ctx}: refused bytes not stored"
+            );
         }
     }
 }
@@ -476,8 +536,14 @@ async fn http_deploy_refusal_of_a_hostile_import_name_is_clean_text() {
     let bytes = wasm(HOSTILE_IMPORT);
     for (ctx, st, _store, _keep) in states() {
         let route = format!("{}:probe", tag());
-        let (s, body, text) =
-            req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&bytes)).await;
+        let (s, body, text) = req(
+            &st,
+            "POST",
+            &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+            Some(&alice),
+            Some(&bytes),
+        )
+        .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{ctx}: {text}");
         assert_eq!(body["restact_code"], "invalid-component", "{ctx}: {text}");
         assert_detail_is_clean(&body, &ctx);
@@ -490,8 +556,14 @@ async fn http_code_replace_refusal_of_a_hostile_import_name_is_clean_text() {
     let bytes = wasm(HOSTILE_IMPORT);
     for (ctx, st, _store, _keep) in states() {
         let route = format!("{}:keep", tag());
-        let (s, _, text) =
-            req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&good)).await;
+        let (s, _, text) = req(
+            &st,
+            "POST",
+            &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+            Some(&alice),
+            Some(&good),
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{ctx}: {text}");
         let (s, body, text) = req(&st, "PUT", &format!("/v1/{route}/code"), Some(&alice), Some(&bytes)).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{ctx}: {text}");
@@ -526,13 +598,12 @@ async fn http_deploy_still_accepts_well_formed_components_of_every_world() {
 // The refusal text a host without a component parser can reproduce from the function list: the import as
 // declared (with its `@version`), then the first function of that instance type the host does not provide.
 
-const MISSING_ONE: &str = r#"(component (import "rest-act:plugin/object@0.1.0" (instance (export "no-such-fn" (func)))))"#;
+const MISSING_ONE: &str =
+    r#"(component (import "rest-act:plugin/object@0.1.0" (instance (export "no-such-fn" (func)))))"#;
 /// Two missing functions; the instance type declares `zz-late` before `aa-early`.
-const MISSING_TWO_LATE_FIRST: &str =
-    r#"(component (import "rest-act:plugin/object@0.1.0" (instance (export "zz-late" (func)) (export "aa-early" (func)))))"#;
+const MISSING_TWO_LATE_FIRST: &str = r#"(component (import "rest-act:plugin/object@0.1.0" (instance (export "zz-late" (func)) (export "aa-early" (func)))))"#;
 /// The same two, declared the other way round.
-const MISSING_TWO_EARLY_FIRST: &str =
-    r#"(component (import "rest-act:plugin/object@0.1.0" (instance (export "aa-early" (func)) (export "zz-late" (func)))))"#;
+const MISSING_TWO_EARLY_FIRST: &str = r#"(component (import "rest-act:plugin/object@0.1.0" (instance (export "aa-early" (func)) (export "zz-late" (func)))))"#;
 
 /// Two imports, each missing a function. `object` is declared first and sorts after `compose`, so only
 /// declaration order names it.
@@ -597,8 +668,14 @@ async fn http_deploy_of_a_missing_function_answers_403_disallowed_import_with_th
         for (case, bytes, _, detail) in missing_function_cases() {
             let ctx = format!("{ctx0}/{case}");
             let route = format!("{}:probe", tag());
-            let (s, body, text) =
-                req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&bytes)).await;
+            let (s, body, text) = req(
+                &st,
+                "POST",
+                &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+                Some(&alice),
+                Some(&bytes),
+            )
+            .await;
             assert_eq!(s, StatusCode::FORBIDDEN, "{ctx}: {text}");
             assert_eq!(body["restact_code"], "disallowed-import", "{ctx}: {text}");
             assert_eq!(body["detail"], detail, "{ctx}: {text}");

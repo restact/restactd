@@ -13,8 +13,8 @@ mod bearer;
 mod blobs;
 mod bridge;
 mod config;
-mod forge;
 mod foreign;
+mod forge;
 mod guide;
 mod listen;
 mod openapi;
@@ -41,8 +41,8 @@ pub fn run(default: Option<ContextDefault>) -> Result<(), crate::client::CliErro
     let get = |key: &str| std::env::var(key).ok();
     // `from_vars_with_default` only reads the environment, so every error it returns is a local
     // configuration error: exit 2, as the CLI's exit table says.
-    let config = config::Config::from_vars_with_default(&get, default)
-        .map_err(|e| CliError::usage(format!("{e:#}")))?;
+    let config =
+        config::Config::from_vars_with_default(&get, default).map_err(|e| CliError::usage(format!("{e:#}")))?;
     check_plaintext_targets(&config, &get)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -51,11 +51,7 @@ pub fn run(default: Option<ContextDefault>) -> Result<(), crate::client::CliErro
         .map_err(|e| CliError::new(restact::exit::FAILED, format!("{e:#}")))?;
     runtime.block_on(serve(config)).map_err(|e| {
         // A local OpenAPI file that cannot be read is a configuration error like the rest.
-        let code = if e.is::<openapi::LocalFileError>() {
-            restact::exit::USAGE
-        } else {
-            restact::exit::FAILED
-        };
+        let code = if e.is::<openapi::LocalFileError>() { restact::exit::USAGE } else { restact::exit::FAILED };
         CliError::new(code, format!("{e:#}"))
     })
 }
@@ -90,11 +86,9 @@ fn check_plaintext_targets(
         } else {
             "RESTACT_MCP_HOST_URL".to_string()
         };
-        let url = restact::config::parse_server_url(&host.url)
-            .map_err(|e| CliError::usage(format!("{who}: {e:#}")))?;
+        let url = restact::config::parse_server_url(&host.url).map_err(|e| CliError::usage(format!("{who}: {e:#}")))?;
         let sends_token = host.bearer.is_some() || config.listen.is_some();
-        if !allow && restact::config::check_plaintext(url.as_str(), sends_token, false, false).is_err()
-        {
+        if !allow && restact::config::check_plaintext(url.as_str(), sends_token, false, false).is_err() {
             let host_name = url.host_str().unwrap_or_default();
             return Err(CliError::usage(format!(
                 "refusing to send a token over plain http:// to {who} (host {host_name}); use https://, or set {VAR}=1 to accept the risk"
@@ -156,77 +150,37 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
             docs.push(None);
             continue;
         }
-        let doc = openapi::resolve(
-            &host_config.name,
-            host_config.openapi.as_deref(),
-            &host_config.openapi_var,
-            client,
-        )
-        .await?;
+        let doc = openapi::resolve(&host_config.name, host_config.openapi.as_deref(), &host_config.openapi_var, client)
+            .await?;
         docs.push(doc);
     }
     // Parallel to `hosts`/`docs`: whether each host had an env override configured at
     // startup — gates `bridge.rs`'s lazy re-resolution (a host WITH one never retries;
     // its env semantics are decided once here and stay exactly as they were before this
     // milestone, per the M3 brief's binding constraint).
-    let openapi_env_configured: Vec<bool> = config
-        .hosts
-        .iter()
-        .map(|host_config| host_config.openapi.is_some())
-        .collect();
+    let openapi_env_configured: Vec<bool> =
+        config.hosts.iter().map(|host_config| host_config.openapi.is_some()).collect();
 
     // stderr only — on stdio, stdout is the MCP JSON-RPC wire and must never carry
     // anything else; kept the same posture on Streamable HTTP too, for one consistent
     // startup log regardless of transport.
-    let host_summary = config
-        .hosts
-        .iter()
-        .map(|h| format!("{}={}", h.name, h.url))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let host_summary = config.hosts.iter().map(|h| format!("{}={}", h.name, h.url)).collect::<Vec<_>>().join(", ");
     eprintln!(
         "restact mcp: bridging [{host_summary}] (deploy {}, data writes {}, verb admin {}, \
          registrations {}, file root {}, multi-host {})",
-        if config.allow_deploy {
-            "allowed"
-        } else {
-            "disabled"
-        },
-        if config.allow_data_writes {
-            "allowed"
-        } else {
-            "disabled"
-        },
-        if config.allow_verb_admin {
-            "allowed"
-        } else {
-            "disabled"
-        },
-        if config.allow_registrations {
-            "allowed"
-        } else {
-            "disabled"
-        },
-        if config.file_root.is_some() {
-            "set"
-        } else {
-            "unset"
-        },
+        if config.allow_deploy { "allowed" } else { "disabled" },
+        if config.allow_data_writes { "allowed" } else { "disabled" },
+        if config.allow_verb_admin { "allowed" } else { "disabled" },
+        if config.allow_registrations { "allowed" } else { "disabled" },
+        if config.file_root.is_some() { "set" } else { "unset" },
         if config.multi_host { "on" } else { "off" }
     );
-    let hosts_with_docs: Vec<&str> = host_names
-        .iter()
-        .zip(docs.iter())
-        .filter(|(_, doc)| doc.is_some())
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let hosts_with_docs: Vec<&str> =
+        host_names.iter().zip(docs.iter()).filter(|(_, doc)| doc.is_some()).map(|(name, _)| name.as_str()).collect();
     if hosts_with_docs.is_empty() {
         eprintln!("restact mcp: no OpenAPI-derived schemas configured");
     } else {
-        eprintln!(
-            "restact mcp: OpenAPI-derived schemas loaded for host(s): {}",
-            hosts_with_docs.join(", ")
-        );
+        eprintln!("restact mcp: OpenAPI-derived schemas loaded for host(s): {}", hosts_with_docs.join(", "));
     }
 
     match config.listen {
@@ -243,11 +197,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                 openapi_env_configured,
                 config.foreign_actions,
             )
-            .with_opt_in(
-                config.allow_verb_admin,
-                config.allow_registrations,
-                config.file_root.is_some(),
-            )
+            .with_opt_in(config.allow_verb_admin, config.allow_registrations, config.file_root.is_some())
             .with_max_source_bytes(config.max_source_bytes)
             .with_max_blob_bytes(config.max_blob_bytes);
             let server = match config.file_root.clone() {
@@ -258,10 +208,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                 Some(session) => server.with_bearer_source(bearer::BearerSource::Grant(session)),
                 None => server,
             };
-            let running = server
-                .serve(rmcp::transport::stdio())
-                .await
-                .context("starting MCP stdio transport")?;
+            let running = server.serve(rmcp::transport::stdio()).await.context("starting MCP stdio transport")?;
             running.waiting().await.context("serving MCP session")?;
         }
         Some(addr) => {
@@ -291,11 +238,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                 config.page_size,
                 docs,
                 openapi_env_configured,
-                (
-                    config.allow_verb_admin,
-                    config.allow_registrations,
-                    config.file_root.is_some(),
-                ),
+                (config.allow_verb_admin, config.allow_registrations, config.file_root.is_some()),
                 config.max_source_bytes,
                 config.max_blob_bytes,
                 config.file_root.clone(),

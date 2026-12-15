@@ -14,7 +14,8 @@ const JS: &str = "javascript: /r/js.wasm sha256 abc\n";
 const PY: &str = "python: /r/py.wasm sha256 def\n";
 
 fn scratch(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("shared_compile_cache_selftest-{name}-{}", std::process::id()));
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("shared_compile_cache_selftest-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -28,7 +29,8 @@ fn runners(dir: &Path) -> Vec<(&'static str, PathBuf)> {
 }
 
 fn files(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let mut v: Vec<String> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     v.sort();
     v
 }
@@ -46,7 +48,10 @@ fn a_second_taker_waits_while_the_first_holds() {
         tx.send(fc.holds_lock()).unwrap();
         fc
     });
-    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "the second taker must wait while the first holds the lock");
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the second taker must wait while the first holds the lock"
+    );
     drop(first);
     let got = rx.recv_timeout(Duration::from_secs(10)).expect("the second taker proceeds once the first lets go");
     assert!(got, "the cache is still cold, so the second taker now holds the lock");
@@ -92,8 +97,16 @@ fn a_tiers_marker_is_written_only_when_that_tier_printed_its_registered_line() {
     for (case, out, want) in [
         ("only javascript", JS.to_string(), vec!["first-compile.lock", "first-compile.warm.javascript"]),
         ("only python", PY.to_string(), vec!["first-compile.lock", "first-compile.warm.python"]),
-        ("python off", format!("{JS}python: off (no runner)\n"), vec!["first-compile.lock", "first-compile.warm.javascript"]),
-        ("a registered line without a digest", format!("{JS}python: /r/py.wasm\n"), vec!["first-compile.lock", "first-compile.warm.javascript"]),
+        (
+            "python off",
+            format!("{JS}python: off (no runner)\n"),
+            vec!["first-compile.lock", "first-compile.warm.javascript"],
+        ),
+        (
+            "a registered line without a digest",
+            format!("{JS}python: /r/py.wasm\n"),
+            vec!["first-compile.lock", "first-compile.warm.javascript"],
+        ),
         ("no lines", String::new(), vec!["first-compile.lock"]),
     ] {
         let cache = root.join(format!("cache-{}", case.replace(' ', "-")));
@@ -123,7 +136,10 @@ fn a_javascript_only_boot_and_a_javascript_python_boot_leave_each_others_marker_
     assert!(!first_compile_lock_in(Some(cache.clone()), &rs[1..], BOUND).holds_lock(), "python alone is warm");
     let js_only = first_compile_lock_in(Some(cache.clone()), &rs[..1], BOUND);
     js_only.warmed(JS);
-    assert!(!first_compile_lock_in(Some(cache.clone()), &rs, BOUND).holds_lock(), "a javascript-only boot did not unmark python");
+    assert!(
+        !first_compile_lock_in(Some(cache.clone()), &rs, BOUND).holds_lock(),
+        "a javascript-only boot did not unmark python"
+    );
     // A cache warmed for javascript alone still owes the python compile.
     let cold_py = scratch("tiers-cold-python").join("cache");
     first_compile_lock_in(Some(cold_py.clone()), &rs[..1], BOUND).warmed(JS);
@@ -159,12 +175,22 @@ fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsStri
 
 fn the_cache_dir_resolves_as_the_host_does() {
     let dir = |p: &[(&str, &str)]| resolve_dir(lookup(p));
-    assert_eq!(dir(&[("RESTACT_COMPILE_CACHE_DIR", "/c"), ("XDG_CACHE_HOME", "/x"), ("HOME", "/h")]), Some("/c".into()));
+    assert_eq!(
+        dir(&[("RESTACT_COMPILE_CACHE_DIR", "/c"), ("XDG_CACHE_HOME", "/x"), ("HOME", "/h")]),
+        Some("/c".into())
+    );
     assert_eq!(dir(&[("RESTACT_COMPILE_CACHE_DIR", "off"), ("HOME", "/h")]), None);
     assert_eq!(dir(&[("RESTACT_COMPILE_CACHE_DIR", "OFF"), ("HOME", "/h")]), None);
-    assert_eq!(dir(&[("RESTACT_COMPILE_CACHE_DIR", ""), ("XDG_CACHE_HOME", "/x"), ("HOME", "/h")]), Some("/x/restactd".into()));
+    assert_eq!(
+        dir(&[("RESTACT_COMPILE_CACHE_DIR", ""), ("XDG_CACHE_HOME", "/x"), ("HOME", "/h")]),
+        Some("/x/restactd".into())
+    );
     assert_eq!(dir(&[("XDG_CACHE_HOME", "/x"), ("HOME", "/h")]), Some("/x/restactd".into()));
-    assert_eq!(dir(&[("XDG_CACHE_HOME", "rel/x"), ("HOME", "/h")]), Some("/h/.cache/restactd".into()), "a relative XDG is skipped");
+    assert_eq!(
+        dir(&[("XDG_CACHE_HOME", "rel/x"), ("HOME", "/h")]),
+        Some("/h/.cache/restactd".into()),
+        "a relative XDG is skipped"
+    );
     assert_eq!(dir(&[("HOME", "/h")]), Some("/h/.cache/restactd".into()));
     assert_eq!(dir(&[("XDG_CACHE_HOME", "rel/x")]), None, "no usable base: the host's cache is off");
     assert_eq!(dir(&[]), None);
@@ -178,9 +204,17 @@ fn the_runners_a_command_boots_are_the_explicit_files_else_the_checkout_default_
     std::fs::write(&js_default, "js").unwrap();
     let mut cmd = std::process::Command::new("true");
     cmd.current_dir(&root).env("RESTACT_JS_RUNNER_WASM", &rs[0].1).env_remove("RESTACT_PY_RUNNER_WASM");
-    assert_eq!(env_runners(&cmd), vec![rs[0].clone()], "an explicit file; an unset python tier has no default file here");
+    assert_eq!(
+        env_runners(&cmd),
+        vec![rs[0].clone()],
+        "an explicit file; an unset python tier has no default file here"
+    );
     cmd.env_remove("RESTACT_JS_RUNNER_WASM");
-    assert_eq!(env_runners(&cmd), vec![("javascript", js_default)], "an unset tier boots the checkout default under the working dir");
+    assert_eq!(
+        env_runners(&cmd),
+        vec![("javascript", js_default)],
+        "an unset tier boots the checkout default under the working dir"
+    );
     cmd.env("RESTACT_JS_RUNNER_WASM", "off").env("RESTACT_PY_RUNNER_WASM", root.join("missing.wasm"));
     assert!(env_runners(&cmd).is_empty(), "an off tier and a missing file boot nothing");
 }

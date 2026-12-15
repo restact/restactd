@@ -16,8 +16,8 @@ use wasmtime::Engine;
 use super::sched::{Joined, LazyNegativeCache, Lease, Remembered, Run, Scheduler};
 use super::{CompileCache, PendingEntry};
 use crate::compile_child::{ChildConfig, Class, CompileFailure, Refusal};
-use crate::wasm_exec::component_charge::{Census, CensusPolicy};
 use crate::sync::LockExt;
+use crate::wasm_exec::component_charge::{Census, CensusPolicy};
 
 /// The detail a refused or memory-capped stored component answers with.
 pub(crate) const STORED_DETAIL: &str = "the stored component could not be compiled within this host's compile limits";
@@ -150,7 +150,9 @@ pub(crate) struct LazyCompiler {
 fn block_on<F: std::future::Future>(fut: F) -> Option<F::Output> {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => Some(tokio::task::block_in_place(|| h.block_on(fut))),
+        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            Some(tokio::task::block_in_place(|| h.block_on(fut)))
+        }
         Ok(_) => None,
         Err(_) => tokio::runtime::Builder::new_current_thread().enable_time().build().ok().map(|rt| rt.block_on(fut)),
     }
@@ -276,7 +278,14 @@ impl LazyCompiler {
     }
 
     /// The compile itself, under the slot `lease`.
-    fn compile_under(&self, probe: Probe, bytes: &[u8], deadline: Option<Instant>, lease: Lease, started: Instant) -> Result<Built, LazyFailure> {
+    fn compile_under(
+        &self,
+        probe: Probe,
+        bytes: &[u8],
+        deadline: Option<Instant>,
+        lease: Lease,
+        started: Instant,
+    ) -> Result<Built, LazyFailure> {
         let Probe { digest, hex, entry_path, mut seen } = probe;
         let tuple = self.tuple(&digest);
         let left = |d: Instant| d.saturating_duration_since(Instant::now());
@@ -306,8 +315,20 @@ impl LazyCompiler {
             }
         };
         let mut pending = None;
-        let cache_entry = self.cache.as_ref().zip(entry_path.as_ref()).map(|(c, p)| (&**c, p.as_path(), hex.as_str(), seen));
-        let out = super::child_compile(&self.policy, &self.cfg, cache_entry, fp, &self.engine, &digest, bytes, opts, None, Some(&mut pending));
+        let cache_entry =
+            self.cache.as_ref().zip(entry_path.as_ref()).map(|(c, p)| (&**c, p.as_path(), hex.as_str(), seen));
+        let out = super::child_compile(
+            &self.policy,
+            &self.cfg,
+            cache_entry,
+            fp,
+            &self.engine,
+            &digest,
+            bytes,
+            opts,
+            None,
+            Some(&mut pending),
+        );
         match out {
             Ok((c, census)) => {
                 self.negative.record_ok(tuple);
@@ -338,10 +359,16 @@ impl LazyCompiler {
     fn failure_of(&self, f: CompileFailure) -> LazyFailure {
         let (_, cpu_s, _) = self.cfg.limits();
         match f.class {
-            Class::Refused | Class::Memory => LazyFailure { class: f.class, detail: STORED_DETAIL.to_string(), retry_after: 0, charge: false },
+            Class::Refused | Class::Memory => {
+                LazyFailure { class: f.class, detail: STORED_DETAIL.to_string(), retry_after: 0, charge: false }
+            }
             Class::Cpu => LazyFailure { class: Class::Cpu, detail: cpu_detail(cpu_s), retry_after: 1, charge: false },
-            Class::Busy | Class::OomKilled => LazyFailure { class: f.class, detail: BUSY_DETAIL.to_string(), retry_after: 1, charge: false },
-            Class::Deadline => LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false },
+            Class::Busy | Class::OomKilled => {
+                LazyFailure { class: f.class, detail: BUSY_DETAIL.to_string(), retry_after: 1, charge: false }
+            }
+            Class::Deadline => {
+                LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false }
+            }
             _ => LazyFailure { class: f.class, detail: f.detail, retry_after: 0, charge: false },
         }
     }

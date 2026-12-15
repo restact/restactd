@@ -19,22 +19,22 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 
+use crate::app_state::AppState;
+use crate::store::{MemStore, Store};
 use crate::tests::ancestry_guard_tests::{exists, state, tag, Cfg};
 use crate::tests::anchored_definitions_tests::{have_runner, raw};
-use crate::app_state::AppState;
 use crate::tests::grants_tests::{backends, token};
-use crate::store::{MemStore, Store};
-use crate::wasm_exec::{is_addressable_object_path, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
+use crate::wasm_exec::{
+    is_addressable_object_path, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor,
+};
 
 /// Paths with a dot segment, in the decoded form the validators see.
-const BAD_PATHS: [&str; 13] = [
-    ".", "..", "a/./b", "a/../b", "./a", "../a", "a/.", "a/..", "ws/../x", "a/b/../../c", "a/./.", "../..", "a/b/..",
-];
+const BAD_PATHS: [&str; 13] =
+    [".", "..", "a/./b", "a/../b", "./a", "../a", "a/.", "a/..", "ws/../x", "a/b/../../c", "a/./.", "../..", "a/b/.."];
 
 /// Paths that merely contain dots (and so stay valid).
-const GOOD_PATHS: [&str; 10] = [
-    "a.b", "...", ".hidden", "x..y", "a/.../b", "a/..b", "a/b..", "a/.b/c.d", "....", "a/..../b",
-];
+const GOOD_PATHS: [&str; 10] =
+    ["a.b", "...", ".hidden", "x..y", "a/.../b", "a/..b", "a/b..", "a/.b/c.d", "....", "a/..../b"];
 
 fn the_addressable_path_validator_refuses_dot_segments() {
     for p in BAD_PATHS {
@@ -183,7 +183,9 @@ async fn a_dot_segment_in_the_listing_prefix_is_refused() {
             assert_refused(n, &format!("prefix={prefix}"), &r, &t);
         }
         // Controls: dotted names and the plain prefix list.
-        for prefix in [format!("{t}/"), format!("{t}/a.b/"), format!("{t}/.../"), format!("{t}/.hidden/"), format!("{t}/x..y/")] {
+        for prefix in
+            [format!("{t}/"), format!("{t}/a.b/"), format!("{t}/.../"), format!("{t}/.hidden/"), format!("{t}/x..y/")]
+        {
             let r = raw(&st, "GET", &format!("/v1?prefix={prefix}"), Some(&tok), None, "").await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] control prefix={prefix}: {}", r.text);
         }
@@ -193,7 +195,15 @@ async fn a_dot_segment_in_the_listing_prefix_is_refused() {
 /// Deploy `<t>/{id}:go` (an action returning "ok") as alice.
 async fn deploy_go(st: &Arc<AppState>, t: &str) {
     let q = format!("verb={t}/{{id}}:go&kind=action&exec=public&lang=text/javascript&wall_ms=30000");
-    let r = raw(st, "POST", &format!("/v1/modules?{q}"), Some(&token("alice")), Some("text/javascript"), r#"function invoke(i){ return "ok"; }"#).await;
+    let r = raw(
+        st,
+        "POST",
+        &format!("/v1/modules?{q}"),
+        Some(&token("alice")),
+        Some("text/javascript"),
+        r#"function invoke(i){ return "ok"; }"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy: {}", r.text);
 }
 
@@ -397,7 +407,13 @@ async fn deploying_a_verb_at_a_dot_segment_route_is_refused() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, Some(&runner));
         let t = tag();
-        for route in [format!("{t}/..:go"), format!("{t}/.:go"), format!("{t}/../{{id}}:go"), format!("{t}/./{{id}}:go"), "..:go".to_string()] {
+        for route in [
+            format!("{t}/..:go"),
+            format!("{t}/.:go"),
+            format!("{t}/../{{id}}:go"),
+            format!("{t}/./{{id}}:go"),
+            "..:go".to_string(),
+        ] {
             let r = deploy_js(&st, &route, SET_K, "").await;
             assert_400(n, &format!("deploy {route}"), &r);
             assert!(st.exec.resolve_kind(&route).is_none(), "[{n}] {route}: nothing deployed");
@@ -420,7 +436,9 @@ async fn the_management_plane_refuses_a_dot_segment_verb_route() {
         for obj in [format!("{t}/.."), format!("{t}/.")] {
             for prop in ["code", "props", "policy", "meta"] {
                 for method in ["GET", "PUT", "DELETE", "OPTIONS"] {
-                    let r = raw(&st, method, &format!("/v1/{obj}:go/{prop}"), Some(&tok), Some("application/json"), "{}").await;
+                    let r =
+                        raw(&st, method, &format!("/v1/{obj}:go/{prop}"), Some(&tok), Some("application/json"), "{}")
+                            .await;
                     assert_400(n, &format!("{method} {obj}:go/{prop}"), &r);
                 }
             }
@@ -503,7 +521,12 @@ fn native_compose_refuses_dot_and_at_segment_targets_as_not_found() {
     register_native_composer(&exec);
     let go = |target: &str| {
         let out = exec
-            .invoke("natcomp/1:go", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), target.as_bytes().to_vec())
+            .invoke(
+                "natcomp/1:go",
+                Some(VerbKind::Action),
+                &crate::auth::Principal::anonymous(),
+                target.as_bytes().to_vec(),
+            )
             .expect("the native verb itself runs");
         String::from_utf8(out).unwrap()
     };
@@ -544,15 +567,27 @@ async fn schedule_and_subscription_targets_with_a_dot_segment_are_refused() {
         for target in [format!("{t}/../y:put"), format!("{t}/./y:put"), format!("{t}/1/..:put")] {
             let r = post("/v1/schedules", json!({"target": target, "intervalSeconds": 60})).await;
             assert_400(n, &format!("schedule {target}"), &r);
-            assert!(r.text.contains("not addressable") && !r.text.contains(&t), "[{n}] schedule {target}: the addressability refusal, no echo: {}", r.text);
+            assert!(
+                r.text.contains("not addressable") && !r.text.contains(&t),
+                "[{n}] schedule {target}: the addressability refusal, no echo: {}",
+                r.text
+            );
             let r = post("/v1/subscriptions", json!({"target": target, "topic": format!("{t}/topic")})).await;
             assert_400(n, &format!("subscription {target}"), &r);
-            assert!(r.text.contains("not addressable") && !r.text.contains(&t), "[{n}] subscription {target}: the addressability refusal, no echo: {}", r.text);
+            assert!(
+                r.text.contains("not addressable") && !r.text.contains(&t),
+                "[{n}] subscription {target}: the addressability refusal, no echo: {}",
+                r.text
+            );
         }
         for list in ["/v1/schedules", "/v1/subscriptions"] {
             let r = raw(&st, "GET", list, Some(&tok), None, "").await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] {list}: {}", r.text);
-            assert!(!r.text.contains("/../") && !r.text.contains("/./") && !r.text.contains("/1/.."), "[{n}] {list}: nothing registered: {}", r.text);
+            assert!(
+                !r.text.contains("/../") && !r.text.contains("/./") && !r.text.contains("/1/.."),
+                "[{n}] {list}: nothing registered: {}",
+                r.text
+            );
         }
     }
 }
@@ -600,12 +635,14 @@ async fn a_dot_segment_is_refused_before_authentication() {
         // Control: auth is on, so a plain anonymous write is a 401 and a bad token is a 401.
         let r = raw(&st, "PUT", &format!("/v1/{t}/ok"), None, Some("application/json"), r#"{"k":"v"}"#).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] control anonymous: {}", r.text);
-        let r = raw(&st, "PUT", &format!("/v1/{t}/ok"), Some("not.a.token"), Some("application/json"), r#"{"k":"v"}"#).await;
+        let r = raw(&st, "PUT", &format!("/v1/{t}/ok"), Some("not.a.token"), Some("application/json"), r#"{"k":"v"}"#)
+            .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] control bad token: {}", r.text);
         for tok in [None, Some("not.a.token")] {
             for tail in [format!("{t}/../x"), format!("{t}/%2e%2e/x"), format!("{t}/./x")] {
                 for method in ["GET", "PUT", "PATCH", "DELETE", "OPTIONS"] {
-                    let r = raw(&st, method, &format!("/v1/{tail}"), tok, Some("application/json"), r#"{"k":"v"}"#).await;
+                    let r =
+                        raw(&st, method, &format!("/v1/{tail}"), tok, Some("application/json"), r#"{"k":"v"}"#).await;
                     assert_400(n, &format!("{method} {tail} tok={tok:?}"), &r);
                 }
                 for suffix in [":go", ":go/code"] {

@@ -31,7 +31,11 @@ fn runner() -> Option<String> {
     if p.exists() {
         return Some(p.to_string_lossy().into_owned());
     }
-    assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "RESTACT_REQUIRE_JS=1 but the runner is unavailable at {}", p.display());
+    assert!(
+        std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"),
+        "RESTACT_REQUIRE_JS=1 but the runner is unavailable at {}",
+        p.display()
+    );
     eprintln!("  (skip) runner unavailable: {}", p.display());
     None
 }
@@ -85,7 +89,11 @@ impl Fx {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_atomic_invocation(atomic);
         let exec = Arc::new(exec);
-        let st = crate::tests::http_tests::mk_state(exec.clone(), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(
+            exec.clone(),
+            Some(crate::tests::grants_tests::SECRET.to_vec()),
+            Default::default(),
+        );
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store;
         crate::bootstrap::bootstrap_js_runner(&st, js);
@@ -132,7 +140,11 @@ impl Fx {
             r#"function invoke(i){{ var e={{}}; try{{e=JSON.parse(i);}}catch(x){{}} var k="h_"+String(e.object||"direct").replace(/[^A-Za-z0-9]/g,"_"); var n=Number(obj.getAt("{h}",k)||"0")+1; obj.setAt("{h}",k,String(n)); return "ran"; }}"#
         );
         self.deploy(&format!("{}/{{id}}:onChange", self.root), "", &hook).await;
-        let writes = format!(r#"obj.setAt("{a}","k","new"); obj.set("k","new"); obj.setAt("{z}","k","new");"#, a = self.a1(), z = self.z1());
+        let writes = format!(
+            r#"obj.setAt("{a}","k","new"); obj.set("k","new"); obj.setAt("{z}","k","new");"#,
+            a = self.a1(),
+            z = self.z1()
+        );
         let (src, query) = if http {
             (format!(r#"function handle(i){{ {writes} return {{status: 201, body: "made"}}; }}"#), "&http=true")
         } else {
@@ -155,7 +167,13 @@ impl Fx {
         let h = self.st.store.get_attrs(&self.hits()).unwrap_or_default();
         let key = format!("h_{}", path.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
         let hook_runs = h.get(&key).and_then(|v| v.as_str()).and_then(|n| n.parse().ok()).unwrap_or(0);
-        Seen { body: o.text, etag: o.etag, provenance: serde_json::from_str(&p.text).expect("provenance json"), events, hook_runs }
+        Seen {
+            body: o.text,
+            etag: o.etag,
+            provenance: serde_json::from_str(&p.text).expect("provenance json"),
+            events,
+            hook_runs,
+        }
     }
 
     async fn all(&self) -> Vec<Seen> {
@@ -190,7 +208,12 @@ async fn cell(http: bool, atomic: bool) {
     let landed = fx.all().await;
     for ((b, a), name) in before.iter().zip(&landed).zip(["a1", "bnd", "z1"]) {
         assert!(a.body.contains("\"new\"") && a.body != b.body, "{case}: control: {name} was written: {}", a.body);
-        assert!(a.hook_runs > b.hook_runs, "{case}: control: the onChange hook fired for {name} ({} -> {}): the hook read is not seeing runs", b.hook_runs, a.hook_runs);
+        assert!(
+            a.hook_runs > b.hook_runs,
+            "{case}: control: the onChange hook fired for {name} ({} -> {}): the hook read is not seeing runs",
+            b.hook_runs,
+            a.hook_runs
+        );
         assert!(a.events > b.events, "{case}: control: an event was published for {name}");
     }
     fx.reset().await;
@@ -199,7 +222,13 @@ async fn cell(http: bool, atomic: bool) {
     let r = fx.go().await;
     fx.fs.set_fail_state_write_for(None);
     let after = fx.all().await;
-    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{case}: a commit the store refuses answers 503, observed {}: {}", r.status, r.text);
+    assert_eq!(
+        r.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{case}: a commit the store refuses answers 503, observed {}: {}",
+        r.status,
+        r.text
+    );
     assert!(r.text.contains("unavailable"), "{case}: the problem code is `unavailable`: {}", r.text);
     for ((b, a), name) in before.iter().zip(&after).zip(["a1", "bnd", "z1"]) {
         assert_eq!(a.body, b.body, "{case}: {name}: the body is unchanged");
@@ -246,18 +275,26 @@ fn fsb_a_native_verb_with_two_set_at_calls_leaves_both_targets_unchanged_on_a_re
     let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
     spec.granted_data = true;
     exec.register_native_verb("natfb/{id}:go", spec, handler);
-    let call = || exec.invoke("natfb/{id}:go", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
+    let call =
+        || exec.invoke("natfb/{id}:go", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
     let k = |p: &str| store.get_attrs(p).unwrap().get("k").and_then(|v| v.as_str().map(str::to_string));
     // Control: unfaulted, both writes land.
     call().expect("control: the native verb runs");
-    assert_eq!((k("natfb/a").as_deref(), k("natfb/z").as_deref()), (Some("v1"), Some("v1")), "control: both writes land");
+    assert_eq!(
+        (k("natfb/a").as_deref(), k("natfb/z").as_deref()),
+        (Some("v1"), Some("v1")),
+        "control: both writes land"
+    );
     for p in ["natfb/a", "natfb/z"] {
         store.put_attrs(p, &crate::store::Attrs::from([("k".to_string(), "v0".into())])).unwrap();
     }
     fs.set_fail_state_write_for(Some("natfb/z".into()));
     let r = call();
     fs.set_fail_state_write_for(None);
-    assert!(matches!(r, Err(InvokeError::Unavailable(_))), "a refused commit fails the native verb with `unavailable`, observed {r:?}");
+    assert!(
+        matches!(r, Err(InvokeError::Unavailable(_))),
+        "a refused commit fails the native verb with `unavailable`, observed {r:?}"
+    );
     assert_eq!((k("natfb/a").as_deref(), k("natfb/z").as_deref()), (Some("v0"), Some("v0")), "neither target moved");
 }
 
@@ -282,7 +319,8 @@ fn fsb_a_rolled_back_commit_is_a_known_failure_and_a_failed_rollback_is_not() {
     let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
     spec.granted_data = true;
     exec.register_native_verb("natfc/{id}:go", spec, handler);
-    let call = || exec.invoke("natfc/{id}:go", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
+    let call =
+        || exec.invoke("natfc/{id}:go", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
     fs.set_fail_state_write_for(Some("natfc/z".into()));
     let (r, unknown) = crate::worker::run_in_request_context(call);
     assert!(matches!(r, Err(InvokeError::Unavailable(_))), "a refused commit is `unavailable`, observed {r:?}");

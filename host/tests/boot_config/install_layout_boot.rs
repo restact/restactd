@@ -46,8 +46,8 @@ fn runner_path(var: &str, dir: &str, file: &str) -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let default =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../examples/{dir}/target/wasm32-wasip2/release/{file}"));
+    let default = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../examples/{dir}/target/wasm32-wasip2/release/{file}"));
     default.exists().then_some(default)
 }
 
@@ -412,7 +412,11 @@ fn case5_installed_javascript_comes_from_the_share_dir_with_an_unrelated_cwd() {
     let cwd = new_cwd();
     let host = Host::start(&prefix.exe(), cwd.path(), &[]);
     assert_eq!(host.line("layout:"), format!("layout: installed (share {})", prefix.share().display()));
-    let want = format!("javascript: {} sha256 {}", prefix.share().join("runners/js_runner.wasm").display(), &sha256_of(&js)[..12]);
+    let want = format!(
+        "javascript: {} sha256 {}",
+        prefix.share().join("runners/js_runner.wasm").display(),
+        &sha256_of(&js)[..12]
+    );
     let got = host.line("javascript:");
     assert!(got.starts_with(&want), "want a line starting {want:?}, got {got:?}");
     assert!(host.languages().iter().any(|l| l == JS), "{:?}", host.languages());
@@ -425,7 +429,8 @@ fn case5_installed_python_comes_from_the_share_dir_with_an_unrelated_cwd() {
     let prefix = Prefix::new(true, None, Some(&py));
     let cwd = new_cwd();
     let host = Host::start(&prefix.exe(), cwd.path(), &[]);
-    let want = format!("python: {} sha256 {}", prefix.share().join("runners/py_runner.wasm").display(), &sha256_of(&py)[..12]);
+    let want =
+        format!("python: {} sha256 {}", prefix.share().join("runners/py_runner.wasm").display(), &sha256_of(&py)[..12]);
     let got = host.line("python:");
     assert!(got.starts_with(&want), "want a line starting {want:?}, got {got:?}");
     assert!(host.languages().iter().any(|l| l == PY), "{:?}", host.languages());
@@ -572,7 +577,9 @@ fn case12_a_source_build_whose_runner_file_has_gone_keeps_the_stored_runner() {
     // The line is honest: the tier is on with the stored runner, so it must not say `off`.
     let line = host.line("javascript:");
     assert!(
-        line.starts_with("javascript: stored runner kept (no runner at ") && line.ends_with(')') && line.contains("js_runner.wasm"),
+        line.starts_with("javascript: stored runner kept (no runner at ")
+            && line.ends_with(')')
+            && line.contains("js_runner.wasm"),
         "{line}"
     );
     assert!(!line.contains("off"), "{line}");
@@ -599,7 +606,9 @@ fn case12_python_a_source_build_whose_runner_file_has_gone_keeps_the_stored_runn
     assert_eq!(host.post("/v1/keep:py", "b"), (200, "py:b".to_string()));
     let line = host.line("python:");
     assert!(
-        line.starts_with("python: stored runner kept (no runner at ") && line.ends_with(')') && line.contains("py_runner.wasm"),
+        line.starts_with("python: stored runner kept (no runner at ")
+            && line.ends_with(')')
+            && line.contains("py_runner.wasm"),
         "{line}"
     );
     assert_eq!(host.deploy_source("keep:py2", "action", PY, PY_VERB), 201);
@@ -638,7 +647,8 @@ fn explicit_value_withdraws_the_tier(
     if let Some(iso) = isolation {
         base.push(("RESTACT_ISOLATION", iso.to_string()));
     }
-    let as_refs = |v: &[(&str, String)]| -> Vec<(String, String)> { v.iter().map(|(k, x)| (k.to_string(), x.clone())).collect() };
+    let as_refs =
+        |v: &[(&str, String)]| -> Vec<(String, String)> { v.iter().map(|(k, x)| (k.to_string(), x.clone())).collect() };
     let start = |extra: Option<String>| {
         let mut all = as_refs(&base);
         if let Some(e) = extra {
@@ -662,15 +672,27 @@ fn explicit_value_withdraws_the_tier(
         Bad::Off => "off".to_string(),
     };
     let host = start(Some(value));
-    let ctx = format!("{bad:?} isolation={isolation:?}; stdout:
+    let ctx = format!(
+        "{bad:?} isolation={isolation:?}; stdout:
 {}
 stderr:
-{}", host.stdout_text(), host.stderr_text());
-    assert!(!host.languages().iter().any(|l| l == media), "discovery must drop {media}: {:?} ({ctx})", host.languages());
+{}",
+        host.stdout_text(),
+        host.stderr_text()
+    );
+    assert!(
+        !host.languages().iter().any(|l| l == media),
+        "discovery must drop {media}: {:?} ({ctx})",
+        host.languages()
+    );
     assert_eq!(host.deploy_source("exp:fresh", "action", media, src), 415, "a new deploy is refused ({ctx})");
     let line = host.line(&format!("{label}:"));
     assert!(line.starts_with(&format!("{label}: off (")), "{line} ({ctx})");
-    assert_eq!(host.post("/v1/exp:stored", "b"), (200, format!("{out_prefix}b")), "the deployed verb keeps running ({ctx})");
+    assert_eq!(
+        host.post("/v1/exp:stored", "b"),
+        (200, format!("{out_prefix}b")),
+        "the deployed verb keeps running ({ctx})"
+    );
 }
 
 macro_rules! explicit_withdraw_rows {
@@ -813,7 +835,12 @@ fn seed_counters_claim_installed(prefix: &Prefix, data: &Path) {
     ];
     let host = Host::start(&prefix.exe(), cwd.path(), &env);
     assert!(host.stdout_text().lines().any(|l| l.starts_with("seed: ")), "control: seeded\n{}", host.stdout_text());
-    let (code, token, err) = run_once(&prefix.exe(), cwd.path(), &["token", "mint", "--sub", "alice", "--ttl", "10m"], &[("RESTACT_JWT_SECRET", AUDIT_SECRET)]);
+    let (code, token, err) = run_once(
+        &prefix.exe(),
+        cwd.path(),
+        &["token", "mint", "--sub", "alice", "--ttl", "10m"],
+        &[("RESTACT_JWT_SECRET", AUDIT_SECRET)],
+    );
     assert_eq!(code, 0, "token mint: {err}");
     let status = status_of(
         http()

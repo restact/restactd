@@ -9,13 +9,13 @@ use crate::out;
 use crate::{Cli, Env};
 use clap::{Args, Subcommand};
 use restact::config::{
-    check_config_file, check_plaintext, credentials_path, load_config_with_mode, load_credentials,
-    origin_of, parse_server_url, resolve_target, resolve_token, save_config, save_credentials,
-    ConfigFile, ContextEntry, Credentials, FileMeta, Target,
+    check_config_file, check_plaintext, credentials_path, load_config_with_mode, load_credentials, origin_of,
+    parse_server_url, resolve_target, resolve_token, save_config, save_credentials, ConfigFile, ContextEntry,
+    Credentials, FileMeta, Target,
 };
 use restact::grant::{
-    create_and_redeem, platform_store, remove, revoke, revoke_reporting, secret_location_warning, CreateOpts,
-    valid_grant_id, FileStore, GrantRecord, GrantStore as _, PlatformStore, Revoked, SecretStore as _, LOCK_WAIT_SECS,
+    create_and_redeem, platform_store, remove, revoke, revoke_reporting, secret_location_warning, valid_grant_id,
+    CreateOpts, FileStore, GrantRecord, GrantStore as _, PlatformStore, Revoked, SecretStore as _, LOCK_WAIT_SECS,
 };
 use restact::output::{json_text, sanitize_line};
 use serde_json::{json, Map, Value};
@@ -125,12 +125,7 @@ pub fn utc(secs: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
 /// Whether `context` holds a grant: a `grants/<context>.toml` exists, whatever it is. A file that
@@ -279,7 +274,12 @@ impl GrantView {
     }
 
     fn lines(&self, head: &str) -> String {
-        let mut s = format!("{head}\nactor:   {}\naccess:  {}\nexpires: {}\n", sanitize_line(&self.actor), self.access(), utc(self.expires_at));
+        let mut s = format!(
+            "{head}\nactor:   {}\naccess:  {}\nexpires: {}\n",
+            sanitize_line(&self.actor),
+            self.access(),
+            utc(self.expires_at)
+        );
         if let Some(l) = &self.label {
             s.push_str(&format!("label:   {}\n", sanitize_line(l)));
         }
@@ -361,23 +361,12 @@ impl UserCtx {
         if self.target.context.is_some() {
             check_config_file(&self.cfg_path, self.meta)?;
         }
-        check_plaintext(
-            &self.target.url,
-            true,
-            self.target.allow_plaintext,
-            self.target.context.is_some(),
-        )?;
+        check_plaintext(&self.target.url, true, self.target.allow_plaintext, self.target.context.is_some())?;
         Ok(token)
     }
 
     fn client(&self, cli: &Cli, bearer: String) -> Result<Client, CliError> {
-        Client::new(
-            self.url(),
-            Some(bearer),
-            Duration::from_secs(cli.timeout),
-            cli.max_bytes,
-            cli.verbose,
-        )
+        Client::new(self.url(), Some(bearer), Duration::from_secs(cli.timeout), cli.max_bytes, cli.verbose)
     }
 
     /// A local grant context for a name or a grant id: (grant id, the context holding it).
@@ -453,8 +442,7 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
         )));
     }
     let bearer = cx.bearer(env, a.token_stdin)?;
-    let own_tokens = !a.token_stdin
-        && load_credentials(&credentials_path(&cx.cfg_path)).is_ok_and(|c| c.has_tokens());
+    let own_tokens = !a.token_stdin && load_credentials(&credentials_path(&cx.cfg_path)).is_ok_and(|c| c.has_tokens());
 
     let opts = CreateOpts { label, write: a.write, ttl_secs: a.ttl };
     let rt = crate::runtime()?;
@@ -499,7 +487,8 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
     if cli.json {
         out(&format!("{}\n", json_text(&json!({ "grant": view.json() }), true)));
     } else {
-        let mut s = view.lines(&format!("created grant {} for context {}", sanitize_line(&view.id), sanitize_line(name)));
+        let mut s =
+            view.lines(&format!("created grant {} for context {}", sanitize_line(&view.id), sanitize_line(name)));
         s.push_str(&format!("renew:   restact grant set {} --ttl 8h\n", sanitize_line(name)));
         out(&s);
     }
@@ -591,11 +580,7 @@ fn ls(cli: &Cli, env: &Env) -> Result<(), CliError> {
                 views.push(view);
             }
         }
-        token = v
-            .get("nextPageToken")
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string);
+        token = v.get("nextPageToken").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
         match &token {
             None => break,
             Some(t) if !t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) => {
@@ -624,9 +609,7 @@ fn ls(cli: &Cli, env: &Env) -> Result<(), CliError> {
             v.label.as_deref().map_or("-".to_string(), sanitize_line),
         ]);
     }
-    let widths: Vec<usize> = (0..7)
-        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
-        .collect();
+    let widths: Vec<usize> = (0..7).map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0)).collect();
     let mut s = String::new();
     for r in &rows {
         let line: Vec<String> = r
@@ -652,10 +635,7 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
             "refusing to revoke grant {} without confirmation: pass --yes when stdin is not a terminal",
             sanitize_line(&id)
         ))?;
-        ask(
-            &format!("Revoke grant {}?", sanitize_line(&id)),
-            "not confirmed; nothing was revoked",
-        )?;
+        ask(&format!("Revoke grant {}?", sanitize_line(&id)), "not confirmed; nothing was revoked")?;
     }
     let bearer = cx.bearer(env, false)?;
     let rt = crate::runtime()?;
@@ -668,10 +648,7 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
         if matches!(e, restact::grant::GrantError::RevokedKept(_)) {
             return CliError::from(e);
         }
-        let until = holder
-            .as_ref()
-            .map(|(_, r)| format!(" (it expires {})", utc(r.expires_at)))
-            .unwrap_or_default();
+        let until = holder.as_ref().map(|(_, r)| format!(" (it expires {})", utc(r.expires_at))).unwrap_or_default();
         let kept = holder
             .as_ref()
             .map(|(c, _)| format!("; the local grant for context {} was kept so you can retry", sanitize_line(c)))
@@ -697,10 +674,7 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
     }
     let gone = revoked == Revoked::AlreadyGone;
     if cli.json {
-        out(&format!(
-            "{}\n",
-            json_text(&json!({ "revoked": id, "alreadyGone": gone, "context": forgot }), true)
-        ));
+        out(&format!("{}\n", json_text(&json!({ "revoked": id, "alreadyGone": gone, "context": forgot }), true)));
     } else {
         let mut s = if gone {
             format!("grant {} was already gone on the host", sanitize_line(&id))
@@ -746,16 +720,13 @@ fn set(cli: &Cli, env: &Env, a: &SetArgs) -> Result<(), CliError> {
         "PATCH",
         &format!("/v1/tokens/grants/{id}"),
         Opts {
-            headers: vec![
-                ("content-type", "application/json".to_string()),
-                ("accept", "application/json".to_string()),
-            ],
+            headers: vec![("content-type", "application/json".to_string()), ("accept", "application/json".to_string())],
             body: Some(Value::Object(body).to_string().into_bytes()),
             ..Opts::default()
         },
     ))?;
-    let v: Value = serde_json::from_slice(&reply.body)
-        .map_err(|_| CliError::transport("the grant reply was not understood"))?;
+    let v: Value =
+        serde_json::from_slice(&reply.body).map_err(|_| CliError::transport("the grant reply was not understood"))?;
     let ctx_name = holder.as_ref().map(|(c, _)| c.clone());
     let view = GrantView::from_wire(&v, ctx_name.clone())
         .ok_or_else(|| CliError::transport("the grant reply was not understood"))?;

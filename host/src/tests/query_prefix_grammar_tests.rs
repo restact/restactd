@@ -27,16 +27,17 @@ fn alice() -> Principal {
 /// `<root>/a`, `<root>/ab`, `<root>/b/c` and a sibling tree `<root>x/1` whose names a raw string
 /// prefix of `<root>` would also match. All public-read, so a refusal is the prefix's, not an ACL's.
 fn seed(store: &Arc<dyn Store>, root: &str) {
-    let rows: Vec<(String, Attrs)> = [format!("{root}/a"), format!("{root}/ab"), format!("{root}/b/c"), format!("{root}x/1")]
-        .into_iter()
-        .map(|p| {
-            let mut a = Attrs::new();
-            a.insert("$owner".into(), json!("alice"));
-            a.insert("$policy".into(), json!(r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#));
-            a.insert("v".into(), json!("x"));
-            (p, a)
-        })
-        .collect();
+    let rows: Vec<(String, Attrs)> =
+        [format!("{root}/a"), format!("{root}/ab"), format!("{root}/b/c"), format!("{root}x/1")]
+            .into_iter()
+            .map(|p| {
+                let mut a = Attrs::new();
+                a.insert("$owner".into(), json!("alice"));
+                a.insert("$policy".into(), json!(r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#));
+                a.insert("v".into(), json!("x"));
+                (p, a)
+            })
+            .collect();
     store.put_attrs_batch(&rows).expect("seed");
 }
 
@@ -65,12 +66,14 @@ fn query_prefix_grammar_verb_entry_returns_an_empty_page() {
         seed(&b.store, &root);
         let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
 
-        let (rows, cur) = exec.ctx().verb_query(&format!("{root}/"), None, false, None, 50, None, &alice(), None).expect("control");
+        let (rows, cur) =
+            exec.ctx().verb_query(&format!("{root}/"), None, false, None, 50, None, &alice(), None).expect("control");
         assert_eq!(rows.len(), 3, "[{}] control: {root}/ lists a, ab and b/c, not the sibling tree", b.name);
         assert!(cur.is_none(), "[{}] control: one page", b.name);
         // A page smaller than the tree still pages with a cursor, so the empty answers below are not
         // simply "this query never paginates".
-        let (rows, cur) = exec.ctx().verb_query(&format!("{root}/"), None, false, None, 1, None, &alice(), None).expect("control");
+        let (rows, cur) =
+            exec.ctx().verb_query(&format!("{root}/"), None, false, None, 1, None, &alice(), None).expect("control");
         assert_eq!((rows.len(), cur.is_some()), (1, true), "[{}] control: a one-row page has a cursor", b.name);
 
         for (what, prefix) in outside(&root) {
@@ -80,8 +83,16 @@ fn query_prefix_grammar_verb_entry_returns_an_empty_page() {
                     .verb_query(&prefix, None, false, None, limit, None, &alice(), None)
                     .unwrap_or_else(|e| panic!("[{}] {what}: the page must be empty, not an error: {e:?}", b.name));
                 let got: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
-                assert!(got.is_empty(), "[{}] {what} (limit {limit}): no rows for a prefix outside the grammar, got {got:?}", b.name);
-                assert!(cur.is_none(), "[{}] {what} (limit {limit}): no cursor for a prefix outside the grammar", b.name);
+                assert!(
+                    got.is_empty(),
+                    "[{}] {what} (limit {limit}): no rows for a prefix outside the grammar, got {got:?}",
+                    b.name
+                );
+                assert!(
+                    cur.is_none(),
+                    "[{}] {what} (limit {limit}): no cursor for a prefix outside the grammar",
+                    b.name
+                );
             }
         }
     }
@@ -99,8 +110,15 @@ fn query_prefix_grammar_holds_with_order_and_predicate() {
             .verb_query(&format!("{root}/"), Some("v"), true, Some(("v", "x")), 50, None, &alice(), None)
             .expect("control");
         assert_eq!(ctrl.0.len(), 3, "[{}] control", b.name);
-        let (rows, cur) = exec.ctx().verb_query(&root, Some("v"), true, Some(("v", "x")), 50, None, &alice(), None).expect("page");
-        assert!(rows.is_empty() && cur.is_none(), "[{}] order + predicate over '{root}': {} rows, cursor {}", b.name, rows.len(), cur.is_some());
+        let (rows, cur) =
+            exec.ctx().verb_query(&root, Some("v"), true, Some(("v", "x")), 50, None, &alice(), None).expect("page");
+        assert!(
+            rows.is_empty() && cur.is_none(),
+            "[{}] order + predicate over '{root}': {} rows, cursor {}",
+            b.name,
+            rows.len(),
+            cur.is_some()
+        );
     }
 }
 
@@ -113,7 +131,10 @@ fn query_prefix_grammar_keeps_the_empty_prefix_and_the_slash_prefix() {
         let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
         let (all, _) = exec.ctx().verb_query("", None, false, None, 1000, None, &alice(), None).expect("empty prefix");
         assert!(!all.is_empty(), "[{}] the empty prefix lists the whole tree", b.name);
-        let (sub, _) = exec.ctx().verb_query(&format!("{root}/b/"), None, false, None, 50, None, &alice(), None).expect("nested prefix");
+        let (sub, _) = exec
+            .ctx()
+            .verb_query(&format!("{root}/b/"), None, false, None, 50, None, &alice(), None)
+            .expect("nested prefix");
         let got: Vec<&str> = sub.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(got, vec![format!("{root}/b/c")], "[{}] a nested prefix ending in /", b.name);
     }
@@ -130,15 +151,30 @@ fn query_prefix_grammar_reads_no_store() {
         let exec = WasmtimeExecutor::new(fault.clone()).expect("executor");
 
         let q0 = fault.query_calls();
-        let ctrl = exec.ctx().verb_query(&format!("{root}/"), None, false, None, 50, None, &alice(), None).expect("control");
+        let ctrl =
+            exec.ctx().verb_query(&format!("{root}/"), None, false, None, 50, None, &alice(), None).expect("control");
         assert_eq!(ctrl.0.len(), 3, "[{}] control", b.name);
-        assert!(fault.query_calls() > q0, "[{}] control: the grammatical prefix queries the store (the spy sees reads)", b.name);
+        assert!(
+            fault.query_calls() > q0,
+            "[{}] control: the grammatical prefix queries the store (the spy sees reads)",
+            b.name
+        );
 
         let (q1, g1) = (fault.query_calls(), fault.get_attrs_log().len());
         for (what, prefix) in outside(&root) {
             let _ = exec.ctx().verb_query(&prefix, None, false, None, 50, None, &alice(), None);
-            assert_eq!(fault.query_calls(), q1, "[{}] {what}: a store query ran for a prefix outside the grammar", b.name);
-            assert_eq!(fault.get_attrs_log().len(), g1, "[{}] {what}: a record was read for a prefix outside the grammar", b.name);
+            assert_eq!(
+                fault.query_calls(),
+                q1,
+                "[{}] {what}: a store query ran for a prefix outside the grammar",
+                b.name
+            );
+            assert_eq!(
+                fault.get_attrs_log().len(),
+                g1,
+                "[{}] {what}: a record was read for a prefix outside the grammar",
+                b.name
+            );
         }
     }
 }
@@ -149,7 +185,9 @@ fn query_handler() -> NativeHandler {
         let input = String::from_utf8_lossy(ctx.input()).to_string();
         let prefix = input.strip_prefix("q ").unwrap_or("");
         let line = match ctx.query(prefix, None, false, None, 50, None) {
-            Ok((objs, next)) => format!("OK:{}:{}", objs.iter().map(|o| o.path.clone()).collect::<Vec<_>>().join(","), next.is_some()),
+            Ok((objs, next)) => {
+                format!("OK:{}:{}", objs.iter().map(|o| o.path.clone()).collect::<Vec<_>>().join(","), next.is_some())
+            }
             Err(InvocationError { code, message }) => format!("ERR:{code}:{message}"),
         };
         Ok(line.into_bytes())
@@ -170,14 +208,23 @@ fn query_prefix_grammar_native_entry_returns_an_empty_page_and_reads_nothing() {
         exec.register_native_verb(&format!("{root}/{{id}}:find"), s, query_handler());
         let run = |prefix: &str| -> String {
             let out = exec
-                .invoke(&format!("{root}/a:find"), Some(VerbKind::Function), &alice(), format!("q {prefix}").into_bytes())
+                .invoke(
+                    &format!("{root}/a:find"),
+                    Some(VerbKind::Function),
+                    &alice(),
+                    format!("q {prefix}").into_bytes(),
+                )
                 .unwrap_or_else(|e| panic!("[{}] invoke failed: {e:?}", b.name));
             String::from_utf8_lossy(&out).to_string()
         };
 
         let q0 = fault.query_calls();
         let ctrl = run(&format!("{root}/"));
-        assert!(ctrl.starts_with("OK:") && ctrl.contains(&format!("{root}/ab")) && ctrl.contains(&format!("{root}/b/c")), "[{}] control: {ctrl}", b.name);
+        assert!(
+            ctrl.starts_with("OK:") && ctrl.contains(&format!("{root}/ab")) && ctrl.contains(&format!("{root}/b/c")),
+            "[{}] control: {ctrl}",
+            b.name
+        );
         assert!(fault.query_calls() > q0, "[{}] control: the grammatical prefix queries the store", b.name);
 
         let (q1, g1) = (fault.query_calls(), fault.get_attrs_log().len());
@@ -190,6 +237,10 @@ fn query_prefix_grammar_native_entry_returns_an_empty_page_and_reads_nothing() {
             assert!(extra.is_empty(), "[{}] native {what}: records were read: {extra:?}", b.name);
         }
         // The empty prefix still lists.
-        assert!(run("").starts_with("OK:") && run("").contains(&format!("{root}/a")), "[{}] the empty prefix keeps working", b.name);
+        assert!(
+            run("").starts_with("OK:") && run("").contains(&format!("{root}/a")),
+            "[{}] the empty prefix keeps working",
+            b.name
+        );
     }
 }

@@ -12,15 +12,9 @@ use crate::write_rules::{check_members, check_object_path, Members};
 
 /// A data-plane PUT whose body is JSON (not the binary blob path) and repeats a member name
 /// is refused here. Call it after authentication, before any authority or lookup decision.
-pub(crate) fn refuse_repeated_member(
-    headers: &axum::http::HeaderMap,
-    body: &[u8],
-    path: &str,
-) -> Option<Response> {
-    let json = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(is_json_media_type);
+pub(crate) fn refuse_repeated_member(headers: &axum::http::HeaderMap, body: &[u8], path: &str) -> Option<Response> {
+    let json =
+        headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_none_or(is_json_media_type);
     if body.is_empty() || !json {
         return None;
     }
@@ -32,10 +26,7 @@ pub(crate) fn refuse_repeated_member(
 /// MIN-7: accept `*` (any existing object) OR a COMMA-LIST of validators (RFC 9110
 /// §13.1.1), consistent with the management `:code` path — the data plane previously
 /// compared a single exact ETag only. An absent object satisfies no `If-Match`.
-pub(crate) fn if_match_satisfied(
-    current: &Option<String>,
-    want: &str,
-) -> bool {
+pub(crate) fn if_match_satisfied(current: &Option<String>, want: &str) -> bool {
     match current {
         Some(tag) => {
             if want.trim() == "*" {
@@ -49,7 +40,10 @@ pub(crate) fn if_match_satisfied(
 
 /// The pre-write call-quota check for the embedder's `RouteExecutor` blob write. The stored-bytes
 /// cap is the store's, judged under the object lock (ADR-0152).
-pub(crate) fn blob_put_quota_hit(exec: &dyn crate::executors::Executor, tenant: &str) -> Option<crate::quota::QuotaHit> {
+pub(crate) fn blob_put_quota_hit(
+    exec: &dyn crate::executors::Executor,
+    tenant: &str,
+) -> Option<crate::quota::QuotaHit> {
     exec.quota_exceeded(tenant)
 }
 
@@ -60,12 +54,9 @@ fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
             problem(StatusCode::BAD_REQUEST, "invalid-input", detail, object_path)
         }
         // The 404 of a write or delete names object data, as a read's does.
-        InvokeError::NotFound => problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no object data at /v1/{object_path}"),
-            object_path,
-        ),
+        InvokeError::NotFound => {
+            problem(StatusCode::NOT_FOUND, "not-found", format!("no object data at /v1/{object_path}"), object_path)
+        }
         e => invoke_error_to_problem(object_path, e),
     }
 }
@@ -73,9 +64,7 @@ fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
 fn get_precondition_failed(object_path: &str) -> Response {
     invoke_error_to_problem(
         object_path,
-        InvokeError::PreconditionFailed(format!(
-            "If-Match did not match the current state of /v1/{object_path}"
-        )),
+        InvokeError::PreconditionFailed(format!("If-Match did not match the current state of /v1/{object_path}")),
     )
 }
 
@@ -105,12 +94,7 @@ pub(crate) fn data_plane_op(
     if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
         && crate::grants::is_reserved_object_path(object_path)
     {
-        return problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no resource at /v1/{object_path}"),
-            object_path,
-        );
+        return problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at /v1/{object_path}"), object_path);
     }
     // ADR-0087 D4: is `object_path` under the configured secrets mount? `None`
     // (the feature not configured, the default) makes this always `false` —
@@ -158,8 +142,7 @@ pub(crate) fn data_plane_op(
                     if let Ok(hv) = HeaderValue::from_str(&ct) {
                         resp.headers_mut().insert(CONTENT_TYPE, hv);
                     }
-                    resp.headers_mut()
-                        .insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+                    resp.headers_mut().insert("x-content-type-options", HeaderValue::from_static("nosniff"));
                     // SECURITY (stored-XSS, review): a blob's bytes + Content-Type are
                     // CALLER-controlled and served on the host's own origin (default
                     // object policy is public-read; an embedder's UI may share that origin).
@@ -167,15 +150,11 @@ pub(crate) fn data_plane_op(
                     // stricter on HTML: every script-capable type, text/html included, is an
                     // attachment here (a verb's text/html stays inline under the CSP for the
                     // docs pages and render-html). Images still display inline.
-                    resp.headers_mut().insert(
-                        "content-security-policy",
-                        HeaderValue::from_static(crate::http_util::STRICT_CSP),
-                    );
+                    resp.headers_mut()
+                        .insert("content-security-policy", HeaderValue::from_static(crate::http_util::STRICT_CSP));
                     if crate::http_util::is_script_capable_media_type(&ct) {
-                        resp.headers_mut().insert(
-                            axum::http::header::CONTENT_DISPOSITION,
-                            HeaderValue::from_static("attachment"),
-                        );
+                        resp.headers_mut()
+                            .insert(axum::http::header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
                     }
                     if let Ok(hv) = HeaderValue::from_str(&etag) {
                         resp.headers_mut().insert(axum::http::header::ETAG, hv);
@@ -263,11 +242,8 @@ pub(crate) fn data_plane_op(
             // family. The check matches the structured-suffix convention (RFC 6839) so a
             // federation document like `application/activity+json` / `application/ld+json`
             // is stored as a queryable JSON noun, not an opaque blob (review M6).
-            let is_binary = !body.is_empty()
-                && content_type
-                    .as_deref()
-                    .map(|c| !is_json_media_type(c))
-                    .unwrap_or(false);
+            let is_binary =
+                !body.is_empty() && content_type.as_deref().map(|c| !is_json_media_type(c)).unwrap_or(false);
             // ADR-0087 R1: a non-JSON (blob) PUT on a mount path is refused — a
             // blob is content-addressed stored bytes, i.e. a persisted value,
             // exactly what this mount exists to prevent.
@@ -351,10 +327,7 @@ pub(crate) fn data_plane_op(
                     // refused before anything reaches the backend; creating the
                     // reference (metadata, no value) is allowed.
                     if delegated {
-                        return crate::delegation::bound(
-                            object_path,
-                            "a delegated token may not write a secret value",
-                        );
+                        return crate::delegation::bound(object_path, "a delegated token may not write a secret value");
                     }
                     // R2/D6.3: the mediation never accepts caller-supplied
                     // `$`-members alongside `value` — refused outright rather
@@ -480,7 +453,12 @@ pub(crate) fn data_plane_op(
             // not just `object_delete` with an extra step, so it is dispatched
             // here instead of falling through.
             if mount_match {
-                return match state.exec.secret_mount_delete(object_path, principal, &pre, state.object_binding.is_coupled()) {
+                return match state.exec.secret_mount_delete(
+                    object_path,
+                    principal,
+                    &pre,
+                    state.object_binding.is_coupled(),
+                ) {
                     Ok(()) => empty_response(StatusCode::NO_CONTENT),
                     Err(e) => write_error_to_problem(object_path, e),
                 };
@@ -580,9 +558,7 @@ pub(crate) fn meta_op(
                 }
                 json_response(StatusCode::OK, body)
             }
-            Ok(None) if state.exec.object_governance_fault(object_path) => {
-                store_fault_problem(object_path)
-            }
+            Ok(None) if state.exec.object_governance_fault(object_path) => store_fault_problem(object_path),
             Ok(None) => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
@@ -595,15 +571,10 @@ pub(crate) fn meta_op(
         "provenance" => match state.exec.object_provenance(object_path, principal) {
             Err(_) => store_fault_problem(object_path),
             Ok(Some(body)) => json_response(StatusCode::OK, body),
-            Ok(None) if state.exec.object_governance_fault(object_path) => {
-                store_fault_problem(object_path)
+            Ok(None) if state.exec.object_governance_fault(object_path) => store_fault_problem(object_path),
+            Ok(None) => {
+                problem(StatusCode::NOT_FOUND, "not-found", format!("no object data at /v1/{object_path}"), object_path)
             }
-            Ok(None) => problem(
-                StatusCode::NOT_FOUND,
-                "not-found",
-                format!("no object data at /v1/{object_path}"),
-                object_path,
-            ),
         },
         other => problem(
             StatusCode::BAD_REQUEST,
@@ -623,18 +594,12 @@ fn put_success(was_created: bool) -> Response {
 /// restact#999: the `500` a binary read answers for a `$blob` reference whose bytes are missing
 /// or corrupt. A fixed message: the sha and the store error are in the log only.
 pub(crate) fn blob_integrity_problem(object_path: &str) -> Response {
-    invoke_error_to_problem(
-        object_path,
-        InvokeError::Internal(crate::executors::DAMAGED_VALUE.to_string()),
-    )
+    invoke_error_to_problem(object_path, InvokeError::Internal(crate::executors::DAMAGED_VALUE.to_string()))
 }
 
 /// restact#205: the `503` a read answers when the object store failed (never a `404`).
 pub(crate) fn store_fault_problem(object_path: &str) -> Response {
-    invoke_error_to_problem(
-        object_path,
-        InvokeError::Unavailable("the object store could not be read".to_string()),
-    )
+    invoke_error_to_problem(object_path, InvokeError::Unavailable("the object store could not be read".to_string()))
 }
 
 /// `OPTIONS` for a bare object path: advertise the data-plane methods, plus any

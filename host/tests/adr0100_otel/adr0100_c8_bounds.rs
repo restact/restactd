@@ -36,8 +36,8 @@ use crate::c8_support;
 use crate::otlp_stub;
 
 use c8_support::{
-    attr_str, base_env, bearer, collect, deploy_js_with_wall_ms, dump, links, parent_span_id, send,
-    spans_in, spans_linking_to, start_js_host_fast, Tp,
+    attr_str, base_env, bearer, collect, deploy_js_with_wall_ms, dump, links, parent_span_id, send, spans_in,
+    spans_linking_to, start_js_host_fast, Tp,
 };
 use otlp_stub::{span_name, spans, trace_id, OtlpStub};
 
@@ -69,14 +69,20 @@ fn c8_r2_bounds_per_root_overflow_degrades_to_an_unmodified_local_flush_plus_lin
         "c8bounds/{id}:many",
         "action",
         30_000,
-        &format!(r#"function invoke(i){{ for (var n = 0; n < {WRITES}; n++) {{ obj.setAt("c8boundsobj/o" + n, "k", "v"); }} return "wrote"; }}"#),
+        &format!(
+            r#"function invoke(i){{ for (var n = 0; n < {WRITES}; n++) {{ obj.setAt("c8boundsobj/o" + n, "k", "v"); }} return "wrote"; }}"#
+        ),
     );
     let small = Tp::new(12, 1);
     let big = Tp::new(12, 2);
     let r = send(
         "PUT",
         &format!("{}/v1/c8bounds/small", host.base),
-        &[("Authorization", &format!("Bearer {tok}")), ("traceparent", &small.header()), ("Content-Type", "application/json")],
+        &[
+            ("Authorization", &format!("Bearer {tok}")),
+            ("traceparent", &small.header()),
+            ("Content-Type", "application/json"),
+        ],
         Some(r#"{"k":"v"}"#),
     );
     assert!((200..300).contains(&r.status), "control PUT: {} {}", r.status, r.body);
@@ -127,10 +133,8 @@ fn c8_r2_bounds_per_root_overflow_degrades_to_an_unmodified_local_flush_plus_lin
             dump(&in_remote.iter().take(5).cloned().collect::<Vec<_>>())
         ));
     }
-    let roots: Vec<serde_json::Value> = spans_linking_to(&reqs, &big.trace)
-        .into_iter()
-        .filter(|s| span_name(s) == "http.server")
-        .collect();
+    let roots: Vec<serde_json::Value> =
+        spans_linking_to(&reqs, &big.trace).into_iter().filter(|s| span_name(s) == "http.server").collect();
     if roots.len() == 1 {
         let root = &roots[0];
         let local = trace_id(root);

@@ -19,7 +19,6 @@
 //! column-0 `}`), `*_tests*` files and comment lines are skipped, instead of parsing; use a real parser if a
 //! test item ever sits indented.
 
-
 use std::path::{Path, PathBuf};
 
 /// (file suffix under host/src, line-above snippet or "", snippet on the line, exact match count, reason).
@@ -30,22 +29,88 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     ("wasm_exec.rs", "", "let stamp = d.pending_create.then(", 1, "$owner stamp on create"),
     ("wasm_exec.rs", "", "entry.map_or_else(|| CostAccount::principal(principal.label())", 1, "quota/cost account key"),
     ("wasm_exec.rs", "", "CostAccount::principal(invoker.label())", 1, "quota/cost account key"),
-    ("wasm_exec.rs", "", "let who = crate::egress::escape_field(principal.label());", 2, "operator warn line (tracing) only, never returned"),
-    ("wasm_exec/ancestry.rs", "", "let who = principal.label();", 1, "operator log line only (tracing), never returned"),
+    (
+        "wasm_exec.rs",
+        "",
+        "let who = crate::egress::escape_field(principal.label());",
+        2,
+        "operator warn line (tracing) only, never returned",
+    ),
+    (
+        "wasm_exec/ancestry.rs",
+        "",
+        "let who = principal.label();",
+        1,
+        "operator log line only (tracing), never returned",
+    ),
     ("wasm_exec/ancestry.rs", "", "owner_object_count(principal.label())", 1, "quota lookup key"),
     ("wasm_exec/lifecycle.rs", "", "self.store.label()", 1, "the store's label in a boot log line, not a principal"),
-    ("wasm_exec/data.rs", "", "None if current.is_empty() => Some(principal.label().to_string())", 1, "$owner stamp on create"),
-    ("wasm_exec/data.rs", "", "let caller = principal.label().to_string();", 2, "owner stamp and audit lines, never a message"),
-    ("wasm_exec/data.rs", "(bool, bool), InvokeError> {", "let caller = principal.label();", 1, "$owner stamp only in this body (the restamp path)"),
-    ("wasm_exec/data.rs", "", "let caller = principal.label();", 1, "ownership comparison and ACL owner input; its refusal text is fixed"),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "None if current.is_empty() => Some(principal.label().to_string())",
+        1,
+        "$owner stamp on create",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "let caller = principal.label().to_string();",
+        2,
+        "owner stamp and audit lines, never a message",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "(bool, bool), InvokeError> {",
+        "let caller = principal.label();",
+        1,
+        "$owner stamp only in this body (the restamp path)",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "let caller = principal.label();",
+        1,
+        "ownership comparison and ACL owner input; its refusal text is fixed",
+    ),
     ("wasm_exec/data.rs", "", "crate::secrets::audit(\"delete\"", 2, "operator audit line"),
     ("wasm_exec/data.rs", "", "row.attrs.str_of(\"$owner\") == Some(principal.label())", 1, "ownership comparison"),
-    ("wasm_exec/data.rs", "", "row.attrs.str_of(\"$owner\") != Some(principal.label())", 1, "ownership comparison: an owner's own hidden row stays in the query"),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "row.attrs.str_of(\"$owner\") != Some(principal.label())",
+        1,
+        "ownership comparison: an owner's own hidden row stays in the query",
+    ),
     ("wasm_exec/data.rs", "", ".map(|o| o == principal.label())", 1, "ownership comparison"),
-    ("wasm_exec/data.rs", "", "acl_owner_of(attrs, pending_create.then(|| principal.label()))", 1, "ACL owner resolution input"),
-    ("wasm_exec/data.rs", "", "acl_owner_of(instance_attrs, pending_create.then(|| principal.label()))", 1, "ACL owner resolution input"),
-    ("wasm_exec/data.rs", "", "(pending_create || instance_attrs.is_empty()).then(|| principal.label())", 1, "ACL owner resolution input"),
-    ("wasm_exec/data.rs", "", "self.storage_over_cap(object_path, principal.label()", 1, "storage-cap key; the refusal is a fixed quota hit"),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "acl_owner_of(attrs, pending_create.then(|| principal.label()))",
+        1,
+        "ACL owner resolution input",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "acl_owner_of(instance_attrs, pending_create.then(|| principal.label()))",
+        1,
+        "ACL owner resolution input",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "(pending_create || instance_attrs.is_empty()).then(|| principal.label())",
+        1,
+        "ACL owner resolution input",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "self.storage_over_cap(object_path, principal.label()",
+        1,
+        "storage-cap key; the refusal is a fixed quota hit",
+    ),
 ];
 
 fn src_root() -> PathBuf {
@@ -109,11 +174,15 @@ fn engine_details_name_no_principal() {
                     literals.push(format!("{at}: {t}"));
                 }
             }
-            if (line.contains(".subject") || line.contains("$owner")) && (line.contains("format!(") || recent.iter().any(|r| r.contains("format!("))) {
+            if (line.contains(".subject") || line.contains("$owner"))
+                && (line.contains("format!(") || recent.iter().any(|r| r.contains("format!(")))
+            {
                 formats.push(format!("{at}: {t}"));
             }
             if line.contains(".label()") {
-                let hit = ALLOW.iter().position(|(f, pv, s, _, _)| rel.ends_with(f) && line.contains(s) && (pv.is_empty() || prev.contains(pv)));
+                let hit = ALLOW.iter().position(|(f, pv, s, _, _)| {
+                    rel.ends_with(f) && line.contains(s) && (pv.is_empty() || prev.contains(pv))
+                });
                 match hit {
                     Some(k) => used[k] += 1,
                     None => labels.push(format!("{at}: {t}")),
@@ -125,19 +194,35 @@ fn engine_details_name_no_principal() {
         }
     }
 
-    let stale: Vec<String> = ALLOW.iter().zip(&used).filter(|(e, n)| e.3 != **n).map(|(e, n)| format!("{} :: {} (expected {}, matched {n})", e.0, e.2, e.3)).collect();
+    let stale: Vec<String> = ALLOW
+        .iter()
+        .zip(&used)
+        .filter(|(e, n)| e.3 != **n)
+        .map(|(e, n)| format!("{} :: {} (expected {}, matched {n})", e.0, e.2, e.3))
+        .collect();
     let mut msg = String::new();
     if !literals.is_empty() {
         msg += &format!("\n{} refusal literal(s) open with a quoted interpolation ('{{..}}' may not), which names the principal:\n  {}\n", literals.len(), literals.join("\n  "));
     }
     if !formats.is_empty() {
-        msg += &format!("\n{} format! site(s) interpolate .subject or $owner:\n  {}\n", formats.len(), formats.join("\n  "));
+        msg += &format!(
+            "\n{} format! site(s) interpolate .subject or $owner:\n  {}\n",
+            formats.len(),
+            formats.join("\n  ")
+        );
     }
     if !labels.is_empty() {
-        msg += &format!("\n{} .label() call(s) outside the allow-list (add one only if the value never reaches a message):\n  {}\n", labels.len(), labels.join("\n  "));
+        msg += &format!(
+            "\n{} .label() call(s) outside the allow-list (add one only if the value never reaches a message):\n  {}\n",
+            labels.len(),
+            labels.join("\n  ")
+        );
     }
     if !stale.is_empty() {
-        msg += &format!("\nallow-list entries whose match count differs (a new site may hide behind a shared snippet):\n  {}\n", stale.join("\n  "));
+        msg += &format!(
+            "\nallow-list entries whose match count differs (a new site may hide behind a shared snippet):\n  {}\n",
+            stale.join("\n  ")
+        );
     }
     assert!(msg.is_empty(), "ADR-0173 D10: engine details must not name a principal ({} literal sites, {} format sites, {} label sites):{msg}", literals.len(), formats.len(), labels.len());
 }

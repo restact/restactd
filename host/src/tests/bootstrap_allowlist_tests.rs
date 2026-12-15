@@ -25,7 +25,8 @@ fn seeded(st: &crate::AppState, stem: &str) -> bool {
 }
 
 fn seed(st: &crate::AppState, dir: &std::path::Path) {
-    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(st), &[dir.to_path_buf()]).expect("the bundle plans");
+    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(st), &[dir.to_path_buf()])
+        .expect("the bundle plans");
     crate::seed::apply(st, &plan).expect("the bundle applies");
 }
 

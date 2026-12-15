@@ -85,15 +85,10 @@ fn egress_allowlist_without_a_secrets_mount_returns_err() {
 
 #[test]
 fn boot_error_returned_844_batch_01() {
-    batch!(
-        non_loopback_bind_without_allowed_hosts_returns_err,
-        unauthenticated_non_loopback_bind_returns_err,
-    );
+    batch!(non_loopback_bind_without_allowed_hosts_returns_err, unauthenticated_non_loopback_bind_returns_err,);
 }
 
 #[test]
 fn boot_error_returned_844_batch_02() {
-    batch!(
-        egress_allowlist_without_a_secrets_mount_returns_err,
-    );
+    batch!(egress_allowlist_without_a_secrets_mount_returns_err,);
 }

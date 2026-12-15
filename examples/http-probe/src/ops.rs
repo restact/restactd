@@ -28,9 +28,9 @@
 //!
 //! A setter, write or compose that fails does not stop the script: `ERR:<code>:<message>;` is
 //! appended and the run goes on.
-use crate::bindings::rest_act::plugin::{compose, object, request, response};
 #[cfg(feature = "gated")]
 use crate::bindings::rest_act::plugin::event;
+use crate::bindings::rest_act::plugin::{compose, object, request, response};
 use crate::bindings::{InvocationError, Payload};
 use serde_json::Value;
 
@@ -50,7 +50,9 @@ fn property(v: &Value) -> object::PropertyValue {
 }
 
 fn hex_bytes(s: &str) -> Result<Vec<u8>, InvocationError> {
-    let digit = |b: u8| (b as char).to_digit(16).ok_or_else(|| err("invalid-input", "body-hex needs an even-length hex string"));
+    let digit = |b: u8| {
+        (b as char).to_digit(16).ok_or_else(|| err("invalid-input", "body-hex needs an even-length hex string"))
+    };
     if s.len() % 2 != 0 {
         return Err(err("invalid-input", "body-hex needs an even-length hex string"));
     }
@@ -62,7 +64,8 @@ fn note(out: &mut Vec<u8>, code: &str, message: &str) {
 }
 
 pub fn run(input: Payload) -> Result<Payload, InvocationError> {
-    let parsed: Value = serde_json::from_slice(&input).map_err(|e| err("invalid-input", &format!("not a JSON array of ops: {e}")))?;
+    let parsed: Value =
+        serde_json::from_slice(&input).map_err(|e| err("invalid-input", &format!("not a JSON array of ops: {e}")))?;
     let ops: Vec<Value> = match parsed {
         Value::Object(mut o) => match o.remove("ops") {
             Some(Value::Array(a)) => a,

@@ -105,7 +105,11 @@ fn compile_sealed(module: &[u8], key: &[u8; 32]) -> Vec<u8> {
     child.stdout.take().expect("child stdout").read_to_end(&mut out).expect("read the compile child");
     let _ = writer.join();
     let status = child.wait().expect("reap the compile child");
-    assert!(out.len() >= 7 && &out[..6] == b"RACR1\n", "compile child ({status}): no response frame ({} bytes)", out.len());
+    assert!(
+        out.len() >= 7 && &out[..6] == b"RACR1\n",
+        "compile child ({status}): no response frame ({} bytes)",
+        out.len()
+    );
     assert_eq!(out[6], 1, "compile child ({status}) refused the component: {:?}", String::from_utf8_lossy(&out[7..]));
     assert!(out.len() >= 15, "compile child ({status}): an ok frame cut short ({} bytes)", out.len());
     let len = u64::from_le_bytes(out[7..15].try_into().expect("8 bytes")) as usize;

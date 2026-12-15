@@ -55,12 +55,20 @@ fn quoted(s: &str) -> Vec<String> {
 
 /// The stems of the `docs/<stem>` object entries of `docs/restact-seed.json`.
 fn the_const() -> BTreeSet<String> {
-    let manifest: serde_json::Value = serde_json::from_str(&read_repo("docs/restact-seed.json")).expect("docs/restact-seed.json is JSON");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&read_repo("docs/restact-seed.json")).expect("docs/restact-seed.json is JSON");
     let set: BTreeSet<String> = manifest["entries"]
         .as_array()
         .expect("entries")
         .iter()
-        .map(|e| e["object"].as_str().expect("an object entry").strip_prefix("docs/").expect("a docs/<stem> path").to_string())
+        .map(|e| {
+            e["object"]
+                .as_str()
+                .expect("an object entry")
+                .strip_prefix("docs/")
+                .expect("a docs/<stem> path")
+                .to_string()
+        })
         .collect();
     assert!(!set.is_empty(), "docs/restact-seed.json lists no pages");
     set
@@ -75,11 +83,19 @@ fn diff(what: &str, want: &BTreeSet<String>, got: &BTreeSet<String>) -> String {
 }
 
 fn the_manifest_lists_the_expected_set_of_pages() {
-    let want: BTreeSet<String> =
-        ["README", "architecture", "authoring-verbs", "building-applications", "cli", "configuration", "development", "http-api"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+    let want: BTreeSet<String> = [
+        "README",
+        "architecture",
+        "authoring-verbs",
+        "building-applications",
+        "cli",
+        "configuration",
+        "development",
+        "http-api",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(the_const(), want);
 }
 
@@ -96,7 +112,11 @@ fn each_manifest_title_is_the_pages_first_heading_plus_the_suffix() {
         let md = read_repo(&format!("docs/{stem}.md"));
         let h1 = md.lines().find_map(|l| l.strip_prefix("# ")).unwrap_or(stem).trim();
         let want = format!("{h1} — REST:ACT");
-        assert_eq!(e["members"]["title"].as_str(), Some(want.as_str()), "docs/{stem}: the manifest title drifted from the page's heading");
+        assert_eq!(
+            e["members"]["title"].as_str(),
+            Some(want.as_str()),
+            "docs/{stem}: the manifest title drifted from the page's heading"
+        );
     }
 }
 
@@ -227,7 +247,5 @@ fn docs_allowlist_423_batch_01() {
 
 #[test]
 fn docs_allowlist_423_batch_02() {
-    batch!(
-        a_host_serves_only_the_pages_its_docs_manifest_lists,
-    );
+    batch!(a_host_serves_only_the_pages_its_docs_manifest_lists,);
 }

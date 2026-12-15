@@ -16,7 +16,14 @@ use crate::tests::sec_principal_tests::{build, Cfg};
 const READ: &str = "object-data-read";
 const ACCESS: &str = "object-data-access";
 
-async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: &str, body: Vec<u8>) -> (StatusCode, Value, String) {
+async fn send(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: &str,
+    ct: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Value, String) {
     let req = Request::builder()
         .method(method)
         .uri(uri)

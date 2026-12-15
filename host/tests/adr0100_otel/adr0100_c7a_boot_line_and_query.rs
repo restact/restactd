@@ -29,11 +29,7 @@ use otlp_stub::OtlpStub;
 const REFUSAL_WAIT: Duration = Duration::from_secs(15);
 
 fn telemetry_lines(stderr: &str) -> Vec<String> {
-    stderr
-        .lines()
-        .filter(|l| l.starts_with("telemetry:"))
-        .map(str::to_string)
-        .collect()
+    stderr.lines().filter(|l| l.starts_with("telemetry:")).map(str::to_string).collect()
 }
 
 /// Wait (bounded) until the boot line has been printed; it precedes
@@ -55,10 +51,7 @@ fn c7a_i1_exporting_host_prints_exactly_the_otlp_boot_line_once() {
     let stub = OtlpStub::start();
     let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url())]);
     let lines = boot_lines(&host);
-    let want = format!(
-        "telemetry: otlp {} traces,metrics,logs sampler=1.0 enduser=raw export=ok",
-        stub.base_url()
-    );
+    let want = format!("telemetry: otlp {} traces,metrics,logs sampler=1.0 enduser=raw export=ok", stub.base_url());
     assert_eq!(
         lines,
         vec![want],
@@ -77,8 +70,7 @@ fn c7a_i1_boot_line_endpoint_goes_through_redact_url() {
     let lines = boot_lines(&host);
     assert_eq!(
         lines,
-        vec!["telemetry: otlp <unparseable url> traces,metrics,logs sampler=1.0 enduser=raw export=ok"
-            .to_string()],
+        vec!["telemetry: otlp <unparseable url> traces,metrics,logs sampler=1.0 enduser=raw export=ok".to_string()],
         "I-1: the boot line prints the endpoint only via redact_url; stderr:\n{}",
         host.stderr_text()
     );
@@ -95,7 +87,8 @@ const ENDPOINT_VARS: [&str; 4] = [
 fn c7a_m2_endpoint_query_or_fragment_is_refused_without_echo() {
     let mut failures = Vec::new();
     for var in ENDPOINT_VARS {
-        for (suffix, sentinel) in [("/base?tok=C7AQSENTINELq", "C7AQSENTINELq"), ("/base#C7AFRAGSENTq", "C7AFRAGSENTq")] {
+        for (suffix, sentinel) in [("/base?tok=C7AQSENTINELq", "C7AQSENTINELq"), ("/base#C7AFRAGSENTq", "C7AFRAGSENTq")]
+        {
             let stub = OtlpStub::start();
             let ep = format!("{}{suffix}", stub.base_url());
             let (stderr, status) = spawn_expect_exit(&[(var, &ep)], REFUSAL_WAIT);

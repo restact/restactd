@@ -66,16 +66,13 @@ fn runner_or_skip(t: &Tier) -> Option<PathBuf> {
 }
 
 fn discovery(host: &HostProc) -> serde_json::Value {
-    let body = http().get(&format!("{}/.well-known/restact", host.base)).call().unwrap().into_body().read_to_string().unwrap();
+    let body =
+        http().get(&format!("{}/.well-known/restact", host.base)).call().unwrap().into_body().read_to_string().unwrap();
     serde_json::from_str(&body).unwrap()
 }
 
 fn offers(host: &HostProc, media: &str) -> bool {
-    discovery(host)["service"]["acceptedSourceLanguages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|l| l == media)
+    discovery(host)["service"]["acceptedSourceLanguages"].as_array().unwrap().iter().any(|l| l == media)
 }
 
 fn deploy(host: &HostProc, route: &str, media: &str, src: &str) -> u16 {
@@ -157,14 +154,24 @@ fn policy_write_on_withdrawn_tier(t: &Tier, runner: PathBuf, isolation: Option<&
     assert!(!offers(&host, t.media));
 
     let url = format!("{}/v1/pol:old/policy", host.base);
-    let mut pol: serde_json::Value = serde_json::from_str(&http().get(&url).call().unwrap().into_body().read_to_string().unwrap()).unwrap();
+    let mut pol: serde_json::Value =
+        serde_json::from_str(&http().get(&url).call().unwrap().into_body().read_to_string().unwrap()).unwrap();
     pol["write"] = serde_json::json!(["owner", "sub:bob"]);
     let put = status_of(http().put(&url).header("Content-Type", "application/json").send(&pol.to_string()));
-    assert_eq!(put, 204, "a policy-only write to a running verb succeeds on a withdrawn tier; stderr:\n{}", host.stderr_text());
+    assert_eq!(
+        put,
+        204,
+        "a policy-only write to a running verb succeeds on a withdrawn tier; stderr:\n{}",
+        host.stderr_text()
+    );
     let after = http().get(&url).call().unwrap().into_body().read_to_string().unwrap();
     assert!(after.contains("sub:bob"), "the new policy took effect: {after}");
     assert_eq!(invoke(&host, "pol:old"), (200, "old:x".to_string()), "the verb still runs after the policy write");
-    assert_eq!(deploy(&host, "pol:old", t.media, t.new_src), 415, "a code redeploy of the withdrawn tier is still refused");
+    assert_eq!(
+        deploy(&host, "pol:old", t.media, t.new_src),
+        415,
+        "a code redeploy of the withdrawn tier is still refused"
+    );
 }
 
 fn js_policy_write_succeeds_on_a_withdrawn_tier_in_process() {
@@ -212,8 +219,5 @@ fn oss2_discovery_fixes_batch_02() {
 
 #[test]
 fn oss2_discovery_fixes_batch_03() {
-    batch!(
-        py_policy_write_succeeds_on_a_withdrawn_tier_in_process,
-        a_non_boolean_disable_events_value_refuses_boot,
-    );
+    batch!(py_policy_write_succeeds_on_a_withdrawn_tier_in_process, a_non_boolean_disable_events_value_refuses_boot,);
 }

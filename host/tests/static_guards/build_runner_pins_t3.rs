@@ -99,8 +99,7 @@ fn an_unstamped_build_prints_five_tokens_after_restactd_and_no_pins() {
     assert!(o.status.success(), "{}", stderr(&o));
     let info = build_info(&o);
     assert_eq!(
-        info,
-        "dev commit=3f2a9c1d0b7e target=x86_64-unknown-linux-gnu profile=release features=none",
+        info, "dev commit=3f2a9c1d0b7e target=x86_64-unknown-linux-gnu profile=release features=none",
         "version, commit, target, profile, features and nothing else"
     );
     assert!(!info.contains("runner"), "{info}");

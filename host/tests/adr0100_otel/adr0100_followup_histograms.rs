@@ -19,7 +19,9 @@ use restactd::telemetry::metrics_probe::{Kind, MetricsProbe, Point};
 
 const HTTP: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
 const LONG: &[f64] = &[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
-const STORE: &[f64] = &[0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
+const STORE: &[f64] = &[
+    0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
 const FUEL: &[f64] = &[1e3, 1e4, 1e5, 3e5, 1e6, 3e6, 1e7, 3e7, 1e8, 1e9, 1e10, 1e11];
 
 /// (instrument, unit, boundaries, representative value, EXACT expected bucket
@@ -67,14 +69,11 @@ fn every_histogram_has_its_unit_boundaries_and_the_exact_expected_bucket() {
 fn viewed_instruments_keep_their_label_allowlist() {
     // Negative control: the aggregation change must not disturb the D5 keys.
     let probe = MetricsProbe::new();
-    let attrs: Vec<(String, String)> = [
-        ("restact.verb.route", "ws/{id}:v"),
-        ("restact.verb.kind", "function"),
-        ("enduser.id", "leak"),
-    ]
-    .iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
+    let attrs: Vec<(String, String)> =
+        [("restact.verb.route", "ws/{id}:v"), ("restact.verb.kind", "function"), ("enduser.id", "leak")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
     probe.record_value("restact.invoke.fuel", Kind::F64Histogram, 5e6, &attrs);
     let p = only(&probe.collect(), "restact.invoke.fuel");
     let keys: Vec<&str> = p.attrs.keys().map(String::as_str).collect();

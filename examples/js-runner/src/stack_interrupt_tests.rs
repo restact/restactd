@@ -26,7 +26,13 @@ pub(crate) fn no_core_record() {
     const PR_SET_DUMPABLE: std::ffi::c_int = 4;
     // SAFETY: PR_SET_DUMPABLE takes one integer argument; the others are ignored and passed as zero.
     unsafe {
-        prctl(PR_SET_DUMPABLE, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong);
+        prctl(
+            PR_SET_DUMPABLE,
+            0 as std::ffi::c_ulong,
+            0 as std::ffi::c_ulong,
+            0 as std::ffi::c_ulong,
+            0 as std::ffi::c_ulong,
+        );
     }
 }
 
@@ -70,7 +76,8 @@ fn run_jobs(script: &str, heap: usize, ticks: u32) -> String {
     }
     match ctx.with(|c| c.drain_jobs().is_ok()) {
         true => {
-            let marker: String = ctx.with(|c| c.eval("typeof __marker === 'undefined' ? '' : String(__marker)").unwrap_or_default());
+            let marker: String =
+                ctx.with(|c| c.eval("typeof __marker === 'undefined' ? '' : String(__marker)").unwrap_or_default());
             let marker = if marker.is_empty() { String::new() } else { format!(" marker={marker}") };
             format!("jobs-done tripped={}{marker}", tripped.get())
         }
@@ -129,7 +136,13 @@ pub(crate) fn stack_limit_answer() -> String {
 
 /// Runs every `(name, script)` and panics with all the answers that differ from `want`, so one red run names each
 /// variant that is still unguarded.
-pub(crate) fn all_answer(cells: &[(&str, String)], heap: usize, ticks: Option<u32>, want: &dyn Fn(&str) -> bool, expected: &str) {
+pub(crate) fn all_answer(
+    cells: &[(&str, String)],
+    heap: usize,
+    ticks: Option<u32>,
+    want: &dyn Fn(&str) -> bool,
+    expected: &str,
+) {
     let bad: Vec<String> = cells
         .iter()
         .filter_map(|(name, script)| {
@@ -340,7 +353,8 @@ pub(crate) fn swallowing_paths() -> Vec<(&'static str, String)> {
     const POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { {B} } });";
     const THEN_POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'then', { get() { {B} } });";
     const AIP: &str = "var AIP = Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype));";
-    const RESOLVE_HOOK: &str = "Object.defineProperty(Object.prototype, 'then', { get() { {B} }, configurable: true });";
+    const RESOLVE_HOOK: &str =
+        "Object.defineProperty(Object.prototype, 'then', { get() { {B} }, configurable: true });";
     vec![
         // js_promise_constructor, js_promise_try
         ("Promise constructor executor", "new Promise(function () { {B} });".into()),
@@ -408,7 +422,8 @@ pub(crate) fn swallowing_paths() -> Vec<(&'static str, String)> {
 /// Runs each swallowing path with `{B}` replaced by `body`, wrapped by `wrap`, and fails naming every path whose answer
 /// `want` rejects.
 fn all_paths_answer(body: &str, wrap: &dyn Fn(&str) -> String, want: &dyn Fn(&str) -> bool, expected: &str) {
-    let cells: Vec<(&str, String)> = swallowing_paths().into_iter().map(|(n, s)| (n, wrap(&s.replace("{B}", body)))).collect();
+    let cells: Vec<(&str, String)> =
+        swallowing_paths().into_iter().map(|(n, s)| (n, wrap(&s.replace("{B}", body)))).collect();
     all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), want, expected);
 }
 
@@ -417,10 +432,20 @@ fn all_paths_answer(body: &str, wrap: &dyn Fn(&str) -> String, want: &dyn Fn(&st
 fn swallowing_paths_interrupt_and_ordinary_error_controls() {
     // A path entered again and again, each entry spinning until the interrupt: wherever the builtin swallows it the loop goes
     // on, and the call must still end as `cpu-budget`, not through the backstop.
-    all_paths_answer("for (;;) {}", &|s| format!("function invoke(i) {{ for (;;) {{ {s} }} }}"), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+    all_paths_answer(
+        "for (;;) {}",
+        &|s| format!("function invoke(i) {{ for (;;) {{ {s} }} }}"),
+        &|a| cpu_budget(a),
+        "error:cpu-budget (no backstop)",
+    );
     // One swallowed trip, then the script answers: a tripped call is `cpu-budget` whatever it returns. A path whose body never
     // ran would answer `ok:escaped`, so this also shows each cell reaches its spin.
-    all_paths_answer("for (;;) {}", &|s| format!("function invoke(i) {{ {s} return 'escaped'; }}"), &cpu_budget, "cpu-budget");
+    all_paths_answer(
+        "for (;;) {}",
+        &|s| format!("function invoke(i) {{ {s} return 'escaped'; }}"),
+        &cpu_budget,
+        "cpu-budget",
+    );
     // A script that holds the swallowed interrupt (the `error` of a caught `SuppressedError`, the `false` of
     // `Reflect.defineProperty`) and returns it still ends `cpu-budget`.
     for script in [
@@ -446,7 +471,10 @@ fn async_generator_and_thenable_job_interrupts() {
     // the `then` of a thenable that a `for await` awaits) comes out of the job, as it does for a plain `then` handler, and the
     // queue does not run on. These cells drain the queue as an embedder does, without the runner's stop check before each job, so the engine's own handling is what they show.
     let cells = [
-        ("async generator return", "var g = (async function*(){ try { yield 1; } finally { for(;;){} } })(); g.next(); g.return(1);"),
+        (
+            "async generator return",
+            "var g = (async function*(){ try { yield 1; } finally { for(;;){} } })(); g.next(); g.return(1);",
+        ),
         ("for await", "(async function(){ for await (var x of [{ then(){ for(;;){} } }]) {} })();"),
         ("await of a thenable", "(async function(){ await { then(){ for(;;){} } }; })();"),
         ("then handler (control)", "Promise.resolve().then(function(){ for(;;){} });"),
@@ -465,7 +493,11 @@ fn async_generator_and_thenable_job_interrupts() {
 
     // Patch 0085: an async generator that spins in its first run, from `next()`, ends the call as `cpu-budget` itself, not through
     // the runner's backstop after a promise was rejected with the interrupt for each spin.
-    let got = answer("function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }", MIN_SCRIPT_HEAP_BYTES, Some(TICKS));
+    let got = answer(
+        "function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }",
+        MIN_SCRIPT_HEAP_BYTES,
+        Some(TICKS),
+    );
     assert!(cpu_budget(&got), "async generator resume loop: want cpu-budget, got {got}");
 }
 
@@ -484,7 +516,11 @@ fn c081d50c_a_script_class_compiled_at_the_heap_cap_never_hangs() {
         let (mut lo, mut hi) = (MIN_SCRIPT_HEAP_BYTES, 4 * MIN_SCRIPT_HEAP_BYTES);
         while hi - lo > 64 {
             let mid = lo + (hi - lo) / 2;
-            if answer(&filled, mid, None) == "ok:filled" { hi = mid } else { lo = mid }
+            if answer(&filled, mid, None) == "ok:filled" {
+                hi = mid
+            } else {
+                lo = mid
+            }
         }
         let script = format!(
             "function invoke(i){{ {fill} try {{ new RegExp('\\\\p{{{property}}}', 'u'); return 'compiled'; }} catch (e) {{ return 'caught'; }} }}"
@@ -492,7 +528,11 @@ fn c081d50c_a_script_class_compiled_at_the_heap_cap_never_hangs() {
         let (mut lo2, mut hi2) = (hi, hi + 2 * MIN_SCRIPT_HEAP_BYTES);
         while hi2 - lo2 > 64 {
             let mid = lo2 + (hi2 - lo2) / 2;
-            if answer(&script, mid, None) == "ok:compiled" { hi2 = mid } else { lo2 = mid }
+            if answer(&script, mid, None) == "ok:compiled" {
+                hi2 = mid
+            } else {
+                lo2 = mid
+            }
         }
         for heap in (hi2.saturating_sub(24 * 1024)..hi2 + 1024).step_by(256) {
             let got = answer(&script, heap, None);
@@ -508,14 +548,19 @@ fn c081d50c_a_script_class_compiled_at_the_heap_cap_never_hangs() {
             }
         }
     }
-    assert!(compiled > 0 && refused > 0, "the sweep never crossed the heap cap inside a compile ({compiled} compiled, {refused} refused)");
+    assert!(
+        compiled > 0 && refused > 0,
+        "the sweep never crossed the heap cap inside a compile ({compiled} compiled, {refused} refused)"
+    );
 }
 
 /// Error.prepareStackTrace is script that runs while an error is built, and it is polled like any other: the tick cap's trip
 /// can land inside it. The trip is uncatchable, so the error being built
 /// is replaced by it and the call ends as `cpu-budget`, never through the backstop.
 fn prepare_loop(body: &str) -> String {
-    format!("function invoke(i){{ Error.prepareStackTrace = function (e, s) {{ return 'x'; }}; for (;;) {{ {body} }} }}")
+    format!(
+        "function invoke(i){{ Error.prepareStackTrace = function (e, s) {{ return 'x'; }}; for (;;) {{ {body} }} }}"
+    )
 }
 
 #[test]
@@ -680,7 +725,11 @@ fn nothing_ran_after_the_trip(cells: &[(&str, String)], drain: bool) {
             (a != "refused=false tripped=true trace=").then(|| format!("  {name}: {a}"))
         })
         .collect();
-    assert!(bad.is_empty(), "want refused=false tripped=true trace= (no script ran after the trip):\n{}", bad.join("\n"));
+    assert!(
+        bad.is_empty(),
+        "want refused=false tripped=true trace= (no script ran after the trip):\n{}",
+        bad.join("\n")
+    );
 }
 
 /// A hook that spins the first time an error of `class` is built, so the trip lands in the hook of exactly that error.
@@ -879,7 +928,11 @@ fn wrong_receiver_and_async_generator_request_trips_and_controls() {
         .iter()
         .filter_map(|(name, script, drain)| {
             let a = probe(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), *drain, false);
-            let want = if *drain { "refused=false tripped=false trace=r:TypeError" } else { "refused=false tripped=false trace=c:TypeError" };
+            let want = if *drain {
+                "refused=false tripped=false trace=r:TypeError"
+            } else {
+                "refused=false tripped=false trace=c:TypeError"
+            };
             (a != want).then(|| format!("  {name}: {a} (want {want})"))
         })
         .collect();

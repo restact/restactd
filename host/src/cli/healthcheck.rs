@@ -140,7 +140,13 @@ fn first_connection_by(
 
 /// Probe `/healthz`, or `/readyz` when `ready`, at the addresses `bind` names.
 pub(super) fn run(var: &'static str, bind: &str, ready: bool, timeout: Duration) -> Result<(), Failure> {
-    run_with(var, bind, timeout, move |b| targets(var, b), |addr, left| probe(addr, if ready { "/readyz" } else { "/healthz" }, left))
+    run_with(
+        var,
+        bind,
+        timeout,
+        move |b| targets(var, b),
+        |addr, left| probe(addr, if ready { "/readyz" } else { "/healthz" }, left),
+    )
 }
 
 /// `run` with the resolver and the probe injected. The deadline starts before resolution, and the
@@ -170,7 +176,10 @@ fn run_with(
             return Err(Failure { code: 1, msg: format!("timed out resolving {var} {bind:?}") })
         }
         Err(RecvTimeoutError::Disconnected) => {
-            return Err(Failure { code: 1, msg: format!("the resolver thread for {var} {bind:?} ended without an answer") })
+            return Err(Failure {
+                code: 1,
+                msg: format!("the resolver thread for {var} {bind:?} ended without an answer"),
+            })
         }
     };
     first_connection_by(deadline, addrs, try_addr)

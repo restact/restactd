@@ -38,7 +38,15 @@ fn declare(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, read:
     declare_with(exec, route, name, final_, false, read, write)
 }
 
-fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, inherit: bool, read: Subject, write: Subject) {
+fn declare_with(
+    exec: &WasmtimeExecutor,
+    route: &str,
+    name: &str,
+    final_: bool,
+    inherit: bool,
+    read: Subject,
+    write: Subject,
+) {
     let dv = DeployedVerb {
         call_owners: Default::default(),
         declared: Default::default(),
@@ -85,7 +93,14 @@ fn stored(exec: &WasmtimeExecutor, path: &str, name: &str) -> Option<serde_json:
     exec.ctx.store.get_attrs(path).unwrap_or_default().get(name).cloned()
 }
 
-fn cas(exec: &WasmtimeExecutor, path: &str, name: &str, value: &str, expected: Option<&str>, by: &Principal) -> Result<(), InvokeError> {
+fn cas(
+    exec: &WasmtimeExecutor,
+    path: &str,
+    name: &str,
+    value: &str,
+    expected: Option<&str>,
+    by: &Principal,
+) -> Result<(), InvokeError> {
     exec.object_set_at_if(path, name, json!(value), expected.map(|e| json!(e)), by)
 }
 
@@ -161,7 +176,8 @@ fn nr_member_acl_write_without_read_never_compares_expected() {
     cas(&e, "acl/1", "open", "o2", Some("o"), &bob).expect("control: a member bob may read swaps on a match");
     let r = cas(&e, "acl/1", "open", "o3", Some("wrong"), &bob);
     assert!(is_precondition_failed(&r), "control: and fails on a mismatch: {r:?}");
-    cas(&e, "acl/1", "m", "alice-was-here", Some("x"), &who("alice")).expect("control: the owner reads m, so a match swaps");
+    cas(&e, "acl/1", "m", "alice-was-here", Some("x"), &who("alice"))
+        .expect("control: the owner reads m, so a match swaps");
 }
 
 /// A principal who lacks write authority is refused for that, not told `precondition-failed`: the
@@ -226,7 +242,11 @@ fn nr_unstored_inherit_member_read_through_its_holder_compares_as_usual() {
     e.ctx.store.put_attrs("hold", &holder).expect("seed the holder");
     seed(&e, "hold/1", OPEN_WRITE, &[("other", "o")]);
     let bob = who("bob");
-    assert_eq!(e.ctx.object_get_at("hold/1", "m", &bob), Some(json!("held")), "vacuity: bob reads it through the holder");
+    assert_eq!(
+        e.ctx.object_get_at("hold/1", "m", &bob),
+        Some(json!("held")),
+        "vacuity: bob reads it through the holder"
+    );
     let r = cas(&e, "hold/1", "m", "x", Some("wrong"), &bob);
     assert!(is_precondition_failed(&r), "a wrong expected fails: {r:?}");
     assert_eq!(stored(&e, "hold/1", "m"), None);

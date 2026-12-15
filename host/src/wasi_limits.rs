@@ -98,7 +98,9 @@ impl WasiLimits {
     pub(crate) fn for_worker_lookup(get: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
         for (var, _) in Self::default().as_env() {
             if get(var).is_none() {
-                return Err(format!("{var} is not set; a worker takes it from its parent and refuses to start without it"));
+                return Err(format!(
+                    "{var} is not set; a worker takes it from its parent and refuses to start without it"
+                ));
             }
         }
         Self::from_lookup(get)

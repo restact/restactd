@@ -10,8 +10,8 @@ use crate::sync::LockExt as _;
 
 use axum::http::HeaderName;
 
-use crate::shared_state::{IdemOutcome, OpCreate, OperationView};
 use crate::claim_limiter::Admission;
+use crate::shared_state::{IdemOutcome, OpCreate, OperationView};
 
 /// A 128-bit unguessable token (URL-safe base64) — the unpredictable suffix of an
 /// async-operation id (M3). `getrandom` reads the OS CSPRNG; on the (practically
@@ -100,7 +100,10 @@ where
 /// Run a covered store read on the blocking pool, holding its read permit until the read returns
 /// (ADR-0175). The permit moves into the blocking task, so a request dropped after the hop leaves it with
 /// the running read. Store calls park their thread on PostgreSQL, so they must not run on a runtime worker.
-pub(crate) async fn run_blocking_read<F, R>(permit: crate::read_limiter::ReadPermit, f: F) -> Result<R, tokio::task::JoinError>
+pub(crate) async fn run_blocking_read<F, R>(
+    permit: crate::read_limiter::ReadPermit,
+    f: F,
+) -> Result<R, tokio::task::JoinError>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
@@ -151,10 +154,7 @@ fn read_pause() {
 fn read_pause() {}
 
 /// Run `f` on the blocking pool holding an already-acquired permit (released when it ends).
-pub(crate) async fn run_with_permit<F, R>(
-    permit: InflightPermit,
-    f: F,
-) -> Result<R, tokio::task::JoinError>
+pub(crate) async fn run_with_permit<F, R>(permit: InflightPermit, f: F) -> Result<R, tokio::task::JoinError>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
@@ -250,7 +250,9 @@ pub(crate) async fn invoke_op(
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
                     crate::write_scope::with_invoke_write_scope(write_scope, || {
-                        crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke(&route2, Some(required), &principal, input))
+                        crate::wasm_exec::with_request_deadline(deadline, || {
+                            st.exec.invoke(&route2, Some(required), &principal, input)
+                        })
                     })
                 })
             })
@@ -286,14 +288,9 @@ pub(crate) async fn invoke_op(
                             r.headers_mut().insert(ETAG, hv);
                         }
                         // The same cache marking as the 200 below.
-                        r.headers_mut().insert(
-                            axum::http::header::CACHE_CONTROL,
-                            HeaderValue::from_static("private, no-cache"),
-                        );
-                        r.headers_mut().insert(
-                            axum::http::header::VARY,
-                            HeaderValue::from_static("Authorization"),
-                        );
+                        r.headers_mut()
+                            .insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+                        r.headers_mut().insert(axum::http::header::VARY, HeaderValue::from_static("Authorization"));
                         return r;
                     }
                 }
@@ -312,22 +309,12 @@ pub(crate) async fn invoke_op(
                 // `private` and `Vary` on Authorization; the ETag still enables a safe
                 // per-client revalidation. (A genuinely caller-independent verb is a
                 // future opt-in to public caching.)
-                resp.headers_mut().insert(
-                    axum::http::header::CACHE_CONTROL,
-                    HeaderValue::from_static("private, no-cache"),
-                );
-                resp.headers_mut().insert(
-                    axum::http::header::VARY,
-                    HeaderValue::from_static("Authorization"),
-                );
+                resp.headers_mut()
+                    .insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+                resp.headers_mut().insert(axum::http::header::VARY, HeaderValue::from_static("Authorization"));
                 return resp;
             }
-            produced_response_with_read_set(
-                state,
-                bytes,
-                chosen,
-                Some((&reqctx, &requesting_principal)),
-            )
+            produced_response_with_read_set(state, bytes, chosen, Some((&reqctx, &requesting_principal)))
         }
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => {
@@ -475,7 +462,13 @@ pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option
 ///
 /// The store call runs in a blocking hop that holds a claim-limiter permit, and the guard is built in the
 /// hop, so a claim the store grants has an owner even if the request is dropped mid-hop (ADR-0183).
-async fn idem_gate(state: &Arc<AppState>, route: &str, principal: &Principal, key: &str, http: bool) -> Result<IdemClaim, Box<Response>> {
+async fn idem_gate(
+    state: &Arc<AppState>,
+    route: &str,
+    principal: &Principal,
+    key: &str,
+    http: bool,
+) -> Result<IdemClaim, Box<Response>> {
     let adm = state.claim_limiter.begin(state, principal).await.map_err(|r| Box::new(r.response(route)))?;
     idem_gate_in(state, route, principal, adm, key, http).await.map(|(claim, _adm)| claim)
 }
@@ -504,7 +497,12 @@ async fn idem_gate_in(
         Err(StartingHopError::Join(join)) => {
             // The panic text can carry store detail, so the client gets a fixed one.
             tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "idempotency claim task failed: {join}");
-            return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the idempotency claim could not be completed".to_string(), route)));
+            return Err(Box::new(problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the idempotency claim could not be completed".to_string(),
+                route,
+            )));
         }
     };
     Err(Box::new(match outcome {
@@ -524,11 +522,14 @@ async fn idem_gate_in(
         IdemOutcome::PrincipalSaturated => problem(
             StatusCode::TOO_MANY_REQUESTS,
             "quota",
-            "this caller already has its maximum number of idempotent requests in flight; retry when one finishes".to_string(),
+            "this caller already has its maximum number of idempotent requests in flight; retry when one finishes"
+                .to_string(),
             route,
         ),
         // The hop returns a guard for `Claimed`, so this arm is not reached.
-        IdemOutcome::Claimed => problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "claim outcome lost".to_string(), route),
+        IdemOutcome::Claimed => {
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "claim outcome lost".to_string(), route)
+        }
     }))
 }
 
@@ -540,7 +541,12 @@ fn replay_response(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bo
     // the replaying request carried, and a record that cannot be read is never served as though it were unscoped.
     let Some((scope, inner)) = unwrap_scoped(&stored) else {
         tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
-        return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the stored result for this Idempotency-Key is unreadable".to_string(), route);
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "the stored result for this Idempotency-Key is unreadable".to_string(),
+            route,
+        );
     };
     let mut resp = replay_unwrapped(state, route, inner.to_vec(), http);
     resp.extensions_mut().insert(crate::write_scope::ReplayedScope(scope));
@@ -566,13 +572,20 @@ fn replay_unwrapped(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: b
         return resp;
     }
     let replayed = if http {
-        decode_http_replay(&stored).map(|(status, fields, ct, body)| http_verb_response(state, VerbKind::Action, status, &fields, ct, body, None, None, route))
+        decode_http_replay(&stored).map(|(status, fields, ct, body)| {
+            http_verb_response(state, VerbKind::Action, status, &fields, ct, body, None, None, route)
+        })
     } else {
         decode_replay(stored).map(|(ct, bytes)| produced_response_with_read_set(state, bytes, ct, None))
     };
     replayed.unwrap_or_else(|| {
         tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
-        problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the stored result for this Idempotency-Key is unreadable".to_string(), route)
+        problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "the stored result for this Idempotency-Key is unreadable".to_string(),
+            route,
+        )
     })
 }
 
@@ -630,7 +643,19 @@ pub(crate) async fn invoke_action(
     // honoring an anonymous Idempotency-Key would let one anonymous caller replay or
     // skip another's action. So an anonymous request ignores the key and just runs.
     let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
-        return invoke_op(state, route, VerbKind::Action, principal, body, Preconditions::default(), headers, actor, write_scope, deadline).await;
+        return invoke_op(
+            state,
+            route,
+            VerbKind::Action,
+            principal,
+            body,
+            Preconditions::default(),
+            headers,
+            actor,
+            write_scope,
+            deadline,
+        )
+        .await;
     };
     // The claim moves into the blocking closure, so it outlives a dropped request for as long as the
     // verb runs.
@@ -666,7 +691,13 @@ pub(crate) async fn invoke_action(
         // A failed run records no result, so the key is released and a retry can run.
         match &res {
             Ok(bytes) => {
-                claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), encode_replay(response_media_type(&reqctx2).as_deref(), bytes)));
+                claim.state.shared.idem_commit(
+                    &claim.ck,
+                    wrap_scoped(
+                        stored_scope.as_deref(),
+                        encode_replay(response_media_type(&reqctx2).as_deref(), bytes),
+                    ),
+                );
                 claim.disarm();
             }
             // A worker lost without a reply may have committed: the key stays taken (ADR-0161 D21).
@@ -683,14 +714,7 @@ pub(crate) async fn invoke_action(
     crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
     match result {
-        Ok(Ok(bytes)) => {
-            produced_response_with_read_set(
-                state,
-                bytes,
-                chosen,
-                Some((&reqctx, &requesting_principal)),
-            )
-        }
+        Ok(Ok(bytes)) => produced_response_with_read_set(state, bytes, chosen, Some((&reqctx, &requesting_principal))),
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
@@ -757,7 +781,11 @@ pub(crate) fn is_http_route(state: &AppState, route: &str) -> bool {
 
 /// The entry for a `:verb` route request: it carries the raw header map when the host serves HTTP
 /// verbs, so the executor can extract the declared fields once the record resolves (ADR-0161 D12).
-pub(crate) fn route_entry(state: &AppState, method: &str, headers: &axum::http::HeaderMap) -> crate::http_verb::frame::HttpEntry {
+pub(crate) fn route_entry(
+    state: &AppState,
+    method: &str,
+    headers: &axum::http::HeaderMap,
+) -> crate::http_verb::frame::HttpEntry {
     let entry = crate::http_verb::frame::HttpEntry::new(method);
     match &state.http_verbs {
         Some(cfg) => entry.with_request(headers, cfg),
@@ -855,7 +883,9 @@ fn http_verb_response(
             if let Some(pre) = pre {
                 match pre.evaluate_read(Some(&etag)) {
                     Ok(()) => {}
-                    Err(crate::preconditions::ReadPrecondition::Invalid(m)) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
+                    Err(crate::preconditions::ReadPrecondition::Invalid(m)) => {
+                        return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
+                    }
                     Err(crate::preconditions::ReadPrecondition::Failed) => {
                         return problem(
                             StatusCode::PRECONDITION_FAILED,
@@ -926,7 +956,8 @@ async fn run_http_verb(
     let (st, route2, input) = (state.clone(), route.to_string(), body.to_vec());
     let scheme = webhook.as_ref().map(|w| w.scheme.clone()).unwrap_or_default();
     // Set when the start re-stamp finds the identity no longer ours; the closure then does not run the verb.
-    let lost: Arc<std::sync::Mutex<Option<crate::webhook_replay::WebhookStart>>> = Arc::new(std::sync::Mutex::new(None));
+    let lost: Arc<std::sync::Mutex<Option<crate::webhook_replay::WebhookStart>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let lost2 = lost.clone();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
@@ -946,7 +977,9 @@ async fn run_http_verb(
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
                     crate::write_scope::with_invoke_write_scope(write_scope, || {
-                        crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke_http(&route2, Some(kind), &principal, input, entry))
+                        crate::wasm_exec::with_request_deadline(deadline, || {
+                            st.exec.invoke_http(&route2, Some(kind), &principal, input, entry)
+                        })
                     })
                 })
             })
@@ -985,11 +1018,17 @@ async fn run_http_verb(
                 // Stored only below 400; a refusal or an error releases the claim.
                 Ok(o) if o.status < 400 => {
                     let ct = o.content_type.clone().or_else(|| reqctx2.ran_produces());
-                    claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), encode_http_replay(o, ct.as_deref())));
+                    claim.state.shared.idem_commit(
+                        &claim.ck,
+                        wrap_scoped(stored_scope.as_deref(), encode_http_replay(o, ct.as_deref())),
+                    );
                     claim.disarm();
                 }
                 Err(_) if reqctx2.unknown_outcome() => {
-                    claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), vec![ENVELOPE_UNKNOWN]));
+                    claim
+                        .state
+                        .shared
+                        .idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), vec![ENVELOPE_UNKNOWN]));
                     claim.disarm();
                 }
                 _ => claim.release_inline(),
@@ -1059,7 +1098,22 @@ pub(crate) async fn invoke_http_function(
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
 ) -> Response {
-    match run_http_verb(state, route, VerbKind::Function, entry, principal, body, headers, actor, write_scope, None, None, deadline).await {
+    match run_http_verb(
+        state,
+        route,
+        VerbKind::Function,
+        entry,
+        principal,
+        body,
+        headers,
+        actor,
+        write_scope,
+        None,
+        None,
+        deadline,
+    )
+    .await
+    {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Function, run, &reqctx, &who, Some(&pre)),
         Err(resp) => *resp,
     }
@@ -1099,15 +1153,28 @@ pub(crate) async fn invoke_http_action(
         }
     }
     let claim = match idem.filter(|_| !principal.is_anonymous()) {
-        Some(key) => {
-            match idem_gate(state, route, &principal, &key, true).await {
-                Ok(c) => Some(c),
-                Err(resp) => return *resp,
-            }
-        }
+        Some(key) => match idem_gate(state, route, &principal, &key, true).await {
+            Ok(c) => Some(c),
+            Err(resp) => return *resp,
+        },
         None => None,
     };
-    match run_http_verb(state, route, VerbKind::Action, entry, principal, body, headers, actor, write_scope, claim, webhook, deadline).await {
+    match run_http_verb(
+        state,
+        route,
+        VerbKind::Action,
+        entry,
+        principal,
+        body,
+        headers,
+        actor,
+        write_scope,
+        claim,
+        webhook,
+        deadline,
+    )
+    .await
+    {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Action, run, &reqctx, &who, None),
         Err(resp) => *resp,
     }
@@ -1237,7 +1304,10 @@ async fn webhook_pipeline(
         run_blocking_read_keeping(read_permit, move || {
             let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
             let readers_resolver = crate::discovery::RequestReaders::new(&exec_readers);
-            state.exec.verb_policy(&route).is_none_or(|p| p.allows(crate::policy::Action::Execute, &principal, &readers_resolver))
+            state
+                .exec
+                .verb_policy(&route)
+                .is_none_or(|p| p.allows(crate::policy::Action::Execute, &principal, &readers_resolver))
         })
         .await
     };
@@ -1246,7 +1316,12 @@ async fn webhook_pipeline(
         Err(j) => {
             // The panic text can carry internal detail, so the client gets a fixed one.
             tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execute check failed: {j}");
-            return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execute check could not be completed".to_string(), route)));
+            return Err(Box::new(problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the execute check could not be completed".to_string(),
+                route,
+            )));
         }
     };
     if !allowed {
@@ -1257,7 +1332,8 @@ async fn webhook_pipeline(
         };
         return Err(Box::new(invoke_error_to_problem(route, e)));
     }
-    let scheme = crate::http_verb::webhook::schemes::Scheme::from_name(&decl.scheme).ok_or_else(|| refuse(v::unavailable("not-bound")))?;
+    let scheme = crate::http_verb::webhook::schemes::Scheme::from_name(&decl.scheme)
+        .ok_or_else(|| refuse(v::unavailable("not-bound")))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let parsed = Arc::new(v::parse_fields(scheme, entry.raw_headers(), now).map_err(refuse)?);
     // The reference read is a store call, so it runs off the reactor (ADR-0100 D4 carries the span across).
@@ -1273,7 +1349,8 @@ async fn webhook_pipeline(
     reference.map_err(|_| refuse(v::unavailable("secret-unavailable")))?.map_err(refuse)?;
     let tag = v::owner_tag(owner);
     let key = v::resolve_key(cache, tag, &decl.secret, scheme).await.map_err(refuse)?;
-    let mac = v::check_signature(&cfg.mac, cache, tag, &decl.secret, scheme, &parsed, body, key).await.map_err(refuse)?;
+    let mac =
+        v::check_signature(&cfg.mac, cache, tag, &decl.secret, scheme, &parsed, body, key).await.map_err(refuse)?;
     // Step 7: the identity is the verb's defining route, never the request's spelling.
     let id = v::replay_identity(defining.as_deref().unwrap_or(route), &decl.secret, &mac);
     // On PostgreSQL the claim is a round trip, so it runs in a blocking hop holding a claim-limiter permit under
@@ -1317,7 +1394,12 @@ async fn webhook_pipeline(
         Err(()) => {
             audit("quota", None);
             guard.release_awaited().await;
-            return Err(Box::new(problem(StatusCode::TOO_MANY_REQUESTS, "quota", "the owner's webhook account has too many deliveries in flight".to_string(), route)));
+            return Err(Box::new(problem(
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota",
+                "the owner's webhook account has too many deliveries in flight".to_string(),
+                route,
+            )));
         }
     };
     Ok(WebhookRun { guard, scheme: decl.scheme.clone(), slot, account })
@@ -1385,7 +1467,10 @@ impl AsyncStart {
         use tracing::Instrument as _;
         let root = crate::telemetry::new_async_root_linked_to_kickoff();
         let stored_scope = write_scope.clone();
-        rt.spawn(continue_operation(state, id.clone(), route, principal, actor, write_scope, input, slot, charge).instrument(root));
+        rt.spawn(
+            continue_operation(state, id.clone(), route, principal, actor, write_scope, input, slot, charge)
+                .instrument(root),
+        );
 
         let status_url = format!("/operations/{id}");
         // One serialization feeds the response and the stored record, so a replay is identical.
@@ -1397,7 +1482,9 @@ impl AsyncStart {
             resp.headers_mut().insert(LOCATION, v);
         }
         if let Some(mut c) = claim.take() {
-            c.state.shared.idem_commit(&c.ck, wrap_scoped(stored_scope.as_deref(), encode_async_replay(&status_url, &body)));
+            c.state
+                .shared
+                .idem_commit(&c.ck, wrap_scoped(stored_scope.as_deref(), encode_async_replay(&status_url, &body)));
             c.disarm();
         }
         resp
@@ -1428,7 +1515,9 @@ async fn continue_operation(
         // in the request that started it, however long the operation runs.
         let res = crate::delegation::with_invoke_delegated(actor.is_some(), || {
             crate::delegation::with_invoke_actor(actor, || {
-                crate::write_scope::with_invoke_write_scope(write_scope, || st_inner.exec.invoke(&r, Some(VerbKind::Action), &principal, input))
+                crate::write_scope::with_invoke_write_scope(write_scope, || {
+                    st_inner.exec.invoke(&r, Some(VerbKind::Action), &principal, input)
+                })
             })
         });
         let outcome = match res {
@@ -1448,7 +1537,12 @@ async fn continue_operation(
     if let Err(join) = result {
         // The panic text can carry store detail, and the operation record is readable by the caller.
         tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "asynchronous operation task failed: {join}");
-        let outcome = Err(problem_value(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), &route));
+        let outcome = Err(problem_value(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "the execution task failed".to_string(),
+            &route,
+        ));
         let permit = st.claim_limiter.finish().await;
         let _ = hop_holding(permit, move || st.shared.op_settle(&id, outcome)).await;
     }
@@ -1508,7 +1602,12 @@ pub(crate) async fn start_async(
         Err(join) => {
             // The claim's guard went down with the closure and released itself.
             tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "asynchronous start task failed: {join}");
-            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the asynchronous start could not be completed".to_string(), route)
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the asynchronous start could not be completed".to_string(),
+                route,
+            )
         }
     }
 }
@@ -1538,10 +1637,7 @@ pub(crate) async fn list_operations(state: State<Arc<AppState>>, headers: Header
     list_operations_inner(state, headers).instrument(auth_span).await
 }
 
-async fn list_operations_inner(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
+async fn list_operations_inner(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let (principal, _) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -1567,21 +1663,14 @@ async fn list_operations_inner(
             )
         }
     };
-    let mine: Vec<serde_json::Value> = listed
-        .iter()
-        .map(|(id, op)| operation_json(id, op))
-        .collect();
+    let mine: Vec<serde_json::Value> = listed.iter().map(|(id, op)| operation_json(id, op)).collect();
     json_response(StatusCode::OK, serde_json::json!({ "operations": mine }))
 }
 
 /// Poll an asynchronous operation (AIP-151). Owner-scoped: a caller that is not
 /// the operation's owner is told it does not exist (404), so the sequential `op-N`
 /// id is not a handle onto another tenant's work.
-pub(crate) async fn get_operation(
-    state: State<Arc<AppState>>,
-    headers: HeaderMap,
-    id: Path<String>,
-) -> Response {
+pub(crate) async fn get_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: Path<String>) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
     get_operation_inner(state, headers, id).instrument(auth_span).await
@@ -1601,14 +1690,7 @@ async fn get_operation_inner(
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &id) {
         return resp;
     }
-    let not_found = || {
-        problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no operation '{id}'"),
-            &id,
-        )
-    };
+    let not_found = || problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id);
     if state.is_anonymous_under_auth(&principal) {
         return not_found();
     }
@@ -1620,11 +1702,7 @@ async fn get_operation_inner(
 
 /// Request cancellation of an asynchronous operation (best-effort). Owner-scoped,
 /// like `get_operation`: only the operation's owner may cancel it.
-pub(crate) async fn cancel_operation(
-    state: State<Arc<AppState>>,
-    headers: HeaderMap,
-    id: Path<String>,
-) -> Response {
+pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: Path<String>) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
     cancel_operation_inner(state, headers, id).instrument(auth_span).await
@@ -1646,9 +1724,7 @@ async fn cancel_operation_inner(
     }
     // Anonymous callers own no operations under configured auth: the M3 401,
     // before the store is consulted.
-    if let Some(resp) =
-        crate::deny_anonymous_mutation(&state, &principal, &axum::http::Method::DELETE)
-    {
+    if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &axum::http::Method::DELETE) {
         return resp;
     }
     // ADR-0109 D5: cancelling an operation is a change, refused to a read-only
@@ -1660,12 +1736,7 @@ async fn cancel_operation_inner(
     match state.shared.op_cancel(&id, principal.label()) {
         Some(op) => json_response(StatusCode::OK, operation_json(&id, &op)),
         // Non-owner or absent: indistinguishable (404), so an id isn't a handle.
-        None => problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no operation '{id}'"),
-            &id,
-        ),
+        None => problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id),
     }
 }
 
@@ -1817,12 +1888,7 @@ enum ReadSetHeader {
 /// marks that the collector's internal safety valve was hit, so `raw_paths` is known
 /// INCOMPLETE. `principal` is the REQUESTING principal (never a `runs_as=owner`
 /// invocation's internal runtime principal).
-fn read_set_headers(
-    exec: &dyn Executor,
-    raw_paths: &[String],
-    capped: bool,
-    principal: &Principal,
-) -> ReadSetHeader {
+fn read_set_headers(exec: &dyn Executor, raw_paths: &[String], capped: bool, principal: &Principal) -> ReadSetHeader {
     if capped {
         // The true read set is larger than what was tracked. Neither an exact list
         // nor a coarse ancestor can be trusted from a PARTIAL set — a coarse
@@ -1842,11 +1908,8 @@ fn read_set_headers(
     // Disclosure filter FIRST (ADR-0083): keep only paths the REQUESTING principal
     // could read directly right now — never the runs-as principal that may have
     // actually performed the read inside the invocation.
-    let mut filtered: Vec<String> = raw_paths
-        .iter()
-        .filter(|p| exec.object_directly_readable(p, principal))
-        .cloned()
-        .collect();
+    let mut filtered: Vec<String> =
+        raw_paths.iter().filter(|p| exec.object_directly_readable(p, principal)).cloned().collect();
     filtered.sort();
     filtered.dedup();
     if filtered.is_empty() {
@@ -1958,25 +2021,15 @@ mod tests {
         for h in handles {
             h.await.unwrap();
         }
-        assert_eq!(
-            max_seen.load(Ordering::SeqCst),
-            1,
-            "a 1-permit limiter must serialize wasm"
-        );
+        assert_eq!(max_seen.load(Ordering::SeqCst), 1, "a 1-permit limiter must serialize wasm");
     }
 
     // ---- ADR-0083 half 1: `common_ancestor` + `read_set_headers` -------------
 
     #[test]
     fn common_ancestor_of_siblings_and_of_a_single_path() {
-        assert_eq!(
-            common_ancestor(&["ws/w1/pages/p1".into(), "ws/w1/pages/p2".into()]),
-            Some("ws/w1/pages".into())
-        );
-        assert_eq!(
-            common_ancestor(&["ws/w1/pages/p1".into(), "ws/w1/tables/t1".into()]),
-            Some("ws/w1".into())
-        );
+        assert_eq!(common_ancestor(&["ws/w1/pages/p1".into(), "ws/w1/pages/p2".into()]), Some("ws/w1/pages".into()));
+        assert_eq!(common_ancestor(&["ws/w1/pages/p1".into(), "ws/w1/tables/t1".into()]), Some("ws/w1".into()));
         // A single path is its own (trivial) ancestor.
         assert_eq!(common_ancestor(&["only/one".into()]), Some("only/one".into()));
         // No shared top-level segment at all → no grammar-valid ancestor.
@@ -1993,10 +2046,7 @@ mod tests {
     }
 
     fn alice() -> Principal {
-        Principal {
-            subject: Some("alice".into()),
-            ..Principal::anonymous()
-        }
+        Principal { subject: Some("alice".into()), ..Principal::anonymous() }
     }
 
     /// Seed `path` as a plain public object (readable by anyone).
@@ -2050,10 +2100,7 @@ mod tests {
             raw.push(p);
         }
         let joined_len: usize = raw.iter().map(|p| p.len() + 2).sum();
-        assert!(
-            joined_len > MAX_READ_SET_BYTES,
-            "fixture must actually exceed the byte bound: {joined_len}"
-        );
+        assert!(joined_len > MAX_READ_SET_BYTES, "fixture must actually exceed the byte bound: {joined_len}");
         match read_set_headers(&exec, &raw, false, &anon()) {
             ReadSetHeader::Coarse(anc) => {
                 assert_eq!(anc, format!("workspace/{padding}"));
@@ -2090,7 +2137,12 @@ mod tests {
 
     /// One record of each inner format a result is stored in.
     fn inner_records() -> Vec<(&'static str, Vec<u8>)> {
-        let out = crate::http_verb::frame::HttpOutcome { status: 201, headers: vec![("x-a".into(), "b".into())], content_type: Some("text/plain".into()), body: b"hello".to_vec() };
+        let out = crate::http_verb::frame::HttpOutcome {
+            status: 201,
+            headers: vec![("x-a".into(), "b".into())],
+            content_type: Some("text/plain".into()),
+            body: b"hello".to_vec(),
+        };
         vec![
             ("sync", encode_replay(Some("text/html"), b"body")),
             ("http", encode_http_replay(&out, Some("text/plain"))),
@@ -2117,7 +2169,8 @@ mod tests {
     fn an_unscoped_record_is_stored_unchanged_and_reads_as_unscoped() {
         for (what, inner) in inner_records() {
             assert_eq!(wrap_scoped(None, inner.clone()), inner, "{what}: no scope, no wrapper");
-            let (echo, rest) = unwrap_scoped(&inner).unwrap_or_else(|| panic!("{what}: a record from before the feature is unreadable"));
+            let (echo, rest) = unwrap_scoped(&inner)
+                .unwrap_or_else(|| panic!("{what}: a record from before the feature is unreadable"));
             assert!(echo.is_none(), "{what}: a record from before the feature has no scope");
             assert_eq!(rest, inner.as_slice(), "{what}: and is read whole");
         }
@@ -2144,7 +2197,9 @@ mod tests {
     }
 
     fn replayed(resp: &Response) -> Option<Option<String>> {
-        resp.extensions().get::<crate::write_scope::ReplayedScope>().map(|r| r.0.as_ref().map(|v| v.to_str().expect("ascii").to_string()))
+        resp.extensions()
+            .get::<crate::write_scope::ReplayedScope>()
+            .map(|r| r.0.as_ref().map(|v| v.to_str().expect("ascii").to_string()))
     }
 
     #[test]
@@ -2154,13 +2209,30 @@ mod tests {
         for (what, inner) in inner_records() {
             let http = what == "http";
             let scoped = replay_response(&state, "ws:act", wrap_scoped(Some(&ws), inner.clone()), http);
-            assert_eq!(replayed(&scoped), Some(Some(r#""ws/1""#.to_string())), "{what}: a scoped original's replay names its scope");
+            assert_eq!(
+                replayed(&scoped),
+                Some(Some(r#""ws/1""#.to_string())),
+                "{what}: a scoped original's replay names its scope"
+            );
             let unscoped = replay_response(&state, "ws:act", inner, http);
-            assert_eq!(replayed(&unscoped), Some(None), "{what}: an unscoped original's replay names none, whatever the replaying request sent");
+            assert_eq!(
+                replayed(&unscoped),
+                Some(None),
+                "{what}: an unscoped original's replay names none, whatever the replaying request sent"
+            );
         }
         let unknown = replay_response(&state, "ws:act", wrap_scoped(Some(&ws), vec![ENVELOPE_UNKNOWN]), false);
-        assert_eq!(unknown.status(), StatusCode::CONFLICT, "the unknown-outcome marker still answers 409 inside the wrapper");
-        let accepted = replay_response(&state, "ws:act", wrap_scoped(Some(&ws), encode_async_replay("/operations/op-1", b"{}")), false);
+        assert_eq!(
+            unknown.status(),
+            StatusCode::CONFLICT,
+            "the unknown-outcome marker still answers 409 inside the wrapper"
+        );
+        let accepted = replay_response(
+            &state,
+            "ws:act",
+            wrap_scoped(Some(&ws), encode_async_replay("/operations/op-1", b"{}")),
+            false,
+        );
         assert_eq!(accepted.status(), StatusCode::ACCEPTED);
         assert_eq!(accepted.headers().get(LOCATION).and_then(|v| v.to_str().ok()), Some("/operations/op-1"));
         let broken = replay_response(&state, "ws:act", vec![ENVELOPE_SCOPED, 0, 0], false);

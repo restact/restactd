@@ -41,7 +41,9 @@ impl ConfinementMode {
             Some("off") => Ok(Self::Off),
             Some("best-effort") => Ok(Self::BestEffort),
             Some("required") => Ok(Self::Required),
-            Some(other) => Err(format!("{VARIABLE}={other:?} is not a known value; set it to `off`, `best-effort` or `required`")),
+            Some(other) => {
+                Err(format!("{VARIABLE}={other:?} is not a known value; set it to `off`, `best-effort` or `required`"))
+            }
         }
     }
 
@@ -199,12 +201,26 @@ impl ConfinePlan {
         // process's `cmdline` or `status`. Only the debug-build probe and a worker with `RESTACT_WORKER_PHASE_TIMING` on
         // (its peak RSS) read it after the domain is applied; release keeps the grant so the plan that ships is the plan
         // the tests pin.
-        fs.push(grant("/proc/self", true, false, false, true, "the worker's own procfs (the debug probe and the phase-timing peak RSS)"));
+        fs.push(grant(
+            "/proc/self",
+            true,
+            false,
+            false,
+            true,
+            "the worker's own procfs (the debug probe and the phase-timing peak RSS)",
+        ));
 
         let mut tcp_connect_ports = Vec::new();
         match &i.store {
             StoreInputs::Fs { root } => {
-                fs.push(grant(root, true, true, false, false, "the filesystem store: objects, blobs, manifests and their atomic replace"));
+                fs.push(grant(
+                    root,
+                    true,
+                    true,
+                    false,
+                    false,
+                    "the filesystem store: objects, blobs, manifests and their atomic replace",
+                ));
             }
             StoreInputs::Pg { port, extra_read } => {
                 // Below ABI 4 the kernel cannot confine TCP, so a port rule would be refused when the ruleset is built.
@@ -303,7 +319,11 @@ impl ConfinePlan {
         }
         // The crate cannot tell a newer kernel apart, so the cap reads as "or newer" and no kernel number is shown.
         let abi = if a >= CRATE_MAX_ABI { format!("{a} or newer") } else { a.to_string() };
-        let landlock = if open.is_empty() { format!("landlock abi {abi} ({})", rights.join(", ")) } else { format!("landlock abi {abi} ({}; {})", rights.join(", "), open.join(", ")) };
+        let landlock = if open.is_empty() {
+            format!("landlock abi {abi} ({})", rights.join(", "))
+        } else {
+            format!("landlock abi {abi} ({}; {})", rights.join(", "), open.join(", "))
+        };
         match self.socket_filter {
             Some(f) => format!("{landlock}; seccomp socket filter ({}, no MPTCP, SCTP or io_uring)", f.summary()),
             None => landlock,
@@ -315,7 +335,12 @@ impl ConfinePlan {
         self.fs
             .iter()
             .map(|g| {
-                let rights = format!("{}{}{}", if g.read { "r" } else { "-" }, if g.write { "w" } else { "-" }, if g.exec { "x" } else { "-" });
+                let rights = format!(
+                    "{}{}{}",
+                    if g.read { "r" } else { "-" },
+                    if g.write { "w" } else { "-" },
+                    if g.exec { "x" } else { "-" }
+                );
                 format!("{rights} {}: {}", g.path.display(), g.why)
             })
             .collect()
@@ -376,8 +401,8 @@ mod socket_filter;
 mod imp {
     use super::{ApplyStatus, ConfinePlan, FsGrant, CRATE_MAX_ABI};
     use landlock::{
-        make_bitflags, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, RestrictionStatus, Ruleset, RulesetAttr,
-        RulesetCreatedAttr, RulesetError, RulesetStatus, Scope, ABI,
+        make_bitflags, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath, PathFd,
+        RestrictionStatus, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError, RulesetStatus, Scope, ABI,
     };
 
     fn crate_abi(n: u32) -> ABI {
@@ -475,28 +500,38 @@ mod imp {
                     Err(e) => return Err(err(&format!("granting {}", g.path.display()), &e)),
                 };
                 // The file-or-directory choice is read off the opened descriptor, so it describes the inode the rule lands on.
-                let is_dir = rustix::fs::fstat(&fd).map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir()).map_err(|e| err(&format!("inspecting {}", g.path.display()), &e))?;
+                let is_dir = rustix::fs::fstat(&fd)
+                    .map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir())
+                    .map_err(|e| err(&format!("inspecting {}", g.path.display()), &e))?;
                 created = created
                     .add_rule(PathBeneath::new(fd, access_for(g, abi, is_dir)))
                     .map_err(|e| err(&format!("granting {}", g.path.display()), &e))?;
             }
             if self.handles_tcp {
                 for port in &self.tcp_connect_ports {
-                    created = created.add_rule(NetPort::new(*port, AccessNet::ConnectTcp)).map_err(|e| err(&format!("allowing TCP port {port}"), &e))?;
+                    created = created
+                        .add_rule(NetPort::new(*port, AccessNet::ConnectTcp))
+                        .map_err(|e| err(&format!("allowing TCP port {port}"), &e))?;
                 }
             }
             let status = created.restrict_self().map_err(|e| err("restricting this thread", &e))?;
             if let Some(kind) = self.socket_filter {
                 super::socket_filter::install(kind).map_err(|e| format!("worker confinement: {e}"))?;
             }
-            Ok(ApplyStatus { fully_enforced: status.ruleset == RulesetStatus::FullyEnforced, no_new_privs: status.no_new_privs })
+            Ok(ApplyStatus {
+                fully_enforced: status.ruleset == RulesetStatus::FullyEnforced,
+                no_new_privs: status.no_new_privs,
+            })
         }
     }
 
     /// A restriction that is only partly in force would read as protection it is not, so the child insists on all of it.
     fn fully_enforced(status: &RestrictionStatus, what: &str) -> Result<(), String> {
         if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
-            return Err(format!("confinement: the kernel enforced only part of {what} ({:?}, no_new_privs={})", status.ruleset, status.no_new_privs));
+            return Err(format!(
+                "confinement: the kernel enforced only part of {what} ({:?}, no_new_privs={})",
+                status.ruleset, status.no_new_privs
+            ));
         }
         Ok(())
     }
@@ -508,7 +543,8 @@ mod imp {
     /// thread keeps no domain. The compile child uses it once its request and its memory map are open (ADR-0177).
     pub fn restrict_to_open_files() -> Result<(), String> {
         let err = |what: &str, e: &dyn std::fmt::Display| format!("compile child confinement: {what}: {e}");
-        let kernel = kernel_abi().ok_or_else(|| "compile child confinement: the kernel offers no Landlock".to_string())?;
+        let kernel =
+            kernel_abi().ok_or_else(|| "compile child confinement: the kernel offers no Landlock".to_string())?;
         let abi = crate_abi(kernel);
         let mut rs = Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
         rs = rs.handle_access(AccessFs::from_all(abi)).map_err(|e| err("handling the filesystem rights", &e))?;
@@ -517,9 +553,15 @@ mod imp {
             rs = rs.handle_access(AccessNet::from_all(abi)).map_err(|e| err("handling TCP", &e))?;
         }
         if kernel >= 6 {
-            rs = rs.scope(Scope::Signal | Scope::AbstractUnixSocket).map_err(|e| err("scoping signals and abstract sockets", &e))?;
+            rs = rs
+                .scope(Scope::Signal | Scope::AbstractUnixSocket)
+                .map_err(|e| err("scoping signals and abstract sockets", &e))?;
         }
-        let status = rs.create().map_err(|e| err("creating the ruleset", &e))?.restrict_self().map_err(|e| err("restricting this thread", &e))?;
+        let status = rs
+            .create()
+            .map_err(|e| err("creating the ruleset", &e))?
+            .restrict_self()
+            .map_err(|e| err("restricting this thread", &e))?;
         fully_enforced(&status, "the child's domain")
     }
 }
@@ -669,7 +711,11 @@ pub(crate) fn probe_child_main() -> ! {
     match outcome {
         Ok(st) => {
             let mut out = std::io::stdout();
-            let _ = writeln!(out, "confinement-probe: fully_enforced={} no_new_privs={}", st.fully_enforced, st.no_new_privs);
+            let _ = writeln!(
+                out,
+                "confinement-probe: fully_enforced={} no_new_privs={}",
+                st.fully_enforced, st.no_new_privs
+            );
             let _ = out.flush();
             std::process::exit(0)
         }
@@ -743,7 +789,10 @@ pub(crate) fn probe_apply(exe: &Path, plan: &ConfinePlan) -> Result<(), String> 
     if !status.success() {
         return Err(if why.is_empty() { format!("the boot probe failed ({status})") } else { why.to_string() });
     }
-    let line = out.lines().find_map(|l| l.strip_prefix("confinement-probe: ")).ok_or_else(|| "the boot probe gave no report".to_string())?;
+    let line = out
+        .lines()
+        .find_map(|l| l.strip_prefix("confinement-probe: "))
+        .ok_or_else(|| "the boot probe gave no report".to_string())?;
     if line.contains("fully_enforced=true") && line.contains("no_new_privs=true") {
         Ok(())
     } else {

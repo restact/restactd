@@ -24,11 +24,7 @@ use bound_port::{free_port, BoundHost};
 fn f_port_bind_zero_reports_the_real_nonzero_port_and_it_answers_healthz() {
     let host = BoundHost::start("127.0.0.1:0", &[]);
     let port = host.port.unwrap_or_else(|| {
-        panic!(
-            "boot line carried no parseable port at all: {:?}; stderr:\n{}",
-            host.boot_line,
-            host.stderr_text()
-        )
+        panic!("boot line carried no parseable port at all: {:?}; stderr:\n{}", host.boot_line, host.stderr_text())
     });
     assert_ne!(
         port, 0,

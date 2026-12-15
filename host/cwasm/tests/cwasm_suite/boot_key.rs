@@ -58,7 +58,11 @@ fn boot_key_reseal_verifies_cache_key_and_opens_only_under_boot_key() {
     let f = fixture();
     let other = key(200);
     let mut buf = f.entry.clone();
-    assert_eq!(reseal(&other, &f.boot, &f.fp, &DIGEST, &mut buf), Err(Error::Tag), "a key that is not K cannot mint a K_b entry");
+    assert_eq!(
+        reseal(&other, &f.boot, &f.fp, &DIGEST, &mut buf),
+        Err(Error::Tag),
+        "a key that is not K cannot mint a K_b entry"
+    );
     assert_eq!(buf, f.entry, "a refusal leaves the bytes untouched");
 
     // The same call under the real K succeeds, so the refusal above was the key and not the fixture.
@@ -66,7 +70,11 @@ fn boot_key_reseal_verifies_cache_key_and_opens_only_under_boot_key() {
     assert_ne!(buf, f.entry, "the tag changed");
 
     assert_eq!(open_ok(&f, &f.boot, &buf), Ok(()), "opens under K_b");
-    assert_eq!(open_ok(&f, &f.cache, &buf), Err(Error::Tag), "a worker's copy is no cache-key entry: K no longer opens it");
+    assert_eq!(
+        open_ok(&f, &f.cache, &buf),
+        Err(Error::Tag),
+        "a worker's copy is no cache-key entry: K no longer opens it"
+    );
     // The original, still under K, is not accepted under K_b either.
     assert_eq!(open_ok(&f, &f.boot, &f.entry), Err(Error::Tag), "original under K is not accepted under K_b");
 }
@@ -84,7 +92,10 @@ fn boot_key_tamper_is_refused_before_admit_and_key_wipes_on_drop() {
         Ok::<_, String>(())
     });
     assert_eq!(r.err(), Some(Error::Tag));
-    assert!(!admitted.get(), "the census is not shown to the host, and nothing is deserialized, before the tag verifies");
+    assert!(
+        !admitted.get(),
+        "the census is not shown to the host, and nothing is deserialized, before the tag verifies"
+    );
 
     fn wiped<T: ZeroizeOnDrop>() {}
     wiped::<CacheKey>();

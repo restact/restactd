@@ -79,13 +79,18 @@ macro_rules! require_stock {
             require_artifact::missing(require_artifact::Artifact::Py, "py_runner.wasm");
             return;
         }
-        if ["examples/demo/target/wasm32-wasip1/release/demo.wasm",
+        if [
+            "examples/demo/target/wasm32-wasip1/release/demo.wasm",
             "examples/render-html/target/wasm32-wasip1/release/render_html.wasm",
-            "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm"]
-            .iter()
-            .any(|p| example(p).is_none())
+            "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm",
+        ]
+        .iter()
+        .any(|p| example(p).is_none())
         {
-            require_artifact::missing(require_artifact::Artifact::Demo, "demo.wasm / render_html.wasm / render_pdf.wasm");
+            require_artifact::missing(
+                require_artifact::Artifact::Demo,
+                "demo.wasm / render_html.wasm / render_pdf.wasm",
+            );
             return;
         }
     };
@@ -111,7 +116,9 @@ impl Out {
     }
     /// The finding lines that name `needle`.
     fn finding(&self, needle: &str) -> Option<&str> {
-        self.lines().into_iter().find(|l| l.starts_with("ancestry-audit:") && !l.contains("done (") && l.contains(needle))
+        self.lines()
+            .into_iter()
+            .find(|l| l.starts_with("ancestry-audit:") && !l.contains("done (") && l.contains(needle))
     }
 }
 
@@ -213,7 +220,11 @@ struct Host {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).build().into()
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .build()
+        .into()
 }
 
 impl Host {
@@ -429,12 +440,19 @@ fn tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
 fn assert_same_tree(what: &str, before: &BTreeMap<String, Option<Vec<u8>>>, after: &BTreeMap<String, Option<Vec<u8>>>) {
     let added: Vec<_> = after.keys().filter(|k| !before.contains_key(*k)).collect();
     let gone: Vec<_> = before.keys().filter(|k| !after.contains_key(*k)).collect();
-    let changed: Vec<_> = before.iter().filter(|(k, v)| after.get(*k).is_some_and(|a| a != *v)).map(|(k, _)| k).collect();
-    assert!(added.is_empty() && gone.is_empty() && changed.is_empty(), "{what}: added {added:?}, removed {gone:?}, changed {changed:?}");
+    let changed: Vec<_> =
+        before.iter().filter(|(k, v)| after.get(*k).is_some_and(|a| a != *v)).map(|(k, _)| k).collect();
+    assert!(
+        added.is_empty() && gone.is_empty() && changed.is_empty(),
+        "{what}: added {added:?}, removed {gone:?}, changed {changed:?}"
+    );
 }
 
 fn tokens(line: &str) -> Vec<String> {
-    line.split(|c: char| !c.is_alphanumeric() && c != '/' && c != '-' && c != '_').filter(|s| !s.is_empty()).map(String::from).collect()
+    line.split(|c: char| !c.is_alphanumeric() && c != '/' && c != '-' && c != '_')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 // ---- 1. a clean store ---------------------------------------------------------------------------
@@ -450,7 +468,9 @@ fn clean_store_exits_zero_with_the_done_line_and_opens_no_listener() {
         let mut served = false;
         let end = Instant::now() + Duration::from_secs(60);
         let status = loop {
-            if std::net::TcpStream::connect_timeout(&"127.0.0.1:9318".parse().unwrap(), Duration::from_millis(50)).is_ok() {
+            if std::net::TcpStream::connect_timeout(&"127.0.0.1:9318".parse().unwrap(), Duration::from_millis(50))
+                .is_ok()
+            {
                 served = true;
             }
             if let Some(s) = child.try_wait().unwrap() {
@@ -518,7 +538,12 @@ fn a_claimed_ancestor_that_hosts_a_verb_says_so() {
     let f = o.finding("area/x").unwrap_or_else(|| panic!("no finding line names area/x\n{}", o.dump()));
     assert!(f.to_lowercase().contains("verb"), "the line says what the ancestor hosts (a bound verb): {f}");
     // The verb hangs off a claimed ancestor, so it is no orphan: its anchor exists and is its owner's.
-    assert_eq!(o.last(), "ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 0 orphan definitions)", "{}", o.dump());
+    assert_eq!(
+        o.last(),
+        "ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 0 orphan definitions)",
+        "{}",
+        o.dump()
+    );
 }
 
 fn an_operator_matched_owner_is_marked_exempt() {
@@ -595,13 +620,18 @@ fn a_crossed_same_level_pair_exits_three_in_either_deploy_order_and_names_all_th
         seed_crossed_pair(d.path(), literal_first);
         let o = audit(d.path(), INPROC);
         assert_eq!(o.code, 3, "[literal first: {literal_first}] {}", o.dump());
-        let f = o
-            .finding("deploy-order")
-            .unwrap_or_else(|| panic!("[literal first: {literal_first}] no finding line names the deploy-order winner\n{}", o.dump()));
+        let f = o.finding("deploy-order").unwrap_or_else(|| {
+            panic!("[literal first: {literal_first}] no finding line names the deploy-order winner\n{}", o.dump())
+        });
         assert!(f.contains("route-order"), "{f}");
         assert!(f.contains("leftmost-literal"), "{f}");
         assert!(f.contains("px/{id}") && f.contains("{id}/leaf"), "the line names both patterns: {f}");
-        assert_eq!(o.last(), "ancestry-audit: done (0 claimed ancestors, 1 precedence changes, 0 orphan definitions)", "{}", o.dump());
+        assert_eq!(
+            o.last(),
+            "ancestry-audit: done (0 claimed ancestors, 1 precedence changes, 0 orphan definitions)",
+            "{}",
+            o.dump()
+        );
     }
 }
 
@@ -685,13 +715,20 @@ fn a_directory_that_is_not_a_store_root_is_exit_two_with_nothing_on_stdout() {
     std::fs::write(nofmt.join("store").join("objects.json"), "{}").unwrap();
     let foreign = parent.path().join("foreign-format");
     std::fs::create_dir_all(foreign.join("store")).unwrap();
-    std::fs::write(foreign.join("store").join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap();
+    std::fs::write(foreign.join("store").join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#)
+        .unwrap();
     // A format.json at the data dir's top level, not under store/, is refused.
     let old_layout = parent.path().join("old-layout");
     std::fs::create_dir(&old_layout).unwrap();
     std::fs::write(old_layout.join("format.json"), r#"{"format":"restact-fsstore/1","createdAt":1}"#).unwrap();
 
-    for (what, dir) in [("missing", &missing), ("empty", &empty), ("no format.json", &nofmt), ("unknown format", &foreign), ("old layout", &old_layout)] {
+    for (what, dir) in [
+        ("missing", &missing),
+        ("empty", &empty),
+        ("no format.json", &nofmt),
+        ("unknown format", &foreign),
+        ("old layout", &old_layout),
+    ] {
         let before = if dir.exists() { Some(tree(dir)) } else { None };
         let o = audit(dir, INPROC);
         assert_eq!(o.code, 2, "[{what}] {}", o.dump());
@@ -780,7 +817,11 @@ fn audit_lines(o: &Out) -> Vec<&str> {
 fn seed_claim_and_orphan(dir: &Path) {
     seed_claim_after(dir, INPROC, false);
     let h = boot(dir, GUARD_OFF);
-    assert_eq!(h.deploy(Some(&mint("alice")), "ghost:hello"), 201, "implicit binding allows a verb on an absent object");
+    assert_eq!(
+        h.deploy(Some(&mint("alice")), "ghost:hello"),
+        201,
+        "implicit binding allows a verb on an absent object"
+    );
     h.stop();
 }
 
@@ -820,7 +861,12 @@ fn guard_off_still_lists_and_counts_precedence_changes() {
     for (what, env) in [("open", INPROC), ("auth + implicit", GUARD_OFF)] {
         let o = audit(d.path(), env);
         assert_eq!(o.code, 3, "[{what}] D8 applies in every mode: {}", o.dump());
-        assert_eq!(o.last(), "ancestry-audit: done (0 claimed ancestors, 1 precedence changes, 0 orphan definitions)", "[{what}] {}", o.dump());
+        assert_eq!(
+            o.last(),
+            "ancestry-audit: done (0 claimed ancestors, 1 precedence changes, 0 orphan definitions)",
+            "[{what}] {}",
+            o.dump()
+        );
         assert!(o.finding("deploy-order").is_some(), "[{what}] the pair is listed\n{}", o.dump());
         assert_eq!(audit_lines(&o).len(), 3, "[{what}] the guard note, the pair, the done line: {:?}", audit_lines(&o));
     }
@@ -836,7 +882,12 @@ fn guard_on_by_inheritance_under_implicit_binding_counts_claims_but_not_orphans(
     assert_eq!(o.code, 3, "{}", o.dump());
     assert!(o.finding("area/x").is_some(), "inheritance turns the guard on, so the claim is listed\n{}", o.dump());
     assert!(o.finding("ghost").is_none(), "an orphan counts only under a coupled binding mode (D3)\n{}", o.dump());
-    assert_eq!(o.last(), "ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 0 orphan definitions)", "{}", o.dump());
+    assert_eq!(
+        o.last(),
+        "ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 0 orphan definitions)",
+        "{}",
+        o.dump()
+    );
     assert_eq!(audit_lines(&o).len(), 2, "no guard note when the guard applies: {:?}", audit_lines(&o));
 }
 
@@ -860,7 +911,10 @@ fn guard_on_by_strict_binding_prints_no_note() {
 fn the_removed_auto_create_binding_is_refused_as_the_server_refuses_it() {
     let d = private_tempdir::private_tempdir();
     seed_claim_after(d.path(), INPROC, false);
-    for env in [vec![("RESTACT_OBJECT_BINDING", "auto-create".to_string())], guard_on(&[("RESTACT_OBJECT_BINDING", "auto-create")])] {
+    for env in [
+        vec![("RESTACT_OBJECT_BINDING", "auto-create".to_string())],
+        guard_on(&[("RESTACT_OBJECT_BINDING", "auto-create")]),
+    ] {
         let o = audit_with(d.path(), &env);
         assert_eq!(o.code, 2, "{}", o.dump());
         assert!(o.stderr.contains("would refuse this environment"), "{}", o.dump());
@@ -877,7 +931,11 @@ fn without_auth_admin_reown_exempts_nobody_and_is_refused_as_the_server_refuses_
     // The server refuses RESTACT_ADMIN_REOWN on an open host ("an open host has one identity"); the
     // audit reads it the same way and says so on stderr instead of honouring it.
     let o = audit(d.path(), &[("RESTACT_ADMIN_REOWN", "sub:alice")]);
-    assert!(o.stderr.contains("RESTACT_ADMIN_REOWN refused"), "stderr must say the variable is refused without auth: {}", o.dump());
+    assert!(
+        o.stderr.contains("RESTACT_ADMIN_REOWN refused"),
+        "stderr must say the variable is refused without auth: {}",
+        o.dump()
+    );
     assert!(!o.stdout.contains("exempt"), "no owner is exempt on an open host: {}", o.dump());
 }
 
@@ -929,7 +987,10 @@ fn an_offline_checkpoint_snapshot_audits_and_carries_no_key() {
     let snap = out.path().join("snap");
     let cp = run(&["checkpoint", "--out", snap.to_str().unwrap()], Some(d.path()), &[]);
     assert_eq!(cp.code, 0, "checkpoint: {}", cp.dump());
-    assert!(!snap.join("page-token.key").exists() && !snap.join("store").join("page-token.key").exists(), "control: a snapshot never carries the key");
+    assert!(
+        !snap.join("page-token.key").exists() && !snap.join("store").join("page-token.key").exists(),
+        "control: a snapshot never carries the key"
+    );
     let before = tree(&snap);
     let o = audit_with(&snap, &guard_on(INPROC));
     assert_eq!(o.code, 3, "a snapshot is auditable: {}", o.dump());
@@ -944,7 +1005,9 @@ fn an_offline_checkpoint_snapshot_audits_and_carries_no_key() {
 // R5: read-only by construction.
 
 fn the_audit_takes_no_cross_process_lock_whatever_isolation_env_it_inherits() {
-    for (what, env) in [("RESTACT_ISOLATION=process", ("RESTACT_ISOLATION", "process")), ("RESTACT_WORKER=1", ("RESTACT_WORKER", "1"))] {
+    for (what, env) in
+        [("RESTACT_ISOLATION=process", ("RESTACT_ISOLATION", "process")), ("RESTACT_WORKER=1", ("RESTACT_WORKER", "1"))]
+    {
         let d = private_tempdir::private_tempdir();
         seed_clean(d.path());
         let before = tree(d.path());
@@ -1146,7 +1209,11 @@ fn an_unreadable_docs_dir_is_the_fail_safe_case() {
     std::fs::write(empty.path().join("restact-seed.json"), r#"{"restact_seed":1,"entries":[]}"#).unwrap();
     let o = audit_stock(d.path(), empty.path(), HS);
     assert_eq!(o.code, 3, "nothing to match against, so the bootstrap objects are reported: {}", o.dump());
-    assert!(!o.stdout.contains("host-bootstrap"), "no docs object is classed host-bootstrap without a seed for it:\n{}", o.dump());
+    assert!(
+        !o.stdout.contains("host-bootstrap"),
+        "no docs object is classed host-bootstrap without a seed for it:\n{}",
+        o.dump()
+    );
 }
 
 // ==== round 2 ===========================================================================================
@@ -1236,17 +1303,26 @@ fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
     stock_with_ownerless_anchors(d.path());
     let o = audit_stock(d.path(), &fixture_docs(), &guard);
     assert_eq!(o.code, 0, "untouched: every bootstrap verb is host-bootstrap\n{}", o.dump());
-    assert!(o.stdout.contains("orphan definition counters/{id}:increment owner anonymous class host-bootstrap"), "{}", o.dump());
+    assert!(
+        o.stdout.contains("orphan definition counters/{id}:increment owner anonymous class host-bootstrap"),
+        "{}",
+        o.dump()
+    );
 
     let be = bootstrap_env(&fixture_docs());
     let h = boot(d.path(), &refs(&be));
     let src = std::fs::read(manifest().join("../examples/playground/examples/counter.js")).unwrap();
-    let q = "/v1/modules?verb=counters/%7Bid%7D:increment&kind=action&lang=text/javascript&calls=demo:run&runs_as=owner";
+    let q =
+        "/v1/modules?verb=counters/%7Bid%7D:increment&kind=action&lang=text/javascript&calls=demo:run&runs_as=owner";
     assert_eq!(h.call(None, "POST", q, "text/javascript", &src), 201);
     h.stop();
     let o = audit_stock(d.path(), &fixture_docs(), &guard);
     assert_eq!(o.code, 3, "{}", o.dump());
-    assert!(o.stdout.lines().any(|l| l.contains("counters/{id}:increment") && !l.contains("host-bootstrap")), "{}", o.dump());
+    assert!(
+        o.stdout.lines().any(|l| l.contains("counters/{id}:increment") && !l.contains("host-bootstrap")),
+        "{}",
+        o.dump()
+    );
     assert!(o.stdout.lines().any(|l| l.contains("hello:greet") && l.contains("class host-bootstrap")), "{}", o.dump());
 }
 
@@ -1258,7 +1334,11 @@ fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
 fn seed_counters_claim(dir: &Path, tamper: bool) {
     seed_counters_claim_with(dir, &[], |h| {
         if tamper {
-            assert_eq!(h.call(None, "PUT", "/v1/counters", "application/json", br#"{"extra":"attr"}"#) / 100, 2, "tamper");
+            assert_eq!(
+                h.call(None, "PUT", "/v1/counters", "application/json", br#"{"extra":"attr"}"#) / 100,
+                2,
+                "tamper"
+            );
         }
     });
 }
@@ -1284,7 +1364,8 @@ fn seed_counters_claim_with(dir: &Path, deeper: &[&str], open: impl Fn(&Host)) {
 
 /// The audit with the stock seed env but `RESTACT_SEED_DIRS` removed (the audit then recognises no seed, ADR-0193 D9).
 fn audit_switch_off(dir: &Path) -> Out {
-    let be: Vec<(String, String)> = bootstrap_env(&fixture_docs()).into_iter().filter(|(k, _)| k != "RESTACT_SEED_DIRS").collect();
+    let be: Vec<(String, String)> =
+        bootstrap_env(&fixture_docs()).into_iter().filter(|(k, _)| k != "RESTACT_SEED_DIRS").collect();
     let mut env = refs(&be);
     env.extend_from_slice(HS);
     audit(dir, &env)
@@ -1294,7 +1375,12 @@ fn audit_switch_off(dir: &Path) -> Out {
 fn counters_claim_lines(o: &Out) -> Vec<&str> {
     audit_lines(o)
         .into_iter()
-        .filter(|l| !l.contains("done (") && !l.contains("counters/{id}") && !l.contains("counters-py") && l.contains("counters"))
+        .filter(|l| {
+            !l.contains("done (")
+                && !l.contains("counters/{id}")
+                && !l.contains("counters-py")
+                && l.contains("counters")
+        })
         .collect()
 }
 
@@ -1310,8 +1396,16 @@ fn with_no_seed_dirs_an_anonymous_counters_with_a_descendant_is_a_counted_claim(
     assert_ne!(o.last(), DONE_CLEAN, "{}", o.dump());
     let claim = counters_claim_lines(&o);
     assert!(!claim.is_empty(), "a finding names counters\n{}", o.dump());
-    assert!(claim.iter().all(|l| !l.contains("host-bootstrap")), "no class host-bootstrap with the no seed dirs\n{}", o.dump());
-    assert!(!o.stdout.contains("host-bootstrap"), "nothing is classed host-bootstrap with the no seed dirs\n{}", o.dump());
+    assert!(
+        claim.iter().all(|l| !l.contains("host-bootstrap")),
+        "no class host-bootstrap with the no seed dirs\n{}",
+        o.dump()
+    );
+    assert!(
+        !o.stdout.contains("host-bootstrap"),
+        "nothing is classed host-bootstrap with the no seed dirs\n{}",
+        o.dump()
+    );
 }
 
 fn with_seed_dirs_an_exact_counters_claim_is_listed_host_bootstrap_not_counted() {
@@ -1329,7 +1423,8 @@ fn with_seed_dirs_an_exact_counters_claim_is_listed_host_bootstrap_not_counted()
         o.dump()
     );
     assert!(
-        claim.iter().all(|l| !l.contains("written by this host's bootstrap") && l.contains("instances under the bootstrap object counters")),
+        claim.iter().all(|l| !l.contains("written by this host's bootstrap")
+            && l.contains("instances under the bootstrap object counters")),
         "an instance claim is not worded as bootstrap's own write\n{}",
         o.dump()
     );
@@ -1345,7 +1440,11 @@ fn with_seed_dirs_a_tampered_counters_claim_is_counted() {
     assert_ne!(o.last(), DONE_CLEAN, "{}", o.dump());
     let claim = counters_claim_lines(&o);
     assert!(!claim.is_empty(), "a finding names counters\n{}", o.dump());
-    assert!(claim.iter().any(|l| !l.contains("host-bootstrap")), "the tampered claim is not host-bootstrap\n{}", o.dump());
+    assert!(
+        claim.iter().any(|l| !l.contains("host-bootstrap")),
+        "the tampered claim is not host-bootstrap\n{}",
+        o.dump()
+    );
 }
 
 fn with_seed_dirs_a_deeper_descendant_under_counters_is_counted_and_named() {
@@ -1356,8 +1455,16 @@ fn with_seed_dirs_a_deeper_descendant_under_counters_is_counted_and_named() {
     let o = audit_stock(d.path(), &fixture_docs(), HS);
     assert_eq!(o.code, 3, "a descendant below counters/<id> is not an instance of the binding: {}", o.dump());
     let claim = counters_claim_lines(&o);
-    assert!(claim.iter().any(|l| !l.contains("host-bootstrap")), "the counters line is not host-bootstrap\n{}", o.dump());
-    assert!(claim.iter().any(|l| l.contains("differs") && l.contains("counters/alice1/x")), "names the deeper object\n{}", o.dump());
+    assert!(
+        claim.iter().any(|l| !l.contains("host-bootstrap")),
+        "the counters line is not host-bootstrap\n{}",
+        o.dump()
+    );
+    assert!(
+        claim.iter().any(|l| l.contains("differs") && l.contains("counters/alice1/x")),
+        "names the deeper object\n{}",
+        o.dump()
+    );
 }
 
 fn with_seed_dirs_a_policy_on_counters_makes_the_claim_counted() {
@@ -1365,7 +1472,11 @@ fn with_seed_dirs_a_policy_on_counters_makes_the_claim_counted() {
     require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_counters_claim_with(d.path(), &[], |h| {
-        assert_eq!(h.call(None, "PUT", "/v1/counters", "application/json", br#"{"$policy":{"read":["owner"]}}"#) / 100, 2, "policy");
+        assert_eq!(
+            h.call(None, "PUT", "/v1/counters", "application/json", br#"{"$policy":{"read":["owner"]}}"#) / 100,
+            2,
+            "policy"
+        );
     });
     let o = audit_stock(d.path(), &fixture_docs(), HS);
     assert_eq!(o.code, 3, "counters carries a policy bootstrap does not write: {}", o.dump());

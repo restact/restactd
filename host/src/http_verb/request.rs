@@ -33,12 +33,20 @@ const LIST_FIELDS: [&str; 2] = ["accept", "accept-language"];
 ///
 /// The names come from the stored record, so every detail may name one, except a name on the deny: a
 /// caller must not learn which fields the server reads identity from. No detail holds a request value.
-pub(crate) fn extract(decl: &HttpDecl, ceiling: &[String], deny: &BTreeSet<String>, raw: &HeaderMap) -> Result<Vec<(String, String)>, Refusal> {
+pub(crate) fn extract(
+    decl: &HttpDecl,
+    ceiling: &[String],
+    deny: &BTreeSet<String>,
+    raw: &HeaderMap,
+) -> Result<Vec<(String, String)>, Refusal> {
     // The record decides these, so they come before anything the request carries.
     for name in &decl.request_headers {
         let n = name.to_ascii_lowercase();
         if deny.contains(&n) {
-            return Err(Refusal { status: 501, detail: "the verb declares a request header field that this server does not offer".to_string() });
+            return Err(Refusal {
+                status: 501,
+                detail: "the verb declares a request header field that this server does not offer".to_string(),
+            });
         }
         if !ceiling.contains(&n) {
             return Err(Refusal {
@@ -59,7 +67,9 @@ pub(crate) fn extract(decl: &HttpDecl, ceiling: &[String], deny: &BTreeSet<Strin
             if !bytes.iter().all(|b| matches!(b, b'\t' | b' '..=b'~')) {
                 return Err(Refusal {
                     status: 400,
-                    detail: format!("the request header field '{n}' holds a byte other than visible ASCII, space and tab"),
+                    detail: format!(
+                        "the request header field '{n}' holds a byte other than visible ASCII, space and tab"
+                    ),
                 });
             }
             // Visible ASCII, space and tab are all valid UTF-8.
@@ -71,7 +81,10 @@ pub(crate) fn extract(decl: &HttpDecl, ceiling: &[String], deny: &BTreeSet<Strin
             [one] => out.push((n, (*one).to_string())),
             many if LIST_FIELDS.contains(&n.as_str()) => out.push((n, many.join(", "))),
             _ => {
-                return Err(Refusal { status: 400, detail: format!("the request header field '{n}' occurs on more than one field line") });
+                return Err(Refusal {
+                    status: 400,
+                    detail: format!("the request header field '{n}' occurs on more than one field line"),
+                });
             }
         }
     }
@@ -97,7 +110,10 @@ pub(crate) fn warn_lowered_ceiling(verbs: &[crate::registry::VerbInfo], ceiling:
         let mut why: Vec<String> = Vec::new();
         if !missing.is_empty() {
             let names: Vec<String> = missing.iter().map(|n| format!("'{n}'")).collect();
-            why.push(format!("the request-header ceiling does not hold {} (add with {ENV_REQUEST_HEADERS})", names.join(", ")));
+            why.push(format!(
+                "the request-header ceiling does not hold {} (add with {ENV_REQUEST_HEADERS})",
+                names.join(", ")
+            ));
         }
         if denied {
             why.push("it declares a request header field this server never hands a verb".to_string());

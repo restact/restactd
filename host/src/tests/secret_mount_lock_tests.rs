@@ -197,10 +197,7 @@ fn a_recreate_during_a_mount_delete_keeps_the_new_slots_value() {
     );
     recreate.lock().unwrap().take().expect("re-create ran").expect("bob's create is acknowledged");
     assert!(backend.has(PATH), "the new slot's backend value must survive the earlier caller's delete");
-    assert!(
-        exec.object_get(PATH, &who("bob")).is_some(),
-        "the new slot's reference must still exist"
-    );
+    assert!(exec.object_get(PATH, &who("bob")).is_some(), "the new slot's reference must still exist");
     // The first delete either completed before the re-create (Ok) or was refused against the
     // re-created slot; it never purged a slot it had no authority over.
     if del.is_ok() {
@@ -214,7 +211,13 @@ fn an_oversized_mount_creation_leaves_no_backend_value() {
     let (exec, backend) = fixture();
     let mut other = BTreeMap::new();
     other.insert("notes".to_string(), serde_json::Value::from("x".repeat(2 * 1024 * 1024)));
-    let r = exec.secret_mount_put(PATH, &who("alice"), Zeroizing::new(b"v1".to_vec()), other, &crate::Preconditions::default());
+    let r = exec.secret_mount_put(
+        PATH,
+        &who("alice"),
+        Zeroizing::new(b"v1".to_vec()),
+        other,
+        &crate::Preconditions::default(),
+    );
     assert!(r.is_err(), "an oversized creation must be refused, got {r:?}");
     assert!(!backend.has(PATH), "a refused creation must not leave a backend value");
     assert!(exec.object_get(PATH, &who("alice")).is_none(), "and no reference");
@@ -282,8 +285,14 @@ fn a_mount_write_that_sets_the_policy_carries_the_replay_mark() {
     assert!(exec.replay_floor(PATH).expect("floor") >= before, "a resume must not replay what predates the restamp");
     // A creation is marked too.
     let fresh_path = "ws/w1/secrets/other";
-    exec.secret_mount_put(fresh_path, &who("alice"), Zeroizing::new(b"v".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
-        .expect("create");
+    exec.secret_mount_put(
+        fresh_path,
+        &who("alice"),
+        Zeroizing::new(b"v".to_vec()),
+        BTreeMap::new(),
+        &crate::Preconditions::default(),
+    )
+    .expect("create");
     assert!(exec.store().get_attrs(fresh_path).expect("attrs").contains_key("$replay-floor"));
     // A rotation of a slot with its own `$policy` changes no policy and adds no mark.
     let marked = exec.store().get_attrs(PATH).expect("attrs");
@@ -301,7 +310,10 @@ fn a_mount_rotation_that_changes_a_prop_matcher_member_carries_the_replay_mark()
     put_value(&exec, &who("alice"), b"v1").expect("create");
     let mut stored = exec.store().get_attrs(PATH).expect("attrs");
     stored.insert("team".to_string(), "bob".into());
-    stored.insert("$policy".to_string(), r#"{"read":["owner","prop:team","prop:version"],"write":["owner"],"delete":["owner"]}"#.into());
+    stored.insert(
+        "$policy".to_string(),
+        r#"{"read":["owner","prop:team","prop:version"],"write":["owner"],"delete":["owner"]}"#.into(),
+    );
     exec.store().put_attrs(PATH, &stored).expect("a stored record can name matchers");
     let put = |team: Option<&str>| {
         let mut m = BTreeMap::new();
@@ -319,7 +331,8 @@ fn a_mount_rotation_that_changes_a_prop_matcher_member_carries_the_replay_mark()
     assert_ne!(after_version, before, "a changed `version` moves the mark");
     // Drop the version matcher: now only `team` counts.
     stored = exec.store().get_attrs(PATH).expect("attrs");
-    stored.insert("$policy".to_string(), r#"{"read":["owner","prop:team"],"write":["owner"],"delete":["owner"]}"#.into());
+    stored
+        .insert("$policy".to_string(), r#"{"read":["owner","prop:team"],"write":["owner"],"delete":["owner"]}"#.into());
     exec.store().put_attrs(PATH, &stored).expect("narrow the matchers");
     bus.publish(PATH, "note", "{}");
     put(Some("bob")).expect("restate team");

@@ -51,7 +51,9 @@ fn spawn(env: &[(&str, &str)]) -> (Child, std::path::PathBuf, tempfile::TempDir)
 fn healthz(port: u16) -> bool {
     let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { return false };
     s.set_read_timeout(Some(Duration::from_secs(2))).ok();
-    if s.write_all(format!("GET /healthz HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").as_bytes()).is_err() {
+    if s.write_all(format!("GET /healthz HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").as_bytes())
+        .is_err()
+    {
         return false;
     }
     let mut out = String::new();
@@ -109,7 +111,10 @@ fn refuses_all(env: &[(&str, &str)], needles: &[&str]) {
 fn landlock_here() -> bool {
     // Asks the kernel, as the host's own probe does, rather than reading securityfs, which a container rarely mounts.
     use landlock::{Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, ABI};
-    Ruleset::default().set_compatibility(CompatLevel::HardRequirement).handle_access(AccessFs::from_all(ABI::V1)).is_ok()
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(ABI::V1))
+        .is_ok()
 }
 
 fn a_junk_value_refuses_to_start_naming_the_variable() {
@@ -134,11 +139,17 @@ fn required_under_process_isolation_boots_and_the_boot_line_lists_the_rights() {
         return;
     }
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "required")]);
-    let line = log.lines().find(|l| l.to_lowercase().contains("worker confinement")).unwrap_or_else(|| panic!("no boot line naming `worker confinement`; log: {log}"));
+    let line = log
+        .lines()
+        .find(|l| l.to_lowercase().contains("worker confinement"))
+        .unwrap_or_else(|| panic!("no boot line naming `worker confinement`; log: {log}"));
     let l = line.to_lowercase();
     assert!(l.contains("landlock") && l.contains("abi"), "the boot line names the mechanism and the ABI: {line}");
     assert!(l.contains("tcp") && l.contains("signal"), "the boot line lists the enabled rights (ABI 6+ here): {line}");
-    assert!(l.contains("no sockets") && !l.contains("udp open"), "a filesystem host's workers can open no socket, so the line names no network reach: {line}");
+    assert!(
+        l.contains("no sockets") && !l.contains("udp open"),
+        "a filesystem host's workers can open no socket, so the line names no network reach: {line}"
+    );
     assert!(line.trim_end().ends_with("=required)"), "the boot line ends with the mode: {line}");
 }
 
@@ -166,7 +177,10 @@ fn the_default_refuses_when_confinement_is_unavailable() {
 
 fn best_effort_and_off_boot_when_confinement_is_unavailable() {
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "best-effort"), FORCE_UNAVAILABLE]);
-    assert!(log.contains(VAR) || log.to_lowercase().contains("unavailable"), "best-effort says it is running unconfined; log: {log}");
+    assert!(
+        log.contains(VAR) || log.to_lowercase().contains("unavailable"),
+        "best-effort says it is running unconfined; log: {log}"
+    );
     let (_h2, _) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "off"), FORCE_UNAVAILABLE]);
 }
 
@@ -189,7 +203,13 @@ fn a_compile_cache_dir_inside_the_store_grant_refuses_boot_unless_confinement_is
     let cache = data.join("store").join("cc");
     let (data, cache) = (data.to_str().unwrap().to_string(), cache.to_str().unwrap().to_string());
     let env = |mode: &'static str| {
-        [("RESTACT_ISOLATION", "process"), ("RESTACT_DATA_DIR", data.as_str()), ("RESTACT_COMPILE_CACHE_DIR", cache.as_str()), (VAR, mode)].map(|(k, v)| (k.to_string(), v.to_string()))
+        [
+            ("RESTACT_ISOLATION", "process"),
+            ("RESTACT_DATA_DIR", data.as_str()),
+            ("RESTACT_COMPILE_CACHE_DIR", cache.as_str()),
+            (VAR, mode),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
     };
     for mode in ["required", "best-effort"] {
         let e = env(mode);
@@ -199,7 +219,10 @@ fn a_compile_cache_dir_inside_the_store_grant_refuses_boot_unless_confinement_is
     let e = env("off");
     let e: Vec<(&str, &str)> = e.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let (_h, log) = start(&e);
-    assert!(!log.contains("overlap (one lies beneath the other)"), "off builds no plan, so no overlap is reported; log: {log}");
+    assert!(
+        !log.contains("overlap (one lies beneath the other)"),
+        "off builds no plan, so no overlap is reported; log: {log}"
+    );
 }
 
 // ---- the boot probe applies the real plan ----
@@ -225,7 +248,10 @@ fn best_effort_warns_and_boots_unconfined_when_the_boot_probe_cannot_apply() {
     }
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "best-effort"), PROBE_APPLY_FAILS]);
     let l = log.to_lowercase();
-    assert!(l.contains("warning") && l.contains("unconfined"), "best-effort says the workers run unconfined; log: {log}");
+    assert!(
+        l.contains("warning") && l.contains("unconfined"),
+        "best-effort says the workers run unconfined; log: {log}"
+    );
     assert!(worker_line(&log).is_none(), "no worker boot line claims rights that did not apply; log: {log}");
 }
 
@@ -259,7 +285,10 @@ fn best_effort_warns_about_the_missing_filter_and_boots_and_off_skips_it() {
     let warned = log.lines().any(|l| l.to_lowercase().contains("warning") && l.to_lowercase().contains("seccomp"));
     assert!(warned, "best-effort names the missing socket filter in a warning; log: {log}");
     let line = worker_line(&log).unwrap_or_else(|| panic!("the fallback still prints its boot line; log: {log}"));
-    assert!(line.contains("udp open") && !line.contains("seccomp"), "without the filter UDP really is open, and the line says so: {line}");
+    assert!(
+        line.contains("udp open") && !line.contains("seccomp"),
+        "without the filter UDP really is open, and the line says so: {line}"
+    );
     let (_h2, log2) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "off"), SECCOMP_UNAVAILABLE]);
     assert!(!log2.to_lowercase().contains("seccomp"), "off never probes the filter; log: {log2}");
 }
@@ -271,7 +300,10 @@ fn a_filter_that_installs_is_named_on_the_boot_line() {
     }
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "required")]);
     let line = worker_line(&log).unwrap_or_else(|| panic!("no boot line; log: {log}"));
-    assert!(line.to_lowercase().contains("seccomp"), "the boot line says the socket filter is on, so the network claim reads exactly: {line}");
+    assert!(
+        line.to_lowercase().contains("seccomp"),
+        "the boot line says the socket filter is on, so the network claim reads exactly: {line}"
+    );
 }
 
 /// A worker whose recorded spawner is not its parent exits 1 with the refusal on stderr and nothing on stdout: the
@@ -313,8 +345,15 @@ fn a_worker_whose_recorded_parent_is_not_its_parent_refuses_and_prints_nothing()
     let out = child.wait_with_output().expect("worker exits");
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(out.status.code(), Some(1), "the worker must refuse with the boot-refusal status; stderr:\n{stderr}");
-    assert!(stderr.contains("the server that spawned this worker has exited"), "the refusal must say why; stderr:\n{stderr}");
-    assert!(out.stdout.is_empty(), "a refusing worker writes nothing to stdout; got {:?}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        stderr.contains("the server that spawned this worker has exited"),
+        "the refusal must say why; stderr:\n{stderr}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "a refusing worker writes nothing to stdout; got {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
 }
 
 #[test]

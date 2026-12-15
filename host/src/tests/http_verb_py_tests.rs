@@ -31,7 +31,11 @@ pub(crate) fn py_runner() -> Option<String> {
     if p.exists() {
         return Some(p.to_string_lossy().into_owned());
     }
-    assert!(std::env::var("RESTACT_REQUIRE_PY").as_deref() != Ok("1"), "RESTACT_REQUIRE_PY=1 but the runner is unavailable at {}", p.display());
+    assert!(
+        std::env::var("RESTACT_REQUIRE_PY").as_deref() != Ok("1"),
+        "RESTACT_REQUIRE_PY=1 but the runner is unavailable at {}",
+        p.display()
+    );
     eprintln!("  (skip) runner unavailable: {}", p.display());
     None
 }
@@ -209,7 +213,10 @@ async fn a_handle_returning_a_non_dict_is_refused() {
         let src = format!("def handle(i):\n    return {ret}\n");
         each_backend!("t13h", HTTP_ACTION, &src, |st, route, be| {
             let d = refused(run(&st, &route, "POST", ""), be);
-            assert!(d.contains("handle returned a") && d.contains(ty) && d.contains("return {status, headers, body}"), "[{be}] {ret}: {d}");
+            assert!(
+                d.contains("handle returned a") && d.contains(ty) && d.contains("return {status, headers, body}"),
+                "[{be}] {ret}: {d}"
+            );
         });
     }
 }
@@ -251,7 +258,11 @@ async fn a_returned_header_replaces_an_earlier_one_case_insensitively() {
     each_backend!("t13k", HTTP_ACTION, src, |st, route, be| {
         let o = ok(run(&st, &route, "POST", ""), be);
         assert_eq!(header_of(&o, "content-language"), Some("fr"), "[{be}]");
-        assert_eq!(o.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("content-language")).count(), 1, "[{be}] one field");
+        assert_eq!(
+            o.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("content-language")).count(),
+            1,
+            "[{be}] one field"
+        );
     });
 }
 
@@ -280,7 +291,8 @@ async fn a_returned_body_follows_invokes_return_rules() {
     let src = "def handle(i):\n    return {'body': {'a': 1}}\n";
     each_backend!("t13m", HTTP_ACTION, src, |st, route, be| {
         let o = ok(run(&st, &route, "POST", ""), be);
-        let v: serde_json::Value = serde_json::from_slice(&o.body).unwrap_or_else(|e| panic!("[{be}] not JSON: {e}: {:?}", body_of(&o)));
+        let v: serde_json::Value =
+            serde_json::from_slice(&o.body).unwrap_or_else(|e| panic!("[{be}] not JSON: {e}: {:?}", body_of(&o)));
         assert_eq!(v, serde_json::json!({"a": 1}), "[{be}]");
     });
     let src = "def handle(i):\n    return {'body': None}\n";
@@ -331,8 +343,18 @@ async fn a_returned_body_setter_returning_cases() {
 /// M-8: a refused setter's detail names the call as Python spells it, never the JS or WIT spelling.
 async fn a_refused_setter_names_the_python_spelling() {
     let cases = [
-        ("set_status", "response.set_status(401)", "response.set_status", ["response.setStatus", "response.set-status"]),
-        ("set_header", "response.set_header('x-nope', 'v')", "response.set_header", ["response.setHeader", "response.set-header"]),
+        (
+            "set_status",
+            "response.set_status(401)",
+            "response.set_status",
+            ["response.setStatus", "response.set-status"],
+        ),
+        (
+            "set_header",
+            "response.set_header('x-nope', 'v')",
+            "response.set_header",
+            ["response.setHeader", "response.set-header"],
+        ),
         (
             "set_content_type",
             "response.set_content_type('text/html')",
@@ -399,7 +421,10 @@ async fn a_global_call_in_a_non_http_verb_traps() {
                     Err(InvokeError::Trap(m)) => {
                         let name = call.split('(').next().unwrap_or(call);
                         assert!(!m.contains("RAN_OK"), "[{be}] {call} ({label}): {m}");
-                        assert!(m.contains(name) && m.contains("http=true") && !m.contains("backtrace"), "[{be}] {call} ({label}): {m}");
+                        assert!(
+                            m.contains(name) && m.contains("http=true") && !m.contains("backtrace"),
+                            "[{be}] {call} ({label}): {m}"
+                        );
                     }
                     other => panic!("[{be}] {call} ({label}): expected a trap, got {other:?}"),
                 }
@@ -450,7 +475,8 @@ async fn request_header_refuses_an_undeclared_name() {
 /// A module-level assignment shadows the global, in both modes: the script's own value is what it
 /// sees and no host call is made.
 async fn a_module_level_assignment_shadows_the_global_in_both_modes() {
-    let src = "response = 'mine'\nrequest = 'also mine'\n\ndef handle(i):\n    return {'body': response + '/' + request}\n";
+    let src =
+        "response = 'mine'\nrequest = 'also mine'\n\ndef handle(i):\n    return {'body': response + '/' + request}\n";
     each_backend!("t13w", HTTP_ACTION, src, |st, route, be| {
         let o = ok(run(&st, &route, "POST", ""), be);
         assert_eq!(body_of(&o), "mine/also mine", "[{be}] mode 0x03");
@@ -511,7 +537,11 @@ async fn post_route(st: &Arc<AppState>, route: &str) -> Out {
         .expect("request");
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
     let status = resp.status();
-    let headers = resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+        .collect();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     Out { status, headers, text: String::from_utf8_lossy(&bytes).into_owned() }
 }
@@ -576,7 +606,10 @@ async fn post_headers(st: &Arc<AppState>, route: &str, headers: &[(&str, &str)])
     for (k, v) in headers {
         b = b.header(*k, *v);
     }
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from("{}")).expect("request")).await.expect("response");
+    let resp = crate::build_router(st.clone(), Vec::new())
+        .oneshot(b.body(Body::from("{}")).expect("request"))
+        .await
+        .expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     Out { status, headers: Vec::new(), text: String::from_utf8_lossy(&bytes).into_owned() }
@@ -645,7 +678,8 @@ async fn the_callee_frames_own_declaration_decides_the_trap_in_python() {
         deploy(&st, &http_kid, HTTP_FUNCTION, "def handle(i):\n    return {'body': request.method()}\n").await;
         let src = format!("def invoke(i):\n    return 'c=' + compose('{http_kid}', '')\n");
         deploy(&st, &plain_root, &format!("kind=action&calls={http_kid}"), &src).await;
-        let out = st.exec.invoke(&plain_root, None, &alice(), Vec::new()).unwrap_or_else(|e| panic!("[{be}] control: {e:?}"));
+        let out =
+            st.exec.invoke(&plain_root, None, &alice(), Vec::new()).unwrap_or_else(|e| panic!("[{be}] control: {e:?}"));
         assert!(String::from_utf8_lossy(&out).contains("c=GET"), "[{be}] control: {}", String::from_utf8_lossy(&out));
     }
 }
@@ -706,7 +740,11 @@ async fn a_calling_verb_catches_a_callees_trap_in_python() {
         deploy(&st, &caller, &format!("kind=action&calls={kid}"), &src).await;
         let o = post_headers(&st, &caller, &[]).await;
         assert_eq!(o.status, StatusCode::OK, "[{be}] a caller that catches the callee's trap answers: {}", o.text);
-        assert!(o.text.contains("CAUGHT:") && o.text.contains("trap") && !o.text.contains("returned"), "[{be}] the caught code is trap: {}", o.text);
+        assert!(
+            o.text.contains("CAUGHT:") && o.text.contains("trap") && !o.text.contains("returned"),
+            "[{be}] the caught code is trap: {}",
+            o.text
+        );
         // An uncaught callee trap is the caller's trap, so the catch above is what saved the invocation.
         let src = format!("def invoke(i):\n    return 'RAN_OK ' + compose('{kid}', '')\n");
         deploy(&st, &bare, &format!("kind=action&calls={kid}"), &src).await;
@@ -732,13 +770,23 @@ async fn a_caught_callee_trap_keeps_the_callers_writes_in_python() {
                 deploy(&st, &format!("{ns}/%7Bid%7D:kid"), "kind=action&object=allow", kid_src).await;
                 // The edge is the concrete object: `{id}` in a declared edge names a literal object.
                 let src = format!("def invoke(i):\n    obj.set('mark', '1')\n    try:\n        compose('{ns}/o1:kid', '')\n    except Exception as e:\n        return 'caught:' + str(e)\n    return 'returned'\n");
-                deploy(&st, &format!("{ns}/%7Bid%7D:run"), &format!("kind=action&object=allow&calls={ns}/o1:kid"), &src).await;
+                deploy(
+                    &st,
+                    &format!("{ns}/%7Bid%7D:run"),
+                    &format!("kind=action&object=allow&calls={ns}/o1:kid"),
+                    &src,
+                )
+                .await;
                 let o = post_headers(&st, &format!("{ns}/o1:run"), &[]).await;
                 assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
                 if want_k {
                     assert!(o.text.contains("returned"), "[{be}] control: the callee ran to completion: {}", o.text);
                 } else {
-                    assert!(o.text.contains("caught:") && o.text.contains("trap"), "[{be}] the callee trapped and the caller caught trap: {}", o.text);
+                    assert!(
+                        o.text.contains("caught:") && o.text.contains("trap"),
+                        "[{be}] the callee trapped and the caller caught trap: {}",
+                        o.text
+                    );
                 }
                 let req = Request::builder()
                     .method("GET")

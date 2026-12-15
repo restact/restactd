@@ -29,11 +29,8 @@ fn a_target_one_byte_over_is_refused_naming_the_limit_and_the_field() {
 
 #[test]
 fn the_largest_field_is_named_not_the_first_or_last() {
-    let q = format!(
-        "/v1/modules?verb=a&description={}&input_schema={}&requires=b",
-        "d".repeat(1000),
-        "s".repeat(70_000)
-    );
+    let q =
+        format!("/v1/modules?verb=a&description={}&input_schema={}&requires=b", "d".repeat(1000), "s".repeat(70_000));
     let err = check_request_target(&q).unwrap_err().to_string();
     assert!(err.contains("input_schema"), "{err}");
     assert!(!err.contains("description"), "{err}");
@@ -50,10 +47,7 @@ fn a_short_target_and_one_without_a_query_pass() {
 fn the_encoded_length_is_what_counts_not_the_raw_length() {
     let raw = "{".repeat(30_000);
     assert!(raw.len() < MAX_REQUEST_TARGET);
-    let target = with_query(
-        "/v1/modules",
-        &[("verb".into(), "a".into()), ("input_schema".into(), raw)],
-    );
+    let target = with_query("/v1/modules", &[("verb".into(), "a".into()), ("input_schema".into(), raw)]);
     assert!(target.len() > MAX_REQUEST_TARGET);
     let err = check_request_target(&target).unwrap_err().to_string();
     assert!(err.contains("input_schema"), "{err}");

@@ -101,7 +101,6 @@
 //! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c5_wasm_guest -- --test-threads=4`.
 
-
 /// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
 /// into an `Err` that drops the body), and no proxy variable is honoured.
 fn http() -> ureq::Agent {
@@ -133,8 +132,7 @@ fn js_runner_path() -> Option<PathBuf> {
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let default =
-        manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if default.exists() {
         Some(default)
     } else {
@@ -302,7 +300,8 @@ impl HostProc {
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = http().post(&url)
+        let req = http()
+            .post(&url)
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
@@ -411,10 +410,7 @@ fn b6c5_drop_marker_byte_identical_single_size_drop() {
     let stderr = host.stderr_text();
 
     let expected = "telemetry: guest log dropped route=c5gmarker:t2 n=1 reason=size window=60s";
-    let marker_lines: Vec<&str> = stderr
-        .lines()
-        .filter(|l| l.starts_with("telemetry: guest log dropped"))
-        .collect();
+    let marker_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("telemetry: guest log dropped")).collect();
     assert_eq!(
         marker_lines.len(),
         1,
@@ -434,8 +430,7 @@ fn b6c5_drop_marker_byte_identical_single_size_drop() {
 fn b6c5_env_parse_warning_stderr_byte_identical_at_boot() {
     let host = HostProc::start(None, &[("RESTACT_GUEST_LOG_MAX_BYTES", "notanumber")]);
     let stderr = host.stderr_text();
-    let expected =
-        "warning: RESTACT_GUEST_LOG_MAX_BYTES='notanumber' must be a positive whole number; \
+    let expected = "warning: RESTACT_GUEST_LOG_MAX_BYTES='notanumber' must be a positive whole number; \
          using default 4096";
     assert!(
         stderr.lines().any(|l| l == expected),
@@ -452,12 +447,7 @@ fn b6c5_env_parse_warning_stderr_byte_identical_at_boot() {
 /// Shared assertion, copied from the c34 suite's own harness: under
 /// `RESTACT_LOG_FORMAT=json`, find the FIRST line whose parsed `message`
 /// equals `expected_message` and assert its `target`/`level`.
-fn assert_json_line(
-    stderr: &str,
-    expected_message: &str,
-    expected_target: &str,
-    expected_level: &str,
-) {
+fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
     let mut found = None;
     for line in stderr.lines() {
         if line.starts_with("telemetry: off") {
@@ -477,14 +467,8 @@ fn assert_json_line(
              stderr:\n{stderr}"
         )
     });
-    assert_eq!(
-        v["target"], expected_target,
-        "wrong target for {expected_message:?}: {v}"
-    );
-    assert_eq!(
-        v["level"], expected_level,
-        "wrong level for {expected_message:?}: {v}"
-    );
+    assert_eq!(v["target"], expected_target, "wrong target for {expected_message:?}: {v}");
+    assert_eq!(v["level"], expected_level, "wrong level for {expected_message:?}: {v}");
 }
 
 fn b6c5_json_format_guest_line_is_an_info_event_on_restact_guest() {
@@ -494,23 +478,12 @@ fn b6c5_json_format_guest_line_is_an_info_event_on_restact_guest() {
     assert_eq!(host.post_route("c5gjson:t3", "hi"), 200);
     host.settle();
     let stderr = host.stderr_text();
-    assert_json_line(
-        &stderr,
-        "[guest c5gjson:t3 log info] hi",
-        "restact.guest",
-        "INFO",
-    );
+    assert_json_line(&stderr, "[guest c5gjson:t3 log info] hi", "restact.guest", "INFO");
 }
 
 fn b6c5_json_format_drop_marker_is_a_warn_event_on_restact_telemetry() {
     let runner = require_js_runner!();
-    let host = HostProc::start(
-        Some(&runner),
-        &[
-            ("RESTACT_GUEST_LOG_MAX_BYTES", "64"),
-            ("RESTACT_LOG_FORMAT", "json"),
-        ],
-    );
+    let host = HostProc::start(Some(&runner), &[("RESTACT_GUEST_LOG_MAX_BYTES", "64"), ("RESTACT_LOG_FORMAT", "json")]);
     assert_eq!(host.deploy_js("c5mjson:t4", "action", LOG_PASSTHROUGH), 201);
     let msg = "A".repeat(100);
     assert_eq!(host.post_route("c5mjson:t4", &msg), 200);
@@ -543,18 +516,10 @@ fn b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_lo
     let runner = require_js_runner!();
     let host = HostProc::start(
         Some(&runner),
-        &[
-            ("RESTACT_GOVERNED_CREATION", "1"),
-            ("RESTACT_POLICY_INHERITANCE", "1"),
-            ("RESTACT_LOG_FORMAT", "json"),
-        ],
+        &[("RESTACT_GOVERNED_CREATION", "1"), ("RESTACT_POLICY_INHERITANCE", "1"), ("RESTACT_LOG_FORMAT", "json")],
     );
     assert_eq!(
-        host.deploy_js(
-            "things/{id}:touch",
-            "action",
-            r#"function invoke(i){ obj.set("x","y"); return "ok"; }"#,
-        ),
+        host.deploy_js("things/{id}:touch", "action", r#"function invoke(i){ obj.set("x","y"); return "ok"; }"#,),
         201,
         "deploy of the bound-write fixture verb should succeed"
     );
@@ -564,7 +529,8 @@ fn b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_lo
     // a single call site.
     let modules_url = format!("{}/v1/modules", host.base);
     let status = status_of(
-        http().post(&modules_url)
+        http()
+            .post(&modules_url)
             .header("Content-Type", "text/javascript")
             .query("verb", "relay:go")
             .query("kind", "action")
@@ -574,10 +540,7 @@ fn b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_lo
             .query("wall_ms", "30000")
             .send(r#"function invoke(i){ return compose("things/" + i + ":touch", ""); }"#),
     );
-    assert_eq!(
-        status, 201,
-        "deploy of the composing relay verb should succeed"
-    );
+    assert_eq!(status, 201, "deploy of the composing relay verb should succeed");
 
     // The GUEST chooses this id (via `relay:go`'s own request body, which
     // becomes the `compose()` argument) — a control byte plus recognizable
@@ -660,10 +623,7 @@ fn b6c5_restact_log_error_hides_the_info_guest_line() {
     // genuinely reached under this exact config, not that the request never
     // got there for an unrelated reason.
     assert_eq!(status, 200, "the invocation itself must still succeed; body: {body:?}");
-    assert_eq!(
-        body, "ok",
-        "LOG_PASSTHROUGH's response proves `log()` (and therefore the guest-line call site) ran"
-    );
+    assert_eq!(body, "ok", "LOG_PASSTHROUGH's response proves `log()` (and therefore the guest-line call site) ran");
     // Fix round 1 (m-1): a SAME-PAYLOAD presence control — a second host
     // differing from the one above ONLY in the filter (`RESTACT_LOG`
     // unset) must print the byte-identical line. Without this, the
@@ -684,21 +644,14 @@ fn b6c5_restact_log_error_hides_the_info_guest_line() {
 }
 
 fn b6c5_restact_log_error_hides_the_warn_env_parse_line() {
-    let host = HostProc::start(
-        None,
-        &[
-            ("RESTACT_GUEST_LOG_MAX_BYTES", "notanumber"),
-            ("RESTACT_LOG", "error"),
-        ],
-    );
+    let host = HostProc::start(None, &[("RESTACT_GUEST_LOG_MAX_BYTES", "notanumber"), ("RESTACT_LOG", "error")]);
     let stderr = host.stderr_text();
     assert!(
         !stderr.contains("RESTACT_GUEST_LOG_MAX_BYTES='notanumber'"),
         "RESTACT_LOG=error must hide the WARN-level env-parse line via a live EnvFilter; \
          full stderr:\n{stderr}"
     );
-    let expected =
-        "warning: RESTACT_GUEST_LOG_MAX_BYTES='notanumber' must be a positive whole number; \
+    let expected = "warning: RESTACT_GUEST_LOG_MAX_BYTES='notanumber' must be a positive whole number; \
          using default 4096";
     // Fix round 1 (m-1): a SAME-PAYLOAD presence control — a second host
     // differing from the one above ONLY in the filter (`RESTACT_LOG`
@@ -738,9 +691,8 @@ fn count_production_eprintln(rel: &str) -> Vec<String> {
             }
             continue;
         }
-        let next_is_inline_mod = lines
-            .get(lineno + 1)
-            .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod =
+            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -944,11 +896,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 ];
 
 fn b6c5_every_site_has_pinned_level_target_and_args() {
-    assert_eq!(
-        SITE_TABLE.len(),
-        17,
-        "the brief names 17 sites for cluster 5 (15 in wasm_exec.rs, 2 in guest_log.rs)"
-    );
+    assert_eq!(SITE_TABLE.len(), 17, "the brief names 17 sites for cluster 5 (15 in wasm_exec.rs, 2 in guest_log.rs)");
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),
@@ -972,10 +920,8 @@ fn b6c5_every_site_has_pinned_level_target_and_args() {
 // ═════════════════════════════════════════════════════════════════════════
 
 fn b6c5_facade_mints_the_new_target_constants() {
-    let facade = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs"),
-    )
-    .expect("read src/telemetry/facade.rs");
+    let facade = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs"))
+        .expect("read src/telemetry/facade.rs");
     let expected = [
         ("TARGET_WASM", "restact.wasm"),
         ("TARGET_GUEST_WASM", "restact.guest.wasm"),
@@ -1105,7 +1051,8 @@ impl PipedHostProc {
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = http().post(&url)
+        let req = http()
+            .post(&url)
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
@@ -1145,10 +1092,7 @@ fn b6c5_guest_line_under_process_isolation_never_reaches_parent_stdout() {
     );
     let msg = "worker-isolated guest message";
     let (status, body) = host.post_routebody("c5worker:t8", msg);
-    assert_eq!(
-        status, 200,
-        "invoking the verb (which spawns a RESTACT_ISOLATION=process worker child) should succeed"
-    );
+    assert_eq!(status, 200, "invoking the verb (which spawns a RESTACT_ISOLATION=process worker child) should succeed");
     assert_eq!(body, "ok", "the invocation's response must be intact, not corrupted");
     host.settle();
 
@@ -1170,10 +1114,7 @@ fn b6c5_guest_line_under_process_isolation_never_reaches_parent_stdout() {
          got {}:\n{stderr}",
         guest_lines.len()
     );
-    assert_eq!(
-        guest_lines[0], expected,
-        "byte-identical even under process isolation; full stderr:\n{stderr}"
-    );
+    assert_eq!(guest_lines[0], expected, "byte-identical even under process isolation; full stderr:\n{stderr}");
 }
 
 /// Fix round 1 (m-2): the ONLY posture in which a guest line could EVER
@@ -1219,10 +1160,7 @@ fn b6c5_guest_line_under_in_process_isolation_never_reaches_parent_stdout() {
         "the guest line must still print exactly once, on stderr; got {}:\n{stderr}",
         guest_lines.len()
     );
-    assert_eq!(
-        guest_lines[0], expected,
-        "byte-identical in-process too; full stderr:\n{stderr}"
-    );
+    assert_eq!(guest_lines[0], expected, "byte-identical in-process too; full stderr:\n{stderr}");
 }
 
 #[test]

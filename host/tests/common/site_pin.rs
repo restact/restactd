@@ -99,8 +99,7 @@ pub struct SitePin {
 /// the same way in every build.
 fn facade_constants() -> HashMap<String, String> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs");
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("read host/src/telemetry/facade.rs: {e}"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read host/src/telemetry/facade.rs: {e}"));
     let mut map = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
@@ -228,20 +227,15 @@ fn raw_string_closes_here(bytes: &[u8], i: usize, n: usize) -> bool {
 /// `source`, and extract its level/target/args. Panics (with a message that
 /// names the mismatch) on any structural surprise — this function is a test
 /// helper, not production code, so a panic is the correct failure mode.
-fn locate_and_extract(
-    source: &str,
-    fragment: &str,
-    facade: &HashMap<String, String>,
-) -> LocatedCall {
+fn locate_and_extract(source: &str, fragment: &str, facade: &HashMap<String, String>) -> LocatedCall {
     let occurrences = source.matches(fragment).count();
     assert_eq!(
         occurrences, 1,
         "site_pin: fragment {fragment:?} must appear EXACTLY once in the source (found \
          {occurrences}) — an ambiguous fragment cannot be pinned to one call site"
     );
-    let fragment_pos = source
-        .find(fragment)
-        .unwrap_or_else(|| panic!("site_pin: fragment {fragment:?} not found in source at all"));
+    let fragment_pos =
+        source.find(fragment).unwrap_or_else(|| panic!("site_pin: fragment {fragment:?} not found in source at all"));
 
     // Find the nearest preceding `tracing::<ident>!(` — walking strictly
     // backwards so nothing else (`tracing::Instrument`, `tracing::field::Empty`,
@@ -266,16 +260,10 @@ fn locate_and_extract(
         // name with no other punctuation in between (rules out
         // `tracing::field::Empty` or a `!=` appearing later in the line).
         let ident = &after_colons[..bang_rel];
-        let is_level = LEVEL_NAMES.contains(&ident)
-            && !ident.contains(':')
-            && !ident.contains(char::is_whitespace);
+        let is_level = LEVEL_NAMES.contains(&ident) && !ident.contains(':') && !ident.contains(char::is_whitespace);
         let after_bang = after_colons[bang_rel + 1..].trim_start();
         if is_level && after_bang.starts_with('(') {
-            break (
-                rel,
-                rel + "tracing::".len() + bang_rel + 1,
-                ident.to_string(),
-            );
+            break (rel, rel + "tracing::".len() + bang_rel + 1, ident.to_string());
         }
         search_end = rel;
     };
@@ -296,9 +284,9 @@ fn locate_and_extract(
     // message string, e.g. "async-op create failed ({e})"), and every
     // top-level string-literal span along the way.
     let open_paren = bang_pos
-        + source[bang_pos..].find('(').unwrap_or_else(|| {
-            panic!("site_pin: no `(` after tracing::{level}! at byte {bang_pos}")
-        });
+        + source[bang_pos..]
+            .find('(')
+            .unwrap_or_else(|| panic!("site_pin: no `(` after tracing::{level}! at byte {bang_pos}"));
     let bytes = source.as_bytes();
     let mut depth = 0i32;
     let mut in_string = false;
@@ -356,9 +344,8 @@ fn locate_and_extract(
                     string_open_at = i;
                 }
                 'r' if raw_string_prefix_hashes(bytes, i).is_some() => {
-                    let n = raw_string_prefix_hashes(bytes, i).unwrap_or_else(|| {
-                        panic!("site_pin: raw string prefix vanished between checks at byte {i}")
-                    });
+                    let n = raw_string_prefix_hashes(bytes, i)
+                        .unwrap_or_else(|| panic!("site_pin: raw string prefix vanished between checks at byte {i}"));
                     // Position ourselves ON the opening quote (byte `i + 1 + n`)
                     // so `string_open_at` matches a normal string's own
                     // convention (the quote BYTE itself, not the `r`/`#`
@@ -395,9 +382,9 @@ fn locate_and_extract(
     // contain a comma of their own (a bare path or a string literal), so a
     // plain forward scan for the first comma OUTSIDE the target string span
     // suffices.
-    let target_kw_rel = call_body.find("target:").unwrap_or_else(|| {
-        panic!("site_pin: no `target:` inside tracing::{level}!( for fragment {fragment:?}")
-    });
+    let target_kw_rel = call_body
+        .find("target:")
+        .unwrap_or_else(|| panic!("site_pin: no `target:` inside tracing::{level}!( for fragment {fragment:?}"));
     let after_target = &call_body[target_kw_rel + "target:".len()..];
     let comma_rel = after_target.find(',').unwrap_or_else(|| {
         panic!("site_pin: no comma after `target:` inside tracing::{level}!( for fragment {fragment:?}")
@@ -494,12 +481,7 @@ fn locate_and_extract(
     }
     let args = collapse_ws(args_trimmed);
 
-    LocatedCall {
-        level,
-        target_value,
-        fields,
-        args,
-    }
+    LocatedCall { level, target_value, fields, args }
 }
 
 /// Strip a column-0 `#[cfg(test)]` + `mod … {` block's body from `source` —
@@ -522,9 +504,7 @@ pub fn strip_test_module(source: &str) -> String {
             }
             continue;
         }
-        let next_is_inline_mod = lines
-            .get(i + 1)
-            .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod = lines.get(i + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -544,9 +524,8 @@ pub fn check_sites(sites: &[SitePin]) -> Vec<String> {
     let mut failures = Vec::new();
     for pin in sites {
         let source = sources.entry(pin.file).or_insert_with(|| {
-            let raw =
-                std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(pin.file))
-                    .unwrap_or_else(|e| panic!("read {}: {e}", pin.file));
+            let raw = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(pin.file))
+                .unwrap_or_else(|e| panic!("read {}: {e}", pin.file));
             strip_test_module(&raw)
         });
         let expected_target = resolve_target_spec(pin.target, &facade);
@@ -633,20 +612,15 @@ pub struct AuditSitePin {
 /// literal" vs. "anchor lives in the trailing args" — independently
 /// readable; this module is a test helper, not a library with a stability
 /// contract to protect via DRY).
-fn locate_call_by_anchor(
-    source: &str,
-    anchor: &str,
-    facade: &HashMap<String, String>,
-) -> (String, String, String) {
+fn locate_call_by_anchor(source: &str, anchor: &str, facade: &HashMap<String, String>) -> (String, String, String) {
     let occurrences = source.matches(anchor).count();
     assert_eq!(
         occurrences, 1,
         "site_pin: anchor {anchor:?} must appear EXACTLY once in the source (found \
          {occurrences}) — an ambiguous anchor cannot be pinned to one call site"
     );
-    let anchor_pos = source
-        .find(anchor)
-        .unwrap_or_else(|| panic!("site_pin: anchor {anchor:?} not found in source at all"));
+    let anchor_pos =
+        source.find(anchor).unwrap_or_else(|| panic!("site_pin: anchor {anchor:?} not found in source at all"));
 
     let mut search_end = anchor_pos;
     let (call_start, bang_pos, level) = loop {
@@ -663,16 +637,10 @@ fn locate_call_by_anchor(
             continue;
         };
         let ident = &after_colons[..bang_rel];
-        let is_level = LEVEL_NAMES.contains(&ident)
-            && !ident.contains(':')
-            && !ident.contains(char::is_whitespace);
+        let is_level = LEVEL_NAMES.contains(&ident) && !ident.contains(':') && !ident.contains(char::is_whitespace);
         let after_bang = after_colons[bang_rel + 1..].trim_start();
         if is_level && after_bang.starts_with('(') {
-            break (
-                rel,
-                rel + "tracing::".len() + bang_rel + 1,
-                ident.to_string(),
-            );
+            break (rel, rel + "tracing::".len() + bang_rel + 1, ident.to_string());
         }
         search_end = rel;
     };
@@ -685,9 +653,9 @@ fn locate_call_by_anchor(
     );
 
     let open_paren = bang_pos
-        + source[bang_pos..].find('(').unwrap_or_else(|| {
-            panic!("site_pin: no `(` after tracing::{level}! at byte {bang_pos}")
-        });
+        + source[bang_pos..]
+            .find('(')
+            .unwrap_or_else(|| panic!("site_pin: no `(` after tracing::{level}! at byte {bang_pos}"));
     let bytes = source.as_bytes();
     let mut depth = 0i32;
     let mut in_string = false;
@@ -728,9 +696,9 @@ fn locate_call_by_anchor(
     );
 
     let call_body = &source[open_paren + 1..close_paren];
-    let target_kw_rel = call_body.find("target:").unwrap_or_else(|| {
-        panic!("site_pin: no `target:` inside tracing::{level}!( for anchor {anchor:?}")
-    });
+    let target_kw_rel = call_body
+        .find("target:")
+        .unwrap_or_else(|| panic!("site_pin: no `target:` inside tracing::{level}!( for anchor {anchor:?}"));
     let after_target = &call_body[target_kw_rel + "target:".len()..];
     let comma_rel = after_target.find(',').unwrap_or_else(|| {
         panic!("site_pin: no comma after `target:` inside tracing::{level}!( for anchor {anchor:?}")
@@ -759,18 +727,15 @@ pub fn check_audit_sites(sites: &[AuditSitePin]) -> Vec<String> {
     let mut failures = Vec::new();
     for pin in sites {
         let source = sources.entry(pin.file).or_insert_with(|| {
-            let raw =
-                std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(pin.file))
-                    .unwrap_or_else(|e| panic!("read {}: {e}", pin.file));
+            let raw = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(pin.file))
+                .unwrap_or_else(|e| panic!("read {}: {e}", pin.file));
             strip_test_module(&raw)
         });
         let expected_target = resolve_target_spec(pin.target, &facade);
         let (level, target_value, rest) = locate_call_by_anchor(source, pin.anchor, &facade);
         if level != pin.level {
-            failures.push(format!(
-                "{}: anchor {:?}: level {:?}, expected {:?}",
-                pin.file, pin.anchor, level, pin.level
-            ));
+            failures
+                .push(format!("{}: anchor {:?}: level {:?}, expected {:?}", pin.file, pin.anchor, level, pin.level));
         }
         if target_value != expected_target {
             failures.push(format!(

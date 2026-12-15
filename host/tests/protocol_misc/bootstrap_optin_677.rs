@@ -57,7 +57,11 @@ fn text(log: &Log) -> String {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).build().into()
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .build()
+        .into()
 }
 
 struct Host {
@@ -114,7 +118,10 @@ impl Drop for Host {
 /// The repository's two bundles as a `RESTACT_SEED_DIRS` value.
 fn all_bundles() -> String {
     let root = manifest().join("..");
-    std::env::join_paths(["examples", "scripts/fixtures/docs"].map(|r| root.join(r))).unwrap().to_string_lossy().into_owned()
+    std::env::join_paths(["examples", "scripts/fixtures/docs"].map(|r| root.join(r)))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Boot a host over `dir` with `RESTACT_SEED_DIRS` set to `seed` (`None` leaves it unset). `extra` is appended last.
@@ -147,10 +154,13 @@ fn boot(dir: &Path, seed: Option<&str>, extra: &[(&str, &str)]) -> Host {
         cmd.env(k, v);
     }
     // Held until the host is healthy, so a cold runner compile is not repeated by every host booted at once.
-    let runners: Vec<_> = [("javascript", "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"), ("python", "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm")]
-        .into_iter()
-        .filter_map(|(tier, rel)| example(rel).map(|p| (tier, p)))
-        .collect();
+    let runners: Vec<_> = [
+        ("javascript", "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"),
+        ("python", "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"),
+    ]
+    .into_iter()
+    .filter_map(|(tier, rel)| example(rel).map(|p| (tier, p)))
+    .collect();
     let warm = shared_compile_cache::first_compile_lock(&cmd, &runners);
     let mut child = cmd.spawn().expect("spawn restactd");
     let (stdout, _stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
@@ -161,7 +171,13 @@ fn boot(dir: &Path, seed: Option<&str>, extra: &[(&str, &str)]) -> Host {
             let port: u16 = line.rsplit(':').next().unwrap().parse().unwrap();
             let base = format!("http://127.0.0.1:{port}");
             let h = Instant::now() + Duration::from_secs(30);
-            while ureq::get(&format!("{base}/healthz")).config().timeout_global(Some(Duration::from_secs(2))).build().call().is_err() {
+            while ureq::get(&format!("{base}/healthz"))
+                .config()
+                .timeout_global(Some(Duration::from_secs(2)))
+                .build()
+                .call()
+                .is_err()
+            {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
@@ -181,7 +197,11 @@ fn boot(dir: &Path, seed: Option<&str>, extra: &[(&str, &str)]) -> Host {
 /// and not a missing file.
 fn assert_seeded(name: &str, h: &Host) {
     // The summary is a `println!` before the boot line, so the stdout reader that saw the boot line has it.
-    assert!(text(&h.stdout).lines().any(|l| l.starts_with("seed: ")), "[{name}] a 'seed: ...' summary line is printed:\n{}", h.output());
+    assert!(
+        text(&h.stdout).lines().any(|l| l.starts_with("seed: ")),
+        "[{name}] a 'seed: ...' summary line is printed:\n{}",
+        h.output()
+    );
     assert_eq!(h.demo_run() / 100, 2, "[{name}] demo:run is deployed");
     assert_eq!(h.get("/v1/hello:greet"), 200, "[{name}] hello:greet is deployed");
     assert_eq!(h.get("/v1/whoami:me"), 200, "[{name}] whoami:me is deployed");
@@ -200,7 +220,8 @@ fn assert_unseeded(name: &str, h: &Host) {
     assert_eq!(h.get("/v1/whoami:me"), 404, "[{name}] no whoami:me");
     assert_eq!(h.get("/v1/docs/README"), 404, "[{name}] no docs/<page> object");
     assert_eq!(h.get("/v1/docs/README:renderHTML"), 404, "[{name}] no docs:renderHTML");
-    let disc = ureq::get(&format!("{}/.well-known/restact", h.base)).call().unwrap().into_body().read_to_string().unwrap();
+    let disc =
+        ureq::get(&format!("{}/.well-known/restact", h.base)).call().unwrap().into_body().read_to_string().unwrap();
     assert!(!disc.contains("docs:renderHTML"), "[{name}] discovery does not list docs:renderHTML");
     assert!(!disc.contains("hello:greet"), "[{name}] discovery does not list hello:greet");
 }

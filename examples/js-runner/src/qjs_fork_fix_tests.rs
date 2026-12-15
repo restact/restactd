@@ -92,7 +92,10 @@ pub(super) fn case_with_stack(test: &str, script: String, big_stack: bool) {
         .expect("spawn the child");
     // A filter that matches no test exits 0, so the child must report its one test ran and passed.
     let stdout = String::from_utf8_lossy(&out.stdout);
-    if out.status.success() && stdout.lines().any(|l| l.trim() == "running 1 test") && stdout.contains("1 passed; 0 failed") {
+    if out.status.success()
+        && stdout.lines().any(|l| l.trim() == "running 1 test")
+        && stdout.contains("1 passed; 0 failed")
+    {
         return;
     }
     let text = format!("{}{}", stdout, String::from_utf8_lossy(&out.stderr));
@@ -118,7 +121,9 @@ macro_rules! fork_case {
 }
 
 // ports TelegramMessenger/quickjs@db22ea7's test
-fork_case!(new_super_is_a_syntax_error_and_super_property_new_still_works, r##"
+fork_case!(
+    new_super_is_a_syntax_error_and_super_property_new_still_works,
+    r##"
 function is_syntax_error(src) {
     try { (0, eval)(src); } catch (e) { return e instanceof SyntaxError; }
     return false;
@@ -146,7 +151,9 @@ var c = new C();
 assert(c.a.v, 1);
 assert(c.b.v, 2);
 assert(c.c instanceof K);
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@08a83c9's test; it passes on an unfixed engine too, so it only pins the fix
 fork_case!(finally_blocks_return_to_the_address_their_gosub_pushed, r##"
@@ -184,7 +191,10 @@ for (var i = 0; i < cases.length; i++)
 "##.to_string());
 
 // ports TelegramMessenger/quickjs@4a8f435's test
-fork_case!(a_callsite_function_of_an_async_generator_continuation_is_not_exposed, asyncify(r##"
+fork_case!(
+    a_callsite_function_of_an_async_generator_continuation_is_not_exposed,
+    asyncify(
+        r##"
 function collect(seen) {
     return (_, frames) => {
         for (const f of frames) { if (f.isNative()) seen.push(f.getFunction()); }
@@ -246,10 +256,15 @@ function callAll(seen, arg) {
     const native = frames.find((f) => f.isNative());
     assert(native.getFunction(), Array.prototype.map);
 }
-"##));
+"##
+    )
+);
 
 // ports TelegramMessenger/quickjs@11a4fba's test
-fork_case!(an_async_generator_resumed_during_a_pending_await_keeps_its_order, asyncify(r##"
+fork_case!(
+    an_async_generator_resumed_during_a_pending_await_keeps_its_order,
+    asyncify(
+        r##"
 let armed = null;
 Object.defineProperty(Object.prototype, "then", {
     configurable: true,
@@ -315,7 +330,9 @@ async function ticks() { for (let i = 0; i < 10; i++) await null; }
     assert((await second).value, 1);
 }
 delete Object.prototype.then;
-"##));
+"##
+    )
+);
 
 // ports TelegramMessenger/quickjs@ca3594d's test: the fork checks it in api-test.c as parse-only cases
 fork_case!(await_using_in_a_for_head_outside_an_async_function_is_a_syntax_error, r##"
@@ -327,7 +344,9 @@ assert(compiles("class C { static { for (await using x in {}) {} } }"), false, "
 "##.to_string());
 
 // The still-valid shapes of the ca3594d test; they hold on an unfixed engine and must keep holding.
-fork_case!(await_using_where_await_is_allowed_still_compiles, r##"
+fork_case!(
+    await_using_where_await_is_allowed_still_compiles,
+    r##"
 function compiles(src) {
     try { new Function(src); return true; } catch (e) { return false; }
 }
@@ -335,10 +354,14 @@ assert(compiles("async function f() { for (await using x of []) {} }"));
 assert(compiles("return async () => { for (await using x of []) {} }"));
 assert(compiles("async function* g() { for (await using x of []) {} }"));
 assert(compiles("function f() { for (using x of []) {} }"));
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@d86b4b8's test
-fork_case!(a_direct_eval_in_an_empty_argument_scope_stays_in_bounds, r##"
+fork_case!(
+    a_direct_eval_in_an_empty_argument_scope_stays_in_bounds,
+    r##"
 var outer = 42, seen;
 var f = ({} = eval("1")) => 1;
 assert(f(), 1);
@@ -370,10 +393,14 @@ function compileEvalInLastScope(count) {
 assert(compileEvalInLastScope(65533), "function");
 assert(compileEvalInLastScope(65534) instanceof SyntaxError, true,
        "an eval whose scope starts at the last local slot must be rejected");
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@bd35e59's test
-fork_case!(a_symbol_description_made_from_an_interned_slice_reads_only_the_slice, r##"
+fork_case!(
+    a_symbol_description_made_from_an_interned_slice_reads_only_the_slice,
+    r##"
 function symbolDescriptionOfInternedSlice() {
     const parent = "0".repeat(1999) + "1" + "7".repeat(1000);
     const slice = parent.substring(0, 2000);
@@ -415,11 +442,15 @@ function sliceAsSymbolAndKey() {
     assert(parseFloat(Object.keys(o)[0]), 5);
 }
 sliceAsSymbolAndKey();
-"##.to_string());
+"##
+    .to_string()
+);
 
 // The parent string of an interned slice must be released once the slice is. ports the heap-usage half of
 // TelegramMessenger/quickjs@bd35e59's api-test slice_atom_releases_parent (it runs under a 16 MiB limit there).
-fork_case!(an_interned_slice_does_not_keep_its_parent_string_alive, r##"
+fork_case!(
+    an_interned_slice_does_not_keep_its_parent_string_alive,
+    r##"
 for (var i = 0; i < 100; i++) {
     var p = String(i).padStart(7, "0") + "x".repeat(1000000);
     var s = p.substring(0, 500000);
@@ -427,10 +458,14 @@ for (var i = 0; i < 100; i++) {
     o[s] = 1;
     Symbol(p.substring(1, 500000));
 }
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@3ad65ad's test
-fork_case!(map_and_set_clear_with_iterator_values_frees_no_cached_record, r##"
+fork_case!(
+    map_and_set_clear_with_iterator_values_frees_no_cached_record,
+    r##"
 function clearFreesCachedNextRecord() {
     const m = new Map();
     m.set('a', 0);
@@ -484,10 +519,14 @@ function iteratorAfterClear() {
     assert(m.size, 0);
 }
 iteratorAfterClear();
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@7ca4ac5's test
-fork_case!(finalization_registry_unregister_survives_a_held_value_that_is_the_next_target, r##"
+fork_case!(
+    finalization_registry_unregister_survives_a_held_value_that_is_the_next_target,
+    r##"
 function heldValueIsNextTarget() {
     const registry = new FinalizationRegistry(() => {});
     const token = {};
@@ -529,10 +568,14 @@ function heldValueIsOtherTokenTarget() {
     assert(registry.unregister(other), true);
 }
 heldValueIsOtherTokenTarget();
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@8f0d3b6's test
-fork_case!(a_mapped_arguments_function_with_too_many_captured_variables_is_a_syntax_error, r##"
+fork_case!(
+    a_mapped_arguments_function_with_too_many_captured_variables_is_a_syntax_error,
+    r##"
 var threw = null;
 try {
     Function("a,".repeat(65534) + "a", "var x;(()=>x);return arguments");
@@ -541,18 +584,26 @@ try {
 }
 assert(threw instanceof SyntaxError, true,
        "the oversized captured-variable set must be rejected with a SyntaxError, got " + threw);
-"##.to_string());
+"##
+    .to_string()
+);
 
 // The still-valid shapes of the 8f0d3b6 test.
-fork_case!(a_mapped_arguments_function_within_the_capture_limit_still_compiles_and_aliases, r##"
+fork_case!(
+    a_mapped_arguments_function_within_the_capture_limit_still_compiles_and_aliases,
+    r##"
 assert(typeof Function("a,".repeat(65534) + "a", "return arguments"), "function");
 var f = Function("a", "var x; (() => x); arguments[0] = 7; return a;");
 assert(f.call(null, 1), 7, "mapped arguments must still alias the parameter");
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@3e236cb's test; the 32768-argument frames need more than the runner's 192 KiB stack
 // (a verb cannot enter them), so the engine is given 8 MiB here.
-fork_case!(a_direct_eval_with_too_many_closure_variables_is_a_syntax_error, r##"
+fork_case!(
+    a_direct_eval_with_too_many_closure_variables_is_a_syntax_error,
+    r##"
 var n = 32768;
 var inner = Function("a,".repeat(n - 1) + "a",
     "return function(" + "a,".repeat(1000) + "z," + "a,".repeat(n - 1002) + "a" +
@@ -561,12 +612,19 @@ var threw = null;
 try { inner(); } catch (e) { threw = e; }
 assert(threw instanceof SyntaxError, true,
        "the oversized direct-eval environment must be rejected with a SyntaxError, got " + threw);
-"##.to_string(), true);
+"##
+    .to_string(),
+    true
+);
 
 // The still-valid shape of the 3e236cb test.
-fork_case!(a_direct_eval_within_the_closure_limit_still_resolves, r##"
+fork_case!(
+    a_direct_eval_within_the_closure_limit_still_resolves,
+    r##"
 assert((function (z) { return eval("z"); })(42), 42);
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@e9a41e4's test
 fork_case!(a_closure_variable_lookup_past_the_limit_fails_the_compile, r##"
@@ -588,7 +646,9 @@ assert(no_lookup instanceof SyntaxError, true, "an eval environment past the lim
 "##.to_string());
 
 // The still-valid shapes of the e9a41e4 test.
-fork_case!(closure_variable_lookups_within_the_limit_still_compile_and_run, r##"
+fork_case!(
+    closure_variable_lookups_within_the_limit_still_compile_and_run,
+    r##"
 var n = 4;
 function nested(inner_body) {
     return "(function outer(" + "a,".repeat(n - 1) + "a) { if (0) eval('');" +
@@ -600,7 +660,9 @@ function compile_and_run(src) {
 }
 assert(compile_and_run(nested("var t = typeof x; if (0) eval(''); return t;")), "undefined");
 assert(compile_and_run(nested("var t = typeof a + typeof b; if (0) eval(''); return t;")), "undefinedundefined");
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@08c81d7's test
 fork_case!(a_destructuring_parameter_past_the_parameter_limit_is_a_syntax_error, r##"
@@ -618,7 +680,9 @@ for (var last of ["x", "[x]", "{x}", "{}"]) {
 "##.to_string());
 
 // The still-valid shapes of the 08c81d7 test.
-fork_case!(parameters_within_the_limit_still_compile_and_destructure, r##"
+fork_case!(
+    parameters_within_the_limit_still_compile_and_destructure,
+    r##"
 var names = [];
 for (var i = 0; i < 65535; i++) names.push("_" + i.toString(36));
 function compile(count, last) {
@@ -630,10 +694,14 @@ for (var last of ["x", "[x]", "{x}", "{}"])
     assert(typeof compile(65534, last), "function", "a parameter " + last + " within the limit must compile");
 assert(typeof compile(65535, "...[x]"), "function", "a rest parameter takes no slot");
 assert((0, eval)("(function (a, [b], {c}) { return a + b + c; })")(1, [2], {c: 3}), 6);
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@e18e8f5's test: the script half; its allocator-failure half over-reads only, which shows under ASan alone
-fork_case!(a_function_that_needs_an_implicit_binding_with_no_slot_left_is_a_syntax_error, r##"
+fork_case!(
+    a_function_that_needs_an_implicit_binding_with_no_slot_left_is_a_syntax_error,
+    r##"
 var names = [];
 for (var i = 0; i < 65535; i++) names.push("_" + i.toString(36));
 function compile(count, head, tail) {
@@ -659,7 +727,9 @@ for (var c of cases) {
     assert(full instanceof SyntaxError, true,
            c[0] + " " + c[1] + " needs a local slot and has none left: it must be rejected, got " + typeof full);
 }
-"##.to_string());
+"##
+    .to_string()
+);
 
 // The still-valid shapes of the e18e8f5 test.
 fork_case!(implicit_bindings_within_the_variable_limit_still_compile_and_resolve, r##"
@@ -676,7 +746,9 @@ assert(compile(3, "(function f() {", "return [arguments.length, this, typeof f, 
 "##.to_string());
 
 // ports TelegramMessenger/quickjs@624540d's test
-fork_case!(error_stack_trace_limit_setter_releases_the_value_it_replaces, r##"
+fork_case!(
+    error_stack_trace_limit_setter_releases_the_value_it_replaces,
+    r##"
 function isLeaked(install) {
     let o = {};
     const ref = new WeakRef(o);
@@ -704,10 +776,14 @@ Error.stackTraceLimit = saved;
     assert(Error.stackTraceLimit, 3);
 }
 Error.stackTraceLimit = saved;
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@ea1d0f5's test
-fork_case!(a_non_callable_prepare_stack_trace_releases_its_value_on_every_path, r##"
+fork_case!(
+    a_non_callable_prepare_stack_trace_releases_its_value_on_every_path,
+    r##"
 function isLeaked(use) {
     let o = {};
     const ref = new WeakRef(o);
@@ -738,10 +814,14 @@ assert(isLeaked(() => {
     assert(calls, 1);
     assert(ref.deref(), undefined);
 }
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@6d30cf2's test
-fork_case!(private_in_followed_by_an_escaped_identifier_is_a_syntax_error, r##"
+fork_case!(
+    private_in_followed_by_an_escaped_identifier_is_a_syntax_error,
+    r##"
 var BS = String.fromCharCode(92);
 function parseError(src, how) {
     try {
@@ -771,10 +851,14 @@ class C {
 }
 assert(C.has(new C()), true);
 assert(C.has({}), false);
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@45c5b9b's test
-fork_case!(a_weakref_stored_as_a_weakmap_value_of_its_own_target_does_not_abort, r##"
+fork_case!(
+    a_weakref_stored_as_a_weakmap_value_of_its_own_target_does_not_abort,
+    r##"
 function symbolTargetWeakMapValue() {
     let key = Symbol("key");
     let ref = new WeakRef(key);
@@ -832,10 +916,14 @@ function objectTargetSurvivingWeakRef() {
     assert(ref.deref(), undefined);
 }
 objectTargetSurvivingWeakRef();
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@d128cac's test: a symbol-keyed WeakMap value must not survive the runtime
-fork_case!(a_weakmap_entry_keyed_by_a_live_symbol_does_not_keep_the_heap_at_teardown, r##"
+fork_case!(
+    a_weakmap_entry_keyed_by_a_live_symbol_does_not_keep_the_heap_at_teardown,
+    r##"
 var big = new Uint8Array(1 << 16);
 var s = Symbol("key");
 var wm = new WeakMap();
@@ -843,11 +931,15 @@ wm.set(s, {});
 var wm2 = new WeakMap();
 wm2.set(Symbol.iterator, [big]);
 (function () { var own = Symbol("own"); wm.set(own, { own, big }); })();
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@b163d1c's test: every scope operand is 16 bits wide, so a function with more than
 // 65536 scopes is a SyntaxError and no scope number can alias another
-fork_case!(a_function_with_more_than_65536_scopes_is_a_syntax_error, r##"
+fork_case!(
+    a_function_with_more_than_65536_scopes_is_a_syntax_error,
+    r##"
 const blocks = n => "{;}".repeat(n);
 function rejected(body) {
     try { Function(body); } catch (e) { return e instanceof SyntaxError; }
@@ -860,10 +952,14 @@ assert(rejected(blocks(70000)), true);
 // variables to reach the variable limit first, so only the scope limit refuses them
 assert(rejected("for (;;) ;".repeat(70000)), true);
 assert(rejected("try {} catch (e) {}".repeat(40000)), true);
-"##.to_string());
+"##
+    .to_string()
+);
 
 // a function body holds two scopes of its own, so 65534 empty blocks reach the limit exactly
-fork_case!(the_scope_limit_is_exact_at_65534_blocks_in_a_function_body, r##"
+fork_case!(
+    the_scope_limit_is_exact_at_65534_blocks_in_a_function_body,
+    r##"
 const blocks = n => "{;}".repeat(n);
 function rejected(body) {
     try { Function(body); } catch (e) { return e instanceof SyntaxError; }
@@ -871,15 +967,23 @@ function rejected(body) {
 }
 assert(rejected(blocks(65534)), false);
 assert(rejected(blocks(65535)), true);
-"##.to_string());
+"##
+    .to_string()
+);
 
-fork_case!(a_function_within_the_scope_limit_still_compiles_and_closes_over_its_blocks, r##"
+fork_case!(
+    a_function_within_the_scope_limit_still_compiles_and_closes_over_its_blocks,
+    r##"
 const blocks = n => "{;}".repeat(n);
 assert(Function(blocks(65000) + "{ let x = 1; { let y = 2; return (() => x + y)(); } }")(), 3);
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@481af72's test: the short-circuit path of `f?.()` through a `with` object leaves the same stack depth as the call path
-fork_case!(an_optional_call_through_a_with_scope_compiles_and_short_circuits, r##"
+fork_case!(
+    an_optional_call_through_a_with_scope_compiles_and_short_circuits,
+    r##"
 var call = new Function("o", "with (o) { var r = f?.(1, 2); } return r;");
 assert(call({ f: null }), undefined);
 assert(call({ f: undefined }), undefined);
@@ -896,15 +1000,23 @@ assert(outer({}), 3);
 
 var ev = new Function("o", "with (o) { return eval?.('1 + 1'); }");
 assert(ev({}), 2);
-"##.to_string());
+"##
+    .to_string()
+);
 
-fork_case!(a_plain_call_through_a_with_scope_still_works, r##"
+fork_case!(
+    a_plain_call_through_a_with_scope_still_works,
+    r##"
 var call = new Function("o", "with (o) { return f(1, 2); }");
 assert(call({ f(a, b) { return this.k + a + b; }, k: 10 }), 13);
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports TelegramMessenger/quickjs@2e52302's test: the ':' of a pattern key is required, so no other token stands in for it
-fork_case!(a_destructuring_pattern_key_without_a_colon_is_a_syntax_error, r##"
+fork_case!(
+    a_destructuring_pattern_key_without_a_colon_is_a_syntax_error,
+    r##"
 function compile_error(src) {
     try { new Function(src); } catch (e) { return e.name; }
     return "none";
@@ -919,9 +1031,13 @@ assert(compile_error('function f({if { b, ...rest}) {}'), "SyntaxError");
 // the look-ahead takes this regexp for a division and misses the rest element: an error a script can catch
 var r = compile_error('function f({ a = function(){ if (x) /{/.test(y); }, ...r }) {}');
 assert(r === "none" || r === "SyntaxError");
-"##.to_string());
+"##
+    .to_string()
+);
 
-fork_case!(destructuring_patterns_with_string_numeric_computed_and_keyword_keys_still_bind, r##"
+fork_case!(
+    destructuring_patterns_with_string_numeric_computed_and_keyword_keys_still_bind,
+    r##"
 var { "a": a, 0: b, [1 + 1]: c, if: d, e, f = 6, ...rest } =
     { a: 1, 0: 2, 2: 3, if: 4, e: 5, z: 7 };
 assert(a, 1);
@@ -933,7 +1049,9 @@ assert(f, 6);
 assert(rest.z, 7);
 function g({ "k": [k0, ...ks], while: w = 9 }) { return k0 + ks.length + w; }
 assert(g({ k: [1, 2, 3] }), 12);
-"##.to_string());
+"##
+    .to_string()
+);
 
 /// The 0093 cells' shared script: the `log` array and the helpers that push to it.
 const USING_HELPERS: &str = r##"
@@ -960,7 +1078,11 @@ function leave(gen, how) {
 
 // ports TelegramMessenger/quickjs@c5ae9de's test: a `yield` in the first `using` of a scope still disposes and closes
 // through return(), throw() and next()
-fork_case!(a_yield_in_the_first_using_of_a_block_disposes_the_earlier_resources, [USING_HELPERS, r##"
+fork_case!(
+    a_yield_in_the_first_using_of_a_block_disposes_the_earlier_resources,
+    [
+        USING_HELPERS,
+        r##"
 function* block() { { using a = res("a"), b = yield 1; log.push("body"); } }
 assert(leave(block, "return"), "true 7: dispose a");
 assert(leave(block, "throw"), "caught thrown: dispose a");
@@ -976,18 +1098,39 @@ assert(leave(for_head, "next"), "true undefined: body,dispose b,dispose a");
 
 function* later() { { using a = res("a"); using b = yield 1; log.push("body"); } }
 assert(leave(later, "return"), "true 7: dispose a");
-"##].concat());
-fork_case!(a_yield_in_a_using_inside_for_of_still_closes_the_iterator, [USING_HELPERS, r##"
+"##
+    ]
+    .concat()
+);
+fork_case!(
+    a_yield_in_a_using_inside_for_of_still_closes_the_iterator,
+    [
+        USING_HELPERS,
+        r##"
 function* in_for_of() { for (var x of closable()) { using a = yield 1; } }
 assert(leave(in_for_of, "return"), "true 7: closed");
 assert(leave(in_for_of, "throw"), "caught thrown: closed");
-"##].concat());
-fork_case!(a_yield_in_a_using_inside_try_finally_compiles_and_runs_the_finally, [USING_HELPERS, r##"
+"##
+    ]
+    .concat()
+);
+fork_case!(
+    a_yield_in_a_using_inside_try_finally_compiles_and_runs_the_finally,
+    [
+        USING_HELPERS,
+        r##"
 function* in_try() { try { { using a = yield 1; } } finally { log.push("finally"); } }
 assert(leave(in_try, "return"), "true 7: finally");
 assert(leave(in_try, "throw"), "caught thrown: finally");
-"##].concat());
-fork_case!(a_yield_in_a_using_inside_for_of_in_try_disposes_closes_and_finalizes, [USING_HELPERS, r##"
+"##
+    ]
+    .concat()
+);
+fork_case!(
+    a_yield_in_a_using_inside_for_of_in_try_disposes_closes_and_finalizes,
+    [
+        USING_HELPERS,
+        r##"
 function* nested() {
     try {
         for (var x of closable()) { using a = res("a"), b = yield 1; }
@@ -996,10 +1139,15 @@ function* nested() {
     }
 }
 assert(leave(nested, "return"), "true 7: dispose a,closed,finally");
-"##].concat());
+"##
+    ]
+    .concat()
+);
 
 // ports quickjs-ng@25a005b4c's test (tests/bug1835.js, ng#1844): freeing a WeakMap whose values are symbols that are also its keys
-fork_case!(freeing_a_weakmap_whose_values_are_symbols_that_are_also_its_keys_is_sound, r##"
+fork_case!(
+    freeing_a_weakmap_whose_values_are_symbols_that_are_also_its_keys_is_sound,
+    r##"
 function f() {
     var o = {};
     var m = new WeakMap(), b = Symbol("b");
@@ -1029,12 +1177,16 @@ m.set(a, b);
 m.set(b, a);
 assert(m.get(a), b);
 assert(m.get(b), a);
-"##.to_string());
+"##
+    .to_string()
+);
 
 // ports quickjs-ng@3d5cb148a's test (tests/regexp-delete-lastindex-recompile.js, ng#1827): a global regexp whose lastIndex
 // recompiles it frees the bytecode a replace had already read, and the unrelated regexp takes the freed block, so a
 // replace that still reads it deletes the wrong text
-fork_case!(a_regexp_recompiled_by_its_own_last_index_does_not_delete_with_freed_bytecode, r##"
+fork_case!(
+    a_regexp_recompiled_by_its_own_last_index_does_not_delete_with_freed_bytecode,
+    r##"
 const regexp = new RegExp("a", "g");
 let unrelated;
 Object.defineProperty(regexp, "constructor", {
@@ -1052,7 +1204,9 @@ Object.defineProperty(regexp, "constructor", {
 assert("ccc".replace(regexp, ""), "ccc");
 assert(regexp.source, "b");
 assert(unrelated.source, "c");
-"##.to_string());
+"##
+    .to_string()
+);
 
 /// Cycle garbage past the engine's collection threshold, so a collection runs in the middle of a script. The
 /// runner exposes no gc(); the reclaimed-generator control below proves the churn collects.
@@ -1073,7 +1227,9 @@ macro_rules! gc_case {
 
 // ports TelegramMessenger/quickjs@5e4785a's test (quickjs-ng#1910): a closure opened by a generator's parameter
 // initialiser keeps the generator's frame values alive.
-gc_case!(a_generator_parameter_initialiser_closure_over_this_keeps_this_alive, r##"
+gc_case!(
+    a_generator_parameter_initialiser_closure_over_this_keeps_this_alive,
+    r##"
 var ref;
 (function () {
     function* gen(a = (leaked = () => this)) { yield 1; }
@@ -1084,9 +1240,12 @@ var ref;
 alive(ref, "this in a parameter initialiser");
 assert(leaked().tag, "this");
 assert(leaked().g.next().value, 1);
-"##);
+"##
+);
 
-gc_case!(an_async_generator_parameter_initialiser_closure_over_this_keeps_this_alive, r##"
+gc_case!(
+    an_async_generator_parameter_initialiser_closure_over_this_keeps_this_alive,
+    r##"
 var ref;
 (function () {
     async function* gen(a = (leaked = () => this)) { yield 1; }
@@ -1099,9 +1258,12 @@ assert(leaked().tag, "async this");
 leaked().g.next().then(
     (r) => { if (r.value !== 1) globalThis.__err = "async this: the generator yielded " + r.value; },
     (e) => { globalThis.__err = "async this: " + String(e); });
-"##);
+"##
+);
 
-gc_case!(a_generator_parameter_initialiser_closure_over_its_own_name_keeps_the_frame_alive, r##"
+gc_case!(
+    a_generator_parameter_initialiser_closure_over_its_own_name_keeps_the_frame_alive,
+    r##"
 var ref;
 (function () {
     const gen = function* self(o, a = (leaked = () => self)) {};
@@ -1111,9 +1273,12 @@ var ref;
 })();
 alive(ref, "the function name in a parameter initialiser");
 assert(typeof leaked(), "function");
-"##);
+"##
+);
 
-gc_case!(a_generator_parameter_initialiser_closure_over_arguments_keeps_them_alive, r##"
+gc_case!(
+    a_generator_parameter_initialiser_closure_over_arguments_keeps_them_alive,
+    r##"
 var ref;
 (function () {
     function* gen(a = (leaked = () => arguments)) {}
@@ -1124,9 +1289,12 @@ var ref;
 })();
 alive(ref, "arguments in a parameter initialiser");
 assert(leaked().length, 2);
-"##);
+"##
+);
 
-gc_case!(a_mapped_argument_shared_with_a_generator_body_closure_survives_a_collection, r##"
+gc_case!(
+    a_mapped_argument_shared_with_a_generator_body_closure_survives_a_collection,
+    r##"
 var GeneratorFunction = (function* () {}).constructor;
 var AsyncGeneratorFunction = (async function* () {}).constructor;
 [GeneratorFunction, AsyncGeneratorFunction].forEach(function (ctor) {
@@ -1142,9 +1310,12 @@ var AsyncGeneratorFunction = (async function* () {}).constructor;
     alive(ref, "a mapped argument shared with a closure of the body");
     assert(leaked().tag, "mapped");
 });
-"##);
+"##
+);
 
-gc_case!(a_mapped_arguments_object_outliving_its_generator_survives_a_collection, r##"
+gc_case!(
+    a_mapped_arguments_object_outliving_its_generator_survives_a_collection,
+    r##"
 var GeneratorFunction = (function* () {}).constructor;
 var ref;
 (function () {
@@ -1158,9 +1329,12 @@ var ref;
 alive(ref, "the mapped arguments object");
 assert(leaked[0].tag, "arguments");
 assert(leaked[0].g.next().done, true);
-"##);
+"##
+);
 
-gc_case!(a_generator_held_only_by_its_own_frame_survives_a_collection, r##"
+gc_case!(
+    a_generator_held_only_by_its_own_frame_survives_a_collection,
+    r##"
 var GeneratorFunction = (function* () {}).constructor;
 var ref;
 (function () {
@@ -1172,10 +1346,13 @@ var ref;
 })();
 alive(ref, "a generator held by its own frame");
 assert(leaked[0].next().done, true);
-"##);
+"##
+);
 
 // Controls: the shapes the fix must keep working.
-gc_case!(a_generator_whose_initialiser_closure_reads_a_parameter_still_runs_after_a_collection, r##"
+gc_case!(
+    a_generator_whose_initialiser_closure_reads_a_parameter_still_runs_after_a_collection,
+    r##"
 (function () {
     function* gen(a = (leaked = () => a)) { yield a; }
     const g = gen();
@@ -1183,9 +1360,12 @@ gc_case!(a_generator_whose_initialiser_closure_reads_a_parameter_still_runs_afte
     gc();
     assert(g.next().done, false);
 })();
-"##);
+"##
+);
 
-gc_case!(a_generator_whose_prologue_throws_leaves_its_initialiser_closure_usable, r##"
+gc_case!(
+    a_generator_whose_prologue_throws_leaves_its_initialiser_closure_usable,
+    r##"
 const o = { tag: "throw" };
 (function () {
     function* gen(a = (leaked = () => this), b = (() => { throw o; })()) {}
@@ -1195,9 +1375,12 @@ const o = { tag: "throw" };
 })();
 gc();
 assert(leaked().tag, "throw");
-"##);
+"##
+);
 
-gc_case!(a_dropped_generator_with_an_initialiser_closure_is_still_reclaimed, r##"
+gc_case!(
+    a_dropped_generator_with_an_initialiser_closure_is_still_reclaimed,
+    r##"
 var ref;
 (function () {
     function* gen(a = (leaked = () => this)) {}
@@ -1208,7 +1391,8 @@ var ref;
 leaked = null;
 gc();
 assert(ref.deref(), undefined, "the cycle is garbage once nothing reads it, so the churn collected it");
-"##);
+"##
+);
 
 // A string that became a property name stays an atom while any value holds it, even once the object is gone, so
 // appending to the function's only reference to it must copy. Lengths run over the allocator's size classes, where the

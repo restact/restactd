@@ -19,17 +19,17 @@
 //! it is printed; the text this module writes itself is not. Lines go to `out` as they are
 //! produced, so a store with many precedence changes is never held in memory.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::store::AttrsExt;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write};
 
 use crate::ancestry_guard::{anchor_owned_by, AncestryGuard};
 use crate::auth::Principal;
-use crate::seed::Seeds;
 use crate::egress::escape_field;
 use crate::policy::Subject;
 use crate::provenance;
 use crate::registry::Registry;
+use crate::seed::Seeds;
 use crate::store::{probe_row_is_foreign, DeploymentRecord, Store};
 use crate::wasm_exec::is_addressable_object_path;
 
@@ -132,7 +132,10 @@ impl Claim {
             l.push_str(&format!(", hosts {} verbs", self.verbs));
         }
         if self.class == Class::HostBootstrap && self.instances > 0 {
-            l.push_str(&format!(", {} of the descendants are instances under the bootstrap object {a} (not counted)", self.instances));
+            l.push_str(&format!(
+                ", {} of the descendants are instances under the bootstrap object {a} (not counted)",
+                self.instances
+            ));
         } else if self.class == Class::HostBootstrap {
             l.push_str(", written by this host's bootstrap (not counted)");
         } else if self.exempt {
@@ -286,8 +289,14 @@ fn is_bootstrap_object(seeds: &Seeds, path: &str, attrs: &crate::store::Attrs) -
 /// (`counters/{id}:increment`), so that a caller's own instance of it is bootstrap's claim?
 fn is_bootstrap_instance(seeds: &Seeds, map: &HashMap<String, DeploymentRecord>, ancestor: &str, path: &str) -> bool {
     // The bound verb must be stored exactly as bootstrap deploys it.
-    seeds.instances.get(ancestor).is_some_and(|routes| !routes.is_empty() && routes.iter().all(|r| is_bootstrap_verb(seeds, map, r)))
-        && path.strip_prefix(ancestor).and_then(|r| r.strip_prefix('/')).is_some_and(|r| !r.is_empty() && !r.contains('/'))
+    seeds
+        .instances
+        .get(ancestor)
+        .is_some_and(|routes| !routes.is_empty() && routes.iter().all(|r| is_bootstrap_verb(seeds, map, r)))
+        && path
+            .strip_prefix(ancestor)
+            .and_then(|r| r.strip_prefix('/'))
+            .is_some_and(|r| !r.is_empty() && !r.contains('/'))
 }
 
 /// Every stored deployment by canonical route, so a record stored under a non-canonical spelling
@@ -330,13 +339,17 @@ pub(crate) fn audit(
 
     // Claims: every stored ancestor of every object, judged by the guard's rule.
     if guard.is_on() {
-        let mut paths: Vec<String> = store.list_objects()?.into_iter().filter(|p| is_addressable_object_path(p)).collect();
+        let mut paths: Vec<String> =
+            store.list_objects()?.into_iter().filter(|p| is_addressable_object_path(p)).collect();
         paths.sort();
         let mut rows: BTreeMap<&str, Row> = BTreeMap::new();
         for p in &paths {
             let attrs = store.get_attrs(p)?;
             let bootstrap = is_bootstrap_object(seeds, p, &attrs);
-            rows.insert(p, Row { owner: attrs.str_of("$owner").map(String::from), created: created_at(&attrs), bootstrap });
+            rows.insert(
+                p,
+                Row { owner: attrs.str_of("$owner").map(String::from), created: created_at(&attrs), bootstrap },
+            );
         }
         #[derive(Default)]
         struct Acc {
@@ -433,7 +446,9 @@ pub(crate) fn audit(
             let attrs = store.get_attrs(&anchor)?;
             if !anchor_owned_by(&attrs, &owner) {
                 let anchor_owner = (!attrs.is_empty()).then(|| attrs.str_of("$owner").map(String::from));
-                let bootstrap = anchor_owner.is_some() && is_bootstrap_object(seeds, &anchor, &attrs) && is_bootstrap_verb(seeds, map, &crate::registry::canonical_route(&route));
+                let bootstrap = anchor_owner.is_some()
+                    && is_bootstrap_object(seeds, &anchor, &attrs)
+                    && is_bootstrap_verb(seeds, map, &crate::registry::canonical_route(&route));
                 orphans.push(Orphan { route, anchor, owner, anchor_owner, bootstrap });
             }
         }
@@ -448,7 +463,10 @@ pub(crate) fn audit(
     Ok(summary)
 }
 
-fn stored_map<'a>(slot: &'a mut Option<HashMap<String, DeploymentRecord>>, store: &dyn Store) -> io::Result<&'a HashMap<String, DeploymentRecord>> {
+fn stored_map<'a>(
+    slot: &'a mut Option<HashMap<String, DeploymentRecord>>,
+    store: &dyn Store,
+) -> io::Result<&'a HashMap<String, DeploymentRecord>> {
     if slot.is_none() {
         *slot = Some(deployed(store)?);
     }

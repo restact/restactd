@@ -57,7 +57,11 @@ async fn call(st: &Arc<AppState>, method: &str, uri: &str, body: &str) -> Reply 
         .expect("request");
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
     let status = resp.status();
-    let headers = resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+        .collect();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     Reply { status, headers, text: String::from_utf8_lossy(&bytes).into_owned() }
 }
@@ -83,7 +87,8 @@ macro_rules! each_host {
 /// Persist a registration built from JSON (so no new record field is named here) and make it live.
 fn register(st: &Arc<AppState>, kind: &str, target: &str, topic: Option<&str>) -> String {
     let id = format!("{}-{}", if kind == "schedule" { "sch" } else { "sub" }, uniq("t9").replace('-', ""));
-    let mut v = json!({"id": id, "kind": kind, "owner": OWNER, "target": target, "created_at_unix": 0, "last_fired_unix": 0});
+    let mut v =
+        json!({"id": id, "kind": kind, "owner": OWNER, "target": target, "created_at_unix": 0, "last_fired_unix": 0});
     if kind == "schedule" {
         v["interval_seconds"] = json!(10);
     }
@@ -103,7 +108,13 @@ async fn fire_schedule(st: &Arc<AppState>) {
 }
 
 async fn fire_subscription(st: &Arc<AppState>, topic: &str) {
-    let ev = crate::events::Event { seq: 1, topic: topic.to_string(), name: "ping".into(), data: "{}".into(), ..Default::default() };
+    let ev = crate::events::Event {
+        seq: 1,
+        topic: topic.to_string(),
+        name: "ping".into(),
+        data: "{}".into(),
+        ..Default::default()
+    };
     let n = crate::registrations::deliver_event(st, &ev).await;
     assert_eq!(n, 1, "the one subscription on {topic} is delivered (the firing is live)");
     st.regs.firings_idle().await;
@@ -150,7 +161,11 @@ async fn a_subscription_delivering_to_an_http_verb_that_answers_409_fails_with_c
 
         let id = register(&st, "subscription", &good, Some(topic));
         fire_subscription(&st, topic).await;
-        assert_eq!(record(&st, "subscription", &id).await["lastOutcome"], "ok", "[{be}] control: a 200 is a good delivery");
+        assert_eq!(
+            record(&st, "subscription", &id).await["lastOutcome"],
+            "ok",
+            "[{be}] control: a 200 is a good delivery"
+        );
         st.regs.test_clear();
 
         let id = register(&st, "subscription", &bad, Some(topic));
@@ -164,11 +179,7 @@ async fn a_subscription_delivering_to_an_http_verb_that_answers_409_fails_with_c
 // ---- lifecycle hooks -----------------------------------------------------------------------------
 
 fn hook_lines(layer: &CaptureLayer) -> Vec<String> {
-    layer
-        .events()
-        .iter()
-        .filter_map(|e| e.fields.get("message").filter(|m| m.starts_with("[hook ")).cloned())
-        .collect()
+    layer.events().iter().filter_map(|e| e.fields.get("message").filter(|m| m.starts_with("[hook ")).cloned()).collect()
 }
 
 /// A hook that answers 400 or more did not succeed: the host logs it as not fired with the table's
@@ -183,7 +194,11 @@ async fn a_hook_answering_422_is_a_failed_firing_and_the_write_stands() {
         tracing::callsite::rebuild_interest_cache();
         let put = call(&st, "PUT", &format!("/v1/{root}/1"), r#"{"k":"v"}"#).await;
         assert_eq!(put.status, StatusCode::CREATED, "[{be}] {}", put.text);
-        assert!(hook_lines(&layer).is_empty(), "[{be}] control: a hook answering 200 is quiet: {:?}", hook_lines(&layer));
+        assert!(
+            hook_lines(&layer).is_empty(),
+            "[{be}] control: a hook answering 200 is quiet: {:?}",
+            hook_lines(&layer)
+        );
 
         let root = uniq("t9hb").replace('-', "");
         deploy(&st, &format!("{root}/{{id}}:onCreate"), &format!("{HTTP_ACTION}&object=allow"), &answering(422)).await;
@@ -191,8 +206,16 @@ async fn a_hook_answering_422_is_a_failed_firing_and_the_write_stands() {
         assert_eq!(put.status, StatusCode::CREATED, "[{be}] the write is not failed by its hook: {}", put.text);
         let lines = hook_lines(&layer);
         assert_eq!(lines.len(), 1, "[{be}] exactly one failed-hook line: {lines:?}");
-        assert!(lines[0].contains("not fired") && lines[0].contains("invalid-input") && lines[0].contains("422"), "[{be}] {}", lines[0]);
-        assert_eq!(call(&st, "GET", &format!("/v1/{root}/1"), "").await.status, StatusCode::OK, "[{be}] the write stands");
+        assert!(
+            lines[0].contains("not fired") && lines[0].contains("invalid-input") && lines[0].contains("422"),
+            "[{be}] {}",
+            lines[0]
+        );
+        assert_eq!(
+            call(&st, "GET", &format!("/v1/{root}/1"), "").await.status,
+            StatusCode::OK,
+            "[{be}] the write stands"
+        );
     });
 }
 
@@ -266,7 +289,8 @@ async fn an_http_get_accessor_that_tries_302_gets_a_500_invalid_verb_response() 
         assert!(r.text.contains("invalid-verb-response"), "[{be}] {}", r.text);
         assert!(r.header("location").is_none(), "[{be}] no Location is served: {:?}", r.headers);
 
-        let granted = format!("kind=function&http=true&redirects=same-origin&object=allow&lang=text/x-python&verb={obj}2:get");
+        let granted =
+            format!("kind=function&http=true&redirects=same-origin&object=allow&lang=text/x-python&verb={obj}2:get");
         let req = Request::builder()
             .method("POST")
             .uri(format!("/v1/modules?{granted}"))

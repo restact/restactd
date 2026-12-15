@@ -119,7 +119,6 @@
 //!
 //! Run with `cd host && cargo test --test adr0100_otel -- adr0100_b6_c7b_print_allowlist::`.
 
-
 use crate::private_tempdir;
 
 use std::collections::BTreeSet;
@@ -723,7 +722,12 @@ fn scan_source(file: &str, src: &str) -> (Vec<PrintSite>, Vec<String>) {
                 // place the real macro name is still visible.
                 let before = skip_ws_back(b, start);
                 if before >= 2 && &b[before - 2..before] == b"::" {
-                    sites.push(PrintSite { file: file.to_string(), line: line_of(start), family, text: whole_line(start) });
+                    sites.push(PrintSite {
+                        file: file.to_string(),
+                        line: line_of(start),
+                        family,
+                        text: whole_line(start),
+                    });
                 }
             }
             continue;
@@ -823,11 +827,7 @@ fn production_print_sites_in(src_dir: &Path, base: &Path) -> (Vec<PrintSite>, BT
         }
         scanned.push((f.clone(), sites));
     }
-    let sites = scanned
-        .into_iter()
-        .filter(|(f, _)| !excluded.contains(f))
-        .flat_map(|(_, s)| s)
-        .collect();
+    let sites = scanned.into_iter().filter(|(f, _)| !excluded.contains(f)).flat_map(|(_, s)| s).collect();
     (sites, excluded)
 }
 
@@ -996,7 +996,10 @@ fn b6c7b_scanner_real_tree_excludes_test_files_and_scans_past_inline_test_module
     let mw = std::fs::read_to_string(src.join("server/middleware.rs")).expect("read server/middleware.rs");
     let mw_items = find_test_items(&blank_comments_and_literals(&mw));
     let cors = mw.find("mod cors_tests {").expect("server/middleware.rs's cors_tests");
-    assert!(mw_items.regions.iter().any(|&(s, e)| s <= cors && cors < e), "cors_tests must be recognized as a test region");
+    assert!(
+        mw_items.regions.iter().any(|&(s, e)| s <= cors && cors < e),
+        "cors_tests must be recognized as a test region"
+    );
 
     // secrets.rs's `#[cfg(test)] pub(crate) mod conformance {` (the review
     // n-7: the column-0 convention missed it).
@@ -1141,8 +1144,18 @@ fn b6c7b_check_family_flags_a_duplicated_allowlisted_fragment_shared_by_two_site
     // accepted.
     let allow: &[Entry] = &[("a.rs", r#"eprintln!("dup")"#, "test entry")];
     let sites = vec![
-        PrintSite { file: "a.rs".to_string(), line: 1, family: Family::Stderr, text: r#"eprintln!("dup")"#.to_string() },
-        PrintSite { file: "a.rs".to_string(), line: 2, family: Family::Stderr, text: r#"eprintln!("dup")"#.to_string() },
+        PrintSite {
+            file: "a.rs".to_string(),
+            line: 1,
+            family: Family::Stderr,
+            text: r#"eprintln!("dup")"#.to_string(),
+        },
+        PrintSite {
+            file: "a.rs".to_string(),
+            line: 2,
+            family: Family::Stderr,
+            text: r#"eprintln!("dup")"#.to_string(),
+        },
     ];
     let (offenders, bad) = check_family(&sites, Family::Stderr, allow);
     assert!(offenders.is_empty(), "both sites match the allowlist fragment, so neither is an offender: {offenders:?}");
@@ -1189,11 +1202,14 @@ fn b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silent
         file: "a.rs".to_string(),
         line: 2,
         family: Family::Stdout,
-        text: r#"println!("object binding: {}", posture, std::env::var("SENTINEL").unwrap_or_default())"#
-            .to_string(),
+        text: r#"println!("object binding: {}", posture, std::env::var("SENTINEL").unwrap_or_default())"#.to_string(),
     };
     let (offenders2, _) = check_family(&[leaked], Family::Stdout, allow);
-    assert_eq!(offenders2.len(), 1, "a call with a new argument must be an offender, not silently matched: {offenders2:?}");
+    assert_eq!(
+        offenders2.len(),
+        1,
+        "a call with a new argument must be an offender, not silently matched: {offenders2:?}"
+    );
 }
 
 #[test]
@@ -1203,7 +1219,8 @@ fn b6c7b_stdout_allowlist_ignores_rustfmt_layout_but_not_the_message_or_argument
     assert_eq!(normalize_ws("println!(\"{}\", '\\'' )"), normalize_ws("println!(\"{}\",'\\'',)"));
     // A space and a tab char literal right after an escaped quote stay distinct.
     assert_ne!(normalize_ws("println!(\"{}{}\", ('\\'',' '))"), normalize_ws("println!(\"{}{}\", ('\\'','\t'))"));
-    let entry = "println!(\n            \"accessor dispatch: {}\",\n            if on { \"on\" } else { \"off\" }\n        )";
+    let entry =
+        "println!(\n            \"accessor dispatch: {}\",\n            if on { \"on\" } else { \"off\" }\n        )";
     let formatted = r#"println!("accessor dispatch: {}", if on { "on" } else { "off" })"#;
     assert_eq!(normalize_ws(entry), normalize_ws(formatted), "layout alone must not matter");
     for changed in [
@@ -1222,8 +1239,8 @@ fn b6c7b_stdout_allowlist_ignores_rustfmt_layout_but_not_the_message_or_argument
 /// explicitly. Fails while `host/src/cli.rs` does not exist.
 fn cli_478_cli_rs_never_lets_clap_print_or_exit() {
     let path = host_dir().join("src").join("cli.rs");
-    let src = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("host/src/cli.rs must exist (restact#478): {e}"));
+    let src =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("host/src/cli.rs must exist (restact#478): {e}"));
     // The try_ forms return the error instead of printing or exiting; drop them before matching.
     let code = blank_comments_and_literals(&src)
         .replace("try_parse_from(", "")
@@ -1231,8 +1248,16 @@ fn cli_478_cli_rs_never_lets_clap_print_or_exit() {
         .replace("try_get_matches(", "")
         .replace("try_update_from(", "");
     for banned in [
-        ".exit()", ".print()", "::parse()", "get_matches(", "parse_from(", "get_matches_from(",
-        "update_from(", "print_help(", "print_long_help(", "get_matches_mut(",
+        ".exit()",
+        ".print()",
+        "::parse()",
+        "get_matches(",
+        "parse_from(",
+        "get_matches_from(",
+        "update_from(",
+        "print_help(",
+        "print_long_help(",
+        "get_matches_mut(",
     ] {
         assert!(!code.contains(banned), "host/src/cli.rs must not contain {banned}");
     }
