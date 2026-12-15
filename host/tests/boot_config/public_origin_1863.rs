@@ -1,5 +1,5 @@
-//! restactd#1863: behind a TLS proxy the MCP facet wrote `http://<Host>` into every resource uri. `RESTACT_PUBLIC_ORIGIN`
-//! (scheme and authority only, read from configuration, never a request header) names the origin clients use.
+//! restactd#1863: `RESTACT_PUBLIC_ORIGIN` (scheme and authority only, read from configuration, never a request
+//! header) names the origin of an MCP resource uri, in place of `http://<Host>`.
 //! It is a label: it neither widens the Host allowlist nor counts as same-origin. Black-box against the real
 //! `restactd` binary on a loopback port 0. Run with
 //! `cargo test -p restactd --test boot_config -- public_origin_1863::`.
@@ -222,7 +222,7 @@ fn a_well_formed_origin_boots() {
     }
 }
 
-/// The reported bug: the uri carried `http://` and the internal Host.
+/// The uri carries the configured origin, not `http://` and the request's Host.
 fn the_resource_uri_names_the_public_origin_not_the_host() {
     let (_p, port) = serving(&env_of(Some(PUBLIC), &[]), "set");
     put_blob(port, "files/raw");

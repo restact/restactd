@@ -153,10 +153,8 @@ fn validate_entry(e: &str) -> Result<String, String> {
     Ok(lower)
 }
 
-/// `RESTACT_PUBLIC_ORIGIN` (restactd#1863, ADR-0153): the origin the MCP facet writes into a resource uri.
-/// It must be the canonical form of itself (what WHATWG `new URL(v).origin` writes, as restact-js's
-/// `publicOrigin` requires), http or https, with no `*`, empty label or port 0. It is a label only: it is
-/// never checked against the Host allowlist and never counts as same-origin.
+/// `RESTACT_PUBLIC_ORIGIN` (ADR-0153): the origin of an MCP resource uri. It must equal its own WHATWG origin
+/// serialization, as restact-js's `publicOrigin` requires. A label only: never Host-allowlisted, never same-origin.
 pub(crate) fn parse_public_origin(raw: Option<&std::ffi::OsStr>) -> Result<Option<String>, String> {
     let Some(raw) = raw else { return Ok(None) };
     let bad = |shown: &str| {

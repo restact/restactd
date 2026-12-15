@@ -20,8 +20,8 @@
 # fatal within 15 s and never listens, and so is one with the list but no authentication
 # (restactd#998); with the list and a JWT secret it boots, and with the list and
 # RESTACT_ALLOW_UNAUTHENTICATED_BIND it boots with a warning; a bad list entry is fatal;
-# a lone `*` boots with a warning. RESTACT_PUBLIC_ORIGIN (restactd#1863) names the origin of an MCP resource uri on both backends,
-# widens neither the Host allowlist nor the same-origin set, and a malformed value is fatal at boot.
+# a lone `*` boots with a warning. RESTACT_PUBLIC_ORIGIN (restactd#1863) names the origin of an MCP resource uri
+# on both backends, widens neither the Host allowlist nor the same-origin set, and a malformed value is fatal at boot.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

@@ -412,8 +412,17 @@ fn public_origin_parse_matches_restact_js() {
         "https://..",
         "https://*",
         "null",
+        "https://0x7f.1",
+        "https://127.1",
+        "https://münchen.de",
+        "https://a%2eb.example",
+        "https://[::ffff:127.0.0.1]",
+        "https://api.example.com..",
     ] {
         let e = p(bad).unwrap_err();
         assert!(e.contains("RESTACT_PUBLIC_ORIGIN"), "{bad:?}: {e}");
+    }
+    for ok in ["https://xn--mnchen-3ya.de", "https://[::ffff:7f00:1]"] {
+        assert_eq!(p(ok).unwrap().as_deref(), Some(ok), "{ok}");
     }
 }
