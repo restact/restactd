@@ -861,6 +861,8 @@ Some frames run with authority that the request that reached them did not bring:
 
 The details are fixed sentences that name no route or principal, and the answer is the same for every caller, the owner included. A composed verb may catch the refusal; a request that passes it up gets the host's status. The owner ends a refusal by writing the code again with their own credential: a new `POST /v1/modules`, `PUT :verb/code` with the same bytes (`GET :verb/code` returns them), or a rollback. A policy or props write, a delegated write and an operator reown do not. A call made directly, as its caller, is not affected, so a write-share holder's replacement still runs for the callers who choose it.
 
+A lent frame also starts such a verb only when it reaches an owner the lender chose. The verb's owner must be the principal whose authority is lent, or the owner that the calling verb recorded for the exact call when its own owner last wrote its code or declarations. Saving a verb records, for each exact route in its `calls`, the owner of the definition that route reaches at that moment; a `*:<verb>` pattern, a route that reaches nothing yet, and any call a native verb makes record none. A schedule or subscription records the owner of its target the same way when it is created. So a pattern that lands on another principal's verb, or an object's owner who defines a more specific verb at a route the caller declared, is refused with `503` `unavailable`, no `Retry-After` and a fixed detail that names no route or principal. A verb that runs as its owner is not refused, since it runs with its own owner's authority and carries nothing of the lender's. The calling verb's owner ends the refusal at an exact route by writing the calling verb again (a new `POST /v1/modules`, `PUT :verb/code` or a rollback), which records whatever owner the route reaches then; a policy, props or reown write keeps what was recorded. A verb saved by an older host records nothing, so it refuses other principals' verbs until it is written again. A registration is deleted and created again. The refusal is checked after `execute`, so a caller who may not run the verb learns nothing from it.
+
 ### Errors — RFC 9457 Problem Details
 
 Errors use `application/problem+json` with REST:ACT extension members (`restact_code`,
@@ -891,7 +893,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
 
-A `503` `unavailable` or `403` `delegation-bound` can also mean that a verb below a lent frame was not written by its owner with their own credential; see [Lent authority](#lent-authority).
+A `503` `unavailable` or `403` `delegation-bound` can also mean that a verb below a lent frame was not written by its owner with their own credential, or, for the `503`, that it belongs to an owner the lender did not choose; see [Lent authority](#lent-authority).
 
 A `403 forbidden` detail names the refused action and path (`may not write 'links/x'`), never a principal: a verb that
 composes or writes sees the same text, so a refusal cannot be used to read the caller's, an owner's or a delegation
@@ -1129,9 +1131,11 @@ host writes. A caller cannot set them: a `POST` body naming one is `400 invalid-
 refused the firing before the target ran, for quota (`quota`) or delegation (`delegation-bound`). A quota
 the target meets while running, or returns itself, is an `error` and counts. A firing runs its target, and what
 the target composes, with the registrant's lent authority: a verb there that does not run as its owner runs only
-when its owner wrote its current code with their own credential. Another principal's code is an `error` with
-`lastError.code` `unavailable`; code its owner wrote under a delegation is `skipped` with `delegation-bound`. The
-owner saving the code again with their own credential ends both.
+when its owner wrote its current code with their own credential, and only when it belongs to the registrant or to an owner the
+lender chose (see [Lent authority](#lent-authority)); the target's own owner is the one recorded when the registration was created.
+Another principal's code, and a target another owner has shadowed since, is an `error` with `lastError.code` `unavailable`; code
+its owner wrote under a delegation is `skipped` with `delegation-bound`. The owner saving the code again with their own credential
+ends the first; creating the registration again ends the shadow case.
 
 `lastError.code` is a registered `restact_code` (such as `trap`, `timeout`, `cpu-budget` or
 `forbidden`) kept as it is, `application-error` for a failure that arose in the verb with a code of

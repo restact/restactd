@@ -17,6 +17,7 @@ sources:
   - path: spec/decisions/0023-object-data-capability.md
   - path: spec/decisions/0044-runs-as-owner.md
   - path: spec/decisions/0196-lent-authority-runs-only-owner-written-code.md
+  - path: spec/decisions/0197-lent-authority-reaches-only-owners-its-lender-chose.md
   - path: spec/decisions/0046-atomic-invocation-consistency.md
   - path: scripts/spike-smoke.sh
   - path: scripts/auth-test.sh
@@ -31,7 +32,7 @@ The threat model is **untrusted, possibly malicious uploads** (ADR-0003). A verb
 (ADR-0008): effective authority is the caller's authority intersected with the verb's declared
 capabilities and the object/verb policy. The one deliberate exception is `?runs_as=owner`
 (ADR-0044), which switches to the owner's subject-only principal (`registrant_principal` in
-`host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller. That narrows C1 for what the switched frame composes: a frame whose authority is lent (below a `runs_as=owner` switch or a hook's root, or in a schedule or subscription firing) runs a verb that does not switch itself only when `DeployedVerb.code_writer` shows its owner wrote the current code with a full-authority credential (ADR-0196; the check is in `invoke_core_resolved`, before the switch).
+`host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller. That narrows C1 for what the switched frame composes: a frame whose authority is lent (below a `runs_as=owner` switch or a hook's root, or in a schedule or subscription firing) runs a verb that does not switch itself only when `DeployedVerb.code_writer` shows its owner wrote the current code with a full-authority credential (ADR-0196; the check is in `invoke_core_resolved`, before the switch). Before that writer check, a lent frame refuses a non-switching, non-native callee whose owner is neither the lender nor the owner pinned for the exact edge that admitted the call (`CallerCtx.pinned_owner`, read from `DeploymentRecord.call_owners` when the calling verb was written, or from `RegistrationRecord.target_owner` for a firing's root), so a `*:` pattern or a shadowing definition never runs a stranger's code on lent authority (ADR-0197).
 
 **C1 — the `object` capability never exceeds the caller.** The bound `get`/`set`/`remove` and
 `get-at`/`remove-at` resolve through `ExecCtx::buffered_prop_read_checked` / `buffered_prop_write_check` / `object_get_at_checked` in
