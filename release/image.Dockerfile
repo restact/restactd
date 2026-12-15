@@ -5,8 +5,8 @@
 #   docker buildx build -f release/image.Dockerfile --build-arg FLAVOUR=slim|full \
 #       --build-arg RESTACT_RELEASE_VERSION=X.Y.Z --build-arg RESTACT_BUILD_COMMIT=<sha> .
 #
-# The context is dist/<flavour>/linux-<arch>/bin/restactd and THIRD-PARTY-LICENSES.txt (both unpacked from the
-# tarballs by scripts/release/stage-images.sh), dist/runners/ (js_runner.wasm, py_runner.wasm, SHA256SUMS) and
+# The context is dist/<flavour>/linux-<arch>/bin/restactd, THIRD-PARTY-LICENSES.txt and share/restactd/types/ (the
+# editor type stubs; all unpacked from the tarballs by scripts/release/stage-images.sh), dist/runners/ (js_runner.wasm, py_runner.wasm, SHA256SUMS) and
 # release/data/ and LICENSE. scripts/release/stage-images.sh builds it twice and compares the digests; it is the
 # only caller. The binary finds the runners through the installed layout: /usr/local/bin/restactd looks
 # for the sibling /usr/local/share/restactd. No /app, site, docs, spec or examples ship.
@@ -27,6 +27,8 @@ ARG RESTACT_BUILD_COMMIT
 # would not be found.
 COPY --chmod=0755 dist/${FLAVOUR}/linux-${TARGETARCH}/bin/restactd /usr/local/bin/restactd
 COPY dist/runners/js_runner.wasm dist/runners/py_runner.wasm dist/runners/SHA256SUMS /usr/local/share/restactd/runners/
+# Editor type stubs for the script tiers (js/restact.d.ts, python/restact.pyi, python/__builtins__.pyi), for a verb author to read or copy out.
+COPY dist/${FLAVOUR}/linux-${TARGETARCH}/share/restactd/types/ /usr/local/share/restactd/types/
 
 # The durable store, owned by the runtime user; the process-isolation worker re-exec inherits the uid.
 COPY --chown=65532:65532 release/data/ /data/
