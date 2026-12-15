@@ -13,8 +13,8 @@
 
 use super::*;
 
-const D503: &str = "a verb in this request would run with lent authority, but its code was not written by its owner; its owner saving the code again ends this";
-const D403: &str = "a verb in this request would run with lent authority, but its code was written under a delegation; its owner saving the code again with their own credential ends this";
+const D503: &str = "a verb in this request would run with lent authority, but its code was not written by its owner; this lasts until its owner saves the code again";
+const D403: &str = "a verb in this request would run with lent authority, but its code was written under a delegation; this lasts until its owner saves the code again with their own credential";
 
 macro_rules! cell {
     ($name:ident, $core:ident) => {
@@ -172,6 +172,12 @@ fn refused(r: &Resp, status: StatusCode, want: &str, detail: &str, what: &str) {
     assert_eq!(code(r), want, "{what}: {}", r.text);
     assert_eq!(r.json["detail"].as_str(), Some(detail), "{what}: the fixed detail: {}", r.text);
     assert!(!r.headers.contains_key("retry-after"), "{what}: a refusal that only the owner ends has no Retry-After");
+    // The detail names no route (restact#266): every route here has a slash, and the sentence has none.
+    assert!(
+        !detail.contains('/') && !r.json["detail"].as_str().unwrap_or("").contains('/'),
+        "{what}: the detail carries a route: {}",
+        r.text
+    );
 }
 
 fn not_written_by_owner(r: &Resp, what: &str) {
@@ -623,7 +629,7 @@ async fn lent_c14b_a_native_that_runs_as_its_owner_lends_to_what_it_composes() {
         put_code(&w, &bt, &child_route, &fn_src("bob-v2"), "bob").await;
         let r = call(carol.clone()).await;
         assert!(
-            r.text.contains("unavailable|") && r.text.contains("code was not written by its owner"),
+            r.text.contains("unavailable|") && r.text.contains(D503),
             "the child under the native's switch is refused: {} {}",
             r.status,
             r.text
