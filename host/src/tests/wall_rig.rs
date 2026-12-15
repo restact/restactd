@@ -91,7 +91,7 @@ pub(crate) fn swap_for_fifos(dir: &Path, paths: &[String]) -> Vec<u8> {
 }
 
 /// Write `bytes` into `path`'s FIFO `WRITE_FIRST_AFTER_OPEN` after a reader opens it; `wrote` is set to the
-/// instant they are in. Keyed to the reader, not the clock, so a slow worker start cannot put the wall
+/// instant they go in. Keyed to the reader, not the clock, so a slow worker start cannot put the wall
 /// after the write.
 pub(crate) fn write_first_later(dir: &Path, path: &str, bytes: Vec<u8>, wrote: Arc<Written>) {
     use std::io::Write;
@@ -113,8 +113,9 @@ pub(crate) fn write_first_later(dir: &Path, path: &str, bytes: Vec<u8>, wrote: A
         // larger than the pipe waits for the reader instead of failing with EAGAIN.
         rustix::fs::fcntl_setfl(&w, rustix::fs::OFlags::empty()).expect("clear O_NONBLOCK");
         std::thread::sleep(WRITE_FIRST_AFTER_OPEN);
-        w.write_all(&bytes).expect("write fifo");
+        // Stamped first, so the caller never reads it unset after the bytes are in; the margin only gets stricter.
         let _ = wrote.set(Instant::now());
+        w.write_all(&bytes).expect("write fifo");
     });
 }
 
@@ -181,7 +182,8 @@ pub(crate) fn run_rig(rig: Rig) -> Option<Outcome> {
             FsStore::open(crate::store::fs_store_root(&d)).unwrap().page_token_key(&[7u8; 32]).unwrap();
             pe.with_test_compile_child();
             pe.set_exe(bin);
-            pe.set_worker_timeout_ms(10_000);
+            // Longer than the hang guard: a worker that ignores the wall fails the cell instead of ending in the kill's Timeout.
+            pe.set_worker_timeout_ms(30_000);
             if let Some(r) = &runner {
                 pe.register_script_runtime("text/javascript", r).expect("register js runner");
             }
@@ -269,5 +271,5 @@ fn wall_rig_write_waits_for_a_late_reader_and_holds_after_its_open() {
     let (got, after_open) = rx.recv_timeout(Duration::from_secs(5)).expect("the late reader never got the bytes");
     assert_eq!(got, saved, "the late reader got something other than the saved bytes");
     assert!(after_open >= WRITE_FIRST_AFTER_OPEN, "the bytes arrived {after_open:?} after the reader's open, before the wall could have passed");
-    assert!(wrote.get().is_some(), "the write instant was not set once the bytes were in");
+    assert!(wrote.get().is_some(), "the write instant was not set when the bytes went in");
 }

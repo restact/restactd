@@ -92,8 +92,8 @@ fn to_fifos(dir: &Path, paths: &[String]) -> Vec<u8> {
     saved
 }
 
-/// Answer the first read of `path`'s FIFO with `bytes`, `hold` after that read began; the flag is set
-/// once they are in. A write-only open of a FIFO fails (`ENXIO`) until a reader has it open, so the
+/// Answer the first read of `path`'s FIFO with `bytes`, `hold` after that read began; `wrote` is stamped
+/// as they go in. A write-only open of a FIFO fails (`ENXIO`) until a reader has it open, so the
 /// writer waits for the reader and the answer is `hold` after the read began, whenever that is. The
 /// closing of a FIFO with no reader frees its buffer, so a write that raced a reader still starting
 /// (a worker process spawning) would be lost and the reader would block for good.
@@ -113,9 +113,9 @@ fn write_later(dir: &Path, path: &str, bytes: Vec<u8>, hold: Duration, wrote: Ar
             }
         };
         std::thread::sleep(hold);
-        if w.write_all(&bytes).is_ok() {
-            let _ = wrote.set(Instant::now());
-        }
+        // Stamped first, so the caller never reads it unset after the bytes are in; the margin only gets stricter.
+        let _ = wrote.set(Instant::now());
+        let _ = w.write_all(&bytes);
     });
 }
 
@@ -357,8 +357,7 @@ const JS: &str = "text/javascript";
 const PY: &str = "text/x-python";
 
 /// Deploy `verb` (obj-probe, or the script), seed `p/c0..c9` as alice's, hold their reads, and run
-/// `input`, which creates `p`. Returns the outcome, the elapsed time, whether `c0`'s write fired and
-/// whether `p` exists afterwards.
+/// `input`, which creates `p`. Returns an [`Out`].
 fn run_creating(what: &'static str, cell: Cell, js_src: Option<&'static str>, input: &'static str) -> Option<Out> {
     run_creating_in(what, cell, js_src.map(|s| (JS, s)), input)
 }
@@ -403,7 +402,8 @@ fn run_creating_in(what: &'static str, cell: Cell, script: Option<(&'static str,
             pe.set_confinement(None);
             pe.with_test_compile_child();
             pe.set_exe(bin);
-            pe.set_worker_timeout_ms(10_000);
+            // Longer than the hang guard: a worker that ignores the wall fails the cell instead of ending in the kill's Timeout.
+            pe.set_worker_timeout_ms(30_000);
             if let Some((m, r)) = &runner {
                 pe.register_script_runtime(m, r).expect("register the runner");
             }

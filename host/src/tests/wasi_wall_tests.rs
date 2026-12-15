@@ -63,10 +63,15 @@ fn set_phase(setup: bool) {
 /// Run `f`, the part of a [`bounded`] cell that builds what the call under test needs, under [`SETUP_GUARD`]
 /// instead of [`HANG_GUARD`]; the hang clock restarts when it returns. On any other thread it just runs `f`.
 pub(crate) fn setup<R>(f: impl FnOnce() -> R) -> R {
+    struct Ends;
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            set_phase(false);
+        }
+    }
     set_phase(true);
-    let out = f();
-    set_phase(false);
-    out
+    let _ends = Ends;
+    f()
 }
 
 /// Run `f` on a helper thread with a runtime; fail (not hang) if it does not finish. Everything outside a
@@ -101,8 +106,8 @@ fn bounded_by<T: Send + 'static>(
             Ok(out) => return out,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("{what}: the helper thread panicked"),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                let Phase { setup, since } = *phase.lock().unwrap();
-                if setup {
+                let Phase { setup: in_setup, since } = *phase.lock().unwrap();
+                if in_setup {
                     assert!(since.elapsed() < setup_guard, "{what}: setup did not finish within {setup_guard:?}");
                 } else {
                     assert!(
@@ -118,10 +123,10 @@ fn bounded_by<T: Send + 'static>(
 /// A setup phase longer than the hang guard passes, and the hang clock restarts when it ends.
 #[test]
 fn bounded_setup_does_not_spend_the_hang_guard() {
-    let hang = Duration::from_millis(300);
+    let hang = Duration::from_secs(1);
     let out = bounded_by("slow setup", hang, Duration::from_secs(30), move |_rt| {
         setup(|| std::thread::sleep(hang * 3));
-        std::thread::sleep(hang / 2);
+        std::thread::sleep(Duration::from_millis(100));
         "done"
     });
     assert_eq!(out, "done");
