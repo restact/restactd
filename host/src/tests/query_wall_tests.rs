@@ -7,7 +7,7 @@
 //! end-to-end cells' process-isolation worker inherits it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use crate::store::{Attrs, FsStore, MemStore, Store};
 use crate::tests::fault_store_tests::{FaultStore, Park};
 use crate::tests::grants_tests::{backends, SECRET};
 use crate::tests::wall_rig::{self, assert_ends_at_wall, http, run_rig, FifoGuard, Rig};
-use crate::tests::wasi_wall_tests::{bounded, MARGIN};
+use crate::tests::wasi_wall_tests::{bounded, setup, MARGIN};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
@@ -336,7 +336,7 @@ fn query_wall_http_answers_504_timeout() {
     let _guard = FifoGuard(dir.path().to_path_buf(), fifos());
     let d = dir.path().to_path_buf();
     let (resp, took, wrote) = bounded("query over http", move |rt| {
-        rt.block_on(async {
+        let st = setup(|| {
             let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(&d)).unwrap());
             let exec = WasmtimeExecutor::new(store.clone()).unwrap();
             exec.register_script_runtime("text/javascript", &runner).expect("register js runner");
@@ -344,16 +344,18 @@ fn query_wall_http_answers_504_timeout() {
             let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
             let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
             st.store = store;
-            let st = Arc::new(st);
             seed_dir(&d);
+            Arc::new(st)
+        });
+        rt.block_on(async {
             let saved = wall_rig::swap_for_fifos(&d, &fifos());
-            let wrote = Arc::new(AtomicBool::new(false));
+            let wrote = Arc::new(wall_rig::Written::new());
             wall_rig::write_first_later(&d, &row(0), saved, wrote.clone());
             let t = Instant::now();
             let resp = tokio::time::timeout(MARGIN, http(&st, "POST", "/v1/wl:rig", "text/plain", Vec::new()))
                 .await
                 .unwrap_or_else(|_| panic!("the query call never answered within {MARGIN:?}"));
-            (resp, t.elapsed(), wrote.load(Ordering::SeqCst))
+            (resp, t.elapsed(), wrote.get().is_some())
         })
     });
     assert!(wrote, "the read of the first FIFO was never held, so the rig proved nothing");

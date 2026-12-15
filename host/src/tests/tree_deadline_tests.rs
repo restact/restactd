@@ -12,7 +12,7 @@ use crate::auth::Principal;
 use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{FsStore, MemStore, Store as _};
-use crate::tests::wasi_wall_tests::{bounded, wait_opts, MARGIN};
+use crate::tests::wasi_wall_tests::{bounded, setup, wait_opts, MARGIN};
 use crate::wasm_exec::{DeployOptions, InvokeError, Limits, VerbKind, WasmtimeExecutor};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -208,9 +208,11 @@ fn run_tree_n(what: &'static str, frames: Vec<Frame>, repeat: usize) -> Vec<Outc
         let process: Arc<dyn Executor> = Arc::new(pe);
         let mut res = Vec::new();
         for (name, exec) in [("in-process", inproc), ("process-isolation", process)] {
-            for (route, wall, pre, child) in frames.iter().rev() {
-                exec.deploy(route, &chain_component(*pre, repeat, *child, false), opts(*wall, *child, false)).unwrap_or_else(|e| panic!("{what} / {name}: deploy {route}: {e:?}"));
-            }
+            setup(|| {
+                for (route, wall, pre, child) in frames.iter().rev() {
+                    exec.deploy(route, &chain_component(*pre, repeat, *child, false), opts(*wall, *child, false)).unwrap_or_else(|e| panic!("{what} / {name}: deploy {route}: {e:?}"));
+                }
+            });
             let t = Instant::now();
             let r = exec.invoke(frames[0].0, Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
             res.push((name, r, t.elapsed()));
@@ -343,10 +345,12 @@ fn run_write_drip(what: &'static str, wall_ms: u64, atomic: bool) -> Vec<WriteOu
         for (name, exec) in [("in-process", inproc), ("process-isolation", process)] {
             let alice = Principal { subject: Some("alice".into()), ..Default::default() };
             let seed: crate::store::Attrs = [("title".to_string(), serde_json::Value::from("old"))].into_iter().collect();
-            exec.object_put("wl", &alice, seed, None).unwrap_or_else(|e| panic!("{what} / {name}: seed: {e:?}"));
-            let mut o = opts(wall_ms, None, true);
-            o.policy = crate::policy::Policy::default_for("alice");
-            exec.deploy("wl:w", &chain_component(5, 80, None, true), o).unwrap_or_else(|e| panic!("{what} / {name}: deploy: {e:?}"));
+            setup(|| {
+                exec.object_put("wl", &alice, seed, None).unwrap_or_else(|e| panic!("{what} / {name}: seed: {e:?}"));
+                let mut o = opts(wall_ms, None, true);
+                o.policy = crate::policy::Policy::default_for("alice");
+                exec.deploy("wl:w", &chain_component(5, 80, None, true), o).unwrap_or_else(|e| panic!("{what} / {name}: deploy: {e:?}"));
+            });
             let r = exec.invoke("wl:w", Some(VerbKind::Action), &alice, Vec::new());
             let stored = exec.object_get("wl", &alice);
             res.push((name, r, stored));
@@ -414,13 +418,15 @@ fn run_late_effect(what: &'static str, late: Late, wall_ms: u64) -> Vec<LateOutc
         for (backend, exec, bus) in [("in-process", inproc, mem_bus), ("process-isolation", process, inner_bus)] {
             let alice = Principal { subject: Some("alice".into()), ..Default::default() };
             let seed: crate::store::Attrs = [("title".to_string(), serde_json::Value::from("old"))].into_iter().collect();
-            for path in ["wl", "wf"] {
-                exec.object_put(path, &alice, seed.clone(), None).unwrap_or_else(|e| panic!("{what} / {backend}: seed {path}: {e:?}"));
-            }
-            let mut o = opts(wall_ms, None, true);
-            o.grant_event = late == Late::Publish;
-            o.policy = crate::policy::Policy::default_for("alice");
-            exec.deploy("wl:w", &chain_component_late(5, 80, None, false, late), o).unwrap_or_else(|e| panic!("{what} / {backend}: deploy: {e:?}"));
+            setup(|| {
+                for path in ["wl", "wf"] {
+                    exec.object_put(path, &alice, seed.clone(), None).unwrap_or_else(|e| panic!("{what} / {backend}: seed {path}: {e:?}"));
+                }
+                let mut o = opts(wall_ms, None, true);
+                o.grant_event = late == Late::Publish;
+                o.policy = crate::policy::Policy::default_for("alice");
+                exec.deploy("wl:w", &chain_component_late(5, 80, None, false, late), o).unwrap_or_else(|e| panic!("{what} / {backend}: deploy: {e:?}"));
+            });
             let mut tap = bus.tap_subscribe();
             let result = exec.invoke("wl:w", Some(VerbKind::Action), &alice, Vec::new());
             let foreign_title = exec.object_get("wf", &alice).and_then(|a| a.get("title").and_then(|v| v.as_str().map(str::to_string)));

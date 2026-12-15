@@ -9,7 +9,6 @@
 //! `c1` for good.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,9 +17,9 @@ use axum::http::StatusCode;
 use crate::store::{FsStore, Store};
 use crate::tests::grants_tests::state_on;
 use crate::tests::wall_rig::{
-    alice, assert_ends_at_wall, attrs, http, probe_wasm, run_rig, swap_for_fifos, write_first_later, FifoGuard, Outcome, Rig,
+    alice, assert_ends_at_wall, attrs, http, probe_wasm, run_rig, swap_for_fifos, write_first_later, FifoGuard, Outcome, Rig, Written,
 };
-use crate::tests::wasi_wall_tests::{bounded, MARGIN};
+use crate::tests::wasi_wall_tests::{bounded, setup, MARGIN};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const CHILDREN: usize = 10;
@@ -83,7 +82,7 @@ fn shape_wall_http_answers_504_timeout() {
     let _guard = FifoGuard(dir.path().to_path_buf(), fifos());
     let d = dir.path().to_path_buf();
     let (spin, shape, took, wrote) = bounded("shape over http", move |rt| {
-        rt.block_on(async {
+        let st = setup(|| rt.block_on(async {
             let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(&d)).unwrap());
             let st = state_on(store);
             let deploy = |q: String| {
@@ -100,18 +99,21 @@ fn shape_wall_http_answers_504_timeout() {
                 let (s, _, t) = http(&st, "PUT", &format!("/v1/{path}"), "application/json", br#"{"k":"1"}"#.to_vec()).await;
                 assert_eq!(s, StatusCode::CREATED, "seed {path}: {t}");
             }
+            st
+        }));
+        rt.block_on(async {
             let spin = tokio::time::timeout(MARGIN, http(&st, "POST", "/v1/sp/x:spin", "text/plain", b"setbytes-spin text/plain x".to_vec()))
                 .await
                 .unwrap_or_else(|_| panic!("the spin verb was not cut within {MARGIN:?}"));
 
             let saved = swap_for_fifos(&d, &fifos());
-            let wrote = Arc::new(AtomicBool::new(false));
+            let wrote = Arc::new(Written::new());
             write_first_later(&d, &child(0), saved, wrote.clone());
             let t = Instant::now();
             let shape = tokio::time::timeout(MARGIN, http(&st, "POST", "/v1/wl:shape", "text/plain", b"shapeat p".to_vec()))
                 .await
                 .unwrap_or_else(|_| panic!("the shape call never answered within {MARGIN:?}"));
-            (spin, shape, t.elapsed(), wrote.load(Ordering::SeqCst))
+            (spin, shape, t.elapsed(), wrote.get().is_some())
         })
     });
     assert!(wrote, "the read of c0 was never held, so the rig proved nothing");
