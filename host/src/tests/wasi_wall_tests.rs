@@ -23,6 +23,9 @@ const WALL_MS: u64 = 1_500;
 pub(crate) const MARGIN: Duration = Duration::from_secs(5);
 /// How long a cell waits for its helper thread before declaring the invocation hung.
 const HANG_GUARD: Duration = Duration::from_secs(20);
+/// How long a [`setup`] phase may take. Setup compiles runners and components, which a loaded machine with a cold
+/// compile cache can stretch well past [`HANG_GUARD`]; no call under test runs in it.
+const SETUP_GUARD: Duration = Duration::from_secs(300);
 
 fn probe_wasm() -> Option<Vec<u8>> {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(SDK_CLOCK);
@@ -38,21 +41,105 @@ fn probe_wasm() -> Option<Vec<u8>> {
     }
 }
 
-/// Run `f` on a helper thread with a runtime; fail (not hang) if it does not finish.
+/// Where a [`bounded`] helper thread is: in a [`setup`] phase or not, and since when.
+#[derive(Clone, Copy)]
+struct Phase {
+    setup: bool,
+    since: Instant,
+}
+
+thread_local! {
+    static PHASE: std::cell::RefCell<Option<Arc<std::sync::Mutex<Phase>>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn set_phase(setup: bool) {
+    PHASE.with(|p| {
+        if let Some(p) = p.borrow().as_ref() {
+            *p.lock().unwrap() = Phase { setup, since: Instant::now() };
+        }
+    });
+}
+
+/// Run `f`, the part of a [`bounded`] cell that builds what the call under test needs, under [`SETUP_GUARD`]
+/// instead of [`HANG_GUARD`]; the hang clock restarts when it returns. On any other thread it just runs `f`.
+pub(crate) fn setup<R>(f: impl FnOnce() -> R) -> R {
+    set_phase(true);
+    let out = f();
+    set_phase(false);
+    out
+}
+
+/// Run `f` on a helper thread with a runtime; fail (not hang) if it does not finish. Everything outside a
+/// [`setup`] phase must finish within [`HANG_GUARD`] of the phase's end (or of the start, with none).
 pub(crate) fn bounded<T: Send + 'static>(
     what: &str,
     f: impl FnOnce(&tokio::runtime::Runtime) -> T + Send + 'static,
 ) -> T {
+    bounded_by(what, HANG_GUARD, SETUP_GUARD, f)
+}
+
+/// [`bounded`] with the two guards named.
+fn bounded_by<T: Send + 'static>(
+    what: &str,
+    hang_guard: Duration,
+    setup_guard: Duration,
+    f: impl FnOnce(&tokio::runtime::Runtime) -> T + Send + 'static,
+) -> T {
+    let phase = Arc::new(std::sync::Mutex::new(Phase { setup: false, since: Instant::now() }));
     let (tx, rx) = std::sync::mpsc::channel();
+    let p = phase.clone();
     std::thread::spawn(move || {
+        PHASE.with(|cell| *cell.borrow_mut() = Some(p));
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let out = f(&rt);
         let _ = tx.send(out);
         // Never wait on a parked blocking task.
         rt.shutdown_background();
     });
-    rx.recv_timeout(HANG_GUARD)
-        .unwrap_or_else(|_| panic!("{what}: still blocked after {HANG_GUARD:?} (the WASI host call is not bounded by the wall limit)"))
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(out) => return out,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("{what}: the helper thread panicked"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let Phase { setup, since } = *phase.lock().unwrap();
+                if setup {
+                    assert!(since.elapsed() < setup_guard, "{what}: setup did not finish within {setup_guard:?}");
+                } else {
+                    assert!(
+                        since.elapsed() < hang_guard,
+                        "{what}: still blocked after {hang_guard:?} (the WASI host call is not bounded by the wall limit)"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A setup phase longer than the hang guard passes, and the hang clock restarts when it ends.
+#[test]
+fn bounded_setup_does_not_spend_the_hang_guard() {
+    let hang = Duration::from_millis(300);
+    let out = bounded_by("slow setup", hang, Duration::from_secs(30), move |_rt| {
+        setup(|| std::thread::sleep(hang * 3));
+        std::thread::sleep(hang / 2);
+        "done"
+    });
+    assert_eq!(out, "done");
+}
+
+/// Outside setup, work past the hang guard still fails the cell, including after a setup phase.
+#[test]
+fn bounded_work_after_setup_past_the_hang_guard_fails() {
+    let hang = Duration::from_millis(300);
+    let r = std::panic::catch_unwind(|| {
+        bounded_by("hung call", hang, Duration::from_secs(30), move |_rt| {
+            setup(|| ());
+            std::thread::sleep(hang * 10);
+        })
+    });
+    let msg = r.expect_err("a call past the hang guard must fail the cell");
+    let msg = msg.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(msg.contains("hung call: still blocked after"), "{msg}");
 }
 
 async fn send(st: &Arc<crate::app_state::AppState>, req: Request<Body>) -> (StatusCode, String) {
@@ -95,8 +182,11 @@ fn invoke(st: &Arc<crate::app_state::AppState>, input: &str) -> (Result<Vec<u8>,
 fn assert_ends_at_wall(input: &'static str) {
     let Some(wasm) = probe_wasm() else { return };
     let (r, took) = bounded(input, move |rt| {
-        let st = crate::tests::http_tests::fresh_state();
-        rt.block_on(deploy(&st, &wasm, WALL_MS));
+        let st = setup(|| {
+            let st = crate::tests::http_tests::fresh_state();
+            rt.block_on(deploy(&st, &wasm, WALL_MS));
+            st
+        });
         invoke(&st, input)
     });
     assert!(matches!(r, Err(InvokeError::Timeout)), "{input}: want Err(Timeout), got {r:?}");
@@ -125,8 +215,11 @@ fn wasi_long_but_finite_sleep_ends_at_the_wall_limit() {
 fn invocation_after_a_blocked_one_still_runs() {
     let Some(wasm) = probe_wasm() else { return };
     let (first, second) = bounded("follow-up invocation", move |rt| {
-        let st = crate::tests::http_tests::fresh_state();
-        rt.block_on(deploy(&st, &wasm, WALL_MS));
+        let st = setup(|| {
+            let st = crate::tests::http_tests::fresh_state();
+            rt.block_on(deploy(&st, &wasm, WALL_MS));
+            st
+        });
         let first = invoke(&st, "sleep:max").0;
         (first, invoke(&st, "sleep:10").0)
     });
@@ -140,8 +233,8 @@ fn http_blocked_call_answers_504_and_releases_its_inflight_permit() {
     // One permit: if the blocked call keeps it, the follow-up queues forever.
     let (first, second, took) = bounded("http blocked call + follow-up", move |rt| {
         let st = state_with_permits(1);
+        setup(|| rt.block_on(deploy(&st, &wasm, WALL_MS)));
         rt.block_on(async {
-            deploy(&st, &wasm, WALL_MS).await;
             let t = Instant::now();
             let first = tokio::time::timeout(MARGIN, call(&st, "sleep:max")).await;
             let took = t.elapsed();
@@ -160,8 +253,11 @@ fn http_blocked_call_answers_504_and_releases_its_inflight_permit() {
 fn a_legitimate_short_sleep_is_not_clamped() {
     let Some(wasm) = probe_wasm() else { return };
     let (r, took) = bounded("short sleep", move |rt| {
-        let st = crate::tests::http_tests::fresh_state();
-        rt.block_on(deploy(&st, &wasm, 4_000));
+        let st = setup(|| {
+            let st = crate::tests::http_tests::fresh_state();
+            rt.block_on(deploy(&st, &wasm, 4_000));
+            st
+        });
         invoke(&st, "sleep:50")
     });
     assert_eq!(r.expect("a 50 ms sleep under a 4 s wall limit succeeds"), b"slept:50");
@@ -275,7 +371,7 @@ fn assert_wat_ends_at_wall(what: &'static str, wasm: Vec<u8>) {
         let process: Arc<dyn Executor> = Arc::new(pe);
         let mut res = Vec::new();
         for (name, exec) in [("in-process", inproc), ("process-isolation", process)] {
-            exec.deploy("wl:wat", &wasm, wait_opts()).expect("deploy");
+            setup(|| exec.deploy("wl:wat", &wasm, wait_opts()).expect("deploy"));
             let t = Instant::now();
             let r = exec.invoke("wl:wat", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
             res.push((name, r, t.elapsed()));
