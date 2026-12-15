@@ -4,10 +4,8 @@
 
 use std::process::{Command, Stdio};
 
-fn closed_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
+/// No test binds port 1, while a dropped ephemeral port can be held again by a parallel test or a forked child.
+const CLOSED_PORT: u16 = 1;
 
 fn restact(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restact"));
@@ -30,7 +28,7 @@ const NO_STORE: [(&str, &str); 2] = [("SSL_CERT_FILE", ""), ("SSL_CERT_DIR", "")
 
 #[test]
 fn discover_on_a_closed_port_is_a_transport_error_not_a_panic() {
-    let url = format!("http://127.0.0.1:{}", closed_port());
+    let url = format!("http://127.0.0.1:{}", CLOSED_PORT);
     let (code, _out, err) = restact(&["--url", &url, "discover"], &[]);
     assert!(!err.contains("panicked"), "{err}");
     assert!(!err.contains("crypto provider"), "{err}");
@@ -39,7 +37,7 @@ fn discover_on_a_closed_port_is_a_transport_error_not_a_panic() {
 
 #[test]
 fn json_discover_on_a_closed_port_is_one_document_and_quiet_stderr() {
-    let url = format!("http://127.0.0.1:{}", closed_port());
+    let url = format!("http://127.0.0.1:{}", CLOSED_PORT);
     let (code, out, err) = restact(&["--json", "--url", &url, "discover"], &[]);
     assert_eq!(code, 5, "{err}");
     serde_json::from_str::<serde_json::Value>(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
@@ -48,7 +46,7 @@ fn json_discover_on_a_closed_port_is_one_document_and_quiet_stderr() {
 
 #[test]
 fn a_plain_http_target_needs_no_trust_store() {
-    let url = format!("http://127.0.0.1:{}", closed_port());
+    let url = format!("http://127.0.0.1:{}", CLOSED_PORT);
     let (code, _o, err) = restact(&["--url", &url, "discover"], &NO_STORE);
     assert_eq!(code, 5, "{err}");
     assert!(!err.contains("CA certificates"), "{err}");

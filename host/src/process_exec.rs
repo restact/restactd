@@ -57,6 +57,9 @@ pub struct WireRequest {
     /// target and everything below it. The worker puts it on its root frame as the in-process executor does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub firing: bool,
+    /// ADR-0197: the owner the firing's registration pinned for its target at create. Absent for any other request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firing_target_owner: Option<String>,
     /// ADR-0180 D3: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
     /// cache, so the worker asks for nothing. Never the cache key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1057,6 +1060,7 @@ impl ProcessExecutor {
             actor: crate::delegation::invoke_actor(),
             write_scope: crate::write_scope::invoke_write_scope().map(|s| s.wire_text()),
             firing: crate::delegation::in_firing(),
+            firing_target_owner: crate::delegation::firing_target_owner(),
             artifact_key_b64: self.artifact.as_ref().map(|a| {
                 use base64::Engine as _;
                 zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(a.boot_key().as_bytes()))
@@ -2454,6 +2458,7 @@ mod tests {
                 actor: None,
                 write_scope: None,
                 firing: false,
+                firing_target_owner: None,
                 artifact_key_b64: None,
                 artifact_answer_cap: 0,
                 identity_key_b64: None,
@@ -2539,6 +2544,31 @@ mod tests {
             assert!(crate::delegation::with_firing(true, || wire(&pe)), "inside a firing the request says so");
             assert!(!wire(&pe), "the mark does not outlive the invoke");
         }
+        /// ADR-0197: the owner a firing's registration pinned for its target rides the request, and an ordinary request
+        /// stays byte-identical to what the parent sent before the rule.
+        fn the_worker_request_carries_the_firing_pin_only_when_one_is_set() {
+            let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
+            let req: WireRequest = serde_json::from_str(bare).unwrap();
+            assert_eq!(req.firing_target_owner, None, "an older or ordinary payload carries no pin");
+            assert!(serde_json::to_value(&req).unwrap().get("firing_target_owner").is_none(), "an ordinary request names no member");
+
+            let pinned = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},"firing":true,"firing_target_owner":"zed"}"#;
+            let req: WireRequest = serde_json::from_str(pinned).unwrap();
+            let again: WireRequest = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+            assert_eq!(again.firing_target_owner.as_deref(), Some("zed"), "the pin survives a round trip");
+        }
+        /// The parent fills the member from the pin the firing on this thread carries, and from nothing else.
+        fn the_parent_fills_the_wire_firing_pin_from_the_invoke_it_is_running() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            let wire = |pe: &ProcessExecutor| pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "").firing_target_owner;
+            assert_eq!(wire(&pe), None, "no pin on the thread, none on the wire");
+            let got = crate::delegation::with_firing(true, || crate::delegation::with_firing_target_owner(Some("zed".into()), || wire(&pe)));
+            assert_eq!(got.as_deref(), Some("zed"));
+            assert_eq!(wire(&pe), None, "the pin does not outlive the invoke");
+        }
         /// The parent's resolved connector prefix and secrets mount pattern are what a worker adopts: its own
         /// environment holds neither setting, so what it derived there must be replaced, not merged.
         fn a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern() {
@@ -2565,6 +2595,8 @@ mod tests {
             the_parent_fills_the_wire_scope_from_the_invoke_it_is_running,
             the_worker_request_carries_the_firing_mark_only_for_a_firing,
             the_parent_marks_the_wire_request_inside_a_firing_only,
+            the_worker_request_carries_the_firing_pin_only_when_one_is_set,
+            the_parent_fills_the_wire_firing_pin_from_the_invoke_it_is_running,
             a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern,
         );
     }
@@ -5935,7 +5967,28 @@ mod tests {
             assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "internal"), "got {err:?}");
             assert!(start.elapsed() < Duration::from_millis(3500), "the parent waited out the deadline: {:?}", start.elapsed());
     }
+        /// A worker is not trusted to have validated an event name: an empty, control-character or over-long name never
+        /// reaches the bus, while the valid events around it still do.
+        fn the_parent_drops_a_worker_event_with_an_invalid_name() {
+            let events = serde_json::json!([
+                ["wk/nm/empty", "", "{}", true],
+                ["wk/nm/newline", "say\nhi", "{}", true],
+                ["wk/nm/nul", format!("say{}", char::from(0u8)), "{}", true],
+                ["wk/nm/long", "n".repeat(129), "{}", true],
+                ["wk/nm/ok", "say", "{}", true],
+                ["wk/nm/edge", "n".repeat(128), "{}", true]
+            ]);
+            let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+            let (pe, _dir) = stub_worker(&reply);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            for t in ["wk/nm/empty", "wk/nm/newline", "wk/nm/nul", "wk/nm/long"] {
+                assert!(replay_names(&pe, t).is_empty(), "{t}: an event with an invalid name was forwarded");
+            }
+            assert_eq!(replay_names(&pe, "wk/nm/ok"), vec!["say"], "control: a valid sibling arrives");
+            assert_eq!(replay_names(&pe, "wk/nm/edge"), vec!["n".repeat(128)], "control: a 128-byte name is valid");
+    }
         crate::tests::test_support::run_cases!(
+            the_parent_drops_a_worker_event_with_an_invalid_name,
             the_parent_drops_worker_events_past_the_invocation_total,
             a_worker_reply_past_the_stdout_limit_is_a_failed_worker_and_records_nothing,
             the_parent_stops_reading_a_worker_that_never_stops_writing,

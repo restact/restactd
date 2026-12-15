@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0196 — Lent authority runs only code its owner wrote (restactd#2137)
 
+Amended by [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): which owners a lent frame may reach at all.
+
 **Status.** Accepted 2026-12-14; choices 1 to 4 below approved by Chris Byrd, 2026-12-14 · **Date:** 2026-12-14 · **Amends:** ADR-0039,
 ADR-0044, ADR-0045, ADR-0052, ADR-0060, ADR-0109, ADR-0191 · **Feature token:** none · **Driven by:** restactd#2137;
 restact-js ADR 0038 section 6 (amended 2026-12-12 and 2026-12-13, restact/restact-js#503) takes the same rule ·
@@ -174,11 +176,8 @@ Approved by Chris Byrd, 2026-12-14.
 
 ## Residual risk
 
-- A lending owner trusts every owner whose verbs it composes. A `*:<verb>` pattern (ADR-0043) in a lent frame
-  reaches any owner's verb of that name whose `execute` admits the lent principal, and that owner's own code runs
-  with the lent authority. This record does not change that.
-- A concrete composed route can resolve to a more specific definition owned by the object's owner (route
-  shadowing), which is the same trust class as a `*:` pattern: the lending owner trusts that owner's code.
+- A lending owner trusts the owners it chose: its own, and the owners its verbs' exact edges reached when it saved them.
+  A `*:<verb>` pattern (ADR-0043) or a shadowing definition of any other owner is refused (ADR-0197).
 - The refusal tells any caller of a lent verb that is public, and the calling verb, which of three classes a callee's
   code is in: written by its owner with full authority, written by its owner under a delegation (so the owner used an
   agent), or not written by its owner. The detail names no route.

@@ -299,7 +299,7 @@ impl WasmtimeExecutor {
                         stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None, authored: crate::store::Authored::Nothing },
                     },
                     Some(bound),
-                    EdgeKinds::Keep(dv.action_calls.clone()),
+                    EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone()),
                 )
                 .map(|_| ()),
             );
@@ -346,7 +346,7 @@ impl WasmtimeExecutor {
                 Ok(p) => p,
                 Err(e) => return Some(Err(e)),
             };
-            return Some(self.commit_deploy_stored(route, &dv.sha256, prepared, opts, EdgeKinds::Keep(dv.action_calls.clone())).map(|_| ()));
+            return Some(self.commit_deploy_stored(route, &dv.sha256, prepared, opts, EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone())).map(|_| ()));
         }
         let bytes = match crate::store::read_blob(&*self.store, &dv.sha256, crate::store::BlobClass::Component) {
             Ok(Some(b)) => b,
@@ -356,7 +356,7 @@ impl WasmtimeExecutor {
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
         };
-        Some(self.commit_deploy_with(route, &bytes, prepared, opts, EdgeKinds::Keep(dv.action_calls.clone())).map(|_| ()))
+        Some(self.commit_deploy_with(route, &bytes, prepared, opts, EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone())).map(|_| ()))
     }
 
     /// The digest of the stored code a policy write on `route` would re-validate, for the plan to compile or

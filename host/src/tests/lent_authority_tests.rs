@@ -831,7 +831,7 @@ async fn lent_p4_a_record_naming_the_owner_but_neither_mark_is_not_owner_written
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn lent_p4_a_verb_reowned_to_its_writer_is_refused_until_the_new_owner_resaves() {
+async fn lent_p4_a_reown_is_refused_for_reach_then_for_the_writer_until_the_new_owner_saves() {
     for b in bk() {
         if !have_runner() {
             return;
@@ -851,7 +851,12 @@ async fn lent_p4_a_verb_reowned_to_its_writer_is_refused_until_the_new_owner_res
         not_written_by_owner(&run(&w, None, &parent).await, "bob's replacement");
         let r = w.req("POST", "/admin/reown", Some(&token(&op)), Some(json!({"from": alice, "to": bob, "path": c}))).await;
         assert_eq!(r.status, StatusCode::OK, "reown: {}", r.text);
-        not_written_by_owner(&run(&w, None, &parent).await, "the verb now belongs to the principal who wrote its code");
+        // The reown moved the verb to an owner the lender never chose, which is decided before who wrote the code (ADR-0197).
+        let reach = |r: Resp, what: &str| refused(&r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", reach::REACH, what);
+        reach(run(&w, None, &parent).await, "the verb now belongs to an owner the lender did not choose");
+        // Once the lender pins the new owner only the writer check is left, and a reown must not have made the code owner-written.
+        resave(&w, &at, &parent).await;
+        not_written_by_owner(&run(&w, None, &parent).await, "the reown does not make bob's earlier code owner-written");
         put_code(&w, &bt, &child, &fn_src("bob-v3"), "the new owner re-saves").await;
         ran(&run(&w, None, &parent).await, "bob-v3", "the new owner's own write ends it");
     }
@@ -919,3 +924,7 @@ fn lent_p1_the_firing_flag_is_scoped_to_one_invoke_and_restored_on_a_panic() {
     assert!(panicked.is_err());
     assert!(!in_firing(), "an unwinding firing restores the flag");
 }
+
+// restactd#2156: lent authority reaches only owners its lender chose (child module).
+#[path = "lent_reach_tests.rs"]
+mod reach;

@@ -498,30 +498,40 @@ impl WasmtimeExecutor {
         }
     }
 
-    /// The declared edges to record as action calls (ADR-0043). A function's edges are all function calls.
-    /// An action's edge is a function call only when its route resolves to a function now; one that
-    /// resolves to an action or to nothing, and a `*:` pattern, is an action call. `Keep` carries the
-    /// stored set forward.
-    fn action_edges(&self, kind: VerbKind, allowed_calls: &HashSet<String>, edges: EdgeKinds) -> HashSet<String> {
-        if kind != VerbKind::Action {
-            return HashSet::new();
-        }
+    /// The action-call set (ADR-0043) and the owner each exact edge reaches (ADR-0197), from one resolve per edge; a
+    /// pattern or an unresolved edge pins no one, and `Keep` carries both stored values forward.
+    fn edge_records(&self, kind: VerbKind, allowed_calls: &HashSet<String>, edges: EdgeKinds) -> (HashSet<String>, std::collections::BTreeMap<String, String>) {
         match edges {
-            EdgeKinds::Keep(kept) => kept.into_iter().filter(|c| allowed_calls.contains(c)).collect(),
-            EdgeKinds::Record => allowed_calls
-                .iter()
-                .filter(|edge| {
+            EdgeKinds::Keep(kept, owners) => (
+                if kind == VerbKind::Action { kept.into_iter().filter(|c| allowed_calls.contains(c)).collect() } else { HashSet::new() },
+                owners.into_iter().filter(|(c, _)| allowed_calls.contains(c)).collect(),
+            ),
+            EdgeKinds::Record => {
+                let mut actions = HashSet::new();
+                let mut owners = std::collections::BTreeMap::new();
+                for edge in allowed_calls {
                     if edge.contains('*') {
-                        return true;
+                        if kind == VerbKind::Action {
+                            actions.insert(edge.clone());
+                        }
+                        continue;
                     }
                     let (op, v) = split_route(edge);
-                    !matches!(
-                        crate::wasm_exec::resolve_route_def(&self.ctx.registry, op, v),
-                        Ok((dv, _, _)) if dv.kind == VerbKind::Function
-                    )
-                })
-                .cloned()
-                .collect(),
+                    match crate::wasm_exec::resolve_route_def(&self.ctx.registry, op, v) {
+                        Ok((dv, _, _)) => {
+                            owners.insert(edge.clone(), dv.policy.owner.clone());
+                            if kind == VerbKind::Action && dv.kind != VerbKind::Function {
+                                actions.insert(edge.clone());
+                            }
+                        }
+                        Err(_) if kind == VerbKind::Action => {
+                            actions.insert(edge.clone());
+                        }
+                        Err(_) => {}
+                    }
+                }
+                (actions, owners)
+            }
         }
     }
 
@@ -745,7 +755,7 @@ impl WasmtimeExecutor {
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
-        let action_calls = self.action_edges(kind, &allowed_calls, edges);
+        let (action_calls, call_owners) = self.edge_records(kind, &allowed_calls, edges);
         let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
         recorded_actions.sort();
         let mut rec = DeploymentRecord {
@@ -757,6 +767,7 @@ impl WasmtimeExecutor {
             wall_clock_ms: limits.wall_clock_ms,
             allowed_calls: calls,
             action_calls: recorded_actions,
+            call_owners: call_owners.clone(),
             source_media_type: source_media_type.to_string(),
             created_at_unix: now_unix(),
             owner: policy.owner.clone(),
@@ -828,6 +839,7 @@ impl WasmtimeExecutor {
                 imports: imports.clone(),
                 allowed_calls,
                 action_calls,
+                call_owners,
                 policy,
                 granted_compose,
                 granted_data,
@@ -877,6 +889,7 @@ impl WasmtimeExecutor {
         };
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
+            call_owners: Default::default(),
             wall: WallGuard::default(),
             wasi: super::clocks::verb_wasi_ctx(&self.ctx.wasi_limits),
             table: ResourceTable::new(),
@@ -1119,7 +1132,7 @@ impl WasmtimeExecutor {
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
-        let action_calls = self.action_edges(kind, &allowed_calls, edges);
+        let (action_calls, call_owners) = self.edge_records(kind, &allowed_calls, edges);
         let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
         recorded_actions.sort();
         let mut rec = DeploymentRecord {
@@ -1133,6 +1146,7 @@ impl WasmtimeExecutor {
             wall_clock_ms: limits.wall_clock_ms,
             allowed_calls: calls,
             action_calls: recorded_actions,
+            call_owners: call_owners.clone(),
             source_media_type: source_media_type.clone(),
             created_at_unix: now_unix(),
             owner: policy.owner.clone(),
@@ -1191,6 +1205,7 @@ impl WasmtimeExecutor {
                 imports: runtime.imports.clone(),
                 allowed_calls,
                 action_calls,
+                call_owners,
                 policy,
                 granted_compose,
                 granted_data,

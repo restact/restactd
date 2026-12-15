@@ -25,6 +25,7 @@ const LARGE: usize = 2000;
 
 fn record(route: &str, sha: &str) -> DeploymentRecord {
     DeploymentRecord {
+        call_owners: Default::default(),
         code_written_by: None,
         code_full_authority: false,
         code_written_delegated: false,
