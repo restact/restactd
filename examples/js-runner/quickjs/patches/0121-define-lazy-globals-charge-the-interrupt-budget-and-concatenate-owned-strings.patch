@@ -35,7 +35,7 @@ property, its record or the atom) returns -1 with the out of memory error pendin
 JS_ChargeInterrupt(ctx, units) calls js_poll_interrupts_n, so an embedder's native code can pay for work the engine
 cannot see, in the same units the builtins use (one unit is what one interpreted poll point costs; a tick is
 JS_INTERRUPT_COUNTER_INIT units). It returns 0, or -1 with the interrupt error pending when the handler stopped the
-script or an allocation was refused. This export is the only part of the patch that needs js_poll_interrupts_n, a helper of the patch that weights
+script or an allocation was refused. A negative `units` is ignored, so a charge can never refund the budget. This export is the only part of the patch that needs js_poll_interrupts_n, a helper of the patch that weights
 the backported polls by work, which upstream does not have: it is one call in one function, and an upstream tree
 without it would call the interrupt handler directly instead.
 
