@@ -12,7 +12,7 @@ use crate::policy::{render_subjects, Subject};
 use crate::registry::{NativeConflict, NativeWrite};
 use crate::write_rules::{
     canonical_call_entry, check_canonical_route, check_description_len, check_presentation_kind, check_produces_len,
-    check_produces_media, non_canonical_object_path, parse_exec, parse_kind, WriteRules,
+    check_produces_media, effective_produces, non_canonical_object_path, parse_exec, parse_kind, WriteRules,
 };
 
 #[derive(Deserialize)]
@@ -38,7 +38,7 @@ pub(crate) struct UploadParams {
     /// `function` that imports `llm` is refused regardless of this param.
     llm: Option<String>,
     /// Output media type the invocation response should carry (e.g. `text/html`).
-    /// Absent → the default `application/octet-stream` (ADR-0023).
+    /// Absent → `application/json` for a script verb (#2201), else the default `application/octet-stream` (ADR-0023).
     produces: Option<String>,
     /// Comma-separated verb ids this module may call (declared call graph). Never read: the list is
     /// split before it is decoded, so `declared_call_entries` reads the raw query. The field keeps the
@@ -1376,7 +1376,7 @@ async fn upload_module_inner(
         grant_data,
         grant_event,
         grant_llm,
-        produces: p.produces.clone(),
+        produces: effective_produces(p.produces.as_deref(), source_media_type),
         description,
         requires,
         schemas,

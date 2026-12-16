@@ -189,6 +189,7 @@ RESTACT_TOKEN=$BOB restact discover --raw | jq '.verbs[] | select(.route == "lib
   },
   "kind": "function",
   "name": "summary",
+  "produces": "application/json",
   "sourceMediaType": "text/javascript"
 }
 ```
@@ -200,7 +201,7 @@ RESTACT_TOKEN=$ALICE restact get library:summary/meta
 ```
 
 ```text
-{"route":"library:summary","verb":{"binding":"collection","callGraph":[],"capabilities":{"interfaces":["rest-act:plugin/host","rest-act:plugin/object","rest-act:plugin/identity"],"maxComputeUnits":200000000,"maxDurationSeconds":2.0,"maxMemoryBytes":33554432,"networkAccess":"none","world":"plugin-object"},"kind":"function","name":"summary","sourceMediaType":"text/javascript"}}
+{"route":"library:summary","verb":{"binding":"collection","callGraph":[],"capabilities":{"interfaces":["rest-act:plugin/host","rest-act:plugin/object","rest-act:plugin/identity"],"maxComputeUnits":200000000,"maxDurationSeconds":2.0,"maxMemoryBytes":33554432,"networkAccess":"none","world":"plugin-object"},"kind":"function","name":"summary","produces":"application/json","sourceMediaType":"text/javascript"}}
 ```
 
 ```sh

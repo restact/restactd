@@ -14,11 +14,11 @@ function invoke(input) {
 }
 ```
 
-Upload it as an action bound to any object under `profiles/`, then call it:
+Upload it as an action bound to any object under `profiles/`, then call it. A script verb answers `application/json` unless it declares another type, and this one returns text, so it sets `produces=text/plain`:
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript'
+  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript&produces=text/plain'
 
 curl -X POST localhost:8080/v1/profiles/ada:view      # views: 1
 curl -X POST localhost:8080/v1/profiles/ada:view      # views: 2
