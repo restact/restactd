@@ -55,7 +55,7 @@ The first principal to write an object at a path where nothing exists owns it. O
 On a host shared by several tenants this means a child path under another principal's object can be taken by whoever writes first. To keep that in your hands:
 
 - Create the top-level containers yourself, as the operator, before users arrive, and create each container before the objects that belong under it.
-- Turn on `RESTACT_POLICY_INHERITANCE` and mark the containers as anchors: an object whose `$policy` carries `"inherit": true` governs every path below it that has no nearer anchor. A first write under an anchor is admitted only when the anchor's `write` policy admits the writer, so an anchor with `"write": ["owner"]` lets only its owner create beneath it.
+- Turn on `RESTACT_POLICY_INHERITANCE` and mark the containers as anchors: an object whose `$policy` carries `"inherit": true` governs every path below it that has no nearer anchor. A first write under an anchor is admitted only when the anchor's `write` policy admits the writer, so an anchor with `"write": ["owner"]` lets only its owner create beneath it. Deleting an anchor needs the authority to write its `$policy`, whatever its `delete` list says, and is refused `409` (`governing-anchor`) while an object below it still takes its policy from it: delete those objects, give each a `$policy` of its own, or remove the `inherit` marker first.
 - Turn on `RESTACT_GOVERNED_CREATION` as well. A creating write outside every anchor is then refused `403` unless it carries a `$policy` of its own, so no one can quietly take an ungoverned path. Verbs can never write `$policy`, so a verb that creates objects outside an anchor is refused too.
 - Use ids that cannot be guessed where a path would otherwise be predictable.
 

@@ -375,9 +375,11 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   widening, so a harmless edit cuts replay too. A cursor resume the floor cut starts with a `gap` frame,
   then the events after the change; a fresh subscribe starts after the change and gets no `gap`. The floor is kept with the object as
   a reserved `$replay-floor` attribute, which never appears in a representation and cannot be written.
-  Deleting an anchor whose policy governs its descendants (`inherit: true`) leaves a tombstone at its path
-  that cuts replay the same way, so deleting and re-creating the anchor never re-admits the descendants'
-  earlier events; the host removes a tombstone once it can no longer cut anything. The tombstone is an
+  Deleting an anchor (an object whose `$policy` carries `inherit: true`) leaves a tombstone at its path
+  that cuts replay the same way, so deleting and re-creating the anchor never re-admits earlier events
+  published below it. With `RESTACT_POLICY_INHERITANCE` on, such a delete is refused `409`
+  (`governing-anchor`) while a stored object below still takes its policy from the anchor (see `409` under
+  [Errors](#errors--rfc-9457-problem-details)); the host removes a tombstone once it can no longer cut anything. The tombstone is an
   internal store key that no request can address, list or write (`400`), and a delete that cannot record it
   is refused `503`.
   The floor also holds back an event that a stream judges only after a change that followed its publish: a stream
@@ -884,7 +886,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | the request-body transfer deadline, for a request whose content was still arriving (`restact_code: timeout`) |
-| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, or whose outcome is unknown: under `RESTACT_ISOLATION=process` a worker lost without a reply (detail "lost before it answered"), or a store fault at the commit of an atomic invocation, when the host can't tell what was written, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
+| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, or whose outcome is unknown: under `RESTACT_ISOLATION=process` a worker lost without a reply (detail "lost before it answered"), or a store fault at the commit of an atomic invocation, when the host can't tell what was written, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), a `DELETE` of an anchor that still governs a stored object (`governing-anchor`, when the host advertises `object-policy-inheritance`: the delete also needs the authority to write the anchor's `$policy`, and is refused while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects; delete those objects, give each a `$policy`, or remove the `inherit` marker first), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
