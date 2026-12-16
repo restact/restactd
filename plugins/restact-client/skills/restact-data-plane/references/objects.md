@@ -96,7 +96,7 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
   `RESTACT_MCP_FOREIGN_ACTIONS` (default `read-only`) limits such a write to its own path and the paths under it on a host with
   `invocation-write-scope`, and refuses it on a host without that feature when a listed accessor is another principal's; `allow` turns
   this off. `RESTACT_MCP_WRITE_SCOPE` (unset by default; `none` or one to 16 path prefixes) sends the scope on every data and verb
-  call instead, regardless of ownership, and refuses the deploy, verb-management and registration tools; a host without
+  call, whoever owns the verb (where both settings apply, the narrower wins), and refuses the deploy, verb-management and registration tools; a host without
   `invocation-write-scope` is refused.
 - **Through the MCP bridge** (when the operator set `RESTACT_MCP_FILE_ROOT`; needs
   `binary-values`): `put_blob {path, file, content_type}` uploads a file and

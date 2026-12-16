@@ -39,10 +39,10 @@ compose runs as it is; any other stateful action runs with `Restact-Write-Scope:
 stateful action read-only or refused, your own included, until you set `RESTACT_MCP_FOREIGN_ACTIONS=allow`. Anonymous calls and
 functions are never gated.
 
-`RESTACT_MCP_WRITE_SCOPE` (unset by default) puts a write scope on every call: `none`, or one to 16 object path prefixes. Writes
+`RESTACT_MCP_WRITE_SCOPE` (unset by default) puts a write scope on every call: `none`, or one to 16 object path prefixes (where `RESTACT_MCP_FOREIGN_ACTIONS` also scopes a call, the narrower wins). Writes
 and verb calls carry it, safe reads go without it, and the deploy, verb-management and schedule or subscription tools are refused,
 since the host cannot bound what they set up. A host without `invocation-write-scope` is refused outright. With it, the host also
-refuses entry into another owner's `runs_as=owner` verb, so use it beside `RESTACT_MCP_FOREIGN_ACTIONS=allow`.
+refuses entry into another owner's `runs_as=owner` verb, a function included, so use it beside `RESTACT_MCP_FOREIGN_ACTIONS=allow`.
 
 Anonymous, the bridge can deploy verbs and write object data only on a host with no auth configured (the
 local quickstart). A host with auth configured refuses those with `401`, but still serves its reads and

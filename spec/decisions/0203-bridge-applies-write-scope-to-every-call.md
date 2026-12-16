@@ -39,8 +39,10 @@ host a multi-host bridge serves, on both transports. It is read once, not per ca
 
 ### D2. Three classes of request
 
-One table in the bridge assigns every built-in tool and every host request the bridge builds to a class, and a test
-fails when a tool or request has none, so a new one must be classified.
+One table in the bridge assigns every built-in tool to a class, and a test fails when a tool has none, so a new one must
+be classified. A discovered verb's tool is Send. The resource handlers use the same classes: a resource read of an
+object or invocation path is Send; a `:verb/<property>` read and `resources/list` (`GET /v1`) are Plain. The client
+core refuses any request that is neither scoped nor marked a plain read.
 
 - **Send.** A request on a route the host reads the field on (ADR-0187 D2): a verb invocation, including the request that
   starts a `respond-async` call, and a request on an object's data, a blob or an object facet. These carry the scope.
@@ -50,15 +52,20 @@ fails when a tool or request has none, so a new one must be classified.
   it started under (D7), so a poll needs none.
 - **Refuse.** An unsafe request on a route the host cannot bound: deploy, rollback, delete and the `:verb` management
   writes, schedule and subscription create and delete, operation cancel. The bridge refuses it with nothing sent, the
-  error naming the variable and saying the host cannot bound that request. A schedule or subscription firing and a
-  lifecycle hook run outside any request's scope (D11), so a scoped create would return a bound it does not keep.
+  error naming the variable and saying the host cannot bound that request. The host takes no scope on those routes and
+  refuses the field with `400` rather than accept a bound it has no rule for (ADR-0187 D2), so the request would change
+  state outside the scope; the bridge refuses it instead of sending it unbounded. A deploy can also register a lifecycle
+  hook, which runs under its registrant (ADR-0187 D11), and a schedule or subscription fires later with no request and so
+  no request scope.
 
-The bridge's own discovery fetches and health probes are plain by construction.
+Exempt by design, because they are reads the bridge makes for itself or handle a credential and write no object: its
+discovery reads, its `OPTIONS` route probe, its OpenAPI fetches, and the grant-token exchange
+(`POST /v1/tokens/exchange`, which the host takes no scope on).
 
 ### D3. A host without the feature is refused
 
 When the addressed host's fresh discovery does not advertise `invocation-write-scope`, every tool call to it is refused,
-plain reads included, naming the variable and the feature. Nothing is sent beyond discovery. A host that ignores the
+plain reads included, except `host_features`, the bridge's local tool that only reads discovery, naming the variable and the feature. Nothing is sent beyond discovery. A host that ignores the
 field would give the operator a bound that does not exist (ADR-0187 D9: a client gates on the token), so the bridge fails
 closed, as ADR-0190 does for a foreign action on such a host.
 
@@ -67,16 +74,22 @@ closed, as ADR-0190 does for a foreign action on such a host.
 The narrower scope wins. A call ADR-0190 sends with `none` still goes with `none`; a call it refuses is still refused;
 every other call (the caller's own actions, every call under `allow`, anonymous runs) goes with the configured scope.
 A configured `none` is `none` everywhere. The ADR-0190 gate keeps its own rules (a function or an anonymous call is not
-gated by it); the configured scope applies to those as well, since a scope on a function is accepted and changes nothing
-(ADR-0187 D10) and an anonymous call is bounded by the operator's choice, not by ownership.
+gated by it); the configured scope applies to those as well, since an anonymous call is bounded by the operator's choice,
+not by ownership. A function is no exception to the host's refusal in D5 (ADR-0187, "R2 applies to functions").
 
 ### D5. What the scope buys
 
 The bridge only supplies the field. The property is the host's: under a scope the host refuses a write outside it and any
 entry into another owner's `runs_as=owner` frame, at any depth (ADR-0187 D3, R2), which closes the relay of the Context.
 The writer is not run and nothing is written. The host's own refusals reach the MCP client unchanged, with the host's
-status and code. When an answer's `Restact-Write-Scope` echo (ADR-0187 D9) does not match what was sent, the bridge adds
-the warning it already adds for a missing `none` echo under ADR-0190; no second mechanism.
+status and code. On every call that sent a scope the bridge checks the host's `Restact-Write-Scope` echo (ADR-0187 D9)
+and, when it does not match what was sent, adds the warning it already adds for a missing `none` echo under ADR-0190;
+no second mechanism. It is a warning, not a refusal, because the write has already committed. The defence is the
+discovery gate of D3.
+
+A function is bound too: the host refuses entry into another owner's `runs_as=owner` frame in a scoped tree whether the
+verb is a function or an action (ADR-0187, "R2 applies to functions"), so under the variable a `GET` of another owner's
+owner-run function answers `403 forbidden`. An operator who relies on such functions leaves the variable unset.
 
 ## Alternatives considered
 
@@ -89,6 +102,7 @@ the warning it already adds for a missing `none` echo under ADR-0190; no second 
 
 ## Consequences
 
+- Under a scope a `GET` of another owner's `runs_as=owner` function is refused `403` by the host (D5).
 - Under a scope the bridge cannot deploy, delete or roll back a verb, change a verb's policy or properties, or create or
   delete a schedule or subscription. An operator who needs those runs a second bridge without the variable.
 - The bridge cannot start an async call today; it only polls one, and a poll is plain (D2).
