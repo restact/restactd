@@ -35,7 +35,7 @@ schedule-test.sh 268 8
 sdk-http-world-test.sh 6 0
 seed-test.sh 99 2
 source-validate-test.sh 82 7
-transport-test.sh 83 2
+transport-test.sh 106 3
 verb-contract-test.sh 557 8
 webhook-test.sh 204 1
 worker-env-test.sh 19 1

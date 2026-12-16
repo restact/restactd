@@ -26,6 +26,7 @@ mod install_layout_boot;
 mod jwt_max_ttl_boot;
 mod loaded_components_boot_1393;
 mod policy_unknown_member_boot;
+mod public_origin_1863;
 mod root_deploy_operator_only_boot;
 mod storage_quota_183;
 mod sub_token_switch_boot;
