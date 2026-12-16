@@ -270,7 +270,9 @@ maps to an `application/problem+json` response with the status you chose and the
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
 `invoke`/`resolve_kind`, each taking an explicit `&Principal`). It deliberately does not expose the
 control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can't reach them by
-construction. `invoke`, `object_put` and `object_put_blob` can run guest code (a verb, or a lifecycle
+construction. `query_objects` takes the `GET /v1` listing prefix grammar: any other prefix returns
+`PageTokenError::PrefixRefused` before anything is read, with the listing's text and never the prefix, and the
+route maps it to its own status. `invoke`, `object_put` and `object_put_blob` can run guest code (a verb, or a lifecycle
 hook), so each takes the request's in-flight slot and a global permit first. A request over its
 per-principal cap gets `quota` at once (answer `429` with `Retry-After: 1`); a saturated host gets
 `unavailable` after waiting up to 5 s (answer `503` with `Retry-After: 1`). The slot is billed to
@@ -325,7 +327,7 @@ let (rows, next) = ctx.query(
 // issue for this query and caller is InvocationError { code: "invalid-input" }.
 ```
 
-The prefix is empty or ends in `/`, as the `GET /v1` listing prefix does. Any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` before anything is read, from a native verb's `ctx.query`, from an uploaded verb's `object.query` and from a custom route's `RouteExecutor::query_objects` (which returns `PageTokenError::PrefixRefused`, with the listing's text and never the prefix) alike. A verb without the `object` grant still gets an empty page.
+The prefix is empty or ends in `/`, as the `GET /v1` listing prefix does. Any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` before anything is read, from a native verb's `ctx.query` and from an uploaded verb's `object.query` alike. A verb without the `object` grant still gets an empty page.
 
 ACL filtering happens above the store (`Executor::query_objects`): the listing is always ⊆ what
 the caller could read, with honest keyset pagination (it over-fetches so a page is never silently

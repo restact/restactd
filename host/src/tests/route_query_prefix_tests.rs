@@ -70,7 +70,7 @@ fn a_route_query_refuses_a_malformed_prefix_before_any_store_read() {
     }
 }
 
-/// Every caller of the listing plane (a route, egress, the demo) gets the check, not only the HTTP handler.
+/// Every caller of the listing plane (a custom route, the demo) gets the check, not only the HTTP handler.
 fn the_listing_plane_refuses_a_malformed_prefix_for_every_caller() {
     for b in backends() {
         let n = b.name;
@@ -86,7 +86,7 @@ fn the_listing_plane_refuses_a_malformed_prefix_for_every_caller() {
             assert!(matches!(err, PageTokenError::PrefixRefused(_)), "[{n}] {p:?}: {err:?}");
             assert_eq!(reads(&fault), before, "[{n}] {p:?}: refused before any store read");
         }
-        // Host-chosen prefixes stay valid: the demo lists under "", a mount lists under "name/".
+        // Host-chosen prefixes stay valid: the demo lists under "".
         for p in ["", "ws/", "a.b/c/"] {
             assert!(
                 exec.query_objects(p, None, false, None, 10, None, &anon).is_ok(),
@@ -96,8 +96,7 @@ fn the_listing_plane_refuses_a_malformed_prefix_for_every_caller() {
     }
 }
 
-/// The refusal does not weaken the read ACL: a refused prefix returns no rows, and a valid one
-/// still hides what the caller may not read.
+/// A refused prefix returns no rows, even over stored objects.
 fn a_refused_route_query_returns_no_rows_even_over_stored_objects() {
     for b in backends() {
         let n = b.name;
