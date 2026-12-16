@@ -134,6 +134,8 @@ skills and the client-facing docs describe the base URL.
 - The bridge's own `Location` hint still names the root path.
 - A server behind a proxy that strips the prefix must still write it into references (D4); the host cannot
   detect a mount it does not know.
+- The one absolute URL the reference host writes, a `/mcp` blob resource's uri, takes its origin from the operator's
+  `RESTACT_PUBLIC_ORIGIN` and never from a request (ADR-0153 amendment 2026-12-15); it carries no prefix.
 
 ## References
 

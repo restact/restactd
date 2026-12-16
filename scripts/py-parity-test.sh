@@ -559,6 +559,7 @@ cas_matrix() {
 
 # The runner's refusals and bounds (monty 1.4 surface): a verb cannot read the host filesystem or
 # reach a module that is not built in, and a hostile hashlib cost ends in the host's budget error.
+# One positive cell: the clock and an unseeded random work.
 sandbox_matrix() {
   local p="$1" out c i
   say "[$p] filesystem and import refusals, and a hostile hashlib cost"
@@ -578,6 +579,19 @@ sandbox_matrix() {
     case "$i" in 1|2) case "$out" in *"unsupported operation"*) ok "[$p] sbx:r$i body carries the runner's refusal text";; *) bad "[$p] sbx:r$i wanted 'unsupported operation' in the body, got '$out'";; esac;; esac
     case "$i" in 3) case "$out" in *ModuleNotFoundError*) ok "[$p] an unknown import is a ModuleNotFoundError";; *) bad "[$p] import socket wanted ModuleNotFoundError, got '$out'";; esac;; esac
   done
+  # The clock and an unseeded random read the host's coarse WASI clock and entropy (restactd#2199).
+  dep "[$p] deploy sbx:clock" 'sbx:clock' action 'import time, random, datetime
+def invoke(i):
+    # wallclock-ok: compares the verb'"'"'s clock with the host'"'"'s, bounds no elapsed time
+    good = abs(time.time() - int(i)) < 120 and time.time_ns() % 1000000 == 0
+    good = good and datetime.datetime.now().astimezone().tzname() == "UTC"
+    return ("clock-ok " if good else "clock-bad ") + str(random.random())' '&exec=public'
+  local r1 r2 now
+  now="$(date +%s)"  # wallclock-ok: a timestamp the verb compares, not an elapsed bound
+  r1="$(curl -gs -X POST --data "$now" "$B/v1/sbx:clock")"
+  r2="$(curl -gs -X POST --data "$now" "$B/v1/sbx:clock")"
+  case "$r1" in "clock-ok "*) ok "[$p] the verb reads the host's 1 ms clock and now() is UTC";; *) bad "[$p] sbx:clock wanted 'clock-ok', got '$r1'";; esac
+  [ "$r1" != "$r2" ] && ok "[$p] an unseeded random is fresh per call" || bad "[$p] two calls drew the same random: '$r1'"
   # A deploy with the default wall (no lifted WALL) so the budget ends the run quickly.
   code "[$p] deploy sbx:burn" 201 ${AUTH[@]+"${AUTH[@]}"} -X POST -H "$PY" --data-binary 'import hashlib
 def invoke(i):
