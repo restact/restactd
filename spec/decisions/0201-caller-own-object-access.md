@@ -31,11 +31,14 @@ scope.
 `GET /v1/<obj>?meta=access` answers `200` with `{"read": true, "write": <bool>, "delete": <bool>, "manage": <bool>}`.
 It is a `GET` only, like the other `?meta=` facets. Each member is the decision the matching gate makes for the
 request's principal and credential, taken from the one effective policy the read gate resolved
-(`ExecCtx::object_access`):
+(`ExecCtx::object_access`, on one ancestor snapshot):
 
 - `read` is the object read gate; it is always `true` in a `200`.
 - `write` is the object grant a data member write meets (the object-level `write` decision, from the object's own
-  policy, a governing anchor's or the default). A declared member's `acl` is not consulted.
+  policy, a governing anchor's or the default), and the creation gate (`check_creation_gate`) admitting the write: a
+  row with no `$owner` is not yet created, so under a marked anchor the anchor's `write` policy must admit the
+  caller, and under `RESTACT_GOVERNED_CREATION` with no anchor a write without its own `$policy` is refused. A
+  declared member's `acl` is not consulted.
 - `delete` is `allows_delete`.
 - `manage` is `may_set_policy`: whether the caller may write `$policy` and so read `?meta=policy`.
 
@@ -47,7 +50,7 @@ policy without naming it. A client ignores members it does not know.
 `write`, `delete` and `manage` are `false` when a bound on the request refuses the act whatever the policy says:
 the caller is anonymous and authentication is configured (`is_anonymous_under_auth`, M3); the request carries a
 read-only delegated grant (the predicate `delegation::deny_change` applies, ADR-0109); or the request carries
-`Restact-Write-Scope` and the object's path is outside it (`write_scope::writes_outside`, the predicate behind
+`Restact-Write-Scope` and the object's path is outside it (`write_scope::admits_write`, the predicate behind
 `refuse_own_write`, ADR-0187, with the scope echoed on the response). The dispatcher computes one `may_change` flag
 from these and `meta_op` ANDs it into the three members, so a bound can only turn a member false. A path-scoped
 sub-token is refused `403`, as for every `?meta=` facet.

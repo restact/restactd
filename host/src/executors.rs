@@ -628,13 +628,8 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError>;
 
-    /// The caller's own object-level access to `object_path` for `GET /v1/<obj>?meta=access`
-    /// (`object-access-read`), or `None` when the object is absent or `principal` fails the object
-    /// read gate, so a refusal is exactly the `GET`'s (`404`, or a `503` through
-    /// [`Self::object_governance_fault`]). Each member is the decision of the gate it reports, from one
-    /// effective policy, and none of the three advisory decisions is recorded as an allow or a deny.
-    ///
-    /// `Err` is a store fault or an unresolvable governing policy (`Unavailable`). Required, with no default.
+    /// The caller's own access for `GET /v1/<obj>?meta=access` (ADR-0201): `None` is the `GET`'s refusal (a `404`,
+    /// or a `503` via [`Self::object_governance_fault`]). `Err` is `Unavailable`. Required, with no default.
     fn object_access(
         &self,
         object_path: &str,

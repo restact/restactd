@@ -2971,13 +2971,9 @@ impl ExecCtx {
         Ok(Some(crate::provenance::body(&attrs)))
     }
 
-    /// A caller's own object-level access to `path` (`GET /v1/<obj>?meta=access`): the object read gate
-    /// first, so a caller who may not read, an absent object and a write-only caller are the `None` a
-    /// `GET` gets. The other three members are the decisions the enforcing paths take, on the one
-    /// effective policy the read gate resolved: the object grant of a data member write
-    /// ([`check_object_write`]), the delete gate ([`EffectivePolicy::allows_delete`]) and
-    /// [`may_set_policy`](Self::may_set_policy). Only the read gate records an outcome; the others
-    /// answer a question and are not an attempt, so a deny among them is no refusal in the metrics.
+    /// A caller's own object-level access to `path` (`GET /v1/<obj>?meta=access`, ADR-0201): `None` is the
+    /// `GET`'s refusal. Every member is the decision its enforcing path takes, judged on one ancestor snapshot;
+    /// only the read gate records a policy outcome, so an advisory deny is no refusal in the metrics.
     pub(crate) fn object_access(
         &self,
         path: &str,
@@ -2986,6 +2982,8 @@ impl ExecCtx {
         if !is_addressable_object_path(path) {
             return Ok(None);
         }
+        // One walk of the anchors serves the read gate, the creation gate and `may_set_policy`.
+        let _memo = AncestorMemoScope::open();
         let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
         if attrs.is_empty() {
             return Ok(None);
@@ -2994,9 +2992,15 @@ impl ExecCtx {
         if !readable {
             return Ok(None);
         }
+        // A PUT also meets the creation gate, which treats a row with no `$owner` as not yet created.
+        let may_create = match self.check_creation_gate(path, &attrs, principal, false) {
+            Ok(()) => true,
+            Err(e @ InvokeError::Unavailable(_)) => return Err(e),
+            Err(_) => false,
+        };
         Ok(Some(crate::executors::ObjectAccess {
             read: true,
-            write: object_write_grant_unrecorded(&attrs, &eff, principal),
+            write: may_create && object_write_grant_unrecorded(&attrs, &eff, principal),
             delete: eff.allows_delete(principal),
             manage: self.may_set_policy(path, &attrs, principal)?,
         }))

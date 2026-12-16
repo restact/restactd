@@ -181,7 +181,7 @@ Boundaries:
     `{"read": true, "write": <bool>, "delete": <bool>, "manage": <bool>}`, so a client can show or hide a control
     without trying the change. Each member is the decision the matching request would meet, made now for the caller
     and credential that ask. `write` is the object's `write` policy (its own, a governing anchor's or the default),
-    the grant a `PUT` of an undeclared member needs; `delete` is its `delete` policy; `manage` is whether the caller
+    the grant a `PUT` of an undeclared member needs, and on a row with no `$owner` also the creation rules that write meets; `delete` is its `delete` policy; `manage` is whether the caller
     may set `$policy`, the authority `?meta=policy` is gated on. `read` is always `true`, since a caller who may not
     read the object, a missing object and a caller who may write but not read all get the `404` a `GET` of the path
     gives (a `503` when the store or the governing policy cannot be read). A client ignores members it does not know.

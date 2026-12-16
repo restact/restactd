@@ -380,12 +380,12 @@ fn vary_on_field(h: &mut HeaderMap) {
 /// The request's own data-plane write (`PUT`, `PATCH`, `DELETE` of `path`) outside the scope is `403 forbidden`. Decided from the
 /// path alone, before any stored state is read, so an existing, an absent and an unreadable object answer alike.
 pub(crate) fn refuse_own_write(scope: &WriteScope, path: &str) -> Option<Response> {
-    writes_outside(scope, path).then(|| invoke_error_to_problem(path, InvokeError::Forbidden(REFUSAL.into())))
+    (!admits_write(scope, path)).then(|| invoke_error_to_problem(path, InvokeError::Forbidden(REFUSAL.into())))
 }
 
-/// Would the request's own write of `path` fall outside the scope: the predicate behind [`refuse_own_write`].
-pub(crate) fn writes_outside(scope: &WriteScope, path: &str) -> bool {
-    !scope.contains(path)
+/// Does the scope hold the request's own write of `path`: the predicate behind [`refuse_own_write`].
+pub(crate) fn admits_write(scope: &WriteScope, path: &str) -> bool {
+    scope.contains(path)
 }
 
 /// `Restact-Write-Scope` on a route that does not read it (a `:verb/<property>` request).

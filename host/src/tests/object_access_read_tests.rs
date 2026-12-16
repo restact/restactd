@@ -19,7 +19,7 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::store::Store;
 use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, call, token, uniq, SECRET};
+use crate::tests::grants_tests::{backends, call, token, token_with, uniq, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const FEATURE: &str = "object-access-read";
@@ -58,9 +58,21 @@ fn admitted(s: StatusCode) -> bool {
     matches!(s.as_u16(), 200 | 201 | 204)
 }
 
-/// Two refusals are the same answer: status, content type and the whole problem body (type, detail, code).
+/// The response headers except `date`, by lower-case name (the host sets no per-request id header).
+fn stable_headers(r: &Resp) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut m: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (k, v) in &r.headers {
+        if k != header::DATE {
+            m.entry(k.as_str().to_string()).or_default().push(v.to_str().unwrap_or("?").to_string());
+        }
+    }
+    m
+}
+
+/// Two refusals are the same answer: status, every header but `date` (a `no-store` on one would show), and the
+/// whole problem body (type, detail, code).
 fn same_answer(a: &Resp, b: &Resp) -> bool {
-    a.status == b.status && a.header("content-type") == b.header("content-type") && a.json() == b.json()
+    a.status == b.status && stable_headers(a) == stable_headers(b) && a.json() == b.json()
 }
 
 struct Fx {
@@ -73,12 +85,19 @@ struct Fx {
 
 impl Fx {
     fn on(store: Arc<dyn Store>, inherit: bool) -> Fx {
+        Fx::with(store, inherit, false)
+    }
+
+    /// `governed`: `RESTACT_GOVERNED_CREATION`, a creating write outside every anchor needs its own `$policy`.
+    fn with(store: Arc<dyn Store>, inherit: bool, governed: bool) -> Fx {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_policy_inheritance(inherit);
+        exec.set_governed_creation(governed);
         let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store;
         st.policy_inheritance = inherit;
+        st.governed_creation = governed;
         st.delegation_enabled = true;
         Fx { st: Arc::new(st), alice: token("alice"), edith: token("edith"), rita: token("rita"), sam: token("sam") }
     }
@@ -167,7 +186,7 @@ fn pol(read: &[&str], write: &[&str], delete: &[&str]) -> String {
     json!({"read": read, "write": write, "delete": delete}).to_string()
 }
 
-const CASES: [&str; 11] = [
+const CASES: [&str; 12] = [
     "default",
     "owner-only",
     "public-read",
@@ -179,7 +198,18 @@ const CASES: [&str; 11] = [
     "inherited",
     "own-policy-under-anchor",
     "nested-anchors",
+    "ownerless-under-anchor",
 ];
+
+/// Under `RESTACT_GOVERNED_CREATION`, with no anchor: an ownerless row, and an owned one that anchors itself.
+const GOVERNED_CASES: [&str; 2] = ["ownerless-ungoverned", "self-anchored"];
+
+/// A row with no `$owner`, as a store written before ownership was recorded holds it.
+fn ownerless(fx: &Fx, path: &str) {
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("k".to_string(), Value::from("v"));
+    fx.st.store.put_attrs(path, &m).expect("seed an ownerless row");
+}
 
 /// A fresh copy of the fixture `case`, created by alice; the path to probe.
 async fn seed(fx: &Fx, case: &str) -> String {
@@ -224,6 +254,17 @@ async fn seed(fx: &Fx, case: &str) -> String {
             fx.must_put(&obj, r#"{"k":"v"}"#).await;
             return obj;
         }
+        "ownerless-under-anchor" => {
+            // The anchor reads for everyone and writes for its owner only; the row below it has no owner.
+            let anchor = format!("{root}/anc");
+            let p = pol(&["public"], &["owner"], &["owner"]);
+            fx.must_put(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;
+            let obj = format!("{anchor}/obj");
+            ownerless(fx, &obj);
+            return obj;
+        }
+        "ownerless-ungoverned" => ownerless(fx, &obj),
+        "self-anchored" => fx.must_put(&obj, &with(pol(&["public"], &["owner"], &["owner"]))).await,
         other => panic!("no case {other}"),
     }
     obj
@@ -237,65 +278,85 @@ async fn oar_every_bit_equals_the_probe_it_stands_for() {
     for b in backends() {
         for inherit in [true, false] {
             let n = b.name;
+            let mut tally = Tally::default();
             let fx = Fx::on(b.store.clone(), inherit);
-            let mut bad: Vec<String> = Vec::new();
-            // Per member (write, delete, manage): was a false and a true answer both observed?
-            let mut seen = [[false; 2]; 3];
-            let mut non_readers = 0;
             for case in CASES {
                 for who in WHO {
-                    let cell = format!("[{n}/inherit={inherit}] {case} as {who}");
-                    let obj = seed(&fx, case).await;
-                    let g = fx.get(who, &obj).await;
-                    let facet = fx.facet(who, &obj).await;
-                    if g.status != StatusCode::OK {
-                        non_readers += 1;
-                        if g.status != StatusCode::NOT_FOUND || !same_answer(&facet, &g) {
-                            bad.push(format!(
-                                "{cell}: a non-reader wants GET's {} {}, got {} {}",
-                                g.status, g.body, facet.status, facet.body
-                            ));
-                        }
-                        continue;
-                    }
-                    let manage = fx.meta_policy(who, &obj).await.status == StatusCode::OK;
-                    let w_obj = seed(&fx, case).await;
-                    let w = fx.put(who, &w_obj, r#"{"probe":"x"}"#).await;
-                    let d_obj = seed(&fx, case).await;
-                    let d = fx.delete(who, &d_obj).await;
-                    for (probe, r) in [("write", &w), ("delete", &d)] {
-                        if !admitted(r.status) && !matches!(r.status.as_u16(), 401 | 403 | 404) {
-                            bad.push(format!(
-                                "{cell}: the {probe} probe was neither admitted nor refused: {} {}",
-                                r.status, r.body
-                            ));
-                        }
-                    }
-                    let want = [true, admitted(w.status), admitted(d.status), manage];
-                    for (i, v) in want[1..].iter().enumerate() {
-                        seen[i][usize::from(*v)] = true;
-                    }
-                    match (facet.status, facet.bits()) {
-                        (StatusCode::OK, Some(got)) if got == want => {}
-                        _ => bad.push(format!(
-                            "{cell}: wanted {:?} from the probes, got {} {}",
-                            MEMBERS.iter().zip(want).collect::<Vec<_>>(),
-                            facet.status,
-                            facet.body
-                        )),
-                    }
+                    check_cell(&fx, &format!("[{n}/inherit={inherit}] {case} as {who}"), case, who, &mut tally).await;
                 }
             }
             // The fixtures first: a matrix that never varies would pass a facet that answers one constant.
-            assert!(non_readers > 0, "[{n}/inherit={inherit}] the matrix held no non-reader cell");
+            assert!(tally.non_readers > 0, "[{n}/inherit={inherit}] the matrix held no non-reader cell");
             for (i, m) in MEMBERS[1..].iter().enumerate() {
                 assert!(
-                    seen[i][0] && seen[i][1],
+                    tally.seen[i][0] && tally.seen[i][1],
                     "[{n}/inherit={inherit}] the matrix never saw {m} both true and false"
                 );
             }
-            assert!(bad.is_empty(), "{} of the cells disagree with trying:\n{}", bad.len(), bad.join("\n"));
+            // Governed creation is a different host, so its cells run on their own.
+            let fx = Fx::with(b.store.clone(), inherit, true);
+            for case in GOVERNED_CASES {
+                for who in WHO {
+                    let cell = format!("[{n}/inherit={inherit}/governed] {case} as {who}");
+                    check_cell(&fx, &cell, case, who, &mut tally).await;
+                }
+            }
+            assert!(
+                tally.bad.is_empty(),
+                "{} of the cells disagree with trying:\n{}",
+                tally.bad.len(),
+                tally.bad.join("\n")
+            );
         }
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    bad: Vec<String>,
+    /// Per member (write, delete, manage): was a false and a true answer both observed?
+    seen: [[bool; 2]; 3],
+    non_readers: usize,
+}
+
+/// One cell of the matrix: `who` asks the facet about a fresh copy of `case`, and each answer is compared with the
+/// probe it stands for, run on its own fresh copy.
+async fn check_cell(fx: &Fx, cell: &str, case: &str, who: &str, t: &mut Tally) {
+    let obj = seed(fx, case).await;
+    let g = fx.get(who, &obj).await;
+    let facet = fx.facet(who, &obj).await;
+    if g.status != StatusCode::OK {
+        t.non_readers += 1;
+        if g.status != StatusCode::NOT_FOUND || !same_answer(&facet, &g) {
+            t.bad.push(format!(
+                "{cell}: a non-reader wants GET's {} {}, got {} {}",
+                g.status, g.body, facet.status, facet.body
+            ));
+        }
+        return;
+    }
+    let manage = fx.meta_policy(who, &obj).await.status == StatusCode::OK;
+    let w_obj = seed(fx, case).await;
+    let w = fx.put(who, &w_obj, r#"{"probe":"x"}"#).await;
+    let d_obj = seed(fx, case).await;
+    let d = fx.delete(who, &d_obj).await;
+    for (probe, r) in [("write", &w), ("delete", &d)] {
+        if !admitted(r.status) && !matches!(r.status.as_u16(), 401 | 403 | 404) {
+            t.bad.push(format!("{cell}: the {probe} probe was neither admitted nor refused: {} {}", r.status, r.body));
+        }
+    }
+    let want = [true, admitted(w.status), admitted(d.status), manage];
+    for (i, v) in want[1..].iter().enumerate() {
+        t.seen[i][usize::from(*v)] = true;
+    }
+    match (facet.status, facet.bits()) {
+        (StatusCode::OK, Some(got)) if got == want => {}
+        _ => t.bad.push(format!(
+            "{cell}: wanted {:?} from the probes, got {} {}",
+            MEMBERS.iter().zip(want).collect::<Vec<_>>(),
+            facet.status,
+            facet.body
+        )),
     }
 }
 
@@ -312,6 +373,10 @@ async fn oar_a_caller_who_cannot_read_gets_the_get_404() {
         let g1 = fx.get("alice", &missing).await;
         assert_eq!(g1.status, StatusCode::NOT_FOUND, "[{n}] control: GET of a missing object");
         assert!(same_answer(&g1, &fx.get("alice", &missing).await), "[{n}] control: GET answers the same twice");
+
+        // The comparison sees headers: a served facet carries `no-store`, which the `GET` of the same object lacks.
+        let ok = seed(&fx, "default").await;
+        assert!(!same_answer(&fx.facet("alice", &ok).await, &fx.get("alice", &ok).await), "[{n}] control");
 
         let private = seed(&fx, "owner-only").await;
         let drop_box = seed(&fx, "write-only").await;
@@ -333,6 +398,46 @@ async fn oar_a_caller_who_cannot_read_gets_the_get_404() {
             assert_eq!(f.json()["restact_code"], g.json()["restact_code"], "[{n}] {what}: restact_code");
             assert_eq!(f.json()["detail"], g.json()["detail"], "[{n}] {what}: detail");
             assert!(same_answer(&f, &g), "[{n}] {what}: want GET's {} got {}", g.body, f.body);
+        }
+    }
+}
+
+/// `HEAD` of the facet is the `HEAD` of the object for a non-reader: status and every header but `date`.
+async fn oar_a_non_reader_head_is_the_object_head() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::on(b.store.clone(), true);
+        let private = seed(&fx, "owner-only").await;
+        let h = fx.send("HEAD", &format!("/v1/{private}"), fx.tok("sam"), None, "", &[]).await;
+        let f = fx.send("HEAD", &format!("/v1/{private}?meta=access"), fx.tok("sam"), None, "", &[]).await;
+        assert_eq!(h.status, StatusCode::NOT_FOUND, "[{n}] control: HEAD of the object");
+        assert!(
+            f.status == h.status && stable_headers(&f) == stable_headers(&h),
+            "[{n}] {:?} vs {:?}",
+            f.headers,
+            h.headers
+        );
+    }
+}
+
+/// A role matcher decides the bits like any other: a token carrying the role may write, one without may not.
+async fn oar_a_role_matcher_decides_the_bits() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::on(b.store.clone(), false);
+        let obj = fx.fresh();
+        fx.must_put(
+            &obj,
+            &format!(r#"{{"k":"v","$policy":{}}}"#, pol(&["public"], &["owner", "role:editor"], &["owner"])),
+        )
+        .await;
+        for (roles, want) in [(json!(["editor"]), true), (json!(["viewer"]), false)] {
+            let tok = token_with(&uniq("rhea"), json!({ "roles": roles }));
+            let f = fx.facet_tok(Some(&tok), &obj, &[]).await;
+            let w =
+                fx.send("PUT", &format!("/v1/{obj}"), Some(&tok), Some("application/json"), r#"{"p":"x"}"#, &[]).await;
+            assert_eq!(admitted(w.status), want, "[{n}] control: the write probe for {roles}: {}", w.body);
+            assert_eq!(f.bits(), Some([true, want, false, false]), "[{n}] {roles}: {}", f.body);
         }
     }
 }
@@ -652,6 +757,8 @@ fn object_access_read_refusals_and_bounds() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
         oar_a_caller_who_cannot_read_gets_the_get_404,
+        oar_a_non_reader_head_is_the_object_head,
+        oar_a_role_matcher_decides_the_bits,
         oar_a_path_scoped_sub_token_is_refused_403,
         oar_a_store_fault_is_503_as_meta_policy_is,
         oar_anonymous_under_auth_cannot_write_delete_or_manage,

@@ -498,8 +498,8 @@ pub(crate) fn data_plane_op(
 /// object-level information that is deliberately NOT part of the representation
 /// (concepts §13). `policy` is the object's `$policy`, gated
 /// on manage authority (see [`Executor::object_policy`]); `$policy` is otherwise
-/// write-only, so this is the read-back path. `provenance` and `access` are read-gated. `raw` (from `?raw=1`, ADR-0034)
-/// selects the STORED policy (only explicitly-set dimensions) over the EFFECTIVE
+/// write-only, so this is the read-back path. `provenance` and `access` are read-gated.
+/// `raw` (from `?raw=1`, ADR-0034) selects the STORED policy (only explicitly-set dimensions) over the EFFECTIVE
 /// one (defaults filled). An unknown
 /// facet is `400`; a denied or non-existent object is `404`
 /// (absent-indistinguishable; no oracle).
@@ -577,10 +577,8 @@ pub(crate) fn meta_op(
                 problem(StatusCode::NOT_FOUND, "not-found", format!("no object data at /v1/{object_path}"), object_path)
             }
         },
-        // The caller's own access (`object-access-read`), read-gated like `provenance`: a refusal is the
-        // `GET`'s, so the facet is no existence or authorization oracle. `may_change` is the request's
-        // own bound (anonymous under auth, a read-only grant, a write scope that omits the path); it only
-        // turns `write`, `delete` and `manage` false.
+        // The caller's own access (ADR-0201): a refusal is the `GET`'s, so it is no oracle; `may_change`
+        // (the request's own bounds) only turns `write`, `delete` and `manage` false.
         "access" => match state.exec.object_access(object_path, principal) {
             Err(_) => store_fault_problem(object_path),
             Ok(Some(a)) => {

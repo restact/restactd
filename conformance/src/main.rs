@@ -6981,10 +6981,7 @@ fn r_has_dispatch(c: &Client) -> bool {
         .unwrap_or(false)
 }
 
-/// Authorization checks against an owner-only verb (`conf:secret`, owned by
-/// alice, `execute=owner`). Draft §Authorization, §Execution identity.
-/// The four members of a caller's own access to an object (`GET <path>?meta=access`, feature `object-access-read`),
-/// in the order read, write, delete, manage; any other member is ignored, as the field's reader must.
+/// The four members of a caller's own access (`GET <path>?meta=access`) as read, write, delete, manage; others are ignored.
 fn access_bits(r: &Resp) -> Result<[bool; 4], String> {
     status(r, 200)?;
     if !r.ctype.as_deref().unwrap_or("").starts_with("application/json") {
@@ -7158,6 +7155,8 @@ fn object_access_checks(r: &mut Runner, alice: Option<String>, bob: Option<Strin
     }
 }
 
+/// Authorization checks against an owner-only verb (`conf:secret`, owned by
+/// alice, `execute=owner`). Draft §Authorization, §Execution identity.
 fn authz_checks(
     r: &mut Runner,
     alice: &str,
