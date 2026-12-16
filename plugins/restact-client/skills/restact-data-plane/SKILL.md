@@ -23,7 +23,9 @@ description: 'Read and write object data on a REST:ACT (restact) server — the 
 > with `invocation-write-scope` each write is limited to its own path and the
 > paths under it, so an accessor verb dispatched by it writes only there; on
 > a host without it the write is refused when a listed accessor is another
-> principal's. `allow` turns this off.
+> principal's. `allow` turns this off. `RESTACT_MCP_WRITE_SCOPE` (`none` or up to 16 path prefixes) bounds every write
+> of every call the same way; the deploy and registration tools are refused under it, and a host without
+> `invocation-write-scope` is refused.
 > Binary values: `put_blob`/`get_blob` (only when `RESTACT_MCP_FILE_ROOT` is set; see
 > `references/objects.md`).
 
