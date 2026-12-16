@@ -70,7 +70,8 @@ without a write.
 
 The answer depends on the credential, its grant, role claims, remote anchors and the write scope, none of which an
 object's `ETag` covers. It carries no `ETag` and `Cache-Control: no-store`. It is not part of the representation,
-so a `304` or a cached body never carries it.
+so a `304` or a cached body never carries it. A precondition header (`If-None-Match`, `If-Match`) is ignored on a
+served facet, so a reader always gets the `200`.
 
 ### D5 — Advertised always, no switch
 
@@ -90,7 +91,7 @@ attempt, so a deny among them is no refusal in the policy metrics. The write gra
 The name `create` is reserved for a later revision. A marked policy governs its anchor and the whole subtree with one
 record, so "the owner alone may change this object, an agent may create and write below it" cannot be said, and a
 `create` member would equal `write` wherever the object is marked or inherits. It waits for a policy model that can
-tell an object from its subtree and creating from updating, and is designed with that change.
+tell an object from its subtree and creating from updating, and is designed with that change (restact/restact#292).
 
 ## Alternatives considered
 

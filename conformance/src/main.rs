@@ -7005,13 +7005,20 @@ fn want_access(r: &Resp, want: [bool; 4], what: &str) -> Result<(), String> {
     }
 }
 
-/// The facet refuses a caller who may not read exactly as a plain `GET` of the same path does.
+/// The problem `type` of a refusal body, or `None` when it is not a JSON problem document.
+fn problem_type(r: &Resp) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&r.body).ok()?;
+    v["type"].as_str().map(str::to_string)
+}
+
+/// The facet refuses a caller who may not read as a plain `GET` of the same path does: the same status, content type
+/// and problem type (the wording of `detail` is the server's own).
 fn same_refusal_as_get(c: &Client, auth: &str, path: &str, what: &str) -> Result<(), String> {
     let h = [("authorization", auth)];
     let plain = c.send("GET", path, &h, None)?;
     status(&plain, 404).map_err(|e| format!("{what}, control GET: {e}"))?;
     let facet = c.send("GET", &format!("{path}?meta=access"), &h, None)?;
-    if facet.status != plain.status || facet.body != plain.body {
+    if facet.status != plain.status || facet.ctype != plain.ctype || problem_type(&facet) != problem_type(&plain) {
         return Err(format!(
             "{what}: the facet answered {} {} but GET answered {} {}",
             facet.status,

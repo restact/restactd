@@ -186,7 +186,7 @@ fn pol(read: &[&str], write: &[&str], delete: &[&str]) -> String {
     json!({"read": read, "write": write, "delete": delete}).to_string()
 }
 
-const CASES: [&str; 14] = [
+const CASES: [&str; 15] = [
     "default",
     "owner-only",
     "public-read",
@@ -201,6 +201,7 @@ const CASES: [&str; 14] = [
     "ownerless-under-anchor",
     "ownerless-anchor-owner-cannot-write",
     "ownerless-public-row-under-private-anchor",
+    "nested-anchors-different-owners",
 ];
 
 /// Under `RESTACT_GOVERNED_CREATION`, with no anchor: an ownerless row, and an owned one that anchors itself.
@@ -263,6 +264,21 @@ async fn seed(fx: &Fx, case: &str) -> String {
             let obj = format!("{inner}/obj");
             fx.must_put(&obj, r#"{"k":"v"}"#).await;
             return obj;
+        }
+        "nested-anchors-different-owners" => {
+            // The outer anchor is alice's; edith owns the inner one, which alice (the outer owner) marked. The probe
+            // is the inner anchor itself, whose manager the outer owner or the inner owner may be, as the host decides.
+            let outer = format!("{root}/out");
+            fx.must_put(&outer, &format!(r#"{{"$policy":{EDITOR_ANCHOR}}}"#)).await;
+            let inner = format!("{outer}/in");
+            fx.must_put_tok(&fx.edith, &inner, r#"{"k":"v"}"#).await;
+            let marked = fx.put("alice", &inner, &format!(r#"{{"$policy":{INNER_ANCHOR}}}"#)).await;
+            assert!(
+                !fx.st.policy_inheritance || admitted(marked.status),
+                "setup: alice marks the inner anchor: {}",
+                marked.body
+            );
+            return inner;
         }
         "ownerless-under-anchor" => {
             // The anchor reads for everyone and writes for its owner only; the row below it has no owner.
@@ -442,6 +458,18 @@ async fn oar_a_caller_who_cannot_read_gets_the_get_404() {
             assert_eq!(f.json()["restact_code"], g.json()["restact_code"], "[{n}] {what}: restact_code");
             assert_eq!(f.json()["detail"], g.json()["detail"], "[{n}] {what}: detail");
             assert!(same_answer(&f, &g), "[{n}] {what}: want GET's {} got {}", g.body, f.body);
+            // A precondition header changes nothing for a refused caller either: still exactly the GET's answer.
+            let pre = [("If-None-Match", "*")];
+            let g = fx.get_tok(fx.tok(who), &format!("/v1/{path}"), &pre).await;
+            let f = fx.facet_tok(fx.tok(who), &path, &pre).await;
+            assert!(
+                same_answer(&f, &g),
+                "[{n}] {what} with If-None-Match: want GET's {} {} got {} {}",
+                g.status,
+                g.body,
+                f.status,
+                f.body
+            );
         }
     }
 }
@@ -482,6 +510,22 @@ async fn oar_a_role_matcher_decides_the_bits() {
                 fx.send("PUT", &format!("/v1/{obj}"), Some(&tok), Some("application/json"), r#"{"p":"x"}"#, &[]).await;
             assert_eq!(admitted(w.status), want, "[{n}] control: the write probe for {roles}: {}", w.body);
             assert_eq!(f.bits(), Some([true, want, false, false]), "[{n}] {roles}: {}", f.body);
+        }
+    }
+}
+
+/// The facet has no entity tag, so a precondition header is ignored: a reader always gets the four booleans, `no-store`.
+async fn oar_preconditions_are_ignored() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::on(b.store.clone(), false);
+        let obj = seed(&fx, "default").await;
+        for hdr in [("If-None-Match", "*"), ("If-None-Match", "\"anything\""), ("If-Match", "\"anything\"")] {
+            let f = fx.facet_tok(fx.tok("alice"), &obj, &[hdr]).await;
+            assert_eq!(f.status, StatusCode::OK, "[{n}] {hdr:?}: {} {}", f.status, f.body);
+            assert_eq!(f.bits(), Some([true; 4]), "[{n}] {hdr:?}: {}", f.body);
+            assert_eq!(f.header("cache-control").as_deref(), Some("no-store"), "[{n}] {hdr:?}");
+            assert_eq!(f.header("etag"), None, "[{n}] {hdr:?}");
         }
     }
 }
@@ -802,6 +846,7 @@ fn object_access_read_refusals_and_bounds() {
         unpaused;
         oar_a_caller_who_cannot_read_gets_the_get_404,
         oar_a_non_reader_head_is_the_object_head,
+        oar_preconditions_are_ignored,
         oar_a_role_matcher_decides_the_bits,
         oar_a_path_scoped_sub_token_is_refused_403,
         oar_a_store_fault_is_503_as_meta_policy_is,
