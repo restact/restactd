@@ -1453,6 +1453,7 @@ default open with their M2/M7 meaning:
 | `deploy_verb` `runs_as`/`invoker`/`exec` and `verify: "none"`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
 | `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature; a foreign stateful target is also refused under `refuse` and `read-only` (D34) |
 | a stateful action another principal owns (or not provably the caller's) | `FOREIGN_ACTIONS` (default `read-only`, D34) |
+| `deploy_verb`, `delete_verb`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, `create_schedule`, `create_subscription`, `delete_registration` | refused while `WRITE_SCOPE` is set (D35) |
 | `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 | `get_blob` | `FILE_ROOT` |
 | `get_blob` `overwrite: true` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
@@ -1999,6 +2000,28 @@ fresh server, so the state is one `Arc` shared by every server of the process: a
 reaches the stream another POST holds open. The notification carries no data, so sharing it across
 callers discloses only the timing of a tool-list change, which discovery already exposes; each
 client re-lists under its own bearer.
+
+### D35 — a configured write scope: `RESTACT_MCP_WRITE_SCOPE` (ADR-0203, ADR-0187, ADR-0190)
+
+**Decision.** An operator can bound every write the model makes through the bridge, even through a verb another principal owns and
+the caller may invoke. The variable is the wire value of the `Restact-Write-Scope` field (`none`, or 1 to 16 quoted object paths),
+parsed at startup by the client core's `parse_write_scope_wire`, which reuses the `restact call --write-scope` member rules. Any error exits 2
+naming the variable. The bridge sends one canonical form (members joined by `, `).
+
+- **One table.** `cli/src/mcp/write_scope.rs` classes each built-in tool `Send`, `Plain`, `Refuse` or `Local`; a discovered verb's tool is `Send`.
+  A test fails for a reserved tool name with no class. The host takes the field only on `/v1` object and invocation routes and answers
+  `400` elsewhere (ADR-0187), which is why a safe read elsewhere goes without it and an unsafe request there is refused.
+- **Two guards.** `BridgeServer::with_write_scope` sets the scope as the default of every `HostClient`; the client core then refuses, before
+  sending, a request that carries no scope and is not marked a plain read, and a plain read that is not a `GET` or `HEAD`. A `Refuse` tool is
+  stopped by the call-time gate before any request, and a class mistake cannot put an unbounded write on the wire.
+- **Fail closed on a host without the feature.** The gate reads fresh discovery and refuses every call (but `host_features`) addressed
+  to a host that lacks `invocation-write-scope`, naming the variable and the feature.
+- **Composition with ADR-0190.** The narrower wins: a call ADR-0190 sends with `none` stays `none`, one it refuses stays refused, a configured
+  `none` is `none` everywhere, and an object write that ADR-0190 bounds to its own path goes with that path when it lies inside a configured
+  member and with the configured scope when it does not.
+- **Echo.** The warning of D34 compares the echo with whatever scope the call sent. The D34 note on a `403` is added only when ADR-0190 alone chose `none`.
+- **What outlives a request.** The scope binds one call tree. A respond-async call keeps its scope (D7); a schedule, a subscription or a hook does
+  not (D11), so those requests are `Refuse` rather than sent and trusted.
 
 ### D34 — another principal's stateful actions: `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190, restactd#1844)
 

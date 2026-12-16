@@ -159,6 +159,8 @@ pub struct BridgeServer {
     max_source_bytes: usize,
     // `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190): every constructor names it, so no path runs ungated by omission.
     foreign_actions: crate::mcp::foreign::ForeignActions,
+    // `RESTACT_MCP_WRITE_SCOPE` (ADR-0187): also the default scope of every host client, set in one place.
+    write_scope: Option<crate::mcp::write_scope::WriteScope>,
     // Where each request's bearer comes from; `Static` outside a grant context.
     bearer_source: crate::mcp::bearer::BearerSource,
     // On a grant context the bearer-free shared OpenAPI resolve (probe and lazy retry) never runs:
@@ -198,9 +200,19 @@ impl BridgeServer {
             listeners: std::sync::Arc::default(),
             max_source_bytes: crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
             foreign_actions,
+            write_scope: None,
             bearer_source: crate::mcp::bearer::BearerSource::Static,
             skip_shared_openapi: false,
         }
+    }
+
+    /// Bound every host request that can carry a write scope by `scope` (`RESTACT_MCP_WRITE_SCOPE`).
+    pub fn with_write_scope(mut self, scope: Option<crate::mcp::write_scope::WriteScope>) -> BridgeServer {
+        if let Some(scope) = &scope {
+            self.hosts = self.hosts.into_iter().map(|h| h.with_default_write_scope(scope.header_value())).collect();
+        }
+        self.write_scope = scope;
+        self
     }
 
     /// Take every request's bearer from `source` (a grant context on stdio).
@@ -446,6 +458,10 @@ impl BridgeServer {
     ) -> Result<CallToolResponse, McpError> {
         let name = params.name.as_ref();
 
+        if let Some(refused) = self.write_scope_gate(name, params.arguments.as_ref(), bearer).await? {
+            return Ok(refused.into());
+        }
+
         // Reserved names, checked before the discovered-verb catalog lookup below (see
         // `tools::RESERVED_NAMES` and `call_builtin_tool_impl`'s doc comment).
         if name == tools::DEPLOY_VERB_TOOL_NAME || name == tools::DELETE_VERB_TOOL_NAME {
@@ -496,6 +512,42 @@ impl BridgeServer {
                 Err(err)
             }
         }
+    }
+
+    /// Under `RESTACT_MCP_WRITE_SCOPE`: refuse a call to a host that cannot apply the scope, and a tool whose
+    /// request the host cannot bound, before anything but discovery is sent.
+    async fn write_scope_gate(
+        &self,
+        name: &str,
+        arguments: Option<&rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<Option<CallToolResult>, McpError> {
+        use crate::mcp::write_scope::{self, Class};
+        if self.write_scope.is_none() {
+            return Ok(None);
+        }
+        let class = write_scope::tool_class(name);
+        if class == Class::Local {
+            return Ok(None);
+        }
+        let targets = if write_scope::class_of(name).is_some() {
+            let requested = arguments.and_then(|args| args.get("host")).and_then(serde_json::Value::as_str);
+            vec![self.resolve_host(requested)?]
+        } else {
+            self.hosts_for_tool_name(name)
+        };
+        for idx in targets {
+            let Some(host) = self.hosts.get(idx) else { continue };
+            let doc = match Self::discover_for_tool(host, bearer).await? {
+                Ok(doc) => doc,
+                Err(timed_out) => return Ok(Some(timed_out)),
+            };
+            if !doc.service.has_feature(crate::mcp::foreign::WRITE_SCOPE_FEATURE) {
+                let host_name = self.host_names.get(idx).map_or("", String::as_str);
+                return Ok(Some(write_scope::missing_feature(name, host_name)));
+            }
+        }
+        Ok((class == Class::Refuse).then(|| write_scope::cannot_bound(name)))
     }
 
     /// Re-fetch discovery from every host and rebuild the catalog. The host is
@@ -772,7 +824,12 @@ impl BridgeServer {
                 return Ok(ListResourcesResult::with_all_items(leading_resources));
             }
 
-            return match host.with_bearer(bearer).list_objects(self.page_size, cursor.as_deref()).await {
+            return match host
+                .with_bearer(bearer)
+                .with_plain_read()
+                .list_objects(self.page_size, cursor.as_deref())
+                .await
+            {
                 Ok(Invocation::Ok { body, .. }) => {
                     let response: resources::ObjectListResponse = serde_json::from_value(body).map_err(|err| {
                         McpError::internal_error(format!("malformed object listing response: {err}"), None)
@@ -808,7 +865,7 @@ impl BridgeServer {
             if !doc.service.has_feature("object-listing") {
                 continue;
             }
-            match host.with_bearer(bearer).list_objects(None, None).await {
+            match host.with_bearer(bearer).with_plain_read().list_objects(None, None).await {
                 Ok(Invocation::Ok { body, .. }) => {
                     let response: resources::ObjectListResponse = serde_json::from_value(body).map_err(|err| {
                         McpError::internal_error(
@@ -939,7 +996,8 @@ impl BridgeServer {
             ));
         }
 
-        match host.with_bearer(bearer).with_max_body(self.max_blob_bytes).read_object(&path_and_query).await {
+        let call = host.with_bearer(bearer).with_plain_read().with_max_body(self.max_blob_bytes);
+        match call.read_object(&path_and_query).await {
             Ok(Invocation::Ok { bytes, content_type, .. }) => {
                 Ok(resources::body_to_read_result(uri, &bytes, content_type.as_deref()))
             }
@@ -1055,7 +1113,7 @@ impl BridgeServer {
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
-        let call = host.with_bearer(bearer).with_options(options);
+        let call = crate::mcp::write_scope::apply_class(host.with_bearer(bearer).with_options(options), name);
 
         if name == tools::LIST_OBJECTS_TOOL_NAME {
             let args = tools::parse_list_objects_args(arguments)?;
@@ -1129,7 +1187,13 @@ impl BridgeServer {
                 true,
             ) {
                 Decision::Run => Ok(call),
-                Decision::Scoped(scope) => Ok(call.with_write_scope(scope)),
+                Decision::Scoped(own) => {
+                    let scope = match &self.write_scope {
+                        Some(configured) => configured.narrow_object_write(own, path),
+                        None => own,
+                    };
+                    Ok(call.with_write_scope(scope))
+                }
                 Decision::Refuse(why) => Err(crate::mcp::foreign::refusal(why)),
             },
         )
@@ -1309,15 +1373,16 @@ impl BridgeServer {
             VerbKind::Function => RequestOptions::default(),
         };
         let mut call = host.with_bearer(bearer).with_options(options).with_max_body(self.max_blob_bytes);
-        let mut scoped = false;
+        let mut foreign_none = false;
         match self.foreign_decision(&catalog, host_idx, &args.route, kind, bearer) {
             crate::mcp::foreign::Decision::Run => {}
             crate::mcp::foreign::Decision::Refuse(why) => return Ok(crate::mcp::foreign::refusal(why)),
             crate::mcp::foreign::Decision::Scoped(scope) => {
                 call = call.with_write_scope(scope);
-                scoped = true;
+                foreign_none = self.write_scope.is_none();
             }
         }
+        let sent_scope = call.write_scope().map(str::to_owned);
         match call.invoke(&args.route, kind, input.as_ref()).await {
             // Identical success/problem shaping to a discovered verb's own tool
             // (`call_tool`'s dynamic path) — same `body_result`, same
@@ -1325,7 +1390,9 @@ impl BridgeServer {
             // surfaces sees the same result shapes, except that a tool with a declared
             // object outputSchema also turns a non-object body into a tool error.
             Ok(invocation) => {
-                let note = scoped.then(|| crate::mcp::foreign::scope_note(&invocation)).flatten();
+                let note = sent_scope
+                    .as_deref()
+                    .and_then(|sent| crate::mcp::foreign::scope_note(&invocation, sent, foreign_none));
                 let mut result = match http {
                     Some(verb) => tools::http_verb_result(verb, &args.route, host.base_url(), invocation),
                     None => match invocation {
@@ -1482,21 +1549,24 @@ impl BridgeServer {
             arguments.map(serde_json::Value::Object)
         };
         let mut call = host.with_bearer(bearer).with_max_body(self.max_blob_bytes);
-        let mut scoped = false;
+        let mut foreign_none = false;
         match self.foreign_decision(catalog, entry.host, &route, entry.kind, bearer) {
             crate::mcp::foreign::Decision::Run => {}
             crate::mcp::foreign::Decision::Refuse(why) => return Ok(crate::mcp::foreign::refusal(why)),
             crate::mcp::foreign::Decision::Scoped(scope) => {
                 call = call.with_write_scope(scope);
-                scoped = true;
+                foreign_none = self.write_scope.is_none();
             }
         }
+        let sent_scope = call.write_scope().map(str::to_owned);
         match call.invoke(&route, entry.kind, input.as_ref()).await {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
             // success shape by media type (see `tools::body_result`),
             // except a declared object outputSchema, which makes a non-object body an error.
             Ok(invocation) => {
-                let note = scoped.then(|| crate::mcp::foreign::scope_note(&invocation)).flatten();
+                let note = sent_scope
+                    .as_deref()
+                    .and_then(|sent| crate::mcp::foreign::scope_note(&invocation, sent, foreign_none));
                 let mut result = match (http, invocation) {
                     (Some(verb), invocation) => tools::http_verb_result(verb, &route, host.base_url(), invocation),
                     (None, Invocation::Ok { bytes, content_type, .. }) if entry.declared_output_schema => {

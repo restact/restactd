@@ -179,7 +179,7 @@ pub(crate) async fn call(
     bearer: Option<&str>,
     options: RequestOptions,
 ) -> Result<CallToolResult, McpError> {
-    let call = host.with_bearer(bearer).with_options(options);
+    let call = crate::mcp::write_scope::apply_class(host.with_bearer(bearer).with_options(options), name);
     match name {
         crate::mcp::admin_tools::GET_VERB => {
             let args: VerbArgs = deserialize_args(arguments, name)?;

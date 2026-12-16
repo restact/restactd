@@ -277,19 +277,21 @@ pub fn refusal(message: String) -> CallToolResult {
 pub const LISTING_NOTE: &str = "Another principal's action: the bridge runs it with no write access \
 (Restact-Write-Scope: none), so it can read and return a value but its writes are refused.";
 
-/// After a scoped call: a warning when the answer lacks the echo, a note on a `403`.
-pub fn scope_note(invocation: &restact::host::Invocation) -> Option<String> {
+/// After a call that sent `sent` as its write scope: a warning when the answer lacks that echo, and, when
+/// ADR-0190 alone chose `none`, a note on a `403`.
+pub fn scope_note(invocation: &restact::host::Invocation, sent: &str, from_foreign_actions: bool) -> Option<String> {
     use restact::host::Invocation;
     match invocation {
         Invocation::Ok { write_scope, .. } => {
-            let confirmed = write_scope.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case(SCOPE_NONE));
+            let confirmed = write_scope.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case(sent));
             (!confirmed).then(|| {
-                "Warning: the host's answer does not confirm the write scope (no Restact-Write-Scope: none \
-                 echo), so this call may have run without it."
-                    .to_string()
+                format!(
+                    "Warning: the host's answer does not confirm the write scope (no Restact-Write-Scope: {sent} \
+                     echo), so this call may have run without it."
+                )
             })
         }
-        Invocation::Problem(p) if p.status == Some(403) => Some(format!(
+        Invocation::Problem(p) if p.status == Some(403) && from_foreign_actions => Some(format!(
             "This call ran with Restact-Write-Scope: none, because the verb is another principal's \
              ({VARIABLE}). The refusal may be the scope; set {VARIABLE}=allow to run it unscoped."
         )),

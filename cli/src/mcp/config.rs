@@ -159,6 +159,8 @@ pub struct Config {
     pub max_source_bytes: usize,
     // `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190).
     pub foreign_actions: crate::mcp::foreign::ForeignActions,
+    /// `RESTACT_MCP_WRITE_SCOPE` (ADR-0187): bounds every host request that can carry one.
+    pub write_scope: Option<crate::mcp::write_scope::WriteScope>,
     /// Set only for a stdio bridge on a grant context; its hosts then hold no bearer of their own.
     pub grant: Option<GrantTarget>,
 }
@@ -268,6 +270,10 @@ impl Config {
         let foreign_actions = match get(crate::mcp::foreign::VARIABLE) {
             None => crate::mcp::foreign::ForeignActions::ReadOnly,
             Some(raw) => crate::mcp::foreign::ForeignActions::parse(&raw).map_err(anyhow::Error::msg)?,
+        };
+        let write_scope = match get(crate::mcp::write_scope::VARIABLE) {
+            None => None,
+            Some(raw) => Some(crate::mcp::write_scope::WriteScope::parse(&raw).map_err(anyhow::Error::msg)?),
         };
         let max_source_bytes = match get("RESTACT_MCP_MAX_SOURCE_BYTES") {
             None => crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
@@ -435,6 +441,7 @@ impl Config {
             max_source_bytes,
             shared_listener,
             foreign_actions,
+            write_scope,
             grant,
         })
     }

@@ -366,6 +366,8 @@ fn temp_root(tag: &str) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!("restact-scope-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("up.bin"), b"payload").unwrap();
+    // A test that ran earlier in this process with the same tag left its download behind.
+    let _ = std::fs::remove_file(root.join("down.bin"));
     root
 }
 

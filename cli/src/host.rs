@@ -296,6 +296,10 @@ pub struct HostClient {
     /// Follows [`redirect_decision`]: only a discovery request that carries no bearer.
     redirecting: reqwest::Client,
     timeout: Duration,
+    /// A `Restact-Write-Scope` every request sends unless its call is marked a plain read. Once set, a
+    /// request that neither carries a scope nor is a plain read is refused before it is sent, so a
+    /// caller that forgot to classify a request cannot put it on the wire unbounded.
+    default_write_scope: Option<String>,
 }
 
 /// The outcome of invoking a verb: either a (possibly non-2xx-but-still-JSON... no,
@@ -394,7 +398,37 @@ impl HostClient {
         // The base is the parsed (canonical) spelling when the text parses, so the URL requests
         // go to is the one the proxy decision was made on.
         let base = reqwest::Url::parse(url).map_or_else(|_| url.to_string(), |u| u.to_string());
-        Ok(HostClient { base_url: base.trim_end_matches('/').to_string(), bearer, client, redirecting, timeout })
+        Ok(HostClient {
+            base_url: base.trim_end_matches('/').to_string(),
+            bearer,
+            client,
+            redirecting,
+            timeout,
+            default_write_scope: None,
+        })
+    }
+
+    /// Send `Restact-Write-Scope: <scope>` on every request except discovery, the route probe and a
+    /// call marked [`HostCall::with_plain_read`].
+    pub fn with_default_write_scope(mut self, scope: impl Into<String>) -> HostClient {
+        self.default_write_scope = Some(scope.into());
+        self
+    }
+
+    /// Refuse a request that has no scope and is not a plain read, or a plain read that is not a safe method.
+    fn check_scope_class(&self, method: &reqwest::Method, ctx: &CallCtx<'_>) -> anyhow::Result<()> {
+        if self.default_write_scope.is_none() || ctx.write_scope.is_some() {
+            return Ok(());
+        }
+        if !ctx.plain_read {
+            anyhow::bail!(
+                "internal: a {method} request was built without a write scope or a plain-read mark; nothing was sent"
+            );
+        }
+        if !matches!(*method, reqwest::Method::GET | reqwest::Method::HEAD) {
+            anyhow::bail!("internal: a {method} request cannot be sent without the write scope; nothing was sent");
+        }
+        Ok(())
     }
 
     /// The whole-request deadline this client was built with.
@@ -726,6 +760,10 @@ impl HostClient {
         if let Some(token) = ctx.bearer {
             request = request.bearer_auth(token);
         }
+        self.check_scope_class(&reqwest::Method::GET, ctx)?;
+        if let Some(scope) = ctx.write_scope {
+            request = request.header(WRITE_SCOPE_HEADER, scope);
+        }
         let mut response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
         let content_type =
@@ -782,7 +820,8 @@ impl HostClient {
             bearer: bearer.or(self.bearer.as_deref()),
             options: RequestOptions::default(),
             max_body: DEFAULT_SUCCESS_BODY_CAP,
-            write_scope: None,
+            write_scope: self.default_write_scope.clone(),
+            plain_read: false,
         }
     }
 
@@ -816,6 +855,11 @@ impl HostClient {
         }
         if let Some(scope) = ctx.write_scope {
             request = request.header(WRITE_SCOPE_HEADER, scope);
+        }
+        if self.default_write_scope.is_some() {
+            let built = request.build().map_err(|err| self.classify(err))?;
+            self.check_scope_class(built.method(), ctx)?;
+            request = reqwest::RequestBuilder::from_parts(self.client.clone(), built);
         }
 
         let mut response = request.send().await.map_err(|err| self.classify(err))?;
@@ -956,6 +1000,7 @@ pub struct HostCall<'a> {
     options: RequestOptions,
     max_body: usize,
     write_scope: Option<String>,
+    plain_read: bool,
 }
 
 /// What a private `HostClient` method needs per request: the resolved bearer plus the
@@ -967,6 +1012,8 @@ struct CallCtx<'a> {
     max_body: usize,
     /// The `Restact-Write-Scope` value to send.
     write_scope: Option<&'a str>,
+    /// A safe read on a route that does not take the field.
+    plain_read: bool,
 }
 
 impl<'a> HostCall<'a> {
@@ -989,6 +1036,19 @@ impl<'a> HostCall<'a> {
         self
     }
 
+    /// Send this view's safe reads without the client's default write scope: the host takes the field only on
+    /// the object and invocation routes. A non-safe method through this view is refused before it is sent.
+    pub fn with_plain_read(mut self) -> HostCall<'a> {
+        self.write_scope = None;
+        self.plain_read = true;
+        self
+    }
+
+    /// The write scope this view sends, if any.
+    pub fn write_scope(&self) -> Option<&str> {
+        self.write_scope.as_deref()
+    }
+
     /// Whether the caller asked for a conditional request (`If-Match`).
     pub fn if_match_set(&self) -> bool {
         self.options.if_match.is_some()
@@ -1005,6 +1065,7 @@ impl<'a> HostCall<'a> {
             options: &self.options,
             max_body: self.max_body,
             write_scope: self.write_scope.as_deref(),
+            plain_read: self.plain_read,
         }
     }
 }
@@ -1106,6 +1167,7 @@ impl HostCall<'_> {
             options: &options,
             max_body: self.max_body,
             write_scope: self.write_scope.as_deref(),
+            plain_read: self.plain_read,
         };
         self.host.post_module_params(params, language, source, &ctx).await
     }
@@ -1166,7 +1228,9 @@ impl HostCall<'_> {
         };
         let home = reqwest::Url::parse(&self.host.base_url)?;
         let bearer = if is_under_base(&url, &home) { self.bearer } else { None };
-        let ctx = CallCtx { bearer, options: &self.options, max_body: self.max_body, write_scope: None };
+        // An operation keeps the scope it started under, so its poll is a plain read.
+        let ctx =
+            CallCtx { bearer, options: &self.options, max_body: self.max_body, write_scope: None, plain_read: true };
         self.host.execute(self.host.client.get(url), &ctx).await
     }
 
@@ -1209,6 +1273,11 @@ impl HostCall<'_> {
         let mut request = self.host.client.get(&url);
         if let Some(token) = self.bearer {
             request = request.bearer_auth(token);
+        }
+        let ctx = self.ctx();
+        self.host.check_scope_class(&reqwest::Method::GET, &ctx)?;
+        if let Some(scope) = ctx.write_scope {
+            request = request.header(WRITE_SCOPE_HEADER, scope);
         }
         let mut response = request.send().await.map_err(|err| self.host.classify(err))?;
         let status = response.status();
@@ -1655,6 +1724,52 @@ mod tests {
             ("POST", Some("*"), None)
         );
         assert_eq!((reqs[3].header("if-match"), reqs[3].header("idempotency-key")), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_default_write_scope_rides_every_request_and_a_plain_read_only_a_safe_one() {
+        let mock = mock_router(|_| crate::testing::json_reply(200, &json!({}))).await;
+        let host = HostClient::new(&mock.url, None).unwrap().with_default_write_scope("\"a/b\"");
+        let v = json!({});
+        let call = || host.with_bearer(None);
+        // Every request method sends the scope; each one is listed so a new method must be added here.
+        call().invoke("d:fn", VerbKind::Function, None).await.unwrap();
+        call().invoke("d:act", VerbKind::Action, Some(&v)).await.unwrap();
+        call().read_object("a/b").await.unwrap();
+        call().put_object("a/b", &v).await.unwrap();
+        call().delete_object("a/b").await.unwrap();
+        call().put_blob("a/b", b"x".to_vec(), "application/octet-stream").await.unwrap();
+        call().get_blob_bounded("a/b", 10).await.unwrap();
+        call().put_code("d:act", "text/javascript", "1").await.unwrap();
+        call().delete_code("d:act").await.unwrap();
+        call().verb_put("d:act", "policy", &v).await.unwrap();
+        call().verb_post("d:act", "rollback", &v).await.unwrap();
+        call().post_module_params(&[("verb".into(), "d:x".into())], "text/javascript", "1").await.unwrap();
+        call().registry_request(reqwest::Method::POST, "/v1/schedules", Some(&v)).await.unwrap();
+        for r in mock.requests() {
+            assert_eq!(r.header("restact-write-scope"), Some("\"a/b\""), "{} {}", r.method, r.path);
+        }
+        let sent = mock.requests().len();
+
+        // A plain read goes without it.
+        call().with_plain_read().list_objects(None, None).await.unwrap();
+        call().with_plain_read().verb_get("d:act", "history").await.unwrap();
+        call().with_plain_read().registry_request(reqwest::Method::GET, "/operations/o", None).await.unwrap();
+        assert!(matches!(call().with_plain_read().verb_get_code("d:act", 100).await.unwrap(), CodeReply::Text { .. }));
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), sent + 4);
+        assert!(reqs[sent..].iter().all(|r| r.header("restact-write-scope").is_none()), "{reqs:?}");
+
+        // A non-safe method through a plain view, and any request that is neither scoped nor plain, never leaves.
+        let plain = || call().with_plain_read();
+        assert!(plain().put_object("a/b", &v).await.is_err());
+        assert!(plain().delete_code("d:act").await.is_err());
+        assert!(plain().registry_request(reqwest::Method::DELETE, "/v1/schedules/s", None).await.is_err());
+        assert!(plain().invoke("d:act", VerbKind::Action, None).await.is_err());
+        let mut unmarked = call();
+        unmarked.write_scope = None;
+        assert!(unmarked.read_object("a/b").await.is_err());
+        assert_eq!(mock.requests().len(), sent + 4, "none of the refused requests reached the host");
     }
 
     #[test]

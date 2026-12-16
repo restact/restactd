@@ -281,6 +281,109 @@ pub fn write_scope_member(raw: &str) -> Result<String, String> {
     Ok(encode_path(raw))
 }
 
+/// A `Restact-Write-Scope` value as written on the wire, checked with the rules the host applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireScope {
+    /// The Token `none`.
+    None,
+    /// One to 16 object paths. `members` are the decoded paths; `canonical` is the value to send.
+    Prefixes { members: Vec<String>, canonical: String },
+}
+
+/// RFC 3986 `pchar` or `/`: what a path after `/v1/` may be spelled with.
+fn is_wire_path_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@/".contains(&c)
+}
+
+fn percent_decode(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parse a write scope the way the host reads the field: the Token `none`, or an RFC 9651 List of 1
+/// to 16 Strings without parameters, each a concrete object path (the same rules as
+/// [`write_scope_member`], applied to the member once percent-decoded). The error never repeats the value.
+pub fn parse_write_scope_wire(value: &str) -> Result<WireScope, String> {
+    const SHAPE: &str = "is not a list of 1 to 16 object paths or the token none";
+    let b = value.as_bytes();
+    let skip_ows = |mut i: usize| {
+        while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+            i += 1;
+        }
+        i
+    };
+    let mut i = 0;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i == b.len() {
+        return Err(SHAPE.to_string());
+    }
+    if b[i] != b'"' {
+        return if value[i..].trim_end_matches([' ', '\t']) == "none" {
+            Ok(WireScope::None)
+        } else {
+            Err(SHAPE.to_string())
+        };
+    }
+    let mut raw: Vec<&str> = Vec::new();
+    loop {
+        // A String is printable ASCII; the escapes RFC 9651 defines never spell a path byte, so a backslash is refused.
+        let start = i + 1;
+        let mut j = start;
+        while j < b.len() && b[j] != b'"' {
+            if !(0x20..=0x7e).contains(&b[j]) || b[j] == b'\\' {
+                return Err(SHAPE.to_string());
+            }
+            j += 1;
+        }
+        if j == b.len() {
+            return Err(SHAPE.to_string());
+        }
+        if raw.len() == MAX_WRITE_SCOPE_MEMBERS {
+            return Err(format!("names more than {MAX_WRITE_SCOPE_MEMBERS} paths"));
+        }
+        raw.push(&value[start..j]);
+        i = skip_ows(j + 1);
+        if i == b.len() {
+            break;
+        }
+        if b[i] != b',' {
+            return Err(SHAPE.to_string());
+        }
+        i = skip_ows(i + 1);
+        if i == b.len() || b[i] != b'"' {
+            return Err(SHAPE.to_string());
+        }
+    }
+    let mut members = Vec::with_capacity(raw.len());
+    for m in &raw {
+        let decoded = m
+            .bytes()
+            .all(is_wire_path_byte)
+            .then(|| percent_decode(m))
+            .flatten()
+            .ok_or_else(|| "has a member that is not an object path a client can address".to_string())?;
+        write_scope_member(&decoded)
+            .map_err(|_| "has a member that is not an object path a client can address".to_string())?;
+        members.push(decoded);
+    }
+    let canonical = raw.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ");
+    Ok(WireScope::Prefixes { members, canonical })
+}
+
 /// The `Restact-Write-Scope` value: an RFC 9651 List of Strings, or the Token `none`. `None` when no
 /// scope was asked for.
 pub fn write_scope_value(paths: &[String], none: bool) -> Result<Option<String>, String> {

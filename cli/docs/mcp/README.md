@@ -245,6 +245,11 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
   where the host does not advertise `invocation-write-scope`. `refuse` refuses it. Ownership comes from the host's
   `ownedByCaller` marker (`verb-owned-by-caller`); a host that sends none makes every stateful action foreign, so set `allow` for
   such a host. Functions, inert actions and anonymous calls are never gated.
+- `RESTACT_MCP_WRITE_SCOPE`: unset by default. Either `none` or a list of 1 to 16 object paths in the wire form of the
+  `Restact-Write-Scope` field, for example `"agent/notes", "agent/logs"`; an empty value, a malformed list or an invalid path exits 2.
+  When set, the bridge bounds every host request that can carry the field (see "Write scope" below) and refuses every tool call to a host
+  that does not advertise `invocation-write-scope`. It composes with `RESTACT_MCP_FOREIGN_ACTIONS`: a call that one would send
+  with `none` still goes with `none`, and one it would refuse is still refused. The scope is the same for every host of a multi-host bridge.
 - A tool that a setting hides is refused if a client calls it anyway.
 - `RESTACT_MCP_FILE_ROOT`: a directory. Together with `RESTACT_MCP_LISTEN` it needs
   `RESTACT_MCP_ALLOW_SHARED_LISTENER`, because every local process that reaches the listener can use
@@ -260,6 +265,24 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
 - `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest verb source `get_verb` returns. Default 262144. A
   larger source is an error, never truncated.
 - `RESTACT_MCP_REQUEST_TIMEOUT_SECS`: the timeout for each request to the server. Default 30.
+
+### Write scope
+
+`RESTACT_MCP_WRITE_SCOPE` bounds what the model can write through the bridge, whoever owns the verb it calls. The host takes
+`Restact-Write-Scope` only on the object and invocation routes, so each tool is in one class:
+
+| Class | Tools | With the variable set |
+|---|---|---|
+| Send | `invoke_verb` and every discovered verb tool, `put_object`, `delete_object`, `get_object`, `get_provenance`, `get_access`, `get_policy`, `put_blob`, `get_blob` | the request carries the scope |
+| Plain | `list_objects`, `get_verb`, `verb_history`, `list_registrations`, `get_operation` | a safe read on a route that takes no scope: sent without it |
+| Refuse | `deploy_verb`, `delete_verb`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, `create_schedule`, `create_subscription`, `delete_registration` | refused by the bridge, nothing sent |
+| Local | `host_features` | reads discovery only |
+
+A call that starts a respond-async operation keeps the scope it started under, so polling it needs none (ADR-0187 D7). A schedule, a
+subscription or a lifecycle hook runs later as the caller, outside any request scope (ADR-0187 D11), so the bridge refuses the requests that
+create or change one rather than let them escape the bound. A call to a host without `invocation-write-scope` is refused before anything but
+discovery is sent. The host's own refusals (a write outside the scope, entry into another owner's `runs_as=owner` verb) reach the client as the host
+sent them. The answer to a call that sent a scope carries a warning when the host's `Restact-Write-Scope` echo does not confirm it.
 
 ### OpenAPI document
 

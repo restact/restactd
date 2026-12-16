@@ -131,7 +131,7 @@ pub(crate) async fn call(
     host: &HostClient,
     bearer: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
-    let call = host.with_bearer(bearer);
+    let call = crate::mcp::write_scope::apply_class(host.with_bearer(bearer), name);
     match name {
         crate::mcp::admin_tools::CREATE_SCHEDULE => {
             let args: CreateScheduleArgs = deserialize_args(arguments, name)?;
