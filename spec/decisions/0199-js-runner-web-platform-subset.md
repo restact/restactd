@@ -127,13 +127,20 @@ non-ASCII host throws `TypeError`, and an `xn--` host passes to the `idna` crate
 that grows with the square of its length and in one native stretch the interrupt cannot split (a 2,012-character label cost
 32.2M fuel, 32 labels of 1,000 digits 261.7M, against the 10M ceiling). One charged scan beside the input limit therefore
 runs before every parse of a special-scheme URL (`http`, `https`, `ws`, `wss`, `ftp`, `file`) and of its base, and in the
-`href`, `host` and `hostname` setters. It finds the host as the `url` crate will (trimmed and tab-and-newline-stripped input,
+`href`, `host` and `hostname` setters, and before the parse the `origin` getter of a `blob:` URL makes of the URL's path (the `url` crate
+parses that path again, and a punycode host in it reached the decoder: 31.2M fuel for a 2 KB label, 262M for 32 labels of 1,000
+digits). That getter charges by the path's length and holds it to the same input limits and the same scan, and answers the opaque
+origin, `"null"`, for a path that is refused, over a limit or does not parse, as the standard does for a path that fails to
+parse; it never throws. A nested `blob:` is opaque and is not parsed again. The origin of any other scheme is built from the
+scheme, host and port the URL already holds, with no parse. It finds the host as the `url` crate will (trimmed and tab-and-newline-stripped input,
 the scheme of the input or of the base, the authority up to the first `/`, `?`, `#` or `\`, the host after the last `@` and up to
 the first `:` outside brackets, an IPv6 host exempt), decodes percent-escapes and ignores case, and refuses a host over 255
 characters or an `xn--` label over 63 with the limit `TypeError`. A relative reference that carries its own authority is
 scanned too, with its base's scheme. The most expensive host that passes (four valid 63-character labels in 255 characters)
 costs 2.0M fuel between clock reads; the refused 32,700-character host, 2,000-digit label and 32 labels of 1,000 digits
-cost 3.0M, 1.6M and 3.1M. Full UTS 46 would add ICU4X and about fifteen crates for a case a verb can avoid by writing
+cost 3.0M, 1.6M and 3.1M; the `origin` reads of a blob URL cost 3.6M for the worst accepted path (3,600 three-byte
+characters, 32,400 once encoded), 1.7M for four valid 63-character labels, and 1.6M, 3.1M and 1.6M for the refused label, the 32
+labels and a 144 KiB path. Full UTS 46 would add ICU4X and about fifteen crates for a case a verb can avoid by writing
 the `xn--` form.
 
 **D12 — `obj.getBytes()` (restactd#2221).** The host's byte vector was adopted by the engine without the script heap
@@ -160,7 +167,7 @@ bytes into an engine allocation, the same helper the web globals use.
 
 - Cost. A trivial verb that touches none of the nine names spends about 1.3% more fuel than before, the nine lazy
   definitions (about 2.75M against 2.715M on main, whose runner is unchanged since that measurement). `new URL(x, base)`
-  spends about 10,000 fuel more than one parse, for the clock read between the base's parse and the input's. The first use of a name builds its classes; `host/tests/js_runner_web_cost.rs` (opt-in, `--ignored`)
+  spends about 10,000 fuel more than its two parses alone, for the clock read between the base's parse and the input's. The first use of a name builds its classes; `host/tests/js_runner_web_cost.rs` (opt-in, `--ignored`)
   prints each first use and the marginal fuel of each operation (the full figures are what it prints; the
   gap table in `examples/js-runner/README.md` carries the largest stretch between clock reads of each). `js_runner.wasm`
   grows from 1,187,342 to about 1,446,000 bytes. The trivial verb spends about 2.75M fuel. The first use of a name costs,
@@ -185,7 +192,7 @@ bytes into an engine allocation, the same helper the web globals use.
   3.6M for a path of 32 Ki ASCII characters (about 110 fuel a byte); the byte limit holds the wider characters to 48 KiB of UTF-8
   (144 KiB percent-encoded), so 24 Ki two-byte characters reach 7.7M, 16 Ki three-byte 7.5M and 12 Ki astral 7.3M (7.9M with a
   32 Ki base, the two parses), and the host scan keeps the punycode decode, the one stretch that was over the ceiling, under it
-  (D11): no URL stretch is over the ceiling. The whole operation
+  (D11), as does the `origin` getter of a blob URL: no URL stretch is over the ceiling. The whole operation
   costs more than a stretch, as the figures above say. A
   linked `URLSearchParams` is held to a 32 Ki query, so its rewrite is at most about 3M (a mutation past it is a `TypeError`),
   and no URL, setter or rewrite result is longer than `MAX_HREF`; the flatten of a wide rope and the free of many small

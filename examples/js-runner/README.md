@@ -94,7 +94,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `bd909d4921b5f889057cb2129993b6b6ebb6c524d4981e81476ce919b5d613f0`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by the open issue that owns it; a row no issue owns is one this runner's code must close.
+Runner sha256 `7afd3db8e0b343051fe5ab279695aef33345474c6c43543e2891a4a46c513751`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by the open issue that owns it; a row no issue owns is one this runner's code must close.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -163,7 +163,13 @@ Runner sha256 `bd909d4921b5f889057cb2129993b6b6ebb6c524d4981e81476ce919b5d613f0`
 | URL | #2198 | parse of a 255-character upper-case host of four 63-character labels (accepted) | 1.8M | 321 us |
 | URL | #2198 | parse of a host of 255 percent-escaped upper-case letters (765 characters, accepted) | 1.8M | 317 us |
 | URL | #2198 | parse of a host of 128 one-character labels (255 characters, accepted) | 1.6M | 293 us |
-| URL | #2198 | parse of a host of 31 xn-- labels of 7 characters (247 characters, accepted) | 1.8M | 319 us |
+| URL | #2198 | parse of a host of 31 xn-- labels of 7 characters (247 characters, accepted) | 1.8M | 320 us |
+| URL | #2198 | read of origin of a blob URL whose inner host is one 2,000-digit punycode label (refused by the host scan, "null") | 1.6M | 289 us |
+| URL | #2198 | read of origin of a blob URL whose inner host is 32 punycode labels of 1,000 digits each (refused by the host scan, "null") | 3.1M | 550 us |
+| URL | #2198 | read of origin of a blob URL whose path is 144 KiB once percent-encoded (over the input limit, "null") | 1.6M | 289 us |
+| URL | #2198 | read of origin of a blob URL whose inner URL has a 32 Ki path (accepted) | 3.5M | 629 us |
+| URL | #2198 | read of origin of a blob URL whose inner host is four 63-character xn-- labels (accepted) | 1.7M | 308 us |
+| URL | #2198 | read of origin of a blob URL whose inner path is 3,600 three-byte characters, 32,400 characters once percent-encoded (accepted) | 3.6M | 641 us |
 | URL | #2198 | canParse of a 32 Ki path | 3.6M | 644 us |
 | URL | #2198 | read of href, a 32 Ki URL | 1.6M | 289 us |
 | URL | #2198 | set of search to a 32 Ki query | 3.0M | 543 us |
@@ -185,7 +191,7 @@ Runner sha256 `bd909d4921b5f889057cb2129993b6b6ebb6c524d4981e81476ce919b5d613f0`
 | URLSearchParams | #2198 | append of 64 KiB to the list of a URL, refused past the 32 Ki query limit | 3.2M | 579 us |
 | URLSearchParams | #2198 | has of a needle against six 1 MiB names that differ from it only at the last character | 3.2M | 580 us |
 | URLSearchParams | #2198 | get of one 4 MiB value | 1.6M | 289 us |
-| URLSearchParams | #1489 | construction from 64 Ki pairs of a sequence | 10.9M | 2.0 ms |
+| URLSearchParams | #1489 | construction from 64 Ki pairs of a sequence | 10.8M | 2.0 ms |
 | URLSearchParams | #1489 | forEach over 128 Ki pairs with an empty callback | 10.6M | 1.9 ms |
 | prototype chain | #1676 | read a missing property through a chain of 100k objects | 6.2M | 1.1 ms |
 | prototype chain | #1676 | setPrototypeOf cycle check over a chain of 100k objects | 2.5M | 452 us |
@@ -225,7 +231,7 @@ Runner sha256 `bd909d4921b5f889057cb2129993b6b6ebb6c524d4981e81476ce919b5d613f0`
 | Proxy own keys | #1874 | Object.getOwnPropertyDescriptors of a Proxy of 2,000 keys with a getOwnPropertyDescriptor trap | 9.1M | 1.6 ms |
 | Object copy | #1874 | spread of an object of 12,000 properties | 7.3M | 1.3 ms |
 | Object copy | #1874 | Object.assign from an object of 12,000 properties | 7.4M | 1.3 ms |
-| Object copy | #1874 | Object.getOwnPropertyDescriptors of an object of 2,000 properties | 7.6M | 1.4 ms |
+| Object copy | #1874 | Object.getOwnPropertyDescriptors of an object of 2,000 properties | 7.5M | 1.4 ms |
 | Object copy | #1874 | Object.freeze of an object of 30,000 properties | 9.1M | 1.6 ms |
 | structuredClone | #2198 | clone of an array of 200k integers | 8.8M | 1.6 ms |
 | structuredClone | #1473 | clone of an object of 100k string-named properties | 15.8M | 2.9 ms |
