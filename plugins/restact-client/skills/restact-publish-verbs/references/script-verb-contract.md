@@ -63,9 +63,13 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 - `input` is a **string** (the raw request body / `?input=`, UTF-8 decoded).
   If the caller sent JSON, **you must parse it** (`JSON.parse(input)` /
   a manual parse in Python).
-- The return value becomes the body: a string passes through;
+- The return value becomes the body: a string passes through, so a verb that
+  returns text sets `produces=text/plain` (a script verb answers
+  `application/json` unless it declares another type);
   object/array/dict/number are JSON-serialized; `null`/`None` → empty body;
-  a JS `Uint8Array`/`ArrayBuffer` or Python `bytes` is sent as raw bytes.
+  a JS `Uint8Array`/`ArrayBuffer` or Python `bytes` is sent as raw bytes
+  under the verb's `produces` type, so a verb that returns bytes sets its own
+  (`application/octet-stream` if it has no better one).
 - **Object property values are typed** (feature `typed-values`). `obj.get("count")`
   returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
   `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
@@ -74,7 +78,8 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
   A property written as a string (`"3"`) reads back as a string, so check the
   type when a client may have written it (the editor stubs type a value as
   `RestactValue` in `restact.d.ts` and `PropertyValue` in `restact.pyi`, so `tsc --checkJs` and
-  Pyright ask for that narrowing before arithmetic). `setAtIf`/`set_at_if` `expected`
+  Pyright ask for that narrowing before arithmetic; a `restact` release archive carries the stubs
+  under `share/restact/types/`). `setAtIf`/`set_at_if` `expected`
   matches the stored form (text vs JSON never match across kinds); `null`/`None`
   expected means absent. A Python tuple, set, bytes, date, class instance or
   non-str-key dict passed to `obj.set`/`set_at`/`set_at_if` is refused with

@@ -31,7 +31,7 @@ Releases publish two images to `ghcr.io/restact/restactd`, built from the releas
 | slim | `X.Y.Z`, `X.Y`, `latest` | Without PostgreSQL. It refuses to start with `RESTACT_DATABASE_URL` set and names the `-full` image. |
 | full | `X.Y.Z-full`, `X.Y-full`, `full` | Adds the PostgreSQL, OpenBao and OpenTelemetry features. |
 
-A release candidate gets only `X.Y.Z-rc.N` and `X.Y.Z-rc.N-full`. Both flavours run as uid 65532, keep data in `/data`, and install `restactd` at `/usr/local/bin/restactd` with the JavaScript and Python runners under `/usr/local/share/restactd/runners/`. They carry no `/app` directory, site or docs content. The third-party licence notices for the image are at `/usr/local/share/doc/restactd/THIRD-PARTY-LICENSES.txt`.
+A release candidate gets only `X.Y.Z-rc.N` and `X.Y.Z-rc.N-full`. Both flavours run as uid 65532, keep data in `/data`, and install `restactd` at `/usr/local/bin/restactd` with the JavaScript and Python runners under `/usr/local/share/restactd/runners/`, and the editor type files for JavaScript and Python verbs under `/usr/local/share/restactd/types/`. They carry no `/app` directory, site or docs content. The third-party licence notices for the image are at `/usr/local/share/doc/restactd/THIRD-PARTY-LICENSES.txt`.
 
 Pin the image you deploy by digest, not by tag, so a re-pushed `latest` or `X.Y` cannot change what runs. The release notes list the digest of each image; the registry gives the same value:
 

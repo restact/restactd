@@ -404,3 +404,81 @@ test('stripRefs: a link destination is not a ref list; an emptied bullet throws'
   assert.throws(() => stripRefs('  * (ADR-0001, #2)\n', 'CHANGELOG.md'), /empty/i);
   assert.equal(stripRefs('- kept (#5)\n', 'CHANGELOG.md'), '- kept\n');
 });
+
+// ---- the editor stubs and the release ref
+const STUBS = ['sdk/js/restact.d.ts', 'sdk/python/restact.pyi', 'sdk/python/__builtins__.pyi'];
+const guide = (md, over = {}) => rw(md, { srcPath: 'docs/guides/javascript.md', ...over });
+
+test('rewriteLinks: a guide\'s relative link to each editor stub becomes an absolute blob URL on main', () => {
+  for (const s of STUBS) {
+    assert.equal(guide(`[stub](../../${s})`), `[stub](${REPO}/blob/main/${s})`);
+  }
+});
+
+test('rewriteLinks: a release ref replaces main in blob and tree links; unset or empty keeps main', () => {
+  assert.equal(guide('[s](../../sdk/js/restact.d.ts)', { ref: 'v1.2.3' }), `[s](${REPO}/blob/v1.2.3/sdk/js/restact.d.ts)`);
+  assert.equal(guide('[d](../../host/src)', { ref: 'v1.2.3' }), `[d](${REPO}/tree/v1.2.3/host/src)`);
+  assert.equal(guide('[s](../../sdk/js/restact.d.ts)', { ref: '' }), `[s](${REPO}/blob/main/sdk/js/restact.d.ts)`);
+  assert.equal(guide('[s](../../sdk/js/restact.d.ts)', { ref: undefined }), `[s](${REPO}/blob/main/sdk/js/restact.d.ts)`);
+});
+
+const BAD_REFS = ['v1 2', 'v1\t2', 'a..b', '../x', '-v1', 'v1;rm', 'v1?x', 'v1#x', 'v1@{0}', 'v\xe9', 'v1/', '/v1', 'a//b', '.', './x', 'a/./b', 'a/-b'];
+
+test('rewriteLinks: a ref that is not a plausible tag or branch name is refused, not put in a URL', () => {
+  for (const ref of BAD_REFS) {
+    assert.throws(() => guide('[s](../../sdk/js/restact.d.ts)', { ref }), /ref/i, JSON.stringify(ref));
+  }
+  for (const ref of ['v1.2.3', 'v1.2.3-rc.1', 'v0.1.0-rc.1', 'release/v1', 'refs/tags/v1', 'main', 'a_b']) {
+    assert.doesNotThrow(() => guide('[s](../../sdk/js/restact.d.ts)', { ref }), ref);
+  }
+});
+
+const runEnv = (root, out, env, ...extra) =>
+  spawnSync(process.execPath, [SYNC, '--root', root, '--manifest', path.join(root, 'manifest.json'), '--out', out,
+    '--c4-dir', path.join(root, 'c4'), '--repo-url', REPO, '--base', '/restactd', ...extra],
+  { encoding: 'utf8', env: { ...process.env, DOCS_REF: '', ...env } });
+
+test('CLI: --ref points blob links at the ref while the edit link stays on main', () => {
+  const { root, out } = setup();
+  const r = run(root, out, '--ref', 'v1.2.3');
+  assert.equal(r.status, 0, r.stderr);
+  const page = fs.readFileSync(path.join(out, 'start/intro.md'), 'utf8');
+  assert.ok(page.includes(`(${REPO}/blob/v1.2.3/host/src/lib.rs)`), page);
+  assert.ok(page.includes(`editUrl: "${REPO}/edit/main/docs/intro.md"\n`), 'the edit link stays on main');
+});
+
+test('CLI: the DOCS_REF environment variable is the default ref; empty means main', () => {
+  const a = setup();
+  const ra = runEnv(a.root, a.out, { DOCS_REF: 'v9.8.7' });
+  assert.equal(ra.status, 0, ra.stderr);
+  const pa = fs.readFileSync(path.join(a.out, 'start/intro.md'), 'utf8');
+  assert.ok(pa.includes(`(${REPO}/blob/v9.8.7/host/src/lib.rs)`), pa);
+  assert.ok(pa.includes(`editUrl: "${REPO}/edit/main/docs/intro.md"\n`));
+  const b = setup();
+  const rb = runEnv(b.root, b.out, { DOCS_REF: '' });
+  assert.equal(rb.status, 0, rb.stderr);
+  assert.ok(fs.readFileSync(path.join(b.out, 'start/intro.md'), 'utf8').includes(`(${REPO}/blob/main/host/src/lib.rs)`));
+});
+
+test('CLI: --ref beats DOCS_REF', () => {
+  const { root, out } = setup();
+  const r = runEnv(root, out, { DOCS_REF: 'v9.8.7' }, '--ref', 'v1.2.3');
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.readFileSync(path.join(out, 'start/intro.md'), 'utf8').includes(`/blob/v1.2.3/host/src/lib.rs`));
+});
+
+test('CLI: an implausible DOCS_REF or --ref fails the run naming ref and writes no page', () => {
+  for (const ref of BAD_REFS) {
+    const e = setup();
+    const re = runEnv(e.root, e.out, { DOCS_REF: ref });
+    assert.equal(re.status, 1, `DOCS_REF=${JSON.stringify(ref)} must exit 1`);
+    assert.match(re.stderr, /ref/i);
+    assert.ok(!fs.existsSync(path.join(e.out, 'start/intro.md')), `DOCS_REF=${JSON.stringify(ref)} wrote a page`);
+    const f = setup();
+    const rf = run(f.root, f.out, '--ref', ref);
+    assert.equal(rf.status, 1, `--ref ${JSON.stringify(ref)} must exit 1`);
+    assert.doesNotMatch(rf.stderr, /unknown argument/, '--ref must be a known flag');
+    assert.match(rf.stderr, /ref/i);
+    assert.ok(!fs.existsSync(path.join(f.out, 'start/intro.md')));
+  }
+});

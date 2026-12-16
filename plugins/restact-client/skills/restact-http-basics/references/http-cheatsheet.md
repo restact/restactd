@@ -35,7 +35,8 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 | Long-running | → `202` + `Location: /operations/{id}` | see async below. An HTTP verb's own `202` is not this operation |
 
 Output `Content-Type` is the verb's declared `produces` (default
-`application/octet-stream`). A function whose `produces` is
+`application/json` for a script verb, `application/octet-stream` for a wasm
+component; a verb that returns text sets `produces=text/plain`). A function whose `produces` is
 `application/vnd.restact.ui+json` (by type and subtype, ignoring case and
 parameters) is a **presentation verb** (feature `presentation-verbs`): its
 output is a declarative UI document a catalog-aware client renders; such

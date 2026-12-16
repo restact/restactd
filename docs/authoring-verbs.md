@@ -334,6 +334,9 @@ function invoke(input) {
 }
 ```
 
+A script verb answers `application/json` unless it declares another type with `produces`. A verb that returns text sets
+`produces=text/plain`, as this one does, and one that returns an object needs nothing.
+
 `obj.get` returns a property as the type it was written with, so a string `"5"` stays a string: narrow it
 before arithmetic. The editor stubs (`sdk/js/restact.d.ts`, `sdk/python/restact.pyi`) type a value as
 `RestactValue` and `PropertyValue`, so `tsc --checkJs` and Pyright ask for that narrowing.
@@ -371,7 +374,7 @@ the `Content-Type` selects it:
 ```sh
 # As a new route (POST /v1/modules), declaring the source language:
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript'   # -> 201
+  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript&produces=text/plain'   # -> 201
 
 # Or as a verb's code property after the route exists:
 curl -gX PUT -H 'Content-Type: text/javascript' --data-binary @view.js \
@@ -515,6 +518,8 @@ def invoke(input):
     return {"count": n}                      # dict body; JSON-serialized
 ```
 
+A Python verb answers `application/json` too, so one that returns a `str` deploys with `produces=text/plain`.
+
 The host capabilities are available (each bridges to the matching WIT import; per-verb authority is
 still gated by `allowed_calls` + the property ACLs + grants + policy):
 
@@ -647,7 +652,7 @@ is checked again when the verb returns.
 |---|---|
 | `set-status` | A function may answer `200`, `204`, `400`, `403`, `404`, `409`, `410`, `415`, `422` and, with a `redirects` grant, `302`. An action may also answer `201` and `202`, and `303` (not `302`) with a grant. Everything else is refused: a `1xx`, `3xx` other than the one above, `401`, `407`, `408`, `429`, `5xx` and the rest, because the host speaks for its own errors, quota and credentials. |
 | `set-header` | Only `Content-Disposition`, `Cache-Control`, `Content-Language` and `Location`; a repeat call for a name replaces the earlier value. Values are visible ASCII, space and tab, at most 8192 bytes together counting names. The host rebuilds `Content-Disposition` itself (an RFC 8187 `filename*` carries a non-ASCII name) and never echoes your text. An empty file name is no name and is never refused, and a non-empty `filename*` wins over `filename`. The host checks every file name the value carries, including one it does not send, and refuses a file name with a slash, backslash, quote or percent sign, a control, format, private-use or unassigned character, a line or paragraph separator, a space other than U+0020, or more than 255 bytes. A function's `Cache-Control` may hold only `no-store` and `must-revalidate`; an action sets none, since the host answers `no-store`. |
-| `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type. |
+| `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type, which is `application/json` for a script verb deployed without one. |
 
 Whole-response rules:
 
@@ -679,7 +684,7 @@ the same as `{}`, so a `handle` that only calls the setters works. A verb deploy
 `handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header` or a setter ends the call `500` `trap`. The globals are `request.method()`,
 `request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
-`sdk/python/restact.pyi`. In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines with `asyncio.run(...)` inside a plain `def`.
+`sdk/python/restact.pyi` (in a release, under `share/restactd/types/`). In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines with `asyncio.run(...)` inside a plain `def`.
 
 ### JavaScript example: create a note and answer `201`
 

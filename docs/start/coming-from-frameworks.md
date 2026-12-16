@@ -16,9 +16,9 @@ Headers, the status code and redirects are not reachable by default. The `reques
 
 Zod 4's `z.toJSONSchema` and Pydantic v2's `model_json_schema` write 2020-12 by default. The older `zod-to-json-schema` package writes Draft-07, which the host refuses: use `z.toJSONSchema`, or rewrite its output to the rules in [Deploy a verb](../http-api.md#deploy-a-verb): the 2020-12 `$schema` or none, `$defs` for `definitions` with every `$ref` changed to match, and `prefixItems` for a tuple `items`.
 
-## Output is octet-stream unless you declare a type
+## Declare the type of text output
 
-A framework infers `application/json` from the object you return. A verb answers `application/octet-stream` until its deployment declares `produces`, even when it returns JSON, because the host never guesses a type from the bytes, so a client that looks at `Content-Type` sees opaque bytes. Deploy a JSON verb with `produces=application/json` (`--produces` on `restact deploy`).
+A framework infers the type from what you return. The host never guesses a type from the bytes; it uses the deployment's `produces`. A JavaScript or Python verb deployed without one answers `application/json`, which fits the object or array it returns, and a wasm component answers `application/octet-stream`. A verb that returns text sets `produces=text/plain` (`--produces` on `restact deploy`).
 
 A verb that declares `produces=text/html` is a different case: its output is attacker-controlled HTML and the host wraps it in a restrictive policy, described under [HTML from a verb](#html-from-a-verb) below.
 

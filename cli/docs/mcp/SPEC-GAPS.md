@@ -294,7 +294,7 @@ token; a facet whose read carried no ETag is omitted), and every `if_match` desc
 ## (l) A declared `application/octet-stream` is indistinguishable from an undeclared body — OPEN
 
 **Needed:** the bridge returns a verb body by media type (DESIGN.md D31). Over HTTP the host
-serves a verb body with no `produces` as `application/octet-stream`, and nothing on the wire tells that apart from a
+serves a wasm verb body with no `produces` as `application/octet-stream` (a JavaScript or Python verb defaults to `application/json`), and nothing on the wire tells that apart from a
 verb that declares `application/octet-stream`.
 
 **Recommended change:** an undeclared body carries a marker (a response header, or no `Content-Type`), so a client can
