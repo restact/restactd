@@ -485,13 +485,16 @@ impl<'a, 'js> Cloner<'a, 'js> {
         let for_each = self.method(v, c"forEach")?;
         let add = self.method(v, if pair { c"set" } else { c"add" })?;
         let dst = self.construct(v, ())?;
-        let seen = Rc::new(RefCell::new((Vec::<Value<'js>>::new(), Ledger::default())));
+        // The collector is a native closure, so the engine's collector cannot see what it holds: a value it kept that reaches the
+        // collector again would be a cycle nothing frees. The sink is emptied when the call ends, whatever the outcome, and
+        // a collector the script kept finds it closed.
+        let seen = Rc::new(RefCell::new(Some((Vec::<Value<'js>>::new(), Ledger::default()))));
         let sink = seen.clone();
         let collect =
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>, key: Value<'js>| -> Result<()> {
-                meter::charge(&ctx, 2)?;
                 let mut s = sink.borrow_mut();
-                let (items, ledger) = &mut *s;
+                let Some((items, ledger)) = s.as_mut() else { return Ok(()) };
+                meter::charge(&ctx, 2)?;
                 ledger.add(&ctx, std::mem::size_of::<Value>() * 2)?;
                 if pair {
                     items.push(key);
@@ -500,8 +503,9 @@ impl<'a, 'js> Cloner<'a, 'js> {
                 Ok(())
             })?;
         let r = for_each.call::<_, Value>((This(v.clone()), collect));
+        let closed = seen.borrow_mut().take();
         self.intrinsic(r)?;
-        let (items, ledger) = std::mem::take(&mut *seen.borrow_mut());
+        let (items, ledger) = closed.ok_or_else(|| refuse(ctx))?;
         self.set_child(Frame::Entries(Box::new(Entries {
             dst: dst.clone(),
             add,

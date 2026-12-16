@@ -672,3 +672,61 @@ fn a_getter_that_trips_the_cpu_cap_leaves_no_effect_and_no_value() {
     let tr = "try { structuredClone(1, { get transfer() { __absorb(function () { while (true) {} }); return []; } }); } catch (e) { return 'caught ' + e; } return 'ran';";
     stopped(js_ticks(tr, CAP), "cpu-budget", "a transfer getter that spins");
 }
+
+/// Child half of the cells that must see the runtime torn down: a script that left an engine object no one can reach fails an
+/// assertion in `JS_FreeRuntime`, which a harness in this process could not survive. The answer is printed on a marked line.
+#[test]
+#[ignore]
+fn clone_teardown_child() {
+    let Ok(body) = std::env::var("CLONE_CHILD_BODY") else { return };
+    let out = match super::run(super::web_text_tests::script(&body).as_bytes(), b"") {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => format!("error:{}:{}", e.code, e.message),
+    };
+    println!("CLONE_CHILD_RESULT={out}");
+}
+
+/// The script's answer when it and the runtime torn down after it ended cleanly, or how the child died.
+fn torn_down(body: &str) -> String {
+    let out = std::process::Command::new("sh")
+        .args(["-c", "ulimit -c 0; exec \"$0\" --exact web_clone_tests::clone_teardown_child --ignored --nocapture"])
+        .arg(std::env::current_exe().unwrap())
+        .env("CLONE_CHILD_BODY", body)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    match text.lines().find_map(|l| l.strip_prefix("CLONE_CHILD_RESULT=")) {
+        Some(a) if out.status.success() => a.to_string(),
+        _ => format!("child died without a clean exit ({:?})", out.status),
+    }
+}
+
+#[test]
+fn a_replaced_for_each_that_throws_after_calling_the_collector_leaves_nothing_behind() {
+    for (what, ctor, name) in [("map", "new Map([[1, 2]])", "Map"), ("set", "new Set([1])", "Set")] {
+        let body = format!(
+            "{name}.prototype.forEach = function (cb) {{ cb(cb, cb); throw 'boom'; }}; \
+             var got; try {{ structuredClone({ctor}); }} catch (e) {{ got = e; }} return 'threw ' + got;"
+        );
+        assert_eq!(torn_down(&body), "threw boom", "{what}: the script's own throw reaches the script and the runtime tears down");
+    }
+}
+
+#[test]
+fn a_replaced_for_each_that_keeps_the_collector_cannot_fill_it_after_the_clone() {
+    for (what, ctor, name) in [("map", "new Map()", "Map"), ("set", "new Set()", "Set")] {
+        let body = format!(
+            "var kept; {name}.prototype.forEach = function (cb) {{ kept = cb; }}; \
+             var c = structuredClone({ctor}); kept(kept, kept); kept({{}}, 1); return 'size ' + c.size;"
+        );
+        assert_eq!(torn_down(&body), "size 0", "{what}: a collector called after the clone is inert and the runtime tears down");
+    }
+}
+
+#[test]
+fn a_collector_that_sees_itself_among_the_entries_is_cloned_or_refused_cleanly() {
+    let body = "Map.prototype.forEach = function (cb) { cb(cb, cb); }; \
+                try { structuredClone(new Map([[1, 2]])); return 'cloned'; } catch (e) { return 'refused ' + e.name; }";
+    assert_eq!(torn_down(body), "refused DataCloneError", "a function entry is not cloneable");
+}
