@@ -1797,6 +1797,13 @@ feature-gated reads. A caller who may not read the object gets the host's own re
 `$policy` object is the 404 `get_object` gets: the bridge adds nothing, so existence is never
 revealed.
 
+`get_access {path}` issues `GET /v1/<path>?meta=access` and returns the host's `{read, write, delete, manage}` body
+verbatim (unknown members pass through). It is a READ tool with no flag, listed when some host advertises
+`object-access-read` and re-checked against a fresh discovery at call time, where the refusal names the token and
+sends nothing. The path, the refusals and the 404/403/503 mapping are `get_provenance`'s, in the same
+`verb_admin.rs` arm shape. The answer is advisory: a declared member's ACL, a precondition, a quota or an accessor
+verb can still refuse the call it allows. A GET, so the foreign-actions rule (D34) does not apply.
+
 `get_verb` and `verb_history` pass the host's `boundVia` (descriptor) and `deployedVia` (per history
 entry) through verbatim; the bridge neither reads nor reshapes them. Only the tool descriptions
 changed, so a model knows to look for them.
