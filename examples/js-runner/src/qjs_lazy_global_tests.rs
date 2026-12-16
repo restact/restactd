@@ -11,7 +11,10 @@ use super::{
     heap_refused, install_test_absorber, new_runtime, stack_overflowed, stop_answer, EngineGuard, MAX_INTERRUPT_TICKS,
     MIN_SCRIPT_HEAP_BYTES,
 };
-use rquickjs::qjs::{JSContext, JSValue, JS_NewObject, JS_NewStringLen, JS_Throw, JS_TAG_EXCEPTION};
+use rquickjs::qjs::{
+    JSContext, JSValue, JS_FreeValue, JS_GetGlobalObject, JS_GetPropertyStr, JS_NewObject, JS_NewStringLen,
+    JS_SetPropertyStr, JS_Throw, JS_TAG_EXCEPTION, JS_TAG_UNDEFINED,
+};
 use rquickjs::{CatchResultExt, Coerced, Context, Ctx, Function, Value};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::process::{Command, Stdio};
@@ -72,6 +75,35 @@ extern "C" fn init_throw(ctx: *mut JSContext, _opaque: *mut c_void) -> JSValue {
     unsafe { JS_Throw(ctx, JS_NewStringLen(ctx, c"boom".as_ptr(), 4)) }
 }
 
+/// Reads its own global from inside init: the property is already a plain data property, so it reads undefined.
+extern "C" fn init_self(ctx: *mut JSContext, _opaque: *mut c_void) -> JSValue {
+    count_init();
+    // SAFETY: ctx is the live context the engine passes; the global and the read value are released.
+    unsafe {
+        let g = JS_GetGlobalObject(ctx);
+        let own = JS_GetPropertyStr(ctx, g, c"lazySelf".as_ptr());
+        let text: &[u8] = if own.tag == JS_TAG_UNDEFINED as i64 { b"inside:undefined" } else { b"inside:other" };
+        JS_FreeValue(ctx, own);
+        JS_FreeValue(ctx, g);
+        JS_NewStringLen(ctx, text.as_ptr() as *const c_char, text.len() as _)
+    }
+}
+
+/// Adds 300 properties to the global object from inside init, which moves its property table.
+extern "C" fn init_grow(ctx: *mut JSContext, _opaque: *mut c_void) -> JSValue {
+    count_init();
+    // SAFETY: ctx is the live context the engine passes; JS_SetPropertyStr takes the value's reference.
+    unsafe {
+        let g = JS_GetGlobalObject(ctx);
+        for i in 0..300 {
+            let name = CString::new(format!("grow{i}")).unwrap();
+            JS_SetPropertyStr(ctx, g, name.as_ptr(), JS_NewStringLen(ctx, c"v".as_ptr(), 1));
+        }
+        JS_FreeValue(ctx, g);
+        JS_NewObject(ctx)
+    }
+}
+
 /// Asks for 8 MiB: refused under a 1 MiB heap, and the engine's refusal is the exception it returns.
 extern "C" fn init_alloc(ctx: *mut JSContext, _opaque: *mut c_void) -> JSValue {
     count_init();
@@ -117,7 +149,7 @@ fn install_natives<'js>(c: &Ctx<'js>) -> rquickjs::Result<()> {
     Ok(())
 }
 
-/// Defines each "name=kind=payload=flags" entry (kinds: echo, object, throw, alloc); returns the define's status.
+/// Defines each "name=kind=payload=flags" entry (kinds: echo, object, throw, alloc, self, grow); returns the define's status.
 fn define(c: &Ctx<'_>, defs: &str) -> Result<(), String> {
     for def in defs.split(',').filter(|d| !d.is_empty()) {
         let p: Vec<&str> = def.split('=').collect();
@@ -127,6 +159,8 @@ fn define(c: &Ctx<'_>, defs: &str) -> Result<(), String> {
             "object" => init_object,
             "throw" => init_throw,
             "alloc" => init_alloc,
+            "self" => init_self,
+            "grow" => init_grow,
             other => return Err(format!("unknown kind {other}")),
         };
         let name = CString::new(name).unwrap().into_raw();
@@ -134,7 +168,8 @@ fn define(c: &Ctx<'_>, defs: &str) -> Result<(), String> {
         // SAFETY: name and opaque are leaked and so outlive the runtime.
         let rc = unsafe { JS_DefineLazyGlobal(c.as_raw().as_ptr(), name, init, opaque, flags) };
         if rc != 0 {
-            return Err(format!("JS_DefineLazyGlobal returned {rc}"));
+            let why = c.catch().as_exception().and_then(|e| e.message()).unwrap_or_default();
+            return Err(format!("JS_DefineLazyGlobal returned {rc}: {why}"));
         }
     }
     Ok(())
@@ -351,6 +386,47 @@ fn an_exception_thrown_by_init_reaches_the_reading_script() {
 }
 
 #[test]
+fn a_second_read_after_a_failed_init_sees_undefined_and_does_not_run_init_again() {
+    let o = lazy(
+        &format!("lazyF=throw=x={WC}"),
+        "var first; try { lazyF; first = 'no throw'; } catch (e) { first = 'caught:' + e; } \
+         [first, typeof lazyF, String(lazyF), String(globalThis.lazyF)].join(',')",
+    );
+    assert_eq!(o.result, "ok:caught:boom,undefined,undefined,undefined");
+    assert_eq!(o.inits, 1, "a failed init is not retried");
+}
+
+#[test]
+fn defining_a_name_that_exists_throws_a_type_error_and_returns_minus_one() {
+    for defs in [format!("lazyX=echo=a={WC},lazyX=echo=b={WC}"), format!("Array=echo=a={WC}")] {
+        let o = lazy(&defs, "'unreachable'");
+        assert!(
+            o.result.starts_with("define-failed:JS_DefineLazyGlobal returned -1:") && o.result.contains("already defined"),
+            "got {}",
+            o.result
+        );
+        assert_eq!(o.inits, 0, "nothing was built");
+    }
+}
+
+#[test]
+fn init_that_reads_its_own_global_sees_undefined_and_runs_once() {
+    let o = lazy(&format!("lazySelf=self=={WC}"), "lazySelf + ',' + lazySelf");
+    assert_eq!(o.result, "ok:inside:undefined,inside:undefined");
+    assert_eq!(o.inits, 1);
+}
+
+#[test]
+fn init_that_grows_the_global_object_leaves_the_value_stored() {
+    let o = lazy(
+        &format!("lazyGrow=grow=={WC}"),
+        "var a = lazyGrow; [typeof a, a === lazyGrow, a === globalThis.lazyGrow, globalThis.grow0, globalThis.grow299].join(',')",
+    );
+    assert_eq!(o.result, "ok:object,true,true,v,v");
+    assert_eq!(o.inits, 1);
+}
+
+#[test]
 fn a_refused_allocation_inside_init_ends_the_call_uncatchably() {
     let script = "var trace = ''; try { lazyA; trace += 'read'; } catch (e) { trace += 'caught'; } finally { trace += 'finally'; } 'survived'";
     let o = run(&format!("lazyA=alloc=x={WC}"), script, MIN_SCRIPT_HEAP_BYTES, None);
@@ -418,7 +494,7 @@ var wide = ['€', '€'.repeat(600), '😀', '€'.repeat(8193)];
 var all = narrow.concat(wide), bad = [];
 for (var i = 0; i < all.length; i++) for (var j = 0; j < all.length; j++) {
     var got = concat(all[i], all[j]), want = all[i] + all[j];
-    if (got !== want || got.length !== want.length || got.charCodeAt(got.length - 1) !== want.charCodeAt(want.length - 1))
+    if (got !== want || got.length !== want.length || !Object.is(got.charCodeAt(got.length - 1), want.charCodeAt(want.length - 1)))
         bad.push(i + ':' + j);
 }
 bad.length ? 'differs ' + bad.join(' ') : 'same'

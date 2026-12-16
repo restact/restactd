@@ -1947,6 +1947,265 @@ static void cng081d50c_unicode_script_extensions_allocation_failure(void)
     alarm(0);
 }
 
+/* The three exports of the embedder patch, defined by the engine and declared in no header. */
+int JS_DefineLazyGlobal(JSContext *ctx, const char *name, JSValue (*init)(JSContext *, void *), void *opaque, int flags);
+int JS_ChargeInterrupt(JSContext *ctx, int64_t units);
+JSValue JS_ConcatStringsOwned(JSContext *ctx, JSValue a, JSValue b);
+
+static int lazy_inits;
+
+static JSValue lazy_init_object(JSContext *ctx, void *opaque)
+{
+    lazy_inits++;
+    return JS_NewObject(ctx);
+}
+
+static JSValue lazy_init_throw(JSContext *ctx, void *opaque)
+{
+    lazy_inits++;
+    return JS_ThrowTypeError(ctx, "lazy init failed");
+}
+
+/* Adds 300 properties to the global object, which moves its property table while the engine is initialising a
+ * property of it: a pointer into the old table that the engine kept would be a use after free. */
+static JSValue lazy_init_grow(JSContext *ctx, void *opaque)
+{
+    JSValue g = JS_GetGlobalObject(ctx);
+    char name[32];
+    int i;
+
+    lazy_inits++;
+    for (i = 0; i < 300; i++) {
+        snprintf(name, sizeof(name), "lazyGrow%d", i);
+        if (JS_SetPropertyStr(ctx, g, name, JS_NewInt32(ctx, i)) < 0) {
+            JS_FreeValue(ctx, g);
+            return JS_EXCEPTION;
+        }
+    }
+    JS_FreeValue(ctx, g);
+    return JS_NewObject(ctx);
+}
+
+/* Defines a lazy global and reads it with the allocator refusing the n-th request of the two calls, for every n. Every
+ * refusal is the recorded memory limit and ends in an exception, a refused define leaves no property, init runs at most
+ * once, and nothing leaks (LeakSanitizer): the record the define allocates is freed on every path. */
+static void lazy_global_sweep(JSValue (*init)(JSContext *, void *), bool init_throws)
+{
+    long n, requests = 0;
+
+    for (n = 0; n <= requests; n++) {
+        JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue g = JS_GetGlobalObject(ctx), v = JS_UNDEFINED, t;
+        bool read_failed = false;
+        int rc;
+
+        lazy_inits = 0;
+        alloc_failure.requests = 0;
+        alloc_failure.fail_at = n;
+        alloc_failure.span = 0;
+        alloc_failure.armed = true;
+        rc = JS_DefineLazyGlobal(ctx, "lazyCell", init, NULL, JS_PROP_C_W_E);
+        if (rc == 0) {
+            v = JS_GetPropertyStr(ctx, g, "lazyCell");
+            read_failed = JS_IsException(v);
+        }
+        alloc_failure.armed = false;
+        if (n == 0) {
+            requests = alloc_failure.requests;
+            assert(requests > 0 && rc == 0 && read_failed == init_throws && lazy_inits == 1);
+        } else {
+            assert(JS_HasHeapRefused(rt));
+            assert(rc != 0 || read_failed);
+        }
+        assert(lazy_inits <= 1);
+        if (rc != 0 || read_failed)
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, v);
+        JS_ResetStopping(rt);
+        t = JS_GetPropertyStr(ctx, g, "lazyCell");
+        if (rc != 0)
+            assert(JS_IsUndefined(t));
+        if (JS_IsException(t))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, t);
+        JS_FreeValue(ctx, g);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
+static void lazy_global_define_and_first_read_allocation_failure(void)
+{
+    lazy_global_sweep(lazy_init_object, false);
+}
+
+static void lazy_global_failing_init_allocation_failure(void)
+{
+    lazy_global_sweep(lazy_init_throw, true);
+}
+
+static void lazy_global_init_that_grows_the_global_object(void)
+{
+    lazy_global_sweep(lazy_init_grow, false);
+}
+
+/* A lazy global that is never read, deleted unread, or still unread at teardown frees its record and its hold on the
+ * context; the engine's own leak check (JS_ABORT_ON_LEAKS) and LeakSanitizer see anything left. */
+static void lazy_global_unread_is_freed(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret;
+
+    lazy_inits = 0;
+    assert(JS_DefineLazyGlobal(ctx, "lazyKept", lazy_init_object, NULL, JS_PROP_C_W_E) == 0);
+    assert(JS_DefineLazyGlobal(ctx, "lazyGone", lazy_init_object, NULL, JS_PROP_C_W_E) == 0);
+    assert(JS_DefineLazyGlobal(ctx, "lazyKept", lazy_init_object, NULL, JS_PROP_C_W_E) == -1);
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    ret = eval(ctx, "delete globalThis.lazyGone");
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    assert(lazy_inits == 0);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static int stop_on_charge(JSContext *ctx, void *opaque)
+{
+    return 1;
+}
+
+/* The stop of a charge is the uncatchable interrupt error and the return is -1 whichever allocation is refused while the
+ * error is built. */
+static void charge_interrupt_stops_the_call_under_any_refusal(void)
+{
+    long n, requests = 0;
+
+    for (n = 0; n <= requests; n++) {
+        JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue exc;
+        int rc;
+
+        JS_SetInterruptHandler(rt, stop_on_charge, NULL);
+        alloc_failure.requests = 0;
+        alloc_failure.fail_at = n;
+        alloc_failure.span = 0;
+        alloc_failure.armed = true;
+        rc = JS_ChargeInterrupt(ctx, (int64_t)1 << 40);
+        alloc_failure.armed = false;
+        if (n == 0)
+            requests = alloc_failure.requests;
+        assert(rc == -1);
+        exc = JS_GetException(ctx);
+        assert(JS_IsUncatchableError(exc));
+        JS_FreeValue(ctx, exc);
+        JS_SetInterruptHandler(rt, NULL, NULL);
+        JS_ResetStopping(rt);
+        assert(JS_ChargeInterrupt(ctx, 1) == 0);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
+/* With no handler at all, a charge after a refused allocation still ends the call: the engine's stop does not depend on
+ * the embedder installing one. */
+static void charge_interrupt_after_a_refused_allocation_ends_the_call(void)
+{
+    JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    size_t len = 200000;
+    char *buf = malloc(len);
+    JSValue s, exc;
+
+    assert(buf);
+    memset(buf, 'a', len);
+    assert(JS_ChargeInterrupt(ctx, 1) == 0);
+    alloc_failure.min_size = 100000;
+    alloc_failure.armed = true;
+    s = JS_NewStringLen(ctx, buf, len);
+    alloc_failure.armed = false;
+    alloc_failure.min_size = 0;
+    free(buf);
+    assert(JS_IsException(s) && JS_HasHeapRefused(rt));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    assert(JS_ChargeInterrupt(ctx, 1) == -1);
+    exc = JS_GetException(ctx);
+    assert(JS_IsUncatchableError(exc));
+    JS_FreeValue(ctx, exc);
+    JS_ResetStopping(rt);
+    assert(JS_ChargeInterrupt(ctx, 1) == 0);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static JSValue concat_operand(JSContext *ctx, int kind)
+{
+    static const char euro[] = "\xE2\x82\xAC";
+    size_t i, n = kind == 1 || kind == 3 ? 600 : 3, w = kind == 2 || kind == 3 ? 3 : 1;
+    char *buf;
+    JSValue v;
+
+    switch (kind) {
+    case 4: /* a rope */
+        return JS_ConcatStringsOwned(ctx, concat_operand(ctx, 1), concat_operand(ctx, 3));
+    case 5: /* not a string: converted as the + operator does */
+        return JS_NewInt32(ctx, 7);
+    case 6:
+        return JS_NewStringLen(ctx, "", 0);
+    }
+    buf = malloc(n * w + 1);
+    assert(buf);
+    for (i = 0; i < n; i++) {
+        if (w == 3)
+            memcpy(buf + i * 3, euro, 3);
+        else
+            buf[i] = 'a';
+    }
+    v = JS_NewStringLen(ctx, buf, n * w);
+    free(buf);
+    return v;
+}
+
+/* Both references go to the call, on success and on every refusal: LeakSanitizer sees a reference the export kept, and
+ * ASan one it released twice. The operands cover narrow, wide, long, rope, empty and non-string pairs. */
+static void concat_strings_owned_allocation_failure(void)
+{
+    int ka, kb;
+
+    for (ka = 0; ka < 7; ka++) {
+        for (kb = 0; kb < 7; kb++) {
+            long n, requests = 0;
+            for (n = 0; n <= requests; n++) {
+                JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+                JSContext *ctx = JS_NewContext(rt);
+                JSValue a = concat_operand(ctx, ka), b = concat_operand(ctx, kb), r;
+
+                assert(!JS_IsException(a) && !JS_IsException(b));
+                alloc_failure.requests = 0;
+                alloc_failure.fail_at = n;
+                alloc_failure.span = 0;
+                alloc_failure.armed = true;
+                r = JS_ConcatStringsOwned(ctx, a, b);
+                alloc_failure.armed = false;
+                if (n == 0) {
+                    requests = alloc_failure.requests;
+                    assert(!JS_IsException(r));
+                } else if (JS_HasHeapRefused(rt)) {
+                    assert(JS_IsException(r));
+                }
+                if (JS_IsException(r))
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                JS_FreeValue(ctx, r);
+                JS_ResetStopping(rt);
+                JS_FreeContext(ctx);
+                JS_FreeRuntime(rt);
+            }
+        }
+    }
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1996,6 +2255,13 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cng1826_array_find_interrupt_frees_the_element_once),
     CELL(cng081d50c_unicode_script_allocation_failure),
     CELL(cng081d50c_unicode_script_extensions_allocation_failure),
+    CELL(lazy_global_define_and_first_read_allocation_failure),
+    CELL(lazy_global_failing_init_allocation_failure),
+    CELL(lazy_global_init_that_grows_the_global_object),
+    CELL(lazy_global_unread_is_freed),
+    CELL(charge_interrupt_stops_the_call_under_any_refusal),
+    CELL(charge_interrupt_after_a_refused_allocation_ends_the_call),
+    CELL(concat_strings_owned_allocation_failure),
 };
 
 int main(int argc, char **argv)
