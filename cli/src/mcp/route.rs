@@ -17,7 +17,7 @@ const VERB_FACETS: [&str; 6] = ["meta", "code", "history", "policy", "props", "r
 /// What the model should use instead of a facet-shaped path or route.
 const DEDICATED_TOOLS: &str = "get_verb (descriptor, source, policy), verb_history, \
      rollback_verb, set_verb_policy, set_verb_props, deploy_verb, delete_verb or invoke_verb \
-     for a verb, and get_policy for an object's access policy";
+     for a verb, get_policy for an object's access policy, get_provenance for who changed it and get_access for the caller's own access";
 
 /// The validated route for a tool's `object` + `verb` arguments: `<object>:<verb>` with the
 /// object's empty segments dropped. `invalid_params` (nothing sent) for anything

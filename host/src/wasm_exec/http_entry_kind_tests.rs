@@ -284,6 +284,13 @@ impl Executor for RecordExec {
     ) -> Result<bool, InvokeError> {
         self.inner.object_put_blob_origin(p, who, ct, bytes, pre, origin)
     }
+    fn object_access(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> Result<Option<crate::executors::ObjectAccess>, InvokeError> {
+        self.inner.object_access(p, who)
+    }
     fn object_provenance(
         &self,
         p: &str,

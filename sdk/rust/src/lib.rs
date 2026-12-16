@@ -458,8 +458,8 @@ pub mod object {
     /// property maps in ONE host crossing, instead of the O(rows × properties)
     /// `get_at` loop a collection view otherwise costs.
     ///
-    /// `prefix` is empty or ends in `/`, as the object-listing prefix; any other prefix returns an
-    /// empty page with no cursor.
+    /// `prefix` is empty or ends in `/`, as the object-listing prefix; any other prefix, or one ending
+    /// in `/` that no object path can begin with, fails the invocation with `invalid-input`.
     ///
     /// `order_by` orders LEXICOGRAPHICALLY over the string value (`None` = path
     /// order), so push down only orderings whose stored encoding is lexicographically

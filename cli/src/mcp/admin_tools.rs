@@ -20,6 +20,7 @@ pub(crate) const GET_VERB: &str = "get_verb";
 pub(crate) const VERB_HISTORY: &str = "verb_history";
 pub(crate) const GET_POLICY: &str = "get_policy";
 pub(crate) const GET_PROVENANCE: &str = "get_provenance";
+pub(crate) const GET_ACCESS: &str = "get_access";
 pub(crate) const HOST_FEATURES: &str = "host_features";
 pub(crate) const LIST_REGISTRATIONS: &str = "list_registrations";
 pub(crate) const GET_OPERATION: &str = "get_operation";
@@ -35,11 +36,12 @@ pub(crate) const GET_BLOB: &str = "get_blob";
 /// Every tool name this module owns, so `tools::RESERVED_NAMES` (which keeps a
 /// discovered verb from shadowing a built-in) and `bridge::call_tool`'s reserved-name
 /// dispatch both read ONE list.
-pub(crate) const ALL: [&str; 15] = [
+pub(crate) const ALL: [&str; 16] = [
     GET_VERB,
     VERB_HISTORY,
     GET_POLICY,
     GET_PROVENANCE,
+    GET_ACCESS,
     HOST_FEATURES,
     LIST_REGISTRATIONS,
     GET_OPERATION,
@@ -255,6 +257,16 @@ pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool,
         out.push(read_tool(
             GET_PROVENANCE,
             "Reads who last changed an object and when (GET /v1/<path>?meta=provenance): `{created, updated}`, each `{subject, at}`, and either may carry `actor` when a delegated session wrote it on someone's behalf (subject is the person, actor the session that acted). There is no grant id. Read-gated like get_object: a caller who may not read the object gets the same refusal. Needs the host's `object-provenance` feature.",
+            props(&[("path", string("The object's path."))]),
+            &["path"],
+            multi_host,
+            host_names,
+        ));
+    }
+    if any_host(restact::host::OBJECT_ACCESS_READ) {
+        out.push(read_tool(
+            GET_ACCESS,
+            "Reads the caller's own access to an object (GET /v1/<path>?meta=access): `{read, write, delete, manage}`, each a boolean. `read` is always true for an object you can see; `write`, `delete` and `manage` say whether the host would let this caller change the object, delete it, or change its policy. They are false for an anonymous caller on a host with authentication and under a read-only delegated grant. The answer is advisory: an accessor verb, a precondition or a quota can still refuse a call it allows. A caller who may not read the object gets the same refusal as get_object. Needs the host's `object-access-read` feature.",
             props(&[("path", string("The object's path."))]),
             &["path"],
             multi_host,

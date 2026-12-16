@@ -583,7 +583,7 @@ pub(crate) trait Executor: Send + Sync {
     /// metadata channel `GET /v1/<obj>?meta=policy` — `$policy` stays out of the
     /// representation (concepts §13), so this is the only way to read it back.
     /// Gated on whoever may SET `$policy`: the nearest marked anchor's owner when one
-    /// governs the object (plus the object's own owner when it is itself a marked anchor), else the object's own owner (an ownerless object is owned by
+    /// governs the object (alone, even when the object is itself a marked anchor), else the object's own owner (an ownerless object is owned by
     /// `anonymous`); no `write` grant admits it. Everyone else — and a non-existent object — get
     /// `None`, which the handler maps to `404` (absent-indistinguishable; no
     /// existence or authorization oracle, like the object read gate).
@@ -627,6 +627,14 @@ pub(crate) trait Executor: Send + Sync {
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError>;
+
+    /// The caller's own access for `GET /v1/<obj>?meta=access` (ADR-0201): `None` is the `GET`'s refusal (a `404`,
+    /// or a `503` via [`Self::object_governance_fault`]). `Err` is `Unavailable`. Required, with no default.
+    fn object_access(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<ObjectAccess>, InvokeError>;
 
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
     /// `None` when it has none of its own. **Never** an inherited or default
@@ -759,6 +767,17 @@ pub enum AccessorVerb {
 pub enum AccessorTarget {
     Object,
     Instance,
+}
+
+/// What the object-level gates would decide for one principal now, before any bound the request's own
+/// credential adds (`GET /v1/<obj>?meta=access`). The read gate has already admitted the caller, so `read`
+/// is always `true`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectAccess {
+    pub read: bool,
+    pub write: bool,
+    pub delete: bool,
+    pub manage: bool,
 }
 
 /// An accessor whose `execute` is narrower than the object read it fronts.

@@ -89,6 +89,14 @@ pub(crate) async fn serve(
     if cors_origins.lists_null() {
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_CORS_ALLOW_ORIGIN lists \"null\"; the opaque origin is never treated as listed by the cross-origin check");
     }
+    // restactd#1863: the origin of an MCP resource uri; a malformed value refuses boot.
+    let public_origin = match origin_guard::parse_public_origin(std::env::var_os("RESTACT_PUBLIC_ORIGIN").as_deref()) {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
     // restactd#862: the route length bound; a bad value refuses boot before the store opens.
     let max_route_bytes =
         match crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref()) {
@@ -813,6 +821,7 @@ pub(crate) async fn serve(
     let claim_capacity = shared.claim_capacity();
     let state = Arc::new(AppState {
         max_route_bytes,
+        public_origin,
         host_allowlist,
         cors_origins: cors_origins.clone(),
         // ADR-0109 D12: the boot's resolved liveness (switch not off AND able to

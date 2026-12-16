@@ -124,6 +124,8 @@ Set `$policy.read` to restrict reads, even if the verb that uses the data is pri
 properties follow the effective object policy. Property ACLs can narrow access further, and
 `final` makes a property write-once. See [the data plane](../http-api.md#data-plane-the-noun).
 
+A caller can ask what it may do with an object before trying: `GET /v1/<object>?meta=access` answers its own `read`, `write`, `delete` and `manage` decisions, and says nothing about anyone else (see the [HTTP API](../http-api.md)).
+
 ## Who owns a new object
 
 The first principal to write an object at a path where nothing exists owns it. Ownership attaches to the path being created, not to its neighbours: a principal that creates `ws/notes` beneath someone else's `ws` owns `ws/notes`, as long as the policy that applies at that path lets it write there. The default policy on a path with no governing policy admits any authenticated principal. A parent does not hand out a separate right to create beneath it, and the owner of `ws` has no say over who creates `ws/notes` unless `ws` is an anchor.

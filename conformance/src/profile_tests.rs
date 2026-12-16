@@ -25,7 +25,7 @@
 //!   `Err` that names the offending text.
 //!
 //! The headings below were generated once from the split drafts at restact/restact commit
-//! 330e3dcd7: every `#`..`####` heading of each
+//! ac7a73370: every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
 //! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
 //! later is added here with the check that maps to it.
@@ -298,6 +298,7 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/OWNER-FIXED-OBJ",
     "AUTHZ/OWNER-FIXED-VERB",
     "AUTHZ/OWNER-GIVER-CODE",
+    "AUTHZ/POLICY-NESTED-ANCHOR",
     "AUTHZ/POLICY-OWNER-ONLY",
     "AUTHZ/POLICY-READBACK-OWNER",
     "AUTHZ/PY-COMPOSE-CALLER",
@@ -537,6 +538,15 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/JS-COMPOSE-DENY",
     "OPT/JS-OBJECT-DENY",
     "OPT/LIM-03",
+    "OPT/OBJACCESS-01",
+    "OPT/OBJACCESS-02",
+    "OPT/OBJACCESS-03",
+    "OPT/OBJACCESS-04",
+    "OPT/OBJACCESS-05",
+    "OPT/OBJACCESS-06",
+    "OPT/OBJACCESS-INHERIT-01",
+    "OPT/OBJACCESS-SCOPE-01",
+    "OPT/OBJACCESS-GRANT-01",
     "OPT/OBJBIND-01",
     "OPT/OBJBIND-CASCADE",
     "OPT/OBJBIND-GATE",
@@ -888,7 +898,7 @@ fn cli_args_parsing_and_colour_policy() {
 // ---- core tokens (#811: the tokens the core requires) -----------------------------------------
 
 /// The `Token` column of the "Core tokens" table in `registries/feature-tokens.md` at
-/// restact/restact commit 330e3dcd7.
+/// restact/restact commit ac7a73370.
 const SPEC_CORE_TOKENS: &[&str] = &["query-input"];
 
 fn feats(v: &[&str]) -> HashSet<String> {

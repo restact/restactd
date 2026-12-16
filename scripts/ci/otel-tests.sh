@@ -35,7 +35,7 @@ PARTIAL=(
   "admin_durable audit_ancestry_392 checkpoint_restore_522 reown_offline_392"
   "boot_config install_layout_boot jwt_max_ttl_boot unauth_bind_998"
   "cli_commands cli_478_version_help"
-  "protocol_misc adr0111_reown_log_lines adr0113_object_binding_default adr0120_event_name_validation adr0120_publish_integrity adr0121_reserved_subjects event_data_bytes native_late_success_1407 oss2_discovery_fixes oss2_discovery_truthfulness public_text_425"
+  "protocol_misc adr0111_reown_log_lines adr0113_object_binding_default adr0120_event_name_validation adr0120_publish_integrity adr0121_reserved_subjects event_data_bytes native_late_success_1407 oss2_discovery_fixes oss2_discovery_truthfulness public_text_425 script_produces_default_2201"
   "static_guards build_info_478"
 )
 

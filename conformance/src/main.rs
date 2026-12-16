@@ -2245,8 +2245,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     // The verb tier's `query` prefix is empty or ends in '/', as the object-listing prefix; any other
-    // prefix returns a `query-page` with no rows and no cursor (Objects, Object Data Access). The
-    // control proves the probe verb reaches the query, so the empty pages are the prefix rule's.
+    // prefix the object listing refuses fails the invocation with invalid-input (the Objects draft's
+    // `query` rule). The control proves the probe verb reaches the query, so the refusals are the prefix
+    // rule's.
     if r.features.contains("source-languages") && disc.body.contains("text/javascript") {
         r.run("OPT/OBJQUERY-PREFIX-01", Optional("verb-object-query"), |c| {
             let hj = [("content-type", "application/json")];
@@ -2279,12 +2280,15 @@ fn checks(r: &mut Runner, disc: &Resp) {
             }
             for bad in ["confqpfx", "confqpfx/a", "confqpfx/a/1", "/confqpfx/", "confqpfx//a/", "confqpfx/@x/"] {
                 for limit in [1, 50] {
-                    let got = page(c, bad, limit)?;
-                    if got["objects"].as_array().is_none_or(|a| !a.is_empty()) || !got["cursor"].is_null() {
+                    let input = serde_json::json!({"prefix": bad, "limit": limit}).to_string();
+                    let got = c.send("GET", &qin("/v1/confqpfxtool:q", &input), &[], None)?;
+                    if got.status == 200 {
                         return Err(format!(
-                            "prefix '{bad}' (limit {limit}) must give a page with no rows and no cursor: {got}"
+                            "prefix '{bad}' (limit {limit}) must fail the invocation, got 200: {}",
+                            truncate(&got.body)
                         ));
                     }
+                    contains(&got.body, "invalid-input")?;
                 }
             }
             Ok(())
@@ -5017,6 +5021,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
     write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
+    object_access_checks(r, alice.clone(), bob.clone());
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(
             r,
@@ -6980,6 +6985,195 @@ fn r_has_dispatch(c: &Client) -> bool {
         .unwrap_or(false)
 }
 
+/// The four members of a caller's own access (`GET <path>?meta=access`) as read, write, delete, manage; others are ignored.
+fn access_bits(r: &Resp) -> Result<[bool; 4], String> {
+    status(r, 200)?;
+    if !r.ctype.as_deref().unwrap_or("").starts_with("application/json") {
+        return Err(format!("content-type {:?} (wanted application/json)", r.ctype));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&r.body).map_err(|e| format!("not JSON ({e}): {}", truncate(&r.body)))?;
+    let mut out = [false; 4];
+    for (i, k) in ["read", "write", "delete", "manage"].iter().enumerate() {
+        out[i] = v[*k].as_bool().ok_or_else(|| format!("no boolean `{k}` in {}", truncate(&r.body)))?;
+    }
+    Ok(out)
+}
+
+fn want_access(r: &Resp, want: [bool; 4], what: &str) -> Result<(), String> {
+    let got = access_bits(r).map_err(|e| format!("{what}: {e}"))?;
+    if got == want {
+        Ok(())
+    } else {
+        Err(format!("{what}: [read, write, delete, manage] = {got:?}, wanted {want:?}"))
+    }
+}
+
+/// The problem `type` of a refusal body, or `None` when it is not a JSON problem document.
+fn problem_type(r: &Resp) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&r.body).ok()?;
+    v["type"].as_str().map(str::to_string)
+}
+
+/// The facet refuses a caller who may not read as a plain `GET` of the same path does: the same status, content type,
+/// problem type and `restact_code` (the wording of `detail` is the server's own). Both must be problem documents
+/// carrying a code, `not-found` for the `GET` as the checks on a hidden object require.
+fn same_refusal_as_get(c: &Client, auth: &str, path: &str, what: &str) -> Result<(), String> {
+    let h = [("authorization", auth)];
+    let plain = c.send("GET", path, &h, None)?;
+    status(&plain, 404).map_err(|e| format!("{what}, control GET: {e}"))?;
+    let facet = c.send("GET", &format!("{path}?meta=access"), &h, None)?;
+    if problem_code(&plain) != "not-found" {
+        return Err(format!("{what}, control GET: restact_code {:?} (wanted \"not-found\")", problem_code(&plain)));
+    }
+    if facet.status != plain.status
+        || facet.ctype != plain.ctype
+        || problem_type(&facet) != problem_type(&plain)
+        || problem_code(&facet) != problem_code(&plain)
+    {
+        return Err(format!(
+            "{what}: the facet answered {} {} but GET answered {} {}",
+            facet.status,
+            truncate(&facet.body),
+            plain.status,
+            truncate(&plain.body)
+        ));
+    }
+    Ok(())
+}
+
+/// `OPT/OBJACCESS-*`: a caller's own access to an object, answered without the side effect of trying.
+fn object_access_checks(r: &mut Runner, alice: Option<String>, bob: Option<String>) {
+    const TOK: &str = "object-access-read";
+    let (Some(alice), Some(bob)) = (alice, bob) else {
+        for id in [
+            "OPT/OBJACCESS-01",
+            "OPT/OBJACCESS-02",
+            "OPT/OBJACCESS-03",
+            "OPT/OBJACCESS-04",
+            "OPT/OBJACCESS-05",
+            "OPT/OBJACCESS-06",
+            "OPT/OBJACCESS-INHERIT-01",
+            "OPT/OBJACCESS-SCOPE-01",
+            "OPT/OBJACCESS-GRANT-01",
+        ] {
+            r.skip(id, "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
+        }
+        return;
+    };
+    let ah = format!("Bearer {alice}");
+    let bh = format!("Bearer {bob}");
+    let (ah, bh) = (ah.as_str(), bh.as_str());
+    let aj = [("authorization", ah), ("content-type", "application/json")];
+    let public_read = r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+    let facet = |c: &Client, auth: &str, path: &str| {
+        c.send("GET", &format!("{path}?meta=access"), &[("authorization", auth)], None)
+    };
+
+    r.run("OPT/OBJACCESS-01", Level::Optional(TOK), |c| {
+        let p = format!("/v1/confacc{}/own", run_uid());
+        stored(&c.send("PUT", &p, &aj, Some(public_read.as_bytes()))?)?;
+        want_access(&facet(c, ah, &p)?, [true; 4], "the owner")
+    });
+    r.run("OPT/OBJACCESS-02", Level::Optional(TOK), |c| {
+        let p = format!("/v1/confacc{}/reader", run_uid());
+        stored(&c.send("PUT", &p, &aj, Some(public_read.as_bytes()))?)?;
+        want_access(&facet(c, bh, &p)?, [true, false, false, false], "a reader who may not write")
+    });
+    r.run("OPT/OBJACCESS-03", Level::Optional(TOK), |c| {
+        same_refusal_as_get(c, bh, &format!("/v1/confacc{}/absent", run_uid()), "a missing object")
+    });
+    r.run("OPT/OBJACCESS-04", Level::Optional(TOK), |c| {
+        let uid = run_uid();
+        // A write-only caller is a non-reader too: it gets the same `404` as its `GET`.
+        for (name, policy) in [
+            ("hidden", r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#),
+            ("dropbox", r#"{"read":["owner"],"write":["public"],"delete":["owner"]}"#),
+        ] {
+            let p = format!("/v1/confacc{uid}/{name}");
+            stored(&c.send("PUT", &p, &aj, Some(format!(r#"{{"k":"v","$policy":{policy}}}"#).as_bytes()))?)?;
+            same_refusal_as_get(c, bh, &p, name)?;
+        }
+        Ok(())
+    });
+    r.run("OPT/OBJACCESS-05", Level::Optional(TOK), |c| {
+        let p = format!("/v1/confacc{}/open", run_uid());
+        let open = r#"{"k":"v","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &p, &aj, Some(open.as_bytes()))?)?;
+        // Writing is open to everyone; managing the policy and deleting stay the owner's.
+        want_access(&facet(c, bh, &p)?, [true, true, false, false], "a non-owner on a write-public object")
+    });
+    r.run("OPT/OBJACCESS-06", Level::Optional(TOK), |c| {
+        let p = format!("/v1/confacc{}/hdr", run_uid());
+        stored(&c.send("PUT", &p, &aj, Some(public_read.as_bytes()))?)?;
+        let got = facet(c, ah, &p)?;
+        access_bits(&got)?;
+        if got.etag.is_some() || !got.header_values("etag").is_empty() {
+            return Err(format!("the answer depends on the credential and carries an ETag: {:?}", got.etag));
+        }
+        let cc = got.cache_control.as_deref().unwrap_or("");
+        if !cc.to_ascii_lowercase().contains("no-store") {
+            return Err(format!("Cache-Control {cc:?} (wanted no-store)"));
+        }
+        Ok(())
+    });
+
+    // A governing anchor: an editor named by the anchor's policy writes through it, and still does not manage or delete.
+    if gate(r, "OPT/OBJACCESS-INHERIT-01", TOK) && gate(r, "OPT/OBJACCESS-INHERIT-01", "object-policy-inheritance") {
+        r.run("OPT/OBJACCESS-INHERIT-01", Level::Optional(TOK), |c| {
+            let anchor = format!("/v1/confaccinh{}", run_uid());
+            let child = format!("{anchor}/pages/p1");
+            let policy = r#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &anchor, &aj, Some(policy.as_bytes()))?)?;
+            stored(&c.send("PUT", &child, &aj, Some(br#"{"body":"x"}"#))?)?;
+            want_access(&facet(c, bh, &child)?, [true, true, false, false], "an editor through the anchor")?;
+            want_access(&facet(c, ah, &child)?, [true; 4], "the anchor's owner")
+        });
+    }
+
+    // A write scope bounds the write side of the answer exactly as it bounds the writes, and the answer echoes it.
+    if gate(r, "OPT/OBJACCESS-SCOPE-01", TOK) && gate(r, "OPT/OBJACCESS-SCOPE-01", "invocation-write-scope") {
+        r.run("OPT/OBJACCESS-SCOPE-01", Level::Optional(TOK), |c| {
+            let uid = run_uid();
+            let rel = format!("confaccws{uid}/a");
+            let p = format!("/v1/{rel}");
+            stored(&c.send("PUT", &p, &aj, Some(public_read.as_bytes()))?)?;
+            let with_scope = |scope: &str| {
+                c.send(
+                    "GET",
+                    &format!("{p}?meta=access"),
+                    &[("authorization", ah), ("restact-write-scope", scope)],
+                    None,
+                )
+            };
+            let outside = with_scope(&format!("\"confaccws{uid}/elsewhere\""))?;
+            want_access(&outside, [true, false, false, false], "outside the write scope")?;
+            if outside.header_values("restact-write-scope").is_empty() {
+                return Err("the answer to a scoped request does not echo Restact-Write-Scope".into());
+            }
+            want_access(&with_scope(&format!("\"{rel}\""))?, [true; 4], "inside the write scope")?;
+            want_access(&facet(c, ah, &p)?, [true; 4], "control: no scope")
+        });
+    }
+
+    // A read-only grant never reports a write-side right; the same grant made writable does.
+    if gate(r, "OPT/OBJACCESS-GRANT-01", TOK) && gate(r, "OPT/OBJACCESS-GRANT-01", "delegated-tokens") {
+        r.run("OPT/OBJACCESS-GRANT-01", Level::Optional(TOK), |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                let p = format!("/v1/confaccgr{}/own", run_uid());
+                stored(&c.send("PUT", &p, &aj, Some(public_read.as_bytes()))?)?;
+                let (_, ro, _) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":true"#)?;
+                want_access(&facet(c, &ro, &p)?, [true, false, false, false], "a read-only grant")?;
+                let (_, rw, _) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                want_access(&facet(c, &rw, &p)?, [true; 4], "a write grant, the user's own rights")
+            })();
+            reap.reap(c);
+            res
+        });
+    }
+}
+
 /// Authorization checks against an owner-only verb (`conf:secret`, owned by
 /// alice, `execute=owner`). Draft §Authorization, §Execution identity.
 fn authz_checks(
@@ -8335,6 +8529,43 @@ fn authz_checks(
         }
         Ok(())
     });
+    // The draft (Prefix-inherited object policy) gives a nested anchor's `$policy`, and its read-back, to the
+    // anchor's owner in place of the descendant's own; a second anchor above the outer one is left open.
+    if gate(r, "AUTHZ/POLICY-NESTED-ANCHOR", "object-policy-read") {
+        r.run("AUTHZ/POLICY-NESTED-ANCHOR", Level::Optional("object-policy-inheritance"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let marked = r#""$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}"#;
+            let marked_alice_only =
+                r#""$policy":{"inherit":true,"read":["public"],"write":["sub:alice"],"delete":["owner"]}"#;
+            let grab = r#""$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["public"]}"#;
+            let outer = format!("/v1/confnest{uid}");
+            let nested = format!("{outer}/agent");
+            stored(&c.send("PUT", &outer, &aj, Some(format!("{{{marked}}}").as_bytes()))?)?;
+            stored(&c.send("PUT", &nested, &bj, Some(br#"{"k":"bob"}"#))?)
+                .map_err(|e| format!("setup: the writer creates the nested object: {e}"))?;
+            stored(&c.send("PUT", &nested, &aj, Some(format!("{{{marked}}}").as_bytes()))?)
+                .map_err(|e| format!("setup: the anchor's owner marks it: {e}"))?;
+            for q in ["?meta=policy", "?meta=policy&raw=1"] {
+                status(&c.send("GET", &format!("{nested}{q}"), &[("authorization", ah.as_str())], None)?, 200)
+                    .map_err(|e| format!("the outer owner reads the nested anchor's policy back, {q}: {e}"))?;
+            }
+            policy_written(&c.send("PUT", &nested, &aj, Some(format!("{{{marked_alice_only}}}").as_bytes()))?)
+                .map_err(|e| format!("the outer owner sets the nested anchor's policy: {e}"))?;
+            status(&c.send("PUT", &nested, &bj, Some(format!("{{{grab}}}").as_bytes()))?, 403)
+                .map_err(|e| format!("the nested object's own owner may not set its policy: {e}"))?;
+            for q in ["?meta=policy", "?meta=policy&raw=1"] {
+                status(&c.send("GET", &format!("{nested}{q}"), &[("authorization", bh.as_str())], None)?, 404)
+                    .map_err(|e| format!("the nested object's own owner reads its policy back, {q}: {e}"))?;
+                status(&c.anonymous().send("GET", &format!("{nested}{q}"), &[], None)?, 404)
+                    .map_err(|e| format!("a caller with no credentials reads its policy back, {q}: {e}"))?;
+            }
+            // The refused write stored nothing: the outer owner's policy is still in force.
+            status(&c.send("PUT", &nested, &bj, Some(br#"{"k":"again"}"#))?, 403)
+                .map_err(|e| format!("the refused `$policy` write changed who may write the object: {e}"))
+        });
+    }
     // A caller who may write an object and may not read it has no representation and so no entity tag:
     // it is sent no `ETag`, its `If-Match` fails `412` whatever it carries (`*` included), and an
     // `If-None-Match` tag list never matches. Controls: the owner's real tag and `*` match.

@@ -202,7 +202,14 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
   containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
-  inheritance chain, gated by that object's read ACL. A property that is absent or not readable
+  inheritance chain, gated by that object's read ACL. Given the bound object's own concrete path
+  (what `path()` returns), a name this invocation wrote or removed answers from its own buffer, as `get`
+  does and under the same read gate, and every other name is a fresh read of the stored object, so a
+  `set-at-if` retry loop on `path()` sees what other writers committed. A name the call wrote keeps
+  reading the buffered value, so such a loop converges only for names the call has not written. The
+  exception: while the call is creating the object and the store does not hold it yet, an inherited member
+  reads as `get` does, so a swap on it cannot match until the object is stored. Any other path reads the
+  stored object. A property that is absent or not readable
   returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
   `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
   bound object before the verb runs.
@@ -221,7 +228,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
   ones among them, so the bound counts children the caller cannot read. Use `obj.query` to see them all.
   A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
-- `query` reads a page of objects under a path prefix. A non-empty prefix must end in `/`, as the `GET /v1` listing prefix does; any other prefix returns a page with no rows and no cursor, and reads nothing. A call still running past the invocation's wall-clock limit ends it with
+- `query` reads a page of objects under a path prefix. A non-empty prefix must end in `/`, as the `GET /v1` listing prefix does; any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` (`422` for a verb call) before anything is read. A verb without the `object` grant still gets an empty page. A call still running past the invocation's wall-clock limit ends it with
   `timeout`, as any overrun does, and that stop returns no partial page.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
@@ -392,7 +399,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `undefined` unless the verb was deployed with `?invoker=1` |
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
-| `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix gives an empty page), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
+| `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix, or one no object path can begin with, fails the call with `invalid-input`), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `undefined` |
 
@@ -562,7 +569,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |
 | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent); always, without comparing, when the caller may write but not read the property |
 | `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
-| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`); a `prefix` that is not empty and does not end in `/` gives an empty page |
+| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`); a `prefix` that is not empty and does not end in `/` fails the call with `invalid-input` |
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` |
 | `caller.subject()` | `identity.subject` | the effective principal's ID (pairwise by default), or `None` when anonymous |
 | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |

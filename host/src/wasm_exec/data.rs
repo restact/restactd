@@ -327,6 +327,15 @@ impl WasmtimeExecutor {
         self.ctx.object_provenance(object_path, principal)
     }
 
+    /// The caller's own object-level access, for `GET /v1/<obj>?meta=access`: see [`ExecCtx::object_access`].
+    pub fn object_access(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::executors::ObjectAccess>, InvokeError> {
+        self.ctx.object_access(object_path, principal)
+    }
+
     /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`
     /// when it has none — see the trait doc on
     /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
@@ -442,7 +451,7 @@ impl WasmtimeExecutor {
     /// the representation (filtered in `object_get`), so this is the read-back path.
     ///
     /// **Manage-authority gate:** only whoever may *set* `$policy` may read it
-    /// ([`ExecCtx::policy_manage_owner`]: the governing anchor's owner, else the object's own
+    /// ([`ExecCtx::may_set_policy`]: the governing anchor's owner, else the object's own
     /// owner), with no `write` grant involved. A denial — and a non-existent object
     /// — return `None` (the handler maps that to `404`), so the read is
     /// absent-indistinguishable: no existence or authorization oracle, matching the
@@ -1366,12 +1375,13 @@ impl ExecCtx {
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
-        // A verb's query prefix follows the listing grammar; any other prefix is an empty page, before the
-        // token is opened or any store read. Only the query plane is checked: the listing handler refuses a bad
-        // prefix itself, and other callers (`RouteContext::query_objects`, egress, the demo) reach this on the
-        // listing plane without that check.
-        if plane == TokenPlane::Query && crate::object_list::prefix_refusal(prefix).is_some() {
-            return Ok((Vec::new(), None));
+        // A verb's query prefix follows the listing grammar, checked before any store read (ADR-0071). Only the
+        // query plane is checked: the listing handler refuses a bad prefix itself, and the other listing-plane
+        // callers (`RouteContext::query_objects`, egress, the demo) are not checked here (#2238).
+        if plane == TokenPlane::Query {
+            if let Some(why) = crate::object_list::prefix_refusal(prefix) {
+                return Err(PageTokenError::PrefixRefused(why));
+            }
         }
         // One memo for the whole scan: rows under a shared prefix share an ancestor read while it is still
         // fresh for the record they judge (see `AncestorMemo`).
@@ -2161,8 +2171,8 @@ impl ExecCtx {
         // already-owned. Placed before the precondition's comparison, so a CAS create
         // under a governed anchor still passes the admission gate.
         self.check_creation_gate(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
-        // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance,
-        // and a marked anchor's own owner too; ADR-0062 Q3, ADR-0064), decided by `may_set_policy`.
+        // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance;
+        // ADR-0062 Q3, ADR-0200), decided by `may_set_policy`.
         // The readability decision comes first: a caller who may not read an
         // existing object is answered as for an absent one, by these gates too.
         let effective = self.effective_object_policy(object_path, &fresh);
@@ -2960,6 +2970,52 @@ impl ExecCtx {
             return Ok(None);
         }
         Ok(Some(crate::provenance::body(&attrs)))
+    }
+
+    /// A caller's own object-level access to `path` (`GET /v1/<obj>?meta=access`, ADR-0201): `None` is the
+    /// `GET`'s refusal. Every member is the decision its enforcing path takes, judged on one ancestor snapshot;
+    /// only the read gate records a policy outcome, so an advisory deny is no refusal in the metrics.
+    pub(crate) fn object_access(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::executors::ObjectAccess>, InvokeError> {
+        if !is_addressable_object_path(path) {
+            return Ok(None);
+        }
+        // One walk of the anchors serves the read gate, the creation gate and `may_set_policy`.
+        let _memo = AncestorMemoScope::open();
+        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+        if attrs.is_empty() {
+            return Ok(None);
+        }
+        let (readable, eff) = self.object_read_gate(path, &attrs, principal)?;
+        if !readable {
+            return Ok(None);
+        }
+        // A write also meets the creation gate, which treats a row with no `$owner` as not yet created.
+        let write = self.creation_admits(path, &attrs, principal, false)?
+            && object_write_grant_unrecorded(&attrs, &eff, principal);
+        // A `$policy` write meets the same gate, carrying its own policy, before `may_set_policy`.
+        let manage =
+            self.creation_admits(path, &attrs, principal, true)? && self.may_set_policy(path, &attrs, principal)?;
+        Ok(Some(crate::executors::ObjectAccess { read: true, write, delete: eff.allows_delete(principal), manage }))
+    }
+
+    /// Whether [`check_creation_gate`](Self::check_creation_gate) admits a write of `path`: an authorization refusal
+    /// is `false`, and any other error (a store fault) is returned, so it never reads as a refusal.
+    fn creation_admits(
+        &self,
+        path: &str,
+        current: &crate::store::Attrs,
+        principal: &Principal,
+        incoming_has_policy: bool,
+    ) -> std::result::Result<bool, InvokeError> {
+        match self.check_creation_gate(path, current, principal, incoming_has_policy) {
+            Ok(()) => Ok(true),
+            Err(InvokeError::Forbidden(_) | InvokeError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Read a bare object's representation from one `get_attrs`, read again only when its blob was
@@ -4376,23 +4432,36 @@ impl ExecCtx {
         attrs: &crate::store::Attrs,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
+        self.object_read_gate(object_path, attrs, principal).map(|(allowed, _)| allowed)
+    }
+
+    /// [`object_read_allowed_checked`](Self::object_read_allowed_checked) that also hands back the
+    /// effective policy it decided on, so a caller that needs further decisions on the same object
+    /// does not walk the anchors again.
+    pub(crate) fn object_read_gate<'a>(
+        &self,
+        object_path: &str,
+        attrs: &'a crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<(bool, EffectivePolicy<'a>), InvokeError> {
         // ADR-0100 D4: `restact.policy` — the data-plane arm's object-
         // level `$policy.read` decision.
         let span = crate::telemetry::facade::policy_span();
         let _entered = span.enter();
-        let allowed = match self.effective_object_policy_checked(object_path, attrs) {
-            Ok(eff) => eff.allows_read(principal),
+        let eff = match self.effective_object_policy_checked(object_path, attrs) {
+            Ok(eff) => eff,
             Err(_) => {
                 crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
                 return Err(InvokeError::Unavailable("the governing policy could not be resolved".to_string()));
             }
         };
+        let allowed = eff.allows_read(principal);
         if allowed {
             crate::telemetry::facade::record_policy_allow(&span);
         } else {
             crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
         }
-        Ok(allowed)
+        Ok((allowed, eff))
     }
 
     /// restact#205: did a denial of `path` come from the store failing (own record
@@ -4718,10 +4787,11 @@ impl ExecCtx {
     }
 
     /// May `principal` set the `$policy` of the object whose stored attrs are `own` (empty for a
-    /// creating write), and so read it back: the nearest marked anchor's owner under governance
-    /// (ADR-0062 Q3; and, when the object is itself a marked anchor, its own owner too, ADR-0064),
-    /// else the object's own owner. A creating write at an ungoverned path is the creator's. The one
-    /// decision behind every `$policy` write and the readback.
+    /// creating write), and so read it back: the owner of the nearest marked anchor strictly above
+    /// it, alone, whether or not the object is itself a marked anchor (ADR-0062 Q3, ADR-0200); else
+    /// the object's own owner. A creating write at an ungoverned path is the creator's. The marker
+    /// on the object's own record does not enter the decision. The one decision behind every
+    /// `$policy` write and the readback.
     pub(crate) fn may_set_policy(
         &self,
         object_path: &str,
@@ -4729,11 +4799,7 @@ impl ExecCtx {
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
         match self.nearest_marked_anchor(object_path).map_err(|e| self.anchor_walk_refusal(object_path, &e))? {
-            Some((_, a_attrs)) => {
-                let marked_self = self.policy_inheritance
-                    && own.str_of("$policy").is_some_and(crate::store::object_policy_marked_inherit);
-                Ok(owns(principal, &a_attrs) && (!marked_self || owns(principal, own)))
-            }
+            Some((_, a_attrs)) => Ok(owns(principal, &a_attrs)),
             None => Ok(own.is_empty() || owns(principal, own)),
         }
     }
@@ -4751,10 +4817,18 @@ impl ExecCtx {
             return Ok(true);
         }
         let detail = match self.nearest_marked_anchor(object_path) {
-            Ok(Some((anchor, a_attrs))) if !owns(principal, &a_attrs) => {
-                format!("writing '$policy' on '{object_path}' requires the owner of governing anchor '{anchor}'")
+            // The anchor is named only to a caller its read admits (as check_creation_gate does), so the
+            // refusal never names an anchor the caller cannot see.
+            Ok(Some((anchor, a_attrs))) => {
+                let owner = acl_owner_of(&a_attrs, None);
+                let readable =
+                    crate::store::object_policy_from_attrs(&a_attrs).allows_read_ctx(principal, &owner, Some(&a_attrs));
+                if readable {
+                    format!("writing '$policy' on '{object_path}' requires the owner of governing anchor '{anchor}'")
+                } else {
+                    format!("writing '$policy' on '{object_path}' requires the owner of its governing anchor")
+                }
             }
-            Ok(Some(_)) => format!("writing '$policy' on governing anchor '{object_path}' requires its own owner"),
             _ => format!("writing '$policy' on '{object_path}' requires its owner"),
         };
         Err(InvokeError::Forbidden(detail))
@@ -4928,10 +5002,29 @@ fn data_member_object_grant(
     principal: &Principal,
     cache: &mut Option<bool>,
 ) -> bool {
+    object_grant_by(current, effective, |eff| cached_object_write_allowed(cache, eff, principal))
+}
+
+/// [`data_member_object_grant`]'s rule with the object-level decision left to the caller.
+fn object_grant_by(
+    current: &crate::store::Attrs,
+    effective: Option<&EffectivePolicy<'_>>,
+    decide: impl FnOnce(&EffectivePolicy<'_>) -> bool,
+) -> bool {
     match (current.contains_key("$owner"), effective) {
-        (true, Some(eff)) => cached_object_write_allowed(cache, eff, principal),
+        (true, Some(eff)) => decide(eff),
         _ => true,
     }
+}
+
+/// The object grant a data member write meets, evaluated without a `restact.policy` span or a recorded
+/// outcome: for a caller asking what would be admitted, not making the write.
+pub(crate) fn object_write_grant_unrecorded(
+    current: &crate::store::Attrs,
+    effective: &EffectivePolicy<'_>,
+    principal: &Principal,
+) -> bool {
+    object_grant_by(current, Some(effective), |eff| eff.allows_write(principal))
 }
 
 /// F1: the identity an `owner` matcher in a property ACL resolves
@@ -12663,6 +12756,88 @@ mod tests {
             issue_205_ancestor_get_attrs_error_refuses_a_descendant_policy_rewrite,
             issue_205_malformed_ancestor_policy_denies_the_descendant_read,
             issue_205_malformed_own_policy_denies_the_read_instead_of_defaulting_public,
+        );
+    }
+
+    // ---- ADR-0200: who manages a nested anchor's `$policy` ----
+
+    /// May `who` set (and so read back) the `$policy` of the stored object at `path`?
+    fn may_manage(exec: &WasmtimeExecutor, path: &str, who: &Principal) -> bool {
+        let own = exec.ctx.store.get_attrs(path).expect("attrs");
+        exec.ctx.may_set_policy(path, &own, who).expect("decision")
+    }
+
+    fn marked() -> String {
+        policy_json(true, &["public"], &["owner"], &["owner"])
+    }
+
+    #[test]
+    fn may_set_policy_matrix_cases() {
+        /// No anchor above: the object's own owner, and a creating write is its creator's.
+        fn ungoverned_is_the_objects_own_owner() {
+            let exec = exec_inherit();
+            seed(&exec, "solo", "alice", &[("k", "v")]);
+            assert!(may_manage(&exec, "solo", &alice()));
+            assert!(!may_manage(&exec, "solo", &bob()));
+            let creating = crate::store::Attrs::new();
+            assert!(exec.ctx.may_set_policy("fresh/new", &creating, &bob()).unwrap());
+        }
+        /// Under a marked anchor a descendant's policy is the anchor owner's, not its own owner's.
+        fn governed_unmarked_is_the_anchors_owner() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/p1", "bob", &[("k", "v")]);
+            assert!(may_manage(&exec, "ws/p1", &alice()));
+            assert!(!may_manage(&exec, "ws/p1", &bob()));
+            let creating = crate::store::Attrs::new();
+            assert!(exec.ctx.may_set_policy("ws/new", &creating, &alice()).unwrap());
+            assert!(!exec.ctx.may_set_policy("ws/new", &creating, &bob()).unwrap());
+        }
+        /// A nested anchor owned by the outer owner too: that one principal.
+        fn nested_same_owner_is_that_owner() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/team", "alice", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/team", &alice()));
+            assert!(!may_manage(&exec, "ws/team", &bob()));
+        }
+        /// A nested anchor with a different owner: the outer owner alone.
+        fn nested_different_owner_is_the_outer_owner_alone() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent", "bob", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/agent", &alice()), "the outer owner manages the nested anchor");
+            assert!(!may_manage(&exec, "ws/agent", &bob()), "its own owner does not");
+            assert!(!may_manage(&exec, "ws/agent", &carol()), "a third party does not");
+        }
+        /// ws (alice) / ws/agent (bob, marked) / ws/agent/c1 (alice, marked): each level is managed
+        /// by the owner of the anchor directly above it.
+        fn three_levels_each_managed_by_the_anchor_above() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent", "bob", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent/c1", "alice", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/agent", &alice()), "alice manages agent");
+            assert!(may_manage(&exec, "ws/agent/c1", &bob()), "the agent manages c1");
+            assert!(!may_manage(&exec, "ws/agent/c1", &alice()), "c1's own owner does not");
+            assert!(!may_manage(&exec, "ws/agent/c1", &carol()), "a third party does not");
+        }
+        /// With inheritance off no anchor is walked: every object's policy is its own owner's.
+        fn flag_off_is_the_objects_own_owner() {
+            let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent", "bob", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/agent", &bob()));
+            assert!(!may_manage(&exec, "ws/agent", &alice()));
+        }
+        crate::tests::test_support::run_cases!(
+            ungoverned_is_the_objects_own_owner,
+            governed_unmarked_is_the_anchors_owner,
+            nested_same_owner_is_that_owner,
+            nested_different_owner_is_the_outer_owner_alone,
+            three_levels_each_managed_by_the_anchor_above,
+            flag_off_is_the_objects_own_owner,
         );
     }
 

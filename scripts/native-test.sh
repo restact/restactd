@@ -145,6 +145,16 @@ run_matrix() {  # run_matrix <label> [extra env...]
                        || bad "[$label] sys:query garbage cursor: wanted 422, got HTTP $c: $out";;
     *) bad "[$label] sys:query garbage cursor: wanted 422 invalid-input, got HTTP $c: $out";;
   esac
+  # A prefix the object listing refuses (no trailing '/') fails the call too, with the rule text and
+  # not the prefix value, rather than answering an empty page.
+  out="$(curl -gs -w '\n%{http_code}' -G --data-urlencode 'input={"prefix":"zzleakroom"}' "$B/v1/sys:query")"
+  c="${out##*$'\n'}"
+  case "$out" in
+    *zzleakroom*) bad "[$label] sys:query bad prefix: the refusal echoes the prefix: $out";;
+    *invalid-input*prefix*|*prefix*invalid-input*) [ "$c" = 422 ] && ok "[$label] native sys:query refuses a prefix without the trailing '/' (422 invalid-input)" \
+                              || bad "[$label] sys:query bad prefix: wanted 422, got HTTP $c: $out";;
+    *) bad "[$label] sys:query bad prefix: wanted 422 invalid-input, got HTTP $c: $out";;
+  esac
   nq="$(curl -gs -G --data-urlencode 'input={"prefix":"rooms/","limit":1}' "$B/v1/sys:query")"
   nxt="$(printf '%s' "$nq" | sed -n 's/.*"next":"\([^"]*\)".*/\1/p')"
   if [ -n "$nxt" ]; then ok "[$label] a limit:1 page returns a string next token"; else bad "[$label] sys:query next must be a string token, got: $nq"; fi

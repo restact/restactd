@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0062 — Prefix-inherited object policy: tree-governed authorization
 
+Amended by [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a descendant that is itself a governing anchor is managed by the anchor above it, like any other descendant.
+
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): deleting a marked anchor records a replay tombstone, and is refused `503` when it cannot.
 
 - Feature token: `object-policy-inheritance`

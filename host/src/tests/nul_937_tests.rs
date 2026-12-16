@@ -1,7 +1,8 @@
 //! restactd#937: a U+0000 in a READ-side parameter answers the same on every store (ADR-0140, the
 //! maintainer ruling of 2026-11-05: PostgreSQL answers it with an empty page, like Mem and Fs).
 //! No stored path, key or value holds U+0000, so such a parameter matches nothing: an empty page
-//! for the query surfaces and "unknown grant" for a token-exchange `subject_token`.
+//! for the query surfaces (a query PREFIX with U+0000 is refused as invalid-input, like any prefix the
+//! listing refuses) and "unknown grant" for a token-exchange `subject_token`.
 //!
 //! Every name starts `nul_937_` (the CI postgres step filters on it). Each cell loops
 //! [`backends`] (Mem, Fs and, under `--features postgres` with `RESTACT_DATABASE_URL`, PostgreSQL).
@@ -114,7 +115,7 @@ fn query_handler() -> NativeHandler {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() {
+async fn nul_937_native_query_with_u0000_answers_the_same_on_every_store() {
     for b in backends() {
         let n = b.name;
         let store: Arc<dyn Store> = b.store.clone();
@@ -154,10 +155,15 @@ async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() 
             ("predicate key", format!("q {pre} - asc co\0lor red")),
             ("predicate value", format!("q {pre} - asc color re\0d")),
             ("order-by and predicate value", format!("q {pre} ra\0nk asc color re\0d")),
-            ("prefix", format!("q {root}\0/ - asc - -")),
         ] {
             assert_eq!(run(line), empty, "[{n}] native query {what}: an empty page, as Mem and Fs answer");
         }
+        // A prefix with U+0000 is outside the listing grammar: refused with the rule text on every store.
+        let refused = run(format!("q {root}\0/ - asc - -"));
+        assert!(
+            refused.starts_with("ERR:invalid-input:prefix cannot begin any object path"),
+            "[{n}] native query prefix: refused as invalid-input, got {refused}"
+        );
         // An order-by key no object holds only orders (it does not filter): Mem and Fs answer the
         // same page as for any other absent key, and so must PostgreSQL.
         let absent = run(format!("q {pre} rankx asc - -"));

@@ -517,6 +517,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // switch ("usable without delegation", D12) -- so the token is advertised
     // unconditionally, exactly like the other always-on data-plane tokens.
     features.push("object-provenance");
+    // The caller's own access (`GET /v1/<obj>?meta=access`) discloses nothing a probe would not and needs
+    // no switch, so it is advertised unconditionally like the provenance facet.
+    features.push("object-access-read");
     // Remote MCP facet (ADR-0093 D5): advertised ONLY when the facet is
     // actually mounted — `state.mcp_enabled` is the SAME `RESTACT_MCP` source
     // `build_router`'s mount decision (`mcp_facet::mount`) reads, so this
