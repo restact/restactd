@@ -731,6 +731,7 @@ fn the_origin_of_a_blob_url_is_null_when_its_inner_url_is_refused_and_is_unchang
         eq('a host of 255 characters', new URL('blob:http://' + 'a'.repeat(63) + ('.' + 'a'.repeat(63)).repeat(3) + '/').origin.length, 'http://'.length + 255);
         eq('an inner URL that does not parse', new URL('blob:nope').origin, 'null');
         eq('an inner URL that is not http or https is opaque', new URL('blob:foo://a/').origin, 'null');
+        eq('an inner ws, wss, ftp or file URL is opaque', ['blob:ws://a/', 'blob:wss://a:81/', 'blob:ftp://a/x', 'blob:file:///x'].map(function (s) { return new URL(s).origin; }).join(' '), 'null null null null');
         eq('a nested blob is opaque', new URL('blob:blob:http://a/').origin, 'null');
         eq('a path past the input limit', new URL('blob:http://a/' + '\u20ac'.repeat(4000)).origin, 'null');
         eq('a path of 144 KiB once percent-encoded', new URL('blob:http://a/' + '\u20ac'.repeat(16000)).origin, 'null');

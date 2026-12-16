@@ -1096,13 +1096,11 @@ fn new_url<'js>(ctx: &Ctx<'js>, params: &Params<'_, 'js>) -> Result<UrlObject<'j
 
 type Write = fn(&mut ::url::Url, &str) -> std::result::Result<(), ()>;
 
-/// The origin of a URL. Only a `blob:` URL's takes work: the crate parses its path again, a fresh parse of up to 147 KiB with a
-/// host the scan never saw, so the path is held to the input limits, scanned and charged as an input is, and a path that is
-/// refused or does not parse gives the opaque origin, `"null"`, as the standard says of a path that fails to parse. Of the inner URL
-/// only `http`/`https` (and the crate's other tuple schemes) have an origin, and a nested `blob:` is opaque, not parsed again. The
-/// origin of any other scheme is built from the scheme, host and port the URL already holds, with no parse (ADR-0199 D11).
+/// A `blob:` URL's origin parses its path again, so the path is held to the input limits and the host scan and charged as an
+/// input; a path refused or not parsing, or an inner scheme but http, https or file, is `"null"` (ADR-0199 D11).
 fn origin_of<'a>(ctx: &Ctx, url: &'a ::url::Url) -> Result<Cow<'a, str>> {
     if url.scheme() != "blob" {
+        // Built from the scheme, host and port the URL already holds: no parse or decode.
         return Ok(quirks::origin(url).into());
     }
     let path = url.path();
@@ -1112,7 +1110,8 @@ fn origin_of<'a>(ctx: &Ctx, url: &'a ::url::Url) -> Result<Cow<'a, str>> {
         return Ok("null".into());
     }
     Ok(match parse_bounded(ctx, path, None)? {
-        Parsed::Url(inner) if inner.scheme() != "blob" => quirks::origin(&inner).into(),
+        // A file URL's origin is opaque in the crate, so it too reads "null".
+        Parsed::Url(inner) if matches!(inner.scheme(), "http" | "https" | "file") => quirks::origin(&inner).into(),
         _ => "null".into(),
     })
 }
