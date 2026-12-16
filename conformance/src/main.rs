@@ -8335,11 +8335,8 @@ fn authz_checks(
         }
         Ok(())
     });
-    // Under a governing anchor (feature `object-policy-inheritance`) the nested anchor's `$policy` is managed by
-    // the anchor's owner "in place of the descendant's own" (objects draft, Prefix-inherited object policy), and the
-    // read-back follows. alice owns the outer anchor; bob created the nested object and alice marked it. Only
-    // what the draft states is pinned: the outer owner may set and read it back, the nested object's own owner may
-    // not, and a caller with no credentials reads nothing. Whether an anchor above the outer one may reach it is left open.
+    // The draft (Prefix-inherited object policy) gives a nested anchor's `$policy`, and its read-back, to the
+    // anchor's owner in place of the descendant's own; a second anchor above the outer one is left open.
     if gate(r, "AUTHZ/POLICY-NESTED-ANCHOR", "object-policy-read") {
         r.run("AUTHZ/POLICY-NESTED-ANCHOR", Level::Optional("object-policy-inheritance"), |c| {
             let uid = run_uid();

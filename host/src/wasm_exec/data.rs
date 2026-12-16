@@ -442,7 +442,7 @@ impl WasmtimeExecutor {
     /// the representation (filtered in `object_get`), so this is the read-back path.
     ///
     /// **Manage-authority gate:** only whoever may *set* `$policy` may read it
-    /// ([`ExecCtx::policy_manage_owner`]: the governing anchor's owner, else the object's own
+    /// ([`ExecCtx::may_set_policy`]: the governing anchor's owner, else the object's own
     /// owner), with no `write` grant involved. A denial — and a non-existent object
     /// — return `None` (the handler maps that to `404`), so the read is
     /// absent-indistinguishable: no existence or authorization oracle, matching the
@@ -2162,7 +2162,7 @@ impl ExecCtx {
         // under a governed anchor still passes the admission gate.
         self.check_creation_gate(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
         // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance;
-        // ADR-0062 Q3, ADR-0064), decided by `may_set_policy`.
+        // ADR-0062 Q3, ADR-0200), decided by `may_set_policy`.
         // The readability decision comes first: a caller who may not read an
         // existing object is answered as for an absent one, by these gates too.
         let effective = self.effective_object_policy(object_path, &fresh);
@@ -4748,8 +4748,17 @@ impl ExecCtx {
             return Ok(true);
         }
         let detail = match self.nearest_marked_anchor(object_path) {
-            Ok(Some((anchor, _))) => {
-                format!("writing '$policy' on '{object_path}' requires the owner of governing anchor '{anchor}'")
+            // The anchor is named only to a caller its read admits (as check_creation_gate does), so the
+            // refusal never confirms an anchor the caller cannot see.
+            Ok(Some((anchor, a_attrs))) => {
+                let owner = acl_owner_of(&a_attrs, None);
+                let readable =
+                    crate::store::object_policy_from_attrs(&a_attrs).allows_read_ctx(principal, &owner, Some(&a_attrs));
+                if readable {
+                    format!("writing '$policy' on '{object_path}' requires the owner of governing anchor '{anchor}'")
+                } else {
+                    format!("writing '$policy' on '{object_path}' requires the owner of its governing anchor")
+                }
             }
             _ => format!("writing '$policy' on '{object_path}' requires its owner"),
         };

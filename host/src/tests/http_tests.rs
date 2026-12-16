@@ -5830,8 +5830,8 @@ async fn policy_inheritance_discovery_cases() {
         assert_eq!(s, StatusCode::OK, "readback after the clear: {body}");
         assert!(!body.contains("\"inherit\":true"), "the cleared record is no longer an anchor: {body}");
     }
-    /// The refusal names the governing anchor when there is one, and the object's owner when there
-    /// is not; it never says a governing anchor needs "its own owner".
+    /// The refusal names the governing anchor only to a caller who may read that anchor, the object's
+    /// owner when there is no anchor, and never leaks an anchor the caller cannot read.
     async fn policy_inheritance_policy_refusal_detail_names_who_may() {
         let st = auth_state_inherit();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -5844,7 +5844,22 @@ async fn policy_inheritance_discovery_cases() {
         let (s, body) = put_json_body(&st, "/v1/ws/agent", &bob, br#"{"$policy":{"read":["public"]}}"#).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("governing anchor 'ws'"), "the detail names the anchor above: {body}");
-        assert!(!body.contains("its own owner"), "no 'own owner' wording under governance: {body}");
+        // An anchor whose read admits only its owner stays unnamed to a caller who can read the object
+        // but not the anchor (GET /v1/hid is 404 to her), on a stored and on an absent object.
+        let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+        const HIDDEN: &[u8] = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["public"],"delete":["owner"]}}"#;
+        const PUBLIC: &[u8] = br#"{"$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/v1/hid", &alice, HIDDEN).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/hid/x", &bob, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/hid/x", &alice, PUBLIC).await, StatusCode::NO_CONTENT, "setup: public object");
+        assert_eq!(get_as(&st, "/v1/hid/x", &carol).await.0, StatusCode::OK, "carol reads the object");
+        assert_eq!(get_as(&st, "/v1/hid", &carol).await.0, StatusCode::NOT_FOUND, "carol cannot see the anchor");
+        for (path, what) in [("/v1/hid/x", "stored"), ("/v1/hid/fresh", "absent")] {
+            let (s, body) = put_json_body(&st, path, &carol, br#"{"$policy":{"read":["public"]}}"#).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{what}: {body}");
+            assert!(body.contains("requires the owner of its governing anchor"), "{what}: unnamed anchor: {body}");
+            assert!(!body.contains("'hid'"), "{what}: the unreadable anchor is not named: {body}");
+        }
         // No anchor above: the object's owner.
         const OPEN: &[u8] = br#"{"$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#;
         assert_eq!(put_json_as(&st, "/v1/solo", &alice, OPEN).await, StatusCode::CREATED);
