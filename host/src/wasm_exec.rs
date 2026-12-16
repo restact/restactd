@@ -7073,8 +7073,12 @@ impl WasmtimeExecutor {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_compile_panic_after_spawn(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
-        self.ctx.seams.set_panic_after_spawn(flag);
+    pub(crate) fn set_compile_panic_after_spawn(
+        &mut self,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+        started: crate::compile_child::StartCheck,
+    ) {
+        self.ctx.seams.set_panic_after_spawn(flag, started);
     }
 
     #[cfg(test)]
@@ -8823,6 +8827,8 @@ mod shape_bound_tests;
 
 #[cfg(test)]
 mod js_tick_env_tests;
+#[cfg(test)]
+mod py_clock_entropy_tests;
 
 #[cfg(test)]
 mod js_heap_cap_tests;

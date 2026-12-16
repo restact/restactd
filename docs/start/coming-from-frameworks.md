@@ -16,9 +16,9 @@ Headers, the status code and redirects are not reachable by default. The `reques
 
 Zod 4's `z.toJSONSchema` and Pydantic v2's `model_json_schema` write 2020-12 by default. The older `zod-to-json-schema` package writes Draft-07, which the host refuses: use `z.toJSONSchema`, or rewrite its output to the rules in [Deploy a verb](../http-api.md#deploy-a-verb): the 2020-12 `$schema` or none, `$defs` for `definitions` with every `$ref` changed to match, and `prefixItems` for a tuple `items`.
 
-## Output is octet-stream unless you declare a type
+## Declare the type of text output
 
-A framework infers `application/json` from the object you return. A verb answers `application/octet-stream` until its deployment declares `produces`, even when it returns JSON, because the host never guesses a type from the bytes, so a client that looks at `Content-Type` sees opaque bytes. Deploy a JSON verb with `produces=application/json` (`--produces` on `restact deploy`).
+A framework infers the type from what you return. The host never guesses a type from the bytes; it uses the deployment's `produces`. A JavaScript or Python verb deployed without one answers `application/json`, which fits the object or array it returns, and a wasm component answers `application/octet-stream`. A verb that returns text sets `produces=text/plain` (`--produces` on `restact deploy`).
 
 A verb that declares `produces=text/html` is a different case: its output is attacker-controlled HTML and the host wraps it in a restrictive policy, described under [HTML from a verb](#html-from-a-verb) below.
 
@@ -55,9 +55,9 @@ To replace only the code, use `PUT /v1/<route>/code`, which keeps the declaratio
 The JavaScript and Python tiers are small interpreters inside the sandbox, not Node, Deno or CPython. A verb has no network and no ambient authority, so what a framework gives you for free is missing:
 
 - JavaScript has no `fetch`, `XMLHttpRequest`, `setTimeout`, `setInterval`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `AbortController`, `crypto`, `Headers`, `Request`, `Response` or `Blob`, and no `require` or ES `import`. `Date` and `Math.random` work, and so do `atob`, `btoa`, `console` and `queueMicrotask`.
-- Python has no clock and no entropy of its own. `time.time()`, `time.sleep()`, `datetime.datetime.now()` and `random` without an explicit `random.seed(...)` end the call with `unsupported operation (os/filesystem)`, and so do `open()` and environment reads.
+- Python reads the host's clock and entropy as JavaScript does: `time.time()`, `datetime.datetime.now()` and an unseeded `random` work. `time.sleep()`, `os.urandom()`, `open()` and environment reads end the call with `unsupported operation (os/filesystem)`.
 
-Pass the time in as input, or call from a [schedule](../guides/schedules.md) that does. A verb reaches the outside world only through the host-mediated paths in [Outbound calls and secrets](../guides/egress.md). The lists and the rest of the limits are in [what the runner provides](../guides/javascript.md#what-the-runner-provides-and-what-it-does-not) and [what the Python subset supports](../guides/python.md#what-the-python-subset-supports).
+A function that reads the clock or random answers differently on each call, so pass the time in as input when the answer should depend only on it, or call from a [schedule](../guides/schedules.md) that does. A verb reaches the outside world only through the host-mediated paths in [Outbound calls and secrets](../guides/egress.md). The lists and the rest of the limits are in [what the runner provides](../guides/javascript.md#what-the-runner-provides-and-what-it-does-not) and [what the Python subset supports](../guides/python.md#what-the-python-subset-supports).
 
 ## HTML from a verb
 

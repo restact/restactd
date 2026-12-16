@@ -29,3 +29,4 @@ mod no_builtin_site;
 mod oss2_discovery_fixes;
 mod oss2_discovery_truthfulness;
 mod public_text_425;
+mod script_produces_default_2201;
