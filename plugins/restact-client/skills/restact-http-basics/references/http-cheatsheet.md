@@ -82,6 +82,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 | List under a prefix | `GET /v1?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
 | Query refinement | `GET /v1?filter=kind=note&read_mask=title,kind` | feature `object-query` |
 | Read effective policy | `GET /v1/<obj>?meta=policy[&raw=1]` | answered only to whoever may set `$policy` (its owner); else `404` |
+| Read your own access | `GET /v1/<obj>?meta=access` | feature `object-access-read`; `{read,write,delete,manage}` booleans for the caller; advisory, `no-store`, no `ETag`; a non-reader gets the `404` a `GET` gives |
 | SSE event stream | `GET /v1/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
 
 Rules that bite:

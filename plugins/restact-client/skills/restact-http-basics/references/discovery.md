@@ -91,6 +91,7 @@ owner-only, `403` for others).
 | `mcp-delegated-tokens` | the `/mcp` facet admits a delegated token, each tool bounded as the equivalent HTTP request (a read-only grant refuses an action there); with `mcp-facet` and `delegated-tokens`; a path-scoped sub-token stays refused |
 | `identity-subject-kind` / `identity-real` | `identity.subject-kind()` (always advertised); `identity-real` only when the operator discloses real subjects (`RESTACT_IDENTITY_DISCLOSE_REAL`), else verbs read pairwise ids (ADR-0173) |
 | `object-set-subject` | verbs store the caller's real subject in a property with `set-subject`/`set-subject-at` |
+| `object-access-read` | `GET /v1/<obj>?meta=access` (the caller's own `read`/`write`/`delete`/`manage`; always advertised) |
 | `object-provenance` | `GET /v1/<obj>?meta=provenance` (who created/updated, with the delegation actor) |
 | `schedules` | `POST /v1/schedules` timers |
 | `registration-outcomes` | schedule and subscription records carry `lastOutcome`, `lastError`, `consecutiveFailures` |

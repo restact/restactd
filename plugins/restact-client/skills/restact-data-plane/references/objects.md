@@ -36,6 +36,8 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 curl -gsS "$BASE/v1/rooms/lobby?meta=policy"        # add &raw=1 for only-explicit
 # who created / last wrote it (read-gated like a GET; needs `object-provenance`):
 curl -gsS "$BASE/v1/rooms/lobby?meta=provenance"    # {created,updated}:{subject,actor?,at}; never a grant id
+# what the caller itself may do (needs `object-access-read`; advisory, never cache it):
+curl -gsS "$BASE/v1/rooms/lobby?meta=access"        # {read:true,write,delete,manage}; false for write/delete/manage if anonymous under auth, read-only grant, or outside Restact-Write-Scope; a non-reader gets the GET's 404
 # ownership is FIXED: restating the current owner is a no-op (204), anything else is 403.
 # Share with $policy instead of handing the object over:
 curl -gsS -X PUT -H 'Content-Type: application/json' \
