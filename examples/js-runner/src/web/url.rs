@@ -1,6 +1,6 @@
 //! URL and URLSearchParams (restactd#2198): the WHATWG URL Standard over the `url` crate's quirks API, and the
 //! application/x-www-form-urlencoded list. IDNA is ASCII-only (a non-ASCII host is a TypeError, an xn-- host passes) and an input is
-//! at most 2 MiB of UTF-8. A list lives in Rust memory the cap is told about (`Charge`), the strings a script reads are built by
+//! at most 32 Ki UTF-16 code units. A list lives in Rust memory the cap is told about (`Charge`), the strings a script reads are built by
 //! the engine, and every loop over input charges the interrupt budget, so a stop is never answered with a value (ADR-0179 D9, ADR-0182).
 
 use super::buffer;
@@ -18,11 +18,15 @@ use rquickjs::{Array, Class, Constructor, Ctx, Exception, Function, JsLifetime, 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-/// The longest input to a URL, in UTF-8 bytes (Chromium's limit; the standard has none).
-const MAX_INPUT: usize = 2 * 1024 * 1024;
-/// What a URL's serialization may grow to by setters: three bytes for each input byte, which is the most one parse makes of an
-/// input of `MAX_INPUT`, plus the scheme and delimiters.
-const MAX_HREF: usize = 3 * MAX_INPUT + 4096;
+/// The longest input to a URL, in UTF-16 code units (a string's `length`): 32 Ki (Chris Byrd, 2026-12-15; the standard has no limit).
+/// A linked query is held to the same number of characters.
+const MAX_INPUT: usize = 32 * 1024;
+/// The longest serialization a URL may have, however it came to be: a code unit is at most three bytes of UTF-8 and each byte
+/// at most three of percent-encoding, so nine bytes for each unit of an input of `MAX_INPUT`, plus the scheme and delimiters. A
+/// parse, a setter and the rewrite of a linked query all refuse what would pass it.
+const MAX_HREF: usize = 9 * MAX_INPUT + 4096;
+/// Bytes a URL's serialization may gain beyond the input and its percent-encoding: the scheme, the delimiters, a normalized host.
+const URL_SLACK: usize = 64;
 const INVALID: &str = "Invalid URL";
 const TOO_LONG: &str = "The URL is too long";
 /// Bytes a held URL costs beyond its serialization (the parsed offsets and the object).
@@ -172,7 +176,7 @@ fn utf8(bytes: Vec<u8>) -> String {
 }
 
 /// The argument as a USVString (`ToString` with each lone surrogate replaced by U+FFFD), read in pieces. `None` when it is
-/// over `cap` bytes of UTF-8, which the string's length rules out before any of it is converted.
+/// over `cap` UTF-16 code units, which the string's length rules out before any of it is converted.
 fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize) -> Result<Option<Held>> {
     let s = buffer::to_string_value(ctx, v)?;
     live(ctx)?;
@@ -190,7 +194,8 @@ fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize) -> Result<Option<
     }
     let (mut holds, mut parts, mut total, mut over) = (Vec::new(), Vec::<String>::new(), 0usize, false);
     each_piece(ctx, &s, |b| {
-        if total + b.len() > cap {
+        // A unit is at most three bytes of UTF-8, so a string within `cap` units cannot reach this; the check is only a backstop.
+        if total + b.len() > cap.saturating_mul(3) {
             over = true;
             return Ok(false);
         }
@@ -810,11 +815,75 @@ impl<'js> UrlObject<'js> {
         Ok(u)
     }
 
+    /// Holds the serialization by its capacity, which is its length: every parse and every edit ends in `exact`.
     fn rehold(&mut self, ctx: &Ctx<'js>) -> Result<()> {
         self._hold = None;
         self._hold = Some(meter::hold(ctx, self.parsed.as_str().len() + URL_OVERHEAD)?);
         Ok(())
     }
+}
+
+/// How many bytes of `s` a URL could write as three (`%XX`): every byte outside the set no percent-encode set of the standard
+/// touches. A serialization is at most the input and twice this, so the memory a parse or an edit needs is known before it starts.
+fn may_encode(ctx: &Ctx, s: &str) -> Result<usize> {
+    meter::charge(ctx, s.len() / 16 + 1)?;
+    let plain = |b: &u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'(' | b')' | b'*' | b'+' | b',' | b'%')
+    };
+    Ok(s.bytes().filter(|b| !plain(b)).count())
+}
+
+/// A copy of the URL whose serialization is exactly as long as its text. The `url` crate grows its `String` by doubling, so the
+/// one it made may hold up to twice what it uses; the copy is what the script heap is told about.
+fn exact(ctx: &Ctx, url: &::url::Url) -> Result<::url::Url> {
+    meter::charge(ctx, url.as_str().len() / 16 + 1)?;
+    Ok(url.clone())
+}
+
+/// Parses `input` against `base`. `None` is a failure, or a URL over `MAX_HREF`. The `url` crate starts its serialization at the
+/// input's length and doubles it, and the old and the new block are live together, so what the parse can make (see
+/// `may_encode`) is held, three times over, before it starts. That also covers the host's working copies, each at most the input.
+fn parse_bounded(ctx: &Ctx, input: &str, base: Option<&::url::Url>) -> Result<Option<::url::Url>> {
+    let most = base.map_or(0, |b| b.as_str().len()) + input.len() + 2 * may_encode(ctx, input)? + URL_SLACK;
+    let _scratch = meter::hold(ctx, 3 * most)?;
+    let Ok(parsed) = ::url::Url::options().base_url(base).parse(input) else { return Ok(None) };
+    if parsed.as_str().len() > MAX_HREF {
+        return Ok(None);
+    }
+    exact(ctx, &parsed).map(Some)
+}
+
+/// Runs `edit` on the URL when what it could make fits `MAX_HREF`; `None` when it might not, with the URL as it was. `removed`
+/// is the length of the part `edit` replaces, `tail` the length of the copy it takes of what follows it, and `input` the text it
+/// writes. The edit is in place, in a `String` whose capacity is its length (see `exact`): one that grows at most to twice that
+/// is moved once, to a block of twice the size; a longer one is held as a parse is. The URL's own hold already counts its first
+/// block. The URL ends exactly as long as its text. A caller throws `TOO_LONG` after it has let go of its borrow of the URL.
+fn edit_url<R>(
+    ctx: &Ctx,
+    url: &mut ::url::Url,
+    removed: usize,
+    tail: usize,
+    input: &str,
+    edit: impl FnOnce(&mut ::url::Url) -> R,
+) -> Result<Option<R>> {
+    let len = url.as_str().len();
+    let most = len.saturating_sub(removed) + input.len() + 2 * may_encode(ctx, input)? + URL_SLACK;
+    if most > MAX_HREF {
+        return Ok(None);
+    }
+    let (moved, after) = if most <= len {
+        (0, len)
+    } else if most <= 2 * len {
+        (2 * len, 2 * len)
+    } else {
+        (3 * most - len, 2 * most)
+    };
+    // While the edit runs: the block it moves to, the tail's copy and the input's. Then the copy that shrinks the URL.
+    let _scratch = meter::hold(ctx, (moved + tail + input.len()).max(after + most - len))?;
+    let done = edit(url);
+    *url = exact(ctx, url)?;
+    Ok(Some(done))
 }
 
 /// Converts the two arguments of the constructor, `parse` and `canParse` (the input first, then the base), and parses them. `None` is a failure.
@@ -838,16 +907,15 @@ fn parse_args<'js>(ctx: &Ctx<'js>, input: Option<Value<'js>>, base: Option<Value
     };
     let len = input.len() + base.as_ref().map_or(0, |b| b.len());
     meter::charge(ctx, 2 * len + 1)?;
-    // The parser keeps a serialization and a few working copies beside the input.
-    let _scratch = meter::hold(ctx, 3 * len + 4096)?;
     let base_url = match base {
-        Some(b) => match ::url::Url::parse(&b) {
-            Ok(u) => Some(u),
-            Err(_) => return Ok(None),
+        Some(b) => match parse_bounded(ctx, &b, None)? {
+            Some(u) => Some(u),
+            None => return Ok(None),
         },
         None => None,
     };
-    Ok(::url::Url::options().base_url(base_url.as_ref()).parse(&input).ok())
+    let _base_hold = base_url.as_ref().map(|u| meter::hold(ctx, u.as_str().len())).transpose()?;
+    parse_bounded(ctx, &input, base_url.as_ref())
 }
 
 fn new_url<'js>(ctx: &Ctx<'js>, params: &Params<'_, 'js>) -> Result<UrlObject<'js>> {
@@ -881,8 +949,20 @@ fn attribute<'js>(
             return if name == "href" { Err(Exception::throw_type(&ctx, INVALID)) } else { Ok(()) };
         };
         meter::charge(&ctx, 2 * input.len() + 1)?;
-        let _scratch = meter::hold(&ctx, 3 * input.len() + 4096)?;
-        let done = write_capped(&ctx, &mut class.try_borrow_mut()?.parsed, write, &input)?;
+        let edited = {
+            let mut u = class.try_borrow_mut()?;
+            let removed = read(&u.parsed).len();
+            let tail = match name {
+                "href" | "hash" => 0,
+                "search" => u.parsed.fragment().map_or(0, |f| f.len() + 1),
+                "pathname" => {
+                    u.parsed.query().map_or(0, |q| q.len() + 1) + u.parsed.fragment().map_or(0, |f| f.len() + 1)
+                }
+                _ => u.parsed.as_str().len(),
+            };
+            edit_url(&ctx, &mut u.parsed, removed, tail, &input, |url| write(url, &input))?
+        };
+        let Some(done) = edited else { return Err(Exception::throw_type(&ctx, TOO_LONG)) };
         if done.is_err() && name == "href" {
             return Err(Exception::throw_type(&ctx, INVALID));
         }
@@ -893,23 +973,6 @@ fn attribute<'js>(
         Ok(())
     };
     proto.prop(name, Accessor::new(get, set).configurable().enumerable())
-}
-
-/// Runs a setter. One that could take the URL past `MAX_HREF` runs on a copy, so a refusal leaves the URL as it was.
-fn write_capped(ctx: &Ctx, url: &mut ::url::Url, write: Write, input: &str) -> Result<std::result::Result<(), ()>> {
-    let len = url.as_str().len();
-    if len + 3 * input.len() + 16 <= MAX_HREF {
-        return Ok(write(url, input));
-    }
-    let _copy = meter::hold(ctx, len)?;
-    meter::charge(ctx, len / 16 + 1)?;
-    let mut next = url.clone();
-    let done = write(&mut next, input);
-    if next.as_str().len() > MAX_HREF {
-        return Err(Exception::throw_type(ctx, TOO_LONG));
-    }
-    *url = next;
-    Ok(done)
 }
 
 /// Re-reads the linked list after the URL's query changed.
@@ -1126,9 +1189,23 @@ fn mutate<'js, R>(
             return Err(Exception::throw_type(ctx, TOO_LONG));
         };
         meter::charge(ctx, query.len() / 2 + 1)?;
-        let mut u = url.try_borrow_mut()?;
-        u.parsed.set_query(if query.is_empty() { None } else { Some(&query) });
-        u.rehold(ctx)?;
+        let fits = {
+            let mut u = url.try_borrow_mut()?;
+            let removed = u.parsed.query().map_or(0, |q| q.len() + 1);
+            let tail = u.parsed.fragment().map_or(0, |f| f.len() + 1);
+            let fits = edit_url(ctx, &mut u.parsed, removed, tail, &query, |p| {
+                p.set_query(if query.is_empty() { None } else { Some(&query) })
+            })?
+            .is_some();
+            if fits {
+                u.rehold(ctx)?;
+            }
+            fits
+        };
+        if !fits {
+            refresh_params(ctx, &url)?;
+            return Err(Exception::throw_type(ctx, TOO_LONG));
+        }
     }
     Ok(r)
 }

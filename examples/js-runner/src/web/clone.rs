@@ -146,8 +146,27 @@ const OBJECT_BYTES: usize =
     2 * (std::mem::size_of::<(Value<'static>, Value<'static>)>() + 2 * std::mem::size_of::<usize>() + 1);
 /// What one open frame costs.
 const FRAME_BYTES: usize = 2 * std::mem::size_of::<Frame<'static>>();
-/// What one entry of a Map or Set costs the list it is collected into.
-const ENTRY_BYTES: usize = 2 * std::mem::size_of::<Value<'static>>();
+
+/// What a Map's or Set's `forEach` reported, in a list held by its capacity. A hostile `forEach` can report one entry a million
+/// times, which allocates nothing in the engine, so the list's own growth is what the cap must end: the new block is held before it
+/// is allocated, beside the old one the entries move out of (ADR-0199 D3).
+struct Collected<'js> {
+    items: Vec<Value<'js>>,
+    _hold: Option<Charge>,
+}
+
+impl<'js> Collected<'js> {
+    fn push(&mut self, ctx: &Ctx, v: Value<'js>) -> Result<()> {
+        if self.items.len() == self.items.capacity() {
+            let grown = (self.items.capacity() * 2).max(8);
+            let beside = meter::hold(ctx, grown * std::mem::size_of::<Value<'static>>())?;
+            self.items.try_reserve_exact(grown - self.items.len()).map_err(|_| Error::Allocation)?;
+            self._hold = Some(beside);
+        }
+        self.items.push(v);
+        Ok(())
+    }
+}
 
 impl Ledger {
     fn add(&mut self, ctx: &Ctx, bytes: usize) -> Result<()> {
@@ -180,7 +199,7 @@ struct Entries<'js> {
     stage: u8,
     key: Option<Value<'js>>,
     val: Option<Value<'js>>,
-    _ledger: Ledger,
+    _hold: Option<Charge>,
 }
 
 struct Cloner<'a, 'js> {
@@ -464,20 +483,10 @@ impl<'a, 'js> Cloner<'a, 'js> {
         };
         live(ctx)?;
         let cause = buffer::own_data(ctx, v, c"cause")?;
+        // Neither lookup runs script, so no stop can be pending after it.
         let proto = match buffer::error_proto(ctx, name)? {
             Some(p) => p,
-            None if name == "Error" => buffer::class_proto(ctx, buffer::class_id(v))?,
-            // The engine raises neither EvalError nor URIError itself, so their prototypes are reachable only through the global.
-            None => {
-                let global: Value = ctx.globals().get(name)?;
-                live(ctx)?;
-                let proto: Option<Value> = global.as_object().map(|c| c.get("prototype")).transpose()?;
-                live(ctx)?;
-                match proto.filter(Value::is_object) {
-                    Some(p) => p,
-                    None => buffer::class_proto(ctx, buffer::class_id(v))?,
-                }
-            }
+            None => buffer::class_proto(ctx, buffer::class_id(v))?,
         };
         let dst = buffer::new_object_of_class(ctx, &proto, buffer::class_id(v))?;
         let dst_obj = dst.as_object().ok_or(Error::Exception)?;
@@ -499,24 +508,22 @@ impl<'a, 'js> Cloner<'a, 'js> {
         // The collector is a native closure, so the engine's collector cannot see what it holds: a value it kept that reaches the
         // collector again would be a cycle nothing frees. The sink is emptied when the call ends, whatever the outcome, and
         // a collector the script kept finds it closed.
-        let seen = Rc::new(RefCell::new(Some((Vec::<Value<'js>>::new(), Ledger::default()))));
+        let seen = Rc::new(RefCell::new(Some(Collected { items: Vec::new(), _hold: None })));
         let sink = seen.clone();
         let collect =
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>, key: Value<'js>| -> Result<()> {
                 let mut s = sink.borrow_mut();
-                let Some((items, ledger)) = s.as_mut() else { return Ok(()) };
+                let Some(items) = s.as_mut() else { return Ok(()) };
                 meter::charge(&ctx, 2)?;
-                ledger.add(&ctx, ENTRY_BYTES * if pair { 2 } else { 1 })?;
                 if pair {
-                    items.push(key);
+                    items.push(&ctx, key)?;
                 }
-                items.push(value);
-                Ok(())
+                items.push(&ctx, value)
             })?;
         let r = for_each.call::<_, Value>((This(v.clone()), collect));
         let closed = seen.borrow_mut().take();
         self.intrinsic(r)?;
-        let (items, ledger) = closed.ok_or_else(|| refuse(ctx))?;
+        let Collected { items, _hold } = closed.ok_or_else(|| refuse(ctx))?;
         self.set_child(Frame::Entries(Box::new(Entries {
             dst: dst.clone(),
             add,
@@ -526,7 +533,7 @@ impl<'a, 'js> Cloner<'a, 'js> {
             stage: 0,
             key: None,
             val: None,
-            _ledger: ledger,
+            _hold,
         })))?;
         Ok(dst)
     }

@@ -434,19 +434,27 @@ pub(crate) fn class_proto<'js>(ctx: &Ctx<'js>, class: u32) -> Result<Value<'js>>
     adopt(ctx, unsafe { qjs::JS_GetClassProto(ctx.as_raw().as_ptr(), class) })
 }
 
-/// The realm's own prototype for the error type `name`, read off an error the engine raises itself, so it does not depend on the
-/// global a script may have replaced. `None` for the names the engine cannot raise.
+extern "C" {
+    /// Defined by the vendored QuickJS (patch 0122), declared in no header: the realm's own prototype for a native error type, by
+    /// the engine's enum (0 EvalError, 1 RangeError, 2 ReferenceError, 3 SyntaxError, 4 TypeError, 5 URIError), a new reference.
+    fn JS_GetNativeErrorProto(ctx: *mut qjs::JSContext, error_num: std::ffi::c_int) -> qjs::JSValue;
+}
+
+/// The realm's own prototype for the error type `name`, as the engine made it. It is read from the engine's field and runs no
+/// script: raising an error to read its prototype would run `Error.prepareStackTrace` on it, which can set the prototype, and the
+/// global a script may have replaced says nothing either. `None` for a name that is not a native error type.
 pub(crate) fn error_proto<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<Value<'js>>> {
-    let _ = match name {
-        "RangeError" => rquickjs::Exception::throw_range(ctx, ""),
-        "ReferenceError" => rquickjs::Exception::throw_reference(ctx, ""),
-        "SyntaxError" => rquickjs::Exception::throw_syntax(ctx, ""),
-        "TypeError" => rquickjs::Exception::throw_type(ctx, ""),
+    let n = match name {
+        "EvalError" => 0,
+        "RangeError" => 1,
+        "ReferenceError" => 2,
+        "SyntaxError" => 3,
+        "TypeError" => 4,
+        "URIError" => 5,
         _ => return Ok(None),
     };
-    let raised = ctx.catch();
-    // SAFETY: `raised` is a live object; the result is an owned reference or the exception is pending.
-    adopt(ctx, unsafe { qjs::JS_GetPrototype(ctx.as_raw().as_ptr(), raised.as_raw()) }).map(Some)
+    // SAFETY: `ctx` is live; the result is an owned reference to a prototype object.
+    adopt(ctx, unsafe { JS_GetNativeErrorProto(ctx.as_raw().as_ptr(), n) }).map(Some)
 }
 
 /// The class ids of the engine's own enum are fixed by the vendored source: Iterator is this many after BigInt (BigInt, Map, Set,

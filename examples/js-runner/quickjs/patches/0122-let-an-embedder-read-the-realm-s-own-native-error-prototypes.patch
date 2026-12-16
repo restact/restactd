@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Tue, 15 Dec 2026 22:00:00 -0600
+Subject: [PATCH] Let an embedder read the realm's own native error prototypes
+
+JS_GetNativeErrorProto(ctx, n) returns the prototype object the realm made for a native error type (0 EvalError, 1 RangeError,
+2 ReferenceError, 3 SyntaxError, 4 TypeError, 5 URIError): the engine's own field, a new reference, whatever a script has
+done to the global of that name, to its `prototype` property or to the prototype of an error object. It runs no script. A
+number outside the native types is a RangeError and the exception marker. The function is not declared in quickjs.h: the
+embedder declares it, as it does the exports of 0121. It changes no builtin and adds no poll or charge.
+
+Why it matters here: the JS runner's structuredClone gives a cloned error the prototype of its type. The only other way to
+reach one, raising an error and reading its prototype, runs Error.prepareStackTrace on the error (the backtrace is built
+when the current frame is native), and a script can set the prototype from there. EvalError and URIError were reachable only
+through the global.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -9311,6 +9311,17 @@
+     return JS_ThrowError2(ctx, error_num, add_backtrace, fmt, ap);
+ }
+ 
++/* Not declared in quickjs.h: the embedder declares it itself. The prototype object the realm made for the native error type
++   `error_num` (a JSErrorEnum: 0 EvalError, 1 RangeError, 2 ReferenceError, 3 SyntaxError, 4 TypeError, 5 URIError), whatever
++   a script has since done to the global of that name, to its `prototype` or to an error's prototype. Returns a new
++   reference, or the exception marker with a RangeError pending for a number outside the native types. */
++JSValue JS_GetNativeErrorProto(JSContext *ctx, int error_num)
++{
++    if (error_num < 0 || error_num >= JS_NATIVE_ERROR_COUNT)
++        return JS_ThrowRangeError(ctx, "no such native error");
++    return js_dup(ctx->native_error_proto[error_num]);
++}
++
+ #define JS_ERROR_MAP(X)     \
+     X(Internal, INTERNAL)   \
+     X(Plain, PLAIN)         \

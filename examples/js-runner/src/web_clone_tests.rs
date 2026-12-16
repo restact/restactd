@@ -264,6 +264,30 @@ fn error_types_keep_name_message_and_cause() {
 }
 
 #[test]
+fn a_cloned_errors_prototype_is_the_engines_not_one_a_script_chose() {
+    okc(r#"
+        need('structuredClone');
+        function Fake() {}
+        var ran = 0;
+        var hooked = function (e) { ran++; Object.setPrototypeOf(e, Fake.prototype); return ''; };
+        var range = new RangeError('m'), uriErr = new URIError('u');
+        Error.prepareStackTrace = hooked;
+        var c = Reflect.apply(structuredClone, null, [range]);
+        var u = Reflect.apply(structuredClone, null, [uriErr]);
+        Error.prepareStackTrace = undefined;
+        eq('the hook is live: a thrown error reaches it', (function () { Error.prepareStackTrace = hooked; var n = ran; try { null.x; } catch (e) {} Error.prepareStackTrace = undefined; return ran > n; })(), true);
+        eq('a hook that sets the prototype does not choose it', c instanceof RangeError && !(c instanceof Fake), true);
+        eq('nor for a URIError', u instanceof URIError && !(u instanceof Fake), true);
+        var uri = new URIError('u'), ev = new EvalError('e'), uriProto = URIError.prototype, evalProto = EvalError.prototype;
+        globalThis.URIError = { prototype: {} };
+        globalThis.EvalError = { prototype: {} };
+        eq('URIError does not follow the global', Object.getPrototypeOf(structuredClone(uri)) === uriProto, true);
+        eq('EvalError does not follow the global', Object.getPrototypeOf(structuredClone(ev)) === evalProto, true);
+        return done();
+    "#);
+}
+
+#[test]
 fn arrays_keep_length_holes_and_extra_properties() {
     ok(r#"
         need('structuredClone');
