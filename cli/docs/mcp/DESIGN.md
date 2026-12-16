@@ -1448,7 +1448,7 @@ default open with their M2/M7 meaning:
 
 | Tool or argument | Gate |
 |---|---|
-| `get_verb`, `verb_history`, `get_policy`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
+| `get_verb`, `verb_history`, `get_policy`, `get_provenance`, `get_access`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
 | `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
 | `deploy_verb` `runs_as`/`invoker`/`exec` and `verify: "none"`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
 | `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature; a foreign stateful target is also refused under `refuse` and `read-only` (D34) |
@@ -1797,7 +1797,7 @@ feature-gated reads. A caller who may not read the object gets the host's own re
 `$policy` object is the 404 `get_object` gets: the bridge adds nothing, so existence is never
 revealed.
 
-`get_access {path}` issues `GET /v1/<path>?meta=access` and returns the host's `{read, write, delete, manage}` body
+`get_access {path}` (ADR-0201) issues `GET /v1/<path>?meta=access` and returns the host's `{read, write, delete, manage}` body
 verbatim (unknown members pass through). It is a READ tool with no flag, listed when some host advertises
 `object-access-read` and re-checked against a fresh discovery at call time, where the refusal names the token and
 sends nothing. The path, the refusals and the 404/403/503 mapping are `get_provenance`'s, in the same

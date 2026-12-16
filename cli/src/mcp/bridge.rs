@@ -9962,6 +9962,43 @@ mod get_access_tests {
     }
 
     #[tokio::test]
+    async fn get_access_in_multi_host_mode_is_gated_per_host() {
+        let with = host(BOTH).await;
+        let without = host(&["data-plane", "object-provenance"]).await;
+        let srv = BridgeServer::new(
+            vec![HostClient::new(&with.url, None).unwrap(), HostClient::new(&without.url, None).unwrap()],
+            vec!["alpha".to_string(), "beta".to_string()],
+            true,
+            true,
+            true,
+            None,
+            vec![None, None],
+            vec![true, true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+        .with_opt_in(true, false, false);
+        let tools = bounded(srv.refresh_catalog(None)).await.unwrap().tools;
+        assert!(tools.iter().any(|t| t.name == "get_access"), "listed when one host advertises the token");
+
+        let to = |host: &str| args(json!({"path": "rooms/lobby", "host": host}));
+        let b = bounded(srv.call_admin_tool_impl("get_access", to("beta"), None)).await;
+        assert!(refused(&b), "{b:?}");
+        let said = match &b {
+            Err(e) => e.message.to_string(),
+            Ok(r) => text(r),
+        };
+        assert!(said.contains("object-access-read"), "{said}");
+        assert!(
+            without.requests().iter().all(|r| !r.path.contains("meta=access")),
+            "host beta must get no access request"
+        );
+
+        let a = bounded(srv.call_admin_tool_impl("get_access", to("alpha"), None)).await.unwrap();
+        assert_ne!(a.is_error, Some(true), "{}", text(&a));
+        assert!(with.requests().iter().any(|r| r.path == "/v1/rooms/lobby?meta=access"));
+    }
+
+    #[tokio::test]
     async fn get_access_maps_404_403_503_exactly_as_get_provenance_does() {
         for path in ["rooms/missing", "rooms/secret", "rooms/down"] {
             let h = host(BOTH).await;

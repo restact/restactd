@@ -241,8 +241,8 @@ run_access_round() {
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB"
   m10_call get_access '{"path":"rooms/ledger"}'
   if m10_tool_ok && printf '%s' "$BODY" | jq -e '.result.structuredContent
-      | (.read == true) and (.write == false) and (.manage == false)' >/dev/null 2>&1; then
-    ok "get_access as a reader (bob): read true, write and manage false"
+      | (.read == true) and (.write == false) and (.delete == false) and (.manage == false)' >/dev/null 2>&1; then
+    ok "get_access as a reader (bob): read true, write, delete and manage false"
   else
     bad "get_access as a reader wrong: $BODY"
   fi
