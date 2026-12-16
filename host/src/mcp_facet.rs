@@ -493,8 +493,12 @@ fn encode_path(path: &str) -> String {
     utf8_percent_encode(path, SET).to_string()
 }
 
-/// `http://<Host of the /mcp request>`, the origin of the URL a tool's equivalent HTTP request has.
-fn request_origin(headers: &axum::http::HeaderMap) -> String {
+/// `RESTACT_PUBLIC_ORIGIN` when set (a proxy's name for the host, never read from a request field), else
+/// `http://<Host of the /mcp request>`: the origin of the URL a tool's equivalent HTTP request has (ADR-0153 3).
+fn request_origin(state: &AppState, headers: &axum::http::HeaderMap) -> String {
+    if let Some(o) = &state.public_origin {
+        return o.clone();
+    }
     let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
     format!("http://{host}")
 }
@@ -764,7 +768,7 @@ impl RestactMcpServer {
                 return Ok(response_to_tool_result(
                     resp,
                     version.as_ref(),
-                    &format!("{}/mcp", request_origin(&headers)),
+                    &format!("{}/mcp", request_origin(&self.state, &headers)),
                 )
                 .await)
             }
@@ -805,19 +809,26 @@ impl RestactMcpServer {
         let Some(class) = tool_class(name) else { return Err(unknown()) };
         match (class, name) {
             (ToolClass::Invocation, INVOKE_VERB_TOOL) => {
-                let origin = request_origin(&headers);
+                let origin = request_origin(&self.state, &headers);
                 // `ct` is not passed on: an invocation that has started runs to its own end.
                 self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin, write_scope, deadline)
                     .await
             }
             (ToolClass::Read, LIST_VERBS_TOOL) => {
-                Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&headers), ct).await)
+                Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&self.state, &headers), ct).await)
             }
-            (ToolClass::Read, LIST_OBJECTS_TOOL) => {
-                Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers), ct).await)
-            }
+            (ToolClass::Read, LIST_OBJECTS_TOOL) => Ok(self
+                .list_objects(args, &principal, version.as_ref(), &request_origin(&self.state, &headers), ct)
+                .await),
             (ToolClass::Read, GET_OBJECT_TOOL) => Ok(self
-                .get_object(args, &principal, deleg.as_ref(), version.as_ref(), &request_origin(&headers), ct)
+                .get_object(
+                    args,
+                    &principal,
+                    deleg.as_ref(),
+                    version.as_ref(),
+                    &request_origin(&self.state, &headers),
+                    ct,
+                )
                 .await),
             _ => Err(unknown()),
         }
