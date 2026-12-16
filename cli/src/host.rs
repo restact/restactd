@@ -822,6 +822,7 @@ impl HostClient {
             max_body: DEFAULT_SUCCESS_BODY_CAP,
             write_scope: self.default_write_scope.clone(),
             plain_read: false,
+            echo: None,
         }
     }
 
@@ -873,6 +874,7 @@ impl HostClient {
         let location =
             response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string);
         let write_scope = response.headers().get(WRITE_SCOPE_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
+        ctx.note_echo(status.is_success(), write_scope.as_deref());
         // Both reads are bounded: a success body at the caller's cap (one byte more proves it
         // is over), a problem body at PROBLEM_BODY_CAP.
         let mut truncated = false;
@@ -989,6 +991,23 @@ impl RequestOptions {
     }
 }
 
+/// Collects the first write scope a call sent that the host's answer did not confirm.
+#[derive(Debug, Default)]
+pub struct EchoReport(std::sync::Mutex<Option<String>>);
+
+impl EchoReport {
+    fn record(&self, sent: &str) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.get_or_insert_with(|| sent.to_string());
+        }
+    }
+
+    /// The scope a successful answer failed to echo, if any did.
+    pub fn unconfirmed(&self) -> Option<String> {
+        self.0.lock().ok().and_then(|slot| slot.clone())
+    }
+}
+
 /// A borrowed per-request view over a `HostClient` carrying a resolved bearer override
 /// (see `HostClient::with_bearer`). Exposes the same method surface as `HostClient`
 /// itself (so callers that only ever hold a `HostCall` read
@@ -1001,6 +1020,7 @@ pub struct HostCall<'a> {
     max_body: usize,
     write_scope: Option<String>,
     plain_read: bool,
+    echo: Option<&'a EchoReport>,
 }
 
 /// What a private `HostClient` method needs per request: the resolved bearer plus the
@@ -1014,6 +1034,18 @@ struct CallCtx<'a> {
     write_scope: Option<&'a str>,
     /// A safe read on a route that does not take the field.
     plain_read: bool,
+    /// Where a successful answer that does not echo `write_scope` is reported.
+    echo: Option<&'a EchoReport>,
+}
+
+impl CallCtx<'_> {
+    fn note_echo(&self, success: bool, echo: Option<&str>) {
+        if let (true, Some(sent), Some(report)) = (success, self.write_scope, self.echo) {
+            if !crate::cmdargs::write_scope_echo_confirms(sent, echo) {
+                report.record(sent);
+            }
+        }
+    }
 }
 
 impl<'a> HostCall<'a> {
@@ -1044,6 +1076,12 @@ impl<'a> HostCall<'a> {
         self
     }
 
+    /// Report into `report` each successful answer that does not confirm the scope this view sent.
+    pub fn with_echo_report(mut self, report: &'a EchoReport) -> HostCall<'a> {
+        self.echo = Some(report);
+        self
+    }
+
     /// The write scope this view sends, if any.
     pub fn write_scope(&self) -> Option<&str> {
         self.write_scope.as_deref()
@@ -1066,6 +1104,7 @@ impl<'a> HostCall<'a> {
             max_body: self.max_body,
             write_scope: self.write_scope.as_deref(),
             plain_read: self.plain_read,
+            echo: self.echo,
         }
     }
 }
@@ -1168,6 +1207,7 @@ impl HostCall<'_> {
             max_body: self.max_body,
             write_scope: self.write_scope.as_deref(),
             plain_read: self.plain_read,
+            echo: self.echo,
         };
         self.host.post_module_params(params, language, source, &ctx).await
     }
@@ -1229,8 +1269,14 @@ impl HostCall<'_> {
         let home = reqwest::Url::parse(&self.host.base_url)?;
         let bearer = if is_under_base(&url, &home) { self.bearer } else { None };
         // An operation keeps the scope it started under, so its poll is a plain read.
-        let ctx =
-            CallCtx { bearer, options: &self.options, max_body: self.max_body, write_scope: None, plain_read: true };
+        let ctx = CallCtx {
+            bearer,
+            options: &self.options,
+            max_body: self.max_body,
+            write_scope: None,
+            plain_read: true,
+            echo: None,
+        };
         self.host.execute(self.host.client.get(url), &ctx).await
     }
 
@@ -1287,6 +1333,10 @@ impl HostCall<'_> {
         let content_type = header(reqwest::header::CONTENT_TYPE);
         let etag = header(reqwest::header::ETAG);
         let location = header(reqwest::header::LOCATION);
+        ctx.note_echo(
+            status.is_success(),
+            header(reqwest::header::HeaderName::from_static(WRITE_SCOPE_HEADER)).as_deref(),
+        );
         if status.is_success() && response.content_length().is_some_and(|len| len > max_bytes as u64) {
             return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
         }
@@ -1770,6 +1820,41 @@ mod tests {
         unmarked.write_scope = None;
         assert!(unmarked.read_object("a/b").await.is_err());
         assert_eq!(mock.requests().len(), sent + 4, "none of the refused requests reached the host");
+    }
+
+    /// Every `.send(` in this file's production code sits in a function that applies the write-scope guard, or in one
+    /// of the two requests that are exempt, so a new request method that skips the guard fails here.
+    #[test]
+    fn every_request_send_site_applies_the_scope_guard_or_is_exempt() {
+        const EXEMPT: &[(&str, &str)] =
+            &[("discover", "discovery"), ("route_probe", "the unauthenticated route probe")];
+        const GUARDED: &[&str] = &["execute", "verb_get_code", "get_blob_bounded"];
+        let src = include_str!("host.rs");
+        let production = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let mut sites = Vec::new();
+        let mut current = String::new();
+        let mut bodies: std::collections::HashMap<String, String> = Default::default();
+        for line in production.lines() {
+            let t = line.trim_start();
+            let t = t.strip_prefix("pub(crate) ").or_else(|| t.strip_prefix("pub ")).unwrap_or(t);
+            let t = t.strip_prefix("async ").unwrap_or(t);
+            if let Some(rest) = t.strip_prefix("fn ") {
+                current = rest.split(['(', '<']).next().unwrap().to_string();
+            }
+            bodies.entry(current.clone()).or_default().push_str(line);
+            if line.contains(".send()") {
+                sites.push(current.clone());
+            }
+        }
+        assert!(sites.len() >= 5, "the scan found its send sites: {sites:?}");
+        for site in &sites {
+            let exempt = EXEMPT.iter().any(|(f, _)| f == site);
+            let guarded = GUARDED.contains(&site.as_str()) && bodies[site].contains("check_scope_class");
+            assert!(
+                exempt || guarded,
+                "a request is sent in `{site}`, which neither applies check_scope_class nor is exempt"
+            );
+        }
     }
 
     #[test]

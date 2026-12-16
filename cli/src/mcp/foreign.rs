@@ -283,13 +283,8 @@ pub fn scope_note(invocation: &restact::host::Invocation, sent: &str, from_forei
     use restact::host::Invocation;
     match invocation {
         Invocation::Ok { write_scope, .. } => {
-            let confirmed = write_scope.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case(sent));
-            (!confirmed).then(|| {
-                format!(
-                    "Warning: the host's answer does not confirm the write scope (no Restact-Write-Scope: {sent} \
-                     echo), so this call may have run without it."
-                )
-            })
+            (!restact::cmdargs::write_scope_echo_confirms(sent, write_scope.as_deref()))
+                .then(|| crate::mcp::write_scope::unconfirmed_text(sent))
         }
         Invocation::Problem(p) if p.status == Some(403) && from_foreign_actions => Some(format!(
             "This call ran with Restact-Write-Scope: none, because the verb is another principal's \

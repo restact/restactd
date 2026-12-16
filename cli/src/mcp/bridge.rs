@@ -983,6 +983,12 @@ impl BridgeServer {
         let host = &self.hosts[host_idx];
 
         let doc = Self::discover_or_error(host, bearer).await?;
+        if self.write_scope.is_some() && !doc.service.has_feature(crate::mcp::foreign::WRITE_SCOPE_FEATURE) {
+            return Err(McpError::invalid_params(
+                crate::mcp::write_scope::missing_feature_text("resources/read", &self.host_names[host_idx]),
+                None,
+            ));
+        }
         if !doc.service.has_feature("data-plane") {
             // Unlike listing, a read cannot degrade to anything useful without the
             // `data-plane` feature — there is no meaningful "empty" answer for one
@@ -996,10 +1002,24 @@ impl BridgeServer {
             ));
         }
 
-        let call = host.with_bearer(bearer).with_plain_read().with_max_body(self.max_blob_bytes);
+        let report = restact::host::EchoReport::default();
+        let mut call = host.with_bearer(bearer).with_max_body(self.max_blob_bytes).with_echo_report(&report);
+        if crate::mcp::write_scope::resource_read_class(&path_and_query) == crate::mcp::write_scope::Class::Plain {
+            call = call.with_plain_read();
+        }
         match call.read_object(&path_and_query).await {
             Ok(Invocation::Ok { bytes, content_type, .. }) => {
-                Ok(resources::body_to_read_result(uri, &bytes, content_type.as_deref()))
+                let mut result = resources::body_to_read_result(uri, &bytes, content_type.as_deref());
+                if let Some(sent) = report.unconfirmed() {
+                    result.contents.push(
+                        rmcp::model::ResourceContents::text(
+                            crate::mcp::write_scope::unconfirmed_text(&sent),
+                            format!("{uri}#write-scope-warning"),
+                        )
+                        .with_mime_type("text/plain"),
+                    );
+                }
+                Ok(result)
             }
             // `Problem::summary()` (not just `detail`) so the message always names the
             // HTTP status/`restact_code`: the reference host's 404 detail ("no object
@@ -1095,6 +1115,19 @@ impl BridgeServer {
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
+        let report = restact::host::EchoReport::default();
+        let mut result = self.data_tool(name, arguments, bearer, &report).await?;
+        crate::mcp::write_scope::add_echo_warning(&mut result, &report);
+        Ok(result)
+    }
+
+    async fn data_tool(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+        report: &restact::host::EchoReport,
+    ) -> Result<CallToolResult, McpError> {
         let is_write = name == tools::PUT_OBJECT_TOOL_NAME || name == tools::DELETE_OBJECT_TOOL_NAME;
         if is_write && !self.allow_data_writes {
             return Err(McpError::invalid_params(
@@ -1113,7 +1146,8 @@ impl BridgeServer {
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
-        let call = crate::mcp::write_scope::apply_class(host.with_bearer(bearer).with_options(options), name);
+        let call = crate::mcp::write_scope::apply_class(host.with_bearer(bearer).with_options(options), name)
+            .with_echo_report(report);
 
         if name == tools::LIST_OBJECTS_TOOL_NAME {
             let args = tools::parse_list_objects_args(arguments)?;
@@ -1209,6 +1243,19 @@ impl BridgeServer {
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
+        let report = restact::host::EchoReport::default();
+        let mut result = self.admin_tool(name, arguments, bearer, &report).await?;
+        crate::mcp::write_scope::add_echo_warning(&mut result, &report);
+        Ok(result)
+    }
+
+    async fn admin_tool(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+        report: &restact::host::EchoReport,
+    ) -> Result<CallToolResult, McpError> {
         if let Some(reason) = admin_tools::refusal(name, &self.gates()) {
             return Err(McpError::invalid_params(reason, None));
         }
@@ -1228,7 +1275,7 @@ impl BridgeServer {
             });
         }
         if name == admin_tools::PUT_BLOB || name == admin_tools::GET_BLOB {
-            return crate::mcp::blobs::call(self, name, arguments, host, bearer).await;
+            return crate::mcp::blobs::call(self, name, arguments, host, bearer, report).await;
         }
         if matches!(name, admin_tools::CREATE_SCHEDULE | admin_tools::CREATE_SUBSCRIPTION)
             && self.foreign_actions != crate::mcp::foreign::ForeignActions::Allow
@@ -1266,7 +1313,7 @@ impl BridgeServer {
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
-        crate::mcp::verb_admin::call(self, name, arguments, host, bearer, options).await
+        crate::mcp::verb_admin::call(self, name, arguments, host, bearer, options, report).await
     }
 
     /// Dispatch for the M8 static generic invoker (`invoke_verb`), called by

@@ -278,11 +278,16 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
 | Refuse | `deploy_verb`, `delete_verb`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, `create_schedule`, `create_subscription`, `delete_registration` | refused by the bridge, nothing sent |
 | Local | `host_features` | reads discovery only |
 
-A call that starts a respond-async operation keeps the scope it started under, so polling it needs none (ADR-0187 D7). A schedule, a
-subscription or a lifecycle hook runs later as the caller, outside any request scope (ADR-0187 D11), so the bridge refuses the requests that
-create or change one rather than let them escape the bound. A call to a host without `invocation-write-scope` is refused before anything but
-discovery is sent. The host's own refusals (a write outside the scope, entry into another owner's `runs_as=owner` verb) reach the client as the host
-sent them. The answer to a call that sent a scope carries a warning when the host's `Restact-Write-Scope` echo does not confirm it.
+The host refuses the field on a route it has no rule for rather than accept a bound it cannot apply, so a `Refuse` request
+would change state outside the scope; the bridge refuses it instead of sending it unbounded. A schedule or subscription fires later with no
+request scope, and a deploy can register lifecycle hooks, which run under their registrant (ADR-0187 D11). A call that starts a
+respond-async operation keeps the scope it started under, so polling it needs none (ADR-0187 D7). A resource read is classed by its route:
+an object (with or without `?meta`) or `<object>:<verb>` carries the scope, `<object>:<verb>/<property>` and `resources/list` (`GET /v1`) go
+without. A call to a host without `invocation-write-scope`, a resource read included, is refused before anything but discovery is sent.
+The host's own refusals (a write outside the scope, entry into another owner's `runs_as=owner` verb) reach the client as the host sent
+them. A successful answer to a request that sent a scope carries a warning when the host's `Restact-Write-Scope` echo does not match what
+was sent (paths compared exactly): on an invocation, a data tool, a blob tool, a `?meta` read and a resource read (as an added text
+content). The write has already committed by then; the discovery check is the defence.
 
 ### OpenAPI document
 

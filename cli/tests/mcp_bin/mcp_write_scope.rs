@@ -362,13 +362,28 @@ fn blob_calls() -> Vec<(&'static str, &'static str, Value)> {
     ]
 }
 
-fn temp_root(tag: &str) -> std::path::PathBuf {
+/// A file root under the system temp directory (TMPDIR is honoured), removed when it goes out of scope.
+struct TempRoot(std::path::PathBuf);
+
+impl std::ops::Deref for TempRoot {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_root(tag: &str) -> TempRoot {
     let root = std::env::temp_dir().join(format!("restact-scope-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("up.bin"), b"payload").unwrap();
-    // A test that ran earlier in this process with the same tag left its download behind.
-    let _ = std::fs::remove_file(root.join("down.bin"));
-    root
+    TempRoot(root)
 }
 
 const ADMIN_ENV: &[(&str, &str)] = &[
@@ -1104,4 +1119,128 @@ fn a_good_scope_starts() {
             "{v:?}: the bridge starts (exit {code:?}): {stderr}"
         );
     }
+}
+
+// ---------------------------------------------------------------- resource reads
+
+fn read_resource(s: &mut Session, uri: &str) -> Value {
+    s.rpc("resources/read", json!({"uri": uri}))
+}
+
+#[test]
+fn a_resource_read_carries_the_scope_by_the_shape_of_its_route() {
+    let _g = serial();
+    let stub = Stub::start(&[FEATURES, &["object-listing"]].concat(), plain_verbs());
+    let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow"), (VAR, RAW_LIST)]));
+    let mut wrong = Vec::new();
+    // (uri path, whether the host takes the field on that route)
+    for (path, takes) in [
+        ("agent/notes/a", true),
+        ("agent/notes/a?meta=provenance", true),
+        ("demo:fn", true),
+        ("demo:act/code", false),
+        ("demo:act/policy", false),
+    ] {
+        let mark = stub.mark();
+        let r = read_resource(&mut s, &format!("{}/v1/{path}", stub.url));
+        let calls = stub.calls_since(mark);
+        if calls.len() != 1 || r.get("error").is_some() {
+            wrong.push(format!("{path}: want one served request, got {calls:?} / {r}"));
+            continue;
+        }
+        let want = takes.then_some(CANON_LIST);
+        if calls[0].scope.as_deref() != want {
+            wrong.push(format!("{path}: sent {:?}, want {want:?}", calls[0].scope));
+        }
+    }
+    let mark = stub.mark();
+    let _ = s.rpc("resources/list", json!({}));
+    let calls = stub.calls_since(mark);
+    if calls.is_empty() || calls.iter().any(|c| c.scope.is_some()) {
+        wrong.push(format!("resources/list must be a plain read: {calls:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_resource_read_on_a_host_without_the_feature_is_refused_and_sends_nothing() {
+    let _g = serial();
+    let without: Vec<&str> = FEATURES.iter().copied().filter(|f| *f != FEATURE).collect();
+    let stub = Stub::start(&without, plain_verbs());
+    let mut s = Session::start(&env_with(&stub, &[(VAR, ONE)]));
+    for path in ["agent/notes/a", "demo:fn", "demo:act/code"] {
+        let r = read_resource(&mut s, &format!("{}/v1/{path}", stub.url));
+        let text = r.to_string();
+        assert!(r.get("error").is_some() && text.contains(VAR) && text.contains(FEATURE), "{path}: {text}");
+    }
+    assert!(stub.calls().is_empty(), "nothing beyond discovery: {:?}", stub.calls());
+}
+
+// ---------------------------------------------------------------- the echo on data tools
+
+const WARNING: &str = "does not confirm the write scope";
+
+fn echo_stub(echo: Echo) -> Stub {
+    Stub::start_with(Cfg {
+        features: FEATURES.iter().map(|s| (*s).to_string()).collect(),
+        verbs: plain_verbs(),
+        echo,
+        problems: vec![],
+    })
+}
+
+#[test]
+fn a_data_result_whose_echo_does_not_confirm_the_scope_carries_the_warning() {
+    let _g = serial();
+    let data = [
+        ("put_object", json!({"path": "agent/notes/a", "value": {"k": 1}})),
+        ("delete_object", json!({"path": "agent/notes/a"})),
+        ("get_object", json!({"path": "agent/notes/a"})),
+        ("get_provenance", json!({"path": "agent/notes/a"})),
+        ("get_access", json!({"path": "agent/notes/a"})),
+        ("get_policy", json!({"path": "agent/notes/a"})),
+    ];
+    for (what, echo, warned) in [
+        ("missing", Echo::Missing, true),
+        ("another scope", Echo::Fixed(r#""agent/other""#.to_string()), true),
+        ("a different case", Echo::Fixed(r#""Agent/notes", "agent/logs""#.to_string()), true),
+        ("matching", Echo::Same, false),
+    ] {
+        let stub = echo_stub(echo);
+        let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow"), (VAR, RAW_LIST)]));
+        for (tool, args) in data.clone() {
+            let text = said(&s.call(tool, args));
+            assert_eq!(text.contains(WARNING), warned, "{what} {tool}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_blob_result_and_a_resource_read_carry_the_echo_warning_too() {
+    let _g = serial();
+    let root = temp_root("echo");
+    let root_s = root.to_string_lossy().to_string();
+    let stub = echo_stub(Echo::Missing);
+    let mut envs =
+        env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow"), ("RESTACT_MCP_FILE_ROOT", root_s.as_str())]);
+    envs.push((VAR, ONE));
+    let mut s = Session::start(&envs);
+    for (tool, args) in [
+        ("put_blob", json!({"path": "agent/notes/b", "file": "up.bin", "content_type": "application/octet-stream"})),
+        ("get_blob", json!({"path": "agent/notes/b", "file": "down.bin"})),
+    ] {
+        let text = said(&s.call(tool, args));
+        assert!(text.contains(WARNING), "{tool}: {text}");
+    }
+    let r = read_resource(&mut s, &format!("{}/v1/agent/notes/a", stub.url));
+    assert!(r.to_string().contains(WARNING), "{r}");
+}
+
+#[test]
+fn an_own_path_scope_on_a_data_write_is_confirmed_by_its_own_echo() {
+    let _g = serial();
+    let stub = echo_stub(Echo::Same);
+    let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "read-only"), (VAR, ONE)]));
+    let text = said(&s.call("put_object", json!({"path": "agent/notes/x", "value": {"k": 1}})));
+    assert!(!text.contains(WARNING), "{text}");
 }

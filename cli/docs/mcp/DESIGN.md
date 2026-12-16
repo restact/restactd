@@ -2008,7 +2008,7 @@ the caller may invoke. The variable is the wire value of the `Restact-Write-Scop
 parsed at startup by the client core's `parse_write_scope_wire`, which reuses the `restact call --write-scope` member rules. Any error exits 2
 naming the variable. The bridge sends one canonical form (members joined by `, `).
 
-- **One table.** `cli/src/mcp/write_scope.rs` classes each built-in tool `Send`, `Plain`, `Refuse` or `Local`; a discovered verb's tool is `Send`.
+- **One table.** `cli/src/mcp/write_scope.rs` classes each built-in tool `Send`, `Plain`, `Refuse` or `Local`, and the resource methods (`resources/list` is `Plain`; a read is `Send` unless its route is a verb property); a discovered verb's tool is `Send`.
   A test fails for a reserved tool name with no class. The host takes the field only on `/v1` object and invocation routes and answers
   `400` elsewhere (ADR-0187), which is why a safe read elsewhere goes without it and an unsafe request there is refused.
 - **Two guards.** `BridgeServer::with_write_scope` sets the scope as the default of every `HostClient`; the client core then refuses, before
@@ -2019,9 +2019,9 @@ naming the variable. The bridge sends one canonical form (members joined by `, `
 - **Composition with ADR-0190.** The narrower wins: a call ADR-0190 sends with `none` stays `none`, one it refuses stays refused, a configured
   `none` is `none` everywhere, and an object write that ADR-0190 bounds to its own path goes with that path when it lies inside a configured
   member and with the configured scope when it does not.
-- **Echo.** The warning of D34 compares the echo with whatever scope the call sent. The D34 note on a `403` is added only when ADR-0190 alone chose `none`.
+- **Echo.** The warning of D34 compares the echo with whatever scope the call sent, as parsed scopes with paths compared exactly, and every `Send` result (data, blob and `?meta` tools, scoped resource reads) carries it, not only an invocation. The D34 note on a `403` is added only when ADR-0190 alone chose `none`.
 - **What outlives a request.** The scope binds one call tree. A respond-async call keeps its scope (D7); a schedule, a subscription or a hook does
-  not (D11), so those requests are `Refuse` rather than sent and trusted.
+  not (D11), so those requests are `Refuse` rather than sent and trusted. The reason that holds for every `Refuse` tool is that the host takes no scope on the route and would change state outside it; the schedule and hook consequences are named only on the tools they are true of.
 
 ### D34 — another principal's stateful actions: `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190, restactd#1844)
 

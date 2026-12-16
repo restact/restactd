@@ -114,6 +114,41 @@ pub fn tool_class(name: &str) -> Class {
     class_of(name).unwrap_or(Class::Send)
 }
 
+/// The resource methods, in the same table as the tools: listing is `GET /v1`, which takes no scope; a read is
+/// classed by the shape of its route, see [`resource_read_class`].
+const RESOURCE_METHODS: &[(&str, Class)] = &[("resources/list", Class::Plain), ("resources/read", Class::Send)];
+
+/// The class of an MCP resource method.
+pub fn resource_method_class(method: &str) -> Option<Class> {
+    RESOURCE_METHODS.iter().find(|(m, _)| *m == method).map(|(_, c)| *c)
+}
+
+/// The class of one `resources/read` of `path_and_query` (what follows `/v1/`): an object (with or without `?meta`)
+/// or an invocation `<obj>:<verb>` is `Send`; a verb property `<obj>:<verb>/<property>` is a route the host
+/// refuses the field on, so `Plain`.
+pub fn resource_read_class(path_and_query: &str) -> Class {
+    let path = path_and_query.split(['?', '#']).next().unwrap_or("");
+    match path.split_once(':') {
+        Some((_, after)) if after.contains('/') => Class::Plain,
+        _ => resource_method_class("resources/read").unwrap_or(Class::Send),
+    }
+}
+
+/// The warning for an answer that did not echo the `sent` scope.
+pub fn unconfirmed_text(sent: &str) -> String {
+    format!(
+        "Warning: the host's answer does not confirm the write scope (no matching Restact-Write-Scope: {sent} \
+         echo), so this call may have run without it."
+    )
+}
+
+/// Append the unconfirmed-echo warning to `result` when `report` holds one.
+pub fn add_echo_warning(result: &mut CallToolResult, report: &restact::host::EchoReport) {
+    if let Some(sent) = report.unconfirmed() {
+        result.content.push(rmcp::model::ContentBlock::text(unconfirmed_text(&sent)));
+    }
+}
+
 /// Mark `call` a plain read when `name` is classed `Plain`.
 pub fn apply_class<'a>(call: HostCall<'a>, name: &str) -> HostCall<'a> {
     if class_of(name) == Some(Class::Plain) {
@@ -123,15 +158,30 @@ pub fn apply_class<'a>(call: HostCall<'a>, name: &str) -> HostCall<'a> {
     }
 }
 
+/// The refusal text for a host that cannot apply the scope.
+pub fn missing_feature_text(what: &str, host: &str) -> String {
+    format!(
+        "'{what}' is refused: {VARIABLE} is set and host '{host}' does not advertise the `{WRITE_SCOPE_FEATURE}` \
+         feature, so the host cannot apply the scope. Nothing was sent. Unset {VARIABLE} to call it unbounded"
+    )
+}
+
 /// The refusal for a host that cannot apply the scope.
 pub fn missing_feature(tool: &str, host: &str) -> CallToolResult {
-    tools::option_refusal_titled(
-        "write scope refused",
-        &format!(
-            "'{tool}' is refused: {VARIABLE} is set and host '{host}' does not advertise the `{WRITE_SCOPE_FEATURE}` \
-             feature, so the host cannot apply the scope. Nothing was sent. Unset {VARIABLE} to call it unbounded"
-        ),
-    )
+    tools::option_refusal_titled("write scope refused", &missing_feature_text(tool, host))
+}
+
+/// What a refused tool's request does beyond changing state, where that is true of it.
+fn consequence(tool: &str) -> &'static str {
+    match tool {
+        admin::CREATE_SCHEDULE | admin::CREATE_SUBSCRIPTION => {
+            " A schedule or subscription fires later with no request scope."
+        }
+        tools::DEPLOY_VERB_TOOL_NAME => {
+            " A deploy can register lifecycle hooks, which run under their registrant (ADR-0187 D11)."
+        }
+        _ => "",
+    }
 }
 
 /// The refusal for a request on a route the host takes no scope on.
@@ -139,9 +189,10 @@ pub fn cannot_bound(tool: &str) -> CallToolResult {
     tools::option_refusal_titled(
         "write scope refused",
         &format!(
-            "'{tool}' is refused: {VARIABLE} is set and the host cannot bound this request. It takes the write scope \
-             only on object and invocation routes, and what this creates or changes (a schedule, a subscription or a \
-             hook) later runs outside any request scope. Nothing was sent. Unset {VARIABLE} to call it"
+            "'{tool}' is refused: {VARIABLE} is set and the host cannot bound this request. It takes no write scope \
+             on this route (it refuses the field there rather than accept a bound it has no rule for), so the request \
+             would change state outside the scope.{} Nothing was sent. Unset {VARIABLE} to call it",
+            consequence(tool)
         ),
     )
 }
@@ -156,6 +207,34 @@ mod tests {
         assert!(unclassified.is_empty(), "classify these in CLASSES: {unclassified:?}");
         let stale: Vec<_> = CLASSES.iter().map(|(n, _)| *n).filter(|n| !tools::reserved_names().contains(*n)).collect();
         assert!(stale.is_empty(), "classified but not a built-in tool: {stale:?}");
+    }
+
+    #[test]
+    fn a_resource_read_is_classed_by_its_route() {
+        for (path, class) in [
+            ("a/b", Class::Send),
+            ("a/b?meta=access", Class::Send),
+            ("demo:fn", Class::Send),
+            ("demo:act/code", Class::Plain),
+            ("a/b:act/policy?x=1", Class::Plain),
+        ] {
+            assert_eq!(resource_read_class(path), class, "{path}");
+        }
+        assert_eq!(resource_method_class("resources/list"), Some(Class::Plain));
+    }
+
+    #[test]
+    fn a_refusal_gives_the_tool_specific_consequence_only_where_true() {
+        let text = |r: &CallToolResult| format!("{:?}", r.content);
+        assert!(text(&cannot_bound("create_schedule")).contains("fires later"));
+        assert!(text(&cannot_bound("deploy_verb")).contains("lifecycle hooks"));
+        for tool in ["set_verb_policy", "delete_verb", "rollback_verb"] {
+            let t = text(&cannot_bound(tool));
+            assert!(
+                !t.contains("fires later") && !t.contains("lifecycle") && t.contains("cannot bound"),
+                "{tool}: {t}"
+            );
+        }
     }
 
     #[test]

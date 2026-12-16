@@ -384,6 +384,18 @@ pub fn parse_write_scope_wire(value: &str) -> Result<WireScope, String> {
     Ok(WireScope::Prefixes { members, canonical })
 }
 
+/// Whether the host's echo of the write scope confirms the `sent` value. Both are compared as parsed scopes, so
+/// spacing does not matter and paths are compared exactly; a value that is no scope is compared as text.
+pub fn write_scope_echo_confirms(sent: &str, echo: Option<&str>) -> bool {
+    let Some(echo) = echo else { return false };
+    match (parse_write_scope_wire(sent), parse_write_scope_wire(echo)) {
+        (Ok(WireScope::None), Ok(WireScope::None)) => true,
+        (Ok(WireScope::Prefixes { members: a, .. }), Ok(WireScope::Prefixes { members: b, .. })) => a == b,
+        (Ok(_), Ok(_)) => false,
+        _ => sent.trim() == echo.trim(),
+    }
+}
+
 /// The `Restact-Write-Scope` value: an RFC 9651 List of Strings, or the Token `none`. `None` when no
 /// scope was asked for.
 pub fn write_scope_value(paths: &[String], none: bool) -> Result<Option<String>, String> {
@@ -406,4 +418,20 @@ pub fn write_scope_value(paths: &[String], none: bool) -> Result<Option<String>,
     let members =
         paths.iter().map(|p| write_scope_member(p).map(|m| format!("\"{m}\""))).collect::<Result<Vec<_>, _>>()?;
     Ok(Some(members.join(", ")))
+}
+
+#[cfg(test)]
+mod write_scope_echo_tests {
+    use super::write_scope_echo_confirms as confirms;
+
+    #[test]
+    fn an_echo_confirms_only_the_same_scope() {
+        assert!(confirms("none", Some(" none ")));
+        assert!(confirms("\"a/b\", \"c\"", Some("\"a/b\",\"c\"")));
+        assert!(!confirms("\"a/b\"", Some("\"A/b\"")), "paths are case-sensitive");
+        assert!(!confirms("\"a/b\"", Some("\"a/b\", \"c\"")));
+        assert!(!confirms("none", Some("\"a\"")));
+        assert!(!confirms("none", Some("None")));
+        assert!(!confirms("\"a/b\"", None));
+    }
 }
