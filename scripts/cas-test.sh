@@ -915,7 +915,7 @@ nested_anchor_suite() {
   code "[$m] alice creates outer anchor pinest" 201 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest"
   code "[$m] bob creates pinest/agent" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"v"}' "$B/v1/pinest/agent"
   code "[$m] alice marks pinest/agent" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent"
-  body "[$m] outer owner reads the nested anchor's policy back" '"inherit":true' "${AH[@]}" "$B/v1/pinest/agent?meta=policy"
+  body "[$m] outer owner reads the nested anchor's policy back" '"source":"self"' "${AH[@]}" "$B/v1/pinest/agent?meta=policy"
   body "[$m] outer owner reads it back raw" '"inherit":true' "${AH[@]}" "$B/v1/pinest/agent?meta=policy&raw=1"
   code "[$m] nested owner bob reads no policy back" 404 "${BH[@]}" "$B/v1/pinest/agent?meta=policy"
   code "[$m] stranger carol reads no policy back" 404 "${CH[@]}" "$B/v1/pinest/agent?meta=policy"
@@ -928,7 +928,7 @@ nested_anchor_suite() {
   # Three levels: pinest (alice) / agent (bob) / c1 (alice, marked by the agent): the agent manages c1.
   code "[$m] alice creates pinest/agent/c1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v"}' "$B/v1/pinest/agent/c1"
   code "[$m] the agent marks c1" 204 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent/c1"
-  body "[$m] the agent reads c1's policy back" '"inherit":true' "${BH[@]}" "$B/v1/pinest/agent/c1?meta=policy"
+  body "[$m] the agent reads c1's policy back" '"source":"self"' "${BH[@]}" "$B/v1/pinest/agent/c1?meta=policy"
   code "[$m] the agent rewrites c1's policy" 204 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent/c1"
   code "[$m] c1's own owner alice does not manage it" 403 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent/c1"
   code "[$m] outer owner alice clears the nested anchor's policy" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":null}' "$B/v1/pinest/agent"

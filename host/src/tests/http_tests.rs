@@ -5836,7 +5836,8 @@ async fn policy_inheritance_discovery_cases() {
         let st = auth_state_inherit();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        const MARKED: &[u8] = br#"{"$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}}"#;
+        const MARKED: &[u8] =
+            br#"{"$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}}"#;
         assert_eq!(put_json_as(&st, "/v1/ws", &alice, MARKED).await, StatusCode::CREATED);
         assert_eq!(put_json_as(&st, "/v1/ws/agent", &bob, br#"{"k":"v"}"#).await, StatusCode::CREATED);
         assert_eq!(put_json_as(&st, "/v1/ws/agent", &alice, MARKED).await, StatusCode::NO_CONTENT, "setup: mark it");

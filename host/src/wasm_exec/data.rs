@@ -2161,8 +2161,8 @@ impl ExecCtx {
         // already-owned. Placed before the precondition's comparison, so a CAS create
         // under a governed anchor still passes the admission gate.
         self.check_creation_gate(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
-        // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance,
-        // and a marked anchor's own owner too; ADR-0062 Q3, ADR-0064), decided by `may_set_policy`.
+        // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance;
+        // ADR-0062 Q3, ADR-0064), decided by `may_set_policy`.
         // The readability decision comes first: a caller who may not read an
         // existing object is answered as for an absent one, by these gates too.
         let effective = self.effective_object_policy(object_path, &fresh);
@@ -4718,10 +4718,11 @@ impl ExecCtx {
     }
 
     /// May `principal` set the `$policy` of the object whose stored attrs are `own` (empty for a
-    /// creating write), and so read it back: the nearest marked anchor's owner under governance
-    /// (ADR-0062 Q3; and, when the object is itself a marked anchor, its own owner too, ADR-0064),
-    /// else the object's own owner. A creating write at an ungoverned path is the creator's. The one
-    /// decision behind every `$policy` write and the readback.
+    /// creating write), and so read it back: the owner of the nearest marked anchor strictly above
+    /// it, alone, whether or not the object is itself a marked anchor (ADR-0062 Q3, ADR-0064); else
+    /// the object's own owner. A creating write at an ungoverned path is the creator's. The marker
+    /// on the object's own record does not enter the decision. The one decision behind every
+    /// `$policy` write and the readback.
     pub(crate) fn may_set_policy(
         &self,
         object_path: &str,
@@ -4729,11 +4730,7 @@ impl ExecCtx {
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
         match self.nearest_marked_anchor(object_path).map_err(|e| self.anchor_walk_refusal(object_path, &e))? {
-            Some((_, a_attrs)) => {
-                let marked_self = self.policy_inheritance
-                    && own.str_of("$policy").is_some_and(crate::store::object_policy_marked_inherit);
-                Ok(owns(principal, &a_attrs) && (!marked_self || owns(principal, own)))
-            }
+            Some((_, a_attrs)) => Ok(owns(principal, &a_attrs)),
             None => Ok(own.is_empty() || owns(principal, own)),
         }
     }
@@ -4751,10 +4748,9 @@ impl ExecCtx {
             return Ok(true);
         }
         let detail = match self.nearest_marked_anchor(object_path) {
-            Ok(Some((anchor, a_attrs))) if !owns(principal, &a_attrs) => {
+            Ok(Some((anchor, _))) => {
                 format!("writing '$policy' on '{object_path}' requires the owner of governing anchor '{anchor}'")
             }
-            Ok(Some(_)) => format!("writing '$policy' on governing anchor '{object_path}' requires its own owner"),
             _ => format!("writing '$policy' on '{object_path}' requires its owner"),
         };
         Err(InvokeError::Forbidden(detail))

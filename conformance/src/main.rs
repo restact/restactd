@@ -8346,7 +8346,8 @@ fn authz_checks(
             let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
             let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
             let marked = r#""$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}"#;
-            let marked_alice_only = r#""$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+            let marked_alice_only =
+                r#""$policy":{"inherit":true,"read":["public"],"write":["sub:alice"],"delete":["owner"]}"#;
             let grab = r#""$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["public"]}"#;
             let outer = format!("/v1/confnest{uid}");
             let nested = format!("{outer}/agent");
