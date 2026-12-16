@@ -20,7 +20,11 @@ use std::cmp::Ordering;
 
 /// The longest input to a URL, in UTF-8 bytes (Chromium's limit; the standard has none).
 const MAX_INPUT: usize = 2 * 1024 * 1024;
+/// What a URL's serialization may grow to by setters: three bytes for each input byte, which is the most one parse makes of an
+/// input of `MAX_INPUT`, plus the scheme and delimiters.
+const MAX_HREF: usize = 3 * MAX_INPUT + 4096;
 const INVALID: &str = "Invalid URL";
+const TOO_LONG: &str = "The URL is too long";
 /// Bytes a held URL costs beyond its serialization (the parsed offsets and the object).
 const URL_OVERHEAD: usize = 256;
 /// Bytes a held pair costs beyond its text (two strings and their allocation headers), and a list's own.
@@ -141,13 +145,35 @@ fn js_bytes<'js>(ctx: &Ctx<'js>, s: &[u8]) -> Result<Value<'js>> {
     text.finish()
 }
 
+/// A string in Rust memory with its hold on the script heap, released with it, so what a script makes of one is never beyond the cap.
+#[derive(Default)]
+struct Held {
+    text: String,
+    _hold: Option<Charge>,
+}
+
+impl std::ops::Deref for Held {
+    type Target = String;
+
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+
+impl Held {
+    /// A string short enough that the hold would cost more than it counts.
+    fn small(text: String) -> Self {
+        Held { text, _hold: None }
+    }
+}
+
 fn utf8(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// The argument as a USVString (`ToString` with each lone surrogate replaced by U+FFFD), read in pieces. `None` when it is
 /// over `cap` bytes of UTF-8, which the string's length rules out before any of it is converted.
-fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize) -> Result<Option<String>> {
+fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize) -> Result<Option<Held>> {
     let s = buffer::to_string_value(ctx, v)?;
     live(ctx)?;
     let units = buffer::string_len(ctx, &s)?;
@@ -159,7 +185,7 @@ fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize) -> Result<Option<
         return buffer::with_wtf8(ctx, &s, |b| {
             let mut out = Vec::with_capacity(b.len());
             scrub_into(ctx, &mut out, b)?;
-            Ok(Some(utf8(out)))
+            Ok(Some(Held::small(utf8(out))))
         });
     }
     let (mut holds, mut parts, mut total, mut over) = (Vec::new(), Vec::<String>::new(), 0usize, false);
@@ -181,18 +207,19 @@ fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize) -> Result<Option<
     join(ctx, &parts, total).map(Some)
 }
 
-/// The pieces as one string in Rust memory the cap is told about. Each piece was validated on its own, so no step is long.
-fn join(ctx: &Ctx, parts: &[String], total: usize) -> Result<String> {
-    let _whole = meter::hold(ctx, total)?;
+/// The pieces as one string in Rust memory the cap is told about for as long as the string lives. Each piece was validated on its
+/// own, so no step is long.
+fn join(ctx: &Ctx, parts: &[String], total: usize) -> Result<Held> {
+    let whole = meter::hold(ctx, total)?;
     let mut out = String::with_capacity(total);
     for p in parts {
         meter::charge(ctx, p.len() / 16 + 1)?;
         out.push_str(p);
     }
-    Ok(out)
+    Ok(Held { text: out, _hold: Some(whole) })
 }
 
-fn usv<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> Result<String> {
+fn usv<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> Result<Held> {
     Ok(usv_capped(ctx, v, usize::MAX)?.unwrap_or_default())
 }
 
@@ -221,6 +248,49 @@ struct Pairs {
     held: usize,
     _hold: Option<Charge>,
     owed: usize,
+}
+
+/// Compares names and values a window at a time and pays the interrupt budget as it goes (a unit for 8 bytes, as `sort` does), so
+/// two long texts that differ only at the end are not one native stretch between charges. The units owed are paid at 256.
+struct Matcher<'a, 'js> {
+    ctx: &'a Ctx<'js>,
+    owed: usize,
+}
+
+impl<'a, 'js> Matcher<'a, 'js> {
+    fn new(ctx: &'a Ctx<'js>) -> Self {
+        Matcher { ctx, owed: 0 }
+    }
+
+    fn owe(&mut self, units: usize) -> Result<()> {
+        self.owed += units;
+        if self.owed >= 256 {
+            meter::charge(self.ctx, std::mem::take(&mut self.owed))?;
+        }
+        Ok(())
+    }
+
+    fn same(&mut self, a: &[u8], b: &[u8]) -> Result<bool> {
+        self.owe(1)?;
+        if a.len() != b.len() {
+            return Ok(false);
+        }
+        let mut at = 0;
+        while at < a.len() {
+            let end = (at + WINDOW).min(a.len());
+            let equal = a[at..end] == b[at..end];
+            self.owe((end - at) / 8 + 1)?;
+            if !equal {
+                return Ok(false);
+            }
+            at = end;
+        }
+        Ok(true)
+    }
+
+    fn finish(mut self) -> Result<()> {
+        meter::charge(self.ctx, std::mem::take(&mut self.owed))
+    }
 }
 
 /// Appends `src` to `out` in pieces of at most 256 KiB, charging each.
@@ -256,8 +326,22 @@ impl Pairs {
         self.spans.get(i).map_or(&[][..], |s| self.slice(s.value, s.value_len))
     }
 
+    /// What the list holds of the script heap's: the text's capacity, which is what the allocator gave and not what is written.
     fn needed(&self) -> usize {
-        self.text.len() + PAIR_OVERHEAD * self.spans.len() + LIST_OVERHEAD
+        self.text.capacity() + PAIR_OVERHEAD * self.spans.len() + LIST_OVERHEAD
+    }
+
+    /// Makes room for `extra` more bytes of text. The new block lives beside the old one while the text moves, so it is held first:
+    /// the cap, not the host's outer limit, ends a list that grows too far.
+    fn reserve(&mut self, ctx: &Ctx, extra: usize) -> Result<()> {
+        let need = self.text.len() + extra;
+        let cap = self.text.capacity();
+        if need <= cap {
+            return Ok(());
+        }
+        let grown = need.max(cap + cap / 2);
+        let _beside = meter::hold(ctx, grown)?;
+        self.text.try_reserve_exact(grown - self.text.len()).map_err(|_| rquickjs::Error::Allocation)
     }
 
     fn rehold(&mut self, ctx: &Ctx) -> Result<()> {
@@ -288,7 +372,7 @@ impl Pairs {
     }
 
     fn push(&mut self, ctx: &Ctx, name: &[u8], value: &[u8]) -> Result<()> {
-        let _copy = meter::hold(ctx, if name.len() + value.len() > WINDOW { name.len() + value.len() } else { 0 })?;
+        self.reserve(ctx, name.len() + value.len())?;
         let a = self.text.len();
         copy_in(ctx, &mut self.text, name)?;
         let b = self.text.len();
@@ -299,6 +383,8 @@ impl Pairs {
 
     /// Adds the pair whose urlencoded name and value are given, decoded straight into the text.
     fn push_decoded(&mut self, ctx: &Ctx, name: &str, value: &str) -> Result<()> {
+        // A decoded text is never longer than its encoding.
+        self.reserve(ctx, name.len() + value.len())?;
         let a = self.text.len();
         decode_into(ctx, name, &mut self.text)?;
         let b = self.text.len();
@@ -307,9 +393,28 @@ impl Pairs {
         self.add(ctx, a, b, c)
     }
 
+    /// Whether pair `i` has this name, and this value when one is given.
+    fn hit(&self, by: &mut Matcher, i: usize, name: &[u8], value: Option<&[u8]>) -> Result<bool> {
+        if !by.same(self.name(i), name)? {
+            return Ok(false);
+        }
+        match value {
+            Some(v) => by.same(self.value(i), v),
+            None => Ok(true),
+        }
+    }
+
     fn find(&self, ctx: &Ctx, name: &[u8]) -> Result<Option<usize>> {
         meter::charge(ctx, 2 * self.len() + 1)?;
-        Ok((0..self.len()).find(|&i| self.name(i) == name))
+        let mut by = Matcher::new(ctx);
+        for i in 0..self.len() {
+            if self.hit(&mut by, i, name, None)? {
+                by.finish()?;
+                return Ok(Some(i));
+            }
+        }
+        by.finish()?;
+        Ok(None)
     }
 
     /// Rewrites the text with the pairs `keep` names, in list order, and `value` as the value of pair `at`.
@@ -340,8 +445,12 @@ impl Pairs {
 
     fn remove(&mut self, ctx: &Ctx, name: &[u8], value: Option<&[u8]>) -> Result<()> {
         meter::charge(ctx, 2 * self.len() + 1)?;
-        let keep: Vec<bool> =
-            (0..self.len()).map(|i| !(self.name(i) == name && value.is_none_or(|v| v == self.value(i)))).collect();
+        let mut by = Matcher::new(ctx);
+        let mut keep = Vec::with_capacity(self.len());
+        for i in 0..self.len() {
+            keep.push(!self.hit(&mut by, i, name, value)?);
+        }
+        by.finish()?;
         if keep.iter().all(|&k| k) {
             return Ok(());
         }
@@ -350,7 +459,12 @@ impl Pairs {
 
     fn set(&mut self, ctx: &Ctx, name: &[u8], value: &[u8]) -> Result<()> {
         let Some(first) = self.find(ctx, name)? else { return self.push(ctx, name, value) };
-        let keep: Vec<bool> = (0..self.len()).map(|i| i <= first || self.name(i) != name).collect();
+        let mut by = Matcher::new(ctx);
+        let mut keep = Vec::with_capacity(self.len());
+        for i in 0..self.len() {
+            keep.push(i <= first || !self.hit(&mut by, i, name, None)?);
+        }
+        by.finish()?;
         self.rebuild(ctx, &keep, Some((first, value)))
     }
 
@@ -517,8 +631,9 @@ fn parse_pairs(ctx: &Ctx, input: &str) -> Result<Pairs> {
     Ok(pairs)
 }
 
-/// Feeds the application/x-www-form-urlencoded serialization of the list to `sink` in pieces of a few KiB, charging each.
-fn serialize_with(ctx: &Ctx, pairs: &Pairs, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+/// Feeds the application/x-www-form-urlencoded serialization of the list to `sink` in pieces of a few KiB, charging each, until
+/// the sink answers `false`.
+fn serialize_with(ctx: &Ctx, pairs: &Pairs, mut sink: impl FnMut(&[u8]) -> Result<bool>) -> Result<()> {
     let mut buf: Vec<u8> = Vec::with_capacity(4 * SER_WINDOW);
     for i in 0..pairs.len() {
         if i > 0 {
@@ -534,33 +649,42 @@ fn serialize_with(ctx: &Ctx, pairs: &Pairs, mut sink: impl FnMut(&[u8]) -> Resul
                 }
                 meter::charge(ctx, chunk.len() / 2 + 1)?;
                 if buf.len() >= 3 * SER_WINDOW {
-                    sink(&buf)?;
+                    if !sink(&buf)? {
+                        return Ok(());
+                    }
                     buf.clear();
                 }
             }
         }
         meter::charge(ctx, 2)?;
     }
-    sink(&buf)
+    sink(&buf).map(drop)
 }
 
 /// The serialization as a string a script can read.
 fn serialize_js<'js>(ctx: &Ctx<'js>, pairs: &Pairs) -> Result<Value<'js>> {
     let mut text = Text::new(ctx, false, true);
-    serialize_with(ctx, pairs, |b| text.emit(b))?;
+    serialize_with(ctx, pairs, |b| text.emit(b).map(|()| true))?;
     text.finish()
 }
 
-/// The serialization in Rust memory, for a URL's query.
-fn serialize_rust(ctx: &Ctx, pairs: &Pairs) -> Result<String> {
-    let (mut holds, mut parts, mut total) = (Vec::new(), Vec::<String>::new(), 0usize);
+/// The serialization in Rust memory, for a URL's query. `None` when it is over `max` bytes, which it stops short of writing.
+fn serialize_rust(ctx: &Ctx, pairs: &Pairs, max: usize) -> Result<Option<Held>> {
+    let (mut holds, mut parts, mut total, mut over) = (Vec::new(), Vec::<String>::new(), 0usize, false);
     serialize_with(ctx, pairs, |b| {
+        if total + b.len() > max {
+            over = true;
+            return Ok(false);
+        }
         holds.push(meter::hold(ctx, b.len())?);
         total += b.len();
         parts.push(utf8(b.to_vec()));
-        Ok(())
+        Ok(true)
     })?;
-    join(ctx, &parts, total)
+    if over {
+        return Ok(None);
+    }
+    join(ctx, &parts, total).map(Some)
 }
 
 /// The character that starts at `at` in UTF-8 text.
@@ -704,7 +828,7 @@ fn parse_args<'js>(ctx: &Ctx<'js>, input: Option<Value<'js>>, base: Option<Value
         Some(Some(b)) => Some(b),
         None => None,
     };
-    let len = input.len() + base.as_ref().map_or(0, String::len);
+    let len = input.len() + base.as_ref().map_or(0, |b| b.len());
     meter::charge(ctx, 2 * len + 1)?;
     // The parser keeps a serialization and a few working copies beside the input.
     let _scratch = meter::hold(ctx, 3 * len + 4096)?;
@@ -750,7 +874,7 @@ fn attribute<'js>(
         };
         meter::charge(&ctx, 2 * input.len() + 1)?;
         let _scratch = meter::hold(&ctx, 3 * input.len() + 4096)?;
-        let done = write(&mut class.try_borrow_mut()?.parsed, &input);
+        let done = write_capped(&ctx, &mut class.try_borrow_mut()?.parsed, write, &input)?;
         if done.is_err() && name == "href" {
             return Err(Exception::throw_type(&ctx, INVALID));
         }
@@ -761,6 +885,23 @@ fn attribute<'js>(
         Ok(())
     };
     proto.prop(name, Accessor::new(get, set).configurable().enumerable())
+}
+
+/// Runs a setter. One that could take the URL past `MAX_HREF` runs on a copy, so a refusal leaves the URL as it was.
+fn write_capped(ctx: &Ctx, url: &mut ::url::Url, write: Write, input: &str) -> Result<std::result::Result<(), ()>> {
+    let len = url.as_str().len();
+    if len + 3 * input.len() + 16 <= MAX_HREF {
+        return Ok(write(url, input));
+    }
+    let _copy = meter::hold(ctx, len)?;
+    meter::charge(ctx, len / 16 + 1)?;
+    let mut next = url.clone();
+    let done = write(&mut next, input);
+    if next.as_str().len() > MAX_HREF {
+        return Err(Exception::throw_type(ctx, TOO_LONG));
+    }
+    *url = next;
+    Ok(done)
 }
 
 /// Re-reads the linked list after the URL's query changed.
@@ -914,12 +1055,12 @@ impl<'js> Iterator for Walker<'js> {
 }
 
 /// One pair of a sequence: an iterable of exactly two values, each converted to a string.
-fn pair_of<'js>(ctx: &Ctx<'js>, item: Value<'js>) -> Result<(String, String)> {
+fn pair_of<'js>(ctx: &Ctx<'js>, item: Value<'js>) -> Result<(Held, Held)> {
     let Some(obj) = item.as_object() else { return Err(Exception::throw_type(ctx, "A pair is not an object")) };
     let method: Value<'js> = obj.get(PredefinedAtom::SymbolIterator)?;
     live(ctx)?;
     let Some(method) = method.as_function() else { return Err(Exception::throw_type(ctx, "A pair is not iterable")) };
-    let mut items: Vec<String> = Vec::with_capacity(2);
+    let mut items: Vec<Held> = Vec::with_capacity(2);
     for v in Walker::new(ctx, method.call((This(obj.clone()),))?)? {
         let v = v?;
         if items.len() == 2 {
@@ -970,7 +1111,12 @@ fn mutate<'js, R>(
     };
     let url = class.try_borrow()?.url.clone();
     if let Some(url) = url {
-        let query = serialize_rust(ctx, &class.try_borrow()?.pairs)?;
+        let query = serialize_rust(ctx, &class.try_borrow()?.pairs, MAX_INPUT)?;
+        // A query the URL parser would not take as input is refused, and the list goes back to what the URL still holds.
+        let Some(query) = query else {
+            refresh_params(ctx, &url)?;
+            return Err(Exception::throw_type(ctx, TOO_LONG));
+        };
         meter::charge(ctx, query.len() / 2 + 1)?;
         let mut u = url.try_borrow_mut()?;
         u.parsed.set_query(if query.is_empty() { None } else { Some(&query) });
@@ -979,7 +1125,7 @@ fn mutate<'js, R>(
     Ok(r)
 }
 
-fn two<'js>(ctx: &Ctx<'js>, name: Option<Value<'js>>, value: Option<Value<'js>>) -> Result<(String, String)> {
+fn two<'js>(ctx: &Ctx<'js>, name: Option<Value<'js>>, value: Option<Value<'js>>) -> Result<(Held, Held)> {
     let (Some(name), Some(value)) = (name, value) else { return Err(arity(ctx)) };
     let name = usv(ctx, &name)?;
     live(ctx)?;
@@ -993,7 +1139,7 @@ fn name_and_value<'js>(
     ctx: &Ctx<'js>,
     name: Option<Value<'js>>,
     value: Option<Value<'js>>,
-) -> Result<(String, Option<String>)> {
+) -> Result<(Held, Option<Held>)> {
     let Some(name) = name else { return Err(arity(ctx)) };
     let name = usv(ctx, &name)?;
     live(ctx)?;
@@ -1039,7 +1185,7 @@ fn params_prototype<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             |ctx: Ctx<'js>, this: This<Value<'js>>, name: Opt<Value<'js>>, value: Opt<Value<'js>>| -> Result<()> {
                 let class = receiver::<ParamsObject>(&ctx, &this.0)?;
                 let (name, value) = name_and_value(&ctx, name.0, value.0)?;
-                mutate(&ctx, &class, |p, ctx| p.remove(ctx, name.as_bytes(), value.as_deref().map(str::as_bytes)))
+                mutate(&ctx, &class, |p, ctx| p.remove(ctx, name.as_bytes(), value.as_ref().map(|v| v.as_bytes())))
             },
         )?
         .with_length(1)?,
@@ -1072,14 +1218,19 @@ fn params_prototype<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 let array = Array::new(ctx.clone())?;
                 let p = class.try_borrow()?;
                 meter::charge(&ctx, 2 * p.pairs.len() + 1)?;
-                let hits = (0..p.pairs.len()).filter(|&i| p.pairs.name(i) == name.as_bytes());
-                for (at, i) in hits.enumerate() {
-                    let at = u32::try_from(at).unwrap_or(u32::MAX);
+                let mut by = Matcher::new(&ctx);
+                let mut at = 0u32;
+                for i in 0..p.pairs.len() {
+                    if !p.pairs.hit(&mut by, i, name.as_bytes(), None)? {
+                        continue;
+                    }
                     array.as_object().prop(
                         at,
                         Property::from(js_bytes(&ctx, p.pairs.value(i))?).writable().enumerable().configurable(),
                     )?;
+                    at = at.saturating_add(1);
                 }
+                by.finish()?;
                 Ok(array.into_value())
             },
         )?
@@ -1095,10 +1246,16 @@ fn params_prototype<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 let (name, value) = name_and_value(&ctx, name.0, value.0)?;
                 let p = class.try_borrow()?;
                 meter::charge(&ctx, 2 * p.pairs.len() + 1)?;
-                Ok((0..p.pairs.len()).any(|i| {
-                    p.pairs.name(i) == name.as_bytes()
-                        && value.as_deref().is_none_or(|x| x.as_bytes() == p.pairs.value(i))
-                }))
+                let mut by = Matcher::new(&ctx);
+                let want = value.as_ref().map(|v| v.as_bytes());
+                for i in 0..p.pairs.len() {
+                    if p.pairs.hit(&mut by, i, name.as_bytes(), want)? {
+                        by.finish()?;
+                        return Ok(true);
+                    }
+                }
+                by.finish()?;
+                Ok(false)
             },
         )?
         .with_length(1)?,
@@ -1188,8 +1345,10 @@ fn params_prototype<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 }
 
 fn iterator_prototype<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let parent: Object<'js> = ctx.globals().get::<_, Object>("Iterator")?.get("prototype")?;
-    live(ctx)?;
+    // %IteratorPrototype% by the engine's class slot, not through the global a script may have replaced.
+    let Some(parent) = buffer::iterator_proto(ctx)?.into_object() else {
+        return Err(Exception::throw_type(ctx, "Iterator is unavailable"));
+    };
     let proto = Object::new_proto(ctx.clone(), Some(&parent))?;
     operation(
         &proto,

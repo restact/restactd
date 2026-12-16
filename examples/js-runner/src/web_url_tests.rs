@@ -643,6 +643,68 @@ fn a_long_url_or_query_ends_the_call_with_memory_limit_not_a_catchable_error() {
     stopped(js_heap(ser, 24 * MIB), "memory-limit", "serialized lists that grow past the cap");
 }
 
+#[test]
+fn a_url_cannot_grow_past_the_input_cap_through_its_linked_params() {
+    oku(r#"
+        need('URL'); need('URLSearchParams');
+        var u = new URL('http://a/?x=1');
+        var before = u.href;
+        var unchanged = function (what) {
+            eq(what + ': the URL is unchanged', u.href, before);
+            eq(what + ': so is the list', u.searchParams.toString(), 'x=1');
+        };
+        eq('append of 4 MiB', thrown(function () { u.searchParams.append('a', 'v'.repeat(4 << 20)); }), 'TypeError');
+        unchanged('append of 4 MiB');
+        eq('append of 1 Mi two-byte characters', thrown(function () { u.searchParams.append('a', '\xe9'.repeat(1 << 20)); }), 'TypeError');
+        unchanged('append of 1 Mi two-byte characters');
+        eq('set of 4 MiB', thrown(function () { u.searchParams.set('x', 'v'.repeat(4 << 20)); }), 'TypeError');
+        unchanged('set of 4 MiB');
+        u.searchParams.append('b', 'w'.repeat(1 << 20));
+        eq('a query that fits goes through', u.search.length, 1 + 'x=1&b='.length + (1 << 20));
+        eq('one that no longer fits is refused', thrown(function () { u.searchParams.append('c', 'w'.repeat(1500000)); }), 'TypeError');
+        eq('the list keeps its two pairs', u.searchParams.size, 2);
+        eq('and the URL its query', u.search.length, 1 + 'x=1&b='.length + (1 << 20));
+        return done();
+    "#);
+}
+
+#[test]
+fn setters_cannot_grow_a_url_past_the_limit_and_leave_it_unchanged() {
+    oku(r#"
+        need('URL');
+        var u = new URL('http://a/');
+        u.pathname = '\xe9'.repeat(1 << 20);
+        eq('one input at the cap goes through', u.pathname.length, 1 + 6 * (1 << 20));
+        var before = u.href;
+        eq('a second large setter is refused', thrown(function () { u.search = '\xe9'.repeat(1 << 19); }), 'TypeError');
+        eq('and leaves the URL as it was', u.href === before, true);
+        u.search = 'q=1';
+        eq('a small setter still works', u.search, '?q=1');
+        eq('href too large is refused', thrown(function () { u.href = 'http://a/' + '\xe9'.repeat(1 << 20) + '?' + '\xe9'.repeat(1 << 19); }), 'TypeError');
+        eq('and leaves the URL as it was', u.search, '?q=1');
+        return done();
+    "#);
+}
+
+#[test]
+fn search_params_iterators_do_not_read_the_iterator_global() {
+    // The class slot the runner reads is the one the global names: this pins the engine's class-id offset.
+    oku(r#"
+        need('URLSearchParams');
+        eq('the parent is Iterator.prototype', Object.getPrototypeOf(Object.getPrototypeOf(new URLSearchParams().keys())) === Iterator.prototype, true);
+        return done();
+    "#);
+    oku(r#"
+        globalThis.Iterator = undefined;
+        need('URLSearchParams');
+        var p = new URLSearchParams('a=1&b=2');
+        eq('keys', p.keys().toArray().join(), 'a,b');
+        eq('values', p.values().toArray().join(), '1,2');
+        eq('entries', p.entries().toArray().length, 2);
+        return done();
+    "#);
+}
+
 /// The interrupt cap of the loop cells: small enough that a call charging the engine's counter cannot finish the loop.
 const CAP: u32 = 20;
 
@@ -684,4 +746,56 @@ fn a_getter_that_trips_the_cpu_cap_leaves_no_effect_and_no_value() {
     stopped(js_ticks(&val, CAP), "cpu-budget", "a setter value whose toString spins");
     let base = format!("try {{ new URL('x', {{ toString: function () {{ {spin}; return 'http://a/'; }} }}); }} catch (e) {{ return 'caught ' + e; }} return 'ran';");
     stopped(js_ticks(&base, CAP), "cpu-budget", "a base whose toString spins");
+}
+
+#[test]
+fn comparing_long_equal_length_names_is_charged_by_length_not_by_pair_count() {
+    // Six names of 1 MiB that differ from the needle only in the last character: every compare runs to the end.
+    let setup = "var p = new URLSearchParams(); var stem = 'a'.repeat(1048575); \
+                 for (var q = 0; q < 6; q++) p.append(stem + q, ''); var near = stem + 'z'; var far = stem + 'zz';";
+    for (what, call) in [("has", "p.has(near);"), ("get", "p.get(near);"), ("getAll", "p.getAll(near);"), ("delete", "p.delete(near);"), ("set", "p.set(near, '');")] {
+        // Without the compare the loop finishes inside the cap (a needle one character longer is refused by its length).
+        let n = if what == "set" { 3 } else { 6 };
+        let control = looped(setup, &call.replace("near", "far"), n);
+        assert_eq!(js_ticks(&control, LONG_CAP).as_deref(), Ok("ran"), "control for {what}");
+        stopped(js_ticks(&looped(setup, call, n), LONG_CAP), "cpu-budget", what);
+    }
+}
+
+/// The cap of the long-name cells: the setup and the conversions of three needles fit, six 1 MiB compares a call do not.
+const LONG_CAP: u32 = 550;
+
+#[test]
+fn a_list_that_grows_by_doubling_is_held_by_its_capacity() {
+    const MIB: usize = 1024 * 1024;
+    let appends = |n: usize| {
+        format!("var p = new URLSearchParams(); var v = 'v'.repeat(1048576); for (var k = 0; k < {n}; k++) p.append('a', v); return 'size ' + p.size;")
+    };
+    assert_eq!(js_heap(&appends(4), 24 * MIB), Ok("size 4".to_string()), "control: four 1 MiB values fit");
+    stopped(js_heap(&appends(16), 24 * MIB), "memory-limit", "sixteen 1 MiB values, which the list's capacity cannot fit beside the script's");
+}
+
+
+#[test]
+fn a_hold_refused_for_a_small_block_ends_the_call_and_never_reaches_a_catch_clause() {
+    // The list's first hold is under 512 bytes, which the engine's arenas would serve without asking the cap. Across every heap
+    // size from the smallest that runs the script upward, the call answers its value or the heap stop, never a caught error.
+    let body = "try { new URLSearchParams(); } catch (e) { return 'caught'; } return 'ok';";
+    let runs = |h: usize| js_heap(body, h);
+    let (mut lo, mut hi) = (64 * 1024, 8 * 1024 * 1024);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if runs(mid).is_ok() { hi = mid } else { lo = mid }
+    }
+    let mut refused = 0;
+    for heap in (hi.saturating_sub(64)..hi + 4096).step_by(2) {
+        match runs(heap) {
+            Ok(v) => assert_eq!(v, "ok", "heap {heap}: the script's own error handler ran"),
+            Err((code, _)) => {
+                assert_eq!(code, "memory-limit", "heap {heap}");
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 0, "the sweep never reached a refusal");
 }
