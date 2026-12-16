@@ -269,7 +269,7 @@ run_access_round() {
 # bob's relay unscoped, so alice's writer runs; the configured scope must make the host refuse that composed entry.
 run_write_scope_round() {
   say "M10 — RESTACT_MCP_WRITE_SCOPE: a relay to another owner's runs_as=owner writer, the data plane under a prefix, startup refusals"
-  local AGENT PW SCOPE_VAR="RESTACT_MCP_WRITE_SCOPE" PFX='"agent/notes"' pol W_RC R_RC S_RC v out rc held
+  local AGENT PW SCOPE_VAR="RESTACT_MCP_WRITE_SCOPE" PFX='"agent/notes"' pol W_RC R_RC S_RC v out rc held OP
   AGENT=$(mint_sub agent)
   held=$(mktemp "${TMPDIR:-/tmp}/m10-write-scope-held.XXXXXX")
   marker() { curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/vault" | jq -r '.marker // "absent"'; }
@@ -323,7 +323,12 @@ run_write_scope_round() {
   mcp_stop
   reset_marker
 
-  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$AGENT" RESTACT_MCP_FOREIGN_ACTIONS=allow "$SCOPE_VAR=$PFX"
+  # The agent's own async-capable action, for the unsafe-route and poll rows below.
+  req PUT "$BASE/v1/agent" '{"x":1}' "$AGENT"; is_2xx || bad "seed agent ($RC): $BODY"
+  deploy_js "agent:slow" "action" "" "$AGENT" 'function invoke(i){ return "done"; }'
+  is_2xx || bad "deploy agent:slow ($RC): $BODY"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$AGENT" RESTACT_MCP_FOREIGN_ACTIONS=allow \
+    RESTACT_MCP_ALLOW_REGISTRATIONS=1 "$SCOPE_VAR=$PFX"
   m10_call invoke_verb '{"route":"hub:relay","input":{}}'
   m10_tool_err && ok "a write scope makes the relay call a tool error" || bad "the relay ran under $SCOPE_VAR=$PFX: $(m10_tool_text)"
   if m10_status_is 403 && m10_tool_text | grep -q "does not enter a verb that runs with another owner"; then
@@ -343,6 +348,28 @@ run_write_scope_round() {
   fi
   req GET "$BASE/v1/agent/other/n2" "" "$AGENT"
   [ "$RC" = 404 ] && ok "...and nothing was created outside the prefix" || bad "agent/other/n2 exists or is unreadable ($RC): $BODY"
+  # A schedule fires later as the caller, outside the scope: the bridge refuses the create itself.
+  m10_call create_schedule '{"target":"agent:slow","intervalSeconds":3600}'
+  if m10_tool_err && m10_tool_text | grep -q "$SCOPE_VAR" && m10_tool_text | grep -qi "cannot bound"; then
+    ok "under the scope a schedule create is refused by the bridge, naming the variable and why"
+  else
+    bad "the schedule create was not refused by the bridge: $(m10_tool_text)"
+  fi
+  req GET "$BASE/v1/schedules" "" "$AGENT"
+  if is_2xx && ! printf '%s' "$BODY" | grep -q 'agent:slow'; then ok "...and the host holds no such schedule"
+  else bad "the host lists a schedule for agent:slow ($RC): $BODY"; fi
+  # A safe read on a route the host takes no scope on is still served, without the header.
+  m10_call get_verb '{"object":"agent","verb":"slow"}'
+  m10_tool_ok && ok "under the scope a verb read (get_verb) still works" || bad "get_verb under the scope: $(m10_tool_text)"
+  # An async call keeps the scope it started under (the bridge has no way to start one): start it with the scope on
+  # the wire, poll it through the bridge.
+  S_RC=$(curl -gs -o "$held" -w '%{http_code}' -X POST -H "authorization: Bearer $AGENT" -H 'content-type: application/json' \
+    -H 'Prefer: respond-async' -H "Restact-Write-Scope: $PFX" -d '{}' "$BASE/v1/agent:slow")
+  OP=$(jq -r '.name // empty' "$held" 2>/dev/null | sed 's|^operations/||')
+  [ "$S_RC" = 202 ] && [ -n "$OP" ] && ok "a respond-async start inside the scope is accepted (202)" \
+    || bad "async start under a scope: $S_RC $(head -c 300 "$held")"
+  m10_call get_operation "$(jq -nc --arg id "$OP" '{id:$id}')"
+  m10_tool_ok && ok "the poll through the bridge works under the scope" || bad "operation poll under the scope: $(m10_tool_text)"
   mcp_stop
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$AGENT" RESTACT_MCP_FOREIGN_ACTIONS=allow "$SCOPE_VAR=none"
@@ -1700,5 +1727,5 @@ cleanup_m17
 run_m11
 cleanup_m11
 MCP_SECTIONS="run_listing_gate_round run_provenance_round run_access_round run_write_scope_round run_delegation_round m10 m15 m16 m17 m11"
-MCP_EXPECT_ROWS=251
+MCP_EXPECT_ROWS=256
 summary

@@ -338,6 +338,11 @@ fn family_calls() -> Vec<(&'static str, &'static str, Value)> {
             "set_verb_policy",
             json!({"object": "demo", "verb": "act", "policy": {"execute": ["owner"]}}),
         ),
+        (
+            "a verb props write",
+            "set_verb_props",
+            json!({"object": "demo", "verb": "act", "dataProperties": [{"name": "a", "type": "string"}]}),
+        ),
         ("a schedule create", "create_schedule", json!({"target": "demo:act", "intervalSeconds": 60})),
         ("a subscription create", "create_subscription", json!({"topic": "t", "target": "demo:act"})),
         ("a registration list", "list_registrations", json!({})),
@@ -370,8 +375,69 @@ const ADMIN_ENV: &[(&str, &str)] = &[
     ("RESTACT_MCP_ALLOW_REGISTRATIONS", "1"),
 ];
 
-/// Runs every family against a stub and returns, per call, the scope values its host requests carried.
-fn run_families(scope: Option<&str>) -> (Stub, Vec<(String, Vec<Seen>)>) {
+/// How the bridge treats a tool's host request under a configured scope, by what the host's classifier
+/// (write_scope.rs, Route::V1 vs Route::Other) does with the field on that route and method.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Class {
+    /// The host takes the field there (object, invocation and blob routes): sent.
+    Send,
+    /// A safe read on a route the host refuses the field on: sent without it, and it works.
+    Plain,
+    /// An unsafe request on such a route: refused by the bridge, nothing sent.
+    Refuse,
+    /// Reads discovery only.
+    Local,
+}
+
+/// tool -> class. The bridge's own table must classify the same set; a built-in tool missing here fails the guard
+/// test below, so a new tool is classified in both places.
+const BUILTIN_CLASSES: &[(&str, Class)] = &[
+    ("invoke_verb", Class::Send),
+    ("put_object", Class::Send),
+    ("delete_object", Class::Send),
+    ("get_object", Class::Send),
+    ("get_provenance", Class::Send),
+    ("get_access", Class::Send),
+    ("get_policy", Class::Send),
+    ("put_blob", Class::Send),
+    ("get_blob", Class::Send),
+    ("list_objects", Class::Plain),
+    ("get_verb", Class::Plain),
+    ("verb_history", Class::Plain),
+    ("list_registrations", Class::Plain),
+    ("get_operation", Class::Plain),
+    ("deploy_verb", Class::Refuse),
+    ("delete_verb", Class::Refuse),
+    ("rollback_verb", Class::Refuse),
+    ("set_verb_policy", Class::Refuse),
+    ("set_verb_props", Class::Refuse),
+    ("create_schedule", Class::Refuse),
+    ("create_subscription", Class::Refuse),
+    ("delete_registration", Class::Refuse),
+    ("host_features", Class::Local),
+];
+
+fn class_of_tool(tool: &str) -> Class {
+    if tool.contains("__") {
+        return Class::Send; // a discovered verb: GET or POST /v1/<obj>:<verb>
+    }
+    BUILTIN_CLASSES
+        .iter()
+        .find(|(n, _)| *n == tool)
+        .map(|(_, c)| *c)
+        .unwrap_or_else(|| panic!("unclassified tool {tool}"))
+}
+
+struct Run {
+    what: String,
+    class: Class,
+    refused: bool,
+    text: String,
+    calls: Vec<Seen>,
+}
+
+/// Runs every family against a stub, one call each.
+fn run_families(scope: Option<&str>) -> (Stub, Vec<Run>) {
     let stub = Stub::start(&[FEATURES, &["data-plane"]].concat(), plain_verbs());
     let root = temp_root(if scope.is_some() { "set" } else { "unset" });
     let root_s = root.to_string_lossy().to_string();
@@ -385,10 +451,14 @@ fn run_families(scope: Option<&str>) -> (Stub, Vec<(String, Vec<Seen>)>) {
     for (label, tool, args) in family_calls().into_iter().chain(blob_calls()) {
         let mark = stub.mark();
         let r = session.call(tool, args);
-        out.push((
-            format!("{label} ({tool}): {}", said(&r).chars().take(120).collect::<String>()),
-            stub.calls_since(mark),
-        ));
+        let text = said(&r);
+        out.push(Run {
+            what: format!("{label} ({tool}): {}", text.chars().take(120).collect::<String>()),
+            class: class_of_tool(tool),
+            refused: refused(&r),
+            text,
+            calls: stub.calls_since(mark),
+        });
     }
     (stub, out)
 }
@@ -397,48 +467,103 @@ fn run_families(scope: Option<&str>) -> (Stub, Vec<(String, Vec<Seen>)>) {
 fn without_the_variable_no_tool_call_carries_a_scope() {
     let _g = serial();
     let (stub, runs) = run_families(None);
-    for (what, calls) in &runs {
-        assert!(!calls.is_empty(), "the call reached the host, so the control is not vacuous: {what}");
-        assert!(calls.iter().all(|c| c.scope.is_none()), "{what}: {calls:?}");
+    for run in &runs {
+        assert!(!run.calls.is_empty(), "the call reached the host, so the control is not vacuous: {}", run.what);
+        assert!(run.calls.iter().all(|c| c.scope.is_none()), "{}: {:?}", run.what, run.calls);
     }
     assert!(!stub.discoveries().is_empty(), "the bridge read discovery");
 }
 
-#[test]
-fn every_tool_family_carries_the_canonical_scope_on_stdio() {
-    let _g = serial();
-    let (stub, runs) = run_families(Some(RAW_LIST));
+/// The three classes under one configured scope: Send carries exactly the canonical value, Plain carries none and is
+/// answered normally, Refuse is refused naming the variable with nothing sent.
+fn check_classes(scope: &str, canon: &str) {
+    let (stub, runs) = run_families(Some(scope));
     let mut wrong = Vec::new();
-    for (what, calls) in &runs {
-        if calls.is_empty() {
-            wrong.push(format!("no host request at all: {what}"));
-        }
-        for c in calls {
-            if c.scope.as_deref() != Some(CANON_LIST) {
-                wrong.push(format!("{what}: {} {} sent {:?}", c.method, c.path, c.scope));
+    for run in &runs {
+        match run.class {
+            Class::Send => {
+                if run.calls.is_empty() {
+                    wrong.push(format!("Send: no host request at all: {}", run.what));
+                }
+                for c in &run.calls {
+                    if c.scope.as_deref() != Some(canon) {
+                        wrong.push(format!("Send: {} {} sent {:?}: {}", c.method, c.path, c.scope, run.what));
+                    }
+                }
             }
+            Class::Plain => {
+                if run.calls.is_empty() || run.refused {
+                    wrong.push(format!("Plain: a safe read is served (calls {:?}): {}", run.calls, run.what));
+                }
+                for c in run.calls.iter().filter(|c| c.scope.is_some()) {
+                    wrong.push(format!("Plain: {} {} must carry no header, sent {:?}", c.method, c.path, c.scope));
+                }
+            }
+            Class::Refuse => {
+                let lower = run.text.to_lowercase();
+                if !run.refused || !run.text.contains(VAR) || !lower.contains("cannot bound") || !run.calls.is_empty() {
+                    wrong.push(format!(
+                        "Refuse: want a refusal naming {VAR} and saying the host cannot bound it, nothing sent (sent {:?}): {}",
+                        run.calls, run.what
+                    ));
+                }
+            }
+            Class::Local => {}
         }
     }
-    assert!(wrong.is_empty(), "every request a tool call causes carries exactly {CANON_LIST}:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let disc = stub.discoveries();
     assert!(!disc.is_empty(), "the bridge read discovery, so the exemption below is exercised");
     assert!(disc.iter().all(|d| d.scope.is_none()), "discovery reads carry no scope: {disc:?}");
 }
 
 #[test]
-fn none_is_sent_as_the_single_token_on_every_family() {
+fn every_tool_class_behaves_by_route_on_stdio() {
     let _g = serial();
-    let (_stub, runs) = run_families(Some(" none "));
-    let mut wrong = Vec::new();
-    for (what, calls) in &runs {
-        if calls.is_empty() {
-            wrong.push(format!("no host request at all: {what}"));
-        }
-        wrong.extend(
-            calls.iter().filter(|c| c.scope.as_deref() != Some("none")).map(|c| format!("{what}: sent {:?}", c.scope)),
-        );
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    check_classes(RAW_LIST, CANON_LIST);
+}
+
+#[test]
+fn none_follows_the_same_classes_as_a_list() {
+    let _g = serial();
+    check_classes(" none ", "none");
+}
+
+#[test]
+fn every_listed_builtin_tool_has_a_class() {
+    let _g = serial();
+    let stub = Stub::start(&[FEATURES, &["data-plane"]].concat(), json!([]));
+    let root = temp_root("guard");
+    let root_s = root.to_string_lossy().to_string();
+    let mut envs = env_with(&stub, ADMIN_ENV);
+    envs.push(("RESTACT_MCP_FILE_ROOT", root_s.as_str()));
+    envs.push((VAR, ONE));
+    let mut s = Session::start(&envs);
+    let listed: Vec<String> = s.rpc("tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    let unclassified: Vec<_> = listed.iter().filter(|n| !BUILTIN_CLASSES.iter().any(|(b, _)| b == n)).collect();
+    assert!(
+        unclassified.is_empty(),
+        "a listed built-in tool has no class in this table or the bridge's: {unclassified:?}"
+    );
+    let stale: Vec<_> = BUILTIN_CLASSES.iter().map(|(n, _)| *n).filter(|n| !listed.iter().any(|l| l == n)).collect();
+    assert!(stale.is_empty(), "classified but no longer listed: {stale:?}");
+}
+
+#[test]
+fn an_operation_poll_carries_no_header_and_succeeds_under_the_scope() {
+    let _g = serial();
+    let stub = Stub::start(FEATURES, plain_verbs());
+    let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow"), (VAR, ONE)]));
+    let r = s.call("get_operation", json!({"id": "op1"}));
+    let calls = stub.calls();
+    assert!(!refused(&r), "{}", said(&r));
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].path.starts_with("/operations/op1") && calls[0].scope.is_none(), "{calls:?}");
 }
 
 #[test]
@@ -790,40 +915,39 @@ fn a_data_write_never_goes_with_a_scope_wider_than_the_configured_one() {
 // ---------------------------------------------------------------- what outlives the request, and the host's own answers
 
 #[test]
-fn registrations_ride_the_scope_and_the_hosts_refusal_reaches_the_client() {
+fn creates_and_deploys_are_refused_by_the_bridge_with_nothing_sent() {
     let _g = serial();
-    let detail = "this route does not take Restact-Write-Scope";
-    let stub = Stub::start_with(Cfg {
-        features: FEATURES.iter().map(|s| (*s).to_string()).collect(),
-        verbs: plain_verbs(),
-        echo: Echo::Same,
-        problems: vec![("/v1/schedules".into(), 400, detail.into()), ("/v1/subscriptions".into(), 400, detail.into())],
-    });
-    let mut s = Session::start(&env_with(
-        &stub,
-        &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow"), ("RESTACT_MCP_ALLOW_REGISTRATIONS", "1"), (VAR, ONE)],
-    ));
-    for (tool, args) in [
-        ("create_schedule", json!({"target": "demo:act", "intervalSeconds": 60})),
-        ("create_subscription", json!({"topic": "t", "target": "demo:act"})),
-    ] {
-        let mark = stub.mark();
-        let r = s.call(tool, args);
-        let calls = stub.calls_since(mark);
-        assert_eq!(
-            calls.len(),
-            1,
-            "{tool}: the bridge sends the create and lets the host decide: {calls:?} {}",
-            said(&r)
-        );
-        assert_eq!(calls[0].scope.as_deref(), Some(ONE), "{tool}");
-        assert!(refused(&r), "{tool}: {}", said(&r));
-        assert!(said(&r).contains(detail), "{tool}: the host's own detail reaches the client: {}", said(&r));
-        assert_eq!(
-            r["result"]["structuredContent"]["status"],
-            json!(400),
-            "{tool}: the host's status rides along: {r}"
-        );
+    // A schedule, a subscription or a deployed hook fires later as the caller, outside the scope, so the bridge refuses
+    // the unsafe request itself, in every foreign-actions mode.
+    for mode in ["refuse", "read-only", "allow"] {
+        let stub = Stub::start(FEATURES, plain_verbs());
+        let mut s = Session::start(&env_with(
+            &stub,
+            &[("RESTACT_MCP_FOREIGN_ACTIONS", mode), ("RESTACT_MCP_ALLOW_REGISTRATIONS", "1"), (VAR, ONE)],
+        ));
+        for (tool, args) in [
+            ("create_schedule", json!({"target": "demo:act", "intervalSeconds": 60})),
+            ("create_subscription", json!({"topic": "t", "target": "demo:act"})),
+            ("delete_registration", json!({"id": "r1", "kind": "schedule"})),
+            (
+                "deploy_verb",
+                json!({"object": "demo", "verb": "h", "kind": "action", "source": "function invoke(i){ return 1; }"}),
+            ),
+            ("delete_verb", json!({"object": "demo", "verb": "act"})),
+            (
+                "rollback_verb",
+                json!({"object": "demo", "verb": "act", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}),
+            ),
+        ] {
+            let r = s.call(tool, args);
+            let text = said(&r);
+            assert!(
+                refused(&r) && text.contains(VAR) && text.to_lowercase().contains("cannot bound"),
+                "{mode} {tool}: {text}"
+            );
+        }
+        assert!(stub.calls().is_empty(), "{mode}: nothing beyond discovery was sent: {:?}", stub.calls());
+        assert!(!stub.discoveries().is_empty() || mode == "allow", "{mode}: the refusal is the bridge's decision");
     }
 }
 
