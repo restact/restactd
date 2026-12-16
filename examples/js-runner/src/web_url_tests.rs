@@ -716,6 +716,65 @@ fn every_limit_refusal_has_one_text_and_invalid_input_keeps_its_own() {
     "#);
 }
 #[test]
+fn a_special_scheme_host_the_parser_would_spend_quadratic_time_on_is_refused_before_it_is_parsed() {
+    oku(r#"
+        need('URL');
+        var LONG = 'TypeError: The URL is too long';
+        var bs = String.fromCharCode(92), tab = String.fromCharCode(9);
+        function notLong(f) { return msgOf(f) !== LONG; }
+        var big = 'xn--9ca' + 'a'.repeat(1997);
+        eq('one 2,011-character xn-- label', msgOf(function () { new URL('http://' + big + '/'); }), LONG);
+        eq('canParse answers false', URL.canParse('http://' + big + '/'), false);
+        eq('parse answers null', URL.parse('http://' + big + '/'), null);
+        eq('32 labels of 1,000 digits', msgOf(function () { new URL('http://' + Array(32).fill('xn--9ca' + 'a'.repeat(999)).join('.') + '/'); }), LONG);
+        eq('an escaped xn-- prefix', msgOf(function () { new URL('http://%78n--' + 'a'.repeat(64) + '/'); }), LONG);
+        eq('an upper-case prefix', msgOf(function () { new URL('http://XN--9CA' + 'A'.repeat(1997) + '/'); }), LONG);
+        eq('a tab inside the prefix', msgOf(function () { new URL('http://xn-' + tab + '-' + 'a'.repeat(100) + '/'); }), LONG);
+        eq('an xn-- label of 64 characters', msgOf(function () { new URL('http://xn--' + 'a'.repeat(60) + '/'); }), LONG);
+        eq('an xn-- label of 63 characters passes the scan', notLong(function () { new URL('http://xn--9ca' + 'a'.repeat(56) + '/'); }), true);
+        eq('and a valid one parses', new URL('http://xn--9ca/').hostname, 'xn--9ca');
+        var l63 = function (c) { return c.repeat(63); };
+        var h255 = [l63('a'), l63('b'), l63('c'), l63('d')].join('.') + '.'.repeat(0);
+        eq('a host of 255 characters', h255.length, 255);
+        eq('is accepted', notLong(function () { new URL('http://' + h255 + '/'); }), true);
+        eq('a host of 256 characters', msgOf(function () { new URL('http://' + h255 + 'e/'); }), LONG);
+        eq('a host followed by a port is measured without it', notLong(function () { new URL('http://' + h255 + ':8080/'); }), true);
+        eq('a long host before the port is refused', msgOf(function () { new URL('http://' + big + ':8080/'); }), LONG);
+        eq('a long user name is not a host', notLong(function () { new URL('http://' + 'u'.repeat(3000) + ':' + 'p'.repeat(3000) + '@a/'); }), true);
+        eq('the host is what follows the last at sign', msgOf(function () { new URL('http://u@v@' + big + '/'); }), LONG);
+        eq('a long xn-- path is not a host', notLong(function () { new URL('http://a/xn--' + 'a'.repeat(100)); }), true);
+        eq('nor a query', notLong(function () { new URL('http://a/?xn--' + 'a'.repeat(100)); }), true);
+        eq('nor a fragment', notLong(function () { new URL('http://a/#xn--' + 'a'.repeat(100)); }), true);
+        eq('nor a relative path', notLong(function () { new URL('xn--' + 'a'.repeat(100), 'http://a/b'); }), true);
+        eq('an IPv6 host is exempt', new URL('http://[::1]:80/').hostname, '[::1]');
+        eq('a backslash ends the host', notLong(function () { new URL('http://a' + bs + 'xn--' + 'a'.repeat(100)); }), true);
+        eq('a scheme without slashes still has a host', msgOf(function () { new URL('http:' + big); }), LONG);
+        eq('and so does a run of backslashes', msgOf(function () { new URL('http:' + bs + bs + bs + big); }), LONG);
+        eq('the other special schemes', ['https', 'ws', 'wss', 'ftp', 'file'].map(function (s) { return msgOf(function () { new URL(s + '://' + big + '/'); }); }).join('|'), [LONG, LONG, LONG, LONG, LONG].join('|'));
+        eq('a file path is not a host', notLong(function () { new URL('file:///xn--' + 'a'.repeat(100)); }), true);
+        eq('a scheme that is not special has an opaque host', notLong(function () { new URL('foo://' + big + '/'); }), true);
+        eq('a relative reference with its own authority', msgOf(function () { new URL('//' + big + '/', 'http://a/'); }), LONG);
+        eq('and with backslashes', msgOf(function () { new URL(bs + bs + big, 'http://a/'); }), LONG);
+        eq('against a file base', msgOf(function () { new URL('//' + big + '/', 'file:///c/'); }), LONG);
+        eq('a same-scheme reference with no slashes is a path', notLong(function () { new URL('http:xn--' + 'a'.repeat(100), 'http://a/b'); }), true);
+        eq('a same-scheme reference with slashes has a host', msgOf(function () { new URL('http://' + big, 'http://a/b'); }), LONG);
+        eq('a long base host', msgOf(function () { new URL('x', 'http://' + big + '/'); }), LONG);
+        eq('a base that is not special is not scanned', notLong(function () { new URL('//' + big, 'foo://a/'); }), true);
+        eq('href is scanned', msgOf(function () { new URL('http://a/').href = 'http://' + big; }), LONG);
+        var u = new URL('http://user@a.example:81/p?q#h'), before = u.href;
+        eq('the host setter is scanned', msgOf(function () { u.host = big; }), LONG);
+        eq('and leaves the URL as it was', u.href, before);
+        eq('the hostname setter is scanned', msgOf(function () { u.hostname = big; }), LONG);
+        eq('and leaves the URL as it was', u.href, before);
+        eq('a host setter value of 256 characters', msgOf(function () { u.host = h255 + 'e'; }), LONG);
+        eq('and one of 255', notLong(function () { u.host = h255; }), true);
+        var f = new URL('file:///c/');
+        eq('the host setter of a file URL is scanned', msgOf(function () { f.host = big; }), LONG);
+        eq('a host setter of a URL that is not special is not', notLong(function () { new URL('foo://a/').host = big; }), true);
+        return done();
+    "#);
+}
+#[test]
 fn setters_cannot_grow_a_url_past_the_limit_and_leave_it_unchanged() {
     oku(r#"
         need('URL');

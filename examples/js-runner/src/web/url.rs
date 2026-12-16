@@ -219,6 +219,141 @@ fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize, bytes: usize) -> 
     join(ctx, &parts, total).map(Some)
 }
 
+/// Longest host (percent-decoded) a special-scheme URL may carry, and longest `xn--` label in it. The `idna` crate decodes a
+/// punycode label with a cost that grows with its square and in one native stretch, so a host the DNS would refuse anyway is
+/// refused before it is parsed (ADR-0199 D13).
+const MAX_HOST: usize = 255;
+const MAX_PUNYCODE_LABEL: usize = 63;
+
+/// What `host_refused` is given: a whole input, parsed against a base whose scheme is known (or none), or the value of a `host` or
+/// `hostname` setter, for a URL of the scheme named.
+#[derive(Clone, Copy)]
+enum Scan<'a> {
+    Input(Option<&'a str>),
+    Setter(&'a str),
+}
+
+fn is_slash(b: u8) -> bool {
+    b == b'/' || b == b'\\'
+}
+
+fn is_special(scheme: &[u8]) -> bool {
+    [&b"http"[..], b"https", b"ws", b"wss", b"ftp"].iter().any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
+/// Where the authority of an input begins, and whether it is a file URL's, as the `url` crate reads the input's scheme and the
+/// base's: after the scheme and the run of slashes of a special one, after the two slashes of a file URL or of a reference with
+/// its own authority. `None` when the input has no authority (a path, a query, an opaque or non-special URL).
+fn authority_start(s: &[u8], base: Option<&str>) -> Option<(usize, bool)> {
+    let two = |s: &[u8]| s.len() >= 2 && is_slash(s[0]) && is_slash(s[1]);
+    let run = |s: &[u8]| s.iter().take_while(|&&b| is_slash(b)).count();
+    let scheme_end = s
+        .first()
+        .filter(|b| b.is_ascii_alphabetic())
+        .and_then(|_| s.iter().position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))))
+        .filter(|&i| s[i] == b':');
+    let Some(i) = scheme_end else {
+        // A reference with no scheme takes its base's.
+        return match base {
+            Some(b) if b == "file" => two(s).then_some((2, true)),
+            Some(b) if is_special(b.as_bytes()) && two(s) => Some((if s[0] == b'/' && s[1] == b'/' { 2 } else { run(s) }, false)),
+            _ => None,
+        };
+    };
+    let (scheme, rest) = (&s[..i], &s[i + 1..]);
+    if scheme.eq_ignore_ascii_case(b"file") {
+        return two(rest).then_some((i + 3, true));
+    }
+    if !is_special(scheme) {
+        return None;
+    }
+    let slashes = run(rest);
+    if slashes < 2 && base.is_some_and(|b| scheme.eq_ignore_ascii_case(b.as_bytes())) {
+        return None;
+    }
+    Some((i + 1 + slashes, false))
+}
+
+/// Whether a host (not an IPv6 one) is over `MAX_HOST` decoded characters or has an `xn--` label over `MAX_PUNYCODE_LABEL`; labels
+/// are cut at every dot, an escaped one included, and the prefix is matched without regard to case.
+fn host_over_limit(host: &[u8]) -> bool {
+    let (mut total, mut label, mut prefix, mut i) = (0usize, 0usize, [0u8; 4], 0usize);
+    while i < host.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        let b = match (host[i], host.get(i + 1).copied().and_then(hex), host.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(hi), Some(lo)) => {
+                i += 2;
+                (hi * 16 + lo) as u8
+            }
+            (b, _, _) => b,
+        };
+        i += 1;
+        total += 1;
+        if total > MAX_HOST {
+            return true;
+        }
+        if b == b'.' {
+            label = 0;
+            continue;
+        }
+        if label < prefix.len() {
+            prefix[label] = b.to_ascii_lowercase();
+        }
+        label += 1;
+        if label > MAX_PUNYCODE_LABEL && prefix == *b"xn--" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the host `text` would give the `url` crate is one the limits refuse, found as the crate finds it: leading and trailing
+/// C0 controls and spaces trimmed and tabs and newlines removed from an input; the scheme, then the authority up to the first
+/// `/`, `?`, `#` (or `\` for a special scheme); the host after the last `@` and up to the first `:` outside brackets. An IPv6 host
+/// is exempt. The scan is charged to the interrupt budget by the length of the text.
+fn host_refused(ctx: &Ctx, text: &str, scan: Scan) -> Result<bool> {
+    meter::charge(ctx, text.len() / 16 + 1)?;
+    let raw = text.as_bytes();
+    let kept: Cow<[u8]> = if raw.iter().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
+        Cow::Owned(raw.iter().copied().filter(|b| !matches!(b, b'\t' | b'\n' | b'\r')).collect())
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let (s, start, file, userinfo) = match scan {
+        Scan::Setter(scheme) if scheme == "file" => (&kept[..], 0, true, false),
+        Scan::Setter(scheme) if is_special(scheme.as_bytes()) => (&kept[..], 0, false, false),
+        Scan::Setter(_) => return Ok(false),
+        Scan::Input(base) => {
+            let lead = kept.iter().position(|&b| b > b' ').unwrap_or(kept.len());
+            let trail = kept.iter().rposition(|&b| b > b' ').map_or(lead, |p| p + 1);
+            let trimmed = &kept[lead..trail];
+            let Some((start, file)) = authority_start(trimmed, base) else { return Ok(false) };
+            (trimmed, start, file, !file)
+        }
+    };
+    let from = &s[start..];
+    let delimiter = |b: &u8| matches!(b, b'/' | b'?' | b'#') || (*b == b'\\');
+    let authority = from.iter().position(delimiter).unwrap_or(from.len());
+    let begin = if userinfo { from[..authority].iter().rposition(|&b| b == b'@').map_or(0, |at| at + 1) } else { 0 };
+    let mut end = authority;
+    if !file {
+        let mut inside = false;
+        for (k, &b) in from[begin..authority].iter().enumerate() {
+            match b {
+                b'[' => inside = true,
+                b']' => inside = false,
+                b':' if !inside => {
+                    end = begin + k;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let host = &from[begin..end];
+    Ok(!host.starts_with(b"[") && host_over_limit(host))
+}
+
 /// The pieces as one string in Rust memory the cap is told about for as long as the string lives. Each piece was validated on its
 /// own, so no step is long.
 fn join(ctx: &Ctx, parts: &[String], total: usize) -> Result<Held> {
@@ -865,10 +1000,13 @@ enum Parsed {
     TooLong,
 }
 
-/// Parses `input` against `base`. A URL over `MAX_HREF` is `TooLong`. The `url` crate starts its serialization at the
+/// Parses `input` against `base`. A host the limits refuse (`host_refused`) and a URL over `MAX_HREF` are `TooLong`. The `url` crate starts its serialization at the
 /// input's length and doubles it, and the old and the new block are live together, so what the parse can make (see
 /// `may_encode`) is held, three times over, before it starts. That also covers the host's working copies, each at most the input.
 fn parse_bounded(ctx: &Ctx, input: &str, base: Option<&::url::Url>) -> Result<Parsed> {
+    if host_refused(ctx, input, Scan::Input(base.map(::url::Url::scheme)))? {
+        return Ok(Parsed::TooLong);
+    }
     let most = base.map_or(0, |b| b.as_str().len()) + input.len() + 2 * may_encode(ctx, input)? + URL_SLACK;
     let _scratch = meter::hold(ctx, 3 * most)?;
     let Ok(parsed) = ::url::Url::options().base_url(base).parse(input) else { return Ok(Parsed::Invalid) };
@@ -976,6 +1114,12 @@ fn attribute<'js>(
         live(&ctx)?;
         let Some(input) = input else { return Err(Exception::throw_type(&ctx, TOO_LONG)) };
         meter::charge(&ctx, 2 * input.len() + 1)?;
+        if matches!(name, "host" | "hostname") {
+            let scheme = class.try_borrow()?.parsed.scheme().to_owned();
+            if host_refused(&ctx, &input, Scan::Setter(&scheme))? {
+                return Err(Exception::throw_type(&ctx, TOO_LONG));
+            }
+        }
         if name == "href" {
             // A fresh parse, held as the constructor's is; the old URL is dropped only once the new one exists.
             let parsed = match parse_bounded(&ctx, &input, None)? {

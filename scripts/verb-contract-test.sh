@@ -321,6 +321,10 @@ EOF
   jp_status "[$p] a URL input of 48 KiB of UTF-8 and one more character is a script error" "$p/30:weburlbytesover" 422 script-error
   jp_dep "$p/{id}:webidna" 'function invoke(i){ return new URL("http://café.example/").host; }'
   jp_status "[$p] a non-ASCII host is a script error" "$p/30:webidna" 422 script-error
+  # A punycode label the idna crate would decode in quadratic time is refused before the parse: a TypeError, not a timeout.
+  jp_dep "$p/{id}:webpuny" 'function invoke(i){ var h = "xn--9ca" + "a".repeat(1997); var r = []; try { new URL("http://" + h + "/"); } catch (e) { r.push(e.name + ":" + e.message); } r.push(String(URL.canParse("http://" + h + "/"))); var u = new URL("http://a/"); try { u.host = h; } catch (e) { r.push(e.name + ":" + (u.host === "a")); } return r.join("|"); }'
+  jp_call "$p/30:webpuny"
+  if [ "$ST" = 200 ] && [ "$BODY" = "TypeError:The URL is too long|false|TypeError:true" ]; then ok "[$p] web globals: a 2 KB punycode host is a TypeError, canParse is false and the host setter changes nothing"; else bad "[$p] web globals punycode host: $ST $BODY"; fi
   jp_dep "$p/{id}:webheap" 'function invoke(i){ var a = new ArrayBuffer(4194304); var kept = []; try { for (var k = 0; k < 40; k++) kept.push(structuredClone(a)); } catch (e) { return "caught"; } return "done"; }'
   jp_status "[$p] clones that outgrow the heap end the call" "$p/30:webheap" 507 memory-limit
   # Heap growth the runner holds in Rust ends the call at the script heap's own cap, not at the host's outer limit.
