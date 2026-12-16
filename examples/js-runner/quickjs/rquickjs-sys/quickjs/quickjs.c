@@ -9312,9 +9312,9 @@ JS_ThrowError(JSContext *ctx, JSErrorEnum error_num,
 }
 
 /* Not declared in quickjs.h: the embedder declares it itself. The prototype object the realm made for the native error type
-   `error_num` (a JSErrorEnum: 0 EvalError, 1 RangeError, 2 ReferenceError, 3 SyntaxError, 4 TypeError, 5 URIError), whatever
-   a script has since done to the global of that name, to its `prototype` or to an error's prototype. Returns a new
-   reference, or the exception marker with a RangeError pending for a number outside the native types. */
+   `error_num`, a JSErrorEnum number from 0 to JS_NATIVE_ERROR_COUNT - 1 (0 EvalError, 1 RangeError, 2 ReferenceError,
+   3 SyntaxError, 4 TypeError, 5 URIError, then the other native types), whatever a script has since done to the global of
+   that name, to its `prototype` or to an error's prototype. A new reference; a RangeError and the exception marker otherwise. */
 JSValue JS_GetNativeErrorProto(JSContext *ctx, int error_num)
 {
     if (error_num < 0 || error_num >= JS_NATIVE_ERROR_COUNT)

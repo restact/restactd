@@ -436,7 +436,8 @@ pub(crate) fn class_proto<'js>(ctx: &Ctx<'js>, class: u32) -> Result<Value<'js>>
 
 extern "C" {
     /// Defined by the vendored QuickJS (patch 0122), declared in no header: the realm's own prototype for a native error type, by
-    /// the engine's enum (0 EvalError, 1 RangeError, 2 ReferenceError, 3 SyntaxError, 4 TypeError, 5 URIError), a new reference.
+    /// the engine's enum number (0 EvalError, 1 RangeError, 2 ReferenceError, 3 SyntaxError, 4 TypeError, 5 URIError, and the
+    /// engine's other native types after them), a new reference.
     fn JS_GetNativeErrorProto(ctx: *mut qjs::JSContext, error_num: std::ffi::c_int) -> qjs::JSValue;
 }
 
