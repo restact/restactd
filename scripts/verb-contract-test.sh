@@ -269,6 +269,57 @@ jp_obj() { curl -gs "$B/v1/$1"; }
 jp_has()   { case "$(jp_obj "$2")" in *"$3"*) ok "$1" ;; *) bad "$1: GET $2 lacks $3: $(jp_obj "$2")" ;; esac; }
 jp_lacks() { case "$(jp_obj "$2")" in *"$3"*) bad "$1: GET $2 holds $3: $(jp_obj "$2")" ;; *) ok "$1" ;; esac; }
 
+# ---- web globals in a JS verb (restactd#2198) -------------------------------------------------------
+# One verb exercises URL, URLSearchParams, structuredClone, TextEncoder/TextDecoder over a binary object, crypto, self,
+# navigator and reportError and answers a fixed digest, so a missing name or a wrong result shows as a different body.
+wg_cells() {
+  local p="$1" src want names
+  src="$(cat <<'EOF'
+function invoke(i){
+  var u = new URL('../c?x=1&y=2#h', 'http://a.test/p/q/r');
+  u.searchParams.append('z', '3 4');
+  var sp = new URLSearchParams({ b: '2', a: '1' }); sp.sort();
+  var cl = structuredClone({ d: new Date(86400000), m: new Map([[1, { k: [1, 2] }]]), u: new Uint8Array(2) });
+  var dec = new TextDecoder().decode(obj.getBytes().data);
+  var enc = new TextEncoder().encode('é');
+  var uuid = crypto.randomUUID();
+  return JSON.stringify([u.href, sp.toString(), cl.d.getTime(), cl.m.get(1).k.length, cl.u.length, dec, enc.length,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid), self === globalThis, navigator.userAgent, reportError('digest probe') === undefined]);
+}
+EOF
+)"
+  want='["http://a.test/p/c?x=1&y=2&z=3+4#h","a=1&b=2",86400000,2,2,"héllo wörld",2,true,true,"restactd",true]'
+  local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'héllo wörld' "$B/v1/$p/30")"
+  if [ "$c" = 201 ]; then ok "[$p] web globals: binary object stored"; else bad "[$p] web globals: binary PUT -> $c"; fi
+  jp_dep "$p/{id}:webdigest" "$src"
+  jp_call "$p/30:webdigest"
+  if [ "$ST" = 200 ] && [ "$BODY" = "$want" ]; then ok "[$p] web globals: the digest of every new global is exact"; else bad "[$p] web globals digest: wanted 200 $want, got $ST $BODY"; fi
+
+  # The set of names a verb sees is the pinned one: the new names are there, the ones left out are not.
+  jp_dep "$p/{id}:webnames" 'function invoke(i){ return Object.getOwnPropertyNames(globalThis).sort().join(" "); }'
+  jp_call "$p/30:webnames"; names=" $BODY "
+  for n in structuredClone URL URLSearchParams self navigator reportError TextEncoder TextDecoder crypto; do
+    case "$names" in *" $n "*) ok "[$p] web globals: $n is a verb global" ;; *) bad "[$p] web globals: $n is not a verb global ($ST)" ;; esac
+  done
+  for n in fetch setTimeout process Buffer EventTarget Event AbortController Blob File Headers WebAssembly; do
+    case "$names" in *" $n "*) bad "[$p] web globals: $n must not be a verb global" ;; *) ok "[$p] web globals: $n stays out" ;; esac
+  done
+
+  # What an attacker-controlled script must not manage: an uncloneable value is an ordinary script error, a clone that
+  # outgrows the heap ends the call uncatchably, and a clone or a query string cannot reach Object.prototype.
+  jp_dep "$p/{id}:webfn" 'function invoke(i){ structuredClone(function(){}); return "cloned"; }'
+  jp_status "[$p] structuredClone of a function is a script error" "$p/30:webfn" 422 script-error
+  jp_dep "$p/{id}:weburl" 'function invoke(i){ return new URL("http://a/" + "p".repeat(2097152)).href.length; }'
+  jp_status "[$p] a URL over the 2 MiB input cap is a script error" "$p/30:weburl" 422 script-error
+  jp_dep "$p/{id}:webidna" 'function invoke(i){ return new URL("http://café.example/").host; }'
+  jp_status "[$p] a non-ASCII host is a script error" "$p/30:webidna" 422 script-error
+  jp_dep "$p/{id}:webheap" 'function invoke(i){ var a = []; for (var j = 0; j < 40000; j++) a.push({ j: j }); var kept = []; try { for (var k = 0; k < 400; k++) kept.push(structuredClone(a)); } catch (e) { return "caught"; } return "done"; }'
+  jp_status "[$p] clones that outgrow the heap end the call" "$p/30:webheap" 507 memory-limit
+  jp_dep "$p/{id}:webpollute" 'function invoke(i){ structuredClone(JSON.parse("{\"__proto__\":{\"polluted\":1}}")); new URLSearchParams("__proto__=1&polluted=2"); return ({}).polluted === undefined ? "clean" : "polluted"; }'
+  jp_call "$p/30:webpollute"
+  if [ "$ST" = 200 ] && [ "$BODY" = clean ]; then ok "[$p] web globals: no prototype pollution"; else bad "[$p] web globals pollution probe: $ST $BODY"; fi
+}
+
 jp_cells() {
   local p="$1" a b
   # Control: a verb of the same shape without queued work succeeds and its write lands, so the cells below are about queued
@@ -1015,7 +1066,7 @@ js_up() { curl -gs "$B/.well-known/restact" | grep -q 'text/javascript' || { bad
 noauth_cells() { # <label>
   local p="$1"
   if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
-  if [ "$HAVE_JS" = 1 ]; then js_up "$p" && { pg_matrix "$p"; jp_cells "$p"; }; fi
+  if [ "$HAVE_JS" = 1 ]; then js_up "$p" && { pg_matrix "$p"; jp_cells "$p"; wg_cells "$p"; }; fi
 }
 ws_discovery() { curl -gs "$B/.well-known/restact" | grep -q '"invocation-write-scope"' && ok "[$1] discovery advertises invocation-write-scope" || bad "[$1] discovery does not advertise invocation-write-scope"; }
 

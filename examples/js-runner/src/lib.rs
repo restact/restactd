@@ -77,11 +77,17 @@ mod stack_interrupt_tests;
 mod stack_overflow_tests;
 mod web;
 #[cfg(test)]
+mod web_clone_tests;
+#[cfg(test)]
 mod web_crypto_tests;
 #[cfg(test)]
 mod web_hostile_tests;
 #[cfg(test)]
+mod web_misc_tests;
+#[cfg(test)]
 mod web_text_tests;
+#[cfg(test)]
+mod web_url_tests;
 
 #[cfg(not(test))]
 use bindings::rest_act::plugin::host::log;
@@ -2197,6 +2203,8 @@ mod tests {
         "TextEncoder",
         "TypeError",
         "URIError",
+        "URL",
+        "URLSearchParams",
         "Uint16Array",
         "Uint32Array",
         "Uint8Array",
@@ -2222,14 +2230,18 @@ mod tests {
         "isNaN",
         "llm",
         "log",
+        "navigator",
         "obj",
         "parseFloat",
         "parseInt",
         "performance",
         "publish",
         "queueMicrotask",
+        "reportError",
         "request",
         "response",
+        "self",
+        "structuredClone",
         "undefined",
         "unescape",
     ];
