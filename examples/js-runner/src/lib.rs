@@ -113,7 +113,7 @@ use rquickjs::object::Filter;
 use rquickjs::FromJs;
 use rquickjs::{
     Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
-    Persistent, Promise, Runtime, TypedArray, Value,
+    Persistent, Promise, Runtime, Value,
 };
 
 struct Component;
@@ -528,7 +528,8 @@ fn binary_to_js<'js>(ctx: &Ctx<'js>, v: Option<(String, Vec<u8>)>) -> rquickjs::
     }
     let out = Object::new(ctx.clone())?;
     out.set("contentType", content_type)?;
-    out.set("data", TypedArray::<u8>::new(ctx.clone(), data)?)?;
+    // The bytes are copied into the script heap, so the cap counts them (an adopted `Vec` would not be).
+    out.set("data", web::buffer::new_uint8_array(ctx, &data)?)?;
     Ok(out.into_value())
 }
 
@@ -2024,6 +2025,38 @@ mod tests {
                 super::host_error_from(&caught).unwrap_or_else(|| ("script-error".to_string(), caught.to_string()))
             })
         })
+    }
+
+    #[test]
+    fn retained_get_bytes_results_end_the_call_at_the_script_heap_cap() {
+        use rquickjs::{CatchResultExt, Context, Ctx, Function, Value};
+        // 64 retained values of 1 MiB are far past an 8 MiB heap; a result held outside the heap would let the loop finish.
+        let (rt, tripped, refused) = super::new_runtime(super::MAX_INTERRUPT_TICKS, 8 << 20).unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        let _engine = super::EngineGuard::new(&ctx);
+        fn install<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+            ctx.globals().set(
+                "fetched",
+                Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+                    super::binary_to_js(&ctx, Some(("application/octet-stream".into(), vec![7; 1 << 20])))
+                })?,
+            )
+        }
+        let (survived, stop) = ctx.with(|ctx| {
+            install(&ctx).unwrap();
+            let r = ctx
+                .eval::<String, _>(
+                    "var keep = []; for (var i = 0; i < 64; i++) { keep.push(fetched().data); } 'survived'",
+                )
+                .catch(&ctx);
+            let stop = super::stop_answer(
+                tripped.get(),
+                super::stack_overflowed(&ctx),
+                refused.get().or(super::heap_refused(&ctx).then_some(super::heap::Cause::Cap)),
+            );
+            (r.is_ok(), stop)
+        });
+        assert_eq!(stop.map(|e| e.code), Some("memory-limit".to_string()), "survived: {survived}");
     }
 
     #[test]
