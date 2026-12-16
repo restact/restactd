@@ -153,6 +153,31 @@ fn validate_entry(e: &str) -> Result<String, String> {
     Ok(lower)
 }
 
+/// `RESTACT_PUBLIC_ORIGIN` (ADR-0153): the origin of an MCP resource uri. It must equal its own WHATWG origin
+/// serialization, as restact-js's `publicOrigin` requires. A label only: never Host-allowlisted, never same-origin.
+pub(crate) fn parse_public_origin(raw: Option<&std::ffi::OsStr>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let bad = |shown: &str| {
+        Err(format!(
+            "RESTACT_PUBLIC_ORIGIN {shown:?} must be an http or https origin written as a browser writes it (lower case, no default port, no userinfo, path, query or fragment, no trailing slash, no `*`, empty label or port 0)"
+        ))
+    };
+    let Some(v) = raw.to_str() else { return bad(&raw.to_string_lossy()) };
+    let Ok(u) = url::Url::parse(v) else { return bad(v) };
+    let canonical = u.origin().ascii_serialization() == v;
+    let host = u.host_str().unwrap_or("");
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if !matches!(u.scheme(), "http" | "https")
+        || !canonical
+        || host.contains('*')
+        || host.split('.').any(str::is_empty)
+        || u.port() == Some(0)
+    {
+        return bad(v);
+    }
+    Ok(Some(v.to_string()))
+}
+
 /// Does the CORS list name the opaque origin `null`? (Boot warning; D3 never honours it.)
 impl CorsOrigins {
     pub(crate) fn lists_null(&self) -> bool {
