@@ -16,7 +16,7 @@ This guide builds a small chain, then shows how the budget, the caller's identit
    ```sh
    curl -gX POST -H 'Content-Type: text/javascript' \
      --data-binary 'function invoke(i){ return i.toUpperCase(); }' \
-     'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript'
+     'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
    ```
 
 2. Deploy the caller. It calls `compose(verb, input)`, and `calls=` declares the edge.
@@ -24,7 +24,7 @@ This guide builds a small chain, then shows how the budget, the caller's identit
    ```sh
    curl -gX POST -H 'Content-Type: text/javascript' \
      --data-binary 'function invoke(i){ return compose("util:shout", "hello " + i); }' \
-     'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout'
+     'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
    ```
 
 3. Call the outer verb.
@@ -47,7 +47,7 @@ def invoke(input):
 
 ```sh
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary @loud.py \
-  'localhost:8080/v1/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout'
+  'localhost:8080/v1/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout&produces=text/plain'
 curl -gX POST --data-binary ada localhost:8080/v1/py:loud       # HELLO ADA!
 ```
 
@@ -201,7 +201,7 @@ function invoke(i) {
   if (b === 0) throw new Error("divide by zero");
   return String(a / b);
 }
-// calc:safe (calls=calc:div): recover with a fallback
+// calc:safe (calls=calc:div, produces=text/plain): recover with a fallback
 function invoke(i) {
   try { return compose("calc:div", i); }
   catch (e) { return "fallback: " + e.message.split("\u0001").pop(); }

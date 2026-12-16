@@ -64,6 +64,8 @@ for k in source version revision licenses description; do
 done
 has 'org\.opencontainers\.image\.source[= ]+"?https://github\.com/restact/restactd' "$TMP/final" && ok "label source is the public repository" || bad "label source is the public repository"
 has 'org\.opencontainers\.image\.licenses="Apache-2\.0"' "$TMP/final" && ok "label licenses is Apache-2.0" || bad "label licenses is Apache-2.0"
+has '^COPY dist/\$\{?FLAVOUR\}?/linux-\$\{?TARGETARCH\}?/share/restactd/types/? /usr/local/share/restactd/types/?$' "$TMP/final" \
+  && ok "the image carries the editor stubs at /usr/local/share/restactd/types/ from the staged flavour dir" || bad "the image carries the editor stubs at /usr/local/share/restactd/types/ from the staged flavour dir" "want COPY dist/\${FLAVOUR}/linux-\${TARGETARCH}/share/restactd/types/ /usr/local/share/restactd/types/"
 has '^COPY LICENSE /usr/local/share/doc/restactd/LICENSE$' "$TMP/final" && ok "the image carries the licence text" || bad "the image carries the licence text"
 has '^COPY dist/\$\{?FLAVOUR\}?/linux-\$\{?TARGETARCH\}?/THIRD-PARTY-LICENSES\.txt /usr/local/share/doc/restactd/(THIRD-PARTY-LICENSES\.txt)?$' "$TMP/final" \
   && ok "the image carries THIRD-PARTY-LICENSES.txt from the staged flavour dir, beside the licence" || bad "the image carries THIRD-PARTY-LICENSES.txt from the staged flavour dir, beside the licence" "want COPY dist/\${FLAVOUR}/linux-\${TARGETARCH}/THIRD-PARTY-LICENSES.txt /usr/local/share/doc/restactd/"
@@ -126,6 +128,8 @@ setup() { # setup DIR : a scratch repo with every tarball, stub smoke scripts th
   for product in restactd restactd-full; do for triple in x86_64 aarch64; do
     n="$product-v$V-$triple-unknown-linux-gnu"
     mkdir -p "$TMP/mk/$n/bin"; echo bin > "$TMP/mk/$n/bin/restactd"; printf "notices\n" > "$TMP/mk/$n/THIRD-PARTY-LICENSES.txt"
+    mkdir -p "$TMP/mk/$n/share/restactd/types/js" "$TMP/mk/$n/share/restactd/types/python"
+    echo dts > "$TMP/mk/$n/share/restactd/types/js/restact.d.ts"; echo pyi > "$TMP/mk/$n/share/restactd/types/python/restact.pyi"; echo builtins > "$TMP/mk/$n/share/restactd/types/python/__builtins__.pyi"
     tar -czf "$d/dist/tarballs/$n.tar.gz" -C "$TMP/mk" "$n"
   done; done
   (cd "$d" && git init -q . && git -c user.email=a@b -c user.name=n add -A && git -c user.email=a@b -c user.name=n commit -qm x)

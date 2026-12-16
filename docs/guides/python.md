@@ -50,7 +50,7 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
    {"greeting":"Hello, Ada!","length":3}
    ```
 
-What just happened: the return value is turned into a response body. A `str` passes through unchanged, `bytes` pass through as bytes, `None` is an empty body, and a `dict`, `list`, number or `bool` is serialized as JSON. A tuple serializes as `{"$tuple":[...]}`, so return a list when a client will read it.
+What just happened: the return value is turned into a response body. A `str` passes through unchanged, so a verb that returns text deploys with `produces=text/plain` (a script verb answers `application/json` unless it declares another type). `bytes` pass through as bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). `None` is an empty body, and a `dict`, `list`, number or `bool` is serialized as JSON. A tuple serializes as `{"$tuple":[...]}`, so return a list when a client will read it.
 
 Replace a verb's source with `PUT /v1/py:hello/code` and the same `Content-Type`; the response is `204`. `GET` on the same path with `Accept: text/x-python` returns the stored source.
 
@@ -79,16 +79,18 @@ These work:
 - `str`, `int` (arbitrary size), `float`, `bool`, `list`, `dict`, `set`, `tuple`, `bytes`, and builtins such as `len`, `sorted`, `sum`, `range`, `isinstance` and `type`.
 - `async def` helpers driven from a plain `invoke` with `asyncio.run(...)`, such as `return asyncio.run(double(21))`.
 - `match` statements and dataclass `field`.
-- `import json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime` (values, not the clock), `random` (after `random.seed(n)`), `hashlib` (digests; not `file_digest` or `scrypt`), `csv`, `bisect`, `tomllib`, `decimal` and the string functions of `os.path`.
+- `import json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime`, `time` (the clock, not `sleep`), `random`, `hashlib` (digests; not `file_digest` or `scrypt`), `csv`, `bisect`, `tomllib`, `decimal` and the string functions of `os.path`.
 
 These do not work, and fail at upload (`422`), fail when the line runs, or return an unusable value:
 
 - Generators (`yield`) and other unsupported statements (`del`, class inheritance, `async for`/`async with`): refused at upload.
-- The clock and sleep (`time.time()`, `time.sleep()`, `datetime.datetime.now()`, `datetime.date.today()`), `random` without an explicit `random.seed(...)`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, path resolution (`os.path.realpath`), and environment reads fail with `unsupported operation (os/filesystem)`. A verb has no clock or entropy of its own.
+- `time.sleep()`, `os.urandom()`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, path resolution (`os.path.realpath`), and environment reads fail with `unsupported operation (os/filesystem)`.
 - `socket`, `subprocess` and other modules not listed above raise `ModuleNotFoundError`, which a script can catch with `except ImportError`.
 - `async def invoke` and `async def handle`: the host calls the entry point directly, so it must be a plain `def`. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines from a plain `invoke` with `asyncio.run(...)`.
 
 `print()` does not reach the response; use `log()`.
+
+`time.time()`, `datetime.datetime.now()` and `datetime.date.today()` read the host's wall clock, to the millisecond, the same clock a JavaScript verb's `Date.now()` reads. The local zone is UTC, so a naive `now()` is UTC time. `time.monotonic()` follows the same wall clock, so it steps if the host's clock does. `time.process_time()` is always `0.0`. `random` without `random.seed(...)` starts from fresh host entropy on each call, as `Math.random` does; it is not a cryptographic generator. A function that reads the clock or `random` gives a different answer on each call, which defeats caching and makes its answer depend on more than its input. Read the clock in an action, or pass the time in as input, so that a function depends only on its input and object data.
 
 `eval(source)` and `exec(source, namespace)` run inside the same sandbox, with the script's own names and the same limits, and add no reach the script does not already have. Never pass caller input to them. The code would run with the verb's authority, including `runs_as=owner`, so a caller who controls the string controls what the verb does.
 
@@ -214,7 +216,7 @@ def invoke(input):
 
 ```sh
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary @loud.py \
-  'localhost:8080/v1/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout'
+  'localhost:8080/v1/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout&produces=text/plain'
 curl -gX POST --data-binary ada localhost:8080/v1/py:loud
 ```
 
@@ -259,7 +261,7 @@ Each invocation runs under per-request limits that discovery reports under `defa
 
 ## Editor completion and type checks
 
-`obj`, `caller`, `llm`, `log`, `compose` and `publish` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides. `publish` is described in [Write verbs: Python](../authoring-verbs.md#python-server-side-no-toolchain).
+`obj`, `caller`, `llm`, `log`, `compose` and `publish` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. A release carries both files too: in `share/restactd/types/python/` in the `restactd` archives (and at `/usr/local/share/restactd/types/python/` in the images), in `share/restact/types/python/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides. `publish` is described in [Write verbs: Python](../authoring-verbs.md#python-server-side-no-toolchain).
 
 ## Next steps
 

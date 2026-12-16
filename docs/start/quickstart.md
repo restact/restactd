@@ -42,20 +42,20 @@ EOF
 Upload it:
 
 ```sh
-restact deploy hello.js --verb greeter:hello --kind function
+restact deploy hello.js --verb greeter:hello --kind function --produces text/plain
 ```
 
 ```text
 deployed greeter:hello
 ```
 
-`--verb greeter:hello` names the object `greeter` and the verb `hello`. `--kind function` makes it a function. The language comes from the `.js` extension.
+`--verb greeter:hello` names the object `greeter` and the verb `hello`. `--kind function` makes it a function. The language comes from the `.js` extension. `--produces text/plain` says the response is text: a script verb answers `application/json` unless it declares another type, and a verb that returns text sets `produces=text/plain`.
 
 On the wire this is one `POST` of the file to `/v1/modules`, and you can send it with curl:
 
 ```sh
 curl -i -X POST --data-binary @hello.js \
-  'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript'
+  'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript&produces=text/plain'
 ```
 
 ```http
@@ -64,7 +64,7 @@ location: /v1/greeter:hello
 …
 ```
 
-The query parameters say what you are deploying. `lang=text/javascript` selects the language; the host reads the language only from `lang`, not from `Content-Type`. The response body is a JSON object with the verb's `verb` route, `kind`, the `sha256` of its source and its `imports`. The full descriptor is in the discovery document and at `:verb/meta`.
+The query parameters say what you are deploying. `lang=text/javascript` selects the language; the host reads the language only from `lang`, not from `Content-Type`. `produces=text/plain` declares the response type. The response body is a JSON object with the verb's `verb` route, `kind`, the `sha256` of its source and its `imports`. The full descriptor is in the discovery document and at `:verb/meta`.
 
 ## 3. Call it with GET
 
@@ -163,6 +163,7 @@ The document has two parts. `service` carries the accepted source languages, the
     "binding": "entity",
     "kind": "action",
     "name": "save",
+    "produces": "application/json",
     "sourceMediaType": "text/javascript",
     "capabilities": { "maxComputeUnits": 200000000, "maxDurationSeconds": 2.0, "maxMemoryBytes": 33554432, … }
   }

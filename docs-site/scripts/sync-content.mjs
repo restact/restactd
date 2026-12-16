@@ -194,7 +194,19 @@ const m1 = (m) => m[1][0];
 
 const SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
-export function rewriteLinks(md, { srcPath, pages, repoUrl, base = '', root }) {
+// A tag or branch name for source links: unset or empty is the default branch; anything else must look like a
+// git ref so a value from the environment can never alter the URL it is put into.
+export function checkRef(ref) {
+  if (ref === undefined || ref === null || ref === '') return REPO_BRANCH;
+  // Each "/"-separated segment starts with a letter, digit or _, so no empty, ".", ".." or option-like segment gets in.
+  if (typeof ref !== 'string' || !ref.split('/').every((seg) => /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(seg)) || ref.includes('..')) {
+    throw new Error(`implausible ref ${JSON.stringify(ref)}: want a tag or branch name (letters, digits, . _ - and / between non-empty parts)`);
+  }
+  return ref;
+}
+
+export function rewriteLinks(md, { srcPath, pages, repoUrl, base = '', root, ref }) {
+  const gitRef = checkRef(ref);
   const dir = path.posix.dirname(srcPath);
   const byPageSrc = new Map(pages.map((p) => [p.src, p]));
   const rewrite = (target) => {
@@ -210,7 +222,7 @@ export function rewriteLinks(md, { srcPath, pages, repoUrl, base = '', root }) {
     if (resolved.startsWith('..') || !fs.existsSync(disk)) {
       throw new Error(`${srcPath}: link target not found: ${target}`);
     }
-    return `${repoUrl}/${fs.statSync(disk).isDirectory() ? 'tree' : 'blob'}/${REPO_BRANCH}/${resolved}${anchor}`;
+    return `${repoUrl}/${fs.statSync(disk).isDirectory() ? 'tree' : 'blob'}/${gitRef}/${resolved}${anchor}`;
   };
   return mapLines(md, (line, inFence) => {
     if (inFence) return undefined;
@@ -364,8 +376,9 @@ function allViewsBody(c4Dir, mode) {
   return intro + keys.map((k) => `## ${viewLabel(k, keys)}\n\n${embedC4(`<!-- c4:${k} -->`, c4Dir, mode)}\n`).join('\n');
 }
 
-export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-site/public'), c4Dir, c4Missing = 'fail', allowMissing = false, repoUrl = REPO_URL, base = '' }) {
+export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-site/public'), c4Dir, c4Missing = 'fail', allowMissing = false, repoUrl = REPO_URL, base = '', ref }) {
   repoUrl = repoUrl.replace(/\/+$/, '');
+  checkRef(ref);
   const errors = [];
   const slugs = new Map();
   for (const p of manifest) {
@@ -391,7 +404,7 @@ export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-si
       if (entry.stripRefs) md = stripRefs(md, entry.src);
       const { frontmatter: fmv, body } = toStarlight(md, entry.src);
       let b = convertAlerts(body);
-      b = rewriteLinks(b, { srcPath: entry.src, pages: manifest, repoUrl, base, root });
+      b = rewriteLinks(b, { srcPath: entry.src, pages: manifest, repoUrl, base, root, ref });
       const img = rewriteImages(b, { srcPath: entry.src, base, root });
       img.assets.forEach((a) => assets.add(a));
       b = embedC4(img.md, c4Dir, c4Missing);
@@ -424,7 +437,7 @@ function main(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--allow-missing') opt.allowMissing = true;
-    else if (/^--(root|manifest|out|c4-dir|c4-missing|repo-url|base|public)$/.test(a)) opt[a.slice(2)] = argv[++i];
+    else if (/^--(root|manifest|out|c4-dir|c4-missing|repo-url|base|public|ref)$/.test(a)) opt[a.slice(2)] = argv[++i];
     else { console.error(`sync-content: unknown argument ${a}`); return 1; }
   }
   const root = path.resolve(opt.root ?? REPO_ROOT);
@@ -442,6 +455,7 @@ function main(argv) {
       allowMissing: !!opt.allowMissing,
       repoUrl: opt['repo-url'],
       base: (opt.base ?? process.env.DOCS_BASE ?? '').replace(/\/+$/, ''),
+      ref: opt.ref ?? process.env.DOCS_REF,
     });
     if (r.errors.length) {
       for (const e of r.errors) console.error(`sync-content: ${e}`);

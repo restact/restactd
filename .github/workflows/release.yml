@@ -252,6 +252,7 @@ jobs:
         env:
           DOCS_SITE: https://restact.org
           DOCS_BASE: /docs
+          DOCS_REF: v${{ needs.preflight.outputs.version }}
         run: make docs-site-check
       - name: pack the docs tarball
         env:
