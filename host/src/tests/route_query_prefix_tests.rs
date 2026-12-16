@@ -27,7 +27,7 @@ fn bad_prefixes(t: &str) -> Vec<String> {
         format!("{t}/../b/"),
         format!("{t}/./b/"),
         format!("{t}//b/"),
-        format!("{t}"),
+        t.to_string(),
         format!("/{t}/"),
         format!("{t}/@x/"),
         format!("{t}/\0b/"),
@@ -108,7 +108,7 @@ fn a_refused_route_query_returns_no_rows_even_over_stored_objects() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let re = route_executor(&st);
         let anon = Principal::anonymous();
-        for p in [format!("{t}"), format!("{t}/../{t}/")] {
+        for p in [t.to_string(), format!("{t}/../{t}/")] {
             assert!(re.query_objects(&p, None, false, None, 10, None, &anon).is_err(), "[{n}] {p:?}");
         }
     }

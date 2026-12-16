@@ -420,6 +420,9 @@ the prefix. The native `query` capability refuses the same way.
 - Deny-by-default still comes first: a verb without the `object` grant (the grant check) gets
   an empty page whatever the prefix, so a verb without the grant learns nothing from `query`, not even
   whether a prefix is valid.
+- The check sits in the shared query core, so every caller of the listing plane gets it, a custom route's
+  `RouteExecutor::query_objects` included. A route that forwards a client prefix maps the
+  `PageTokenError::PrefixRefused` it gets to its own status; the text is the listing's and never the prefix.
 - An isolation worker reports the same `invalid-input` as the in-process executor.
 - No knob or feature token. The only `wit/` change is the doc comment of `query` (comment only, approved by
   Chris Byrd on 2026-12-15); the spec text for the prefix rule changes in restact/restact.
