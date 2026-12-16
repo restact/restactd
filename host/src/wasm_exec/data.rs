@@ -4719,7 +4719,7 @@ impl ExecCtx {
 
     /// May `principal` set the `$policy` of the object whose stored attrs are `own` (empty for a
     /// creating write), and so read it back: the owner of the nearest marked anchor strictly above
-    /// it, alone, whether or not the object is itself a marked anchor (ADR-0062 Q3, ADR-0064); else
+    /// it, alone, whether or not the object is itself a marked anchor (ADR-0062 Q3, ADR-0200); else
     /// the object's own owner. A creating write at an ungoverned path is the creator's. The marker
     /// on the object's own record does not enter the decision. The one decision behind every
     /// `$policy` write and the readback.
@@ -12662,7 +12662,7 @@ mod tests {
         );
     }
 
-    // ---- ADR-0064 amendment: who manages a nested anchor's `$policy` ----
+    // ---- ADR-0200: who manages a nested anchor's `$policy` ----
 
     /// May `who` set (and so read back) the `$policy` of the stored object at `path`?
     fn may_manage(exec: &WasmtimeExecutor, path: &str, who: &Principal) -> bool {
@@ -12704,7 +12704,7 @@ mod tests {
             assert!(may_manage(&exec, "ws/team", &alice()));
             assert!(!may_manage(&exec, "ws/team", &bob()));
         }
-        /// A nested anchor with a different owner: the outer owner alone. Today nobody may.
+        /// A nested anchor with a different owner: the outer owner alone.
         fn nested_different_owner_is_the_outer_owner_alone() {
             let exec = exec_inherit();
             seed(&exec, "ws", "alice", &[("$policy", &marked())]);

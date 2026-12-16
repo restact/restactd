@@ -900,10 +900,9 @@ policy_inheritance_suite() {
   code "[$m] refused anchor does not exist" 404 "${AH[@]}" "$B/v1/sq-anc"
   code "[$m] alice's object is untouched" 200 "${AH[@]}" "$B/v1/sq-anc/inner"
   code "[$m] alice may create the anchor" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-anc"
-
 }
 
-# A nested marked anchor with another owner: its `$policy` is managed by the anchor above it alone (ADR-0064 amendment).
+# A nested marked anchor with another owner: its `$policy` is managed by the anchor above it alone (ADR-0200).
 nested_anchor_suite() {
   local m="$1" AH BH CH
   AH=(-H "Authorization: Bearer $(mint alice)")

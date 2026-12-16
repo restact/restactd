@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [64]
+amends: [62, 64]
 summary: >-
   With policy inheritance on, a marked anchor above an object manages that object's $policy, set, clear and
   readback, whether or not the object is itself a governing anchor; the nearest such anchor's owner alone holds it.
@@ -25,7 +25,7 @@ can set, clear or un-mark X's `$policy`, its own owner included, and nobody can 
 `?meta=policy` readback follows the same decision. Each owner is refused with a detail that blames the other. The
 only way out is an operator reown, or deleting the object and losing its subtree.
 
-Two owners nest this way without an operator act:
+Two owners can end up nested like this:
 
 1. The outer owner marks an object another principal created under the outer anchor. The mark succeeds, because the
    second owner is checked against the current record, which is still unmarked; every later change is refused.

@@ -376,7 +376,7 @@ async fn wnr_a_write_only_grantee_of_a_marked_object_writes_members_but_not_poli
 /// third party do neither. An object alice owns under her own anchor, marked, stays hers to set and read.
 async fn wnr_a_nested_marked_anchor_is_managed_by_the_anchor_above_it() {
     const MARKED: &str = r#"{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}"#;
-    const MARKED_ALICE_ONLY: &str = r#"{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+    const MARKED_OWNER_WRITES: &str = r#"{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}"#;
     for b in backends() {
         let n = b.name;
         let fx = Fx::on(b.store.clone(), true);
@@ -395,7 +395,7 @@ async fn wnr_a_nested_marked_anchor_is_managed_by_the_anchor_above_it() {
             let read = fx.meta(&fx.alice, &bobs, raw).await;
             assert_eq!(read.status, StatusCode::OK, "[{n}] raw={raw}: the outer owner reads it back: {}", read.body);
         }
-        let set = fx.put(&fx.alice, &bobs, &format!(r#"{{"$policy":{MARKED_ALICE_ONLY}}}"#), &[]).await;
+        let set = fx.put(&fx.alice, &bobs, &format!(r#"{{"$policy":{MARKED_OWNER_WRITES}}}"#), &[]).await;
         assert_eq!(set.status, StatusCode::NO_CONTENT, "[{n}] the outer owner sets it: {}", set.body);
         let before = fx.stored(&bobs);
         for (who, label) in [(&fx.bob, "the nested owner"), (&fx.carol, "a third party")] {
