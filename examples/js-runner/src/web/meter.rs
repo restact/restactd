@@ -31,6 +31,12 @@ pub(crate) fn charge(ctx: &Ctx, units: usize) -> Result<()> {
     Ok(())
 }
 
+/// Charges one whole tick, so the handler reads the clock before this returns: a native stretch that ended just before it and one
+/// that starts just after are never one.
+pub(crate) fn tick(ctx: &Ctx) -> Result<()> {
+    charge(ctx, TICK_UNITS)
+}
+
 /// The smallest block the probe asks the engine's allocator for: above the engine's small-block arenas.
 const PROBE_FLOOR: usize = 4096;
 

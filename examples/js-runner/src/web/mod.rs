@@ -1,5 +1,6 @@
-//! Web globals of the JavaScript runner (restactd#2198): `TextEncoder`, `TextDecoder` and `crypto`. They are native code over the
-//! engine's own calls, not script, and each name is a lazy global: the engine builds it on the first read, so a call that
+//! Web globals of the JavaScript runner (restactd#2198): `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `crypto`,
+//! `structuredClone`, `navigator`, `reportError` and `self`. They are native code over the
+//! engine's own calls, not script, and each name but `self` is a lazy global: the engine builds it on the first read, so a call that
 //! never touches a name pays only the define. Everything they allocate for a script is in the script heap (the 24 MiB cap
 //! counts it), and their loops charge the interrupt budget (`meter`).
 
@@ -30,7 +31,7 @@ extern "C" {
 /// Builds one global's value. It allocates and runs no script; a refused allocation comes back as the engine's exception.
 type Init = for<'js> fn(&Ctx<'js>) -> Result<Value<'js>>;
 
-/// One web global: the registry `install` walks, so a name is added in one place.
+/// One web global: an entry of the registry `install` walks. `self` is not lazy and is defined in `install` itself.
 struct Lazy {
     name: &'static CStr,
     init: Init,
@@ -40,16 +41,12 @@ struct Lazy {
 /// enumerable.
 const FLAGS: c_int = (qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE) as c_int;
 
-static GLOBALS: [Lazy; 5] = [
+static GLOBALS: [Lazy; 8] = [
     Lazy { name: c"TextEncoder", init: text::encoder },
     Lazy { name: c"TextDecoder", init: text::decoder },
     Lazy { name: c"crypto", init: crypto::namespace },
     Lazy { name: c"URL", init: url::url },
     Lazy { name: c"URLSearchParams", init: url::params },
-];
-
-/// The names that follow the first three in the registry: the clone function and the two small globals.
-static MORE_GLOBALS: [Lazy; 3] = [
     Lazy { name: c"structuredClone", init: clone::function },
     Lazy { name: c"navigator", init: misc::navigator },
     Lazy { name: c"reportError", init: misc::report_error },
@@ -88,7 +85,7 @@ extern "C" fn materialize(raw: *mut qjs::JSContext, opaque: *mut c_void) -> qjs:
 
 /// Defines every web global as a lazy global. One function, so the way they are installed changes in one place.
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
-    for lazy in GLOBALS.iter().chain(&MORE_GLOBALS) {
+    for lazy in &GLOBALS {
         let opaque = std::ptr::from_ref(lazy).cast_mut().cast::<c_void>();
         // SAFETY: the context is live, the name is NUL-terminated, and the registry entry outlives the runtime.
         let rc = unsafe { JS_DefineLazyGlobal(ctx.as_raw().as_ptr(), lazy.name.as_ptr(), materialize, opaque, FLAGS) };

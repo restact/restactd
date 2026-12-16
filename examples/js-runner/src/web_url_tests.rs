@@ -22,6 +22,7 @@ function parts(u) {
     return [u.href, u.origin, u.protocol, u.username, u.password, u.host, u.hostname, u.port, u.pathname, u.search, u.hash].join(' | ');
 }
 function fails(input, base) { try { new URL(input, base); return 'parsed'; } catch (e) { return e instanceof TypeError ? 'TypeError' : 'wrong:' + (e && e.name); } }
+function msgOf(f) { try { f(); return 'none'; } catch (e) { return e.name + ': ' + e.message; } }
 function qs(p) { return p.toString(); }
 function pairs(p) { var o = []; p.forEach(function (v, k) { o.push(k + '=' + v); }); return o.join('&'); }
 "#;
@@ -293,7 +294,7 @@ fn the_input_cap_is_32_ki_utf16_units_or_48_kib_of_utf8() {
         eq('a lone surrogate counts three bytes', fails('\ud800'.repeat(16385), prefix), 'TypeError');
         eq('a base over the unit limit', fails('x', 'http://a/' + 'b'.repeat(32768)), 'TypeError');
         eq('a base over the byte limit', fails('x', 'http://a/' + '\u20ac'.repeat(16384)), 'TypeError');
-        eq('a setter over the byte limit leaves the URL as it was', (function () { var u = new URL('http://a/p'); u.pathname = '\u20ac'.repeat(16385); return u.pathname; })(), '/p');
+        eq('a setter over the byte limit is refused and leaves the URL as it was', (function () { var u = new URL('http://a/p'); var m = msgOf(function () { u.pathname = '\u20ac'.repeat(16385); }); return m + ' ' + u.pathname; })(), 'TypeError: The URL is too long /p');
         eq('a base at the cap', new URL('x', atCap.slice(0, -1) + '/').pathname.length, 32768 - 8 + 1);
         return done();
     "#);
@@ -675,6 +676,42 @@ fn a_url_cannot_grow_past_the_input_cap_through_its_linked_params() {
         eq('one that no longer fits is refused', thrown(function () { u.searchParams.append('c', 'w'.repeat(15000)); }), 'TypeError');
         eq('the list keeps its two pairs', u.searchParams.size, 2);
         eq('and the URL its query', u.search.length, 1 + 'x=1&b='.length + 20000);
+        return done();
+    "#);
+}
+#[test]
+fn every_limit_refusal_has_one_text_and_invalid_input_keeps_its_own() {
+    oku(r#"
+        need('URL'); need('URLSearchParams');
+        var LONG = 'TypeError: The URL is too long', BAD = 'TypeError: Invalid URL';
+        var prefix = 'http://a/';
+        eq('an input over the unit limit', msgOf(function () { new URL(prefix + 'a'.repeat(32768)); }), LONG);
+        eq('an input over the byte limit', msgOf(function () { new URL('\u20ac'.repeat(16385), prefix); }), LONG);
+        eq('a base over the unit limit', msgOf(function () { new URL('x', prefix + 'b'.repeat(32768)); }), LONG);
+        eq('a base over the byte limit', msgOf(function () { new URL('x', prefix + '\u20ac'.repeat(16384)); }), LONG);
+        eq('a parse that passes the href limit', msgOf(function () { new URL('\u20ac'.repeat(16384), prefix + 'p'.repeat(31000) + '/'); }), LONG);
+        eq('a malformed input', msgOf(function () { new URL('http://'); }), BAD);
+        eq('a malformed base', msgOf(function () { new URL('x', 'http://'); }), BAD);
+        eq('a relative input with no base', msgOf(function () { new URL('x'); }), BAD);
+        eq('canParse stays false', URL.canParse(prefix + 'a'.repeat(32768)), false);
+        eq('parse stays null', URL.parse(prefix + 'a'.repeat(32768)), null);
+        eq('href over the limit', msgOf(function () { new URL(prefix).href = prefix + 'a'.repeat(32768); }), LONG);
+        eq('href malformed', msgOf(function () { new URL(prefix).href = 'http://'; }), BAD);
+        var big = 'q'.repeat(40000), wide = '\u20ac'.repeat(16385);
+        ['href', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach(function (name) {
+            [big, wide].forEach(function (v) {
+                var u = new URL('http://user:pw@a:81/p?q=1#h'), before = u.href;
+                eq(name + ' set to ' + v.length + ' units', msgOf(function () { u[name] = v; }), LONG);
+                eq(name + ' leaves the URL as it was', u.href, before);
+            });
+        });
+        var u = new URL('http://a/?x=1');
+        var sp = u.searchParams;
+        u.pathname = '\u20ac'.repeat(15000);
+        eq('a rewrite of the linked list that could pass the href limit', msgOf(function () { sp.append('k', 'w'.repeat(30000)); }), LONG);
+        eq('the list is as it was', sp.size, 1);
+        eq('a linked list past the query limit', msgOf(function () { new URL('http://a/').searchParams.append('k', 'v'.repeat(40000)); }), LONG);
+        eq('a standalone list is not a URL', msgOf(function () { new URLSearchParams().append('k', 'v'.repeat(40000)); }), 'none');
         return done();
     "#);
 }
