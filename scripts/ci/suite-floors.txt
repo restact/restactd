@@ -5,7 +5,7 @@ auth-test.sh 333 4
 binary-test.sh 476 13
 body-budget-test.sh 170 3
 body-deadline-test.sh 29 1
-cas-test.sh 751 9
+cas-test.sh 773 9
 check-verb-types-test.sh 96 0
 checkpoint-test.sh 152 4
 cli-test.sh 1344 1
@@ -24,7 +24,7 @@ oidc-test.sh 36 0
 pairwise-identity-test.sh 296 1
 parent-dumpable-test.sh 86 4
 postgres-test.sh 716 6
-py-parity-test.sh 312 2
+py-parity-test.sh 317 2
 query-test.sh 272 5
 quota-deploy-test.sh 63 0
 quota-test.sh 332 13
@@ -39,4 +39,4 @@ transport-test.sh 106 3
 verb-contract-test.sh 557 8
 webhook-test.sh 204 1
 worker-env-test.sh 19 1
-spike-smoke.sh 796 0
+spike-smoke.sh 799 0
