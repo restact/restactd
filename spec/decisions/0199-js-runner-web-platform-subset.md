@@ -54,16 +54,20 @@ the mechanism the engine uses for its own globals. A call that never touches a n
 `self` is a plain property; the other eight names are lazy and not enumerable.
 
 **D3 — Heap.** Output strings and buffers are engine allocations. Rust memory a script can multiply (class payloads,
-the parsed URL, the clone memo and frames, sort scratch) holds a phantom `heap::Charge` that counts toward the 24 MiB
-cap and allocates nothing; a charge past the cap goes through the engine's refused-allocation path, so the call ends
-`memory-limit` as for any engine allocation. A real second allocation would double the memory and let the host's
+the parsed URL, the clone memo and frames, sort scratch, the strings converted from arguments) holds a phantom
+`heap::Charge` that counts toward the 24 MiB cap and allocates nothing; a charge past the cap goes through the engine's
+refused-allocation path, so the call ends `memory-limit` as for any engine allocation. A growing buffer is held by its
+capacity, and the new block is held before it is allocated, because the old and new blocks of a reallocation are live
+together; a converted string keeps its hold as long as it lives. The clone's tables are charged at twice their element
+size in blocks, a bound on what a doubling vector holds once grown, not on the moment of the move, which the 8 MiB
+between the cap and the host's 32 MiB limit absorbs. A real second allocation would double the memory and let the host's
 32 MiB limiter trap first.
 
 **D4 — CPU and stops.** Patch 0121 also exports `JS_ChargeInterrupt` (the engine's `js_poll_interrupts_n`) and
 `JS_ConcatStringsOwned` (the rope-aware concatenation). Native loops charge the interrupt counter in slices, so a stop is
 the engine's own uncatchable one, and a native converts every argument before it reads a buffer, re-checks for a stop
 after anything that ran script, and returns no value after a stop. `decode` works in 32 KiB windows joined as a rope;
-`encode` and `encodeInto` read a long string in pieces; `URLSearchParams` parses, serializes and sorts in windows.
+`encode` and `encodeInto` read a long string in pieces; `URLSearchParams` parses, serializes and sorts in windows, and its name and value compares are windowed and paid by pair and by byte.
 
 **D5 — Re-entrancy and pollution.** A pointer into buffer memory never survives a step that can run script. No `RefCell`
 borrow is held across script. New objects get their properties by definition, never assignment, so a `__proto__` key or a
@@ -73,7 +77,14 @@ setter on `Object.prototype` cannot redirect them, and `URLSearchParams` keeps n
 **D6 — Classification.** `structuredClone` decides types by the engine's class tests and class ids, never by
 `instanceof`, `constructor`, the prototype or `Symbol.toStringTag`, which a script can forge. A Proxy is refused before
 any trap runs. It reads Map and Set entries, Date values, RegExp source and flags and wrapper primitives through the
-realm's intrinsic methods as they are when the clone runs, a deviation that affects only the script's own realm.
+realm's intrinsic methods as they are when the clone runs, a deviation that affects only the script's own realm. The
+collector it hands a Map's or Set's `forEach` is closed when that call ends, whatever its outcome, so a `forEach` a script
+replaced can neither leave the collector holding values nor fill it later. A cloned error takes its prototype from an error
+the engine raises (`TypeError`, `RangeError`, `ReferenceError`, `SyntaxError`) or from the class slot (`Error`), and
+`URLSearchParams` iterators from the class slot of `Iterator`, not from replaceable globals; `EvalError` and `URIError`,
+which the engine never raises, are read through the global. A `DataView`'s buffer, offset and length are read through its
+prototype's accessors, which the engine offers no other way to reach: a script that replaced them changes only what its own
+view reports, and every value is bounds-checked against the buffer the engine hands back.
 
 **D7 — Errors.** `TypeError` and `RangeError` come from the engine's throw helpers and `DOMException` from
 `JS_ThrowDOMException`, never from a lookup of `globalThis.DOMException`. Messages are fixed text and echo no input.
@@ -124,11 +135,26 @@ bytes into an engine allocation, the same helper the web globals use.
 - Cost. A trivial verb that touches none of the nine names spends about 0.9% more fuel than before, the nine lazy
   definitions. The first use of a name builds its classes; `host/tests/js_runner_web_cost.rs` (opt-in, `--ignored`)
   measures each first use and the marginal fuel of each operation, and `examples/js-runner/README.md` carries the
-  figures it prints.
+  figures it prints. `js_runner.wasm` grows from 1,187,342 to about 1,442,000 bytes. The trivial verb spends about
+  2.74M fuel. The first use of a name costs, in fuel:
+
+  | Name | First use |
+  |---|---:|
+  | `self` | 13,000 |
+  | `structuredClone`, `navigator`, `reportError` | 19,000 to 36,000 |
+  | `crypto` (`randomUUID` included) | 34,000 to 41,000 |
+  | `TextEncoder`, `TextDecoder` | 60,000 to 70,000 |
+  | `URLSearchParams` | 134,000 to 148,000 |
+  | `URL` (`searchParams` included) | 190,000 to 330,000 |
+
+  Operations after that cost, for example: decoding 1 MiB of ASCII 21.6M, encoding 1 Mi characters 51M, cloning an array of
+  100,000 integers 155M, sorting 40,000 pairs 209M, and parsing a 2 MiB URL 259M (the `url` crate's single stretch below).
+  A `get` or `has` over 40,000 pairs costs 6.3M.
 - Stretches. The ADR-0182 gap table has rows for the new natives. Every other stretch is under 10M fuel; the ones over it are
   inventoried in `examples/js-runner/quickjs/POLL-INVENTORY.md`: one `url` crate parse is a single native stretch of
   about 70 fuel a byte, so a 2 MiB path costs about 152M fuel, 253M for 1 Mi two-byte characters, and a linked
-  `URLSearchParams` rewriting a 128 Ki-pair query costs 37M; the flatten of a wide rope and the free of many small
+  `URLSearchParams` rewriting a 128 Ki-pair query costs 37M; a linked `URLSearchParams` is held to a 2 MiB query, so its rewrite is at most about 144M (a mutation past it is a
+  `TypeError`), and a setter may not take a URL past 6 MiB; the flatten of a wide rope and the free of many small
   strings are the existing #1489 residuals. Fuel and the epoch still bound all of them; only an embedder without wasm
   fuel sees the figure.
 - The runner's trusted code grows by rust-url, new Rust under `examples/js-runner/src/web/` and a small C patch. `cargo deny` covers the
