@@ -91,7 +91,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `dc6551f8f9cce2241e9083e9f149112c186b49a71e0e0949f5303efc16e81bcd`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `edd11582aca07bdf3ad3bfce0e7d44c3f3f71813bc79ed92f4f22bade9347dc0`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -143,15 +143,16 @@ Runner sha256 `dc6551f8f9cce2241e9083e9f149112c186b49a71e0e0949f5303efc16e81bcd`
 | TextEncoder | #2198 | encode of a string of 2 Mi lone surrogates | 3.7M | 659 us |
 | TextEncoder | #2198 | encode of 1 Mi astral characters (2 Mi chars of surrogate pairs) | 4.2M | 762 us |
 | crypto.getRandomValues | #2198 | getRandomValues of a Uint8Array of 64 KiB | 1.6M | 289 us |
-| URL | #2198 | parse of a 2 MiB path (the input cap) | 151.9M | 27.3 ms |
-| URL | #2198 | parse of a 2 MiB path of spaces, each encoded to three bytes | 38.7M | 7.0 ms |
-| URL | #2198 | parse of a 2 MiB query | 143.5M | 25.8 ms |
-| URL | #2198 | parse of a 2 MiB fragment | 145.6M | 26.2 ms |
-| URL | #2198 | parse of a path of 1 Mi two-byte characters (2 MiB of UTF-8, 6 MiB encoded) | 253.6M | 45.7 ms |
-| URL | #2198 | canParse of a 2 MiB path | 151.9M | 27.3 ms |
-| URL | #2198 | read of href, a 2 MiB URL | 1.6M | 289 us |
-| URL | #2198 | set of search to a 2 MiB query | 143.5M | 25.8 ms |
-| URL | #2198 | first read of searchParams of a URL with a query of 128 Ki pairs | 3.5M | 637 us |
+| URL | #2198 | parse of a 32 Ki path (the input cap) | 3.1M | 567 us |
+| URL | #2198 | parse of a 32 Ki path of spaces, each encoded to three bytes | 5.4M | 980 us |
+| URL | #2198 | parse of a 32 Ki query | 3.0M | 543 us |
+| URL | #2198 | parse of a 32 Ki fragment | 3.1M | 549 us |
+| URL | #2198 | parse of a path of 32 Ki two-byte characters (64 KiB of UTF-8, 192 KiB encoded) | 9.3M | 1.7 ms |
+| URL | #2198 | parse of a path of 32 Ki three-byte characters (96 KiB of UTF-8, 288 KiB encoded) | 13.4M | 2.4 ms |
+| URL | #2198 | canParse of a 32 Ki path | 3.1M | 566 us |
+| URL | #2198 | read of href, a 32 Ki URL | 1.6M | 289 us |
+| URL | #2198 | set of search to a 32 Ki query | 3.0M | 543 us |
+| URL | #2198 | first read of searchParams of a URL with a query of 8,000 pairs | 2.6M | 459 us |
 | URLSearchParams | #2198 | parse of a string of 128 Ki pairs (512 KiB) | 3.6M | 644 us |
 | URLSearchParams | #2198 | parse of one 4 MiB value | 5.1M | 917 us |
 | URLSearchParams | #2198 | parse of one value of 1 Mi percent-escapes (3 MiB) | 4.0M | 728 us |
@@ -164,9 +165,9 @@ Runner sha256 `dc6551f8f9cce2241e9083e9f149112c186b49a71e0e0949f5303efc16e81bcd`
 | URLSearchParams | #2198 | toString of one 1 Mi value of characters that each encode to nine bytes | 1.7M | 313 us |
 | URLSearchParams | #2198 | sort of 128 Ki pairs | 6.5M | 1.2 ms |
 | URLSearchParams | #2198 | sort of two 1 Mi names that differ at their last character | 2.1M | 372 us |
-| URLSearchParams | #2198 | append to the list of a URL whose query has 128 Ki pairs | 36.9M | 6.6 ms |
-| URLSearchParams | #2198 | append to the list of a URL whose query is 1.5 MiB (the rewrite sets the query again) | 109.1M | 19.6 ms |
-| URLSearchParams | #2198 | append of 4 MiB to the list of a URL, refused past the 2 MiB query limit | 3.2M | 580 us |
+| URLSearchParams | #2198 | append to the list of a URL whose query has 8,000 pairs | 2.9M | 513 us |
+| URLSearchParams | #2198 | append to the list of a URL whose query is 30,000 characters (the rewrite sets the query again) | 2.9M | 528 us |
+| URLSearchParams | #2198 | append of 64 KiB to the list of a URL, refused past the 32 Ki query limit | 3.2M | 579 us |
 | URLSearchParams | #2198 | has of a needle against six 1 MiB names that differ from it only at the last character | 3.2M | 580 us |
 | URLSearchParams | #2198 | get of one 4 MiB value | 1.6M | 289 us |
 | URLSearchParams | #2198 | construction from 64 Ki pairs of a sequence | 10.9M | 2.0 ms |

@@ -823,15 +823,24 @@ impl<'js> UrlObject<'js> {
     }
 }
 
+/// The bytes no percent-encode set of the standard touches: ASCII letters and digits and `-._~!$&()*+,%`.
+static PLAIN: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 128 {
+        let b = i as u8;
+        t[i] = (b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'(' | b')' | b'*' | b'+' | b',' | b'%')) as u8;
+        i += 1;
+    }
+    t
+};
+
 /// How many bytes of `s` a URL could write as three (`%XX`): every byte outside the set no percent-encode set of the standard
 /// touches. A serialization is at most the input and twice this, so the memory a parse or an edit needs is known before it starts.
 fn may_encode(ctx: &Ctx, s: &str) -> Result<usize> {
     meter::charge(ctx, s.len() / 16 + 1)?;
-    let plain = |b: &u8| {
-        b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'(' | b')' | b'*' | b'+' | b',' | b'%')
-    };
-    Ok(s.bytes().filter(|b| !plain(b)).count())
+    Ok(s.bytes().map(|b| usize::from(PLAIN[usize::from(b)])).fold(0, |n, plain| n + 1 - plain))
 }
 
 /// A copy of the URL whose serialization is exactly as long as its text. The `url` crate grows its `String` by doubling, so the

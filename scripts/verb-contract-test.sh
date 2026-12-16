@@ -309,8 +309,11 @@ EOF
   # outgrows the heap ends the call uncatchably, and a clone or a query string cannot reach Object.prototype.
   jp_dep "$p/{id}:webfn" 'function invoke(i){ structuredClone(function(){}); return "cloned"; }'
   jp_status "[$p] structuredClone of a function is a script error" "$p/30:webfn" 422 script-error
-  jp_dep "$p/{id}:weburl" 'function invoke(i){ return new URL("http://a/" + "p".repeat(2097152)).href.length; }'
-  jp_status "[$p] a URL over the 2 MiB input cap is a script error" "$p/30:weburl" 422 script-error
+  jp_dep "$p/{id}:weburlcap" 'function invoke(i){ return new URL("http://a/" + "p".repeat(32768 - 9)).href.length; }'
+  jp_call "$p/30:weburlcap"
+  if [ "$ST" = 200 ] && [ "$BODY" = 32768 ]; then ok "[$p] web globals: a URL input of 32 Ki units parses"; else bad "[$p] web globals: a URL input of 32 Ki units: $ST $BODY"; fi
+  jp_dep "$p/{id}:weburl" 'function invoke(i){ return new URL("http://a/" + "p".repeat(32768 - 8)).href.length; }'
+  jp_status "[$p] a URL input of 32 Ki units and one more is a script error" "$p/30:weburl" 422 script-error
   jp_dep "$p/{id}:webidna" 'function invoke(i){ return new URL("http://café.example/").host; }'
   jp_status "[$p] a non-ASCII host is a script error" "$p/30:webidna" 422 script-error
   jp_dep "$p/{id}:webheap" 'function invoke(i){ var a = new ArrayBuffer(4194304); var kept = []; try { for (var k = 0; k < 40; k++) kept.push(structuredClone(a)); } catch (e) { return "caught"; } return "done"; }'
@@ -319,9 +322,25 @@ EOF
   jp_dep "$p/{id}:webheaplist" 'function invoke(i){ var p = new URLSearchParams(); var v = "v".repeat(1048576); for (var k = 0; k < 40; k++) p.append("a", v); return "done"; }' '&fuel=4000000000'
   jp_status "[$p] a list that outgrows the heap ends the call" "$p/30:webheaplist" 507 memory-limit
   case "$BODY" in *"script heap limit exceeded"*) ok "[$p] web globals: a growing list is stopped by the script heap limit" ;; *) bad "[$p] web globals: a growing list was stopped elsewhere: $BODY" ;; esac
-  jp_dep "$p/{id}:webheapurl" 'function invoke(i){ return new URL("http://a/" + String.fromCharCode(233).repeat(1572864)).href.length; }' '&fuel=4000000000'
-  jp_call "$p/30:webheapurl"
-  case "$ST $BODY" in "422 "*|"507 "*"script heap limit exceeded"*) ok "[$p] web globals: a wide URL over the input cap is refused or stopped by the script heap limit" ;; *) bad "[$p] web globals: a wide URL answered $ST $BODY" ;; esac
+  # Many URLs kept alive end at the script heap's cap: a URL is held by the memory its parse needed, not by its length.
+  jp_dep "$p/{id}:webheapurl" 'function invoke(i){ var us = []; for (var k = 0; k < 400; k++) us.push(new URL("http://a/" + "\u20ac".repeat(32000) + k)); return "kept" + us.length; }' '&fuel=4000000000'
+  jp_status "[$p] URLs that outgrow the heap end the call" "$p/30:webheapurl" 507 memory-limit
+  case "$BODY" in *"script heap limit exceeded"*) ok "[$p] web globals: retained URLs are stopped by the script heap limit" ;; *) bad "[$p] web globals: retained URLs were stopped elsewhere: $BODY" ;; esac
+  # A setter or a linked append that could pass the href limit is a TypeError that changes nothing.
+  jp_dep "$p/{id}:webhrefset" 'function invoke(i){ var u = new URL("http://a/"); u.pathname = "\u20ac".repeat(32768); var b = u.href; try { u.search = "\u20ac".repeat(1000); } catch (e) { return e.name + ":" + (u.href === b); } return "noerror"; }'
+  jp_call "$p/30:webhrefset"
+  if [ "$ST" = 200 ] && [ "$BODY" = "TypeError:true" ]; then ok "[$p] web globals: a setter past the href limit is a TypeError and changes nothing"; else bad "[$p] web globals href setter: $ST $BODY"; fi
+  jp_dep "$p/{id}:webhrefappend" 'function invoke(i){ var u = new URL("http://a/"); u.pathname = "\u20ac".repeat(32768); var b = u.href, sp = u.searchParams; try { sp.append("q", "v".repeat(32700)); } catch (e) { return e.name + ":" + (u.href === b) + ":" + sp.size; } return "noerror"; }'
+  jp_call "$p/30:webhrefappend"
+  if [ "$ST" = 200 ] && [ "$BODY" = "TypeError:true:0" ]; then ok "[$p] web globals: a linked append past the href limit is a TypeError and changes nothing"; else bad "[$p] web globals linked append: $ST $BODY"; fi
+  # A hostile forEach that reports one entry a million times is stopped by the script heap, not by the host's limit.
+  jp_dep "$p/{id}:webclonemany" 'function invoke(i){ Set.prototype.forEach = function (cb) { for (var k = 0; k < 1000000; k++) cb(1, 1); }; structuredClone(new Set([1])); return "ok"; }' '&fuel=4000000000'
+  jp_status "[$p] a forEach that reports a million entries ends the call" "$p/30:webclonemany" 507 memory-limit
+  case "$BODY" in *"script heap limit exceeded"*) ok "[$p] web globals: the clone's collector is stopped by the script heap limit" ;; *) bad "[$p] web globals: the clone's collector was stopped elsewhere: $BODY" ;; esac
+  # Error.prepareStackTrace cannot choose the prototype of a cloned error.
+  jp_dep "$p/{id}:webcloneproto" 'function invoke(i){ function Fake() {} var r = new RangeError("m"); Error.prepareStackTrace = function (e) { Object.setPrototypeOf(e, Fake.prototype); return ""; }; var c = Reflect.apply(structuredClone, null, [r]); Error.prepareStackTrace = undefined; return String(c instanceof RangeError && !(c instanceof Fake)); }'
+  jp_call "$p/30:webcloneproto"
+  if [ "$ST" = 200 ] && [ "$BODY" = true ]; then ok "[$p] web globals: a stack-trace hook does not choose a cloned error's prototype"; else bad "[$p] web globals clone prototype: $ST $BODY"; fi
   # A script that replaces Map or Set forEach cannot make the clone leave the runner in a state that traps it.
   jp_dep "$p/{id}:webclonethrow" 'function invoke(i){ Map.prototype.forEach = function (cb) { cb(cb, cb); throw 1; }; try { structuredClone(new Map([[1, 2]])); } catch (e) {} return "ok"; }'
   jp_call "$p/30:webclonethrow"
