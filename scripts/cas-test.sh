@@ -18,7 +18,8 @@
 #                                       non-reader set-at-if, declared defaults, corrupt-store fail-closed);
 #   Group 4 (HS256, atomic-invocation): ADR-0112 inherited values gated at holder + object-parity at atomic-invocation;
 #   Group 5 (HS256, policy-inheritance): ADR-0062 prefix-inherited policy + governed-creation gate-off +
-#                                       restactd#1495 refusal-detail identity scrub (JS/Py/delegated/HTTP/legacy);
+#                                       restactd#1495 refusal-detail identity scrub (JS/Py/delegated/HTTP/legacy) +
+#                                       restactd#2183 caller access facet (?meta=access), both backends;
 #   Group 6 (HS256, governed-creation): ADR-0085 governed creation + verb write on unreadable object (both
 #                                       consistency levels & backends);
 #   Group 7 (no auth):                  the D2 boot interlock (governed creation without inheritance refuses to boot);
@@ -523,6 +524,51 @@ D1106='function invoke(i){ function f(v){ return (v===null||v===undefined)?"none
   var o=[]; ["color","tint","tally"].forEach(function(k){ o.push(k+"="+f(obj.get(k))+"/"+f(obj.getAt("w/1",k))); });
   return o.join(","); }'
 
+# restactd#1273: get-at on the verb's own bound path reads the invocation's buffered writes.
+GA_JS='function invoke(i){ var me=obj.path(), g=function(v){ return (v===null||v===undefined)?"none":String(v); };
+  if(i==="set"){ obj.set("note","x"); return g(obj.get("note"))+"|"+g(obj.getAt(me,"note")); }
+  if(i==="setat"){ obj.setAt(me,"note","y"); return g(obj.getAt(me,"note")); }
+  if(i==="rmat"){ obj.removeAt(me,"note"); return g(obj.getAt(me,"note"))+"|"+g(obj.get("note")); }
+  if(i==="absent"){ return g(obj.get("note"))+"|"+g(obj.getAt(me,"note")); }
+  if(i==="other"){ obj.set("note","bound"); return g(obj.getAt("ga/other","note")); }
+  if(i==="aclset"){ try { obj.set("note","x"); } catch(e){} return g(obj.get("note"))+"|"+g(obj.getAt(me,"note")); }
+  if(i==="cas2"){ var inc=function(){ var v=obj.getAt(me,"n"), nx=String(Number(v)+1); obj.setAtIf(me,"n",nx,v); return nx; };
+    var a=inc(), b=inc(); return a+"|"+b+"|"+g(obj.getAt(me,"n")); }
+  return "?"; }'
+GA_PY='def g(v):
+    if v is None:
+        return "none"
+    return str(v)
+def invoke(i):
+    me = obj.path()
+    if i == "set":
+        obj.set("note", "x")
+        return g(obj.get("note")) + "|" + g(obj.get_at(me, "note"))
+    if i == "setat":
+        obj.set_at(me, "note", "y")
+        return g(obj.get_at(me, "note"))
+    if i == "rmat":
+        obj.remove_at(me, "note")
+        return g(obj.get_at(me, "note")) + "|" + g(obj.get("note"))
+    if i == "absent":
+        return g(obj.get("note")) + "|" + g(obj.get_at(me, "note"))
+    if i == "other":
+        obj.set("note", "bound")
+        return g(obj.get_at("ga/other", "note"))
+    if i == "aclset":
+        try:
+            obj.set("note", "x")
+        except Exception as e:
+            pass
+        return g(obj.get("note")) + "|" + g(obj.get_at(me, "note"))
+    if i == "cas2":
+        a = str(int(obj.get_at(me, "n")) + 1)
+        obj.set_at_if(me, "n", a, obj.get_at(me, "n"))
+        b = str(int(obj.get_at(me, "n")) + 1)
+        obj.set_at_if(me, "n", b, obj.get_at(me, "n"))
+        return a + "|" + b + "|" + g(obj.get_at(me, "n"))
+    return "?"'
+
 corrupt_store() {
   python3 -I - "$DATA/store/state" "$1" "$2" "$3" <<'PY' || { bad "could not rewrite the stored records"; return 1; }
 import hashlib, json, sys
@@ -580,6 +626,47 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
   body  "[$p] the committed child shows the inherited value" 'OPEN' "${BH[@]}" "$B/v1/ih/9"
   nbody "[$p] bob never reads the owner-only holder member" 'S3CRET' "${BH[@]}" -X POST "$B/v1/ih/7:rd"
   body  "[$p] alice reads the owner-only holder member" 'S3CRET' "${AH[@]}" -X POST "$B/v1/ih/7:rd"
+
+
+  # restactd#1273: get-at(self) is the bound get's view: the invocation's own buffered writes, the same gates.
+  local ga_lang ga_src ga_t ga_v ga_r ga_cas=1
+  case "$p" in */atomic-invocation) ga_cas=0 ;; esac
+  code "[$p] seed ga/other" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"note":"theirs","$policy":{"read":["public"],"write":["owner"]}}' "$B/v1/ga/other"
+  for ga_lang in js py; do
+    if [ "$ga_lang" = js ]; then ga_t=text/javascript; ga_src="$GA_JS"; ga_v=ga
+    else ga_t=text/x-python; ga_src="$GA_PY"; ga_v=gp; [ "$HAVE_PY" = 1 ] || { skip "[$p] get-at(self) python cells: py runner not built"; continue; }; fi
+    say "[$p] get-at on the bound path ($ga_lang)"
+    code "[$p] deploy $ga_v/{id}:probe" 201 "${AH[@]}" -X POST -H "Content-Type: $ga_t" --data-binary "$ga_src" "$B/v1/modules?verb=$ga_v/%7Bid%7D:probe&kind=action&exec=public&lang=$ga_t&$WALL"
+    code "[$p] seed $ga_v/st" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"note":"old","keep":"1"}' "$B/v1/$ga_v/st"
+    exact "[$p] $ga_lang: set then get-at(self) sees the buffered value" 'x|x' "${AH[@]}" -X POST --data set "$B/v1/$ga_v/fresh:probe"
+    body  "[$p] $ga_lang: and the commit landed" '"note":"x"' "${AH[@]}" "$B/v1/$ga_v/fresh"
+    exact "[$p] $ga_lang: set-at(self) then get-at(self) sees the buffered value" 'y' "${AH[@]}" -X POST --data setat "$B/v1/$ga_v/fresh2:probe"
+    exact "[$p] $ga_lang: remove-at(self) then get-at(self) is absent, as the bound get" 'none|none' "${AH[@]}" -X POST --data rmat "$B/v1/$ga_v/st:probe"
+    nbody "[$p] $ga_lang: and the removal committed" '"note"' "${AH[@]}" "$B/v1/$ga_v/st"
+    exact "[$p] $ga_lang: an object never written reads the same through get and get-at(self)" 'none|none' "${AH[@]}" -X POST --data absent "$B/v1/$ga_v/never:probe"
+    code  "[$p] $ga_lang: and the read created nothing" 404 "${AH[@]}" "$B/v1/$ga_v/never"
+    # ADR-0061: the comparand is what get-at returns, so two swaps on self in one call both land.
+    code "[$p] seed $ga_v/ctr" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":"5"}' "$B/v1/$ga_v/ctr"
+    if [ "$ga_cas" = 1 ]; then
+      exact "[$p] $ga_lang: two set-at-if swaps on self in one call both land" '6|7|7' "${AH[@]}" -X POST --data cas2 "$B/v1/$ga_v/ctr:probe"
+      body  "[$p] $ga_lang: and the second value is stored" '"n":"7"' "${AH[@]}" "$B/v1/$ga_v/ctr"
+    else
+      code "[$p] $ga_lang: set-at-if on self is refused under atomic-invocation" 501 "${AH[@]}" -X POST --data cas2 "$B/v1/$ga_v/ctr:probe"
+      body "[$p] $ga_lang: and the refused swap stored nothing" '"n":"5"' "${AH[@]}" "$B/v1/$ga_v/ctr"
+    fi
+    exact "[$p] $ga_lang: get-at of a different path reads the store, not the bound buffer" 'theirs' "${AH[@]}" -X POST --data other "$B/v1/$ga_v/fresh3:probe"
+    # C1: a caller who may write but not read gets the bound get's answer, whatever it buffered.
+    code "[$p] seed $ga_v/hid (owner-read, public-write)" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"note":"secret","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/v1/$ga_v/hid"
+    ga_r="$(curl -gs "${BH[@]}" -X POST --data aclset "$B/v1/$ga_v/hid:probe")"
+    case "$ga_r" in
+      *x*|*secret*) bad "[$p] $ga_lang: a non-reader's get-at(self) leaked: '$ga_r'" ;;
+      "${ga_r%%|*}|${ga_r%%|*}") ok "[$p] $ga_lang: a non-reader gets the same answer from get and get-at(self) ($ga_r)" ;;
+      *) bad "[$p] $ga_lang: a non-reader's get and get-at(self) disagree: '$ga_r'" ;;
+    esac
+    # A fresh copy: the non-reader's write above may have committed.
+    code "[$p] seed $ga_v/hid2" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"note":"secret","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/v1/$ga_v/hid2"
+    exact "[$p] $ga_lang: control: the owner reads its buffered write through both" 'x|x' "${AH[@]}" -X POST --data aclset "$B/v1/$ga_v/hid2:probe"
+  done
 
   case "$p" in isolation/*) ;; *)
     deploy_props "$A" "rs:decl" action 'function invoke(i){ return "d"; }' "$PPUB"
@@ -902,6 +989,37 @@ policy_inheritance_suite() {
   code "[$m] alice may create the anchor" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-anc"
 }
 
+# A nested marked anchor with another owner: its `$policy` is managed by the anchor above it alone (ADR-0200).
+nested_anchor_suite() {
+  local m="$1" AH BH CH
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  CH=(-H "Authorization: Bearer $(mint carol)")
+  local ANC_OPEN='{"$policy":{"inherit":true,"read":["owner","sub:alice","sub:bob"],"write":["owner","sub:alice","sub:bob"],"delete":["owner"]}}'
+  local ANC_ALICE='{"$policy":{"inherit":true,"read":["owner","sub:alice","sub:bob"],"write":["sub:alice"],"delete":["owner"]}}'
+  say "[$m] nested marked anchor with another owner"
+  code "[$m] alice creates outer anchor pinest" 201 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest"
+  code "[$m] bob creates pinest/agent" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"v"}' "$B/v1/pinest/agent"
+  code "[$m] alice marks pinest/agent" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent"
+  body "[$m] outer owner reads the nested anchor's policy back" '"source":"self"' "${AH[@]}" "$B/v1/pinest/agent?meta=policy"
+  body "[$m] outer owner reads it back raw" '"inherit":true' "${AH[@]}" "$B/v1/pinest/agent?meta=policy&raw=1"
+  code "[$m] nested owner bob reads no policy back" 404 "${BH[@]}" "$B/v1/pinest/agent?meta=policy"
+  code "[$m] stranger carol reads no policy back" 404 "${CH[@]}" "$B/v1/pinest/agent?meta=policy"
+  code "[$m] anonymous reads no policy back" 404 "$B/v1/pinest/agent?meta=policy"
+  code "[$m] nested owner bob may not rewrite its policy" 403 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent"
+  code "[$m] nested owner bob may not clear its policy" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":null}' "$B/v1/pinest/agent"
+  code "[$m] outer owner alice rewrites the nested anchor's policy" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_ALICE" "$B/v1/pinest/agent"
+  code "[$m] bob is refused the rewritten policy's write" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"again"}' "$B/v1/pinest/agent"
+  code "[$m] outer owner alice restores bob's write" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent"
+  # Three levels: pinest (alice) / agent (bob) / c1 (alice, marked by the agent): the agent manages c1.
+  code "[$m] alice creates pinest/agent/c1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v"}' "$B/v1/pinest/agent/c1"
+  code "[$m] the agent marks c1" 204 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent/c1"
+  body "[$m] the agent reads c1's policy back" '"source":"self"' "${BH[@]}" "$B/v1/pinest/agent/c1?meta=policy"
+  code "[$m] the agent rewrites c1's policy" 204 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent/c1"
+  code "[$m] c1's own owner alice does not manage it" 403 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent/c1"
+  code "[$m] outer owner alice clears the nested anchor's policy" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":null}' "$B/v1/pinest/agent"
+}
+
 JS_HEAD='function R(f){ try { f(); return {code:"none",msg:""}; } catch(e) { var m=String(e&&e.message), p=m.split("\u0001");
   return {code: p[2]||"untagged", msg: p.length>3 ? p.slice(3).join(" ") : m}; } }'
 JS_SCRUB_PROBE="$JS_HEAD"'
@@ -1193,6 +1311,61 @@ probe_build() {
   done
 }
 
+# ---- Object access facet (restactd#2183): GET <obj>?meta=access, a caller's own {read, write, delete, manage} ---------
+# access_bits DESC WANT CURL-ARGS...: the four members, in that order, equal WANT (a JSON array of booleans).
+access_bits() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@" | jq -c '[.read,.write,.delete,.manage]' 2>/dev/null)"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted $w, got '$g'"; }
+# same_as_get DESC PATH [CURL-ARGS...]: the facet's answer to a caller who may not read is the 404 a plain GET gives, byte for byte.
+same_as_get() {
+  local d="$1" p="$2" g f; shift 2
+  g="$(curl -gs -w '\n%{http_code}' "$@" "$B/v1/$p")"; f="$(curl -gs -w '\n%{http_code}' "$@" "$B/v1/$p?meta=access")"
+  case "$g" in *$'\n404') ;; *) bad "$d — control GET is not 404: '$g'"; return;; esac
+  [ "$f" = "$g" ] && ok "$d" || bad "$d — facet '$f' vs GET '$g'"
+}
+
+access_facet_suite() {
+  local m="$1" AH BH CH hd
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  CH=(-H "Authorization: Bearer $(mint carol)")
+  say "[$m] caller's own access to an object (?meta=access)"
+  body "[$m] discovery advertises object-access-read" '"object-access-read"' "$B/.well-known/restact"
+  code "[$m] alice creates acc/own (public read, owner write)" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/acc/own"
+  access_bits "[$m] the owner holds all four" '[true,true,true,true]' "${AH[@]}" "$B/v1/acc/own?meta=access"
+  access_bits "[$m] a reader who is not the owner reads only" '[true,false,false,false]' "${BH[@]}" "$B/v1/acc/own?meta=access"
+  access_bits "[$m] an anonymous caller under auth reads only" '[true,false,false,false]' "$B/v1/acc/own?meta=access"
+  code "[$m] the answer is 200" 200 "${BH[@]}" "$B/v1/acc/own?meta=access"
+  hd="$(curl -gs -o /dev/null -D - "${BH[@]}" "$B/v1/acc/own?meta=access" | tr -d '\r' | tr 'A-Z' 'a-z')"
+  case "$hd" in *$'\netag:'*) bad "[$m] the facet carries an ETag";; *) ok "[$m] the facet carries no ETag";; esac
+  case "$hd" in *$'\ncache-control:'*no-store*) ok "[$m] Cache-Control: no-store";; *) bad "[$m] no Cache-Control: no-store ($hd)";; esac
+  case "$hd" in *$'\ncontent-type: application/json'*) ok "[$m] application/json";; *) bad "[$m] not application/json ($hd)";; esac
+  code "[$m] alice creates acc/hidden (owner read)" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/acc/hidden"
+  same_as_get "[$m] a non-reader's facet is the GET 404" acc/hidden "${BH[@]}"
+  same_as_get "[$m] an anonymous non-reader's facet is the GET 404" acc/hidden
+  same_as_get "[$m] a missing object's facet is the GET 404" acc/absent "${BH[@]}"
+  code "[$m] alice creates acc/dropbox (owner read, public write)" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/v1/acc/dropbox"
+  same_as_get "[$m] a write-only caller's facet is the GET 404" acc/dropbox "${BH[@]}"
+  code "[$m] alice creates acc/open (public write)" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/acc/open"
+  access_bits "[$m] a non-owner on a write-public object writes, never manages" '[true,true,false,false]' "${BH[@]}" "$B/v1/acc/open?meta=access"
+  code "[$m] control: bob's write to acc/open is admitted" 204 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"bob"}' "$B/v1/acc/open"
+  code "[$m] control: bob may not write \$policy of acc/open" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/v1/acc/open"
+
+  # An editor named by a governing anchor writes through it, and still neither deletes nor manages.
+  code "[$m] alice creates the marked anchor accan" 201 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/v1/accan"
+  code "[$m] alice writes accan/pages/p1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"x"}' "$B/v1/accan/pages/p1"
+  access_bits "[$m] an editor through the anchor" '[true,true,false,false]' "${BH[@]}" "$B/v1/accan/pages/p1?meta=access"
+  access_bits "[$m] the anchor's owner on the child" '[true,true,true,true]' "${AH[@]}" "$B/v1/accan/pages/p1?meta=access"
+  same_as_get "[$m] a stranger under the anchor gets the GET 404" accan/pages/p1 "${CH[@]}"
+
+  # A write scope bounds the write side of the answer as it bounds the writes, and the answer echoes it.
+  access_bits "[$m] outside the write scope, only read" '[true,false,false,false]' "${AH[@]}" -H 'Restact-Write-Scope: "acc/elsewhere"' "$B/v1/acc/own?meta=access"
+  hd="$(curl -gs -o /dev/null -D - "${AH[@]}" -H 'Restact-Write-Scope: "acc/elsewhere"' "$B/v1/acc/own?meta=access" | tr -d '\r' | tr 'A-Z' 'a-z')"
+  case "$hd" in *$'\nrestact-write-scope:'*) ok "[$m] the scoped answer echoes the scope";; *) bad "[$m] the scoped answer does not echo Restact-Write-Scope ($hd)";; esac
+  access_bits "[$m] inside the write scope, all four" '[true,true,true,true]' "${AH[@]}" -H 'Restact-Write-Scope: "acc/own"' "$B/v1/acc/own?meta=access"
+  access_bits "[$m] a scope of none leaves only read" '[true,false,false,false]' "${AH[@]}" -H 'Restact-Write-Scope: none' "$B/v1/acc/own?meta=access"
+  hd="$(curl -gs -o /dev/null -D - "${AH[@]}" "$B/v1/acc/own?meta=access" | tr -d '\r' | tr 'A-Z' 'a-z')"
+  case "$hd" in *$'\nrestact-write-scope:'*) bad "[$m] an unscoped answer carries the scope field";; *) ok "[$m] an unscoped answer carries no scope field";; esac
+}
+
 tokens() {
   ALICE_H=(-H "Authorization: Bearer $(mint alice)")
   BOB_H=(-H "Authorization: Bearer $(mint bob)")
@@ -1273,13 +1446,17 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
   tokens
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
     policy_inheritance_suite "in-process"
+    nested_anchor_suite "in-process"
+    access_facet_suite "inproc"
     # governed creation off (inheritance on, gate off)
     nbody "[gate-off] feature token absent" "governed-creation" "$B/.well-known/restact"
     code "[gate-off] alice PUT zzz/never/seen (no \$policy) -> 201" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"body":"squat"}' "$B/v1/zzz/never/seen"
     identity_scrub_suite "inproc" RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
+    nested_anchor_suite "isolation"
     identity_scrub_suite "isolation" RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
+    access_facet_suite "isolation"
   fi
 }
 

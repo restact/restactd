@@ -817,8 +817,11 @@ if [ -f "$PYRUNNER" ]; then
   PY='Content-Type: text/x-python'
   check_body "accepted languages include text/x-python"   "text/x-python"  "$B/.well-known/restact"
   check_body "bootstrapped py hello greets"               "Hello, Ada!"    "$B/v1/hello-py:greet?input=Ada"
-  check_code "deploy py function -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "py:"+i' "$B/v1/modules?verb=pyt:echo&kind=function&lang=text/x-python&$WALL"
+  check_code "deploy py function -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "py:"+i' "$B/v1/modules?verb=pyt:echo&kind=function&lang=text/x-python&produces=text/plain&$WALL"
   check_body "invoke py function"        "py:hey"  "$B/v1/pyt:echo?input=hey"
+  check_header "py string verb answers its declared text/plain (#2201)" "text/plain" "$B/v1/pyt:echo?input=hey"
+  check_code "deploy py function with no produces -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return {"v": i}' "$B/v1/modules?verb=pyt:obj&kind=function&lang=text/x-python&$WALL"
+  check_header "a script verb with no produces answers application/json (#2201)" "application/json" "$B/v1/pyt:obj?input=hey"
   # Typed property values (ADR-0136, #816): an int crosses as json, so obj.get returns an int; before, obj.set(k, 5) stored "".
   check_code "deploy py typed round trip (ADR-0136)" 201 -X POST -H "$PY" --data-binary 'def invoke(i):
     obj.set("n", 5)

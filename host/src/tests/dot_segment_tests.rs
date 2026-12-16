@@ -269,9 +269,7 @@ async fn the_verb_tier_refuses_literal_dot_segments() {
         let mut want: BTreeMap<&str, (StatusCode, Value, String)> = BTreeMap::new();
         for (op, p) in [("set", format!("{t}/@x")), ("setif", format!("{t}/@x")), ("query", format!("{t}/@x/"))] {
             let r = call_probe(&st, &t, op, &p).await;
-            if op != "query" {
-                assert_ne!(r.status, StatusCode::OK, "[{n}] reference {op} on an @ path must be refused: {}", r.text);
-            }
+            assert_ne!(r.status, StatusCode::OK, "[{n}] reference {op} on an @ path must be refused: {}", r.text);
             want.insert(op, (r.status, r.json["restact_code"].clone(), r.text.clone()));
         }
         for dotted in [format!("{t}/../x"), format!("{t}/./x"), format!("{t}/x/..")] {
@@ -283,8 +281,8 @@ async fn the_verb_tier_refuses_literal_dot_segments() {
                 assert_eq!(&r.status, status, "[{n}] {op} {p}: {}", r.text);
                 assert_eq!(&r.json["restact_code"], code, "[{n}] {op} {p}: {}", r.text);
                 if op == "query" {
-                    // The tier does not error on an unaddressable prefix; it returns nothing.
-                    assert_eq!(&r.text, text, "[{n}] query {p} must see no objects, as an @ prefix does");
+                    // A dot segment is refused like an @ segment: the same invalid-input answer.
+                    assert_eq!(&r.text, text, "[{n}] query {p} must be refused as an @ prefix is");
                 }
             }
             // The get-at / shape-at / get-bytes-at WIT signatures return option/empty, not an error:

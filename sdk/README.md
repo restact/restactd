@@ -123,6 +123,8 @@ undefined. The type files declare them. They list exactly what the two runners i
 `make check-verb-types` fails when a runner, the WIT or a type file drifts from
 [`bindings.json`](bindings.json).
 
+A release carries the same three files, so a verb author without a checkout has them: under `share/restactd/types/` (`js/restact.d.ts`, `python/restact.pyi`, `python/__builtins__.pyi`) in the `restactd` and `restactd-full` archives and at `/usr/local/share/restactd/types/` in the images, and under `share/restact/types/` in the `restact` client archive.
+
 **JavaScript.** [`js/restact.d.ts`](js/restact.d.ts) is a global script file. Copy it next to your
 verb and reference it from the verb file:
 

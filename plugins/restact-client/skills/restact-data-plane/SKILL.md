@@ -16,7 +16,9 @@ description: 'Read and write object data on a REST:ACT (restact) server — the 
 > environments, or a bridge with data writes disabled. The object tools refuse
 > a path with `?`, `#` or `:` (a verb facet or `?meta=policy`); use
 > `get_policy` for an object's policy, `get_provenance` for who last changed it
-> and when (needs `object-provenance`), and `get_verb`/`invoke_verb` for verbs.
+> and when (needs `object-provenance`), `get_access` for the caller's own
+> `read`/`write`/`delete`/`manage` on an object (needs `object-access-read`), and
+> `get_verb`/`invoke_verb` for verbs.
 > `RESTACT_MCP_FOREIGN_ACTIONS` (default `read-only`) also scopes them, with a token (under `read-only` or `refuse`): on a host
 > with `invocation-write-scope` each write is limited to its own path and the
 > paths under it, so an accessor verb dispatched by it writes only there; on
@@ -59,7 +61,7 @@ Anonymous writes are `401` once auth is configured.
 
 - **PUT merges, values are typed.** `{"count": 3}` stores and returns a number
   (I-JSON: finite, whole numbers within ±(2^53−1)); `"3"` stays a string.
-- **A `null` member removes a property; `""` does not.** U+0000 is `400` in a path (`%00`), `?prefix=` or a written value; in `filter=` or a verb query it matches nothing (an empty page).
+- **A `null` member removes a property; `""` does not.** U+0000 is `400` in a path (`%00`), `?prefix=` or a written value; in `filter=` it matches nothing (an empty page). A verb query refuses it in its `prefix` with `invalid-input`; a NUL in its predicate gives an empty page, and one in its order-by orders as absent.
 - **First-writer-owns.** Whoever writes an object first becomes `$owner`;
   create your objects under your own identity before deploying verbs onto them
   (mandatory under `objectBinding: strict`).

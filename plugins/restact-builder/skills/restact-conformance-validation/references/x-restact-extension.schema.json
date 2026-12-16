@@ -127,6 +127,7 @@
         "delegated-client-actors",
         "identity-actor",
         "object-provenance",
+        "object-access-read",
         "verb-schemas",
         "verb-owned-by-caller",
         "verb-http-handler",
@@ -394,7 +395,7 @@
           "type": "string"
         },
         "produces": {
-          "description": "Output media type the verb's invocation response carries (e.g. `text/html`). Absent → the host default (`application/octet-stream`). ADR-0023.",
+          "description": "Output media type the verb's invocation response carries (e.g. `text/html`). Absent → `application/json` for a script verb, else the host default (`application/octet-stream`). ADR-0023.",
           "type": "string"
         },
         "runsAs": {

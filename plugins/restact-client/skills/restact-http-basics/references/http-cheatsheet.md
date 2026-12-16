@@ -35,7 +35,8 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 | Long-running | → `202` + `Location: /operations/{id}` | see async below. An HTTP verb's own `202` is not this operation |
 
 Output `Content-Type` is the verb's declared `produces` (default
-`application/octet-stream`). A function whose `produces` is
+`application/json` for a script verb, `application/octet-stream` for a wasm
+component; a verb that returns text sets `produces=text/plain`). A function whose `produces` is
 `application/vnd.restact.ui+json` (by type and subtype, ignoring case and
 parameters) is a **presentation verb** (feature `presentation-verbs`): its
 output is a declarative UI document a catalog-aware client renders; such
@@ -82,6 +83,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 | List under a prefix | `GET /v1?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
 | Query refinement | `GET /v1?filter=kind=note&read_mask=title,kind` | feature `object-query` |
 | Read effective policy | `GET /v1/<obj>?meta=policy[&raw=1]` | answered only to whoever may set `$policy` (its owner); else `404` |
+| Read your own access | `GET /v1/<obj>?meta=access` | feature `object-access-read`; `{read,write,delete,manage}` booleans for the caller; advisory, `no-store`, no `ETag`; a non-reader gets the `404` a `GET` gives |
 | SSE event stream | `GET /v1/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
 
 Rules that bite:

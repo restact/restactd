@@ -153,6 +153,18 @@ pub(crate) fn check_produces_len(produces: Option<&str>, verb: &str) -> Result<(
     }
 }
 
+/// A script verb that declares no `produces` answers JSON, the type its runner hands back (#2201); a wasm verb keeps
+/// the undeclared fallback. A verb that returns text declares `text/plain`.
+pub(crate) fn effective_produces(declared: Option<&str>, source_media_type: &str) -> Option<String> {
+    match declared {
+        Some(p) => Some(p.to_string()),
+        None if matches!(source_media_type, "text/javascript" | "text/x-python") => {
+            Some("application/json".to_string())
+        }
+        None => None,
+    }
+}
+
 /// `produces` is a header value naming exactly one ASCII media type, so a bad value fails visibly at deploy (a 201 and a
 /// silently dropped header otherwise).
 pub(crate) fn check_produces_media(produces: &str, verb: &str) -> Result<(), Refusal> {
@@ -490,7 +502,18 @@ impl WriteRules {
 
 #[cfg(test)]
 mod tests {
-    use super::canonical_call_entry;
+    use super::{canonical_call_entry, effective_produces};
+
+    /// A script deploy with no `produces` declares JSON; an explicit type and a wasm deploy are untouched.
+    #[test]
+    fn a_script_deploy_defaults_produces_to_json() {
+        let json = Some("application/json".to_string());
+        assert_eq!(effective_produces(None, "text/javascript"), json);
+        assert_eq!(effective_produces(None, "text/x-python"), json);
+        assert_eq!(effective_produces(None, "application/wasm"), None);
+        assert_eq!(effective_produces(Some("text/plain"), "text/javascript").as_deref(), Some("text/plain"));
+        assert_eq!(effective_produces(Some("text/html"), "application/wasm").as_deref(), Some("text/html"));
+    }
 
     /// A pattern written in the alias spelling, `*/:x`, is the pattern `*:x`; the concrete rows are guards.
     #[test]

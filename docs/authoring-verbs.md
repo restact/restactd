@@ -189,7 +189,14 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
   containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
-  inheritance chain, gated by that object's read ACL. A property that is absent or not readable
+  inheritance chain, gated by that object's read ACL. Given the bound object's own concrete path
+  (what `path()` returns), a name this invocation wrote or removed answers from its own buffer, as `get`
+  does and under the same read gate, and every other name is a fresh read of the stored object, so a
+  `set-at-if` retry loop on `path()` sees what other writers committed. A name the call wrote keeps
+  reading the buffered value, so such a loop converges only for names the call has not written. The
+  exception: while the call is creating the object and the store does not hold it yet, an inherited member
+  reads as `get` does, so a swap on it cannot match until the object is stored. Any other path reads the
+  stored object. A property that is absent or not readable
   returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
   `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
   bound object before the verb runs.
@@ -208,7 +215,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
   ones among them, so the bound counts children the caller cannot read. Use `obj.query` to see them all.
   A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
-- `query` reads a page of objects under a path prefix. A non-empty prefix must end in `/`, as the `GET /v1` listing prefix does; any other prefix returns a page with no rows and no cursor, and reads nothing. A call still running past the invocation's wall-clock limit ends it with
+- `query` reads a page of objects under a path prefix. A non-empty prefix must end in `/`, as the `GET /v1` listing prefix does; any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` (`422` for a verb call) before anything is read. A verb without the `object` grant still gets an empty page. A call still running past the invocation's wall-clock limit ends it with
   `timeout`, as any overrun does, and that stop returns no partial page.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
@@ -334,6 +341,9 @@ function invoke(input) {
 }
 ```
 
+A script verb answers `application/json` unless it declares another type with `produces`. A verb that returns text sets
+`produces=text/plain`, as this one does, and one that returns an object needs nothing.
+
 `obj.get` returns a property as the type it was written with, so a string `"5"` stays a string: narrow it
 before arithmetic. The editor stubs (`sdk/js/restact.d.ts`, `sdk/python/restact.pyi`) type a value as
 `RestactValue` and `PropertyValue`, so `tsc --checkJs` and Pyright ask for that narrowing.
@@ -360,7 +370,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `undefined` unless the verb was deployed with `?invoker=1` |
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
-| `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix gives an empty page), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
+| `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix, or one no object path can begin with, fails the call with `invalid-input`), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `undefined` |
 
@@ -373,7 +383,7 @@ the `Content-Type` selects it:
 ```sh
 # As a new route (POST /v1/modules), declaring the source language:
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript'   # -> 201
+  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript&produces=text/plain'   # -> 201
 
 # Or as a verb's code property after the route exists:
 curl -gX PUT -H 'Content-Type: text/javascript' --data-binary @view.js \
@@ -517,6 +527,8 @@ def invoke(input):
     return {"count": n}                      # dict body; JSON-serialized
 ```
 
+A Python verb answers `application/json` too, so one that returns a `str` deploys with `produces=text/plain`.
+
 The host capabilities are available (each bridges to the matching WIT import; per-verb authority is
 still gated by `allowed_calls` + the property ACLs + grants + policy):
 
@@ -531,7 +543,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |
 | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent); always, without comparing, when the caller may write but not read the property |
 | `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
-| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`); a `prefix` that is not empty and does not end in `/` gives an empty page |
+| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`); a `prefix` that is not empty and does not end in `/` fails the call with `invalid-input` |
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` |
 | `caller.subject()` | `identity.subject` | the caller's id (an opaque pairwise id by default), or `None` when anonymous |
 | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |
@@ -649,7 +661,7 @@ is checked again when the verb returns.
 |---|---|
 | `set-status` | A function may answer `200`, `204`, `400`, `403`, `404`, `409`, `410`, `415`, `422` and, with a `redirects` grant, `302`. An action may also answer `201` and `202`, and `303` (not `302`) with a grant. Everything else is refused: a `1xx`, `3xx` other than the one above, `401`, `407`, `408`, `429`, `5xx` and the rest, because the host speaks for its own errors, quota and credentials. |
 | `set-header` | Only `Content-Disposition`, `Cache-Control`, `Content-Language` and `Location`; a repeat call for a name replaces the earlier value. Values are visible ASCII, space and tab, at most 8192 bytes together counting names. The host rebuilds `Content-Disposition` itself (an RFC 8187 `filename*` carries a non-ASCII name) and never echoes your text. An empty file name is no name and is never refused, and a non-empty `filename*` wins over `filename`. The host checks every file name the value carries, including one it does not send, and refuses a file name with a slash, backslash, quote or percent sign, a control, format, private-use or unassigned character, a line or paragraph separator, a space other than U+0020, or more than 255 bytes. A function's `Cache-Control` may hold only `no-store` and `must-revalidate`; an action sets none, since the host answers `no-store`. |
-| `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type. |
+| `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type, which is `application/json` for a script verb deployed without one. |
 
 Whole-response rules:
 
@@ -681,7 +693,7 @@ the same as `{}`, so a `handle` that only calls the setters works. A verb deploy
 `handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header` or a setter ends the call `500` `trap`. The globals are `request.method()`,
 `request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
-`sdk/python/restact.pyi`. In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines with `asyncio.run(...)` inside a plain `def`.
+`sdk/python/restact.pyi` (in a release, under `share/restactd/types/`). In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines with `asyncio.run(...)` inside a plain `def`.
 
 ### JavaScript example: create a note and answer `201`
 

@@ -63,9 +63,13 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 - `input` is a **string** (the raw request body / `?input=`, UTF-8 decoded).
   If the caller sent JSON, **you must parse it** (`JSON.parse(input)` /
   a manual parse in Python).
-- The return value becomes the body: a string passes through;
+- The return value becomes the body: a string passes through, so a verb that
+  returns text sets `produces=text/plain` (a script verb answers
+  `application/json` unless it declares another type);
   object/array/dict/number are JSON-serialized; `null`/`None` → empty body;
-  a JS `Uint8Array`/`ArrayBuffer` or Python `bytes` is sent as raw bytes.
+  a JS `Uint8Array`/`ArrayBuffer` or Python `bytes` is sent as raw bytes
+  under the verb's `produces` type, so a verb that returns bytes sets its own
+  (`application/octet-stream` if it has no better one).
 - **Object property values are typed** (feature `typed-values`). `obj.get("count")`
   returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
   `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
@@ -74,7 +78,8 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
   A property written as a string (`"3"`) reads back as a string, so check the
   type when a client may have written it (the editor stubs type a value as
   `RestactValue` in `restact.d.ts` and `PropertyValue` in `restact.pyi`, so `tsc --checkJs` and
-  Pyright ask for that narrowing before arithmetic). `setAtIf`/`set_at_if` `expected`
+  Pyright ask for that narrowing before arithmetic; a `restact` release archive carries the stubs
+  under `share/restact/types/`). `setAtIf`/`set_at_if` `expected`
   matches the stored form (text vs JSON never match across kinds); `null`/`None`
   expected means absent. A Python tuple, set, bytes, date, class instance or
   non-str-key dict passed to `obj.set`/`set_at`/`set_at_if` is refused with
@@ -107,7 +112,7 @@ invoker's rights.
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
 | `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale (always, uncompared, for a caller who may write but not read the property: bound retries) |
 | `obj.path()` | `obj.path()` | `object.path` | concrete path of the bound object, `null`/`None` when unbound |
-| `obj.query({prefix, orderBy, descending, predicate, limit, cursor})` | `obj.query(prefix=, order_by=, descending=, predicate=, limit=, cursor=)` | `object.query` | one ACL-filtered page: `objects[]` of `{path, properties, orderValue}` (Python: `.path`, `.properties`, `.order_value`) and `cursor` (null/`None` when done; pass it back as-is); `prefix` is empty or ends in `/`, any other gives an empty page; feature `verb-object-query`; an `orderBy` property whose read access depends on the row needs the whole prefix, so past 10,000 rows it fails `unsupported-feature` (narrow the prefix) |
+| `obj.query({prefix, orderBy, descending, predicate, limit, cursor})` | `obj.query(prefix=, order_by=, descending=, predicate=, limit=, cursor=)` | `object.query` | one ACL-filtered page: `objects[]` of `{path, properties, orderValue}` (Python: `.path`, `.properties`, `.order_value`) and `cursor` (null/`None` when done; pass it back as-is); `prefix` is empty or ends in `/` and could begin an object path, any other fails the call with `invalid-input`; feature `verb-object-query`; an `orderBy` property whose read access depends on the row needs the whole prefix, so past 10,000 rows it fails `unsupported-feature` (narrow the prefix) |
 | `llm.complete(req)` | `llm.complete(req)` | `llm.complete` | one dict; needs the `llm` grant, not in a `function`; `maxOutputTokens` (JS) is `max_output_tokens` (Python) |
 | `obj.shape()` / `obj.shapeAt(p)` | `obj.shape()` / `obj.shape_at(p)` | `object.shape` | `{properties, children, verbs}`; examines at most the first 10,000 children in path order, readable or not; use query to see all |
 | `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous; by default an opaque PAIRWISE id (stable per user per verb owner, ADR-0173), not the login name |

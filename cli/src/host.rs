@@ -898,6 +898,8 @@ pub struct RequestOptions {
 
 /// The feature token for `If-Match` on the data plane.
 pub const CONDITIONAL_REQUESTS: &str = "conditional-requests";
+/// The feature token for the `?meta=access` facet (`get_access`); the host always advertises it.
+pub const OBJECT_ACCESS_READ: &str = "object-access-read";
 /// ADR-0109: the feature token for the `?meta=provenance` facet (`get_provenance`); the host
 /// always advertises it, and it is never tied to `delegated-tokens`.
 pub const OBJECT_PROVENANCE: &str = "object-provenance";

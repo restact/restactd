@@ -224,6 +224,19 @@ async fn deploy_js_hdr(state: &Arc<AppState>, query: &str, hdr: (&str, &str), sr
 
 // ── capture harness ────────────────────────────────────────────────────────
 
+/// The captured `restact.policy` spans, so a test outside this file names the span without minting the literal.
+pub(crate) fn policy_spans(layer: &CaptureLayer) -> Vec<crate::telemetry::test_capture::CapturedSpan> {
+    layer.spans_named("restact.policy")
+}
+
+/// How many captured `restact.policy` spans recorded `decision` (`allow` or `deny`).
+pub(crate) fn policy_decisions(layer: &CaptureLayer, decision: &str) -> usize {
+    policy_spans(layer)
+        .iter()
+        .filter(|s| s.fields.get("restact.policy.decision").map(String::as_str) == Some(decision))
+        .count()
+}
+
 /// Install a fresh [`CaptureLayer`] as the THREAD-LOCAL default subscriber
 /// for the calling test (never the process-global one `telemetry::init`
 /// owns), and hand back the layer to read afterward. The returned guard must

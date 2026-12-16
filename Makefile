@@ -900,7 +900,10 @@ DOCS_SITE_PORT ?= 9191
 # The deployed shape; the Pages workflow overrides both from actions/configure-pages.
 DOCS_SITE ?= https://restact.github.io
 DOCS_BASE ?= /restactd
-export DOCS_SITE DOCS_BASE
+# Tag or branch the source links point at; empty means main. docs-site-sync reads it on the host, ahead of the
+# container, so it is not forwarded there. The release workflow sets it to the release tag.
+DOCS_REF ?=
+export DOCS_SITE DOCS_BASE DOCS_REF
 
 # Installed by a stamp rule: a warm node_modules never reinstalls. The lockfile (not package.json)
 # is the prerequisite because --frozen-lockfile treats it as the contract.
