@@ -91,7 +91,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `00bf8f4668489f92fc7f24057655ad70b0783339746ee4acd7b9f734b049fc52`, measured 2026-12-09. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `5ada1af835be1bbb249674597daf3f0c50f57b5ebc136ff9fd906713de348daf`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -103,9 +103,9 @@ Runner sha256 `00bf8f4668489f92fc7f24057655ad70b0783339746ee4acd7b9f734b049fc52`
 | flat concatenation | #1490 | 4,000 chars + 1 wide char, 20k times | 349.1M | 62.8 ms |
 | typed array from array-like | #1871 | new Uint8Array({length: 4 << 20}) | 7.1M | 1.3 ms |
 | typed array from typed array | #1871 | new Float64Array(u8), u8 of 2 Mi | 8.4M | 1.5 ms |
-| typed array from array-like | #1871 | new Float64Array(a), a an Array of 128 Ki with no iterator | 9.1M | 1.6 ms |
+| typed array from array-like | #1871 | new Float64Array(a), a an Array of 128 Ki with no iterator | 9.2M | 1.6 ms |
 | typed array from typed array | #1871 | new BigUint64Array(b), b a BigInt64Array of 512 Ki | 8.0M | 1.4 ms |
-| TypedArray.from | #1871 | Uint8Array.from({length: 4 << 20}) | 7.3M | 1.3 ms |
+| TypedArray.from | #1871 | Uint8Array.from({length: 4 << 20}) | 7.4M | 1.3 ms |
 | TypedArray.from | #1871 | Uint8Array.from(u8), u8 of 128 Ki | 9.2M | 1.7 ms |
 | GC over a large live source | #1473 | new Float64Array(a), a an Array of 512 Ki with no iterator | 25.8M | 4.6 ms |
 | GC over a large live source | #1473 | Uint8Array.from(u8), u8 of 2 Mi | 88.8M | 16.0 ms |
@@ -133,6 +133,12 @@ Runner sha256 `00bf8f4668489f92fc7f24057655ad70b0783339746ee4acd7b9f734b049fc52`
 | script compile | #1648 | new Function of 200k statements (1.6 MB) | 1992.8M | 358.7 ms |
 | regexp compile | #1648 | 16,000 forward named back-references | 18.9M | 3.4 ms |
 | hash chain | #1674 | 2,988 crafted 4-char keys of one hash: add them, then look up an absent one | 7.6M | 1.4 ms |
+| TextDecoder | #2198 | decode of a Uint8Array of 8 Mi ASCII bytes | 152.6M | 27.5 ms |
+| TextDecoder | #2198 | decode of 6 Mi bytes of three-byte sequences, a wide result of 2 Mi chars | 570.5M | 102.7 ms |
+| TextEncoder | #2198 | encode of a narrow string of 4 Mi chars | 67.1M | 12.1 ms |
+| TextEncoder | #2198 | encode of a wide string of 2 Mi chars | 119.5M | 21.5 ms |
+| TextEncoder | #2198 | encodeInto of a narrow string of 4 Mi chars into 4 MiB | 67.1M | 12.1 ms |
+| crypto.getRandomValues | #2198 | getRandomValues of a Uint8Array of 64 KiB | 1.8M | 329 us |
 | prototype chain | #1676 | read a missing property through a chain of 100k objects | 6.2M | 1.1 ms |
 | prototype chain | #1676 | setPrototypeOf cycle check over a chain of 100k objects | 2.5M | 452 us |
 | TypedArray sort tail | #1675 | Float64Array of 512 Ki, already sorted | 421.6M | 75.9 ms |
@@ -145,7 +151,7 @@ Runner sha256 `00bf8f4668489f92fc7f24057655ad70b0783339746ee4acd7b9f734b049fc52`
 | JSON.parse string literal | #1874 | one Latin-1 string literal of 1 Mi characters, two bytes each in UTF-8 | 8.0M | 1.4 ms |
 | JSON.parse string literal | #1874 | one wide string literal of 1 Mi characters | 8.7M | 1.6 ms |
 | Property and atom table growth | #2088 | one object of 100k string-named properties (1.1 Mi chars), the result kept | 10.1M | 1.8 ms |
-| huge free | #1489 | drop the object JSON.parse returned for 100k string-named properties | 33.6M | 6.0 ms |
+| huge free | #1489 | drop the object JSON.parse returned for 100k string-named properties | 33.6M | 6.1 ms |
 | JSON.parse reviver | #1874 | reviver over an array of 5,000 elements | 5.9M | 1.1 ms |
 | JSON.parse reviver | #1874 | reviver over an array of 50,000 elements | 6.0M | 1.1 ms |
 | JSON.parse reviver | #1874 | reviver over an object of 5,000 properties | 5.2M | 938 us |
@@ -157,7 +163,7 @@ Runner sha256 `00bf8f4668489f92fc7f24057655ad70b0783339746ee4acd7b9f734b049fc52`
 | JSON.parse text | #1874 | a number of 1 Mi digits | 8.0M | 1.4 ms |
 | JSON.parse text | #1874 | a number of 1 Mi fraction digits | 8.0M | 1.4 ms |
 | JSON.parse numbers | #1874 | 10,000 numbers of 17 digits and an exponent of 300 | 6.5M | 1.2 ms |
-| JSON.parse numbers | #1874 | 30,000 numbers 1e-300 | 4.1M | 744 us |
+| JSON.parse numbers | #1874 | 30,000 numbers 1e-300 | 4.1M | 745 us |
 | JSON.parse numbers | #1874 | 5,000 numbers 1e500 | 8.0M | 1.4 ms |
 | JSON.parse numbers | #1874 | 2,000 integers of 600 digits and an exponent of -100 | 8.0M | 1.4 ms |
 | JSON.parse numbers | #1874 | 2,000 integers of 800 digits and an exponent of -300 | 8.0M | 1.4 ms |
@@ -171,7 +177,7 @@ Runner sha256 `00bf8f4668489f92fc7f24057655ad70b0783339746ee4acd7b9f734b049fc52`
 | Proxy own keys | #1874 | Object.getOwnPropertyDescriptors of a Proxy of 2,000 keys with a getOwnPropertyDescriptor trap | 9.1M | 1.6 ms |
 | Object copy | #1874 | spread of an object of 12,000 properties | 7.3M | 1.3 ms |
 | Object copy | #1874 | Object.assign from an object of 12,000 properties | 7.4M | 1.3 ms |
-| Object copy | #1874 | Object.getOwnPropertyDescriptors of an object of 2,000 properties | 7.6M | 1.4 ms |
+| Object copy | #1874 | Object.getOwnPropertyDescriptors of an object of 2,000 properties | 7.5M | 1.4 ms |
 | Object copy | #1874 | Object.freeze of an object of 30,000 properties | 9.1M | 1.6 ms |
 
 The Cloudflare column assumes the issue's scale: one tick costs about 90 us there and the empty loop makes a tick every 0.5M fuel. It is an estimate, not a measurement on Cloudflare.

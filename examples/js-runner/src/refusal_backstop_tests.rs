@@ -42,7 +42,8 @@ fn rb_child() {
     let ctx = Context::full(&rt).unwrap();
     let _engine = EngineGuard::new(&ctx);
     ctx.with(|c| {
-        let _ = super::install_test_absorber(&c);
+        // The runner's own globals, so a sweep reads the same heap as the call it is compared with (`answer`).
+        let _ = super::install_globals(&c);
         let _ = c.eval::<(), _>(script).catch(&c);
         if let Ok(f) = c.globals().get::<_, Function>("invoke") {
             let _ = f.call::<_, Value>((input,)).catch(&c);

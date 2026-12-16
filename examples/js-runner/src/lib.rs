@@ -75,6 +75,7 @@ mod rope_compare_tests;
 mod stack_interrupt_tests;
 #[cfg(test)]
 mod stack_overflow_tests;
+mod web;
 #[cfg(test)]
 mod web_crypto_tests;
 #[cfg(test)]
@@ -251,6 +252,7 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
     // The counting allocator owns the heap cap (< the host's 32 MiB memory limiter, so this one
     // bites) and records a refusal; `set_memory_limit` would refuse first and leave no record.
     let heap_alloc = heap::CountingAlloc::deferred();
+    heap_alloc.register();
     let (refused, cap) = (heap_alloc.record(), heap_alloc.cap());
     let rt = Runtime::new_with_alloc(heap_alloc).map_err(|e| err("internal", e.to_string()))?;
     ENGINE.with(|e| e.set(std::ptr::null_mut()));
@@ -261,40 +263,10 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
     // the overflow is uncatchable and `run_mode` reports it, not the engine's trap.
     rt.set_max_stack_size(STACK_LIMIT_BYTES);
     let tripped = Rc::new(Cell::new(false));
-    let flag = tripped.clone();
-    let mut ticks: u32 = 0;
-    let mut after_trip: u32 = 0;
-    let mut after_overflow: u32 = 0;
-    rt.set_interrupt_handler(Some(Box::new(move || {
-        // Every call reads the clock, the overflow branch included, so a host with no fuel can end a runaway
-        // script by trapping in the import (ADR-0182, the clock-trap contract).
-        core::hint::black_box(std::time::Instant::now());
-        // After an overflow or a refusal the engine polls at every call and backward branch, and this stops the
-        // script before a tick is counted: neither is a trip, so a swallow on a host with a small cap still ends
-        // `memory-limit` (`run_mode`). Only an overflow's calls count toward the backstop: after a refusal the engine
-        // ends every call itself, however many disposers or handlers a script has queued (ADR-0179 D9).
-        if stopping_in_engine() {
-            if stack_overflowed_in_engine() {
-                after_overflow += 1;
-                if after_overflow > OVERFLOW_BACKSTOP_CALLS {
-                    backstop();
-                }
-            }
-            return true;
-        }
-        ticks = ticks.saturating_add(1);
-        if ticks > max_ticks {
-            flag.set(true);
-            TRIPPED.with(|t| t.set(true));
-        }
-        if flag.get() {
-            after_trip += 1;
-            if after_trip > BACKSTOP_CALLS {
-                backstop();
-            }
-        }
-        flag.get()
-    })));
+    TRIP_FLAG.with(|f| *f.borrow_mut() = Some(tripped.clone()));
+    POLL.with(|p| p.set(PollState { ticks: 0, max: max_ticks, after_trip: 0, after_overflow: 0 }));
+    web::meter::reset();
+    rt.set_interrupt_handler(Some(Box::new(poll_tick)));
     Ok((rt, tripped, refused))
 }
 
@@ -323,6 +295,61 @@ thread_local! {
     /// Whether the handler tripped the tick cap in this call, for the host imports and the handle-return check, which have no
     /// handle on the `Rc` `new_runtime` returns. `new_runtime` clears it.
     static TRIPPED: Cell<bool> = const { Cell::new(false) };
+    /// The handler's counters for the call in progress; `new_runtime` resets them. Native code that charges the interrupt budget
+    /// (`web::meter`) drives the same counters, so a trip from either reads the same.
+    static POLL: Cell<PollState> = const { Cell::new(PollState { ticks: 0, max: 0, after_trip: 0, after_overflow: 0 }) };
+    /// The flag `new_runtime` returned, so a trip raised by native code reaches the caller's copy.
+    static TRIP_FLAG: RefCell<Option<Rc<Cell<bool>>>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct PollState {
+    ticks: u32,
+    max: u32,
+    after_trip: u32,
+    after_overflow: u32,
+}
+
+/// One tick of the interrupt budget: the engine's handler at every poll that reaches it, and `web::meter` for native work that
+/// polls nothing of its own. True when the script must stop.
+fn poll_tick() -> bool {
+    // Every call reads the clock, the overflow branch included, so a host with no fuel can end a runaway
+    // script by trapping in the import (ADR-0182, the clock-trap contract).
+    core::hint::black_box(std::time::Instant::now());
+    // After an overflow or a refusal the engine polls at every call and backward branch, and this stops the
+    // script before a tick is counted: neither is a trip, so a swallow on a host with a small cap still ends
+    // `memory-limit` (`run_mode`). Only an overflow's calls count toward the backstop: after a refusal the engine
+    // ends every call itself, however many disposers or handlers a script has queued (ADR-0179 D9).
+    if stopping_in_engine() {
+        if stack_overflowed_in_engine() {
+            let mut s = POLL.with(Cell::get);
+            s.after_overflow += 1;
+            POLL.with(|p| p.set(s));
+            if s.after_overflow > OVERFLOW_BACKSTOP_CALLS {
+                backstop();
+            }
+        }
+        return true;
+    }
+    let mut s = POLL.with(Cell::get);
+    s.ticks = s.ticks.saturating_add(1);
+    if s.ticks > s.max {
+        TRIPPED.with(|t| t.set(true));
+        TRIP_FLAG.with(|f| {
+            if let Some(flag) = f.borrow().as_ref() {
+                flag.set(true);
+            }
+        });
+    }
+    let tripped = tripped_in_handler();
+    if tripped {
+        s.after_trip += 1;
+    }
+    POLL.with(|p| p.set(s));
+    if tripped && s.after_trip > BACKSTOP_CALLS {
+        backstop();
+    }
+    tripped
 }
 
 /// Whether the engine is stopping the script: it raised its stack overflow or met a refused allocation.
@@ -1141,6 +1168,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         })?,
     )?;
     g.set("response", response_obj)?;
+    web::install(ctx)?;
     #[cfg(test)]
     install_test_absorber(ctx)?;
     Ok(())
