@@ -8339,6 +8339,43 @@ fn authz_checks(
         }
         Ok(())
     });
+    // The draft (Prefix-inherited object policy) gives a nested anchor's `$policy`, and its read-back, to the
+    // anchor's owner in place of the descendant's own; a second anchor above the outer one is left open.
+    if gate(r, "AUTHZ/POLICY-NESTED-ANCHOR", "object-policy-read") {
+        r.run("AUTHZ/POLICY-NESTED-ANCHOR", Level::Optional("object-policy-inheritance"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let marked = r#""$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}"#;
+            let marked_alice_only =
+                r#""$policy":{"inherit":true,"read":["public"],"write":["sub:alice"],"delete":["owner"]}"#;
+            let grab = r#""$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["public"]}"#;
+            let outer = format!("/v1/confnest{uid}");
+            let nested = format!("{outer}/agent");
+            stored(&c.send("PUT", &outer, &aj, Some(format!("{{{marked}}}").as_bytes()))?)?;
+            stored(&c.send("PUT", &nested, &bj, Some(br#"{"k":"bob"}"#))?)
+                .map_err(|e| format!("setup: the writer creates the nested object: {e}"))?;
+            stored(&c.send("PUT", &nested, &aj, Some(format!("{{{marked}}}").as_bytes()))?)
+                .map_err(|e| format!("setup: the anchor's owner marks it: {e}"))?;
+            for q in ["?meta=policy", "?meta=policy&raw=1"] {
+                status(&c.send("GET", &format!("{nested}{q}"), &[("authorization", ah.as_str())], None)?, 200)
+                    .map_err(|e| format!("the outer owner reads the nested anchor's policy back, {q}: {e}"))?;
+            }
+            policy_written(&c.send("PUT", &nested, &aj, Some(format!("{{{marked_alice_only}}}").as_bytes()))?)
+                .map_err(|e| format!("the outer owner sets the nested anchor's policy: {e}"))?;
+            status(&c.send("PUT", &nested, &bj, Some(format!("{{{grab}}}").as_bytes()))?, 403)
+                .map_err(|e| format!("the nested object's own owner may not set its policy: {e}"))?;
+            for q in ["?meta=policy", "?meta=policy&raw=1"] {
+                status(&c.send("GET", &format!("{nested}{q}"), &[("authorization", bh.as_str())], None)?, 404)
+                    .map_err(|e| format!("the nested object's own owner reads its policy back, {q}: {e}"))?;
+                status(&c.anonymous().send("GET", &format!("{nested}{q}"), &[], None)?, 404)
+                    .map_err(|e| format!("a caller with no credentials reads its policy back, {q}: {e}"))?;
+            }
+            // The refused write stored nothing: the outer owner's policy is still in force.
+            status(&c.send("PUT", &nested, &bj, Some(br#"{"k":"again"}"#))?, 403)
+                .map_err(|e| format!("the refused `$policy` write changed who may write the object: {e}"))
+        });
+    }
     // A caller who may write an object and may not read it has no representation and so no entity tag:
     // it is sent no `ETag`, its `If-Match` fails `412` whatever it carries (`*` included), and an
     // `If-None-Match` tag list never matches. Controls: the owner's real tag and `*` match.
