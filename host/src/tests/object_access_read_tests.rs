@@ -2,7 +2,7 @@
 //!
 //! The facet answers `{"read","write","delete","manage"}` for the request's principal and credential. The
 //! central test is agreement with trying: every bit equals whether the matching probe (`GET`, a `PUT` of an
-//! undeclared member, `DELETE`, `GET ?meta=policy`) is admitted, on a fresh copy of the fixture per probe.
+//! undeclared member, `DELETE`, a `PUT` of a `$policy`) is admitted, on a fresh copy of the fixture per probe.
 //! Everything is observed over HTTP, so the tests compile against the router alone. Each behaviour test loops
 //! `grants_tests::backends()` (Mem, Fs, and PostgreSQL under `--features postgres`). Process isolation is
 //! exercised black-box in `scripts/cas-test.sh`.
@@ -186,7 +186,7 @@ fn pol(read: &[&str], write: &[&str], delete: &[&str]) -> String {
     json!({"read": read, "write": write, "delete": delete}).to_string()
 }
 
-const CASES: [&str; 13] = [
+const CASES: [&str; 14] = [
     "default",
     "owner-only",
     "public-read",
@@ -200,10 +200,19 @@ const CASES: [&str; 13] = [
     "nested-anchors",
     "ownerless-under-anchor",
     "ownerless-anchor-owner-cannot-write",
+    "ownerless-public-row-under-private-anchor",
 ];
 
 /// Under `RESTACT_GOVERNED_CREATION`, with no anchor: an ownerless row, and an owned one that anchors itself.
 const GOVERNED_CASES: [&str; 2] = ["ownerless-ungoverned", "self-anchored"];
+
+/// [`ownerless`] with a `$policy` of its own.
+fn ownerless_with_policy(fx: &Fx, path: &str, policy: &str) {
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("k".to_string(), Value::from("v"));
+    m.insert("$policy".to_string(), Value::from(policy));
+    fx.st.store.put_attrs(path, &m).expect("seed an ownerless row");
+}
 
 /// A row with no `$owner`, as a store written before ownership was recorded holds it.
 fn ownerless(fx: &Fx, path: &str) {
@@ -271,6 +280,16 @@ async fn seed(fx: &Fx, case: &str) -> String {
             fx.must_put(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;
             let obj = format!("{anchor}/obj");
             ownerless(fx, &obj);
+            return obj;
+        }
+        "ownerless-public-row-under-private-anchor" => {
+            // The row reads for everyone through its own policy, yet its anchor denies a stranger both read and write,
+            // so a creating write by one is answered as for an absent path (the gate's `NotFound`).
+            let anchor = format!("{root}/anc");
+            let p = pol(&["owner"], &["owner"], &["owner"]);
+            fx.must_put(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;
+            let obj = format!("{anchor}/obj");
+            ownerless_with_policy(fx, &obj, &pol(&["public"], &["owner"], &["owner"]));
             return obj;
         }
         "ownerless-ungoverned" => ownerless(fx, &obj),
@@ -346,7 +365,7 @@ async fn check_cell(fx: &Fx, cell: &str, case: &str, who: &str, t: &mut Tally) {
         return;
     }
     // Setting the policy is the act `manage` stands for, so it is probed with a real `$policy` write (the readback,
-    // `?meta=policy`, is gated on the same authority alone and does not meet the creation gate).
+    // `?meta=policy`, is gated on `may_set_policy` alone and does not meet the creation gate).
     let m_obj = seed(fx, case).await;
     let m = fx.put(who, &m_obj, &format!(r#"{{"$policy":{}}}"#, pol(&["public"], &["owner"], &["owner"]))).await;
     let manage = admitted(m.status);
@@ -354,7 +373,7 @@ async fn check_cell(fx: &Fx, cell: &str, case: &str, who: &str, t: &mut Tally) {
     let w = fx.put(who, &w_obj, r#"{"probe":"x"}"#).await;
     let d_obj = seed(fx, case).await;
     let d = fx.delete(who, &d_obj).await;
-    for (probe, r) in [("write", &w), ("delete", &d)] {
+    for (probe, r) in [("write", &w), ("delete", &d), ("manage", &m)] {
         if !admitted(r.status) && !matches!(r.status.as_u16(), 401 | 403 | 404) {
             t.bad.push(format!("{cell}: the {probe} probe was neither admitted nor refused: {} {}", r.status, r.body));
         }
@@ -362,6 +381,10 @@ async fn check_cell(fx: &Fx, cell: &str, case: &str, who: &str, t: &mut Tally) {
     let want = [true, admitted(w.status), admitted(d.status), manage];
     for (i, v) in want[1..].iter().enumerate() {
         t.seen[i][usize::from(*v)] = true;
+    }
+    // Holding `manage` also admits the readback (the converse need not hold).
+    if want[3] && fx.meta_policy(who, &obj).await.status != StatusCode::OK {
+        t.bad.push(format!("{cell}: manage is true but ?meta=policy is refused"));
     }
     match (facet.status, facet.bits()) {
         (StatusCode::OK, Some(got)) if got == want => {}

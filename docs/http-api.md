@@ -185,8 +185,8 @@ Boundaries:
     may set `$policy`, the decision a `$policy` write gets, and holding it also admits `?meta=policy`. A row with no
     `$owner` counts as not yet created, so `write` and `manage` also need the creation rules to admit the write: the
     marked anchor's `write` policy, or, under governed creation with no anchor, a write that carries its own `$policy`
-    (which `manage` assumes). `read` is always `true`, since a caller who may not
-    read the object, a missing object and a caller who may write but not read all get the `404` a `GET` of the path
+    (`manage` is decided for a write that does). `read` is always `true`, since a caller who may not read the
+    object, a missing object and a caller who may write but not read all get the `404` a `GET` of the path
     gives (a `503` when the store or the governing policy cannot be read). A client ignores members it does not know.
     `write`, `delete` and `manage` are also `false` for an anonymous caller once authentication is configured, for a
     read-only delegated grant, and for a request whose `Restact-Write-Scope` does not hold the object's path (the
