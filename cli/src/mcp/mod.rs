@@ -27,6 +27,7 @@ mod target;
 mod tools;
 mod transport;
 mod verb_admin;
+mod write_scope;
 
 use anyhow::Context;
 use rmcp::ServiceExt;
@@ -175,6 +176,9 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
         if config.file_root.is_some() { "set" } else { "unset" },
         if config.multi_host { "on" } else { "off" }
     );
+    if let Some(scope) = &config.write_scope {
+        eprintln!("{}", scope.startup_line());
+    }
     let hosts_with_docs: Vec<&str> =
         host_names.iter().zip(docs.iter()).filter(|(_, doc)| doc.is_some()).map(|(name, _)| name.as_str()).collect();
     if hosts_with_docs.is_empty() {
@@ -199,7 +203,8 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
             )
             .with_opt_in(config.allow_verb_admin, config.allow_registrations, config.file_root.is_some())
             .with_max_source_bytes(config.max_source_bytes)
-            .with_max_blob_bytes(config.max_blob_bytes);
+            .with_max_blob_bytes(config.max_blob_bytes)
+            .with_write_scope(config.write_scope.clone());
             let server = match config.file_root.clone() {
                 Some(root) => server.with_file_root(root),
                 None => server,
@@ -243,6 +248,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                 config.max_blob_bytes,
                 config.file_root.clone(),
                 config.foreign_actions,
+                config.write_scope.clone(),
             )
             .await?;
         }

@@ -108,7 +108,7 @@ struct NameEntry<'a> {
 }
 
 /// The reserved built-in names a discovered route may never take bare.
-fn reserved_names() -> std::collections::HashSet<String> {
+pub(crate) fn reserved_names() -> std::collections::HashSet<String> {
     RESERVED_NAMES.iter().chain(crate::mcp::admin_tools::ALL.iter()).map(|s| s.to_string()).collect()
 }
 

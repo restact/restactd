@@ -13,4 +13,5 @@ mod mcp_list_cache_fields;
 mod mcp_listen_guard;
 mod mcp_openapi_no_ambient_proxy;
 mod mcp_target_token;
+mod mcp_write_scope;
 mod public_text_425;

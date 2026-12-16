@@ -163,6 +163,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 tools = component "tools" "Builds the MCP tool catalog from the discovery documents of one or more hosts." "Rust module" "Component"
                 transport = component "transport" "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set." "Rust module" "Component"
                 verb_admin = component "verb_admin" "The verb administration tools." "Rust module" "Component"
+                write_scope = component "write_scope" "The write scope the bridge puts on its host requests." "Rust module" "Component"
             }
         }
 
@@ -530,6 +531,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         mcp.bridge.bridge -> mcp.bridge.problem "uses"
         mcp.bridge.bridge -> mcp.bridge.resources "uses"
         mcp.bridge.bridge -> mcp.bridge.tools "uses"
+        mcp.bridge.bridge -> mcp.bridge.write_scope "uses"
         mcp.bridge.foreign -> mcp.bridge.tools "uses"
         mcp.bridge.forge -> mcp.bridge.problem "uses"
         mcp.bridge.forge -> mcp.bridge.tools "uses"
@@ -551,6 +553,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         mcp.bridge.verb_admin -> mcp.bridge.forge "uses"
         mcp.bridge.verb_admin -> mcp.bridge.problem "uses"
         mcp.bridge.verb_admin -> mcp.bridge.tools "uses"
+        mcp.bridge.write_scope -> mcp.bridge.admin_tools "uses"
+        mcp.bridge.write_scope -> mcp.bridge.foreign "uses"
+        mcp.bridge.write_scope -> mcp.bridge.tools "uses"
 
         deploymentEnvironment "Docker" {
             deploymentNode "restactd image" "Container built from the Dockerfile." "Docker" {

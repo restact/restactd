@@ -245,6 +245,11 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
   where the host does not advertise `invocation-write-scope`. `refuse` refuses it. Ownership comes from the host's
   `ownedByCaller` marker (`verb-owned-by-caller`); a host that sends none makes every stateful action foreign, so set `allow` for
   such a host. Functions, inert actions and anonymous calls are never gated.
+- `RESTACT_MCP_WRITE_SCOPE`: unset by default. Either `none` or a list of 1 to 16 object paths in the wire form of the
+  `Restact-Write-Scope` field, for example `"agent/notes", "agent/logs"`; an empty value, a malformed list or an invalid path exits 2.
+  When set, the bridge bounds every host request that can carry the field (see "Write scope" below) and refuses every tool call to a host
+  that does not advertise `invocation-write-scope`. It composes with `RESTACT_MCP_FOREIGN_ACTIONS`: a call that one would send
+  with `none` still goes with `none`, and one it would refuse is still refused. The scope is the same for every host of a multi-host bridge.
 - A tool that a setting hides is refused if a client calls it anyway.
 - `RESTACT_MCP_FILE_ROOT`: a directory. Together with `RESTACT_MCP_LISTEN` it needs
   `RESTACT_MCP_ALLOW_SHARED_LISTENER`, because every local process that reaches the listener can use
@@ -260,6 +265,34 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
 - `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest verb source `get_verb` returns. Default 262144. A
   larger source is an error, never truncated.
 - `RESTACT_MCP_REQUEST_TIMEOUT_SECS`: the timeout for each request to the server. Default 30.
+
+### Write scope
+
+`RESTACT_MCP_WRITE_SCOPE` bounds what the model can write through the bridge, whoever owns the verb it calls. The host takes
+`Restact-Write-Scope` only on the object and invocation routes, so each tool is in one class:
+
+| Class | Tools | With the variable set |
+|---|---|---|
+| Send | `invoke_verb` and every discovered verb tool, `put_object`, `delete_object`, `get_object`, `get_provenance`, `get_access`, `get_policy`, `put_blob`, `get_blob` | the request carries the scope |
+| Plain | `list_objects`, `get_verb`, `verb_history`, `list_registrations`, `get_operation` | a safe read on a route that takes no scope: sent without it |
+| Refuse | `deploy_verb`, `delete_verb`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, `create_schedule`, `create_subscription`, `delete_registration` | refused by the bridge, nothing sent |
+| Local | `host_features` | reads discovery only |
+
+The host refuses the field on a route it has no rule for rather than accept a bound it cannot apply, so a `Refuse` request
+would change state outside the scope; the bridge refuses it instead of sending it unbounded. A schedule or subscription fires later with no
+request scope, and a deploy can register lifecycle hooks, which run under their registrant (ADR-0187 D11). A call that starts a
+respond-async operation keeps the scope it started under, so polling it needs none (ADR-0187 D7). A resource read is classed by the route the host will see after the URL is normalised and decoded: only a plain
+`<object>:<verb>/<property>` goes without the scope, `resources/list` (`GET /v1`) goes without it, and every other read (an object, `?meta`,
+`<object>:<verb>`, anything with a percent escape) carries it. Under the variable, a verb-property read whose path needs a percent escape is
+therefore sent with the scope and the host answers 400. `resources/read` refuses, with or without the variable, a uri whose path holds a dot
+segment, a backslash, a control character or a bad escape, with nothing sent; an object whose name holds such a character is listed but not
+readable as a resource, and the object tools apply their own path rules. Every tool call and every resource read to a host without
+`invocation-write-scope` is refused before anything but discovery is sent; `resources/list` is refused on a single host, and in multi-host
+mode it leaves that host's resources out and sends it nothing.
+The host's own refusals (a write outside the scope, entry into another owner's `runs_as=owner` verb) reach the client as the host sent
+them. A successful answer to a request that sent a scope carries a warning when the host's `Restact-Write-Scope` echo does not match what
+was sent (paths compared exactly): on an invocation, a data tool, a blob tool, a `?meta` read and a resource read (as an added text
+content). The write has already committed by then; the discovery check is the defence.
 
 ### OpenAPI document
 

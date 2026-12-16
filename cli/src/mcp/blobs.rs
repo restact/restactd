@@ -264,6 +264,7 @@ pub(crate) async fn call(
     arguments: Option<JsonObject>,
     host: &HostClient,
     bearer: Option<&str>,
+    report: &restact::host::EchoReport,
 ) -> Result<CallToolResult, McpError> {
     let Some(root) = server.file_root() else {
         return Err(McpError::invalid_params(format!("'{name}' is disabled: RESTACT_MCP_FILE_ROOT is not set"), None));
@@ -278,7 +279,7 @@ pub(crate) async fn call(
              advertise; nothing was sent"
         )));
     }
-    let call = host.with_bearer(bearer);
+    let call = host.with_bearer(bearer).with_echo_report(report);
     if name == crate::mcp::admin_tools::PUT_BLOB {
         let args: PutBlobArgs = crate::mcp::forge::deserialize_args(arguments, name)?;
         if let Err(refusal) = crate::mcp::route::check_blob_path(&args.path) {

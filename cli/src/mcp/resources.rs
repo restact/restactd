@@ -19,9 +19,8 @@ pub fn build_uri(host_base: &str, path: &str) -> String {
 
 /// Parse a `resources/read` URI against the bridge's configured `hosts`. Returns the
 /// owning host's index plus the path-and-query exactly as it appeared after `/v1/`
-/// (still URL-encoded, query string intact) — the string to hand `HostClient::
-/// read_object` verbatim, since the URI *is* the object's real URL and everything
-/// after `/v1/` is host business, not the bridge's to interpret.
+/// (still URL-encoded, query string intact), which `check_resource_path` must pass before it goes to
+/// `HostClient::read_object`.
 ///
 /// Returns `None` for anything that isn't `{host_base}/v1/{nonempty-path}` for one of
 /// `hosts`: a different origin, a non-`/v1/` path (e.g. `/v2/...`), or an empty object
@@ -37,6 +36,30 @@ pub fn parse_uri(hosts: &[HostClient], uri: &str) -> Option<(usize, String)> {
         }
     }
     None
+}
+
+/// Refuse a resource path that the URL layer or the host would fold to another route: a dot segment (also once a trailing
+/// space is trimmed), a backslash, a control character or a bad escape. The query allows all but control characters.
+/// Why: ADR-0203 (`spec/decisions/0203-bridge-applies-write-scope-to-every-call.md`).
+pub fn check_resource_path(path_and_query: &str) -> Result<(), String> {
+    let (before_fragment, _) = path_and_query.split_once('#').unwrap_or((path_and_query, ""));
+    let (path, query) = before_fragment.split_once('?').unwrap_or((before_fragment, ""));
+    let hazard = |why: &str| Err(format!("resource uri refused: its path {why}; nothing was sent"));
+    let Some(decoded) = restact::cmdargs::percent_decode(path) else {
+        return hazard("is not valid percent-encoded UTF-8");
+    };
+    for text in [path, decoded.as_str()] {
+        if text.contains('\\') || text.chars().any(char::is_control) {
+            return hazard("holds a backslash or a control character");
+        }
+    }
+    if [decoded.as_str(), decoded.trim_end_matches(' ')].iter().any(|d| d.split('/').any(|s| s == "." || s == "..")) {
+        return hazard("holds a '.' or '..' segment, which would address a different object");
+    }
+    if query.chars().any(char::is_control) {
+        return Err("resource uri refused: its query holds a control character; nothing was sent".to_string());
+    }
+    Ok(())
 }
 
 /// `GET /v1` response body (draft §Addressing; `docs/http-api.md` "Object
@@ -94,6 +117,29 @@ mod tests {
 
     fn hosts(urls: &[&str]) -> Vec<HostClient> {
         urls.iter().map(|url| HostClient::new(url, None).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_resource_path_that_folds_to_another_route_is_refused() {
+        for bad in [
+            "a:b/../c:d",
+            "a:b/%2e%2e/c",
+            "a:b/%2E%2E/c:d",
+            "a:b/..\\c:d",
+            "a:b/./c",
+            "a/b:c/.. ",
+            "a%2Fb:c/%2e%2e/d:e",
+            "a/%5Cb",
+            "a%09b",
+            "a\tb",
+            "a/%zz",
+            "a?x=1%\n",
+        ] {
+            assert!(check_resource_path(bad).is_err(), "{bad:?}");
+        }
+        for good in ["a/b", "a:b/code", "a/b?meta=access", "a/b?x=../y", "a/b#../x", "a%20b", "a:b?x=:/y", "a/..b"] {
+            assert!(check_resource_path(good).is_ok(), "{good:?}");
+        }
     }
 
     #[test]
