@@ -568,7 +568,9 @@ typedef enum {
     JS_AUTOINIT_ID_LAZY_GLOBAL, /* needs the third tag bit of realm_and_id */
 } JSAutoInitIDEnum;
 
-#define JS_AUTOINIT_ID_MASK 7 /* a JSContext is JS_ARENA_ALIGN (8) aligned, so its three low bits are free */
+/* The three low bits of a JSContext pointer are free where the backing allocator gives the 8-byte alignment of
+   JS_ARENA_ALIGN (malloc does; so does the arena); JS_DefineAutoInitProperty asserts it. */
+#define JS_AUTOINIT_ID_MASK 7
 
 /* The opaque of a JS_AUTOINIT_ID_LAZY_GLOBAL property: what JS_DefineLazyGlobal was given. */
 typedef struct JSLazyGlobal {
@@ -9832,7 +9834,7 @@ static no_inline __exception int js_poll_interrupts_n_cold(JSContext *ctx, int64
 /* Not declared in quickjs.h: the embedder declares it itself. Charges `units` of work (one unit is what one interpreted
    poll point costs) to the running call, for native work the engine cannot see, and calls the interrupt handler if the
    tick is used up. Returns 0, or -1 with the interrupt error pending when the handler (or a refused allocation) stopped
-   the script. Everything this needs from the weighted polls is the one js_poll_interrupts_n call below. */
+   the script. The charge is the one js_poll_interrupts_n call below, which counts the units down and calls the handler when the tick is used up. */
 int JS_ChargeInterrupt(JSContext *ctx, int64_t units)
 {
     return js_poll_interrupts_n(ctx, units);
@@ -10383,32 +10385,41 @@ static JSAutoInitFunc *const js_autoinit_func_table[] = {
 };
 
 /* The first access of a JS_DefineLazyGlobal property. Its init is the embedder's, so unlike the other ids it may touch this
-   object: read or define other properties, or read this one. The property therefore turns into a plain undefined data
-   property before init runs (a read of it from inside init, or after a failed init, sees undefined, as after any
-   failed autoinit), and is found again afterwards since init may have moved the property table. */
+   object: read or define other properties, or read, delete or redefine this one. The property therefore turns into a plain
+   undefined data property before init runs, writable and configurable (enumerable as requested) so that init can change
+   it, and is found again afterwards since init may have moved the property table. Only if it is still exactly that
+   placeholder does init's value (or, after a failed init, undefined) take its place with the requested attributes;
+   otherwise what init left stands, so init cannot change a property it made read-only or take back one it deleted. */
 static int js_lazy_global_run(JSContext *ctx, JSObject *p, JSAtom prop,
                               JSProperty *pr, JSShapeProperty *prs)
 {
     JSLazyGlobal lg = *(JSLazyGlobal *)pr->u.init.opaque;
     JSContext *realm = JS_DupContext(js_autoinit_get_realm(pr));
+    int requested = prs->flags & JS_PROP_C_W_E;
+    int placeholder = (requested & JS_PROP_ENUMERABLE) | JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE;
+    bool failed;
     JSValue val;
 
     js_autoinit_free(ctx->rt, pr);
-    prs->flags &= ~JS_PROP_TMASK;
+    prs->flags = (prs->flags & ~(JS_PROP_TMASK | JS_PROP_C_W_E)) | placeholder;
     pr->u.value = JS_UNDEFINED;
     val = lg.init(realm, lg.opaque);
     JS_FreeContext(realm);
-    if (JS_IsException(val))
-        return -1;
+    failed = JS_IsException(val);
     prs = find_own_property(&pr, p, prop);
-    if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
-        JS_FreeValue(ctx, pr->u.value);
-        pr->u.value = val;
+    if (prs && (prs->flags & (JS_PROP_TMASK | JS_PROP_C_W_E)) == (JS_PROP_NORMAL | placeholder) &&
+        JS_IsUndefined(pr->u.value)) {
+        if (js_shape_prepare_update(ctx, p, &prs)) {
+            JS_FreeValue(ctx, val);
+            return -1;
+        }
+        prs->flags = (prs->flags & ~JS_PROP_C_W_E) | requested;
+        if (!failed)
+            pr->u.value = val;
     } else {
-        /* init deleted or redefined the property: the current state stands */
         JS_FreeValue(ctx, val);
     }
-    return 0;
+    return failed ? -1 : 0;
 }
 
 /* warning: 'prs' is reallocated after it */
@@ -12960,9 +12971,9 @@ static int JS_DefineAutoInitProperty(JSContext *ctx, JSValueConst this_obj,
 
 /* Not declared in quickjs.h: the embedder declares it itself. Defines the global `name` with no value yet: the first read,
    assignment or descriptor query of it calls `init(ctx, opaque)` once and stores the value it returns, or throws the
-   exception it returns (and the property then reads as undefined, as after any failed autoinit). Neither the name nor
-   a property that is deleted or redefined before its first access builds anything. `init` and `opaque` must outlive the
-   context. `flags` is the JS_PROP_CONFIGURABLE, JS_PROP_WRITABLE and JS_PROP_ENUMERABLE of the property (no other bit is
+   exception it returns (and the property then reads as undefined, as after any failed autoinit). A property deleted
+   before its first access never runs init; redefining one, like assigning to it, runs init first. `init` and `opaque`
+   must outlive the context. `flags` is the JS_PROP_CONFIGURABLE, JS_PROP_WRITABLE and JS_PROP_ENUMERABLE of the property (no other bit is
    read). Returns 0, or -1 with the exception pending when the name is already an own property of the global object
    (a TypeError), the object is not extensible, or an allocation is refused. */
 int JS_DefineLazyGlobal(JSContext *ctx, const char *name,

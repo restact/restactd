@@ -2029,6 +2029,7 @@ static void lazy_global_sweep(JSValue (*init)(JSContext *, void *), bool init_th
         if (JS_IsException(t))
             JS_FreeValue(ctx, JS_GetException(ctx));
         JS_FreeValue(ctx, t);
+        assert(lazy_inits <= 1); /* a refused init is not retried by the second read */
         JS_FreeValue(ctx, g);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
@@ -2150,7 +2151,7 @@ static JSValue concat_operand(JSContext *ctx, int kind)
     switch (kind) {
     case 4: /* a rope */
         return JS_ConcatStringsOwned(ctx, concat_operand(ctx, 1), concat_operand(ctx, 3));
-    case 5: /* not a string: converted as the + operator does */
+    case 5: /* not a string: converted with ToString, as JS_ConcatString does */
         return JS_NewInt32(ctx, 7);
     case 6:
         return JS_NewStringLen(ctx, "", 0);

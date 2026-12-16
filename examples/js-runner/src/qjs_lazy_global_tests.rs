@@ -12,7 +12,7 @@ use super::{
     MIN_SCRIPT_HEAP_BYTES,
 };
 use rquickjs::qjs::{
-    JSContext, JSValue, JS_FreeValue, JS_GetGlobalObject, JS_GetPropertyStr, JS_NewObject, JS_NewStringLen,
+    JSContext, JSValue, JS_Eval, JS_FreeValue, JS_GetGlobalObject, JS_GetPropertyStr, JS_NewObject, JS_NewStringLen,
     JS_SetPropertyStr, JS_Throw, JS_TAG_EXCEPTION, JS_TAG_UNDEFINED,
 };
 use rquickjs::{CatchResultExt, Coerced, Context, Ctx, Function, Value};
@@ -104,6 +104,35 @@ extern "C" fn init_grow(ctx: *mut JSContext, _opaque: *mut c_void) -> JSValue {
     }
 }
 
+/// Runs script in init, then returns "returned": init changes its own property before handing back a value.
+fn init_after_script(ctx: *mut JSContext, script: &std::ffi::CStr) -> JSValue {
+    count_init();
+    // SAFETY: ctx is the live context the engine passes; the eval's result is released.
+    unsafe {
+        let r = JS_Eval(ctx, script.as_ptr(), script.to_bytes().len() as _, c"<init>".as_ptr(), 0);
+        JS_FreeValue(ctx, r);
+        JS_NewStringLen(ctx, c"returned".as_ptr(), 8)
+    }
+}
+
+extern "C" fn init_delete_self(ctx: *mut JSContext, _opaque: *mut c_void) -> JSValue {
+    init_after_script(ctx, c"delete globalThis.lazyDelSelf")
+}
+
+extern "C" fn init_accessor_self(ctx: *mut JSContext, _opaque: *mut c_void) -> JSValue {
+    init_after_script(
+        ctx,
+        c"Object.defineProperty(globalThis, 'lazyAccSelf', { get() { return 'getter'; }, configurable: true })",
+    )
+}
+
+extern "C" fn init_frozen_self(ctx: *mut JSContext, _opaque: *mut c_void) -> JSValue {
+    init_after_script(
+        ctx,
+        c"Object.defineProperty(globalThis, 'lazyFrozenSelf', { value: 'own', writable: false, configurable: false, enumerable: false })",
+    )
+}
+
 /// Asks for 8 MiB: refused under a 1 MiB heap, and the engine's refusal is the exception it returns.
 extern "C" fn init_alloc(ctx: *mut JSContext, _opaque: *mut c_void) -> JSValue {
     count_init();
@@ -149,7 +178,7 @@ fn install_natives<'js>(c: &Ctx<'js>) -> rquickjs::Result<()> {
     Ok(())
 }
 
-/// Defines each "name=kind=payload=flags" entry (kinds: echo, object, throw, alloc, self, grow); returns the define's status.
+/// Defines each "name=kind=payload=flags" entry (kinds: echo, object, throw, alloc, self, grow, delself, accself, frozenself); returns the define's status.
 fn define(c: &Ctx<'_>, defs: &str) -> Result<(), String> {
     for def in defs.split(',').filter(|d| !d.is_empty()) {
         let p: Vec<&str> = def.split('=').collect();
@@ -161,6 +190,9 @@ fn define(c: &Ctx<'_>, defs: &str) -> Result<(), String> {
             "alloc" => init_alloc,
             "self" => init_self,
             "grow" => init_grow,
+            "delself" => init_delete_self,
+            "accself" => init_accessor_self,
+            "frozenself" => init_frozen_self,
             other => return Err(format!("unknown kind {other}")),
         };
         let name = CString::new(name).unwrap().into_raw();
@@ -374,6 +406,7 @@ fn a_configurable_lazy_global_can_be_deleted_unread_and_redefined() {
         "Object.defineProperty(globalThis, 'lazyRe', { value: 'mine', writable: true, configurable: true }); lazyRe",
     );
     assert_eq!(redefined.result, "ok:mine");
+    assert_eq!(redefined.inits, 1, "a redefinition builds the property first, as assigning to it does");
 }
 
 #[test]
@@ -427,6 +460,45 @@ fn init_that_grows_the_global_object_leaves_the_value_stored() {
 }
 
 #[test]
+fn init_that_deletes_its_own_global_leaves_it_deleted() {
+    // Requested non-configurable: the property is configurable while init runs, so init can delete it.
+    let o = lazy(
+        "lazyDelSelf=delself==0",
+        "var t = typeof lazyDelSelf; [t, Object.getOwnPropertyNames(globalThis).includes('lazyDelSelf')].join(',')",
+    );
+    assert_eq!(o.result, "ok:undefined,false");
+    assert_eq!(o.inits, 1);
+    let read = lazy(
+        &format!("lazyDelSelf=delself=={WC}"),
+        "try { lazyDelSelf; 'value' } catch (e) { e.name }",
+    );
+    assert_eq!(read.result, "ok:ReferenceError", "init's value does not bring a deleted global back");
+    assert_eq!(read.inits, 1);
+}
+
+#[test]
+fn init_that_redefines_its_global_as_an_accessor_keeps_the_accessor() {
+    let o = lazy(
+        &format!("lazyAccSelf=accself=={WC}"),
+        "var v = lazyAccSelf, d = Object.getOwnPropertyDescriptor(globalThis, 'lazyAccSelf'); \
+         [v, typeof d.get, 'value' in d, d.configurable].join(',')",
+    );
+    assert_eq!(o.result, "ok:getter,function,false,true");
+    assert_eq!(o.inits, 1);
+}
+
+#[test]
+fn init_that_redefines_its_global_as_a_frozen_data_property_keeps_it_frozen() {
+    let o = lazy(
+        &format!("lazyFrozenSelf=frozenself=={WC}"),
+        "var v = lazyFrozenSelf, d = Object.getOwnPropertyDescriptor(globalThis, 'lazyFrozenSelf'); \
+         [v, d.value, d.writable, d.configurable, d.enumerable].join(',')",
+    );
+    assert_eq!(o.result, "ok:own,own,false,false,false", "init's value must not change a non-writable, non-configurable property");
+    assert_eq!(o.inits, 1);
+}
+
+#[test]
 fn a_refused_allocation_inside_init_ends_the_call_uncatchably() {
     let script = "var trace = ''; try { lazyA; trace += 'read'; } catch (e) { trace += 'caught'; } finally { trace += 'finally'; } 'survived'";
     let o = run(&format!("lazyA=alloc=x={WC}"), script, MIN_SCRIPT_HEAP_BYTES, None);
@@ -459,6 +531,30 @@ fn a_charge_under_an_ample_cap_returns_zero_and_the_script_continues() {
     );
     assert_eq!(o.result, format!("ok:{}", ["0"; 21].join(",")));
     assert_eq!(o.rc, 0);
+}
+
+#[test]
+fn a_negative_or_extreme_charge_credits_nothing_and_the_call_continues() {
+    // i64::MIN is what 2^63 and -1e30 become in the native's cast; none of them may give the tick back.
+    let only_negative = run(
+        "",
+        "var r = []; for (var i = 0; i < 100; i++) { r.push(charge(-1)); r.push(charge(-9223372036854775808)); r.push(charge(-1e30)); } \
+         r.length + ':' + r[0] + r[299]",
+        256 * MIB,
+        Some(3),
+    );
+    assert_eq!(only_negative.result, "ok:300:00");
+    assert_eq!(only_negative.rc, 0);
+    // A credit would let the positive charges that follow slip past the handler; the stop still comes on time.
+    let mixed = run(
+        "",
+        "var trace = ''; for (var i = 0; i < 1000; i++) { charge(-1e30); charge(1e12); } trace = 'after'; 'done'",
+        256 * MIB,
+        Some(3),
+    );
+    assert_eq!(mixed.result, CPU_ANSWER);
+    assert_eq!(mixed.rc, -1);
+    assert_eq!(mixed.trace, "");
 }
 
 #[test]
