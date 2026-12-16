@@ -26,7 +26,7 @@ anything else races you to it.
 
 ## `$policy` and `$owner` (the only client-writable `$` fields)
 
-Only the owner sets `$policy` (the governing anchor's owner under inheritance); a caller who may read the object gets `403`, one who may not gets `404`.
+Only the owner sets `$policy` (the governing anchor's owner under inheritance; a nested governing anchor's policy is managed by the anchor above it); a caller who may read the object gets `403`, one who may not gets `404`.
 
 ```sh
 # widen writes to a group; note a dimension write REPLACES its list — keep owner:

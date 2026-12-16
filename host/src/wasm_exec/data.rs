@@ -442,7 +442,7 @@ impl WasmtimeExecutor {
     /// the representation (filtered in `object_get`), so this is the read-back path.
     ///
     /// **Manage-authority gate:** only whoever may *set* `$policy` may read it
-    /// ([`ExecCtx::policy_manage_owner`]: the governing anchor's owner, else the object's own
+    /// ([`ExecCtx::may_set_policy`]: the governing anchor's owner, else the object's own
     /// owner), with no `write` grant involved. A denial — and a non-existent object
     /// — return `None` (the handler maps that to `404`), so the read is
     /// absent-indistinguishable: no existence or authorization oracle, matching the
@@ -2161,8 +2161,8 @@ impl ExecCtx {
         // already-owned. Placed before the precondition's comparison, so a CAS create
         // under a governed anchor still passes the admission gate.
         self.check_creation_gate(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
-        // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance,
-        // and a marked anchor's own owner too; ADR-0062 Q3, ADR-0064), decided by `may_set_policy`.
+        // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance;
+        // ADR-0062 Q3, ADR-0200), decided by `may_set_policy`.
         // The readability decision comes first: a caller who may not read an
         // existing object is answered as for an absent one, by these gates too.
         let effective = self.effective_object_policy(object_path, &fresh);
@@ -4718,10 +4718,11 @@ impl ExecCtx {
     }
 
     /// May `principal` set the `$policy` of the object whose stored attrs are `own` (empty for a
-    /// creating write), and so read it back: the nearest marked anchor's owner under governance
-    /// (ADR-0062 Q3; and, when the object is itself a marked anchor, its own owner too, ADR-0064),
-    /// else the object's own owner. A creating write at an ungoverned path is the creator's. The one
-    /// decision behind every `$policy` write and the readback.
+    /// creating write), and so read it back: the owner of the nearest marked anchor strictly above
+    /// it, alone, whether or not the object is itself a marked anchor (ADR-0062 Q3, ADR-0200); else
+    /// the object's own owner. A creating write at an ungoverned path is the creator's. The marker
+    /// on the object's own record does not enter the decision. The one decision behind every
+    /// `$policy` write and the readback.
     pub(crate) fn may_set_policy(
         &self,
         object_path: &str,
@@ -4729,11 +4730,7 @@ impl ExecCtx {
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
         match self.nearest_marked_anchor(object_path).map_err(|e| self.anchor_walk_refusal(object_path, &e))? {
-            Some((_, a_attrs)) => {
-                let marked_self = self.policy_inheritance
-                    && own.str_of("$policy").is_some_and(crate::store::object_policy_marked_inherit);
-                Ok(owns(principal, &a_attrs) && (!marked_self || owns(principal, own)))
-            }
+            Some((_, a_attrs)) => Ok(owns(principal, &a_attrs)),
             None => Ok(own.is_empty() || owns(principal, own)),
         }
     }
@@ -4751,10 +4748,18 @@ impl ExecCtx {
             return Ok(true);
         }
         let detail = match self.nearest_marked_anchor(object_path) {
-            Ok(Some((anchor, a_attrs))) if !owns(principal, &a_attrs) => {
-                format!("writing '$policy' on '{object_path}' requires the owner of governing anchor '{anchor}'")
+            // The anchor is named only to a caller its read admits (as check_creation_gate does), so the
+            // refusal never names an anchor the caller cannot see.
+            Ok(Some((anchor, a_attrs))) => {
+                let owner = acl_owner_of(&a_attrs, None);
+                let readable =
+                    crate::store::object_policy_from_attrs(&a_attrs).allows_read_ctx(principal, &owner, Some(&a_attrs));
+                if readable {
+                    format!("writing '$policy' on '{object_path}' requires the owner of governing anchor '{anchor}'")
+                } else {
+                    format!("writing '$policy' on '{object_path}' requires the owner of its governing anchor")
+                }
             }
-            Ok(Some(_)) => format!("writing '$policy' on governing anchor '{object_path}' requires its own owner"),
             _ => format!("writing '$policy' on '{object_path}' requires its owner"),
         };
         Err(InvokeError::Forbidden(detail))
@@ -12663,6 +12668,88 @@ mod tests {
             issue_205_ancestor_get_attrs_error_refuses_a_descendant_policy_rewrite,
             issue_205_malformed_ancestor_policy_denies_the_descendant_read,
             issue_205_malformed_own_policy_denies_the_read_instead_of_defaulting_public,
+        );
+    }
+
+    // ---- ADR-0200: who manages a nested anchor's `$policy` ----
+
+    /// May `who` set (and so read back) the `$policy` of the stored object at `path`?
+    fn may_manage(exec: &WasmtimeExecutor, path: &str, who: &Principal) -> bool {
+        let own = exec.ctx.store.get_attrs(path).expect("attrs");
+        exec.ctx.may_set_policy(path, &own, who).expect("decision")
+    }
+
+    fn marked() -> String {
+        policy_json(true, &["public"], &["owner"], &["owner"])
+    }
+
+    #[test]
+    fn may_set_policy_matrix_cases() {
+        /// No anchor above: the object's own owner, and a creating write is its creator's.
+        fn ungoverned_is_the_objects_own_owner() {
+            let exec = exec_inherit();
+            seed(&exec, "solo", "alice", &[("k", "v")]);
+            assert!(may_manage(&exec, "solo", &alice()));
+            assert!(!may_manage(&exec, "solo", &bob()));
+            let creating = crate::store::Attrs::new();
+            assert!(exec.ctx.may_set_policy("fresh/new", &creating, &bob()).unwrap());
+        }
+        /// Under a marked anchor a descendant's policy is the anchor owner's, not its own owner's.
+        fn governed_unmarked_is_the_anchors_owner() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/p1", "bob", &[("k", "v")]);
+            assert!(may_manage(&exec, "ws/p1", &alice()));
+            assert!(!may_manage(&exec, "ws/p1", &bob()));
+            let creating = crate::store::Attrs::new();
+            assert!(exec.ctx.may_set_policy("ws/new", &creating, &alice()).unwrap());
+            assert!(!exec.ctx.may_set_policy("ws/new", &creating, &bob()).unwrap());
+        }
+        /// A nested anchor owned by the outer owner too: that one principal.
+        fn nested_same_owner_is_that_owner() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/team", "alice", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/team", &alice()));
+            assert!(!may_manage(&exec, "ws/team", &bob()));
+        }
+        /// A nested anchor with a different owner: the outer owner alone.
+        fn nested_different_owner_is_the_outer_owner_alone() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent", "bob", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/agent", &alice()), "the outer owner manages the nested anchor");
+            assert!(!may_manage(&exec, "ws/agent", &bob()), "its own owner does not");
+            assert!(!may_manage(&exec, "ws/agent", &carol()), "a third party does not");
+        }
+        /// ws (alice) / ws/agent (bob, marked) / ws/agent/c1 (alice, marked): each level is managed
+        /// by the owner of the anchor directly above it.
+        fn three_levels_each_managed_by_the_anchor_above() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent", "bob", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent/c1", "alice", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/agent", &alice()), "alice manages agent");
+            assert!(may_manage(&exec, "ws/agent/c1", &bob()), "the agent manages c1");
+            assert!(!may_manage(&exec, "ws/agent/c1", &alice()), "c1's own owner does not");
+            assert!(!may_manage(&exec, "ws/agent/c1", &carol()), "a third party does not");
+        }
+        /// With inheritance off no anchor is walked: every object's policy is its own owner's.
+        fn flag_off_is_the_objects_own_owner() {
+            let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent", "bob", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/agent", &bob()));
+            assert!(!may_manage(&exec, "ws/agent", &alice()));
+        }
+        crate::tests::test_support::run_cases!(
+            ungoverned_is_the_objects_own_owner,
+            governed_unmarked_is_the_anchors_owner,
+            nested_same_owner_is_that_owner,
+            nested_different_owner_is_the_outer_owner_alone,
+            three_levels_each_managed_by_the_anchor_above,
+            flag_off_is_the_objects_own_owner,
         );
     }
 
