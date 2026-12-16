@@ -5,6 +5,8 @@
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::{qjs, Ctx, Error, Result, Value};
 use std::cell::Cell;
+use std::ffi::{c_int, CStr};
+use std::mem::MaybeUninit;
 
 /// What a script handed over, decided by the engine's class tests alone (never `instanceof`, a tag or the prototype).
 #[derive(Clone, Copy)]
@@ -232,6 +234,17 @@ pub(crate) fn new_uint8_array<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> Result<Value
 /// [`new_uint8_array`] over the concatenation of `parts`, which are copied in one at a time.
 pub(crate) fn new_uint8_array_of<'js, P: AsRef<[u8]>>(ctx: &Ctx<'js>, parts: &[P]) -> Result<Value<'js>> {
     let c = ctx.as_raw().as_ptr();
+    let buf = new_buffer_of(ctx, parts, 0)?;
+    let mut args = [buf.as_raw()];
+    // SAFETY: `buf` is a live buffer; the call does not take the reference in `args`.
+    let a = unsafe { qjs::JS_NewTypedArray(c, 1, args.as_mut_ptr(), qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8) };
+    adopt(ctx, a)
+}
+
+/// An ArrayBuffer whose memory the engine allocates (so the script heap counts it), filled from the concatenation of `parts` a
+/// chunk at a time with a charge between chunks. A nonzero `max_len` makes it resizable up to that length.
+pub(crate) fn new_buffer_of<'js, P: AsRef<[u8]>>(ctx: &Ctx<'js>, parts: &[P], max_len: usize) -> Result<Value<'js>> {
+    let c = ctx.as_raw().as_ptr();
     let total: usize = parts.iter().map(|p| p.as_ref().len()).sum();
     // SAFETY: the engine's allocator hands back `total` writable bytes or null with its refusal recorded; the block is freed
     // here until the buffer owns it.
@@ -249,19 +262,362 @@ pub(crate) fn new_uint8_array_of<'js, P: AsRef<[u8]>>(ctx: &Ctx<'js>, parts: &[P
             std::ptr::copy_nonoverlapping(chunk.as_ptr(), p.add(done), chunk.len());
             done += chunk.len();
         }
-        let buf = qjs::JS_NewArrayBuffer(c, p, total as qjs::size_t, 0, Some(buffer_data), std::ptr::null_mut(), false);
+        let buf = qjs::JS_NewArrayBuffer(
+            c,
+            p,
+            total as qjs::size_t,
+            max_len as qjs::size_t,
+            Some(buffer_data),
+            std::ptr::null_mut(),
+            false,
+        );
         if qjs::JS_IsException(buf) {
             qjs::js_free(c, p.cast());
             return Err(Error::Exception);
         }
-        let mut args = [buf];
-        let a = qjs::JS_NewTypedArray(c, 1, args.as_mut_ptr(), qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8);
-        qjs::JS_FreeValue(c, buf);
-        if qjs::JS_IsException(a) {
+        Ok(Value::from_raw(ctx.clone(), buf))
+    }
+}
+
+// What structuredClone needs of the engine: class tests, own-property reads and definitions that run no lookup a script can
+// redirect, and constructors. The ones that go through a prototype's own property (`proto_property`) read the realm's
+// intrinsic as it is when the clone runs, which the engine has no C call to avoid.
+
+/// The raw value the engine returned, as an owned [`Value`], or its pending exception.
+pub(crate) fn adopt<'js>(ctx: &Ctx<'js>, raw: qjs::JSValue) -> Result<Value<'js>> {
+    // SAFETY: `raw` is an owned reference the engine just returned, or the exception marker.
+    unsafe {
+        if qjs::JS_IsException(raw) {
             return Err(Error::Exception);
         }
-        Ok(Value::from_raw(ctx.clone(), a))
+        Ok(Value::from_raw(ctx.clone(), raw))
     }
+}
+
+/// An error the engine raised while a script's value was read, cleared unless it is an uncatchable stop, which goes on.
+pub(crate) fn clear_unless_stop(ctx: &Ctx) -> Result<()> {
+    recover::<()>(ctx).map(drop)
+}
+
+/// The engine's class id of an object (0 for anything else).
+pub(crate) fn class_id(v: &Value) -> u32 {
+    // SAFETY: the engine answers for any value; a non-object has no class.
+    unsafe { qjs::JS_GetClassID(v.as_raw()) }
+}
+
+/// The address of an object, which names it for as long as a reference to it is held.
+pub(crate) fn identity(v: &Value) -> usize {
+    // SAFETY: `v` is an object value, whose payload is its address.
+    unsafe { qjs::JS_VALUE_GET_PTR(v.as_raw()) as usize }
+}
+
+pub(crate) fn is_date(v: &Value) -> bool {
+    // SAFETY: a class test on a live value.
+    unsafe { qjs::JS_IsDate(v.as_raw()) }
+}
+
+pub(crate) fn is_regexp(v: &Value) -> bool {
+    // SAFETY: a class test on a live value.
+    unsafe { qjs::JS_IsRegExp(v.as_raw()) }
+}
+
+pub(crate) fn is_map(v: &Value) -> bool {
+    // SAFETY: a class test on a live value.
+    unsafe { qjs::JS_IsMap(v.as_raw()) }
+}
+
+pub(crate) fn is_set(v: &Value) -> bool {
+    // SAFETY: a class test on a live value.
+    unsafe { qjs::JS_IsSet(v.as_raw()) }
+}
+
+/// The class ids of the objects structuredClone copies by building a new one: a plain object, an array and the four wrappers.
+/// The ids are build constants, read once from throwaway instances.
+#[derive(Clone, Copy)]
+pub(crate) struct Plain {
+    pub object: u32,
+    pub array: u32,
+    pub boolean: u32,
+    pub number: u32,
+    pub string: u32,
+    pub bigint: u32,
+}
+
+thread_local! {
+    static PLAIN: Cell<Option<Plain>> = const { Cell::new(None) };
+}
+
+pub(crate) fn plain_classes<'js>(ctx: &Ctx<'js>) -> Result<Plain> {
+    if let Some(p) = PLAIN.with(Cell::get) {
+        return Ok(p);
+    }
+    let wrapped = |v: Value<'js>| -> Result<u32> { Ok(class_id(&to_object(ctx, &v)?)) };
+    let p = Plain {
+        object: class_id(&new_object(ctx)?),
+        array: class_id(&new_array(ctx)?),
+        boolean: wrapped(Value::new_bool(ctx.clone(), false))?,
+        number: wrapped(Value::new_int(ctx.clone(), 0))?,
+        string: wrapped(new_string(ctx, b"")?)?,
+        bigint: wrapped(Value::new_big_int(ctx.clone(), 0)?)?,
+    };
+    PLAIN.with(|c| c.set(Some(p)));
+    Ok(p)
+}
+
+pub(crate) fn new_object<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    // SAFETY: the engine returns a new object or its refusal.
+    adopt(ctx, unsafe { qjs::JS_NewObject(ctx.as_raw().as_ptr()) })
+}
+
+pub(crate) fn new_array<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    // SAFETY: the engine returns a new array or its refusal.
+    adopt(ctx, unsafe { qjs::JS_NewArray(ctx.as_raw().as_ptr()) })
+}
+
+/// A new array's own `length`, set without a lookup on its prototype.
+pub(crate) fn set_length(ctx: &Ctx, array: &Value, len: i64) -> Result<()> {
+    // SAFETY: `array` is a live array object created by `new_array`.
+    if unsafe { qjs::JS_SetLength(ctx.as_raw().as_ptr(), array.as_raw(), len) } < 0 {
+        return Err(Error::Exception);
+    }
+    Ok(())
+}
+
+/// The wrapper object of a primitive (`Object(v)`).
+pub(crate) fn to_object<'js>(ctx: &Ctx<'js>, prim: &Value<'js>) -> Result<Value<'js>> {
+    // SAFETY: `prim` is a live primitive; the result is owned or the exception is pending.
+    adopt(ctx, unsafe { qjs::JS_ToObject(ctx.as_raw().as_ptr(), prim.as_raw()) })
+}
+
+pub(crate) fn new_date<'js>(ctx: &Ctx<'js>, ms: f64) -> Result<Value<'js>> {
+    // SAFETY: the engine returns a new Date or its refusal.
+    adopt(ctx, unsafe { qjs::JS_NewDate(ctx.as_raw().as_ptr(), ms) })
+}
+
+/// A new object of the engine class `class` (an error class: it keeps no payload) with prototype `proto`.
+pub(crate) fn new_object_of_class<'js>(ctx: &Ctx<'js>, proto: &Value<'js>, class: u32) -> Result<Value<'js>> {
+    // SAFETY: `proto` is a live object; the result is owned or the exception is pending.
+    adopt(ctx, unsafe { qjs::JS_NewObjectProtoClass(ctx.as_raw().as_ptr(), proto.as_raw(), class) })
+}
+
+/// The prototype object the engine keeps for a class.
+pub(crate) fn class_proto<'js>(ctx: &Ctx<'js>, class: u32) -> Result<Value<'js>> {
+    // SAFETY: the engine returns an owned reference to the realm's prototype for the class, or null.
+    adopt(ctx, unsafe { qjs::JS_GetClassProto(ctx.as_raw().as_ptr(), class) })
+}
+
+/// The value of an own property of `proto`, reading an accessor by calling its getter on `this`. A missing property is
+/// `undefined`.
+fn own_property_value<'js>(ctx: &Ctx<'js>, proto: &Value<'js>, name: &CStr, this: &Value<'js>) -> Result<Value<'js>> {
+    let c = ctx.as_raw().as_ptr();
+    let mut d = MaybeUninit::<qjs::JSPropertyDescriptor>::uninit();
+    // SAFETY: `proto` and `this` are live; every value of the descriptor is released here; the atom is freed after its use.
+    unsafe {
+        let atom = qjs::JS_NewAtom(c, name.as_ptr());
+        let rc = qjs::JS_GetOwnProperty(c, d.as_mut_ptr(), proto.as_raw(), atom);
+        qjs::JS_FreeAtom(c, atom);
+        if rc < 0 {
+            return Err(Error::Exception);
+        }
+        if rc == 0 {
+            return Ok(Value::new_undefined(ctx.clone()));
+        }
+        let d = d.assume_init();
+        if d.flags & qjs::JS_PROP_GETSET as c_int == 0 {
+            qjs::JS_FreeValue(c, d.getter);
+            qjs::JS_FreeValue(c, d.setter);
+            return Ok(Value::from_raw(ctx.clone(), d.value));
+        }
+        qjs::JS_FreeValue(c, d.value);
+        qjs::JS_FreeValue(c, d.setter);
+        let got = if qjs::JS_IsUndefined(d.getter) {
+            Value::new_undefined(ctx.clone())
+        } else {
+            let r = qjs::JS_Call(c, d.getter, this.as_raw(), 0, std::ptr::null_mut());
+            qjs::JS_FreeValue(c, d.getter);
+            return adopt(ctx, r);
+        };
+        qjs::JS_FreeValue(c, d.getter);
+        Ok(got)
+    }
+}
+
+/// The property `name` of the realm's intrinsic prototype for the class of `this` (an accessor is read on `this`).
+pub(crate) fn proto_property<'js>(ctx: &Ctx<'js>, this: &Value<'js>, name: &CStr) -> Result<Value<'js>> {
+    let proto = class_proto(ctx, class_id(this))?;
+    own_property_value(ctx, &proto, name, this)
+}
+
+/// An own data property of `obj` by name, `None` when it is missing or an accessor.
+pub(crate) fn own_data<'js>(ctx: &Ctx<'js>, obj: &Value<'js>, name: &CStr) -> Result<Option<Value<'js>>> {
+    let c = ctx.as_raw().as_ptr();
+    let mut d = MaybeUninit::<qjs::JSPropertyDescriptor>::uninit();
+    // SAFETY: `obj` is live; every value of the descriptor is released here.
+    unsafe {
+        let atom = qjs::JS_NewAtom(c, name.as_ptr());
+        let rc = qjs::JS_GetOwnProperty(c, d.as_mut_ptr(), obj.as_raw(), atom);
+        qjs::JS_FreeAtom(c, atom);
+        if rc < 0 {
+            return Err(Error::Exception);
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        let d = d.assume_init();
+        qjs::JS_FreeValue(c, d.getter);
+        qjs::JS_FreeValue(c, d.setter);
+        if d.flags & qjs::JS_PROP_GETSET as c_int != 0 {
+            qjs::JS_FreeValue(c, d.value);
+            return Ok(None);
+        }
+        Ok(Some(Value::from_raw(ctx.clone(), d.value)))
+    }
+}
+
+/// One own property name of an object, held until dropped.
+pub(crate) struct Key<'js> {
+    ctx: Ctx<'js>,
+    atom: qjs::JSAtom,
+}
+
+impl Drop for Key<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the atom is the reference `Keys::next` handed over, released once.
+        unsafe { qjs::JS_FreeAtom(self.ctx.as_raw().as_ptr(), self.atom) };
+    }
+}
+
+/// The own enumerable string-keyed property names of an object (indices first), as the engine lists them. The caller never
+/// passes a Proxy, so listing them runs no script.
+pub(crate) struct Keys<'js> {
+    ctx: Ctx<'js>,
+    tab: *mut qjs::JSPropertyEnum,
+    len: u32,
+    next: u32,
+}
+
+impl<'js> Keys<'js> {
+    pub(crate) fn of(ctx: &Ctx<'js>, obj: &Value<'js>) -> Result<Self> {
+        let mut tab = std::ptr::null_mut();
+        let mut len = 0u32;
+        let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as c_int;
+        // SAFETY: `obj` is a live object; on success the table and its atoms are ours to release.
+        let rc = unsafe { qjs::JS_GetOwnPropertyNames(ctx.as_raw().as_ptr(), &mut tab, &mut len, obj.as_raw(), flags) };
+        if rc < 0 {
+            return Err(Error::Exception);
+        }
+        Ok(Keys { ctx: ctx.clone(), tab, len, next: 0 })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub(crate) fn next(&mut self) -> Option<Key<'js>> {
+        if self.next >= self.len {
+            return None;
+        }
+        // SAFETY: `next` is below the table's length; the atom's reference moves to the `Key`.
+        let atom = unsafe { (*self.tab.add(self.next as usize)).atom };
+        self.next += 1;
+        Some(Key { ctx: self.ctx.clone(), atom })
+    }
+}
+
+impl Drop for Keys<'_> {
+    fn drop(&mut self) {
+        let c = self.ctx.as_raw().as_ptr();
+        // SAFETY: the atoms not yet handed out and the table are the ones `of` took, released once.
+        unsafe {
+            for i in self.next..self.len {
+                qjs::JS_FreeAtom(c, (*self.tab.add(i as usize)).atom);
+            }
+            qjs::js_free(c, self.tab.cast());
+        }
+    }
+}
+
+/// The value of `obj`'s own property `key`, `None` when `obj` no longer has it. An accessor's getter runs.
+pub(crate) fn get_own<'js>(ctx: &Ctx<'js>, obj: &Value<'js>, key: &Key<'js>) -> Result<Option<Value<'js>>> {
+    let c = ctx.as_raw().as_ptr();
+    let mut d = MaybeUninit::<qjs::JSPropertyDescriptor>::uninit();
+    // SAFETY: `obj` and the atom are live; every value of the descriptor is released here.
+    unsafe {
+        let rc = qjs::JS_GetOwnProperty(c, d.as_mut_ptr(), obj.as_raw(), key.atom);
+        if rc < 0 {
+            return Err(Error::Exception);
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        let d = d.assume_init();
+        qjs::JS_FreeValue(c, d.getter);
+        qjs::JS_FreeValue(c, d.setter);
+        if d.flags & qjs::JS_PROP_GETSET as c_int == 0 {
+            return Ok(Some(Value::from_raw(ctx.clone(), d.value)));
+        }
+        qjs::JS_FreeValue(c, d.value);
+        adopt(ctx, qjs::JS_GetProperty(c, obj.as_raw(), key.atom)).map(Some)
+    }
+}
+
+/// Defines `key` on `obj` as a writable, enumerable, configurable data property: a definition, never an assignment, so no
+/// setter or `__proto__` of a prototype is reached.
+pub(crate) fn define<'js>(ctx: &Ctx<'js>, obj: &Value<'js>, key: &Key<'js>, v: &Value<'js>) -> Result<()> {
+    let c = ctx.as_raw().as_ptr();
+    let flags = (qjs::JS_PROP_C_W_E | qjs::JS_PROP_THROW) as c_int;
+    // SAFETY: the definition takes the duplicate of `v` made here.
+    let rc = unsafe { qjs::JS_DefinePropertyValue(c, obj.as_raw(), key.atom, qjs::JS_DupValue(c, v.as_raw()), flags) };
+    if rc < 0 {
+        return Err(Error::Exception);
+    }
+    Ok(())
+}
+
+/// A typed array's place in its buffer, read by the engine.
+pub(crate) struct View<'js> {
+    pub buffer: Value<'js>,
+    pub offset: usize,
+    pub bytes: usize,
+    pub per: usize,
+}
+
+/// `None` when the view is detached or out of bounds.
+pub(crate) fn typed_view<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> Result<Option<View<'js>>> {
+    let (mut off, mut len, mut per): (qjs::size_t, qjs::size_t, qjs::size_t) = (0, 0, 0);
+    // SAFETY: `v` is a live typed array; the call returns an owned reference to its buffer.
+    let buf = unsafe { qjs::JS_GetTypedArrayBuffer(ctx.as_raw().as_ptr(), v.as_raw(), &mut off, &mut len, &mut per) };
+    // SAFETY: a test of the value the engine just returned.
+    if unsafe { qjs::JS_IsException(buf) } {
+        return recover(ctx);
+    }
+    // SAFETY: `buf` is the owned value just returned.
+    let buffer = unsafe { Value::from_raw(ctx.clone(), buf) };
+    Ok(Some(View { buffer, offset: off as usize, bytes: len as usize, per: per.max(1) as usize }))
+}
+
+/// A typed array of the engine type `kind` over `buffer`: `count` elements from `offset`, or one that follows the buffer's
+/// length when `count` is `None`.
+pub(crate) fn new_typed_view<'js>(
+    ctx: &Ctx<'js>,
+    kind: i32,
+    buffer: &Value<'js>,
+    offset: usize,
+    count: Option<usize>,
+) -> Result<Value<'js>> {
+    let off = Value::new_number(ctx.clone(), offset as f64);
+    let n = Value::new_number(ctx.clone(), count.unwrap_or(0) as f64);
+    let mut args = [buffer.as_raw(), off.as_raw(), n.as_raw()];
+    let argc = if count.is_some() { 3 } else { 2 };
+    // SAFETY: the values in `args` outlive the call, which does not take their references.
+    adopt(ctx, unsafe {
+        qjs::JS_NewTypedArray(ctx.as_raw().as_ptr(), argc, args.as_mut_ptr(), kind as qjs::JSTypedArrayEnum)
+    })
+}
+
+/// The current length of a buffer, `None` when it is detached.
+pub(crate) fn buffer_len<'js>(ctx: &Ctx<'js>, buffer: &Value<'js>) -> Result<Option<usize>> {
+    with_bytes(ctx, buffer, Kind::ArrayBuffer, |b| Ok(b.len()))
 }
 
 /// The value's reference as a raw value the caller hands to the engine, which releases it. (`Value` has no `into_raw`, and

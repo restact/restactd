@@ -123,6 +123,13 @@ const CLASSES: &[Class] = &[
     Class { class: "Object copy", issue: "#1874", workload: "Object.assign from an object of 12,000 properties", setup: "var o = {}; for (var k = 0; k < 12000; k++) o['k' + k] = 1;", hot: "Object.assign({}, o);", teardown: false },
     Class { class: "Object copy", issue: "#1874", workload: "Object.getOwnPropertyDescriptors of an object of 2,000 properties", setup: "var o = {}; for (var k = 0; k < 2000; k++) o['k' + k] = 1;", hot: "Object.getOwnPropertyDescriptors(o);", teardown: false },
     Class { class: "Object copy", issue: "#1874", workload: "Object.freeze of an object of 30,000 properties", setup: "var o = {}; for (var k = 0; k < 30000; k++) o['k' + k] = 1;", hot: "Object.freeze(o);", teardown: false },
+    Class { class: "structuredClone", issue: "#2198", workload: "clone of an array of 200k integers", setup: "var keep = null; var a = []; for (var k = 0; k < 200000; k++) a.push(k);", hot: "keep = structuredClone(a);", teardown: false },
+    Class { class: "structuredClone", issue: "#2198", workload: "clone of an object of 100k string-named properties", setup: "var keep = null; var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1;", hot: "keep = structuredClone(o);", teardown: false },
+    Class { class: "structuredClone", issue: "#2198", workload: "clone of a chain of objects nested 40,000 deep", setup: "var keep = null; var o = {}; for (var k = 0; k < 40000; k++) o = { n: o };", hot: "keep = structuredClone(o);", teardown: false },
+    Class { class: "structuredClone", issue: "#2198", workload: "clone of an ArrayBuffer of 8 MiB", setup: "var keep = null; var b = new ArrayBuffer(8 << 20);", hot: "keep = structuredClone(b);", teardown: false },
+    Class { class: "huge free", issue: "#1489", workload: "drop the copy structuredClone made of a chain nested 40,000 deep", setup: "var o = {}; for (var k = 0; k < 40000; k++) o = { n: o }; var keep = structuredClone(o);", hot: "keep = null;", teardown: false },
+    Class { class: "structuredClone", issue: "#2198", workload: "clone of a Map of 100k entries", setup: "var keep = null; var m = new Map(); for (var k = 0; k < 100000; k++) m.set(k, k);", hot: "keep = structuredClone(m);", teardown: false },
+    Class { class: "structuredClone", issue: "#2198", workload: "clone of an array of 30k Uint8Array views over one buffer", setup: "var keep = null; var b = new ArrayBuffer(1024), a = []; for (var k = 0; k < 30000; k++) a.push(new Uint8Array(b, k & 511, 8));", hot: "keep = structuredClone(a);", teardown: false },
 ];
 
 struct Row {

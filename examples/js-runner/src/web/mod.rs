@@ -4,8 +4,10 @@
 //! counts it), and their loops charge the interrupt budget (`meter`).
 
 pub(crate) mod buffer;
+mod clone;
 mod crypto;
 pub(crate) mod meter;
+mod misc;
 mod text;
 
 use rquickjs::{qjs, Ctx, Error, Result, Value};
@@ -43,6 +45,13 @@ static GLOBALS: [Lazy; 3] = [
     Lazy { name: c"crypto", init: crypto::namespace },
 ];
 
+/// The names that follow the first three in the registry: the clone function and the two small globals.
+static MORE_GLOBALS: [Lazy; 3] = [
+    Lazy { name: c"structuredClone", init: clone::function },
+    Lazy { name: c"navigator", init: misc::navigator },
+    Lazy { name: c"reportError", init: misc::report_error },
+];
+
 #[cfg(test)]
 thread_local! {
     /// How many web globals this thread's engine has built, for the cell that proves a name nobody reads is never built.
@@ -76,7 +85,7 @@ extern "C" fn materialize(raw: *mut qjs::JSContext, opaque: *mut c_void) -> qjs:
 
 /// Defines every web global as a lazy global. One function, so the way they are installed changes in one place.
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
-    for lazy in &GLOBALS {
+    for lazy in GLOBALS.iter().chain(&MORE_GLOBALS) {
         let opaque = std::ptr::from_ref(lazy).cast_mut().cast::<c_void>();
         // SAFETY: the context is live, the name is NUL-terminated, and the registry entry outlives the runtime.
         let rc = unsafe { JS_DefineLazyGlobal(ctx.as_raw().as_ptr(), lazy.name.as_ptr(), materialize, opaque, FLAGS) };
@@ -84,5 +93,8 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
             return Err(Error::Exception);
         }
     }
+    // `self` is the global object itself, replaceable like `globalThis`.
+    let global = ctx.globals();
+    global.prop("self", rquickjs::object::Property::from(global.clone()).writable().configurable())?;
     Ok(())
 }

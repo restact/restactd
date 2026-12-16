@@ -350,19 +350,21 @@ fn cycles_and_shared_references_are_preserved() {
     "#);
 }
 
+// The source and its copy of a 100000-level graph take about 26 MiB of engine heap, above the 24 MiB cap, so the cell goes 40000
+// levels deep: far past what native recursion survives on a wasm stack, and inside the cap with the walk's own tables.
 #[test]
 fn a_very_deep_graph_does_not_overflow_the_stack() {
     ok(r#"
         need('structuredClone');
-        var o = {}, depth = 100000;
+        var o = {}, depth = 40000;
         for (var k = 0; k < depth; k++) o = { n: o };
         var c = structuredClone(o), n = 0;
         while (c.n) { c = c.n; n++; }
         eq('depth', n, depth);
-        var arr = []; for (var j = 0; j < 50000; j++) arr = [arr];
+        var arr = []; for (var j = 0; j < 20000; j++) arr = [arr];
         var ac = structuredClone(arr), m = 0;
         while (ac.length) { ac = ac[0]; m++; }
-        eq('array depth', m, 50000);
+        eq('array depth', m, 20000);
         return done();
     "#);
 }

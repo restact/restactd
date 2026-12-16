@@ -783,6 +783,20 @@ fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
 /// The most of a log line the runner hands the host: built from many arguments, a line lives outside the script heap.
 const LOG_LINE_MAX_BYTES: usize = 64 * 1024;
 
+/// Appends the `i`th argument's text to a log line, cut at [`LOG_LINE_MAX_BYTES`] on a character boundary.
+fn push_bounded(line: &mut String, i: usize, text: &str) {
+    if line.len() < LOG_LINE_MAX_BYTES {
+        if i > 0 {
+            line.push(' ');
+        }
+        let mut fits = text.len().min(LOG_LINE_MAX_BYTES.saturating_sub(line.len()));
+        while !text.is_char_boundary(fits) {
+            fits -= 1;
+        }
+        line.push_str(&text[..fits]);
+    }
+}
+
 /// A logging global: any number of arguments of any type, each formatted by [`log_text`] and joined with a space,
 /// written at `level`. Every argument is formatted, past the line bound too, so one that cannot be still throws.
 fn log_fn<'js>(ctx: &Ctx<'js>, level: LogLevel) -> rquickjs::Result<Function<'js>> {
@@ -790,16 +804,7 @@ fn log_fn<'js>(ctx: &Ctx<'js>, level: LogLevel) -> rquickjs::Result<Function<'js
         let mut line = String::new();
         for (i, v) in args.0.into_iter().enumerate() {
             let text = log_text(&ctx, v)?;
-            if line.len() < LOG_LINE_MAX_BYTES {
-                if i > 0 {
-                    line.push(' ');
-                }
-                let mut fits = text.len().min(LOG_LINE_MAX_BYTES.saturating_sub(line.len()));
-                while !text.is_char_boundary(fits) {
-                    fits -= 1;
-                }
-                line.push_str(&text[..fits]);
-            }
+            push_bounded(&mut line, i, &text);
         }
         live(&ctx)?;
         log(level, &line);
