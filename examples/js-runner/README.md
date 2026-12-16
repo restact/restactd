@@ -91,7 +91,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `edd11582aca07bdf3ad3bfce0e7d44c3f3f71813bc79ed92f4f22bade9347dc0`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `493eb8e4f260e9732f898008e6ce29f8d5f4bfe44410ec61aee579fad7f81a9f`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -145,10 +145,11 @@ Runner sha256 `edd11582aca07bdf3ad3bfce0e7d44c3f3f71813bc79ed92f4f22bade9347dc0`
 | crypto.getRandomValues | #2198 | getRandomValues of a Uint8Array of 64 KiB | 1.6M | 289 us |
 | URL | #2198 | parse of a 32 Ki path (the input cap) | 3.1M | 567 us |
 | URL | #2198 | parse of a 32 Ki path of spaces, each encoded to three bytes | 5.4M | 980 us |
+| URL | #2198 | parse of 12 Ki astral characters against a base (24,576 units, 48 KiB of UTF-8, each pair encoded to twelve bytes) | 6.8M | 1.2 ms |
 | URL | #2198 | parse of a 32 Ki query | 3.0M | 543 us |
 | URL | #2198 | parse of a 32 Ki fragment | 3.1M | 549 us |
-| URL | #2198 | parse of a path of 32 Ki two-byte characters (64 KiB of UTF-8, 192 KiB encoded) | 9.3M | 1.7 ms |
-| URL | #2198 | parse of a path of 32 Ki three-byte characters (96 KiB of UTF-8, 288 KiB encoded) | 13.4M | 2.4 ms |
+| URL | #2198 | parse of 24 Ki two-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded) | 7.2M | 1.3 ms |
+| URL | #2198 | parse of 16 Ki three-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded) | 7.0M | 1.3 ms |
 | URL | #2198 | canParse of a 32 Ki path | 3.1M | 566 us |
 | URL | #2198 | read of href, a 32 Ki URL | 1.6M | 289 us |
 | URL | #2198 | set of search to a 32 Ki query | 3.0M | 543 us |

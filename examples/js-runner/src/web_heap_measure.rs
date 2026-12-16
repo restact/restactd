@@ -197,21 +197,29 @@ fn web_heap_first_use() {
 #[test]
 #[ignore = "a measurement: see the module comment"]
 fn web_heap_ops() {
-    // The class is built in the setup, so a row is the operation alone. The URL cap (MAX_INPUT in web/url.rs) is 32768 units.
+    // The class is built in the setup, so a row is the operation alone. The URL caps are MAX_INPUT and MAX_INPUT_BYTES (web/url.rs).
     let md = table(&[
         ("encode 1 MiB of narrow chars", "var e = new TextEncoder(), s = 'a'.repeat(1 << 20);", "e.encode(s)"),
-        ("decode 1 MiB of ASCII bytes", "var d = new TextDecoder(), u = new Uint8Array(1 << 20).fill(97);", "d.decode(u)"),
+        (
+            "decode 1 MiB of ASCII bytes",
+            "var d = new TextDecoder(), u = new Uint8Array(1 << 20).fill(97);",
+            "d.decode(u)",
+        ),
         (
             "structuredClone of an array of 100,000 integers",
             "structuredClone(1); var a = []; for (var k = 0; k < 100000; k++) a.push(k);",
             "structuredClone(a)",
         ),
         ("new URL of 16 Ki units", "new URL('http://a/'); var s = 'http://a/' + 'p'.repeat(16384 - 9);", "new URL(s)"),
-        ("new URL of 32 Ki units (the cap), ASCII", "new URL('http://a/'); var s = 'http://a/' + 'p'.repeat(32768 - 9);", "new URL(s)"),
         (
-            "new URL of 32 Ki units (the cap), an astral path",
-            "new URL('http://a/'); var s = 'http://a/' + String.fromCodePoint(0x1f600).repeat((32768 - 10) >> 1) + 'x';",
+            "new URL of 32 Ki units (the cap), ASCII",
+            "new URL('http://a/'); var s = 'http://a/' + 'p'.repeat(32768 - 9);",
             "new URL(s)",
+        ),
+        (
+            "new URL of 12 Ki astral characters (the byte cap)",
+            "new URL('http://a/'); var s = String.fromCodePoint(0x1f600).repeat(12288), b = 'http://a/';",
+            "new URL(s, b)",
         ),
         (
             "new URLSearchParams of 40,000 pairs",

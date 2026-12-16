@@ -1,6 +1,6 @@
 //! URL and URLSearchParams (restactd#2198): the WHATWG URL Standard subset a verb can rely on. The URL cells are a curated set
 //! of web-platform-tests urltestdata cases written out here, not a vendored data file. IDNA is ASCII-only (a non-ASCII host is a
-//! TypeError, an xn-- host works) and an input over 32 Ki UTF-16 code units is a TypeError.
+//! TypeError, an xn-- host works) and an input over 32 Ki UTF-16 code units or 48 KiB of UTF-8 is a TypeError.
 use super::web_text_tests::{js, js_heap, js_ticks};
 
 fn ok(body: &str) {
@@ -267,7 +267,7 @@ fn serialization_conversions_and_json() {
 }
 
 #[test]
-fn the_input_cap_is_32_ki_utf16_units() {
+fn the_input_cap_is_32_ki_utf16_units_or_48_kib_of_utf8() {
     oku(r#"
         need('URL');
         var prefix = 'http://a/';
@@ -277,12 +277,23 @@ fn the_input_cap_is_32_ki_utf16_units() {
         eq('one unit over', fails(atCap + 'a'), 'TypeError');
         eq('canParse over the cap', URL.canParse(atCap + 'a'), false);
         eq('parse over the cap', URL.parse(atCap + 'a'), null);
-        var wide = prefix + '\xe9'.repeat(32768 - prefix.length);
-        eq('the cap counts units, not bytes: two-byte characters at it', new URL(wide).pathname.length, 1 + 6 * (32768 - prefix.length));
-        eq('one over', fails(wide + '\xe9'), 'TypeError');
-        var euro = prefix + '\u20ac'.repeat(32768 - prefix.length);
-        eq('three-byte characters at the cap', new URL(euro).pathname.length, 1 + 9 * (32768 - prefix.length));
-        eq('a base over the cap', fails('x', 'http://a/' + 'b'.repeat(32768)), 'TypeError');
+        eq('32,768 ASCII units against a base', new URL('a'.repeat(32768), prefix).pathname.length, 32769);
+        eq('and one more', fails('a'.repeat(32769), prefix), 'TypeError');
+        // The other limit is 48 KiB of UTF-8 (49,152 bytes), whichever comes first.
+        eq('16,384 three-byte characters', new URL('\u20ac'.repeat(16384), prefix).pathname.length, 1 + 9 * 16384);
+        eq('16,385 three-byte characters', fails('\u20ac'.repeat(16385), prefix), 'TypeError');
+        eq('canParse at the byte limit', URL.canParse('\u20ac'.repeat(16384), prefix), true);
+        eq('canParse over the byte limit', URL.canParse('\u20ac'.repeat(16385), prefix), false);
+        eq('parse over the byte limit', URL.parse('\u20ac'.repeat(16385), prefix), null);
+        eq('24,576 two-byte characters', new URL('\xe9'.repeat(24576), prefix).pathname.length, 1 + 6 * 24576);
+        eq('24,577 two-byte characters', fails('\xe9'.repeat(24577), prefix), 'TypeError');
+        var rocket = String.fromCodePoint(0x1f600);
+        eq('12,288 astral characters', new URL(rocket.repeat(12288), prefix).pathname.length, 1 + 12 * 12288);
+        eq('12,289 astral characters', fails(rocket.repeat(12289), prefix), 'TypeError');
+        eq('a lone surrogate counts three bytes', fails('\ud800'.repeat(16385), prefix), 'TypeError');
+        eq('a base over the unit limit', fails('x', 'http://a/' + 'b'.repeat(32768)), 'TypeError');
+        eq('a base over the byte limit', fails('x', 'http://a/' + '\u20ac'.repeat(16384)), 'TypeError');
+        eq('a setter over the byte limit leaves the URL as it was', (function () { var u = new URL('http://a/p'); u.pathname = '\u20ac'.repeat(16385); return u.pathname; })(), '/p');
         eq('a base at the cap', new URL('x', atCap.slice(0, -1) + '/').pathname.length, 32768 - 8 + 1);
         return done();
     "#);
@@ -627,11 +638,11 @@ fn replacing_what_a_native_could_call_changes_nothing() {
 fn a_long_url_or_query_ends_the_call_with_memory_limit_not_a_catchable_error() {
     let keep = |n: usize| {
         format!(
-            "var kept = []; try {{ for (var k = 0; k < {n}; k++) kept.push(new URL('http://a/' + '\\u20ac'.repeat(32000) + k)); }} catch (e) {{ return 'caught ' + e; }} return 'kept ' + kept.length;"
+            "var kept = []; try {{ for (var k = 0; k < {n}; k++) kept.push(new URL('http://a/' + '\\u20ac'.repeat(16000) + k)); }} catch (e) {{ return 'caught ' + e; }} return 'kept ' + kept.length;"
         )
     };
-    assert_eq!(js_heap(&keep(1), 8 * MIB), Ok("kept 1".to_string()), "control: one 288 KB URL fits an 8 MiB heap");
-    stopped(js_heap(&keep(200), 8 * MIB), "memory-limit", "two hundred retained 288 KB URLs under 8 MiB");
+    assert_eq!(js_heap(&keep(1), 8 * MIB), Ok("kept 1".to_string()), "control: one 144 KB URL fits an 8 MiB heap");
+    stopped(js_heap(&keep(200), 8 * MIB), "memory-limit", "two hundred retained 144 KB URLs under 8 MiB");
     let params = |n: usize| {
         format!(
             "var s = 'k=' + 'v'.repeat(1000000); var kept = []; try {{ for (var k = 0; k < {n}; k++) kept.push(new URLSearchParams(s)); }} catch (e) {{ return 'caught ' + e; }} return 'kept ' + kept.length;"
@@ -672,36 +683,36 @@ fn setters_cannot_grow_a_url_past_the_limit_and_leave_it_unchanged() {
     oku(r#"
         need('URL');
         var u = new URL('http://a/');
-        u.pathname = '\u20ac'.repeat(32768);
-        eq('one input at the cap goes through', u.pathname.length, 1 + 9 * 32768);
+        u.pathname = '\u20ac'.repeat(16384);
+        eq('one input at the cap goes through', u.pathname.length, 1 + 9 * 16384);
         var before = u.href;
         eq('a setter that could pass the href limit is refused', thrown(function () { u.search = '\u20ac'.repeat(1000); }), 'TypeError');
         eq('and leaves the URL as it was', u.href === before, true);
         u.search = 'q=1';
         eq('a small setter still works', u.search, '?q=1');
-        eq('href too large is refused', thrown(function () { u.href = 'http://a/' + '\u20ac'.repeat(32768); }), 'TypeError');
+        eq('href too large is refused', thrown(function () { u.href = 'http://a/' + '\u20ac'.repeat(16384); }), 'TypeError');
         eq('and leaves the URL as it was', u.search, '?q=1');
         return done();
     "#);
 }
 #[test]
 fn urls_are_held_by_the_memory_their_parse_needs_not_by_their_length() {
-    // Each URL is 288 KB of serialization out of 32,000 units of input. The serialization is held by what it takes, so a few
+    // Each URL is 144 KB of serialization out of 16,000 characters of input. The serialization is held by what it takes, so a few
     // hundred of them end the call at the script heap's cap, never at the host's outer limit.
     let keep = |n: usize| {
-        format!("var us = []; for (var k = 0; k < {n}; k++) us.push(new URL('http://a/' + '\\u20ac'.repeat(32000) + k)); return 'kept ' + us.length;")
+        format!("var us = []; for (var k = 0; k < {n}; k++) us.push(new URL('http://a/' + '\\u20ac'.repeat(16000) + k)); return 'kept ' + us.length;")
     };
     assert_eq!(js_heap(&keep(40), 24 * MIB), Ok("kept 40".to_string()), "control: forty fit");
-    stopped(js_heap(&keep(400), 24 * MIB), "memory-limit", "four hundred 288 KB URLs");
-    let setter = "var u = new URL('http://a/' + '\\u20ac'.repeat(32000)); u.hash = 'h'; return String(u.href.length);";
-    assert_eq!(js_heap(setter, 24 * MIB), Ok((9 + 9 * 32000 + 2).to_string()), "a setter on one fits");
+    stopped(js_heap(&keep(400), 24 * MIB), "memory-limit", "four hundred 144 KB URLs");
+    let setter = "var u = new URL('http://a/' + '\\u20ac'.repeat(16000)); u.hash = 'h'; return String(u.href.length);";
+    assert_eq!(js_heap(setter, 24 * MIB), Ok((9 + 9 * 16000 + 2).to_string()), "a setter on one fits");
 }
 #[test]
 fn the_linked_rewrite_cannot_take_a_url_past_the_limit() {
     oku(r#"
         need('URL'); need('URLSearchParams');
         var u = new URL('http://a/');
-        u.pathname = '\u20ac'.repeat(32768);
+        u.pathname = '\u20ac'.repeat(16384);
         var before = u.href, sp = u.searchParams;
         eq('a query that fits the query limit but not the href limit is refused', thrown(function () { sp.append('q', 'v'.repeat(32700)); }), 'TypeError');
         eq('the URL is unchanged', u.href === before, true);

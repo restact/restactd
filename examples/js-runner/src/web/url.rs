@@ -19,12 +19,14 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// The longest input to a URL, in UTF-16 code units (a string's `length`): 32 Ki (Chris Byrd, 2026-12-15; the standard has no limit).
-/// A linked query is held to the same number of characters.
+/// A linked query is held to the same number of bytes. An input is also held to `MAX_INPUT_BYTES` of UTF-8, whichever it reaches
+/// first, so no input costs more than a 12 Ki-character astral path does (Chris Byrd, 2026-12-16).
 const MAX_INPUT: usize = 32 * 1024;
-/// The longest serialization a URL may have, however it came to be: a code unit is at most three bytes of UTF-8 and each byte
-/// at most three of percent-encoding, so nine bytes for each unit of an input of `MAX_INPUT`, plus the scheme and delimiters. A
-/// parse, a setter and the rewrite of a linked query all refuse what would pass it.
-const MAX_HREF: usize = 9 * MAX_INPUT + 4096;
+const MAX_INPUT_BYTES: usize = 48 * 1024;
+/// The longest serialization a URL may have, however it came to be: each byte of an input of `MAX_INPUT_BYTES` is at most three
+/// of percent-encoding, plus the scheme and delimiters. A parse, a setter and the rewrite of a linked query all refuse what
+/// would pass it.
+const MAX_HREF: usize = 3 * MAX_INPUT_BYTES + 4096;
 /// Bytes a URL's serialization may gain beyond the input and its percent-encoding: the scheme, the delimiters, a normalized host.
 const URL_SLACK: usize = 64;
 const INVALID: &str = "Invalid URL";
@@ -176,8 +178,9 @@ fn utf8(bytes: Vec<u8>) -> String {
 }
 
 /// The argument as a USVString (`ToString` with each lone surrogate replaced by U+FFFD), read in pieces. `None` when it is
-/// over `cap` UTF-16 code units, which the string's length rules out before any of it is converted.
-fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize) -> Result<Option<Held>> {
+/// over `cap` UTF-16 code units, which the string's length rules out before any of it is converted, or over `bytes` of UTF-8,
+/// which the pieces are counted against as they are read.
+fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize, bytes: usize) -> Result<Option<Held>> {
     let s = buffer::to_string_value(ctx, v)?;
     live(ctx)?;
     let units = buffer::string_len(ctx, &s)?;
@@ -187,6 +190,9 @@ fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize) -> Result<Option<
     if units <= STEP {
         meter::charge(ctx, units / 4 + 1)?;
         return buffer::with_wtf8(ctx, &s, |b| {
+            if b.len() > bytes {
+                return Ok(None);
+            }
             let mut out = Vec::with_capacity(b.len());
             scrub_into(ctx, &mut out, b)?;
             Ok(Some(Held::small(utf8(out))))
@@ -194,8 +200,7 @@ fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize) -> Result<Option<
     }
     let (mut holds, mut parts, mut total, mut over) = (Vec::new(), Vec::<String>::new(), 0usize, false);
     each_piece(ctx, &s, |b| {
-        // A unit is at most three bytes of UTF-8, so a string within `cap` units cannot reach this; the check is only a backstop.
-        if total + b.len() > cap.saturating_mul(3) {
+        if total + b.len() > bytes {
             over = true;
             return Ok(false);
         }
@@ -225,7 +230,7 @@ fn join(ctx: &Ctx, parts: &[String], total: usize) -> Result<Held> {
 }
 
 fn usv<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> Result<Held> {
-    Ok(usv_capped(ctx, v, usize::MAX)?.unwrap_or_default())
+    Ok(usv_capped(ctx, v, usize::MAX, usize::MAX)?.unwrap_or_default())
 }
 
 // ---- the pair list -------------------------------------------------------------------------------------------------------
@@ -899,12 +904,12 @@ fn edit_url<R>(
 /// Converts the two arguments of the constructor, `parse` and `canParse` (the input first, then the base), and parses them. `None` is a failure.
 fn parse_args<'js>(ctx: &Ctx<'js>, input: Option<Value<'js>>, base: Option<Value<'js>>) -> Result<Option<::url::Url>> {
     let Some(input) = input else { return Err(arity(ctx)) };
-    let input = usv_capped(ctx, &input, MAX_INPUT)?;
+    let input = usv_capped(ctx, &input, MAX_INPUT, MAX_INPUT_BYTES)?;
     live(ctx)?;
     let base = match base.filter(|v| !v.is_undefined()) {
         None => None,
         Some(b) => {
-            let b = usv_capped(ctx, &b, MAX_INPUT)?;
+            let b = usv_capped(ctx, &b, MAX_INPUT, MAX_INPUT_BYTES)?;
             live(ctx)?;
             Some(b)
         }
@@ -953,7 +958,7 @@ fn attribute<'js>(
     let set = move |ctx: Ctx<'js>, this: This<Value<'js>>, value: Opt<Value<'js>>| -> Result<()> {
         let class = receiver::<UrlObject>(&ctx, &this.0)?;
         let Some(value) = value.0 else { return Err(arity(&ctx)) };
-        let input = usv_capped(&ctx, &value, MAX_INPUT)?;
+        let input = usv_capped(&ctx, &value, MAX_INPUT, MAX_INPUT_BYTES)?;
         live(&ctx)?;
         let Some(input) = input else {
             return if name == "href" { Err(Exception::throw_type(&ctx, INVALID)) } else { Ok(()) };

@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0199 — The JavaScript runner provides a pure-computation subset of the web platform (restactd#2198)
 
-**Status.** Accepted 2026-12-15; the four rulings below by Chris Byrd, 2026-12-15 · **Date:** 2026-12-15 ·
+**Status.** Accepted 2026-12-15; the rulings below by Chris Byrd, 2026-12-15 and 2026-12-16 · **Date:** 2026-12-15 ·
 **Amends:** ADR-0024 (the runner's globals), with a note on ADR-0182 (the engine exports) · **Feature token:** none (D8) ·
 **Driven by:** restactd#2198, and restactd#2221 for the heap charge of `obj.getBytes()` ·
 **Relates to:** ADR-0171, ADR-0172, ADR-0179, ADR-0182, ADR-0186, ADR-0094. No `wit/`, x-restact schema, registry or
@@ -37,6 +37,8 @@ Rulings (Chris Byrd, 2026-12-15):
 4. `structuredClone` refuses `SharedArrayBuffer` and a non-empty `transfer`; the `URL` input cap is 32 Ki UTF-16 code
    units, 32,768, measured as a string's `length` and refused with `TypeError` past it (the cap is one constant in the runner,
    and the guide states it once). It replaced a first ruling of 2 MiB of UTF-8, which put one parse at 150M to 250M fuel.
+5. (Chris Byrd, 2026-12-16) A `URL` input is also held to 48 KiB of UTF-8 (49,152 bytes): the cap is 32 Ki UTF-16 code units or
+   48 KiB of UTF-8, whichever comes first, `TypeError` past it, with the worst measured parse at 7.2M fuel between two clock reads.
 
 **D1 — The subset and the leave-out rule.** Added: `TextEncoder`, `TextDecoder` (UTF-8 only), `URL`, `URLSearchParams`,
 `structuredClone` (no transfer), `crypto.getRandomValues` and `crypto.randomUUID` (no `subtle`), `self`,
@@ -63,7 +65,7 @@ together; a converted string keeps its hold as long as it lives. A parsed URL's 
 crate grows by doubling from its input's length, so a parse or an edit holds, before it starts, three times the most it can
 make (the input and twice its percent-encodable bytes, plus the base, which bounds the final block at twice that and the old
 block beside it) and ends by copying the serialization to its exact length, which is what the URL then holds; a setter or the
-rewrite of a linked query that could pass `MAX_HREF` (nine bytes for each of the 32 Ki input units, plus 4 KiB) is refused with
+rewrite of a linked query that could pass `MAX_HREF` (three bytes of percent-encoding for each of the 48 KiB of input bytes, plus 4 KiB: 151,552) is refused with
 `TypeError` before it copies or holds anything. The list a Map's or Set's `forEach` reports into is held by its capacity, the
 new block first. The clone's other tables (the objects met, the index, the frames) are charged at twice their element size in
 blocks, a bound on what a doubling vector holds once grown, not on the moment of the move; each of their elements goes with
@@ -156,12 +158,13 @@ bytes into an engine allocation, the same helper the web globals use.
   | `URL` (`searchParams` included) | 190,000 to 330,000 |
 
   Operations after that cost, for example: decoding 1 MiB of ASCII 21.6M, encoding 1 Mi characters 51M, cloning an array of
-  100,000 integers 155M, sorting 40,000 pairs 209M, and parsing a URL of 32 Ki ASCII characters 4.1M, of two-byte characters 13.3M and of three-byte characters 19.6M (the `url` crate's single stretch below).
+  100,000 integers 155M, sorting 40,000 pairs 209M, and parsing a URL of 32 Ki ASCII characters 4.1M, of 24 Ki two-byte characters 10.0M, of 16 Ki three-byte characters 9.7M and of 12 Ki astral characters 9.5M (the `url` crate's single stretch below).
   A `get` or `has` over 40,000 pairs costs 6.3M.
 - Stretches. The ADR-0182 gap table has rows for the new natives. Every other stretch is under 10M fuel; the ones over it are
   inventoried in `examples/js-runner/quickjs/POLL-INVENTORY.md`. The input cap bounds the `url` crate's single parse stretch:
-  3.1M for a path of 32 Ki ASCII characters (about 95 fuel a byte) and 9.3M for 32 Ki two-byte characters, under the ceiling
-  with little headroom; 32 Ki three-byte characters (288 KiB percent-encoded) reach 13.4M, the one URL stretch over it. A
+  3.1M for a path of 32 Ki ASCII characters (about 95 fuel a byte); the byte limit holds the wider characters to 48 KiB of UTF-8
+  (144 KiB percent-encoded), so 24 Ki two-byte characters reach 7.2M, 16 Ki three-byte 7.0M and 12 Ki astral 6.8M, and no URL
+  stretch is over the ceiling. A
   linked `URLSearchParams` is held to a 32 Ki query, so its rewrite is at most about 3M (a mutation past it is a `TypeError`),
   and no URL, setter or rewrite result is longer than `MAX_HREF`; the flatten of a wide rope and the free of many small
   strings are the existing #1489 residuals. Fuel and the epoch still bound all of them; only an embedder without wasm
