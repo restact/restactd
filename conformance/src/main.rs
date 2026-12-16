@@ -5048,6 +5048,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 "AUTHZ/CASCADE-FAILCLOSED",
                 "AUTHZ/ANCESTOR-CLAIM",
                 "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME",
+                "AUTHZ/ANCHOR-DELETE",
                 "OPT/PROPDEF-02",
                 "OPT/ADMIN-REOWN-01",
                 "OPT/ADMIN-REOWN-02",
@@ -7292,6 +7293,43 @@ fn authz_checks(
             .map_err(|e| format!("the refused create stored nothing: {e}"))?;
         stored(&c.send("PUT", "/v1/acgx", &aj, Some(br#"{"k":"v"}"#))?)
             .map_err(|e| format!("the descendant's owner may create the ancestor: {e}"))
+    });
+    // ADR-0199 (restact/restact#314): a governing anchor is deleted only by a caller who may write its
+    // `$policy`, and only while no stored descendant takes its policy from it. A descendant with its own
+    // `$policy` does not block. Gated on the discovery token.
+    r.run("AUTHZ/ANCHOR-DELETE", Level::Optional("object-policy-inheritance"), |c| {
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let a = [("authorization", ah.as_str())];
+        let b = [("authorization", bh.as_str())];
+        let o = format!("agd-{}", run_uid());
+        let anchor = br#"{"k":"v","$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner","sub:bob"]}}"#;
+        stored(&c.send("PUT", &format!("/v1/{o}"), &aj, Some(anchor))?)?;
+        stored(&c.send("PUT", &format!("/v1/{o}/governed"), &aj, Some(br#"{"k":"v"}"#))?)?;
+        let own = br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &format!("/v1/{o}/own"), &aj, Some(own))?)?;
+        // Bob is on the delete list and may read, but may not write the anchor's `$policy`.
+        let by_bob = c.send("DELETE", &format!("/v1/{o}"), &b, None)?;
+        status(&by_bob, 403).map_err(|e| format!("a non-owner on the anchor's delete list: {e}"))?;
+        let refused = c.send("DELETE", &format!("/v1/{o}"), &a, None)?;
+        status(&refused, 409).map_err(|e| format!("the owner, while a governed descendant exists: {e}"))?;
+        contains(&refused.body, "governing-anchor")?;
+        let problem = serde_json::from_str::<serde_json::Value>(&refused.body)
+            .map_err(|e| format!("the refusal is a JSON problem: {e}: {}", truncate(&refused.body)))?;
+        if json_names(&problem, &format!("{o}/governed")) {
+            return Err(format!("the refusal must not name a descendant: {}", truncate(&refused.body)));
+        }
+        status(&c.send("GET", &format!("/v1/{o}"), &a, None)?, 200)
+            .map_err(|e| format!("the refused delete removed nothing: {e}"))?;
+        // Bob reads the descendant only through the anchor's `read` list.
+        status(&c.send("GET", &format!("/v1/{o}/governed"), &b, None)?, 200)
+            .map_err(|e| format!("the anchor still governs the descendant: {e}"))?;
+        status(&c.send("DELETE", &format!("/v1/{o}/governed"), &a, None)?, 204)?;
+        status(&c.send("DELETE", &format!("/v1/{o}"), &a, None)?, 204)
+            .map_err(|e| format!("the owner, once only a self-governed descendant is left: {e}"))?;
+        status(&c.send("GET", &format!("/v1/{o}/own"), &b, None)?, 404)
+            .map_err(|e| format!("the descendant with its own policy keeps it: {e}"))?;
+        status(&c.send("GET", &format!("/v1/{o}/own"), &a, None)?, 200)
+            .map_err(|e| format!("the descendant with its own policy is still there: {e}"))
     });
     // ADR-0118 D1: a verb frame is never exempt, whoever invokes it. An operator invoking a verb whose
     // bound `set` would create an object above alice's is refused like anyone. (The operator signal

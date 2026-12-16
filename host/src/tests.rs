@@ -254,6 +254,7 @@ pub(crate) mod transport_guard_tests;
 // restact#622: a JSON request body with a repeated member name is refused 400.
 #[cfg(test)]
 pub(crate) mod ancestry_guard_tests;
+pub(crate) mod anchor_delete_tests;
 #[cfg(test)]
 pub(crate) mod ijson_tests;
 #[cfg(test)]

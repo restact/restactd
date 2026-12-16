@@ -652,6 +652,19 @@ impl WasmtimeExecutor {
                 }
                 return Err(InvokeError::Forbidden(format!("may not delete object '{object_path}'")));
             }
+            // restact#314: deleting a governing anchor changes the effective policy of what it governs,
+            // as a `$policy` write does, so it needs that authority beside the `delete` list, whether
+            // or not anything lies below (the answer must not say). Decided with the delete authority,
+            // before any stored state is compared.
+            let anchor = self.ctx.deletes_governing_anchor(&attrs);
+            if anchor && !self.ctx.may_set_policy(object_path, &attrs, principal)? {
+                if !can_read {
+                    return Err(InvokeError::NotFound);
+                }
+                return Err(InvokeError::Forbidden(format!(
+                    "deleting governing anchor '{object_path}' requires the authority to write its '$policy'"
+                )));
+            }
             // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane
             // `If-Match` / `If-None-Match` run inside the lock, after the
             // existence, delete-authority and (coupled mode) bound-verb authority
@@ -704,6 +717,10 @@ impl WasmtimeExecutor {
                     self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
                 }
                 pre_check(&attrs)?;
+                // restact#314: the last refusal, so only a caller every other check admits learns of it.
+                if anchor {
+                    self.ctx.refuse_delete_of_governing_anchor(object_path, principal)?;
+                }
                 // restact#983: the onDelete boundary is recorded before anything is removed, and after
                 // every refusal a client can cause.
                 publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), read_set.clone())?;
@@ -755,6 +772,10 @@ impl WasmtimeExecutor {
             if !cascade {
                 // (the cascade branch above already ran it, after its own gates)
                 pre_check(&attrs)?;
+                // restact#314: the last refusal, so only a caller every other check admits learns of it.
+                if anchor {
+                    self.ctx.refuse_delete_of_governing_anchor(object_path, principal)?;
+                }
                 // restact#983: the onDelete boundary is recorded before anything is removed, and after
                 // every refusal a client can cause.
                 publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), read_set)?;
