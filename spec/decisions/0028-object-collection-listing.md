@@ -157,7 +157,7 @@ request for token purposes (both bind `""`).
 - It is still a plain string prefix. On a P that ends in `/`, a string match and a whole-segment
   match select the same rows, so `Store::query`, the token's `lp(prefix)` AAD field (ADR-0071 A3) and
   `obj.query` keep one meaning, and no store needs segment logic. The `/` rule is the one check
-  `object_list::prefix_refusal`, which the listing and `obj.query` share.
+  `object_list::prefix_refusal`, which every caller of the listing and query planes gets.
 - Why `/` is required: a timing channel. Each unreadable row in range costs the host a store read
   and an ACL evaluation (`read_object_from_attrs`) before it is dropped, so the time an empty page
   takes grows with the number of unreadable rows the prefix covers. With any string allowed, an
@@ -405,3 +405,10 @@ A verb's `object.query` and the native `query` capability fail the invocation wi
 prefix `GET /v1` refuses, before any read, instead of answering an empty page. The passages above
 that described `obj.query` accepting any prefix are revised to this state. A verb without the `object`
 grant still gets an empty page. Details: [ADR-0071](0071-verb-object-query.md), amendment of 2026-12-15.
+
+## Amendment (2026-12-16, restactd#2238): every listing-plane caller is checked
+
+The prefix check sits in the shared query core, so every caller of the listing plane gets it, not only the
+`GET /v1` handler: an embedder's custom route calling `RouteExecutor::query_objects` included. A route that
+forwards a client prefix gets `PageTokenError::PrefixRefused` before any read, with the listing's own text and
+never the prefix, and maps it to its own status. Host-chosen prefixes (the demo's `""`) are inside the grammar.
