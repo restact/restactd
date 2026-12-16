@@ -3,7 +3,7 @@
 //! only inside a closure that runs no script.
 
 use rquickjs::atom::PredefinedAtom;
-use rquickjs::{qjs, Ctx, Error, Result, Value};
+use rquickjs::{qjs, Ctx, Error, Object, Result, Value};
 use std::cell::Cell;
 
 /// What a script handed over, decided by the engine's class tests alone (never `instanceof`, a tag or the prototype).
@@ -172,6 +172,34 @@ pub(crate) fn string_len<'js>(ctx: &Ctx<'js>, s: &Value<'js>) -> Result<usize> {
         Value::from_raw(ctx.clone(), n)
     };
     n.as_int().map(|n| n.max(0) as usize).ok_or(Error::Exception)
+}
+
+/// Whether `key` (a string value) names an own enumerable property of `obj`, asked of the engine so a Proxy's
+/// `getOwnPropertyDescriptor` trap runs, in order with the reads that follow it.
+pub(crate) fn is_own_enumerable<'js>(ctx: &Ctx<'js>, obj: &Object<'js>, key: &Value<'js>) -> Result<bool> {
+    let c = ctx.as_raw().as_ptr();
+    // SAFETY: `obj` and `key` are live values; the atom and every value the descriptor holds are released before return.
+    unsafe {
+        let atom = qjs::JS_ValueToAtom(c, key.as_raw());
+        if atom == 0 {
+            return Err(Error::Exception);
+        }
+        let mut desc = std::mem::MaybeUninit::<qjs::JSPropertyDescriptor>::zeroed();
+        let rc = qjs::JS_GetOwnProperty(c, desc.as_mut_ptr(), obj.as_raw(), atom);
+        qjs::JS_FreeAtom(c, atom);
+        if rc < 0 {
+            return Err(Error::Exception);
+        }
+        if rc == 0 {
+            return Ok(false);
+        }
+        let d = desc.assume_init();
+        let enumerable = d.flags & qjs::JS_PROP_ENUMERABLE as i32 != 0;
+        qjs::JS_FreeValue(c, d.value);
+        qjs::JS_FreeValue(c, d.getter);
+        qjs::JS_FreeValue(c, d.setter);
+        Ok(enumerable)
+    }
 }
 
 /// The string as the engine's WTF-8: a lone surrogate keeps its three-byte form (`ED A0..BF xx`). `f` runs no script.

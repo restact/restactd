@@ -73,7 +73,7 @@ pub(crate) fn decoder<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
 /// A constructor that needs `new`. `build` converts the arguments, which can run script; the prototype is read from `new.target`
 /// after that, as WebIDL orders it. The default prototype lives in the runtime's class registry, so no closure keeps a value
 /// the engine's collector cannot see.
-fn constructor<'js, C: JsClass<'js> + 'static>(
+pub(super) fn constructor<'js, C: JsClass<'js> + 'js>(
     ctx: &Ctx<'js>,
     name: &str,
     length: usize,
@@ -112,7 +112,7 @@ fn constructor<'js, C: JsClass<'js> + 'static>(
 
 /// The receiver of a method, which must be an instance of the class. Asking the engine whether an object is one can raise and
 /// clear a TypeError whose stack-trace hook is script, so a stop is checked before the refusal.
-fn receiver<'js, C: JsClass<'js>>(ctx: &Ctx<'js>, this: &Value<'js>) -> Result<Class<'js, C>> {
+pub(super) fn receiver<'js, C: JsClass<'js>>(ctx: &Ctx<'js>, this: &Value<'js>) -> Result<Class<'js, C>> {
     if let Some(class) = this.as_object().and_then(Class::<C>::from_object) {
         return Ok(class);
     }
@@ -120,15 +120,15 @@ fn receiver<'js, C: JsClass<'js>>(ctx: &Ctx<'js>, this: &Value<'js>) -> Result<C
     Err(Exception::throw_type(ctx, "Illegal invocation"))
 }
 
-fn operation<'js>(proto: &Object<'js>, name: &str, f: Function<'js>) -> Result<()> {
+pub(super) fn operation<'js>(proto: &Object<'js>, name: &str, f: Function<'js>) -> Result<()> {
     proto.prop(name, Property::from(f.with_name(name)?).writable().configurable().enumerable())
 }
 
-fn tag<'js>(proto: &Object<'js>, name: &str) -> Result<()> {
+pub(super) fn tag<'js>(proto: &Object<'js>, name: &str) -> Result<()> {
     proto.prop(PredefinedAtom::SymbolToStringTag, Property::from(name).configurable())
 }
 
-fn getter<'js, F, A>(proto: &Object<'js>, name: &str, f: F) -> Result<()>
+pub(super) fn getter<'js, F, A>(proto: &Object<'js>, name: &str, f: F) -> Result<()>
 where
     F: IntoJsFunc<'js, A> + 'js,
 {
@@ -197,7 +197,7 @@ fn text_of<'js>(ctx: &Ctx<'js>, v: Option<Value<'js>>) -> Result<Value<'js>> {
 
 /// Chars one native step converts: the engine's conversion of a string costs up to about 200 fuel a char (a lone surrogate), so
 /// a step stays well under the 10M fuel ADR-0182 allows between clock reads.
-const STEP: usize = 32 * 1024;
+pub(super) const STEP: usize = 32 * 1024;
 
 /// Whether `bytes` (the engine's WTF-8) ends in a lone high surrogate, which the next char may complete.
 fn ends_in_high_surrogate(bytes: &[u8]) -> bool {
@@ -206,7 +206,11 @@ fn ends_in_high_surrogate(bytes: &[u8]) -> bool {
 
 /// Calls `f` on the string's WTF-8, in pieces of at most `STEP` chars when it is longer (each piece cut so no surrogate pair is
 /// split), charging each piece. `f` runs no script and returns whether to go on.
-fn each_piece<'js>(ctx: &Ctx<'js>, text: &Value<'js>, mut f: impl FnMut(&[u8]) -> Result<bool>) -> Result<()> {
+pub(super) fn each_piece<'js>(
+    ctx: &Ctx<'js>,
+    text: &Value<'js>,
+    mut f: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<()> {
     let len = buffer::string_len(ctx, text)?;
     if len <= STEP {
         meter::charge(ctx, len / 4 + 1)?;
@@ -271,7 +275,7 @@ fn has_surrogate_lead(bytes: &[u8]) -> bool {
 }
 
 /// Appends the engine's WTF-8 with each lone surrogate (`ED A0..BF xx`) replaced by U+FFFD, which is three bytes too.
-fn scrub_into(ctx: &Ctx, out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+pub(super) fn scrub_into(ctx: &Ctx, out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     let start = out.len();
     out.extend_from_slice(bytes);
     if !has_surrogate_lead(bytes) {
@@ -509,13 +513,13 @@ type Decoded<'js> = (Option<Value<'js>>, DecState);
 
 /// Input a walk validates between charges, and the text one engine string is built from. At about 90 fuel a byte for the
 /// widest text the engine builds, a piece stays well under the 10M fuel ADR-0182 allows between clock reads.
-const WINDOW: usize = 32 * 1024;
+pub(super) const WINDOW: usize = 32 * 1024;
 /// Poll units charged for one replacement, which costs a few hundred fuel to find and write.
 const REPLACEMENT_UNITS: usize = 4;
 
 /// The text of one decode, built as pieces of at most `WINDOW` bytes joined into a balanced rope by the engine, so no step
 /// handles the whole input at once and no copy of it is made.
-struct Text<'a, 'js> {
+pub(super) struct Text<'a, 'js> {
     ctx: &'a Ctx<'js>,
     /// Bytes waiting for the next piece, at most `WINDOW`.
     scratch: Vec<u8>,
@@ -528,12 +532,12 @@ struct Text<'a, 'js> {
 }
 
 impl<'a, 'js> Text<'a, 'js> {
-    fn new(ctx: &'a Ctx<'js>, strip_bom: bool, seen: bool) -> Self {
+    pub(super) fn new(ctx: &'a Ctx<'js>, strip_bom: bool, seen: bool) -> Self {
         Text { ctx, scratch: Vec::new(), _hold: None, joined: Vec::new(), strip_bom, seen }
     }
 
     /// Adds whole characters of valid UTF-8.
-    fn emit(&mut self, mut bytes: &[u8]) -> Result<()> {
+    pub(super) fn emit(&mut self, mut bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -589,7 +593,7 @@ impl<'a, 'js> Text<'a, 'js> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Value<'js>> {
+    pub(super) fn finish(mut self) -> Result<Value<'js>> {
         if self.joined.is_empty() {
             // One piece, as nearly every decode is, needs no join.
             meter::charge(self.ctx, self.scratch.len() / 2 + 1)?;

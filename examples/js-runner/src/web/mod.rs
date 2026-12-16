@@ -7,6 +7,7 @@ pub(crate) mod buffer;
 mod crypto;
 pub(crate) mod meter;
 mod text;
+mod url;
 
 use rquickjs::{qjs, Ctx, Error, Result, Value};
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -37,10 +38,12 @@ struct Lazy {
 /// enumerable.
 const FLAGS: c_int = (qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE) as c_int;
 
-static GLOBALS: [Lazy; 3] = [
+static GLOBALS: [Lazy; 5] = [
     Lazy { name: c"TextEncoder", init: text::encoder },
     Lazy { name: c"TextDecoder", init: text::decoder },
     Lazy { name: c"crypto", init: crypto::namespace },
+    Lazy { name: c"URL", init: url::url },
+    Lazy { name: c"URLSearchParams", init: url::params },
 ];
 
 #[cfg(test)]

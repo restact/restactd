@@ -217,8 +217,8 @@ fn every_component_has_a_setter_that_follows_the_url_standard() {
         var f = new URL('file:///a');
         f.port = '80'; eq('a file URL has no port', f.port, '');
         f.username = 'u'; eq('and no credentials', f.username, '');
-        eq('origin is read-only', (function () { var x = new URL('http://a/'); x.origin = 'http://b'; return x.origin; })(), 'http://a');
-        eq('searchParams is read-only', (function () { var x = new URL('http://a/?z=1'); var p = x.searchParams; x.searchParams = 'q=2'; return x.searchParams === p; })(), true);
+        eq('origin is read-only', (function () { var x = new URL('http://a/'); try { x.origin = 'http://b'; } catch (e) { if (!(e instanceof TypeError)) return 'wrong:' + e; } return x.origin; })(), 'http://a');
+        eq('searchParams is read-only', (function () { var x = new URL('http://a/?z=1'); var p = x.searchParams; try { x.searchParams = 'q=2'; } catch (e) { if (!(e instanceof TypeError)) return 'wrong:' + e; } return x.searchParams === p; })(), true);
         return done();
     "#);
 }
@@ -481,7 +481,7 @@ fn the_methods_follow_the_spec() {
         eq('set returns undefined', new URLSearchParams().set('a', 'b'), undefined);
         eq('size is live', (function () { var q = new URLSearchParams(); q.append('a', '1'); q.append('a', '2'); var n = q.size; q.delete('a'); return n + '/' + q.size; })(), '2/0');
         eq('size is an accessor', typeof Object.getOwnPropertyDescriptor(URLSearchParams.prototype, 'size').get, 'function');
-        eq('size has no setter effect', (function () { var q = new URLSearchParams('a=1'); q.size = 9; return q.size; })(), 1);
+        eq('size has no setter effect', (function () { var q = new URLSearchParams('a=1'); try { q.size = 9; } catch (e) { if (!(e instanceof TypeError)) return 'wrong:' + e; } return q.size; })(), 1);
         eq('append with one argument', thrown(function () { new URLSearchParams().append('a'); }), 'TypeError');
         eq('get without arguments', thrown(function () { new URLSearchParams().get(); }), 'TypeError');
         eq('set with one argument', thrown(function () { new URLSearchParams().set('a'); }), 'TypeError');
