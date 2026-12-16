@@ -325,6 +325,10 @@ EOF
   jp_dep "$p/{id}:webpuny" 'function invoke(i){ var h = "xn--9ca" + "a".repeat(1997); var r = []; try { new URL("http://" + h + "/"); } catch (e) { r.push(e.name + ":" + e.message); } r.push(String(URL.canParse("http://" + h + "/"))); var u = new URL("http://a/"); try { u.host = h; } catch (e) { r.push(e.name + ":" + (u.host === "a")); } return r.join("|"); }'
   jp_call "$p/30:webpuny"
   if [ "$ST" = 200 ] && [ "$BODY" = "TypeError:The URL is too long|false|TypeError:true" ]; then ok "[$p] web globals: a 2 KB punycode host is a TypeError, canParse is false and the host setter changes nothing"; else bad "[$p] web globals punycode host: $ST $BODY"; fi
+  # The origin of a blob: URL is read from its path, parsed again by the url crate: an inner host the scan refuses is "null", not a decode.
+  jp_dep "$p/{id}:webblob" 'function invoke(i){ var h = "xn--9ca" + "a".repeat(1997); var m = Array(32).fill("xn--9ca" + "a".repeat(999)).join("."); return [new URL("blob:http://" + h + "/").origin, new URL("blob:http://" + m + "/").origin, new URL("blob:https://example.com:8443/x").origin].join("|"); }'
+  jp_call "$p/30:webblob"
+  if [ "$ST" = 200 ] && [ "$BODY" = "null|null|https://example.com:8443" ]; then ok "[$p] web globals: the origin of a blob URL with a 2 KB punycode host is null and an ordinary one is kept"; else bad "[$p] web globals blob origin: $ST $BODY"; fi
   jp_dep "$p/{id}:webheap" 'function invoke(i){ var a = new ArrayBuffer(4194304); var kept = []; try { for (var k = 0; k < 40; k++) kept.push(structuredClone(a)); } catch (e) { return "caught"; } return "done"; }'
   jp_status "[$p] clones that outgrow the heap end the call" "$p/30:webheap" 507 memory-limit
   # Heap growth the runner holds in Rust ends the call at the script heap's own cap, not at the host's outer limit.

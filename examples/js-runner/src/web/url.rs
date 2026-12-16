@@ -1,5 +1,5 @@
 //! URL and URLSearchParams (restactd#2198): the WHATWG URL Standard over the `url` crate's quirks API, and the
-//! application/x-www-form-urlencoded list. IDNA is ASCII-only (a non-ASCII host is a TypeError, an xn-- host passes) and an input is
+//! application/x-www-form-urlencoded list. IDNA is ASCII-only (a non-ASCII host is a TypeError, an xn-- host passes within the limits of a special-scheme host: 255 characters once percent-escapes are decoded, an xn-- label of at most 63; ADR-0199 D11) and an input is
 //! at most 32 Ki UTF-16 code units or 48 KiB of UTF-8, whichever it reaches first (ADR-0199). A list lives in Rust memory the cap is told about (`Charge`), the strings a script reads are built by
 //! the engine, and every loop over input charges the interrupt budget, so a stop is never answered with a value (ADR-0179 D9, ADR-0182).
 
@@ -221,7 +221,7 @@ fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize, bytes: usize) -> 
 
 /// Longest host (percent-decoded) a special-scheme URL may carry, and longest `xn--` label in it. The `idna` crate decodes a
 /// punycode label with a cost that grows with its square and in one native stretch, so a host the DNS would refuse anyway is
-/// refused before it is parsed (ADR-0199 D13).
+/// refused before it is parsed (ADR-0199 D11, ruling 6).
 const MAX_HOST: usize = 255;
 const MAX_PUNYCODE_LABEL: usize = 63;
 
@@ -1096,6 +1096,27 @@ fn new_url<'js>(ctx: &Ctx<'js>, params: &Params<'_, 'js>) -> Result<UrlObject<'j
 
 type Write = fn(&mut ::url::Url, &str) -> std::result::Result<(), ()>;
 
+/// The origin of a URL. Only a `blob:` URL's takes work: the crate parses its path again, a fresh parse of up to 147 KiB with a
+/// host the scan never saw, so the path is held to the input limits, scanned and charged as an input is, and a path that is
+/// refused or does not parse gives the opaque origin, `"null"`, as the standard says of a path that fails to parse. Of the inner URL
+/// only `http`/`https` (and the crate's other tuple schemes) have an origin, and a nested `blob:` is opaque, not parsed again. The
+/// origin of any other scheme is built from the scheme, host and port the URL already holds, with no parse (ADR-0199 D11).
+fn origin_of<'a>(ctx: &Ctx, url: &'a ::url::Url) -> Result<Cow<'a, str>> {
+    if url.scheme() != "blob" {
+        return Ok(quirks::origin(url).into());
+    }
+    let path = url.path();
+    meter::charge(ctx, 2 * path.len() + 1)?;
+    // The path is percent-encoded ASCII, so its length in bytes is also its length in UTF-16 units.
+    if path.len() > MAX_INPUT || path.len() > MAX_INPUT_BYTES {
+        return Ok("null".into());
+    }
+    Ok(match parse_bounded(ctx, path, None)? {
+        Parsed::Url(inner) if inner.scheme() != "blob" => quirks::origin(&inner).into(),
+        _ => "null".into(),
+    })
+}
+
 /// One attribute of `URL`: a getter over the parsed URL, and a setter when the standard has one.
 fn attribute<'js>(
     proto: &Object<'js>,
@@ -1192,7 +1213,12 @@ fn set_hash(u: &mut ::url::Url, s: &str) -> std::result::Result<(), ()> {
 fn url_prototype<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let proto = Object::new(ctx.clone())?;
     attribute(&proto, "href", |u| quirks::href(u).into(), Some(|u, s| quirks::set_href(u, s).map_err(drop)))?;
-    attribute(&proto, "origin", |u| quirks::origin(u).into(), None)?;
+    let origin = move |ctx: Ctx<'js>, this: This<Value<'js>>| -> Result<Value<'js>> {
+        let class = receiver::<UrlObject>(&ctx, &this.0)?;
+        let url = class.try_borrow()?;
+        js_string(&ctx, &origin_of(&ctx, &url.parsed)?)
+    };
+    proto.prop("origin", Accessor::from(origin).configurable().enumerable())?;
     attribute(&proto, "protocol", |u| quirks::protocol(u).into(), Some(quirks::set_protocol))?;
     attribute(&proto, "username", |u| quirks::username(u).into(), Some(quirks::set_username))?;
     attribute(&proto, "password", |u| quirks::password(u).into(), Some(quirks::set_password))?;

@@ -716,6 +716,40 @@ fn every_limit_refusal_has_one_text_and_invalid_input_keeps_its_own() {
     "#);
 }
 #[test]
+fn the_origin_of_a_blob_url_is_null_when_its_inner_url_is_refused_and_is_unchanged_otherwise() {
+    oku(r#"
+        need('URL');
+        var one = 'blob:http://xn--9ca' + 'a'.repeat(1997) + '/';
+        var many = 'blob:http://' + Array(32).fill('xn--9ca' + 'a'.repeat(999)).join('.') + '/';
+        eq('one long punycode label', new URL(one).origin, 'null');
+        eq('32 labels of 1,000 digits', new URL(many).origin, 'null');
+        eq('an escaped prefix', new URL('blob:http://%78n--' + 'a'.repeat(64) + '/').origin, 'null');
+        eq('a host of 256 characters', new URL('blob:http://' + 'a'.repeat(256) + '/').origin, 'null');
+        eq('an ordinary http inner URL', new URL('blob:http://example.com/x').origin, 'http://example.com');
+        eq('a port is kept', new URL('blob:https://example.com:8443/x').origin, 'https://example.com:8443');
+        eq('a valid xn-- label of 63 characters', new URL('blob:http://xn--9ca' + 'a'.repeat(56) + '/').origin, 'http://xn--9ca' + 'a'.repeat(56));
+        eq('a host of 255 characters', new URL('blob:http://' + 'a'.repeat(63) + ('.' + 'a'.repeat(63)).repeat(3) + '/').origin.length, 'http://'.length + 255);
+        eq('an inner URL that does not parse', new URL('blob:nope').origin, 'null');
+        eq('an inner URL that is not http or https is opaque', new URL('blob:foo://a/').origin, 'null');
+        eq('a nested blob is opaque', new URL('blob:blob:http://a/').origin, 'null');
+        eq('a path past the input limit', new URL('blob:http://a/' + '\u20ac'.repeat(4000)).origin, 'null');
+        eq('a path of 144 KiB once percent-encoded', new URL('blob:http://a/' + '\u20ac'.repeat(16000)).origin, 'null');
+        eq('a path just inside the limit keeps its origin', new URL('blob:http://a/' + 'p'.repeat(32000)).origin, 'http://a');
+        eq('the origin of a URL that is not a blob is not changed', [new URL('https://a.example:8443/').origin, new URL('file:///x').origin, new URL('foo://a/').origin, new URL('ws://a:81/').origin].join(' '), 'https://a.example:8443 null null ws://a:81');
+        eq('origin is still read-only', (function () { var x = new URL('blob:http://a/'); try { x.origin = 'http://b'; } catch (e) { if (!(e instanceof TypeError)) return 'wrong:' + e; } return x.origin; })(), 'http://a');
+        return done();
+    "#);
+}
+
+#[test]
+fn reading_the_origin_of_a_long_blob_url_is_charged_to_the_cpu_budget() {
+    let control = looped("var u = new URL('blob:http://a/' + 'p'.repeat(32000));", "k = k;", 500);
+    assert_eq!(js_ticks(&control, CAP).as_deref(), Ok("ran"));
+    let body = looped("var u = new URL('blob:http://a/' + 'p'.repeat(32000));", "u.origin;", 500);
+    stopped(js_ticks(&body, CAP), "cpu-budget", "500 reads of the origin of a blob URL with a 32 K path");
+}
+
+#[test]
 fn a_special_scheme_host_the_parser_would_spend_quadratic_time_on_is_refused_before_it_is_parsed() {
     oku(r#"
         need('URL');
