@@ -195,7 +195,7 @@ It returns `null` (`None` in Rust) when the verb is not bound to an object, as w
 
 ### Query a subtree
 
-`obj.query` returns one page of objects under a path prefix, each with its readable properties. The prefix is empty or ends in `/`, as it does for the listing; any other prefix fails the call with `invalid-input`, as the listing answers `400`. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
+`obj.query` returns one page of objects under a path prefix, each with its readable properties. The prefix is empty or ends in `/`, as it does for the listing; any other prefix, or one no object path can begin with, fails the call with `invalid-input`, as the listing answers `400`. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
 
 Here is a verb that lists a project's open tasks, highest priority first. Seed some tasks:
 
