@@ -48,6 +48,10 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 | `caller.claim(name)` | a single scalar claim value, or `null`; `null` unless the operator lists the name or discloses |
 | `caller.actor()` | feature `identity-actor`: the string `"delegated"` when a delegated token bounds this frame (the actor's id on a host that discloses real identities), else `null` |
 
+**Web platform subset (JavaScript only).** Pure computation, no grant, no host import: `TextEncoder`/`TextDecoder` (UTF-8 only; other labels throw `RangeError`), `crypto.getRandomValues` and `crypto.randomUUID` (host secure random; **no `crypto.subtle`**), `structuredClone` (no `transfer`, no `SharedArrayBuffer`; functions, symbols and proxies throw `DataCloneError`), `URL` and `URLSearchParams` (non-ASCII host names throw `TypeError`, use `xn--`; very long input is refused), `self`, `navigator.userAgent` (`"restactd"`) and `reportError`. Feature-detect with `typeof X === "function"`: a verb deployed before the runner gained a name keeps its old runner until you redeploy it, and a missing name is a `ReferenceError` (`422`). Random draws and clocks make a function's answer vary between calls.
+
+**Not available:** `fetch`, `Request`/`Response`/`Headers`, `XMLHttpRequest`, `WebSocket`, `Worker`, `setTimeout`/`setInterval`/`setImmediate` (no event loop), `EventTarget`/`Event`, `AbortController`, `Blob`/`File`/`FormData`, streams, `Intl`, `Temporal`, `Buffer`, `process`, `WebAssembly`, `localStorage`/`indexedDB`, `performance.mark`/`measure`, and the `console` methods beyond `log`/`info`/`debug`/`warn`/`error`. Use `Uint8Array`, `TextEncoder`, `atob` and `globalThis` where a library wants `Buffer` or `global`. Reasons: the repository guide docs/guides/javascript.md.
+
 ### Gotchas
 
 - **`obj.shape()`/`obj.shapeAt(path)` children are ONE segment deep, and children are

@@ -1,0 +1,159 @@
+---
+status: accepted
+amends: [24]
+summary: >-
+  The JavaScript runner provides TextEncoder, TextDecoder, URL, URLSearchParams, structuredClone,
+  crypto.getRandomValues and randomUUID, self, navigator.userAgent and reportError as lazy native globals, charged
+  to the script heap and the interrupt counter, with no feature token or off switch. Every other web name stays out.
+---
+# ADR-0199 — The JavaScript runner provides a pure-computation subset of the web platform (restactd#2198)
+
+**Status.** Accepted 2026-12-15; the four rulings below by Chris Byrd, 2026-12-15 · **Date:** 2026-12-15 ·
+**Amends:** ADR-0024 (the runner's globals), with a note on ADR-0182 (the engine exports) · **Feature token:** none (D8) ·
+**Driven by:** restactd#2198, and restactd#2221 for the heap charge of `obj.getBytes()` ·
+**Relates to:** ADR-0171, ADR-0172, ADR-0179, ADR-0182, ADR-0186, ADR-0094. No `wit/`, x-restact schema, registry or
+draft change.
+
+## Context
+
+A JavaScript verb had no `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone` or `crypto`. Bytes from
+`obj.getBytes()` could not be read as text, `new URL(path, base)` and `structuredClone(state)` failed, and libraries such
+as `uuid`, `nanoid` and `@noble/hashes` threw on load. Every call builds a fresh runtime, so what the runner installs
+is paid by every call, and JavaScript source parses at about 1,080 fuel a byte, so a polyfill compiled per call costs
+about a million fuel a kilobyte at first use.
+
+Three limits shape the design. The 24 MiB script heap is the counting allocator under QuickJS only (ADR-0171, ADR-0179),
+so Rust memory a script can multiply is invisible to it. Native work that runs between clock reads must stay under
+about 10M fuel (ADR-0182 D3). Verb-visible globals are pinned exactly in `PINNED_GLOBALS`.
+
+## Decisions
+
+Rulings (Chris Byrd, 2026-12-15):
+
+1. No feature token and no off switch (D8).
+2. URL host names are IDNA ASCII-only: a non-ASCII host throws `TypeError`, an `xn--` host works (D11).
+3. `EventTarget`/`Event`/`CustomEvent`, `AbortController`/`AbortSignal`, `Blob`/`File`, `Headers`, `performance.mark`/`measure`
+   and the extra `console` methods stay out, with the reason in the guide (D1).
+4. `structuredClone` refuses `SharedArrayBuffer` and a non-empty `transfer`; the `URL` input cap is 2 MiB of UTF-8
+   (the cap is one constant in the runner, and the guide states it once).
+
+**D1 — The subset and the leave-out rule.** Added: `TextEncoder`, `TextDecoder` (UTF-8 only), `URL`, `URLSearchParams`,
+`structuredClone` (no transfer), `crypto.getRandomValues` and `crypto.randomUUID` (no `subtle`), `self`,
+`navigator.userAgent` (`"restactd"`) and `reportError`. The rule: a name is added when it is pure computation, small,
+and has a producer or consumer inside one synchronous call. A name is left out when it needs an event loop or an I/O
+source, reaches the host, the network, storage or a second execution engine, or has no use in one call. The reasons
+(`fetch`, `Request`/`Response`, `XMLHttpRequest`, `WebSocket`, `Worker`: I/O and concurrency are capabilities;
+timers and streams: no event loop; `MessageChannel`: no other realm; `FormData`, `Blob`, `File`: no consumer;
+`CompressionStream`: decompression-bomb surface; `URLPattern`: routing is the host's job; `WebAssembly`: a second
+engine; `Intl`, `Temporal`: megabytes of data; `Buffer`, `process`, `global`: Node APIs that would expose the
+environment or flip libraries into Node mode; `localStorage`, `indexedDB`: storage is `obj`) are in
+`docs/guides/javascript.md`. `crypto.subtle` is out by ruling; `crypto` is a plain object.
+
+**D2 — Lazy install.** QuickJS patch 0121 exports `JS_DefineLazyGlobal`, an autoinit property on the global object,
+the mechanism the engine uses for its own globals. A call that never touches a name pays an atom and a property slot.
+`self` is a plain property; the other eight names are lazy and not enumerable.
+
+**D3 — Heap.** Output strings and buffers are engine allocations. Rust memory a script can multiply (class payloads,
+the parsed URL, the clone memo and frames, sort scratch) holds a phantom `heap::Charge` that counts toward the 24 MiB
+cap and allocates nothing; a charge past the cap goes through the engine's refused-allocation path, so the call ends
+`memory-limit` as for any engine allocation. A real second allocation would double the memory and let the host's
+32 MiB limiter trap first.
+
+**D4 — CPU and stops.** Patch 0121 also exports `JS_ChargeInterrupt` (the engine's `js_poll_interrupts_n`) and
+`JS_ConcatStringsOwned` (the rope-aware concatenation). Native loops charge the interrupt counter in slices, so a stop is
+the engine's own uncatchable one, and a native converts every argument before it reads a buffer, re-checks for a stop
+after anything that ran script, and returns no value after a stop. `decode` works in 32 KiB windows joined as a rope;
+`encode` and `encodeInto` read a long string in pieces; `URLSearchParams` parses, serializes and sorts in windows.
+
+**D5 — Re-entrancy and pollution.** A pointer into buffer memory never survives a step that can run script. No `RefCell`
+borrow is held across script. New objects get their properties by definition, never assignment, so a `__proto__` key or a
+setter on `Object.prototype` cannot redirect them, and `URLSearchParams` keeps names as list entries, not property keys.
+`unsafe` is confined to `web/buffer.rs` and the FFI declarations.
+
+**D6 — Classification.** `structuredClone` decides types by the engine's class tests and class ids, never by
+`instanceof`, `constructor`, the prototype or `Symbol.toStringTag`, which a script can forge. A Proxy is refused before
+any trap runs. It reads Map and Set entries, Date values, RegExp source and flags and wrapper primitives through the
+realm's intrinsic methods as they are when the clone runs, a deviation that affects only the script's own realm.
+
+**D7 — Errors.** `TypeError` and `RangeError` come from the engine's throw helpers and `DOMException` from
+`JS_ThrowDOMException`, never from a lookup of `globalThis.DOMException`. Messages are fixed text and echo no input.
+
+**D8 — No feature token, no off switch, absent behaviour.** These are library globals inside one interpreter, not host
+capabilities, so there is nothing for a `501` to refuse, and an off switch would make the shared runner's surface depend
+on host configuration without saving any reach. Scripts detect a name with `typeof`. `atob`, `performance`,
+`queueMicrotask` and `DOMException` arrived without a token as well. On an older runner a missing name is a
+`ReferenceError`, answered `422` `script-error`. A verb runs on its record's runner (ADR-0172 D5), so a verb deployed
+before an upgrade sees the new names only after it is deployed again.
+
+**D9 — Stubs and the gate.** `sdk/js/restact-web.d.ts` declares the subset by hand, `sdk/bindings.json` lists it under
+`web`, and `check-verb-types.py` checks that the file declares exactly that list and that every name is in
+`PINNED_GLOBALS`. The host pin test lists the nine names.
+
+**D10 — Entropy.** `crypto` reads `getentropy` (wasi-libc, `wasi:random/random get-random-bytes`) in draws of at most
+256 bytes, the import the runner already uses for its hash key and `Math.random` seed, so the import set is unchanged.
+256 is the floor of `RESTACT_WASI_MAX_RANDOM_BYTES`, so a draw is valid at every legal setting. `getRandomValues`
+accepts views up to 65,536 bytes; `randomUUID` is one 16-byte draw. `Math.random` is not touched, and the `getrandom`
+crate is not used because its wasip2 back end can import a different `wasi:random` version.
+
+**D11 — URL engine and IDNA.** `URL` wraps the `url` crate 2.5.9 through its `quirks` module and `form_urlencoded` 1.2.3,
+the versions the host already locks, with `idna_adapter` pinned to 1.0.0, the back end without Unicode tables. A
+non-ASCII host throws `TypeError`, and an `xn--` host passes unchecked. Full UTS 46 would add ICU4X and about fifteen
+crates for a case a verb can avoid by writing the `xn--` form.
+
+**D12 — `obj.getBytes()` (restactd#2221).** The host's byte vector was adopted by the engine without the script heap
+counting it, so a script that kept repeated results hit an outer trap instead of `memory-limit`. It now copies the
+bytes into an engine allocation, the same helper the web globals use.
+
+## Alternatives considered
+
+| Alternative | Why it lost |
+|---|---|
+| JavaScript polyfills compiled per call (`whatwg-url`, `fast-text-encoding`) | The parse alone costs tens of millions of fuel per call that uses one, and unreviewed code sits in the runner's realm. |
+| Precompiled polyfill bytecode through `JS_ReadObject` | Puts the bytecode reader on every call's path, and bytecode is tied to the engine build. |
+| Eager install of every class | About 60 function objects and 6 prototypes on every call, used or not. |
+| Accessor-based lazy install in safe Rust | Two function objects per name per call, and a visible accessor descriptor until first use. |
+| A Rust-side tick meter | A second unit scale duplicating the handler's calibration. |
+| `JS_WriteObject`/`JS_ReadObject` for `structuredClone` | The reader is on the path, and type coverage and getter and Proxy behaviour differ from HTML's. |
+| `encoding_rs` for `TextDecoder` | `std` already has the WHATWG UTF-8 replacement behaviour, and the ruling is UTF-8 only. |
+| A feature token with a `501` | See D8. |
+| Charging Rust memory by real allocations | Doubles the memory; the host's limiter traps before the cap's clean refusal. |
+| Full IDNA | See D11. |
+
+## Consequences
+
+- Cost. A trivial verb that touches none of the nine names spends about 0.9% more fuel than before, the nine lazy
+  definitions. The first use of a name builds its classes; `host/tests/js_runner_web_cost.rs` (opt-in, `--ignored`)
+  measures each first use and the marginal fuel of each operation, and `examples/js-runner/README.md` carries the
+  figures it prints.
+- Stretches. The ADR-0182 gap table has rows for the new natives. Every other stretch is under 10M fuel; the ones over it are
+  inventoried in `examples/js-runner/quickjs/POLL-INVENTORY.md`: one `url` crate parse is a single native stretch of
+  about 70 fuel a byte, so a 2 MiB path costs about 152M fuel, 253M for 1 Mi two-byte characters, and a linked
+  `URLSearchParams` rewriting a 128 Ki-pair query costs 37M; the flatten of a wide rope and the free of many small
+  strings are the existing #1489 residuals. Fuel and the epoch still bound all of them; only an embedder without wasm
+  fuel sees the figure.
+- The runner's trusted code grows by rust-url, new Rust under `examples/js-runner/src/web/` and a small C patch. `cargo deny` covers the
+  new crates, and `make notices` regenerates the notices.
+- `obj.getBytes()` results count toward the 24 MiB heap, so a script that retains many large results now ends
+  `memory-limit`, as the heap rule intends.
+- A function that uses `crypto` is not deterministic between calls, as with `Date.now` and `Math.random`.
+
+## Channel reach
+
+No endpoint, field, status or discovery token changes. The bridge's served guide (`cli/src/mcp/guide/authoring-js.md`),
+`docs/guides/javascript.md`, `docs/authoring-verbs.md` and one cheat-sheet change text only. Both executors run the same
+runner and no store is touched; the isolation worker gets the same runner and the resolved random-bytes cap, and no new
+environment read joins the worker path.
+
+## Residual risk
+
+- Single engine calls over a whole input (`URL` parse up to the cap; `JS_ToCStringLen` for `encode`) may exceed 10M
+  fuel, as listed above.
+- Fidelity gaps, all documented: UTF-8 only, ASCII-only IDNA, the URL cap, `structuredClone` internals read through
+  intrinsics, `SharedArrayBuffer` refused.
+- A rope from `decode` flattens later under the existing #1489 residual.
+- Libraries that need `Intl`, timers, `fetch` or `crypto.subtle` still fail, now with a documented reason.
+
+## References
+
+restactd#2198, #2199, #2221; ADR-0024, ADR-0094, ADR-0171, ADR-0172, ADR-0179, ADR-0182, ADR-0186; the WinterTC Minimum
+Common Web API; the WHATWG Encoding, URL and HTML standards.
