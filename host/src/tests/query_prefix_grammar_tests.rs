@@ -48,11 +48,10 @@ fn no_slash(root: &str) -> Vec<(&'static str, String)> {
     vec![("no trailing slash", root.to_string()), ("object path without a trailing slash", format!("{root}/a"))]
 }
 
-/// A refusal's text is the listing's rule text and never echoes the (attacker-chosen) prefix.
-fn is_rule_text(msg: &str, prefix: &str) -> bool {
-    msg.contains("prefix")
-        && (msg.contains("'/'") || msg.contains("cannot begin any object path"))
-        && !msg.contains(prefix)
+/// The listing's own refusal text for `prefix`; a refusal must equal it exactly, which also means it
+/// never echoes the (attacker-chosen) prefix.
+fn rule_text(prefix: &str) -> &'static str {
+    crate::object_list::prefix_refusal(prefix).expect("the listing refuses this prefix")
 }
 
 /// Every prefix the listing refuses.
@@ -98,9 +97,10 @@ fn query_prefix_grammar_verb_entry_refuses_every_prefix_the_listing_refuses() {
                     .verb_query(&prefix, None, false, None, limit, None, &alice(), None)
                     .err()
                     .unwrap_or_else(|| panic!("[{}] {what} (limit {limit}): must be refused, not paged", b.name));
-                assert!(
-                    is_rule_text(&err.to_string(), &prefix),
-                    "[{}] {what} (limit {limit}): the refusal is the listing's rule text without the value, got: {err}",
+                assert_eq!(
+                    err.to_string(),
+                    rule_text(&prefix),
+                    "[{}] {what} (limit {limit}): the refusal is the listing's rule text",
                     b.name
                 );
             }
@@ -133,7 +133,7 @@ fn query_prefix_grammar_holds_with_order_and_predicate() {
             .verb_query(&root, Some("v"), true, Some(("v", "x")), 50, None, &alice(), None)
             .err()
             .unwrap_or_else(|| panic!("[{}] order + predicate over '{root}' must be refused", b.name));
-        assert!(is_rule_text(&err.to_string(), &root), "[{}] the refusal is the rule text: {err}", b.name);
+        assert_eq!(err.to_string(), rule_text(&root), "[{}] the refusal is the rule text", b.name);
     }
 }
 
@@ -248,7 +248,7 @@ fn query_prefix_grammar_native_entry_refuses_every_prefix_the_listing_refuses_an
             let msg = got
                 .strip_prefix("ERR:invalid-input:")
                 .unwrap_or_else(|| panic!("[{}] native {what}: wanted invalid-input, got {got}", b.name));
-            assert!(is_rule_text(msg, &prefix), "[{}] native {what}: rule text without the value, got {got}", b.name);
+            assert_eq!(msg, rule_text(&prefix), "[{}] native {what}: the listing's rule text, got {got}", b.name);
             assert_eq!(fault.query_calls(), q1, "[{}] native {what}: a store query ran", b.name);
             // The invocation itself reads its bound object; any other record read is the query's.
             let bound = format!("{root}/a");

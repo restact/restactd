@@ -1366,8 +1366,9 @@ impl ExecCtx {
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
-        // A verb's query prefix follows the listing grammar, checked before any store read (ADR-0071). The
-        // listing plane refuses a bad prefix in its handler, so only the query plane is checked here.
+        // A verb's query prefix follows the listing grammar, checked before any store read (ADR-0071). Only the
+        // query plane is checked: the listing handler refuses a bad prefix itself, and the other listing-plane
+        // callers (`RouteContext::query_objects`, egress, the demo) are not checked here (#2238).
         if plane == TokenPlane::Query {
             if let Some(why) = crate::object_list::prefix_refusal(prefix) {
                 return Err(PageTokenError::PrefixRefused(why));

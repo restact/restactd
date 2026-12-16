@@ -2245,9 +2245,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     // The verb tier's `query` prefix is empty or ends in '/', as the object-listing prefix; any other
-    // prefix the object listing refuses fails the invocation with invalid-input (Objects, Object Data
-    // Access), without echoing the prefix. The control proves the probe verb reaches the query, so the
-    // refusals are the prefix rule's.
+    // prefix the object listing refuses fails the invocation with invalid-input (the Objects draft's
+    // `query` rule). The control proves the probe verb reaches the query, so the refusals are the prefix
+    // rule's.
     if r.features.contains("source-languages") && disc.body.contains("text/javascript") {
         r.run("OPT/OBJQUERY-PREFIX-01", Optional("verb-object-query"), |c| {
             let hj = [("content-type", "application/json")];
@@ -2290,13 +2290,6 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     }
                     contains(&got.body, "invalid-input")?;
                 }
-            }
-            // The text is the rule's, not the caller's value.
-            let input = serde_json::json!({"prefix": "zzconfleakmarker", "limit": 5}).to_string();
-            let got = c.send("GET", &qin("/v1/confqpfxtool:q", &input), &[], None)?;
-            contains(&got.body, "invalid-input")?;
-            if got.body.contains("zzconfleakmarker") {
-                return Err(format!("the refusal must not echo the prefix: {}", truncate(&got.body)));
             }
             Ok(())
         });

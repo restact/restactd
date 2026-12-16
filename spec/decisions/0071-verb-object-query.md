@@ -418,7 +418,8 @@ cursor. The check runs before anything is read, and the error text is the listin
 the prefix. The native `query` capability refuses the same way.
 
 - Deny-by-default still comes first: a verb without the `object` grant (the grant check) gets
-  an empty page whatever the prefix, so the grant is not probeable through the prefix grammar.
+  an empty page whatever the prefix, so a verb without the grant learns nothing from `query`, not even
+  whether a prefix is valid.
 - An isolation worker reports the same `invalid-input` as the in-process executor.
 - No knob or feature token. The only `wit/` change is the doc comment of `query` (comment only, approved by
   Chris Byrd on 2026-12-15); the spec text for the prefix rule changes in restact/restact.

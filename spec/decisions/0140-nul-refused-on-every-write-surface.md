@@ -90,8 +90,9 @@ A future write surface that bypasses the choke points; legacy file-store data at
 ## Read-side note (2026-11-05, restactd#937; Chris)
 
 A read parameter holding U+0000 matches nothing; an order-by key holding it orders as absent. On
-PostgreSQL this is done before the bind: a predicate or cursor with a NUL answers an empty
-page, an order-by key with a NUL is never bound and reads as a property no object has, and a
+PostgreSQL this is done before the bind: a predicate with a NUL answers an empty
+page (a cursor carrying one is never sealed by this host, so on the listing and verb tiers it is refused
+`invalid-input` before the store), an order-by key with a NUL is never bound and reads as a property no object has, and a
 keyed lookup (grant, token-exchange `subject_token`, blob, deployment, attrs, registration) answers
 not found, so the exchange is `401 invalid_grant` as on Mem and Fs.
 

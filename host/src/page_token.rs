@@ -61,7 +61,8 @@ pub(crate) struct QueryIdentity<'a> {
     pub placed: Option<[u8; 32]>,
 }
 
-/// Why a token operation failed. One fixed message per variant, nothing about which check failed.
+/// Why a token operation failed. The message is fixed per variant (`PrefixRefused` carries the listing's
+/// fixed rule text) and says nothing about which check failed or what the caller sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PageTokenError {

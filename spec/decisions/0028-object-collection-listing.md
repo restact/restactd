@@ -192,7 +192,8 @@ prefix like `@shared/` reaches is non-addressable, so such a request would read 
 without the cap ever firing. `obj.query` refuses such a prefix with the same check.
 
 Nothing else is checked:
-- No length cap. The host caps path length nowhere, matching is linear
+- No length cap on the prefix. The host caps a stored object path at 1024 bytes, but a prefix is not a
+  stored path, matching is linear
   in the prefix, the token's size does not depend on it (the prefix is AAD, not plaintext), and the
   URI limit bounds it. A cap would be a number with no store rule behind it.
 - Other control characters, `:` and spaces are accepted. `is_addressable_object_path` accepts them
