@@ -709,7 +709,11 @@ fn a_replaced_for_each_that_throws_after_calling_the_collector_leaves_nothing_be
             "{name}.prototype.forEach = function (cb) {{ cb(cb, cb); throw 'boom'; }}; \
              var got; try {{ structuredClone({ctor}); }} catch (e) {{ got = e; }} return 'threw ' + got;"
         );
-        assert_eq!(torn_down(&body), "threw boom", "{what}: the script's own throw reaches the script and the runtime tears down");
+        assert_eq!(
+            torn_down(&body),
+            "threw boom",
+            "{what}: the script's own throw reaches the script and the runtime tears down"
+        );
     }
 }
 
@@ -720,7 +724,11 @@ fn a_replaced_for_each_that_keeps_the_collector_cannot_fill_it_after_the_clone()
             "var kept; {name}.prototype.forEach = function (cb) {{ kept = cb; }}; \
              var c = structuredClone({ctor}); kept(kept, kept); kept({{}}, 1); return 'size ' + c.size;"
         );
-        assert_eq!(torn_down(&body), "size 0", "{what}: a collector called after the clone is inert and the runtime tears down");
+        assert_eq!(
+            torn_down(&body),
+            "size 0",
+            "{what}: a collector called after the clone is inert and the runtime tears down"
+        );
     }
 }
 

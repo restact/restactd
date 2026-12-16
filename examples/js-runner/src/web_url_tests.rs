@@ -753,7 +753,13 @@ fn comparing_long_equal_length_names_is_charged_by_length_not_by_pair_count() {
     // Six names of 1 MiB that differ from the needle only in the last character: every compare runs to the end.
     let setup = "var p = new URLSearchParams(); var stem = 'a'.repeat(1048575); \
                  for (var q = 0; q < 6; q++) p.append(stem + q, ''); var near = stem + 'z'; var far = stem + 'zz';";
-    for (what, call) in [("has", "p.has(near);"), ("get", "p.get(near);"), ("getAll", "p.getAll(near);"), ("delete", "p.delete(near);"), ("set", "p.set(near, '');")] {
+    for (what, call) in [
+        ("has", "p.has(near);"),
+        ("get", "p.get(near);"),
+        ("getAll", "p.getAll(near);"),
+        ("delete", "p.delete(near);"),
+        ("set", "p.set(near, '');"),
+    ] {
         // Without the compare the loop finishes inside the cap (a needle one character longer is refused by its length).
         let n = if what == "set" { 3 } else { 6 };
         let control = looped(setup, &call.replace("near", "far"), n);
@@ -772,9 +778,12 @@ fn a_list_that_grows_by_doubling_is_held_by_its_capacity() {
         format!("var p = new URLSearchParams(); var v = 'v'.repeat(1048576); for (var k = 0; k < {n}; k++) p.append('a', v); return 'size ' + p.size;")
     };
     assert_eq!(js_heap(&appends(4), 24 * MIB), Ok("size 4".to_string()), "control: four 1 MiB values fit");
-    stopped(js_heap(&appends(16), 24 * MIB), "memory-limit", "sixteen 1 MiB values, which the list's capacity cannot fit beside the script's");
+    stopped(
+        js_heap(&appends(16), 24 * MIB),
+        "memory-limit",
+        "sixteen 1 MiB values, which the list's capacity cannot fit beside the script's",
+    );
 }
-
 
 #[test]
 fn a_hold_refused_for_a_small_block_ends_the_call_and_never_reaches_a_catch_clause() {
@@ -785,7 +794,11 @@ fn a_hold_refused_for_a_small_block_ends_the_call_and_never_reaches_a_catch_clau
     let (mut lo, mut hi) = (64 * 1024, 8 * 1024 * 1024);
     while hi - lo > 1 {
         let mid = (lo + hi) / 2;
-        if runs(mid).is_ok() { hi = mid } else { lo = mid }
+        if runs(mid).is_ok() {
+            hi = mid
+        } else {
+            lo = mid
+        }
     }
     let mut refused = 0;
     for heap in (hi.saturating_sub(64)..hi + 4096).step_by(2) {

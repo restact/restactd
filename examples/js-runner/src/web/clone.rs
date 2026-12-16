@@ -142,7 +142,8 @@ struct Ledger {
 /// Bytes the cap is told of at a time.
 const BLOCK: usize = 16 * 1024;
 /// What one cloned object costs the walk's own tables: the two tracked references and the index entry.
-const OBJECT_BYTES: usize = 2 * (std::mem::size_of::<(Value<'static>, Value<'static>)>() + 2 * std::mem::size_of::<usize>() + 1);
+const OBJECT_BYTES: usize =
+    2 * (std::mem::size_of::<(Value<'static>, Value<'static>)>() + 2 * std::mem::size_of::<usize>() + 1);
 /// What one open frame costs.
 const FRAME_BYTES: usize = 2 * std::mem::size_of::<Frame<'static>>();
 /// What one entry of a Map or Set costs the list it is collected into.
