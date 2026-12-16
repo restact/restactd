@@ -123,11 +123,9 @@ pub fn resource_method_class(method: &str) -> Option<Class> {
     RESOURCE_METHODS.iter().find(|(m, _)| *m == method).map(|(_, c)| *c)
 }
 
-/// The class of one `resources/read` of `path_and_query` (what follows `/v1/` on a host at `base_url`), judged on the
-/// path the request will carry once the URL layer has normalised it and the host has decoded it once. It is `Plain`
-/// only for a route that is provably `<obj>:<verb>/<property>` by the host's own rule (the last `:` splits the route, the
-/// object holds no `:` and no `/:` alias, the verb and the property are each one non-empty segment); anything else is
-/// `Send`, so a misjudgement costs a host `400` and never an unscoped request.
+/// The class of a `resources/read`, judged on the path the request will carry after URL normalisation and one decode.
+/// `Plain` only for a provable `<obj>:<verb>/<property>`; anything else is `Send`, so a misjudgement costs a host `400`,
+/// never an unscoped request (ADR-0203, `spec/decisions/0203-bridge-applies-write-scope-to-every-call.md`).
 pub fn resource_read_class(base_url: &str, path_and_query: &str) -> Class {
     let send = resource_method_class("resources/read").unwrap_or(Class::Send);
     let (Ok(base), Ok(url)) = (
@@ -275,6 +273,8 @@ mod tests {
             assert_eq!(class(path), want, "{path}");
         }
         assert_eq!(resource_read_class("not a url", "a:b/c"), Class::Send);
+        assert_eq!(resource_method_class("resources/list"), Some(Class::Plain));
+        assert_eq!(resource_method_class("resources/read"), Some(Class::Send));
         assert_eq!(resource_read_class("http://h:1/prefix", "a:b/code"), Class::Plain);
     }
 

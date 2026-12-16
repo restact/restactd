@@ -19,9 +19,8 @@ pub fn build_uri(host_base: &str, path: &str) -> String {
 
 /// Parse a `resources/read` URI against the bridge's configured `hosts`. Returns the
 /// owning host's index plus the path-and-query exactly as it appeared after `/v1/`
-/// (still URL-encoded, query string intact) — the string to hand `HostClient::
-/// read_object` verbatim, since the URI *is* the object's real URL and everything
-/// after `/v1/` is host business, not the bridge's to interpret.
+/// (still URL-encoded, query string intact), which `check_resource_path` must pass before it goes to
+/// `HostClient::read_object`.
 ///
 /// Returns `None` for anything that isn't `{host_base}/v1/{nonempty-path}` for one of
 /// `hosts`: a different origin, a non-`/v1/` path (e.g. `/v2/...`), or an empty object
@@ -39,9 +38,9 @@ pub fn parse_uri(hosts: &[HostClient], uri: &str) -> Option<(usize, String)> {
     None
 }
 
-/// Refuse a resource uri's `path_and_query` (what follows `/v1/`) whose path would address another object once the URL
-/// layer and the host have decoded it: a dot segment, a backslash, a control character or tab (the hazards
-/// `route::check_data_path` refuses for a tool). The query is checked for control characters only.
+/// Refuse a resource path that the URL layer or the host would fold to another route: a dot segment (also once a trailing
+/// space is trimmed), a backslash, a control character or a bad escape. The query allows all but control characters.
+/// Why: ADR-0203 (`spec/decisions/0203-bridge-applies-write-scope-to-every-call.md`).
 pub fn check_resource_path(path_and_query: &str) -> Result<(), String> {
     let (before_fragment, _) = path_and_query.split_once('#').unwrap_or((path_and_query, ""));
     let (path, query) = before_fragment.split_once('?').unwrap_or((before_fragment, ""));
@@ -54,7 +53,7 @@ pub fn check_resource_path(path_and_query: &str) -> Result<(), String> {
             return hazard("holds a backslash or a control character");
         }
     }
-    if decoded.split('/').any(|s| s == "." || s == "..") {
+    if [decoded.as_str(), decoded.trim_end_matches(' ')].iter().any(|d| d.split('/').any(|s| s == "." || s == "..")) {
         return hazard("holds a '.' or '..' segment, which would address a different object");
     }
     if query.chars().any(char::is_control) {
@@ -128,6 +127,7 @@ mod tests {
             "a:b/%2E%2E/c:d",
             "a:b/..\\c:d",
             "a:b/./c",
+            "a/b:c/.. ",
             "a%2Fb:c/%2e%2e/d:e",
             "a/%5Cb",
             "a%09b",

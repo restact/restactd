@@ -1861,7 +1861,12 @@ mod tests {
                 sites.push(current.clone());
             }
         }
-        assert!(sites.len() >= 5, "the scan found its send sites: {sites:?}");
+        assert_eq!(
+            sites.len(),
+            5,
+            "this file sends requests in {sites:?}; a new send site must call check_scope_class (add it to GUARDED) or be \
+             exempt with a reason (add it to EXEMPT), then update this count"
+        );
         for site in &sites {
             let exempt = EXEMPT.iter().any(|(f, _)| f == site);
             let applies = GUARDED.contains(&site.as_str()) && guarded.contains(site);
@@ -1900,12 +1905,16 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&file).unwrap();
+            // A bare `Client::new(` is a reqwest client only where reqwest's `Client` is imported.
+            let imports_client = text.contains("use reqwest::Client")
+                || text.lines().any(|l| l.contains("use reqwest::{") && l.contains("Client"));
             let builds = production_lines(&text).iter().any(|l| {
                 l.contains(".send()")
                     || l.contains("http_client_for(")
                     || l.contains("http_client_no_redirect(")
                     || l.contains("reqwest::Client::")
-                    || l.contains("build_client(")
+                    || l.contains(concat!("reqwest::", "get("))
+                    || (imports_client && (l.contains("Client::builder(") || l.contains("Client::new(")))
             });
             if builds {
                 stray.push(rel);

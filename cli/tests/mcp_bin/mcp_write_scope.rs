@@ -177,6 +177,9 @@ fn serve_one(mut stream: TcpStream, log: &Arc<Mutex<Vec<Seen>>>, cfg: &Cfg) {
                                "restact_code": if *status == 403 { "forbidden" } else { "invalid-input" }});
                 (*status, "application/problem+json", p.to_string(), echo)
             }
+            None if method == "GET" && (path == "/v1" || path.starts_with("/v1?")) => {
+                (200, "application/json", r#"{"objects":[{"path":"listed/obj","properties":1}]}"#.to_string(), echo)
+            }
             None => (200, "application/json", r#"{"ok":true}"#.to_string(), echo),
         }
     };
@@ -1259,6 +1262,7 @@ fn an_adversarial_resource_uri_is_refused_or_sent_with_the_scope() {
         "a:b/%2E%2E/c:d",
         "a:b/..\\c:d",
         "a:b/./c:d",
+        "a/b:c/.. ",
         "a%2Fb:c/%2e%2e/d:e",
         "a:b:c",
         "a%3Ab/c",
@@ -1328,4 +1332,31 @@ fn a_host_refusal_carries_no_echo_warning() {
         let text = said(&r);
         assert!(refused(&r) && !text.contains(WARNING), "{tool}: {text}");
     }
+}
+
+#[test]
+fn in_multi_host_mode_resources_list_leaves_out_a_host_without_the_feature() {
+    let _g = serial();
+    let without: Vec<&str> = FEATURES.iter().copied().filter(|f| *f != FEATURE).collect();
+    fn with_listing<'a>(f: &[&'a str]) -> Vec<&'a str> {
+        let mut v = f.to_vec();
+        v.push("object-listing");
+        v
+    }
+    let (a, b) =
+        (Stub::start(&with_listing(FEATURES), plain_verbs()), Stub::start(&with_listing(&without), plain_verbs()));
+    let hosts = format!("a={},b={}", a.url, b.url);
+    let mut s = Session::start(&[
+        ("RESTACT_MCP_HOSTS", hosts.as_str()),
+        ("RESTACT_MCP_BEARER_A", "tok-a"),
+        ("RESTACT_MCP_BEARER_B", "tok-b"),
+        ("RESTACT_MCP_FOREIGN_ACTIONS", "allow"),
+        (VAR, ONE),
+    ]);
+    let text = s.rpc("resources/list", json!({})).to_string();
+    assert!(text.contains(&format!("{}/v1/listed/obj", a.url)), "{text}");
+    assert!(!text.contains(&b.url), "host b is left out: {text}");
+    assert!(b.calls().is_empty(), "host b received nothing beyond discovery: {:?}", b.calls());
+    assert_eq!(a.calls().len(), 1);
+    assert!(a.calls()[0].scope.is_none(), "the list is a plain read");
 }

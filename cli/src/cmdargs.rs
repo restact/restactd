@@ -295,15 +295,18 @@ fn is_wire_path_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@/".contains(&c)
 }
 
-/// One percent-decoding of `raw`, as the host's path extractor does it; `None` for a bad escape or invalid UTF-8.
+/// One percent-decoding of `raw`; `None` for an escape that is not two hex digits, or for invalid UTF-8.
 pub fn percent_decode(raw: &str) -> Option<String> {
     let b = raw.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' {
-            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            let hex = b.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
             i += 3;
         } else {
             out.push(b[i]);
@@ -424,6 +427,15 @@ pub fn write_scope_value(paths: &[String], none: bool) -> Result<Option<String>,
 #[cfg(test)]
 mod write_scope_echo_tests {
     use super::write_scope_echo_confirms as confirms;
+
+    #[test]
+    fn a_percent_escape_is_two_hex_digits() {
+        use super::percent_decode;
+        assert_eq!(percent_decode("a%2Fb%2e").as_deref(), Some("a/b."));
+        for bad in ["%+e", "%-1", "% 1", "%zz", "%4", "%", "%ff"] {
+            assert_eq!(percent_decode(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn an_echo_confirms_only_the_same_scope() {

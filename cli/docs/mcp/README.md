@@ -283,9 +283,12 @@ would change state outside the scope; the bridge refuses it instead of sending i
 request scope, and a deploy can register lifecycle hooks, which run under their registrant (ADR-0187 D11). A call that starts a
 respond-async operation keeps the scope it started under, so polling it needs none (ADR-0187 D7). A resource read is classed by the route the host will see after the URL is normalised and decoded: only a plain
 `<object>:<verb>/<property>` goes without the scope, `resources/list` (`GET /v1`) goes without it, and every other read (an object, `?meta`,
-`<object>:<verb>`, anything with a percent escape) carries it. A resource uri whose path holds a dot segment, a backslash or a control
-character is refused before anything is sent, with or without the variable. Every tool call and every resource request (a read or a list)
-to a host without `invocation-write-scope` is refused before anything but discovery is sent.
+`<object>:<verb>`, anything with a percent escape) carries it. Under the variable, a verb-property read whose path needs a percent escape is
+therefore sent with the scope and the host answers 400. `resources/read` refuses, with or without the variable, a uri whose path holds a dot
+segment, a backslash, a control character or a bad escape, with nothing sent; an object whose name holds such a character is listed but not
+readable as a resource, and the object tools apply their own path rules. Every tool call and every resource read to a host without
+`invocation-write-scope` is refused before anything but discovery is sent; `resources/list` is refused on a single host, and in multi-host
+mode it leaves that host's resources out and sends it nothing.
 The host's own refusals (a write outside the scope, entry into another owner's `runs_as=owner` verb) reach the client as the host sent
 them. A successful answer to a request that sent a scope carries a warning when the host's `Restact-Write-Scope` echo does not match what
 was sent (paths compared exactly): on an invocation, a data tool, a blob tool, a `?meta` read and a resource read (as an added text
