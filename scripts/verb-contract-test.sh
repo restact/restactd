@@ -313,7 +313,7 @@ EOF
   jp_status "[$p] a URL over the 2 MiB input cap is a script error" "$p/30:weburl" 422 script-error
   jp_dep "$p/{id}:webidna" 'function invoke(i){ return new URL("http://café.example/").host; }'
   jp_status "[$p] a non-ASCII host is a script error" "$p/30:webidna" 422 script-error
-  jp_dep "$p/{id}:webheap" 'function invoke(i){ var a = []; for (var j = 0; j < 40000; j++) a.push({ j: j }); var kept = []; try { for (var k = 0; k < 400; k++) kept.push(structuredClone(a)); } catch (e) { return "caught"; } return "done"; }'
+  jp_dep "$p/{id}:webheap" 'function invoke(i){ var a = new ArrayBuffer(4194304); var kept = []; try { for (var k = 0; k < 40; k++) kept.push(structuredClone(a)); } catch (e) { return "caught"; } return "done"; }'
   jp_status "[$p] clones that outgrow the heap end the call" "$p/30:webheap" 507 memory-limit
   jp_dep "$p/{id}:webpollute" 'function invoke(i){ structuredClone(JSON.parse("{\"__proto__\":{\"polluted\":1}}")); new URLSearchParams("__proto__=1&polluted=2"); return ({}).polluted === undefined ? "clean" : "polluted"; }'
   jp_call "$p/30:webpollute"
