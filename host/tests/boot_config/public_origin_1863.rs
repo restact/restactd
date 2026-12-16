@@ -41,7 +41,7 @@ impl Drop for Proc {
 fn spawn(env: &[(&str, OsString)]) -> Proc {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for (k, _) in std::env::vars() {
-        if k.starts_with("RESTACT_") || k.starts_with("OTEL_") {
+        if k.starts_with("RESTACT_") {
             c.env_remove(k);
         }
     }
