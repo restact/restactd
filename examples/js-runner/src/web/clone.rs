@@ -130,7 +130,8 @@ impl Hasher for PtrHasher {
     }
 }
 
-/// Rust memory the walk keeps for a graph a script can grow, told to the script heap's cap in blocks (D3 R2).
+/// Rust memory the walk keeps for a graph a script can grow, told to the script heap's cap in blocks (ADR-0199 D3). Each table
+/// is charged twice its element, the most a vector that doubles holds once it has grown.
 #[derive(Default)]
 struct Ledger {
     held: Vec<Charge>,
@@ -140,10 +141,12 @@ struct Ledger {
 
 /// Bytes the cap is told of at a time.
 const BLOCK: usize = 16 * 1024;
-/// What one cloned object costs the walk's own tables: the two tracked references, the index entry and the vector's slack.
-const OBJECT_BYTES: usize = 96;
+/// What one cloned object costs the walk's own tables: the two tracked references and the index entry.
+const OBJECT_BYTES: usize = 2 * (std::mem::size_of::<(Value<'static>, Value<'static>)>() + 2 * std::mem::size_of::<usize>() + 1);
 /// What one open frame costs.
-const FRAME_BYTES: usize = 96;
+const FRAME_BYTES: usize = 2 * std::mem::size_of::<Frame<'static>>();
+/// What one entry of a Map or Set costs the list it is collected into.
+const ENTRY_BYTES: usize = 2 * std::mem::size_of::<Value<'static>>();
 
 impl Ledger {
     fn add(&mut self, ctx: &Ctx, bytes: usize) -> Result<()> {
@@ -460,13 +463,20 @@ impl<'a, 'js> Cloner<'a, 'js> {
         };
         live(ctx)?;
         let cause = buffer::own_data(ctx, v, c"cause")?;
-        let global: Value = ctx.globals().get(name)?;
-        live(ctx)?;
-        let proto: Option<Value> = global.as_object().map(|c| c.get("prototype")).transpose()?;
-        live(ctx)?;
-        let proto = match proto.filter(Value::is_object) {
+        let proto = match buffer::error_proto(ctx, name)? {
             Some(p) => p,
-            None => buffer::class_proto(ctx, buffer::class_id(v))?,
+            None if name == "Error" => buffer::class_proto(ctx, buffer::class_id(v))?,
+            // The engine raises neither EvalError nor URIError itself, so their prototypes are reachable only through the global.
+            None => {
+                let global: Value = ctx.globals().get(name)?;
+                live(ctx)?;
+                let proto: Option<Value> = global.as_object().map(|c| c.get("prototype")).transpose()?;
+                live(ctx)?;
+                match proto.filter(Value::is_object) {
+                    Some(p) => p,
+                    None => buffer::class_proto(ctx, buffer::class_id(v))?,
+                }
+            }
         };
         let dst = buffer::new_object_of_class(ctx, &proto, buffer::class_id(v))?;
         let dst_obj = dst.as_object().ok_or(Error::Exception)?;
@@ -495,7 +505,7 @@ impl<'a, 'js> Cloner<'a, 'js> {
                 let mut s = sink.borrow_mut();
                 let Some((items, ledger)) = s.as_mut() else { return Ok(()) };
                 meter::charge(&ctx, 2)?;
-                ledger.add(&ctx, std::mem::size_of::<Value>() * 2)?;
+                ledger.add(&ctx, ENTRY_BYTES * if pair { 2 } else { 1 })?;
                 if pair {
                     items.push(key);
                 }

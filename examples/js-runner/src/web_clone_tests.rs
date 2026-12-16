@@ -730,3 +730,49 @@ fn a_collector_that_sees_itself_among_the_entries_is_cloned_or_refused_cleanly()
                 try { structuredClone(new Map([[1, 2]])); return 'cloned'; } catch (e) { return 'refused ' + e.name; }";
     assert_eq!(torn_down(body), "refused DataCloneError", "a function entry is not cloneable");
 }
+
+#[test]
+fn a_cloned_error_takes_its_prototype_from_the_engine_not_the_global() {
+    okc(r#"
+        need('structuredClone');
+        var names = ['TypeError', 'RangeError', 'ReferenceError', 'SyntaxError'];
+        var real = names.map(function (n) { return globalThis[n]; });
+        var RealError = Error;
+        var sources = real.map(function (C) { return new C('m'); });
+        names.forEach(function (n) { globalThis[n] = function Fake() {}; globalThis[n].prototype = {}; });
+        globalThis.Error = function FakeError() {}; globalThis.Error.prototype = {};
+        sources.forEach(function (e, i) {
+            var c = structuredClone(e);
+            eq(names[i] + ' is an instance of the original', c instanceof real[i], true);
+            eq(names[i] + ' is an Error', c instanceof RealError, true);
+            eq(names[i] + ' name', c.name, names[i]);
+        });
+        var plain = structuredClone(new RealError('p'));
+        eq('Error is an instance of the original', plain instanceof RealError, true);
+        return done();
+    "#);
+}
+
+#[test]
+fn a_data_view_whose_prototype_getters_were_replaced_clones_or_refuses_cleanly() {
+    okc(r#"
+        need('structuredClone');
+        var make = function () { return new DataView(new ArrayBuffer(8), 2, 4); };
+        var other = new ArrayBuffer(3);
+        [['buffer', function () { return other; }], ['buffer', function () { return 1; }], ['byteLength', function () { return 1e300; }],
+         ['byteLength', function () { return NaN; }], ['byteOffset', function () { return -1; }], ['byteOffset', function () { return 1e9; }]
+        ].forEach(function (c) {
+            var dv = make();
+            var saved = Object.getOwnPropertyDescriptor(DataView.prototype, c[0]);
+            Object.defineProperty(DataView.prototype, c[0], { get: c[1], configurable: true });
+            var r;
+            try { var k = structuredClone(dv); r = k instanceof DataView ? 'view' : 'wrong'; } catch (e) { r = e.name; }
+            var d;
+            try { d = typeof new TextDecoder().decode(dv); } catch (e) { d = e.name; }
+            Object.defineProperty(DataView.prototype, c[0], saved);
+            eq(c[0] + ' replaced: clone', ['view', 'DataCloneError', 'RangeError', 'TypeError'].indexOf(r) >= 0, true);
+            eq(c[0] + ' replaced: decode', ['string', 'TypeError', 'RangeError'].indexOf(d) >= 0, true);
+        });
+        return done();
+    "#);
+}

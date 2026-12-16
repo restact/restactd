@@ -434,6 +434,30 @@ pub(crate) fn class_proto<'js>(ctx: &Ctx<'js>, class: u32) -> Result<Value<'js>>
     adopt(ctx, unsafe { qjs::JS_GetClassProto(ctx.as_raw().as_ptr(), class) })
 }
 
+/// The realm's own prototype for the error type `name`, read off an error the engine raises itself, so it does not depend on the
+/// global a script may have replaced. `None` for the names the engine cannot raise.
+pub(crate) fn error_proto<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<Value<'js>>> {
+    let _ = match name {
+        "RangeError" => rquickjs::Exception::throw_range(ctx, ""),
+        "ReferenceError" => rquickjs::Exception::throw_reference(ctx, ""),
+        "SyntaxError" => rquickjs::Exception::throw_syntax(ctx, ""),
+        "TypeError" => rquickjs::Exception::throw_type(ctx, ""),
+        _ => return Ok(None),
+    };
+    let raised = ctx.catch();
+    // SAFETY: `raised` is a live object; the result is an owned reference or the exception is pending.
+    adopt(ctx, unsafe { qjs::JS_GetPrototype(ctx.as_raw().as_ptr(), raised.as_raw()) }).map(Some)
+}
+
+/// The class ids of the engine's own enum are fixed by the vendored source: Iterator is this many after BigInt (BigInt, Map, Set,
+/// WeakMap, WeakSet, Iterator). `web_url_tests` pins the offset against the global read before a script runs.
+pub(crate) const ITERATOR_AFTER_BIGINT: u32 = 5;
+
+/// `%Iterator.prototype%`, the realm's own, whatever a script has done to `globalThis.Iterator`.
+pub(crate) fn iterator_proto<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    class_proto(ctx, plain_classes(ctx)?.bigint + ITERATOR_AFTER_BIGINT)
+}
+
 /// The value of an own property of `proto`, reading an accessor by calling its getter on `this`. A missing property is
 /// `undefined`.
 fn own_property_value<'js>(ctx: &Ctx<'js>, proto: &Value<'js>, name: &CStr, this: &Value<'js>) -> Result<Value<'js>> {

@@ -31,12 +31,16 @@ pub(crate) fn charge(ctx: &Ctx, units: usize) -> Result<()> {
     Ok(())
 }
 
+/// The smallest block the probe asks the engine's allocator for: above the engine's small-block arenas.
+const PROBE_FLOOR: usize = 4096;
+
 /// Holds `bytes` of the script heap for Rust memory a script can make grow. When they do not fit, the engine is asked for the
 /// same bytes: it refuses, records the refusal and ends the call, as it does for every allocation of its own.
 pub(crate) fn hold(ctx: &Ctx, bytes: usize) -> Result<Charge> {
     if let Some(c) = Charge::try_new(bytes) {
         return Ok(c);
     }
-    buffer::probe_alloc(ctx, bytes);
+    // A block of 512 bytes or less comes from an arena the cap does not see, so the probe is never smaller than that.
+    buffer::probe_alloc(ctx, bytes.max(PROBE_FLOOR));
     Charge::try_new(bytes).ok_or(Error::Exception)
 }
