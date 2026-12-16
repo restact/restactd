@@ -70,7 +70,7 @@ so the outer owner reads back what it can now rewrite.
 
 ### D4 — Scope
 
-The decision runs in the parent for every caller that reaches it, and the isolating executor hands the call to its in-process executor in the parent and the worker is not involved, so both
+The decision runs in the parent for every caller that reaches it, and the isolating executor hands the call to its in-process executor in the parent. The worker is not involved, so both
 backends and every store answer alike. Verbs cannot write `$policy` at any tier and never reach `?meta=`. A
 delegated read-only grant is refused every `PUT`, and a sub-token never reaches a `$policy` write. No environment
 variable, wire format or store change; with `RESTACT_POLICY_INHERITANCE` off nothing changes.
@@ -120,6 +120,8 @@ policy tool. The verb tier is unaffected. Seeding (ADR-0193) writes as anonymous
   governance auditable. Added here: the ancestor guard forces the parent-first order, so bob chose to build under
   alice's object; ADR-0158's replay floor records the authorization change for subscribers; `?meta=provenance` shows
   alice as the last writer to anyone who may read the object.
+- **Existence of an unreadable anchor.** A caller refused a `$policy` write under an anchor it cannot read learns
+  that a governing anchor exists above the object, but not its path.
 - **Depth 2.** The owner of the outermost anchor does not manage a marked anchor two levels down; the anchor between
   does. The outer owner reaches it by un-marking the middle anchor, editing, and re-marking, which briefly re-governs
   the middle subtree. A\* would remove the detour and stays a maintainer option; no conformance check pins the
@@ -127,4 +129,4 @@ policy tool. The verb tier is unaffected. Seeding (ADR-0193) writes as anonymous
 
 ## References
 
-ADR-0052, ADR-0062, ADR-0064, ADR-0111, ADR-0118, ADR-0158; restactd#1320 (owner-only `$policy`), restactd#2184.
+ADR-0031, ADR-0034, ADR-0052, ADR-0062, ADR-0064, ADR-0111, ADR-0118, ADR-0158, ADR-0193; restactd#1320 (owner-only `$policy`), restactd#2184.

@@ -4749,7 +4749,7 @@ impl ExecCtx {
         }
         let detail = match self.nearest_marked_anchor(object_path) {
             // The anchor is named only to a caller its read admits (as check_creation_gate does), so the
-            // refusal never confirms an anchor the caller cannot see.
+            // refusal never names an anchor the caller cannot see.
             Ok(Some((anchor, a_attrs))) => {
                 let owner = acl_owner_of(&a_attrs, None);
                 let readable =
