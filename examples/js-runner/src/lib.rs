@@ -83,6 +83,8 @@ mod web_clone_tests;
 #[cfg(test)]
 mod web_crypto_tests;
 #[cfg(test)]
+mod web_heap_measure;
+#[cfg(test)]
 mod web_hostile_tests;
 #[cfg(test)]
 mod web_lazy_tests;

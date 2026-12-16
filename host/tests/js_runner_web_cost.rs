@@ -93,6 +93,11 @@ const OPS: &[(&str, &str, &str)] = &[
     ("URL parse of 32 Ki characters (the input cap)", "var s = 'http://a/' + 'p'.repeat(32768 - 9);", "new URL(s)"),
     ("URL parse of 32 Ki two-byte characters", "var s = 'http://a/' + String.fromCharCode(233).repeat(32768 - 9);", "new URL(s)"),
     ("URL parse of 32 Ki three-byte characters", "var s = 'http://a/' + String.fromCharCode(0x20ac).repeat(32768 - 9);", "new URL(s)"),
+    (
+        "URL parse of 32 Ki astral path (the input cap)",
+        "var s = 'http://a/' + String.fromCodePoint(0x1f600).repeat((32768 - 10) >> 1) + 'x';",
+        "new URL(s)",
+    ),
     ("URL href of 32 Ki", "var u = new URL('http://a/' + 'p'.repeat(32768 - 9));", "u.href"),
     ("URL pathname set, short", "var u = new URL('http://a/b');", "u.pathname = '/c/d'"),
     ("URLSearchParams parse, 16 pairs", "var s = 'a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&i=9&j=10&k=11&l=12&m=13&n=14&o=15&p=16';", "new URLSearchParams(s)"),

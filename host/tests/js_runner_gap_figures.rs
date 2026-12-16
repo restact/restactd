@@ -85,6 +85,7 @@ const CLASSES: &[Class] = &[
     Class { class: "crypto.getRandomValues", issue: "#2198", workload: "getRandomValues of a Uint8Array of 64 KiB", setup: "var u = new Uint8Array(65536);", hot: "crypto.getRandomValues(u);", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "parse of a 32 Ki path (the input cap)", setup: "var s = 'http://a/' + 'p'.repeat(32768 - 9);", hot: "new URL(s);", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "parse of a 32 Ki path of spaces, each encoded to three bytes", setup: "var s = 'http://a/' + ' '.repeat(32768 - 10) + 'x';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a 32 Ki path of astral characters (16,379 pairs of units, each pair encoded to twelve bytes)", setup: "var s = 'http://a/' + String.fromCodePoint(0x1f600).repeat((32768 - 10) >> 1) + 'x';", hot: "new URL(s);", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "parse of a 32 Ki query", setup: "var s = 'http://a/?' + 'q'.repeat(32768 - 10);", hot: "new URL(s);", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "parse of a 32 Ki fragment", setup: "var s = 'http://a/#' + 'f'.repeat(32768 - 10);", hot: "new URL(s);", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "parse of a path of 32 Ki two-byte characters (64 KiB of UTF-8, 192 KiB encoded)", setup: "var s = 'http://a/' + String.fromCharCode(233).repeat(32768 - 9);", hot: "new URL(s);", teardown: false },
