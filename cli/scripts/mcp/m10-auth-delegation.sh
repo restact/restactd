@@ -263,6 +263,132 @@ run_access_round() {
   section_done run_access_round
 }
 
+# M10 — RESTACT_MCP_WRITE_SCOPE (ADR-0187): the relay shape. alice's harness-only writer is a runs_as=owner action whose
+# execute list admits the agent and which checks its invoker; bob, who owns another object, deploys a relay with a *:write
+# call edge and the same execute list. A bridge started with RESTACT_MCP_FOREIGN_ACTIONS=allow sends the agent's call through
+# bob's relay unscoped, so alice's writer runs; the configured scope must make the host refuse that composed entry.
+run_write_scope_round() {
+  say "M10 — RESTACT_MCP_WRITE_SCOPE: a relay to another owner's runs_as=owner writer, the data plane under a prefix, startup refusals"
+  local AGENT PW SCOPE_VAR="RESTACT_MCP_WRITE_SCOPE" PFX='"agent/notes"' pol W_RC R_RC S_RC v out rc held
+  AGENT=$(mint_sub agent)
+  held=$(mktemp "${TMPDIR:-/tmp}/m10-write-scope-held.XXXXXX")
+  marker() { curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/vault" | jq -r '.marker // "absent"'; }
+  reset_marker() { req PUT "$BASE/v1/vault" '{"marker":"none"}' "$ALICE"; }
+  share_with_agent() { # <owner-token> <route>: add the agent to the execute list, leaving the rest of the policy
+    pol=$(curl -gs -H "authorization: Bearer $1" "$BASE/v1/$2/policy" | jq -c '.execute=["owner","sub:agent"]')
+    req PUT "$BASE/v1/$2/policy" "$pol" "$1"
+  }
+  m10_status_is() { printf '%s' "$BODY" | jq -e --argjson s "$1" '.result.structuredContent.status == $s' >/dev/null 2>&1; }
+  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; rm -f "$held"; return 0; }
+  req GET "$BASE/.well-known/restact" "" "$AGENT"
+  printf '%s' "$BODY" | jq -e '.service.features | index("invocation-write-scope") != null' >/dev/null 2>&1 \
+    && ok "the reference host advertises invocation-write-scope" || bad "the host lacks invocation-write-scope; every row below is meaningless"
+  req PUT "$BASE/v1/vault" '{"marker":"none"}' "$ALICE"; is_2xx || bad "seed vault ($RC): $BODY"
+  req PUT "$BASE/v1/hub" '{"x":1}' "$BOB"; is_2xx || bad "seed hub ($RC): $BODY"
+  # Under the default pairwise identity alice cannot name the agent in code; her own probe tells her the keyed name.
+  deploy_js "vault:whoami" "function&exec=public" "" "$ALICE" 'function invoke(i){ return caller.subject(); }'
+  is_2xx || bad "deploy vault:whoami ($RC): $BODY"
+  PW=$(curl -gs -H "authorization: Bearer $AGENT" "$BASE/v1/vault:whoami" | tr -d '"\r\n')
+  deploy_js "vault:write" "action&runs_as=owner&invoker=1&object=allow" "" "$ALICE" \
+    "function invoke(i){ if (caller.invoker() !== \"$PW\") { throw new Error(\"invoker is not the agent\"); } obj.set(\"marker\", \"written\"); return \"ok\"; }"
+  W_RC="$RC"
+  share_with_agent "$ALICE" vault:write
+  case "$W_RC" in
+    2??) is_2xx && [ -n "$PW" ] && ok "alice deploys her runs_as=owner writer (execute: owner and the agent), checking the invoker against '${PW:0:8}...'" \
+      || bad "writer share or invoker name failed (policy $RC, invoker name '$PW'): $BODY" ;;
+    *) bad "writer deploy failed ($W_RC)" ;;
+  esac
+  deploy_js "hub:relay" "action" "*:write" "$BOB" 'function invoke(i){ return compose("vault:write", ""); }'
+  R_RC="$RC"
+  share_with_agent "$BOB" hub:relay
+  case "$R_RC" in
+    2??) is_2xx && ok "bob deploys his relay (*:write call edge, execute: owner and the agent)" || bad "relay share failed ($RC): $BODY" ;;
+    *) bad "relay deploy failed ($R_RC)" ;;
+  esac
+
+  # Control against the host alone: its refusal of the composed entry is live today, so the rows below test the bridge.
+  S_RC=$(curl -gs -o "$held" -w '%{http_code}' -X POST -H "authorization: Bearer $AGENT" -H 'content-type: application/json' \
+    -H "Restact-Write-Scope: $PFX" -d '{}' "$BASE/v1/hub:relay")
+  [ "$S_RC" = 403 ] && grep -q 'another owner' "$held" \
+    && ok "control: the host itself refuses the relay under a scope (403, another owner's authority)" \
+    || bad "control: the host did not refuse a scoped relay: $S_RC $(head -c 300 "$held")"
+  reset_marker
+
+  # Control: no variable. The fixture is live and the relay writes alice's marker.
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$AGENT" RESTACT_MCP_FOREIGN_ACTIONS=allow
+  m10_call invoke_verb '{"route":"hub:relay","input":{}}'
+  m10_tool_ok && ok "control: through an allow bridge with no write scope the relay call succeeds" \
+    || bad "control: the relay did not run, so the fixture is not live: $(m10_tool_text)"
+  [ "$(marker)" = written ] && ok "control: alice's marker was written through bob's relay" || bad "control: marker is '$(marker)', the relay never reached the writer"
+  mcp_stop
+  reset_marker
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$AGENT" RESTACT_MCP_FOREIGN_ACTIONS=allow "$SCOPE_VAR=$PFX"
+  m10_call invoke_verb '{"route":"hub:relay","input":{}}'
+  m10_tool_err && ok "a write scope makes the relay call a tool error" || bad "the relay ran under $SCOPE_VAR=$PFX: $(m10_tool_text)"
+  if m10_status_is 403 && m10_tool_text | grep -q "does not enter a verb that runs with another owner"; then
+    ok "...it is the host's own refusal, status 403 and its wording, unchanged"
+  else
+    bad "not the host's refusal of the composed entry: $(m10_tool_text) / $(printf '%s' "$BODY" | jq -c '.result.structuredContent' 2>/dev/null)"
+  fi
+  [ "$(marker)" = none ] && ok "alice's marker is unchanged" || bad "alice's marker changed to '$(marker)' under a write scope"
+  # Inside the prefix the agent's own data-plane write goes through; outside it the host refuses it.
+  m10_call put_object '{"path":"agent/notes/n1","value":{"v":1}}'
+  m10_tool_ok && ok "under the scope the agent's write inside the prefix succeeds" || bad "inside-prefix write refused: $(m10_tool_text)"
+  m10_call put_object '{"path":"agent/other/n2","value":{"v":2}}'
+  if m10_tool_err && m10_status_is 403 && m10_tool_text | grep -Eqi "outside this request.s write scope"; then
+    ok "the agent's write outside the prefix is the host's 403, outside this request's write scope"
+  else
+    bad "outside-prefix write not refused by the host: $(m10_tool_text)"
+  fi
+  req GET "$BASE/v1/agent/other/n2" "" "$AGENT"
+  [ "$RC" = 404 ] && ok "...and nothing was created outside the prefix" || bad "agent/other/n2 exists or is unreadable ($RC): $BODY"
+  mcp_stop
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$AGENT" RESTACT_MCP_FOREIGN_ACTIONS=allow "$SCOPE_VAR=none"
+  m10_call invoke_verb '{"route":"hub:relay","input":{}}'
+  if m10_tool_err && m10_status_is 403 && m10_tool_text | grep -q "does not enter a verb that runs with another owner"; then
+    ok "$SCOPE_VAR=none: the relay is refused by the host (403)"
+  else
+    bad "the relay was not refused under none: $(m10_tool_text)"
+  fi
+  [ "$(marker)" = none ] && ok "$SCOPE_VAR=none: alice's marker is unchanged" || bad "alice's marker changed to '$(marker)' under none"
+  mcp_stop
+  stop_host
+  rm -f "$held"
+
+  # Startup: a malformed value never reaches a host.
+  for v in 'agent/notes' ''; do
+    out=$(env RESTACT_MCP_HOST_URL="$BASE" "$SCOPE_VAR=$v" "$VBIN" mcp </dev/null 2>&1 >/dev/null); rc=$?
+    if [ "$rc" = 2 ] && printf '%s' "$out" | grep -q "$SCOPE_VAR"; then ok "$SCOPE_VAR='$v' exits 2 naming the variable"
+    else bad "$SCOPE_VAR='$v': rc=$rc out=$(printf '%s' "$out" | head -c 300)"; fi
+  done
+
+  # A host that does not advertise the feature: every call is refused by the bridge, nothing is sent beyond discovery.
+  STUB_LOG=$(mktemp "${TMPDIR:-/tmp}/m10-write-scope.XXXXXX")
+  m10_start_stub "\"data-plane\""
+  mcp_start RESTACT_MCP_HOST_URL="http://127.0.0.1:$M10_STUB_PORT" RESTACT_MCP_BEARER="$AGENT" "$SCOPE_VAR=$PFX"
+  m10_call get_object '{"path":"rooms/lobby"}'
+  refused_as tool "$SCOPE_VAR" && printf '%s' "$BODY" | grep -q 'invocation-write-scope' \
+    && ok "a host without invocation-write-scope: the call is refused, naming $SCOPE_VAR and the feature" \
+    || bad "the unadvertising host was served: $BODY"
+  if grep -q 'GET /.well-known/restact' "$STUB_LOG" && ! grep -q 'GET /v1' "$STUB_LOG"; then
+    ok "...and the host saw discovery and nothing else"
+  else
+    bad "the stub saw something beyond discovery, or no discovery at all: $(head -c 300 "$STUB_LOG")"
+  fi
+  mcp_stop
+  : >"$STUB_LOG"
+  mcp_start RESTACT_MCP_HOST_URL="http://127.0.0.1:$M10_STUB_PORT" RESTACT_MCP_BEARER="$AGENT"
+  m10_call get_object '{"path":"rooms/lobby"}'
+  grep -q 'GET /v1/rooms/lobby' "$STUB_LOG" \
+    && ok "control: without the variable the same host receives the read" || bad "control: the read never reached the stub: $(head -c 300 "$STUB_LOG")"
+  mcp_stop
+  m10_stop_stub
+  rm -f "$STUB_LOG"
+  section_done run_write_scope_round
+}
+
 run_delegation_round() {
   say "M10 — boundVia in get_verb, deployedVia in verb_history, and the delegation-bound wording"
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
@@ -381,6 +507,7 @@ run_m10() {
   run_listing_gate_round
   run_provenance_round
   run_access_round
+  run_write_scope_round
   run_delegation_round
   force_stop_host
   section_done m10
@@ -1572,6 +1699,6 @@ run_m17
 cleanup_m17
 run_m11
 cleanup_m11
-MCP_SECTIONS="run_listing_gate_round run_provenance_round run_access_round run_delegation_round m10 m15 m16 m17 m11"
-MCP_EXPECT_ROWS=232
+MCP_SECTIONS="run_listing_gate_round run_provenance_round run_access_round run_write_scope_round run_delegation_round m10 m15 m16 m17 m11"
+MCP_EXPECT_ROWS=251
 summary

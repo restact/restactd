@@ -1222,6 +1222,52 @@ mod tests {
     }
 
     #[test]
+    fn write_scope_variable_parsing_and_rejection() {
+        const VAR: &str = "RESTACT_MCP_WRITE_SCOPE";
+        let sixteen = (0..16).map(|i| format!("\"p{i}\"")).collect::<Vec<_>>().join(", ");
+        let seventeen = (0..17).map(|i| format!("\"p{i}\"")).collect::<Vec<_>>().join(", ");
+        assert!(Config::from_vars(&vars(&[])).is_ok(), "unset is no scope");
+        for raw in
+            ["none", " none ", "\"a\"", "\"agent/notes\"", "  \"a/b\" ,\"c\"\t", "\"a/b\",\"c\"", sixteen.as_str()]
+        {
+            let got = Config::from_vars(&vars_owned(vec![(VAR.into(), raw.into())]));
+            assert!(got.is_ok(), "{raw:?} is a scope the host accepts: {:?}", got.err());
+        }
+        for raw in [
+            "",
+            "   ",
+            "agent/notes",
+            "\"agent/notes",
+            "\"a\", ",
+            "\"a\",,\"b\"",
+            "none, \"a\"",
+            "\"a\", none",
+            "None",
+            "NONE",
+            "none;x=1",
+            "\"a\";x=1",
+            "(\"a\" \"b\")",
+            "\"a\" \"b\"",
+            "\"\"",
+            "\"a/\"",
+            "\"/a\"",
+            "\"a//b\"",
+            "\"a/../b\"",
+            "\"a/./b\"",
+            "\"a/@b\"",
+            "\"demo:act\"",
+            "\"a/*\"",
+            "\"a/{id}\"",
+            "\"a b\"",
+            "\"é\"",
+            seventeen.as_str(),
+        ] {
+            let msg = Config::from_vars(&vars_owned(vec![(VAR.into(), raw.into())])).expect_err(raw).to_string();
+            assert!(msg.contains(VAR), "{raw:?}: {msg}");
+        }
+    }
+
+    #[test]
     fn foreign_actions_mode_parsing_and_rejection() {
         use crate::mcp::foreign::ForeignActions;
         assert_eq!(Config::from_vars(&vars(&[])).unwrap().foreign_actions, ForeignActions::ReadOnly);
