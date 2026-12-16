@@ -114,7 +114,9 @@ pub(crate) fn url<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
             ctx.clone(),
             |ctx: Ctx<'js>, input: Opt<Value<'js>>, base: Opt<Value<'js>>| -> Result<Value<'js>> {
                 match parse_args(&ctx, input.0, base.0)? {
-                    Parsed::Url(parsed) => Ok(Class::instance(ctx.clone(), UrlObject::new(&ctx, parsed)?)?.into_value()),
+                    Parsed::Url(parsed) => {
+                        Ok(Class::instance(ctx.clone(), UrlObject::new(&ctx, parsed)?)?.into_value())
+                    }
                     Parsed::Invalid | Parsed::TooLong => Ok(Value::new_null(ctx)),
                 }
             },
