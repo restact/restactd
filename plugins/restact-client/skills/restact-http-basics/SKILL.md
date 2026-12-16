@@ -98,7 +98,7 @@ taken from discovery, input placement, problem+json decoding). A function is a
 `GET`, an action a `POST`; `--get` / `--post` override that:
 
 ```sh
-restact call docs:wordCount --query input='some text'      # function (GET)
+restact call docs:wordCount --input 'some text'            # function (GET): --input is the ?input= query; --input-file FILE or - sends the GET body
 restact call demo:run --input 'echo hi'                    # action (POST); demo:run exists only on a host whose RESTACT_SEED_DIRS names examples/
 restact call notes:publish --idempotency-key k1            # retry-safe
 restact call ws/1:summarize --write-scope ws/1             # bound every write of the call to ws/1 (or --write-scope-none)

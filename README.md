@@ -149,19 +149,21 @@ function invoke(input) {
   return `Hello, ${input || "world"}!`;
 }
 EOF
-restact deploy hello.js --verb greeter:hello --kind function
+restact deploy hello.js --verb greeter:hello --kind function --produces text/plain
 restact call greeter:hello --query input=Ada          # Hello, Ada!
 ```
 
 `--kind function` makes the verb a function: callers use GET (a POST returns `405`) and the host
 refuses any write it attempts. The language comes from the file extension. Verb names are camelCase.
+A script verb answers `application/json` unless it says otherwise, so a verb that returns text sets
+`produces=text/plain`, as this one does; the next verb returns an object and needs nothing.
 
 Underneath, `deploy` is one `POST` of the file to `/v1/modules`, and `call` is a `GET` on the
 verb's route. The same two steps with curl show the raw protocol:
 
 ```sh
 curl -X POST --data-binary @hello.js \
-  'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript'
+  'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript&produces=text/plain'
 curl 'localhost:8080/v1/greeter:hello?input=Ada'
 ```
 
@@ -172,7 +174,7 @@ An action bound to every object under `pages/` can write that object's data:
 ```sh
 cat > visit.js <<'EOF'
 function invoke(input) {
-  const n = (obj.get("visits") ?? 0) + 1;
+  const n = Number(obj.get("visits") ?? 0) + 1;
   obj.set("visits", n);
   return { visits: n };
 }

@@ -70,6 +70,8 @@ that string themselves (see the JavaScript section's `JSON.parse` idiom below).
 A verb's return value becomes the tool result:
 
 - A **string** return value passes through as the response body verbatim.
+- **Media type.** A JavaScript or Python verb deployed without `produces` declares `application/json`, so it
+  should return JSON (an object, array or JSON text). A verb that returns text sets `produces=text/plain`.
 - An **object or array** return value is JSON-stringified.
 - **`null`/`undefined`** (or no return at all) produces an empty body.
 - An **uncaught error**'s message becomes the RFC 9457 problem `detail` your MCP tool
@@ -107,7 +109,7 @@ anything). Without it a verb answers `200` with its output.
 ```js
 function handle(input) {
   if (input === "") return { status: 422, headers: { "content-type": "text/plain" }, body: "send the text" };
-  const n = (obj.get("count") || 0) + 1;            // numbers each note
+  const n = Number(obj.get("count") || 0) + 1;      // numbers each note
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);       // the new resource is a child object
   return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };

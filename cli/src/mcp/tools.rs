@@ -991,7 +991,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
         "produces".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "The media type this verb's output is produced as, e.g. \"text/plain\". Omit to use the host's default."
+            "description": "The media type this verb's output is produced as, e.g. \"text/plain\". Omit for the default: `application/json` for a JavaScript or Python verb (so a verb that returns text sets `text/plain`), `application/octet-stream` for a wasm verb."
         }),
     );
     properties.insert(

@@ -85,9 +85,11 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    restact deploy ./look.js --verb 'rooms/{id}:look' --kind function \
        --lib ./_lib.js
    restact deploy ./sum.js --verb docs:summarize \
-       --calls docs:wordCount --produces application/json
+       --calls docs:wordCount
    restact deploy ./wc2.js --verb docs:wordCount --update   # replace code
    ```
+
+   A script verb answers `application/json` unless it declares another `--produces` type; a verb that returns text sets `--produces text/plain`.
 
    The language comes from the file extension (`.wasm`, `.js`, `.py`); any other
    extension is refused locally. Set the server with `--url <base-url>` or
@@ -95,7 +97,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    `--input-schema FILE`, `--output-schema FILE` (JSON Schema 2020-12, host feature
    `verb-schemas`), `--fuel`, `--mem-mb`, `--wall-ms`, `--runs-as owner|caller`,
    `--deny <cap>`, `--create-only`, and for an HTTP-shaped verb `--http`,
-   `--request-header`, `--http-produces`, `--redirects` (host feature `verb-http-handler`). `--update` replaces only the code and takes no other option except `--lib`.
+   `--request-header`, `--http-produces`, `--redirects` (host feature `verb-http-handler`). `--update` replaces only the code and takes no other option except `--lib`. A deploy of an existing route without `--update` resets every option it leaves out (the policy and data-property declarations are kept); `restact deploy` warns on stderr, naming the flags, before it does.
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
    `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`, and the

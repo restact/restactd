@@ -123,6 +123,8 @@ undefined. Two type files declare them. They list exactly what the two runners i
 `make check-verb-types` fails when a runner, the WIT or a type file drifts from
 [`bindings.json`](bindings.json).
 
+A release carries the same three files, so a verb author without a checkout has them: under `share/restactd/types/` (`js/restact.d.ts`, `python/restact.pyi`, `python/__builtins__.pyi`) in the `restactd` and `restactd-full` archives and at `/usr/local/share/restactd/types/` in the images, and under `share/restact/types/` in the `restact` client archive.
+
 **JavaScript.** [`js/restact.d.ts`](js/restact.d.ts) is a global script file. Copy it next to your
 verb and reference it from the verb file:
 
@@ -158,8 +160,14 @@ if TYPE_CHECKING:
 
 The Python runner provides `obj.path()`, `obj.set_at_if(path, name, value, expected=None)`,
 `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)`,
-`caller.actor()` and `caller.invoker()`, and the stubs declare them. `query` and `set_at_if` take their
-arguments by keyword as well as by position; every other call is positional only.
+`caller.actor()` and `caller.invoker()`, and the stubs declare them. Every call except `log` takes
+its arguments by keyword as well as by position (`llm.complete`'s keyword is `req`, which the stub
+leaves undeclared).
+
+Property values are typed: a string, number, boolean, array or object (`RestactValue` in the JavaScript
+stub, `PropertyValue` in the Python one). A string reads back as the same string, so narrow what
+`obj.get` returns before you do arithmetic on it, for example `Number(obj.get("n") ?? 0)` in JavaScript or
+`n = v if isinstance(v, int) else 0` after `v = obj.get("n")` in Python.
 
 ## Status
 

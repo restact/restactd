@@ -38,8 +38,10 @@ A verb is a function or an action. A function has no side effects, is called wit
 
    ```sh
    curl -gX POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
-     'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript'
+     'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript&produces=text/plain'
    ```
+
+   `produces=text/plain` declares that the response is text. A script verb answers `application/json` unless it declares another type, so a verb that returns text sets `produces=text/plain`.
 
    The host parses the script before it answers. The `201` body lists the imports the verb ended up with and its content hash.
 
@@ -69,9 +71,9 @@ What just happened: `greet:hello` is a route with no object in front of it (a co
 
 ## Return structured data
 
-A string passes through unchanged. An object or array is serialized with `JSON.stringify`. `null` and `undefined` give an empty body. The input is always text. A `Uint8Array` or `ArrayBuffer` return value is sent as raw bytes. To accept binary input, use a [Rust verb](rust.md).
+A string passes through unchanged, so it needs `produces=text/plain`. An object or array is serialized with `JSON.stringify` and answers `application/json`, the default for a script verb. `null` and `undefined` give an empty body. The input is always text. A `Uint8Array` or `ArrayBuffer` return value is sent as raw bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). To accept binary input, use a [Rust verb](rust.md).
 
-Replace the source with `PUT …/code`. The route stays and the code changes:
+Replace the source. A `PUT …/code` keeps the verb's declared `produces`, so this change deploys again with `POST` and no `produces`, which puts the script default, `application/json`, back:
 
 ```js
 // hello.js
@@ -82,8 +84,8 @@ function invoke(input) {
 ```
 
 ```sh
-curl -gX PUT -H 'Content-Type: text/javascript' --data-binary @hello.js \
-  localhost:8080/v1/greet:hello/code          # 204
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
+  'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript'
 curl -g 'localhost:8080/v1/greet:hello?input=Ada'
 ```
 
@@ -109,7 +111,7 @@ An entity verb is bound to an object: the route `pages/{id}:view` runs against `
 ```js
 // view.js
 function invoke(input) {
-  const n = (obj.get("views") ?? 0) + 1;
+  const n = Number(obj.get("views") ?? 0) + 1;
   obj.set("views", n);
   log("page viewed " + n + " times");
   return { views: n, path: obj.path() };
@@ -158,7 +160,7 @@ The `obj` object has these methods:
 | `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
 | `obj.query(options)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix gives an empty page). See [Store and query object data](object-data.md). |
 
-A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes:
+A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes, sent with the type the deployment declares in `produces` (set `application/octet-stream` or the real type, since a script verb otherwise declares `application/json`):
 
 ```js
 function invoke(input) {
@@ -203,11 +205,11 @@ curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return i.toUpperCase(); }' \
-  'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript'
+  'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
 
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return compose("util:shout", "hello " + i); }' \
-  'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout'
+  'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
 
 curl -g 'localhost:8080/v1/util:greetLoud?input=ada'
 ```
@@ -273,8 +275,10 @@ function invoke(input) {
 | Available | Not available |
 |---|---|
 | Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `atob`/`btoa`, `encodeURIComponent` | `fetch`, `XMLHttpRequest`, sockets, a filesystem, `URL`, `URLSearchParams`, `crypto`, `Headers`, `Request`, `Response`, `Blob`, `AbortController` |
-| `log`, `console.log`, `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb has the event grant), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | `setTimeout`, `setInterval`, `require`, ES `import`, `TextEncoder`, `TextDecoder`, `structuredClone` |
+| `log` and `console.log`, `info`, `debug`, `warn` and `error` (below), `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb has the event grant), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | `setTimeout`, `setInterval`, `require`, ES `import`, `TextEncoder`, `TextDecoder`, `structuredClone` |
 | Promises: an `async` entry point, `.then`, `await` and `queueMicrotask` | Waiting on anything outside the call: a promise that never settles ends the call `422` `script-error` |
+
+`log(...)` and the `console` methods write one line to the host log: `log`, `console.log` and `console.info` at info level, and `console.debug`, `console.warn` and `console.error` at their own levels. Each takes any number of values, joined with a space. A string is written as itself, an `Error` as its name, message and stack, a function as `[Function: name]`, a symbol as `Symbol(description)`, any other object or array as its JSON, and anything else as `String(value)`. Formatting can run the verb's own code (a `toJSON`, a getter), so a value it cannot format, such as an object with a cycle or a BigInt inside it, a `toJSON` that throws, or a string argument with a lone surrogate, throws at the call, and nothing is written. The runner passes on at most the first 64 KiB of a line. The host drops a whole line longer than `RESTACT_GUEST_LOG_MAX_BYTES` (4096 bytes by default, counting its `[guest <route> log <level>]` prefix and after control characters are escaped, so each newline of a stack costs 4 bytes) and limits how many lines a tenant writes; a dropped line is counted, not written.
 
 Queued promise jobs run to completion inside the call, under the same compute, memory and wall-clock limits. An `async` `invoke` or `handle` answers its resolved value, and a rejection ends the call like a throw. If the entry point throws, no queued job runs. A promise rejected with no handler by the time the queue is empty, a job that throws, and an entry promise that never settles each end the call `422` `script-error`. A rejection handled before the queue empties is no failure. Work the script's top level queues runs before the entry point is called, and a rejection from it must be handled by the time that queue is empty, or the call fails, even if the entry point would have handled it later. Work queued while the runner reads the answer (a `toJSON` or a getter on the returned value) runs before the call answers, and the bytes already read stay the answer. A `FinalizationRegistry` cleanup callback runs as an ordinary job when the collector queued it; when is the engine's choice, so do not depend on it.
 
@@ -289,7 +293,7 @@ Source is parsed on every invocation, out of the run fuel, so keep hot scripts s
 
 ## Editor completion and type checks
 
-The runner installs `obj`, `caller`, `log`, `compose`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
+The runner installs `obj`, `caller`, `log`, `compose`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. A release carries it too: `share/restactd/types/js/restact.d.ts` in the `restactd` archives (and at `/usr/local/share/restactd/types/js/` in the images), `share/restact/types/js/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
 
 The file declares what the runner exposes through the host. It does not declare `atob`, `btoa` or `performance`, which the QuickJS engine provides (see the table above). If a verb uses one, add your own declaration. `queueMicrotask` exists in the engine too and its callbacks run inside the call.
 
