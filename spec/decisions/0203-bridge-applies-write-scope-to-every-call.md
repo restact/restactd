@@ -3,7 +3,7 @@ status: accepted
 amends: [190]
 summary: >-
   RESTACT_MCP_WRITE_SCOPE (none, or 1 to 16 path prefixes) makes the restact mcp bridge send Restact-Write-Scope
-  where the host takes it, send safe reads elsewhere without it, and refuse a request the host cannot bound. A host
+  where the host takes it, send reads on other routes without it, and refuse a request the host cannot bound. A host
   without invocation-write-scope is refused. The host then refuses entry into another owner's runs_as=owner frame.
 ---
 # ADR-0203 — A write scope the `restact mcp` bridge applies to every call (restactd#2187)
@@ -44,6 +44,11 @@ be classified. A discovered verb's tool is Send. The resource handlers use the s
 object or invocation path is Send; a `:verb/<property>` read and `resources/list` (`GET /v1`) are Plain. The client
 core refuses any request that is neither scoped nor marked a plain read.
 
+A resource uri is model-chosen text. One whose path holds a dot segment, a backslash or a control character is refused
+before anything is sent, and the class of a resource read is decided on the path as it will be sent (after URL
+normalisation and one percent-decode), defaulting to Send. Classifying the raw text let a dot segment move the request
+onto an invocation route unscoped.
+
 - **Send.** A request on a route the host reads the field on (ADR-0187 D2): a verb invocation, including the request that
   starts a `respond-async` call, and a request on an object's data, a blob or an object facet. These carry the scope.
 - **Plain.** A safe read on a route that takes no scope: verb reads and history, schedule and subscription lists,
@@ -64,8 +69,8 @@ discovery reads, its `OPTIONS` route probe, its OpenAPI fetches, and the grant-t
 
 ### D3. A host without the feature is refused
 
-When the addressed host's fresh discovery does not advertise `invocation-write-scope`, every tool call to it is refused,
-plain reads included, except `host_features`, the bridge's local tool that only reads discovery, naming the variable and the feature. Nothing is sent beyond discovery. A host that ignores the
+When the addressed host's fresh discovery does not advertise `invocation-write-scope`, every tool call and every resource request
+(`resources/read`, `resources/list`) to it is refused, plain reads included, except `host_features`, the bridge's local tool that only reads discovery, naming the variable and the feature. Nothing is sent beyond discovery. A host that ignores the
 field would give the operator a bound that does not exist (ADR-0187 D9: a client gates on the token), so the bridge fails
 closed, as ADR-0190 does for a foreign action on such a host.
 
@@ -83,8 +88,8 @@ The bridge only supplies the field. The property is the host's: under a scope th
 entry into another owner's `runs_as=owner` frame, at any depth (ADR-0187 D3, R2), which closes the relay of the Context.
 The writer is not run and nothing is written. The host's own refusals reach the MCP client unchanged, with the host's
 status and code. On every call that sent a scope the bridge checks the host's `Restact-Write-Scope` echo (ADR-0187 D9)
-and, when it does not match what was sent, adds the warning it already adds for a missing `none` echo under ADR-0190;
-no second mechanism. It is a warning, not a refusal, because the write has already committed. The defence is the
+and, when it does not match what was sent, adds the warning ADR-0190 uses for a missing `none` echo;
+there is one mechanism. It is a warning, not a refusal, because the write has already committed. The defence is the
 discovery gate of D3.
 
 A function is bound too: the host refuses entry into another owner's `runs_as=owner` frame in a scoped tree whether the
@@ -105,7 +110,7 @@ owner-run function answers `403 forbidden`. An operator who relies on such funct
 - Under a scope a `GET` of another owner's `runs_as=owner` function is refused `403` by the host (D5).
 - Under a scope the bridge cannot deploy, delete or roll back a verb, change a verb's policy or properties, or create or
   delete a schedule or subscription. An operator who needs those runs a second bridge without the variable.
-- The bridge cannot start an async call today; it only polls one, and a poll is plain (D2).
+- The bridge cannot start an async call; it only polls one, and a poll is plain (D2).
 - A `none` scope makes the bridge read-only for data and verbs. A prefix list lets the data tools write there only.
 - An operator who sets the variable on a host that predates `invocation-write-scope` finds every tool refused until the
   host is upgraded or the variable removed.

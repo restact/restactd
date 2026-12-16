@@ -40,7 +40,7 @@ stateful action read-only or refused, your own included, until you set `RESTACT_
 functions are never gated.
 
 `RESTACT_MCP_WRITE_SCOPE` (unset by default) puts a write scope on every call: `none`, or one to 16 object path prefixes (where `RESTACT_MCP_FOREIGN_ACTIONS` also scopes a call, the narrower wins). Writes
-and verb calls carry it, safe reads go without it, and the deploy, verb-management and schedule or subscription tools are refused,
+and verb calls carry it, as do reads on object routes (`get_object`, `get_blob`, the `?meta` tools, object resources); reads on routes the host takes no scope on (listings, verb reads, registration lists, operation polls) go without it; and the deploy, verb-management and schedule or subscription tools are refused,
 since the host cannot bound what they set up. A host without `invocation-write-scope` is refused outright. With it, the host also
 refuses entry into another owner's `runs_as=owner` verb, a function included, so use it beside `RESTACT_MCP_FOREIGN_ACTIONS=allow`.
 
