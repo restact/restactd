@@ -900,6 +900,38 @@ policy_inheritance_suite() {
   code "[$m] refused anchor does not exist" 404 "${AH[@]}" "$B/v1/sq-anc"
   code "[$m] alice's object is untouched" 200 "${AH[@]}" "$B/v1/sq-anc/inner"
   code "[$m] alice may create the anchor" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-anc"
+
+}
+
+# A nested marked anchor with another owner: its `$policy` is managed by the anchor above it alone (ADR-0064 amendment).
+nested_anchor_suite() {
+  local m="$1" AH BH CH
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  CH=(-H "Authorization: Bearer $(mint carol)")
+  local ANC_OPEN='{"$policy":{"inherit":true,"read":["owner","sub:alice","sub:bob"],"write":["owner","sub:alice","sub:bob"],"delete":["owner"]}}'
+  local ANC_ALICE='{"$policy":{"inherit":true,"read":["owner","sub:alice","sub:bob"],"write":["sub:alice"],"delete":["owner"]}}'
+  say "[$m] nested marked anchor with another owner"
+  code "[$m] alice creates outer anchor pinest" 201 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest"
+  code "[$m] bob creates pinest/agent" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"v"}' "$B/v1/pinest/agent"
+  code "[$m] alice marks pinest/agent" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent"
+  body "[$m] outer owner reads the nested anchor's policy back" '"inherit":true' "${AH[@]}" "$B/v1/pinest/agent?meta=policy"
+  body "[$m] outer owner reads it back raw" '"inherit":true' "${AH[@]}" "$B/v1/pinest/agent?meta=policy&raw=1"
+  code "[$m] nested owner bob reads no policy back" 404 "${BH[@]}" "$B/v1/pinest/agent?meta=policy"
+  code "[$m] stranger carol reads no policy back" 404 "${CH[@]}" "$B/v1/pinest/agent?meta=policy"
+  code "[$m] anonymous reads no policy back" 404 "$B/v1/pinest/agent?meta=policy"
+  code "[$m] nested owner bob may not rewrite its policy" 403 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent"
+  code "[$m] nested owner bob may not clear its policy" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":null}' "$B/v1/pinest/agent"
+  code "[$m] outer owner alice rewrites the nested anchor's policy" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_ALICE" "$B/v1/pinest/agent"
+  code "[$m] bob is refused the rewritten policy's write" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"again"}' "$B/v1/pinest/agent"
+  code "[$m] outer owner alice restores bob's write" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent"
+  # Three levels: pinest (alice) / agent (bob) / c1 (alice, marked by the agent): the agent manages c1.
+  code "[$m] alice creates pinest/agent/c1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v"}' "$B/v1/pinest/agent/c1"
+  code "[$m] the agent marks c1" 204 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent/c1"
+  body "[$m] the agent reads c1's policy back" '"inherit":true' "${BH[@]}" "$B/v1/pinest/agent/c1?meta=policy"
+  code "[$m] the agent rewrites c1's policy" 204 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent/c1"
+  code "[$m] c1's own owner alice does not manage it" 403 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/v1/pinest/agent/c1"
+  code "[$m] outer owner alice clears the nested anchor's policy" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":null}' "$B/v1/pinest/agent"
 }
 
 JS_HEAD='function R(f){ try { f(); return {code:"none",msg:""}; } catch(e) { var m=String(e&&e.message), p=m.split("\u0001");
@@ -1273,12 +1305,14 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
   tokens
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
     policy_inheritance_suite "in-process"
+    nested_anchor_suite "in-process"
     # governed creation off (inheritance on, gate off)
     nbody "[gate-off] feature token absent" "governed-creation" "$B/.well-known/restact"
     code "[gate-off] alice PUT zzz/never/seen (no \$policy) -> 201" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"body":"squat"}' "$B/v1/zzz/never/seen"
     identity_scrub_suite "inproc" RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
+    nested_anchor_suite "isolation"
     identity_scrub_suite "isolation" RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
   fi
 }

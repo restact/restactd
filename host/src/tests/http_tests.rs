@@ -5803,6 +5803,54 @@ async fn policy_inheritance_discovery_cases() {
             StatusCode::NO_CONTENT
         );
     }
+    /// A nested marked anchor owned by another principal (the editor created it, the outer owner
+    /// marked it): the outer owner reads its policy back and clears it with `"$policy": null`; the
+    /// editor, its own owner, still may not.
+    async fn policy_inheritance_outer_owner_manages_a_nested_anchor_with_another_owner() {
+        let st = auth_state_inherit();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        const MARKED: &[u8] = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/v1/ws", &alice, MARKED).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/ws/agent", &bob, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/ws/agent", &alice, MARKED).await, StatusCode::NO_CONTENT, "setup: mark it");
+        let (s, body) = get_as(&st, "/v1/ws/agent?meta=policy", &alice).await;
+        assert_eq!(s, StatusCode::OK, "the outer owner reads the nested anchor's policy back: {body}");
+        assert_eq!(
+            put_json_as(&st, "/v1/ws/agent", &bob, br#"{"$policy":null}"#).await,
+            StatusCode::FORBIDDEN,
+            "its own owner may not clear it"
+        );
+        assert_eq!(
+            put_json_as(&st, "/v1/ws/agent", &alice, br#"{"$policy":null}"#).await,
+            StatusCode::NO_CONTENT,
+            "the outer owner clears it"
+        );
+        let (s, body) = get_as(&st, "/v1/ws/agent?meta=policy", &alice).await;
+        assert_eq!(s, StatusCode::OK, "readback after the clear: {body}");
+        assert!(!body.contains("\"inherit\":true"), "the cleared record is no longer an anchor: {body}");
+    }
+    /// The refusal names the governing anchor when there is one, and the object's owner when there
+    /// is not; it never says a governing anchor needs "its own owner".
+    async fn policy_inheritance_policy_refusal_detail_names_who_may() {
+        let st = auth_state_inherit();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        const MARKED: &[u8] = br#"{"$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/v1/ws", &alice, MARKED).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/ws/agent", &bob, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/ws/agent", &alice, MARKED).await, StatusCode::NO_CONTENT, "setup: mark it");
+        let (s, body) = put_json_body(&st, "/v1/ws/agent", &bob, br#"{"$policy":{"read":["public"]}}"#).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("governing anchor 'ws'"), "the detail names the anchor above: {body}");
+        assert!(!body.contains("its own owner"), "no 'own owner' wording under governance: {body}");
+        // No anchor above: the object's owner.
+        const OPEN: &[u8] = br#"{"$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/v1/solo", &alice, OPEN).await, StatusCode::CREATED);
+        let (s, body) = put_json_body(&st, "/v1/solo", &bob, br#"{"$policy":{"read":["public"]}}"#).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("'solo' requires its owner"), "the detail names the object's owner: {body}");
+    }
     async fn governed_creation_discovery_gated_by_flag() {
         // OFF (either inheritance off, or inheritance on but the gate itself off):
         // the `governed-creation` feature token is absent.
@@ -5825,6 +5873,8 @@ async fn policy_inheritance_discovery_cases() {
         policy_inheritance_discovery_and_meta_source_gated_by_flag,
         policy_inheritance_end_to_end_grant_matrix,
         policy_inheritance_editor_cannot_rewrite_nested_objects_own_policy,
+        policy_inheritance_outer_owner_manages_a_nested_anchor_with_another_owner,
+        policy_inheritance_policy_refusal_detail_names_who_may,
         governed_creation_discovery_gated_by_flag,
     );
 }

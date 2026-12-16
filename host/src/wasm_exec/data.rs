@@ -12666,6 +12666,88 @@ mod tests {
         );
     }
 
+    // ---- ADR-0064 amendment: who manages a nested anchor's `$policy` ----
+
+    /// May `who` set (and so read back) the `$policy` of the stored object at `path`?
+    fn may_manage(exec: &WasmtimeExecutor, path: &str, who: &Principal) -> bool {
+        let own = exec.ctx.store.get_attrs(path).expect("attrs");
+        exec.ctx.may_set_policy(path, &own, who).expect("decision")
+    }
+
+    fn marked() -> String {
+        policy_json(true, &["public"], &["owner"], &["owner"])
+    }
+
+    #[test]
+    fn may_set_policy_matrix_cases() {
+        /// No anchor above: the object's own owner, and a creating write is its creator's.
+        fn ungoverned_is_the_objects_own_owner() {
+            let exec = exec_inherit();
+            seed(&exec, "solo", "alice", &[("k", "v")]);
+            assert!(may_manage(&exec, "solo", &alice()));
+            assert!(!may_manage(&exec, "solo", &bob()));
+            let creating = crate::store::Attrs::new();
+            assert!(exec.ctx.may_set_policy("fresh/new", &creating, &bob()).unwrap());
+        }
+        /// Under a marked anchor a descendant's policy is the anchor owner's, not its own owner's.
+        fn governed_unmarked_is_the_anchors_owner() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/p1", "bob", &[("k", "v")]);
+            assert!(may_manage(&exec, "ws/p1", &alice()));
+            assert!(!may_manage(&exec, "ws/p1", &bob()));
+            let creating = crate::store::Attrs::new();
+            assert!(exec.ctx.may_set_policy("ws/new", &creating, &alice()).unwrap());
+            assert!(!exec.ctx.may_set_policy("ws/new", &creating, &bob()).unwrap());
+        }
+        /// A nested anchor owned by the outer owner too: that one principal.
+        fn nested_same_owner_is_that_owner() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/team", "alice", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/team", &alice()));
+            assert!(!may_manage(&exec, "ws/team", &bob()));
+        }
+        /// A nested anchor with a different owner: the outer owner alone. Today nobody may.
+        fn nested_different_owner_is_the_outer_owner_alone() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent", "bob", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/agent", &alice()), "the outer owner manages the nested anchor");
+            assert!(!may_manage(&exec, "ws/agent", &bob()), "its own owner does not");
+            assert!(!may_manage(&exec, "ws/agent", &carol()), "a third party does not");
+        }
+        /// ws (alice) / ws/agent (bob, marked) / ws/agent/c1 (alice, marked): each level is managed
+        /// by the owner of the anchor directly above it.
+        fn three_levels_each_managed_by_the_anchor_above() {
+            let exec = exec_inherit();
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent", "bob", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent/c1", "alice", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/agent", &alice()), "alice manages agent");
+            assert!(may_manage(&exec, "ws/agent/c1", &bob()), "the agent manages c1");
+            assert!(!may_manage(&exec, "ws/agent/c1", &alice()), "c1's own owner does not");
+            assert!(!may_manage(&exec, "ws/agent/c1", &carol()), "a third party does not");
+        }
+        /// With inheritance off no anchor is walked: every object's policy is its own owner's.
+        fn flag_off_is_the_objects_own_owner() {
+            let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            seed(&exec, "ws", "alice", &[("$policy", &marked())]);
+            seed(&exec, "ws/agent", "bob", &[("$policy", &marked())]);
+            assert!(may_manage(&exec, "ws/agent", &bob()));
+            assert!(!may_manage(&exec, "ws/agent", &alice()));
+        }
+        crate::tests::test_support::run_cases!(
+            ungoverned_is_the_objects_own_owner,
+            governed_unmarked_is_the_anchors_owner,
+            nested_same_owner_is_that_owner,
+            nested_different_owner_is_the_outer_owner_alone,
+            three_levels_each_managed_by_the_anchor_above,
+            flag_off_is_the_objects_own_owner,
+        );
+    }
+
     // ---- restact#327: the connector birth rule on the buffered commit paths ----
 
     #[test]
