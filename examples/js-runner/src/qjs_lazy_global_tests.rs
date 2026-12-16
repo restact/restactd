@@ -434,7 +434,8 @@ fn defining_a_name_that_exists_throws_a_type_error_and_returns_minus_one() {
     for defs in [format!("lazyX=echo=a={WC},lazyX=echo=b={WC}"), format!("Array=echo=a={WC}")] {
         let o = lazy(&defs, "'unreachable'");
         assert!(
-            o.result.starts_with("define-failed:JS_DefineLazyGlobal returned -1:") && o.result.contains("already defined"),
+            o.result.starts_with("define-failed:JS_DefineLazyGlobal returned -1:")
+                && o.result.contains("already defined"),
             "got {}",
             o.result
         );
@@ -468,10 +469,7 @@ fn init_that_deletes_its_own_global_leaves_it_deleted() {
     );
     assert_eq!(o.result, "ok:undefined,false");
     assert_eq!(o.inits, 1);
-    let read = lazy(
-        &format!("lazyDelSelf=delself=={WC}"),
-        "try { lazyDelSelf; 'value' } catch (e) { e.name }",
-    );
+    let read = lazy(&format!("lazyDelSelf=delself=={WC}"), "try { lazyDelSelf; 'value' } catch (e) { e.name }");
     assert_eq!(read.result, "ok:ReferenceError", "init's value does not bring a deleted global back");
     assert_eq!(read.inits, 1);
 }
@@ -494,7 +492,10 @@ fn init_that_redefines_its_global_as_a_frozen_data_property_keeps_it_frozen() {
         "var v = lazyFrozenSelf, d = Object.getOwnPropertyDescriptor(globalThis, 'lazyFrozenSelf'); \
          [v, d.value, d.writable, d.configurable, d.enumerable].join(',')",
     );
-    assert_eq!(o.result, "ok:own,own,false,false,false", "init's value must not change a non-writable, non-configurable property");
+    assert_eq!(
+        o.result, "ok:own,own,false,false,false",
+        "init's value must not change a non-writable, non-configurable property"
+    );
     assert_eq!(o.inits, 1);
 }
 
