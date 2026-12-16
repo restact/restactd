@@ -628,6 +628,19 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError>;
 
+    /// The caller's own object-level access to `object_path` for `GET /v1/<obj>?meta=access`
+    /// (`object-access-read`), or `None` when the object is absent or `principal` fails the object
+    /// read gate, so a refusal is exactly the `GET`'s (`404`, or a `503` through
+    /// [`Self::object_governance_fault`]). Each member is the decision of the gate it reports, from one
+    /// effective policy, and none of the three advisory decisions is recorded as an allow or a deny.
+    ///
+    /// `Err` is a store fault or an unresolvable governing policy (`Unavailable`). Required, with no default.
+    fn object_access(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<ObjectAccess>, InvokeError>;
+
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
     /// `None` when it has none of its own. **Never** an inherited or default
     /// policy — the ancestor walk of ADR-0062 is deliberately not run, because
@@ -759,6 +772,17 @@ pub enum AccessorVerb {
 pub enum AccessorTarget {
     Object,
     Instance,
+}
+
+/// What the object-level gates would decide for one principal now, before any bound the request's own
+/// credential adds (`GET /v1/<obj>?meta=access`). The read gate has already admitted the caller, so `read`
+/// is always `true`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectAccess {
+    pub read: bool,
+    pub write: bool,
+    pub delete: bool,
+    pub manage: bool,
 }
 
 /// An accessor whose `execute` is narrower than the object read it fronts.

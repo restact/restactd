@@ -449,7 +449,8 @@ async fn oar_a_write_scope_bounds_the_answer_and_is_echoed() {
         let fx = Fx::on(b.store.clone(), false);
         let root = fx.fresh();
         let (inside, sibling) = (format!("{root}/in"), format!("{root}/in2"));
-        fx.must_put(&inside, r#"{"k":"v"}"#).await;
+        // owner-only, so sam below is a non-reader (a default object is public-read)
+        fx.must_put(&inside, &format!(r#"{{"k":"v","$policy":{}}}"#, pol(&["owner"], &["owner"], &["owner"]))).await;
         fx.must_put(&sibling, r#"{"k":"v"}"#).await;
         let q = |s: &str| format!("\"{s}\"");
 
@@ -625,12 +626,7 @@ async fn oar_the_advisory_decisions_record_no_deny() {
         let n = b.name;
         let fx = Fx::on(b.store.clone(), true);
         let obj = seed(&fx, "public-read").await;
-        let decisions = |l: &crate::telemetry::test_capture::CaptureLayer, d: &str| {
-            l.spans_named("restact.policy")
-                .iter()
-                .filter(|s| s.fields.get("restact.policy.decision").map(String::as_str) == Some(d))
-                .count()
-        };
+        let decisions = crate::tests::spans_tests::policy_decisions;
         let (deny0, allow0) = (decisions(&layer, "deny"), decisions(&layer, "allow"));
         for who in ["rita", "sam", "anonymous"] {
             let f = fx.facet(who, &obj).await;
@@ -640,7 +636,7 @@ async fn oar_the_advisory_decisions_record_no_deny() {
             decisions(&layer, "deny"),
             deny0,
             "[{n}] a facet read recorded a deny: {:?}",
-            layer.spans_named("restact.policy")
+            crate::tests::spans_tests::policy_spans(&layer)
         );
         assert!(decisions(&layer, "allow") > allow0, "[{n}] the read gate recorded no allow: the capture saw nothing");
     }

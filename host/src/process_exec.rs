@@ -2217,6 +2217,13 @@ impl Executor for ProcessExecutor {
     ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(object_path, principal, raw)
     }
+    fn object_access(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::executors::ObjectAccess>, InvokeError> {
+        self.inner.object_access(object_path, principal)
+    }
     fn object_provenance(
         &self,
         object_path: &str,

@@ -329,6 +329,11 @@ async fn handle_v1_inner(
                     // default returns the effective (defaults-filled) policy.
                     let raw = params.get("raw").map(|v| matches!(v.as_str(), "1" | "true" | "yes")).unwrap_or(false);
                     let pre = Preconditions::from_headers_deferred(&headers);
+                    // The bounds a caller's own writes meet before any stored state is read, for `?meta=access`.
+                    // They reuse the predicates the write paths apply; a method is only a stand-in for "a change".
+                    let may_change = !state.is_anonymous_under_auth(&principal)
+                        && delegation::deny_change(&deleg, &Method::PUT, &path).is_none()
+                        && write_scope.as_deref().is_none_or(|ws| !crate::write_scope::writes_outside(ws, &path));
                     // ADR-0175: the permit is taken before the hop; `run_blocking_read` carries the span.
                     let permit = match state.acquire_read(&principal, &path).await {
                         Ok(p) => p,
@@ -337,22 +342,19 @@ async fn handle_v1_inner(
                             return resp;
                         }
                     };
-                    let resp = invoke::run_blocking_read(permit, move || meta_op(&st, &p2, &facet2, &principal, raw))
-                        .await
-                        .unwrap_or_else(|j| {
-                            problem(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "internal",
-                                crate::http_util::task_failed!(
-                                    crate::telemetry::facade::TARGET_INVOKE,
-                                    "meta",
-                                    path,
-                                    j
-                                )
+                    let resp = invoke::run_blocking_read(permit, move || {
+                        meta_op(&st, &p2, &facet2, &principal, raw, may_change)
+                    })
+                    .await
+                    .unwrap_or_else(|j| {
+                        problem(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal",
+                            crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "meta", path, j)
                                 .to_string(),
-                                &path,
-                            )
-                        });
+                            &path,
+                        )
+                    });
                     // The facet has no entity-tag, so a tag list never matches and `*`
                     // sees it exist. Evaluated only on a served facet: the manage / read
                     // gate inside `meta_op` has already answered anyone it refuses.

@@ -48,6 +48,8 @@ Verbs, individual object properties and whole objects each carry an access polic
 
 A new verb defaults to `owner` for `execute`, `read` and `write`, so on a host with authentication only its deployer can run it until the policy is widened (for example `{"execute":"public"}` on `…:verb/policy`). The first writer of an object becomes its owner, and a verb's deployer owns the verb. Object-level `$policy` sets a baseline `read`, `write` and `delete` rule for an object, and property ACLs can narrow it. A property can also be declared write-once. For per-instance rules, `prop:<name>` admits the subject named by that object's own `<name>` value. The routes for editing policies are in the [HTTP API](../http-api.md).
 
+A caller can ask what it may do with an object before trying: `GET /v1/<object>?meta=access` answers its own `read`, `write`, `delete` and `manage` decisions, and says nothing about anyone else (see the [HTTP API](../http-api.md)).
+
 ## Who owns a new object
 
 The first principal to write an object at a path where nothing exists owns it. Ownership attaches to the path being created, not to its neighbours: a principal that creates `ws/notes` beneath someone else's `ws` owns `ws/notes`, as long as the policy that applies at that path lets it write there. The default policy on a path with no governing policy admits any authenticated principal. A parent does not hand out a separate right to create beneath it, and the owner of `ws` has no say over who creates `ws/notes` unless `ws` is an anchor.

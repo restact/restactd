@@ -496,9 +496,9 @@ pub(crate) fn data_plane_op(
 
 /// The object metadata channel (ADR-0031): `GET /v1/<obj>?meta=<facet>`. Reads
 /// object-level information that is deliberately NOT part of the representation
-/// (concepts §13). The one facet today is `policy` — the object's `$policy`, gated
+/// (concepts §13). `policy` is the object's `$policy`, gated
 /// on manage authority (see [`Executor::object_policy`]); `$policy` is otherwise
-/// write-only, so this is the read-back path. `raw` (from `?raw=1`, ADR-0034)
+/// write-only, so this is the read-back path. `provenance` and `access` are read-gated. `raw` (from `?raw=1`, ADR-0034)
 /// selects the STORED policy (only explicitly-set dimensions) over the EFFECTIVE
 /// one (defaults filled). An unknown
 /// facet is `400`; a denied or non-existent object is `404`
@@ -516,6 +516,7 @@ pub(crate) fn meta_op(
     facet: &str,
     principal: &Principal,
     raw: bool,
+    may_change: bool,
 ) -> Response {
     // A reserved `@`-namespace / empty path is a malformed request, rejected here
     // with 400 — deliberately the SAME outcome as `data_plane_op`'s own guard, so
@@ -576,10 +577,36 @@ pub(crate) fn meta_op(
                 problem(StatusCode::NOT_FOUND, "not-found", format!("no object data at /v1/{object_path}"), object_path)
             }
         },
+        // The caller's own access (`object-access-read`), read-gated like `provenance`: a refusal is the
+        // `GET`'s, so the facet is no existence or authorization oracle. `may_change` is the request's
+        // own bound (anonymous under auth, a read-only grant, a write scope that omits the path); it only
+        // turns `write`, `delete` and `manage` false.
+        "access" => match state.exec.object_access(object_path, principal) {
+            Err(_) => store_fault_problem(object_path),
+            Ok(Some(a)) => {
+                let mut resp = json_response(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "read": a.read,
+                        "write": a.write && may_change,
+                        "delete": a.delete && may_change,
+                        "manage": a.manage && may_change,
+                    }),
+                );
+                // The answer depends on the credential, its grant and the scope, none of which an
+                // entity tag covers.
+                resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                resp
+            }
+            Ok(None) if state.exec.object_governance_fault(object_path) => store_fault_problem(object_path),
+            Ok(None) => {
+                problem(StatusCode::NOT_FOUND, "not-found", format!("no object data at /v1/{object_path}"), object_path)
+            }
+        },
         other => problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            format!("unknown meta facet '{other}' (try 'policy' or 'provenance')"),
+            format!("unknown meta facet '{other}' (try 'policy', 'provenance' or 'access')"),
             object_path,
         ),
     }
