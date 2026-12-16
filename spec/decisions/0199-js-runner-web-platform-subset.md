@@ -34,8 +34,9 @@ Rulings (Chris Byrd, 2026-12-15):
 2. URL host names are IDNA ASCII-only: a non-ASCII host throws `TypeError`, an `xn--` host works (D11).
 3. `EventTarget`/`Event`/`CustomEvent`, `AbortController`/`AbortSignal`, `Blob`/`File`, `Headers`, `performance.mark`/`measure`
    and the extra `console` methods stay out, with the reason in the guide (D1).
-4. `structuredClone` refuses `SharedArrayBuffer` and a non-empty `transfer`; the `URL` input cap is 2 MiB of UTF-8
-   (the cap is one constant in the runner, and the guide states it once).
+4. `structuredClone` refuses `SharedArrayBuffer` and a non-empty `transfer`; the `URL` input cap is 32 Ki UTF-16 code
+   units, 32,768, measured as a string's `length` and refused with `TypeError` past it (the cap is one constant in the runner,
+   and the guide states it once). It replaced a first ruling of 2 MiB of UTF-8, which put one parse at 150M to 250M fuel.
 
 **D1 — The subset and the leave-out rule.** Added: `TextEncoder`, `TextDecoder` (UTF-8 only), `URL`, `URLSearchParams`,
 `structuredClone` (no transfer), `crypto.getRandomValues` and `crypto.randomUUID` (no `subtle`), `self`,
@@ -58,10 +59,16 @@ the parsed URL, the clone memo and frames, sort scratch, the strings converted f
 `heap::Charge` that counts toward the 24 MiB cap and allocates nothing; a charge past the cap goes through the engine's
 refused-allocation path, so the call ends `memory-limit` as for any engine allocation. A growing buffer is held by its
 capacity, and the new block is held before it is allocated, because the old and new blocks of a reallocation are live
-together; a converted string keeps its hold as long as it lives. The clone's tables are charged at twice their element
-size in blocks, a bound on what a doubling vector holds once grown, not on the moment of the move, which the 8 MiB
-between the cap and the host's 32 MiB limit absorbs. A real second allocation would double the memory and let the host's
-32 MiB limiter trap first.
+together; a converted string keeps its hold as long as it lives. A parsed URL's serialization is a `String` that the `url`
+crate grows by doubling from its input's length, so a parse or an edit holds, before it starts, three times the most it can
+make (the input and twice its percent-encodable bytes, plus the base, which bounds the final block at twice that and the old
+block beside it) and ends by copying the serialization to its exact length, which is what the URL then holds; a setter or the
+rewrite of a linked query that could pass `MAX_HREF` (nine bytes for each of the 32 Ki input units, plus 4 KiB) is refused with
+`TypeError` before it copies or holds anything. The list a Map's or Set's `forEach` reports into is held by its capacity, the
+new block first. The clone's other tables (the objects met, the index, the frames) are charged at twice their element size in
+blocks, a bound on what a doubling vector holds once grown, not on the moment of the move; each of their elements goes with
+an engine allocation the cap counts, so the 8 MiB between the cap and the host's 32 MiB limit absorbs the move. A real second
+allocation would double the memory and let the host's 32 MiB limiter trap first.
 
 **D4 — CPU and stops.** Patch 0121 also exports `JS_ChargeInterrupt` (the engine's `js_poll_interrupts_n`) and
 `JS_ConcatStringsOwned` (the rope-aware concatenation). Native loops charge the interrupt counter in slices, so a stop is
@@ -79,10 +86,11 @@ setter on `Object.prototype` cannot redirect them, and `URLSearchParams` keeps n
 any trap runs. It reads Map and Set entries, Date values, RegExp source and flags and wrapper primitives through the
 realm's intrinsic methods as they are when the clone runs, a deviation that affects only the script's own realm. The
 collector it hands a Map's or Set's `forEach` is closed when that call ends, whatever its outcome, so a `forEach` a script
-replaced can neither leave the collector holding values nor fill it later. A cloned error takes its prototype from an error
-the engine raises (`TypeError`, `RangeError`, `ReferenceError`, `SyntaxError`) or from the class slot (`Error`), and
-`URLSearchParams` iterators from the class slot of `Iterator`, not from replaceable globals; `EvalError` and `URIError`,
-which the engine never raises, are read through the global. A `DataView`'s buffer, offset and length are read through its
+replaced can neither leave the collector holding values nor fill it later. A cloned error takes its prototype from the engine's own
+field for its type (patch 0122, `JS_GetNativeErrorProto`: `EvalError`, `RangeError`, `ReferenceError`, `SyntaxError`,
+`TypeError`, `URIError`; no script runs, where raising an error to read its prototype would run `Error.prepareStackTrace`
+on it) or from the class slot (`Error`), and `URLSearchParams` iterators from the class slot of `Iterator`, not from
+replaceable globals. A `DataView`'s buffer, offset and length are read through its
 prototype's accessors, which the engine offers no other way to reach: a script that replaced them changes only what its own
 view reports, and every value is bounds-checked against the buffer the engine hands back.
 
@@ -148,13 +156,14 @@ bytes into an engine allocation, the same helper the web globals use.
   | `URL` (`searchParams` included) | 190,000 to 330,000 |
 
   Operations after that cost, for example: decoding 1 MiB of ASCII 21.6M, encoding 1 Mi characters 51M, cloning an array of
-  100,000 integers 155M, sorting 40,000 pairs 209M, and parsing a 2 MiB URL 259M (the `url` crate's single stretch below).
+  100,000 integers 155M, sorting 40,000 pairs 209M, and parsing a URL of 32 Ki ASCII characters 4.1M, of two-byte characters 13.3M and of three-byte characters 19.6M (the `url` crate's single stretch below).
   A `get` or `has` over 40,000 pairs costs 6.3M.
 - Stretches. The ADR-0182 gap table has rows for the new natives. Every other stretch is under 10M fuel; the ones over it are
-  inventoried in `examples/js-runner/quickjs/POLL-INVENTORY.md`: one `url` crate parse is a single native stretch of
-  about 70 fuel a byte, so a 2 MiB path costs about 152M fuel, 253M for 1 Mi two-byte characters, and a linked
-  `URLSearchParams` rewriting a 128 Ki-pair query costs 37M; a linked `URLSearchParams` is held to a 2 MiB query, so its rewrite is at most about 144M (a mutation past it is a
-  `TypeError`), and a setter may not take a URL past 6 MiB; the flatten of a wide rope and the free of many small
+  inventoried in `examples/js-runner/quickjs/POLL-INVENTORY.md`. The input cap bounds the `url` crate's single parse stretch:
+  3.1M for a path of 32 Ki ASCII characters (about 95 fuel a byte) and 9.3M for 32 Ki two-byte characters, under the ceiling
+  with little headroom; 32 Ki three-byte characters (288 KiB percent-encoded) reach 13.4M, the one URL stretch over it. A
+  linked `URLSearchParams` is held to a 32 Ki query, so its rewrite is at most about 3M (a mutation past it is a `TypeError`),
+  and no URL, setter or rewrite result is longer than `MAX_HREF`; the flatten of a wide rope and the free of many small
   strings are the existing #1489 residuals. Fuel and the epoch still bound all of them; only an embedder without wasm
   fuel sees the figure.
 - The runner's trusted code grows by rust-url, new Rust under `examples/js-runner/src/web/` and a small C patch. `cargo deny` covers the

@@ -830,7 +830,8 @@ static PLAIN: [u8; 256] = {
     while i < 128 {
         let b = i as u8;
         t[i] = (b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'(' | b')' | b'*' | b'+' | b',' | b'%')) as u8;
+            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'(' | b')' | b'*' | b'+' | b',' | b'%'))
+            as u8;
         i += 1;
     }
     t

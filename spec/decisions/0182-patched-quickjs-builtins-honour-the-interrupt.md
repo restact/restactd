@@ -17,7 +17,7 @@ D1's unit: a tick now also counts native work, still deterministic for a script,
 watch), quickjs-ng PRs #1756, #1791, #1857 and #1871, and quickjs-ng issue #1856.
 
 **No draft, `wit/`, x-restact schema or registry change.** restactd's responses, status codes and discovery do
-not change. ADR-0199 (2026-12-15) adds three embedder exports in patch 0121, `JS_DefineLazyGlobal`, `JS_ChargeInterrupt` and `JS_ConcatStringsOwned`, and no builtin change. The per-builtin table, the timed sweep and the task split live in the program's design note; this
+not change. ADR-0199 (2026-12-15) adds three embedder exports in patch 0121, `JS_DefineLazyGlobal`, `JS_ChargeInterrupt` and `JS_ConcatStringsOwned`, and a fourth in patch 0122, `JS_GetNativeErrorProto`, with no builtin change. The per-builtin table, the timed sweep and the task split live in the program's design note; this
 record keeps the decisions.
 
 ## Context
