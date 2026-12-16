@@ -1,8 +1,26 @@
 # Production checklist
 
-Work through this list before a restactd host takes traffic from anyone you do not control. Each item says what to set and links to the page that explains it. The full variable list is in the [configuration reference](../configuration.md).
+restactd is [pre-1.0](../project/status.md) and hasn’t had an independent
+security audit. Review the [security model](../architecture/security-model.md)
+and [known limits](../project/limits.md) against the code and data you plan to
+host. Use the [configuration reference](../configuration.md) for defaults and
+the [checks before rollout](#verify-before-rollout) to test the resulting service.
 
-A host with no authentication configured is intentionally open: every caller is the same `anonymous` principal and owns every verb and object, so anyone can replace or delete anything. That is fine on localhost and wrong anywhere else. What the sandbox guarantees and what it does not cover are in the [security model](../architecture/security-model.md) and [Limits](../project/limits.md); read them first.
+## Choose a deployment
+
+- **Local evaluation.** Keep an unauthenticated server on loopback. Everyone
+  who can reach it shares the `anonymous` identity and can change the example’s
+  code and data.
+- **One server with durable data.** Use a [filesystem store](storage.md#filesystem)
+  with one server per directory, or PostgreSQL. Plan backups before taking writes.
+- **Several servers.** Use [PostgreSQL](storage.md#postgresql-active-active)
+  and match authentication and object binding settings across nodes. Outbound
+  call quotas apply separately on each node.
+
+For either shared deployment, configure authentication and TLS. When tenants
+can upload code and don’t trust each other, use
+[process isolation](storage.md#pick-an-executor). It requires a durable store.
+A separate process still has access to that store and its credentials.
 
 ## Version
 
@@ -15,17 +33,20 @@ A host with no authentication configured is intentionally open: every caller is 
 - [ ] List the host names clients use. A non-loopback bind makes `RESTACT_ALLOWED_HOSTS` mandatory; without it the host refuses to start. It also needs authentication: with none, the host refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set, and production never sets it. List exactly the public name and any in-network service name. Avoid `*` unless the proxy in front pins the `Host` header. See [Allowed host names](docker.md#allowed-host-names).
 - [ ] With `RESTACT_MCP` behind a TLS proxy, set `RESTACT_PUBLIC_ORIGIN` to the origin clients use, such as `https://restact.example.com`, so the `/mcp` facet writes it into a blob resource uri instead of `http://` and the internal `Host`. It names no host the server answers to and is not same-origin; the name still goes in `RESTACT_ALLOWED_HOSTS`.
 - [ ] Terminate TLS in front. restactd speaks plain HTTP. Put a reverse proxy or load balancer in front that serves HTTPS and forwards the public `Host`. The [single-node Compose example](docker.md#a-single-node-deployment) uses Caddy.
-- [ ] Configure authentication. Set `RESTACT_JWT_SECRET` (HS256 bearer tokens) or all three of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE`. All three OIDC variables are required: setting only some of them (or any to an empty value) refuses boot and names what is missing. The JWKS URL must be `https://` (plain `http://` only to a loopback address). A blank or shorter-than-32-byte `RESTACT_JWT_SECRET`, or a trusted sibling header without `RESTACT_TRUSTED_IDENTITY_HEADER`, also refuses boot. Confirm the boot line `auth: OIDC/JWKS verification enabled …`. Once any authentication is configured, anonymous callers cannot deploy or write (`401`); they can still read and invoke verbs that are public. See [Authentication](../configuration.md#authentication--authorization).
+- [ ] Enable at least one [authentication method](../configuration.md#authentication--authorization). With authentication configured, anonymous callers get `401` for deploys, verb management writes and direct object writes. They can still read public data and invoke public verbs, including actions.
+- [ ] If using HS256, set `RESTACT_JWT_SECRET` to a random secret of at least 32 bytes. A blank or shorter value prevents startup.
+- [ ] If using OIDC, set `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE` together. Missing or blank values prevent startup. Confirm the startup message `auth: OIDC/JWKS verification enabled …`. Use HTTPS for the JWKS URL. The host accepts plain HTTP only on loopback.
+- [ ] For OIDC, allow outbound HTTPS to the host and port in `RESTACT_OIDC_JWKS_URL` (usually port 443). The issuer may use a different host. If a refresh fails, cached keys can still verify tokens. Tokens that need an unavailable key get `401`.
 - [ ] If a filtering proxy inspects request bodies, make it read them as restactd does. See [Running behind a filtering proxy](#running-behind-a-filtering-proxy).
-- [ ] Use a trusted identity header only behind its proxy. `RESTACT_TRUSTED_IDENTITY_HEADER` takes the header's value at face value with no signature check. Enable it only when restactd is reachable exclusively through the proxy that sets the header and strips any client-supplied copy of it and of every roles, groups or scopes header restactd trusts. Prefer OIDC where you can. See [Trusted-header mode](../configuration.md#authentication--authorization).
-- [ ] OIDC egress. With OIDC, the host fetches the issuer's JWKS over HTTPS. Allow outbound 443 to the issuer, or every token gets `401`.
+- [ ] Use a trusted identity header only behind its proxy. `RESTACT_TRUSTED_IDENTITY_HEADER` takes the header's value at face value with no signature check. Enable it only when restactd is reachable exclusively through the proxy that sets the header and strips any client-supplied copy of it and of every roles, groups or scopes header restactd trusts. Setting a roles, groups or scopes header without the identity header prevents startup. Prefer OIDC where you can. See [Trusted-header mode](../configuration.md#authentication--authorization).
 - [ ] One identity source per subject namespace. If you enable both HS256 and OIDC, make sure their subjects cannot collide: they share one flat namespace.
 - [ ] CORS only if browsers call the API. `RESTACT_CORS_ALLOW_ORIGIN` is unset by default (same-origin only). Name exact origins; avoid `*`.
 
 ## Who can define and reach what
 
 - [ ] Object binding. On a host where more than one principal deploys verbs, leave `RESTACT_OBJECT_BINDING` at its default `strict`. Create the collection roots your wildcard-bound verbs use, with credentials, before users arrive. See [Who may define a verb where](../configuration.md#who-may-define-a-verb-where).
-- [ ] Declare ACLs on object data. Undeclared object properties are public. Add `$policy` or per-property ACLs to anything that should not be world-readable or writable.
+- [ ] Set access rules on the data itself. By default, anyone can read an undeclared property and only the object’s owner can write it. The first writer owns the object. Use `$policy` and per-property access rules to protect private data or share writes. [An accessor alone cannot protect data](../guides/object-data.md#accessor-verbs-and-privacy).
+- [ ] Review verb policies. A new verb is private by default. Check who can run and replace it, especially when it uses [`runs_as=owner`](../concepts/identity-and-authority.md#running-as-the-owner) or runs as a lifecycle hook. The identity that triggers the work can differ from the one that writes the data.
 - [ ] Keep the admin routes narrow. `POST /admin/reset`, `/admin/checkpoint` and `/admin/reown` do not exist until you name who may call them. Name a dedicated operator subject (`sub:ops-1`), never `public`, on an exposed host.
 - [ ] Scripting tiers. The JavaScript and Python tiers are on when their runner components are present. Remove the runner (or build the image with `make docker-build-core`) if you do not want callers to upload source verbs. Pin a runner's hash with `RESTACT_JS_RUNNER_SHA` or `RESTACT_PY_RUNNER_SHA` so the host refuses a swapped file.
 
@@ -54,6 +75,17 @@ A host with no authentication configured is intentionally open: every caller is 
 - [ ] Logs collected. Send stderr to your log system; set `RESTACT_LOG_FORMAT=json` for structured lines and `RESTACT_ACCESS_LOG=1` for an access record. See [Logs](observability.md#logs).
 - [ ] Metrics and traces if you use OpenTelemetry: build with `--features otel` and point `OTEL_EXPORTER_OTLP_ENDPOINT` at a collector on your own network. See [OpenTelemetry](observability.md#opentelemetry).
 - [ ] Alerts on `429` and `5xx` rates and `/readyz` failures, from your proxy or access log.
+
+## Verify before rollout
+
+Test a staging deployment through the same proxy and identity provider your
+clients will use. Use disposable records and two test accounts.
+
+- [ ] Check `GET /readyz` on the main port of each node. Expect `200` and `ready`. A successful `/healthz` alone only tells you the process can serve HTTP.
+- [ ] Request `GET /.well-known/restact` through the public URL. Check `service.objectBinding`, `service.acceptedSourceLanguages` and [feature flags](../reference/features.md) against your intended settings.
+- [ ] Try a direct `PUT` of a new test object without credentials. Expect `401` from restactd, or rejection at your authenticating proxy. Verify that the object was never created.
+- [ ] As the first user, create an object with an owner-only read policy. Check that the second user gets `404` on a direct read and can’t see the object in a listing or a query running as that user. [One verb, two callers](../guides/caller-walkthrough.md) demonstrates these checks locally.
+- [ ] [Restore a backup](storage.md#backup-and-restore) in isolation and repeat the access checks. Verify that the expected verbs and policies survived alongside the data.
 
 ## Running behind a filtering proxy
 

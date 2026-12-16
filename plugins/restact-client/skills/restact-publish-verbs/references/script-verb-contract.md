@@ -3,7 +3,7 @@
 A script verb is ONE file defining a single entry point. It is stored as source
 and *interpreted* server-side (QuickJS for `text/javascript`, monty for
 `text/x-python`) inside the same sandbox, limits, and capability gates as any
-wasm verb. No build step, no imports.
+wasm verb. Upload the source as one file, without a build step or module imports.
 
 ```js
 // JavaScript: function invoke(input)
@@ -96,9 +96,13 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 
 ## Capability globals
 
-Authority is still gated per-verb (declared calls, ACLs, grants, policy) and
-evaluated as the **runs-as-caller** principal — a script can never exceed the
-invoker's rights.
+The shared runner imports the host interfaces. Check each script's discovery
+entry for its effective grants. A script still needs a declared call target
+for composition and permission under the relevant policies and property ACLs.
+
+By default the script acts as its caller. With `runs_as=owner`, the host checks
+the caller's execute permission first, then uses the verb owner's subject
+without roles, scopes, groups or claims.
 
 | JavaScript | Python | Bridges to | Notes |
 |---|---|---|---|
@@ -107,7 +111,7 @@ invoker's rights.
 | `obj.get(name)` | `obj.get(name)` | `object.get` | `undefined`/`None` = absent OR read-denied |
 | `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises at the call on ACL denial (`forbidden`), a set `final` property, or a refused creation (anchor write policy, governed-creation gate, secrets-mount or connector path); an existing object the caller may not read gives what an absent one would: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case) |
-| `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write, gated as the caller |
+| `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write using the script's effective permissions |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path` |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
 | `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale (always, uncompared, for a caller who may write but not read the property: bound retries) |

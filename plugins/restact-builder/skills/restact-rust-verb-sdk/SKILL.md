@@ -28,7 +28,8 @@ line — no hand-managed `bindings` module, and it builds with **plain cargo** (
 
 ## Crate setup
 
-`restact-sdk` is **not on crates.io** — depend on it by `path` (or a rev-pinned git dep):
+This example uses the SDK from a local checkout. Adjust the path to
+`sdk/rust` relative to the verb’s `Cargo.toml`, or pin a Git dependency to a commit.
 
 ```toml
 [package]

@@ -441,5 +441,5 @@ inherit the variable.
 ## Where things live
 
 - Concepts and the why: [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md)
-- The normative wire format: the core [`draft-byrd-restact-protocol-00.md`](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md), its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft, listed in the [specification repository's README](https://github.com/restact/restact#specification-documents)
+- The [core protocol](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md) and the extensions in the [specification index](https://github.com/restact/restact#specification-documents) define the wire format.
 - Deferred work: [GitHub issues](https://github.com/restact/restactd/issues)

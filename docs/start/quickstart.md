@@ -1,247 +1,251 @@
 # Quickstart
 
-In about five minutes you will deploy a JavaScript function and an action, call both, read the server's discovery document and watch the sandbox stop a runaway verb. You need a running restactd with the JavaScript runner and the `restact` command line; see [Install](install.md). `curl` appears where the raw HTTP is the point.
+Give a book club a link to books that fit a page limit. Then save the club's pick
+and change the shortlist to leave it out next time. You'll use curl for every step.
+The [command line client](#use-the-restact-cli) is optional.
 
-The commands assume `restactd` and `restact` are on your `PATH`, as set up in [Unpack and run](install.md#unpack-and-run). Run the host in one terminal and everything else in a second; a new terminal has to set `VERSION`, `TARGET` and the `PATH` line again.
+**Already tried the README?** Leave the server running and use the terminal where
+you set `BASE`. [Save the club's pick](#save-the-clubs-pick) to continue.
 
-The examples assume the host at `localhost:8080`. The default configuration has no authentication, so every call below works without credentials. Data lives in memory and is gone when you stop the server.
+## Start a local server
 
-## 1. Start the host
-
-Start the `restactd` you installed ([Install](install.md)):
-
-```sh
-restactd
-```
-
-In another terminal, put the `restact` client on your `PATH` and check that the server answers. If you built from a checkout instead, run `cargo run -p restactd` from the repository root, and `cargo build -p restact` followed by `export PATH="$PWD/target/debug:$PATH"` for the client.
+Use a fresh restactd with the JavaScript runner. If you [installed a release](install.md),
+start `restactd` in one terminal. To build from source, you'll need Git, rustup 1.28
+or later, make, curl, a C toolchain and internet access. Allow several minutes for
+the first build.
 
 ```sh
-restact --version
-curl localhost:8080/healthz
+git clone https://github.com/restact/restactd
+cd restactd
+rustup toolchain install
+cargo install cargo-component --locked --version 0.21.1
+make build-js-runner
+cargo run -p restactd
 ```
 
-```text
-ok
-```
+Use the defaults for this exercise. The server starts empty and keeps everything
+in memory. **Keep it on your machine.** Without authentication, anyone who can
+reach it can replace the code or change the data.
 
-`restact` talks to `http://127.0.0.1:8080` unless you point it elsewhere; see [the command line reference](../cli.md#choosing-the-server).
-
-## 2. Deploy a function
-
-A function is a verb you call with `GET`. Write one in JavaScript:
+In a second terminal, check that the server answers `ok`. Run the remaining
+commands there.
 
 ```sh
-cat > hello.js <<'EOF'
-function invoke(input) {
-  return `Hello, ${input || "world"}!`;
-}
-EOF
+BASE=http://127.0.0.1:8080
+curl -sS "$BASE/healthz"
 ```
 
-Upload it:
+## Create the library
+
+An **object** holds data at a URL. Give `library` one property, an array called
+`books`. The server returns `201 Created` with no body. The `GET` reads the books back.
 
 ```sh
-restact deploy hello.js --verb greeter:hello --kind function --produces text/plain
+curl -sS -i -X PUT "$BASE/v1/library" -H 'Content-Type: application/json' \
+  --data '{
+    "books": [
+      {"title":"Dune", "pages":412},
+      {"title":"Dune Messiah", "pages":256},
+      {"title":"Foundation", "pages":255}
+    ]
+  }'
+curl -sS "$BASE/v1/library"
 ```
 
-```text
-deployed greeter:hello
-```
+## Add the shortlist
 
-`--verb greeter:hello` names the object `greeter` and the verb `hello`. `--kind function` makes it a function. The language comes from the `.js` extension. `--produces text/plain` says the response is text: a script verb answers `application/json` unless it declares another type, and a verb that returns text sets `produces=text/plain`.
-
-On the wire this is one `POST` of the file to `/v1/modules`, and you can send it with curl:
+A **verb** is a program attached to an object. Give the library a **function**
+called `shortlist`. Anyone who can run it can ask for titles up to a given page
+count. The server prevents a function from writing to the library.
 
 ```sh
-curl -i -X POST --data-binary @hello.js \
-  'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript&produces=text/plain'
+curl -sS -X POST "$BASE/v1/modules?verb=library:shortlist&kind=function&lang=text/javascript" \
+  --data 'function invoke(input) {
+    const limit = Number(input)
+    return obj.get("books")
+      .filter(book => book.pages <= limit)
+      .map(book => book.title)
+  }'
 ```
 
-```http
-HTTP/1.1 201 Created
-location: /v1/greeter:hello
-…
-```
+The server returns a description of the new verb. On `POST /v1/modules`,
+`lang=text/javascript` selects the source language. JavaScript and Python
+verbs return `application/json` by default, which fits our array of titles.
+For a plain text response, add `produces=text/plain` when you deploy the verb.
 
-The query parameters say what you are deploying. `lang=text/javascript` selects the language; the host reads the language only from `lang`, not from `Content-Type`. `produces=text/plain` declares the response type. The response body is a JSON object with the verb's `verb` route, `kind`, the `sha256` of its source and its `imports`. The full descriptor is in the discovery document and at `:verb/meta`.
-
-## 3. Call it with GET
+Call the function with `GET`. The server passes `300` to `invoke` as text, so
+the first line converts it to a number. Here `obj` is the library named in the URL.
 
 ```sh
-restact call greeter:hello --query input=Ada
-```
-
-```text
-Hello, Ada!
-```
-
-`input` arrives as the argument to `invoke`. Without it, the verb greets the world:
-
-```sh
-restact call greeter:hello
-```
-
-```text
-Hello, world!
-```
-
-`restact call` reads the server's discovery document and sends a `GET` for a function and a `POST` for an action. A function is called with `GET` only, so a `POST` is refused. This is the raw response:
-
-```sh
-curl -X POST localhost:8080/v1/greeter:hello
+curl -sS "$BASE/v1/library:shortlist?input=300"
 ```
 
 ```json
-{"detail":"verb is a Function; invoke it with GET","restact_code":"method-not-allowed","restact_verb":":hello","status":405,"title":"Method Not Allowed","type":"about:blank"}
+["Dune Messiah","Foundation"]
 ```
 
-Errors are RFC 9457 problem documents. `restact_code` is a stable machine-readable code. `restact` prints it with the status and exits 1 (the [exit codes](../cli.md#exit-codes) tell failures apart):
+## Save the club's pick
+
+The club votes for *Foundation*. To remember the choice, add an **action**
+called `pick`. An action runs on `POST` and can write to the object. This one
+checks the title against the library before it changes anything.
 
 ```sh
-restact call greeter:hello --post
+curl -sS -X POST "$BASE/v1/modules?verb=library:pick&kind=action&lang=text/javascript" \
+  --data 'function invoke(title) {
+    if (!obj.get("books").some(book => book.title === title)) {
+      throw new Error("Choose a book from the library")
+    }
+    obj.set("lastPick", title)
+    return { lastPick: title }
+  }'
 ```
 
-```text
-restact: method-not-allowed (HTTP 405): verb is a Function; invoke it with GET
-```
-
-## 4. Deploy an action that stores data
-
-An action is called with `POST` and may write. This one is bound to every object under `notes/`. Inside it, `obj` is the object the URL names:
+Send the title in the request body.
 
 ```sh
-cat > save.js <<'EOF'
-function invoke(input) {
-  const note = JSON.parse(input);
-  obj.set("text", note.text);
-  log("saved a note");
-  return { saved: note.text.length };
-}
-EOF
-restact deploy save.js --verb 'notes/{id}:save' --kind action
-```
-
-`restact` sends the braces as written. (With curl you would need `-g` or `%7Bid%7D`.) Now call it twice on different objects:
-
-```sh
-restact call notes/groceries:save --input '{"text":"buy milk"}'
-restact call notes/todo:save --input '{"text":"call Sam"}'
+curl -sS -X POST "$BASE/v1/library:pick" -H 'Content-Type: text/plain' --data 'Foundation'
 ```
 
 ```json
-{"saved":8}
-{"saved":8}
+{"lastPick":"Foundation"}
 ```
 
-The verb wrote to the object it was called on. Each object now holds its own data, which you read with a plain `GET`:
+Check what changed.
 
 ```sh
-restact get notes/groceries
+curl -sS -w '\n' "$BASE/v1/library"
+curl -sS "$BASE/v1/library:shortlist?input=300"
+```
+
+The library now holds `lastPick` alongside `books`. The shortlist still includes
+*Foundation* because the function only checks the page count.
+
+## Change the rule at the same URL
+
+The club wants to skip its last pick. Replace the function's source with a
+`PUT` to its `/code` URL. This keeps the name, permissions and output type.
+For this request, `Content-Type` tells the server the language.
+
+```sh
+curl -sS -i -X PUT "$BASE/v1/library:shortlist/code" -H 'Content-Type: text/javascript' \
+  --data 'function invoke(input) {
+    const request = JSON.parse(input)
+    const limit = request.maxPages ?? request
+    const lastPick = obj.get("lastPick")
+    return obj.get("books")
+      .filter(book => book.pages <= limit && book.title !== lastPick)
+      .map(book => book.title)
+  }'
+```
+
+After `204 No Content`, try the link you already gave the club.
+
+```sh
+curl -sS "$BASE/v1/library:shortlist?input=300"
 ```
 
 ```json
-{"text":"buy milk"}
+["Dune Messiah"]
 ```
 
-## 5. Read the discovery document
-
-A host describes itself at a well-known URL, so clients never have to guess what it supports:
+The new function accepts both a number like `300` and a JSON object like
+`{"maxPages":300}`. That lets an agent pass a named argument while the club
+keeps its original link. Try the agent's input with curl.
 
 ```sh
-restact discover
+curl -sS -G "$BASE/v1/library:shortlist" --data-urlencode 'input={"maxPages":300}'
 ```
 
-That prints a summary: the version, the object binding mode, the features, the accepted languages and the verbs. `restact discover --raw` prints the whole document, which is what `curl localhost:8080/.well-known/restact` returns.
+## Discover what you can call
 
-The document has two parts. `service` carries the accepted source languages, the list of optional `features` this host advertises, and the default limits. `verbs` lists the deployed verbs the caller may see (read, run or own) with their route, kind and capabilities. Your two verbs appear there:
-
-```json
-{
-  "route": "notes/{id}:save",
-  "verb": {
-    "binding": "entity",
-    "kind": "action",
-    "name": "save",
-    "produces": "application/json",
-    "sourceMediaType": "text/javascript",
-    "capabilities": { "maxComputeUnits": 200000000, "maxDurationSeconds": 2.0, "maxMemoryBytes": 33554432, … }
-  }
-}
-```
-
-To read one verb's descriptor without the rest, request its `/meta`:
+How would a new client find the shortlist? Ask the server for its discovery
+document, then read the details for just one verb.
 
 ```sh
-restact get greeter:hello/meta
+curl -sS -w '\n' "$BASE/.well-known/restact"
+curl -sS "$BASE/v1/library:shortlist/meta"
 ```
 
-See [Discovery and optional features](../concepts/discovery.md) for how to read the feature list.
+Look for `library:shortlist` and `library:pick` under `verbs`. Their `kind` tells
+a client which HTTP method to use. Both have `"produces":"application/json"`.
+The list depends on the caller's permissions.
+Under `service`, clients can check the available languages, default limits and
+[optional features](../concepts/discovery.md). The server also publishes
+[OpenAPI](../http-api.md#discovery) at `/openapi.json`.
 
-## 6. Watch a limit stop a verb
+## Use the restact CLI
 
-Every call runs under a compute budget, a time limit and a memory limit. By default a call gets 200,000,000 compute units, 2 seconds and 32 MiB, as the descriptor above shows. Deploy a verb that never returns:
+If you want to try the same calls with [`restact`](../cli.md), put the client
+from [Install](install.md) on your `PATH`. For a source build, run these two
+commands from the checkout in your second terminal.
 
 ```sh
-echo 'function invoke(input) { while (true) {} }' > spin.js
-restact deploy spin.js --verb greeter:spin --kind function
-curl -i localhost:8080/v1/greeter:spin
+cargo build -p restact
+export PATH="$PWD/target/debug:$PATH"
 ```
 
-```http
-HTTP/1.1 429 Too Many Requests
-content-type: application/problem+json
-retry-after: 1
-…
-
-{"detail":"CPU budget exhausted","restact_code":"cpu-budget","restact_verb":":spin","status":429,"title":"Too Many Requests","type":"about:blank"}
-```
-
-`restact call greeter:spin` shows the same refusal as `restact: cpu-budget (HTTP 429): CPU budget exhausted`. The host cut the verb off and kept serving. Budgets and how verbs share them when they call each other are covered in [Capabilities and budgets](../concepts/capabilities-and-budgets.md).
-
-A script that does not parse is refused at upload instead of failing at the first call:
+Leave `RESTACT_TOKEN` unset for this local example. `--url` selects the local
+server even if you've saved another default. `restact call` uses discovery
+to choose `GET` or `POST`. It sends `--input` as a query parameter for the
+function and as the request body for the action.
 
 ```sh
-echo 'function invoke(i) { return ' > bad.js
-restact deploy bad.js --verb greeter:bad --kind function
+restact --url "$BASE" discover
+restact --url "$BASE" call library:pick --input Foundation
+restact --url "$BASE" get library
+restact --url "$BASE" call library:shortlist --input 300
+restact --url "$BASE" history library:shortlist
 ```
 
-```text
-restact: invalid-source (HTTP 422): Error: unexpected token in expression: ''
-      at verb:2:1
+The last command lists earlier versions of the function. To make another
+change, save the revised JavaScript in `shortlist.js` and run
+`restact --url "$BASE" deploy shortlist.js --verb library:shortlist --update`.
+Use `--update` to keep the existing settings. A full redeploy can reset
+omitted options to their defaults. The [deploy reference](../cli.md#deploy)
+explains when the CLI warns about this.
 
-```
+## See the server stop a runaway verb
 
-## 7. Clean up
-
-`restact rm` removes a verb when the argument is `ROUTE:VERB`, and an object otherwise. Without a terminal it needs `--yes`:
+What if a club member uploads a function that loops forever? Give it a small
+compute budget with `fuel`, call it, then check the shortlist again.
 
 ```sh
-restact rm greeter:spin --yes
-restact rm 'notes/{id}:save' --yes
-restact rm notes/groceries --yes
+curl -sS -w '\n' -X POST "$BASE/v1/modules?verb=library:spin&kind=function&lang=text/javascript&fuel=10000000" \
+  --data 'function invoke() { while (true) {} }'
+curl -sS -i -w '\n' "$BASE/v1/library:spin"
+curl -sS "$BASE/v1/library:shortlist?input=300"
 ```
 
-On the wire a verb's code is its `/code` resource, and each of these is a `DELETE` that returns `204`. A call to the removed verb now returns `404`. Discovery no longer lists the route, so `--post` picks the method:
+The host stops `spin` with `429 Too Many Requests`. Look for
+`"restact_code":"cpu-budget"` in the error body. The shortlist still returns
+`["Dune Messiah"]`. The host also limits memory and elapsed time. When one verb
+calls another, they [share a budget](../concepts/capabilities-and-budgets.md).
 
-```sh
-restact call notes/todo:save --post --input '{"text":"x"}'
-```
+## Troubleshooting
 
-```text
-restact: verb-not-deployed (HTTP 404): no verb deployed
-```
+Add `-i` to a curl command to see the status and headers. For an HTTP error,
+look up `restact_code` in the [error reference](../reference/errors.md).
 
-Stop the server with Ctrl-C. Because the data lived in memory, nothing remains. Set `RESTACT_DATA_DIR` to a directory to keep verbs and data across restarts.
+| What happened | What to check |
+|---|---|
+| Connection refused | Wait for the first build to finish. Check the address in the server terminal against `BASE`. If the port is busy, [change the port](install.md#change-the-port) in both terminals. |
+| `415` on upload | Look for `text/javascript` in discovery under `service.acceptedSourceLanguages`. If missing, [check the runner installation](install.md#check-the-install) and restart the server. |
+| `404` after restarting | The default store lives in memory. [Create the library](#create-the-library) and deploy the verbs again. |
+| `405` calling a verb | Use `GET` for `shortlist` and `POST` for `pick`. |
+| `422 script-error` from `pick` | Match the title exactly, including capitalization. Send plain text without JSON quotes. The previous pick stays in place. |
 
-## Next steps
+## Keep going or clean up
 
-- Build a multi-user app with object data, queries, authentication and a lifecycle hook: [Tutorial: build a small app](tutorial.md).
-- Know where a verb differs from a request handler in Express, FastAPI or Workers: [Coming from Express, FastAPI or Workers](coming-from-frameworks.md).
-- Understand the pieces: [The model in one page](../concepts/overview.md).
-- Write verbs in depth: [JavaScript](../guides/javascript.md), [Python](../guides/python.md), [Rust](../guides/rust.md).
-- Control a verb's status, headers and redirects: [HTTP verbs](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects).
-- Every route, header and status code: [HTTP API](../http-api.md).
-- Call a verb from an AI agent over MCP: [Walkthrough: an agent calls a verb on an object](../guides/agent-walkthrough.md).
-- Turn on authentication: [Add authentication](../guides/authentication.md).
-- See a verb run with its caller's permissions: [Walkthrough: one verb, two callers](../guides/caller-walkthrough.md).
+With this server still running, [ask an agent for the shortlist](../guides/agent-walkthrough.md#ask-an-agent-for-the-shortlist)
+through MCP. It can use the function you just changed.
+
+When you're finished, press Ctrl-C in the server terminal. That clears the
+library and all three verbs on this in-memory server. To keep your work across
+restarts, [choose a persistent store](../operate/storage.md#pick-a-store) before you start.
+
+Next, try [one verb with two callers](../guides/caller-walkthrough.md) on a fresh
+server with authentication. You'll see how the same library query returns
+different books for different people. The [application tutorial](tutorial.md)
+goes further with queries and lifecycle hooks. If you already write request
+handlers, [compare verbs with Express, FastAPI and Workers](coming-from-frameworks.md).

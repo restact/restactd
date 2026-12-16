@@ -6,13 +6,13 @@ The source is in [`conformance/`](../../conformance/). The suite is the executab
 
 ## Run it against restactd
 
-From a checkout, one script builds the host, the runner and the fixture verbs, then runs the suite against both executor backends, the in-process executor and the per-request process-isolation worker, and then two object-binding legs, `strict` in-process and again under process isolation. `RESTACT_CONFORMANCE_LEGS` (`inproc`, `iso`, `objbind` or `all`) picks the legs, and `RESTACT_CONFORMANCE_PORT` sets the port the host binds.
+From a checkout, the script builds the host, the runner and the fixture verbs. By default it runs all [test legs](#what-the-suite-covers), including both executor backends. Set `RESTACT_CONFORMANCE_LEGS` to a comma-separated list such as `inproc,strict` to run a subset, or `all` to run everything.
 
 ```sh
 ./scripts/conformance-test.sh
 ```
 
-If port 8080 is taken, set `RESTACT_TEST_PORT` to a free port. The script starts its own host, so stop any running one first. `make conformance` runs the same script.
+The script starts its own host. If port 8080 is taken, set `RESTACT_TEST_PORT` to a free port. The alias `RESTACT_CONFORMANCE_PORT` takes precedence if both are set. `make conformance` runs the same script.
 
 ## Run it against another server
 
@@ -86,9 +86,9 @@ This gating is how the suite stays useful for a small server. A feature the serv
 The runner prints the target and the advertised features to stderr, then one line per check on stdout. Example output, with a made-up failure:
 
 ```text
-  PASS CORE/METH-03   §taxonomy
-  SKIP OPT/ASYNC-02   §Async Operations (feature 'async-operations' not advertised)
-  FAIL OPT/COMP-03    §Composition — status 200 (wanted 508); body=…
+  PASS CORE/METH-03  core §HTTP Method Semantics
+  SKIP OPT/ASYNC-02  core §Asynchronous Operations (feature 'async-operations' not advertised)
+  FAIL OPT/COMP-03   core §Composition      — status 200 (wanted 508); body=…
 ```
 
 | Result | Meaning |
@@ -124,24 +124,26 @@ Every check id maps to one document of the specification, except the few `restac
 | Core (`draft-byrd-restact-protocol-00`) | Yes | Addressing, verb resolution, HTTP method semantics, errors, resource limits, composition, consistency, caller and execution identity, native representation, verb declaration (deployment profile), verb properties, ownership, grammar, the capability model, base URL, the object-data noun, discovery, asynchronous operations and authorization policy. This is the `--profile core` set. |
 | Objects | Yes | Declared data properties, object binding, accessor verbs, object listing, object data access, conditional verb management and binary values. |
 | Events | Yes | Publishing events, verb subscriptions, triggers and schedules, registration resources and delivery over server-sent events. |
-| Delegation | Yes | Delegated tokens, client actors, grants, operator ownership recovery, path-scoped sub-tokens and the provenance facet. They need the per-subject tokens above, so they skip without them. Where the server advertises `mcp-facet`, the checks also cover the `/mcp` facet: a sub-token is refused on every tool, and, with `mcp-delegated-tokens`, a delegated token is bound as over HTTP (read-only, write and revoked grants); without it a delegated token is refused `403` `delegation-bound` there. |
+| Delegation | Yes | Delegated tokens, client actors, grants, operator ownership recovery, path-scoped sub-tokens and the provenance facet. They need the per-subject tokens above, so they skip without them. |
 | HTTP Verbs | Yes | Verb HTTP handlers: request access, status, headers, content type, the commit predicate, and webhook verification schemes. The webhook checks need a secrets mount and run only in their own leg. |
 | restactd's own behavior | A few | Four checks of reference-host behavior that no draft defines yet: admin reset, operations listing, and two event-subscription rules. |
-| Connectors | None | No check is defined by this draft. |
+| Connectors | Yes | `OPT/SECRETS-BIRTH-POLICY` checks that the secrets mount refuses a new reference with a policy broader than owner-only, with or without a value. |
 | Presentation | Yes | The view role in discovery (a function whose `produces` is the UI type by type and subtype, a reserved name excluded) and the refusal of an action that declares the UI type. |
-| MCP | None | The `restact mcp` bridge has its own black-box suites, which are not part of this runner. |
+| MCP | Yes | Four checks cover the server's `/mcp` facet. It rejects path-scoped sub-tokens. With `mcp-delegated-tokens`, it enforces read-only, write and revoked grants as over HTTP. Without it, the server refuses delegated tokens with `403 delegation-bound`. The `restact mcp` bridge has separate black-box tests. |
 
 The per-check table is `CHECK_DOCS` in [`conformance/src/checkdocs.rs`](../../conformance/src/checkdocs.rs); the runner prints each check's document and section next to its id.
 
-`./scripts/conformance-test.sh` runs the suite against restactd in these legs, each with its own host:
+Select legs by name with `RESTACT_CONFORMANCE_LEGS`. Each starts its own host. The last five run on both executor backends.
 
 | Leg | What runs |
 |---|---|
-| In-process executor and process-isolation worker | Every check, with HS256 tokens for the subjects above, then `--profile core` again, then `--profile core` on a host with eventing and delegation switched off. |
-| Strict binding (in-process and process isolation) | Only the object-binding, fresh-key, cascade and ancestor-claim checks. |
-| Webhook verification, both backends | Only the webhook checks and the discovery check that lists the schemes. |
-| HTTP verbs switched off, both backends | Only the check that the `verb-http-handler` token is absent. |
-| Disclosing host, both backends | Only the identity checks, on a host that discloses the real subject. |
+| `inproc` | In-process executor with an in-memory store and implicit binding. Run the full suite with HS256 tokens, repeat with `--profile core`, then run the core profile on a host with eventing and delegation switched off. |
+| `iso` | The same runs with a separate worker process per request, a temporary filesystem store and policy inheritance enabled. |
+| `objbind` | Strict binding without fixtures. Check object binding, fresh keys, write authority, cascades, ancestor claims and root scope. |
+| `strict` | Strict binding with fixtures. Run the core profile, HTTP verb checks and selected checks for object reads, hook code ownership and delegated rollbacks. The in-process run also checks atomic discard. |
+| `webhook` | Verify webhooks, check discovery of the supported schemes and check the initial policy on secret references. |
+| `httpoff` | Disable HTTP verbs and check that discovery omits `verb-http-handler`. |
+| `identreal` | Run identity checks with disclosure of the real subject enabled. |
 
 Not covered by any leg or check:
 

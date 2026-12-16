@@ -44,13 +44,19 @@ echo '{"execute":["role:editor","role:admin"]}' |
   restact put docs:summarize/policy --content-type application/json   # → 204
 ```
 
-`{owner?, read, execute, write}`; each action a matcher or OR-list
+`PUT` accepts a JSON object with only `owner`, `read`, `execute` and `write`.
+Omitted actions keep their current values. Omit `owner` or repeat its exact
+value. A different owner string returns `403`. For each action, send a matcher
+string or a nonempty OR-list of up to **64 matchers**, each at most **512 bytes**
 (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:k=v`, and
-`readers:<path>` with feature `readers-matchers`). A new verb is born
-owner-only for every action on a host advertising `verb-private-default`
-(older hosts: read/execute `public`, write `owner`). An omitted action keeps its
-current value. `GET` returns an `ETag`† and `PUT` accepts `If-Match`†. Bad
-matcher → `400` (fail-closed). See the `restact-auth-tokens` skill for matcher
+`readers:<path>` with feature `readers-matchers`). An unknown key, a non-string
+owner, an invalid action value or matcher, or either limit exceeded returns
+`400 invalid-input` without changing the policy.
+
+With `verb-private-default`, a new verb starts owner-only for every action
+unless you request `exec=public` to open execution. Older hosts default to
+public reads and execution and owner-only writes. `GET` returns an `ETag`†
+and `PUT` accepts `If-Match`†. See the `restact-auth-tokens` skill for matcher
 semantics.
 
 For a `get` or `list` accessor, the `201` of `POST /v1/modules` and the `204` of
@@ -62,9 +68,13 @@ unknown members.
 
 A `POST /v1/modules` of a verb named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor
 dispatch on, adds a `warnings` entry (the name is an accessor, the method and path it serves, the object's
-`$policy` is the boundary) and the member `accessor-name;verb=<name>`. A `POST` of a JS source over
-163,840 bytes or a Python source over 65,536 with no `fuel` adds an entry naming `?fuel=`. `PUT …/code`
-(`204`) carries none of these.
+`$policy` is the boundary) and the member `accessor-name;verb=<name>`.
+
+Without `fuel`, a `POST` also warns above 163,840 bytes of JavaScript or 65,536 bytes of Python
+at the default 200 million fuel. A lower `RESTACT_MAX_VERB_FUEL` ceiling lowers both thresholds
+proportionally. The warning suggests increasing `?fuel=`. When the default already equals the
+ceiling, reduce the source size or ask the operator to raise the ceiling. `PUT …/code` (`204`)
+carries none of these warnings.
 
 ## `…/meta` — read-only descriptor
 

@@ -6,7 +6,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
 
 ## Prerequisites
 
-- A checkout of the restactd repository: the SDK is not published to crates.io, so a verb depends on it by path.
+- A [restactd checkout](https://github.com/restact/restactd). The examples use its `sdk/rust` directory as a local Cargo dependency. Replace `/path/to/restactd` with your checkout’s path.
 - Rust 1.88 or newer with the `wasm32-wasip2` target: `rustup target add wasm32-wasip2`. The repository's [Install](../start/install.md) page covers the pinned toolchain.
 - A running restactd (`localhost:8080` below).
 
@@ -113,6 +113,8 @@ The SDK's features decide which world, and so which host capabilities, the compo
 | `object` | `log`, object data (`restact_sdk::object`), caller identity (`restact_sdk::caller`) |
 | `compose`, `object` | all of the above |
 | `event` | everything in `object`, plus `restact_sdk::publish`; implies `object` |
+
+The `json` feature adds no capability. With `object` it gives `TryFrom` conversions between `PropertyValue` and `serde_json::Value`, so a verb can read and write typed values without handling the JSON text itself.
 
 Keep the verb crate a leaf in its dependency graph. Cargo unifies features across a build, so a dependency that turned on `compose` would widen your verb's world.
 
