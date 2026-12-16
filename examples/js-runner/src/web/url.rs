@@ -262,6 +262,7 @@ impl<'a, 'js> Matcher<'a, 'js> {
         Matcher { ctx, owed: 0 }
     }
 
+    #[inline(always)]
     fn owe(&mut self, units: usize) -> Result<()> {
         self.owed += units;
         if self.owed >= 256 {
@@ -270,10 +271,17 @@ impl<'a, 'js> Matcher<'a, 'js> {
         Ok(())
     }
 
+    /// Whether the two texts are equal. Each pair looked at costs a unit, so a scan of many short names is paid for as well.
+    #[inline(always)]
     fn same(&mut self, a: &[u8], b: &[u8]) -> Result<bool> {
-        self.owe(1)?;
         if a.len() != b.len() {
+            self.owe(1)?;
             return Ok(false);
+        }
+        if a.len() <= WINDOW {
+            let equal = a == b;
+            self.owe(a.len() / 8 + 1)?;
+            return Ok(equal);
         }
         let mut at = 0;
         while at < a.len() {

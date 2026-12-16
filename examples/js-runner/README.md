@@ -91,7 +91,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `bd92b2e08adb7528115a64fe6470cc284d3fbfa6b02b102aab323b1fcaa0ef5e`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `dc6551f8f9cce2241e9083e9f149112c186b49a71e0e0949f5303efc16e81bcd`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -151,8 +151,8 @@ Runner sha256 `bd92b2e08adb7528115a64fe6470cc284d3fbfa6b02b102aab323b1fcaa0ef5e`
 | URL | #2198 | canParse of a 2 MiB path | 151.9M | 27.3 ms |
 | URL | #2198 | read of href, a 2 MiB URL | 1.6M | 289 us |
 | URL | #2198 | set of search to a 2 MiB query | 143.5M | 25.8 ms |
-| URL | #2198 | first read of searchParams of a URL with a query of 128 Ki pairs | 3.4M | 616 us |
-| URLSearchParams | #2198 | parse of a string of 128 Ki pairs (512 KiB) | 3.6M | 642 us |
+| URL | #2198 | first read of searchParams of a URL with a query of 128 Ki pairs | 3.5M | 637 us |
+| URLSearchParams | #2198 | parse of a string of 128 Ki pairs (512 KiB) | 3.6M | 644 us |
 | URLSearchParams | #2198 | parse of one 4 MiB value | 5.1M | 917 us |
 | URLSearchParams | #2198 | parse of one value of 1 Mi percent-escapes (3 MiB) | 4.0M | 728 us |
 | URLSearchParams | #2198 | parse of 4 Mi plus signs | 5.1M | 917 us |
@@ -164,7 +164,10 @@ Runner sha256 `bd92b2e08adb7528115a64fe6470cc284d3fbfa6b02b102aab323b1fcaa0ef5e`
 | URLSearchParams | #2198 | toString of one 1 Mi value of characters that each encode to nine bytes | 1.7M | 313 us |
 | URLSearchParams | #2198 | sort of 128 Ki pairs | 6.5M | 1.2 ms |
 | URLSearchParams | #2198 | sort of two 1 Mi names that differ at their last character | 2.1M | 372 us |
-| URLSearchParams | #2198 | append to the list of a URL whose query has 128 Ki pairs | 37.4M | 6.7 ms |
+| URLSearchParams | #2198 | append to the list of a URL whose query has 128 Ki pairs | 36.9M | 6.6 ms |
+| URLSearchParams | #2198 | append to the list of a URL whose query is 1.5 MiB (the rewrite sets the query again) | 109.1M | 19.6 ms |
+| URLSearchParams | #2198 | append of 4 MiB to the list of a URL, refused past the 2 MiB query limit | 3.2M | 580 us |
+| URLSearchParams | #2198 | has of a needle against six 1 MiB names that differ from it only at the last character | 3.2M | 580 us |
 | URLSearchParams | #2198 | get of one 4 MiB value | 1.6M | 289 us |
 | URLSearchParams | #2198 | construction from 64 Ki pairs of a sequence | 10.9M | 2.0 ms |
 | URLSearchParams | #2198 | forEach over 128 Ki pairs with an empty callback | 10.6M | 1.9 ms |
@@ -216,7 +219,7 @@ Runner sha256 `bd92b2e08adb7528115a64fe6470cc284d3fbfa6b02b102aab323b1fcaa0ef5e`
 | structuredClone | #2198 | clone of a Map of 100k entries | 18.0M | 3.2 ms |
 | structuredClone | #2198 | clone of an array of 30k Uint8Array views over one buffer | 33.5M | 6.0 ms |
 | GC over a large live source | #1473 | Object.keys of one object of 100k properties (the call structuredClone makes for its key list) | 15.1M | 2.7 ms |
-| GC over a large live source | #1473 | script builds a second chain nested 40,000 deep while the first is live (the allocation structuredClone makes for its copy) | 29.7M | 5.3 ms |
+| GC over a large live source | #1473 | script builds a second chain nested 40,000 deep while the first is live (the allocation structuredClone makes for its copy) | 29.6M | 5.3 ms |
 | huge free | #1489 | drop a chain of objects nested 40,000 deep that the script built | 20.6M | 3.7 ms |
 | GC over a large live source | #1473 | script copies a Map of 100k entries through forEach and set (the work structuredClone does for its copy) | 13.9M | 2.5 ms |
 | GC over a large live source | #1473 | script builds a second array of 30k Uint8Array views while the first is live (the allocation structuredClone makes for its copy) | 30.6M | 5.5 ms |
