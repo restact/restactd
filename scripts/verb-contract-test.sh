@@ -315,6 +315,20 @@ EOF
   jp_status "[$p] a non-ASCII host is a script error" "$p/30:webidna" 422 script-error
   jp_dep "$p/{id}:webheap" 'function invoke(i){ var a = new ArrayBuffer(4194304); var kept = []; try { for (var k = 0; k < 40; k++) kept.push(structuredClone(a)); } catch (e) { return "caught"; } return "done"; }'
   jp_status "[$p] clones that outgrow the heap end the call" "$p/30:webheap" 507 memory-limit
+  # Heap growth the runner holds in Rust ends the call at the script heap's own cap, not at the host's outer limit.
+  jp_dep "$p/{id}:webheaplist" 'function invoke(i){ var p = new URLSearchParams(); var v = "v".repeat(1048576); for (var k = 0; k < 40; k++) p.append("a", v); return "done"; }' '&fuel=4000000000'
+  jp_status "[$p] a list that outgrows the heap ends the call" "$p/30:webheaplist" 507 memory-limit
+  case "$BODY" in *"script heap limit exceeded"*) ok "[$p] web globals: a growing list is stopped by the script heap limit" ;; *) bad "[$p] web globals: a growing list was stopped elsewhere: $BODY" ;; esac
+  jp_dep "$p/{id}:webheapurl" 'function invoke(i){ return new URL("http://a/" + String.fromCharCode(233).repeat(1572864)).href.length; }' '&fuel=4000000000'
+  jp_call "$p/30:webheapurl"
+  case "$ST $BODY" in "422 "*|"507 "*"script heap limit exceeded"*) ok "[$p] web globals: a wide URL over the input cap is refused or stopped by the script heap limit" ;; *) bad "[$p] web globals: a wide URL answered $ST $BODY" ;; esac
+  # A script that replaces Map or Set forEach cannot make the clone leave the runner in a state that traps it.
+  jp_dep "$p/{id}:webclonethrow" 'function invoke(i){ Map.prototype.forEach = function (cb) { cb(cb, cb); throw 1; }; try { structuredClone(new Map([[1, 2]])); } catch (e) {} return "ok"; }'
+  jp_call "$p/30:webclonethrow"
+  if [ "$ST" = 200 ] && [ "$BODY" = ok ]; then ok "[$p] web globals: a clone whose forEach throws leaves no trap"; else bad "[$p] web globals: clone with a throwing forEach: $ST $BODY"; fi
+  jp_dep "$p/{id}:webclonekeep" 'var kept; function invoke(i){ Map.prototype.forEach = function (cb) { kept = cb; }; structuredClone(new Map()); kept(kept, kept); return "ok"; }'
+  jp_call "$p/30:webclonekeep"
+  if [ "$ST" = 200 ] && [ "$BODY" = ok ]; then ok "[$p] web globals: a clone whose forEach keeps the collector leaves no trap"; else bad "[$p] web globals: clone with a kept collector: $ST $BODY"; fi
   jp_dep "$p/{id}:webpollute" 'function invoke(i){ structuredClone(JSON.parse("{\"__proto__\":{\"polluted\":1}}")); new URLSearchParams("__proto__=1&polluted=2"); return ({}).polluted === undefined ? "clean" : "polluted"; }'
   jp_call "$p/30:webpollute"
   if [ "$ST" = 200 ] && [ "$BODY" = clean ]; then ok "[$p] web globals: no prototype pollution"; else bad "[$p] web globals pollution probe: $ST $BODY"; fi
