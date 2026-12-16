@@ -18,6 +18,8 @@ fn fuel(src: &str) -> u64 {
 
 /// (what, setup, call): the fuel of `setup + call` less the fuel of `setup` alone.
 const OPS: &[(&str, &str, &str)] = &[
+    // Each first-use row includes the parse of its probe statement, about 1,000 fuel a byte; this one is the bare statement.
+    ("first use control: typeof Object", "", "typeof Object"),
     ("first use: typeof TextEncoder", "", "typeof TextEncoder"),
     ("first use: new TextEncoder()", "", "new TextEncoder()"),
     ("first use: new TextDecoder()", "", "new TextDecoder()"),

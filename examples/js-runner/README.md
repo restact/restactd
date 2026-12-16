@@ -37,8 +37,11 @@ The runner imports `wasi:random/random`. QuickJS draws a per-runtime key for its
 
 - A runtime draws 56 bytes in one `get-random-bytes` call and each context 8 more; an instance serves one call, so every
   call gets fresh values. The draws are not shared, and a `Math.random` output reveals nothing of the key.
-- A host that caps the size of a `get-random-bytes` request must allow at least 56 bytes. wasmtime traps on a request
-  over its cap, which ends the call. restactd's `RESTACT_WASI_MAX_RANDOM_BYTES` has a floor of 256 for this reason.
+- `crypto.getRandomValues` and `crypto.randomUUID` draw through the same import, at most 256 bytes a request: a view of up
+  to 65,536 bytes is filled in chunks of 256, and `randomUUID` is one 16-byte draw.
+- A host that caps the size of a `get-random-bytes` request must allow at least 256 bytes (56 for a call that never uses
+  `crypto`). wasmtime traps on a request over its cap, which ends the call. restactd's `RESTACT_WASI_MAX_RANDOM_BYTES` has a
+  floor of 256 for this reason.
 - Fix the source only to compare fuel exactly between two builds. A fixed source makes the keyed hash predictable.
 - The hash layout depends on the key, so a script's fuel can differ by a few steps between instances of the same build.
 
@@ -91,7 +94,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `493eb8e4f260e9732f898008e6ce29f8d5f4bfe44410ec61aee579fad7f81a9f`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `ac7180dd173dc7adf28727d5dab346a4d14f4f0ea9d8c2c46d1a94d7708841d9`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by the open issue that owns it; a row no issue owns is one this runner's code must close.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -145,11 +148,14 @@ Runner sha256 `493eb8e4f260e9732f898008e6ce29f8d5f4bfe44410ec61aee579fad7f81a9f`
 | crypto.getRandomValues | #2198 | getRandomValues of a Uint8Array of 64 KiB | 1.6M | 289 us |
 | URL | #2198 | parse of a 32 Ki path (the input cap) | 3.1M | 567 us |
 | URL | #2198 | parse of a 32 Ki path of spaces, each encoded to three bytes | 5.4M | 980 us |
-| URL | #2198 | parse of 12 Ki astral characters against a base (24,576 units, 48 KiB of UTF-8, each pair encoded to twelve bytes) | 6.8M | 1.2 ms |
+| URL | #2198 | parse of 12 Ki astral characters against a base (24,576 units, 48 KiB of UTF-8, each pair encoded to twelve bytes) | 6.5M | 1.2 ms |
 | URL | #2198 | parse of a 32 Ki query | 3.0M | 543 us |
 | URL | #2198 | parse of a 32 Ki fragment | 3.1M | 549 us |
-| URL | #2198 | parse of 24 Ki two-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded) | 7.2M | 1.3 ms |
-| URL | #2198 | parse of 16 Ki three-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded) | 7.0M | 1.3 ms |
+| URL | #2198 | parse of 24 Ki two-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded) | 7.0M | 1.3 ms |
+| URL | #2198 | parse of 16 Ki three-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded) | 6.7M | 1.2 ms |
+| URL | #2198 | parse of 24 Ki two-byte characters against a 32 Ki ASCII base (the base and the input are two parses) | 7.1M | 1.3 ms |
+| URL | #2198 | canParse of a host of one 2,000-digit punycode label that decodes and then fails | 32.2M | 5.8 ms |
+| URL | #2198 | parse of a 32 Ki host of 32 punycode labels of 1,000 digits each, each decoding to 1,000 characters | 261.7M | 47.1 ms |
 | URL | #2198 | canParse of a 32 Ki path | 3.1M | 566 us |
 | URL | #2198 | read of href, a 32 Ki URL | 1.6M | 289 us |
 | URL | #2198 | set of search to a 32 Ki query | 3.0M | 543 us |
@@ -160,7 +166,7 @@ Runner sha256 `493eb8e4f260e9732f898008e6ce29f8d5f4bfe44410ec61aee579fad7f81a9f`
 | URLSearchParams | #2198 | parse of 4 Mi plus signs | 5.1M | 917 us |
 | URLSearchParams | #2198 | parse of 4 Mi ampersands | 3.2M | 580 us |
 | URLSearchParams | #2198 | parse of 1 Mi invalid percent-encoded bytes | 4.0M | 728 us |
-| URLSearchParams | #2198 | conversion of a wide string of 2 Mi characters | 33.9M | 6.1 ms |
+| URLSearchParams | #1489 | conversion of a wide string of 2 Mi characters | 33.9M | 6.1 ms |
 | URLSearchParams | #2198 | toString of 128 Ki pairs | 1.8M | 330 us |
 | URLSearchParams | #2198 | toString of one 4 MiB value | 1.6M | 289 us |
 | URLSearchParams | #2198 | toString of one 1 Mi value of characters that each encode to nine bytes | 1.7M | 313 us |
@@ -171,8 +177,8 @@ Runner sha256 `493eb8e4f260e9732f898008e6ce29f8d5f4bfe44410ec61aee579fad7f81a9f`
 | URLSearchParams | #2198 | append of 64 KiB to the list of a URL, refused past the 32 Ki query limit | 3.2M | 579 us |
 | URLSearchParams | #2198 | has of a needle against six 1 MiB names that differ from it only at the last character | 3.2M | 580 us |
 | URLSearchParams | #2198 | get of one 4 MiB value | 1.6M | 289 us |
-| URLSearchParams | #2198 | construction from 64 Ki pairs of a sequence | 10.9M | 2.0 ms |
-| URLSearchParams | #2198 | forEach over 128 Ki pairs with an empty callback | 10.6M | 1.9 ms |
+| URLSearchParams | #1489 | construction from 64 Ki pairs of a sequence | 10.9M | 2.0 ms |
+| URLSearchParams | #1489 | forEach over 128 Ki pairs with an empty callback | 10.6M | 1.9 ms |
 | prototype chain | #1676 | read a missing property through a chain of 100k objects | 6.2M | 1.1 ms |
 | prototype chain | #1676 | setPrototypeOf cycle check over a chain of 100k objects | 2.5M | 452 us |
 | TypedArray sort tail | #1675 | Float64Array of 512 Ki, already sorted | 421.6M | 75.9 ms |
@@ -214,12 +220,12 @@ Runner sha256 `493eb8e4f260e9732f898008e6ce29f8d5f4bfe44410ec61aee579fad7f81a9f`
 | Object copy | #1874 | Object.getOwnPropertyDescriptors of an object of 2,000 properties | 7.5M | 1.4 ms |
 | Object copy | #1874 | Object.freeze of an object of 30,000 properties | 9.1M | 1.6 ms |
 | structuredClone | #2198 | clone of an array of 200k integers | 8.8M | 1.6 ms |
-| structuredClone | #2198 | clone of an object of 100k string-named properties | 15.8M | 2.9 ms |
-| structuredClone | #2198 | clone of a chain of objects nested 40,000 deep | 31.5M | 5.7 ms |
+| structuredClone | #1473 | clone of an object of 100k string-named properties | 15.8M | 2.9 ms |
+| structuredClone | #1473 | clone of a chain of objects nested 40,000 deep | 31.5M | 5.7 ms |
 | structuredClone | #2198 | clone of an ArrayBuffer of 8 MiB | 2.0M | 358 us |
 | huge free | #1489 | drop the copy structuredClone made of a chain nested 40,000 deep | 20.6M | 3.7 ms |
-| structuredClone | #2198 | clone of a Map of 100k entries | 18.0M | 3.2 ms |
-| structuredClone | #2198 | clone of an array of 30k Uint8Array views over one buffer | 33.5M | 6.0 ms |
+| structuredClone | #1473, #2198 | clone of a Map of 100k entries | 18.0M | 3.2 ms |
+| structuredClone | #1473 | clone of an array of 30k Uint8Array views over one buffer | 33.5M | 6.0 ms |
 | GC over a large live source | #1473 | Object.keys of one object of 100k properties (the call structuredClone makes for its key list) | 15.1M | 2.7 ms |
 | GC over a large live source | #1473 | script builds a second chain nested 40,000 deep while the first is live (the allocation structuredClone makes for its copy) | 29.6M | 5.3 ms |
 | huge free | #1489 | drop a chain of objects nested 40,000 deep that the script built | 20.6M | 3.7 ms |

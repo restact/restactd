@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0199 — The JavaScript runner provides a pure-computation subset of the web platform (restactd#2198)
 
-**Status.** Accepted 2026-12-15; the rulings below by Chris Byrd, 2026-12-15 and 2026-12-16 · **Date:** 2026-12-15 ·
+**Status.** Accepted 2026-12-15; the rulings below by Chris Byrd, 2026-12-15 · **Date:** 2026-12-15 ·
 **Amends:** ADR-0024 (the runner's globals), with a note on ADR-0182 (the engine exports) · **Feature token:** none (D8) ·
 **Driven by:** restactd#2198, and restactd#2221 for the heap charge of `obj.getBytes()` ·
 **Relates to:** ADR-0171, ADR-0172, ADR-0179, ADR-0182, ADR-0186, ADR-0094. No `wit/`, x-restact schema, registry or
@@ -34,11 +34,11 @@ Rulings (Chris Byrd, 2026-12-15):
 2. URL host names are IDNA ASCII-only: a non-ASCII host throws `TypeError`, an `xn--` host works (D11).
 3. `EventTarget`/`Event`/`CustomEvent`, `AbortController`/`AbortSignal`, `Blob`/`File`, `Headers`, `performance.mark`/`measure`
    and the extra `console` methods stay out, with the reason in the guide (D1).
-4. `structuredClone` refuses `SharedArrayBuffer` and a non-empty `transfer`; the `URL` input cap is 32 Ki UTF-16 code
-   units, 32,768, measured as a string's `length` and refused with `TypeError` past it (the cap is one constant in the runner,
-   and the guide states it once). It replaced a first ruling of 2 MiB of UTF-8, which put one parse at 150M to 250M fuel.
-5. (Chris Byrd, 2026-12-16) A `URL` input is also held to 48 KiB of UTF-8 (49,152 bytes): the cap is 32 Ki UTF-16 code units or
-   48 KiB of UTF-8, whichever comes first, `TypeError` past it, with the worst measured parse at 7.2M fuel between two clock reads.
+4. `structuredClone` refuses `SharedArrayBuffer` and a non-empty `transfer`.
+5. A `URL` input (a constructor argument, a base, a setter value) is at most 32 Ki UTF-16 code units, 32,768, measured as a
+   string's `length`, or 48 KiB of UTF-8 (49,152 bytes), whichever comes first, and is refused with `TypeError` past either
+   limit (the limits are two constants in the runner, and the guide states them once). The measured parses of a path, a
+   query and a fragment of that size stay under 7.2M fuel between two clock reads.
 
 **D1 — The subset and the leave-out rule.** Added: `TextEncoder`, `TextDecoder` (UTF-8 only), `URL`, `URLSearchParams`,
 `structuredClone` (no transfer), `crypto.getRandomValues` and `crypto.randomUUID` (no `subtle`), `self`,
@@ -62,11 +62,14 @@ the parsed URL, the clone memo and frames, sort scratch, the strings converted f
 refused-allocation path, so the call ends `memory-limit` as for any engine allocation. A growing buffer is held by its
 capacity, and the new block is held before it is allocated, because the old and new blocks of a reallocation are live
 together; a converted string keeps its hold as long as it lives. A parsed URL's serialization is a `String` that the `url`
-crate grows by doubling from its input's length, so a parse or an edit holds, before it starts, three times the most it can
-make (the input and twice its percent-encodable bytes, plus the base, which bounds the final block at twice that and the old
-block beside it) and ends by copying the serialization to its exact length, which is what the URL then holds; a setter or the
-rewrite of a linked query that could pass `MAX_HREF` (three bytes of percent-encoding for each of the 48 KiB of input bytes, plus 4 KiB: 151,552) is refused with
-`TypeError` before it copies or holds anything. The list a Map's or Set's `forEach` reports into is held by its capacity, the
+crate grows by doubling from its input's length. A parse (the constructor, `canParse`, `parse` and the `href` setter) holds,
+before it starts, three times the most it can make (the input and twice its percent-encodable bytes, plus the base, which
+bounds the final block at twice that and the old block beside it) and ends by copying the serialization to its exact length,
+which is what the URL then holds. Any other setter, and the rewrite of a linked query, edits the URL in place in a `String`
+whose capacity is its length, so it holds what the edit allocates: the block a growth moves the URL to, the copy of the tail
+and of the input, and then the copy that shrinks it. A URL longer than `MAX_HREF` (three bytes of percent-encoding for each
+of the 48 KiB of input bytes, plus 4 KiB: 151,552) is refused with `TypeError` "The URL is too long": a setter or a linked
+rewrite that could pass it before it holds anything, a parse whose result passes it after the parse. The list a Map's or Set's `forEach` reports into is held by its capacity, the
 new block first. The clone's other tables (the objects met, the index, the frames) are charged at twice their element size in
 blocks, a bound on what a doubling vector holds once grown, not on the moment of the move; each of their elements goes with
 an engine allocation the cap counts, so the 8 MiB between the cap and the host's 32 MiB limit absorbs the move. A real second
@@ -139,31 +142,35 @@ bytes into an engine allocation, the same helper the web globals use.
 | A feature token with a `501` | See D8. |
 | Charging Rust memory by real allocations | Doubles the memory; the host's limiter traps before the cap's clean refusal. |
 | Full IDNA | See D11. |
+| A `URL` input cap of 2 MiB of UTF-8 | One `url` crate parse is a single native stretch: at 2 MiB it ran 150M to 250M fuel between clock reads, far over the 10M ceiling. |
 
 ## Consequences
 
 - Cost. A trivial verb that touches none of the nine names spends about 0.9% more fuel than before, the nine lazy
   definitions. The first use of a name builds its classes; `host/tests/js_runner_web_cost.rs` (opt-in, `--ignored`)
-  measures each first use and the marginal fuel of each operation, and `examples/js-runner/README.md` carries the
-  figures it prints. `js_runner.wasm` grows from 1,187,342 to about 1,442,000 bytes. The trivial verb spends about
-  2.74M fuel. The first use of a name costs, in fuel:
+  prints each first use and the marginal fuel of each operation (the full figures are what it prints; the
+  gap table in `examples/js-runner/README.md` carries the largest stretch between clock reads of each). `js_runner.wasm`
+  grows from 1,187,342 to about 1,446,000 bytes. The trivial verb spends about 2.75M fuel. The first use of a name costs,
+  in fuel, as `js_runner_web_cost` measures it: the probe statement (`typeof Name`, or a call) is part of the script, and
+  the statement and the call it makes cost fuel of their own, so each figure includes about 7,700 for the probe itself (the
+  harness's `typeof Object` control row measures 7,742, so `self`, a plain property, costs nothing of its own).
 
-  | Name | First use |
+  | Name | First use, probe parse included |
   |---|---:|
-  | `self` | 13,000 |
-  | `structuredClone`, `navigator`, `reportError` | 19,000 to 36,000 |
-  | `crypto` (`randomUUID` included) | 34,000 to 41,000 |
-  | `TextEncoder`, `TextDecoder` | 60,000 to 70,000 |
-  | `URLSearchParams` | 134,000 to 148,000 |
-  | `URL` (`searchParams` included) | 190,000 to 330,000 |
+  | `self` | 7,700 |
+  | `structuredClone`, `navigator`, `reportError` | 14,500 to 31,500 |
+  | `crypto` (`randomUUID` included) | 29,000 to 38,500 |
+  | `TextEncoder`, `TextDecoder` | 55,000 to 65,500 |
+  | `URLSearchParams` | 130,000 to 145,000 |
+  | `URL` (`searchParams` included) | 185,000 to 328,000 |
 
   Operations after that cost, for example: decoding 1 MiB of ASCII 21.6M, encoding 1 Mi characters 51M, cloning an array of
-  100,000 integers 155M, sorting 40,000 pairs 209M, and parsing a URL of 32 Ki ASCII characters 4.1M, of 24 Ki two-byte characters 10.0M, of 16 Ki three-byte characters 9.7M and of 12 Ki astral characters 9.5M (the `url` crate's single stretch below).
-  A `get` or `has` over 40,000 pairs costs 6.3M.
+  100,000 integers 155M, sorting 40,000 pairs 210M, and parsing a URL of 32 Ki ASCII characters 4.1M, of 24 Ki two-byte characters 10.0M, of 16 Ki three-byte characters 9.7M and of 12 Ki astral characters 9.5M (the `url` crate's single stretch below).
+  A `get` over 40,000 pairs costs 6.3M.
 - Stretches. The ADR-0182 gap table has rows for the new natives. Every other stretch is under 10M fuel; the ones over it are
   inventoried in `examples/js-runner/quickjs/POLL-INVENTORY.md`. The input cap bounds the `url` crate's single parse stretch:
   3.1M for a path of 32 Ki ASCII characters (about 95 fuel a byte); the byte limit holds the wider characters to 48 KiB of UTF-8
-  (144 KiB percent-encoded), so 24 Ki two-byte characters reach 7.2M, 16 Ki three-byte 7.0M and 12 Ki astral 6.8M, and no URL
+  (144 KiB percent-encoded), so 24 Ki two-byte characters reach 7.0M, 16 Ki three-byte 6.7M and 12 Ki astral 6.5M, and no URL
   stretch is over the ceiling. A
   linked `URLSearchParams` is held to a 32 Ki query, so its rewrite is at most about 3M (a mutation past it is a `TypeError`),
   and no URL, setter or rewrite result is longer than `MAX_HREF`; the flatten of a wide rope and the free of many small
