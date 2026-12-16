@@ -218,6 +218,51 @@ run_provenance_round() {
   section_done run_provenance_round
 }
 
+run_access_round() {
+  say "M10 — get_access: the caller's own access, and a stranger's refusal"
+  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
+  # alice owns the object, bob may read it (not write), carol is a stranger
+  req PUT "$BASE/v1/rooms/ledger" '{"topic":"books","$policy":{"read":["owner","sub:bob"],"write":["owner"]}}' "$ALICE"
+  is_2xx && ok "seed rooms/ledger as alice (bob reads, only the owner writes)" || bad "seed rooms/ledger ($RC): $BODY"
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE"
+  mcp_req tools/list '{}'
+  m10_has_tool get_access && ok "against the reference host (advertises object-access-read), get_access is listed" \
+    || bad "get_access missing from tools/list: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
+  m10_call get_access '{"path":"rooms/ledger"}'
+  if m10_tool_ok && printf '%s' "$BODY" | jq -e '.result.structuredContent
+      | (.read == true) and (.write == true) and (.delete == true) and (.manage == true)' >/dev/null 2>&1; then
+    ok "get_access as the owner: read, write, delete and manage are all true"
+  else
+    bad "get_access as the owner wrong: $BODY"
+  fi
+  mcp_stop
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB"
+  m10_call get_access '{"path":"rooms/ledger"}'
+  if m10_tool_ok && printf '%s' "$BODY" | jq -e '.result.structuredContent
+      | (.read == true) and (.write == false) and (.manage == false)' >/dev/null 2>&1; then
+    ok "get_access as a reader (bob): read true, write and manage false"
+  else
+    bad "get_access as a reader wrong: $BODY"
+  fi
+  mcp_stop
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$CAROL"
+  m10_call get_provenance '{"path":"rooms/ledger"}'
+  PROV_REFUSAL=$(m10_tool_text)
+  m10_call get_access '{"path":"rooms/ledger"}'
+  if m10_tool_err && [ -n "$(m10_tool_text)" ] && [ "$(m10_tool_text)" = "$PROV_REFUSAL" ] \
+      && ! printf '%s' "$BODY" | jq -e '.result.structuredContent | has("read")' >/dev/null 2>&1; then
+    ok "a stranger's get_access is the tool error get_provenance gives, with no access members"
+  else
+    bad "a stranger's get_access differs from get_provenance's refusal: [$(m10_tool_text)] vs [$PROV_REFUSAL]: $BODY"
+  fi
+  mcp_stop
+  stop_host
+  section_done run_access_round
+}
+
 run_delegation_round() {
   say "M10 — boundVia in get_verb, deployedVia in verb_history, and the delegation-bound wording"
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
@@ -335,6 +380,7 @@ run_m10() {
   HOSTENV="RESTACT_BIND=127.0.0.1:$M10_PORT"
   run_listing_gate_round
   run_provenance_round
+  run_access_round
   run_delegation_round
   force_stop_host
   section_done m10
@@ -1526,6 +1572,6 @@ run_m17
 cleanup_m17
 run_m11
 cleanup_m11
-MCP_SECTIONS="run_listing_gate_round run_provenance_round run_delegation_round m10 m15 m16 m17 m11"
-MCP_EXPECT_ROWS=227
+MCP_SECTIONS="run_listing_gate_round run_provenance_round run_access_round run_delegation_round m10 m15 m16 m17 m11"
+MCP_EXPECT_ROWS=232
 summary

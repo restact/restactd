@@ -3401,6 +3401,29 @@ mod tests {
     }
 
     #[test]
+    fn get_access_is_listed_only_with_the_token_and_takes_one_path() {
+        for gates in [all_closed(), all_open()] {
+            assert!(names_for(&["data-plane", "object-access-read"], &gates).iter().any(|n| n == "get_access"));
+            for absent in [vec!["data-plane"], vec!["data-plane", "object-provenance", "object-policy-read"], vec![]] {
+                assert!(!names_for(&absent, &gates).iter().any(|n| n == "get_access"), "{absent:?}");
+            }
+        }
+        let doc = doc_with_features(&["data-plane", "object-access-read"]);
+        let single = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_closed());
+        let t = find_tool(&single, "get_access");
+        assert_eq!(t.input_schema.get("additionalProperties"), Some(&Value::Bool(false)));
+        let props = t.input_schema["properties"].as_object().unwrap();
+        assert_eq!(props.keys().map(String::as_str).collect::<Vec<_>>(), vec!["path"]);
+        assert_eq!((&props["path"]["type"], &t.input_schema["required"]), (&json!("string"), &json!(["path"])));
+        let ann = t.annotations.as_ref().unwrap();
+        assert_eq!((ann.read_only_hint, ann.idempotent_hint), (Some(true), Some(true)));
+        assert!(t.description.as_deref().unwrap().contains("meta=access"), "{:?}", t.description);
+
+        let multi = build_catalog_with_gates(&[hd(0, "alpha", &doc), hd(1, "beta", &doc)], true, &all_closed());
+        assert!(find_tool(&multi, "get_access").input_schema["properties"].as_object().unwrap().contains_key("host"));
+    }
+
+    #[test]
     fn get_provenance_and_delegation_stamp_descriptions() {
         for gates in [all_closed(), all_open()] {
             assert!(names_for(&["data-plane", "object-provenance"], &gates).iter().any(|n| n == "get_provenance"));
