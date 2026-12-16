@@ -1244,3 +1244,88 @@ fn an_own_path_scope_on_a_data_write_is_confirmed_by_its_own_echo() {
     let text = said(&s.call("put_object", json!({"path": "agent/notes/x", "value": {"k": 1}})));
     assert!(!text.contains(WARNING), "{text}");
 }
+
+/// Every resource uri below reaches the host as an object or invocation route after the URL layer folds it, or
+/// is refused before anything is sent: none may go out without the scope.
+#[test]
+fn an_adversarial_resource_uri_is_refused_or_sent_with_the_scope() {
+    let _g = serial();
+    let stub = Stub::start(FEATURES, plain_verbs());
+    let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow"), (VAR, RAW_LIST)]));
+    let mut wrong = Vec::new();
+    for path in [
+        "a:b/../c:d",
+        "a:b/%2e%2e/c",
+        "a:b/%2E%2E/c:d",
+        "a:b/..\\c:d",
+        "a:b/./c:d",
+        "a%2Fb:c/%2e%2e/d:e",
+        "a:b:c",
+        "a%3Ab/c",
+        "demo:fn/",
+        "demo:act/code/extra",
+        "demo:act//code",
+        "a/:fn",
+        "agent/notes/a?x=:/y",
+        "agent/notes/a#frag",
+        "demo:fn?x=a/b",
+        "demo:fn#a/b",
+        "agent/notes/a%09b",
+    ] {
+        let mark = stub.mark();
+        let r = read_resource(&mut s, &format!("{}/v1/{path}", stub.url));
+        let calls = stub.calls_since(mark);
+        let refused = r.get("error").is_some();
+        let ok = if refused {
+            calls.is_empty()
+        } else {
+            !calls.is_empty() && calls.iter().all(|c| c.scope.as_deref() == Some(CANON_LIST))
+        };
+        if !ok {
+            wrong.push(format!("{path}: refused {refused}, sent {calls:?}"));
+        }
+    }
+    // The hazards are refused up front, with or without the variable, with nothing sent.
+    let plain = Stub::start(FEATURES, plain_verbs());
+    let mut p = Session::start(&env_with(&plain, &[]));
+    for path in ["a:b/../c:d", "a:b/%2e%2e/c", "a:b/..\\c:d", "a:b/%2E%2E/c:d"] {
+        let r = read_resource(&mut p, &format!("{}/v1/{path}", plain.url));
+        if r.get("error").is_none() || !plain.calls().is_empty() {
+            wrong.push(format!("{path}: without the variable it must be refused too: {r} {:?}", plain.calls()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn resources_list_on_a_host_without_the_feature_is_refused_and_sends_nothing() {
+    let _g = serial();
+    let without: Vec<&str> = FEATURES.iter().copied().filter(|f| *f != FEATURE).collect();
+    let stub = Stub::start(&[&without[..], &["object-listing"]].concat(), plain_verbs());
+    let mut s = Session::start(&env_with(&stub, &[(VAR, ONE)]));
+    let r = s.rpc("resources/list", json!({}));
+    let text = r.to_string();
+    assert!(r.get("error").is_some() && text.contains(VAR) && text.contains(FEATURE), "{text}");
+    assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+}
+
+#[test]
+fn a_host_refusal_carries_no_echo_warning() {
+    let _g = serial();
+    let stub = Stub::start_with(Cfg {
+        features: FEATURES.iter().map(|s| (*s).to_string()).collect(),
+        verbs: plain_verbs(),
+        echo: Echo::Missing,
+        problems: vec![("/v1/".into(), 403, "outside this request's write scope".into())],
+    });
+    let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow"), (VAR, ONE)]));
+    for (tool, args) in [
+        ("put_object", json!({"path": "agent/other/x", "value": {"k": 1}})),
+        ("get_object", json!({"path": "agent/other/x"})),
+        ("get_provenance", json!({"path": "agent/other/x"})),
+    ] {
+        let r = s.call(tool, args);
+        let text = said(&r);
+        assert!(refused(&r) && !text.contains(WARNING), "{tool}: {text}");
+    }
+}

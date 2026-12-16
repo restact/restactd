@@ -295,7 +295,8 @@ fn is_wire_path_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@/".contains(&c)
 }
 
-fn percent_decode(raw: &str) -> Option<String> {
+/// One percent-decoding of `raw`, as the host's path extractor does it; `None` for a bad escape or invalid UTF-8.
+pub fn percent_decode(raw: &str) -> Option<String> {
     let b = raw.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

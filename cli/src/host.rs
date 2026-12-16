@@ -1822,39 +1822,96 @@ mod tests {
         assert_eq!(mock.requests().len(), sent + 4, "none of the refused requests reached the host");
     }
 
-    /// Every `.send(` in this file's production code sits in a function that applies the write-scope guard, or in one
-    /// of the two requests that are exempt, so a new request method that skips the guard fails here.
+    /// Production code only, with comment lines dropped.
+    fn production_lines(src: &str) -> Vec<String> {
+        src.split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Every request sent in this file sits in a method that calls `check_scope_class(`, or is one of the two exempt
+    /// ones, so a new request method that skips the guard fails here. Methods are keyed by their impl and name.
     #[test]
     fn every_request_send_site_applies_the_scope_guard_or_is_exempt() {
         const EXEMPT: &[(&str, &str)] =
-            &[("discover", "discovery"), ("route_probe", "the unauthenticated route probe")];
-        const GUARDED: &[&str] = &["execute", "verb_get_code", "get_blob_bounded"];
-        let src = include_str!("host.rs");
-        let production = src.split("#[cfg(test)]\nmod tests").next().unwrap();
-        let mut sites = Vec::new();
+            &[("HostClient::discover", "discovery"), ("HostClient::route_probe", "the unauthenticated route probe")];
+        const GUARDED: &[&str] = &["HostClient::execute", "HostClient::verb_get_code", "HostCall::get_blob_bounded"];
+        let mut owner = String::new();
         let mut current = String::new();
-        let mut bodies: std::collections::HashMap<String, String> = Default::default();
-        for line in production.lines() {
+        let mut sites = Vec::new();
+        let mut guarded: std::collections::HashSet<String> = Default::default();
+        for line in production_lines(include_str!("host.rs")) {
+            if line.starts_with("impl") {
+                owner = line.trim_end_matches(" {").rsplit(' ').next().unwrap().split('<').next().unwrap().to_string();
+            }
             let t = line.trim_start();
             let t = t.strip_prefix("pub(crate) ").or_else(|| t.strip_prefix("pub ")).unwrap_or(t);
             let t = t.strip_prefix("async ").unwrap_or(t);
             if let Some(rest) = t.strip_prefix("fn ") {
-                current = rest.split(['(', '<']).next().unwrap().to_string();
+                current = format!("{owner}::{}", rest.split(['(', '<']).next().unwrap());
             }
-            bodies.entry(current.clone()).or_default().push_str(line);
-            if line.contains(".send()") {
+            if line.contains("check_scope_class(") {
+                guarded.insert(current.clone());
+            }
+            if line.contains(".send()") || line.contains("client.execute(") || line.contains("redirecting.execute(") {
                 sites.push(current.clone());
             }
         }
         assert!(sites.len() >= 5, "the scan found its send sites: {sites:?}");
         for site in &sites {
             let exempt = EXEMPT.iter().any(|(f, _)| f == site);
-            let guarded = GUARDED.contains(&site.as_str()) && bodies[site].contains("check_scope_class");
+            let applies = GUARDED.contains(&site.as_str()) && guarded.contains(site);
             assert!(
-                exempt || guarded,
-                "a request is sent in `{site}`, which neither applies check_scope_class nor is exempt"
+                exempt || applies,
+                "a request is sent in `{site}`, which neither calls check_scope_class nor is exempt"
             );
         }
+    }
+
+    /// The only other files that build an HTTP client or send a request, each for a reason.
+    #[test]
+    fn no_other_file_builds_a_client_or_sends_a_request_unlisted() {
+        const ALLOWED: &[(&str, &str)] = &[
+            ("mcp/openapi.rs", "the OpenAPI document fetch: a read of the host's own document, no write"),
+            ("grant.rs", "the grant exchange with the host's token endpoint"),
+            ("client.rs", "the command-line client, which sends the scope from its own flag"),
+        ];
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|e| e == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        let mut stray = Vec::new();
+        for file in files {
+            let rel = file.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            if rel == "host.rs" || ALLOWED.iter().any(|(a, _)| *a == rel) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let builds = production_lines(&text).iter().any(|l| {
+                l.contains(".send()")
+                    || l.contains("http_client_for(")
+                    || l.contains("http_client_no_redirect(")
+                    || l.contains("reqwest::Client::")
+                    || l.contains("build_client(")
+            });
+            if builds {
+                stray.push(rel);
+            }
+        }
+        assert!(stray.is_empty(), "these files send requests outside host.rs and are not on the allowlist: {stray:?}");
     }
 
     #[test]

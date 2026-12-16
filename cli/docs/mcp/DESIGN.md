@@ -2008,7 +2008,7 @@ the caller may invoke. The variable is the wire value of the `Restact-Write-Scop
 parsed at startup by the client core's `parse_write_scope_wire`, which reuses the `restact call --write-scope` member rules. Any error exits 2
 naming the variable. The bridge sends one canonical form (members joined by `, `).
 
-- **One table.** `cli/src/mcp/write_scope.rs` classes each built-in tool `Send`, `Plain`, `Refuse` or `Local`, and the resource methods (`resources/list` is `Plain`; a read is `Send` unless its route is a verb property); a discovered verb's tool is `Send`.
+- **One table.** `cli/src/mcp/write_scope.rs` classes each built-in tool `Send`, `Plain`, `Refuse` or `Local`, and the resource methods (`resources/list` is `Plain`; a read is `Send` unless the normalised, decoded route is provably `<obj>:<verb>/<property>`), which the handlers read from the table. A resource uri with a dot segment, backslash or control character is refused up front; a discovered verb's tool is `Send`.
   A test fails for a reserved tool name with no class. The host takes the field only on `/v1` object and invocation routes and answers
   `400` elsewhere (ADR-0187), which is why a safe read elsewhere goes without it and an unsafe request there is refused.
 - **Two guards.** `BridgeServer::with_write_scope` sets the scope as the default of every `HostClient`; the client core then refuses, before

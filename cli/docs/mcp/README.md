@@ -281,9 +281,11 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
 The host refuses the field on a route it has no rule for rather than accept a bound it cannot apply, so a `Refuse` request
 would change state outside the scope; the bridge refuses it instead of sending it unbounded. A schedule or subscription fires later with no
 request scope, and a deploy can register lifecycle hooks, which run under their registrant (ADR-0187 D11). A call that starts a
-respond-async operation keeps the scope it started under, so polling it needs none (ADR-0187 D7). A resource read is classed by its route:
-an object (with or without `?meta`) or `<object>:<verb>` carries the scope, `<object>:<verb>/<property>` and `resources/list` (`GET /v1`) go
-without. A call to a host without `invocation-write-scope`, a resource read included, is refused before anything but discovery is sent.
+respond-async operation keeps the scope it started under, so polling it needs none (ADR-0187 D7). A resource read is classed by the route the host will see after the URL is normalised and decoded: only a plain
+`<object>:<verb>/<property>` goes without the scope, `resources/list` (`GET /v1`) goes without it, and every other read (an object, `?meta`,
+`<object>:<verb>`, anything with a percent escape) carries it. A resource uri whose path holds a dot segment, a backslash or a control
+character is refused before anything is sent, with or without the variable. Every tool call and every resource request (a read or a list)
+to a host without `invocation-write-scope` is refused before anything but discovery is sent.
 The host's own refusals (a write outside the scope, entry into another owner's `runs_as=owner` verb) reach the client as the host sent
 them. A successful answer to a request that sent a scope carries a warning when the host's `Restact-Write-Scope` echo does not match what
 was sent (paths compared exactly): on an invocation, a data tool, a blob tool, a `?meta` read and a resource read (as an added text

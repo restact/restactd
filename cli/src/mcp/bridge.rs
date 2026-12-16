@@ -824,12 +824,14 @@ impl BridgeServer {
                 return Ok(ListResourcesResult::with_all_items(leading_resources));
             }
 
-            return match host
-                .with_bearer(bearer)
-                .with_plain_read()
-                .list_objects(self.page_size, cursor.as_deref())
-                .await
-            {
+            if self.write_scope.is_some() && !doc.service.has_feature(crate::mcp::foreign::WRITE_SCOPE_FEATURE) {
+                return Err(McpError::invalid_params(
+                    crate::mcp::write_scope::missing_feature_text("resources/list", &self.host_names[0]),
+                    None,
+                ));
+            }
+            let call = crate::mcp::write_scope::apply_resource_class(host.with_bearer(bearer), "resources/list");
+            return match call.list_objects(self.page_size, cursor.as_deref()).await {
                 Ok(Invocation::Ok { body, .. }) => {
                     let response: resources::ObjectListResponse = serde_json::from_value(body).map_err(|err| {
                         McpError::internal_error(format!("malformed object listing response: {err}"), None)
@@ -865,7 +867,12 @@ impl BridgeServer {
             if !doc.service.has_feature("object-listing") {
                 continue;
             }
-            match host.with_bearer(bearer).with_plain_read().list_objects(None, None).await {
+            // A host that cannot apply the scope is not listed, and nothing is sent to it.
+            if self.write_scope.is_some() && !doc.service.has_feature(crate::mcp::foreign::WRITE_SCOPE_FEATURE) {
+                continue;
+            }
+            let call = crate::mcp::write_scope::apply_resource_class(host.with_bearer(bearer), "resources/list");
+            match call.list_objects(None, None).await {
                 Ok(Invocation::Ok { body, .. }) => {
                     let response: resources::ObjectListResponse = serde_json::from_value(body).map_err(|err| {
                         McpError::internal_error(
@@ -981,6 +988,7 @@ impl BridgeServer {
             .ok_or_else(|| McpError::invalid_params(format!("not a REST:ACT object resource URI: {uri}"), None))?;
         // `parse_uri` only ever returns indices into `self.hosts`.
         let host = &self.hosts[host_idx];
+        resources::check_resource_path(&path_and_query).map_err(|why| McpError::invalid_params(why, None))?;
 
         let doc = Self::discover_or_error(host, bearer).await?;
         if self.write_scope.is_some() && !doc.service.has_feature(crate::mcp::foreign::WRITE_SCOPE_FEATURE) {
@@ -1004,7 +1012,9 @@ impl BridgeServer {
 
         let report = restact::host::EchoReport::default();
         let mut call = host.with_bearer(bearer).with_max_body(self.max_blob_bytes).with_echo_report(&report);
-        if crate::mcp::write_scope::resource_read_class(&path_and_query) == crate::mcp::write_scope::Class::Plain {
+        if crate::mcp::write_scope::resource_read_class(host.base_url(), &path_and_query)
+            == crate::mcp::write_scope::Class::Plain
+        {
             call = call.with_plain_read();
         }
         match call.read_object(&path_and_query).await {

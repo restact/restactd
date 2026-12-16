@@ -123,14 +123,36 @@ pub fn resource_method_class(method: &str) -> Option<Class> {
     RESOURCE_METHODS.iter().find(|(m, _)| *m == method).map(|(_, c)| *c)
 }
 
-/// The class of one `resources/read` of `path_and_query` (what follows `/v1/`): an object (with or without `?meta`)
-/// or an invocation `<obj>:<verb>` is `Send`; a verb property `<obj>:<verb>/<property>` is a route the host
-/// refuses the field on, so `Plain`.
-pub fn resource_read_class(path_and_query: &str) -> Class {
-    let path = path_and_query.split(['?', '#']).next().unwrap_or("");
-    match path.split_once(':') {
-        Some((_, after)) if after.contains('/') => Class::Plain,
-        _ => resource_method_class("resources/read").unwrap_or(Class::Send),
+/// The class of one `resources/read` of `path_and_query` (what follows `/v1/` on a host at `base_url`), judged on the
+/// path the request will carry once the URL layer has normalised it and the host has decoded it once. It is `Plain`
+/// only for a route that is provably `<obj>:<verb>/<property>` by the host's own rule (the last `:` splits the route, the
+/// object holds no `:` and no `/:` alias, the verb and the property are each one non-empty segment); anything else is
+/// `Send`, so a misjudgement costs a host `400` and never an unscoped request.
+pub fn resource_read_class(base_url: &str, path_and_query: &str) -> Class {
+    let send = resource_method_class("resources/read").unwrap_or(Class::Send);
+    let (Ok(base), Ok(url)) = (
+        reqwest::Url::parse(base_url),
+        reqwest::Url::parse(&format!("{}/v1/{path_and_query}", base_url.trim_end_matches('/'))),
+    ) else {
+        return send;
+    };
+    let prefix = format!("{}/v1/", base.path().trim_end_matches('/'));
+    let Some(decoded) = url.path().strip_prefix(prefix.as_str()).and_then(restact::cmdargs::percent_decode) else {
+        return send;
+    };
+    // A percent escape could hide a `:` or `/` from this reading but not from the host's decode, so any escape is `Send`.
+    if decoded.contains("/:") || url.path().contains('%') {
+        return send;
+    }
+    match decoded.rsplit_once(':') {
+        Some((obj, rest)) if !obj.contains(':') && !obj.is_empty() => {
+            let mut parts = rest.split('/');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(verb), Some(prop), None) if !verb.is_empty() && !prop.is_empty() => Class::Plain,
+                _ => send,
+            }
+        }
+        _ => send,
     }
 }
 
@@ -146,6 +168,15 @@ pub fn unconfirmed_text(sent: &str) -> String {
 pub fn add_echo_warning(result: &mut CallToolResult, report: &restact::host::EchoReport) {
     if let Some(sent) = report.unconfirmed() {
         result.content.push(rmcp::model::ContentBlock::text(unconfirmed_text(&sent)));
+    }
+}
+
+/// Mark `call` a plain read when the table classes the resource method `method` `Plain`.
+pub fn apply_resource_class<'a>(call: HostCall<'a>, method: &str) -> HostCall<'a> {
+    if resource_method_class(method) == Some(Class::Plain) {
+        call.with_plain_read()
+    } else {
+        call
     }
 }
 
@@ -210,17 +241,41 @@ mod tests {
     }
 
     #[test]
-    fn a_resource_read_is_classed_by_its_route() {
-        for (path, class) in [
+    fn a_resource_read_is_classed_by_the_route_the_host_will_see() {
+        let base = "http://127.0.0.1:8080";
+        let class = |p: &str| resource_read_class(base, p);
+        for (path, want) in [
             ("a/b", Class::Send),
             ("a/b?meta=access", Class::Send),
             ("demo:fn", Class::Send),
             ("demo:act/code", Class::Plain),
             ("a/b:act/policy?x=1", Class::Plain),
+            ("a%2Fb:act/history", Class::Send),
+            // folded by the URL layer: the wire path is an invocation or an object
+            ("x:y/../victim/obj:fn", Class::Send),
+            ("a:b/../c:d", Class::Send),
+            ("a:b/%2e%2e/c", Class::Send),
+            ("a:b/%2E%2E/c:d", Class::Send),
+            ("a:b/..\\c:d", Class::Send),
+            ("a:b/../c", Class::Send),
+            // not provably a verb property
+            ("a:b:c", Class::Send),
+            ("a%3Ab/c", Class::Send),
+            ("demo:fn/", Class::Send),
+            ("demo:act/code/extra", Class::Send),
+            ("demo:act//code", Class::Send),
+            ("a/:fn", Class::Send),
+            ("a/:fn/code", Class::Send),
+            (":v/code", Class::Send),
+            ("agent/notes/a?x=:/y", Class::Send),
+            ("agent/notes/a#frag", Class::Send),
+            ("demo:fn?x=a/b", Class::Send),
+            ("demo:fn#a/b", Class::Send),
         ] {
-            assert_eq!(resource_read_class(path), class, "{path}");
+            assert_eq!(class(path), want, "{path}");
         }
-        assert_eq!(resource_method_class("resources/list"), Some(Class::Plain));
+        assert_eq!(resource_read_class("not a url", "a:b/c"), Class::Send);
+        assert_eq!(resource_read_class("http://h:1/prefix", "a:b/code"), Class::Plain);
     }
 
     #[test]

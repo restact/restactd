@@ -39,6 +39,30 @@ pub fn parse_uri(hosts: &[HostClient], uri: &str) -> Option<(usize, String)> {
     None
 }
 
+/// Refuse a resource uri's `path_and_query` (what follows `/v1/`) whose path would address another object once the URL
+/// layer and the host have decoded it: a dot segment, a backslash, a control character or tab (the hazards
+/// `route::check_data_path` refuses for a tool). The query is checked for control characters only.
+pub fn check_resource_path(path_and_query: &str) -> Result<(), String> {
+    let (before_fragment, _) = path_and_query.split_once('#').unwrap_or((path_and_query, ""));
+    let (path, query) = before_fragment.split_once('?').unwrap_or((before_fragment, ""));
+    let hazard = |why: &str| Err(format!("resource uri refused: its path {why}; nothing was sent"));
+    let Some(decoded) = restact::cmdargs::percent_decode(path) else {
+        return hazard("is not valid percent-encoded UTF-8");
+    };
+    for text in [path, decoded.as_str()] {
+        if text.contains('\\') || text.chars().any(char::is_control) {
+            return hazard("holds a backslash or a control character");
+        }
+    }
+    if decoded.split('/').any(|s| s == "." || s == "..") {
+        return hazard("holds a '.' or '..' segment, which would address a different object");
+    }
+    if query.chars().any(char::is_control) {
+        return Err("resource uri refused: its query holds a control character; nothing was sent".to_string());
+    }
+    Ok(())
+}
+
 /// `GET /v1` response body (draft §Addressing; `docs/http-api.md` "Object
 /// collection (GET /v1)"): one summary per caller-visible object, plus an opaque
 /// continuation token absent on the last page. No `#[serde(deny_unknown_fields)]`
@@ -94,6 +118,28 @@ mod tests {
 
     fn hosts(urls: &[&str]) -> Vec<HostClient> {
         urls.iter().map(|url| HostClient::new(url, None).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_resource_path_that_folds_to_another_route_is_refused() {
+        for bad in [
+            "a:b/../c:d",
+            "a:b/%2e%2e/c",
+            "a:b/%2E%2E/c:d",
+            "a:b/..\\c:d",
+            "a:b/./c",
+            "a%2Fb:c/%2e%2e/d:e",
+            "a/%5Cb",
+            "a%09b",
+            "a\tb",
+            "a/%zz",
+            "a?x=1%\n",
+        ] {
+            assert!(check_resource_path(bad).is_err(), "{bad:?}");
+        }
+        for good in ["a/b", "a:b/code", "a/b?meta=access", "a/b?x=../y", "a/b#../x", "a%20b", "a:b?x=:/y", "a/..b"] {
+            assert!(check_resource_path(good).is_ok(), "{good:?}");
+        }
     }
 
     #[test]
