@@ -292,4 +292,3 @@ fn gap_figures() {
         std::fs::write(&p, out).unwrap();
     }
 }
-

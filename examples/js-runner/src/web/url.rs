@@ -255,8 +255,10 @@ fn authority_start(s: &[u8], base: Option<&str>) -> Option<(usize, bool)> {
     let Some(i) = scheme_end else {
         // A reference with no scheme takes its base's.
         return match base {
-            Some(b) if b == "file" => two(s).then_some((2, true)),
-            Some(b) if is_special(b.as_bytes()) && two(s) => Some((if s[0] == b'/' && s[1] == b'/' { 2 } else { run(s) }, false)),
+            Some("file") => two(s).then_some((2, true)),
+            Some(b) if is_special(b.as_bytes()) && two(s) => {
+                Some((if s[0] == b'/' && s[1] == b'/' { 2 } else { run(s) }, false))
+            }
             _ => None,
         };
     };
@@ -320,7 +322,7 @@ fn host_refused(ctx: &Ctx, text: &str, scan: Scan) -> Result<bool> {
         Cow::Borrowed(raw)
     };
     let (s, start, file, userinfo) = match scan {
-        Scan::Setter(scheme) if scheme == "file" => (&kept[..], 0, true, false),
+        Scan::Setter("file") => (&kept[..], 0, true, false),
         Scan::Setter(scheme) if is_special(scheme.as_bytes()) => (&kept[..], 0, false, false),
         Scan::Setter(_) => return Ok(false),
         Scan::Input(base) => {
