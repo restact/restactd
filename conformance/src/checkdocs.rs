@@ -451,6 +451,15 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/WEBHOOK-STRIPE" HttpVerbs "Scheme rules";
     "OPT/JS-OBJECT-DENY" Core "Capability Model";
     "OPT/LIM-03" Core "Resource Limits";
+    "OPT/OBJACCESS-01" Core "Native representation";
+    "OPT/OBJACCESS-02" Core "Native representation";
+    "OPT/OBJACCESS-03" Core "Native representation";
+    "OPT/OBJACCESS-04" Core "Native representation";
+    "OPT/OBJACCESS-05" Core "Native representation";
+    "OPT/OBJACCESS-06" Core "Native representation";
+    "OPT/OBJACCESS-INHERIT-01" Core "Native representation";
+    "OPT/OBJACCESS-SCOPE-01" Core "Native representation";
+    "OPT/OBJACCESS-GRANT-01" Core "Native representation";
     "OPT/OBJBIND-01" Objects "Object Binding";
     "OPT/OBJBIND-CASCADE" Objects "Object Binding";
     "OPT/OBJBIND-GATE" Objects "Object Binding";

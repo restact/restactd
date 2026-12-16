@@ -327,6 +327,15 @@ impl WasmtimeExecutor {
         self.ctx.object_provenance(object_path, principal)
     }
 
+    /// The caller's own object-level access, for `GET /v1/<obj>?meta=access`: see [`ExecCtx::object_access`].
+    pub fn object_access(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::executors::ObjectAccess>, InvokeError> {
+        self.ctx.object_access(object_path, principal)
+    }
+
     /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`
     /// when it has none — see the trait doc on
     /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
@@ -2963,6 +2972,52 @@ impl ExecCtx {
         Ok(Some(crate::provenance::body(&attrs)))
     }
 
+    /// A caller's own object-level access to `path` (`GET /v1/<obj>?meta=access`, ADR-0201): `None` is the
+    /// `GET`'s refusal. Every member is the decision its enforcing path takes, judged on one ancestor snapshot;
+    /// only the read gate records a policy outcome, so an advisory deny is no refusal in the metrics.
+    pub(crate) fn object_access(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::executors::ObjectAccess>, InvokeError> {
+        if !is_addressable_object_path(path) {
+            return Ok(None);
+        }
+        // One walk of the anchors serves the read gate, the creation gate and `may_set_policy`.
+        let _memo = AncestorMemoScope::open();
+        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+        if attrs.is_empty() {
+            return Ok(None);
+        }
+        let (readable, eff) = self.object_read_gate(path, &attrs, principal)?;
+        if !readable {
+            return Ok(None);
+        }
+        // A write also meets the creation gate, which treats a row with no `$owner` as not yet created.
+        let write = self.creation_admits(path, &attrs, principal, false)?
+            && object_write_grant_unrecorded(&attrs, &eff, principal);
+        // A `$policy` write meets the same gate, carrying its own policy, before `may_set_policy`.
+        let manage =
+            self.creation_admits(path, &attrs, principal, true)? && self.may_set_policy(path, &attrs, principal)?;
+        Ok(Some(crate::executors::ObjectAccess { read: true, write, delete: eff.allows_delete(principal), manage }))
+    }
+
+    /// Whether [`check_creation_gate`](Self::check_creation_gate) admits a write of `path`: an authorization refusal
+    /// is `false`, and any other error (a store fault) is returned, so it never reads as a refusal.
+    fn creation_admits(
+        &self,
+        path: &str,
+        current: &crate::store::Attrs,
+        principal: &Principal,
+        incoming_has_policy: bool,
+    ) -> std::result::Result<bool, InvokeError> {
+        match self.check_creation_gate(path, current, principal, incoming_has_policy) {
+            Ok(()) => Ok(true),
+            Err(InvokeError::Forbidden(_) | InvokeError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Read a bare object's representation from one `get_attrs`, read again only when its blob was
     /// reclaimed under it (ADR-0151 D4); each pass is gated and tagged once (ADR-0148 D1/D6).
     pub(crate) fn object_get_repr(&self, path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
@@ -4377,23 +4432,36 @@ impl ExecCtx {
         attrs: &crate::store::Attrs,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
+        self.object_read_gate(object_path, attrs, principal).map(|(allowed, _)| allowed)
+    }
+
+    /// [`object_read_allowed_checked`](Self::object_read_allowed_checked) that also hands back the
+    /// effective policy it decided on, so a caller that needs further decisions on the same object
+    /// does not walk the anchors again.
+    pub(crate) fn object_read_gate<'a>(
+        &self,
+        object_path: &str,
+        attrs: &'a crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<(bool, EffectivePolicy<'a>), InvokeError> {
         // ADR-0100 D4: `restact.policy` — the data-plane arm's object-
         // level `$policy.read` decision.
         let span = crate::telemetry::facade::policy_span();
         let _entered = span.enter();
-        let allowed = match self.effective_object_policy_checked(object_path, attrs) {
-            Ok(eff) => eff.allows_read(principal),
+        let eff = match self.effective_object_policy_checked(object_path, attrs) {
+            Ok(eff) => eff,
             Err(_) => {
                 crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
                 return Err(InvokeError::Unavailable("the governing policy could not be resolved".to_string()));
             }
         };
+        let allowed = eff.allows_read(principal);
         if allowed {
             crate::telemetry::facade::record_policy_allow(&span);
         } else {
             crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
         }
-        Ok(allowed)
+        Ok((allowed, eff))
     }
 
     /// restact#205: did a denial of `path` come from the store failing (own record
@@ -4934,10 +5002,29 @@ fn data_member_object_grant(
     principal: &Principal,
     cache: &mut Option<bool>,
 ) -> bool {
+    object_grant_by(current, effective, |eff| cached_object_write_allowed(cache, eff, principal))
+}
+
+/// [`data_member_object_grant`]'s rule with the object-level decision left to the caller.
+fn object_grant_by(
+    current: &crate::store::Attrs,
+    effective: Option<&EffectivePolicy<'_>>,
+    decide: impl FnOnce(&EffectivePolicy<'_>) -> bool,
+) -> bool {
     match (current.contains_key("$owner"), effective) {
-        (true, Some(eff)) => cached_object_write_allowed(cache, eff, principal),
+        (true, Some(eff)) => decide(eff),
         _ => true,
     }
+}
+
+/// The object grant a data member write meets, evaluated without a `restact.policy` span or a recorded
+/// outcome: for a caller asking what would be admitted, not making the write.
+pub(crate) fn object_write_grant_unrecorded(
+    current: &crate::store::Attrs,
+    effective: &EffectivePolicy<'_>,
+    principal: &Principal,
+) -> bool {
+    object_grant_by(current, Some(effective), |eff| eff.allows_write(principal))
 }
 
 /// F1: the identity an `owner` matcher in a property ACL resolves

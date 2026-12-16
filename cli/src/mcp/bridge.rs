@@ -9811,3 +9811,208 @@ mod foreign_action_tests {
         a_403_under_the_scope_carries_the_note().await;
     }
 }
+
+/// `get_access`: the caller's own access to an object (`?meta=access`, feature
+/// `object-access-read`), a read tool whose refusals are `get_provenance`'s.
+#[cfg(test)]
+mod get_access_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, MockHost};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+        .with_opt_in(true, false, false)
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" ")
+    }
+
+    fn problem(status: u16, detail: &str) -> restact::testing::Reply {
+        let body = json!({"status": status, "detail": detail});
+        (status, "content-type: application/problem+json\r\n".to_string(), body.to_string().into_bytes())
+    }
+
+    /// Answers `?meta=access` and `?meta=provenance` identically per path, so a test compares the two
+    /// tools' renderings of the same host answer.
+    async fn host(features: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| {
+            let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+            if req.method == "GET" && path == DISCOVERY {
+                return json_reply(200, &json!({"service": {"features": features}, "verbs": []}));
+            }
+            if req.method != "GET" || (query != "meta=access" && query != "meta=provenance") {
+                return problem(404, "no such route in the mock");
+            }
+            match (path, query) {
+                ("/v1/rooms/lobby", "meta=access") => json_reply(
+                    200,
+                    &json!({"read": true, "write": false, "delete": false, "manage": false, "future": "tolerated"}),
+                ),
+                ("/v1/rooms/lobby", _) => json_reply(200, &json!({})),
+                ("/v1/rooms/secret", _) => problem(403, "path-scoped credential may not read this"),
+                ("/v1/rooms/down", _) => problem(503, "store unavailable"),
+                _ => problem(404, "no such object in the mock"),
+            }
+        })
+        .await
+    }
+
+    const BOTH: &[&str] = &["data-plane", "object-provenance", "object-access-read"];
+
+    async fn call(srv: &BridgeServer, tool: &str, path: &str) -> Result<CallToolResult, rmcp::ErrorData> {
+        bounded(srv.call_admin_tool_impl(tool, args(json!({"path": path})), None)).await
+    }
+
+    fn refused(result: &Result<CallToolResult, rmcp::ErrorData>) -> bool {
+        match result {
+            Err(_) => true,
+            Ok(r) => r.is_error == Some(true),
+        }
+    }
+
+    #[tokio::test]
+    async fn get_access_reads_the_facet_and_passes_the_booleans_through() {
+        let h = host(BOTH).await;
+        let result = call(&server(&h.url), "get_access", "rooms/lobby").await.unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let body = result.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(body["read"], json!(true), "{body}");
+        for k in ["write", "delete", "manage"] {
+            assert_eq!(body[k], json!(false), "{k}: {body}");
+        }
+        assert_eq!(body["future"], json!("tolerated"), "unknown members pass through: {body}");
+        let sent = h.requests();
+        let r =
+            sent.iter().find(|r| r.path.starts_with("/v1/rooms/lobby")).expect("no access request reached the host");
+        assert_eq!((r.method.as_str(), r.path.as_str()), ("GET", "/v1/rooms/lobby?meta=access"));
+    }
+
+    #[tokio::test]
+    async fn get_access_encodes_the_path_exactly_as_get_provenance_does() {
+        let h = host(BOTH).await;
+        let srv = server(&h.url);
+        let path = "rooms/a b/caf\u{e9}";
+        let _ = call(&srv, "get_provenance", path).await;
+        let _ = call(&srv, "get_access", path).await;
+        let sent: Vec<String> = h.requests().iter().map(|r| r.path.clone()).filter(|p| p.contains("meta=")).collect();
+        let prov = sent.iter().find(|p| p.ends_with("?meta=provenance")).expect("positive control: provenance request");
+        let acc = sent.iter().find(|p| p.ends_with("?meta=access")).expect("no access request sent");
+        assert_eq!(acc.trim_end_matches("?meta=access"), prov.trim_end_matches("?meta=provenance"), "{sent:?}");
+        assert!(!acc.contains(' '), "the path must be encoded: {acc}");
+    }
+
+    #[tokio::test]
+    async fn get_access_refuses_unsafe_paths_like_get_provenance_and_sends_nothing() {
+        // positive control: a safe path works, so the refusals below are the route builder's
+        let h = host(BOTH).await;
+        assert!(!refused(&call(&server(&h.url), "get_access", "rooms/lobby").await));
+        for path in ["rooms/../lobby", "rooms/lobby?meta=policy", "rooms/%2e%2e/x", "", " rooms/lobby"] {
+            let h = host(BOTH).await;
+            let srv = server(&h.url);
+            let a = call(&srv, "get_access", path).await;
+            let p = call(&srv, "get_provenance", path).await;
+            assert!(refused(&a), "{path:?} must be refused: {a:?}");
+            assert_eq!(refused(&a), refused(&p), "{path:?}");
+            let said = |r: &Result<CallToolResult, rmcp::ErrorData>| match r {
+                Err(e) => e.message.to_string(),
+                Ok(r) => text(r),
+            };
+            assert_eq!(said(&a), said(&p), "{path:?}: same refusal as get_provenance");
+            assert!(
+                h.requests().iter().all(|r| !r.path.contains("meta=access")),
+                "{path:?}: nothing may reach the host"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_access_is_refused_at_call_time_without_the_token_and_sends_nothing() {
+        let h = host(&["data-plane", "object-provenance"]).await;
+        let result = call(&server(&h.url), "get_access", "rooms/lobby").await;
+        assert!(refused(&result), "unadvertised facet must be refused: {result:?}");
+        let said = match &result {
+            Err(e) => e.message.to_string(),
+            Ok(r) => text(r),
+        };
+        assert!(said.contains("object-access-read"), "the refusal must name the missing token: {said}");
+        assert!(h.requests().iter().all(|r| !r.path.contains("meta=access")));
+    }
+
+    #[tokio::test]
+    async fn get_access_in_multi_host_mode_is_gated_per_host() {
+        let with = host(BOTH).await;
+        let without = host(&["data-plane", "object-provenance"]).await;
+        let srv = BridgeServer::new(
+            vec![HostClient::new(&with.url, None).unwrap(), HostClient::new(&without.url, None).unwrap()],
+            vec!["alpha".to_string(), "beta".to_string()],
+            true,
+            true,
+            true,
+            None,
+            vec![None, None],
+            vec![true, true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+        .with_opt_in(true, false, false);
+        let tools = bounded(srv.refresh_catalog(None)).await.unwrap().tools;
+        assert!(tools.iter().any(|t| t.name == "get_access"), "listed when one host advertises the token");
+
+        let to = |host: &str| args(json!({"path": "rooms/lobby", "host": host}));
+        let b = bounded(srv.call_admin_tool_impl("get_access", to("beta"), None)).await;
+        assert!(refused(&b), "{b:?}");
+        let said = match &b {
+            Err(e) => e.message.to_string(),
+            Ok(r) => text(r),
+        };
+        assert!(said.contains("object-access-read"), "{said}");
+        assert!(
+            without.requests().iter().all(|r| !r.path.contains("meta=access")),
+            "host beta must get no access request"
+        );
+
+        let a = bounded(srv.call_admin_tool_impl("get_access", to("alpha"), None)).await.unwrap();
+        assert_ne!(a.is_error, Some(true), "{}", text(&a));
+        assert!(with.requests().iter().any(|r| r.path == "/v1/rooms/lobby?meta=access"));
+    }
+
+    #[tokio::test]
+    async fn get_access_maps_404_403_503_exactly_as_get_provenance_does() {
+        for path in ["rooms/missing", "rooms/secret", "rooms/down"] {
+            let h = host(BOTH).await;
+            let srv = server(&h.url);
+            let p = call(&srv, "get_provenance", path).await.unwrap();
+            assert_eq!(p.is_error, Some(true), "positive control {path}: {}", text(&p));
+            let a = call(&srv, "get_access", path).await.unwrap();
+            assert_eq!(a.is_error, Some(true), "{path}: {}", text(&a));
+            assert_eq!(text(&a), text(&p), "{path}");
+            assert_eq!(a.structured_content, p.structured_content, "{path}");
+            assert!(
+                h.requests().iter().any(|r| r.path == format!("/v1/{path}?meta=access")),
+                "{path}: the access request must have been sent"
+            );
+        }
+    }
+}

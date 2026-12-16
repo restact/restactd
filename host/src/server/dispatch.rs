@@ -177,6 +177,20 @@ pub(crate) fn v1_shape(decoded: &str) -> V1Shape {
     }
 }
 
+/// The bound `?meta=access` puts on `write`, `delete` and `manage` (ADR-0201): may this request's credential and
+/// write scope change `path` at all. It asks the write paths' own predicates; `PUT` stands for any change.
+fn access_bound_admits_change(
+    state: &AppState,
+    principal: &Principal,
+    deleg: &Option<delegation::Delegation>,
+    write_scope: Option<&crate::write_scope::WriteScope>,
+    path: &str,
+) -> bool {
+    !state.is_anonymous_under_auth(principal)
+        && delegation::deny_change(deleg, &Method::PUT, path).is_none()
+        && write_scope.is_none_or(|ws| crate::write_scope::admits_write(ws, path))
+}
+
 /// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
@@ -329,6 +343,8 @@ async fn handle_v1_inner(
                     // default returns the effective (defaults-filled) policy.
                     let raw = params.get("raw").map(|v| matches!(v.as_str(), "1" | "true" | "yes")).unwrap_or(false);
                     let pre = Preconditions::from_headers_deferred(&headers);
+                    let may_change = facet == "access"
+                        && access_bound_admits_change(&state, &principal, &deleg, write_scope.as_deref(), &path);
                     // ADR-0175: the permit is taken before the hop; `run_blocking_read` carries the span.
                     let permit = match state.acquire_read(&principal, &path).await {
                         Ok(p) => p,
@@ -337,26 +353,23 @@ async fn handle_v1_inner(
                             return resp;
                         }
                     };
-                    let resp = invoke::run_blocking_read(permit, move || meta_op(&st, &p2, &facet2, &principal, raw))
-                        .await
-                        .unwrap_or_else(|j| {
-                            problem(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "internal",
-                                crate::http_util::task_failed!(
-                                    crate::telemetry::facade::TARGET_INVOKE,
-                                    "meta",
-                                    path,
-                                    j
-                                )
+                    let resp = invoke::run_blocking_read(permit, move || {
+                        meta_op(&st, &p2, &facet2, &principal, raw, may_change)
+                    })
+                    .await
+                    .unwrap_or_else(|j| {
+                        problem(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal",
+                            crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "meta", path, j)
                                 .to_string(),
-                                &path,
-                            )
-                        });
-                    // The facet has no entity-tag, so a tag list never matches and `*`
-                    // sees it exist. Evaluated only on a served facet: the manage / read
-                    // gate inside `meta_op` has already answered anyone it refuses.
-                    let resp = if resp.status() == StatusCode::OK {
+                            &path,
+                        )
+                    });
+                    // The other facets have no entity-tag, so a tag list never matches and `*` sees
+                    // them exist; a refused caller was already answered inside `meta_op`. `access` is
+                    // no-store and takes no precondition (ADR-0201 D4).
+                    let resp = if resp.status() == StatusCode::OK && facet != "access" {
                         match pre.evaluate_read(None) {
                             Ok(()) => resp,
                             Err(preconditions::ReadPrecondition::Invalid(m)) => {
