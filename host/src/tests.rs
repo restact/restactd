@@ -271,6 +271,8 @@ pub(crate) mod blob_gc_tests;
 pub(crate) mod cron_tests;
 #[cfg(test)]
 pub(crate) mod dot_segment_tests;
+#[cfg(test)]
+pub(crate) mod route_query_prefix_tests;
 /// A document's value and non-empty-object counts are bounded.
 #[cfg(test)]
 pub(crate) mod json_ceiling_tests;
