@@ -59,7 +59,7 @@ See [Compose verbs](../guides/composition.md).
 
 ### object
 
-Gated. Reads and writes the data properties of the object the verb is bound to, and of other objects by path. Every call is checked against the caller's access, so a verb never reads or writes what its caller could not.
+Gated. Reads and writes the data properties of the object the verb is bound to, and of other objects by path. The host checks each operation against the principal the verb runs as. By default that is the caller. With `runs_as=owner` it is the verb’s owner. A helper can also inherit [lent authority](../concepts/identity-and-authority.md#lent-authority).
 
 | Function | Meaning | Feature |
 |---|---|---|
@@ -83,15 +83,15 @@ A property value is a `property-value` variant (feature `typed-values`): `text(s
 
 ### identity
 
-Ambient except for `invoker`. A verb already runs as its caller, so reading the caller grants no new authority.
+Ambient except for `invoker`. This interface reports the effective principal. Reading it grants no new authority.
 
 | Function | Meaning | Feature |
 |---|---|---|
-| `subject()` | The caller's subject, or `none` when anonymous. Pairwise (an opaque per-owner identifier) unless the host discloses; see `subject-kind`. | `caller-identity` |
+| `subject()` | The effective principal’s subject, or `none` when anonymous. Pairwise (an opaque per-owner identifier) unless the host discloses; see `subject-kind`. | `caller-identity` |
 | `is-anonymous()` | True when there is no subject. | `caller-identity` |
-| `roles()` | The caller's roles. | `caller-identity` |
-| `scopes()` | The caller's scopes. | `caller-identity` |
-| `groups()` | The caller's group memberships. | `caller-groups` |
+| `roles()` | The effective principal’s roles. | `caller-identity` |
+| `scopes()` | The effective principal’s scopes. | `caller-identity` |
+| `groups()` | The effective principal’s group memberships. | `caller-groups` |
 | `claim(name)` | One scalar token claim, stringified, or `none`. `none` unless the host discloses or the operator lists the name. | `caller-identity` |
 | `invoker()` | The subject on whose behalf an authority-switched invocation tree runs. `none` unless the verb was deployed with `?invoker=1`. | `identity-invoker` |
 | `actor()` | The string `delegated` when a delegation bounds this frame, or `none`; a disclosing host returns the actor's id instead. Never reveals the delegating subject. | `identity-actor` |

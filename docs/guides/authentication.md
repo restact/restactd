@@ -187,7 +187,7 @@ A caller can check a verb's `interfaces` in discovery before using it. The `obje
 
 ## What just happened
 
-Every verb runs as the caller who invoked it. The host checks the verb's `execute` policy against the caller, and the verb can then read or write only what that caller could. `caller` is read-only and grants nothing the caller does not already hold. [Identity and authority](../concepts/identity-and-authority.md) explains the model.
+The host checks the caller’s permission to execute the verb. By default the verb also reads and writes as that caller. With `runs_as=owner`, it switches to the owner’s subject after the execute check. The read-only `caller` interface describes the identity in use. See [Identity and authority](../concepts/identity-and-authority.md).
 
 ## Verify tokens from an identity provider
 

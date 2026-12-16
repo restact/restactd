@@ -32,12 +32,15 @@ with that user's authority, so every read is checked against what the user may r
 
 ## The embedding API
 
-The host is a Rust library, `restactd`, as well as the stock `restactd` binary. Your application is its own crate that depends on it.
+The `restactd` crate provides both the Rust library and the stock server.
+This example assumes your application and the `restactd` checkout are
+sibling directories. Adjust the path to your checkout or use a Git
+dependency pinned to a commit.
 
 ```toml
 # Cargo.toml of your platform crate
 [dependencies]
-restactd = { path = "../restactd/host" }   # or a git dep; the crate is not on crates.io
+restactd = { path = "../restactd/host" }
 ```
 
 ```rust

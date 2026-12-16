@@ -1,8 +1,18 @@
 # Configuration
 
-The reference host is configured entirely through **environment variables**. This document lists
-every variable, explains the security posture, and gives a production checklist. The variables
-the `restact` client reads are in [the command line reference](cli.md#environment-variables).
+Set these environment variables before starting `restactd`. For a first run, see
+[Install](start/install.md). The [command line reference](cli.md#environment-variables)
+lists the separate settings for the `restact` client.
+
+| I want to | Where to look |
+|---|---|
+| Change the port, allow a browser origin or persist data | [Core settings](#core) and [storage options](operate/storage.md) |
+| Load examples or enable JavaScript and Python | [Seeding and runners](#seeding-and-runners) |
+| Identify callers and control access | [Authentication and authorization](#authentication--authorization), [identity key](#identity-key) and [who may deploy](#who-may-define-a-verb-where) |
+| Limit untrusted code | [Isolation](#isolation) and [quotas and rate limiting](#quotas--rate-limiting) |
+| Configure events or external calls | [Events, hooks and objects](#eventing-lifecycle--object-features) and [mediated egress](#mediated-egress) |
+| Run a shared host | [Production checklist](#production-checklist), [observability](#observability) and [admin routes](#admin) |
+| See complete settings together | [Examples](#examples) and [container configuration](#container) |
 
 ## Environment variables
 
@@ -79,10 +89,10 @@ the connection pools. Set the event log bounds to the same values on every node.
 
 ### Authentication & authorization
 
-restact resolves the caller's identity through an **ordered chain**: a trusted
-forwarded-identity header (if configured) is consulted first, then a cryptographically-verified
-OIDC/JWKS bearer JWT (if configured), then an `Authorization: Bearer` HS256 token, then the
-anonymous fallback. The first source that yields a non-anonymous principal wins.
+Enable one or more methods from [Add authentication](guides/authentication.md).
+The host checks a trusted proxy header first, then OIDC/JWKS, then an HS256 bearer token.
+It skips unconfigured methods. **OIDC and trusted headers work without `RESTACT_JWT_SECRET`.**
+A request without credentials is anonymous. An invalid credential can cause a `401` even on a public route.
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -100,7 +110,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_OIDC_JWT_HEADER` | `Authorization` | Optional. Request header carrying the token (a leading `Bearer ` is stripped). An invalid header name refuses boot. Custom headers (e.g. a proxy-forwarded `X-Id-Token`) carry the raw JWT. |
 | `RESTACT_OIDC_SUBJECT_CLAIM` | `sub` | Optional. Claim mapped to `Principal.subject`. |
 | `RESTACT_OIDC_JWKS_TTL_SECS` | `3600` | Optional. JWKS cache TTL in seconds. A value that is not a whole number (empty included) refuses boot. |
-| `RESTACT_JWT_SECRET` | *(unset)* | Enables HS256 bearer-token auth and the `owner`/`public` policy. A token must carry `exp`; one without it is refused `401` (see `RESTACT_JWT_MAX_TTL_SECS`). **Absent → anonymous-only** (see warning below); set but empty, blank, not valid Unicode or shorter than 32 bytes (the HS256 hash size; counted in bytes) refuses boot, and so does the value `replace-with-at-least-32-random-bytes`, a well-known example value; generate one with `openssl rand -base64 48`. Once ANY auth is configured (this, the `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), an anonymous caller may not mutate — deploy, `:verb` management writes and data-plane `PUT`/`PATCH`/`DELETE` answer `401` (so an unauthenticated caller cannot match the `owner` matcher of an anonymously-owned or seeded resource and seize it); reads and execute-policy-gated action invocation stay open. **The subject `anonymous` is reserved**: an absent `$owner` resolves to `anonymous`, so a credential carrying that exact, case-sensitive subject (an HS256 bearer or sub-token, an OIDC token, the trusted identity header, the remote MCP facet, an exchange `actor_token`) would own every ownerless object and pass the anonymous-mutation rule above; it is refused `401` on every path (and a stored delegation grant whose subject is `anonymous` never yields a delegated principal), whether or not delegation is on. The bearer and OIDC refusals carry the same body as an invalid credential on that path; the trusted-header refusal carries its own plain "credential is not accepted" detail. Near-misses such as `Anonymous` stay ordinary subjects. A subject containing a control character (NUL, newline, tab, DEL, C1) is refused `401` on every ordinary path, HS256 included, so that every store treats a subject alike. Anonymous callers share one label, so an anonymous `Idempotency-Key` is ignored on every host (an invalid one is refused `400`). With auth configured an anonymous caller also owns no async operations, schedules or subscriptions: `Prefer: respond-async` is ignored (the action runs synchronously), it lists none, gets `404` on `GET /operations/{id}` and on a registration item, and `401` on `DELETE /operations/{id}`. On a host with no auth configured anonymous operations still work. Every operation id carries an unguessable random suffix. `restactd token mint` reads it too, with the same checks, to sign tokens. |
+| `RESTACT_JWT_SECRET` | *(unset)* | Enables HS256 bearer tokens. A missing secret leaves HS256 off. Tokens without `exp` get `401` (see `RESTACT_JWT_MAX_TTL_SECS`). An empty or blank value, invalid Unicode, fewer than 32 bytes or the well-known example `replace-with-at-least-32-random-bytes` prevents startup. Generate a secret with `openssl rand -base64 48`. Once ANY auth is configured (this, the `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), an anonymous caller may not mutate — deploy, `:verb` management writes and data-plane `PUT`/`PATCH`/`DELETE` answer `401` (so an unauthenticated caller cannot match the `owner` matcher of an anonymously-owned or seeded resource and seize it); reads and execute-policy-gated action invocation stay open. **The subject `anonymous` is reserved**: an absent `$owner` resolves to `anonymous`, so a credential carrying that exact, case-sensitive subject (an HS256 bearer or sub-token, an OIDC token, the trusted identity header, the remote MCP facet, an exchange `actor_token`) would own every ownerless object and pass the anonymous-mutation rule above; it is refused `401` on every path (and a stored delegation grant whose subject is `anonymous` never yields a delegated principal), whether or not delegation is on. The bearer and OIDC refusals carry the same body as an invalid credential on that path; the trusted-header refusal carries its own plain "credential is not accepted" detail. Near-misses such as `Anonymous` stay ordinary subjects. A subject containing a control character (NUL, newline, tab, DEL, C1) is refused `401` on every ordinary path, HS256 included, so that every store treats a subject alike. Anonymous callers share one label, so an anonymous `Idempotency-Key` is ignored on every host (an invalid one is refused `400`). With auth configured an anonymous caller also owns no async operations, schedules or subscriptions: `Prefer: respond-async` is ignored (the action runs synchronously), it lists none, gets `404` on `GET /operations/{id}` and on a registration item, and `401` on `DELETE /operations/{id}`. On a host with no auth configured anonymous operations still work. Every operation id carries an unguessable random suffix. `restactd token mint` reads it too, with the same checks, to sign tokens. |
 | `RESTACT_JWT_MAX_TTL_SECS` | `604800` (7 days) | The longest an HS256 token may live, in seconds. A token is refused `401` when `exp` is more than this plus 60 seconds ahead of the host's clock, so lifetime is measured from the moment of the request, not from `iat`. `off` or `0` removes the cap; `exp` is still required. A whole number of at least `3600` is the cap; `1` to `3599`, an empty value or anything that is not a whole number (`7d`, `-1`) refuses boot, even with no `RESTACT_JWT_SECRET` set. With `off` and a secret set, the host logs a boot warning. Every node of a cluster must set the same value, or nodes disagree about which tokens they accept. `restactd token mint` reads it too and refuses a `--ttl` over the cap. It configures no authentication, so setting it does not satisfy the unauthenticated-bind check. OIDC token lifetime is left to the identity provider. |
 
 > **OIDC/JWKS verification** cryptographically verifies a forwarded RS256/ES256
@@ -111,7 +121,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 > (including a zero/unavailable wall clock). When both OIDC and HS256 are configured on the same
 > header, OIDC wins on success. Only a token that is not an OIDC token (not a JWT, or no `kid`)
 > falls through to HS256, so HS256 service tokens still authenticate; a token that fails OIDC
-> verification (bad signature, unknown `kid`, expired, wrong `aud`, JWKS unreachable) is `401`. A
+> verification (bad signature, unknown `kid`, expired, wrong `aud`) gets `401`. A
 > present-but-invalid token never silently becomes anonymous. Like the other
 > auth modes this is deployment config — it is **not** advertised in discovery and is not a
 > conformance feature. Validate a deployment with `scripts/oidc-test.sh` (`make oidc-test`).
@@ -127,12 +137,11 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 >   the host does not hold waits for the fetch already running without holding a pool thread, for at most the
 >   fetch's 8 s timeout, and stops waiting when its client goes away. At most 256 requests wait on one fetch;
 >   past that a request gets `503 unavailable` with `Retry-After: 1`.
-> - **Outbound egress.** With OIDC enabled, restact makes **outbound HTTPS** to `RESTACT_OIDC_JWKS_URL`
->   (the IdP's JWKS endpoint) — a new egress requirement for a host that otherwise makes no outbound
->   calls. In egress-restricted deployments (k8s `NetworkPolicy`, locked-down containers, air-gapped),
->   **allow egress to the issuer host on 443**; a blocked JWKS fetch fails closed (all OIDC tokens →
->   `401`). The Mozilla CA roots are compiled into the binary (`webpki-roots`), so no OS CA store is
->   required.
+> - **JWKS access.** Allow outbound HTTPS to the host and port in `RESTACT_OIDC_JWKS_URL`
+>   (port 443 by default). The signing keys can be on a different host from `RESTACT_OIDC_ISSUER`.
+>   If a fetch fails, the host can still verify tokens with cached keys, even past the cache TTL.
+>   Tokens whose keys are missing get `401`. The binary includes Mozilla CA roots
+>   (`webpki-roots`) and needs no OS CA store.
 > - **One identity source per subject namespace.** Principals from OIDC and HS256 share a flat
 >   subject namespace (no issuer prefix), so an HS256 token with `sub:"alice"` and an OIDC token for
 >   `alice` are the same principal for ownership/ACLs. If you enable both, ensure their subject
@@ -523,13 +532,13 @@ See [Observability](operate/observability.md).
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_ADMIN_RESET` | *(unset — endpoint OFF)* | Enables the operator clean-reset, `POST /admin/reset`: a comma-separated OR-list of the canonical subject matchers (`role:admin`, `sub:ops-1`, `group:…`, `scope:…`, `claim:k=v`, `public`) admitted to trigger it. Unset → the route answers `404` and discovery omits `admin-reset`. `owner`/`prop:`/unparseable tokens, and a `sub:` entry with an empty id, disable the feature (fail-closed, with a startup warning). `public` suits the intentionally-open localhost host; with ANY auth configured, anonymous is still denied. A reset wipes ALL tenant state and registers the script runners again and re-applies `RESTACT_SEED_DIRS` — equivalent to a restart over a fresh data dir; it also drops every loaded component except the registered script runners (the compile cache on disk is kept), so a verb is loaded again at its next call; the event `seq` survives, so SSE cursors stay valid. The reset first holds the whole `RESTACT_MAX_WASM_INFLIGHT` budget, and answers `503` having changed nothing if running verbs do not finish within 10 s; a cap of `0`, or above `4294967295`, makes it always refuse. **Name a dedicated operator subject** here: the gate matches the caller's subject, so any full bearer minted under it (for example a plugin's minted user bearer) carries the same power; only delegated and path-scoped tokens are refused. The same holds for `RESTACT_ADMIN_REOWN`. On a host with auth configured, the `sub:<id>` entries of this list (never `sub:anonymous`) are the **root-scope operators**: the only callers who may deploy a verb at the service root or on a leading-wildcard route. Any other matcher in the list (`role:`, `group:`, `scope:`, `claim:`, `public`) admits `POST /admin/reset` and confers nothing at root scope. With authentication configured, startup logs, at info level, how many root-scope operators the list yields. |
-| `RESTACT_ADMIN_CHECKPOINT` | *(unset — endpoint OFF)* | Enables the durable checkpoint, `POST /admin/checkpoint`: the same matcher vocabulary and fail-closed parsing as `RESTACT_ADMIN_RESET`. Each checkpoint copies the durable store to a `checkpoint-<ts>-<seq>` snapshot directory and publishes `checkpoint-started`/`checkpoint-finished` on the reserved `@host/checkpoint` topic (subscribable, never guest-publishable). **Not supported on the PostgreSQL backend** — use the database's own tooling (`pg_dump`, WAL archiving, managed snapshots); discovery omits `admin-checkpoint` under PG even if this is set. `restactd checkpoint` calls this endpoint when a server holds the data directory, and needs this variable set on the server (and, under auth, a bearer on stdin: `restactd token mint --sub ops --ttl 5m \| restactd checkpoint --token-stdin`). The live path sends the request to one address, so `RESTACT_BIND` must be an IP literal (`127.0.0.1:PORT` or `[::1]:PORT`; an unspecified address maps to its loopback); a host name is exit 2. It is taken only while the lock file reads `server`. With the server stopped, `restactd checkpoint` copies the store itself and needs no variable. |
+| `RESTACT_ADMIN_CHECKPOINT` | *(unset — endpoint OFF)* | Enables `POST /admin/checkpoint` with the same matchers and fail-closed parsing as `RESTACT_ADMIN_RESET`. Each successful checkpoint writes a `checkpoint-<ts>-<seq>` directory. The host publishes `checkpoint-started`/`checkpoint-finished` on the reserved `@host/checkpoint` topic (subscribable, never guest-publishable). **Not supported on the PostgreSQL backend** — use the database's own tooling (`pg_dump`, WAL archiving, managed snapshots); discovery omits `admin-checkpoint` under PG even if this is set. `restactd checkpoint` calls this endpoint when a server holds the data directory, and needs this variable set on the server (and, under auth, a bearer on stdin: `restactd token mint --sub ops --ttl 5m \| restactd checkpoint --token-stdin`). The live path sends the request to one address, so `RESTACT_BIND` must be an IP literal (`127.0.0.1:PORT` or `[::1]:PORT`; an unspecified address maps to its loopback); a host name is exit 2. It is taken only while the lock file reads `server`. With the server stopped, `restactd checkpoint` copies the store itself and needs no variable. |
 | `RESTACT_ADMIN_REOWN` | *(unset — endpoint OFF)* | Enables the operator ownership recovery, `POST /admin/reown`: a comma-separated list of **`sub:<id>` matchers only**. The route is on only when the value is non-empty, every token is a `sub:` matcher, none is `sub:anonymous`, and authentication is configured; anything else (`public`, `role:`, `group:`, `scope:`, `claim:`, `owner`, `prop:`, an unparseable token, or an open host) leaves it off and prints a boot `warning:` line. On, the boot prints `admin reown: on for [sub:…] (POST /admin/reown; X-Restact-Operator-Exempt for direct creates)`; off, `admin reown: off (…)`. Off → the route answers `404` and discovery omits `admin-reown`. Name a **dedicated operator subject**: a full bearer minted under that subject (for example a plugin's minted user bearer) carries the same power; only delegated and path-scoped tokens are refused. The same subjects may send `X-Restact-Operator-Exempt` on a direct create (next row). Without the route, or with the server stopped, `restactd reown` is the offline fallback and needs none of this ([Move ownership offline](operate/storage.md#move-ownership-offline)). |
 | `X-Restact-Operator-Exempt` (request header) | *(none)* | Lets one of the `RESTACT_ADMIN_REOWN` subjects create an object above another principal's object or verb definition. The value must be exactly `ancestor-claim`; any other value gives no exemption, and a caller who is not a listed subject gets none either. It is honoured only on a direct request: a delegated token, a path-scoped sub-token and the bridge's tool calls get no exemption, even when they send the header, and a write made by a verb, an accessor or a lifecycle hook is never exempt, whoever triggered it. The boot prints `operator exemption: [sub:…] (RESTACT_ADMIN_REOWN)` or `none (RESTACT_ADMIN_REOWN unset)`. An exempt write is logged. An orphan definition still refuses: one whose anchor object is absent or owned by someone other than the definition's owner. |
-| `RESTACT_ANCESTRY_GUARD` | *(internal)* | Set by the host on its isolation workers (`off`, `objects` or `coupled`), like `RESTACT_DELEGATION`; never set it by hand. The host derives it from its own configuration: the guard is on when authentication is configured and either `RESTACT_OBJECT_BINDING=strict` or `RESTACT_POLICY_INHERITANCE` is on. While on, creating an object that has a stored descendant, or (under `strict`) a verb definition, owned by another principal is refused `409` with code `ancestor-claim`; the boot prints `ancestor-creation guard: on (…)` or `off (…)` and discovery advertises `ancestor-creation-guard`. |
+| `RESTACT_ANCESTRY_GUARD` | *(internal)* | The host passes `off`, `objects` or `coupled` to isolation workers. Leave this variable unset. With authentication enabled, `RESTACT_OBJECT_BINDING=strict` or `RESTACT_POLICY_INHERITANCE=1` activates the guard and advertises `ancestor-creation-guard`. The host checks descendants for objects owned by other principals. Under `strict` binding it also checks uploaded verb definitions anchored at or below the proposed path. A conflict or an inconclusive check at the 10,000-entry limit blocks creation with `409 ancestor-claim`. The startup log reports `ancestor-creation guard: on (…)` or `off (…)`. See the operator exemption above. |
 | `RESTACT_WORKER_DUMPABLE` | *(internal)* | Set to `1` by the host on its isolation workers only when `RESTACT_PARENT_DUMPABLE` is set to a true value, so the debugging opt-out covers them; the host removes any inherited value. Never set it by hand. |
-| `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoint snapshots land. A snapshot of a filesystem store has the data directory's shape, the store under `store/` and `webhook-replay.log` beside it (`restactd restore --from <snapshot>` replaces a stopped host's store with one). A destination inside the store directory is refused. Survives `POST /admin/reset`. `restactd checkpoint` reads it with the same default, and without `--out` writes there with the same naming and `RESTACT_CHECKPOINT_KEEP` retention. A copy is written into `.partial-<name>` and renamed once it is stamped and flushed, so a `checkpoint-*` directory is always whole; a filesystem-store server removes leftover `.partial-*` directories at boot, and the offline command at its next run. Two hosts must not share one `RESTACT_CHECKPOINT_DIR`: each sweeps the directory's `.partial-*` entries at boot. |
-| `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset — no loop)* | Interval checkpoints, floored at 30 s. Runs even when `RESTACT_ADMIN_CHECKPOINT` is unset (operator config, not a caller-reachable mutation); configuring it advertises `admin-checkpoint` in discovery. A stopping host starts no new tick and finishes a copy already running, with no cap (see the grace period in the storage guide). |
+| `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` for filesystem stores, `<system-temp>/restact-snapshots` for in-memory stores | An in-memory checkpoint writes a diagnostic `memstore.json` dump that cannot be restored. A snapshot of a filesystem store has the data directory's shape, the store under `store/` and `webhook-replay.log` beside it (`restactd restore --from <snapshot>` replaces a stopped host's store with one). A destination inside the store directory is refused. Survives `POST /admin/reset`. `restactd checkpoint` reads it with the same default, and without `--out` writes there with the same naming and `RESTACT_CHECKPOINT_KEEP` retention. A copy is written into `.partial-<name>` and renamed once it is stamped and flushed, so a `checkpoint-*` directory is always whole; a filesystem-store server removes leftover `.partial-*` directories at boot, and the offline command at its next run. Give each host a separate directory so retention on one host cannot prune another host’s snapshots. |
+| `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset — no loop)* | A positive whole number enables automatic checkpoints, with a minimum interval of 30 seconds. Zero or an invalid value disables the timer. The timer works independently of `POST /admin/checkpoint` and advertises `admin-checkpoint` even if the endpoint is off. PostgreSQL does not support checkpoints and never advertises the token. On shutdown the host waits for any copy in progress to finish. |
 | `RESTACT_CHECKPOINT_KEEP` | `8` | Retention: keep the newest N `checkpoint-*` snapshots, pruning older ones after each run. `0` = keep everything. |
 
 ### Seeding and runners
@@ -563,15 +572,12 @@ These are read by the build, never by the running server.
 ## Security
 
 > [!WARNING]
-> **The default configuration is open: no access control.**
+> **Without authentication, everyone shares one identity.**
 >
-> With **no `RESTACT_JWT_SECRET`** set, the host runs **anonymous-only**: every request is the
-> `anonymous` principal, every anonymously-uploaded verb is owned by `anonymous`, and any caller
-> is therefore its owner. That means **anyone can upload, replace the code of, re-policy, or
-> delete any verb** via the management plane (`PUT`/`DELETE` on `:verb/code|policy|props`).
->
-> This is intentional for local development; the default bind is `127.0.0.1`. **Do not expose a
-> host beyond localhost without setting `RESTACT_JWT_SECRET`.**
+> If you configure none of HS256, OIDC or a trusted identity header, every caller is
+> `anonymous`. Anyone who can reach the host can deploy verbs and replace, change the policy of
+> or delete verbs owned by `anonymous`. Use this mode only for local development on loopback.
+> Before exposing the host, [configure authentication](#authentication--authorization).
 
 The threat model is **untrusted, possibly malicious uploads from day one**. The defenses, layered:
 
@@ -594,8 +600,10 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
   configured, unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set. A browser `POST`/`PUT`/`PATCH`/`DELETE`, and any `/mcp`
   request, from another origin is refused unless `RESTACT_CORS_ALLOW_ORIGIN` admits it, which stops
   cross-site request forgery through a cookie-session proxy or against an open host.
-- **Authorization.** HS256 bearer auth + the `owner`/`public` policy, runs-as-caller — a verb
-  can never exceed the caller's authority.
+- **Authorization.** By default a verb acts as its caller. For a verb deployed with
+  `runs_as=owner`, the host checks the caller's execute permission first, then uses the owner's
+  subject alone for access checks. Review which operations that exposes before sharing the verb.
+  See [Identity and authority](concepts/identity-and-authority.md#running-as-the-owner).
 - **Anonymous mutation.** Once ANY auth is configured (`RESTACT_JWT_SECRET`, the
   `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), an anonymous caller may not mutate:
   deploy, `:verb` management writes and data-plane `PUT`/`PATCH`/`DELETE` answer `401`. Reads and
@@ -632,11 +640,11 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
   fragment as well.
 
 > [!WARNING]
-> **Object data plane.** The data plane is **first-writer-owns**: the first writer of an object
-> owns it (`$owner`) and only the owner may write its *undeclared* properties. But under
-> the anonymous-open default **every caller is `anonymous`**, so they all share ownership — treat an
-> exposed, unauthenticated host's undeclared object data as world-writable, and **enable auth**.
-> Declared properties follow their `acl`/`final`; the reserved `@`/`$` namespaces are unaddressable;
+> **Object data is publicly readable by default.** The first writer owns the object.
+> Only the owner can write or delete it by default. Set `$policy.read` to protect private
+> data. Undeclared properties follow the effective object policy. Declared properties may
+> add ACL and `final` restrictions. Without authentication, everyone shares ownership of
+> objects created by `anonymous`. The host reserves the `@` and `$` namespaces, and
 > shared properties aren't writable via the data plane; per-object size + `RESTACT_QUOTA_CALLS` bound
 > growth. Verbs that emit `text/html` (e.g. `render-html`) render
 > attacker-controlled data. Every verb response carries `nosniff` + a strict CSP, and a
@@ -702,38 +710,42 @@ hard-linked into place, so a data directory on a filesystem without hard links a
 
 ### Who may define a verb where
 
-Two different questions, with two different answers — conflating them is how a multi-tenant
-deployment ends up with a hole:
+For a verb bound to an object, check the binding mode first. In `strict` mode, the
+object must exist, you must own it and its effective `$policy.write` must admit you.
+This applies both when you **create a verb** and when you **replace its code**.
+The effective policy may come from a governing ancestor under `RESTACT_POLICY_INHERITANCE`.
+A path-scoped credential cannot authorize the write.
 
-- **Replacing an existing verb** is governed by that verb's own `write` ACL, on every interface —
-  `POST /v1/modules` at an already-registered **exact** route is the same operation `PUT :verb/code`
-  performs, and both are gated. An authorized non-owner gets a *code* grant only: the owner and
-  policy are preserved verbatim, `exec=` is refused (`400`), `runs_as=owner` is refused (`403`), and
-  a runs-as-owner verb is replaceable by its owner alone. `PUT :verb/policy` and `DELETE :verb/code`
-  are **owner-only** (`manage`).
-- **Defining a verb at a route nothing is registered at yet** is *first-deployer-owns* — there is no
-  prior registration whose ACL could be consulted. On a multi-tenant host the authority that answers
-  "may this principal define a verb here?" is **object ownership**, and it is consulted only under
-  `strict`:
-
-| `RESTACT_OBJECT_BINDING` | Fresh route on an object you own | …on someone else's object | …on an object that doesn't exist |
+| `RESTACT_OBJECT_BINDING` | Fresh route on an object you own | On someone else's object | On an object that doesn't exist |
 |---|---|---|---|
-| `implicit` (default only without authentication) | allowed | **allowed** — planes are decoupled | allowed |
-| `strict` | allowed | `403` | `409 object-binding` |
+| `implicit` (default without authentication) | allowed | allowed | allowed |
+| `strict` (default with authentication) | allowed with object write permission, otherwise `403` | `403` if readable, otherwise `409 object-binding` | `409 object-binding` |
 
-On an object you own, the object's own write decision must also admit you: its effective `$policy.write` (its own, or a governing anchor's under `RESTACT_POLICY_INHERITANCE`), and a path-scoped credential never does. An owner whose `$policy` leaves her out of `write`, so she could not `PUT` it either, is refused `403` before defining, replacing or removing any verb on it, by `POST /v1/modules` and by `PUT` or `DELETE` of `:verb/code`, `policy` and `props` alike. A rollback to code already in the route's own history is exempt. If the host cannot read the object's record, or resolve its governing policy, because the store failed or the governing record is malformed, the deploy is refused `503` under `strict`, for the owner too. A failed read is never taken as "the object does not exist".
+In both modes, the first deployer owns the verb. A replacement through `POST /v1/modules`
+at an existing exact route or `PUT …/code` also requires the verb's `write` permission.
+When a non-owner replaces code, the owner and policy stay the same. For that caller,
+passing `exec` returns `400` and requesting `runs_as=owner` returns `403`. Only the verb owner can replace code
+for a `runs_as=owner` verb, a lifecycle hook, a webhook with verification or a verb with
+the `invoker` grant. Changing the policy or deleting the verb normally requires the verb
+owner's `manage` authority. The operator exception for root routes is described below.
 
-**Wildcard routes are covered too.** A route with `{id}` segments is gated on its deepest **concrete
-ancestor** — the literal prefix up to the first wildcard — so `ws/{id}:pageView` and
-`ws/{id}/pages/{id}/blocks/{id}:cellView` both require ownership of `ws`. A route with a *leading*
+Strict binding also checks object ownership and write permission on changes to a verb's
+policy or property declarations and on deletion. A rollback to the route's own history
+skips just these two object checks. The object must still exist and the same verb permissions
+apply as for replacing code. If the host cannot read a required record or resolve a required
+policy, it returns `503`.
+
+**Wildcard routes are covered too.** Under strict binding, the host checks the deepest **concrete
+ancestor**, the literal prefix up to the first wildcard. Both `ws/{id}:pageView` and
+`ws/{id}/pages/{id}/blocks/{id}:cellView` require ownership of `ws` and permission to write it. A route with a *leading*
 wildcard (`{id}:v`) owns no object at all and is refused (`409`) under `strict`; a truly
 unbound service-root verb (`:bulkPing`) binds to root, so the ownership gate does not apply to it.
 Root scope has its own rule, below.
 
-**Every verb deployed at root scope is operator-only.** Root scope is the unbound service root (`:bulkPing`, `:get`) or a leading-wildcard route
+**With authentication enabled, only operators can deploy at root scope.** Root scope is the unbound service root (`:bulkPing`, `:get`) or a leading-wildcard route
 (`{id}:get`). A verb bound there is reachable from every object on the host. A reserved
 representation accessor (`get`, `list`, `create`, `update`, `set`, `delete`) bound there answers every
-bare data-plane request that has no more specific accessor, and runs with the *caller's* authority,
+bare data-plane request that has no more specific accessor, and by default runs with the *caller's* authority,
 so any principal able to plant one could read, or rewrite as another user, every object on the host.
 Whenever auth is configured, in **every** binding mode (`implicit` included), `POST /v1/modules`,
 `PUT :verb/code` and `POST :verb/rollback` on a root-scope route answer `403` unless the caller
@@ -768,15 +780,15 @@ Seed your collection roots (`ws` for `ws/{id}:…`) with an operator credential 
 Three consequences to plan for before switching a live deployment to `strict`:
 
 1. `strict` refuses a deploy onto an object that does not exist yet — **create the object first** (a separate `PUT`; no deploy creates one).
-2. The gate reads `$owner`, **not** the object's `$policy`: granting someone `write` on an object
-   (directly or through a governed anchor) does not let them define verbs on it.
+2. The host checks both `$owner` and the effective `$policy.write`. Sharing write access
+   with another principal leaves the ownership requirement in place.
 3. Creating an object under an existing collection root accepts that root owner's verbs, accessors and
    hooks for it. A create that would sit above objects or verb definitions owned by someone else is
    refused `409` (`ancestor-claim`) unless one of the `RESTACT_ADMIN_REOWN` subjects makes it directly
    with `X-Restact-Operator-Exempt: ancestor-claim`.
 
 An object's owner may deploy a more specific verb that takes precedence over an inherited one on that
-object. Verbs run as the caller, so a visitor who invokes a verb on someone else's object runs code that
+object. By default verbs run as the caller, so a visitor who invokes a verb on someone else's object runs code that
 object's owner chose, with the visitor's authority. Deploying the inherited verb with `?runs_as=owner`
 does not change this, because the owner's verb is a separate definition. Treat verb output as untrusted
 at the client. A visitor who only needs to read can use a short-lived read-only
@@ -788,18 +800,18 @@ the stored representation and never runs a verb or an accessor.
 Before exposing a host beyond localhost:
 
 - [ ] **Caller identity setting decided before verbs store data.** Leave `RESTACT_IDENTITY_DISCLOSE_REAL` off (verbs see pairwise identifiers) or turn it on deliberately; changing it later changes every identifier verbs have stored. The [identity key](#identity-key) is backed up apart from checkpoints, and `RESTACT_IDENTITY_CLAIMS` lists only claims that do not identify a person across owners.
-- [ ] `RESTACT_JWT_SECRET` set (auth on, so the host is no longer anonymous-only).
+- [ ] At least one [authentication method](#authentication--authorization) enabled and tested with a valid credential and an anonymous request.
 - [ ] If using `RESTACT_TRUSTED_IDENTITY_HEADER`: restact is reachable *only* through the trusted
       proxy, and that proxy **removes the client's copy of every trusted header (identity, roles,
       groups, scopes) before setting its own** (otherwise a client can forge any of them; appending
       is not enough). Prefer `RESTACT_OIDC_*` for a cryptographically-verified
       forwarded token where you can — it needs no such reachability assumption.
-- [ ] If using `RESTACT_OIDC_*`: all three of `RESTACT_OIDC_ISSUER` / `_JWKS_URL` / `_AUDIENCE`
-      are set (audience validation is mandatory), the JWKS URL is HTTPS, and `RESTACT_OIDC_AUDIENCE`
-      matches the audience your IdP mints for restact. **Egress to the issuer's JWKS host on 443 is
-      allowed** (a blocked fetch fails closed → all OIDC tokens `401`).
-- [ ] **Object data ACLs** declared on any object whose data isn't meant to be world-readable/writable
-      (undeclared = public). `RESTACT_QUOTA_CALLS` set to bound data-plane writes.
+- [ ] If using OIDC, set `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE`.
+      Match the audience your provider issues for restactd. Allow outbound HTTPS to the host and
+      port in `RESTACT_OIDC_JWKS_URL`. Confirm the startup message
+      `auth: OIDC/JWKS verification enabled …` and test a token.
+- [ ] Private objects have a restrictive `$policy.read` of their own or inherit one. Verify access as
+      a second principal. Set `RESTACT_QUOTA_CALLS` to bound data-plane writes.
 - [ ] `RESTACT_OBJECT_BINDING` left at its authenticated-host default `strict` on any host where more than one
       principal deploys verbs — do not override it with `implicit`, which lets any authenticated caller
       define a verb at any not-yet-registered route, including under another principal's object
@@ -897,7 +909,7 @@ A two-node local demo lives in [`docker-compose.postgres.yml`](../docker-compose
 The [`Dockerfile`](../Dockerfile) image already sets `RESTACT_BIND=0.0.0.0:8080`,
 `RESTACT_DATA_DIR=/data` and `RESTACT_ALLOWED_HOSTS=localhost`, so it answers at
 `http://localhost:8080` and refuses any other `Host` until you set the names clients use. It sets
-no authentication, so it refuses to start until you set `RESTACT_JWT_SECRET` (or OIDC), or pass
+no authentication, so it refuses to start until you [enable authentication](#authentication--authorization) or pass
 `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` to try it on your own machine. Pass any
 other variable with `-e` and persist `/data` with a volume. Pull a
 [released image](operate/docker.md#released-images) or build one from a checkout

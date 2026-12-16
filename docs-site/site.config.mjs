@@ -8,7 +8,7 @@ export const INDEXABLE = true;
 
 export const SITE_TITLE = 'restactd';
 export const SITE_DESCRIPTION =
-  'Documentation for restactd, the reference host for REST:ACT: run sandboxed WebAssembly verbs over plain HTTP, with budgets, capabilities and run-as-caller identity.';
+  'Let people and their agents add features to a running site. Learn to write verbs, control access and operate the Rust reference server for REST:ACT.';
 
 export const REPO_URL = 'https://github.com/restact/restactd';
 /* The default ref for source links (blob, tree; the docs build can name a release tag instead), and the branch every edit link points at. */

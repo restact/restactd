@@ -15,7 +15,7 @@ A hook is an ordinary action verb with one of three reserved names: `onCreate`, 
 function invoke(input) {
   const event = JSON.parse(input);
   obj.setAt("audit", event.event, JSON.stringify(event));
-  return "ok";
+  return { ok: true };
 }
 ```
 
@@ -72,13 +72,14 @@ The first `PUT` creates the object, so it fires `onCreate`. The second `PUT` cha
 
 ## What just happened
 
-After each data-plane write, the host looked up a verb with the reserved name on the object, walking up the ancestry and the `{id}` pattern, and invoked it synchronously. The event payload has three members:
+After each data-plane write, the host looked up a verb with the reserved name on the object, walking up the ancestry and the `{id}` pattern, and invoked it synchronously. The event payload identifies the write and, when applicable, the delegation actor.
 
 | Member | Value |
 |---|---|
 | `event` | `onCreate`, `onChange` or `onDelete` |
 | `object` | the concrete path of the object that changed |
-| `subject` | the caller who made the write, for information only |
+| `subject` | the real subject that made the write, or `null` for an anonymous write |
+| `actor` | the actor on a delegated write, omitted otherwise |
 
 A binary `PUT` fires the same hooks as a JSON `PUT`, with the same payload, and a refused write fires none. Hooks also fire when a verb changes object data with `obj.set`, `obj.setAt`, `obj.remove` or `obj.removeAt`, and when a compiled verb writes bytes with `set-bytes` or `set-bytes-at`, not only for HTTP requests. A hook that writes an object which has its own hooks can start a chain; the host stops a chain at depth 4.
 
@@ -88,9 +89,9 @@ The discovery document advertises the behaviour as `service.lifecycleHooks: true
 
 ## Whose authority a hook runs with
 
-A hook runs as the user who deployed it, not as the user whose write triggered it. The hook's owner supplies the identity, the `object` permissions and the quota. This lets a hook write to a place the triggering user cannot.
+A hook runs with its owner’s subject and quota. It receives none of the owner’s roles, scopes, groups or token claims. The writer’s `subject` in the event is information only. This lets a hook write to a place the triggering user cannot.
 
-To see it, start a host with authentication ([Add authentication](authentication.md)); it uses strict binding, so create the parents first. As Alice, create `notes`, and create `audit` so that only its owner may write it:
+To see it, start a host with authentication ([Add authentication](authentication.md)); it uses strict binding by default, so create the parents first. As Alice, create `notes`, and create `audit` so that only its owner may write it:
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' http://localhost:8080/v1/notes
@@ -112,7 +113,7 @@ curl http://localhost:8080/v1/audit
 {"onCreate":"{\"event\":\"onCreate\",\"object\":\"notes/b2\",\"subject\":\"bob\"}"}
 ```
 
-A direct write by Bob to `audit` is refused with `403`, because only Alice may write there. A hook can never do more than its owner could do.
+A direct write by Bob to `audit` is refused with `403`, because only Alice may write there. If Alice’s hook calls an uploaded helper that inherits her permissions, the host checks who wrote the helper’s code and whether Alice approved its owner. See [Lent authority](../concepts/identity-and-authority.md#lent-authority) for the checks and how to resolve a refusal. A failed hook leaves Bob’s write in place.
 
 A verb the hook composes runs on the hook owner's lent authority, so it starts only when its own owner wrote its current code with their own credential and it belongs to an owner the hook's owner chose. A refusal for that reason (`503` `unavailable` or `403` `delegation-bound`) goes to the hook's compose call, never to the write. A hook that does not handle it fails, and the host log's hook-failure line records that, as [Failure behaviour](#failure-behaviour) describes. The detail says how long it lasts but not which verb it was; [Lent authority](../http-api.md#lent-authority) says how to find the verb and what to do, including the case where the verb belongs to another principal.
 

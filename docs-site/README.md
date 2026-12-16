@@ -2,23 +2,46 @@
 
 The public documentation site for restactd, built with Astro Starlight from the pages under `docs/`.
 
+## Preview locally
+
+Start Docker, then run these commands from the repository root.
+
 ```sh
-mise install            # Node 24, pnpm
-make docs-site-install  # dependencies and the headless Chromium that draws diagrams
-make docs-site-dev      # http://127.0.0.1:9191/restactd/ (add C4_EXPORT=skip without Docker)
-make docs-site-preview  # build with the real diagrams, then serve dist as deployed (needs Docker)
-make docs-site-check    # the full gate
+mise install             # Node 24 and pnpm
+./scripts/preview-docs.sh
 ```
 
-Pages are copied from `docs/` by `scripts/sync-content.mjs` using `content.manifest.json`; an edit under `docs/` needs `make docs-site-sync` again. How the C4 diagrams are made is on the architecture page `docs/architecture/c4-model.md`.
+Open [the preview](http://127.0.0.1:9191/restactd/) and press Ctrl-C to stop it.
+The script checks Docker access and runs `make docs-site-dev C4_EXPORT=run`,
+which installs dependencies, exports the C4 diagrams and starts the local server.
+Set `DOCS_SITE_PORT` or `DOCS_BASE` to change the URL. For a preview without
+Docker, use `make docs-site-dev C4_EXPORT=skip` to show diagram placeholders.
+
+After editing a page in `docs/`, run `make docs-site-sync` again. The sync script
+copies the pages listed in `content.manifest.json`. See [the C4 model](../docs/architecture/c4-model.md)
+for how the architecture diagrams are generated.
 
 ## Diagrams
 
-The diagrams are Mermaid fences drawn to SVG at build time by `rehype-mermaid`. `src/plugins/rehype-diagram-figure.mjs` wraps each one in a figure, and `src/plugins/diagram-files.mjs` writes it again as a standalone file under `dist/diagrams/`. `make docs-site-dev` answers the full-size links from the page that linked to them; `make docs-site-preview` builds the site (Docker for the C4 export, Chromium for the Mermaid drawing) and serves `dist` with `astro preview` on loopback, port `DOCS_SITE_PORT` (default 9191), which is the closest check to the deployed site. The step that writes the files parses only pages this site's own build or dev server produced, never anything a visitor's browser runs.
+Click a diagram to open it at full size or use **Download SVG** to save it.
+`rehype-mermaid` draws the SVGs in Chromium and `src/plugins/rehype-diagram-figure.mjs`
+wraps each in a figure. The links work without browser JavaScript.
+
+- **While editing**, `make docs-site-dev` serves the pages with live reload. The
+  development middleware in `src/plugins/diagram-files.mjs` uses the request's
+  `Referer` to find the linking page on the local server and extract its SVG.
+  Opening a diagram URL directly without that header returns `404`.
+- **To check the deployed layout**, stop the development server and run
+  `make docs-site-preview`. It uses Docker for the C4 export and Chromium for
+  rendering. The build writes standalone files under `dist/diagrams/`, so direct
+  links work too. `astro preview` serves `dist/` on loopback at `DOCS_SITE_PORT`
+  (default 9191).
 
 ## Source links
 
-Source-file links in the pages point at `main`. `DOCS_REF=<tag or branch>` (or `--ref` on `scripts/sync-content.mjs`) points them at that ref instead; the release build sets it to the release tag. The "Edit page" links stay on `main`.
+Source links point to `main` by default. Use `DOCS_REF=<tag or branch>` or pass
+`--ref` to `scripts/sync-content.mjs` to choose a different revision. Release
+builds use the release tag. The **Edit page** links always point to `main`.
 
 ## Checks
 

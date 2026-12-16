@@ -24,7 +24,7 @@ when discovery advertises `verb-http-handler` (on by default); the request-heade
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_JWT_SECRET` | *(unset)* | Enable HS256 bearer auth; a token must carry `exp`. **Absent → anonymous-only (open); set but empty, non-Unicode, shorter than 32 bytes or the well-known example value `replace-with-at-least-32-random-bytes` refuses boot.** The subject `anonymous` is reserved: a credential carrying it is 401 on every path. |
+| `RESTACT_JWT_SECRET` | *(unset)* | Enable HS256 bearer auth; a token must carry `exp`. Unset disables HS256 alone. OIDC and trusted headers work independently. An empty or blank value, invalid Unicode, fewer than 32 bytes or the well-known example `replace-with-at-least-32-random-bytes` prevents startup. The subject `anonymous` is reserved: a credential carrying it is 401 on every path. |
 | `RESTACT_JWT_MAX_TTL_SECS` | `604800` | Longest HS256 token lifetime (`exp` minus now, plus 60 s leeway). `off`/`0` removes the cap; a number under `3600` or a malformed value refuses boot. Same value on every node; `restactd token mint` refuses a `--ttl` over it. |
 | `RESTACT_TRUSTED_IDENTITY_HEADER` | *(unset)* | Enable trusted forwarded-identity (no signature). Header → `Principal.subject`. **Only safe when restact is reachable solely via a proxy that removes the client's copies of every trusted header (identity, roles, groups, scopes) and sets its own; appending is not enough.** |
 | `RESTACT_TRUSTED_ROLES_HEADER` / `_SCOPES_HEADER` / `_GROUPS_HEADER` | *(unset)* | Optional: forwarded roles / scopes / groups. Need `RESTACT_TRUSTED_IDENTITY_HEADER`; set without it, boot is refused. |
@@ -41,8 +41,10 @@ when discovery advertises `verb-http-handler` (on by default); the request-heade
 management writes, data-plane PUT/PATCH/DELETE → `401`); reads + public action invocation stay open.
 An anonymous caller then also owns no async operations, schedules or subscriptions (`respond-async`
 ignored, lists empty, item `404`).
-OIDC requires **outbound HTTPS to the JWKS host on 443** (a blocked fetch fails closed → all OIDC
-tokens `401`).
+
+For OIDC, allow outbound HTTPS to the host and port in `RESTACT_OIDC_JWKS_URL`
+(default port 443). The issuer may use a different host. After a failed refresh,
+cached keys can still verify tokens. A token that needs a missing key gets `401`.
 
 ## Isolation
 
@@ -167,10 +169,10 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_ADMIN_RESET` | *(unset → 404)* | Comma-list of matchers admitted to `POST /admin/reset` (wipes ALL tenant state, re-registers the runners, re-applies `RESTACT_SEED_DIRS`). `public` on an exposed host = wipe-the-world button. `owner`/unparseable → fail-closed (off). Only its `sub:` entries are root-scope operators. A wasm in-flight cap of `0` (or above `4294967295`) makes the reset always refuse `503`. |
-| `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. The same subjects may send `X-Restact-Operator-Exempt: ancestor-claim` on a direct create to be exempt from the ancestor-creation guard; delegated and path-scoped tokens get no exemption even with the header, and verb, accessor and hook writes are never exempt. `restactd audit ancestry` (read-only, no lock, runs beside a live server) lists the claimed ancestors, changed same-level pattern pairs and orphan definitions a store holds (run it with the server's environment and working directory: claims and orphans are in scope only when the guard is on there, and the host's own seeded state shows as `host-bootstrap` and is not counted); the remedy is `POST /admin/reown`, or `restactd reown` when the server is stopped. |
+| `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. The same subjects may send `X-Restact-Operator-Exempt: ancestor-claim` on a direct create to be exempt from the ancestor-creation guard; delegated and path-scoped tokens get no exemption even with the header, and verb, accessor and hook writes are never exempt. Under strict binding the guard also checks verb definitions anchored at or below the path. An orphan definition owned by another principal blocks creation even with the exemption. `restactd audit ancestry` (read-only, no lock, runs beside a live server) lists the claimed ancestors, changed same-level pattern pairs and orphan definitions a store holds (run it with the server's environment and working directory: claims and orphans are in scope only when the guard is on there, and the host's own seeded state shows as `host-bootstrap` and is not counted); the remedy is `POST /admin/reown`, or `restactd reown` when the server is stopped. |
 | `RESTACT_ADMIN_CHECKPOINT` | *(unset → 404)* | Matchers admitted to `POST /admin/checkpoint`. Not supported on Postgres. `restactd checkpoint` calls it when a server runs, sending to one IP-literal `RESTACT_BIND` address (bearer on stdin: `restactd token mint ... \| restactd checkpoint --token-stdin`). |
-| `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoints land (a snapshot has the data directory's shape, `store/` plus `webhook-replay.log`; `restactd restore --from <snapshot>` restores one into a stopped host). |
-| `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset)* | Interval checkpoints, floored 30s. |
+| `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` for filesystem stores, `<system-temp>/restact-snapshots` for in-memory stores | Restore a filesystem snapshot with `restactd restore --from <snapshot>` on a stopped host. In-memory stores write diagnostic `memstore.json` dumps that cannot be restored. |
+| `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset)* | A positive interval enables checkpoints even with the endpoint off (minimum 30 s). Zero or an invalid value disables the timer. PostgreSQL does not support checkpoints. |
 | `RESTACT_CHECKPOINT_KEEP` | `8` | Retain newest N snapshots (`0` = all). |
 
 ## Seeding / scripting tiers
@@ -216,8 +218,8 @@ Set the same value on every node for `RESTACT_OBJECT_BINDING` (a mixed cluster t
 - [ ] `RESTACT_JWT_SECRET` (or OIDC / trusted-header) set — auth on.
 - [ ] Trusted-header mode: restact reachable *only* via the proxy; proxy removes client copies of every trusted header (identity, roles, groups, scopes). Prefer OIDC.
 - [ ] A filtering proxy that inspects request bodies reads them as restactd does: a data-plane write body carries a media type (`415` otherwise), JSON escapes are decoded, repeated member names get `400` (see `docs/operate/production.md`, "Running behind a filtering proxy").
-- [ ] OIDC: all three vars set, JWKS is HTTPS, audience matches, egress to the issuer on 443 allowed.
-- [ ] Object-data ACLs declared on anything not world-readable/writable. `RESTACT_QUOTA_CALLS` set.
+- [ ] If using OIDC, set all three variables, verify the audience, allow HTTPS to the JWKS endpoint and confirm the startup message `auth: OIDC/JWKS verification enabled …`.
+- [ ] Restrict `$policy.read` for private data. By default objects are publicly readable and only the owner can write or delete. Set `RESTACT_QUOTA_CALLS` to limit writes.
 - [ ] `RESTACT_OBJECT_BINDING` at its authenticated-host default `strict` wherever more than one principal deploys
       verbs — do not override it with `implicit`, which does not gate verb definition on object ownership. With it set,
       every **collection root** a `{id}` route binds to (`ws` for `ws/{id}:…`) is created,

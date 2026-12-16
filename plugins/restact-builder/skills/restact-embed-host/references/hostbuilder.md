@@ -7,8 +7,9 @@ Verified against `docs/building-applications.md` and `host/src/lib.rs`, `host/sr
 
 ## Crate + entry points
 
-`restactd` is a library crate as well as the stock binary. Depend on it by `path` or a
-rev-pinned `git` dep (it is **not** published to crates.io).
+The `restactd` crate provides both the library and the stock binary. Point a
+`path` dependency at the checkout’s `host/` directory or pin a Git dependency
+to a commit.
 
 ```rust
 restactd::run(builder: HostBuilder) -> Result<(), restactd::BootError>   // embed: your builder
