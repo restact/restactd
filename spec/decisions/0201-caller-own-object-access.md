@@ -40,7 +40,9 @@ request's principal and credential, taken from the one effective policy the read
   caller, and under `RESTACT_GOVERNED_CREATION` with no anchor a write without its own `$policy` is refused. A
   declared member's `acl` is not consulted.
 - `delete` is `allows_delete`.
-- `manage` is `may_set_policy`: whether the caller may write `$policy` and so read `?meta=policy`.
+- `manage` is whether the caller may set `$policy`: `may_set_policy`, and on a row with no `$owner` also the creation
+  gate admitting a write that carries its own `$policy`, the decision a `$policy` write gets. Holding it also admits
+  `?meta=policy`, which is gated on `may_set_policy` alone.
 
 The answer names no owner, no other subject and no governing anchor's path. Under inheritance it reflects the anchor's
 policy without naming it. A client ignores members it does not know.
@@ -110,8 +112,8 @@ tell an object from its subtree and creating from updating, and is designed with
 
 - A client pays one extra round trip per object; a list view cannot show per-row rights until a listing-level read
   exists.
-- The three advisory members reuse the enforcing decision functions on one effective policy, so the answer cannot drift
-  from the gates, and the policy is resolved once per request.
+- The three advisory members reuse the enforcing decision functions on one ancestor snapshot, so the answer cannot drift
+  from the gates.
 - The answer covers the object-level policy only. A request can still be refused by a declared member's `acl` or `final`,
   a precondition, a quota, the `strict`-mode delete cascade, the ancestor-creation guard, a secrets-mount or
   connector-prefix rule, or an accessor verb serving that method.

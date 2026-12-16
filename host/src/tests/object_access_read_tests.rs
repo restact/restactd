@@ -186,7 +186,7 @@ fn pol(read: &[&str], write: &[&str], delete: &[&str]) -> String {
     json!({"read": read, "write": write, "delete": delete}).to_string()
 }
 
-const CASES: [&str; 12] = [
+const CASES: [&str; 13] = [
     "default",
     "owner-only",
     "public-read",
@@ -199,6 +199,7 @@ const CASES: [&str; 12] = [
     "own-policy-under-anchor",
     "nested-anchors",
     "ownerless-under-anchor",
+    "ownerless-anchor-owner-cannot-write",
 ];
 
 /// Under `RESTACT_GOVERNED_CREATION`, with no anchor: an ownerless row, and an owned one that anchors itself.
@@ -258,6 +259,15 @@ async fn seed(fx: &Fx, case: &str) -> String {
             // The anchor reads for everyone and writes for its owner only; the row below it has no owner.
             let anchor = format!("{root}/anc");
             let p = pol(&["public"], &["owner"], &["owner"]);
+            fx.must_put(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;
+            let obj = format!("{anchor}/obj");
+            ownerless(fx, &obj);
+            return obj;
+        }
+        "ownerless-anchor-owner-cannot-write" => {
+            // The anchor's owner holds no role its `write` names, so a creating write under it is refused.
+            let anchor = format!("{root}/anc");
+            let p = pol(&["public"], &["role:editor"], &["owner"]);
             fx.must_put(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;
             let obj = format!("{anchor}/obj");
             ownerless(fx, &obj);
@@ -335,7 +345,11 @@ async fn check_cell(fx: &Fx, cell: &str, case: &str, who: &str, t: &mut Tally) {
         }
         return;
     }
-    let manage = fx.meta_policy(who, &obj).await.status == StatusCode::OK;
+    // Setting the policy is the act `manage` stands for, so it is probed with a real `$policy` write (the readback,
+    // `?meta=policy`, is gated on the same authority alone and does not meet the creation gate).
+    let m_obj = seed(fx, case).await;
+    let m = fx.put(who, &m_obj, &format!(r#"{{"$policy":{}}}"#, pol(&["public"], &["owner"], &["owner"]))).await;
+    let manage = admitted(m.status);
     let w_obj = seed(fx, case).await;
     let w = fx.put(who, &w_obj, r#"{"probe":"x"}"#).await;
     let d_obj = seed(fx, case).await;
@@ -374,9 +388,16 @@ async fn oar_a_caller_who_cannot_read_gets_the_get_404() {
         assert_eq!(g1.status, StatusCode::NOT_FOUND, "[{n}] control: GET of a missing object");
         assert!(same_answer(&g1, &fx.get("alice", &missing).await), "[{n}] control: GET answers the same twice");
 
-        // The comparison sees headers: a served facet carries `no-store`, which the `GET` of the same object lacks.
+        // Control: the comparison sees a header. A served facet carries `no-store` and a plain `GET` does not, and a
+        // copy of one response that differs only by an added header is not the same answer.
         let ok = seed(&fx, "default").await;
-        assert!(!same_answer(&fx.facet("alice", &ok).await, &fx.get("alice", &ok).await), "[{n}] control");
+        let (served, plain) = (fx.facet("alice", &ok).await, fx.get("alice", &ok).await);
+        assert_eq!(stable_headers(&served).get("cache-control"), Some(&vec!["no-store".to_string()]), "[{n}]");
+        assert_eq!(stable_headers(&plain).get("cache-control"), None, "[{n}] control: a plain GET is cacheable");
+        let mut twin = Resp { status: served.status, headers: served.headers.clone(), body: served.body.clone() };
+        assert!(same_answer(&served, &twin), "[{n}] control: a copy is the same answer");
+        twin.headers.insert("x-probe", "1".parse().expect("header value"));
+        assert!(!same_answer(&served, &twin), "[{n}] a header alone makes two answers differ");
 
         let private = seed(&fx, "owner-only").await;
         let drop_box = seed(&fx, "write-only").await;

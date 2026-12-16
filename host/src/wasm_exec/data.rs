@@ -2992,18 +2992,29 @@ impl ExecCtx {
         if !readable {
             return Ok(None);
         }
-        // A PUT also meets the creation gate, which treats a row with no `$owner` as not yet created.
-        let may_create = match self.check_creation_gate(path, &attrs, principal, false) {
-            Ok(()) => true,
-            Err(e @ InvokeError::Unavailable(_)) => return Err(e),
-            Err(_) => false,
-        };
-        Ok(Some(crate::executors::ObjectAccess {
-            read: true,
-            write: may_create && object_write_grant_unrecorded(&attrs, &eff, principal),
-            delete: eff.allows_delete(principal),
-            manage: self.may_set_policy(path, &attrs, principal)?,
-        }))
+        // A write also meets the creation gate, which treats a row with no `$owner` as not yet created.
+        let write = self.creation_admits(path, &attrs, principal, false)?
+            && object_write_grant_unrecorded(&attrs, &eff, principal);
+        // A `$policy` write meets the same gate, carrying its own policy, before `may_set_policy`.
+        let manage =
+            self.creation_admits(path, &attrs, principal, true)? && self.may_set_policy(path, &attrs, principal)?;
+        Ok(Some(crate::executors::ObjectAccess { read: true, write, delete: eff.allows_delete(principal), manage }))
+    }
+
+    /// Whether [`check_creation_gate`](Self::check_creation_gate) admits a write of `path`: an authorization refusal
+    /// is `false`, and any other error (a store fault) is returned, so it never reads as a refusal.
+    fn creation_admits(
+        &self,
+        path: &str,
+        current: &crate::store::Attrs,
+        principal: &Principal,
+        incoming_has_policy: bool,
+    ) -> std::result::Result<bool, InvokeError> {
+        match self.check_creation_gate(path, current, principal, incoming_has_policy) {
+            Ok(()) => Ok(true),
+            Err(InvokeError::Forbidden(_) | InvokeError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Read a bare object's representation from one `get_attrs`, read again only when its blob was
