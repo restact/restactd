@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0031 — Object-level policy, property value inheritance, and accessor-verb dispatch
 
+Amended by [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a governed object's $policy is managed by the nearest marked anchor above it alone, so the "and, for an anchor that is itself governed, its own owner too" clause no longer holds.
+
 ## Context
 
 CRUD on the bare-object data plane ([ADR-0023](0023-object-data-capability.md)) had three gaps that

@@ -7,6 +7,8 @@ summary: >-
 ---
 # ADR-0034 — Raw `$policy` read (`?meta=policy&raw=1`)
 
+Amended by [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a governed object's $policy is managed by the nearest marked anchor above it alone, so the "and, for an anchor that is itself governed, its own owner too" clause no longer holds.
+
 ## Context
 
 [ADR-0031] gave objects a baseline authorization policy (`$policy`, a client-writable reserved field

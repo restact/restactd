@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [62, 64]
+amends: [31, 34, 62, 64]
 summary: >-
   With policy inheritance on, a marked anchor above an object manages that object's $policy, set, clear and
   readback, whether or not the object is itself a governing anchor; the nearest such anchor's owner alone holds it.
@@ -9,9 +9,9 @@ summary: >-
 # ADR-0200 — A nested governing anchor's policy is managed by the anchor above it (restactd#2184)
 
 **Status.** Accepted 2026-12-15; rule A approved by Chris Byrd, 2026-12-15, on restactd#2184 · **Date:** 2026-12-15 ·
-**Amends:** ADR-0064 (the "Composes with descendant manage-tightening" bullet and its Residual risk line) ·
+**Amends:** ADR-0031 and ADR-0034 (the "its own owner too" clause), ADR-0062, ADR-0064 (the "Composes with descendant manage-tightening" bullet and its Residual risk line) ·
 **Feature token:** `object-policy-inheritance` (unchanged) · **Driven by:** restactd#2184 ·
-**Relates to:** ADR-0062, ADR-0111, ADR-0118, ADR-0158, ADR-0052. No `wit/`, x-restact schema, registry or draft change.
+**Relates to:** ADR-0111, ADR-0118, ADR-0158, ADR-0052. No `wit/`, x-restact schema, registry or draft change.
 
 ## Context
 
@@ -58,8 +58,10 @@ a `write` grant gains none, because manage still means owning an anchor record.
 
 ### D2 — The refusal
 
-A refused `$policy` write under a governing anchor names that anchor in its fixed detail; with none it says the
-write requires the object's owner. The text carries no stored value and no principal.
+A refused `$policy` write under a governing anchor names that anchor in its fixed detail only when the anchor's own
+read admits the caller (the `check_creation_gate` test); otherwise it says it "requires the owner of its governing
+anchor", so a caller who cannot read the anchor does not learn its path. With no anchor it says it "requires its
+owner". The text carries no stored value and no principal.
 
 ### D3 — The readback follows
 
@@ -68,7 +70,7 @@ so the outer owner reads back what it can now rewrite.
 
 ### D4 — Scope
 
-The decision runs in the parent for every caller that reaches it, and the isolation worker delegates to it, so both
+The decision runs in the parent for every caller that reaches it, and the isolating executor hands the call to its in-process executor in the parent and the worker is not involved, so both
 backends and every store answer alike. Verbs cannot write `$policy` at any tier and never reach `?meta=`. A
 delegated read-only grant is refused every `PUT`, and a sub-token never reaches a `$policy` write. No environment
 variable, wire format or store change; with `RESTACT_POLICY_INHERITANCE` off nothing changes.
@@ -105,7 +107,8 @@ variable, wire format or store change; with `RESTACT_POLICY_INHERITANCE` off not
 
 HTTP data plane: `PUT` and `PATCH` with `$policy`, `"$policy": null`, and `?meta=policy` with or without `raw=1`. The
 `restact mcp` bridge's policy and object-write tools proxy HTTP and see the new answers unchanged. The MCP facet has no
-policy tool. The verb tier is unaffected.
+policy tool. The verb tier is unaffected. Seeding (ADR-0193) writes as anonymous through the same `object_put`, so a seed that sets only
+`$policy` on a tenant's marked anchor under a seeded anchor now applies.
 
 ## Residual risk
 
