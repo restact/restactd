@@ -10,6 +10,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 ### Added
 
 - `GET /v1/<object>?meta=access` (feature `object-access-read`, always advertised) returns the caller's own `read`, `write`, `delete` and `manage` decisions for an object, so a client learns what it may do without trying a change. A caller who may not read the object gets the `404` a `GET` gives; a read-only grant, an anonymous caller under authentication and a `Restact-Write-Scope` that omits the path report `write`, `delete` and `manage` as false. The `restact mcp` bridge lists a read tool, `get_access`, when the host advertises the token.
+- A verb's `get-at` of its own bound path (what `path()` returns) answers a name this invocation wrote or removed from its own buffer, under the same read gate as `get` and at either consistency level, and every other name from a fresh read of the stored object, so a `set-at-if` retry loop on `path()` sees committed values; a loop converges only for names the call has not written, and an inherited member of an object the call is still creating reads as `get` does until the object is stored.
 - `RESTACT_PUBLIC_ORIGIN` names the origin the `/mcp` facet writes into a blob resource uri, so a host behind a TLS proxy no longer reports `http://<internal Host>`. It is a scheme and authority only, a malformed value refuses boot, `Forwarded` and `X-Forwarded-*` stay ignored, and it neither widens `RESTACT_ALLOWED_HOSTS` nor counts as same-origin.
 - A Python verb reads the host's wall clock and entropy, as a JavaScript verb does: `time.time()`, `datetime.datetime.now()`, `datetime.date.today()` and `random` without a seed work. The zone is UTC. `time.sleep()` and `os.urandom()` are still refused.
 - Discovery advertises `object-data-read`, the read tier of the `object` capability: `get` and `get-at`, plus `path`, `get-bytes`, `get-bytes-at` and `query` where `object-self-path`, `object-binary` and `verb-object-query` are advertised. A verb that only reads object data requires it, and a client checks one token for reads. restactd always advertises it together with `object-data-access`, because it can always write.
@@ -90,6 +91,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A JavaScript verb's `log` and `console.log`, `console.info`, `console.debug`, `console.warn` and `console.error` take any number of values of any type, joined with a space, and write at the method's level: an object as its JSON, an `Error` with its stack.
 - A Python verb whose only entry point is a top-level `async def invoke` or `async def handle` is refused at upload with `422` `invalid-source`, and an entry point that returns a coroutine fails the call with `script-error`.
 - The host drops a guest log line already over `RESTACT_GUEST_LOG_MAX_BYTES` before escaping it.
+- With `RESTACT_POLICY_INHERITANCE` on, the owner of the nearest governing anchor sets, clears and reads back the `$policy` of an object beneath it even when that object is itself a governing anchor owned by someone else.
 
 ### Compatibility
 

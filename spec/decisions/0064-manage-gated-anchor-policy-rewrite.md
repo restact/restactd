@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0064 — Manage-gated anchor `$policy` rewrite: closing the anchor-seizure hole
 
+Amended by [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): when a marked anchor sits above an object, the nearest anchor's owner alone manages that object's `$policy`, a nested anchor included; the own-owner conjunct of the "both gates" bullet is dropped.
+
 - Feature token: `object-policy-inheritance` (unchanged; a semantics tightening of the existing flag)
 - Env flag: `RESTACT_POLICY_INHERITANCE=1` (unchanged, off by default)
 

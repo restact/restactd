@@ -213,6 +213,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/OWNER-FIXED-OBJ" Core "Ownership is fixed";
     "AUTHZ/OWNER-FIXED-VERB" Core "Ownership is fixed";
     "AUTHZ/OWNER-GIVER-CODE" Core "Ownership is fixed";
+    "AUTHZ/POLICY-NESTED-ANCHOR" Objects "Prefix-inherited object policy";
     "AUTHZ/POLICY-OWNER-ONLY" Core "Authorization policy";
     "AUTHZ/POLICY-READBACK-OWNER" Core "Authorization policy";
     "AUTHZ/PY-COMPOSE-CALLER" Core "Execution identity";
