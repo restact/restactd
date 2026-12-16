@@ -66,6 +66,8 @@ mod promise_jobs_tests;
 #[cfg(test)]
 mod qjs_fork_fix_tests;
 #[cfg(test)]
+mod qjs_lazy_global_tests;
+#[cfg(test)]
 mod rebase_regression_tests;
 #[cfg(test)]
 mod refusal_backstop_tests;

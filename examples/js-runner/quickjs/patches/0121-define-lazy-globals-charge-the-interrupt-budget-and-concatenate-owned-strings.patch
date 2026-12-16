@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Tue, 15 Dec 2026 12:00:00 -0600
+Subject: [PATCH] Let an embedder define lazy globals, charge the interrupt budget and concatenate strings it owns
+
+Three exports for an embedder that adds its own builtins, none declared in quickjs.h (the embedder declares them): JS_DefineLazyGlobal defines a global whose value is built by a callback on first access,
+JS_ChargeInterrupt charges native work to the running call's interrupt budget, and JS_ConcatStringsOwned is the rope-aware
+string concatenation the + operator uses. They change no builtin and no existing export. An upstream version would declare the three with JS_EXTERN in
+quickjs.h; this patch leaves the header alone.
+
+JS_DefineLazyGlobal(ctx, name, init, opaque, flags) adds an autoinit property to the global object. flags is the
+JS_PROP_CONFIGURABLE, JS_PROP_WRITABLE and JS_PROP_ENUMERABLE of the property. The first read, assignment or descriptor
+query calls init(ctx, opaque) once; its value is stored as the property's value, and its exception propagates to the
+reader. Nothing is built for a name nobody touches; a property deleted before its first access never runs init, and
+redefining one, like assigning to it, runs init first (the engine builds an autoinit property before it changes it). The existing autoinit ids carry their id in the two low bits of the realm pointer, and all four are taken,
+so the new id widens the field to three bits. That needs a JSContext pointer to be 8-byte aligned, which the engine's
+arena (JS_ARENA_ALIGN) and malloc give; the guarantee rests on the backing allocator, so JS_DefineAutoInitProperty
+asserts it. The ids already there behave as before.
+
+Two points where init, being the embedder's callback, differs from the engine's own autoinit functions (which only build
+a fresh object):
+- It may touch the global object: define or delete other properties, or read, delete or redefine this one. A property
+  table that grows moves the property the engine is initialising, so the property becomes a plain undefined data
+  property before init runs, writable and configurable (enumerable as requested) so that init can change it, and is
+  found again afterwards. A read of it from inside init sees undefined (no recursion). Only if it is still exactly that
+  placeholder does init's value take its place, with the requested attributes; a property that init deleted or
+  redefined keeps the state init left it in, so init's value never changes a property init made read-only or
+  non-configurable, nor brings back one it deleted.
+- A second read after init threw sees undefined and init does not run again, as after any failed autoinit; the
+  requested attributes are restored in that case too.
+Defining a name that is already an own property of the global object throws a TypeError and returns -1, where
+JS_DefineAutoInitProperty would abort(); so does a global object that is not extensible. A refused allocation (the
+property, its record or the atom) returns -1 with the out of memory error pending.
+
+JS_ChargeInterrupt(ctx, units) calls js_poll_interrupts_n, so an embedder's native code can pay for work the engine
+cannot see, in the same units the builtins use (one unit is what one interpreted poll point costs; a tick is
+JS_INTERRUPT_COUNTER_INIT units). It returns 0, or -1 with the interrupt error pending when the handler stopped the
+script or an allocation was refused. This export is the only part of the patch that needs js_poll_interrupts_n, a helper of the patch that weights
+the backported polls by work, which upstream does not have: it is one call in one function, and an upstream tree
+without it would call the interrupt handler directly instead.
+
+JS_ConcatStringsOwned(ctx, a, b) is JS_ConcatString exported: a long operand builds a rope, so a run of appends is linear
+rather than a copy per append. It takes both references, on failure too, and a non-string operand is converted with
+ToString, as JS_ConcatString does (the + operator applies ToPrimitive first).
+
+Why it matters here: the JS runner builds its web globals natively and wants each built only when a script reads it, wants
+the cost of their native work charged to the same budget as the script's, and wants appends to an output buffer to
+stay linear. None adds a poll site to a builtin, so the cost differential's rows do not move.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 126 ++++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 121 insertions(+), 5 deletions(-)
+diff --git a/quickjs.c b/quickjs.c
+index 5dd725daa..e9e34177c 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -565,8 +565,19 @@ typedef enum {
+     JS_AUTOINIT_ID_MODULE_NS,
+     JS_AUTOINIT_ID_PROP,
+     JS_AUTOINIT_ID_BYTECODE,
++    JS_AUTOINIT_ID_LAZY_GLOBAL, /* needs the third tag bit of realm_and_id */
+ } JSAutoInitIDEnum;
+ 
++/* The three low bits of a JSContext pointer are free where the backing allocator gives the 8-byte alignment of
++   JS_ARENA_ALIGN (malloc does; so does the arena); JS_DefineAutoInitProperty asserts it. */
++#define JS_AUTOINIT_ID_MASK 7
++
++/* The opaque of a JS_AUTOINIT_ID_LAZY_GLOBAL property: what JS_DefineLazyGlobal was given. */
++typedef struct JSLazyGlobal {
++    JSValue (*init)(JSContext *ctx, void *opaque);
++    void *opaque;
++} JSLazyGlobal;
++
+ enum {
+     JS_BUILTIN_ARRAY_FROMASYNC = 1,
+     JS_BUILTIN_ITERATOR_ZIP,
+@@ -1120,7 +1131,7 @@ typedef struct JSProperty {
+             /* in order to use only 2 pointers, we compress the realm
+                and the init function pointer */
+             uintptr_t realm_and_id; /* realm and init_id (JS_AUTOINIT_ID_x)
+-                                       in the 2 low bits */
++                                       in the 3 low bits */
+             void *opaque;
+         } init;
+     } u;
+@@ -6257,6 +6268,15 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
+     return js_new_string_rope(ctx, op1, op2);
+ }
+ 
++/* Not declared in quickjs.h: the embedder declares it itself. The concatenation of the + operator for two strings:
++   a long operand makes a rope, so a run of appends is linear, not a copy per append. Takes both references, on failure
++   too, and returns JS_EXCEPTION with the exception pending (an invalid string length, or a refused allocation). A
++   non-string operand is converted with ToString first, as JS_ConcatString does. */
++JSValue JS_ConcatStringsOwned(JSContext *ctx, JSValue op1, JSValue op2)
++{
++    return JS_ConcatString(ctx, op1, op2);
++}
++
+ /* Shape support */
+ 
+ static inline size_t get_shape_size(size_t hash_size, size_t prop_size)
+@@ -7415,16 +7435,18 @@ JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
+ 
+ static JSContext *js_autoinit_get_realm(JSProperty *pr)
+ {
+-    return (JSContext *)(pr->u.init.realm_and_id & ~3);
++    return (JSContext *)(pr->u.init.realm_and_id & ~(uintptr_t)JS_AUTOINIT_ID_MASK);
+ }
+ 
+ static JSAutoInitIDEnum js_autoinit_get_id(JSProperty *pr)
+ {
+-    return pr->u.init.realm_and_id & 3;
++    return pr->u.init.realm_and_id & JS_AUTOINIT_ID_MASK;
+ }
+ 
+ static void js_autoinit_free(JSRuntime *rt, JSProperty *pr)
+ {
++    if (js_autoinit_get_id(pr) == JS_AUTOINIT_ID_LAZY_GLOBAL)
++        js_free_rt(rt, pr->u.init.opaque);
+     JS_FreeContext(js_autoinit_get_realm(pr));
+ }
+ 
+@@ -9809,6 +9831,15 @@ static no_inline __exception int js_poll_interrupts_n_cold(JSContext *ctx, int64
+     return js_poll_interrupts_n(ctx, units);
+ }
+ 
++/* Not declared in quickjs.h: the embedder declares it itself. Charges `units` of work (one unit is what one interpreted
++   poll point costs) to the running call, for native work the engine cannot see, and calls the interrupt handler if the
++   tick is used up. Returns 0, or -1 with the interrupt error pending when the handler (or a refused allocation) stopped
++   the script. The charge is the one js_poll_interrupts_n call below, which counts the units down and calls the handler when the tick is used up. */
++int JS_ChargeInterrupt(JSContext *ctx, int64_t units)
++{
++    return js_poll_interrupts_n(ctx, units);
++}
++
+ /* A debit with no clamp and no floor: the counter may go negative, and the next poll fires the handler. The caller
+    keeps the units within an int; a chunked loop charges a chunk's worth, not an operand's. */
+ static inline void js_interrupt_debit_small(JSContext *ctx, int64_t units)
+@@ -10344,6 +10375,7 @@ static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
+ 
+ /* return the value associated to the autoinit property or an exception */
+ typedef JSValue JSAutoInitFunc(JSContext *ctx, JSObject *p, JSAtom atom, void *opaque);
++/* js_autoinit_func_table has no entry for JS_AUTOINIT_ID_LAZY_GLOBAL: js_lazy_global_run handles it first. */
+ 
+ static JSAutoInitFunc *const js_autoinit_func_table[] = {
+     js_instantiate_prototype, /* JS_AUTOINIT_ID_PROTOTYPE */
+@@ -10352,6 +10384,44 @@ static JSAutoInitFunc *const js_autoinit_func_table[] = {
+     js_bytecode_autoinit, /* JS_AUTOINIT_ID_BYTECODE */
+ };
+ 
++/* The first access of a JS_DefineLazyGlobal property. Its init is the embedder's, so unlike the other ids it may touch this
++   object: read or define other properties, or read, delete or redefine this one. The property therefore turns into a plain
++   undefined data property before init runs, writable and configurable (enumerable as requested) so that init can change
++   it, and is found again afterwards since init may have moved the property table. Only if it is still exactly that
++   placeholder does init's value (or, after a failed init, undefined) take its place with the requested attributes;
++   otherwise what init left stands, so init cannot change a property it made read-only or take back one it deleted. */
++static int js_lazy_global_run(JSContext *ctx, JSObject *p, JSAtom prop,
++                              JSProperty *pr, JSShapeProperty *prs)
++{
++    JSLazyGlobal lg = *(JSLazyGlobal *)pr->u.init.opaque;
++    JSContext *realm = JS_DupContext(js_autoinit_get_realm(pr));
++    int requested = prs->flags & JS_PROP_C_W_E;
++    int placeholder = (requested & JS_PROP_ENUMERABLE) | JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE;
++    bool failed;
++    JSValue val;
++
++    js_autoinit_free(ctx->rt, pr);
++    prs->flags = (prs->flags & ~(JS_PROP_TMASK | JS_PROP_C_W_E)) | placeholder;
++    pr->u.value = JS_UNDEFINED;
++    val = lg.init(realm, lg.opaque);
++    JS_FreeContext(realm);
++    failed = JS_IsException(val);
++    prs = find_own_property(&pr, p, prop);
++    if (prs && (prs->flags & (JS_PROP_TMASK | JS_PROP_C_W_E)) == (JS_PROP_NORMAL | placeholder) &&
++        JS_IsUndefined(pr->u.value)) {
++        if (js_shape_prepare_update(ctx, p, &prs)) {
++            JS_FreeValue(ctx, val);
++            return -1;
++        }
++        prs->flags = (prs->flags & ~JS_PROP_C_W_E) | requested;
++        if (!failed)
++            pr->u.value = val;
++    } else {
++        JS_FreeValue(ctx, val);
++    }
++    return failed ? -1 : 0;
++}
++
+ /* warning: 'prs' is reallocated after it */
+ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
+                                JSProperty *pr, JSShapeProperty *prs)
+@@ -10363,6 +10433,8 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
+     if (js_shape_prepare_update(ctx, p, &prs))
+         return -1;
+ 
++    if (js_autoinit_get_id(pr) == JS_AUTOINIT_ID_LAZY_GLOBAL)
++        return js_lazy_global_run(ctx, p, prop, pr, prs);
+     realm = js_autoinit_get_realm(pr);
+     func = js_autoinit_func_table[js_autoinit_get_id(pr)];
+     /* 'func' shall not modify the object properties 'pr' */
+@@ -12890,13 +12962,57 @@ static int JS_DefineAutoInitProperty(JSContext *ctx, JSValueConst this_obj,
+     if (unlikely(!pr))
+         return -1;
+     pr->u.init.realm_and_id = (uintptr_t)JS_DupContext(ctx);
+-    assert((pr->u.init.realm_and_id & 3) == 0);
+-    assert(id <= 3);
++    assert((pr->u.init.realm_and_id & JS_AUTOINIT_ID_MASK) == 0);
++    assert(id <= JS_AUTOINIT_ID_MASK);
+     pr->u.init.realm_and_id |= id;
+     pr->u.init.opaque = opaque;
+     return true;
+ }
+ 
++/* Not declared in quickjs.h: the embedder declares it itself. Defines the global `name` with no value yet: the first read,
++   assignment or descriptor query of it calls `init(ctx, opaque)` once and stores the value it returns, or throws the
++   exception it returns (and the property then reads as undefined, as after any failed autoinit). A property deleted
++   before its first access never runs init; redefining one, like assigning to it, runs init first. `init` and `opaque`
++   must outlive the context. `flags` is the JS_PROP_CONFIGURABLE, JS_PROP_WRITABLE and JS_PROP_ENUMERABLE of the property (no other bit is
++   read). Returns 0, or -1 with the exception pending when the name is already an own property of the global object
++   (a TypeError), the object is not extensible, or an allocation is refused. */
++int JS_DefineLazyGlobal(JSContext *ctx, const char *name,
++                        JSValue (*init)(JSContext *ctx, void *opaque),
++                        void *opaque, int flags)
++{
++    JSObject *p = JS_VALUE_GET_OBJ(ctx->global_obj);
++    JSLazyGlobal *lg;
++    JSProperty *pr;
++    JSAtom atom;
++
++    atom = JS_NewAtom(ctx, name);
++    if (atom == JS_ATOM_NULL)
++        return -1;
++    if (find_own_property(&pr, p, atom)) {
++        JS_ThrowTypeErrorAtom(ctx, "'%s' is already defined", atom);
++        goto fail;
++    }
++    if (!p->extensible) {
++        JS_ThrowTypeError(ctx, "object is not extensible");
++        goto fail;
++    }
++    lg = js_malloc(ctx, sizeof(*lg));
++    if (!lg)
++        goto fail;
++    lg->init = init;
++    lg->opaque = opaque;
++    if (JS_DefineAutoInitProperty(ctx, ctx->global_obj, atom,
++                                  JS_AUTOINIT_ID_LAZY_GLOBAL, lg, flags) < 0) {
++        js_free(ctx, lg);
++        goto fail;
++    }
++    JS_FreeAtom(ctx, atom);
++    return 0;
++ fail:
++    JS_FreeAtom(ctx, atom);
++    return -1;
++}
++
+ /* Like JS_DefinePropertyValue but borrows val (does not free it) */
+ static int JS_DefinePropertyValueConst(JSContext *ctx, JSValueConst this_obj,
+                                        JSAtom prop, JSValueConst val, int flags)
+-- 
+2.56.1

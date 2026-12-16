@@ -52,6 +52,7 @@ part is reduced to what is left, and says so in its header.
 | 0039 | Throw out of memory when a bytecode atom cannot be allocated. | Ours; in neither quickjs-ng nor the fork. |
 | 0101 | Free the value `drop()` skips from a built-in iterator. | Ours; upstream leaks it. |
 | 0105 | Compare a rope with a flat string under `==`, and a rope with a BigInt under `<`, `<=`, `>`, `>=`. | bellard/quickjs has both pieces (`156d981`); quickjs-ng's port of ropes (quickjs-ng#1324) left them out. |
+| 0121 | Three embedder exports: `JS_DefineLazyGlobal` (a global whose value `init` builds on first access), `JS_ChargeInterrupt` (charge native work to the call's interrupt budget) and `JS_ConcatStringsOwned` (the `+` operator's rope-aware concatenation, both references taken). | Ours, written to stand alone for an upstream offer; no builtin changes, so the cost differential's rows do not move. None is declared in `quickjs.h`: the embedder declares them, as it does `JS_HasHeapRefused`. `JS_ChargeInterrupt` is the one part that rests on 0006's `js_poll_interrupts_n`. |
 
 0065 fails a compile that leaves any exception pending, not only an uncatchable one, so a compile that left a plain value pending cannot succeed. An exception an embedder left pending on entry fails the compile too, which is the safe side; upstream's `api-test.c` leaves one once, and `tests/upstream-overrides/0003-raw-context-takes-its-pending-exception.patch` takes it first.
 Numbers are final at merge, and gaps stay. 0095 (restactd#1578) is not in the series.
@@ -133,6 +134,16 @@ reruns it, and rebuilds `libquickjs.a`, whenever one of them changes, for every 
    commits, and run the runner's tests.
 5. When the series is empty, delete the vendored tree, `SOURCE`, the `[patch]` and the workspace `exclude`.
    (`--check` fails on a tree with an empty series unless `SOURCE` says `ALLOW_EMPTY_SERIES=1`.)
+
+## Embedder exports
+
+Patch 0121 adds three functions to `quickjs.c`, none declared in `quickjs.h`; the runner declares them in an `extern "C"` block.
+
+- `int JS_DefineLazyGlobal(ctx, name, init, opaque, flags)` defines an autoinit property on the global object. `flags` is the `JS_PROP_CONFIGURABLE`, `JS_PROP_WRITABLE` and `JS_PROP_ENUMERABLE` of the property. The first read, assignment or descriptor query calls `init(ctx, opaque)` once and stores its value, or propagates its exception; a name nobody touches builds nothing, a global deleted unread never runs `init`, and redefining one, like assigning to it, runs `init` first. The existing autoinit ids keep two tag bits in the realm pointer and all four were taken, so the new id widens the field to three (a context pointer is 8-byte aligned by the arena or malloc, and the define asserts it). A failed `init` leaves the property reading `undefined` and `init` is not run again, as after any failed autoinit. A name that is already an own property of the global object, or a non-extensible global, returns `-1` with a `TypeError` pending (the engine's own `JS_DefineAutoInitProperty` would abort). `init` may touch the global object, unlike the engine's own autoinit functions: the property is a writable, configurable `undefined` placeholder while it runs and is found again after, and `init`'s value (with the requested attributes) replaces it only if it is still that placeholder, so a global `init` deleted or redefined stays as `init` left it.
+- `int JS_ChargeInterrupt(ctx, units)` is `js_poll_interrupts_n`: it returns `0`, or `-1` with the pending uncatchable error when the handler stopped the script or an allocation was refused. This is the only part of 0121 that needs the weighted polls of 0006; an upstream tree without them would call the interrupt handler directly.
+- `JSValue JS_ConcatStringsOwned(ctx, a, b)` is `JS_ConcatString`: a long operand makes a rope, so a run of appends is linear. It takes both references, on failure too.
+
+The cells are `examples/js-runner/src/qjs_lazy_global_tests.rs` and, under a refused allocation, the `lazy_global_*`, `charge_interrupt_*` and `concat_strings_owned_*` cells of `tests/memlimit`. `scripts/quickjs-differential.sh` links the pristine runner against stubs of the three (the lazy global defined at once, a free charge, the engine's own concatenation).
 
 ## Stack and interrupt paths
 

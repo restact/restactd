@@ -156,6 +156,7 @@ A sweep on 2026-12-08 ran each builtin family on tiny inputs in a loop and read 
 - argc loops (`fromCharCode`, `fromCodePoint`, `concat`, `Math.*`), `build_backtrace` (64 frames), `js_atod` (digit-capped): constant-bounded. dtoa formatting is not (#1471, above).
 - `Promise.all`/`race`, the iterator helpers `filter`/`map`/`flatMap`, `Iterator.zip`, `Array.fromAsync`: polled by the interpreter through the calls they make. (The Map/Set constructors and `groupBy` are not: their default adder is a native function, charged by 0021 above.)
 - `Atomics.wait`: compiled out under `__wasi__` (`CONFIG_ATOMICS`).
+- `JS_ChargeInterrupt` (0121): a poll site of the embedder, not of a builtin. It is `js_poll_interrupts_n` on the units its caller names, so the work it pays for is polled where the embedder calls it, and no builtin gains a charge. `JS_ConcatStringsOwned` (0121) is `JS_ConcatString`, whose copy is the existing rope or in-place append, and its cost is the `+` operator's. Cells: `qjs_lazy_global_tests.rs` (the three exports), `concat_strings_owned_allocation_failure` and the two `charge_interrupt_*` cells of `tests/memlimit`.
 
 ## Follow-ups (open issues)
 
