@@ -18,7 +18,7 @@
   "runner": "499a4400eda6e5683a8e7bfd377a56c5f863397a437ccf8e1915c439d2a68d1d"
  },
  "pair_inputs": {
-  "sha256": "2224f273dff9a203d7ee250f473160d7cb5867f69ede82d53a5823c984accced",
+  "sha256": "8446d880f31545a9385dfba7143970081d1f2ba6844e6aa32c47bc2b9128bb58",
   "files": {
    "examples/wasm-runner/Cargo.lock": "25cdbc6f1c408fe8505783d766feebc7f70f8b20",
    "examples/wasm-runner/Cargo.toml": "e58b6ad8634a73bb9a790dc33b6e01b6e853517c",
@@ -61,7 +61,7 @@
    "wit/http.wit": "30b4f00f60928d88c203ee7353f839b9df79ba56",
    "wit/identity.wit": "1dbe36c493518516471cb2af8cda4318ee37a774",
    "wit/llm.wit": "c550e7ba2f7f79fd50453c21e7083f49a85c7218",
-   "wit/object.wit": "b07e19bac899b822df585b29cb2c4a49e0508745",
+   "wit/object.wit": "9aae9048e25aa1969a3eea40b212e9f7aa8e1281",
    "wit/types.wit": "e137553937a015baf7f328f3890d8ac50470ca71",
    "wit/world.wit": "2fb6d59201414d5a725c59f9275a04df4fa7ce57"
   },
@@ -11315,15 +11315,15 @@
   },
   "release": {
    "compiler_sha256": "a3e5e7e3f5f608de93d0c3b78dc7225d3ed614fe03e51cc2c95a9d40cbb3e84d",
-   "load1_end": 1.55,
-   "load1_start": 1.12,
+   "load1_end": 7.06,
+   "load1_start": 8.71,
    "pair": "dist/runners/wasm-runner",
    "points": [
     {
      "name": "VALIDATE trivial verb",
      "peak_bytes": 1703936,
      "peak_pages": 26,
-     "time_ms": 1.646348,
+     "time_ms": 2.182234,
      "reference_peak_bytes": 1703936,
      "reference_time_ms": 1.4807839999999999,
      "peak_agrees": true,
@@ -11333,7 +11333,7 @@
      "name": "VALIDATE code-heavy 10 MiB",
      "peak_bytes": 165937152,
      "peak_pages": 2532,
-     "time_ms": 19400.410719,
+     "time_ms": 19598.810942,
      "reference_peak_bytes": 165937152,
      "reference_time_ms": 19370.447949999998,
      "peak_agrees": true,
@@ -11343,7 +11343,7 @@
      "name": "VALIDATE nested_br_table_one depth 10000",
      "peak_bytes": 609157120,
      "peak_pages": 9295,
-     "time_ms": 386.963704,
+     "time_ms": 395.048658,
      "reference_peak_bytes": 609157120,
      "reference_time_ms": 392.565064,
      "peak_agrees": true,
@@ -11353,7 +11353,7 @@
      "name": "VALIDATE nested_br_table_one depth 15000",
      "peak_bytes": 1073741824,
      "peak_pages": 16384,
-     "time_ms": 484.739622,
+     "time_ms": 489.428021,
      "reference_peak_bytes": 1073741824,
      "reference_time_ms": 492.241073,
      "peak_agrees": true,
@@ -11363,7 +11363,7 @@
      "name": "VALIDATE js_runner",
      "peak_bytes": 40632320,
      "peak_pages": 620,
-     "time_ms": 2645.695752,
+     "time_ms": 2776.158298,
      "reference_peak_bytes": 40632320,
      "reference_time_ms": 2705.168945,
      "peak_agrees": true,
@@ -11371,82 +11371,82 @@
     },
     {
      "name": "VALIDATE py_runner",
-     "peak_bytes": 153747456,
-     "peak_pages": 2346,
-     "time_ms": 11076.688027,
+     "peak_bytes": 153812992,
+     "peak_pages": 2347,
+     "time_ms": 11857.269408,
      "reference_peak_bytes": 153747456,
      "reference_time_ms": 10976.571877999999,
-     "peak_agrees": true,
+     "peak_agrees": false,
      "time_agrees": true
     },
     {
      "name": "RUN D13: echo, 32 MiB cap, 12 MiB input",
      "peak_bytes": 43057152,
      "peak_pages": 657,
-     "time_ms": 35.852098,
+     "time_ms": 61.087849,
      "reference_peak_bytes": 43057152,
      "reference_time_ms": 32.466694999999994,
      "peak_agrees": true,
-     "time_agrees": true
+     "time_agrees": false
     }
    ],
    "runner_sha256": "499a4400eda6e5683a8e7bfd377a56c5f863397a437ccf8e1915c439d2a68d1d"
   },
   "agreement": {
    "local_matches_a": true,
-   "release_matches_a": true,
+   "release_matches_a": false,
    "local_vs_release": {
-    "all_peaks_equal": true,
-    "all_times_agree": true,
+    "all_peaks_equal": false,
+    "all_times_agree": false,
     "points": [
      {
       "name": "VALIDATE trivial verb",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 1.494816,
-      "release_ms": 1.646348
+      "release_ms": 2.182234
      },
      {
       "name": "VALIDATE code-heavy 10 MiB",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 19273.865041,
-      "release_ms": 19400.410719
+      "release_ms": 19598.810942
      },
      {
       "name": "VALIDATE nested_br_table_one depth 10000",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 392.82363399999997,
-      "release_ms": 386.963704
+      "release_ms": 395.048658
      },
      {
       "name": "VALIDATE nested_br_table_one depth 15000",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 477.939502,
-      "release_ms": 484.739622
+      "release_ms": 489.428021
      },
      {
       "name": "VALIDATE js_runner",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 2648.446137,
-      "release_ms": 2645.695752
+      "release_ms": 2776.158298
      },
      {
       "name": "VALIDATE py_runner",
-      "peaks_equal_to_page": true,
+      "peaks_equal_to_page": false,
       "times_agree": true,
       "local_ms": 10826.588173999999,
-      "release_ms": 11076.688027
+      "release_ms": 11857.269408
      },
      {
       "name": "RUN D13: echo, 32 MiB cap, 12 MiB input",
       "peaks_equal_to_page": true,
-      "times_agree": true,
+      "times_agree": false,
       "local_ms": 33.407117,
-      "release_ms": 35.852098
+      "release_ms": 61.087849
      }
     ]
    }

@@ -228,29 +228,56 @@ matrix() {
   prefix_grammar_leg "$p"
 }
 
-# The verb tier's prefix is empty or ends in '/', as the listing prefix; any other prefix is a page
-# with no rows and no cursor, not an error and not a raw string-prefix scan.
+# The verb tier's prefix is empty or ends in '/', as the listing prefix. A non-empty prefix without the
+# trailing '/', or one no object path can begin with, fails the invocation 422 invalid-input with the
+# listing's rule text, never the prefix value. A verb without the object grant is answered first, an
+# empty page for any prefix.
+qprefix_refused() {
+  local d="$1" verb="$2" input="$3"; shift 3
+  local out c
+  out="$(curl -gs -w '\n%{http_code}' -G --data-urlencode "input=$input" "$@" "$B/v1/$verb")"
+  c="${out##*$'\n'}"
+  case "$out" in
+    *invalid-input*prefix*|*prefix*invalid-input*)
+      [ "$c" = 422 ] && ok "$d (422 invalid-input, rule text)" || bad "$d — wanted 422, got HTTP $c: '$out'";;
+    *) bad "$d — wanted 422 invalid-input with the rule text, got HTTP $c: '$out'";;
+  esac
+}
+
 prefix_grammar_leg() {
   local p="$1" pre limit
-  say "[$p] verb query prefix grammar: empty or ending in '/', else an empty page"
-  # Controls: the same verb with grammatical prefixes still returns rows, so the empty pages below
-  # are the grammar's and not a broken route or an unseeded store.
+  say "[$p] verb query prefix grammar: empty or ending in '/'; no slash is invalid-input"
+  # Controls: the same verb with grammatical prefixes still returns rows, so the refusals below are the
+  # grammar's and not a broken route or an unseeded store.
   qbody "[$p] prefix grammar control: t/rows/ lists rows"   '"path":"t/rows/0000"' q:one '{"prefix":"t/rows/","limit":50}'
   qbody "[$p] prefix grammar control: the empty prefix lists rows" '"path":"other/1"' q:one '{"prefix":"","limit":1000}'
   qbody "[$p] prefix grammar control: a one-row page has a cursor" '"cursor":{' q:one '{"prefix":"t/rows/","limit":1}'
-  for pre in 't/rows' 't/rows/0001' 't' 't/ro' '/t/rows/' 't//rows/' 't/./' 't/../' 't/@x/'; do
+  for pre in 't/rows' 't/rows/0001' 't' 't/ro'; do
     for limit in 1 50; do
-      qbody "[$p] prefix '$pre' (limit $limit): no rows"   '"objects":[]'  q:one "{\"prefix\":\"$pre\",\"limit\":$limit}"
-      qbody "[$p] prefix '$pre' (limit $limit): no cursor" '"cursor":null' q:one "{\"prefix\":\"$pre\",\"limit\":$limit}"
+      qprefix_refused "[$p] prefix '$pre' (limit $limit): no trailing slash" q:one "{\"prefix\":\"$pre\",\"limit\":$limit}"
     done
   done
-  # An ungrammatical prefix is an empty page whatever the cursor holds, even one a grammatical prefix refuses.
-  qbody "[$p] prefix 't/rows' with a forged cursor: no rows" '"objects":[]' q:one '{"prefix":"t/rows","limit":5,"cursor":{"orderValue":"garbage","path":"x"}}'
-  qbody "[$p] prefix 't/rows' with a forged cursor: no cursor" '"cursor":null' q:one '{"prefix":"t/rows","limit":5,"cursor":{"orderValue":"garbage","path":"x"}}'
+  for pre in '/t/rows/' 't//rows/' 't/./' 't/../' 't/@x/'; do
+    for limit in 1 50; do
+      qprefix_refused "[$p] prefix '$pre' (limit $limit): begins no object path" q:one "{\"prefix\":\"$pre\",\"limit\":$limit}"
+    done
+  done
+  # The text is the rule's, never the caller's value.
+  qnbody "[$p] the refusal does not echo the prefix" 'zzleakmarker' q:one '{"prefix":"zzleakmarker","limit":5}'
+  qprefix_refused "[$p] a marker prefix is refused" q:one '{"prefix":"zzleakmarker","limit":5}'
+  qnbody "[$p] a marker prefix with a slash-less tail is not echoed either" 'zzleakmarker2' q:one '{"prefix":"/zzleakmarker2/","limit":5}'
+  # Neither a forged cursor, an order nor a predicate rescues a prefix without the slash.
+  qprefix_refused "[$p] prefix 't/rows' with a forged cursor" q:one '{"prefix":"t/rows","limit":5,"cursor":{"orderValue":"garbage","path":"x"}}'
+  qprefix_refused "[$p] prefix 't/rows' with order and predicate" q:one \
+        '{"prefix":"t/rows","orderBy":"ord","predicate":{"key":"slot","value":"A"},"limit":50}'
   qrefused "[$p] control: the same forged cursor under a grammatical prefix is still refused" q:one '{"prefix":"t/rows/","limit":5,"cursor":{"orderValue":"garbage","path":"x"}}'
-  # A caller-chosen order and predicate do not rescue an ungrammatical prefix.
-  qbody "[$p] prefix 't/rows' with order and predicate: no rows" '"objects":[]' \
-        q:one '{"prefix":"t/rows","orderBy":"ord","predicate":{"key":"slot","value":"A"},"limit":50}'
+  # The deny-by-default read tier answers first: an empty page for the same bad prefix, never 422.
+  qbody "[$p] no grant, prefix 't/rows': an empty page" '"objects":[]' q:nogrant '{"prefix":"t/rows","limit":5}'
+  qbody "[$p] no grant, prefix 't/rows': and no cursor" '"cursor":null' q:nogrant '{"prefix":"t/rows","limit":5}'
+  # A composing parent can catch the child's refusal as invalid-input.
+  code "[$p] deploy q:pchild" 201 -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return JSON.stringify(obj.query({prefix:"t/rows", limit:5})); }' "$B/v1/modules?verb=q:pchild&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy q:pparent" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "${Q_PARENT//q:child/q:pchild}" "$B/v1/modules?verb=q:pparent&kind=function&lang=text/javascript&calls=q:pchild&$WALL"
+  body "[$p] a parent catches the child's prefix refusal" 'caught:invalid-input' -G --data-urlencode 'input={}' "$B/v1/q:pparent"
 }
 
 # restact#291: the cursor is sealed, bound and refused when not issued.
@@ -564,6 +591,8 @@ scan_bound_leg() {
       chunks=$((chunks + 1))
     done
     [ "$chunks" = $(((rows + 31) / 32)) ] && ok "[$p] all $chunks seed chunks answered" || bad "[$p] only $chunks seed chunks answered"
+    # One row in a subtree of its own, for the narrower-prefix control below (a prefix ends in '/').
+    code "[$p] store bnd/sub/x" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"m":"x","body":"x"}' "$B/v1/bnd/sub/x"
     return
   fi
   # The listing counts what is stored: more than the bound, or the 501 below proves nothing.
@@ -574,7 +603,7 @@ scan_bound_leg() {
     tok_next="$(printf '%s' "$out" | pagetok_of)"
     [ -n "$tok_next" ] || break
   done
-  [ "$stored" = "$rows" ] && ok "[$p] all $rows rows are stored under bnd/ (past the 10000 bound)" || bad "[$p] wanted $rows rows under bnd/, found $stored"
+  [ "$stored" = "$((rows + 1))" ] && ok "[$p] all $rows rows and bnd/sub/x are stored under bnd/ (past the 10000 bound)" || bad "[$p] wanted $((rows + 1)) rows under bnd/, found $stored"
   out="$(q q:bord '{"prefix":"bnd/","orderBy":"body","limit":5}' -w '\n%{http_code}' "${A[@]}")"; c="${out##*$'\n'}"
   [ "$c" = 200 ] && ok "[$p] control: a static order over $stored rows is 200" || bad "[$p] control: wanted 200, got HTTP $c: '$out'"
   out="$(q q:bord '{"prefix":"bnd/","orderBy":"m","limit":5}' -w '\n%{http_code}' "${A[@]}")"; c="${out##*$'\n'}"
@@ -582,7 +611,7 @@ scan_bound_leg() {
     *unsupported-feature*) [ "$c" = 501 ] && ok "[$p] a row-dependent order over $stored rows is 501 unsupported-feature" || bad "[$p] wanted 501, got HTTP $c: '$out'";;
     *) bad "[$p] a row-dependent order over $stored rows must name unsupported-feature, got HTTP $c: '$out'";;
   esac
-  out="$(q q:bord '{"prefix":"bnd/r0000","orderBy":"m","limit":5}' -w '\n%{http_code}' "${A[@]}")"; c="${out##*$'\n'}"
+  out="$(q q:bord '{"prefix":"bnd/sub/","orderBy":"m","limit":5}' -w '\n%{http_code}' "${A[@]}")"; c="${out##*$'\n'}"
   [ "$c" = 200 ] && ok "[$p] a narrower prefix of the same column is 200" || bad "[$p] a narrower prefix wanted 200, got HTTP $c: '$out'"
 }
 
