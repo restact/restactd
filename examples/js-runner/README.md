@@ -94,7 +94,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `ac7180dd173dc7adf28727d5dab346a4d14f4f0ea9d8c2c46d1a94d7708841d9`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by the open issue that owns it; a row no issue owns is one this runner's code must close.
+Runner sha256 `bd909d4921b5f889057cb2129993b6b6ebb6c524d4981e81476ce919b5d613f0`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by the open issue that owns it; a row no issue owns is one this runner's code must close.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -146,20 +146,28 @@ Runner sha256 `ac7180dd173dc7adf28727d5dab346a4d14f4f0ea9d8c2c46d1a94d7708841d9`
 | TextEncoder | #2198 | encode of a string of 2 Mi lone surrogates | 3.7M | 659 us |
 | TextEncoder | #2198 | encode of 1 Mi astral characters (2 Mi chars of surrogate pairs) | 4.2M | 762 us |
 | crypto.getRandomValues | #2198 | getRandomValues of a Uint8Array of 64 KiB | 1.6M | 289 us |
-| URL | #2198 | parse of a 32 Ki path (the input cap) | 3.1M | 567 us |
-| URL | #2198 | parse of a 32 Ki path of spaces, each encoded to three bytes | 5.4M | 980 us |
-| URL | #2198 | parse of 12 Ki astral characters against a base (24,576 units, 48 KiB of UTF-8, each pair encoded to twelve bytes) | 6.5M | 1.2 ms |
-| URL | #2198 | parse of a 32 Ki query | 3.0M | 543 us |
-| URL | #2198 | parse of a 32 Ki fragment | 3.1M | 549 us |
-| URL | #2198 | parse of 24 Ki two-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded) | 7.0M | 1.3 ms |
-| URL | #2198 | parse of 16 Ki three-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded) | 6.7M | 1.2 ms |
-| URL | #2198 | parse of 24 Ki two-byte characters against a 32 Ki ASCII base (the base and the input are two parses) | 7.1M | 1.3 ms |
-| URL | #2198 | canParse of a host of one 2,000-digit punycode label that decodes and then fails | 32.2M | 5.8 ms |
-| URL | #2198 | parse of a 32 Ki host of 32 punycode labels of 1,000 digits each, each decoding to 1,000 characters | 261.7M | 47.1 ms |
-| URL | #2198 | canParse of a 32 Ki path | 3.1M | 566 us |
+| URL | #2198 | parse of a 32 Ki path (the input cap) | 3.6M | 644 us |
+| URL | #2198 | parse of a 32 Ki path of spaces, each encoded to three bytes | 6.0M | 1.1 ms |
+| URL | #2198 | parse of 12 Ki astral characters against a base (24,576 units, 48 KiB of UTF-8, each pair encoded to twelve bytes) | 7.3M | 1.3 ms |
+| URL | #2198 | parse of a 32 Ki query | 3.4M | 620 us |
+| URL | #2198 | parse of a 32 Ki fragment | 3.5M | 626 us |
+| URL | #2198 | parse of 24 Ki two-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded) | 7.7M | 1.4 ms |
+| URL | #2198 | parse of 16 Ki three-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded) | 7.5M | 1.4 ms |
+| URL | #2198 | parse of 24 Ki two-byte characters against a 32 Ki ASCII base (the base and the input are two parses) | 7.9M | 1.4 ms |
+| URL | #2198 | canParse of a host of one 2,000-digit punycode label (refused by the host scan before it is parsed) | 1.6M | 289 us |
+| URL | #2198 | parse of a 32 Ki host of 32 punycode labels of 1,000 digits each (refused by the host scan before it is parsed) | 3.1M | 553 us |
+| URL | #2198 | parse of a 32,700-character upper-case host (refused by the host scan before it is parsed) | 3.0M | 536 us |
+| URL | #2198 | parse of a 255-character host of four 63-character xn-- labels, each decoding to 57 characters (accepted) | 2.0M | 351 us |
+| URL | #2198 | parse of a 255-character host of four 63-character xn-- labels of 59 digits each, each decoding to 59 characters (accepted) | 2.0M | 353 us |
+| URL | #2198 | parse of a 251-character host of four xn-- labels of 41 characters each inserted at the front of the last (accepted) | 1.9M | 343 us |
+| URL | #2198 | parse of a 255-character upper-case host of four 63-character labels (accepted) | 1.8M | 321 us |
+| URL | #2198 | parse of a host of 255 percent-escaped upper-case letters (765 characters, accepted) | 1.8M | 317 us |
+| URL | #2198 | parse of a host of 128 one-character labels (255 characters, accepted) | 1.6M | 293 us |
+| URL | #2198 | parse of a host of 31 xn-- labels of 7 characters (247 characters, accepted) | 1.8M | 319 us |
+| URL | #2198 | canParse of a 32 Ki path | 3.6M | 644 us |
 | URL | #2198 | read of href, a 32 Ki URL | 1.6M | 289 us |
 | URL | #2198 | set of search to a 32 Ki query | 3.0M | 543 us |
-| URL | #2198 | first read of searchParams of a URL with a query of 8,000 pairs | 2.6M | 459 us |
+| URL | #2198 | first read of searchParams of a URL with a query of 8,000 pairs | 2.6M | 472 us |
 | URLSearchParams | #2198 | parse of a string of 128 Ki pairs (512 KiB) | 3.6M | 644 us |
 | URLSearchParams | #2198 | parse of one 4 MiB value | 5.1M | 917 us |
 | URLSearchParams | #2198 | parse of one value of 1 Mi percent-escapes (3 MiB) | 4.0M | 728 us |
@@ -170,7 +178,7 @@ Runner sha256 `ac7180dd173dc7adf28727d5dab346a4d14f4f0ea9d8c2c46d1a94d7708841d9`
 | URLSearchParams | #2198 | toString of 128 Ki pairs | 1.8M | 330 us |
 | URLSearchParams | #2198 | toString of one 4 MiB value | 1.6M | 289 us |
 | URLSearchParams | #2198 | toString of one 1 Mi value of characters that each encode to nine bytes | 1.7M | 313 us |
-| URLSearchParams | #2198 | sort of 128 Ki pairs | 6.5M | 1.2 ms |
+| URLSearchParams | #2198 | sort of 128 Ki pairs | 6.0M | 1.1 ms |
 | URLSearchParams | #2198 | sort of two 1 Mi names that differ at their last character | 2.1M | 372 us |
 | URLSearchParams | #2198 | append to the list of a URL whose query has 8,000 pairs | 2.9M | 513 us |
 | URLSearchParams | #2198 | append to the list of a URL whose query is 30,000 characters (the rewrite sets the query again) | 2.9M | 528 us |
@@ -217,7 +225,7 @@ Runner sha256 `ac7180dd173dc7adf28727d5dab346a4d14f4f0ea9d8c2c46d1a94d7708841d9`
 | Proxy own keys | #1874 | Object.getOwnPropertyDescriptors of a Proxy of 2,000 keys with a getOwnPropertyDescriptor trap | 9.1M | 1.6 ms |
 | Object copy | #1874 | spread of an object of 12,000 properties | 7.3M | 1.3 ms |
 | Object copy | #1874 | Object.assign from an object of 12,000 properties | 7.4M | 1.3 ms |
-| Object copy | #1874 | Object.getOwnPropertyDescriptors of an object of 2,000 properties | 7.5M | 1.4 ms |
+| Object copy | #1874 | Object.getOwnPropertyDescriptors of an object of 2,000 properties | 7.6M | 1.4 ms |
 | Object copy | #1874 | Object.freeze of an object of 30,000 properties | 9.1M | 1.6 ms |
 | structuredClone | #2198 | clone of an array of 200k integers | 8.8M | 1.6 ms |
 | structuredClone | #1473 | clone of an object of 100k string-named properties | 15.8M | 2.9 ms |

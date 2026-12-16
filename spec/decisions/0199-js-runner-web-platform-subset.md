@@ -38,7 +38,9 @@ Rulings (Chris Byrd, 2026-12-15):
 5. A `URL` input (a constructor argument, a base, a setter value) is at most 32 Ki UTF-16 code units, 32,768, measured as a
    string's `length`, or 48 KiB of UTF-8 (49,152 bytes), whichever comes first, and is refused with `TypeError` past either
    limit (the limits are two constants in the runner, and the guide states them once). The measured parses of a path, a
-   query and a fragment of that size stay under 7.2M fuel between two clock reads.
+   query and a fragment of that size stay under 7.9M fuel between two clock reads.
+6. A special-scheme `URL` host over 255 characters (percent-escapes decoded), or any `xn--` label in it over 63, is refused with
+   the same `TypeError` before the `url` crate parses it (Chris Byrd, 2026-12-16; D11).
 
 **D1 — The subset and the leave-out rule.** Added: `TextEncoder`, `TextDecoder` (UTF-8 only), `URL`, `URLSearchParams`,
 `structuredClone` (no transfer), `crypto.getRandomValues` and `crypto.randomUUID` (no `subtle`), `self`,
@@ -121,8 +123,18 @@ crate is not used because its wasip2 back end can import a different `wasi:rando
 
 **D11 — URL engine and IDNA.** `URL` wraps the `url` crate 2.5.9 through its `quirks` module and `form_urlencoded` 1.2.3,
 the versions the host already locks, with `idna_adapter` pinned to 1.0.0, the back end without Unicode tables. A
-non-ASCII host throws `TypeError`, and an `xn--` host passes unchecked. Full UTS 46 would add ICU4X and about fifteen
-crates for a case a verb can avoid by writing the `xn--` form.
+non-ASCII host throws `TypeError`, and an `xn--` host passes to the `idna` crate, which decodes each such label in time
+that grows with the square of its length and in one native stretch the interrupt cannot split (a 2,012-character label cost
+32.2M fuel, 32 labels of 1,000 digits 261.7M, against the 10M ceiling). One charged scan beside the input limit therefore
+runs before every parse of a special-scheme URL (`http`, `https`, `ws`, `wss`, `ftp`, `file`) and of its base, and in the
+`href`, `host` and `hostname` setters. It finds the host as the `url` crate will (trimmed and tab-and-newline-stripped input,
+the scheme of the input or of the base, the authority up to the first `/`, `?`, `#` or `\`, the host after the last `@` and up to
+the first `:` outside brackets, an IPv6 host exempt), decodes percent-escapes and ignores case, and refuses a host over 255
+characters or an `xn--` label over 63 with the limit `TypeError`. A relative reference that carries its own authority is
+scanned too, with its base's scheme. The most expensive host that passes (four valid 63-character labels in 255 characters)
+costs 2.0M fuel between clock reads; the refused 32,700-character host, 2,000-digit label and 32 labels of 1,000 digits
+cost 3.0M, 1.6M and 3.1M. Full UTS 46 would add ICU4X and about fifteen crates for a case a verb can avoid by writing
+the `xn--` form.
 
 **D12 — `obj.getBytes()` (restactd#2221).** The host's byte vector was adopted by the engine without the script heap
 counting it, so a script that kept repeated results hit an outer trap instead of `memory-limit`. It now copies the
@@ -146,8 +158,9 @@ bytes into an engine allocation, the same helper the web globals use.
 
 ## Consequences
 
-- Cost. A trivial verb that touches none of the nine names spends about 0.9% more fuel than before, the nine lazy
-  definitions. The first use of a name builds its classes; `host/tests/js_runner_web_cost.rs` (opt-in, `--ignored`)
+- Cost. A trivial verb that touches none of the nine names spends about 1.3% more fuel than before, the nine lazy
+  definitions (about 2.75M against 2.715M on main, whose runner is unchanged since that measurement). `new URL(x, base)`
+  spends about 10,000 fuel more than one parse, for the clock read between the base's parse and the input's. The first use of a name builds its classes; `host/tests/js_runner_web_cost.rs` (opt-in, `--ignored`)
   prints each first use and the marginal fuel of each operation (the full figures are what it prints; the
   gap table in `examples/js-runner/README.md` carries the largest stretch between clock reads of each). `js_runner.wasm`
   grows from 1,187,342 to about 1,446,000 bytes. The trivial verb spends about 2.75M fuel. The first use of a name costs,
@@ -165,13 +178,15 @@ bytes into an engine allocation, the same helper the web globals use.
   | `URL` (`searchParams` included) | 185,000 to 328,000 |
 
   Operations after that cost, for example: decoding 1 MiB of ASCII 21.6M, encoding 1 Mi characters 51M, cloning an array of
-  100,000 integers 155M, sorting 40,000 pairs 210M, and parsing a URL of 32 Ki ASCII characters 4.1M, of 24 Ki two-byte characters 10.0M, of 16 Ki three-byte characters 9.7M and of 12 Ki astral characters 9.5M (the `url` crate's single stretch below).
+  100,000 integers 155M, sorting 40,000 pairs 210M, and parsing a URL of 32 Ki ASCII characters 4.6M, of 24 Ki two-byte characters 10.8M, of 16 Ki three-byte characters 10.4M and of 12 Ki astral characters 10.3M (the `url` crate's single stretch below).
   A `get` over 40,000 pairs costs 6.3M.
 - Stretches. The ADR-0182 gap table has rows for the new natives. Every other stretch is under 10M fuel; the ones over it are
   inventoried in `examples/js-runner/quickjs/POLL-INVENTORY.md`. The input cap bounds the `url` crate's single parse stretch:
-  3.1M for a path of 32 Ki ASCII characters (about 95 fuel a byte); the byte limit holds the wider characters to 48 KiB of UTF-8
-  (144 KiB percent-encoded), so 24 Ki two-byte characters reach 7.0M, 16 Ki three-byte 6.7M and 12 Ki astral 6.5M, and no URL
-  stretch is over the ceiling. A
+  3.6M for a path of 32 Ki ASCII characters (about 110 fuel a byte); the byte limit holds the wider characters to 48 KiB of UTF-8
+  (144 KiB percent-encoded), so 24 Ki two-byte characters reach 7.7M, 16 Ki three-byte 7.5M and 12 Ki astral 7.3M (7.9M with a
+  32 Ki base, the two parses), and the host scan keeps the punycode decode, the one stretch that was over the ceiling, under it
+  (D11): no URL stretch is over the ceiling. The whole operation
+  costs more than a stretch, as the figures above say. A
   linked `URLSearchParams` is held to a 32 Ki query, so its rewrite is at most about 3M (a mutation past it is a `TypeError`),
   and no URL, setter or rewrite result is longer than `MAX_HREF`; the flatten of a wide rope and the free of many small
   strings are the existing #1489 residuals. Fuel and the epoch still bound all of them; only an embedder without wasm
