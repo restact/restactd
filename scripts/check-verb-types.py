@@ -13,10 +13,13 @@ Python runners expose it. This gate checks, in both directions:
   5. the .pyi files parse;
   6. the table marks exactly the positions wit/ types as property-value (value_params, value_return,
      value_fields), and each is typed with the tier's value alias (value_types), never a plain string;
-     neither stub still says property values are strings.
+     neither stub still says property values are strings;
+  7. the web-platform globals (sdk/bindings.json "web") are declared by sdk/js/restact-web.d.ts and
+     by nothing else, every one is in the runner's PINNED_GLOBALS, and the list is exactly what
+     web/mod.rs registers lazily, plus `self`, plus the names the engine itself provides ("engine").
 
 JS names are `fn` or `ns.member` (globals `log`, `obj.getAt`); Python the same with snake_case.
-Type files: sdk/js/restact.d.ts, sdk/python/restact.pyi, sdk/python/__builtins__.pyi.
+Type files: sdk/js/restact.d.ts, sdk/js/restact-web.d.ts, sdk/python/restact.pyi, sdk/python/__builtins__.pyi.
 
 Usage: check-verb-types.py [REPO_ROOT]    (default: the repo this script lives in)
 Exit 0 = in parity, 1 = drift (one FAIL line each), 2 = the gate could not run.
@@ -612,6 +615,59 @@ def check_value_types(funcs, fields, vtypes, dts, pyi_tree, pyi_text, fail):
             fail(f"{label} still says property values are strings")
 
 
+# ---- web globals -----------------------------------------------------------------------------
+
+def pinned_globals(src):
+    """The names of the runner's PINNED_GLOBALS list (the verb-visible globals test), or None."""
+    m = re.search(r"\bconst\s+PINNED_GLOBALS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\]\s*;", strip_c_comments(src), flags=re.S)
+    return set(re.findall(r"\"(\w+)\"", m.group(1))) if m else None
+
+
+def web_registered(src):
+    """(lazy names, whether `self` is installed) from web/mod.rs: the `Lazy { name: c"X", .. }` entries and the `self` property."""
+    src = strip_c_comments(src)
+    return set(re.findall(r"\bname\s*:\s*c\"(\w+)\"", src)), bool(re.search(r"\.prop\(\s*\"self\"", src))
+
+
+def check_web(root, web, fail, need):
+    """The web list against its type file, the pinned globals and the runner's registry; None when the gate cannot run."""
+    wjs, weng = set(web["js"]), set(web["engine"])
+    for n in sorted(weng - wjs):
+        fail(f"web engine list names {n}, which the web list does not")
+    wts = need("sdk/js/restact-web.d.ts", "JavaScript web types")
+    if wts is not None:
+        got, probs = js_declared(wts)
+        for pr in probs:
+            fail(f"restact-web.d.ts: {pr}")
+        got = {n.split(".")[0] for n in got}  # a member of a declared global is not a name of its own
+        for n in sorted(wjs - got):
+            fail(f"restact-web.d.ts does not declare {n}")
+        for n in sorted(got - wjs):
+            fail(f"restact-web.d.ts declares {n}, which sdk/bindings.json does not list under web")
+    lib = need("examples/js-runner/src/lib.rs", "JS runner")
+    if lib is not None:
+        pins = pinned_globals(lib)
+        if pins is None:
+            print("check-verb-types: cannot run: examples/js-runner/src/lib.rs: PINNED_GLOBALS not found", file=sys.stderr)
+            return None
+        for n in sorted(wjs - pins):
+            fail(f"web global {n} is not in PINNED_GLOBALS (examples/js-runner/src/lib.rs)")
+    mod = need("examples/js-runner/src/web/mod.rs", "the web globals' registry")
+    if mod is not None:
+        lazy, has_self = web_registered(mod)
+        for n in sorted(lazy - wjs):
+            fail(f"web/mod.rs registers {n}, which sdk/bindings.json does not list under web")
+        if has_self and "self" not in wjs:
+            fail("web/mod.rs installs self, which sdk/bindings.json does not list under web")
+        if "self" in wjs and not has_self:
+            fail("web/mod.rs does not install self, which the web list names")
+        for n in sorted(weng & lazy):
+            fail(f"web engine list names {n}, which web/mod.rs registers")
+        for n in sorted(wjs - lazy - weng - {"self"}):
+            fail(f"web list names {n}, which web/mod.rs does not register and the engine list does not name")
+    return True
+
+
 # ---- the gate --------------------------------------------------------------------------------
 
 def run(root):
@@ -627,6 +683,9 @@ def run(root):
         fields = table.get("value_fields", [])
         if not all(isinstance(vtypes.get(s), str) for s in ("js", "py")):
             raise ValueError("sdk/bindings.json value_types needs a js and a py type name")
+        web = table["web"]
+        if not all(isinstance(web.get(k), list) and all(isinstance(n, str) for n in web[k]) for k in ("js", "engine")):
+            raise ValueError("sdk/bindings.json web needs a js and an engine list of names")
         wit_funcs, wit_fields = wit_surface(root)
         wit = set(wit_funcs)
     except (OSError, ValueError, KeyError, AttributeError) as e:
@@ -704,6 +763,10 @@ def run(root):
         for ns in sorted({n.split(".")[0] for n in want["js"] if "." in n}):
             if ns not in spaces:
                 fail(f"js-runner never publishes the {ns} global (no g.set(\"{ns}\", ..))")
+
+    # 7: web-platform globals
+    if check_web(root, web, fail, need) is None:
+        return 2
 
     # 2 + 3 + 5: Python tier
     trees = {}

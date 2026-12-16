@@ -4,10 +4,9 @@
 // global. The runner is QuickJS: there is no DOM and no Node, so build the project with
 // "lib": ["ES2023"] and "types": [] to keep browser and Node-only names out of reach.
 //
-// The engine also provides atob, btoa and performance. They are not declared here.
-// If a verb uses one, declare it in the project, for example
-// `declare function atob(data: string): string;`.
-// queueMicrotask exists too; its callbacks run inside the call.
+// The web-platform globals (TextEncoder, TextDecoder, URL, URLSearchParams, structuredClone, crypto, navigator,
+// reportError, self, and the engine's atob, btoa, performance, queueMicrotask and DOMException) are declared in
+// restact-web.d.ts, beside this file. queueMicrotask callbacks run inside the call.
 //
 // Property values are typed: a string, number, boolean, array or object (RestactValue). A string
 // reads back as the same string, so the string "5" is not the number 5; narrow what obj.get returns

@@ -119,7 +119,7 @@ Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (functi
 ## Editor types for JavaScript and Python verbs
 
 The script tiers have no import line, so an editor reports `obj`, `caller`, `log`, `compose`, `publish` and `llm` as
-undefined. Two type files declare them. They list exactly what the two runners install, and
+undefined. The type files declare them. They list exactly what the two runners install, and
 `make check-verb-types` fails when a runner, the WIT or a type file drifts from
 [`bindings.json`](bindings.json).
 
@@ -131,11 +131,15 @@ verb and reference it from the verb file:
 ```
 
 or list it in `jsconfig.json` or `tsconfig.json`. The runner is QuickJS with no DOM, so leave the
-browser and Node typings out; the `Console` declaration merges with them if you keep them:
+browser and Node typings out; the `Console` declaration merges with them if you keep them.
+[`js/restact-web.d.ts`](js/restact-web.d.ts) declares the web-platform globals the runner provides
+(`TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `crypto`, `navigator`, `reportError`,
+`self`, `atob`, `btoa`, `performance`, `queueMicrotask` and `DOMException`); list it beside `restact.d.ts`.
+It is the only source of those names under `"types": []`, and `lib.dom.d.ts` would add names the runner lacks:
 
 ```json
 { "compilerOptions": { "checkJs": true, "lib": ["ES2023"], "types": [] },
-  "files": ["restact.d.ts", "my-verb.js"] }
+  "files": ["restact.d.ts", "restact-web.d.ts", "my-verb.js"] }
 ```
 
 **Python.** [`python/restact.pyi`](python/restact.pyi) holds the types and
