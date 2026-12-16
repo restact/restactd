@@ -266,16 +266,20 @@ async fn seed(fx: &Fx, case: &str) -> String {
             return obj;
         }
         "nested-anchors-different-owners" => {
-            // The outer anchor is alice's; edith owns the inner one, which alice (the outer owner) marked. The probe
-            // is the inner anchor itself, whose manager the outer owner or the inner owner may be, as the host decides.
+            // The outer anchor is alice's; edith owns the inner object, which alice (the outer owner) then marks. The probe
+            // is the inner anchor itself: each member is compared with its real probe, whoever the host lets manage it.
             let outer = format!("{root}/out");
             fx.must_put(&outer, &format!(r#"{{"$policy":{EDITOR_ANCHOR}}}"#)).await;
             let inner = format!("{outer}/in");
             fx.must_put_tok(&fx.edith, &inner, r#"{"k":"v"}"#).await;
             let marked = fx.put("alice", &inner, &format!(r#"{{"$policy":{INNER_ANCHOR}}}"#)).await;
-            assert!(
-                !fx.st.policy_inheritance || admitted(marked.status),
-                "setup: alice marks the inner anchor: {}",
+            // Under inheritance the outer owner may mark an object beneath her anchor; without it the objects are plain
+            // and alice may not set edith's policy, so the inner object stays unmarked.
+            assert_eq!(
+                admitted(marked.status),
+                fx.st.policy_inheritance,
+                "setup: alice marks the inner anchor only under inheritance: {} {}",
+                marked.status,
                 marked.body
             );
             return inner;
@@ -459,17 +463,19 @@ async fn oar_a_caller_who_cannot_read_gets_the_get_404() {
             assert_eq!(f.json()["detail"], g.json()["detail"], "[{n}] {what}: detail");
             assert!(same_answer(&f, &g), "[{n}] {what}: want GET's {} got {}", g.body, f.body);
             // A precondition header changes nothing for a refused caller either: still exactly the GET's answer.
-            let pre = [("If-None-Match", "*")];
-            let g = fx.get_tok(fx.tok(who), &format!("/v1/{path}"), &pre).await;
-            let f = fx.facet_tok(fx.tok(who), &path, &pre).await;
-            assert!(
-                same_answer(&f, &g),
-                "[{n}] {what} with If-None-Match: want GET's {} {} got {} {}",
-                g.status,
-                g.body,
-                f.status,
-                f.body
-            );
+            for hdr in [("If-None-Match", "*"), ("If-Match", "*"), ("If-None-Match", "garbage")] {
+                let g = fx.get_tok(fx.tok(who), &format!("/v1/{path}"), &[hdr]).await;
+                let f = fx.facet_tok(fx.tok(who), &path, &[hdr]).await;
+                assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] {what} with {hdr:?}: control, GET: {}", g.body);
+                assert!(
+                    same_answer(&f, &g),
+                    "[{n}] {what} with {hdr:?}: want GET's {} {} got {} {}",
+                    g.status,
+                    g.body,
+                    f.status,
+                    f.body
+                );
+            }
         }
     }
 }
@@ -520,7 +526,9 @@ async fn oar_preconditions_are_ignored() {
         let n = b.name;
         let fx = Fx::on(b.store.clone(), false);
         let obj = seed(&fx, "default").await;
-        for hdr in [("If-None-Match", "*"), ("If-None-Match", "\"anything\""), ("If-Match", "\"anything\"")] {
+        // A malformed `If-None-Match` and an `If-Match` that fails would each be `400` and `412` on the other facets.
+        let hdrs = [("If-None-Match", "*"), ("If-None-Match", "garbage"), ("If-Match", "\"nope\""), ("If-Match", "*")];
+        for hdr in hdrs {
             let f = fx.facet_tok(fx.tok("alice"), &obj, &[hdr]).await;
             assert_eq!(f.status, StatusCode::OK, "[{n}] {hdr:?}: {} {}", f.status, f.body);
             assert_eq!(f.bits(), Some([true; 4]), "[{n}] {hdr:?}: {}", f.body);

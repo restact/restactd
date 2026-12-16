@@ -70,8 +70,8 @@ without a write.
 
 The answer depends on the credential, its grant, role claims, remote anchors and the write scope, none of which an
 object's `ETag` covers. It carries no `ETag` and `Cache-Control: no-store`. It is not part of the representation,
-so a `304` or a cached body never carries it. A precondition header (`If-None-Match`, `If-Match`) is ignored on a
-served facet, so a reader always gets the `200`.
+so a `304` or a cached body never carries it. A precondition header (`If-None-Match`, `If-Match`) is ignored: a reader
+gets the `200` and any other caller the `GET`'s refusal.
 
 ### D5 — Advertised always, no switch
 

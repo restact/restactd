@@ -366,10 +366,9 @@ async fn handle_v1_inner(
                             &path,
                         )
                     });
-                    // The facet has no entity-tag, so a tag list never matches and `*`
-                    // sees it exist. Evaluated only on a served facet: the manage / read
-                    // gate inside `meta_op` has already answered anyone it refuses. `access` is
-                    // never cacheable (ADR-0201 D4), so a precondition does not apply to it.
+                    // The other facets have no entity-tag, so a tag list never matches and `*` sees
+                    // them exist; a refused caller was already answered inside `meta_op`. `access` is
+                    // no-store and takes no precondition (ADR-0201 D4).
                     let resp = if resp.status() == StatusCode::OK && facet != "access" {
                         match pre.evaluate_read(None) {
                             Ok(()) => resp,

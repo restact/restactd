@@ -195,7 +195,7 @@ Boundaries:
     by a declared property's `acl` or `final`, a precondition, a quota, the `strict`-mode delete cascade, the
     ancestor-creation guard, a secrets-mount or connector-prefix rule, or an accessor verb serving that method, and it
     can change the moment it is sent. It carries no `ETag` and `Cache-Control: no-store`, and a precondition header
-    (`If-None-Match`, `If-Match`) is ignored, so a reader always gets the `200`. A host that does not
+    (`If-None-Match`, `If-Match`) is ignored, so a reader gets the `200` and any other caller the `GET`'s refusal. A host that does not
     advertise the feature answers `400` `invalid-input` (unknown meta facet), so check discovery first.
   - `$owner` — **ownership is fixed**: no write changes it. `PUT /v1/<obj> {"$owner":"<subject>"}`
     is admitted only from the object's current owner **and** only when the value equals that owner

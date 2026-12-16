@@ -7011,14 +7011,22 @@ fn problem_type(r: &Resp) -> Option<String> {
     v["type"].as_str().map(str::to_string)
 }
 
-/// The facet refuses a caller who may not read as a plain `GET` of the same path does: the same status, content type
-/// and problem type (the wording of `detail` is the server's own).
+/// The facet refuses a caller who may not read as a plain `GET` of the same path does: the same status, content type,
+/// problem type and `restact_code` (the wording of `detail` is the server's own). Both must be problem documents
+/// carrying a code, `not-found` for the `GET` as the checks on a hidden object require.
 fn same_refusal_as_get(c: &Client, auth: &str, path: &str, what: &str) -> Result<(), String> {
     let h = [("authorization", auth)];
     let plain = c.send("GET", path, &h, None)?;
     status(&plain, 404).map_err(|e| format!("{what}, control GET: {e}"))?;
     let facet = c.send("GET", &format!("{path}?meta=access"), &h, None)?;
-    if facet.status != plain.status || facet.ctype != plain.ctype || problem_type(&facet) != problem_type(&plain) {
+    if problem_code(&plain) != "not-found" {
+        return Err(format!("{what}, control GET: restact_code {:?} (wanted \"not-found\")", problem_code(&plain)));
+    }
+    if facet.status != plain.status
+        || facet.ctype != plain.ctype
+        || problem_type(&facet) != problem_type(&plain)
+        || problem_code(&facet) != problem_code(&plain)
+    {
         return Err(format!(
             "{what}: the facet answered {} {} but GET answered {} {}",
             facet.status,
