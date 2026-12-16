@@ -1075,18 +1075,18 @@ async fn a_non_utf8_route_qualified_cases() {
 
 /// `get-at`, `set-at`, `shape-at` and `query` treat a path that begins with a scheme exactly as they
 /// treat `a//b`, the other path outside the grammar: a read finds nothing, a write is refused, a query
-/// prefix reads no row.
+/// prefix fails the call as `invalid-input` (a trap, so it takes its own invocation).
 async fn a_scheme_qualified_object_path_is_refused_by_the_object_capability() {
     let Some(js) = runner() else { return };
     let src = format!(
         r#"function invoke(i){{
+            var inp = typeof i === "string" ? JSON.parse(i) : i;
+            if (inp && inp.q !== undefined) {{ return JSON.stringify(obj.query({{prefix: inp.q}}).objects.length); }}
             var out = {{}};
             var forms = {};
             forms.forEach(function(p){{
                 var t = function(f){{ try {{ return JSON.stringify(f()) || "none"; }} catch(e) {{ return "refused"; }} }};
                 out[p] = [t(function(){{ return obj.getAt(p, "k"); }}), t(function(){{ return obj.setAt(p, "k", "v"); }}), t(function(){{ return obj.shapeAt(p); }})];
-                var page = obj.query({{prefix: p + "/"}});
-                out[p + "/"] = [page.objects.length, page.cursor === null];
             }});
             return JSON.stringify(out);
         }}"#,
@@ -1105,7 +1105,17 @@ async fn a_scheme_qualified_object_path_is_refused_by_the_object_capability() {
         assert_eq!(got["a//b"][1], "refused", "[{}] control: a write outside the grammar is refused: {got}", be.name);
         for form in SCHEME_FORMS {
             assert_eq!(got[form], got["a//b"], "[{}] {form} differs from the out-of-grammar control: {got}", be.name);
-            assert_eq!(got[format!("{form}/")], json!([0, true]), "[{}] query prefix {form}/: {got}", be.name);
+            let q = serde_json::to_vec(&json!({ "q": format!("{form}/") })).expect("body");
+            let r = send(&st, "POST", &format!("/v1/{probe}"), &tok, "application/json", q).await;
+            assert_eq!(
+                r.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "[{}] query prefix {form}/: {} {}",
+                be.name,
+                r.status,
+                r.text
+            );
+            assert_eq!(r.json["restact_code"], "invalid-input", "[{}] query prefix {form}/: {}", be.name, r.text);
         }
     }
 }

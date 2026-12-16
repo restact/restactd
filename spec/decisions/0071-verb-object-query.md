@@ -409,6 +409,23 @@ cannot catch the error.
 - `GET /v1`, the `/mcp` listing and the native `query` capability are unchanged: they pass no deadline.
 - No knob, feature token, `wit/` or spec change.
 
+## Amendment (2026-12-15, restactd#2202): a refused prefix fails the invocation
+
+A verb's `object.query` fails the invocation with `invalid-input` (`422` at the root) on every prefix
+`GET /v1` refuses: a non-empty prefix that does not end in `/`, or one no object path can begin with (a
+leading `/`, `//`, `.` or `..`, a segment that starts with `@`, U+0000). It replaces the empty page with no
+cursor. The check runs before anything is read, and the error text is the listing's own and never contains
+the prefix. The native `query` capability refuses the same way.
+
+- Deny-by-default still comes first: a verb without the `object` grant (the grant check) gets
+  an empty page whatever the prefix, so a verb without the grant learns nothing from `query`, not even
+  whether a prefix is valid.
+- An isolation worker reports the same `invalid-input` as the in-process executor.
+- No knob or feature token. The only `wit/` change is the doc comment of `query` (comment only, approved by
+  Chris Byrd on 2026-12-15); the spec text for the prefix rule changes in restact/restact.
+- [ADR-0028](0028-object-collection-listing.md) and [ADR-0140](0140-nul-refused-on-every-write-surface.md)
+  carry matching amendments.
+
 ## References
 
 ADR-0023, ADR-0033, ADR-0038, ADR-0044, ADR-0050, ADR-0052, ADR-0053, ADR-0061, ADR-0062,

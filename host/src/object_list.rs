@@ -49,7 +49,7 @@ impl EqFilter {
 
 /// Why `prefix` is outside the listing grammar, or `None` when it is empty or ends in '/' and could
 /// begin some addressable object path. The text never carries the value (attacker-controlled).
-/// `GET /v1` refuses with it and a verb's `query` answers an empty page, so the two planes agree.
+/// `GET /v1` and a verb's `query` both refuse with it, so the two planes agree.
 pub(crate) fn prefix_refusal(prefix: &str) -> Option<&'static str> {
     if prefix.is_empty() {
         return None;
