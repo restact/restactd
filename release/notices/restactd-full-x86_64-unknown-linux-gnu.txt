@@ -368,6 +368,7 @@ ureq-proto MIT OR Apache-2.0
 url MIT OR Apache-2.0
 utf8-zero MIT OR Apache-2.0
 utf8_iter Apache-2.0 OR MIT
+utf_types Apache-2.0 OR MIT
 uuid Apache-2.0 OR MIT
 version_check MIT OR Apache-2.0
 want MIT
@@ -622,6 +623,7 @@ Used by:
   url
   utf8-zero
   utf8_iter
+  utf_types
   uuid
   version_check
   whoami
