@@ -974,11 +974,25 @@ fn attribute<'js>(
         live(&ctx)?;
         let Some(input) = input else { return Err(Exception::throw_type(&ctx, TOO_LONG)) };
         meter::charge(&ctx, 2 * input.len() + 1)?;
+        if name == "href" {
+            // A fresh parse, held as the constructor's is; the old URL is dropped only once the new one exists.
+            let parsed = match parse_bounded(&ctx, &input, None)? {
+                Parsed::Url(parsed) => parsed,
+                Parsed::Invalid => return Err(Exception::throw_type(&ctx, INVALID)),
+                Parsed::TooLong => return Err(Exception::throw_type(&ctx, TOO_LONG)),
+            };
+            {
+                let mut u = class.try_borrow_mut()?;
+                u.parsed = parsed;
+                u.rehold(&ctx)?;
+            }
+            return refresh_params(&ctx, &class);
+        }
         let edited = {
             let mut u = class.try_borrow_mut()?;
             let removed = read(&u.parsed).len();
             let tail = match name {
-                "href" | "hash" => 0,
+                "hash" => 0,
                 "search" => u.parsed.fragment().map_or(0, |f| f.len() + 1),
                 "pathname" => {
                     u.parsed.query().map_or(0, |q| q.len() + 1) + u.parsed.fragment().map_or(0, |f| f.len() + 1)
@@ -987,12 +1001,11 @@ fn attribute<'js>(
             };
             edit_url(&ctx, &mut u.parsed, removed, tail, &input, |url| write(url, &input))?
         };
-        let Some(done) = edited else { return Err(Exception::throw_type(&ctx, TOO_LONG)) };
-        if done.is_err() && name == "href" {
-            return Err(Exception::throw_type(&ctx, INVALID));
+        if edited.is_none() {
+            return Err(Exception::throw_type(&ctx, TOO_LONG));
         }
         class.try_borrow_mut()?.rehold(&ctx)?;
-        if name == "href" || name == "search" {
+        if name == "search" {
             refresh_params(&ctx, &class)?;
         }
         Ok(())
