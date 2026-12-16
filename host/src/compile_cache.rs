@@ -1213,7 +1213,7 @@ impl DeployCompiler {
                 #[cfg(test)]
                 {
                     opts.seams = this.seams.clone();
-                    opts.panic_after_spawn = this.seams.as_ref().is_some_and(|s| s.panic_after_spawn());
+                    opts.panic_after_spawn = this.seams.as_ref().and_then(|s| s.panic_after_spawn());
                 }
                 let cache_entry = this.cache.as_ref().map(|c| {
                     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
@@ -1503,7 +1503,7 @@ impl StageGate {
 #[derive(Default)]
 pub struct TestSeams {
     gates: Mutex<std::collections::HashMap<GateStage, Arc<StageGate>>>,
-    panic_after_spawn: Mutex<Option<Arc<AtomicBool>>>,
+    panic_after_spawn: Mutex<Option<(Arc<AtomicBool>, crate::compile_child::StartCheck)>>,
     spawn_errno: Mutex<Option<i32>>,
 }
 
@@ -1513,8 +1513,8 @@ impl TestSeams {
         self.gates.lock_safe().insert(stage, gate);
     }
 
-    pub(crate) fn set_panic_after_spawn(&self, flag: Arc<AtomicBool>) {
-        *self.panic_after_spawn.lock_safe() = Some(flag);
+    pub(crate) fn set_panic_after_spawn(&self, flag: Arc<AtomicBool>, started: crate::compile_child::StartCheck) {
+        *self.panic_after_spawn.lock_safe() = Some((flag, started));
     }
 
     pub(crate) fn set_spawn_errno(&self, errno: i32) {
@@ -1528,8 +1528,10 @@ impl TestSeams {
         }
     }
 
-    pub(crate) fn panic_after_spawn(&self) -> bool {
-        self.panic_after_spawn.lock_safe().as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+    /// The start check while the flag is set.
+    pub(crate) fn panic_after_spawn(&self) -> Option<crate::compile_child::StartCheck> {
+        let armed = self.panic_after_spawn.lock_safe();
+        armed.as_ref().filter(|(f, _)| f.load(Ordering::SeqCst)).map(|(_, c)| c.clone())
     }
 
     pub(crate) fn spawn_errno(&self) -> Option<i32> {

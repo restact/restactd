@@ -321,9 +321,10 @@ pub(crate) struct DriveOptions {
     pub pid_sink: Option<Arc<AtomicU32>>,
     /// Called right after a successful spawn: the point a compile starts to cost the host.
     pub on_spawn: Option<Box<dyn Fn() + Send>>,
-    /// Panic right after the spawn, to prove the guard reaps before the lease is released.
+    /// Panic once this check, given the child's pid, says the child has started, to prove the guard reaps before the
+    /// lease is released. A check still false after `PANIC_START_BOUND` panics anyway, naming the unmet condition.
     #[cfg(test)]
-    pub panic_after_spawn: bool,
+    pub panic_after_spawn: Option<StartCheck>,
     /// A wall backstop other than the derived one, so a CPU-limit test is not raced by the wall stop on a loaded box;
     /// `ChildConfig::backstop` sets it, and the child's own watchdog follows the same value.
     #[cfg(test)]
@@ -344,7 +345,7 @@ impl DriveOptions {
             pid_sink: None,
             on_spawn: None,
             #[cfg(test)]
-            panic_after_spawn: false,
+            panic_after_spawn: None,
             #[cfg(test)]
             wall_backstop: None,
             #[cfg(test)]
@@ -407,9 +408,23 @@ impl Drop for ChildGuard {
     }
 }
 
+/// A test's own observation that the child has started, so no fixed delay decides it on a loaded box.
+#[cfg(test)]
+pub(crate) type StartCheck = Arc<dyn Fn(u32) -> bool + Send + Sync>;
+
+/// The longest the driver waits for a `StartCheck` before it fails the test instead of spinning; under the deploy
+/// rig's 5 s wall backstop, so a start that never comes is reported as this bound and not as the wall stop.
+#[cfg(test)]
+const PANIC_START_BOUND: Duration = Duration::from_secs(3);
+
 #[cfg(test)]
 fn inject_panic() {
     panic!("injected panic after the spawn");
+}
+
+#[cfg(test)]
+fn inject_unmet_start_panic() {
+    panic!("the start condition was not met within {PANIC_START_BOUND:?}: the child never showed it had started");
 }
 
 pub(crate) fn drive(cmd: Command, input: &[u8], opts: DriveOptions) -> Driven {
@@ -533,10 +548,15 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
-        // Once the child has had time to start, so a test sees it run before the unwind kills it.
+        // Only once the test has seen the child start, so the unwind never kills it uncounted.
         #[cfg(test)]
-        if opts.panic_after_spawn && spawned.elapsed() >= Duration::from_millis(100) {
-            inject_panic();
+        if let Some(started) = &opts.panic_after_spawn {
+            if started(guard.0.id()) {
+                inject_panic();
+            }
+            if spawned.elapsed() >= PANIC_START_BOUND {
+                inject_unmet_start_panic();
+            }
         }
     }
     if kill.is_some() {
