@@ -2719,6 +2719,32 @@ async fn ga_native_get_at_on_the_bound_path_reads_a_changed_holder() {
     ga_fail(bad, "native holder");
 }
 
+/// A `shared` name is the definition's state, not the bound object's, so get-at(self) reads it fresh even while
+/// this call is creating the object: another writer's commit after the snapshot is visible, at both levels.
+async fn ga_native_get_at_on_the_bound_path_reads_a_shared_name_fresh_on_a_new_object() {
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("native {} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (o, other) = (fx.p("sh-new"), fx.p("sh-other"));
+            fx.seed(&other, json!({"a":"1"})).await;
+            let ops = format!("{}\ngetat {o} cnt\nget cnt", fx.gate_line());
+            let (res, _) = fx
+                .held("bob", &o, &ops, || async { assert_eq!(fx.run("bob", "run", &other, "set cnt 7"), ["ok"]) })
+                .await;
+            let got = res.unwrap_or_else(|e| panic!("held read: {e:?}"));
+            // `get` answers from the snapshot, which is what the bound view is; get-at(self) reads past it.
+            if got != ["1", "7", "<none>"] {
+                bad.push(format!(
+                    "[{n}] get-at(self) of a shared name on an absent object, after a commit: got {got:?}"
+                ));
+            }
+        }
+    }
+    ga_fail(bad, "native shared");
+}
+
 #[test]
 fn ga_get_at_on_the_bound_path_is_fresh_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -2727,5 +2753,6 @@ fn ga_get_at_on_the_bound_path_is_fresh_cases() {
         ga_js_get_at_on_the_bound_path_reads_foreign_commits,
         ga_js_get_at_on_the_bound_path_reads_a_composed_childs_commit,
         ga_native_get_at_on_the_bound_path_reads_a_changed_holder,
+        ga_native_get_at_on_the_bound_path_reads_a_shared_name_fresh_on_a_new_object,
     );
 }

@@ -3515,7 +3515,9 @@ impl HostState {
 
     /// `get-at` of the bound path: names this call wrote or removed come from its buffer, the rest from a fresh
     /// store read, so a `set-at-if` loop on `path()` sees committed values (ADR-0080 amendment). Until the store
-    /// holds an object this call created, `get`'s existence rule decides the unwritten names (restact#539).
+    /// holds an object this call created, `get`'s existence rule decides the unwritten instance names (restact#539),
+    /// so an inherited member reads as `get` does and a swap on it cannot match before the object is stored. A
+    /// `shared` name is the definition's state, not the object's, so it is always a fresh read.
     fn get_at_bound(
         &mut self,
         path: &str,
@@ -3525,7 +3527,12 @@ impl HostState {
         if d.wrote_instance.contains(&name) || d.wrote_shared.contains(&name) {
             return self.get_value(name);
         }
-        if d.pending_create && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty() {
+        let shared =
+            matches!(self.ctx.registry.resolve_property(path, &name), Some((p, _, _)) if p.scope == PropScope::Shared);
+        if !shared
+            && d.pending_create
+            && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty()
+        {
             return self.get_value(name);
         }
         self.ctx.object_get_at_checked(path, &name, &self.principal)

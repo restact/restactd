@@ -192,8 +192,11 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   inheritance chain, gated by that object's read ACL. Given the bound object's own concrete path
   (what `path()` returns), a name this invocation wrote or removed answers from its own buffer, as `get`
   does and under the same read gate, and every other name is a fresh read of the stored object, so a
-  `set-at-if` retry loop on `path()` sees what other writers committed. Any other path reads the stored
-  object. A property that is absent or not readable
+  `set-at-if` retry loop on `path()` sees what other writers committed. A name the call wrote keeps
+  reading the buffered value, so such a loop converges only for names the call has not written. The
+  exception: while the call is creating the object and the store does not hold it yet, an inherited member
+  reads as `get` does, so a swap on it cannot match until the object is stored. Any other path reads the
+  stored object. A property that is absent or not readable
   returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
   `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
   bound object before the verb runs.

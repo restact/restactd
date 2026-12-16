@@ -192,11 +192,17 @@ scripting tier.
 
 ## Amendment (2026-12-15, restactd#1273): get-at of the bound path layers this call's writes over a fresh read
 
-`get-at` of the path `path()` answers a name this invocation wrote or removed (`set`, `set-at`, `remove`,
-`remove-at` and `set-bytes` of the bound object) from its own buffer, through the read gate the bound `get` applies,
+`get-at` of the path `path()` answers a name this invocation wrote or removed (`set`, `set-at`, `set-subject`,
+`remove`, `remove-at` and `set-bytes` of the bound object) from its own buffer, through the read gate the bound `get` applies,
 so a caller who may not read the object gets from it what `get` gives. Every other name is a fresh read of the stored
 object, exactly as a `get-at` of any other path, so a compare-and-swap retry loop on `path()` re-reads what other
 writers, a composed child or this call's own `set-at-if` committed (ADR-0061: the comparand is what `get-at` returns).
-When this call created the bound object and the store does not hold it yet, the bound `get`'s existence rule
-(restact#539) decides the names it did not write. The path is compared literally, as `set-at` compares it to route a
+A name this call wrote keeps reading the buffered value, so a loop on self converges only for names this call has not
+written.
+
+The exception: when this call created the bound object and the store does not hold it yet, the bound `get`'s
+existence rule (restact#539) decides the instance names it did not write. An inherited member then reads as `get`
+reads it, the holder's value or the default once the call has written some name, while the stored object has none, so a
+swap on that member cannot match until the object is stored. A `shared` name is the definition's state, not the
+object's, and is always a fresh read. The path is compared literally, as `set-at` compares it to route a
 write of the bound object to `set`; any other path reads the store.
