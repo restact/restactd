@@ -94,7 +94,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `7afd3db8e0b343051fe5ab279695aef33345474c6c43543e2891a4a46c513751`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by the open issue that owns it; a row no issue owns is one this runner's code must close.
+Runner sha256 `125a4eded2db11d5163b37c7d71a5d9f8736ab6a22723f591db81da17ead5e62`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by the open issue that owns it; a row no issue owns is one this runner's code must close.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -170,6 +170,20 @@ Runner sha256 `7afd3db8e0b343051fe5ab279695aef33345474c6c43543e2891a4a46c513751`
 | URL | #2198 | read of origin of a blob URL whose inner URL has a 32 Ki path (accepted) | 3.5M | 629 us |
 | URL | #2198 | read of origin of a blob URL whose inner host is four 63-character xn-- labels (accepted) | 1.7M | 308 us |
 | URL | #2198 | read of origin of a blob URL whose inner path is 3,600 three-byte characters, 32,400 characters once percent-encoded (accepted) | 3.6M | 641 us |
+| URL | #2198 | read of origin of a blob URL whose inner path is 32,740 characters that each encode to three (accepted) | 5.9M | 1.1 ms |
+| URL | #2198 | read of origin of a blob URL whose inner URL is a blob URL of 32 Ki characters (opaque, not parsed again) | 8.5M | 1.5 ms |
+| URL | #2198 | parse of a non-special opaque path of 24,574 two-byte characters (48 KiB of UTF-8) | 9.9M | 1.8 ms |
+| URL | #2198 | parse of a non-special opaque path of 32 Ki spaces | 8.5M | 1.5 ms |
+| URL | #2198 | parse of a non-special opaque path of 32 Ki C0 controls, each encoded to three | 9.5M | 1.7 ms |
+| URL | #2198 | parse of a non-special opaque path of 12,286 astral characters (48 KiB of UTF-8) | 8.3M | 1.5 ms |
+| URL | #2198 | parse of a non-special query of 32 Ki characters that each encode to three | 5.8M | 1.0 ms |
+| URL | #2198 | parse of a non-special fragment of 32 Ki C0 controls, each encoded to three | 6.0M | 1.1 ms |
+| URL | #2198 | parse of a non-special hierarchical path of 32 Ki characters that each encode to three | 5.9M | 1.1 ms |
+| URL | #2198 | parse of a special path of 32 Ki characters that each encode to three | 5.9M | 1.1 ms |
+| URL | #2198 | parse of a non-special opaque path of 16,382 three-byte characters (48 KiB of UTF-8) | 8.9M | 1.6 ms |
+| URL | #2198 | parse of a non-special opaque path of 32 Ki tabs around one character (all removed) | 2.6M | 461 us |
+| URL | #2198 | parse of a fragment against a base that is a non-special opaque path of 24,574 two-byte characters (the base is parsed first) | 9.9M | 1.8 ms |
+| URL | #2198 | parse of a 24,574 two-byte character fragment against a short non-special opaque base | 7.6M | 1.4 ms |
 | URL | #2198 | canParse of a 32 Ki path | 3.6M | 644 us |
 | URL | #2198 | read of href, a 32 Ki URL | 1.6M | 289 us |
 | URL | #2198 | set of search to a 32 Ki query | 3.0M | 543 us |

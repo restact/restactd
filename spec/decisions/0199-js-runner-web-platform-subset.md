@@ -37,8 +37,9 @@ Rulings (Chris Byrd, 2026-12-15):
 4. `structuredClone` refuses `SharedArrayBuffer` and a non-empty `transfer`.
 5. A `URL` input (a constructor argument, a base, a setter value) is at most 32 Ki UTF-16 code units, 32,768, measured as a
    string's `length`, or 48 KiB of UTF-8 (49,152 bytes), whichever comes first, and is refused with `TypeError` past either
-   limit (the limits are two constants in the runner, and the guide states them once). The measured parses of a path, a
-   query and a fragment of that size stay under 7.9M fuel between two clock reads.
+   limit (the limits are two constants in the runner, and the guide states them once). The measured parses of that size stay
+   under 9.9M fuel between two clock reads (a non-special opaque path of two-byte characters; a special path, a query and a
+   fragment stay under 7.9M).
 6. A special-scheme `URL` host over 255 characters (percent-escapes decoded), or any `xn--` label in it over 63, is refused with
    the same `TypeError` before the `url` crate parses it (Chris Byrd, 2026-12-16; D11).
 
@@ -138,9 +139,9 @@ the first `:` outside brackets, an IPv6 host exempt), decodes percent-escapes an
 characters or an `xn--` label over 63 with the limit `TypeError`. A relative reference that carries its own authority is
 scanned too, with its base's scheme. The most expensive host that passes (four valid 63-character labels in 255 characters)
 costs 2.0M fuel between clock reads; the refused 32,700-character host, 2,000-digit label and 32 labels of 1,000 digits
-cost 3.0M, 1.6M and 3.1M; the `origin` reads of a blob URL cost 3.6M for the worst accepted path (3,600 three-byte
-characters, 32,400 once encoded), 1.7M for four valid 63-character labels, and 1.6M, 3.1M and 1.6M for the refused label, the 32
-labels and a 144 KiB path. Full UTS 46 would add ICU4X and about fifteen crates for a case a verb can avoid by writing
+cost 3.0M, 1.6M and 3.1M; the `origin` reads of a blob URL cost at most 8.5M (an inner opaque path of 32 Ki characters, the blob inside a blob), 5.9M
+for a path of 32,740 characters that each encode to three, 1.7M for four valid 63-character labels, and 1.6M, 3.1M and 1.6M for the
+refused label, the 32 labels and a 144 KiB path. Full UTS 46 would add ICU4X and about fifteen crates for a case a verb can avoid by writing
 the `xn--` form.
 
 **D12 — `obj.getBytes()` (restactd#2221).** The host's byte vector was adopted by the engine without the script heap
@@ -191,8 +192,10 @@ bytes into an engine allocation, the same helper the web globals use.
   inventoried in `examples/js-runner/quickjs/POLL-INVENTORY.md`. The input cap bounds the `url` crate's single parse stretch:
   3.6M for a path of 32 Ki ASCII characters (about 110 fuel a byte); the byte limit holds the wider characters to 48 KiB of UTF-8
   (144 KiB percent-encoded), so 24 Ki two-byte characters reach 7.7M, 16 Ki three-byte 7.5M and 12 Ki astral 7.3M (7.9M with a
-  32 Ki base, the two parses), and the host scan keeps the punycode decode, the one stretch that was over the ceiling, under it
-  (D11), as does the `origin` getter of a blob URL: no URL stretch is over the ceiling. The whole operation
+  32 Ki base, the two parses). The opaque path of a non-special scheme costs more a character than a special one: the worst
+  parse measured is 9.9M, for `foo:` and 24,574 two-byte characters (8.9M for three-byte, 8.3M for astral, 8.5M for 32 Ki spaces,
+  9.5M for 32 Ki C0 controls), the figure nearest the ceiling. The host scan keeps the punycode decode, the one stretch that was
+  over the ceiling, under it (D11), as does the `origin` getter of a blob URL: no URL stretch is over the ceiling. The whole operation
   costs more than a stretch, as the figures above say. A
   linked `URLSearchParams` is held to a 32 Ki query, so its rewrite is at most about 3M (a mutation past it is a `TypeError`),
   and no URL, setter or rewrite result is longer than `MAX_HREF`; the flatten of a wide rope and the free of many small
