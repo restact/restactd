@@ -91,7 +91,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `5ada1af835be1bbb249674597daf3f0c50f57b5ebc136ff9fd906713de348daf`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `0b8c69234f3ce32def27887be72e0246e2e5975c5def77f3c0685a8636e9ac63`, measured 2026-12-16. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -103,9 +103,9 @@ Runner sha256 `5ada1af835be1bbb249674597daf3f0c50f57b5ebc136ff9fd906713de348daf`
 | flat concatenation | #1490 | 4,000 chars + 1 wide char, 20k times | 349.1M | 62.8 ms |
 | typed array from array-like | #1871 | new Uint8Array({length: 4 << 20}) | 7.1M | 1.3 ms |
 | typed array from typed array | #1871 | new Float64Array(u8), u8 of 2 Mi | 8.4M | 1.5 ms |
-| typed array from array-like | #1871 | new Float64Array(a), a an Array of 128 Ki with no iterator | 9.2M | 1.6 ms |
+| typed array from array-like | #1871 | new Float64Array(a), a an Array of 128 Ki with no iterator | 9.1M | 1.6 ms |
 | typed array from typed array | #1871 | new BigUint64Array(b), b a BigInt64Array of 512 Ki | 8.0M | 1.4 ms |
-| TypedArray.from | #1871 | Uint8Array.from({length: 4 << 20}) | 7.4M | 1.3 ms |
+| TypedArray.from | #1871 | Uint8Array.from({length: 4 << 20}) | 7.3M | 1.3 ms |
 | TypedArray.from | #1871 | Uint8Array.from(u8), u8 of 128 Ki | 9.2M | 1.7 ms |
 | GC over a large live source | #1473 | new Float64Array(a), a an Array of 512 Ki with no iterator | 25.8M | 4.6 ms |
 | GC over a large live source | #1473 | Uint8Array.from(u8), u8 of 2 Mi | 88.8M | 16.0 ms |
@@ -133,12 +133,16 @@ Runner sha256 `5ada1af835be1bbb249674597daf3f0c50f57b5ebc136ff9fd906713de348daf`
 | script compile | #1648 | new Function of 200k statements (1.6 MB) | 1992.8M | 358.7 ms |
 | regexp compile | #1648 | 16,000 forward named back-references | 18.9M | 3.4 ms |
 | hash chain | #1674 | 2,988 crafted 4-char keys of one hash: add them, then look up an absent one | 7.6M | 1.4 ms |
-| TextDecoder | #2198 | decode of a Uint8Array of 8 Mi ASCII bytes | 152.6M | 27.5 ms |
-| TextDecoder | #2198 | decode of 6 Mi bytes of three-byte sequences, a wide result of 2 Mi chars | 570.5M | 102.7 ms |
-| TextEncoder | #2198 | encode of a narrow string of 4 Mi chars | 67.1M | 12.1 ms |
-| TextEncoder | #2198 | encode of a wide string of 2 Mi chars | 119.5M | 21.5 ms |
-| TextEncoder | #2198 | encodeInto of a narrow string of 4 Mi chars into 4 MiB | 67.1M | 12.1 ms |
-| crypto.getRandomValues | #2198 | getRandomValues of a Uint8Array of 64 KiB | 1.8M | 329 us |
+| TextDecoder | #2198 | decode of a Uint8Array of 8 Mi ASCII bytes | 1.6M | 289 us |
+| TextDecoder | #2198 | decode of 6 Mi bytes of three-byte sequences, a wide result of 2 Mi chars | 3.8M | 687 us |
+| TextEncoder | #2198 | encode of a narrow string of 4 Mi chars | 3.1M | 550 us |
+| TextEncoder | #2198 | encode of a wide string of 2 Mi chars | 4.5M | 804 us |
+| TextEncoder | #2198 | encodeInto of a narrow string of 4 Mi chars into 4 MiB | 2.8M | 503 us |
+| TextDecoder | #2198 | decode of 4 Mi bytes of 0xff, a wide result of 4 Mi replacement characters | 3.4M | 611 us |
+| TextDecoder | #2198 | first read of the 4 Mi char string a decode returned (a rope of its pieces) | 4.5M | 815 us |
+| TextEncoder | #2198 | encode of a string of 2 Mi lone surrogates | 3.7M | 659 us |
+| TextEncoder | #2198 | encode of 1 Mi astral characters (2 Mi chars of surrogate pairs) | 4.2M | 762 us |
+| crypto.getRandomValues | #2198 | getRandomValues of a Uint8Array of 64 KiB | 1.6M | 289 us |
 | prototype chain | #1676 | read a missing property through a chain of 100k objects | 6.2M | 1.1 ms |
 | prototype chain | #1676 | setPrototypeOf cycle check over a chain of 100k objects | 2.5M | 452 us |
 | TypedArray sort tail | #1675 | Float64Array of 512 Ki, already sorted | 421.6M | 75.9 ms |
@@ -154,9 +158,9 @@ Runner sha256 `5ada1af835be1bbb249674597daf3f0c50f57b5ebc136ff9fd906713de348daf`
 | huge free | #1489 | drop the object JSON.parse returned for 100k string-named properties | 33.6M | 6.1 ms |
 | JSON.parse reviver | #1874 | reviver over an array of 5,000 elements | 5.9M | 1.1 ms |
 | JSON.parse reviver | #1874 | reviver over an array of 50,000 elements | 6.0M | 1.1 ms |
-| JSON.parse reviver | #1874 | reviver over an object of 5,000 properties | 5.2M | 938 us |
+| JSON.parse reviver | #1874 | reviver over an object of 5,000 properties | 5.2M | 935 us |
 | JSON.parse reviver | #1874 | reviver over an object of 5,000 integer-named properties | 7.0M | 1.3 ms |
-| Proxy own keys | #1874 | Object.keys of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 8.1M | 1.5 ms |
+| Proxy own keys | #1874 | Object.keys of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 8.2M | 1.5 ms |
 | Proxy own keys | #1874 | JSON.stringify of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 8.1M | 1.5 ms |
 | Proxy own keys | #1874 | Reflect.ownKeys of a Proxy of 5,000 keys (no descriptor reads) | 4.8M | 872 us |
 | JSON.parse text | #1874 | 4 Mi spaces inside an array | 8.0M | 1.4 ms |

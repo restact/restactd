@@ -6,6 +6,7 @@
 
 use super::buffer::{self, Kind};
 use super::meter;
+use crate::heap::Charge;
 use crate::live;
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::class::{JsClass, Readable, Trace, Tracer};
@@ -13,11 +14,8 @@ use rquickjs::convert::Coerced;
 use rquickjs::function::{IntoJsFunc, Opt, Params, RustFunction, This};
 use rquickjs::object::{Accessor, Property};
 use rquickjs::{Class, Constructor, Ctx, Exception, Function, JsLifetime, Object, Result, Value};
-use std::borrow::Cow;
 use std::cell::Cell;
 
-/// The most input a native step handles between charges.
-const PIECE: usize = 256 * 1024;
 const REPLACEMENT: [u8; 3] = [0xEF, 0xBF, 0xBD];
 
 pub(crate) struct Encoder;
@@ -62,15 +60,14 @@ macro_rules! plain_class {
 plain_class!(Encoder, "TextEncoder", encoder_prototype);
 plain_class!(Decoder, "TextDecoder", decoder_prototype);
 
-pub(crate) fn install<'js>(ctx: &Ctx<'js>, g: &Object<'js>) -> Result<()> {
-    g.prop(
-        "TextEncoder",
-        Property::from(constructor::<Encoder>(ctx, "TextEncoder", 0, new_encoder)?).writable().configurable(),
-    )?;
-    g.prop(
-        "TextDecoder",
-        Property::from(constructor::<Decoder>(ctx, "TextDecoder", 0, new_decoder)?).writable().configurable(),
-    )
+/// The `TextEncoder` constructor, built when a script first reads the name.
+pub(crate) fn encoder<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    Ok(constructor::<Encoder>(ctx, "TextEncoder", 0, new_encoder)?.into_value())
+}
+
+/// The `TextDecoder` constructor, built when a script first reads the name.
+pub(crate) fn decoder<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    Ok(constructor::<Decoder>(ctx, "TextDecoder", 0, new_decoder)?.into_value())
 }
 
 /// A constructor that needs `new`. `build` converts the arguments, which can run script; the prototype is read from `new.target`
@@ -198,54 +195,121 @@ fn text_of<'js>(ctx: &Ctx<'js>, v: Option<Value<'js>>) -> Result<Value<'js>> {
     }
 }
 
-fn encode<'js>(ctx: &Ctx<'js>, text: &Value<'js>) -> Result<Value<'js>> {
-    meter::charge(ctx, buffer::string_len(ctx, text)? / 16 + 1)?;
-    buffer::with_wtf8(ctx, text, |bytes| {
-        meter::charge(ctx, bytes.len() / 16)?;
-        if std::str::from_utf8(bytes).is_ok() {
-            return buffer::new_uint8_array(ctx, bytes);
-        }
-        let _hold = meter::hold(ctx, bytes.len())?;
-        let scrubbed = scrub(ctx, bytes)?;
-        buffer::new_uint8_array(ctx, &scrubbed)
-    })
+/// Chars one native step converts: the engine's conversion of a string costs up to about 200 fuel a char (a lone surrogate), so
+/// a step stays well under the 10M fuel ADR-0182 allows between clock reads.
+const STEP: usize = 32 * 1024;
+
+/// Whether `bytes` (the engine's WTF-8) ends in a lone high surrogate, which the next char may complete.
+fn ends_in_high_surrogate(bytes: &[u8]) -> bool {
+    bytes.len() >= 3 && bytes[bytes.len() - 3] == 0xED && (0xA0..=0xAF).contains(&bytes[bytes.len() - 2])
 }
 
-/// The engine's WTF-8 with each lone surrogate (`ED A0..BF xx`) replaced by U+FFFD, which is three bytes too.
-fn scrub(ctx: &Ctx, bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(bytes.len());
+/// Calls `f` on the string's WTF-8, in pieces of at most `STEP` chars when it is longer (each piece cut so no surrogate pair is
+/// split), charging each piece. `f` runs no script and returns whether to go on.
+fn each_piece<'js>(ctx: &Ctx<'js>, text: &Value<'js>, mut f: impl FnMut(&[u8]) -> Result<bool>) -> Result<()> {
+    let len = buffer::string_len(ctx, text)?;
+    if len <= STEP {
+        meter::charge(ctx, len / 4 + 1)?;
+        return buffer::with_wtf8(ctx, text, |bytes| f(bytes).map(drop));
+    }
+    let slicer = buffer::Slicer::new(ctx)?;
+    let mut from = 0;
+    while from < len {
+        let to = (from + STEP).min(len);
+        meter::charge(ctx, (to - from) / 4 + 1)?;
+        let piece = slicer.slice(text, from, to)?;
+        let (go, next) = buffer::with_wtf8(ctx, &piece, |bytes| {
+            // A pair cut by the piece's end is read whole by the next piece.
+            let (bytes, next) = if to < len && ends_in_high_surrogate(bytes) {
+                (&bytes[..bytes.len() - 3], to - 1)
+            } else {
+                (bytes, to)
+            };
+            f(bytes).map(|go| (go, next))
+        })?;
+        if !go {
+            break;
+        }
+        from = next;
+    }
+    Ok(())
+}
+
+fn encode<'js>(ctx: &Ctx<'js>, text: &Value<'js>) -> Result<Value<'js>> {
+    let len = buffer::string_len(ctx, text)?;
+    if len <= STEP {
+        meter::charge(ctx, len / 4 + 1)?;
+        return buffer::with_wtf8(ctx, text, |bytes| {
+            meter::charge(ctx, bytes.len() / 16)?;
+            if !has_surrogate_lead(bytes) {
+                return buffer::new_uint8_array(ctx, bytes);
+            }
+            let _hold = meter::hold(ctx, bytes.len())?;
+            let mut scrubbed = Vec::with_capacity(bytes.len());
+            scrub_into(ctx, &mut scrubbed, bytes)?;
+            buffer::new_uint8_array(ctx, &scrubbed)
+        });
+    }
+    // The output's size is known only when every piece is converted, so the pieces wait in scratch the cap is told about, and
+    // none is ever copied to make room for the next.
+    let mut holds = Vec::new();
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    each_piece(ctx, text, |bytes| {
+        holds.push(meter::hold(ctx, bytes.len())?);
+        let mut part = Vec::with_capacity(bytes.len());
+        scrub_into(ctx, &mut part, bytes)?;
+        parts.push(part);
+        Ok(true)
+    })?;
+    buffer::new_uint8_array_of(ctx, &parts)
+}
+
+/// Whether `bytes` (the engine's WTF-8) may hold a lone surrogate: every one starts with `ED`. Without that byte the text is
+/// UTF-8 already, and the search is cheaper than validating it.
+fn has_surrogate_lead(bytes: &[u8]) -> bool {
+    bytes.contains(&0xED)
+}
+
+/// Appends the engine's WTF-8 with each lone surrogate (`ED A0..BF xx`) replaced by U+FFFD, which is three bytes too.
+fn scrub_into(ctx: &Ctx, out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    let start = out.len();
+    out.extend_from_slice(bytes);
+    if !has_surrogate_lead(bytes) {
+        return Ok(());
+    }
+    let tail = &mut out[start..];
     let mut i = 0;
-    while i < bytes.len() {
-        let end = (i + PIECE).min(bytes.len());
-        meter::charge(ctx, (end - i) / 16 + 1)?;
-        while i < end {
-            match bytes[i..end].iter().position(|&b| b == 0xED) {
-                None => {
-                    out.extend_from_slice(&bytes[i..end]);
-                    i = end;
-                }
-                Some(p) => {
-                    out.extend_from_slice(&bytes[i..i + p]);
-                    i += p;
-                    if bytes.get(i + 1).is_some_and(|&b| b >= 0xA0) {
-                        out.extend_from_slice(&REPLACEMENT);
-                        i += 3;
-                    } else {
-                        out.push(0xED);
-                        i += 1;
-                    }
-                }
+    while i < tail.len() {
+        let end = (i + 16 * 1024).min(tail.len());
+        meter::charge(ctx, (end - i) / 4 + 1)?;
+        while let Some(p) = tail[i..end].iter().position(|&b| b == 0xED) {
+            i += p;
+            if tail.get(i + 1).is_some_and(|&b| b >= 0xA0) && i + 3 <= tail.len() {
+                tail[i..i + 3].copy_from_slice(&REPLACEMENT);
+                i += 3;
+            } else {
+                i += 1;
+            }
+            if i >= end {
+                break;
             }
         }
+        i = i.max(end);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn encode_into<'js>(ctx: &Ctx<'js>, text: &Value<'js>, dest: &Value<'js>, kind: Kind) -> Result<Value<'js>> {
-    meter::charge(ctx, buffer::string_len(ctx, text)? / 16 + 1)?;
-    let (read, written) = buffer::with_wtf8(ctx, text, |src| {
-        let done = buffer::with_bytes(ctx, dest, kind, |dst| write_into(ctx, src, dst))?;
-        Ok(done.unwrap_or((0, 0)))
+    let (mut read, mut written) = (0, 0);
+    each_piece(ctx, text, |src| {
+        // The destination is read again for each piece, which runs no script between the read and the copy.
+        let done = buffer::with_bytes(ctx, dest, kind, |dst| {
+            let room = dst.get_mut(written..).unwrap_or_default();
+            write_into(ctx, src, room)
+        })?;
+        let Some((r, w, all)) = done else { return Ok(false) };
+        (read, written) = (read + r, written + w);
+        Ok(all)
     })?;
     let result = Object::new(ctx.clone())?;
     let member = |v: usize| Property::from(v as f64).writable().enumerable().configurable();
@@ -254,36 +318,43 @@ fn encode_into<'js>(ctx: &Ctx<'js>, text: &Value<'js>, dest: &Value<'js>, kind: 
     Ok(result.into_value())
 }
 
-/// Copies whole code points of `src` into `dst` while they fit; returns the UTF-16 units read and the bytes written.
-fn write_into(ctx: &Ctx, src: &[u8], dst: &mut [u8]) -> Result<(usize, usize)> {
+/// Copies whole code points of `src` into `dst` while they fit; returns the UTF-16 units read, the bytes written and whether
+/// all of `src` went.
+fn write_into(ctx: &Ctx, src: &[u8], dst: &mut [u8]) -> Result<(usize, usize, bool)> {
+    meter::charge(ctx, src.len() / 8 + 1)?;
     let (mut i, mut w, mut read) = (0, 0, 0);
     while i < src.len() {
-        let end = (i + PIECE).min(src.len());
-        meter::charge(ctx, (end - i) / 16 + 1)?;
-        while i < end {
-            let b = src[i];
-            let len = if b < 0x80 {
-                1
-            } else if b < 0xE0 {
-                2
-            } else if b < 0xF0 {
-                3
-            } else {
-                4
-            };
-            let Some(from) = src.get(i..i + len) else { return Ok((read, w)) };
-            let Some(to) = dst.get_mut(w..w + len) else { return Ok((read, w)) };
-            if len == 3 && b == 0xED && from[1] >= 0xA0 {
-                to.copy_from_slice(&REPLACEMENT);
-            } else {
-                to.copy_from_slice(from);
-            }
-            i += len;
-            w += len;
-            read += if len == 4 { 2 } else { 1 };
+        // An ASCII run goes in one copy.
+        let run = src[i..].iter().position(|&b| b >= 0x80).unwrap_or(src.len() - i);
+        let n = run.min(dst.len() - w);
+        dst[w..w + n].copy_from_slice(&src[i..i + n]);
+        (i, w, read) = (i + n, w + n, read + n);
+        if n < run {
+            return Ok((read, w, false));
         }
+        if i == src.len() {
+            break;
+        }
+        let b = src[i];
+        let len = if b < 0xE0 {
+            2
+        } else if b < 0xF0 {
+            3
+        } else {
+            4
+        };
+        let Some(from) = src.get(i..i + len) else { return Ok((read, w, false)) };
+        let Some(to) = dst.get_mut(w..w + len) else { return Ok((read, w, false)) };
+        if len == 3 && b == 0xED && from[1] >= 0xA0 {
+            to.copy_from_slice(&REPLACEMENT);
+        } else {
+            to.copy_from_slice(from);
+        }
+        i += len;
+        w += len;
+        read += if len == 4 { 2 } else { 1 };
     }
-    Ok((read, w))
+    Ok((read, w, true))
 }
 
 fn new_decoder<'js>(ctx: &Ctx<'js>, params: &Params<'_, 'js>) -> Result<Decoder> {
@@ -436,8 +507,115 @@ fn sequence_len(lead: u8) -> usize {
 /// A decode's result: the text as a JS string (`None` when a fatal decoder met an error) and the decoder's next state.
 type Decoded<'js> = (Option<Value<'js>>, DecState);
 
-/// The WHATWG UTF-8 decoder over one call's bytes. The result is a string the engine builds; Rust holds scratch only when
-/// something must be replaced or joined, and then under a `Charge`.
+/// Input a walk validates between charges, and the text one engine string is built from. At about 90 fuel a byte for the
+/// widest text the engine builds, a piece stays well under the 10M fuel ADR-0182 allows between clock reads.
+const WINDOW: usize = 32 * 1024;
+/// Poll units charged for one replacement, which costs a few hundred fuel to find and write.
+const REPLACEMENT_UNITS: usize = 4;
+
+/// The text of one decode, built as pieces of at most `WINDOW` bytes joined into a balanced rope by the engine, so no step
+/// handles the whole input at once and no copy of it is made.
+struct Text<'a, 'js> {
+    ctx: &'a Ctx<'js>,
+    /// Bytes waiting for the next piece, at most `WINDOW`.
+    scratch: Vec<u8>,
+    _hold: Option<Charge>,
+    /// Finished pieces; each holds twice the pieces of the one under it, so the joins nest to the depth of a binary tree.
+    joined: Vec<(Value<'js>, u32)>,
+    /// Whether a leading byte-order mark is dropped, and whether the stream's first text has been seen.
+    strip_bom: bool,
+    seen: bool,
+}
+
+impl<'a, 'js> Text<'a, 'js> {
+    fn new(ctx: &'a Ctx<'js>, strip_bom: bool, seen: bool) -> Self {
+        Text { ctx, scratch: Vec::new(), _hold: None, joined: Vec::new(), strip_bom, seen }
+    }
+
+    /// Adds whole characters of valid UTF-8.
+    fn emit(&mut self, mut bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if !self.seen {
+            self.seen = true;
+            if self.strip_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                bytes = &bytes[3..];
+            }
+        }
+        while !bytes.is_empty() {
+            if self.scratch.is_empty() && bytes.len() >= WINDOW {
+                let n = floor_boundary(bytes, WINDOW);
+                self.piece(&bytes[..n])?;
+                bytes = &bytes[n..];
+                continue;
+            }
+            if WINDOW - self.scratch.len() < 4 {
+                self.flush()?;
+                continue;
+            }
+            if self._hold.is_none() {
+                self._hold = Some(meter::hold(self.ctx, WINDOW + 8)?);
+            }
+            let room = WINDOW - self.scratch.len();
+            let n = if bytes.len() <= room { bytes.len() } else { floor_boundary(bytes, room) };
+            self.scratch.extend_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.scratch.is_empty() {
+            return Ok(());
+        }
+        let scratch = std::mem::take(&mut self.scratch);
+        let done = self.piece(&scratch);
+        self.scratch = scratch;
+        self.scratch.clear();
+        done
+    }
+
+    /// Builds one engine string from `bytes` and joins it to the ones before. Charged by its size: the engine's conversion
+    /// costs 45 fuel a byte for ASCII and about twice that for wide text.
+    fn piece(&mut self, bytes: &[u8]) -> Result<()> {
+        meter::charge(self.ctx, bytes.len() / 2 + 1)?;
+        let mut cur = (buffer::new_string(self.ctx, bytes)?, 0);
+        while self.joined.last().is_some_and(|top| top.1 == cur.1) {
+            let Some((below, _)) = self.joined.pop() else { break };
+            cur = (buffer::concat(self.ctx, below, cur.0)?, cur.1 + 1);
+        }
+        self.joined.push(cur);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Value<'js>> {
+        if self.joined.is_empty() {
+            // One piece, as nearly every decode is, needs no join.
+            meter::charge(self.ctx, self.scratch.len() / 2 + 1)?;
+            return buffer::new_string(self.ctx, &self.scratch);
+        }
+        self.flush()?;
+        let Some((mut text, _)) = self.joined.pop() else { return buffer::new_string(self.ctx, b"") };
+        while let Some((below, _)) = self.joined.pop() {
+            text = buffer::concat(self.ctx, below, text)?;
+        }
+        Ok(text)
+    }
+}
+
+/// The largest length at most `n` at which `bytes` (whole characters) can be cut.
+fn floor_boundary(bytes: &[u8], mut n: usize) -> usize {
+    if n >= bytes.len() {
+        return bytes.len();
+    }
+    while n > 0 && bytes[n] & 0xC0 == 0x80 {
+        n -= 1;
+    }
+    n
+}
+
+/// The WHATWG UTF-8 decoder over one call's bytes. The result is a string the engine builds, in pieces (see `Text`).
 fn decode<'js>(
     ctx: &Ctx<'js>,
     input: &[u8],
@@ -447,7 +625,7 @@ fn decode<'js>(
     stream: bool,
 ) -> Result<Decoded<'js>> {
     let invalid = || Ok((None, DecState::default()));
-    let mut head: Vec<u8> = Vec::new();
+    let mut out = Text::new(ctx, !ignore_bom, state.bom_seen);
     let mut pos = 0;
     let mut tail = (state.pending, state.pending_len);
     if state.pending_len > 0 {
@@ -461,7 +639,7 @@ fn decode<'js>(
                 n += 1;
                 pos += 1;
                 if n == need {
-                    head.extend_from_slice(&seq[..n]);
+                    out.emit(&seq[..n])?;
                     n = 0;
                     break;
                 }
@@ -469,7 +647,7 @@ fn decode<'js>(
                 if fatal {
                     return invalid();
                 }
-                head.extend_from_slice(&REPLACEMENT);
+                out.emit(&REPLACEMENT)?;
                 n = 0;
                 break;
             }
@@ -482,110 +660,80 @@ fn decode<'js>(
             } else if fatal {
                 return invalid();
             } else {
-                head.extend_from_slice(&REPLACEMENT);
+                out.emit(&REPLACEMENT)?;
             }
         }
     }
-    let rest = &input[pos..];
-    let walked = walk(ctx, rest, stream, &mut |_| Ok(()))?;
-    if fatal && walked.bad > 0 {
-        return invalid();
+    let Some(cut) = walk(ctx, &input[pos..], stream, fatal, &mut out)? else { return invalid() };
+    if cut.1 > 0 {
+        tail = cut;
     }
-    if walked.bad == 0 && head.is_empty() {
-        let (kept, left) = (&rest[..rest.len() - walked.tail_len], walked.tail);
-        let tail = if walked.tail_len > 0 { (left, walked.tail_len) } else { tail };
-        return finish(ctx, Cow::Borrowed(kept), tail, state, ignore_bom, stream);
-    }
-    // Something is replaced or joined: build the text in scratch, sized from the walk.
-    let out_len = head.len() + walked.valid + REPLACEMENT.len() * walked.bad;
-    let _hold = meter::hold(ctx, out_len)?;
-    let mut out = Vec::with_capacity(out_len);
-    out.extend_from_slice(&head);
-    walk(ctx, rest, stream, &mut |piece| {
-        match piece {
-            Piece::Valid(v) => out.extend_from_slice(v),
-            Piece::Bad => out.extend_from_slice(&REPLACEMENT),
-        }
-        Ok(())
-    })?;
-    let tail = if walked.tail_len > 0 { (walked.tail, walked.tail_len) } else { tail };
-    finish(ctx, Cow::Owned(out), tail, state, ignore_bom, stream)
-}
-
-fn finish<'js>(
-    ctx: &Ctx<'js>,
-    text: Cow<[u8]>,
-    tail: ([u8; 3], usize),
-    before: DecState,
-    ignore_bom: bool,
-    stream: bool,
-) -> Result<Decoded<'js>> {
-    let mut bom_seen = before.bom_seen;
-    let mut text: &[u8] = &text;
-    if !text.is_empty() {
-        if !bom_seen && !ignore_bom && text.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            text = &text[3..];
-        }
-        bom_seen = true;
-    }
-    meter::charge(ctx, text.len() / 16 + 1)?;
-    let value = buffer::new_string(ctx, text)?;
+    let bom_seen = out.seen;
+    let value = out.finish()?;
     let next = if stream { DecState { pending: tail.0, pending_len: tail.1, bom_seen } } else { DecState::default() };
     Ok((Some(value), next))
 }
 
-enum Piece<'a> {
-    Valid(&'a [u8]),
-    Bad,
-}
-
-struct Walked {
-    /// Bytes of valid text.
-    valid: usize,
-    /// Replacements to make (one per maximal invalid subpart).
-    bad: usize,
-    /// A character cut off by the end of the input, when streaming.
-    tail: [u8; 3],
-    tail_len: usize,
-}
-
-/// Walks `rest` in pieces, charging each, and hands the valid runs and the replacements to `sink`. A character cut by a piece's
-/// end moves to the next piece; one cut by the end of the input is held when `stream`, else replaced.
-fn walk<'a, 'js>(
+/// Walks `rest` in windows, charging each, and adds the valid runs and the replacements to `out`. A character cut by a
+/// window's end moves to the next window; one cut by the end of the input is returned when `stream`, else replaced. `None`:
+/// a fatal decoder met an error.
+fn walk<'js>(
     ctx: &Ctx<'js>,
-    rest: &'a [u8],
+    rest: &[u8],
     stream: bool,
-    sink: &mut dyn FnMut(Piece<'a>) -> Result<()>,
-) -> Result<Walked> {
-    let mut w = Walked { valid: 0, bad: 0, tail: [0; 3], tail_len: 0 };
+    fatal: bool,
+    out: &mut Text<'_, 'js>,
+) -> Result<Option<([u8; 3], usize)>> {
+    let mut cut = ([0u8; 3], 0);
     let mut i = 0;
     while i < rest.len() {
-        let end = (i + PIECE).min(rest.len());
-        meter::charge(ctx, (end - i) / 16 + 1)?;
+        let end = (i + WINDOW).min(rest.len());
         let mut next = end;
-        let mut chunks = rest[i..end].utf8_chunks().peekable();
-        while let Some(chunk) = chunks.next() {
-            let valid = chunk.valid().as_bytes();
-            if !valid.is_empty() {
-                w.valid += valid.len();
-                sink(Piece::Valid(valid))?;
-            }
-            let bad = chunk.invalid();
-            if bad.is_empty() {
-                continue;
-            }
-            let last = chunks.peek().is_none();
-            if last && is_prefix(bad) && end < rest.len() {
-                next = end - bad.len();
-            } else if last && is_prefix(bad) && stream {
-                w.tail[..bad.len()].copy_from_slice(bad);
-                w.tail_len = bad.len();
-            } else {
-                w.bad += 1;
-                sink(Piece::Bad)?;
+        let mut owed = 0;
+        let mut w = &rest[i..end];
+        loop {
+            let e = match std::str::from_utf8(w) {
+                Ok(_) => {
+                    out.emit(w)?;
+                    break;
+                }
+                Err(e) => e,
+            };
+            let (good, after) = w.split_at(e.valid_up_to());
+            out.emit(good)?;
+            match e.error_len() {
+                Some(n) => {
+                    if fatal {
+                        return Ok(None);
+                    }
+                    out.emit(&REPLACEMENT)?;
+                    owed += REPLACEMENT_UNITS;
+                    if owed >= 1024 {
+                        meter::charge(ctx, owed)?;
+                        owed = 0;
+                    }
+                    w = &after[n..];
+                }
+                None if end < rest.len() => {
+                    next = end - after.len();
+                    break;
+                }
+                None if stream => {
+                    cut.0[..after.len()].copy_from_slice(after);
+                    cut.1 = after.len();
+                    break;
+                }
+                None => {
+                    if fatal {
+                        return Ok(None);
+                    }
+                    out.emit(&REPLACEMENT)?;
+                    break;
+                }
             }
         }
+        meter::charge(ctx, (next - i) / 16 + 1 + owed)?;
         i = next;
     }
-    Ok(w)
+    Ok(Some(cut))
 }

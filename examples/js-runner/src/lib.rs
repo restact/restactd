@@ -85,6 +85,8 @@ mod web_crypto_tests;
 #[cfg(test)]
 mod web_hostile_tests;
 #[cfg(test)]
+mod web_lazy_tests;
+#[cfg(test)]
 mod web_misc_tests;
 #[cfg(test)]
 mod web_text_tests;
@@ -273,7 +275,6 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
     let tripped = Rc::new(Cell::new(false));
     TRIP_FLAG.with(|f| *f.borrow_mut() = Some(tripped.clone()));
     POLL.with(|p| p.set(PollState { ticks: 0, max: max_ticks, after_trip: 0, after_overflow: 0 }));
-    web::meter::reset();
     rt.set_interrupt_handler(Some(Box::new(poll_tick)));
     Ok((rt, tripped, refused))
 }
@@ -304,7 +305,7 @@ thread_local! {
     /// handle on the `Rc` `new_runtime` returns. `new_runtime` clears it.
     static TRIPPED: Cell<bool> = const { Cell::new(false) };
     /// The handler's counters for the call in progress; `new_runtime` resets them. Native code that charges the interrupt budget
-    /// (`web::meter`) drives the same counters, so a trip from either reads the same.
+    /// (`web::meter`, through `JS_ChargeInterrupt`) reaches the same handler, so a trip from either reads the same.
     static POLL: Cell<PollState> = const { Cell::new(PollState { ticks: 0, max: 0, after_trip: 0, after_overflow: 0 }) };
     /// The flag `new_runtime` returned, so a trip raised by native code reaches the caller's copy.
     static TRIP_FLAG: RefCell<Option<Rc<Cell<bool>>>> = const { RefCell::new(None) };
@@ -318,8 +319,8 @@ struct PollState {
     after_overflow: u32,
 }
 
-/// One tick of the interrupt budget: the engine's handler at every poll that reaches it, and `web::meter` for native work that
-/// polls nothing of its own. True when the script must stop.
+/// One tick of the interrupt budget: the engine's handler at every poll that reaches it, a `web::meter` charge for native work
+/// included. True when the script must stop.
 fn poll_tick() -> bool {
     // Every call reads the clock, the overflow branch included, so a host with no fuel can end a runaway
     // script by trapping in the import (ADR-0182, the clock-trap contract).

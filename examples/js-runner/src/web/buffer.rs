@@ -202,12 +202,61 @@ pub(crate) fn new_string<'js>(ctx: &Ctx<'js>, utf8: &[u8]) -> Result<Value<'js>>
     }
 }
 
-/// A Uint8Array whose buffer the engine allocates and fills from `bytes`, so the script heap counts it. Never an adopted Rust
-/// `Vec`, which the cap would not see.
-pub(crate) fn new_uint8_array<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> Result<Value<'js>> {
-    // SAFETY: the engine copies `bytes`; a failure leaves its exception pending.
+/// Bytes copied between charges: a plain copy costs about two fuel a byte.
+const COPY_CHUNK: usize = 1024 * 1024;
+
+/// The data function of an ArrayBuffer whose memory came from the engine's allocator: size 0 frees it, any other size resizes it.
+extern "C" fn buffer_data(
+    rt: *mut qjs::JSRuntime,
+    _opaque: *mut std::ffi::c_void,
+    ptr: *mut std::ffi::c_void,
+    size: qjs::size_t,
+) -> *mut std::ffi::c_void {
+    // SAFETY: `ptr` is a block of the engine's allocator, which the buffer owns.
     unsafe {
-        let a = qjs::JS_NewUint8ArrayCopy(ctx.as_raw().as_ptr(), bytes.as_ptr(), bytes.len() as qjs::size_t);
+        if size == 0 {
+            qjs::js_free_rt(rt, ptr);
+            std::ptr::null_mut()
+        } else {
+            qjs::js_realloc_rt(rt, ptr, size)
+        }
+    }
+}
+
+/// A Uint8Array whose buffer the engine allocates, so the script heap counts it, and fills from `bytes` a chunk at a time with a
+/// charge between chunks. Never an adopted Rust `Vec`, which the cap would not see.
+pub(crate) fn new_uint8_array<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> Result<Value<'js>> {
+    new_uint8_array_of(ctx, &[bytes])
+}
+
+/// [`new_uint8_array`] over the concatenation of `parts`, which are copied in one at a time.
+pub(crate) fn new_uint8_array_of<'js, P: AsRef<[u8]>>(ctx: &Ctx<'js>, parts: &[P]) -> Result<Value<'js>> {
+    let c = ctx.as_raw().as_ptr();
+    let total: usize = parts.iter().map(|p| p.as_ref().len()).sum();
+    // SAFETY: the engine's allocator hands back `total` writable bytes or null with its refusal recorded; the block is freed
+    // here until the buffer owns it.
+    unsafe {
+        let p = qjs::js_malloc(c, total.max(1) as qjs::size_t).cast::<u8>();
+        if p.is_null() {
+            return Err(Error::Exception);
+        }
+        let mut done = 0;
+        for chunk in parts.iter().flat_map(|part| part.as_ref().chunks(COPY_CHUNK)) {
+            if let Err(e) = super::meter::charge(ctx, chunk.len() / 16 + 1) {
+                qjs::js_free(c, p.cast());
+                return Err(e);
+            }
+            std::ptr::copy_nonoverlapping(chunk.as_ptr(), p.add(done), chunk.len());
+            done += chunk.len();
+        }
+        let buf = qjs::JS_NewArrayBuffer(c, p, total as qjs::size_t, 0, Some(buffer_data), std::ptr::null_mut(), false);
+        if qjs::JS_IsException(buf) {
+            qjs::js_free(c, p.cast());
+            return Err(Error::Exception);
+        }
+        let mut args = [buf];
+        let a = qjs::JS_NewTypedArray(c, 1, args.as_mut_ptr(), qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8);
+        qjs::JS_FreeValue(c, buf);
         if qjs::JS_IsException(a) {
             return Err(Error::Exception);
         }
@@ -215,10 +264,97 @@ pub(crate) fn new_uint8_array<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> Result<Value
     }
 }
 
-/// Marks a thrown error the script cannot catch, as the engine does for its own interrupt.
-pub(crate) fn mark_uncatchable(ctx: &Ctx, e: &Value) {
-    // SAFETY: `e` is a live value of `ctx`; the engine ignores a value that is not an error object.
-    unsafe { qjs::JS_SetUncatchableError(ctx.as_raw().as_ptr(), e.as_raw()) }
+/// The value's reference as a raw value the caller hands to the engine, which releases it. (`Value` has no `into_raw`, and
+/// forgetting the wrapper would leak the context handle it holds.)
+pub(crate) fn into_raw<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> qjs::JSValue {
+    // SAFETY: `v` is live; the duplicate is the reference handed over, and the wrapper releases its own.
+    unsafe { qjs::JS_DupValue(ctx.as_raw().as_ptr(), v.as_raw()) }
+}
+
+/// The concatenation the `+` operator makes of two strings: a long operand builds a rope, so joining many pieces copies
+/// nothing. Takes both references, on failure too (patch 0121).
+pub(crate) fn concat<'js>(ctx: &Ctx<'js>, a: Value<'js>, b: Value<'js>) -> Result<Value<'js>> {
+    let (a_raw, b_raw) = (into_raw(ctx, a), into_raw(ctx, b));
+    // SAFETY: both values are live string references handed over; the result is owned, or the exception is pending.
+    unsafe {
+        let s = JS_ConcatStringsOwned(ctx.as_raw().as_ptr(), a_raw, b_raw);
+        if qjs::JS_IsException(s) {
+            return Err(Error::Exception);
+        }
+        Ok(Value::from_raw(ctx.clone(), s))
+    }
+}
+
+/// Substrings of a script's string through the engine's own `String.prototype.substring`, read from a second realm no script
+/// can reach: the engine has no call that reads part of a string, and the one a script can replace must not be run on its
+/// behalf. The realm costs the engine's base objects, so it is made only for a string worth slicing.
+pub(crate) struct Slicer<'js> {
+    ctx: Ctx<'js>,
+    realm: *mut qjs::JSContext,
+    substring: qjs::JSValue,
+}
+
+impl<'js> Slicer<'js> {
+    pub(crate) fn new(ctx: &Ctx<'js>) -> Result<Self> {
+        let raw = ctx.as_raw().as_ptr();
+        // SAFETY: `raw` is the live context; the realm is released in `drop`, and every value read below is released here.
+        unsafe {
+            let realm = qjs::JS_NewContextRaw(qjs::JS_GetRuntime(raw));
+            if realm.is_null() {
+                qjs::JS_ThrowOutOfMemory(raw);
+                return Err(Error::Exception);
+            }
+            if qjs::JS_AddIntrinsicBaseObjects(realm) < 0 {
+                qjs::JS_FreeContext(realm);
+                return Err(Error::Exception);
+            }
+            let global = qjs::JS_GetGlobalObject(realm);
+            let string = qjs::JS_GetPropertyStr(realm, global, c"String".as_ptr());
+            let proto = qjs::JS_GetPropertyStr(realm, string, c"prototype".as_ptr());
+            let substring = qjs::JS_GetPropertyStr(realm, proto, c"substring".as_ptr());
+            for v in [proto, string, global] {
+                qjs::JS_FreeValue(realm, v);
+            }
+            if qjs::JS_IsException(substring) || !qjs::JS_IsFunction(realm, substring) {
+                qjs::JS_FreeValue(realm, substring);
+                qjs::JS_FreeContext(realm);
+                return Err(Error::Exception);
+            }
+            Ok(Slicer { ctx: ctx.clone(), realm, substring })
+        }
+    }
+
+    /// The UTF-16 units `from..to` of `s`, which is a string value.
+    pub(crate) fn slice(&self, s: &Value<'js>, from: usize, to: usize) -> Result<Value<'js>> {
+        let mut args = [
+            Value::new_int(self.ctx.clone(), from as i32).as_raw(),
+            Value::new_int(self.ctx.clone(), to as i32).as_raw(),
+        ];
+        // SAFETY: the function, `s` and the numbers are live; the call is a builtin that runs no script, and its result is
+        // owned or the exception is pending.
+        unsafe {
+            let r = qjs::JS_Call(self.realm, self.substring, s.as_raw(), 2, args.as_mut_ptr());
+            if qjs::JS_IsException(r) {
+                return Err(Error::Exception);
+            }
+            Ok(Value::from_raw(self.ctx.clone(), r))
+        }
+    }
+}
+
+impl Drop for Slicer<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the function and the realm are the ones `new` made, released once.
+        unsafe {
+            qjs::JS_FreeValue(self.realm, self.substring);
+            qjs::JS_FreeContext(self.realm);
+        }
+    }
+}
+
+extern "C" {
+    /// Defined by the vendored QuickJS (patch 0121), declared in no header: the rope-aware concatenation of the `+` operator.
+    fn JS_ConcatStringsOwned(ctx: *mut qjs::JSContext, a: qjs::JSValue, b: qjs::JSValue) -> qjs::JSValue;
 }
 
 /// Asks the engine's allocator for `bytes`. The counting allocator refuses what would pass the cap, and the engine records the

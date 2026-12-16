@@ -3,41 +3,32 @@
 
 use super::buffer;
 use crate::heap::Charge;
-use rquickjs::{Ctx, Error, Result};
-use std::cell::Cell;
+use rquickjs::{qjs, Ctx, Error, Result};
+use std::ffi::c_int;
 
-/// Poll units in one tick: the engine's `JS_INTERRUPT_COUNTER_INIT`.
+/// Poll units in one tick: the engine's `JS_INTERRUPT_COUNTER_INIT`. The engine clamps one charge to it.
 const TICK_UNITS: usize = 10_000;
 
-thread_local! {
-    /// Units charged toward the next tick.
-    static PENDING: Cell<usize> = const { Cell::new(0) };
+extern "C" {
+    /// Defined by the vendored QuickJS (patch 0121), declared in no header: `js_poll_interrupts_n` for an embedder. Returns 0, or
+    /// -1 with the engine's uncatchable stop pending when the handler ended the script.
+    fn JS_ChargeInterrupt(ctx: *mut qjs::JSContext, units: i64) -> c_int;
 }
 
-/// Starts the next call with no units owed.
-pub(crate) fn reset() {
-    PENDING.with(|p| p.set(0));
-}
-
-/// Charges `units` of native work (one per 16 bytes or characters copied or scanned) to the interrupt budget, reading the clock
-/// at each tick as the engine's handler does. Past the cap it raises the engine's uncatchable stop, so no `catch` ends it.
+/// Charges `units` of native work (one per 16 bytes or characters copied or scanned; more where the work costs more) to the
+/// interrupt budget, as the engine's own polls do. The handler reads the clock at each tick, and past the cap the engine
+/// raises its uncatchable stop, so no `catch` ends it.
 pub(crate) fn charge(ctx: &Ctx, units: usize) -> Result<()> {
-    let total = PENDING.with(Cell::get).saturating_add(units);
-    PENDING.with(|p| p.set(total % TICK_UNITS));
-    for _ in 0..total / TICK_UNITS {
-        if crate::poll_tick() {
-            return Err(stop(ctx));
+    let mut left = units;
+    while left > 0 {
+        let n = left.min(TICK_UNITS);
+        // SAFETY: `ctx` is live; the call runs only the registered interrupt handler.
+        if unsafe { JS_ChargeInterrupt(ctx.as_raw().as_ptr(), n as i64) } < 0 {
+            return Err(Error::Exception);
         }
+        left -= n;
     }
     Ok(())
-}
-
-fn stop(ctx: &Ctx) -> Error {
-    let e = crate::stopped_now().unwrap_or_else(crate::cpu_budget);
-    let _ = crate::throw(ctx, &e.code, &e.message);
-    let thrown = ctx.catch();
-    buffer::mark_uncatchable(ctx, &thrown);
-    ctx.throw(thrown)
 }
 
 /// Holds `bytes` of the script heap for Rust memory a script can make grow. When they do not fit, the engine is asked for the

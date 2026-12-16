@@ -10,7 +10,8 @@ use rquickjs::{Ctx, Exception, Function, Object, Result, Value};
 /// The most bytes one `getRandomValues` call fills.
 const MAX_BYTES: usize = 65_536;
 
-pub(crate) fn install<'js>(ctx: &Ctx<'js>, g: &Object<'js>) -> Result<()> {
+/// The `crypto` object, built when a script first reads the name.
+pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
     let crypto = Object::new(ctx.clone())?;
     let method = |f: Function<'js>| Property::from(f).writable().configurable().enumerable();
     crypto.prop(
@@ -19,7 +20,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, g: &Object<'js>) -> Result<()> {
     )?;
     crypto.prop("randomUUID", method(Function::new(ctx.clone(), random_uuid)?.with_name("randomUUID")?))?;
     crypto.prop(PredefinedAtom::SymbolToStringTag, Property::from("Crypto").configurable())?;
-    g.prop("crypto", Property::from(crypto).writable().configurable())
+    Ok(crypto.into_value())
 }
 
 fn get_random_values<'js>(ctx: Ctx<'js>, view: Opt<Value<'js>>) -> Result<Value<'js>> {

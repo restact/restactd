@@ -1,0 +1,85 @@
+//! Fuel the JS runner spends on the web globals: the trivial verb (what installing them costs a call that never touches
+//! them), the first use of each name, and the marginal fuel of one large operation (the call's fuel minus the same
+//! script without the call). A measurement, not a gate, so it is `#[ignore]`d: run it with
+//! `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test js_runner_web_cost -- --ignored --nocapture`.
+//! `RESTACT_JS_WEB_COST_REPORT=<file>` also writes the table to a file.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod js_runner_support;
+use js_runner_support::{run, shared, Opts, Outcome};
+
+const FUEL: u64 = 6_000_000_000;
+
+fn fuel(src: &str) -> u64 {
+    let sh = shared().expect("RESTACT_REQUIRE_JS=1 and a built runner");
+    let r = run(sh, src, &Opts { fuel: FUEL, ..Opts::default() });
+    assert!(matches!(r.outcome, Outcome::Returned(_)), "{src}: {:?}", r.outcome);
+    r.fuel_used
+}
+
+/// (what, setup, call): the fuel of `setup + call` less the fuel of `setup` alone.
+const OPS: &[(&str, &str, &str)] = &[
+    ("first use: typeof TextEncoder", "", "typeof TextEncoder"),
+    ("first use: new TextEncoder()", "", "new TextEncoder()"),
+    ("first use: new TextDecoder()", "", "new TextDecoder()"),
+    ("first use: typeof crypto", "", "typeof crypto"),
+    ("first use: crypto.randomUUID()", "", "crypto.randomUUID()"),
+    ("decode 16 ASCII bytes", "var u = new Uint8Array(16).fill(97), d = new TextDecoder();", "d.decode(u)"),
+    ("decode 100,000 ASCII bytes", "var u = new Uint8Array(100000).fill(97), d = new TextDecoder();", "d.decode(u)"),
+    ("decode 1 MiB ASCII", "var u = new Uint8Array(1 << 20).fill(97), d = new TextDecoder();", "d.decode(u)"),
+    ("decode 8 MiB ASCII", "var u = new Uint8Array(8 << 20).fill(97), d = new TextDecoder();", "d.decode(u)"),
+    (
+        "decode 1 MiB of three-byte sequences",
+        "var u = new Uint8Array(3 << 18), d = new TextDecoder(); for (var k = 0; k < u.length; k += 3) { u[k] = 0xe4; u[k + 1] = 0xb8; u[k + 2] = 0xad; }",
+        "d.decode(u)",
+    ),
+    (
+        "decode 1 MiB of invalid bytes",
+        "var u = new Uint8Array(1 << 20).fill(0xff), d = new TextDecoder();",
+        "d.decode(u)",
+    ),
+    ("encode 16 chars", "var s = 'a'.repeat(16), e = new TextEncoder();", "e.encode(s)"),
+    ("encode 100,000 narrow chars", "var s = 'a'.repeat(100000), e = new TextEncoder();", "e.encode(s)"),
+    ("encode 1 Mi narrow chars", "var s = 'a'.repeat(1 << 20), e = new TextEncoder();", "e.encode(s)"),
+    ("encode 4 Mi narrow chars", "var s = 'a'.repeat(4 << 20), e = new TextEncoder();", "e.encode(s)"),
+    (
+        "encode 1 Mi wide chars",
+        "var s = String.fromCharCode(256).repeat(1 << 20), e = new TextEncoder();",
+        "e.encode(s)",
+    ),
+    (
+        "encode 1 Mi chars with lone surrogates",
+        "var s = String.fromCharCode(0xd800).repeat(1 << 20), e = new TextEncoder();",
+        "e.encode(s)",
+    ),
+    (
+        "encodeInto 1 Mi narrow chars",
+        "var s = 'a'.repeat(1 << 20), e = new TextEncoder(), u = new Uint8Array(1 << 20);",
+        "e.encodeInto(s, u)",
+    ),
+    ("engine: substring of 1 Mi narrow chars", "var s = 'a'.repeat(1 << 20);", "s.substring(1, 1 << 20)"),
+    ("engine: substring of 1 Mi wide chars", "var s = String.fromCharCode(256).repeat(1 << 20);", "s.substring(1, 1 << 20)"),
+    ("engine: encode 32,768 narrow chars", "var s = 'a'.repeat(32768), e = new TextEncoder();", "e.encode(s)"),
+    ("engine: encode 32,769 narrow chars", "var s = 'a'.repeat(32769), e = new TextEncoder();", "e.encode(s)"),
+    ("engine: encode 65,536 narrow chars", "var s = 'a'.repeat(65536), e = new TextEncoder();", "e.encode(s)"),
+    ("engine: encode 32,768 chars made by substring", "var s = 'a'.repeat(40000), t = s.substring(0, 32768), e = new TextEncoder();", "e.encode(t)"),
+    ("engine: encode 32,768 chars from an array join", "var t = new Array(32769).join('a'), e = new TextEncoder();", "e.encode(t)"),
+    ("getRandomValues 64 KiB", "var u = new Uint8Array(65536);", "crypto.getRandomValues(u)"),
+];
+
+#[test]
+#[ignore = "a measurement: see the module comment"]
+fn web_cost() {
+    let trivial = fuel("function invoke(){return 'x'}");
+    let mut md = format!("| What | Fuel |\n|---|---:|\n| trivial verb | {trivial} |\n");
+    eprintln!("trivial verb {trivial}");
+    for (what, setup, call) in OPS {
+        let base = fuel(&format!("{setup}\nfunction invoke(){{ return 'x'; }}"));
+        let with = fuel(&format!("{setup}\nfunction invoke(){{ {call}; return 'x'; }}"));
+        let d = with.saturating_sub(base);
+        eprintln!("{what}: {d}");
+        md.push_str(&format!("| {what} | {d} |\n"));
+    }
+    if let Ok(p) = std::env::var("RESTACT_JS_WEB_COST_REPORT") {
+        std::fs::write(p, md).unwrap();
+    }
+}
