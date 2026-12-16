@@ -27,7 +27,7 @@ ARG RESTACT_BUILD_COMMIT
 # would not be found.
 COPY --chmod=0755 dist/${FLAVOUR}/linux-${TARGETARCH}/bin/restactd /usr/local/bin/restactd
 COPY dist/runners/js_runner.wasm dist/runners/py_runner.wasm dist/runners/SHA256SUMS /usr/local/share/restactd/runners/
-# Editor type stubs for the script tiers (js/restact.d.ts, python/restact.pyi, python/__builtins__.pyi), for a verb author to read or copy out.
+# Editor type stubs for the script tiers (js/restact.d.ts, js/restact-web.d.ts, python/restact.pyi, python/__builtins__.pyi), for a verb author to read or copy out.
 COPY dist/${FLAVOUR}/linux-${TARGETARCH}/share/restactd/types/ /usr/local/share/restactd/types/
 
 # The durable store, owned by the runtime user; the process-isolation worker re-exec inherits the uid.

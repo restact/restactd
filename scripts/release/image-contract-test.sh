@@ -129,7 +129,7 @@ setup() { # setup DIR : a scratch repo with every tarball, stub smoke scripts th
     n="$product-v$V-$triple-unknown-linux-gnu"
     mkdir -p "$TMP/mk/$n/bin"; echo bin > "$TMP/mk/$n/bin/restactd"; printf "notices\n" > "$TMP/mk/$n/THIRD-PARTY-LICENSES.txt"
     mkdir -p "$TMP/mk/$n/share/restactd/types/js" "$TMP/mk/$n/share/restactd/types/python"
-    echo dts > "$TMP/mk/$n/share/restactd/types/js/restact.d.ts"; echo pyi > "$TMP/mk/$n/share/restactd/types/python/restact.pyi"; echo builtins > "$TMP/mk/$n/share/restactd/types/python/__builtins__.pyi"
+    echo dts > "$TMP/mk/$n/share/restactd/types/js/restact.d.ts"; echo webdts > "$TMP/mk/$n/share/restactd/types/js/restact-web.d.ts"; echo pyi > "$TMP/mk/$n/share/restactd/types/python/restact.pyi"; echo builtins > "$TMP/mk/$n/share/restactd/types/python/__builtins__.pyi"
     tar -czf "$d/dist/tarballs/$n.tar.gz" -C "$TMP/mk" "$n"
   done; done
   (cd "$d" && git init -q . && git -c user.email=a@b -c user.name=n add -A && git -c user.email=a@b -c user.name=n commit -qm x)

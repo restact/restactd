@@ -9,7 +9,7 @@
 # restact-<T>.txt, restact-conformance-<T>.txt, restactd-runners.txt) is packed as THIRD-PARTY-LICENSES.txt
 # beside LICENSE. A missing flag, file or an empty file fails the run, and so does a --docs without LICENSE.
 # The binary products also take README.md and CHANGELOG.md from --docs; the runners tarball only LICENSE.
-# --docs DIR also holds sdk/js/restact.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi (the repository root in a
+# --docs DIR also holds sdk/js/restact.d.ts, sdk/js/restact-web.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi (the repository root in a
 # release): the editor type stubs for the script tiers. restactd and restactd-full carry them at share/restactd/types/{js,python}/,
 # restact at share/restact/types/{js,python}/ (0644); restact-conformance and restactd-runners carry none. A missing or empty
 # stub fails a product that ships them.
@@ -108,7 +108,8 @@ nname = "restactd-runners.txt" if product == "restactd-runners" else f"{product}
 files["THIRD-PARTY-LICENSES.txt"] = (need(os.path.join(notices, nname), "THIRD-PARTY-LICENSES source (--notices) " + nname), 0o644)
 TYPES = {"restactd": "share/restactd/types", "restactd-full": "share/restactd/types", "restact": "share/restact/types"}
 if product in TYPES:
-    for src, dst in (("sdk/js/restact.d.ts", "js/restact.d.ts"), ("sdk/python/restact.pyi", "python/restact.pyi"),
+    for src, dst in (("sdk/js/restact.d.ts", "js/restact.d.ts"), ("sdk/js/restact-web.d.ts", "js/restact-web.d.ts"),
+                     ("sdk/python/restact.pyi", "python/restact.pyi"),
                      ("sdk/python/__builtins__.pyi", "python/__builtins__.pyi")):
         files[TYPES[product] + "/" + dst] = (need(os.path.join(docs, src), "editor type stub " + src), 0o644)
 dirs = {name}

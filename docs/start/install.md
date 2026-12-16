@@ -73,11 +73,12 @@ restactd-v0.1.0-x86_64-unknown-linux-gnu/
   share/restactd/runners/py_runner.wasm
   share/restactd/runners/SHA256SUMS
   share/restactd/types/js/restact.d.ts
+  share/restactd/types/js/restact-web.d.ts
   share/restactd/types/python/restact.pyi
   share/restactd/types/python/__builtins__.pyi
 ```
 
-The `types/` files are the editor type declarations for JavaScript and Python verbs (see [Editor types](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) in the SDK readme). The `restact` client archive carries the same three under `share/restact/types/`.
+The `types/` files are the editor type declarations for JavaScript and Python verbs (see [Editor types](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) in the SDK readme). The `restact` client archive carries the same four under `share/restact/types/`.
 
 The runners tarball unpacks to the same `share/restactd/runners/` layout, beside `LICENSE` and its own `THIRD-PARTY-LICENSES.txt`, with one more directory for hosts that embed the wasm-runner (restactd itself does not load it):
 
