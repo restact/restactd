@@ -206,9 +206,8 @@ fn consequence(tool: &str) -> &'static str {
         admin::CREATE_SCHEDULE | admin::CREATE_SUBSCRIPTION => {
             " A schedule or subscription fires later with no request scope."
         }
-        tools::DEPLOY_VERB_TOOL_NAME => {
-            " A deploy can register lifecycle hooks, which run under their registrant (ADR-0187 D11)."
-        }
+        // ADR-0187 D11: a hook runs under its registrant, outside any request scope.
+        tools::DEPLOY_VERB_TOOL_NAME => " A deploy can register lifecycle hooks, which run under their registrant.",
         _ => "",
     }
 }
