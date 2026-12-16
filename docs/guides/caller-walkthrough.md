@@ -84,7 +84,9 @@ Books 1 and 9 have no `$policy`, so anyone may read them. Books 2 and 3 carry `"
 ## 4. Deploy one function as Alice
 
 ```sh
-cat > "$DEMO/summary.js" <<'EOF'
+(
+cd "$DEMO" || exit 1
+cat > summary.js <<'EOF'
 function invoke(input) {
   const page = obj.query({ prefix: "library/book/" });
   const titles = page.objects.map(r => r.properties.title);
@@ -92,7 +94,8 @@ function invoke(input) {
   return { books: titles.length, pages, titles };
 }
 EOF
-RESTACT_TOKEN=$ALICE restact deploy "$DEMO/summary.js" --verb library:summary --kind function --exec public --deny compose --deny event
+RESTACT_TOKEN=$ALICE restact deploy summary.js --verb library:summary --kind function --exec public --deny compose --deny event
+)
 ```
 
 ```text
@@ -122,14 +125,17 @@ RESTACT_TOKEN=$BOB restact call library:summary
 ```
 
 ```sh
-RESTACT_TOKEN= restact call library:summary
+(
+unset RESTACT_TOKEN
+restact call library:summary
+)
 ```
 
 ```text
 {"books":2,"pages":667,"titles":["Dune","Foundation"]}
 ```
 
-The URL and the code are the same, and the token is the only difference. The function ran as Alice and then as Bob, and the host checked every read it made against that caller. Bob's call reads only books 1 and 9. The empty `RESTACT_TOKEN=` makes the last call anonymous, so it gets the same answer as Bob.
+The URL and the code are the same, and the token is the only difference. The function ran as Alice and then as Bob, and the host checked every read it made against that caller. Bob's call reads only books 1 and 9. The last call runs without a token in a subshell, so it gets the same answer as Bob and leaves your shell's token setting alone.
 
 Alice reads books 2 and 3 because her token carries `staff`, not because she wrote them: a token for `alice` without `--role staff` gets the same two books as Bob. A policy that should always admit the owner lists `owner` too.
 
