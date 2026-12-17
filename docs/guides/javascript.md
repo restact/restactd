@@ -281,7 +281,7 @@ function invoke(input) {
 
 ### Web platform globals
 
-These are plain computation inside the call. None of them reaches the host, the network or storage, and none needs a grant. Detect them the way you would in a browser, with `typeof URL === "function"`: an older runner lacks them and a missing name is a `ReferenceError`, answered `422` `script-error`. A verb runs on the runner it was deployed with ([ADR-0172](../../spec/decisions/0172-runtime-bound-on-the-disk-compile-cache.md) D5), so a verb deployed before an upgrade sees the new names only after you deploy it again.
+These are plain computation inside the call. None of them reaches the host, the network or storage, and none needs a grant. Detect them the way you would in a browser, with `typeof URL === "function"`: an older runner lacks them and a missing name is a `ReferenceError`, answered `422` `script-error`. A verb runs on the runner it was deployed with, so a verb deployed before an upgrade sees the new names only after you deploy it again.
 
 | Global | What it does, and where it differs from a browser |
 |---|---|
