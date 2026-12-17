@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0024 — JavaScript scripting tier: embed-and-interpret, not compile
 
-Amended by [ADR-0199](0199-js-runner-web-platform-subset.md) (2026-12-15): the runner provides a pure-computation subset of the web platform as lazy native globals.
+Amended by [ADR-0202](0202-js-runner-web-platform-subset.md) (2026-12-15): the runner provides a pure-computation subset of the web platform as lazy native globals.
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
 

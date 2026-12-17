@@ -1,6 +1,6 @@
 //! URL and URLSearchParams (restactd#2198): the WHATWG URL Standard over the `url` crate's quirks API, and the
-//! application/x-www-form-urlencoded list. IDNA is ASCII-only (a non-ASCII host is a TypeError, an xn-- host passes within the limits of a special-scheme host: 255 characters once percent-escapes are decoded, an xn-- label of at most 63; ADR-0199 D11) and an input is
-//! at most 16 KiB of UTF-8, with a lone surrogate counted as three bytes (ADR-0199). A list lives in Rust memory the cap is told about (`Charge`), the strings a script reads are built by
+//! application/x-www-form-urlencoded list. IDNA is ASCII-only (a non-ASCII host is a TypeError, an xn-- host passes within the limits of a special-scheme host: 255 characters once percent-escapes are decoded, an xn-- label of at most 63; ADR-0202 D11) and an input is
+//! at most 16 KiB of UTF-8, with a lone surrogate counted as three bytes (ADR-0202). A list lives in Rust memory the cap is told about (`Charge`), the strings a script reads are built by
 //! the engine, and every loop over input charges the interrupt budget, so a stop is never answered with a value (ADR-0179 D9, ADR-0182).
 
 use super::buffer;
@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// The longest input to a URL, in bytes of UTF-8: one limit, which bounds the work of one parse in every shape the parse can be
-/// given (ADR-0199 ruling 5; the standard has none). A linked query is held to the same number of bytes.
+/// given (ADR-0202 ruling 5; the standard has none). A linked query is held to the same number of bytes.
 const MAX_INPUT: usize = 16 * 1024;
 /// The longest serialization a URL may have, however it came to be: each byte of an input of `MAX_INPUT` is at most three
 /// of percent-encoding, plus the scheme and delimiters. A parse, a setter and the rewrite of a linked query all refuse what
@@ -219,7 +219,7 @@ fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, bytes: usize) -> Result<Optio
 
 /// Longest host (percent-decoded) a special-scheme URL may carry, and longest `xn--` label in it. The `idna` crate decodes a
 /// punycode label with a cost that grows with its square and in one native stretch, so a host the DNS would refuse anyway is
-/// refused before it is parsed (ADR-0199 D11, ruling 6).
+/// refused before it is parsed (ADR-0202 D11, ruling 6).
 const MAX_HOST: usize = 255;
 const MAX_PUNYCODE_LABEL: usize = 63;
 
@@ -1095,7 +1095,7 @@ fn new_url<'js>(ctx: &Ctx<'js>, params: &Params<'_, 'js>) -> Result<UrlObject<'j
 type Write = fn(&mut ::url::Url, &str) -> std::result::Result<(), ()>;
 
 /// A `blob:` URL's origin parses its path again, so the path is held to the input limits and the host scan and charged as an
-/// input; a path refused or not parsing, or an inner scheme but http, https or file, is `"null"` (ADR-0199 D11).
+/// input; a path refused or not parsing, or an inner scheme but http, https or file, is `"null"` (ADR-0202 D11).
 fn origin_of<'a>(ctx: &Ctx, url: &'a ::url::Url) -> Result<Cow<'a, str>> {
     if url.scheme() != "blob" {
         // Built from the scheme, host and port the URL already holds: no parse or decode.

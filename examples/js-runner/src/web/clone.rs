@@ -130,7 +130,7 @@ impl Hasher for PtrHasher {
     }
 }
 
-/// Rust memory the walk keeps for a graph a script can grow, told to the script heap's cap in blocks (ADR-0199 D3). Each table
+/// Rust memory the walk keeps for a graph a script can grow, told to the script heap's cap in blocks (ADR-0202 D3). Each table
 /// is charged twice its element, the most a vector that doubles holds once it has grown.
 #[derive(Default)]
 struct Ledger {
@@ -149,7 +149,7 @@ const FRAME_BYTES: usize = 2 * std::mem::size_of::<Frame<'static>>();
 
 /// What a Map's or Set's `forEach` reported, in a list held by its capacity. A hostile `forEach` can report one entry a million
 /// times, which allocates nothing in the engine, so the list's own growth is what the cap must end: the new block is held before it
-/// is allocated, beside the old one the entries move out of (ADR-0199 D3).
+/// is allocated, beside the old one the entries move out of (ADR-0202 D3).
 struct Collected<'js> {
     items: Vec<Value<'js>>,
     _hold: Option<Charge>,

@@ -6,7 +6,7 @@ summary: >-
   crypto.getRandomValues and randomUUID, self, navigator.userAgent and reportError as lazy native globals, charged
   to the script heap and the interrupt counter, with no feature token or off switch. Every other web name stays out.
 ---
-# ADR-0199 — The JavaScript runner provides a pure-computation subset of the web platform (restactd#2198)
+# ADR-0202 — The JavaScript runner provides a pure-computation subset of the web platform (restactd#2198)
 
 **Status.** Accepted 2026-12-15; the rulings below by Chris Byrd, 2026-12-15 · **Date:** 2026-12-15 ·
 **Amends:** ADR-0024 (the runner's globals), with a note on ADR-0182 (the engine exports) · **Feature token:** none (D8) ·
@@ -35,11 +35,13 @@ Rulings (Chris Byrd, 2026-12-15):
 3. `EventTarget`/`Event`/`CustomEvent`, `AbortController`/`AbortSignal`, `Blob`/`File`, `Headers`, `performance.mark`/`measure`
    and the extra `console` methods stay out, with the reason in the guide (D1).
 4. `structuredClone` refuses `SharedArrayBuffer` and a non-empty `transfer`.
-5. A `URL` input (a constructor argument, a base, a setter value) is at most 32 Ki UTF-16 code units, 32,768, measured as a
-   string's `length`, or 48 KiB of UTF-8 (49,152 bytes), whichever comes first, and is refused with `TypeError` past either
-   limit (the limits are two constants in the runner, and the guide states them once). The measured parses of that size stay
-   under 9.9M fuel between two clock reads (a non-special opaque path of two-byte characters; a special path, a query and a
-   fragment stay under 7.9M).
+5. A `URL` input (a constructor argument, a base, a setter value) is at most 16 KiB of UTF-8 (16,384 bytes, a lone surrogate
+   counting three), one limit that is refused with `TypeError` past it (Chris Byrd, 2026-12-16; 16 KiB is the floor). The
+   dearest parse a search of 1,746 inputs at the limit found costs 7.1M fuel between two clock reads, a user name of C0
+   controls, tab-and-newlines and dots (2.9M under the 10M ceiling); a user name with a password costs 6.8M and no other place more than 5.1M. The search puts
+   18 character classes in 13 places of a URL (the path, query and fragment of a special and of a non-special URL, the user
+   name, the user name with a password, below the host, the base, the base with the input, a hierarchical path) in a grid of
+   shares, 800 seeded random mixes and every ordering of the ten dearest; `make js-url-search` runs it.
 6. A special-scheme `URL` host over 255 characters (percent-escapes decoded), or any `xn--` label in it over 63, is refused with
    the same `TypeError` before the `url` crate parses it (Chris Byrd, 2026-12-16; D11).
 
@@ -71,7 +73,7 @@ bounds the final block at twice that and the old block beside it) and ends by co
 which is what the URL then holds. Any other setter, and the rewrite of a linked query, edits the URL in place in a `String`
 whose capacity is its length, so it holds what the edit allocates: the block a growth moves the URL to, the copy of the tail
 and of the input, and then the copy that shrinks it. A URL longer than `MAX_HREF` (three bytes of percent-encoding for each
-of the 48 KiB of input bytes, plus 4 KiB: 151,552) is refused with `TypeError` "The URL is too long": a setter or a linked
+of the 16 KiB of input bytes, plus 4 KiB: 53,248) is refused with `TypeError` "The URL is too long": a setter or a linked
 rewrite that could pass it before it holds anything, a parse whose result passes it after the parse. The list a Map's or Set's `forEach` reports into is held by its capacity, the
 new block first. The clone's other tables (the objects met, the index, the frames) are charged at twice their element size in
 blocks, a bound on what a doubling vector holds once grown, not on the moment of the move; each of their elements goes with
@@ -138,10 +140,10 @@ the scheme of the input or of the base, the authority up to the first `/`, `?`, 
 the first `:` outside brackets, an IPv6 host exempt), decodes percent-escapes and ignores case, and refuses a host over 255
 characters or an `xn--` label over 63 with the limit `TypeError`. A relative reference that carries its own authority is
 scanned too, with its base's scheme. The most expensive host that passes (four valid 63-character labels in 255 characters)
-costs 2.0M fuel between clock reads; the refused 32,700-character host, 2,000-digit label and 32 labels of 1,000 digits
-cost 3.0M, 1.6M and 3.1M; the `origin` reads of a blob URL cost at most 8.5M (an inner opaque path of 32 Ki characters, the blob inside a blob), 5.9M
-for a path of 32,740 characters that each encode to three, 1.7M for four valid 63-character labels, and 1.6M, 3.1M and 1.6M for the
-refused label, the 32 labels and a 144 KiB path. Full UTS 46 would add ICU4X and about fifteen crates for a case a verb can avoid by writing
+costs 2.0M fuel between clock reads; the refused 16,300-character host, 2,000-digit label and 15 labels of 1,000 digits
+cost 2.3M, 1.6M and 2.6M; the `origin` reads of a blob URL cost at most 4.9M (the blob inside a blob), 3.3M
+for a path of 16,360 characters that each encode to three, 1.7M for four valid 63-character labels, and 1.6M, 2.6M and 1.6M for the
+refused label, the 15 labels and a path of 17,100 characters. Full UTS 46 would add ICU4X and about fifteen crates for a case a verb can avoid by writing
 the `xn--` form.
 
 **D12 — `obj.getBytes()` (restactd#2221).** The host's byte vector was adopted by the engine without the script heap
@@ -186,18 +188,18 @@ bytes into an engine allocation, the same helper the web globals use.
   | `URL` (`searchParams` included) | 185,000 to 328,000 |
 
   Operations after that cost, for example: decoding 1 MiB of ASCII 21.6M, encoding 1 Mi characters 51M, cloning an array of
-  100,000 integers 155M, sorting 40,000 pairs 210M, and parsing a URL of 32 Ki ASCII characters 4.6M, of 24 Ki two-byte characters 10.8M, of 16 Ki three-byte characters 10.4M and of 12 Ki astral characters 10.3M (the `url` crate's single stretch below).
+  100,000 integers 155M, sorting 40,000 pairs 210M, and parsing a URL of 16 Ki ASCII characters 2.4M, of 8,192 two-byte characters 3.7M, of 5,461 three-byte characters 3.6M and of 4,096 astral characters 3.5M (the `url` crate's single stretch below).
   A `get` over 40,000 pairs costs 6.3M.
 - Stretches. The ADR-0182 gap table has rows for the new natives. Every other stretch is under 10M fuel; the ones over it are
-  inventoried in `examples/js-runner/quickjs/POLL-INVENTORY.md`. The input cap bounds the `url` crate's single parse stretch:
-  3.6M for a path of 32 Ki ASCII characters (about 110 fuel a byte); the byte limit holds the wider characters to 48 KiB of UTF-8
-  (144 KiB percent-encoded), so 24 Ki two-byte characters reach 7.7M, 16 Ki three-byte 7.5M and 12 Ki astral 7.3M (7.9M with a
-  32 Ki base, the two parses). The opaque path of a non-special scheme costs more a character than a special one: the worst
-  parse measured is 9.9M, for `foo:` and 24,574 two-byte characters (8.9M for three-byte, 8.3M for astral, 8.5M for 32 Ki spaces,
-  9.5M for 32 Ki C0 controls), the figure nearest the ceiling. The host scan keeps the punycode decode, the one stretch that was
+  inventoried in `examples/js-runner/quickjs/POLL-INVENTORY.md`. The input limit bounds the `url` crate's single parse stretch:
+  2.4M for a path of 16 Ki ASCII characters (about 150 fuel a byte); the wider characters stay within the same 16 KiB of UTF-8
+  (48 KiB percent-encoded), so 8,192 two-byte characters reach 3.7M, 5,461 three-byte 3.6M and 4,096 astral 3.5M. The opaque
+  path of a non-special scheme and the percent-encoded user name cost more a byte than a special path: the search's worst is
+  7.1M (a user name of C0 controls, tab-and-newlines and dots), the figure nearest the ceiling, and a 16 KiB opaque path of C0
+  controls costs 5.1M. The host scan keeps the punycode decode, the one stretch that was
   over the ceiling, under it (D11), as does the `origin` getter of a blob URL: no URL stretch is over the ceiling. The whole operation
   costs more than a stretch, as the figures above say. A
-  linked `URLSearchParams` is held to a 32 Ki query, so its rewrite is at most about 3M (a mutation past it is a `TypeError`),
+  linked `URLSearchParams` is held to a 16 KiB query, so its rewrite is at most about 3M (a mutation past it is a `TypeError`),
   and no URL, setter or rewrite result is longer than `MAX_HREF`; the flatten of a wide rope and the free of many small
   strings are the existing #1489 residuals. Fuel and the epoch still bound all of them; only an embedder without wasm
   fuel sees the figure.
