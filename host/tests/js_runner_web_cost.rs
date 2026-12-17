@@ -91,16 +91,16 @@ const OPS: &[(&str, &str, &str)] = &[
     ("first use: new URL(...).searchParams", "", "new URL('http://a/?a=1').searchParams"),
     ("URL parse, a short absolute URL", "var s = 'https://user:pw@example.com:8080/a/b?x=1&y=2#h';", "new URL(s)"),
     ("URL parse, a relative reference", "var s = '../c?z=1', b = 'http://a/b/c/d';", "new URL(s, b)"),
-    ("URL parse of 16 Ki characters", "var s = 'http://a/' + 'p'.repeat(16384 - 9);", "new URL(s)"),
-    ("URL parse of 32 Ki characters (the input cap)", "var s = 'http://a/' + 'p'.repeat(32768 - 9);", "new URL(s)"),
-    ("URL parse of 24 Ki two-byte characters (48 KiB of UTF-8)", "var s = String.fromCharCode(233).repeat(24576), b = 'http://a/';", "new URL(s, b)"),
-    ("URL parse of 16 Ki three-byte characters (48 KiB of UTF-8)", "var s = String.fromCharCode(0x20ac).repeat(16384), b = 'http://a/';", "new URL(s, b)"),
+    ("URL parse of 8 Ki characters", "var s = 'http://a/' + 'p'.repeat(8192 - 9);", "new URL(s)"),
+    ("URL parse of 16 Ki characters (the input limit)", "var s = 'http://a/' + 'p'.repeat(16384 - 9);", "new URL(s)"),
+    ("URL parse of 8,192 two-byte characters (16 KiB of UTF-8)", "var s = String.fromCharCode(233).repeat(8192), b = 'http://a/';", "new URL(s, b)"),
+    ("URL parse of 5,461 three-byte characters (16 KiB of UTF-8)", "var s = String.fromCharCode(0x20ac).repeat(5461), b = 'http://a/';", "new URL(s, b)"),
     (
-        "URL parse of 12 Ki astral characters (48 KiB of UTF-8)",
-        "var s = String.fromCodePoint(0x1f600).repeat(12288), b = 'http://a/';",
+        "URL parse of 4,096 astral characters (16 KiB of UTF-8)",
+        "var s = String.fromCodePoint(0x1f600).repeat(4096), b = 'http://a/';",
         "new URL(s, b)",
     ),
-    ("URL href of 32 Ki", "var u = new URL('http://a/' + 'p'.repeat(32768 - 9));", "u.href"),
+    ("URL href of 16 Ki", "var u = new URL('http://a/' + 'p'.repeat(16384 - 9));", "u.href"),
     ("URL pathname set, short", "var u = new URL('http://a/b');", "u.pathname = '/c/d'"),
     ("URLSearchParams parse, 16 pairs", "var s = 'a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&i=9&j=10&k=11&l=12&m=13&n=14&o=15&p=16';", "new URLSearchParams(s)"),
     ("URLSearchParams parse, 40,000 pairs", "var s = 'b=1&a=2&'.repeat(20000);", "new URLSearchParams(s)"),
@@ -114,7 +114,7 @@ const OPS: &[(&str, &str, &str)] = &[
     ("URLSearchParams sort, 40,000 pairs", "var p = new URLSearchParams('b=1&a=2&'.repeat(20000));", "p.sort()"),
     ("URLSearchParams iteration, 40,000 pairs with for-of", "var p = new URLSearchParams('b=1&a=2&'.repeat(20000));", "for (var e of p) {}"),
     ("URLSearchParams forEach, 40,000 pairs", "var p = new URLSearchParams('b=1&a=2&'.repeat(20000));", "p.forEach(function () {})"),
-    ("URLSearchParams append on a linked URL with an 8,000-pair query", "var u = new URL('http://a/?' + 'k=v&'.repeat(8000)), p = u.searchParams;", "p.append('x', 'y')"),
+    ("URLSearchParams append on a linked URL with a 4,000-pair query", "var u = new URL('http://a/?' + 'k=v&'.repeat(4000)), p = u.searchParams;", "p.append('x', 'y')"),
 ];
 
 #[test]

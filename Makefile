@@ -54,7 +54,11 @@ build-js-runner: ## Build the trusted QuickJS runner (text/javascript tier, ADR-
 
 .PHONY: js-gap-figures
 js-gap-figures: build-js-runner ## Measure the largest fuel between two clock reads per class on the built JS runner and rewrite the table in examples/js-runner/README.md
-	RESTACT_REQUIRE_JS=1 RESTACT_JS_GAP_README=$(CURDIR)/examples/js-runner/README.md cargo test -p restactd --test js_runner_gap_figures -- --ignored
+	RESTACT_REQUIRE_JS=1 RESTACT_JS_GAP_README=$(CURDIR)/examples/js-runner/README.md cargo test -p restactd --test js_runner_gap_figures -- --ignored gap_figures
+
+.PHONY: js-url-search
+js-url-search: build-js-runner ## Search for the dearest URL input (mixes of character classes at the limit, in every place a URL holds text) and print the ten largest stretches between clock reads
+	RESTACT_REQUIRE_JS=1 cargo test -p restactd --test js_runner_gap_figures -- --ignored --nocapture url_input_search
 
 .PHONY: build-py-runner
 build-py-runner: ## Build the trusted monty runner (text/x-python tier, ADR-0025)

@@ -83,17 +83,15 @@ const CLASSES: &[Class] = &[
     Class { class: "TextEncoder", issue: "#2198", workload: "encode of a string of 2 Mi lone surrogates", setup: "var s = String.fromCharCode(0xd800).repeat(2 << 20), e = new TextEncoder();", hot: "e.encode(s);", teardown: false },
     Class { class: "TextEncoder", issue: "#2198", workload: "encode of 1 Mi astral characters (2 Mi chars of surrogate pairs)", setup: "var s = String.fromCodePoint(0x1f600).repeat(1 << 20), e = new TextEncoder();", hot: "e.encode(s);", teardown: false },
     Class { class: "crypto.getRandomValues", issue: "#2198", workload: "getRandomValues of a Uint8Array of 64 KiB", setup: "var u = new Uint8Array(65536);", hot: "crypto.getRandomValues(u);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a 32 Ki path (the input cap)", setup: "var s = 'http://a/' + 'p'.repeat(32768 - 9);", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a 32 Ki path of spaces, each encoded to three bytes", setup: "var s = 'http://a/' + ' '.repeat(32768 - 10) + 'x';", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of 12 Ki astral characters against a base (24,576 units, 48 KiB of UTF-8, each pair encoded to twelve bytes)", setup: "var s = String.fromCodePoint(0x1f600).repeat(12288), b = 'http://a/';", hot: "new URL(s, b);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a 32 Ki query", setup: "var s = 'http://a/?' + 'q'.repeat(32768 - 10);", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a 32 Ki fragment", setup: "var s = 'http://a/#' + 'f'.repeat(32768 - 10);", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of 24 Ki two-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded)", setup: "var s = String.fromCharCode(233).repeat(24576), b = 'http://a/';", hot: "new URL(s, b);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of 16 Ki three-byte characters against a base (48 KiB of UTF-8, 144 KiB encoded)", setup: "var s = String.fromCharCode(0x20ac).repeat(16384), b = 'http://a/';", hot: "new URL(s, b);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of 24 Ki two-byte characters against a 32 Ki ASCII base (the base and the input are two parses)", setup: "var s = String.fromCharCode(233).repeat(24576), b = 'http://a/' + 'p'.repeat(32768 - 9);", hot: "new URL(s, b);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a 16 KiB path (the input limit)", setup: "var s = 'http://a/' + 'p'.repeat(16384 - 9);", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a 16 KiB path of spaces, each encoded to three bytes", setup: "var s = 'http://a/' + ' '.repeat(16384 - 10) + 'x';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of 4,096 astral characters against a base (16 KiB of UTF-8, each pair encoded to twelve bytes)", setup: "var s = String.fromCodePoint(0x1f600).repeat(4096), b = 'http://a/';", hot: "new URL(s, b);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a 16 KiB query", setup: "var s = 'http://a/?' + 'q'.repeat(16384 - 10);", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a 16 KiB fragment", setup: "var s = 'http://a/#' + 'f'.repeat(16384 - 10);", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of 8,192 two-byte characters against a base (16 KiB of UTF-8, 48 KiB encoded)", setup: "var s = String.fromCharCode(233).repeat(8192), b = 'http://a/';", hot: "new URL(s, b);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of 5,461 three-byte characters against a base (16 KiB of UTF-8, 48 KiB encoded)", setup: "var s = String.fromCharCode(0x20ac).repeat(5461), b = 'http://a/';", hot: "new URL(s, b);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of 8,192 two-byte characters against a 16 KiB ASCII base (the base and the input are two parses)", setup: "var s = String.fromCharCode(233).repeat(8192), b = 'http://a/' + 'p'.repeat(16384 - 9);", hot: "new URL(s, b);", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "canParse of a host of one 2,000-digit punycode label (refused by the host scan before it is parsed)", setup: "var s = 'http://xn--9ca' + 'a'.repeat(1997) + '/';", hot: "URL.canParse(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a 32 Ki host of 32 punycode labels of 1,000 digits each (refused by the host scan before it is parsed)", setup: "var s = 'http://' + Array(32).fill('xn--9ca' + 'a'.repeat(999)).join('.') + '/';", hot: "try { new URL(s); } catch (e) {}", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a 32,700-character upper-case host (refused by the host scan before it is parsed)", setup: "var s = 'http://' + 'A'.repeat(32700) + '/';", hot: "try { new URL(s); } catch (e) {}", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "parse of a 255-character host of four 63-character xn-- labels, each decoding to 57 characters (accepted)", setup: "var L = 'xn--9ca' + 'a'.repeat(56), s = 'http://' + [L, L, L, L].join('.') + '/';", hot: "new URL(s);", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "parse of a 255-character host of four 63-character xn-- labels of 59 digits each, each decoding to 59 characters (accepted)", setup: "var L = 'xn--' + 'a'.repeat(59), s = 'http://' + [L, L, L, L].join('.') + '/';", hot: "new URL(s);", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "parse of a 251-character host of four xn-- labels of 41 characters each inserted at the front of the last (accepted)", setup: "var L = 'xn--xdabcdefghijklmnopqrstuvwxyz0a1a2a3a4a5a6a7a8a9azb0b1b1b2b', s = 'http://' + [L, L, L, L].join('.') + '/';", hot: "new URL(s);", teardown: false },
@@ -102,29 +100,43 @@ const CLASSES: &[Class] = &[
     Class { class: "URL", issue: "#2198", workload: "parse of a host of 128 one-character labels (255 characters, accepted)", setup: "var s = 'http://' + Array(128).fill('a').join('.') + '/';", hot: "new URL(s);", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "parse of a host of 31 xn-- labels of 7 characters (247 characters, accepted)", setup: "var s = 'http://' + Array(31).fill('xn--9ca').join('.') + '/';", hot: "new URL(s);", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner host is one 2,000-digit punycode label (refused by the host scan, \"null\")", setup: "var u = new URL('blob:http://xn--9ca' + 'a'.repeat(1997) + '/');", hot: "u.origin;", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner host is 32 punycode labels of 1,000 digits each (refused by the host scan, \"null\")", setup: "var u = new URL('blob:http://' + Array(32).fill('xn--9ca' + 'a'.repeat(999)).join('.') + '/');", hot: "u.origin;", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose path is 144 KiB once percent-encoded (over the input limit, \"null\")", setup: "var u = new URL('blob:http://a/' + '\\u20ac'.repeat(16000));", hot: "u.origin;", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner URL has a 32 Ki path (accepted)", setup: "var u = new URL('blob:http://a/' + 'p'.repeat(32000));", hot: "u.origin;", teardown: false },
     Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner host is four 63-character xn-- labels (accepted)", setup: "var L = 'xn--9ca' + 'a'.repeat(56), u = new URL('blob:http://' + [L, L, L, L].join('.') + '/');", hot: "u.origin;", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner path is 3,600 three-byte characters, 32,400 characters once percent-encoded (accepted)", setup: "var u = new URL('blob:http://a/' + '\\u20ac'.repeat(3600));", hot: "u.origin;", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner path is 32,740 characters that each encode to three (accepted)", setup: "var u = new URL('blob:http://a/' + '<'.repeat(32740));", hot: "u.origin;", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner URL is a blob URL of 32 Ki characters (opaque, not parsed again)", setup: "var u = new URL('blob:blob:' + 'p'.repeat(32758));", hot: "u.origin;", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 24,574 two-byte characters (48 KiB of UTF-8)", setup: "var s = 'foo:' + 'X'.repeat(24574).replace(/X/g, String.fromCharCode(233));", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 32 Ki spaces", setup: "var s = 'foo:' + ' '.repeat(32763) + 'x';", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 32 Ki C0 controls, each encoded to three", setup: "var s = 'foo:x' + String.fromCharCode(1).repeat(32760) + 'x';", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 12,286 astral characters (48 KiB of UTF-8)", setup: "var s = 'foo:' + String.fromCodePoint(0x1F600).repeat(12286);", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a non-special query of 32 Ki characters that each encode to three", setup: "var s = 'foo:x?' + '<'.repeat(32760);", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a non-special fragment of 32 Ki C0 controls, each encoded to three", setup: "var s = 'foo:x#' + String.fromCharCode(1).repeat(32758) + 'x';", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a non-special hierarchical path of 32 Ki characters that each encode to three", setup: "var s = 'foo://a/' + '<'.repeat(32755);", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a special path of 32 Ki characters that each encode to three", setup: "var s = 'http://a/' + '<'.repeat(32757);", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 16,382 three-byte characters (48 KiB of UTF-8)", setup: "var s = 'foo:' + 'X'.repeat(16382).replace(/X/g, String.fromCharCode(0x20ac));", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 32 Ki tabs around one character (all removed)", setup: "var s = 'foo:x' + String.fromCharCode(9).repeat(32760) + 'x';", hot: "new URL(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a fragment against a base that is a non-special opaque path of 24,574 two-byte characters (the base is parsed first)", setup: "var b = 'foo:' + 'X'.repeat(24574).replace(/X/g, String.fromCharCode(233));", hot: "new URL('#x', b);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "parse of a 24,574 two-byte character fragment against a short non-special opaque base", setup: "var f = '#' + 'X'.repeat(24573).replace(/X/g, String.fromCharCode(233));", hot: "new URL(f, 'foo:x');", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "canParse of a 32 Ki path", setup: "var s = 'http://a/' + 'p'.repeat(32768 - 9);", hot: "URL.canParse(s);", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "read of href, a 32 Ki URL", setup: "var u = new URL('http://a/' + 'p'.repeat(32768 - 9));", hot: "u.href;", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "set of search to a 32 Ki query", setup: "var u = new URL('http://a/'), q = 'q'.repeat(32768 - 9);", hot: "u.search = q;", teardown: false },
-    Class { class: "URL", issue: "#2198", workload: "first read of searchParams of a URL with a query of 8,000 pairs", setup: "var u = new URL('http://a/?' + 'k=v&'.repeat(8000));", hot: "u.searchParams;", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a 16 KiB host of 15 punycode labels of 1,000 digits each (refused by the host scan before it is parsed)", setup: "var s = 'http://' + Array(15).fill('xn--9ca' + 'a'.repeat(999)).join('.') + '/';", hot: "try { new URL(s); } catch (e) {}", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a 16,300-character upper-case host (refused by the host scan before it is parsed)", setup: "var s = 'http://' + 'A'.repeat(16300) + '/';", hot: "try { new URL(s); } catch (e) {}", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner host is 15 punycode labels of 1,000 digits each (refused by the host scan, \"null\")", setup: "var u = new URL('blob:http://' + Array(15).fill('xn--9ca' + 'a'.repeat(999)).join('.') + '/');", hot: "u.origin;", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose path is 17,100 characters once percent-encoded (over the input limit, \"null\")", setup: "var u = new URL('blob:http://a/' + '\\u20ac'.repeat(1900));", hot: "u.origin;", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner URL has a 16,000-character path (accepted)", setup: "var u = new URL('blob:http://a/' + 'p'.repeat(16000));", hot: "u.origin;", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner path is 1,700 three-byte characters, 15,300 characters once percent-encoded (accepted)", setup: "var u = new URL('blob:http://a/' + '\\u20ac'.repeat(1700));", hot: "u.origin;", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner path is 16,360 characters that each encode to three (accepted)", setup: "var u = new URL('blob:http://a/' + '<'.repeat(16360));", hot: "u.origin;", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "read of origin of a blob URL whose inner URL is a blob URL of 16,375 characters (opaque, not parsed again)", setup: "var u = new URL('blob:blob:' + 'p'.repeat(16370));", hot: "u.origin;", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 8,190 two-byte characters (16 KiB of UTF-8)", setup: "var s = 'foo:' + 'X'.repeat(8190).replace(/X/g, String.fromCharCode(233));", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 16,379 spaces", setup: "var s = 'foo:' + ' '.repeat(16379) + 'x';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 16,378 C0 controls, each encoded to three", setup: "var s = 'foo:x' + String.fromCharCode(1).repeat(16378) + 'x';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 4,095 astral characters (16 KiB of UTF-8)", setup: "var s = 'foo:' + String.fromCodePoint(0x1F600).repeat(4095);", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special query of 16,378 characters that each encode to three", setup: "var s = 'foo:x?' + '<'.repeat(16378);", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special fragment of 16,376 C0 controls, each encoded to three", setup: "var s = 'foo:x#' + String.fromCharCode(1).repeat(16376) + 'x';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special hierarchical path of 16,376 characters that each encode to three", setup: "var s = 'foo://a/' + '<'.repeat(16376);", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a special path of 16,375 characters that each encode to three", setup: "var s = 'http://a/' + '<'.repeat(16375);", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 5,460 three-byte characters (16 KiB of UTF-8)", setup: "var s = 'foo:' + 'X'.repeat(5460).replace(/X/g, String.fromCharCode(0x20ac));", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 16,378 tabs around one character (all removed)", setup: "var s = 'foo:x' + String.fromCharCode(9).repeat(16378) + 'x';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a fragment against a base that is a non-special opaque path of 8,190 two-byte characters (the base is parsed first)", setup: "var b = 'foo:' + 'X'.repeat(8190).replace(/X/g, String.fromCharCode(233));", hot: "new URL('#x', b);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of an 8,191 two-byte character fragment against a short non-special opaque base", setup: "var f = '#' + 'X'.repeat(8191).replace(/X/g, String.fromCharCode(233));", hot: "new URL(f, 'foo:x');", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a fragment against a base that is a non-special opaque path of 16,378 C0 controls (the base is parsed first)", setup: "var b = 'foo:x' + String.fromCharCode(1).repeat(16378) + 'x';", hot: "new URL('#x', b);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 4,096 two-byte characters among 8,188 ASCII ones", setup: "var s = 'foo:' + 'a'.repeat(8188) + 'X'.repeat(4096).replace(/X/g, String.fromCharCode(233));", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 4,096 two-byte characters among 8,186 spaces", setup: "var s = 'foo:x' + ' '.repeat(8186) + 'X'.repeat(4096).replace(/X/g, String.fromCharCode(233)) + 'x';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 4,096 two-byte characters among 8,186 C0 controls", setup: "var s = 'foo:x' + String.fromCharCode(1).repeat(8186) + 'X'.repeat(4096).replace(/X/g, String.fromCharCode(233)) + 'x';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 2,048 three-byte characters among 10,234 C0 controls", setup: "var s = 'foo:x' + String.fromCharCode(1).repeat(10234) + 'X'.repeat(2048).replace(/X/g, String.fromCharCode(0x20ac)) + 'x';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 2,048 astral characters among 8,186 C0 controls", setup: "var s = 'foo:x' + String.fromCharCode(1).repeat(8186) + String.fromCodePoint(0x1F600).repeat(2048) + 'x';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 2,048 three-byte characters among 10,236 ASCII ones", setup: "var s = 'foo:' + 'a'.repeat(10236) + 'X'.repeat(2048).replace(/X/g, String.fromCharCode(0x20ac));", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a non-special opaque path of 2,048 astral characters among 8,188 ASCII ones", setup: "var s = 'foo:' + 'a'.repeat(8188) + String.fromCodePoint(0x1F600).repeat(2048);", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a special path of 4,096 two-byte characters among 8,183 ASCII ones", setup: "var s = 'http://a/' + 'a'.repeat(8183) + 'X'.repeat(4096).replace(/X/g, String.fromCharCode(233));", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a 16 KiB user name of C0 controls (the search's dearest place)", setup: "var s = 'http://' + String.fromCharCode(1).repeat(16374) + '@h/';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a 16 KiB user name of 12,918 C0 controls, 556 tab-newline pairs, 2,881 dots and 19 letters (the search's dearest input)", setup: "var s = 'http://' + String.fromCharCode(1).repeat(12918) + String.fromCharCode(9, 10).repeat(278) + '.'.repeat(2881) + 'a'.repeat(19) + '@h/';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "parse of a user name and a password of 8,186 C0 controls each", setup: "var s = 'http://' + String.fromCharCode(1).repeat(8186) + ':' + String.fromCharCode(1).repeat(8186) + '@h/';", hot: "new URL(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "canParse of a 16 KiB path", setup: "var s = 'http://a/' + 'p'.repeat(16384 - 9);", hot: "URL.canParse(s);", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "read of href, a 16 KiB URL", setup: "var u = new URL('http://a/' + 'p'.repeat(16384 - 9));", hot: "u.href;", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "set of search to a 16 KiB query", setup: "var u = new URL('http://a/'), q = 'q'.repeat(16384 - 9);", hot: "u.search = q;", teardown: false },
+    Class { class: "URL", issue: "#2198", workload: "first read of searchParams of a URL with a query of 4,000 pairs", setup: "var u = new URL('http://a/?' + 'k=v&'.repeat(4000));", hot: "u.searchParams;", teardown: false },
     Class { class: "URLSearchParams", issue: "#2198", workload: "parse of a string of 128 Ki pairs (512 KiB)", setup: "var s = 'k=v&'.repeat(1 << 17);", hot: "new URLSearchParams(s);", teardown: false },
     Class { class: "URLSearchParams", issue: "#2198", workload: "parse of one 4 MiB value", setup: "var s = 'k=' + 'v'.repeat(4 << 20);", hot: "new URLSearchParams(s);", teardown: false },
     Class { class: "URLSearchParams", issue: "#2198", workload: "parse of one value of 1 Mi percent-escapes (3 MiB)", setup: "var s = 'k=' + '%41'.repeat(1 << 20);", hot: "new URLSearchParams(s);", teardown: false },
@@ -137,9 +149,9 @@ const CLASSES: &[Class] = &[
     Class { class: "URLSearchParams", issue: "#2198", workload: "toString of one 1 Mi value of characters that each encode to nine bytes", setup: "var p = new URLSearchParams(); p.append('k', String.fromCharCode(8364).repeat(1 << 20));", hot: "p.toString();", teardown: false },
     Class { class: "URLSearchParams", issue: "#2198", workload: "sort of 128 Ki pairs", setup: "var p = new URLSearchParams(); for (var k = 0; k < (1 << 17); k++) p.append('k' + (k * 7919 % 131072), 'v');", hot: "p.sort();", teardown: false },
     Class { class: "URLSearchParams", issue: "#2198", workload: "sort of two 1 Mi names that differ at their last character", setup: "var p = new URLSearchParams(); p.append('a'.repeat(1 << 20) + 'b', '1'); p.append('a'.repeat(1 << 20) + 'a', '2');", hot: "p.sort();", teardown: false },
-    Class { class: "URLSearchParams", issue: "#2198", workload: "append to the list of a URL whose query has 8,000 pairs", setup: "var u = new URL('http://a/?' + 'k=v&'.repeat(8000)), p = u.searchParams;", hot: "p.append('x', 'y');", teardown: false },
-    Class { class: "URLSearchParams", issue: "#2198", workload: "append to the list of a URL whose query is 30,000 characters (the rewrite sets the query again)", setup: "var u = new URL('http://a/?k=' + 'v'.repeat(30000)), p = u.searchParams;", hot: "p.append('x', 'y');", teardown: false },
-    Class { class: "URLSearchParams", issue: "#2198", workload: "append of 64 KiB to the list of a URL, refused past the 32 Ki query limit", setup: "var u = new URL('http://a/?k=v'), p = u.searchParams, big = 'v'.repeat(64 << 10);", hot: "try { p.append('x', big); } catch (e) {}", teardown: false },
+    Class { class: "URLSearchParams", issue: "#2198", workload: "append to the list of a URL whose query has 4,000 pairs", setup: "var u = new URL('http://a/?' + 'k=v&'.repeat(4000)), p = u.searchParams;", hot: "p.append('x', 'y');", teardown: false },
+    Class { class: "URLSearchParams", issue: "#2198", workload: "append to the list of a URL whose query is 16,000 characters (the rewrite sets the query again)", setup: "var u = new URL('http://a/?k=' + 'v'.repeat(16000)), p = u.searchParams;", hot: "p.append('x', 'y');", teardown: false },
+    Class { class: "URLSearchParams", issue: "#2198", workload: "append of 64 KiB to the list of a URL, refused past the 16 KiB query limit", setup: "var u = new URL('http://a/?k=v'), p = u.searchParams, big = 'v'.repeat(64 << 10);", hot: "try { p.append('x', big); } catch (e) {}", teardown: false },
     Class { class: "URLSearchParams", issue: "#2198", workload: "has of a needle against six 1 MiB names that differ from it only at the last character", setup: "var p = new URLSearchParams(), stem = 'a'.repeat((1 << 20) - 1); for (var q = 0; q < 6; q++) p.append(stem + q, ''); var near = stem + 'z';", hot: "p.has(near);", teardown: false },
     Class { class: "URLSearchParams", issue: "#2198", workload: "get of one 4 MiB value", setup: "var p = new URLSearchParams(); p.append('k', 'v'.repeat(4 << 20));", hot: "p.get('k');", teardown: false },
     Class { class: "URLSearchParams", issue: "#1489", workload: "construction from 64 Ki pairs of a sequence", setup: "var a = []; for (var k = 0; k < (1 << 16); k++) a.push(['k', 'v']);", hot: "new URLSearchParams(a);", teardown: false },
@@ -310,5 +322,351 @@ fn gap_figures() {
         assert!(a < b, "markers out of order");
         let out = format!("{}{BEGIN}\n{md}{}", &text[..a], &text[b..]);
         std::fs::write(&p, out).unwrap();
+    }
+}
+
+// ---- the search for the dearest URL input -------------------------------------------------------------------------------------
+//
+// The rows above are hand-picked shapes. This test looks for the worst mix instead: it builds inputs of exactly `URL_LIMIT` bytes
+// of UTF-8 from nine classes of character (C0 controls, tab and newline, space, other characters the parse percent-encodes,
+// plain ASCII, and two-, three-, four-byte and lone-surrogate characters), puts them in each place a URL holds text (an opaque
+// path, a special and a non-special hierarchical path, a query, a fragment, userinfo, below a host, and as a base), and records
+// the largest stretch between two clock reads of the parse. Coverage: a grid of shares in steps of a quarter over three classes at
+// a time for every place (two grids, so the six classes that cost most are each in one), a seeded random search over all nine
+// classes and every place and ordering, and, for the ten dearest inputs found, every ordering of the same shares (the classes in
+// blocks, in the reverse order, and alternating in runs of 1, 7, 64 and 512 characters). It prints the ten largest with their
+// recipe. Run it with `make js-url-search`.
+
+/// The URL input limit of the runner (`MAX_INPUT` in web/url.rs), in bytes of UTF-8.
+const URL_LIMIT: usize = 16 * 1024;
+const NCLASS: usize = 18;
+const CLASS_NAMES: [&str; NCLASS] = [
+    "c0", "tabnl", "space", "pct", "ascii", "two", "three", "four", "lone", "at", "colon", "slash", "dot", "esc41", "esc2e",
+    "backslash", "qmark", "hash",
+];
+/// The JS expression of one repeat of each class, and its bytes; the `pct` class (index 3) is set by the place.
+const CLASS_JS: [(&str, usize); NCLASS] = [
+    ("String.fromCharCode(1)", 1),
+    ("String.fromCharCode(9, 10)", 2),
+    ("' '", 1),
+    ("", 0),
+    ("'a'", 1),
+    ("String.fromCharCode(233)", 2),
+    ("String.fromCharCode(0x20ac)", 3),
+    ("String.fromCodePoint(0x1f600)", 4),
+    ("String.fromCharCode(0xd800)", 3),
+    ("'@'", 1),
+    ("':'", 1),
+    ("'/'", 1),
+    ("'.'", 1),
+    ("'%41'", 3),
+    ("'%2e'", 3),
+    ("String.fromCharCode(92)", 1),
+    ("'?'", 1),
+    ("'#'", 1),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Place {
+    OpaquePath,
+    SpecialPath,
+    SpecialQuery,
+    OpaqueQuery,
+    SpecialFragment,
+    OpaqueFragment,
+    Userinfo,
+    UserAndPassword,
+    BelowHost,
+    BaseOpaque,
+    BaseSpecial,
+    BaseAndInput,
+    HierarchicalNonSpecial,
+}
+const PLACES: [Place; 13] = [
+    Place::OpaquePath,
+    Place::SpecialPath,
+    Place::SpecialQuery,
+    Place::OpaqueQuery,
+    Place::SpecialFragment,
+    Place::OpaqueFragment,
+    Place::Userinfo,
+    Place::UserAndPassword,
+    Place::BelowHost,
+    Place::BaseOpaque,
+    Place::BaseSpecial,
+    Place::BaseAndInput,
+    Place::HierarchicalNonSpecial,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Order {
+    Blocks,
+    Reversed,
+    Alternating(usize),
+}
+
+#[derive(Clone, Debug)]
+struct Recipe {
+    place: Place,
+    /// Per mille of the fill's bytes given to each class; what is left is plain ASCII.
+    shares: [u32; NCLASS],
+    order: Order,
+    /// Escaped letters at the front of the host of `BelowHost`.
+    escaped_host: usize,
+}
+
+impl Recipe {
+    fn describe(&self) -> String {
+        let shares: Vec<String> = (0..NCLASS)
+            .filter(|&i| self.shares[i] > 0)
+            .map(|i| format!("{}={}", CLASS_NAMES[i], self.shares[i]))
+            .collect();
+        format!("{:?} {:?} [{}] escaped_host={}", self.place, self.order, shares.join(" "), self.escaped_host)
+    }
+}
+
+/// The characters a place percent-encodes beyond controls and space, as JS char codes.
+fn pct_codes(p: Place) -> &'static str {
+    match p {
+        Place::OpaquePath | Place::OpaqueQuery | Place::OpaqueFragment => "34, 60, 62, 96",
+        Place::SpecialQuery => "34, 60, 62, 39",
+        Place::SpecialFragment => "34, 60, 62, 96",
+        Place::Userinfo | Place::UserAndPassword => "59, 61, 91, 93, 94, 124, 96, 123, 125, 34, 60, 62",
+        _ => "34, 60, 62, 96, 123, 125",
+    }
+}
+
+/// The script that builds the recipe's input and parses it, and what the parse is of: the text before and after the fill.
+fn search_source(r: &Recipe) -> String {
+    let (before, after): (String, &str) = match r.place {
+        Place::OpaquePath => ("foo:x".into(), "x"),
+        Place::SpecialPath => ("http://a/".into(), "x"),
+        Place::SpecialQuery => ("http://a/?x".into(), "x"),
+        Place::OpaqueQuery => ("foo:x?x".into(), "x"),
+        Place::SpecialFragment => ("http://a/#x".into(), "x"),
+        Place::OpaqueFragment => ("foo:x#x".into(), "x"),
+        Place::Userinfo => ("http://".into(), "@h/"),
+        Place::UserAndPassword => ("http://:".into(), "@h/"),
+        Place::BelowHost => {
+            let host: String = (0..255)
+                .map(|i| if i < r.escaped_host { "%61".to_string() } else if i % 60 == 59 { ".".into() } else { "a".to_string() })
+                .collect();
+            (format!("http://{host}/"), "x")
+        }
+        Place::BaseOpaque => ("foo:x".into(), "x"),
+        Place::BaseSpecial | Place::BaseAndInput => ("http://a/".into(), "/"),
+        Place::HierarchicalNonSpecial => ("foo://a/".into(), "x"),
+    };
+    let fill = URL_LIMIT - before.len() - after.len();
+    // Bytes of each class's repeat, with the percent-encoded class's set sized by the place.
+    let pct_len = pct_codes(r.place).split(',').count();
+    let bytes_of = |i: usize| if i == 3 { pct_len } else { CLASS_JS[i].1 };
+    let mut counts = [0usize; NCLASS];
+    let mut used = 0;
+    for i in 0..NCLASS {
+        if i != 4 {
+            counts[i] = (r.shares[i] as usize * fill / 1000) / bytes_of(i);
+            used += counts[i] * bytes_of(i);
+        }
+    }
+    counts[4] = fill - used;
+    let exprs: Vec<String> = (0..NCLASS)
+        .map(|i| if i == 3 { format!("String.fromCharCode({})", pct_codes(r.place)) } else { CLASS_JS[i].0.to_string() })
+        .collect();
+    let parts: Vec<String> = (0..NCLASS).map(|i| format!("[{}, {}]", exprs[i], counts[i])).collect();
+    let (mode, chunk) = match r.order {
+        Order::Blocks => (0, 0),
+        Order::Reversed => (1, 0),
+        Order::Alternating(c) => (2, c),
+    };
+    let (setup, hot) = match r.place {
+        Place::BaseOpaque => ("var big = 'foo:x' + mixed + 'x';".to_string(), "new URL('#x', big);"),
+        Place::BaseSpecial => ("var big = 'http://a/' + mixed + '/';".to_string(), "new URL('x', big);"),
+        Place::BaseAndInput => ("var big = 'http://a/' + mixed + '/', t = 'x' + mixed;".to_string(), "new URL(t, big);"),
+        // The fill split between the user name and the password, which the parser encodes apart.
+        Place::UserAndPassword => (
+            "var big = 'http://' + mix(P.map(function (p) { return [p[0], p[1] >> 1]; })) + ':' + \
+             mix(P.map(function (p) { return [p[0], p[1] - (p[1] >> 1)]; })) + '@h/';"
+                .to_string(),
+            "new URL(big);",
+        ),
+        _ => (format!("var big = {} + mixed + {};", js_str(&before), js_str(after)), "new URL(big);"),
+    };
+    format!(
+        "function invoke(i){{ var P = [{}]; var mode = {mode}, chunk = {chunk}; \
+         if (mode === 1) P.reverse(); \
+         function mix(P) {{ if (mode < 2) {{ return P.map(function (p) {{ return p[0].repeat(p[1]); }}).join(''); }} \
+           var left = P.map(function (p) {{ return p[1]; }}), out = [], more = true; \
+           while (more) {{ more = false; for (var j = 0; j < P.length; j++) {{ var k = Math.min(chunk, left[j]); \
+             if (k > 0) {{ out.push(P[j][0].repeat(k)); left[j] -= k; more = true; }} }} }} \
+           return out.join(''); }} \
+         var mixed = mix(P); \
+         {setup} log('bytes:' + new TextEncoder().encode(big).length); \
+         log('hot'); var res = 'ok'; try {{ {hot} }} catch (e) {{ res = String(e.message); }} log('res:' + res); {TAIL} log('end'); return 'done'; }}",
+        parts.join(", ")
+    )
+}
+
+fn js_str(s: &str) -> String {
+    format!("'{s}'")
+}
+
+struct Found {
+    gap: u64,
+    lower_bound: bool,
+    res: String,
+    recipe: Recipe,
+}
+
+fn search_measure(r: &Recipe) -> Found {
+    let sh = shared().expect("RESTACT_REQUIRE_JS=1 and a built runner");
+    let run: Run = run(sh, &search_source(r), &Opts { fuel: FUEL, ..Opts::default() });
+    let mut res = String::from("no result");
+    let mut bytes = String::new();
+    for (m, _, _) in &run.logs {
+        if let Some(v) = m.strip_prefix("res:") {
+            res = v.to_string();
+        }
+        if let Some(v) = m.strip_prefix("bytes:") {
+            bytes = v.to_string();
+        }
+    }
+    if bytes != URL_LIMIT.to_string() && !matches!(r.place, Place::BaseAndInput) {
+        panic!("a recipe built {bytes} bytes, not {URL_LIMIT}: {} ({:?})", r.describe(), run.outcome);
+    }
+    let Some(hot) = run.logs.iter().find(|l| l.0 == "hot") else {
+        panic!("operands not built: {} {:?}", r.describe(), run.outcome);
+    };
+    let end = run.logs.iter().find(|l| l.0 == "end");
+    let stop = end.map_or(run.reads.len(), |e| e.2);
+    let mut marks: Vec<u64> = vec![hot.1];
+    marks.extend(run.reads[hot.2..stop].iter().copied());
+    let in_window = marks.len() - 1;
+    marks.push(end.map_or(0, |e| e.1));
+    let gap = marks.windows(2).map(|w| w[0].saturating_sub(w[1])).max().unwrap_or(0);
+    Found { gap, lower_bound: end.is_none() || in_window == 0, res, recipe: r.clone() }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn recipe_of(place: Place, shares: [u32; NCLASS], order: Order) -> Recipe {
+    Recipe { place, shares, order, escaped_host: 0 }
+}
+
+/// Run with `make js-url-search`.
+#[test]
+#[ignore = "a measurement: make js-url-search"]
+fn url_input_search() {
+    let mut found: Vec<Found> = Vec::new();
+    // A mix with structure characters (a slash, a colon, an at sign) can put a host past 255 characters, or a base and an input at
+    // the limit can resolve past the href limit: those are refused, and counted in the report.
+    fn note(f: Found, found: &mut Vec<Found>) {
+        found.push(f);
+    }
+    // The grids: three classes at a time in steps of a quarter, the rest plain ASCII.
+    for triple in [[0usize, 5, 6], [3, 7, 2]] {
+        for a in 0..=4u32 {
+            for b in 0..=(4 - a) {
+                for c in 0..=(4 - a - b) {
+                    let mut shares = [0u32; NCLASS];
+                    shares[triple[0]] = a * 250;
+                    shares[triple[1]] = b * 250;
+                    shares[triple[2]] = c * 250;
+                    for place in PLACES {
+                        note(search_measure(&recipe_of(place, shares, Order::Blocks)), &mut found);
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("grid done: {} runs, largest {}", found.len(), found.iter().map(|f| f.gap).max().unwrap_or(0));
+    // A seeded random search over all nine classes, every place and ordering.
+    let mut rng = Rng(0x5eed_2198_0bad_cafe);
+    for _ in 0..800 {
+        let mut w = [0u64; NCLASS];
+        let sparse = rng.below(3) == 0;
+        for slot in w.iter_mut() {
+            let on = if sparse { rng.below(4) == 0 } else { rng.below(2) == 0 };
+            *slot = if on { 1 + rng.below(1000) } else { 0 };
+        }
+        if w.iter().all(|&x| x == 0) {
+            w[rng.below(NCLASS as u64) as usize] = 1;
+        }
+        let sum: u64 = w.iter().sum();
+        let mut shares = [0u32; NCLASS];
+        for i in 0..NCLASS {
+            shares[i] = (w[i] * 1000 / sum) as u32;
+        }
+        let place = PLACES[rng.below(PLACES.len() as u64) as usize];
+        let order = match rng.below(5) {
+            0 => Order::Blocks,
+            1 => Order::Reversed,
+            2 => Order::Alternating(1),
+            3 => Order::Alternating(1 + rng.below(16) as usize),
+            _ => Order::Alternating(1 + rng.below(512) as usize),
+        };
+        let mut r = recipe_of(place, shares, order);
+        r.escaped_host = rng.below(86) as usize;
+        note(search_measure(&r), &mut found);
+    }
+    eprintln!("random done: {} runs, largest {}", found.len(), found.iter().map(|f| f.gap).max().unwrap_or(0));
+    // The ten dearest so far, in every ordering.
+    found.sort_by(|a, b| b.gap.cmp(&a.gap));
+    let seeds: Vec<Recipe> = found.iter().take(10).map(|f| f.recipe.clone()).collect();
+    for base in &seeds {
+        for order in
+            [Order::Blocks, Order::Reversed, Order::Alternating(1), Order::Alternating(7), Order::Alternating(64), Order::Alternating(512)]
+        {
+            let mut r = base.clone();
+            r.order = order;
+            note(search_measure(&r), &mut found);
+        }
+    }
+    found.sort_by(|a, b| b.gap.cmp(&a.gap));
+    // Distinct recipes only: the host's escapes change nothing outside `BelowHost`.
+    let key = |f: &Found| {
+        let mut r = f.recipe.clone();
+        if r.place != Place::BelowHost {
+            r.escaped_host = 0;
+        }
+        r.describe()
+    };
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|f| seen.insert(key(f)));
+    let refused = found.iter().filter(|f| f.res == "The URL is too long").count();
+    let invalid = found.iter().filter(|f| f.res == "Invalid URL").count();
+    let mut report = format!(
+        "{} distinct inputs of {URL_LIMIT} bytes searched ({refused} refused as too long, {invalid} invalid); the ten largest stretches between clock reads:\n",
+        found.len()
+    );
+    for place in PLACES {
+        if let Some(f) = found.iter().find(|f| f.recipe.place == place) {
+            report.push_str(&format!("  most for {:?}: {} fuel, {}\n", place, fmt_m(f.gap), f.recipe.describe()));
+        }
+    }
+    for (n, f) in found.iter().take(10).enumerate() {
+        report.push_str(&format!(
+            "{:>2}. {} fuel{} ({}) {}\n",
+            n + 1,
+            fmt_m(f.gap),
+            if f.lower_bound { " (lower bound)" } else { "" },
+            f.res,
+            f.recipe.describe()
+        ));
+    }
+    eprintln!("{report}");
+    if let Ok(p) = std::env::var("RESTACT_JS_URL_SEARCH_REPORT") {
+        std::fs::write(p, &report).unwrap();
     }
 }
