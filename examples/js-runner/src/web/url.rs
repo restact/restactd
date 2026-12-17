@@ -1,6 +1,6 @@
 //! URL and URLSearchParams (restactd#2198): the WHATWG URL Standard over the `url` crate's quirks API, and the
 //! application/x-www-form-urlencoded list. IDNA is ASCII-only (a non-ASCII host is a TypeError, an xn-- host passes within the limits of a special-scheme host: 255 characters once percent-escapes are decoded, an xn-- label of at most 63; ADR-0199 D11) and an input is
-//! at most 32 Ki UTF-16 code units or 48 KiB of UTF-8, whichever it reaches first (ADR-0199). A list lives in Rust memory the cap is told about (`Charge`), the strings a script reads are built by
+//! at most 16 KiB of UTF-8, with a lone surrogate counted as three bytes (ADR-0199). A list lives in Rust memory the cap is told about (`Charge`), the strings a script reads are built by
 //! the engine, and every loop over input charges the interrupt budget, so a stop is never answered with a value (ADR-0179 D9, ADR-0182).
 
 use super::buffer;
@@ -18,15 +18,13 @@ use rquickjs::{Array, Class, Constructor, Ctx, Exception, Function, JsLifetime, 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-/// The longest input to a URL, in UTF-16 code units (a string's `length`): 32 Ki; the standard has no limit (ADR-0199).
-/// A linked query is held to the same number of bytes. An input is also held to `MAX_INPUT_BYTES` of UTF-8, whichever it reaches
-/// first, which bounds the encoding work of one parse (ADR-0199).
-const MAX_INPUT: usize = 32 * 1024;
-const MAX_INPUT_BYTES: usize = 48 * 1024;
-/// The longest serialization a URL may have, however it came to be: each byte of an input of `MAX_INPUT_BYTES` is at most three
+/// The longest input to a URL, in bytes of UTF-8: one limit, which bounds the work of one parse in every shape the parse can be
+/// given (ADR-0199 ruling 5; the standard has none). A linked query is held to the same number of bytes.
+const MAX_INPUT: usize = 16 * 1024;
+/// The longest serialization a URL may have, however it came to be: each byte of an input of `MAX_INPUT` is at most three
 /// of percent-encoding, plus the scheme and delimiters. A parse, a setter and the rewrite of a linked query all refuse what
 /// would pass it.
-const MAX_HREF: usize = 3 * MAX_INPUT_BYTES + 4096;
+const MAX_HREF: usize = 3 * MAX_INPUT + 4096;
 /// Bytes a URL's serialization may gain beyond the input and its percent-encoding: the scheme, the delimiters, a normalized host.
 const URL_SLACK: usize = 64;
 const INVALID: &str = "Invalid URL";
@@ -180,13 +178,13 @@ fn utf8(bytes: Vec<u8>) -> String {
 }
 
 /// The argument as a USVString (`ToString` with each lone surrogate replaced by U+FFFD), read in pieces. `None` when it is
-/// over `cap` UTF-16 code units, which the string's length rules out before any of it is converted, or over `bytes` of UTF-8,
-/// which the pieces are counted against as they are read.
-fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, cap: usize, bytes: usize) -> Result<Option<Held>> {
+/// over `bytes` of UTF-8, counted against the pieces as they are read. A string of more UTF-16 units than `bytes` is over it too (a
+/// unit is at least one byte), which its length shows before any of it is converted.
+fn usv_capped<'js>(ctx: &Ctx<'js>, v: &Value<'js>, bytes: usize) -> Result<Option<Held>> {
     let s = buffer::to_string_value(ctx, v)?;
     live(ctx)?;
     let units = buffer::string_len(ctx, &s)?;
-    if units > cap {
+    if units > bytes {
         return Ok(None);
     }
     if units <= STEP {
@@ -369,7 +367,7 @@ fn join(ctx: &Ctx, parts: &[String], total: usize) -> Result<Held> {
 }
 
 fn usv<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> Result<Held> {
-    Ok(usv_capped(ctx, v, usize::MAX, usize::MAX)?.unwrap_or_default())
+    Ok(usv_capped(ctx, v, usize::MAX)?.unwrap_or_default())
 }
 
 // ---- the pair list -------------------------------------------------------------------------------------------------------
@@ -1053,12 +1051,12 @@ fn edit_url<R>(
 /// Converts the two arguments of the constructor, `parse` and `canParse` (the input first, then the base), and parses them.
 fn parse_args<'js>(ctx: &Ctx<'js>, input: Option<Value<'js>>, base: Option<Value<'js>>) -> Result<Parsed> {
     let Some(input) = input else { return Err(arity(ctx)) };
-    let input = usv_capped(ctx, &input, MAX_INPUT, MAX_INPUT_BYTES)?;
+    let input = usv_capped(ctx, &input, MAX_INPUT)?;
     live(ctx)?;
     let base = match base.filter(|v| !v.is_undefined()) {
         None => None,
         Some(b) => {
-            let b = usv_capped(ctx, &b, MAX_INPUT, MAX_INPUT_BYTES)?;
+            let b = usv_capped(ctx, &b, MAX_INPUT)?;
             live(ctx)?;
             Some(b)
         }
@@ -1105,8 +1103,7 @@ fn origin_of<'a>(ctx: &Ctx, url: &'a ::url::Url) -> Result<Cow<'a, str>> {
     }
     let path = url.path();
     meter::charge(ctx, 2 * path.len() + 1)?;
-    // The path is percent-encoded ASCII, so its length in bytes is also its length in UTF-16 units.
-    if path.len() > MAX_INPUT || path.len() > MAX_INPUT_BYTES {
+    if path.len() > MAX_INPUT {
         return Ok("null".into());
     }
     Ok(match parse_bounded(ctx, path, None)? {
@@ -1132,7 +1129,7 @@ fn attribute<'js>(
     let set = move |ctx: Ctx<'js>, this: This<Value<'js>>, value: Opt<Value<'js>>| -> Result<()> {
         let class = receiver::<UrlObject>(&ctx, &this.0)?;
         let Some(value) = value.0 else { return Err(arity(&ctx)) };
-        let input = usv_capped(&ctx, &value, MAX_INPUT, MAX_INPUT_BYTES)?;
+        let input = usv_capped(&ctx, &value, MAX_INPUT)?;
         live(&ctx)?;
         let Some(input) = input else { return Err(Exception::throw_type(&ctx, TOO_LONG)) };
         meter::charge(&ctx, 2 * input.len() + 1)?;

@@ -1,6 +1,6 @@
 //! URL and URLSearchParams (restactd#2198): the WHATWG URL Standard subset a verb can rely on. The URL cells are a curated set
 //! of web-platform-tests urltestdata cases written out here, not a vendored data file. IDNA is ASCII-only (a non-ASCII host is a
-//! TypeError, an xn-- host works) and an input over 32 Ki UTF-16 code units or 48 KiB of UTF-8 is a TypeError.
+//! TypeError, an xn-- host works) and an input over 16 KiB of UTF-8 is a TypeError.
 use super::web_text_tests::{js, js_heap, js_ticks};
 
 fn ok(body: &str) {
@@ -268,34 +268,36 @@ fn serialization_conversions_and_json() {
 }
 
 #[test]
-fn the_input_cap_is_32_ki_utf16_units_or_48_kib_of_utf8() {
+fn the_input_cap_is_16_kib_of_utf8_counted_once() {
     oku(r#"
         need('URL');
         var prefix = 'http://a/';
-        var atCap = prefix + 'a'.repeat(32768 - prefix.length);
-        eq('exactly 32 Ki units', atCap.length, 32768);
-        eq('at the cap', new URL(atCap).pathname.length, 32768 - 8);
-        eq('one unit over', fails(atCap + 'a'), 'TypeError');
+        var atCap = prefix + 'a'.repeat(16384 - prefix.length);
+        eq('exactly 16 KiB', atCap.length, 16384);
+        eq('at the cap', new URL(atCap).pathname.length, 16384 - 8);
+        eq('one byte over', fails(atCap + 'a'), 'TypeError');
         eq('canParse over the cap', URL.canParse(atCap + 'a'), false);
         eq('parse over the cap', URL.parse(atCap + 'a'), null);
-        eq('32,768 ASCII units against a base', new URL('a'.repeat(32768), prefix).pathname.length, 32769);
-        eq('and one more', fails('a'.repeat(32769), prefix), 'TypeError');
-        // The other limit is 48 KiB of UTF-8 (49,152 bytes), whichever comes first.
-        eq('16,384 three-byte characters', new URL('\u20ac'.repeat(16384), prefix).pathname.length, 1 + 9 * 16384);
-        eq('16,385 three-byte characters', fails('\u20ac'.repeat(16385), prefix), 'TypeError');
-        eq('canParse at the byte limit', URL.canParse('\u20ac'.repeat(16384), prefix), true);
-        eq('canParse over the byte limit', URL.canParse('\u20ac'.repeat(16385), prefix), false);
-        eq('parse over the byte limit', URL.parse('\u20ac'.repeat(16385), prefix), null);
-        eq('24,576 two-byte characters', new URL('\xe9'.repeat(24576), prefix).pathname.length, 1 + 6 * 24576);
-        eq('24,577 two-byte characters', fails('\xe9'.repeat(24577), prefix), 'TypeError');
+        eq('16,384 ASCII bytes against a base', new URL('a'.repeat(16384), prefix).pathname.length, 16385);
+        eq('and one more', fails('a'.repeat(16385), prefix), 'TypeError');
+        eq('5,461 three-byte characters', new URL('\u20ac'.repeat(5461), prefix).pathname.length, 1 + 9 * 5461);
+        eq('5,462 three-byte characters', fails('\u20ac'.repeat(5462), prefix), 'TypeError');
+        eq('canParse at the byte limit', URL.canParse('\u20ac'.repeat(5461), prefix), true);
+        eq('canParse over the byte limit', URL.canParse('\u20ac'.repeat(5462), prefix), false);
+        eq('parse over the byte limit', URL.parse('\u20ac'.repeat(5462), prefix), null);
+        eq('padded to the limit with ASCII', new URL('\u20ac'.repeat(5461) + 'a', prefix).pathname.length, 1 + 9 * 5461 + 1);
+        eq('one byte more', fails('\u20ac'.repeat(5461) + 'ab', prefix), 'TypeError');
+        eq('8,192 two-byte characters', new URL('\xe9'.repeat(8192), prefix).pathname.length, 1 + 6 * 8192);
+        eq('8,193 two-byte characters', fails('\xe9'.repeat(8193), prefix), 'TypeError');
         var rocket = String.fromCodePoint(0x1f600);
-        eq('12,288 astral characters', new URL(rocket.repeat(12288), prefix).pathname.length, 1 + 12 * 12288);
-        eq('12,289 astral characters', fails(rocket.repeat(12289), prefix), 'TypeError');
-        eq('a lone surrogate counts three bytes', fails('\ud800'.repeat(16385), prefix), 'TypeError');
-        eq('a base over the unit limit', fails('x', 'http://a/' + 'b'.repeat(32768)), 'TypeError');
-        eq('a base over the byte limit', fails('x', 'http://a/' + '\u20ac'.repeat(16384)), 'TypeError');
-        eq('a setter over the byte limit is refused and leaves the URL as it was', (function () { var u = new URL('http://a/p'); var m = msgOf(function () { u.pathname = '\u20ac'.repeat(16385); }); return m + ' ' + u.pathname; })(), 'TypeError: The URL is too long /p');
-        eq('a base at the cap', new URL('x', atCap.slice(0, -1) + '/').pathname.length, 32768 - 8 + 1);
+        eq('4,096 astral characters', new URL(rocket.repeat(4096), prefix).pathname.length, 1 + 12 * 4096);
+        eq('4,097 astral characters', fails(rocket.repeat(4097), prefix), 'TypeError');
+        eq('5,461 lone surrogates', new URL('\ud800'.repeat(5461), prefix).pathname.length, 1 + 9 * 5461);
+        eq('5,462 lone surrogates count three bytes each', fails('\ud800'.repeat(5462), prefix), 'TypeError');
+        eq('a base over the limit', fails('x', 'http://a/' + 'b'.repeat(16384)), 'TypeError');
+        eq('a base of 5,462 three-byte characters', fails('x', 'http://a/' + '\u20ac'.repeat(5462)), 'TypeError');
+        eq('a setter over the limit is refused and leaves the URL as it was', (function () { var u = new URL('http://a/p'); var m = msgOf(function () { u.pathname = '\u20ac'.repeat(5462); }); return m + ' ' + u.pathname; })(), 'TypeError: The URL is too long /p');
+        eq('a base at the cap', new URL('x', atCap.slice(0, -1) + '/').pathname.length, 16384 - 8 + 1);
         return done();
     "#);
 }
@@ -639,7 +641,7 @@ fn replacing_what_a_native_could_call_changes_nothing() {
 fn a_long_url_or_query_ends_the_call_with_memory_limit_not_a_catchable_error() {
     let keep = |n: usize| {
         format!(
-            "var kept = []; try {{ for (var k = 0; k < {n}; k++) kept.push(new URL('http://a/' + '\\u20ac'.repeat(16000) + k)); }} catch (e) {{ return 'caught ' + e; }} return 'kept ' + kept.length;"
+            "var kept = []; try {{ for (var k = 0; k < {n}; k++) kept.push(new URL('http://a/' + '\\u20ac'.repeat(5000) + k)); }} catch (e) {{ return 'caught ' + e; }} return 'kept ' + kept.length;"
         )
     };
     assert_eq!(js_heap(&keep(1), 8 * MIB), Ok("kept 1".to_string()), "control: one 144 KB URL fits an 8 MiB heap");
@@ -671,11 +673,11 @@ fn a_url_cannot_grow_past_the_input_cap_through_its_linked_params() {
         unchanged('append of 32 Ki two-byte characters');
         eq('set of 64 KiB', thrown(function () { u.searchParams.set('x', 'v'.repeat(65536)); }), 'TypeError');
         unchanged('set of 64 KiB');
-        u.searchParams.append('b', 'w'.repeat(20000));
-        eq('a query that fits goes through', u.search.length, 1 + 'x=1&b='.length + 20000);
+        u.searchParams.append('b', 'w'.repeat(10000));
+        eq('a query that fits goes through', u.search.length, 1 + 'x=1&b='.length + 10000);
         eq('one that no longer fits is refused', thrown(function () { u.searchParams.append('c', 'w'.repeat(15000)); }), 'TypeError');
         eq('the list keeps its two pairs', u.searchParams.size, 2);
-        eq('and the URL its query', u.search.length, 1 + 'x=1&b='.length + 20000);
+        eq('and the URL its query', u.search.length, 1 + 'x=1&b='.length + 10000);
         return done();
     "#);
 }
@@ -685,11 +687,11 @@ fn every_limit_refusal_has_one_text_and_invalid_input_keeps_its_own() {
         need('URL'); need('URLSearchParams');
         var LONG = 'TypeError: The URL is too long', BAD = 'TypeError: Invalid URL';
         var prefix = 'http://a/';
-        eq('an input over the unit limit', msgOf(function () { new URL(prefix + 'a'.repeat(32768)); }), LONG);
-        eq('an input over the byte limit', msgOf(function () { new URL('\u20ac'.repeat(16385), prefix); }), LONG);
-        eq('a base over the unit limit', msgOf(function () { new URL('x', prefix + 'b'.repeat(32768)); }), LONG);
-        eq('a base over the byte limit', msgOf(function () { new URL('x', prefix + '\u20ac'.repeat(16384)); }), LONG);
-        eq('a parse that passes the href limit', msgOf(function () { new URL('\u20ac'.repeat(16384), prefix + 'p'.repeat(31000) + '/'); }), LONG);
+        eq('an input over the limit', msgOf(function () { new URL(prefix + 'a'.repeat(32768)); }), LONG);
+        eq('an input over the byte limit', msgOf(function () { new URL('\u20ac'.repeat(5462), prefix); }), LONG);
+        eq('a base over the limit', msgOf(function () { new URL('x', prefix + 'b'.repeat(32768)); }), LONG);
+        eq('a base over the byte limit', msgOf(function () { new URL('x', prefix + '\u20ac'.repeat(5462)); }), LONG);
+        eq('a parse that passes the href limit', msgOf(function () { new URL('\u20ac'.repeat(5461), prefix + 'p'.repeat(12000) + '/'); }), LONG);
         eq('a malformed input', msgOf(function () { new URL('http://'); }), BAD);
         eq('a malformed base', msgOf(function () { new URL('x', 'http://'); }), BAD);
         eq('a relative input with no base', msgOf(function () { new URL('x'); }), BAD);
@@ -697,7 +699,7 @@ fn every_limit_refusal_has_one_text_and_invalid_input_keeps_its_own() {
         eq('parse stays null', URL.parse(prefix + 'a'.repeat(32768)), null);
         eq('href over the limit', msgOf(function () { new URL(prefix).href = prefix + 'a'.repeat(32768); }), LONG);
         eq('href malformed', msgOf(function () { new URL(prefix).href = 'http://'; }), BAD);
-        var big = 'q'.repeat(40000), wide = '\u20ac'.repeat(16385);
+        var big = 'q'.repeat(40000), wide = '\u20ac'.repeat(5462);
         ['href', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach(function (name) {
             [big, wide].forEach(function (v) {
                 var u = new URL('http://user:pw@a:81/p?q=1#h'), before = u.href;
@@ -707,8 +709,8 @@ fn every_limit_refusal_has_one_text_and_invalid_input_keeps_its_own() {
         });
         var u = new URL('http://a/?x=1');
         var sp = u.searchParams;
-        u.pathname = '\u20ac'.repeat(15000);
-        eq('a rewrite of the linked list that could pass the href limit', msgOf(function () { sp.append('k', 'w'.repeat(30000)); }), LONG);
+        u.pathname = '\u20ac'.repeat(4500);
+        eq('a rewrite of the linked list that could pass the href limit', msgOf(function () { sp.append('k', 'w'.repeat(14000)); }), LONG);
         eq('the list is as it was', sp.size, 1);
         eq('a linked list past the query limit', msgOf(function () { new URL('http://a/').searchParams.append('k', 'v'.repeat(40000)); }), LONG);
         eq('a standalone list is not a URL', msgOf(function () { new URLSearchParams().append('k', 'v'.repeat(40000)); }), 'none');
@@ -720,9 +722,9 @@ fn the_origin_of_a_blob_url_is_null_when_its_inner_url_is_refused_and_is_unchang
     oku(r#"
         need('URL');
         var one = 'blob:http://xn--9ca' + 'a'.repeat(1997) + '/';
-        var many = 'blob:http://' + Array(32).fill('xn--9ca' + 'a'.repeat(999)).join('.') + '/';
+        var many = 'blob:http://' + Array(12).fill('xn--9ca' + 'a'.repeat(999)).join('.') + '/';
         eq('one long punycode label', new URL(one).origin, 'null');
-        eq('32 labels of 1,000 digits', new URL(many).origin, 'null');
+        eq('12 labels of 1,000 digits', new URL(many).origin, 'null');
         eq('an escaped prefix', new URL('blob:http://%78n--' + 'a'.repeat(64) + '/').origin, 'null');
         eq('a host of 256 characters', new URL('blob:http://' + 'a'.repeat(256) + '/').origin, 'null');
         eq('an ordinary http inner URL', new URL('blob:http://example.com/x').origin, 'http://example.com');
@@ -734,8 +736,8 @@ fn the_origin_of_a_blob_url_is_null_when_its_inner_url_is_refused_and_is_unchang
         eq('an inner ws, wss, ftp or file URL is opaque', ['blob:ws://a/', 'blob:wss://a:81/', 'blob:ftp://a/x', 'blob:file:///x'].map(function (s) { return new URL(s).origin; }).join(' '), 'null null null null');
         eq('a nested blob is opaque', new URL('blob:blob:http://a/').origin, 'null');
         eq('a path past the input limit', new URL('blob:http://a/' + '\u20ac'.repeat(4000)).origin, 'null');
-        eq('a path of 144 KiB once percent-encoded', new URL('blob:http://a/' + '\u20ac'.repeat(16000)).origin, 'null');
-        eq('a path just inside the limit keeps its origin', new URL('blob:http://a/' + 'p'.repeat(32000)).origin, 'http://a');
+        eq('a path of 40,500 characters once percent-encoded', new URL('blob:http://a/' + '\u20ac'.repeat(4500)).origin, 'null');
+        eq('a path just inside the limit keeps its origin', new URL('blob:http://a/' + 'p'.repeat(16000)).origin, 'http://a');
         eq('the origin of a URL that is not a blob is not changed', [new URL('https://a.example:8443/').origin, new URL('file:///x').origin, new URL('foo://a/').origin, new URL('ws://a:81/').origin].join(' '), 'https://a.example:8443 null null ws://a:81');
         eq('origin is still read-only', (function () { var x = new URL('blob:http://a/'); try { x.origin = 'http://b'; } catch (e) { if (!(e instanceof TypeError)) return 'wrong:' + e; } return x.origin; })(), 'http://a');
         return done();
@@ -744,9 +746,9 @@ fn the_origin_of_a_blob_url_is_null_when_its_inner_url_is_refused_and_is_unchang
 
 #[test]
 fn reading_the_origin_of_a_long_blob_url_is_charged_to_the_cpu_budget() {
-    let control = looped("var u = new URL('blob:http://a/' + 'p'.repeat(32000));", "k = k;", 500);
+    let control = looped("var u = new URL('blob:http://a/' + 'p'.repeat(16000));", "k = k;", 500);
     assert_eq!(js_ticks(&control, CAP).as_deref(), Ok("ran"));
-    let body = looped("var u = new URL('blob:http://a/' + 'p'.repeat(32000));", "u.origin;", 500);
+    let body = looped("var u = new URL('blob:http://a/' + 'p'.repeat(16000));", "u.origin;", 500);
     stopped(js_ticks(&body, CAP), "cpu-budget", "500 reads of the origin of a blob URL with a 32 K path");
 }
 
@@ -761,7 +763,7 @@ fn a_special_scheme_host_the_parser_would_spend_quadratic_time_on_is_refused_bef
         eq('one 2,011-character xn-- label', msgOf(function () { new URL('http://' + big + '/'); }), LONG);
         eq('canParse answers false', URL.canParse('http://' + big + '/'), false);
         eq('parse answers null', URL.parse('http://' + big + '/'), null);
-        eq('32 labels of 1,000 digits', msgOf(function () { new URL('http://' + Array(32).fill('xn--9ca' + 'a'.repeat(999)).join('.') + '/'); }), LONG);
+        eq('12 labels of 1,000 digits', msgOf(function () { new URL('http://' + Array(12).fill('xn--9ca' + 'a'.repeat(999)).join('.') + '/'); }), LONG);
         eq('an escaped xn-- prefix', msgOf(function () { new URL('http://%78n--' + 'a'.repeat(64) + '/'); }), LONG);
         eq('an upper-case prefix', msgOf(function () { new URL('http://XN--9CA' + 'A'.repeat(1997) + '/'); }), LONG);
         eq('a tab inside the prefix', msgOf(function () { new URL('http://xn-' + tab + '-' + 'a'.repeat(100) + '/'); }), LONG);
@@ -814,38 +816,38 @@ fn setters_cannot_grow_a_url_past_the_limit_and_leave_it_unchanged() {
     oku(r#"
         need('URL');
         var u = new URL('http://a/');
-        u.pathname = '\u20ac'.repeat(16384);
-        eq('one input at the cap goes through', u.pathname.length, 1 + 9 * 16384);
+        u.pathname = '\u20ac'.repeat(5461);
+        eq('one input at the cap goes through', u.pathname.length, 1 + 9 * 5461);
         var before = u.href;
         eq('a setter that could pass the href limit is refused', thrown(function () { u.search = '\u20ac'.repeat(1000); }), 'TypeError');
         eq('and leaves the URL as it was', u.href === before, true);
         u.search = 'q=1';
         eq('a small setter still works', u.search, '?q=1');
-        eq('href too large is refused', thrown(function () { u.href = 'http://a/' + '\u20ac'.repeat(16384); }), 'TypeError');
+        eq('href too large is refused', thrown(function () { u.href = 'http://a/' + '\u20ac'.repeat(5461); }), 'TypeError');
         eq('and leaves the URL as it was', u.search, '?q=1');
         return done();
     "#);
 }
 #[test]
 fn urls_are_held_by_the_memory_their_parse_needs_not_by_their_length() {
-    // Each URL is 144 KB of serialization out of 16,000 characters of input. The serialization is held by what it takes, so a few
+    // Each URL is 45 KB of serialization out of 5,000 characters of input. The serialization is held by what it takes, so a few
     // hundred of them end the call at the script heap's cap, never at the host's outer limit.
     let keep = |n: usize| {
-        format!("var us = []; for (var k = 0; k < {n}; k++) us.push(new URL('http://a/' + '\\u20ac'.repeat(16000) + k)); return 'kept ' + us.length;")
+        format!("var us = []; for (var k = 0; k < {n}; k++) us.push(new URL('http://a/' + '\\u20ac'.repeat(5000) + k)); return 'kept ' + us.length;")
     };
     assert_eq!(js_heap(&keep(40), 24 * MIB), Ok("kept 40".to_string()), "control: forty fit");
-    stopped(js_heap(&keep(400), 24 * MIB), "memory-limit", "four hundred 144 KB URLs");
-    let setter = "var u = new URL('http://a/' + '\\u20ac'.repeat(16000)); u.hash = 'h'; return String(u.href.length);";
-    assert_eq!(js_heap(setter, 24 * MIB), Ok((9 + 9 * 16000 + 2).to_string()), "a setter on one fits");
+    stopped(js_heap(&keep(1000), 24 * MIB), "memory-limit", "a thousand 45 KB URLs");
+    let setter = "var u = new URL('http://a/' + '\\u20ac'.repeat(5000)); u.hash = 'h'; return String(u.href.length);";
+    assert_eq!(js_heap(setter, 24 * MIB), Ok((9 + 9 * 5000 + 2).to_string()), "a setter on one fits");
 }
 #[test]
 fn the_linked_rewrite_cannot_take_a_url_past_the_limit() {
     oku(r#"
         need('URL'); need('URLSearchParams');
         var u = new URL('http://a/');
-        u.pathname = '\u20ac'.repeat(16384);
+        u.pathname = '\u20ac'.repeat(5461);
         var before = u.href, sp = u.searchParams;
-        eq('a query that fits the query limit but not the href limit is refused', thrown(function () { sp.append('q', 'v'.repeat(32700)); }), 'TypeError');
+        eq('a query that fits the query limit but not the href limit is refused', thrown(function () { sp.append('q', 'v'.repeat(12000)); }), 'TypeError');
         eq('the URL is unchanged', u.href === before, true);
         eq('so is the list', sp.size, 0);
         sp.append('q', 'v');
@@ -881,7 +883,7 @@ fn looped(setup: &str, call: &str, n: usize) -> String {
 
 const PARSE_SETUP: &str = "var s = 'k=' + 'v'.repeat(262142);";
 const LIST_SETUP: &str = "var p = new URLSearchParams('b=1&a=2&'.repeat(20000));";
-const URL_SETUP: &str = "var s = 'http://a/' + 'p'.repeat(32000);";
+const URL_SETUP: &str = "var s = 'http://a/' + 'p'.repeat(16000);";
 
 /// Without the call the loops finish inside the cap, so a stop in the cells below is the call's own.
 #[test]

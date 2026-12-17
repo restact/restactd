@@ -309,16 +309,16 @@ EOF
   # outgrows the heap ends the call uncatchably, and a clone or a query string cannot reach Object.prototype.
   jp_dep "$p/{id}:webfn" 'function invoke(i){ structuredClone(function(){}); return "cloned"; }'
   jp_status "[$p] structuredClone of a function is a script error" "$p/30:webfn" 422 script-error
-  jp_dep "$p/{id}:weburlcap" 'function invoke(i){ return new URL("http://a/" + "p".repeat(32768 - 9)).href.length; }'
+  jp_dep "$p/{id}:weburlcap" 'function invoke(i){ return new URL("http://a/" + "p".repeat(16384 - 9)).href.length; }'
   jp_call "$p/30:weburlcap"
-  if [ "$ST" = 200 ] && [ "$BODY" = 32768 ]; then ok "[$p] web globals: a URL input of 32 Ki units parses"; else bad "[$p] web globals: a URL input of 32 Ki units: $ST $BODY"; fi
-  jp_dep "$p/{id}:weburl" 'function invoke(i){ return new URL("http://a/" + "p".repeat(32768 - 8)).href.length; }'
-  jp_status "[$p] a URL input of 32 Ki units and one more is a script error" "$p/30:weburl" 422 script-error
-  jp_dep "$p/{id}:weburlbytes" 'function invoke(i){ return new URL("\u20ac".repeat(16384), "http://a/").href.length; }'
+  if [ "$ST" = 200 ] && [ "$BODY" = 16384 ]; then ok "[$p] web globals: a URL input of 16 KiB parses"; else bad "[$p] web globals: a URL input of 16 KiB: $ST $BODY"; fi
+  jp_dep "$p/{id}:weburl" 'function invoke(i){ return new URL("http://a/" + "p".repeat(16384 - 8)).href.length; }'
+  jp_status "[$p] a URL input of 16 KiB and one more byte is a script error" "$p/30:weburl" 422 script-error
+  jp_dep "$p/{id}:weburlbytes" 'function invoke(i){ return new URL("\u20ac".repeat(5461), "http://a/").href.length; }'
   jp_call "$p/30:weburlbytes"
-  if [ "$ST" = 200 ] && [ "$BODY" = 147465 ]; then ok "[$p] web globals: a URL input of 48 KiB of UTF-8 parses"; else bad "[$p] web globals: a URL input of 48 KiB of UTF-8: $ST $BODY"; fi
-  jp_dep "$p/{id}:weburlbytesover" 'function invoke(i){ return new URL("\u20ac".repeat(16385), "http://a/").href.length; }'
-  jp_status "[$p] a URL input of 48 KiB of UTF-8 and one more character is a script error" "$p/30:weburlbytesover" 422 script-error
+  if [ "$ST" = 200 ] && [ "$BODY" = 49158 ]; then ok "[$p] web globals: a URL input of 16 KiB of UTF-8 parses"; else bad "[$p] web globals: a URL input of 16 KiB of UTF-8: $ST $BODY"; fi
+  jp_dep "$p/{id}:weburlbytesover" 'function invoke(i){ return new URL("\u20ac".repeat(5462), "http://a/").href.length; }'
+  jp_status "[$p] a URL input of 16 KiB of UTF-8 and one more character is a script error" "$p/30:weburlbytesover" 422 script-error
   jp_dep "$p/{id}:webidna" 'function invoke(i){ return new URL("http://café.example/").host; }'
   jp_status "[$p] a non-ASCII host is a script error" "$p/30:webidna" 422 script-error
   # A punycode label the idna crate would decode in quadratic time is refused before the parse: a TypeError, not a timeout.
@@ -326,7 +326,7 @@ EOF
   jp_call "$p/30:webpuny"
   if [ "$ST" = 200 ] && [ "$BODY" = "TypeError:The URL is too long|false|TypeError:true" ]; then ok "[$p] web globals: a 2 KB punycode host is a TypeError, canParse is false and the host setter changes nothing"; else bad "[$p] web globals punycode host: $ST $BODY"; fi
   # The origin of a blob: URL is read from its path, parsed again by the url crate: an inner host the scan refuses is "null", not a decode.
-  jp_dep "$p/{id}:webblob" 'function invoke(i){ var h = "xn--9ca" + "a".repeat(1997); var m = Array(32).fill("xn--9ca" + "a".repeat(999)).join("."); return [new URL("blob:http://" + h + "/").origin, new URL("blob:http://" + m + "/").origin, new URL("blob:https://example.com:8443/x").origin].join("|"); }'
+  jp_dep "$p/{id}:webblob" 'function invoke(i){ var h = "xn--9ca" + "a".repeat(1997); var m = Array(12).fill("xn--9ca" + "a".repeat(999)).join("."); return [new URL("blob:http://" + h + "/").origin, new URL("blob:http://" + m + "/").origin, new URL("blob:https://example.com:8443/x").origin].join("|"); }'
   jp_call "$p/30:webblob"
   if [ "$ST" = 200 ] && [ "$BODY" = "null|null|https://example.com:8443" ]; then ok "[$p] web globals: the origin of a blob URL with a 2 KB punycode host is null and an ordinary one is kept"; else bad "[$p] web globals blob origin: $ST $BODY"; fi
   jp_dep "$p/{id}:webheap" 'function invoke(i){ var a = new ArrayBuffer(4194304); var kept = []; try { for (var k = 0; k < 40; k++) kept.push(structuredClone(a)); } catch (e) { return "caught"; } return "done"; }'
@@ -336,14 +336,14 @@ EOF
   jp_status "[$p] a list that outgrows the heap ends the call" "$p/30:webheaplist" 507 memory-limit
   case "$BODY" in *"script heap limit exceeded"*) ok "[$p] web globals: a growing list is stopped by the script heap limit" ;; *) bad "[$p] web globals: a growing list was stopped elsewhere: $BODY" ;; esac
   # Many URLs kept alive end at the script heap's cap: a URL is held by the memory its parse needed, not by its length.
-  jp_dep "$p/{id}:webheapurl" 'function invoke(i){ var us = []; for (var k = 0; k < 400; k++) us.push(new URL("http://a/" + "\u20ac".repeat(16000) + k)); return "kept" + us.length; }' '&fuel=4000000000'
+  jp_dep "$p/{id}:webheapurl" 'function invoke(i){ var us = []; for (var k = 0; k < 1000; k++) us.push(new URL("http://a/" + "\u20ac".repeat(5000) + k)); return "kept" + us.length; }' '&fuel=4000000000'
   jp_status "[$p] URLs that outgrow the heap end the call" "$p/30:webheapurl" 507 memory-limit
   case "$BODY" in *"script heap limit exceeded"*) ok "[$p] web globals: retained URLs are stopped by the script heap limit" ;; *) bad "[$p] web globals: retained URLs were stopped elsewhere: $BODY" ;; esac
   # A setter or a linked append that could pass the href limit is a TypeError that changes nothing.
-  jp_dep "$p/{id}:webhrefset" 'function invoke(i){ var u = new URL("http://a/"); u.pathname = "\u20ac".repeat(16384); var b = u.href; try { u.search = "\u20ac".repeat(1000); } catch (e) { return e.name + ":" + (u.href === b); } return "noerror"; }'
+  jp_dep "$p/{id}:webhrefset" 'function invoke(i){ var u = new URL("http://a/"); u.pathname = "\u20ac".repeat(5461); var b = u.href; try { u.search = "\u20ac".repeat(1000); } catch (e) { return e.name + ":" + (u.href === b); } return "noerror"; }'
   jp_call "$p/30:webhrefset"
   if [ "$ST" = 200 ] && [ "$BODY" = "TypeError:true" ]; then ok "[$p] web globals: a setter past the href limit is a TypeError and changes nothing"; else bad "[$p] web globals href setter: $ST $BODY"; fi
-  jp_dep "$p/{id}:webhrefappend" 'function invoke(i){ var u = new URL("http://a/"); u.pathname = "\u20ac".repeat(16384); var b = u.href, sp = u.searchParams; try { sp.append("q", "v".repeat(32700)); } catch (e) { return e.name + ":" + (u.href === b) + ":" + sp.size; } return "noerror"; }'
+  jp_dep "$p/{id}:webhrefappend" 'function invoke(i){ var u = new URL("http://a/"); u.pathname = "\u20ac".repeat(5461); var b = u.href, sp = u.searchParams; try { sp.append("q", "v".repeat(12000)); } catch (e) { return e.name + ":" + (u.href === b) + ":" + sp.size; } return "noerror"; }'
   jp_call "$p/30:webhrefappend"
   if [ "$ST" = 200 ] && [ "$BODY" = "TypeError:true:0" ]; then ok "[$p] web globals: a linked append past the href limit is a TypeError and changes nothing"; else bad "[$p] web globals linked append: $ST $BODY"; fi
   # A hostile forEach that reports one entry a million times is stopped by the script heap, not by the host's limit.
