@@ -52,7 +52,7 @@ exit "${SMOKE_RC:-0}"
 S
   chmod +x "$d"/scripts/release/*.sh
   printf '[workspace.package]\nversion = "%s"\n' "$V" > "$d/Cargo.toml"
-  mkdir -p "$d/sdk/js" "$d/sdk/python"; echo 'declare const obj: unknown;' > "$d/sdk/js/restact.d.ts"; echo 'obj: object' > "$d/sdk/python/restact.pyi"; echo 'from restact import obj' > "$d/sdk/python/__builtins__.pyi"
+  mkdir -p "$d/sdk/js" "$d/sdk/python"; echo 'declare const obj: unknown;' > "$d/sdk/js/restact.d.ts"; echo 'declare function atob(s: string): string;' > "$d/sdk/js/restact-web.d.ts"; echo 'obj: object' > "$d/sdk/python/restact.pyi"; echo 'from restact import obj' > "$d/sdk/python/__builtins__.pyi"
   printf 'readme\n' > "$d/README.md"; printf '# Changelog\n' > "$d/CHANGELOG.md"; printf 'licence\n' > "$d/LICENSE"
   printf 'js\n' > "$d/runners/js_runner.wasm"; printf 'py\n' > "$d/runners/py_runner.wasm"; printf 'aa  js_runner.wasm\nbb  py_runner.wasm\n' > "$d/runners/SHA256SUMS"
   for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do echo "$f" > "$d/fixtures/$f"; done
@@ -112,7 +112,7 @@ if printf '%s' "$slim" | grep -q -- "--client .*restact-v$V-$HOST.tar.gz"; then 
 tar -tzf "$S2/dist/restact-conformance-v$V-$HOST.tar.gz" | grep -q 'fixtures/counter.js' && ok "the conformance tarball carries the fixtures from FIXTURES_DIR" || bad "the conformance tarball carries the fixtures from FIXTURES_DIR"
 tar -tzf "$S2/dist/restactd-v$V-$HOST.tar.gz" | grep -q 'share/restactd/runners/js_runner.wasm' && ok "the server tarballs carry the runners from RUNNERS_DIR" || bad "the server tarballs carry the runners from RUNNERS_DIR"
 # The editor stubs come from the checkout root (--docs "$ROOT"): the server tarballs and the client carry them, the conformance one does not.
-for st in js/restact.d.ts python/restact.pyi python/__builtins__.pyi; do
+for st in js/restact.d.ts js/restact-web.d.ts python/restact.pyi python/__builtins__.pyi; do
   for pr in restactd restactd-full; do
     tar -tzf "$S2/dist/$pr-v$V-$HOST.tar.gz" | grep -qx "$pr-v$V-$HOST/share/restactd/types/$st" && ok "the $pr tarball carries share/restactd/types/$st" || bad "the $pr tarball carries share/restactd/types/$st"
   done

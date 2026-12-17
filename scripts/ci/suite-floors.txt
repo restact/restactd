@@ -6,7 +6,7 @@ binary-test.sh 476 13
 body-budget-test.sh 170 3
 body-deadline-test.sh 29 1
 cas-test.sh 814 9
-check-verb-types-test.sh 96 0
+check-verb-types-test.sh 113 0
 checkpoint-test.sh 152 4
 cli-test.sh 1344 1
 compile-ceiling-test.sh 456 1
@@ -36,7 +36,7 @@ sdk-http-world-test.sh 6 0
 seed-test.sh 99 2
 source-validate-test.sh 82 7
 transport-test.sh 106 3
-verb-contract-test.sh 557 8
+verb-contract-test.sh 620 8
 webhook-test.sh 204 1
 worker-env-test.sh 19 1
-spike-smoke.sh 799 0
+spike-smoke.sh 802 0

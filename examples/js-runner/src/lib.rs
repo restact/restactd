@@ -66,6 +66,8 @@ mod promise_jobs_tests;
 #[cfg(test)]
 mod qjs_fork_fix_tests;
 #[cfg(test)]
+mod qjs_lazy_global_tests;
+#[cfg(test)]
 mod rebase_regression_tests;
 #[cfg(test)]
 mod refusal_backstop_tests;
@@ -75,6 +77,23 @@ mod rope_compare_tests;
 mod stack_interrupt_tests;
 #[cfg(test)]
 mod stack_overflow_tests;
+mod web;
+#[cfg(test)]
+mod web_clone_tests;
+#[cfg(test)]
+mod web_crypto_tests;
+#[cfg(test)]
+mod web_heap_measure;
+#[cfg(test)]
+mod web_hostile_tests;
+#[cfg(test)]
+mod web_lazy_tests;
+#[cfg(test)]
+mod web_misc_tests;
+#[cfg(test)]
+mod web_text_tests;
+#[cfg(test)]
+mod web_url_tests;
 
 #[cfg(not(test))]
 use bindings::rest_act::plugin::host::log;
@@ -96,7 +115,7 @@ use rquickjs::object::Filter;
 use rquickjs::FromJs;
 use rquickjs::{
     Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
-    Persistent, Promise, Runtime, TypedArray, Value,
+    Persistent, Promise, Runtime, Value,
 };
 
 struct Component;
@@ -245,6 +264,7 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
     // The counting allocator owns the heap cap (< the host's 32 MiB memory limiter, so this one
     // bites) and records a refusal; `set_memory_limit` would refuse first and leave no record.
     let heap_alloc = heap::CountingAlloc::deferred();
+    heap_alloc.register();
     let (refused, cap) = (heap_alloc.record(), heap_alloc.cap());
     let rt = Runtime::new_with_alloc(heap_alloc).map_err(|e| err("internal", e.to_string()))?;
     ENGINE.with(|e| e.set(std::ptr::null_mut()));
@@ -255,40 +275,9 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
     // the overflow is uncatchable and `run_mode` reports it, not the engine's trap.
     rt.set_max_stack_size(STACK_LIMIT_BYTES);
     let tripped = Rc::new(Cell::new(false));
-    let flag = tripped.clone();
-    let mut ticks: u32 = 0;
-    let mut after_trip: u32 = 0;
-    let mut after_overflow: u32 = 0;
-    rt.set_interrupt_handler(Some(Box::new(move || {
-        // Every call reads the clock, the overflow branch included, so a host with no fuel can end a runaway
-        // script by trapping in the import (ADR-0182, the clock-trap contract).
-        core::hint::black_box(std::time::Instant::now());
-        // After an overflow or a refusal the engine polls at every call and backward branch, and this stops the
-        // script before a tick is counted: neither is a trip, so a swallow on a host with a small cap still ends
-        // `memory-limit` (`run_mode`). Only an overflow's calls count toward the backstop: after a refusal the engine
-        // ends every call itself, however many disposers or handlers a script has queued (ADR-0179 D9).
-        if stopping_in_engine() {
-            if stack_overflowed_in_engine() {
-                after_overflow += 1;
-                if after_overflow > OVERFLOW_BACKSTOP_CALLS {
-                    backstop();
-                }
-            }
-            return true;
-        }
-        ticks = ticks.saturating_add(1);
-        if ticks > max_ticks {
-            flag.set(true);
-            TRIPPED.with(|t| t.set(true));
-        }
-        if flag.get() {
-            after_trip += 1;
-            if after_trip > BACKSTOP_CALLS {
-                backstop();
-            }
-        }
-        flag.get()
-    })));
+    TRIP_FLAG.with(|f| *f.borrow_mut() = Some(tripped.clone()));
+    POLL.with(|p| p.set(PollState { ticks: 0, max: max_ticks, after_trip: 0, after_overflow: 0 }));
+    rt.set_interrupt_handler(Some(Box::new(poll_tick)));
     Ok((rt, tripped, refused))
 }
 
@@ -317,6 +306,61 @@ thread_local! {
     /// Whether the handler tripped the tick cap in this call, for the host imports and the handle-return check, which have no
     /// handle on the `Rc` `new_runtime` returns. `new_runtime` clears it.
     static TRIPPED: Cell<bool> = const { Cell::new(false) };
+    /// The handler's counters for the call in progress; `new_runtime` resets them. Native code that charges the interrupt budget
+    /// (`web::meter`, through `JS_ChargeInterrupt`) reaches the same handler, so a trip from either reads the same.
+    static POLL: Cell<PollState> = const { Cell::new(PollState { ticks: 0, max: 0, after_trip: 0, after_overflow: 0 }) };
+    /// The flag `new_runtime` returned, so a trip raised by native code reaches the caller's copy.
+    static TRIP_FLAG: RefCell<Option<Rc<Cell<bool>>>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct PollState {
+    ticks: u32,
+    max: u32,
+    after_trip: u32,
+    after_overflow: u32,
+}
+
+/// One tick of the interrupt budget: the engine's handler at every poll that reaches it, a `web::meter` charge for native work
+/// included. True when the script must stop.
+fn poll_tick() -> bool {
+    // Every call reads the clock, the overflow branch included, so a host with no fuel can end a runaway
+    // script by trapping in the import (ADR-0182, the clock-trap contract).
+    core::hint::black_box(std::time::Instant::now());
+    // After an overflow or a refusal the engine polls at every call and backward branch, and this stops the
+    // script before a tick is counted: neither is a trip, so a swallow on a host with a small cap still ends
+    // `memory-limit` (`run_mode`). Only an overflow's calls count toward the backstop: after a refusal the engine
+    // ends every call itself, however many disposers or handlers a script has queued (ADR-0179 D9).
+    if stopping_in_engine() {
+        if stack_overflowed_in_engine() {
+            let mut s = POLL.with(Cell::get);
+            s.after_overflow += 1;
+            POLL.with(|p| p.set(s));
+            if s.after_overflow > OVERFLOW_BACKSTOP_CALLS {
+                backstop();
+            }
+        }
+        return true;
+    }
+    let mut s = POLL.with(Cell::get);
+    s.ticks = s.ticks.saturating_add(1);
+    if s.ticks > s.max {
+        TRIPPED.with(|t| t.set(true));
+        TRIP_FLAG.with(|f| {
+            if let Some(flag) = f.borrow().as_ref() {
+                flag.set(true);
+            }
+        });
+    }
+    let tripped = tripped_in_handler();
+    if tripped {
+        s.after_trip += 1;
+    }
+    POLL.with(|p| p.set(s));
+    if tripped && s.after_trip > BACKSTOP_CALLS {
+        backstop();
+    }
+    tripped
 }
 
 /// Whether the engine is stopping the script: it raised its stack overflow or met a refused allocation.
@@ -486,7 +530,8 @@ fn binary_to_js<'js>(ctx: &Ctx<'js>, v: Option<(String, Vec<u8>)>) -> rquickjs::
     }
     let out = Object::new(ctx.clone())?;
     out.set("contentType", content_type)?;
-    out.set("data", TypedArray::<u8>::new(ctx.clone(), data)?)?;
+    // The bytes are copied into the script heap, so the cap counts them (an adopted `Vec` would not be).
+    out.set("data", web::buffer::new_uint8_array(ctx, &data)?)?;
     Ok(out.into_value())
 }
 
@@ -740,6 +785,20 @@ fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
 /// The most of a log line the runner hands the host: built from many arguments, a line lives outside the script heap.
 const LOG_LINE_MAX_BYTES: usize = 64 * 1024;
 
+/// Appends the `i`th argument's text to a log line, cut at [`LOG_LINE_MAX_BYTES`] on a character boundary.
+fn push_bounded(line: &mut String, i: usize, text: &str) {
+    if line.len() < LOG_LINE_MAX_BYTES {
+        if i > 0 {
+            line.push(' ');
+        }
+        let mut fits = text.len().min(LOG_LINE_MAX_BYTES.saturating_sub(line.len()));
+        while !text.is_char_boundary(fits) {
+            fits -= 1;
+        }
+        line.push_str(&text[..fits]);
+    }
+}
+
 /// A logging global: any number of arguments of any type, each formatted by [`log_text`] and joined with a space,
 /// written at `level`. Every argument is formatted, past the line bound too, so one that cannot be still throws.
 fn log_fn<'js>(ctx: &Ctx<'js>, level: LogLevel) -> rquickjs::Result<Function<'js>> {
@@ -747,16 +806,7 @@ fn log_fn<'js>(ctx: &Ctx<'js>, level: LogLevel) -> rquickjs::Result<Function<'js
         let mut line = String::new();
         for (i, v) in args.0.into_iter().enumerate() {
             let text = log_text(&ctx, v)?;
-            if line.len() < LOG_LINE_MAX_BYTES {
-                if i > 0 {
-                    line.push(' ');
-                }
-                let mut fits = text.len().min(LOG_LINE_MAX_BYTES.saturating_sub(line.len()));
-                while !text.is_char_boundary(fits) {
-                    fits -= 1;
-                }
-                line.push_str(&text[..fits]);
-            }
+            push_bounded(&mut line, i, &text);
         }
         live(&ctx)?;
         log(level, &line);
@@ -1135,6 +1185,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         })?,
     )?;
     g.set("response", response_obj)?;
+    web::install(ctx)?;
     #[cfg(test)]
     install_test_absorber(ctx)?;
     Ok(())
@@ -1984,6 +2035,38 @@ mod tests {
     }
 
     #[test]
+    fn retained_get_bytes_results_end_the_call_at_the_script_heap_cap() {
+        use rquickjs::{CatchResultExt, Context, Ctx, Function, Value};
+        // 64 retained values of 1 MiB are far past an 8 MiB heap; a result held outside the heap would let the loop finish.
+        let (rt, tripped, refused) = super::new_runtime(super::MAX_INTERRUPT_TICKS, 8 << 20).unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        let _engine = super::EngineGuard::new(&ctx);
+        fn install<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+            ctx.globals().set(
+                "fetched",
+                Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+                    super::binary_to_js(&ctx, Some(("application/octet-stream".into(), vec![7; 1 << 20])))
+                })?,
+            )
+        }
+        let (survived, stop) = ctx.with(|ctx| {
+            install(&ctx).unwrap();
+            let r = ctx
+                .eval::<String, _>(
+                    "var keep = []; for (var i = 0; i < 64; i++) { keep.push(fetched().data); } 'survived'",
+                )
+                .catch(&ctx);
+            let stop = super::stop_answer(
+                tripped.get(),
+                super::stack_overflowed(&ctx),
+                refused.get().or(super::heap_refused(&ctx).then_some(super::heap::Cause::Cap)),
+            );
+            (r.is_ok(), stop)
+        });
+        assert_eq!(stop.map(|e| e.code), Some("memory-limit".to_string()), "survived: {survived}");
+    }
+
+    #[test]
     fn binary_to_js_conversion_and_tagged_refusals() {
         // A value crosses as `{ contentType, data }` with `data` a `Uint8Array` holding the bytes.
         let bytes = vec![0x89, b'P', b'N', b'G', 0, 255, 128];
@@ -2159,8 +2242,12 @@ mod tests {
         "SuppressedError",
         "Symbol",
         "SyntaxError",
+        "TextDecoder",
+        "TextEncoder",
         "TypeError",
         "URIError",
+        "URL",
+        "URLSearchParams",
         "Uint16Array",
         "Uint32Array",
         "Uint8Array",
@@ -2173,6 +2260,7 @@ mod tests {
         "caller",
         "compose",
         "console",
+        "crypto",
         "decodeURI",
         "decodeURIComponent",
         "encodeURI",
@@ -2185,14 +2273,18 @@ mod tests {
         "isNaN",
         "llm",
         "log",
+        "navigator",
         "obj",
         "parseFloat",
         "parseInt",
         "performance",
         "publish",
         "queueMicrotask",
+        "reportError",
         "request",
         "response",
+        "self",
+        "structuredClone",
         "undefined",
         "unescape",
     ];

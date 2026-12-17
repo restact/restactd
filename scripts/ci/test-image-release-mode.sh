@@ -4,7 +4,7 @@
 #   image-structure.sh --release IMAGE
 #       the release image holds no /app, site, docs, spec or examples; /usr/local/share/restactd/runners
 #       holds exactly js_runner.wasm, py_runner.wasm and SHA256SUMS; the binary and the runners are
-#       root-owned and not writable by the runtime user; /usr/local/share/restactd/types holds the three editor
+#       root-owned and not writable by the runtime user; /usr/local/share/restactd/types holds the four editor
 #       type files under the same rules; the OCI source, version and revision labels exist.
 #   image-boot-smoke.sh --release slim|full --version V --commit C --js-sha H --py-sha H IMAGE
 #       adds to the dev smoke: `restactd --version` carries version V, commit C (its first 12 hex, never
@@ -54,7 +54,7 @@ REV=0123456789abcdef0123456789abcdef01234567
 mk_img() {
   local name="$1" mut="$2" c="$TMP/ctx-$1" tag="$TAGP-$1"
   mkdir -p "$c/runners" "$c/data" "$c/app" "$c/site" "$c/types/js" "$c/types/python"
-  printf 'dts\n' > "$c/types/js/restact.d.ts"; printf 'pyi\n' > "$c/types/python/restact.pyi"; printf 'builtins\n' > "$c/types/python/__builtins__.pyi"
+  printf 'dts\n' > "$c/types/js/restact.d.ts"; printf 'web dts\n' > "$c/types/js/restact-web.d.ts"; printf 'pyi\n' > "$c/types/python/restact.pyi"; printf 'builtins\n' > "$c/types/python/__builtins__.pyi"
   chmod 0644 "$c/types/js/"* "$c/types/python/"*
   printf 'fake-restactd\n' > "$c/restactd"; chmod 0755 "$c/restactd"
   printf 'js\n' > "$c/runners/js_runner.wasm"; printf 'py\n' > "$c/runners/py_runner.wasm"

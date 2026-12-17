@@ -58,8 +58,28 @@ QUICKJS_VENDOR_DIR="$(python3 -I -c 'import os, sys; print(os.path.relpath(sys.a
   >"$W/pristine-vendor.log" 2>&1 || { tail -n 30 "$W/pristine-vendor.log" >&2; echo "quickjs-differential: the pristine crate could not be vendored" >&2; exit 1; }
 # The runner reads the overflow flag patch 0033 adds and the refusal flag patch 0102 adds; the unpatched engine never
 # overflows (no stack limit on wasm32) and the runner's own allocator records refusals, so stubs that say so let the same
-# runner source link against it.
-printf '\nbool JS_HasStackOverflowed(JSRuntime *rt) { return false; }\nbool JS_HasHeapRefused(JSRuntime *rt) { return false; }\n' >>"$P/$QC"
+# runner source link against it. The exports of patches 0121 and 0122 get the stubs that behave as the engine did without
+# them: a lazy global is defined at once, a charge is free, a concatenation is the engine's own, and a native error prototype
+# is the engine's own field.
+cat >>"$P/$QC" <<'STUBS'
+
+bool JS_HasStackOverflowed(JSRuntime *rt) { return false; }
+bool JS_HasHeapRefused(JSRuntime *rt) { return false; }
+int JS_DefineLazyGlobal(JSContext *ctx, const char *name, JSValue (*init)(JSContext *, void *), void *opaque, int flags)
+{
+    JSValue v = init(ctx, opaque), g;
+    int ret;
+    if (JS_IsException(v))
+        return -1;
+    g = JS_GetGlobalObject(ctx);
+    ret = JS_DefinePropertyValueStr(ctx, g, name, v, flags);
+    JS_FreeValue(ctx, g);
+    return ret < 0 ? -1 : 0;
+}
+int JS_ChargeInterrupt(JSContext *ctx, int64_t units) { return 0; }
+JSValue JS_ConcatStringsOwned(JSContext *ctx, JSValue a, JSValue b) { return JS_ConcatString(ctx, a, b); }
+JSValue JS_GetNativeErrorProto(JSContext *ctx, int error_num) { return js_dup(ctx->native_error_proto[error_num]); }
+STUBS
 echo "== patched tree (the vendored crate and its series)"
 layout "$Q"
 cp -R examples/js-runner/quickjs/. "$Q/examples/js-runner/quickjs/"

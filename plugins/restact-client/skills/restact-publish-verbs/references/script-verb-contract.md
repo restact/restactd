@@ -129,6 +129,10 @@ without roles, scopes, groups or claims.
 | `caller.invoker()` | `caller.invoker()` | `identity.invoker` | feature `identity-invoker`: the original caller under `runs_as=owner`; `null`/`None` unless the verb was deployed with `?invoker=1` |
 | `caller.actor()` | `caller.actor()` | `identity.actor` | feature `identity-actor` (ambient): the string `delegated` under a delegated token's bounds (the real actor id on a disclosing host), else `null` |
 
+**Web platform subset (JavaScript only).** Pure computation, no grant, no host import: `TextEncoder`/`TextDecoder` (UTF-8 only; other labels throw `RangeError`), `crypto.getRandomValues` and `crypto.randomUUID` (host secure random; **no `crypto.subtle`**), `structuredClone` (no `transfer`, no `SharedArrayBuffer`; functions, symbols and proxies throw `DataCloneError`), `URL` and `URLSearchParams` (non-ASCII host names throw `TypeError`, use `xn--`; very long input is refused), `self`, `navigator.userAgent` (`"restactd"`) and `reportError`. Feature-detect with `typeof X === "function"`: a verb deployed before the runner gained a name keeps its old runner until you redeploy it, and a missing name is a `ReferenceError` (`422`). Random draws and clocks make a function's answer vary between calls.
+
+**Not available:** `fetch`, `Request`/`Response`/`Headers`, `XMLHttpRequest`, `WebSocket`, `Worker`, `setTimeout`/`setInterval`/`setImmediate` (no event loop), `EventTarget`/`Event`, `AbortController`, `Blob`/`File`/`FormData`, streams, `Intl`, `Temporal`, `Buffer`, `process`, `WebAssembly`, `localStorage`/`indexedDB`, `performance.mark`/`measure`, and the `console` methods beyond `log`/`info`/`debug`/`warn`/`error`. Use `Uint8Array`, `TextEncoder`, `atob` and `globalThis` where a library wants `Buffer` or `global`. Reasons: the JavaScript guide, "What the runner provides" (docs/guides/javascript.md).
+
 ## No module system → concatenate
 
 There is no `import`/`require`. Shared helpers live in a lib file that you

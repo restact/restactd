@@ -637,6 +637,10 @@ if [ -f "$RUNNER" ]; then
   check_code "deploy js typed round trip (ADR-0136)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.set("n", 5); var v = obj.get("n"); return JSON.stringify([typeof v, v]); }' "$B/v1/modules?verb=jtv/{id}:rt&kind=action&lang=text/javascript&$WALL"
   check_body "js obj.set(5)/get round trips a number" '["number",5]' -X POST --data x "$B/v1/jtv/1:rt"
   check_body "js typed number is stored typed (data plane shows 5, not \"5\")" '"n":5' "$B/v1/jtv/1"
+  # Web globals (restactd#2198): TextDecoder over a binary object's bytes, plus the other new names, in one verb.
+  check_code "PUT utf-8 bytes as a binary object (web globals)" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'héllo' "$B/v1/jwg/1"
+  check_code "deploy js web-globals digest" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ var d = new TextDecoder().decode(obj.getBytes().data); return JSON.stringify([d, structuredClone({ a: [1] }).a[0], new URL("http://a/b?x=1").searchParams.get("x"), navigator.userAgent, self === globalThis]); }' "$B/v1/modules?verb=jwg/{id}:digest&kind=action&lang=text/javascript&$WALL"
+  check_body "web globals: TextDecoder over obj.getBytes(), structuredClone, URL, navigator, self" '["héllo",1,"1","restactd",true]' -X POST --data x "$B/v1/jwg/1:digest"
   check_header "GET :code default is JS source"     "text/javascript"  "$B/v1/jst:echo/code"
   check_header "GET :code Accept wasm is component" "application/wasm" -H 'Accept: application/wasm' "$B/v1/jst:echo/code"
   check_code "deploy throwing js -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(){throw new Error("boom");}' "$B/v1/modules?verb=jst:boom&kind=function&lang=text/javascript&$WALL"
