@@ -341,8 +341,24 @@ fn gap_figures() {
 const URL_LIMIT: usize = 16 * 1024;
 const NCLASS: usize = 18;
 const CLASS_NAMES: [&str; NCLASS] = [
-    "c0", "tabnl", "space", "pct", "ascii", "two", "three", "four", "lone", "at", "colon", "slash", "dot", "esc41", "esc2e",
-    "backslash", "qmark", "hash",
+    "c0",
+    "tabnl",
+    "space",
+    "pct",
+    "ascii",
+    "two",
+    "three",
+    "four",
+    "lone",
+    "at",
+    "colon",
+    "slash",
+    "dot",
+    "esc41",
+    "esc2e",
+    "backslash",
+    "qmark",
+    "hash",
 ];
 /// The JS expression of one repeat of each class, and its bytes; the `pct` class (index 3) is set by the place.
 const CLASS_JS: [(&str, usize); NCLASS] = [
@@ -449,7 +465,15 @@ fn search_source(r: &Recipe) -> String {
         Place::UserAndPassword => ("http://:".into(), "@h/"),
         Place::BelowHost => {
             let host: String = (0..255)
-                .map(|i| if i < r.escaped_host { "%61".to_string() } else if i % 60 == 59 { ".".into() } else { "a".to_string() })
+                .map(|i| {
+                    if i < r.escaped_host {
+                        "%61".to_string()
+                    } else if i % 60 == 59 {
+                        ".".into()
+                    } else {
+                        "a".to_string()
+                    }
+                })
                 .collect();
             (format!("http://{host}/"), "x")
         }
@@ -471,7 +495,9 @@ fn search_source(r: &Recipe) -> String {
     }
     counts[4] = fill - used;
     let exprs: Vec<String> = (0..NCLASS)
-        .map(|i| if i == 3 { format!("String.fromCharCode({})", pct_codes(r.place)) } else { CLASS_JS[i].0.to_string() })
+        .map(
+            |i| if i == 3 { format!("String.fromCharCode({})", pct_codes(r.place)) } else { CLASS_JS[i].0.to_string() },
+        )
         .collect();
     let parts: Vec<String> = (0..NCLASS).map(|i| format!("[{}, {}]", exprs[i], counts[i])).collect();
     let (mode, chunk) = match r.order {
@@ -482,7 +508,9 @@ fn search_source(r: &Recipe) -> String {
     let (setup, hot) = match r.place {
         Place::BaseOpaque => ("var big = 'foo:x' + mixed + 'x';".to_string(), "new URL('#x', big);"),
         Place::BaseSpecial => ("var big = 'http://a/' + mixed + '/';".to_string(), "new URL('x', big);"),
-        Place::BaseAndInput => ("var big = 'http://a/' + mixed + '/', t = 'x' + mixed;".to_string(), "new URL(t, big);"),
+        Place::BaseAndInput => {
+            ("var big = 'http://a/' + mixed + '/', t = 'x' + mixed;".to_string(), "new URL(t, big);")
+        }
         // The fill split between the user name and the password, which the parser encodes apart.
         Place::UserAndPassword => (
             "var big = 'http://' + mix(P.map(function (p) { return [p[0], p[1] >> 1]; })) + ':' + \
@@ -622,18 +650,23 @@ fn url_input_search() {
     }
     eprintln!("random done: {} runs, largest {}", found.len(), found.iter().map(|f| f.gap).max().unwrap_or(0));
     // The ten dearest so far, in every ordering.
-    found.sort_by(|a, b| b.gap.cmp(&a.gap));
+    found.sort_by_key(|f| std::cmp::Reverse(f.gap));
     let seeds: Vec<Recipe> = found.iter().take(10).map(|f| f.recipe.clone()).collect();
     for base in &seeds {
-        for order in
-            [Order::Blocks, Order::Reversed, Order::Alternating(1), Order::Alternating(7), Order::Alternating(64), Order::Alternating(512)]
-        {
+        for order in [
+            Order::Blocks,
+            Order::Reversed,
+            Order::Alternating(1),
+            Order::Alternating(7),
+            Order::Alternating(64),
+            Order::Alternating(512),
+        ] {
             let mut r = base.clone();
             r.order = order;
             note(search_measure(&r), &mut found);
         }
     }
-    found.sort_by(|a, b| b.gap.cmp(&a.gap));
+    found.sort_by_key(|f| std::cmp::Reverse(f.gap));
     // Distinct recipes only: the host's escapes change nothing outside `BelowHost`.
     let key = |f: &Found| {
         let mut r = f.recipe.clone();
