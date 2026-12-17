@@ -159,6 +159,8 @@ pub struct Config {
     pub max_source_bytes: usize,
     // `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190).
     pub foreign_actions: crate::mcp::foreign::ForeignActions,
+    /// `RESTACT_MCP_WRITE_SCOPE` (ADR-0187): bounds every host request that can carry one.
+    pub write_scope: Option<crate::mcp::write_scope::WriteScope>,
     /// Set only for a stdio bridge on a grant context; its hosts then hold no bearer of their own.
     pub grant: Option<GrantTarget>,
 }
@@ -268,6 +270,10 @@ impl Config {
         let foreign_actions = match get(crate::mcp::foreign::VARIABLE) {
             None => crate::mcp::foreign::ForeignActions::ReadOnly,
             Some(raw) => crate::mcp::foreign::ForeignActions::parse(&raw).map_err(anyhow::Error::msg)?,
+        };
+        let write_scope = match get(crate::mcp::write_scope::VARIABLE) {
+            None => None,
+            Some(raw) => Some(crate::mcp::write_scope::WriteScope::parse(&raw).map_err(anyhow::Error::msg)?),
         };
         let max_source_bytes = match get("RESTACT_MCP_MAX_SOURCE_BYTES") {
             None => crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
@@ -435,6 +441,7 @@ impl Config {
             max_source_bytes,
             shared_listener,
             foreign_actions,
+            write_scope,
             grant,
         })
     }
@@ -1219,6 +1226,52 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(no_fb.hosts[0].openapi, None);
+    }
+
+    #[test]
+    fn write_scope_variable_parsing_and_rejection() {
+        const VAR: &str = "RESTACT_MCP_WRITE_SCOPE";
+        let sixteen = (0..16).map(|i| format!("\"p{i}\"")).collect::<Vec<_>>().join(", ");
+        let seventeen = (0..17).map(|i| format!("\"p{i}\"")).collect::<Vec<_>>().join(", ");
+        assert!(Config::from_vars(&vars(&[])).is_ok(), "unset is no scope");
+        for raw in
+            ["none", " none ", "\"a\"", "\"agent/notes\"", "  \"a/b\" ,\"c\"\t", "\"a/b\",\"c\"", sixteen.as_str()]
+        {
+            let got = Config::from_vars(&vars_owned(vec![(VAR.into(), raw.into())]));
+            assert!(got.is_ok(), "{raw:?} is a scope the host accepts: {:?}", got.err());
+        }
+        for raw in [
+            "",
+            "   ",
+            "agent/notes",
+            "\"agent/notes",
+            "\"a\", ",
+            "\"a\",,\"b\"",
+            "none, \"a\"",
+            "\"a\", none",
+            "None",
+            "NONE",
+            "none;x=1",
+            "\"a\";x=1",
+            "(\"a\" \"b\")",
+            "\"a\" \"b\"",
+            "\"\"",
+            "\"a/\"",
+            "\"/a\"",
+            "\"a//b\"",
+            "\"a/../b\"",
+            "\"a/./b\"",
+            "\"a/@b\"",
+            "\"demo:act\"",
+            "\"a/*\"",
+            "\"a/{id}\"",
+            "\"a b\"",
+            "\"é\"",
+            seventeen.as_str(),
+        ] {
+            let msg = Config::from_vars(&vars_owned(vec![(VAR.into(), raw.into())])).expect_err(raw).to_string();
+            assert!(msg.contains(VAR), "{raw:?}: {msg}");
+        }
     }
 
     #[test]

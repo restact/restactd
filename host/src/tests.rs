@@ -291,6 +291,8 @@ pub(crate) mod object_count_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
+#[cfg(test)]
+pub(crate) mod route_query_prefix_tests;
 // restact#1017: a data-plane PUT that creates answers 201, a replace 204.
 #[cfg(test)]
 pub(crate) mod put_create_tests;

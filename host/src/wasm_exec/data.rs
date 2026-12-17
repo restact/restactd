@@ -1375,13 +1375,11 @@ impl ExecCtx {
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
-        // A verb's query prefix follows the listing grammar, checked before any store read (ADR-0071). Only the
-        // query plane is checked: the listing handler refuses a bad prefix itself, and the other listing-plane
-        // callers (`RouteContext::query_objects`, egress, the demo) are not checked here (#2238).
-        if plane == TokenPlane::Query {
-            if let Some(why) = crate::object_list::prefix_refusal(prefix) {
-                return Err(PageTokenError::PrefixRefused(why));
-            }
+        // Every caller's prefix follows the listing grammar, checked before any store read so a refusal is no
+        // timing probe of what lives under a path the caller cannot name (ADR-0028 L2, ADR-0071). It runs for both
+        // planes: `GET /v1`, a verb's `query` and a custom route's `RouteExecutor::query_objects` all land here.
+        if let Some(why) = crate::object_list::prefix_refusal(prefix) {
+            return Err(PageTokenError::PrefixRefused(why));
         }
         // One memo for the whole scan: rows under a shared prefix share an ancestor read while it is still
         // fresh for the record they judge (see `AncestorMemo`).
@@ -7064,8 +7062,9 @@ mod tests {
             assert_eq!(exec.ctx.object_get_at("tv/arr", "v", &anon), Some(serde_json::json!([1])));
             assert_eq!(exec.ctx.object_get_at("tv/n10", "v", &anon), Some(serde_json::json!(10)));
             assert_eq!(exec.ctx.object_get_at("tv/s", "v", &anon), Some(serde_json::json!("a")));
-            let (page, _) = exec.query_objects("tv/obj", None, false, None, 10, None, &anon).expect("one");
-            assert_eq!(crate::store::value_text(&page[0].readable["v"]), r#"{"a":1}"#);
+            let (page, _) = exec.query_objects("tv/", None, false, None, 10, None, &anon).expect("all");
+            let obj = page.iter().find(|r| r.path == "tv/obj").expect("the object row");
+            assert_eq!(crate::store::value_text(&obj.readable["v"]), r#"{"a":1}"#);
         }
         /// The binding is CHUNK-CAPABLE BY CONSTRUCTION: the host clamps every call to
         /// `MAX_VERB_QUERY_LIMIT` and treats `limit = 0` as the cap rather than as the
