@@ -16,11 +16,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT, VOL, TIERS, MODE = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 VERBS = {}
-os.makedirs(os.path.join(VOL, "objs"), exist_ok=True)
+OBJS = os.path.realpath(os.path.join(VOL, "objs"))
+os.makedirs(OBJS, exist_ok=True)
 
 
 def path_file(p):
-    return os.path.join(VOL, "objs", urllib.parse.quote(p, safe=""))
+    # One file per object, directly under OBJS; None for a name that would land anywhere else ("..").
+    f = os.path.normpath(os.path.join(OBJS, urllib.parse.quote(p, safe="")))
+    if not f.startswith(OBJS + os.sep):
+        return None
+    return f
 
 
 class H(BaseHTTPRequestHandler):
@@ -52,7 +57,7 @@ class H(BaseHTTPRequestHandler):
                 x = urllib.parse.parse_qs(u.query).get("input", [""])[0]
                 return self.reply(200, ("js:" if VERBS[seg] == "js" else "py:") + x)
             f = path_file(seg)
-            if os.path.exists(f):
+            if f and os.path.exists(f):
                 return self.reply(200, open(f, "rb").read())
         self.reply(404)
 
@@ -63,7 +68,10 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         if not u.path.startswith("/act/"):
             return self.reply(404)
-        open(path_file(u.path[len("/act/"):]), "wb").write(data)
+        f = path_file(u.path[len("/act/"):])
+        if not f:
+            return self.reply(404)
+        open(f, "wb").write(data)
         self.reply(201)
 
     def do_POST(self):
