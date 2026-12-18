@@ -6482,7 +6482,7 @@ async fn listing_prefix_cases() {
         }
         let (_, b) = get(&st, "/v1?prefix=zq9").await;
         assert!(!b.contains("zq9"), "the value is never echoed: {b}");
-        let (_, other) = get(&st, "/v1?prefix=/a/").await;
+        let (_, other) = get(&st, "/v1?prefix=//a/").await;
         assert_ne!(
             problem_detail(&b),
             problem_detail(&other),
@@ -6491,7 +6491,7 @@ async fn listing_prefix_cases() {
     }
     async fn listing_prefix_refuses_paths_no_object_can_begin() {
         let st = prefix_fixture().await;
-        for p in ["/a/", "/", "a//", "a//b/", "@x/", "a/@/", "a/@x/", "a%00/"] {
+        for p in ["//a/", "//", "a//", "a//b/", "@x/", "a/@/", "a/@x/", "a%00/"] {
             let (s, b) = get(&st, &format!("/v1?prefix={p}")).await;
             assert_invalid_input(s, &b, p);
         }
@@ -6543,13 +6543,13 @@ async fn listing_prefix_is_not_normalised_cases() {
     }
     async fn listing_prefix_filter_is_checked_first() {
         let st = prefix_fixture().await;
-        let (s, b) = get(&st, "/v1?filter=oops&prefix=/a/").await;
+        let (s, b) = get(&st, "/v1?filter=oops&prefix=//a/").await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
         assert!(b.contains("\"restact_code\":\"invalid-filter\""), "filter first: {b}");
     }
     async fn listing_prefix_is_checked_before_the_token() {
         let st = prefix_fixture().await;
-        let (s, b) = get(&st, "/v1?prefix=/a/&pageToken=garbage").await;
+        let (s, b) = get(&st, "/v1?prefix=//a/&pageToken=garbage").await;
         assert_invalid_input(s, &b, "bad prefix");
         assert!(!problem_detail(&b).contains(PFX_TOKEN_DETAIL), "the prefix check must fire, not the token's: {b}");
     }
@@ -18678,7 +18678,8 @@ async fn readers_matcher_malformed_forms_cases() {
         let before = policy_json_as(&st, "rd:bad", &alice).await;
         for tok in [
             "readers:",       // empty path
-            "readers:/abs",   // leading slash
+            "readers://abs",  // two leading slashes (one is removed, restactd#2257)
+            "readers:/",      // empty once its leading slash is removed
             "readers:a/../b", // `..` segment (never normalized to `b`)
             "readers:..",
             "readers:a/..",
@@ -18703,7 +18704,7 @@ async fn readers_matcher_malformed_forms_cases() {
         let (st, alice, _) = readers_fixture("rd:prob").await;
         let (s, _, b) = vreq(&st, "PUT", "/v1/rd:prob/policy", &alice, &[], br#"{"execute":"readers:ws/a"}"#).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "baseline: well-formed readers: is accepted: {b}");
-        let (s, _, b) = vreq(&st, "PUT", "/v1/rd:prob/policy", &alice, &[], br#"{"execute":["readers:/abs"]}"#).await;
+        let (s, _, b) = vreq(&st, "PUT", "/v1/rd:prob/policy", &alice, &[], br#"{"execute":["readers://abs"]}"#).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
         assert!(b.contains("invalid-input"), "problem type must be invalid-input: {b}");
     }

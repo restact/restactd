@@ -3245,7 +3245,7 @@ impl HostState {
         }
         // The tree's deadline gates a child's start; this frame's own wall can pass first.
         self.refuse_past_wall()?;
-        let verb = crate::registry::join_verb_alias(&verb).into_owned();
+        let verb = crate::registry::join_verb_alias(without_leading_slash(&verb)).into_owned();
         // Declared call graph (deny-by-default): an exact route, or a declared
         // `*:<verbName>` pattern admitting any object path (ADR-0043).
         if !call_allowed(&self.allowed_calls, &verb) {
@@ -4234,6 +4234,7 @@ impl rest_act::plugin::object::Host for HostState {
     }
 
     fn get_at(&mut self, path: String, name: String) -> wasmtime::Result<Option<PropertyValue>> {
+        let path = strip_leading_slash(path);
         let v = self.get_at_value(path, name).map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
         Ok(v.map(|v| value_out(&v)))
     }
@@ -4244,6 +4245,7 @@ impl rest_act::plugin::object::Host for HostState {
         name: String,
         value: PropertyValue,
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let path = strip_leading_slash(path);
         let _probe = write_probe_scope(self.wall.deadline);
         let r = match value_in(value) {
             Ok(value) => self.set_at_value(path, name, value, false),
@@ -4259,6 +4261,7 @@ impl rest_act::plugin::object::Host for HostState {
         value: PropertyValue,
         expected: Option<PropertyValue>,
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let path = strip_leading_slash(path);
         let _probe = write_probe_scope(self.wall.deadline);
         let r = (|| {
             let value = value_in(value).map_err(invoke_error_to_ie)?;
@@ -4398,10 +4401,11 @@ impl rest_act::plugin::object::Host for HostState {
         }
         let _probe = write_probe_scope(self.wall.deadline);
         let (v, check_only) = self.subject_write();
-        trap_on_probe_timeout(self.set_at_value(path, name, v, check_only))
+        trap_on_probe_timeout(self.set_at_value(strip_leading_slash(path), name, v, check_only))
     }
 
     fn remove_at(&mut self, path: String, name: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let path = strip_leading_slash(path);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
             if !self.effective.data {
@@ -4451,6 +4455,7 @@ impl rest_act::plugin::object::Host for HostState {
     }
 
     fn shape_at(&mut self, path: String) -> wasmtime::Result<rest_act::plugin::object::ObjectShape> {
+        let path = strip_leading_slash(path);
         if !self.effective.data || !is_addressable_object_path(&path) {
             return Ok(empty_object_shape());
         }
@@ -4472,6 +4477,7 @@ impl rest_act::plugin::object::Host for HostState {
     }
 
     fn get_bytes_at(&mut self, path: String) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
+        let path = strip_leading_slash(path);
         // Parity with `shape_at`/`get_at`: gate on the grant + reject unaddressable paths
         // up front. (`object_get_blob_checked` re-checks addressability, so this is defensive.)
         if !self.effective.data || !is_addressable_object_path(&path) {
@@ -4496,7 +4502,7 @@ impl rest_act::plugin::object::Host for HostState {
         data: Vec<u8>,
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
         let _probe = write_probe_scope(self.wall.deadline);
-        trap_on_probe_timeout(self.set_bytes_value(Some(path), content_type, data))
+        trap_on_probe_timeout(self.set_bytes_value(Some(strip_leading_slash(path)), content_type, data))
     }
 
     fn query(
@@ -4514,6 +4520,8 @@ impl rest_act::plugin::object::Host for HostState {
         if !self.effective.data {
             return Ok(empty_query_page());
         }
+        // Before the grammar check and the cursor: a cursor is bound to the prefix without the '/'.
+        let prefix = strip_leading_slash(prefix);
         // A prefix the listing refuses fails the call whatever the cursor holds, so it is judged before the
         // cursor is looked at. It follows the grant check: a verb without the grant gets an empty page for every
         // argument.
@@ -4603,6 +4611,7 @@ impl rest_act::plugin::event::Host for HostState {
         name: String,
         data: String,
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let topic = strip_leading_slash(topic);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
             if !self.effective.event {

@@ -684,7 +684,7 @@ ws_matrix() {
 
   say "[$p] malformed values: 400, nothing runs"
   local v
-  for v in '"a" "b"' 'bare' 'none, "a"' '"a";x=1' 'none;x=1' '("a" "b")' '"/leading"' "\"$P/a-own:act\"" "\"$P/{id}\"" "\"$P/../x\"" '""'; do
+  for v in '"a" "b"' 'bare' 'none, "a"' '"a";x=1' 'none;x=1' '("a" "b")' '"//leading"' "\"$P/a-own:act\"" "\"$P/{id}\"" "\"$P/../x\"" '""'; do
     act "$AH" "$P-row:act" "setat $P/never-400 k 1" "$v"; want_400 "[$p] value [$v]"
   done
   req -H "$AH" -H "$FIELD;" -X POST -H 'Content-Type: text/plain' --data-binary "setat $P/never-400 k 1" "$B/v1/$P-row:act"; want_400 "[$p] an empty value"

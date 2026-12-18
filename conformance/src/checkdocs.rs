@@ -443,6 +443,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
     "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
+    "OPT/LEADSLASH-MCP" Mcp "Model Context Protocol Facet";
+    "OPT/LEADSLASH-TOPIC" Events "Publishing events";
+    "OPT/LEADSLASH-VERB" Core "Composition";
     "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-METHOD" HttpVerbs "Verifying a delivery";
