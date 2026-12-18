@@ -11,8 +11,8 @@
 //!   After the verb's own budget has had time to finish server-side:
 //!   `http.server.active_requests` settles back to 0, and NO
 //!   `http.server.request.duration` point ever carries the invocation
-//!   route's `http.route` (`/v1/{*path}`) — the deploy call's own POST (a
-//!   DIFFERENT matched route, `/v1/modules`) is the positive control that
+//!   route's `http.route` (`/act/{*path}`) — the deploy call's own POST (a
+//!   DIFFERENT matched route, `/act/modules`) is the positive control that
 //!   duration recording isn't just globally broken.
 //! - **B4 (the subscriber gauge is a real running total).** Two SSE
 //!   subscriptions on topic A plus one on topic B, held open concurrently,
@@ -61,7 +61,7 @@ fn c9_reviewb2_client_abort_releases_active_and_records_no_duration() {
     let mut host =
         HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), ("RESTACT_JS_RUNNER_WASM", &runner_s)]);
     let deploy = format!(
-        "{}/v1/modules?verb=c9b2%2F%7Bid%7D%3Atouch&kind=action&lang=text%2Fjavascript&fuel=8000000000&wall_ms=15000",
+        "{}/act/modules?verb=c9b2%2F%7Bid%7D%3Atouch&kind=action&lang=text%2Fjavascript&fuel=8000000000&wall_ms=15000",
         host.base
     );
     let resp = ureq::post(&deploy).header("Content-Type", "text/javascript").send(BUSY_JS);
@@ -74,7 +74,7 @@ fn c9_reviewb2_client_abort_releases_active_and_records_no_duration() {
     let mut stream = TcpStream::connect(authority).expect("connect");
     let body = b"x";
     let req = format!(
-        "POST /v1/c9b2/w1:touch HTTP/1.1\r\nHost: {authority}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /act/c9b2/w1:touch HTTP/1.1\r\nHost: {authority}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(req.as_bytes()).expect("write request line/headers");
@@ -102,22 +102,22 @@ fn c9_reviewb2_client_abort_releases_active_and_records_no_duration() {
     let mut failures = Vec::new();
 
     // Positive control: the deploy call's own POST (a different route,
-    // `/v1/modules`) DID record a duration point — duration recording isn't
+    // `/act/modules`) DID record a duration point — duration recording isn't
     // globally broken.
     if named(&points, "http.server.request.duration")
         .iter()
-        .all(|p| p.attrs.get("http.route").map(String::as_str) != Some("/v1/modules"))
+        .all(|p| p.attrs.get("http.route").map(String::as_str) != Some("/act/modules"))
     {
-        failures.push("control: no duration point for the deploy call's own `/v1/modules` route".to_string());
+        failures.push("control: no duration point for the deploy call's own `/act/modules` route".to_string());
     }
     // The aborted request's own route must carry NO duration point at all.
     let invoke_duration_points: Vec<_> = named(&points, "http.server.request.duration")
         .into_iter()
-        .filter(|p| p.attrs.get("http.route").map(String::as_str) == Some("/v1/{*path}"))
+        .filter(|p| p.attrs.get("http.route").map(String::as_str) == Some("/act/{*path}"))
         .collect();
     if !invoke_duration_points.is_empty() {
         failures.push(format!(
-            "the aborted request recorded a duration point on `/v1/{{*path}}` — it must record none: {:?}",
+            "the aborted request recorded a duration point on `/act/{{*path}}` — it must record none: {:?}",
             invoke_duration_points.iter().map(|p| &p.attrs).collect::<Vec<_>>()
         ));
     }
@@ -145,15 +145,15 @@ fn c9_reviewb4_subscriber_gauge_is_a_real_running_total_not_last_publish() {
     ]);
     let who = Some("c9-b4-user");
     // Two topics the subject can read (owner of both).
-    assert!((200..300).contains(&call(&host, "PUT", "/v1/c9b4a", who, Some("application/json"), r#"{"k":"v"}"#)));
-    assert!((200..300).contains(&call(&host, "PUT", "/v1/c9b4b", who, Some("application/json"), r#"{"k":"v"}"#)));
+    assert!((200..300).contains(&call(&host, "PUT", "/act/c9b4a", who, Some("application/json"), r#"{"k":"v"}"#)));
+    assert!((200..300).contains(&call(&host, "PUT", "/act/c9b4b", who, Some("application/json"), r#"{"k":"v"}"#)));
 
     let authority = host.base.trim_start_matches("http://");
     // Two subscribers on topic A, one on topic B — held open by NOT reading
     // to completion / NOT closing (the SSE response never ends on its own
     // within this test's lifetime).
     let mut subs = Vec::new();
-    for path in ["/v1/c9b4a", "/v1/c9b4a", "/v1/c9b4b"] {
+    for path in ["/act/c9b4a", "/act/c9b4a", "/act/c9b4b"] {
         let mut stream = TcpStream::connect(authority).expect("connect");
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: text/event-stream\r\nX-C9-Subject: c9-b4-user\r\n\r\n"
@@ -163,7 +163,7 @@ fn c9_reviewb4_subscriber_gauge_is_a_real_running_total_not_last_publish() {
     }
     let publish_js = r#"function invoke(i){ publish("c9b4b", "invalidate", "{}"); return "ok"; }"#;
     assert_eq!(deploy_js(&host, who, "c9b4pub:kick", "action", publish_js), 201, "deploy publish-kicker verb");
-    let kick = call(&host, "POST", "/v1/c9b4pub:kick", who, None, "x");
+    let kick = call(&host, "POST", "/act/c9b4pub:kick", who, None, "x");
     assert_eq!(kick, 200, "kick publish on topic B: {kick}");
     // Barrier that matches the assertion: poll (bounded) until an export
     // shows the full total of 3 while all three subscriptions are open. The
@@ -250,15 +250,15 @@ fn c9_reviewb5_schedule_fired_counts_schedule_fires_only() {
         ("RESTACT_DISABLE_SCHEDULES", "1"),
     ]);
     assert_eq!(deploy_js(&a, who, "c9b5target:kick", "action", noop), 201, "deploy subscription target");
-    assert!((200..300).contains(&call(&a, "PUT", "/v1/c9b5topic", who, Some("application/json"), r#"{"k":"v"}"#)));
-    let sub_resp = ureq::post(&format!("{}/v1/subscriptions", a.base))
+    assert!((200..300).contains(&call(&a, "PUT", "/act/c9b5topic", who, Some("application/json"), r#"{"k":"v"}"#)));
+    let sub_resp = ureq::post(&format!("{}/act/subscriptions", a.base))
         .header(HEADER, "c9-b5-user")
         .header("Content-Type", "application/json")
         .send(r#"{"target":"c9b5target:kick","topic":"c9b5topic"}"#);
     assert_eq!(c7a_host::status_of(sub_resp), 201, "register subscription");
     let publish_js = r#"function invoke(i){ publish("c9b5topic", "invalidate", "{}"); return "ok"; }"#;
     assert_eq!(deploy_js(&a, who, "c9b5pub:kick", "action", publish_js), 201, "deploy publish-kicker verb");
-    let kick = call(&a, "POST", "/v1/c9b5pub:kick", who, None, "x");
+    let kick = call(&a, "POST", "/act/c9b5pub:kick", who, None, "x");
     assert_eq!(kick, 200, "kick publish (drives the subscription): {kick}");
     std::thread::sleep(Duration::from_millis(500));
     let (_, points_a) = stop_and_collect(&mut a, &stub_a);
@@ -275,7 +275,7 @@ fn c9_reviewb5_schedule_fired_counts_schedule_fires_only() {
         ("RESTACT_SCHEDULE_MIN_INTERVAL_SECS", "1"),
     ]);
     assert_eq!(deploy_js(&b, who, "c9b5target:kick", "action", noop), 201, "deploy schedule target");
-    let sched_resp = ureq::post(&format!("{}/v1/schedules", b.base))
+    let sched_resp = ureq::post(&format!("{}/act/schedules", b.base))
         .header(HEADER, "c9-b5-user")
         .header("Content-Type", "application/json")
         .send(r#"{"target":"c9b5target:kick","intervalSeconds":1}"#);

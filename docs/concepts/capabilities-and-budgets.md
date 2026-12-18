@@ -19,13 +19,13 @@ The interfaces live in [`wit/`](../../wit/). Some are ambient, granted to every 
 
 Outbound HTTP follows the same rule. A verb has no network access of its own. The only outbound paths are host-mediated calls, such as the `llm` interface, where the host holds the credential, checks the destination against an operator allowlist and sends the request itself. See [Outbound calls and secrets](../guides/egress.md).
 
-A JavaScript or Python verb lists only the interfaces it holds, in discovery and in the deploy response. It is granted `llm`, and so reports `networkAccess: "outbound"`, only when it is deployed with `POST /v1/modules` while the server offers `llm-connector`. To grant it after enabling the connector, deploy the verb again that way; code and policy writes keep the stored grant.
+A JavaScript or Python verb lists only the interfaces it holds, in discovery and in the deploy response. It is granted `llm`, and so reports `networkAccess: "outbound"`, only when it is deployed with `POST /act/modules` while the server offers `llm-connector`. To grant it after enabling the connector, deploy the verb again that way; code and policy writes keep the stored grant.
 
 Which worlds exist, and which Cargo feature or language global exposes each interface, is in [Authoring reference](../authoring-verbs.md#the-worlds). Whether a given server offers an interface is advertised in discovery; see [Discovery and optional features](discovery.md).
 
 ### Gated does not mean broader than the caller
 
-Gating decides whether a verb can call an interface at all. It does not widen what a call can do. The `object` capability applies the same read and write rules as `GET` and `PUT /v1/<obj>`, evaluated for the caller. A verb bound to someone else's object reads and writes only what the caller could through the HTTP API. The write check for other objects is the same code the data plane uses. Function purity works the same way: a function that calls `object.set`, `event.publish` or an action is refused at runtime, and a function that declares a call to a deployed action is rejected at deploy with `400 invalid-call-graph`.
+Gating decides whether a verb can call an interface at all. It does not widen what a call can do. The `object` capability applies the same read and write rules as `GET` and `PUT /act/<obj>`, evaluated for the caller. A verb bound to someone else's object reads and writes only what the caller could through the HTTP API. The write check for other objects is the same code the data plane uses. Function purity works the same way: a function that calls `object.set`, `event.publish` or an action is refused at runtime, and a function that declares a call to a deployed action is rejected at deploy with `400 invalid-call-graph`.
 
 Script verbs are in the same position, with one difference. The JavaScript and Python runners are single shared components, so their capability set is not a per-verb import list. The host enforces the same call graph, object rules and policy at runtime. See [Language tiers](language-tiers.md).
 

@@ -157,7 +157,7 @@ async fn send(st: &Arc<crate::app_state::AppState>, req: Request<Body>) -> (Stat
 async fn deploy(st: &Arc<crate::app_state::AppState>, wasm: &[u8], wall_ms: u64) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?verb=sl:probe&kind=action&wall_ms={wall_ms}"))
+        .uri(format!("/act/modules?verb=sl:probe&kind=action&wall_ms={wall_ms}"))
         .header(header::CONTENT_TYPE, "application/wasm")
         .body(Body::from(wasm.to_vec()))
         .unwrap();
@@ -166,7 +166,7 @@ async fn deploy(st: &Arc<crate::app_state::AppState>, wasm: &[u8], wall_ms: u64)
 }
 
 async fn call(st: &Arc<crate::app_state::AppState>, input: &str) -> (StatusCode, String) {
-    let req = Request::builder().method("POST").uri("/v1/sl:probe").body(Body::from(input.to_string())).unwrap();
+    let req = Request::builder().method("POST").uri("/act/sl:probe").body(Body::from(input.to_string())).unwrap();
     send(st, req).await
 }
 

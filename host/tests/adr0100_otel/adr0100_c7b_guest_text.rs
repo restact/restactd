@@ -49,10 +49,10 @@ fn c7b_pin3_guest_log_text_and_drop_marker_never_exported() {
     ]);
     assert_eq!(host.deploy_js("c7bglog:t1", "action", LOG_PASSTHROUGH), 201, "deploy the guest-log verb");
     // Under the byte cap: the guest line reaches stderr.
-    assert_eq!(host.post("/v1/c7bglog:t1", GUEST_SENTINEL), 200, "guest log within the cap");
+    assert_eq!(host.post("/act/c7bglog:t1", GUEST_SENTINEL), 200, "guest log within the cap");
     // Over the cap (one oversized message): dropped whole, one marker.
     let big = format!("{GUEST_SENTINEL}{}", "A".repeat(100));
-    assert_eq!(host.post("/v1/c7bglog:t1", &big), 200, "guest log over the cap");
+    assert_eq!(host.post("/act/c7bglog:t1", &big), 200, "guest log over the cap");
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let ready = |t: &str| {

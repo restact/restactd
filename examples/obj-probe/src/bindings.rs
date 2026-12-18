@@ -342,7 +342,7 @@ pub mod rest_act {
             /// The path of the bound object `this` — the CONCRETE object the verb was
             /// invoked on, never the route pattern it was deployed at (feature
             /// `object-self-path`). A verb deployed at `ws/{id}/pages/{id}:render` and
-            /// invoked as `GET /v1/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`, so it
+            /// invoked as `GET /act/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`, so it
             /// can address its own object with `get-at`/`set-at`/`query`/`publish`
             /// without the caller having to pass its own address in as input, and without
             /// stamping a stored copy of it at creation time.
@@ -730,7 +730,7 @@ pub mod rest_act {
             /// Write a declared data property on ANOTHER object by path, ACL-gated
             /// against the runs-as-caller principal — the **cross-object write-policy
             /// intersection**: the write is permitted only if the CALLER could
-            /// have written it via the data plane (`PUT /v1/<path>`), so a verb is never a
+            /// have written it via the data plane (`PUT /act/<path>`), so a verb is never a
             /// confused deputy. Honors the target property's write ACL + `final`, the
             /// object-level `$policy.write` for undeclared properties, first-writer-owns,
             /// and the per-object size caps. Unlike the bound-object `set` (buffered and
@@ -1826,7 +1826,7 @@ pub mod rest_act {
             /// host's per-value limit fails with `object-too-large`; a storage or object-count
             /// quota with `quota`.
             ///
-            /// Authorized as a binary `PUT /v1/<this>` by the runs-as-caller principal would
+            /// Authorized as a binary `PUT /act/<this>` by the runs-as-caller principal would
             /// be: the object-level write policy (`$policy.write`, first-writer-owns, the
             /// governed-creation gate), not a property ACL. Fails with `forbidden` on a
             /// denial or without the `object` grant, `forbidden-side-effect` in a `function`,
@@ -1931,7 +1931,7 @@ pub mod rest_act {
             /// Write the binary representation of ANOTHER object by path (feature
             /// `object-binary-write`), under the cross-object write-policy intersection of
             /// `set-at`: permitted only if the caller could have made the same binary
-            /// `PUT /v1/<path>`, so a verb is never a confused deputy. Same content-type,
+            /// `PUT /act/<path>`, so a verb is never a confused deputy. Same content-type,
             /// size, quota and error rules as `set-bytes`. Like `set-at`, it commits
             /// synchronously at the call (buffered at the `atomic-invocation` level), and a
             /// `set-bytes-at` of the verb's OWN bound object is equivalent to `set-bytes`.

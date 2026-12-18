@@ -121,7 +121,7 @@ pub struct Config {
     // disabling data writes or vice versa.
     pub allow_data_writes: bool,
     // MCP's `resources/list` request carries no page-size parameter (only an opaque
-    // `cursor`), yet the reference host defaults `GET /v1`'s own page size to 1000 —
+    // `cursor`), yet the reference host defaults `GET /act`'s own page size to 1000 —
     // without a bridge-side knob, cursor paging (`nextPageToken`/`next_cursor`
     // passthrough) would be untestable end-to-end with any reasonably small fixture.
     // Also lets operators bound how many resources a single `resources/list` returns.

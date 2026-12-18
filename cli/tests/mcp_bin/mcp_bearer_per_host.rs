@@ -77,7 +77,7 @@ fn serve_one(mut stream: TcpStream, seen: &Seen) {
     seen.lock().unwrap().push((path.clone(), auth));
     let body = if path.starts_with("/.well-known/restact") {
         DISCOVERY.to_string()
-    } else if path == "/v1" || path.starts_with("/v1?") {
+    } else if path == "/act" || path.starts_with("/act?") {
         r#"{"objects":[]}"#.to_string()
     } else {
         r#"{"ok":true}"#.to_string()
@@ -419,14 +419,14 @@ fn a_resource_read_of_one_hosts_uri_sends_the_client_token_to_that_host_only() {
     a.clear();
     b.clear();
 
-    let uri = format!("{}/v1/things/1", a.url);
+    let uri = format!("{}/act/things/1", a.url);
     let reply = c.rpc("resources/read", json!({"uri": uri}));
     assert!(reply.get("result").is_some(), "{reply}");
 
     let read = a
         .requests()
         .into_iter()
-        .find(|(p, _)| p.starts_with("/v1/things/1"))
+        .find(|(p, _)| p.starts_with("/act/things/1"))
         .unwrap_or_else(|| panic!("host a never saw the read: {:?}", a.requests()));
     assert_eq!(read.1.as_deref(), Some(&*format!("Bearer {CLIENT}")));
     assert!(!b.saw_client_token(), "host b received the client's token on a read of a's URI: {:?}", b.requests());

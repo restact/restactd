@@ -201,7 +201,7 @@ fn c7a_pin6_spans_only_d4_keys_and_event_sentinel_absent() {
         // only facade spans with no events.
         ("RESTACT_LOG", "debug"),
     ]);
-    let path = format!("/v1/{SENTINEL}/obj");
+    let path = format!("/act/{SENTINEL}/obj");
     assert!((200..300).contains(&host.put(&path, r#"{"k":"v"}"#)), "PUT {path}");
     assert_eq!(host.get(&path), 200, "GET {path}");
     host.drive_traffic("pin6");
@@ -278,7 +278,7 @@ fn c7a_pin8_json_trace_id_equals_exported_trace_id() {
         ("RESTACT_ACCESS_LOG", "1"),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let path = "/v1/c7apineight/obj";
+    let path = "/act/c7apineight/obj";
     assert!((200..300).contains(&host.put(path, r#"{"k":"v"}"#)), "PUT {path}");
 
     let find_line = || -> Option<serde_json::Value> {

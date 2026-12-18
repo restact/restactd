@@ -119,5 +119,5 @@ fi
 say "demo host running (pid $HOST_PID) — Ctrl-C to stop"
 echo "    playground: $URL"
 echo "    discovery:  $BASE/.well-known/restact"
-echo "    library:    $BASE/v1/library/book/1"
+echo "    library:    $BASE/act/library/book/1"
 wait "$HOST_PID"

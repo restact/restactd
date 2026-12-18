@@ -230,7 +230,7 @@ pub(crate) trait Executor: Send + Sync {
 
     /// The verb registered EXACTLY at `route` (no ancestor walk) — `None` if the
     /// exact key has no registration (a fresh deploy target; ADR-0060 D1). Backs
-    /// the `POST /v1/modules` redeploy gate: a route this DOES resolve is a
+    /// the `POST /act/modules` redeploy gate: a route this DOES resolve is a
     /// replacement of existing ACL-protected data, gated on its own `write`, not
     /// on a route this resolves to via ancestry (that stays first-deployer-owns).
     fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration>;
@@ -471,7 +471,7 @@ pub(crate) trait Executor: Send + Sync {
     /// Ordered, prefix-scoped, ACL-filtered object query — the Collections query
     /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). Returns each
     /// readable object's FULL readable map (callers project `read_mask`) in order, plus
-    /// a continuation cursor when more remain. Backs `GET /v1` and the native `query`
+    /// a continuation cursor when more remain. Backs `GET /act` and the native `query`
     /// capability (ADR-0052). ACL is enforced exactly as `object_get` — listing ⊆
     /// readable.
     #[allow(clippy::too_many_arguments)]
@@ -516,7 +516,7 @@ pub(crate) trait Executor: Send + Sync {
     ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError>;
 
     /// ADR-0083 half 1 disclosure filter: could `principal` read `object_path`
-    /// DIRECTLY right now (a `GET /v1/<object_path>` would `200`, not `404`)? A
+    /// DIRECTLY right now (a `GET /act/<object_path>` would `200`, not `404`)? A
     /// policy check only — no verb code runs — so it is safe for `ProcessExecutor`
     /// to answer from its own in-process `inner` rather than a worker round-trip,
     /// exactly like `object_get_blob_checked`.
@@ -573,14 +573,14 @@ pub(crate) trait Executor: Send + Sync {
 
     /// The object's owner (`$owner`), or `None` if unset / no data, or
     /// [`crate::store::UNMATCHABLE_OWNER`] when stored as a non-string (ADR-0136 D6). Host-side ACL
-    /// helper for `DELETE /v1/<obj>` (ADR-0030).
+    /// helper for `DELETE /act/<obj>` (ADR-0030).
     ///
     /// `Err` is a store fault (`Unavailable`): never read it as "absent" (restact#1082).
     fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError>;
 
     /// Read a bare object's effective object-level policy (`$policy`, ADR-0031) as
     /// wire tokens, returning `(owner, {read,write,delete})`. This backs the
-    /// metadata channel `GET /v1/<obj>?meta=policy` — `$policy` stays out of the
+    /// metadata channel `GET /act/<obj>?meta=policy` — `$policy` stays out of the
     /// representation (concepts §13), so this is the only way to read it back.
     /// Gated on whoever may SET `$policy`: the nearest marked anchor's owner when one
     /// governs the object (alone, even when the object is itself a marked anchor), else the object's own owner (an ownerless object is owned by
@@ -614,7 +614,7 @@ pub(crate) trait Executor: Send + Sync {
         -> Option<AccessorAdvisory>;
 
     /// ADR-0109 D10: the provenance record of `object_path` for
-    /// `GET /v1/<obj>?meta=provenance` (`object-provenance`), or `None` when the
+    /// `GET /act/<obj>?meta=provenance` (`object-provenance`), or `None` when the
     /// object is absent or `principal` fails the object-level read gate -- the object's
     /// own `$policy.read`, or its governing anchor's (ADR-0062), exactly the first test a
     /// `GET` of it applies -- so a denial and an absent object are indistinguishable
@@ -628,7 +628,7 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError>;
 
-    /// The caller's own access for `GET /v1/<obj>?meta=access` (ADR-0201): `None` is the `GET`'s refusal (a `404`,
+    /// The caller's own access for `GET /act/<obj>?meta=access` (ADR-0201): `None` is the `GET`'s refusal (a `404`,
     /// or a `503` via [`Self::object_governance_fault`]). `Err` is `Unavailable`. Required, with no default.
     fn object_access(
         &self,
@@ -652,7 +652,7 @@ pub(crate) trait Executor: Send + Sync {
     /// precedent).
     fn object_own_policy_raw(&self, object_path: &str) -> Option<String>;
 
-    /// Delete a bare object's stored data (`DELETE /v1/<obj>`; ADR-0028/0030). When
+    /// Delete a bare object's stored data (`DELETE /act/<obj>`; ADR-0028/0030). When
     /// `cascade` (a coupled object-binding mode), also remove the verbs bound
     /// exactly to this object and their shared state — but ONLY if `principal` may
     /// delete every such verb (fail-closed; else `Forbidden`), so the cascade is not
@@ -770,7 +770,7 @@ pub enum AccessorTarget {
 }
 
 /// What the object-level gates would decide for one principal now, before any bound the request's own
-/// credential adds (`GET /v1/<obj>?meta=access`). The read gate has already admitted the caller, so `read`
+/// credential adds (`GET /act/<obj>?meta=access`). The read gate has already admitted the caller, so `read`
 /// is always `true`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectAccess {

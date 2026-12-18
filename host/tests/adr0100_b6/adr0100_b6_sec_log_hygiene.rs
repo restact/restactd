@@ -60,10 +60,10 @@
 //! | `wasm_exec.rs:824` persist failed | `d.object_path` | caller | same |
 //! | `wasm_exec.rs:834` persist skipped | `d.object_path` | caller | same |
 //! | `wasm_exec.rs:931` atomic commit DISCARDED | `p.key` | caller | same |
-//! | `wasm_exec.rs:440` hook max depth | `object_path` | caller (the written object) | `PUT /v1/things/x%0Afatal%20c7sforged` |
+//! | `wasm_exec.rs:440` hook max depth | `object_path` | caller (the written object) | `PUT /act/things/x%0Afatal%20c7sforged` |
 //! | `wasm_exec.rs:452` hook over quota | `object_path`, `owner` | caller; `owner` = the registrant's principal label (a trusted-identity-header value, spaces included) | same, owner `owner c7s` |
 //! | `wasm_exec.rs:489` hook not fired | `route` (= `object_path:hook`) | caller | same |
-//! | `lifecycle.rs:299`/`:307`/`:314` (F-1) | `rec.route` | deployer (`POST /v1/modules?verb=c7s%0Afatal%20c7sforged:go` answers 201) | restart over a faulted record |
+//! | `lifecycle.rs:299`/`:307`/`:314` (F-1) | `rec.route` | deployer (`POST /act/modules?verb=c7s%0Afatal%20c7sforged:go` answers 201) | restart over a faulted record |
 //!
 //! NEEDS FIX, not driven (source-scan pin
 //! `sec_p1_undriven_sites_route_their_value_through_escape_field`):
@@ -78,7 +78,7 @@
 //!   deployer's route; postgres listener only, after a post-connect failure.
 //! - `pg/coordinator.rs:201` -- `route` (deployer); needs a failing NOTIFY.
 //! - `pg/shared.rs:210`/`:285` -- `id` is the CALLER's
-//!   `/v1/operations/{id}` path segment (get/cancel); needs a DB failure.
+//!   `/act/operations/{id}` path segment (get/cancel); needs a DB failure.
 //! - `pg/shared.rs:385`/`:432` -- `tenant` = the principal label; needs a DB
 //!   failure.
 //! - `registrations.rs:598` -- `rec.owner` (principal label); `:613` --
@@ -313,7 +313,7 @@ impl HostProc {
         header: Option<(&str, &str)>,
     ) -> u16 {
         let mut req = http()
-            .post(&format!("{}/v1/modules", self.base))
+            .post(&format!("{}/act/modules", self.base))
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", "action")
@@ -332,17 +332,17 @@ impl HostProc {
         self.deploy_js_with(route, src, &[], None)
     }
 
-    /// `POST /v1/{raw_route}` -- `raw_route` is sent AS WRITTEN, so a `%0A`
+    /// `POST /act/{raw_route}` -- `raw_route` is sent AS WRITTEN, so a `%0A`
     /// in it reaches the host percent-encoded.
     fn post(&self, raw_route: &str, body: &str) -> (u16, String) {
-        body_of(http().post(&format!("{}/v1/{raw_route}", self.base)).send(body))
+        body_of(http().post(&format!("{}/act/{raw_route}", self.base)).send(body))
     }
 
     /// Like `post`, but with one extra request header -- needed for B-2's
     /// two-principal governed-tree scenario (`sec_b2_*`), the `hook_over_
     /// quota` precedent's `put_with_header` shape, ported to POST.
     fn post_with(&self, raw_route: &str, body: &str, header: Option<(&str, &str)>) -> (u16, String) {
-        let mut req = http().post(&format!("{}/v1/{raw_route}", self.base));
+        let mut req = http().post(&format!("{}/act/{raw_route}", self.base));
         if let Some((h, v)) = header {
             req = req.header(h, v);
         }
@@ -350,7 +350,7 @@ impl HostProc {
     }
 
     fn put_json(&self, raw_path: &str, body: &str, header: Option<(&str, &str)>) -> u16 {
-        let mut req = http().put(&format!("{}/v1/{raw_path}", self.base)).header("Content-Type", "application/json");
+        let mut req = http().put(&format!("{}/act/{raw_path}", self.base)).header("Content-Type", "application/json");
         if let Some((h, v)) = header {
             req = req.header(h, v);
         }
@@ -365,14 +365,14 @@ impl HostProc {
         body_of(req.call())
     }
 
-    /// `POST /v1/schedules` -- returns `(status, id)`, `id` being the
+    /// `POST /act/schedules` -- returns `(status, id)`, `id` being the
     /// `Location` response header's last path segment (the schedule id).
     /// ADR-0100 D10: the schedule-driving
     /// mechanism from `adr0100_b6_c1_registrations_events.rs`'s
     /// `HostProc::post_json`, ported here for the guest-error-through-a-
     /// schedule pin.
     fn post_schedule(&self, body: &str) -> (u16, Option<String>) {
-        match http().post(&format!("{}/v1/schedules", self.base)).header("Content-Type", "application/json").send(body)
+        match http().post(&format!("{}/act/schedules", self.base)).header("Content-Type", "application/json").send(body)
         {
             Ok(resp) => {
                 let loc = resp
@@ -383,7 +383,7 @@ impl HostProc {
                     .map(str::to_string);
                 (resp.status().as_u16(), loc)
             }
-            Err(e) => panic!("POST /v1/schedules failed to even get a status: {e}"),
+            Err(e) => panic!("POST /act/schedules failed to even get a status: {e}"),
         }
     }
 }
@@ -1107,7 +1107,7 @@ fn sec_p1_hook_error_message_newline_is_one_escaped_record() {
 /// behind a raw newline. Driven the same way as
 /// `adr0100_b6_c1_registrations_events.rs`'s `b6c1_firing_failed_stderr_
 /// byte_identical` -- `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1` +
-/// `POST /v1/schedules` -- but this time the target THROWS instead of
+/// `POST /act/schedules` -- but this time the target THROWS instead of
 /// mismatching kinds, so `registrations.rs::fire`'s `Ok(Err(e))` arm
 /// carries the guest's own multi-line message.
 fn sec_p1_schedule_firing_failed_error_message_newline_is_one_escaped_record() {
@@ -1492,7 +1492,7 @@ fn oidc_reject(jwks_url: &str, json: bool) -> String {
     }
     let host = HostProc::start(&env);
     let auth = format!("Bearer {}", token_with_kid());
-    assert_eq!(host.get_with("/v1", Some(("Authorization", &auth))).0, 401, "the token is refused");
+    assert_eq!(host.get_with("/act", Some(("Authorization", &auth))).0, 401, "the token is refused");
     host.stderr_when(|s| s.contains(OIDC_REJECT))
 }
 
@@ -2144,7 +2144,7 @@ mod openbao {
         let (host, _t) = boot_healthy(&format!("http://127.0.0.1:{}/secret", stub.port));
         let (status, body) = body_of(
             http()
-                .put(&format!("{}/v1/ws/w1/secrets/k1", host.base))
+                .put(&format!("{}/act/ws/w1/secrets/k1", host.base))
                 .header("Content-Type", "application/json")
                 .send(r#"{"value":"v"}"#),
         );
@@ -2235,13 +2235,13 @@ fn seeded_store(path: &str, content: &[u8]) -> tempfile::TempDir {
 
 const STORE_ERROR_LISTING: &str = r#"restact.query store_error plane=listing err="#;
 
-/// `data.rs:839` on the `GET /v1` listing: absent from stderr and from the
+/// `data.rs:839` on the `GET /act` listing: absent from stderr and from the
 /// HTTP body; the `store_error` line itself is the presence control.
 fn listing_store_error(content: &[u8], sentinel: &str, json: bool) {
     let dir = seeded_store("f2/obj", content);
     let env: &[(&str, &str)] = if json { &[("RESTACT_LOG_FORMAT", "json")] } else { &[] };
     let host = HostProc::start_at(dir.path(), env);
-    let (status, body) = host.get_with("/v1", None);
+    let (status, body) = host.get_with("/act", None);
     assert_eq!(status, 503, "a store error fails the listing as 503, not a short page: {body}");
     assert!(body.contains("unavailable"), "the problem document names the `unavailable` type: {body}");
     assert!(!body.contains(sentinel), "the HTTP body never carries the stored value: {body}");
@@ -2344,7 +2344,7 @@ fn sec_f2_http_object_read_never_echoes_a_stored_value() {
     for (content, sentinel) in [(STORED_STRING, STORED_STRING_SENTINEL), (STORED_NUMBER, STORED_NUMBER_SENTINEL)] {
         let dir = seeded_store("f2/obj", content);
         let host = HostProc::start_at(dir.path(), &[]);
-        let (status, body) = host.get_with("/v1/f2/obj", None);
+        let (status, body) = host.get_with("/act/f2/obj", None);
         assert!(status >= 400, "a corrupt object is not served as data ({status}): {body}");
         assert!(!body.contains(sentinel), "the HTTP body never carries the stored value: {body}");
     }

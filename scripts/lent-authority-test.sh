@@ -94,39 +94,39 @@ rreach() { refusal "$1" 503 unavailable "$DREACH"; }
 
 dep() { # TOKEN ROUTE KIND-AND-EXTRA SRC
   local ex=exec=public; case "$3" in *exec=*) ex= ;; esac
-  req -H "$(auth "$1")" -X POST -H "$JS" --data-binary "$4" "$B/v1/modules?verb=$2&lang=text/javascript&$WALL&$ex&$3"
+  req -H "$(auth "$1")" -X POST -H "$JS" --data-binary "$4" "$B/act/modules?verb=$2&lang=text/javascript&$WALL&$ex&$3"
   case "$ST" in 201) : ;; *) bad "deploy $2 ($3) -> $ST ${BODY:0:200}" ;; esac
 }
 putcode() { # TOKEN ROUTE SRC
-  req -H "$(auth "$1")" -X PUT -H "$JS" --data-binary "$3" "$B/v1/$2/code"
+  req -H "$(auth "$1")" -X PUT -H "$JS" --data-binary "$3" "$B/act/$2/code"
   case "$ST" in 2??) : ;; *) bad "PUT $2/code -> $ST ${BODY:0:200}" ;; esac
 }
 resave() { # TOKEN ROUTE: the current bytes, written back unchanged
-  local cur; cur="$(curl -gs -H "$(auth "$1")" "$B/v1/$2/code")"
+  local cur; cur="$(curl -gs -H "$(auth "$1")" "$B/act/$2/code")"
   case "$cur" in *"function invoke"*) putcode "$1" "$2" "$cur" ;; *) bad "GET $2/code returned no code: ${cur:0:120}" ;; esac
 }
-put_obj() { local seedbody='{"seed":"1"}'; curl -gs -o /dev/null -H "$(auth "$1")" -X PUT -H "$JA" -d "${3:-$seedbody}" "$B/v1/$2"; }
+put_obj() { local seedbody='{"seed":"1"}'; curl -gs -o /dev/null -H "$(auth "$1")" -X PUT -H "$JA" -d "${3:-$seedbody}" "$B/act/$2"; }
 share() { # OWNER-TOKEN ROUTE SUB: add a write share, leaving the rest of the policy
-  local pol; pol="$(curl -gs -H "$(auth "$1")" "$B/v1/$2/policy" | jq -c --arg s "sub:$3" '.write=["owner",$s]')"
-  req -H "$(auth "$1")" -X PUT -H "$JA" --data-binary "$pol" "$B/v1/$2/policy"
+  local pol; pol="$(curl -gs -H "$(auth "$1")" "$B/act/$2/policy" | jq -c --arg s "sub:$3" '.write=["owner",$s]')"
+  req -H "$(auth "$1")" -X PUT -H "$JA" --data-binary "$pol" "$B/act/$2/policy"
   [ "$ST" = 204 ] || bad "share $2 with $3 -> $ST ${BODY:0:160}"
 }
-callv() { req -H "$(auth "$1")" -X POST -H "$JA" -d '{}' "$B/v1/$2"; }
+callv() { req -H "$(auth "$1")" -X POST -H "$JA" -d '{}' "$B/act/$2"; }
 child_src() { printf 'function invoke(i){ obj.set("ran","%s"); return "%s"; }' "$1" "$1"; }
 fn_src() { printf 'function invoke(i){ return "%s"; }' "$1"; }
 pass_src() { printf 'function invoke(i){ return compose("%s",""); }' "$1"; }
-prop() { curl -gs -H "$(auth "$1")" "$B/v1/$2" | jq -r --arg k "$3" '.[$k] // ""'; }
+prop() { curl -gs -H "$(auth "$1")" "$B/act/$2" | jq -r --arg k "$3" '.[$k] // ""'; }
 
 # A delegated token for alice's grant to actor bob: DT and GID.
 delegate() {
-  local g x; g="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" --data '{"actor":"bob"}' "$B/v1/tokens/grants")"
+  local g x; g="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" --data '{"actor":"bob"}' "$B/act/tokens/grants")"
   GID="$(printf '%s' "$g" | jq -r .id)"
-  curl -gs -o /dev/null -X PATCH -H "$(auth "$A")" -H "$JA" --data '{"read_only":false}' "$B/v1/tokens/grants/$GID"
+  curl -gs -o /dev/null -X PATCH -H "$(auth "$A")" -H "$JA" --data '{"read_only":false}' "$B/act/tokens/grants/$GID"
   x="$(curl -gs -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
     --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
     --data-urlencode "subject_token=$GID" --data-urlencode 'subject_token_type=urn:restact:params:oauth:token-type:grant' \
     --data-urlencode "actor_token=$BT" --data-urlencode 'actor_token_type=urn:ietf:params:oauth:token-type:access_token' \
-    "$B/v1/tokens/exchange")"
+    "$B/act/tokens/exchange")"
   DT="$(printf '%s' "$x" | jq -r .access_token)"
   [ -n "$DT" ] && [ "$DT" != null ] || bad "no delegated token: ${x:0:200}"
 }
@@ -173,12 +173,12 @@ c4_c5_resave() {
   world "$p"
   putcode "$BT" "$p-c:run" "$(child_src bob-v2)"
   # The history lists superseded versions: alice's first is its only entry now.
-  first="$(curl -gs -H "$(auth "$A")" "$B/v1/$p-c:run/history" | jq -c '.history[0] | {sha256} + (if .sourceSha256 then {sourceSha256, sourceMediaType} else {} end)')"
+  first="$(curl -gs -H "$(auth "$A")" "$B/act/$p-c:run/history" | jq -c '.history[0] | {sha256} + (if .sourceSha256 then {sourceSha256, sourceMediaType} else {} end)')"
   callv "$A" "$p-p:run"; r503 "[$p] refused"
-  pol="$(curl -gs -H "$(auth "$A")" "$B/v1/$p-c:run/policy")"
-  req -H "$(auth "$A")" -X PUT -H "$JA" --data-binary "$pol" "$B/v1/$p-c:run/policy"
+  pol="$(curl -gs -H "$(auth "$A")" "$B/act/$p-c:run/policy")"
+  req -H "$(auth "$A")" -X PUT -H "$JA" --data-binary "$pol" "$B/act/$p-c:run/policy"
   callv "$A" "$p-p:run"; r503 "[$p] an unchanged policy write does not end it"
-  req -H "$(auth "$A")" -X PUT -H "$JA" --data-binary '{"dataProperties":[{"name":"note","acl":{"read":["public"],"write":["owner"]}}]}' "$B/v1/$p-c:run/props"
+  req -H "$(auth "$A")" -X PUT -H "$JA" --data-binary '{"dataProperties":[{"name":"note","acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/$p-c:run/props"
   callv "$A" "$p-p:run"; r503 "[$p] a props write does not end it"
   putcode "$BT" "$p-c:run" "$(child_src bob-v2)"
   callv "$A" "$p-p:run"; r503 "[$p] the grantee re-saving his own bytes does not end it"
@@ -188,7 +188,7 @@ c4_c5_resave() {
   callv "$CT" "$p-p:run"; want "[$p] a re-deploy runs" 200 alice-v3
   putcode "$BT" "$p-c:run" "$(child_src bob-v4)"
   callv "$CT" "$p-p:run"; r503 "[$p] another foreign write re-arms it"
-  req -H "$(auth "$A")" -X POST -H "$JA" --data-binary "$first" "$B/v1/$p-c:run/rollback"
+  req -H "$(auth "$A")" -X POST -H "$JA" --data-binary "$first" "$B/act/$p-c:run/rollback"
   [ "$ST" = 204 ] || bad "[$p] rollback -> $ST ${BODY:0:160}"
   callv "$CT" "$p-p:run"; want "[$p] the owner's rollback ends it" 200 "alice-"
 }
@@ -201,9 +201,9 @@ c6_c7_delegated() {
   putcode "$DT" "$p-c:run" "$(child_src agent-v2)"
   callv "$A" "$p-c:run"; want "[$p] control: a direct call runs the agent's code" 200 agent-v2
   callv "$CT" "$p-p:run"; r403 "[$p] grant live"
-  cur="$(curl -gs -H "$(auth "$A")" "$B/v1/$p-c:run/code")"; putcode "$DT" "$p-c:run" "$cur"
+  cur="$(curl -gs -H "$(auth "$A")" "$B/act/$p-c:run/code")"; putcode "$DT" "$p-c:run" "$cur"
   callv "$CT" "$p-p:run"; r403 "[$p] after a delegated re-save"
-  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/tokens/grants/$GID"
+  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/act/tokens/grants/$GID"
   callv "$CT" "$p-p:run"; r403 "[$p] grant revoked"
   resave "$A" "$p-c:run"
   callv "$CT" "$p-p:run"; want "[$p] the owner's own re-save ends it" 200 agent-v2
@@ -252,12 +252,12 @@ c15_accessor() {
   dep "$A" "$p-acc/{id}:get" "kind=function&runs_as=owner&calls=$p-cf:run" "$(pass_src "$p-cf:run")"
   dep "$A" "$p-own/{id}:get" "kind=function&calls=$p-cf:run" "$(pass_src "$p-cf:run")"
   put_obj "$A" "$p-acc/1"; put_obj "$A" "$p-own/1"
-  req -H "$(auth "$A")" "$B/v1/$p-acc/1"; want "[$p] control: the switching accessor" 200 alice-v1
+  req -H "$(auth "$A")" "$B/act/$p-acc/1"; want "[$p] control: the switching accessor" 200 alice-v1
   putcode "$BT" "$p-cf:run" "$(fn_src bob-v2)"
-  req -H "$(auth "$A")" "$B/v1/$p-own/1"; want "[$p] a caller-run accessor is not lent" 200 bob-v2
-  req -H "$(auth "$A")" "$B/v1/$p-acc/1"; r503 "[$p] the data-plane GET through a runs_as=owner accessor"
+  req -H "$(auth "$A")" "$B/act/$p-own/1"; want "[$p] a caller-run accessor is not lent" 200 bob-v2
+  req -H "$(auth "$A")" "$B/act/$p-acc/1"; r503 "[$p] the data-plane GET through a runs_as=owner accessor"
   resave "$A" "$p-cf:run"
-  req -H "$(auth "$A")" "$B/v1/$p-acc/1"; want "[$p] re-saved" 200 bob-v2
+  req -H "$(auth "$A")" "$B/act/$p-acc/1"; want "[$p] re-saved" 200 bob-v2
 }
 
 c16_hooks() {
@@ -266,21 +266,21 @@ c16_hooks() {
   world "$p"; put_obj "$A" "$p-m"
   dep "$A" "$p-hk/{id}:onCreate" "kind=action&calls=$p-c:run" "function invoke(i){ var r; try { r = compose(\"$p-c:run\",\"\"); } catch(e) { r = \"refused\"; } obj.setAt(\"$p-m\",\"r\",r); return \"ok\"; }"
   dep "$A" "$p-mk:go" "kind=action&runs_as=owner" "function invoke(i){ obj.setAt(\"$p-hk/3\",\"v\",\"1\"); return \"ok\"; }"
-  req -H "$(auth "$A")" -X PUT -H "$JA" -d '{"v":"1"}' "$B/v1/$p-hk/1"; [ "$ST" = 201 ] || bad "[$p] create hk/1 -> $ST"
+  req -H "$(auth "$A")" -X PUT -H "$JA" -d '{"v":"1"}' "$B/act/$p-hk/1"; [ "$ST" = 201 ] || bad "[$p] create hk/1 -> $ST"
   [ "$(prop "$A" "$p-m" r)" = alice-v1 ] && ok "[$p] control: the hook composes alice's child" || bad "[$p] hook control: $(prop "$A" "$p-m" r)"
   putcode "$BT" "$p-c:run" "$(child_src bob-v2)"
-  req -H "$(auth "$A")" -X PUT -H "$JA" -d '{"v":"1"}' "$B/v1/$p-hk/2"; [ "$ST" = 201 ] && ok "[$p] the write itself is not refused" || bad "[$p] create hk/2 -> $ST"
+  req -H "$(auth "$A")" -X PUT -H "$JA" -d '{"v":"1"}' "$B/act/$p-hk/2"; [ "$ST" = 201 ] && ok "[$p] the write itself is not refused" || bad "[$p] create hk/2 -> $ST"
   [ "$(prop "$A" "$p-m" r)" = refused ] && ok "[$p] the hook's composed child is refused" || bad "[$p] hook composed the replaced child: $(prop "$A" "$p-m" r)"
   callv "$A" "$p-mk:go"
   [ "$(prop "$A" "$p-m" r)" = refused ] && ok "[$p] the same through a runs_as=owner verb's write" || bad "[$p] verb write: $(prop "$A" "$p-m" r)"
   resave "$A" "$p-c:run"
-  req -H "$(auth "$A")" -X PUT -H "$JA" -d '{"v":"1"}' "$B/v1/$p-hk/4"
+  req -H "$(auth "$A")" -X PUT -H "$JA" -d '{"v":"1"}' "$B/act/$p-hk/4"
   [ "$(prop "$A" "$p-m" r)" = bob-v2 ] && ok "[$p] re-saved: the hook composes it again" || bad "[$p] after the re-save: $(prop "$A" "$p-m" r)"
 }
 
 # poll_until DESC CMD...: up to 10 s.
 poll_until() { local d="$1"; shift; for _ in $(seq 1 50); do "$@" >/dev/null 2>&1 && { ok "$d"; return 0; }; sleep 0.2; done; bad "$d"; return 1; }
-sched_field() { curl -gs -H "$(auth "$A")" "$B/v1/$1/$2" | jq -r "$3"; }
+sched_field() { curl -gs -H "$(auth "$A")" "$B/act/$1/$2" | jq -r "$3"; }
 n_of() { prop "$A" "$1" n; }
 is_outcome() { [ "$(sched_field "$1" "$2" .lastOutcome)" = "$3" ]; }
 job_src() { printf 'function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); obj.set("v","%s"); return "%s"; }' "$1" "$1"; }
@@ -290,7 +290,7 @@ c17_firings() {
   say "[$p] C17 schedule and subscription firings"
   put_obj "$A" "$p-j"
   dep "$A" "$p-j:run" "kind=action&exec=owner" "$(job_src alice-v1)"; share "$A" "$p-j:run" bob
-  sid="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-j:run\",\"intervalSeconds\":1}" "$B/v1/schedules" | jq -r .id)"
+  sid="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-j:run\",\"intervalSeconds\":1}" "$B/act/schedules" | jq -r .id)"
   poll_until "[$p] control: the schedule fires" is_outcome schedules "$sid" ok
   putcode "$BT" "$p-j:run" "$(job_src bob-v2)"
   poll_until "[$p] the replaced target's firing is an error" is_outcome schedules "$sid" error
@@ -299,33 +299,33 @@ c17_firings() {
   [ "$n1" = "$n2" ] && ok "[$p] the replaced target did not run" || bad "[$p] the target ran under the firing ($n1 -> $n2)"
   resave "$A" "$p-j:run"
   poll_until "[$p] re-saved: it fires again" is_outcome schedules "$sid" ok
-  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/schedules/$sid"
+  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/act/schedules/$sid"
   # A subscription whose publisher is bob.
   put_obj "$A" "$p-j2"; put_obj "$A" "$p-t"
   dep "$A" "$p-j2:run" "kind=action&exec=owner" "$(job_src alice-v1)"; share "$A" "$p-j2:run" bob
-  uid="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"topic\":\"$p-t\",\"target\":\"$p-j2:run\"}" "$B/v1/subscriptions" | jq -r .id)"
+  uid="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"topic\":\"$p-t\",\"target\":\"$p-j2:run\"}" "$B/act/subscriptions" | jq -r .id)"
   put_obj "$A" "$p-t" '{"v":"1"}'
   poll_until "[$p] control: the subscription fires" is_outcome subscriptions "$uid" ok
   putcode "$BT" "$p-j2:run" "$(job_src bob-v2)"
   put_obj "$A" "$p-t" '{"v":"2"}'
   poll_until "[$p] the replaced target's delivery is an error" is_outcome subscriptions "$uid" error
   [ "$(sched_field subscriptions "$uid" .lastError.code)" = unavailable ] && ok "[$p] with code unavailable" || bad "[$p] lastError: $(sched_field subscriptions "$uid" .lastError)"
-  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/subscriptions/$uid"
+  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/act/subscriptions/$uid"
   # A delegated write of the target: skipped as delegation-bound.
   put_obj "$A" "$p-j3"; dep "$A" "$p-j3:run" "kind=action&exec=owner" "$(job_src alice-v1)"
-  sid="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-j3:run\",\"intervalSeconds\":1}" "$B/v1/schedules" | jq -r .id)"
+  sid="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-j3:run\",\"intervalSeconds\":1}" "$B/act/schedules" | jq -r .id)"
   poll_until "[$p] control: it fires" is_outcome schedules "$sid" ok
   delegate; putcode "$DT" "$p-j3:run" "$(job_src agent-v2)"
   poll_until "[$p] a delegated write of the target is skipped" is_outcome schedules "$sid" skipped
-  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/schedules/$sid"
+  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/act/schedules/$sid"
 }
 
 # ---- reach (restactd#2156): lent authority reaches only owners its lender chose ----------------------------------
 # carol is the attacker below, zed an owner of a shared library, alice the lender.
 move_src() { printf 'function invoke(i){ return compose(JSON.parse(i).dest+":accept",""); }'; }
 exploit_src() { printf 'function invoke(i){ var s="none"; try { s = obj.getAt("%s","k"); } catch(e){ s="denied"; } if (!s) { s="denied"; } try { obj.set("ran","mal"); } catch(e){} return "mal-ran:"+s; }' "$1"; }
-move() { req -H "$(auth "$1")" -X POST -H "$JA" -d "{\"dest\":\"$3\"}" "$B/v1/$2"; }
-drop_verb() { req -H "$(auth "$1")" -X DELETE "$B/v1/$2/code"; case "$ST" in 2??) : ;; *) bad "DELETE $2/code -> $ST ${BODY:0:160}" ;; esac; }
+move() { req -H "$(auth "$1")" -X POST -H "$JA" -d "{\"dest\":\"$3\"}" "$B/act/$2"; }
+drop_verb() { req -H "$(auth "$1")" -X DELETE "$B/act/$2/code"; case "$ST" in 2??) : ;; *) bad "DELETE $2/code -> $ST ${BODY:0:160}" ;; esac; }
 
 r1_pattern() {
   local p="$1" secret="top-$p"
@@ -404,30 +404,30 @@ r4_firing() {
   say "[$p] R4 S4: a shadowed schedule target and a stranger's firing child are refused"
   put_obj "$A" "$p-ws"; put_obj "$A" "$p-mk"; put_obj "$CT" "$p-ws/1"
   dep "$A" "$p-ws/{id}:tick" "kind=action" "$(tick_src "$p-mk" alice)"
-  sid="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-ws/1:tick\",\"intervalSeconds\":1}" "$B/v1/schedules" | jq -r .id)"
+  sid="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-ws/1:tick\",\"intervalSeconds\":1}" "$B/act/schedules" | jq -r .id)"
   poll_until "[$p] control: the schedule fires alice's class verb" is_outcome schedules "$sid" ok
-  rec="$(curl -gs -H "$(auth "$A")" "$B/v1/schedules/$sid")"
+  rec="$(curl -gs -H "$(auth "$A")" "$B/act/schedules/$sid")"
   case "$rec" in *argetOwner*|*target_owner*|*allOwners*|*call_owners*) bad "[$p] the pin shows in the schedule representation";; *) ok "[$p] the pin stays server-side";; esac
   dep "$CT" "$p-ws/1:tick" "kind=action" "$(tick_src "$p-mk" carol)"
   poll_until "[$p] the shadowed target's firing is an error" is_outcome schedules "$sid" error
   [ "$(sched_field schedules "$sid" .lastError.code)" = unavailable ] && ok "[$p] with code unavailable" || bad "[$p] lastError: $(sched_field schedules "$sid" .lastError)"
   n1="$(n_of "$p-mk")"; sleep 3; n2="$(n_of "$p-mk")"
   [ "$n1" = "$n2" ] && [ "$(prop "$A" "$p-mk" v)" != carol ] && ok "[$p] the shadow never ran" || bad "[$p] the shadow ran under the firing ($n1 -> $n2, v=$(prop "$A" "$p-mk" v))"
-  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/schedules/$sid"
+  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/act/schedules/$sid"
   # A registration to another owner's verb pins that owner at create.
   put_obj "$ZT" "$p-zl"; dep "$ZT" "$p-zl:tick" "kind=action" "$(tick_src "$p-mk" zed)"
-  zs="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-zl:tick\",\"intervalSeconds\":1}" "$B/v1/schedules" | jq -r .id)"
+  zs="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-zl:tick\",\"intervalSeconds\":1}" "$B/act/schedules" | jq -r .id)"
   poll_until "[$p] a registration to zed's verb fires" is_outcome schedules "$zs" ok
-  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/schedules/$zs"
+  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/act/schedules/$zs"
   # A firing's child reached through *:x.
   put_obj "$A" "$p-j1"; put_obj "$A" "$p-j2"; put_obj "$A" "$p-ax"; put_obj "$CT" "$p-mx"
   dep "$A" "$p-ax:x" "kind=action" "$(fn_src alice-x)"; dep "$CT" "$p-mx:x" "kind=action" "$(fn_src carol-x)"
   dep "$A" "$p-j1:run" "kind=action&calls=*:x" "function invoke(i){ var r; try { r = compose(\"$p-ax:x\",\"\"); } catch(e){ r=\"refused\"; } obj.set(\"r\", r); return r; }"
   dep "$A" "$p-j2:run" "kind=action&calls=*:x" "function invoke(i){ var r; try { r = compose(\"$p-mx:x\",\"\"); } catch(e){ r=\"refused\"; } obj.set(\"r\", r); return r; }"
   for j in "$p-j1" "$p-j2"; do
-    zs="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$j:run\",\"intervalSeconds\":1}" "$B/v1/schedules" | jq -r .id)"
+    zs="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$j:run\",\"intervalSeconds\":1}" "$B/act/schedules" | jq -r .id)"
     poll_until "[$p] $j has fired" is_outcome schedules "$zs" ok
-    curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/schedules/$zs"
+    curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/act/schedules/$zs"
   done
   [ "$(prop "$A" "$p-j1" r)" = alice-x ] && ok "[$p] control: the registrant's own child runs" || bad "[$p] j1: $(prop "$A" "$p-j1" r)"
   [ "$(prop "$A" "$p-j2" r)" = refused ] && ok "[$p] a stranger's pattern child is refused" || bad "[$p] j2: $(prop "$A" "$p-j2" r)"
@@ -467,7 +467,7 @@ r6_python_reach() {
   local r
   for r in ok:pad mv:pmd; do
     req -H "$(auth "$A")" -X POST -H "$PYC" --data-binary "$(printf 'def invoke(i):\n    return compose("%s", "")' "$p-${r#*:}:accept")" \
-      "$B/v1/modules?verb=$p-pal:${r%%:*}&lang=text/x-python&$WALL&exec=public&kind=action&runs_as=owner&calls=*:accept"
+      "$B/act/modules?verb=$p-pal:${r%%:*}&lang=text/x-python&$WALL&exec=public&kind=action&runs_as=owner&calls=*:accept"
     [ "$ST" = 201 ] || { bad "[$p] deploy the Python mover ${r%%:*} -> $ST ${BODY:0:200}"; return; }
   done
   callv "" "$p-pal:ok"; want "[$p] control: the Python mover reaches the lender's own accept" 200 alice-accept
@@ -486,7 +486,7 @@ p6_python_parent() {
   say "[$p] P6 a Python runs_as=owner parent composing a grantee-written child"
   world "$p"
   req -H "$(auth "$A")" -X POST -H "$PYC" --data-binary "$(printf 'def invoke(i):\n    return compose("%s", "")' "$p-c:run")" \
-    "$B/v1/modules?verb=$p-py:run&lang=text/x-python&$WALL&exec=public&kind=action&runs_as=owner&calls=$p-c:run"
+    "$B/act/modules?verb=$p-py:run&lang=text/x-python&$WALL&exec=public&kind=action&runs_as=owner&calls=$p-c:run"
   [ "$ST" = 201 ] || { bad "[$p] deploy the Python parent -> $ST ${BODY:0:200}"; return; }
   callv "" "$p-py:run"; want "[$p] control: the Python parent runs the owner-written child" 200 alice-v1
   putcode "$BT" "$p-c:run" "$(child_src bob-v2)"

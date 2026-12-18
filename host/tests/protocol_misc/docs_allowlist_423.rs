@@ -225,11 +225,11 @@ fn a_host_serves_only_the_pages_its_docs_manifest_lists() {
         let h = boot(&data, dirs.to_str().unwrap(), backend);
         // Controls: the seed ran, and the listed page renders, so a 404 below is the manifest and not a seed that never happened.
         assert!(text(&h.stdout).lines().any(|l| l.starts_with("seed: ")), "[{name}] the seed ran:\n{}", h.output());
-        assert_eq!(h.get("/v1/docs/architecture"), 200, "[{name}] the listed page is served");
-        assert_eq!(h.get("/v1/docs/architecture:renderHTML"), 200, "[{name}] the listed page renders");
+        assert_eq!(h.get("/act/docs/architecture"), 200, "[{name}] the listed page is served");
+        assert_eq!(h.get("/act/docs/architecture:renderHTML"), 200, "[{name}] the listed page renders");
         for stray in ["deferred-issue-map", "getting-started", "internal-notes"] {
-            assert_eq!(h.get(&format!("/v1/docs/{stray}")), 404, "[{name}] docs/{stray} is not in the manifest");
-            assert_eq!(h.get(&format!("/v1/docs/{stray}:renderHTML")), 404, "[{name}] docs/{stray} must not render");
+            assert_eq!(h.get(&format!("/act/docs/{stray}")), 404, "[{name}] docs/{stray} is not in the manifest");
+            assert_eq!(h.get(&format!("/act/docs/{stray}:renderHTML")), 404, "[{name}] docs/{stray} must not render");
         }
         let out = h.output();
         assert!(!out.contains("internal-notes"), "[{name}] the boot output must not list a stray page:\n{out}");

@@ -425,13 +425,13 @@ fn call(method: &str, url: &str, bearer: Option<&str>, body: Option<&str>) -> (u
 fn a_minted_token_authenticates_as_its_subject_on_a_live_host() {
     let (_data, _h, base) = host();
     // The host really enforces auth: an anonymous write is 401 (M3), so a 2xx below is the token's doing.
-    let (st, _) = call("PUT", &format!("{base}/v1/mint/anon"), None, Some(r#"{"v":"1"}"#));
+    let (st, _) = call("PUT", &format!("{base}/act/mint/anon"), None, Some(r#"{"v":"1"}"#));
     assert_eq!(st, 401, "premise: anonymous mutation is refused under HS256 auth");
 
     let t = token_of(&mint(&["--sub", "alice"]));
-    let (st, body) = call("PUT", &format!("{base}/v1/mint/doc"), Some(&t), Some(r#"{"v":"1"}"#));
+    let (st, body) = call("PUT", &format!("{base}/act/mint/doc"), Some(&t), Some(r#"{"v":"1"}"#));
     assert!((200..300).contains(&st), "PUT as alice: {st} {body}");
-    let (st, body) = call("GET", &format!("{base}/v1/mint/doc?meta=provenance"), Some(&t), None);
+    let (st, body) = call("GET", &format!("{base}/act/mint/doc?meta=provenance"), Some(&t), None);
     assert_eq!(st, 200, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["created"]["subject"], "alice", "the host sees the minted subject: {body}");
@@ -440,10 +440,10 @@ fn a_minted_token_authenticates_as_its_subject_on_a_live_host() {
 fn a_token_minted_under_another_secret_is_rejected_by_the_host() {
     let (_data, _h, base) = host();
     let good = token_of(&mint(&["--sub", "alice"]));
-    let (st, _) = call("PUT", &format!("{base}/v1/mint/ctl"), Some(&good), Some(r#"{"v":"1"}"#));
+    let (st, _) = call("PUT", &format!("{base}/act/mint/ctl"), Some(&good), Some(r#"{"v":"1"}"#));
     assert!((200..300).contains(&st), "control: the right secret is admitted: {st}");
     let bad = token_of(&mint_env(&["--sub", "alice"], Some(OTHER_SECRET)));
-    let (st, _) = call("PUT", &format!("{base}/v1/mint/bad"), Some(&bad), Some(r#"{"v":"1"}"#));
+    let (st, _) = call("PUT", &format!("{base}/act/mint/bad"), Some(&bad), Some(r#"{"v":"1"}"#));
     assert_eq!(st, 401, "a different secret does not verify");
 }
 
@@ -457,7 +457,7 @@ fn roles_groups_scopes_and_claims_arrive_as_policy_matchers_do() {
     for (name, matcher) in
         [("role", "role:editor"), ("group", "group:eng"), ("scope", "scope:docs"), ("claim", "claim:dept=eng")]
     {
-        let url = format!("{base}/v1/mint/{name}");
+        let url = format!("{base}/act/mint/{name}");
         let body = json!({"v": "x", "$policy": {"read": ["owner", matcher]}}).to_string();
         let (st, b) = call("PUT", &url, Some(&alice), Some(&body));
         assert!((200..300).contains(&st), "{name}: alice creates the object: {st} {b}");
@@ -484,7 +484,7 @@ fn the_host_refuses_the_reserved_subject_the_command_refuses_to_mint() {
         mac.update(format!("{hdr}.{p}").as_bytes());
         format!("{hdr}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
     };
-    let (st, _) = call("PUT", &format!("{base}/v1/mint/reserved"), Some(&hand), Some(r#"{"v":"1"}"#));
+    let (st, _) = call("PUT", &format!("{base}/act/mint/reserved"), Some(&hand), Some(r#"{"v":"1"}"#));
     assert!(st == 401 || st == 403, "premise: a credential naming {sub} is refused by the host: {st}");
 }
 
@@ -500,15 +500,15 @@ fn ttl_accepts_a_day_unit_up_to_thirty_days() {
 fn a_token_minted_at_the_default_ceiling_authenticates_on_a_live_host() {
     let (_data, _h, base) = host();
     let t = token_of(&mint(&["--sub", "alice", "--ttl", "7d"]));
-    let (st, body) = call("PUT", &format!("{base}/v1/mint/ceiling"), Some(&t), Some(r#"{"v":"1"}"#));
+    let (st, body) = call("PUT", &format!("{base}/act/mint/ceiling"), Some(&t), Some(r#"{"v":"1"}"#));
     assert!(st == 200 || st == 201, "the 7d token is accepted: {st} {body}");
     // The host refuses what the command refuses: a hand-signed token past the cap plus leeway.
     let over = hand_token(&json!({"sub": "alice", "exp": now() + 604_800 + 3600}));
-    let (st, body) = call("PUT", &format!("{base}/v1/mint/ceiling"), Some(&over), Some(r#"{"v":"2"}"#));
+    let (st, body) = call("PUT", &format!("{base}/act/mint/ceiling"), Some(&over), Some(r#"{"v":"2"}"#));
     assert_eq!(st, 401, "an over-cap token is refused: {body}");
     // And one with no exp at all.
     let none = hand_token(&json!({"sub": "alice"}));
-    let (st, body) = call("PUT", &format!("{base}/v1/mint/ceiling"), Some(&none), Some(r#"{"v":"3"}"#));
+    let (st, body) = call("PUT", &format!("{base}/act/mint/ceiling"), Some(&none), Some(r#"{"v":"3"}"#));
     assert_eq!(st, 401, "an exp-less token is refused: {body}");
 }
 

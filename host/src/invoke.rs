@@ -278,7 +278,7 @@ pub(crate) async fn invoke_op(
                         return problem(
                             StatusCode::PRECONDITION_FAILED,
                             "precondition-failed",
-                            format!("If-Match did not match the output of /v1/{route}"),
+                            format!("If-Match did not match the output of /act/{route}"),
                             route,
                         );
                     }
@@ -890,7 +890,7 @@ fn http_verb_response(
                         return problem(
                             StatusCode::PRECONDITION_FAILED,
                             "precondition-failed",
-                            format!("If-Match did not match the output of /v1/{route}"),
+                            format!("If-Match did not match the output of /act/{route}"),
                             route,
                         )
                     }

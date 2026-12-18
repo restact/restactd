@@ -5,9 +5,9 @@
 //!
 //! Pinned on one management route and one sub-token route (re-derived at
 //! `3c4185c`):
-//! - management: `POST /v1/modules` (`management.rs:323`, `upload_module`,
+//! - management: `POST /act/modules` (`management.rs:323`, `upload_module`,
 //!   authenticates under its own `restact.auth` span);
-//! - sub-token: `POST /v1/tokens/sub` (`lib.rs:1624` →
+//! - sub-token: `POST /act/tokens/sub` (`lib.rs:1624` →
 //!   `sub_tokens.rs:216` `mint_sub_token`).
 //!
 //! For each: no exported span lives in the inbound trace, no exported span
@@ -89,15 +89,15 @@ fn c8_non_d8_auth_sites_management_and_sub_token_ignore_inbound_traceparent() {
     let d8_anon = Tp::new(14, 2);
     let r = send(
         "PUT",
-        &format!("{}/v1/c8nd8/obj", host.base),
+        &format!("{}/act/c8nd8/obj", host.base),
         &[("Authorization", &auth), ("traceparent", &d8_bearer.header()), ("Content-Type", "application/json")],
         Some(r#"{"k":"v"}"#),
     );
     assert!((200..300).contains(&r.status), "control PUT: {} {}", r.status, r.body);
-    let r = send("GET", &format!("{}/v1/c8nd8/obj", host.base), &[("traceparent", &d8_anon.header())], None);
+    let r = send("GET", &format!("{}/act/c8nd8/obj", host.base), &[("traceparent", &d8_anon.header())], None);
     assert_eq!(r.status, 200, "control anonymous GET: {}", r.body);
 
-    // Management: POST /v1/modules, bearer and anonymous.
+    // Management: POST /act/modules, bearer and anonymous.
     let mgmt_bearer = Tp::new(14, 3);
     let mgmt_anon = Tp::new(14, 4);
     let deploy = |tp: &Tp, bearer: Option<&str>| {
@@ -108,7 +108,7 @@ fn c8_non_d8_auth_sites_management_and_sub_token_ignore_inbound_traceparent() {
         let refs: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
         send(
             "POST",
-            &format!("{}/v1/modules?verb=c8nd8%2F%7Bid%7D%3Ahi&kind=action&lang=text%2Fjavascript", host.base),
+            &format!("{}/act/modules?verb=c8nd8%2F%7Bid%7D%3Ahi&kind=action&lang=text%2Fjavascript", host.base),
             &refs,
             Some(r#"function invoke(i){ return "hi"; }"#),
         )
@@ -118,19 +118,19 @@ fn c8_non_d8_auth_sites_management_and_sub_token_ignore_inbound_traceparent() {
     let r = deploy(&mgmt_anon, None);
     assert!(r.status >= 200, "harness: anonymous deploy must get an answer: {}", r.status);
 
-    // Sub-token: POST /v1/tokens/sub, bearer and anonymous.
+    // Sub-token: POST /act/tokens/sub, bearer and anonymous.
     let sub_bearer = Tp::new(14, 5);
     let sub_anon = Tp::new(14, 6);
     let r = send(
         "POST",
-        &format!("{}/v1/tokens/sub", host.base),
+        &format!("{}/act/tokens/sub", host.base),
         &[("Authorization", &auth), ("traceparent", &sub_bearer.header()), ("Content-Type", "application/json")],
         Some(r#"{"prefix":"c8nd8/obj"}"#),
     );
     assert_eq!(r.status, 200, "harness: bearer sub-token mint must succeed: {}", r.body);
     let r = send(
         "POST",
-        &format!("{}/v1/tokens/sub", host.base),
+        &format!("{}/act/tokens/sub", host.base),
         &[("traceparent", &sub_anon.header()), ("Content-Type", "application/json")],
         Some(r#"{"prefix":"c8nd8/obj"}"#),
     );
@@ -162,9 +162,9 @@ fn c8_non_d8_auth_sites_management_and_sub_token_ignore_inbound_traceparent() {
         ));
     }
 
-    assert_ignored(&reqs, &mgmt_bearer, "/v1/modules", "management, bearer", &mut failures);
-    assert_ignored(&reqs, &mgmt_anon, "/v1/modules", "management, anonymous", &mut failures);
-    assert_ignored(&reqs, &sub_bearer, "/v1/tokens/sub", "sub-token, bearer", &mut failures);
-    assert_ignored(&reqs, &sub_anon, "/v1/tokens/sub", "sub-token, anonymous", &mut failures);
+    assert_ignored(&reqs, &mgmt_bearer, "/act/modules", "management, bearer", &mut failures);
+    assert_ignored(&reqs, &mgmt_anon, "/act/modules", "management, anonymous", &mut failures);
+    assert_ignored(&reqs, &sub_bearer, "/act/tokens/sub", "sub-token, bearer", &mut failures);
+    assert_ignored(&reqs, &sub_anon, "/act/tokens/sub", "sub-token, anonymous", &mut failures);
     assert!(failures.is_empty(), "non-D8 site failures:\n{}", failures.join("\n"));
 }

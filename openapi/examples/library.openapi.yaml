@@ -3,7 +3,7 @@
 #
 # Unlike docs.openapi.yaml (which documents uploaded ACT VERBS), this file
 # documents the seeded book/author/series DATA PLANE (the bare object noun —
-# GET/PUT/DELETE /v1/<obj>, ADR-0023) with real schemas, matching what
+# GET/PUT/DELETE /act/<obj>, ADR-0023) with real schemas, matching what
 # scripts/seed-demo.sh actually stores: string-valued properties, `author`/
 # `series` holding the slug-join id of another object (see each schema's
 # description). The host merges this base with its own live generated parts on
@@ -63,7 +63,7 @@ servers:
 
 paths:
   # ---- One book. No x-restact-verb: a stored-object read/write, not a verb. ---
-  /v1/library/book/{id}:
+  /act/library/book/{id}:
     parameters:
       - $ref: "#/components/parameters/BookId"
     get:
@@ -105,7 +105,7 @@ paths:
         "404": { $ref: "#/components/responses/Problem" }
 
   # ---- One author. --------------------------------------------------------
-  /v1/library/author/{id}:
+  /act/library/author/{id}:
     parameters:
       - $ref: "#/components/parameters/AuthorId"
     get:
@@ -138,7 +138,7 @@ paths:
         "404": { $ref: "#/components/responses/Problem" }
 
   # ---- One series. ---------------------------------------------------------
-  /v1/library/series/{id}:
+  /act/library/series/{id}:
     parameters:
       - $ref: "#/components/parameters/SeriesId"
     get:
@@ -170,11 +170,11 @@ paths:
         "204": { description: Deleted. }
         "404": { $ref: "#/components/responses/Problem" }
 
-  # ---- The OBJECT COLLECTION: GET /v1 lists objects that have data. ---------
+  # ---- The OBJECT COLLECTION: GET /act lists objects that have data. ---------
   # A built-in (not a verb): enumerates the client-addressable objects with
   # stored data that the caller may read, filtered by per-property read ACL
   # (feature object-listing, ADR-0028).
-  /v1:
+  /act:
     get:
       operationId: listObjects
       summary: List the objects that have stored data and are readable by the caller.

@@ -38,8 +38,8 @@ fn run() -> Vec<LogRec> {
             ("RESTACT_LOG_FORMAT", "json"),
         ],
     );
-    assert!((200..300).contains(&host.put("/v1/frws/x", r#"{"k":"v"}"#)));
-    assert_eq!(host.get("/v1/frws/x"), 200);
+    assert!((200..300).contains(&host.put("/act/frws/x", r#"{"k":"v"}"#)));
+    assert_eq!(host.get("/act/frws/x"), 200);
     host.sigterm();
     assert!(host.wait_exit(Duration::from_secs(15)).is_some(), "host must exit");
     stub.wait_for(Duration::from_secs(20), |r| !log_records(r).is_empty());

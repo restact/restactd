@@ -75,7 +75,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
    ```sh
    curl -gX POST -H 'Content-Type: application/wasm' \
      --data-binary @target/wasm32-wasip2/release/slug.wasm \
-     'localhost:8080/v1/modules?verb=text:slug&kind=function'
+     'localhost:8080/act/modules?verb=text:slug&kind=function'
    ```
 
    The `201` response lists the component's imports, which are the capabilities it can reach. This one imports only `rest-act:plugin/host` (logging) beside the WASI base.
@@ -83,7 +83,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
 5. Call it.
 
    ```sh
-   curl -g -G --data-urlencode 'input=Hello, REST:ACT World!' localhost:8080/v1/text:slug
+   curl -g -G --data-urlencode 'input=Hello, REST:ACT World!' localhost:8080/act/text:slug
    ```
 
    ```text
@@ -93,7 +93,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
    An empty input returns the error the verb built, with the HTTP status the host maps it to:
 
    ```sh
-   curl -g 'localhost:8080/v1/text:slug?input=%20'
+   curl -g 'localhost:8080/act/text:slug?input=%20'
    ```
 
    ```json
@@ -155,10 +155,10 @@ export_verb!(Hits);
 ```sh
 curl -gX POST -H 'Content-Type: application/wasm' \
   --data-binary @target/wasm32-wasip2/release/hits.wasm \
-  'localhost:8080/v1/modules?verb=pages/%7Bid%7D:hit&kind=action'
-curl -gX POST localhost:8080/v1/pages/about:hit
-curl -gX POST localhost:8080/v1/pages/about:hit
-curl localhost:8080/v1/pages/about
+  'localhost:8080/act/modules?verb=pages/%7Bid%7D:hit&kind=action'
+curl -gX POST localhost:8080/act/pages/about:hit
+curl -gX POST localhost:8080/act/pages/about:hit
+curl localhost:8080/act/pages/about
 ```
 
 ```text
@@ -200,12 +200,12 @@ cd examples/summarize-sdk  && cargo build --release --target wasm32-wasip2 && cd
 
 curl -gX POST -H 'Content-Type: application/wasm' \
   --data-binary @examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm \
-  'localhost:8080/v1/modules?verb=wcsdk:count&kind=function&exec=public'
+  'localhost:8080/act/modules?verb=wcsdk:count&kind=function&exec=public'
 curl -gX POST -H 'Content-Type: application/wasm' \
   --data-binary @examples/summarize-sdk/target/wasm32-wasip2/release/summarize_sdk.wasm \
-  'localhost:8080/v1/modules?verb=wcsdk:summarize&kind=action&calls=wcsdk:count'
+  'localhost:8080/act/modules?verb=wcsdk:summarize&kind=action&calls=wcsdk:count'
 
-curl -gX POST --data-binary 'one two three four' localhost:8080/v1/wcsdk:summarize
+curl -gX POST --data-binary 'one two three four' localhost:8080/act/wcsdk:summarize
 ```
 
 ```text

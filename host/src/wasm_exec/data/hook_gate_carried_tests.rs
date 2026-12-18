@@ -95,7 +95,7 @@ impl Rig {
         // bob's `onDelete` hook over every child of the root.
         let q =
             format!("verb={}/{{id}}:onDelete&kind=action&object=allow&lang=text/javascript&wall_ms=30000", rig.root());
-        let (status, text) = rig.http("POST", &format!("/v1/modules?{q}"), &rig.bob, &marker(&rig.tag)).await;
+        let (status, text) = rig.http("POST", &format!("/act/modules?{q}"), &rig.bob, &marker(&rig.tag)).await;
         assert_eq!(status, StatusCode::CREATED, "deploy the hook: {text}");
         rig
     }
@@ -141,7 +141,7 @@ impl Rig {
     }
 
     async fn fired(&self, object: &str) -> bool {
-        self.http("GET", &format!("/v1/mk{}/hits", self.tag), &self.bob, "").await.1.contains(&key(object))
+        self.http("GET", &format!("/act/mk{}/hits", self.tag), &self.bob, "").await.1.contains(&key(object))
     }
 
     /// Delete `child` as alice, run `between` while no lock is held, then fire the hook with what the

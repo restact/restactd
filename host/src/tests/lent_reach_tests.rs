@@ -47,17 +47,17 @@ fn store_src(target: &str) -> String {
 }
 
 async fn mv(w: &W, tok: &str, route: &str, dest: &str) -> Resp {
-    w.req("POST", &format!("/v1/{route}"), Some(tok), Some(json!({ "dest": dest }))).await
+    w.req("POST", &format!("/act/{route}"), Some(tok), Some(json!({ "dest": dest }))).await
 }
 
 async fn drop_verb(w: &W, tok: &str, route: &str) {
-    let r = w.req("DELETE", &format!("/v1/{route}/code"), Some(tok), None).await;
+    let r = w.req("DELETE", &format!("/act/{route}/code"), Some(tok), None).await;
     assert!(r.status.is_success(), "remove {route}: {} {}", r.status, r.text);
 }
 
 /// A child object of someone else's object, created by tok.
 async fn child_obj(w: &W, tok: &str, path: &str) {
-    let r = w.req("PUT", &format!("/v1/{path}"), Some(tok), Some(json!({"seed": "1"}))).await;
+    let r = w.req("PUT", &format!("/act/{path}"), Some(tok), Some(json!({"seed": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "setup {path}: {}", r.text);
 }
 
@@ -98,7 +98,7 @@ async fn reach_world(w: &W) -> S {
     w.obj(&at, &al).await;
     w.obj(&at, &ad).await;
     w.obj(&mt, &md).await;
-    let r = w.req("PUT", &format!("/v1/{sec}"), Some(&at), Some(json!({"seed": "1", "k": secret.clone(), "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}}))).await;
+    let r = w.req("PUT", &format!("/act/{sec}"), Some(&at), Some(json!({"seed": "1", "k": secret.clone(), "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "setup secret: {}", r.text);
     w.must_deploy(&at, &format!("{ad}:accept"), "kind=action&exec=public", &fn_src("alice-accept")).await;
     w.must_deploy(&at, &format!("{al}:move"), "kind=action&runs_as=owner&exec=public&calls=*:accept", &move_src())
@@ -366,12 +366,12 @@ async fn pin_record(w: &W) {
     );
     w.must_deploy(&ct, &edge, "kind=action&exec=public", &fn_src("carol-render")).await;
     assert_eq!(pins(w, &route), one(&edge, &alice), "a later shadow changes nothing in the record");
-    let g = w.req("GET", &format!("/v1/{route}/policy"), Some(&at), None).await;
-    let rp = w.req("PUT", &format!("/v1/{route}/policy"), Some(&at), Some(g.json)).await;
+    let g = w.req("GET", &format!("/act/{route}/policy"), Some(&at), None).await;
+    let rp = w.req("PUT", &format!("/act/{route}/policy"), Some(&at), Some(g.json)).await;
     assert_eq!(rp.status, StatusCode::NO_CONTENT, "policy write: {}", rp.text);
     assert_eq!(pins(w, &route), one(&edge, &alice), "a policy write keeps the pins");
     let props = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
-    let rp = w.req("PUT", &format!("/v1/{route}/props"), Some(&at), Some(props)).await;
+    let rp = w.req("PUT", &format!("/act/{route}/props"), Some(&at), Some(props)).await;
     assert_eq!(rp.status, StatusCode::NO_CONTENT, "props write: {}", rp.text);
     assert_eq!(pins(w, &route), one(&edge, &alice), "a props write keeps the pins");
     resave(w, &at, &route).await;
@@ -389,7 +389,7 @@ async fn pin_record(w: &W) {
     w.must_deploy(&ct, &edge, "kind=action&exec=public", &fn_src("carol-render")).await;
     assert_eq!(pins(w, &route), one(&edge, &alice), "kept while the shadow stands");
     let (first, _) = head_entry(w, &at, &route, 0).await;
-    let rb = w.req("POST", &format!("/v1/{route}/rollback"), Some(&at), Some(first)).await;
+    let rb = w.req("POST", &format!("/act/{route}/rollback"), Some(&at), Some(first)).await;
     assert_eq!(rb.status, StatusCode::NO_CONTENT, "rollback: {}", rb.text);
     assert_eq!(pins(w, &route), one(&edge, &carol), "a rollback records them from the registry at that moment");
 }
@@ -413,7 +413,7 @@ async fn hooks(w: &W) {
     let put = |tok: String, n: &'static str| {
         let h = h.clone();
         async move {
-            let rs = w.req("PUT", &format!("/v1/{h}/{n}"), Some(&tok), Some(json!({"v": "1"}))).await;
+            let rs = w.req("PUT", &format!("/act/{h}/{n}"), Some(&tok), Some(json!({"v": "1"}))).await;
             assert!(rs.status.is_success(), "write {h}/{n}: {} {}", rs.status, rs.text);
         }
     };
@@ -601,7 +601,7 @@ fn lent_reach_the_firing_pin_is_scoped_to_one_invoke_and_restored_on_a_panic() {
 // ---- a component caller's pins -------------------------------------------------------------------------------------
 
 async fn probe_call(w: &W, tok: &str, route: &str, lib: &str) -> Resp {
-    w.raw("POST", &format!("/v1/{route}"), tok, "text/plain", format!("call {lib}").into_bytes()).await
+    w.raw("POST", &format!("/act/{route}"), tok, "text/plain", format!("call {lib}").into_bytes()).await
 }
 
 /// A calling verb that is a component (obj-probe) keeps its pins across a policy write, which restates it from the
@@ -622,7 +622,7 @@ async fn lent_reach_a_policy_write_on_a_component_caller_keeps_its_pins() {
         let (lib, route) = (format!("{zl}:fmt"), format!("{r}:run"));
         w.must_deploy(&zt, &lib, "kind=action&exec=public", &fn_src("zed-v1")).await;
         let q = format!("verb={route}&kind=action&runs_as=owner&exec=public&wall_ms=30000&object=allow&calls={lib}");
-        let d = w.raw("POST", &format!("/v1/modules?{q}"), &at, "application/wasm", probe.clone()).await;
+        let d = w.raw("POST", &format!("/act/modules?{q}"), &at, "application/wasm", probe.clone()).await;
         assert_eq!(
             d.status,
             StatusCode::CREATED,
@@ -635,8 +635,8 @@ async fn lent_reach_a_policy_write_on_a_component_caller_keeps_its_pins() {
             "control: the component's exact edge reaches the library",
         );
         assert_eq!(pins(&w, &route), one(&lib, &zed), "the component's record pins the library's owner");
-        let g = w.req("GET", &format!("/v1/{route}/policy"), Some(&at), None).await;
-        let rp = w.req("PUT", &format!("/v1/{route}/policy"), Some(&at), Some(g.json)).await;
+        let g = w.req("GET", &format!("/act/{route}/policy"), Some(&at), None).await;
+        let rp = w.req("PUT", &format!("/act/{route}/policy"), Some(&at), Some(g.json)).await;
         assert_eq!(rp.status, StatusCode::NO_CONTENT, "policy write: {}", rp.text);
         assert_eq!(pins(&w, &route), one(&lib, &zed), "a policy write on a component keeps the pins");
         ran(
@@ -726,10 +726,11 @@ async fn lent_reach_an_open_host_lends_nothing_so_a_pattern_target_runs() {
             ),
         ] {
             let (s, t) =
-                open("POST", format!("/v1/modules?verb={route}&lang=text/javascript&wall_ms=30000&{extra}"), src).await;
+                open("POST", format!("/act/modules?verb={route}&lang=text/javascript&wall_ms=30000&{extra}"), src)
+                    .await;
             assert_eq!(s, StatusCode::CREATED, "deploy {route}: {t}");
         }
-        let (s, t) = open("POST", format!("/v1/{p}:move"), "{}".to_string()).await;
+        let (s, t) = open("POST", format!("/act/{p}:move"), "{}".to_string()).await;
         assert_eq!(s, StatusCode::OK, "an open host: {t}");
         assert!(t.contains("open-ok"), "{t}");
     }

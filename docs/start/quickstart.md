@@ -41,7 +41,7 @@ An **object** holds data at a URL. Give `library` one property, an array called
 `books`. The server returns `201 Created` with no body. The `GET` reads the books back.
 
 ```sh
-curl -sS -i -X PUT "$BASE/v1/library" -H 'Content-Type: application/json' \
+curl -sS -i -X PUT "$BASE/act/library" -H 'Content-Type: application/json' \
   --data '{
     "books": [
       {"title":"Dune", "pages":412},
@@ -49,7 +49,7 @@ curl -sS -i -X PUT "$BASE/v1/library" -H 'Content-Type: application/json' \
       {"title":"Foundation", "pages":255}
     ]
   }'
-curl -sS "$BASE/v1/library"
+curl -sS "$BASE/act/library"
 ```
 
 ## Add the shortlist
@@ -59,7 +59,7 @@ called `shortlist`. Anyone who can run it can ask for titles up to a given page
 count. The server prevents a function from writing to the library.
 
 ```sh
-curl -sS -X POST "$BASE/v1/modules?verb=library:shortlist&kind=function&lang=text/javascript" \
+curl -sS -X POST "$BASE/act/modules?verb=library:shortlist&kind=function&lang=text/javascript" \
   --data 'function invoke(input) {
     const limit = Number(input)
     return obj.get("books")
@@ -68,7 +68,7 @@ curl -sS -X POST "$BASE/v1/modules?verb=library:shortlist&kind=function&lang=tex
   }'
 ```
 
-The server returns a description of the new verb. On `POST /v1/modules`,
+The server returns a description of the new verb. On `POST /act/modules`,
 `lang=text/javascript` selects the source language. JavaScript and Python
 verbs return `application/json` by default, which fits our array of titles.
 For a plain text response, add `produces=text/plain` when you deploy the verb.
@@ -77,7 +77,7 @@ Call the function with `GET`. The server passes `300` to `invoke` as text, so
 the first line converts it to a number. Here `obj` is the library named in the URL.
 
 ```sh
-curl -sS "$BASE/v1/library:shortlist?input=300"
+curl -sS "$BASE/act/library:shortlist?input=300"
 ```
 
 ```json
@@ -91,7 +91,7 @@ called `pick`. An action runs on `POST` and can write to the object. This one
 checks the title against the library before it changes anything.
 
 ```sh
-curl -sS -X POST "$BASE/v1/modules?verb=library:pick&kind=action&lang=text/javascript" \
+curl -sS -X POST "$BASE/act/modules?verb=library:pick&kind=action&lang=text/javascript" \
   --data 'function invoke(title) {
     if (!obj.get("books").some(book => book.title === title)) {
       throw new Error("Choose a book from the library")
@@ -104,7 +104,7 @@ curl -sS -X POST "$BASE/v1/modules?verb=library:pick&kind=action&lang=text/javas
 Send the title in the request body.
 
 ```sh
-curl -sS -X POST "$BASE/v1/library:pick" -H 'Content-Type: text/plain' --data 'Foundation'
+curl -sS -X POST "$BASE/act/library:pick" -H 'Content-Type: text/plain' --data 'Foundation'
 ```
 
 ```json
@@ -114,8 +114,8 @@ curl -sS -X POST "$BASE/v1/library:pick" -H 'Content-Type: text/plain' --data 'F
 Check what changed.
 
 ```sh
-curl -sS -w '\n' "$BASE/v1/library"
-curl -sS "$BASE/v1/library:shortlist?input=300"
+curl -sS -w '\n' "$BASE/act/library"
+curl -sS "$BASE/act/library:shortlist?input=300"
 ```
 
 The library now holds `lastPick` alongside `books`. The shortlist still includes
@@ -128,7 +128,7 @@ The club wants to skip its last pick. Replace the function's source with a
 For this request, `Content-Type` tells the server the language.
 
 ```sh
-curl -sS -i -X PUT "$BASE/v1/library:shortlist/code" -H 'Content-Type: text/javascript' \
+curl -sS -i -X PUT "$BASE/act/library:shortlist/code" -H 'Content-Type: text/javascript' \
   --data 'function invoke(input) {
     const request = JSON.parse(input)
     const limit = request.maxPages ?? request
@@ -142,7 +142,7 @@ curl -sS -i -X PUT "$BASE/v1/library:shortlist/code" -H 'Content-Type: text/java
 After `204 No Content`, try the link you already gave the club.
 
 ```sh
-curl -sS "$BASE/v1/library:shortlist?input=300"
+curl -sS "$BASE/act/library:shortlist?input=300"
 ```
 
 ```json
@@ -154,7 +154,7 @@ The new function accepts both a number like `300` and a JSON object like
 keeps its original link. Try the agent's input with curl.
 
 ```sh
-curl -sS -G "$BASE/v1/library:shortlist" --data-urlencode 'input={"maxPages":300}'
+curl -sS -G "$BASE/act/library:shortlist" --data-urlencode 'input={"maxPages":300}'
 ```
 
 ## Discover what you can call
@@ -164,7 +164,7 @@ document, then read the details for just one verb.
 
 ```sh
 curl -sS -w '\n' "$BASE/.well-known/restact"
-curl -sS "$BASE/v1/library:shortlist/meta"
+curl -sS "$BASE/act/library:shortlist/meta"
 ```
 
 Look for `library:shortlist` and `library:pick` under `verbs`. Their `kind` tells
@@ -211,10 +211,10 @@ What if a club member uploads a function that loops forever? Give it a small
 compute budget with `fuel`, call it, then check the shortlist again.
 
 ```sh
-curl -sS -w '\n' -X POST "$BASE/v1/modules?verb=library:spin&kind=function&lang=text/javascript&fuel=10000000" \
+curl -sS -w '\n' -X POST "$BASE/act/modules?verb=library:spin&kind=function&lang=text/javascript&fuel=10000000" \
   --data 'function invoke() { while (true) {} }'
-curl -sS -i -w '\n' "$BASE/v1/library:spin"
-curl -sS "$BASE/v1/library:shortlist?input=300"
+curl -sS -i -w '\n' "$BASE/act/library:spin"
+curl -sS "$BASE/act/library:shortlist?input=300"
 ```
 
 The host stops `spin` with `429 Too Many Requests`. Look for

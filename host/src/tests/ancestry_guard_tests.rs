@@ -212,24 +212,24 @@ async fn call(
 }
 
 async fn put_json(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    raw(st, "PUT", &format!("/v1/{path}"), Some(&token(who)), Some("application/json"), r#"{"k":"v"}"#).await
+    raw(st, "PUT", &format!("/act/{path}"), Some(&token(who)), Some("application/json"), r#"{"k":"v"}"#).await
 }
 
 async fn put_blob(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    raw(st, "PUT", &format!("/v1/{path}"), Some(&token(who)), Some("application/octet-stream"), "raw-bytes").await
+    raw(st, "PUT", &format!("/act/{path}"), Some(&token(who)), Some("application/octet-stream"), "raw-bytes").await
 }
 
 async fn put_secret(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    raw(st, "PUT", &format!("/v1/{path}"), Some(&token(who)), Some("application/json"), r#"{"value":"s3cret"}"#).await
+    raw(st, "PUT", &format!("/act/{path}"), Some(&token(who)), Some("application/json"), r#"{"value":"s3cret"}"#).await
 }
 
 async fn deploy_js(st: &Arc<AppState>, who: &str, query: &str, src: &str) -> R {
-    let uri = format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000");
+    let uri = format!("/act/modules?{query}&lang=text/javascript&wall_ms=30000");
     raw(st, "POST", &uri, Some(&token(who)), Some("text/javascript"), src).await
 }
 
 async fn invoke(st: &Arc<AppState>, who: &str, route: &str) -> R {
-    raw(st, "POST", &format!("/v1/{route}"), Some(&token(who)), None, "").await
+    raw(st, "POST", &format!("/act/{route}"), Some(&token(who)), None, "").await
 }
 
 /// The one detail text of every `ancestor-claim` refusal (ADR-0118 D4).
@@ -392,7 +392,7 @@ async fn the_guard_is_off_when_its_premise_is_gone() {
             let r = if cfg.auth {
                 put_json(&st, "bob", &format!("{t}/a")).await
             } else {
-                raw(&st, "PUT", &format!("/v1/{t}/a"), None, Some("application/json"), r#"{"k":"v"}"#).await
+                raw(&st, "PUT", &format!("/act/{t}/a"), None, Some("application/json"), r#"{"k":"v"}"#).await
             };
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] guard off (auth {}): {}", cfg.auth, r.text);
         }
@@ -606,12 +606,12 @@ async fn an_uncaught_refusal_through_accessor_dispatch_is_a_409() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let x = format!("{t}/5");
         seed(&st, &format!("{x}/c"), Some("alice"));
-        let r =
-            raw(&st, "PATCH", &format!("/v1/{x}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
+        let r = raw(&st, "PATCH", &format!("/act/{x}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#)
+            .await;
         assert_claim(&r, &x, &format!("[{n}] a PATCH dispatched to the :set accessor"));
         assert!(!exists(&st, &x));
         let ok = format!("{t}/6");
-        let r = raw(&st, "PATCH", &format!("/v1/{ok}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#)
+        let r = raw(&st, "PATCH", &format!("/act/{ok}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#)
             .await;
         assert_eq!(
             r.status,
@@ -655,11 +655,11 @@ async fn a_coupled_delete_removes_a_definition_this_nodes_registry_has_not_loade
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy on node A: {}", r.text);
         assert!(node_a.store.deployment(&route).expect("deployment").is_some(), "[{n}] the definition is stored");
         // The intercept: node B really has not loaded it (else this passes vacuously).
-        let r = raw(&node_b, "GET", &format!("/v1/{route}/code"), Some(&token("carol")), None, "").await;
+        let r = raw(&node_b, "GET", &format!("/act/{route}/code"), Some(&token("carol")), None, "").await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] node B's registry must lack the definition: {}", r.text);
         assert!(exists(&node_b, &obj), "[{n}] the anchor object exists");
 
-        let r = raw(&node_b, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        let r = raw(&node_b, "DELETE", &format!("/act/{obj}"), Some(&token("carol")), None, "").await;
         assert!(r.status.is_success(), "[{n}] the owner's delete on node B: {} {}", r.status, r.text);
         assert!(!exists(&node_b, &obj), "[{n}] the object is gone");
         assert!(
@@ -687,7 +687,7 @@ async fn a_coupled_delete_removes_exactly_the_definitions_anchored_at_the_object
             let r = deploy_js(&st, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {route}: {}", r.text);
         }
-        let r = raw(&st, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        let r = raw(&st, "DELETE", &format!("/act/{obj}"), Some(&token("carol")), None, "").await;
         assert!(r.status.is_success(), "[{n}] delete: {} {}", r.status, r.text);
         assert!(
             st.store.deployment(&routes[0]).expect("deployment").is_none(),
@@ -878,7 +878,7 @@ async fn a_coupled_delete_keeps_the_definitions_anchored_at_other_objects_beneat
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] dave's deploy {route}: {}", r.text);
         }
         seed(&before, &obj, Some("carol"));
-        let r = raw(&node, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        let r = raw(&node, "DELETE", &format!("/act/{obj}"), Some(&token("carol")), None, "").await;
         assert!(r.status.is_success(), "[{n}] carol may delete her object; dave's verbs at X/lit are not hers to remove and not hers to be refused over: {} {}", r.status, r.text);
         assert!(
             node.store.deployment(&own).expect("deployment").is_none(),
@@ -924,9 +924,9 @@ async fn a_coupled_delete_still_refuses_an_unloaded_definition_the_caller_may_no
         let r = deploy_js(&before, "dave", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] dave's deploy: {}", r.text);
         seed(&before, &obj, Some("carol"));
-        let r = raw(&node_b, "GET", &format!("/v1/{t}/own/7:act/code"), Some(&token("dave")), None, "").await;
+        let r = raw(&node_b, "GET", &format!("/act/{t}/own/7:act/code"), Some(&token("dave")), None, "").await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] node B's registry must lack the definition: {}", r.text);
-        let r = raw(&node_b, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        let r = raw(&node_b, "DELETE", &format!("/act/{obj}"), Some(&token("carol")), None, "").await;
         assert_eq!(
             r.status,
             StatusCode::FORBIDDEN,
@@ -956,7 +956,7 @@ async fn the_creation_guard_sees_a_definition_this_nodes_registry_has_not_loaded
         let r = deploy_js(&before, "alice", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         assert!(!exists(&before, &x), "[{n}] the fixture is an orphan: its anchor is absent");
-        let r = raw(&node_b, "GET", &format!("/v1/{x}/7:v/code"), Some(&token("alice")), None, "").await;
+        let r = raw(&node_b, "GET", &format!("/act/{x}/7:v/code"), Some(&token("alice")), None, "").await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] node B's registry must lack the definition: {}", r.text);
         let r = put_json(&node_b, "bob", &x).await;
         assert_claim(&r, &x, &format!("[{n}] bob creates the anchor of a definition node B has not loaded"));
@@ -1041,7 +1041,7 @@ async fn the_operator_exemption_needs_the_request_signal_and_a_direct_request() 
             let t = tag();
             let hdr = [SIGNAL];
             let body = r#"{"k":"v"}"#;
-            let mk = |x: &str| format!("/v1/{x}");
+            let mk = |x: &str| format!("/act/{x}");
             for x in ["x1", "x2", "x3", "x4", "x5"] {
                 seed(&st, &format!("{t}/{x}/c"), Some("alice"));
             }
@@ -1114,7 +1114,7 @@ async fn an_operator_write_dispatched_to_an_accessor_is_not_exempt() {
         let x = format!("{t}/5");
         seed(&st, &format!("{x}/c"), Some("alice"));
         let r =
-            call(&st, "PATCH", &format!("/v1/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#)
+            call(&st, "PATCH", &format!("/act/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#)
                 .await;
         assert_claim(&r, &x, &format!("[{n}] an operator PATCH that dispatches to :set"));
     }
@@ -1200,7 +1200,7 @@ fn the_hook_registrants_decision_warning_cases() {
 async fn put_with_bearer(st: &Arc<AppState>, bearer: &str, path: &str) -> R {
     let b = Request::builder()
         .method("PUT")
-        .uri(format!("/v1/{path}"))
+        .uri(format!("/act/{path}"))
         .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
         .header(header::CONTENT_TYPE, "application/json")
         .header(SIGNAL.0, SIGNAL.1);
@@ -1294,7 +1294,7 @@ async fn a_hook_fired_by_an_exempt_create_is_not_itself_exempt() {
         // The operator's own create is exempt (alice owns something below it).
         let x = format!("{t}/x");
         seed(&st, &format!("{x}/c"), Some("alice"));
-        let r = call(&st, "PUT", &format!("/v1/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#)
+        let r = call(&st, "PUT", &format!("/act/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#)
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] the exempt create: {}", r.text);
         let mut seen = String::new();

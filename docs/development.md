@@ -413,7 +413,7 @@ inherit the variable.
 
 | You want to… | Start in… |
 |---|---|
-| Add or change a route | `host/src/server/router.rs` (the axum router) and `host/src/server/dispatch.rs` (`handle_v1` dispatch). |
+| Add or change a route | `host/src/server/router.rs` (the axum router) and `host/src/server/dispatch.rs` (`handle_act` dispatch). |
 | Change how verbs resolve/bind | `host/src/registry.rs`. |
 | Add a capability or execution behavior | `host/src/wasm_exec.rs` (and a new gated WIT world in `wit/`). |
 | Add an executor backend | implement the `Executor` trait in `host/src/executors.rs`. |

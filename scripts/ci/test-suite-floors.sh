@@ -110,7 +110,7 @@ ok "b"
 SUITE
 if [ "$(count "$N")" = 2 ]; then pass "a sed program with double quotes inside \"\$(...)\" does not hide the calls after it"; else flunk "nested quoting: want 2, got $(count "$N")"; fi
 cat >"$N" <<'SUITE'
-v="$(curl -gs "$B/v1/a" | jq -r '.["x"]' | tr -d "'")"
+v="$(curl -gs "$B/act/a" | jq -r '.["x"]' | tr -d "'")"
 w="a $(echo "b $(echo "c" | sed 's/"/\\"/')") d"
 y=`echo "q"`
 cat <<EOF

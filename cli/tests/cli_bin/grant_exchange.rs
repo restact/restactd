@@ -411,7 +411,7 @@ async fn create_and_redeem_pkce_options_unsupported_rollback_and_plaintext() {
     let r = bounded(create_and_redeem(&h.url(), USER_TOKEN, &opts(false, None), false)).await.unwrap();
     let reqs = h.requests();
     let paths: Vec<_> = reqs.iter().map(|r| format!("{} {}", r.method, r.path)).collect();
-    assert_eq!(paths, ["GET /.well-known/restact", "POST /v1/tokens/grants", "POST /v1/tokens/grants/redeem"]);
+    assert_eq!(paths, ["GET /.well-known/restact", "POST /act/tokens/grants", "POST /act/tokens/grants/redeem"]);
     let create: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
     assert_eq!(reqs[1].header("authorization"), Some(format!("Bearer {USER_TOKEN}").as_str()));
     assert_eq!(
@@ -441,7 +441,7 @@ async fn create_and_redeem_pkce_options_unsupported_rollback_and_plaintext() {
     // Write + TTL.
     let h2 = grant_host(900).await;
     let r2 = bounded(create_and_redeem(&h2.url(), USER_TOKEN, &opts(true, Some(7200)), false)).await.unwrap();
-    let c2: serde_json::Value = serde_json::from_slice(&h2.to("POST", "/v1/tokens/grants")[0].body).unwrap();
+    let c2: serde_json::Value = serde_json::from_slice(&h2.to("POST", "/act/tokens/grants")[0].body).unwrap();
     assert!(
         (&c2["read_only"], &c2["ttl_seconds"]) == (&json!(false), &json!(7200))
             && !r2.read_only
@@ -456,7 +456,7 @@ async fn create_and_redeem_pkce_options_unsupported_rollback_and_plaintext() {
         matches!(e, GrantError::Unsupported { .. })
             && e.exit_code() == 3
             && e.to_string().contains("delegated-client-actors")
-            && h3.to("POST", "/v1/tokens/grants").is_empty()
+            && h3.to("POST", "/act/tokens/grants").is_empty()
     );
 
     // Failed redeem revokes half-made grant.
@@ -466,7 +466,7 @@ async fn create_and_redeem_pkce_options_unsupported_rollback_and_plaintext() {
         bounded(create_and_redeem(&h4.url(), USER_TOKEN, &opts(false, None), false)).await.unwrap_err().exit_code(),
         1
     );
-    let del = h4.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}"));
+    let del = h4.to("DELETE", &format!("/act/tokens/grants/{GRANT_ID}"));
     assert_eq!((del.len(), del[0].header("authorization")), (1, Some(format!("Bearer {USER_TOKEN}").as_str())));
 
     // Plaintext refusal redacts user token.
@@ -496,7 +496,7 @@ async fn revoke_and_remove_status_mapping() {
             (
                 r.is_ok(),
                 store.load("agent").unwrap().is_some(),
-                h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).len()
+                h.to("DELETE", &format!("/act/tokens/grants/{GRANT_ID}")).len()
             ),
             (ok, !ok, 1),
             "{status}"

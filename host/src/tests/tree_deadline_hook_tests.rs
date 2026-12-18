@@ -69,7 +69,7 @@ async fn raw(
 
 async fn deploy(st: &Arc<AppState>, who: &str, route: &str, wall_ms: u64, src: &str) {
     let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms={wall_ms}&fuel=100000000000");
-    let (s, t) = raw(st, "POST", &format!("/v1/modules?{q}"), who, Some("text/javascript"), src).await;
+    let (s, t) = raw(st, "POST", &format!("/act/modules?{q}"), who, Some("text/javascript"), src).await;
     assert_eq!(s, StatusCode::CREATED, "deploy {route}: {t}");
 }
 
@@ -128,7 +128,7 @@ fn slow_hook(mark: &str) -> String {
 
 /// Did the hook writing `mark` finish? It runs as bob, so bob owns and can read the marker.
 async fn finished(st: &Arc<AppState>, mark: &str) -> bool {
-    let (s, _) = raw(st, "GET", &format!("/v1/{mark}/done"), &token("bob"), None, "").await;
+    let (s, _) = raw(st, "GET", &format!("/act/{mark}/done"), &token("bob"), None, "").await;
     s.is_success()
 }
 
@@ -139,7 +139,7 @@ async fn assert_data_plane_hook_finishes(st: &Arc<AppState>, leg: &str) {
     let (alice, bob) = (token("alice"), token("bob"));
     let (ctl, mark) = (format!("hc{}", tag()), format!("mc{}", tag()));
     deploy(st, &bob, &format!("{ctl}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
-    let (s, _, _) = timed(st, "PUT", &format!("/v1/{ctl}/1"), &alice, r#"{"k":"v"}"#).await;
+    let (s, _, _) = timed(st, "PUT", &format!("/act/{ctl}/1"), &alice, r#"{"k":"v"}"#).await;
     assert!(s.is_success(), "{leg}: control PUT: {s}");
     assert!(finished(st, &mark).await, "{leg}: control: a data-plane hook did not finish on its own wall");
 }
@@ -175,7 +175,7 @@ async fn a_hook_fired_by_a_foreign_write_in_the_tree_is_bounded_by_the_trees_dea
         let root_src = format!(r#"function invoke(i){{ obj.setAt("{obj}/x1", "k", "v"); return "wrote"; }}"#);
         deploy(&st, &bob, &format!("{obj}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
         deploy(&st, &alice, &format!("rt{t}:go"), 1_000, &root_src).await;
-        let (s, body, took) = timed(&st, "POST", &format!("/v1/rt{t}:go"), &alice, "").await;
+        let (s, body, took) = timed(&st, "POST", &format!("/act/rt{t}:go"), &alice, "").await;
         assert_cut_at_root_wall(&st, &leg, "foreign setAt", &mark, s, &body, took).await;
     }
 }
@@ -194,7 +194,7 @@ async fn a_hook_fired_by_a_bound_write_at_commit_is_bounded_by_the_trees_deadlin
         let (ctl, mark) = (format!("bc{}", tag()), format!("mb{}", tag()));
         deploy(&st, &bob, &format!("{ctl}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
         deploy(&st, &alice, &format!("{ctl}/{{id}}:go"), 30_000, src).await;
-        let (s, body, _) = timed(&st, "POST", &format!("/v1/{ctl}/1:go"), &alice, "").await;
+        let (s, body, _) = timed(&st, "POST", &format!("/act/{ctl}/1:go"), &alice, "").await;
         assert!(s.is_success(), "{leg}: bound-write control: {s} {body}");
         assert!(
             finished(&st, &mark).await,
@@ -204,7 +204,7 @@ async fn a_hook_fired_by_a_bound_write_at_commit_is_bounded_by_the_trees_deadlin
         let (obj, mark) = (format!("hb{}", tag()), format!("mk{}", tag()));
         deploy(&st, &bob, &format!("{obj}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
         deploy(&st, &alice, &format!("{obj}/{{id}}:go"), 1_000, src).await;
-        let (s, body, took) = timed(&st, "POST", &format!("/v1/{obj}/1:go"), &alice, "").await;
+        let (s, body, took) = timed(&st, "POST", &format!("/act/{obj}/1:go"), &alice, "").await;
         assert_cut_at_root_wall(&st, &leg, "bound set at commit", &mark, s, &body, took).await;
     }
 }

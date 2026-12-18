@@ -93,15 +93,15 @@ async fn object_listing_task_failure_carries_no_failure_text() {
     let (st, store) = host(false);
     store.panic_on_faults();
     store.fail_query();
-    let o = send(&st, "GET", "/v1", None, None, "").await;
-    assert_fixed("GET /v1", &o, &store, "the object-listing task failed");
+    let o = send(&st, "GET", "/act", None, None, "").await;
+    assert_fixed("GET /act", &o, &store, "the object-listing task failed");
 }
 
 async fn meta_task_failure_carries_no_failure_text() {
     let (st, store) = host(false);
     store.panic_on_faults();
     store.fail_get_attrs("doc");
-    let o = send(&st, "GET", "/v1/doc?meta=policy", None, None, "").await;
+    let o = send(&st, "GET", "/act/doc?meta=policy", None, None, "").await;
     assert_fixed("?meta", &o, &store, "the meta task failed");
 }
 
@@ -109,7 +109,7 @@ async fn data_plane_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     store.panic_on_faults();
     store.fail_get_attrs("doc");
-    let o = send(&st, "PUT", "/v1/doc", Some("alice"), Some("application/json"), r#"{"k":"w"}"#).await;
+    let o = send(&st, "PUT", "/act/doc", Some("alice"), Some("application/json"), r#"{"k":"w"}"#).await;
     assert_fixed("data-plane PUT", &o, &store, "the data-plane task failed");
 }
 
@@ -117,7 +117,7 @@ async fn management_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     store.panic_on_faults();
     store.fail_deployments();
-    let o = send(&st, "PUT", "/v1/gate:run/policy", Some("alice"), Some("application/json"), r#"{"read":["public"]}"#)
+    let o = send(&st, "PUT", "/act/gate:run/policy", Some("alice"), Some("application/json"), r#"{"read":["public"]}"#)
         .await;
     assert_fixed("management property write", &o, &store, "the management task failed");
 }
@@ -133,7 +133,7 @@ async fn deploy_task_failure_carries_no_failure_text() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/modules?verb=newobj:run&kind=action")
+                .uri("/act/modules?verb=newobj:run&kind=action")
                 .header(header::HOST, "localhost")
                 .header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")))
                 .header(header::CONTENT_TYPE, "application/wasm")
@@ -218,7 +218,7 @@ async fn mcp_get_object_task_failure_carries_no_failure_text() {
 async fn subscribe(st: &Arc<AppState>) -> Out {
     let req = Request::builder()
         .method("GET")
-        .uri("/v1/doc")
+        .uri("/act/doc")
         .header(header::HOST, "localhost")
         .header(header::ACCEPT, "text/event-stream")
         .body(Body::empty())
@@ -274,7 +274,7 @@ async fn sse_subtree_hop_task_failure_carries_no_failure_text() {
     st.event_bus.panic_next_subscribe_subtree_live();
     let req = Request::builder()
         .method("GET")
-        .uri("/v1/doc?scope=subtree")
+        .uri("/act/doc?scope=subtree")
         .header(header::HOST, "localhost")
         .header(header::ACCEPT, "text/event-stream")
         .body(Body::empty())
@@ -317,7 +317,7 @@ async fn admin_reown_task_failure_carries_no_failure_text() {
     let mut inner = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     inner.reown_policy = Some(crate::policy::parse_subjects(&["sub:ops".to_string()]));
     let st = Arc::new(inner);
-    let made = send(&st, "PUT", "/v1/doc", Some("alice"), Some("application/json"), r#"{"k":"v"}"#).await;
+    let made = send(&st, "PUT", "/act/doc", Some("alice"), Some("application/json"), r#"{"k":"v"}"#).await;
     assert!(made.status.is_success(), "setup: {} {}", made.status, made.body);
     store.panic_on_faults();
     store.fail_put_attrs("doc");
@@ -342,7 +342,7 @@ async fn registration_create_task_failure_carries_no_failure_text() {
     let o = send(
         &st,
         "POST",
-        "/v1/schedules",
+        "/act/schedules",
         Some("alice"),
         Some("application/json"),
         &json!({"target": "gate:run", "intervalSeconds": 10}).to_string(),
@@ -365,7 +365,7 @@ async fn registration_delete_task_failure_carries_no_failure_text() {
     let made = send(
         &st,
         "POST",
-        "/v1/schedules",
+        "/act/schedules",
         Some("alice"),
         Some("application/json"),
         &json!({"target": "gate:run", "intervalSeconds": 10}).to_string(),
@@ -378,7 +378,7 @@ async fn registration_delete_task_failure_carries_no_failure_text() {
         .to_string();
     store.panic_on_faults();
     store.fail_delete_registration();
-    let o = send(&st, "DELETE", &format!("/v1/schedules/{id}"), Some("alice"), None, "").await;
+    let o = send(&st, "DELETE", &format!("/act/schedules/{id}"), Some("alice"), None, "").await;
     assert!(store.injected() >= 1, "the injected panic never fired: {} {}", o.status, o.body);
     for leak in LEAKS {
         assert!(
@@ -423,7 +423,7 @@ async fn edge_auth_oidc_task_failure_carries_no_failure_text() {
     let st = Arc::new(inner);
     let req = Request::builder()
         .method("GET")
-        .uri("/v1/doc")
+        .uri("/act/doc")
         .header(header::HOST, "localhost")
         .header(header::AUTHORIZATION, format!("Bearer {}", crate::oidc::TEST_RS256_TOKEN))
         .body(Body::empty())
@@ -457,7 +457,7 @@ async fn edge_auth_delegated_grant_task_failure_carries_no_failure_text() {
     );
     let req = Request::builder()
         .method("GET")
-        .uri("/v1/doc")
+        .uri("/act/doc")
         .header(header::HOST, "localhost")
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .body(Body::empty())

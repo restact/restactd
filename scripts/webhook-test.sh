@@ -87,7 +87,7 @@ dl() { # dl <path> <bodyfile> [curl args...]
   RS="$(curl -gs --max-time 30 -o "$RBF" -D "$RUN_DIR/rh.$id" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary @"$f" "$@" "$B$p")"
   RH="$(tr '[:upper:]' '[:lower:]' < "$RUN_DIR/rh.$id" | tr -d '\r')"; RB="$(cat "$RBF")"
 }
-ghdl() { dl "/v1/$1" "$2" -H "x-hub-signature-256: $(gh_sig "${3:-$KEY}" "$2")" -H 'x-github-event: push'; }   # ghdl <route> <bodyfile> [key]
+ghdl() { dl "/act/$1" "$2" -H "x-hub-signature-256: $(gh_sig "${3:-$KEY}" "$2")" -H 'x-github-event: push'; }   # ghdl <route> <bodyfile> [key]
 api() { # api <method> <path> [curl args...] -> body, newline, status
   local m="$1" p="$2"; shift 2
   curl -gs --max-time 30 -w '\n%{http_code}' -X "$m" -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' "$@" "$B$p"
@@ -101,7 +101,7 @@ verifiers() { printf '[{\\"route\\":\\"%s\\",\\"owner\\":\\"%s\\"}]' "$1" "$2"; 
 put_secret() { # put_secret <name> <value> [<verifiers member text, already escaped>]
   local body
   if [ $# -ge 3 ]; then body="{\"value\":\"$2\",\"verifiers\":\"$3\"}"; else body="{\"value\":\"$2\"}"; fi
-  local r; r="$(api PUT "/v1/ws/1/secrets/$1" -d "$body")"
+  local r; r="$(api PUT "/act/ws/1/secrets/$1" -d "$body")"
   case "$(status_of "$r")" in 2??) return 0;; *) bad "setup: PUT secret $1: $r"; return 1;; esac
 }
 # route <name> <scheme> <source> [extra deploy query]: the secret, then the verify-gated verb NAME:recv.
@@ -110,15 +110,15 @@ route() {
   put_secret "$n" "$KEY" "$(verifiers "$n:recv" alice)" || return 1
   q="verb=$n:recv&kind=action&exec=public&http=true&verify=$scheme&verify_secret=ws/1/secrets/$n&llm=deny&lang=text/javascript&wall_ms=30000&runs_as=owner$extra"
   [ "$scheme" = github ] && q="$q&request_headers=x-github-event"
-  r="$(curl -gs --max-time 30 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$src" "$B/v1/modules?$q")"
+  r="$(curl -gs --max-time 30 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$src" "$B/act/modules?$q")"
   [ "$(status_of "$r")" = 201 ] && return 0
   bad "setup: deploy $n:recv ($scheme): $r"; return 1
 }
 count() { # count <object> -> n (0 when none)
-  local r n; r="$(api GET "/v1/$1")"; n="$(printf '%s' "${r%$'\n'*}" | sed -n 's/.*"n":"\{0,1\}\([0-9][0-9]*\).*/\1/p')"; printf '%s' "${n:-0}"
+  local r n; r="$(api GET "/act/$1")"; n="$(printf '%s' "${r%$'\n'*}" | sed -n 's/.*"n":"\{0,1\}\([0-9][0-9]*\).*/\1/p')"; printf '%s' "${n:-0}"
 }
 wait_count() { local i; for i in $(seq 1 60); do [ "$(count "$1")" = "$2" ] && return 0; sleep 0.5; done; return 1; }
-release() { api PUT "/v1/$1" -d '{"release":"1"}' >/dev/null; }
+release() { api PUT "/act/$1" -d '{"release":"1"}' >/dev/null; }
 
 RUN='function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }'
 GATED='function handle(i){ var n = Number(obj.get("n") || "0"); if (String(obj.get("ok")) !== "1") { return {status: 422, body: "not yet"}; } obj.set("n", String(n + 1)); return {status: 200, body: "ran:" + (n + 1)}; }'
@@ -179,7 +179,7 @@ main_cells() { # main_cells <label> <iso>
 
   say "[$p] a delivery while the first is in flight is 409"
   route fl github "$SLOW" "$SPIN_FUEL" || return 1
-  api PUT /v1/fl -d '{"release":"0"}' >/dev/null
+  api PUT /act/fl -d '{"release":"0"}' >/dev/null
   nb; local flbody="$BF"
   rm -f "$RUN_DIR/first.status" "$RUN_DIR/first.body"   # the other executor mode's cell left them
   ( ghdl fl:recv "$flbody"; printf '%s' "$RS" > "$RUN_DIR/first.status"; cp "$RBF" "$RUN_DIR/first.body" ) &
@@ -201,7 +201,7 @@ main_cells() { # main_cells <label> <iso>
   route rl github "$GATED" || return 1
   nb; ghdl rl:recv "$BF"; expect_status "[$p] the first delivery, the verb answering 422" 422
   ghdl rl:recv "$BF"; expect_status "[$p] the redelivery is not a 409 or a replay: it runs again and answers 422" 422
-  api PUT /v1/rl -d '{"ok":"1"}' >/dev/null
+  api PUT /act/rl -d '{"ok":"1"}' >/dev/null
   ghdl rl:recv "$BF"; expect_status "[$p] once the verb accepts, the same delivery runs" 200
   has "[$p] ... the verb committed" 'ran:1' "$RB"
   ghdl rl:recv "$BF"; replay_hdr && ok "[$p] ... and then it is accepted (the replay)" || bad "[$p] the accepted delivery must replay: $RS $RH"
@@ -209,10 +209,10 @@ main_cells() { # main_cells <label> <iso>
 
   say "[$p] a disconnect mid-run changes nothing"
   route dc github "$SLOW" "$SPIN_FUEL" || return 1
-  api PUT /v1/dc -d '{"release":"0"}' >/dev/null
+  api PUT /act/dc -d '{"release":"0"}' >/dev/null
   nb; local dcbody="$BF"
   curl -gs --max-time 2 -o /dev/null -X POST -H 'Content-Type: application/json' --data-binary @"$dcbody" \
-    -H "x-hub-signature-256: $(gh_sig "$KEY" "$dcbody")" -H 'x-github-event: push' "$B/v1/dc:recv" >/dev/null 2>&1
+    -H "x-hub-signature-256: $(gh_sig "$KEY" "$dcbody")" -H 'x-github-event: push' "$B/act/dc:recv" >/dev/null 2>&1
   local rc=$?
   [ "$rc" = 28 ] && ok "[$p] the first request was held until the client gave up (curl 28)" || bad "[$p] the first request must still be running when the client disconnects (curl exit $rc)"
   ghdl dc:recv "$dcbody"; expect_status "[$p] a resend after the disconnect, the verb still running" 409
@@ -231,14 +231,14 @@ main_cells() { # main_cells <label> <iso>
   say "[$p] each 403 reason"
   route rf github "$RUN" || return 1
   nb; local before; before="$(grep -c 'webhook-audit:' "$LOG")"
-  dl /v1/rf:recv "$BF"
+  dl /act/rf:recv "$BF"
   expect_status "[$p] no signature field" 403; has "[$p] signature-invalid" 'signature-invalid' "$RB"; has "[$p] the draft's detail" "$SIGNED_ONLY" "$RB"; has "[$p] reason missing-header" 'missing-header' "$RB"; no_www "[$p] missing"
-  dl /v1/rf:recv "$BF" -H 'x-hub-signature-256: sha256=zz'
+  dl /act/rf:recv "$BF" -H 'x-hub-signature-256: sha256=zz'
   expect_status "[$p] a malformed field" 403; has "[$p] reason malformed-header" 'malformed-header' "$RB"
-  dl /v1/rf:recv "$BF" -H "x-hub-signature-256: $(gh_sig "$KEY" "$BF")" -H "x-hub-signature-256: $(gh_sig "$KEY" "$BF")"
+  dl /act/rf:recv "$BF" -H "x-hub-signature-256: $(gh_sig "$KEY" "$BF")" -H "x-hub-signature-256: $(gh_sig "$KEY" "$BF")"
   expect_status "[$p] the field sent twice" 403; has "[$p] reason malformed-header" 'malformed-header' "$RB"
   BADMAC="$(gh_sig "$KEY2" "$BF")"
-  dl /v1/rf:recv "$BF" -H "x-hub-signature-256: $BADMAC" -H 'x-github-event: push'
+  dl /act/rf:recv "$BF" -H "x-hub-signature-256: $BADMAC" -H 'x-github-event: push'
   expect_status "[$p] a signature made with another key" 403; has "[$p] signature-invalid" 'signature-invalid' "$RB"; has "[$p] does not match" 'does not match' "$RB"; no_www "[$p] mismatch"
   chk "[$p] none of the refused deliveries ran" "$(count rf)" 0
   ghdl rf:recv "$BF"; expect_status "[$p] control: the correctly signed body runs" 200
@@ -246,7 +246,7 @@ main_cells() { # main_cells <label> <iso>
   say "[$p] a method the verb does not accept is 405 before verification"
   local meth
   for meth in GET PUT DELETE; do
-    RS="$(curl -gs --max-time 30 -o "$RUN_DIR/rm.body" -D "$RUN_DIR/rm.hdr" -w '%{http_code}' -X "$meth" "$B/v1/rf:recv")"
+    RS="$(curl -gs --max-time 30 -o "$RUN_DIR/rm.body" -D "$RUN_DIR/rm.hdr" -w '%{http_code}' -X "$meth" "$B/act/rf:recv")"
     RH="$(tr '[:upper:]' '[:lower:]' < "$RUN_DIR/rm.hdr" | tr -d '\r')"; RB="$(cat "$RUN_DIR/rm.body")"
     expect_status "[$p] $meth with no signature" 405
     has "[$p] $meth names POST in Allow" 'allow: post' "$RH"
@@ -256,14 +256,14 @@ main_cells() { # main_cells <label> <iso>
 
   route sl slack "$RUN" || return 1
   nb; local now ts; now="$(date +%s)"  # wallclock-ok: a signed request timestamp the host checks against its own clock
-  ts=$((now - 1000)); dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"
+  ts=$((now - 1000)); dl /act/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"
   expect_status "[$p] a stale slack timestamp" 403; has "[$p] reason stale-timestamp" 'stale-timestamp' "$RB"
-  ts=$((now + 1000)); dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"
+  ts=$((now + 1000)); dl /act/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"
   expect_status "[$p] a future slack timestamp" 403; has "[$p] reason future-timestamp" 'future-timestamp' "$RB"
-  dl /v1/sl:recv "$BF" -H 'x-slack-request-timestamp: 12x' -H "x-slack-signature: $(slack_sig "$KEY" "$now" "$BF")"
+  dl /act/sl:recv "$BF" -H 'x-slack-request-timestamp: 12x' -H "x-slack-signature: $(slack_sig "$KEY" "$now" "$BF")"
   expect_status "[$p] a non-numeric slack timestamp" 403; has "[$p] reason malformed-header" 'malformed-header' "$RB"
   chk "[$p] none of the slack refusals ran" "$(count sl)" 0
-  ts="$(date +%s)"; dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"  # wallclock-ok: a signed request timestamp the host checks against its own clock
+  ts="$(date +%s)"; dl /act/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"  # wallclock-ok: a signed request timestamp the host checks against its own clock
   expect_status "[$p] control: a current slack timestamp runs" 200; chk "[$p] one slack write" "$(count sl)" 1
 
   nb; ghdl rf/child:recv "$BF"
@@ -280,14 +280,14 @@ main_cells() { # main_cells <label> <iso>
   nb; ghdl s5nolisting:recv "$BF" >/dev/null
   # A mount PUT with a `value` merges its other members (a rotation keeps the listing); a PUT without one is an
   # ordinary object write (ADR-0087 R1), where a null member removes the property.
-  r="$(api PUT /v1/ws/1/secrets/s5nolisting -d '{"verifiers":null}')"
+  r="$(api PUT /act/ws/1/secrets/s5nolisting -d '{"verifiers":null}')"
   case "$(status_of "$r")" in 2??) ;; *) bad "setup: removing the listing: $r";; esac
   put_secret s5revoked "$KEY" '[]'
   put_secret s5otherroute "$KEY" "$(verifiers some/other:route alice)"
   put_secret s5otherowner "$KEY" "$(verifiers s5otherowner:recv mallory)"
   # shellcheck disable=SC2016  # `$policy` is the member's name, not a variable
-  api PUT /v1/ws/1/secrets/s5unreadable -d '{"$policy":{"read":["sub:nobody"],"write":["sub:alice"]}}' >/dev/null
-  api DELETE /v1/ws/1/secrets/s5deleted >/dev/null
+  api PUT /act/ws/1/secrets/s5unreadable -d '{"$policy":{"read":["sub:nobody"],"write":["sub:alice"]}}' >/dev/null
+  api DELETE /act/ws/1/secrets/s5deleted >/dev/null
   local first=
   for c in $conds; do
     nb; ghdl "s5$c:recv" "$BF"
@@ -302,11 +302,11 @@ main_cells() { # main_cells <label> <iso>
 
   say "[$p] Idempotency-Key never serves or stores a response on a verify-gated route"
   route ik github "$RUN" || return 1
-  nb; dl /v1/ik:recv "$BF" -H 'Idempotency-Key: k-unsigned'
+  nb; dl /act/ik:recv "$BF" -H 'Idempotency-Key: k-unsigned'
   expect_status "[$p] an unsigned request with an Idempotency-Key" 403; has "[$p] signature-invalid" 'signature-invalid' "$RB"
-  dl /v1/ik:recv "$BF" -H 'Idempotency-Key: k-unsigned'
+  dl /act/ik:recv "$BF" -H 'Idempotency-Key: k-unsigned'
   expect_status "[$p] ... again: still the 403, never a stored response" 403
-  ghdl_key() { dl "/v1/$1" "$2" -H "x-hub-signature-256: $(gh_sig "$KEY" "$2")" -H 'x-github-event: push' -H 'Idempotency-Key: k-signed'; }
+  ghdl_key() { dl "/act/$1" "$2" -H "x-hub-signature-256: $(gh_sig "$KEY" "$2")" -H 'x-github-event: push' -H 'Idempotency-Key: k-signed'; }
   nb; ghdl_key ik:recv "$BF"; expect_status "[$p] a signed delivery with a key" 200; has "[$p] ran" 'ran:1' "$RB"
   nb; ghdl_key ik:recv "$BF"; expect_status "[$p] a different signed body with the same key" 200
   has "[$p] ... runs (the key serves no stored response)" 'ran:2' "$RB"
@@ -379,9 +379,9 @@ limit_cells() { # limit_cells <label> <iso>
 
   say "[$p] a trickled body is cut with 408 and its permits return"
   local o1="$RUN_DIR/trickle.1" o2="$RUN_DIR/trickle.2"
-  python3 "$TRICKLE" "$RESTACT_TEST_PORT" /v1/lm:recv > "$o1" &
+  python3 "$TRICKLE" "$RESTACT_TEST_PORT" /act/lm:recv > "$o1" &
   local t1=$!
-  python3 "$TRICKLE" "$RESTACT_TEST_PORT" /v1/lm:recv > "$o2" &
+  python3 "$TRICKLE" "$RESTACT_TEST_PORT" /act/lm:recv > "$o2" &
   local t2=$!
   wait "$t1"; wait "$t2"
   for i in 1 2; do
@@ -456,7 +456,7 @@ quota_cells() { # quota_cells <label> <iso>
   start_host "$iso" || return 1
   route qa github "$RUN" || return 1
   r="$(curl -gs --max-time 30 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
-    --data-binary 'function invoke(i){ return "mine"; }' "$B/v1/modules?verb=qown:fn&kind=function&lang=text/javascript")"
+    --data-binary 'function invoke(i){ return "mine"; }' "$B/act/modules?verb=qown:fn&kind=function&lang=text/javascript")"
   chk "[$p] setup: the owner's plain verb deploys" "$(status_of "$r")" 201
   restart_host "$iso" RESTACT_QUOTA_CALLS=2 || return 1
   nb; ghdl qa:recv "$BF"; expect_status "[$p] the first delivery is admitted" 200
@@ -464,7 +464,7 @@ quota_cells() { # quota_cells <label> <iso>
   nb; ghdl qa:recv "$BF"
   expect_status "[$p] the third delivery is past the cap" 429
   has "[$p] ... naming the owner's webhook account" "the owner's webhook account" "$RB"
-  r="$(api GET /v1/qown:fn)"
+  r="$(api GET /act/qown:fn)"
   chk "[$p] the owner's own call is admitted (the account is not the principal's tally)" "$(status_of "$r")" 200
   chk "[$p] the refused delivery did not run" "$(count qa)" 2
   stop_host

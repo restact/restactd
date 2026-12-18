@@ -283,7 +283,7 @@ fn a_synthetic_frame_never_writes_the_content_type_channel() {
 fn an_outcome_carries_status_headers_content_type_and_body() {
     let o = HttpOutcome {
         status: 201,
-        headers: vec![("location".into(), "/v1/x".into())],
+        headers: vec![("location".into(), "/act/x".into())],
         content_type: Some("text/plain".into()),
         body: b"b".to_vec(),
     };

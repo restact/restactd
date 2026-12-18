@@ -112,8 +112,8 @@ async fn the_late_gate_refuses_an_unreadable_subscriber_as_not_readable() {
 async fn a_late_event_below_the_floor_sends_a_revoked_exact_subscriber_nothing() {
     let fx = fx();
     let topic = narrowed(&fx).await;
-    let mut bob = open(&fx, &fx.bob, &format!("/v1/{topic}")).await;
-    let mut alice = open(&fx, &fx.alice, &format!("/v1/{topic}")).await;
+    let mut bob = open(&fx, &fx.bob, &format!("/act/{topic}")).await;
+    let mut alice = open(&fx, &fx.alice, &format!("/act/{topic}")).await;
     let floor = revoke_bob(&fx, &topic).await;
     let _ = quiet(&mut bob).await;
     let _ = quiet(&mut alice).await;
@@ -138,8 +138,8 @@ async fn a_late_event_below_the_floor_sends_a_revoked_exact_subscriber_nothing()
 async fn the_topic_gap_reaches_readers_and_not_a_revoked_exact_subscriber() {
     let fx = fx();
     let topic = narrowed(&fx).await;
-    let mut bob = open(&fx, &fx.bob, &format!("/v1/{topic}")).await;
-    let mut alice = open(&fx, &fx.alice, &format!("/v1/{topic}")).await;
+    let mut bob = open(&fx, &fx.bob, &format!("/act/{topic}")).await;
+    let mut alice = open(&fx, &fx.alice, &format!("/act/{topic}")).await;
     revoke_bob(&fx, &topic).await;
     let _ = quiet(&mut bob).await;
     let _ = quiet(&mut alice).await;
@@ -175,9 +175,9 @@ async fn the_topic_gap_is_sent_on_no_subtree_channel() {
 async fn a_subtree_stream_sees_no_frame_for_the_topic_gap() {
     let fx = fx();
     let topic = narrowed(&fx).await;
-    let mut exact = open(&fx, &fx.alice, &format!("/v1/{topic}")).await;
-    let mut own = open(&fx, &fx.alice, &format!("/v1/{topic}?scope=subtree")).await;
-    let mut parent = open(&fx, &fx.alice, &format!("/v1/{}?scope=subtree", fx.p("room"))).await;
+    let mut exact = open(&fx, &fx.alice, &format!("/act/{topic}")).await;
+    let mut own = open(&fx, &fx.alice, &format!("/act/{topic}?scope=subtree")).await;
+    let mut parent = open(&fx, &fx.alice, &format!("/act/{}?scope=subtree", fx.p("room"))).await;
     for s in [&mut exact, &mut own, &mut parent] {
         let _ = quiet(s).await;
     }
@@ -221,9 +221,9 @@ async fn an_isolated_verbs_plan_reaches_neither_the_new_reader_nor_a_revoked_one
     let topic = fx.p("room/x");
     let carol = fx.carol();
     fx.must_put(&fx.alice, &topic, &team("carol")).await;
-    let mut carol_s = open(&fx, &carol, &format!("/v1/{topic}")).await;
+    let mut carol_s = open(&fx, &carol, &format!("/act/{topic}")).await;
     fx.must_put(&fx.alice, &topic, &team("bob")).await;
-    let mut bob_s = open(&fx, &fx.bob, &format!("/v1/{topic}")).await;
+    let mut bob_s = open(&fx, &fx.bob, &format!("/act/{topic}")).await;
     let _ = quiet(&mut carol_s).await;
     let _ = quiet(&mut bob_s).await;
 

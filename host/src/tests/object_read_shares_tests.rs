@@ -1,4 +1,4 @@
-//! A data-plane object read (`GET`/`HEAD` of `/v1/<obj>`) and the `/mcp` facet's
+//! A data-plane object read (`GET`/`HEAD` of `/act/<obj>`) and the `/mcp` facet's
 //! `get_object` hold a wasm permit, so ADR-0144's per-principal cap and anonymous share must
 //! bound them like an invocation. Without that, a flood of slow anonymous reads holds every
 //! `RESTACT_MAX_WASM_INFLIGHT` permit and verb invocations time out waiting for one.
@@ -97,7 +97,7 @@ impl Fx {
         let put = send(
             &fx.st,
             "PUT",
-            &format!("/v1/{OBJ}"),
+            &format!("/act/{OBJ}"),
             authed.then_some("alice"),
             Some("application/json"),
             br#"{"a":1}"#.to_vec(),
@@ -112,7 +112,7 @@ impl Fx {
     async fn hold(&self, method: &str, who: Option<&str>) -> (tokio::task::JoinHandle<Resp>, Hold) {
         let park = self.fault.park_next_get_attrs(OBJ);
         let (st, uri, who, method) =
-            (self.st.clone(), format!("/v1/{OBJ}"), who.map(str::to_string), method.to_string());
+            (self.st.clone(), format!("/act/{OBJ}"), who.map(str::to_string), method.to_string());
         let h = tokio::spawn(async move { send(&st, &method, &uri, who.as_deref(), None, Vec::new()).await });
         let p = park.clone();
         let reached = tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(10))).await.unwrap();
@@ -122,7 +122,7 @@ impl Fx {
     }
 
     async fn get(&self, who: Option<&str>) -> Resp {
-        send(&self.st, "GET", &format!("/v1/{OBJ}"), who, None, Vec::new()).await
+        send(&self.st, "GET", &format!("/act/{OBJ}"), who, None, Vec::new()).await
     }
 
     /// A `get_object` tool call on the `/mcp` facet.
@@ -180,7 +180,7 @@ async fn anonymous_head_past_the_share_is_refused_at_once() {
     let (h, hold) = fx.hold("HEAD", None).await;
 
     let t = Instant::now();
-    let second = send(&fx.st, "HEAD", &format!("/v1/{OBJ}"), None, None, Vec::new()).await;
+    let second = send(&fx.st, "HEAD", &format!("/act/{OBJ}"), None, None, Vec::new()).await;
     assert_eq!(
         second.status,
         StatusCode::TOO_MANY_REQUESTS,
@@ -223,7 +223,7 @@ async fn an_anonymous_read_flood_cannot_starve_an_invocation() {
     let up = send(
         &fx.st,
         "POST",
-        "/v1/modules?verb=rs:sleep&kind=action&exec=public&wall_ms=30000",
+        "/act/modules?verb=rs:sleep&kind=action&exec=public&wall_ms=30000",
         Some("alice"),
         Some("application/wasm"),
         wasm,
@@ -238,13 +238,13 @@ async fn an_anonymous_read_flood_cannot_starve_an_invocation() {
     let _hold2 = Hold(park2);
     let second = tokio::spawn({
         let st = fx.st.clone();
-        async move { send(&st, "GET", &format!("/v1/{OBJ}"), None, None, Vec::new()).await }
+        async move { send(&st, "GET", &format!("/act/{OBJ}"), None, None, Vec::new()).await }
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
     let t = Instant::now();
     let inv = tokio::time::timeout(
         Duration::from_secs(4),
-        send(&fx.st, "POST", "/v1/rs:sleep", Some("alice"), None, b"sleep:10".to_vec()),
+        send(&fx.st, "POST", "/act/rs:sleep", Some("alice"), None, b"sleep:10".to_vec()),
     )
     .await;
     let inv = inv

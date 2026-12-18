@@ -1,4 +1,4 @@
-//! The checks a write shares across its doors (ADR-0193 D15): `POST /v1/modules`, the data-plane
+//! The checks a write shares across its doors (ADR-0193 D15): `POST /act/modules`, the data-plane
 //! `PUT` and startup seeding all refuse the same input for the same reason, so one rule has one body.
 //!
 //! What stays in each handler is what only that door has: the caller's authority, M3, raw-query decoding,

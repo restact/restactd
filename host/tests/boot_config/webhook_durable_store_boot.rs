@@ -187,7 +187,7 @@ fn webhook_verification_unset_on_the_in_memory_store_boots_without_the_token_and
     let sec = secrets(dir.path());
     let (err, (feats, status, body)) = serving_with(&with(&sec, &[]), |port| {
         let r = http()
-            .post(&format!("http://127.0.0.1:{port}/v1/modules?verb=t%2Fx:y&kind=action&http=true&verify=github"))
+            .post(&format!("http://127.0.0.1:{port}/act/modules?verb=t%2Fx:y&kind=action&http=true&verify=github"))
             .header("content-type", "application/wasm")
             .send(&b"\0asm"[..])
             .expect("deploy");

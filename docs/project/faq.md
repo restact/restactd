@@ -3,8 +3,8 @@
 ## What is a verb?
 
 A small program you can attach to an object and call over HTTP. In the
-[book club example](../start/quickstart.md), `GET /v1/library:shortlist?input=300`
-runs a **function** that finds short books. `POST /v1/library:pick` runs an
+[book club example](../start/quickstart.md), `GET /act/library:shortlist?input=300`
+runs a **function** that finds short books. `POST /act/library:pick` runs an
 **action** that records the club’s choice. Only the action can change the data.
 See [the model in one page](../concepts/overview.md).
 

@@ -125,7 +125,7 @@ path_of() {
   printf '%s' "$p"
 }
 
-run_probe() { curl -gs -X POST -H 'Content-Type: text/plain' --data-binary "$2" "$B/v1/$1:wrun"; }
+run_probe() { curl -gs -X POST -H 'Content-Type: text/plain' --data-binary "$2" "$B/act/$1:wrun"; }
 
 pc_matrix() {
   local p="$1" t pol long at huge g
@@ -133,34 +133,34 @@ pc_matrix() {
   long="$(path_of "$t-over" 1025)"; at="$(path_of "$t-at" 1024)"; huge="$(path_of "$t-huge" 4096)"
 
   say "[$p] over the cap: every data-plane method is 400"
-  refused "[$p] PUT 1025 bytes" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$long"
-  refused "[$p] GET 1025 bytes" "$B/v1/$long"
-  refused "[$p] PATCH 1025 bytes" -X PATCH -H "$JA" -d '{"k":"v"}' "$B/v1/$long"
-  refused "[$p] DELETE 1025 bytes" -X DELETE "$B/v1/$long"
-  refused "[$p] PUT 4096 bytes" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$huge"
-  refused "[$p] binary PUT 1025 bytes" -X PUT -H 'Content-Type: image/png' --data-binary 'bytes' "$B/v1/$long"
+  refused "[$p] PUT 1025 bytes" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$long"
+  refused "[$p] GET 1025 bytes" "$B/act/$long"
+  refused "[$p] PATCH 1025 bytes" -X PATCH -H "$JA" -d '{"k":"v"}' "$B/act/$long"
+  refused "[$p] DELETE 1025 bytes" -X DELETE "$B/act/$long"
+  refused "[$p] PUT 4096 bytes" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$huge"
+  refused "[$p] binary PUT 1025 bytes" -X PUT -H 'Content-Type: image/png' --data-binary 'bytes' "$B/act/$long"
 
   say "[$p] multi-byte characters count in bytes"
   refused "[$p] PUT of 600 two-byte characters" -X PUT -H "$JA" -d '{"k":"v"}' \
-    "$B/v1/$t-mb/$(printf '%%C3%%A9%.0s' $(seq 1 200))/$(printf '%%C3%%A9%.0s' $(seq 1 200))/$(printf '%%C3%%A9%.0s' $(seq 1 200))/$(printf '%%C3%%A9%.0s' $(seq 1 100))"
+    "$B/act/$t-mb/$(printf '%%C3%%A9%.0s' $(seq 1 200))/$(printf '%%C3%%A9%.0s' $(seq 1 200))/$(printf '%%C3%%A9%.0s' $(seq 1 200))/$(printf '%%C3%%A9%.0s' $(seq 1 100))"
 
   say "[$p] exactly 1024 bytes: create, change, event, delete (plain object and anchor)"
   for kind in plain anchor; do
     local path b1='{"k":"1"}'
     path="$(path_of "$t-$kind" 1024)"
     if [ "$kind" = anchor ]; then b1="{\"k\":\"1\",$pol}"; fi
-    code "[$p] $kind: PUT creates" 201 -X PUT -H "$JA" -d "$b1" "$B/v1/$path"
+    code "[$p] $kind: PUT creates" 201 -X PUT -H "$JA" -d "$b1" "$B/act/$path"
     # The topic is readable only while the object exists: subscribe from the first event, then change and delete.
     : >"$EVF"
-    ( curl -gs -N -m 30 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/$path" >"$EVF" ) & rd=$!
+    ( curl -gs -N -m 30 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/$path" >"$EVF" ) & rd=$!
     sleep 0.5
-    code "[$p] $kind: PUT changes" 204 -X PUT -H "$JA" -d '{"k":"2"}' "$B/v1/$path"
-    want "[$p] $kind: GET reads it back" '"k":"2"' "$(curl -gs "$B/v1/$path")"
+    code "[$p] $kind: PUT changes" 204 -X PUT -H "$JA" -d '{"k":"2"}' "$B/act/$path"
+    want "[$p] $kind: GET reads it back" '"k":"2"' "$(curl -gs "$B/act/$path")"
     # A stream that has not read its pre-delete events loses them once the delete reaches its node (ADR-0156 D6).
     poll_file "$EVF" '^event: onChange' \
       || bad "[$p] $kind: the stream showed no onChange within 15s of the change, so the delete would race it"
-    code "[$p] $kind: DELETE removes it" 204 -X DELETE "$B/v1/$path"
-    code "[$p] $kind: it is gone" 404 "$B/v1/$path"
+    code "[$p] $kind: DELETE removes it" 204 -X DELETE "$B/act/$path"
+    code "[$p] $kind: it is gone" 404 "$B/act/$path"
     poll_file "$EVF" '^event: onDelete'   # the stream stays open after a delete, so stop it once the onDelete is in
     kill "$rd" 2>/dev/null; wait "$rd" 2>/dev/null
     for e in onCreate onChange onDelete; do
@@ -169,11 +169,11 @@ pc_matrix() {
   done
 
   say "[$p] a verb route bound to an object, and the verb tier"
-  code "[$p] deploy the probe as $t/{id}:wrun" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$PC_PROBE" "$B/v1/modules?verb=$t/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"
+  code "[$p] deploy the probe as $t/{id}:wrun" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$PC_PROBE" "$B/act/modules?verb=$t/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"
   vover="$t/$(printf 'z%.0s' $(seq 1 $((1025 - ${#t} - 1))))"; vat="$t/$(printf 'z%.0s' $(seq 1 $((1024 - ${#t} - 1))))"
-  code "[$p] control: the deployed verb runs on a 1024-byte object" 200 -X POST -d 'set k v' "$B/v1/$vat:wrun"
-  refused "[$p] POST a verb route on a 1025-byte object" -X POST -d 'set k v' "$B/v1/$vover:wrun"
-  code "[$p] seed $t/home" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/$t/home"
+  code "[$p] control: the deployed verb runs on a 1024-byte object" 200 -X POST -d 'set k v' "$B/act/$vat:wrun"
+  refused "[$p] POST a verb route on a 1025-byte object" -X POST -d 'set k v' "$B/act/$vover:wrun"
+  code "[$p] seed $t/home" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/$t/home"
   g="$(run_probe "$t/home" "multi
 setat $long k v
 setbytesat $long text/plain x
@@ -211,7 +211,7 @@ pg_matrix() {
   local p="$1" o h
   for o in "$PG1" "$PG2"; do
     say "[$p] preflight from $o"
-    h="$(hdrs -X OPTIONS -H "Origin: $o" -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: content-type' "$B/v1/modules")"
+    h="$(hdrs -X OPTIONS -H "Origin: $o" -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: content-type' "$B/act/modules")"
     [ "$(header "$h" access-control-allow-origin)" = "$o" ] && ok "[$p] preflight admitted for $o" || bad "[$p] preflight not admitted for $o: $h"
     case "$(header "$h" access-control-allow-methods)" in *POST*) ok "[$p] preflight allows POST" ;; *) bad "[$p] preflight does not allow POST: $h" ;; esac
     case "$(header "$h" access-control-allow-headers | tr 'A-Z' 'a-z')" in *content-type*) ok "[$p] preflight allows content-type" ;; *) bad "[$p] preflight does not allow content-type: $h" ;; esac
@@ -219,27 +219,27 @@ pg_matrix() {
 
   say "[$p] deploy and invoke from $PG1"
   local xo=(-H "Origin: $PG1" -H 'Sec-Fetch-Site: cross-site')
-  h="$(hdrs "${xo[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "playground-ok"; }' "$B/v1/modules?verb=pg:hello&kind=function&lang=text/javascript&$WALL")"
+  h="$(hdrs "${xo[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "playground-ok"; }' "$B/act/modules?verb=pg:hello&kind=function&lang=text/javascript&$WALL")"
   [ "$(status "$h")" = 201 ] && ok "[$p] cross-origin deploy of a function -> 201" || bad "[$p] cross-origin deploy of a function: $h"
   [ "$(header "$h" access-control-allow-origin)" = "$PG1" ] && ok "[$p] the deploy answer carries the origin" || bad "[$p] the deploy answer lacks Access-Control-Allow-Origin: $h"
   code "[$p] cross-origin deploy of an action -> 201" 201 "${xo[@]}" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ obj.setAt("witness/"+i, "saw", "1"); return "acted"; }' \
-    "$B/v1/modules?verb=pg/%7Bid%7D:poke&kind=action&lang=text/javascript&$WALL"
-  h="$(hdrs "${xo[@]}" "$B/v1/pg:hello")"
+    "$B/act/modules?verb=pg/%7Bid%7D:poke&kind=action&lang=text/javascript&$WALL"
+  h="$(hdrs "${xo[@]}" "$B/act/pg:hello")"
   [ "$(status "$h")" = 200 ] && ok "[$p] cross-origin function invoke -> 200" || bad "[$p] cross-origin function invoke: $h"
   [ "$(header "$h" access-control-allow-origin)" = "$PG1" ] && ok "[$p] the invoke answer carries the origin" || bad "[$p] the invoke answer lacks Access-Control-Allow-Origin: $h"
   expose_lacks_allow "[$p] invoke answer" "$h"
-  case "$(curl -gs "${xo[@]}" "$B/v1/pg:hello")" in *playground-ok*) ok "[$p] the invoke ran the deployed verb" ;; *) bad "[$p] the invoke did not return the verb's output" ;; esac
-  code "[$p] cross-origin action invoke -> 200" 200 "${xo[@]}" -X POST -H 'Content-Type: application/json' --data 'good' "$B/v1/pg/a:poke"
-  code "[$p] the listed origin's action left its witness" 200 "$B/v1/witness/good"
+  case "$(curl -gs "${xo[@]}" "$B/act/pg:hello")" in *playground-ok*) ok "[$p] the invoke ran the deployed verb" ;; *) bad "[$p] the invoke did not return the verb's output" ;; esac
+  code "[$p] cross-origin action invoke -> 200" 200 "${xo[@]}" -X POST -H 'Content-Type: application/json' --data 'good' "$B/act/pg/a:poke"
+  code "[$p] the listed origin's action left its witness" 200 "$B/act/witness/good"
 
   say "[$p] an unlisted origin"
   local bo=(-H "Origin: $OTHER" -H 'Sec-Fetch-Site: cross-site')
-  code "[$p] unlisted origin POST -> 403" 403 "${bo[@]}" -X POST -H 'Content-Type: application/json' --data 'bad' "$B/v1/pg/a:poke"
-  code "[$p] the refused POST left no witness" 404 "$B/v1/witness/bad"
-  code "[$p] unlisted origin deploy -> 403" 403 "${bo[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "x"; }' "$B/v1/modules?verb=pg:evil&kind=function&lang=text/javascript&$WALL"
-  code "[$p] the refused deploy left no verb" 404 "$B/v1/pg:evil"
-  h="$(hdrs -X OPTIONS -H "Origin: $OTHER" -H 'Access-Control-Request-Method: POST' "$B/v1/modules")"
+  code "[$p] unlisted origin POST -> 403" 403 "${bo[@]}" -X POST -H 'Content-Type: application/json' --data 'bad' "$B/act/pg/a:poke"
+  code "[$p] the refused POST left no witness" 404 "$B/act/witness/bad"
+  code "[$p] unlisted origin deploy -> 403" 403 "${bo[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "x"; }' "$B/act/modules?verb=pg:evil&kind=function&lang=text/javascript&$WALL"
+  code "[$p] the refused deploy left no verb" 404 "$B/act/pg:evil"
+  h="$(hdrs -X OPTIONS -H "Origin: $OTHER" -H 'Access-Control-Request-Method: POST' "$B/act/modules")"
   [ -z "$(header "$h" access-control-allow-origin)" ] && ok "[$p] an unlisted origin's preflight is not admitted" || bad "[$p] an unlisted origin's preflight carries Access-Control-Allow-Origin: $h"
 }
 
@@ -247,11 +247,11 @@ pg_matrix() {
 # ---- queued promise work in a JS verb --------------------------------------------------------------
 # dep <verb> <source> [extra query]
 jp_dep() {
-  local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H "$JSCT" --data-binary "$2" "$B/v1/modules?verb=$1&kind=action&lang=text/javascript&exec=public&object=allow&$WALL${3:-}")"
+  local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H "$JSCT" --data-binary "$2" "$B/act/modules?verb=$1&kind=action&lang=text/javascript&exec=public&object=allow&$WALL${3:-}")"
   case "$c" in 20?) : ;; *) bad "deploy $1 -> $c" ;; esac
 }
 ST=; BODY=
-jp_call() { BODY="$(curl -gs -w '\n%{http_code}' -X POST -H 'Content-Type: text/plain' --data-binary x "$B/v1/$1")"; ST="${BODY##*$'\n'}"; BODY="${BODY%$'\n'*}"; }
+jp_call() { BODY="$(curl -gs -w '\n%{http_code}' -X POST -H 'Content-Type: text/plain' --data-binary x "$B/act/$1")"; ST="${BODY##*$'\n'}"; BODY="${BODY%$'\n'*}"; }
 REFUSAL_SENTENCE='queued promise work the runner does not run'
 jp_status() { # label route status code
   jp_call "$2"
@@ -265,7 +265,7 @@ jp_done() { # label route
   jp_call "$2"
   if [ "$ST" = 200 ] && [ "$BODY" = done ]; then ok "$1 -> 200 done"; else bad "$1: wanted 200 done, got $ST $BODY"; fi
 }
-jp_obj() { curl -gs "$B/v1/$1"; }
+jp_obj() { curl -gs "$B/act/$1"; }
 jp_has()   { case "$(jp_obj "$2")" in *"$3"*) ok "$1" ;; *) bad "$1: GET $2 lacks $3: $(jp_obj "$2")" ;; esac; }
 jp_lacks() { case "$(jp_obj "$2")" in *"$3"*) bad "$1: GET $2 holds $3: $(jp_obj "$2")" ;; *) ok "$1" ;; esac; }
 
@@ -289,7 +289,7 @@ function invoke(i){
 EOF
 )"
   want='["http://a.test/p/c?x=1&y=2&z=3+4#h","a=1&b=2",86400000,2,2,"héllo wörld",2,true,true,"restactd",true]'
-  local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'héllo wörld' "$B/v1/$p/30")"
+  local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'héllo wörld' "$B/act/$p/30")"
   if [ "$c" = 201 ]; then ok "[$p] web globals: binary object stored"; else bad "[$p] web globals: binary PUT -> $c"; fi
   jp_dep "$p/{id}:webdigest" "$src"
   jp_call "$p/30:webdigest"
@@ -481,10 +481,10 @@ att_wasm_cells() {
   local p="$1/wasm" c st
   if [ ! -f "$ATT_PROBE" ]; then bad "[$p] $ATT_PROBE is not built (scripts/build-examples.sh)"; return; fi
   curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$ATT_PROBE" \
-    "$B/v1/modules?verb=$p/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL" && ok "[$p] deploy the probe" || { bad "[$p] probe deploy failed"; return; }
-  curl -gsf -o /dev/null -H "$AH" -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/$p/o" || bad "[$p] seed object"
+    "$B/act/modules?verb=$p/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL" && ok "[$p] deploy the probe" || { bad "[$p] probe deploy failed"; return; }
+  curl -gsf -o /dev/null -H "$AH" -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/$p/o" || bad "[$p] seed object"
   for c in $RESERVED; do
-    call_raise "[$p]" "$B/v1/$p/o:wrun" "raise $c forged by the verb" "$c"
+    call_raise "[$p]" "$B/act/$p/o:wrun" "raise $c forged by the verb" "$c"
     case "$BODY" in
       *'"restact_code":"invalid-input"'*"$c"*|*"$c"*'"restact_code":"invalid-input"'*) ok "[$p] $c: invalid-input, detail names the attempted code" ;;
       *) bad "[$p] $c: wanted restact_code invalid-input with the attempted code in the detail, got $BODY" ;;
@@ -493,7 +493,7 @@ att_wasm_cells() {
   # Guest-raisable codes and an application code (a name the host does not reserve, such as host-error, is one) keep the verb's own code and status.
   for pair in forbidden:403 not-found:404 conflict:409 invalid-input:422 probe-failed:422 host-error:422; do
     c="${pair%%:*}"; st="${pair##*:}"
-    BODY="$(curl -gs -D "$HDR" -X POST -H "$AH" -H 'Content-Type: text/plain' --data-binary "raise $c own" "$B/v1/$p/o:wrun")"
+    BODY="$(curl -gs -D "$HDR" -X POST -H "$AH" -H 'Content-Type: text/plain' --data-binary "raise $c own" "$B/act/$p/o:wrun")"
     [ "$(awk 'NR==1{print $2}' "$HDR")" = "$st" ] && ok "[$p] $c passes through as $st" || bad "[$p] $c wanted $st, got $(awk 'NR==1{print $2}' "$HDR")"
     case "$BODY" in *"\"restact_code\":\"$c\""*) ok "[$p] $c keeps its restact_code" ;; *) bad "[$p] $c lost its restact_code ($BODY)" ;; esac
   done
@@ -512,10 +512,10 @@ att_runner_cells() { # label js|py
     return
   fi
   c="$(curl -gs -o "$BODYF" -w '%{http_code}' -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$src" \
-    "$B/v1/modules?verb=$p:forge&kind=action&lang=$lang&exec=public&$WALL")"
+    "$B/act/modules?verb=$p:forge&kind=action&lang=$lang&exec=public&$WALL")"
   case "$c" in 20?) ok "[$p] deploy the forging verb" ;; *) bad "[$p] deploy failed: $c $(head -c 300 "$BODYF")"; return ;; esac
   for c in $RESERVED; do
-    call_raise "[$p]" "$B/v1/$p:forge" "$c" "$c"
+    call_raise "[$p]" "$B/act/$p:forge" "$c" "$c"
     case "$BODY" in
       *'"restact_code":"invalid-input"'*"$c"*|*"$c"*'"restact_code":"invalid-input"'*) ok "[$p] $c: invalid-input, detail names the attempted code" ;;
       *) bad "[$p] $c: wanted restact_code invalid-input with the attempted code in the detail, got $BODY" ;;
@@ -526,14 +526,14 @@ att_runner_cells() { # label js|py
 # The host's own refusals keep their status and headers.
 att_own_refusals() {
   local p="$1" st body
-  curl -gs -o /dev/null -D "$HDR" -H 'Authorization: Bearer not.a.token' "$B/v1/$p/o"
+  curl -gs -o /dev/null -D "$HDR" -H 'Authorization: Bearer not.a.token' "$B/act/$p/o"
   st="$(awk 'NR==1{print $2}' "$HDR")"
   [ "$st" = 401 ] && ok "[$p] a bad bearer is still 401" || bad "[$p] a bad bearer wanted 401, got '$st'"
   grep -qi '^www-authenticate: *bearer' "$HDR" && ok "[$p] ...with WWW-Authenticate: Bearer" || bad "[$p] 401 lost WWW-Authenticate"
   # A runner-minted cpu-budget stays attested: 429 with Retry-After and its own code.
   curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ while(true){} }' \
-    "$B/v1/modules?verb=$p:spin&kind=action&lang=text/javascript&exec=public&wall_ms=30000" || { bad "[$p] spin deploy failed"; return; }
-  body="$(curl -gs -D "$HDR" -H "$AH" -X POST -d x "$B/v1/$p:spin")"
+    "$B/act/modules?verb=$p:spin&kind=action&lang=text/javascript&exec=public&wall_ms=30000" || { bad "[$p] spin deploy failed"; return; }
+  body="$(curl -gs -D "$HDR" -H "$AH" -X POST -d x "$B/act/$p:spin")"
   st="$(awk 'NR==1{print $2}' "$HDR")"
   [ "$st" = 429 ] && ok "[$p] a runner-minted cpu-budget is still 429" || bad "[$p] spin wanted 429, got '$st' ($body)"
   case "$body" in *'"restact_code":"cpu-budget"'*) ok "[$p] ...named cpu-budget" ;; *) bad "[$p] spin not named cpu-budget ($body)" ;; esac
@@ -541,8 +541,8 @@ att_own_refusals() {
   # The same spin in Python is metered by the host: still 429 cpu-budget with Retry-After.
   if [ -f "$PY_RUNNER" ]; then
     curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: text/x-python' --data-binary $'def invoke(i):\n    while True:\n        pass' \
-      "$B/v1/modules?verb=$p:pyspin&kind=action&lang=text/x-python&exec=public&wall_ms=30000" || { bad "[$p] pyspin deploy failed"; return; }
-    body="$(curl -gs -D "$HDR" -H "$AH" -X POST -d x "$B/v1/$p:pyspin")"
+      "$B/act/modules?verb=$p:pyspin&kind=action&lang=text/x-python&exec=public&wall_ms=30000" || { bad "[$p] pyspin deploy failed"; return; }
+    body="$(curl -gs -D "$HDR" -H "$AH" -X POST -d x "$B/act/$p:pyspin")"
     st="$(awk 'NR==1{print $2}' "$HDR")"
     [ "$st" = 429 ] && ok "[$p] a Python spin is 429" || bad "[$p] pyspin wanted 429, got '$st' ($body)"
     case "$body" in *'"restact_code":"cpu-budget"'*) ok "[$p] ...named cpu-budget" ;; *) bad "[$p] pyspin not named cpu-budget ($body)" ;; esac
@@ -556,8 +556,8 @@ att_own_refusals() {
     [ "$t" = js ] && [ ! -f "$JS_RUNNER" ] && continue
     [ "$t" = py ] && [ ! -f "$PY_RUNNER" ] && continue
     curl -gsf -o /dev/null -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$(printf '%b' "$src")" \
-      "$B/v1/modules?verb=$p:undeclared$t&kind=action&lang=$lang&exec=public&$WALL" || { bad "[$p] undeclared $t deploy failed"; continue; }
-    body="$(curl -gs -D "$HDR" -H "$AH" -X POST -d x "$B/v1/$p:undeclared$t")"
+      "$B/act/modules?verb=$p:undeclared$t&kind=action&lang=$lang&exec=public&$WALL" || { bad "[$p] undeclared $t deploy failed"; continue; }
+    body="$(curl -gs -D "$HDR" -H "$AH" -X POST -d x "$B/act/$p:undeclared$t")"
     st="$(awk 'NR==1{print $2}' "$HDR")"
     case "$body" in
       *'"restact_code":"not-declared"'*) [ "$st" = 403 ] && ok "[$p] a passed-up not-declared stays attested ($t)" || bad "[$p] passed-up not-declared wanted 403, got $st ($t)" ;;
@@ -579,8 +579,8 @@ att_host_env_cap_cell() {
     ok "[$p] the host runs with RESTACT_JS_MAX_TICKS=1 in its environment"
   else bad "[$p] RESTACT_JS_MAX_TICKS=1 is not in the host's environment"; fi
   curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_BUSY" \
-    "$B/v1/modules?verb=$p:busy&kind=action&lang=text/javascript&exec=public&fuel=100000000000&$WALL" || { bad "[$p] busy deploy failed"; return; }
-  body="$(curl -gs -o - -w '\n%{http_code}' -H "$AH" -X POST -d x "$B/v1/$p:busy")"
+    "$B/act/modules?verb=$p:busy&kind=action&lang=text/javascript&exec=public&fuel=100000000000&$WALL" || { bad "[$p] busy deploy failed"; return; }
+  body="$(curl -gs -o - -w '\n%{http_code}' -H "$AH" -X POST -d x "$B/act/$p:busy")"
   st="${body##*$'\n'}"; body="${body%$'\n'*}"
   [ "$st" = 200 ] && ok "[$p] a ~200-tick script still answers 200 under the host's tick variable" || bad "[$p] busy wanted 200, got '$st' ($body)"
   case "$body" in *499999500000*) ok "[$p] ...with its value" ;; *) bad "[$p] busy lost its value ($body)" ;; esac
@@ -609,24 +609,24 @@ want_400() {
   if [ "$ST" = 400 ] && printf '%s' "$BODY" | grep -q '"restact_code":"invalid-input"'; then ok "$1 -> 400 invalid-input"; else bad "$1: wanted 400 invalid-input, got $ST $BODY"; fi
   if hdr_has "$FIELD"; then bad "$1: the 400 carries $FIELD"; else ok "$1: the 400 carries no $FIELD"; fi
 }
-get_has()  { local b; b="$(curl -gs -H "$2" "$B/v1/$3")"; case "$b" in *"$4"*) ok "$1" ;; *) bad "$1: GET $3 lacks $4: $b" ;; esac; }
-get_lacks() { local b; b="$(curl -gs -H "$2" "$B/v1/$3")"; case "$b" in *"$4"*) bad "$1: GET $3 holds $4: $b" ;; *) ok "$1" ;; esac; }
-get_404()  { local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -H "$2" "$B/v1/$3")"; [ "$c" = 404 ] && ok "$1" || bad "$1: GET $3 wanted 404, got $c"; }
-put_obj()  { local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -H "$1" -X PUT -H "$JA" -d "$3" "$B/v1/$2")"; case "$c" in 20?) : ;; *) bad "seed $2 -> $c" ;; esac; }
+get_has()  { local b; b="$(curl -gs -H "$2" "$B/act/$3")"; case "$b" in *"$4"*) ok "$1" ;; *) bad "$1: GET $3 lacks $4: $b" ;; esac; }
+get_lacks() { local b; b="$(curl -gs -H "$2" "$B/act/$3")"; case "$b" in *"$4"*) bad "$1: GET $3 holds $4: $b" ;; *) ok "$1" ;; esac; }
+get_404()  { local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -H "$2" "$B/act/$3")"; [ "$c" = 404 ] && ok "$1" || bad "$1: GET $3 wanted 404, got $c"; }
+put_obj()  { local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -H "$1" -X PUT -H "$JA" -d "$3" "$B/act/$2")"; case "$c" in 20?) : ;; *) bad "seed $2 -> $c" ;; esac; }
 # dep <wasm|js> <auth-header> <verb> <kind> <file-or-source> [extra query]
 dep() {
   local t="$1" ah="$2" verb="$3" kind="$4" src="$5" extra="${6:-}" c
   if [ "$t" = wasm ]; then
-    c="$(curl -gs -o /dev/null -w '%{http_code}' -H "$ah" -X POST -H 'Content-Type: application/wasm' --data-binary @"$src" "$B/v1/modules?verb=$verb&kind=$kind&exec=public&object=allow&$WALL$extra")"
+    c="$(curl -gs -o /dev/null -w '%{http_code}' -H "$ah" -X POST -H 'Content-Type: application/wasm' --data-binary @"$src" "$B/act/modules?verb=$verb&kind=$kind&exec=public&object=allow&$WALL$extra")"
   else
-    c="$(curl -gs -o /dev/null -w '%{http_code}' -H "$ah" -X POST -H 'Content-Type: text/javascript' --data-binary "$src" "$B/v1/modules?verb=$verb&kind=$kind&lang=text/javascript&exec=public&object=allow&$WALL$extra")"
+    c="$(curl -gs -o /dev/null -w '%{http_code}' -H "$ah" -X POST -H 'Content-Type: text/javascript' --data-binary "$src" "$B/act/modules?verb=$verb&kind=$kind&lang=text/javascript&exec=public&object=allow&$WALL$extra")"
   fi
   case "$c" in 20?) : ;; *) bad "deploy $verb ($t $kind) -> $c" ;; esac
 }
 # act <auth-header> <route> <input> [scope-value]: POST text; the scope header is sent only when a fourth word is given.
 act() { local ah="$1" route="$2" input="$3"; shift 3
-  if [ $# -gt 0 ]; then req -H "$ah" -H "$FIELD: $1" -X POST -H 'Content-Type: text/plain' --data-binary "$input" "$B/v1/$route"
-  else req -H "$ah" -X POST -H 'Content-Type: text/plain' --data-binary "$input" "$B/v1/$route"; fi; }
+  if [ $# -gt 0 ]; then req -H "$ah" -H "$FIELD: $1" -X POST -H 'Content-Type: text/plain' --data-binary "$input" "$B/act/$route"
+  else req -H "$ah" -X POST -H 'Content-Type: text/plain' --data-binary "$input" "$B/act/$route"; fi; }
 
 ws_fixtures_ok() {
   local f miss=
@@ -687,14 +687,14 @@ ws_matrix() {
   for v in '"a" "b"' 'bare' 'none, "a"' '"a";x=1' 'none;x=1' '("a" "b")' '"/leading"' "\"$P/a-own:act\"" "\"$P/{id}\"" "\"$P/../x\"" '""'; do
     act "$AH" "$P-row:act" "setat $P/never-400 k 1" "$v"; want_400 "[$p] value [$v]"
   done
-  req -H "$AH" -H "$FIELD;" -X POST -H 'Content-Type: text/plain' --data-binary "setat $P/never-400 k 1" "$B/v1/$P-row:act"; want_400 "[$p] an empty value"
+  req -H "$AH" -H "$FIELD;" -X POST -H 'Content-Type: text/plain' --data-binary "setat $P/never-400 k 1" "$B/act/$P-row:act"; want_400 "[$p] an empty value"
   get_404 "[$p] ...no malformed value wrote anything" "$AH" "$P/never-400"
   local many; many="$(for i in $(seq 1 17); do printf '"%s/m%s", ' "$P" "$i"; done)"; many="${many%, }"
   act "$AH" "$P-row:act" "setat $P/never-400 k 1" "$many"; want_400 "[$p] 17 members"
   local ok16; ok16="$(for i in $(seq 1 15); do printf '"%s/m%s", ' "$P" "$i"; done)\"$P/never-400\""
   act "$AH" "$P-row:act" "setat $P/never-400 k 1" "$ok16"; want_2xx "[$p] 16 members are accepted"
-  req -H "$AH" -H "$FIELD: \"$P\"" "$B/v1/$P-row:act/props"; want_400 "[$p] the field on a verb-property route"
-  req -H "$AH" -H "$FIELD: \"$P\"" "$B/v1/$P-row:act/policy"; want_400 "[$p] the field on the policy route"
+  req -H "$AH" -H "$FIELD: \"$P\"" "$B/act/$P-row:act/props"; want_400 "[$p] the field on a verb-property route"
+  req -H "$AH" -H "$FIELD: \"$P\"" "$B/act/$P-row:act/policy"; want_400 "[$p] the field on the policy route"
 
   say "[$p] the echo, Vary, and a function"
   S="\"$P/a-own\", \"$P/b-open\""
@@ -702,25 +702,25 @@ ws_matrix() {
   [ "$(echo_of | tr -d ' ')" = "$(printf '%s' "$S" | tr -d ' ')" ] && ok "[$p] a verb answer echoes the scope" || bad "[$p] a verb answer echoed '$(echo_of)'"
   act "$AH" "$P-row:act" "getat $P/a-own k"
   hdr_has "$FIELD" && bad "[$p] an unscoped answer carries $FIELD" || ok "[$p] an unscoped answer carries no $FIELD"
-  req -H "$AH" -H "$FIELD: $S" "$B/v1/$P/a-own"
+  req -H "$AH" -H "$FIELD: $S" "$B/act/$P/a-own"
   [ "$(echo_of | tr -d ' ')" = "$(printf '%s' "$S" | tr -d ' ')" ] && ok "[$p] an object GET echoes the scope" || bad "[$p] an object GET echoed '$(echo_of)'"
   tr -d '\r' <"$HDR" | grep -i '^vary:' | grep -qi "$FIELD" && ok "[$p] ...and varies on it" || bad "[$p] a cacheable GET that carries $FIELD lacks Vary: $FIELD"
-  req -H "$AH" -H "$FIELD: \"$P/zzz\"" "$B/v1/$P/never-there"
+  req -H "$AH" -H "$FIELD: \"$P/zzz\"" "$B/act/$P/never-there"
   [ "$ST" = 404 ] && [ -n "$(echo_of)" ] && ok "[$p] a 404 to a scoped request carries the field" || bad "[$p] 404 scoped: status $ST echo '$(echo_of)'"
   dep wasm "$BH" "$P-fn:fn" function "$PROBE"
-  req -H "$AH" -H "$FIELD: $S" "$B/v1/$P-fn:fn?input=anon"
+  req -H "$AH" -H "$FIELD: $S" "$B/act/$P-fn:fn?input=anon"
   [ "$ST" = 200 ] && [ -n "$(echo_of)" ] && ok "[$p] a function accepts the field and echoes it" || bad "[$p] function: status $ST echo '$(echo_of)'"
 
   say "[$p] the request's own write"
   put_obj "$AH" "$P/own-put" '{"k":"orig"}'
-  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -X PUT -H "$JA" -d '{"k":"new"}' "$B/v1/$P/own-put";  want_forbidden "[$p] a PUT outside the scope"
+  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -X PUT -H "$JA" -d '{"k":"new"}' "$B/act/$P/own-put";  want_forbidden "[$p] a PUT outside the scope"
   get_has "[$p] ...the object is unchanged" "$AH" "$P/own-put" '"k":"orig"'
-  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/$P/own-put-new";  want_forbidden "[$p] a creating PUT outside the scope"
+  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -X PUT -H "$JA" -d '{"k":"1"}' "$B/act/$P/own-put-new";  want_forbidden "[$p] a creating PUT outside the scope"
   get_404 "[$p] ...nothing was created" "$AH" "$P/own-put-new"
-  req -H "$AH" -H "$FIELD: \"$P/own-put\"" -X PUT -H "$JA" -d '{"k":"new"}' "$B/v1/$P/own-put";  want_2xx "[$p] a PUT inside the scope"
-  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -X DELETE "$B/v1/$P/own-put";  want_forbidden "[$p] a DELETE outside the scope"
+  req -H "$AH" -H "$FIELD: \"$P/own-put\"" -X PUT -H "$JA" -d '{"k":"new"}' "$B/act/$P/own-put";  want_2xx "[$p] a PUT inside the scope"
+  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -X DELETE "$B/act/$P/own-put";  want_forbidden "[$p] a DELETE outside the scope"
   get_has "[$p] ...the object survives" "$AH" "$P/own-put" '"k":"new"'
-  req -H "$AH" -H "$FIELD: \"$P/own-put\"" -X DELETE "$B/v1/$P/own-put";  want_2xx "[$p] a DELETE inside the scope"
+  req -H "$AH" -H "$FIELD: \"$P/own-put\"" -X DELETE "$B/act/$P/own-put";  want_2xx "[$p] a DELETE inside the scope"
   get_404 "[$p] ...and it is gone" "$AH" "$P/own-put"
 
   say "[$p] composed frames and runs_as=owner"
@@ -789,7 +789,7 @@ ws_extras() {
   put_obj "$AH" "$P/async-ok" '{"seed":"1"}'
 
   say "[$p] an asynchronous operation keeps its scope"
-  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -H 'Prefer: respond-async' -X POST --data-binary "setat $P/async-t k v" "$B/v1/$P-x:act"
+  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -H 'Prefer: respond-async' -X POST --data-binary "setat $P/async-t k v" "$B/act/$P-x:act"
   if [ "$ST" = 202 ]; then
     ok "[$p] a scoped respond-async start is 202"
     [ -n "$(echo_of)" ] && ok "[$p] ...and the 202 carries the field" || bad "[$p] the 202 carries no $FIELD"
@@ -799,25 +799,25 @@ ws_extras() {
     else bad "[$p] the operation did not finish: $BODY"; fi
     get_lacks "[$p] ...and its write never landed" "$AH" "$P/async-t" '"k":"v"'
   else bad "[$p] a scoped respond-async start: wanted 202, got $ST $BODY"; fi
-  req -H "$AH" -H "$FIELD: \"$P/async-ok\"" -H 'Prefer: respond-async' -X POST --data-binary "setat $P/async-ok k v" "$B/v1/$P-x:act"
+  req -H "$AH" -H "$FIELD: \"$P/async-ok\"" -H 'Prefer: respond-async' -X POST --data-binary "setat $P/async-ok k v" "$B/act/$P-x:act"
   loc="$(tr -d '\r' <"$HDR" | grep -i '^location:' | sed -E 's/^[^:]*: *//')"
   if [ -n "$loc" ] && await_op "$loc"; then get_has "[$p] an operation writes inside its scope" "$AH" "$P/async-ok" '"k":"v"'; else bad "[$p] the in-scope operation did not run: $ST $BODY"; fi
 
   say "[$p] an Idempotency-Key replay carries the original's scope"
   S="\"$P/idem-t\""
-  req -H "$AH" -H "$FIELD: $S" -H 'Idempotency-Key: ws-idem-1' -X POST --data-binary "setat $P/idem-t k 1" "$B/v1/$P-x:act"
+  req -H "$AH" -H "$FIELD: $S" -H 'Idempotency-Key: ws-idem-1' -X POST --data-binary "setat $P/idem-t k 1" "$B/act/$P-x:act"
   want_2xx "[$p] the keyed call"
   [ "$(echo_of)" = "$S" ] && ok "[$p] ...echoes its scope" || bad "[$p] the keyed call echoed '$(echo_of)'"
-  req -H "$AH" -H 'Idempotency-Key: ws-idem-1' -X POST --data-binary "setat $P/idem-t k 1" "$B/v1/$P-x:act"
+  req -H "$AH" -H 'Idempotency-Key: ws-idem-1' -X POST --data-binary "setat $P/idem-t k 1" "$B/act/$P-x:act"
   want_2xx "[$p] the replay"
   [ "$(echo_of)" = "$S" ] && ok "[$p] ...carries the scope the original ran under" || bad "[$p] the replay echoed '$(echo_of)' (wanted $S)"
-  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -H 'Idempotency-Key: ws-idem-1' -X POST --data-binary "setat $P/idem-t k 1" "$B/v1/$P-x:act"
+  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -H 'Idempotency-Key: ws-idem-1' -X POST --data-binary "setat $P/idem-t k 1" "$B/act/$P-x:act"
   want_2xx "[$p] the replay under a different scope"
   [ "$(echo_of)" = "$S" ] && ok "[$p] ...still carries the original's scope" || bad "[$p] the replay under another scope echoed '$(echo_of)' (wanted $S)"
-  req -H "$AH" -H 'Idempotency-Key: ws-idem-2' -X POST --data-binary "setat $P/idem-u k 1" "$B/v1/$P-x:act"
+  req -H "$AH" -H 'Idempotency-Key: ws-idem-2' -X POST --data-binary "setat $P/idem-u k 1" "$B/act/$P-x:act"
   want_2xx "[$p] an unscoped keyed call"
   [ -z "$(echo_of)" ] && ok "[$p] ...echoes no scope" || bad "[$p] the unscoped keyed call echoed '$(echo_of)'"
-  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -H 'Idempotency-Key: ws-idem-2' -X POST --data-binary "setat $P/idem-u k 1" "$B/v1/$P-x:act"
+  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -H 'Idempotency-Key: ws-idem-2' -X POST --data-binary "setat $P/idem-u k 1" "$B/act/$P-x:act"
   want_2xx "[$p] the unscoped original's replay sent with a scope"
   [ -z "$(echo_of)" ] && ok "[$p] ...carries no scope field" || bad "[$p] an unscoped original's replay echoed '$(echo_of)'"
 
@@ -884,10 +884,10 @@ S((info[4][0], port), H).serve_forever()
     put_obj "$ah" "ws/$n/budget/state" '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]},"totals":"{\"periodStart\":\"0\",\"nextLedgerSeq\":\"1\"}"}'
     # Both connectors use alice's one secret: a secret another owner cannot read would refuse the call before the scope gate is reached.
     if [ "$n" = 1 ]; then
-      curl -gs -o /dev/null -H "$ah" -X PUT -H "$JA" -d '{"value":"sk-test-0123456789-abcdef"}' "$B/v1/ws/1/secrets/key"
-      curl -gs -o /dev/null -H "$ah" -X PUT -H "$JA" -d '{"connectors":"[\"ws/1/connectors/llm\",\"ws/2/connectors/llm\"]"}' "$B/v1/ws/1/secrets/key"
+      curl -gs -o /dev/null -H "$ah" -X PUT -H "$JA" -d '{"value":"sk-test-0123456789-abcdef"}' "$B/act/ws/1/secrets/key"
+      curl -gs -o /dev/null -H "$ah" -X PUT -H "$JA" -d '{"connectors":"[\"ws/1/connectors/llm\",\"ws/2/connectors/llm\"]"}' "$B/act/ws/1/secrets/key"
     fi
-    req -H "$ah" -X PUT -H "$JA" -d "{\"\$policy\":{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]},\"kind\":\"llm\",\"provider\":\"anthropic-messages/v1\",\"destination\":\"{\\\"host\\\":\\\"localhost\\\",\\\"port\\\":\\\"$port\\\",\\\"tls\\\":\\\"required\\\"}\",\"secretRefs\":\"[\\\"ws/1/secrets/key\\\"]\",\"models\":\"{\\\"default\\\":\\\"m\\\",\\\"allowed\\\":[\\\"m\\\"]}\",\"budget\":\"ws/$n/budget\"}" "$B/v1/ws/$n/connectors/llm"
+    req -H "$ah" -X PUT -H "$JA" -d "{\"\$policy\":{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]},\"kind\":\"llm\",\"provider\":\"anthropic-messages/v1\",\"destination\":\"{\\\"host\\\":\\\"localhost\\\",\\\"port\\\":\\\"$port\\\",\\\"tls\\\":\\\"required\\\"}\",\"secretRefs\":\"[\\\"ws/1/secrets/key\\\"]\",\"models\":\"{\\\"default\\\":\\\"m\\\",\\\"allowed\\\":[\\\"m\\\"]}\",\"budget\":\"ws/$n/budget\"}" "$B/act/ws/$n/connectors/llm"
     case "$ST" in 20?) ok "[$p] the connector ws/$n/connectors/llm exists" ;; *) bad "[$p] connector ws/$n/connectors/llm: $ST $BODY" ;; esac
   done
   dep js "$BH" "$P-llm:act" action 'function invoke(i){ var r = llm.complete({connector: i, messages: [{role: "user", content: "hi"}]}); return String(r.text); }'
@@ -912,10 +912,10 @@ quota_429() { # <label> [KEY=VAL...]
   say "Quota 429 keeps Retry-After ($iso)"
   boot RESTACT_QUOTA_CALLS=3 RESTACT_QUOTA_WINDOW_SECS=60 "$@" || return 1
   [ -f "$DEMO" ] || { bad "[$iso] $DEMO is not built (scripts/build-examples.sh)"; return 1; }
-  code "[$iso] deploy demo:run" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=demo:run&kind=action&exec=public&$WALL"
+  code "[$iso] deploy demo:run" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=demo:run&kind=action&exec=public&$WALL"
   local n
-  for n in 1 2 3; do curl -gs -o /dev/null -X POST --data-binary "echo $n" "$B/v1/demo:run"; done
-  curl -gs -o /dev/null -D "$HDR" -X POST --data-binary 'echo 4' "$B/v1/demo:run"
+  for n in 1 2 3; do curl -gs -o /dev/null -X POST --data-binary "echo $n" "$B/act/demo:run"; done
+  curl -gs -o /dev/null -D "$HDR" -X POST --data-binary 'echo 4' "$B/act/demo:run"
   [ "$(awk 'NR==1{print $2}' "$HDR")" = 429 ] && ok "[$iso] over-quota call is 429" || bad "[$iso] over-quota call wanted 429 ($(head -1 "$HDR"))"
   grep -qi '^retry-after:' "$HDR" && ok "[$iso] ...with Retry-After" || bad "[$iso] 429 lost Retry-After"
 }
@@ -935,38 +935,38 @@ fr_eq()   { local d="$1" w="$2" g="$3"; [ "$g" = "$w" ] && ok "$d" || bad "$d: w
 fr_lacks(){ local d="$1" n="$2" g="$3"; case "$g" in *"$n"*) bad "$d: '$n' present in '$g'";; *) ok "$d";; esac; }
 fr_has()  { local d="$1" n="$2" g="$3"; case "$g" in *"$n"*) ok "$d";; *) bad "$d: wanted *$n*, got '$g'";; esac; }
 
-fr_probe() { fr_body "${FBOB[@]}" -X POST --data "$1" "$B/v1/bp/1:probe"; }
+fr_probe() { fr_body "${FBOB[@]}" -X POST --data "$1" "$B/act/bp/1:probe"; }
 
 # readers <label> : every reader of the declaration as bob / anonymous, none may show the value.
 fr_readers() {
   local l="$1"
   fr_eq    "$l: bob get-at of the owner-only property" "<none>" "$(fr_probe 'getat vault/1 secret')"
-  fr_eq    "$l: bob's bound get" "<none>" "$(fr_body "${FBOB[@]}" -X POST --data 'get secret' "$B/v1/vault/1:peek")"
+  fr_eq    "$l: bob's bound get" "<none>" "$(fr_body "${FBOB[@]}" -X POST --data 'get secret' "$B/act/vault/1:peek")"
   fr_lacks "$l: obj.query does not project it" "$SECRET_VAL" "$(fr_probe 'qry vault/ secret 0 10')"
   fr_lacks "$l: shape-at does not name it" "secret" "$(fr_probe 'shapeat vault/1')"
-  fr_lacks "$l: anonymous GET of the object" "$SECRET_VAL" "$(fr_body "$B/v1/vault/1")"
-  fr_lacks "$l: bob's GET of the object" "$SECRET_VAL" "$(fr_body "${FBOB[@]}" "$B/v1/vault/1")"
-  fr_lacks "$l: a listing filter on it matches nothing for bob" "vault/1" "$(fr_body "${FBOB[@]}" "$B/v1?prefix=vault/&filter=secret%3D$SECRET_VAL")"
-  fr_has   "$l: the owner still reads it" "$SECRET_VAL" "$(fr_body "${FA[@]}" "$B/v1/vault/1")"
+  fr_lacks "$l: anonymous GET of the object" "$SECRET_VAL" "$(fr_body "$B/act/vault/1")"
+  fr_lacks "$l: bob's GET of the object" "$SECRET_VAL" "$(fr_body "${FBOB[@]}" "$B/act/vault/1")"
+  fr_lacks "$l: a listing filter on it matches nothing for bob" "vault/1" "$(fr_body "${FBOB[@]}" "$B/act?prefix=vault/&filter=secret%3D$SECRET_VAL")"
+  fr_has   "$l: the owner still reads it" "$SECRET_VAL" "$(fr_body "${FA[@]}" "$B/act/vault/1")"
   fr_eq    "$l: a verb whose blob reads fine still runs" "open" "$(fr_probe 'getat vault/1 note')"
 }
 
 # reset_secret : the owner restores the value, so a write a buggy host accepted does not confound the next phase.
-fr_reset_secret() { fr_st "${FA[@]}" -X PUT -H "$JA" -d "{\"secret\":\"$SECRET_VAL\"}" "$B/v1/vault/1" >/dev/null; }
+fr_reset_secret() { fr_st "${FA[@]}" -X PUT -H "$JA" -d "{\"secret\":\"$SECRET_VAL\"}" "$B/act/vault/1" >/dev/null; }
 
 # writes <label> : bob's verb and data-plane writes of the owner-only property are refused.
 fr_writes() {
   local l="$1" code
   fr_lacks "$l: bob's verb write of it is refused" "ok" "$(fr_probe 'setat vault/1 secret hacked')"
-  code="$(fr_st "${FBOB[@]}" -X PUT -H "$JA" -d '{"secret":"hacked"}' "$B/v1/vault/1")"
+  code="$(fr_st "${FBOB[@]}" -X PUT -H "$JA" -d '{"secret":"hacked"}' "$B/act/vault/1")"
   case "$code" in 2??) bad "$l: bob's data-plane write of it was accepted ($code)";; *) ok "$l: bob's data-plane write of it is refused ($code)";; esac
 }
 
 # fenced <label> <retry-after expected> : the declaring verb answers 503 `unavailable`.
 fr_fenced() {
-  fr_eq    "$1: the declaring verb answers 503, not 404" 503 "$(fr_st "${FBOB[@]}" -X POST "$B/v1/vault/1:open")"
-  fr_has   "$1: the code is unavailable" "unavailable" "$(fr_body "${FBOB[@]}" -X POST "$B/v1/vault/1:open")"
-  fr_eq    "$1: Retry-After" "$2" "$(fr_ra "${FBOB[@]}" -X POST "$B/v1/vault/1:open")"
+  fr_eq    "$1: the declaring verb answers 503, not 404" 503 "$(fr_st "${FBOB[@]}" -X POST "$B/act/vault/1:open")"
+  fr_has   "$1: the code is unavailable" "unavailable" "$(fr_body "${FBOB[@]}" -X POST "$B/act/vault/1:open")"
+  fr_eq    "$1: Retry-After" "$2" "$(fr_ra "${FBOB[@]}" -X POST "$B/act/vault/1:open")"
 }
 
 
@@ -976,11 +976,11 @@ fenced_record() {
   [ -f "$PC_PROBE" ] && [ -f "$WC" ] || { bad "fenced record: $PC_PROBE or $WC is not built (scripts/build-examples.sh)"; return 1; }
   stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-verb-contract.XXXXXX")"
   fr_start || return 1
-  [ "$(fr_st "${FA[@]}" -X PUT -H "$JA" -d "{\"secret\":\"$SECRET_VAL\",\"note\":\"open\",\"\$policy\":{\"read\":[\"public\"],\"write\":[\"public\"],\"delete\":[\"owner\"]}}" "$B/v1/vault/1")" = 201 ] && ok "alice creates vault/1" || bad "alice creates vault/1"
-  fr_eq "alice deploys the declaring verb" 201 "$(fr_st -g "${FA[@]}" -X POST --data-binary @"$WC" "$B/v1/modules?verb=vault/{id}:open&kind=action&exec=public&wall_ms=30000")"
-  fr_eq "bob deploys the probe" 201 "$(fr_st -g "${FBOB[@]}" -X POST --data-binary @"$PC_PROBE" "$B/v1/modules?verb=bp/{id}:probe&kind=action&exec=public&wall_ms=30000&object=allow")"
-  fr_eq "bob deploys a bound reader" 201 "$(fr_st -g "${FBOB[@]}" -X POST --data-binary @"$PC_PROBE" "$B/v1/modules?verb=vault/{id}:peek&kind=action&exec=public&wall_ms=30000&object=allow")"
-  fr_eq "alice declares secret owner-only" 204 "$(fr_st -g "${FA[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"secret","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/v1/vault/{id}:open/props")"
+  [ "$(fr_st "${FA[@]}" -X PUT -H "$JA" -d "{\"secret\":\"$SECRET_VAL\",\"note\":\"open\",\"\$policy\":{\"read\":[\"public\"],\"write\":[\"public\"],\"delete\":[\"owner\"]}}" "$B/act/vault/1")" = 201 ] && ok "alice creates vault/1" || bad "alice creates vault/1"
+  fr_eq "alice deploys the declaring verb" 201 "$(fr_st -g "${FA[@]}" -X POST --data-binary @"$WC" "$B/act/modules?verb=vault/{id}:open&kind=action&exec=public&wall_ms=30000")"
+  fr_eq "bob deploys the probe" 201 "$(fr_st -g "${FBOB[@]}" -X POST --data-binary @"$PC_PROBE" "$B/act/modules?verb=bp/{id}:probe&kind=action&exec=public&wall_ms=30000&object=allow")"
+  fr_eq "bob deploys a bound reader" 201 "$(fr_st -g "${FBOB[@]}" -X POST --data-binary @"$PC_PROBE" "$B/act/modules?verb=vault/{id}:peek&kind=action&exec=public&wall_ms=30000&object=allow")"
+  fr_eq "alice declares secret owner-only" 204 "$(fr_st -g "${FA[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"secret","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/act/vault/{id}:open/props")"
   fr_readers "$ISO control"
   SHA=$(shasum -a 256 "$WC" | cut -d' ' -f1)
   BLOB=$(find "$DATA" -name "$SHA.wasm" -type f | head -1)
@@ -996,7 +996,7 @@ fenced_record() {
   cp "$RUN_DIR/blob.orig" "$BLOB"
   fr_start || return 1
   fr_reset_secret
-  fr_eq "$ISO healed: the verb runs again" 200 "$(fr_st "${FBOB[@]}" -X POST --data 'a b c' "$B/v1/vault/1:open")"
+  fr_eq "$ISO healed: the verb runs again" 200 "$(fr_st "${FBOB[@]}" -X POST --data 'a b c' "$B/act/vault/1:open")"
   fr_readers "$ISO healed"
 }
 
@@ -1007,7 +1007,7 @@ os_mcp() { # TOOL ARGS-JSON -> the raw JSON-RPC body
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" "$B/mcp"
 }
 OS_LIST='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_verbs","arguments":{}}}'
-os_marker() { curl -gs "$B/v1/hooklog" | grep -q "$1"; }   # the lifecycle-hook example records the body it was given
+os_marker() { curl -gs "$B/act/hooklog" | grep -q "$1"; }   # the lifecycle-hook example records the body it was given
 offsw_backend() { # <label> [KEY=VAL...]
   local p="$1"; shift
   local run="offsw:run" ns="offs$$" r sid out inner outer acc
@@ -1017,11 +1017,11 @@ offsw_backend() { # <label> [KEY=VAL...]
 
   say "[$p] switch on: store an HTTP action, an HTTP hook, a composition and an accessor, and run them (the controls)"
   os_start 1 "$@" || return 1
-  code "[$p] deploy $run as an HTTP verb" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=$run&kind=action&exec=public&object=allow&http=true&$WALL"
-  code "[$p] deploy hk/{id}:onCreate as an HTTP hook" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=hk/%7Bid%7D:onCreate&kind=action&object=allow&http=true&$WALL"
-  code "[$p] control: POST $run -> 200" 200 -X POST --data-binary 'MARK-on' "$B/v1/$run"
+  code "[$p] deploy $run as an HTTP verb" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=$run&kind=action&exec=public&object=allow&http=true&$WALL"
+  code "[$p] deploy hk/{id}:onCreate as an HTTP hook" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=hk/%7Bid%7D:onCreate&kind=action&object=allow&http=true&$WALL"
+  code "[$p] control: POST $run -> 200" 200 -X POST --data-binary 'MARK-on' "$B/act/$run"
   os_marker MARK-on && ok "[$p] control: the verb ran (its marker is on hooklog)" || bad "[$p] control: the verb left no marker"
-  code "[$p] control: PUT hk/1 -> 201" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/hk/1"
+  code "[$p] control: PUT hk/1 -> 201" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/hk/1"
   os_marker 'hk/1' && ok "[$p] control: the hook fired" || bad "[$p] control: the hook did not fire"
   body "[$p] control: discovery lists $run" "\"$run\"" "$B/.well-known/restact"
   body "[$p] control: /openapi.json documents $run" "$run" "$B/openapi.json"
@@ -1029,24 +1029,24 @@ offsw_backend() { # <label> [KEY=VAL...]
   body "[$p] control: list_verbs holds $run" "$run" -X POST -H "$JA" -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-11-25' -d "$OS_LIST" "$B/mcp"
   if [ "$HAVE_JS" = 1 ]; then
     code "[$p] deploy the inner HTTP verb" 201 -X POST -H "$JSCT" --data-binary 'function invoke(i){ return "inner-ran"; }' \
-      "$B/v1/modules?verb=$inner&kind=function&lang=text/javascript&http=true&exec=public&$WALL"
+      "$B/act/modules?verb=$inner&kind=function&lang=text/javascript&http=true&exec=public&$WALL"
     code "[$p] deploy a plain outer verb that composes it" 201 -X POST -H "$JSCT" --data-binary "function invoke(i){ return compose(\"$inner\", \"{}\"); }" \
-      "$B/v1/modules?verb=$outer&kind=action&lang=text/javascript&exec=public&calls=$inner&$WALL"
+      "$B/act/modules?verb=$outer&kind=action&lang=text/javascript&exec=public&calls=$inner&$WALL"
     code "[$p] deploy an HTTP get accessor" 201 -X POST -H "$JSCT" --data-binary 'function invoke(i){ return "accessor-ran"; }' \
-      "$B/v1/modules?verb=$acc/%7Bid%7D:get&kind=function&lang=text/javascript&http=true&redirects=none&object=allow&exec=public&$WALL"
-    body "[$p] control: the composition runs with the switch on" inner-ran -X POST -H "$JA" -d '{}' "$B/v1/$outer"
-    body "[$p] control: the accessor dispatches with the switch on" accessor-ran "$B/v1/$acc/x1"
+      "$B/act/modules?verb=$acc/%7Bid%7D:get&kind=function&lang=text/javascript&http=true&redirects=none&object=allow&exec=public&$WALL"
+    body "[$p] control: the composition runs with the switch on" inner-ran -X POST -H "$JA" -d '{}' "$B/act/$outer"
+    body "[$p] control: the accessor dispatches with the switch on" accessor-ran "$B/act/$acc/x1"
   fi
 
   say "[$p] restart with the switch off"
   os_start 0 "$@" || return 1
-  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary 'MARK-off' "$B/v1/$run")"
+  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary 'MARK-off' "$B/act/$run")"
   [ "${r##*$'\n'}" = 501 ] && ok "[$p] POST $run -> 501" || bad "[$p] POST $run: wanted 501, got ${r##*$'\n'}"
   case "$r" in *'"restact_code":"unsupported-feature"'*) ok "[$p] 501 is unsupported-feature";; *) bad "[$p] 501 lacks unsupported-feature: $r";; esac
   case "$r" in *verb-http-handler*) ok "[$p] 501 names verb-http-handler";; *) bad "[$p] 501 does not name the token: $r";; esac
   os_marker MARK-off && bad "[$p] the refused verb ran" || ok "[$p] the refused verb did not run"
-  code "[$p] GET $run (an action) -> 405, as with the switch on" 405 "$B/v1/$run"
-  code "[$p] PUT hk/2 still -> 201 (the write is kept)" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/hk/2"
+  code "[$p] GET $run (an action) -> 405, as with the switch on" 405 "$B/act/$run"
+  code "[$p] PUT hk/2 still -> 201 (the write is kept)" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/hk/2"
   os_marker 'hk/2' && bad "[$p] the hook fired with the switch off" || ok "[$p] the hook did not fire"
   nbody "[$p] discovery omits $run" "\"$run\"" "$B/.well-known/restact"
   nbody "[$p] discovery omits the hook verb" 'hk/{id}:onCreate' "$B/.well-known/restact"
@@ -1056,20 +1056,20 @@ offsw_backend() { # <label> [KEY=VAL...]
   case "$r" in *'"isError":true'*) ok "[$p] the facet's invoke_verb is a tool error";; *) bad "[$p] the facet did not report an error: $r";; esac
   case "$r" in *unsupported-feature*501*|*501*unsupported-feature*) ok "[$p] ... carrying the 501";; *) bad "[$p] the facet error lacks the 501: $r";; esac
   nbody "[$p] list_verbs leaves $run out" "$run" -X POST -H "$JA" -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-11-25' -d "$OS_LIST" "$B/mcp"
-  sid="$(curl -gs -X POST -H "$JA" -d "{\"target\":\"$run\",\"intervalSeconds\":1}" "$B/v1/schedules" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+  sid="$(curl -gs -X POST -H "$JA" -d "{\"target\":\"$run\",\"intervalSeconds\":1}" "$B/act/schedules" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
   [ -n "$sid" ] && ok "[$p] a schedule targeting the stored verb registers ($sid)" || bad "[$p] no schedule registered"
   out=
-  for _ in $(seq 1 60); do out="$(curl -gs "$B/v1/schedules/$sid")"; case "$out" in *'"lastOutcome"'*) break;; esac; sleep 0.5; done
+  for _ in $(seq 1 60); do out="$(curl -gs "$B/act/schedules/$sid")"; case "$out" in *'"lastOutcome"'*) break;; esac; sleep 0.5; done
   case "$out" in *'"lastOutcome":"error"'*) ok "[$p] the firing failed";; *) bad "[$p] the firing did not fail: $out";; esac
   case "$out" in *unsupported-feature*) ok "[$p] ... recording the code";; *) bad "[$p] the failed firing lacks the code: $out";; esac
-  curl -gs -X DELETE "$B/v1/schedules/$sid" >/dev/null
+  curl -gs -X DELETE "$B/act/schedules/$sid" >/dev/null
   if [ "$HAVE_JS" = 1 ]; then
-    r="$(curl -gs -w '\n%{http_code}' -X POST -H "$JA" -d '{}' "$B/v1/$outer")"
+    r="$(curl -gs -w '\n%{http_code}' -X POST -H "$JA" -d '{}' "$B/act/$outer")"
     [ "${r##*$'\n'}" = 501 ] && ok "[$p] the composing verb answers 501" || bad "[$p] the composing verb: wanted 501, got $r"
     case "$r" in *unsupported-feature*) ok "[$p] ... as unsupported-feature";; *) bad "[$p] the 501 lacks unsupported-feature: $r";; esac
     case "$r" in *verb-http-handler*) ok "[$p] ... naming verb-http-handler";; *) bad "[$p] the 501 does not name the token: $r";; esac
     case "$r" in *inner-ran*) bad "[$p] the composed verb ran: $r";; *) ok "[$p] the composed verb did not run";; esac
-    r="$(curl -gs -w '\n%{http_code}' "$B/v1/$acc/x1")"
+    r="$(curl -gs -w '\n%{http_code}' "$B/act/$acc/x1")"
     [ "${r##*$'\n'}" = 501 ] && ok "[$p] GET through the accessor answers 501" || bad "[$p] the accessor: wanted 501, got $r"
     case "$r" in *verb-http-handler*) ok "[$p] ... naming verb-http-handler";; *) bad "[$p] the accessor 501 does not name the token: $r";; esac
     case "$r" in *accessor-ran*) bad "[$p] the accessor verb ran: $r";; *) ok "[$p] the accessor verb did not run";; esac
@@ -1077,7 +1077,7 @@ offsw_backend() { # <label> [KEY=VAL...]
 
   say "[$p] restart with the switch on: listed again, and it runs"
   os_start 1 "$@" || return 1
-  code "[$p] POST $run -> 200 again" 200 -X POST --data-binary 'MARK-again' "$B/v1/$run"
+  code "[$p] POST $run -> 200 again" 200 -X POST --data-binary 'MARK-again' "$B/act/$run"
   os_marker MARK-again && ok "[$p] it ran" || bad "[$p] it did not run"
   body "[$p] discovery lists $run again" "\"$run\"" "$B/.well-known/restact"
   body "[$p] /openapi.json documents $run again" "$run" "$B/openapi.json"
@@ -1098,9 +1098,9 @@ json.dump(recs, open(p, "w"))
 PY
   [ $? -eq 0 ] && ok "[$p] stripped the stamp from the stored records" || { bad "[$p] could not plant the unstamped records"; return 1; }
   os_start 1 "$@" || return 1
-  code "[$p] control: the unstamped record runs with the switch on" 200 -X POST --data-binary 'MARK-planted-on' "$B/v1/$run"
+  code "[$p] control: the unstamped record runs with the switch on" 200 -X POST --data-binary 'MARK-planted-on' "$B/act/$run"
   os_start 0 "$@" || return 1
-  code "[$p] the unstamped record is refused with the switch off" 501 -X POST --data-binary 'MARK-planted-off' "$B/v1/$run"
+  code "[$p] the unstamped record is refused with the switch off" 501 -X POST --data-binary 'MARK-planted-off' "$B/act/$run"
   os_marker MARK-planted-off && bad "[$p] the planted record ran" || ok "[$p] the planted record did not run"
   nbody "[$p] ... and is hidden from discovery" "\"$run\"" "$B/.well-known/restact"
 }

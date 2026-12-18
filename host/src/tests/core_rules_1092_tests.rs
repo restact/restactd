@@ -120,7 +120,7 @@ async fn advertises_targeted_invalidation(st: &Arc<AppState>) -> bool {
 
 /// Returns (status, has Restact-Read-Set, has Restact-Read-Set-Coarse) for the ui+json probe.
 async fn read_set_headers(st: &Arc<AppState>) -> (bool, bool) {
-    let (s, h, b) = get(st, "/v1/probe:view", "").await;
+    let (s, h, b) = get(st, "/act/probe:view", "").await;
     // The intercept fired: the verb ran and answered ui+json (so an absent header is the gate, not a miss).
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(
@@ -159,7 +159,7 @@ async fn c1092_read_set_headers_absent_under_process_isolation() {
 async fn c1092_read_set_header_present_when_advertised() {
     let st = read_set_state(true, false);
     assert!(advertises_targeted_invalidation(&st).await, "control: the token is advertised");
-    let (s, h, _) = get(&st, "/v1/probe:view", "").await;
+    let (s, h, _) = get(&st, "/act/probe:view", "").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(h.get("restact-read-set").and_then(|v| v.to_str().ok()), Some("pub/1, pub/2"));
 }
@@ -263,12 +263,12 @@ async fn c1092_hs256_delegated_aud_is_401_when_delegation_is_off() {
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { off: true, ..Cfg::default() });
-        let ok = stock(&st, "GET", &format!("/v1/{}", uniq("c1092")), Some(&token("alice")), &[], None).await;
+        let ok = stock(&st, "GET", &format!("/act/{}", uniq("c1092")), Some(&token("alice")), &[], None).await;
         assert_ne!(ok.status, StatusCode::UNAUTHORIZED, "[{n}] control: an ordinary token is served: {}", ok.text);
         let mut auds = delegated_audiences();
         auds.push(("string", json!(crate::auth::DELEGATED_AUD)));
         for (what, aud) in auds {
-            let r = stock(&st, "GET", &format!("/v1/{}", uniq("c1092")), Some(&hs256_delegated(aud)), &[], None).await;
+            let r = stock(&st, "GET", &format!("/act/{}", uniq("c1092")), Some(&hs256_delegated(aud)), &[], None).await;
             assert_401(&r, &format!("[{n}] hs256 {what}"));
         }
     }
@@ -282,23 +282,25 @@ async fn c1092_oidc_delegated_aud_is_401_when_delegation_is_off() {
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { oidc: Some(key.jwks.clone()), off: true, ..Cfg::default() });
-        let ok = stock(&st, "GET", &format!("/v1/{}", uniq("c1092")), Some(&key.token("alice@example.com")), &[], None)
-            .await;
+        let ok =
+            stock(&st, "GET", &format!("/act/{}", uniq("c1092")), Some(&key.token("alice@example.com")), &[], None)
+                .await;
         assert_ne!(ok.status, StatusCode::UNAUTHORIZED, "[{n}] control: an ordinary OIDC token is served: {}", ok.text);
         for (what, extra) in [
             ("[configured, delegated]", json!(["restact-test", crate::auth::DELEGATED_AUD])),
             ("[delegated, configured]", json!([crate::auth::DELEGATED_AUD, "restact-test"])),
             ("[configured, other, delegated]", json!(["restact-test", "other", crate::auth::DELEGATED_AUD])),
         ] {
-            let r = stock(&st, "GET", &format!("/v1/{}", uniq("c1092")), Some(&oidc_delegated(&key, extra)), &[], None)
-                .await;
+            let r =
+                stock(&st, "GET", &format!("/act/{}", uniq("c1092")), Some(&oidc_delegated(&key, extra)), &[], None)
+                    .await;
             assert_401(&r, &format!("[{n}] oidc {what}"));
         }
         // Not the configured audience at all: refused for that reason today (already holds).
         let r = stock(
             &st,
             "GET",
-            &format!("/v1/{}", uniq("c1092")),
+            &format!("/act/{}", uniq("c1092")),
             Some(&oidc_delegated(&key, json!(crate::auth::DELEGATED_AUD))),
             &[],
             None,
@@ -319,7 +321,7 @@ async fn c1092_oidc_delegated_aud_is_401_when_delegation_is_live_too() {
         let r = stock(
             &st,
             "GET",
-            &format!("/v1/{}", uniq("c1092")),
+            &format!("/act/{}", uniq("c1092")),
             Some(&oidc_delegated(&key, json!(["restact-test", crate::auth::DELEGATED_AUD]))),
             &[],
             None,
@@ -336,7 +338,7 @@ async fn c1092_trusted_header_with_a_delegated_bearer_is_401_when_delegation_is_
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { off: true, trusted: trusted_x_user(), ..Cfg::default() });
-        let uri = format!("/v1/{}", uniq("c1092"));
+        let uri = format!("/act/{}", uniq("c1092"));
         let ok = stock(&st, "GET", &uri, Some(&token("alice")), &[("X-Forwarded-User", "proxy-user")], None).await;
         assert_ne!(ok.status, StatusCode::UNAUTHORIZED, "[{n}] control: header + ordinary bearer: {}", ok.text);
         for (what, aud) in delegated_audiences().into_iter().chain([("string", json!(crate::auth::DELEGATED_AUD))]) {
@@ -439,7 +441,7 @@ async fn c1092_sse_refuses_a_delegated_bearer_when_delegation_is_off() {
     ] {
         let req = Request::builder()
             .method("GET")
-            .uri("/v1/c1092sse")
+            .uri("/act/c1092sse")
             .header(header::ACCEPT, "text/event-stream")
             .header(header::AUTHORIZATION, format!("Bearer {tok}"))
             .body(Body::empty())
@@ -484,7 +486,7 @@ async fn deploy_js(
     src: &str,
 ) -> crate::tests::grants_tests::Resp {
     let q = format!(
-        "/v1/modules?verb={}&kind={kind}&lang=text/javascript&exec=public",
+        "/act/modules?verb={}&kind={kind}&lang=text/javascript&exec=public",
         verb.replace('{', "%7B").replace('}', "%7D")
     );
     rq(crate::build_router(st.clone(), Vec::new()), "POST", &q, Some(tok), &[], Some("text/javascript"), src).await
@@ -554,7 +556,7 @@ async fn c1092_hook_names_follow_the_kind_rule_on_the_wasm_path() {
     let deploy = |verb: String, kind: &'static str| {
         let (st, alice, wasm) = (st.clone(), alice.clone(), wasm.clone());
         async move {
-            let q = format!("/v1/modules?verb={verb}&kind={kind}&exec=public");
+            let q = format!("/act/modules?verb={verb}&kind={kind}&exec=public");
             let req = Request::builder()
                 .method("POST")
                 .uri(q)
@@ -591,12 +593,12 @@ async fn c1092_an_undefined_hook_name_is_not_fired_by_a_put() {
     }
     let app = || crate::build_router(st.clone(), Vec::new());
     let put =
-        rq(app(), "PUT", &format!("/v1/{obj}/1"), Some(&alice), &[], Some("application/json"), r#"{"color":"red"}"#)
+        rq(app(), "PUT", &format!("/act/{obj}/1"), Some(&alice), &[], Some("application/json"), r#"{"color":"red"}"#)
             .await;
     assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
     let mut control = None;
     for _ in 0..50 {
-        let r = rq(app(), "GET", &format!("/v1/{created}"), Some(&alice), &[], None, "").await;
+        let r = rq(app(), "GET", &format!("/act/{created}"), Some(&alice), &[], None, "").await;
         if r.status == StatusCode::OK {
             control = Some(r);
             break;
@@ -604,7 +606,7 @@ async fn c1092_an_undefined_hook_name_is_not_fired_by_a_put() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(control.is_some(), "control: onCreate must have fired on the PUT (else this test proves nothing)");
-    let r = rq(app(), "GET", &format!("/v1/{fired}"), Some(&alice), &[], None, "").await;
+    let r = rq(app(), "GET", &format!("/act/{fired}"), Some(&alice), &[], None, "").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "an onFoo action must not be fired by the host: {}", r.text);
 }
 
@@ -619,7 +621,7 @@ async fn c1092_an_undefined_hook_name_runs_as_its_caller_without_elevation() {
     let put = rq(
         app(),
         "PUT",
-        &format!("/v1/{guarded}"),
+        &format!("/act/{guarded}"),
         Some(&alice),
         &[],
         Some("application/json"),
@@ -636,8 +638,8 @@ async fn c1092_an_undefined_hook_name_runs_as_its_caller_without_elevation() {
     for name in ["bump", "onFoo"] {
         let r = deploy_js(&st, &alice, &format!("{v}:{name}"), "action", &src).await;
         assert_eq!(r.status, StatusCode::CREATED, "{name}: {}", r.text);
-        let call = rq(app(), "POST", &format!("/v1/{v}:{name}"), Some(&bob), &[], Some("text/plain"), "").await;
-        let seen = rq(app(), "GET", &format!("/v1/{guarded}"), Some(&alice), &[], None, "").await;
+        let call = rq(app(), "POST", &format!("/act/{v}:{name}"), Some(&bob), &[], Some("text/plain"), "").await;
+        let seen = rq(app(), "GET", &format!("/act/{guarded}"), Some(&alice), &[], None, "").await;
         assert_eq!(
             seen.json["k"],
             json!("alice"),
@@ -673,14 +675,14 @@ async fn c1092_an_onfoo_action_gets_none_of_the_three_hooks_gates() {
         assert_eq!(r.status, StatusCode::CREATED, "{route}: {}", r.text);
         // alice grants write on the verb to everyone: the gate under test is the one `write` does not lift.
         let enc = route.replace('{', "%7B").replace('}', "%7D");
-        let got = rq(app(), "GET", &format!("/v1/{enc}/policy"), Some(&alice), &[], None, "").await;
+        let got = rq(app(), "GET", &format!("/act/{enc}/policy"), Some(&alice), &[], None, "").await;
         assert_eq!(got.status, StatusCode::OK, "{route}: {}", got.text);
         let mut pol = got.json.clone();
         pol["write"] = json!(["public"]);
         let put = rq(
             app(),
             "PUT",
-            &format!("/v1/{enc}/policy"),
+            &format!("/act/{enc}/policy"),
             Some(&alice),
             &[],
             Some("application/json"),
@@ -695,7 +697,7 @@ async fn c1092_an_onfoo_action_gets_none_of_the_three_hooks_gates() {
         let r = rq(
             app(),
             "PUT",
-            &format!("/v1/{enc}/code"),
+            &format!("/act/{enc}/code"),
             Some(&bob),
             &[],
             Some("text/javascript"),
@@ -753,14 +755,14 @@ fn echo_state() -> Arc<AppState> {
     state_with(exec, true, false)
 }
 
-/// Already holds - pins it: the verb GET path (`/v1/obj:fn?input=`), unbound and bound, percent-decoded.
+/// Already holds - pins it: the verb GET path (`/act/obj:fn?input=`), unbound and bound, percent-decoded.
 async fn c1092_input_query_feeds_the_verb_get_path() {
     let st = echo_state();
-    let (s, _, b) = get(&st, "/v1/qi:echo?input=hello%20w%C3%B6rld", "").await;
+    let (s, _, b) = get(&st, "/act/qi:echo?input=hello%20w%C3%B6rld", "").await;
     assert_eq!((s, b.as_str()), (StatusCode::OK, "hello w\u{f6}rld"));
-    let (s, _, b) = get(&st, "/v1/qi/7:echo?input=bound", "").await;
+    let (s, _, b) = get(&st, "/act/qi/7:echo?input=bound", "").await;
     assert_eq!((s, b.as_str()), (StatusCode::OK, "bound"));
-    let (s, _, b) = get(&st, "/v1/qi:echo", "").await;
+    let (s, _, b) = get(&st, "/act/qi:echo", "").await;
     assert_eq!((s, b.as_str()), (StatusCode::OK, ""), "no input, no body: empty input");
 }
 
@@ -768,7 +770,7 @@ async fn c1092_input_query_feeds_the_verb_get_path() {
 async fn c1092_input_query_feeds_the_accessor_get_paths() {
     let st = echo_state();
     for (uri, want) in
-        [("/v1/qa?input=acc", "acc"), ("/v1/qa/9?input=bound-acc", "bound-acc"), ("/v1/ql?input=lst", "lst")]
+        [("/act/qa?input=acc", "acc"), ("/act/qa/9?input=bound-acc", "bound-acc"), ("/act/ql?input=lst", "lst")]
     {
         let (s, _, b) = get(&st, uri, "").await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, want), "{uri}");
@@ -778,7 +780,7 @@ async fn c1092_input_query_feeds_the_accessor_get_paths() {
 /// A GET carrying both `?input=` and a body is refused 400 on both paths, never served from either.
 async fn c1092_a_get_with_both_input_query_and_body_is_refused() {
     let st = echo_state();
-    for uri in ["/v1/qi:echo?input=query", "/v1/qa?input=query"] {
+    for uri in ["/act/qi:echo?input=query", "/act/qa?input=query"] {
         let (s, _, b) = get(&st, uri, "body").await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{uri}: {b}");
         assert!(b.contains("invalid-input"), "{uri}: {b}");
@@ -797,7 +799,7 @@ async fn c1092_input_query_does_not_invoke_an_action_over_get() {
         Ok(ctx.input().to_vec())
     });
     let st = state_with(exec, true, false);
-    let (s, _, b) = get(&st, "/v1/qact:poke?input=x", "").await;
+    let (s, _, b) = get(&st, "/act/qact:poke?input=x", "").await;
     assert!(!s.is_success(), "GET of an action must not succeed: {s} {b}");
     assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0, "the action ran over GET");
 }

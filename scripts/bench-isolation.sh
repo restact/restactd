@@ -153,7 +153,7 @@ wait_ready() { PY wait-ready --port "$PORT" --t0 "$1" --pid "$HOST" --timeout "$
 
 deploy_base() {
   curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/wasm' --data-binary "@$WASM" \
-    "http://127.0.0.1:$PORT/v1/modules?verb=bench:a&kind=action"
+    "http://127.0.0.1:$PORT/act/modules?verb=bench:a&kind=action"
 }
 
 # A host that has booted once on an empty store: its identity key, format file and one deployed verb.
@@ -243,11 +243,11 @@ run_point() {
   if [ "$ok" = 1 ]; then
     boot_rss_json="$(PY rss --pid "$HOST")"
     local c code
-    c="$(curl -gs -o /dev/null -w '%{http_code} %{time_total}' --max-time 900 -X POST -H 'Content-Type: text/plain' -d 'a b c' "http://127.0.0.1:$PORT/v1/$last")"
+    c="$(curl -gs -o /dev/null -w '%{http_code} %{time_total}' --max-time 900 -X POST -H 'Content-Type: text/plain' -d 'a b c' "http://127.0.0.1:$PORT/act/$last")"
     code="${c%% *}"; cold_ms="$(python3 -I -c "print(round(float('${c##* }') * 1000, 1))")"
     [ "$code" = 200 ] || { ok=0; why="last route answered $code"; }
     if [ "$ok" = 1 ] && [ "$objects" -gt 0 ]; then
-      code="$(curl -gs -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/v1/things/o$((objects - 1))")"
+      code="$(curl -gs -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/act/things/o$((objects - 1))")"
       [ "$code" = 200 ] || { ok=0; why="last object answered $code"; }
     fi
   fi
@@ -256,7 +256,7 @@ run_point() {
     # The warmup runs inside `load`, so mark the log at the start and take every line after it: the
     # warmup's workers are in the phase table, as the first calls of a real host are.
     offset="$(wc -c < "$pdir/host.err" | tr -d ' ')"
-    load_json="$(PY load --port "$PORT" --path /v1/bench:a --requests "$REQUESTS" --warmup "$WARMUP" --conc "$CONC" --max-seconds "$MAX_SECONDS")"
+    load_json="$(PY load --port "$PORT" --path /act/bench:a --requests "$REQUESTS" --warmup "$WARMUP" --conc "$CONC" --max-seconds "$MAX_SECONDS")"
     rss_json="$(PY rss --pid "$HOST")"
     phases_json="$(PY phases --log "$pdir/host.err" --offset "$offset")"
   fi

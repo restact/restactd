@@ -251,7 +251,7 @@ impl Host {
     /// Deploy a JS verb; `verb` is URL-encoded here (`{id}` needs it).
     fn deploy(&self, token: Option<&str>, verb: &str) -> u16 {
         let v = verb.replace('{', "%7B").replace('}', "%7D");
-        let q = format!("/v1/modules?verb={v}&kind=action&lang=text/javascript&wall_ms=30000");
+        let q = format!("/act/modules?verb={v}&kind=action&lang=text/javascript&wall_ms=30000");
         self.call(token, "POST", &q, "text/javascript", JS_HELLO.as_bytes())
     }
     fn healthy(&self) -> bool {
@@ -339,14 +339,14 @@ fn seed_claim_after(dir: &Path, backend: &[(&str, &str)], with_verb: bool) {
     let env: Vec<(&str, &str)> = GUARD_OFF.iter().chain(backend.iter()).copied().collect();
     let h = boot(dir, &env);
     let (alice, bob, carol) = (mint("alice"), mint("bob"), mint("carol"));
-    for p in ["/v1/area/x/leaf", "/v1/area/x/other"] {
+    for p in ["/act/area/x/leaf", "/act/area/x/other"] {
         assert_eq!(h.put(Some(&bob), p) / 100, 2, "bob writes {p}");
     }
-    assert_eq!(h.put(Some(&carol), "/v1/area/x/deep/c") / 100, 2, "carol writes below area/x");
+    assert_eq!(h.put(Some(&carol), "/act/area/x/deep/c") / 100, 2, "carol writes below area/x");
     sleep_past_a_second();
-    assert_eq!(h.put(Some(&alice), "/v1/area/x") / 100, 2, "alice writes the ancestor (the guard is off)");
-    assert_eq!(h.put(Some(&alice), "/v1/solo") / 100, 2);
-    assert_eq!(h.put(Some(&alice), "/v1/solo/a") / 100, 2, "alice below her own object is no claim");
+    assert_eq!(h.put(Some(&alice), "/act/area/x") / 100, 2, "alice writes the ancestor (the guard is off)");
+    assert_eq!(h.put(Some(&alice), "/act/solo") / 100, 2);
+    assert_eq!(h.put(Some(&alice), "/act/solo/a") / 100, 2, "alice below her own object is no claim");
     if with_verb {
         assert_eq!(h.deploy(Some(&alice), "area/x:hello"), 201, "alice binds a verb to the claimed ancestor");
     }
@@ -357,9 +357,9 @@ fn seed_claim_after(dir: &Path, backend: &[(&str, &str)], with_verb: bool) {
 fn seed_claim_before(dir: &Path) {
     let h = boot(dir, GUARD_OFF);
     let (alice, bob) = (mint("alice"), mint("bob"));
-    assert_eq!(h.put(Some(&alice), "/v1/early/x") / 100, 2);
+    assert_eq!(h.put(Some(&alice), "/act/early/x") / 100, 2);
     sleep_past_a_second();
-    assert_eq!(h.put(Some(&bob), "/v1/early/x/leaf") / 100, 2);
+    assert_eq!(h.put(Some(&bob), "/act/early/x/leaf") / 100, 2);
     h.stop();
 }
 
@@ -369,8 +369,8 @@ fn seed_orphans(dir: &Path, backend: &[(&str, &str)]) {
     let env: Vec<(&str, &str)> = GUARD_OFF.iter().chain(backend.iter()).copied().collect();
     let h = boot(dir, &env);
     let (alice, bob) = (mint("alice"), mint("bob"));
-    assert_eq!(h.put(Some(&alice), "/v1/held") / 100, 2);
-    assert_eq!(h.put(Some(&alice), "/v1/mine") / 100, 2);
+    assert_eq!(h.put(Some(&alice), "/act/held") / 100, 2);
+    assert_eq!(h.put(Some(&alice), "/act/mine") / 100, 2);
     assert_eq!(h.deploy(Some(&alice), "ghost:hello"), 201, "implicit binding allows a verb on an absent object");
     assert_eq!(h.deploy(Some(&bob), "held:evil"), 201, "implicit binding allows a verb on another's object");
     assert_eq!(h.deploy(Some(&alice), "mine:hello"), 201);
@@ -383,7 +383,7 @@ fn seed_orphans(dir: &Path, backend: &[(&str, &str)]) {
 /// neither definition is an orphan.
 fn seed_crossed_pair(dir: &Path, literal_first: bool) {
     let h = boot(dir, &[]);
-    assert_eq!(h.put(None, "/v1/px") / 100, 2);
+    assert_eq!(h.put(None, "/act/px") / 100, 2);
     let (a, b) = ("px/{id}:v", "{id}/leaf:v");
     let order = if literal_first { [a, b] } else { [b, a] };
     for v in order {
@@ -396,7 +396,7 @@ fn seed_crossed_pair(dir: &Path, literal_first: bool) {
 fn seed_uncrossed(dir: &Path) {
     let h = boot(dir, &[]);
     for o in ["px", "qx"] {
-        assert_eq!(h.put(None, &format!("/v1/{o}")) / 100, 2);
+        assert_eq!(h.put(None, &format!("/act/{o}")) / 100, 2);
     }
     for v in ["px/{id}:v", "qx/{id}:v"] {
         assert_eq!(h.deploy(None, v), 201, "deploy {v}");
@@ -408,7 +408,7 @@ fn seed_uncrossed(dir: &Path) {
 fn seed_clean(dir: &Path) {
     let h = boot(dir, GUARD_OFF);
     let (alice, bob) = (mint("alice"), mint("bob"));
-    for (t, p) in [(&alice, "/v1/a1"), (&alice, "/v1/a1/b"), (&bob, "/v1/b1"), (&bob, "/v1/b2/leaf")] {
+    for (t, p) in [(&alice, "/act/a1"), (&alice, "/act/a1/b"), (&bob, "/act/b1"), (&bob, "/act/b2/leaf")] {
         assert_eq!(h.put(Some(t), p) / 100, 2, "write {p}");
     }
     h.stop();
@@ -793,7 +793,7 @@ fn the_audit_runs_beside_a_live_server_and_leaves_it_serving() {
     assert!(o.finding("area/x").is_some(), "{}", o.dump());
     assert_eq!(lock_before, tree(&d.path().join("locks")), "the audit rewrote the lock");
     assert!(h.healthy(), "the host stopped answering:\n{}", h.output());
-    assert_eq!(h.put(Some(&mint("alice")), "/v1/after-audit") / 100, 2, "the host still takes writes");
+    assert_eq!(h.put(Some(&mint("alice")), "/act/after-audit") / 100, 2, "the host still takes writes");
     // And a clean audit beside a live server exits 0.
     let c = private_tempdir::private_tempdir();
     seed_clean(c.path());
@@ -1061,7 +1061,7 @@ fn fan_out_deployments(dir: &Path, routes: &[String]) {
 
 fn store_with_one_js_verb(dir: &Path) {
     let h = boot(dir, &[]);
-    assert_eq!(h.put(None, "/v1/seed") / 100, 2);
+    assert_eq!(h.put(None, "/act/seed") / 100, 2);
     assert_eq!(h.deploy(None, "seed:v"), 201);
     h.stop();
 }
@@ -1185,7 +1185,7 @@ fn an_extra_anonymous_docs_object_is_counted() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
-    seed_stock_then_open_write(d.path(), "/v1/docs/extra", br#"{"k":"v"}"#);
+    seed_stock_then_open_write(d.path(), "/act/docs/extra", br#"{"k":"v"}"#);
     assert_counted(&audit_stock(d.path(), &fixture_docs(), HS));
 }
 
@@ -1193,7 +1193,7 @@ fn an_edited_bootstrap_doc_is_counted() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
-    seed_stock_then_open_write(d.path(), "/v1/docs/README", br#"{"document":"tampered","title":"x"}"#);
+    seed_stock_then_open_write(d.path(), "/act/docs/README", br#"{"document":"tampered","title":"x"}"#);
     assert_counted(&audit_stock(d.path(), &fixture_docs(), HS));
 }
 
@@ -1281,7 +1281,7 @@ fn stock_with_ownerless_anchors(dir: &Path) {
     let be = bootstrap_env(&fixture_docs());
     let h = boot(dir, &refs(&be));
     for a in &anchors {
-        assert_eq!(h.call(None, "PUT", &format!("/v1/{a}"), "application/json", b"{}") / 100, 2, "anchor {a}");
+        assert_eq!(h.call(None, "PUT", &format!("/act/{a}"), "application/json", b"{}") / 100, 2, "anchor {a}");
     }
     h.stop();
     for e in std::fs::read_dir(dir.join("store").join("state")).unwrap() {
@@ -1313,7 +1313,7 @@ fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
     let h = boot(d.path(), &refs(&be));
     let src = std::fs::read(manifest().join("../examples/playground/examples/counter.js")).unwrap();
     let q =
-        "/v1/modules?verb=counters/%7Bid%7D:increment&kind=action&lang=text/javascript&calls=demo:run&runs_as=owner";
+        "/act/modules?verb=counters/%7Bid%7D:increment&kind=action&lang=text/javascript&calls=demo:run&runs_as=owner";
     assert_eq!(h.call(None, "POST", q, "text/javascript", &src), 201);
     h.stop();
     let o = audit_stock(d.path(), &fixture_docs(), &guard);
@@ -1335,7 +1335,7 @@ fn seed_counters_claim(dir: &Path, tamper: bool) {
     seed_counters_claim_with(dir, &[], |h| {
         if tamper {
             assert_eq!(
-                h.call(None, "PUT", "/v1/counters", "application/json", br#"{"extra":"attr"}"#) / 100,
+                h.call(None, "PUT", "/act/counters", "application/json", br#"{"extra":"attr"}"#) / 100,
                 2,
                 "tamper"
             );
@@ -1352,7 +1352,7 @@ fn seed_counters_claim_with(dir: &Path, deeper: &[&str], open: impl Fn(&Host)) {
     env.extend_from_slice(HS);
     let h = boot(dir, &env);
     let alice = mint("alice");
-    assert_eq!(h.put(Some(&alice), "/v1/counters/alice1") / 100, 2, "alice writes below the anonymous counters");
+    assert_eq!(h.put(Some(&alice), "/act/counters/alice1") / 100, 2, "alice writes below the anonymous counters");
     for p in deeper {
         assert_eq!(h.put(Some(&alice), p) / 100, 2, "alice writes {p}");
     }
@@ -1451,7 +1451,7 @@ fn with_seed_dirs_a_deeper_descendant_under_counters_is_counted_and_named() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
-    seed_counters_claim_with(d.path(), &["/v1/counters/alice1/x"], |_| {});
+    seed_counters_claim_with(d.path(), &["/act/counters/alice1/x"], |_| {});
     let o = audit_stock(d.path(), &fixture_docs(), HS);
     assert_eq!(o.code, 3, "a descendant below counters/<id> is not an instance of the binding: {}", o.dump());
     let claim = counters_claim_lines(&o);
@@ -1473,7 +1473,7 @@ fn with_seed_dirs_a_policy_on_counters_makes_the_claim_counted() {
     let d = private_tempdir::private_tempdir();
     seed_counters_claim_with(d.path(), &[], |h| {
         assert_eq!(
-            h.call(None, "PUT", "/v1/counters", "application/json", br#"{"$policy":{"read":["owner"]}}"#) / 100,
+            h.call(None, "PUT", "/act/counters", "application/json", br#"{"$policy":{"read":["owner"]}}"#) / 100,
             2,
             "policy"
         );

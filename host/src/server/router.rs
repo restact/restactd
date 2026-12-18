@@ -117,7 +117,7 @@ async fn restore_guard(
 }
 
 /// [`build_router_with`] plus the one switch the delegation PRs move: whether
-/// the grants API (`/v1/tokens/grants`, ADR-0109 D2) is mounted live or dark.
+/// the grants API (`/act/tokens/grants`, ADR-0109 D2) is mounted live or dark.
 pub(crate) fn build_router_assembled(
     state: Arc<AppState>,
     custom_routes: Vec<RouteSpec>,
@@ -142,23 +142,23 @@ pub(crate) fn build_router_assembled(
         );
     // Path-scoped sub-token mint (ADR-0092 D2): a strictly-attenuated,
     // read-only, single-prefix-confined, short-lived credential minted from an
-    // authenticated caller's own authority. A static route, like `/v1/modules`
+    // authenticated caller's own authority. A static route, like `/act/modules`
     // (it shadows an object literally named `tokens`), mounted unless the
     // operator set `RESTACT_SUB_TOKENS` off (restact#186). The switch gates
     // minting only; an issued sub-token still verifies.
     if state.sub_tokens_enabled {
         router = router.route(
-            "/v1/tokens/sub",
+            "/act/tokens/sub",
             post(sub_tokens::mint_sub_token)
                 .options(sub_tokens::options_mint_sub_token)
                 .fallback(sub_tokens::mint_not_allowed),
         );
     } else {
         // Off: the path stays reserved. Every method answers 404 here instead of
-        // falling through to the `/v1/{*path}` data plane, where a deployed
+        // falling through to the `/act/{*path}` data plane, where a deployed
         // `tokens/...` accessor could capture a client's bearer posted to the
         // well-known mint path.
-        router = router.route("/v1/tokens/sub", axum::routing::any(not_found));
+        router = router.route("/act/tokens/sub", axum::routing::any(not_found));
     }
     router = router
         .route(
@@ -175,34 +175,34 @@ pub(crate) fn build_router_assembled(
                 .options(|| async { options_response(PROBE_METHODS) })
                 .fallback(|| async { not_allowed(PROBE_METHODS) }),
         )
-        // The object collection (the noun; ADR-0028): `GET /v1` lists the caller's
-        // readable objects; `OPTIONS /v1` advertises the methods. Distinct from
-        // `/v1/modules` and the `/v1/{*path}` catch-all (which needs ≥1 segment),
+        // The object collection (the noun; ADR-0028): `GET /act` lists the caller's
+        // readable objects; `OPTIONS /act` advertises the methods. Distinct from
+        // `/act/modules` and the `/act/{*path}` catch-all (which needs ≥1 segment),
         // so there's no route overlap.
         .route(
-            "/v1",
+            "/act",
             get(list_objects_handler)
                 .options(|| async { options_response(COLLECTION_METHODS) })
                 .fallback(|| async { not_allowed(COLLECTION_METHODS) }),
         )
         .route(
-            "/v1/modules",
+            "/act/modules",
             post(upload_module)
                 .options(|| async { options_response(MODULES_METHODS) })
                 .fallback(|| async { not_allowed(MODULES_METHODS) }),
         )
-        // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
-        // action) and `/v1/<obj>:<verb>/<property>` (the code/policy/meta
+        // Catch-all for `/act/<obj>:<verb>` (invocation: GET function / POST
+        // action) and `/act/<obj>:<verb>/<property>` (the code/policy/meta
         // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.
         .route(
-            "/v1/{*path}",
-            get(handle_v1)
-                .head(handle_v1)
-                .post(handle_v1)
-                .put(handle_v1)
-                .patch(handle_v1)
-                .delete(handle_v1)
-                .options(handle_v1),
+            "/act/{*path}",
+            get(handle_act)
+                .head(handle_act)
+                .post(handle_act)
+                .put(handle_act)
+                .patch(handle_act)
+                .delete(handle_act)
+                .options(handle_act),
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         // Owner-scoped listing beside the item route (ADR-0049).
@@ -264,35 +264,35 @@ pub(crate) fn build_router_assembled(
         // they shadow objects literally named `schedules`/`subscriptions` (the
         // `modules` precedent).
         .route(
-            "/v1/schedules",
+            "/act/schedules",
             post(registrations::create_schedule)
                 .get(registrations::list_schedules)
                 .options(registrations::options_collection)
                 .fallback(registrations::collection_not_allowed),
         )
         .route(
-            "/v1/schedules/{id}",
+            "/act/schedules/{id}",
             get(registrations::schedule_item)
                 .delete(registrations::schedule_item)
                 .options(registrations::options_item)
                 .fallback(registrations::item_not_allowed),
         )
         .route(
-            "/v1/subscriptions",
+            "/act/subscriptions",
             post(registrations::create_subscription)
                 .get(registrations::list_subscriptions)
                 .options(registrations::options_collection)
                 .fallback(registrations::collection_not_allowed),
         )
         .route(
-            "/v1/subscriptions/{id}",
+            "/act/subscriptions/{id}",
             get(registrations::subscription_item)
                 .delete(registrations::subscription_item)
                 .options(registrations::options_item)
                 .fallback(registrations::item_not_allowed),
         );
     // ADR-0109 D12: the grants API and the exchange are reserved paths. Static
-    // routes beside the `/v1/{*path}` wildcard, like `/v1/tokens/sub`, so an
+    // routes beside the `/act/{*path}` wildcard, like `/act/tokens/sub`, so an
     // object can never be created where they will live. Dark (every method,
     // `404`) until delegation is advertised.
     router = router.merge(if grants_live { grants::live_routes() } else { grants::dark_routes() });
@@ -302,7 +302,7 @@ pub(crate) fn build_router_assembled(
     // other request-size refusal is. Layered here, before the embedder routes and the MCP facet
     // exist, so their own 413 bodies are never rewritten.
     router = router.layer(axum::middleware::from_fn(body_limit_problem_middleware));
-    // Custom routes (ADR-0052 Phase 2): the non-`/v1` surfaces an embedder mounts via
+    // Custom routes (ADR-0052 Phase 2): the non-`/act` surfaces an embedder mounts via
     // `HostBuilder::register_route` (WebFinger, ActivityPub actor/inbox, …). Added
     // before DefaultBodyLimit + before state is baked in, so each sees the same
     // limits and the shared `AppState`. The stock host registers none (empty vec → no
@@ -334,7 +334,7 @@ pub(crate) fn build_router_assembled(
         // ADR-0100 D4: `http.server` is ROUTER-WIDE — "one
         // trace per inbound HTTP request" — applied here at the outermost
         // router (replacing the former `MethodRouter::layer` +
-        // `fallback_service` pair scoped to `/v1/{*path}` only), so every route this function registers (the static
+        // `fallback_service` pair scoped to `/act/{*path}` only), so every route this function registers (the static
         // management plane, `/operations/*`, custom embedder routes, the MCP
         // facet, the unmatched-path fallback, …) gets exactly one span, with
         // `http.route` present only for a route axum actually matched (the

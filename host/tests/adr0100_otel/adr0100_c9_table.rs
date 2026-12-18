@@ -130,12 +130,12 @@ fn c9_pin3b_exported_instruments_match_their_d5_rows() {
     let who = Some("c9-table-user");
     assert_eq!(deploy_js(&host, who, "c9ws/{id}:touch", "action", PUBLISH_JS), 201, "deploy fixture verb");
     for i in 0..3 {
-        assert_eq!(call(&host, "POST", "/v1/c9ws/w1:touch", who, None, "x"), 200, "invoke #{i}");
+        assert_eq!(call(&host, "POST", "/act/c9ws/w1:touch", who, None, "x"), 200, "invoke #{i}");
     }
-    let put = call(&host, "PUT", "/v1/c9ws/obj", who, Some("application/json"), r#"{"k":"v"}"#);
+    let put = call(&host, "PUT", "/act/c9ws/obj", who, Some("application/json"), r#"{"k":"v"}"#);
     assert!((200..300).contains(&put), "PUT object: {put}");
-    assert_eq!(call(&host, "GET", "/v1/c9ws/obj", who, None, ""), 200, "GET object");
-    assert_eq!(call(&host, "GET", "/v1/c9ws/obj", None, None, ""), 200, "anonymous GET object");
+    assert_eq!(call(&host, "GET", "/act/c9ws/obj", who, None, ""), 200, "GET object");
+    assert_eq!(call(&host, "GET", "/act/c9ws/obj", None, None, ""), 200, "anonymous GET object");
 
     let (reqs, points) = stop_and_collect(&mut host, &stub);
     let mut failures = Vec::new();

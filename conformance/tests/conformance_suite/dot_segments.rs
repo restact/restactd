@@ -70,11 +70,11 @@ fn removed(path: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
-/// Routes the runner deployed through `POST /v1/modules?verb=...`, as a stored fixture would be.
+/// Routes the runner deployed through `POST /act/modules?verb=...`, as a stored fixture would be.
 type Deployed = Arc<Mutex<Vec<String>>>;
 
 fn answer(path: &str, deployed: &Deployed) -> Reply {
-    if deployed.lock().unwrap().iter().any(|r| format!("/v1/{r}") == path) {
+    if deployed.lock().unwrap().iter().any(|r| format!("/act/{r}") == path) {
         Reply::json(200, json!({"ok": true}))
     } else {
         problem(404, "not-found")
@@ -108,7 +108,7 @@ fn server(kind: Server) -> (stub::Stub, Arc<Mutex<Vec<String>>>) {
             );
         }
         log.lock().unwrap().push(req.path().to_string());
-        if req.method == "POST" && req.path() == "/v1/modules" {
+        if req.method == "POST" && req.path() == "/act/modules" {
             if kind != Server::NothingDeployed {
                 let route = req.query("verb").unwrap_or_default();
                 deployed.lock().unwrap().push(route.split('&').next().unwrap_or("").to_string());
@@ -201,13 +201,13 @@ fn default_raw_target_mode_matrix_wire_targets_and_bare_400() {
     let (rep, seen) = run(Server::Strict, false, &[]);
     assert_eq!(tags(&rep), ["PASS", "PASS", "PASS"].map(String::from), "Strict: {}", rep.dump());
     for want in [
-        "/v1/dotseg/x/../ok:probe",
-        "/v1/dotseg/./ok:probe",
-        "/v1/dotseg/x/%2E%2E/ok:probe",
-        "/v1/dotseg/x/%2e%2E/ok:probe",
-        "/v1/dotseg/%2E/ok:probe",
-        "/v1/dotseg/%2E%2E:noise",
-        "/v1/dotseg/%2e:noise",
+        "/act/dotseg/x/../ok:probe",
+        "/act/dotseg/./ok:probe",
+        "/act/dotseg/x/%2E%2E/ok:probe",
+        "/act/dotseg/x/%2e%2E/ok:probe",
+        "/act/dotseg/%2E/ok:probe",
+        "/act/dotseg/%2E%2E:noise",
+        "/act/dotseg/%2e:noise",
     ] {
         assert!(seen.iter().any(|t| t == want), "the runner never sent {want}; saw {seen:?}");
     }
@@ -306,7 +306,7 @@ fn remaining_dot_names_literal_and_encoded_are_sent_and_refused_in_both_modes() 
     for normalized in [false, true] {
         let (rep, seen) = run(Server::Strict, normalized, &[]);
         assert_eq!(rep.tag("CORE/ADDR-05"), "PASS", "normalized={normalized}: {}", rep.dump());
-        for want in ["/v1/dotseg/..:noise", "/v1/dotseg/%2E%2E:noise", "/v1/dotseg/%2e:noise"] {
+        for want in ["/act/dotseg/..:noise", "/act/dotseg/%2E%2E:noise", "/act/dotseg/%2e:noise"] {
             assert!(seen.iter().any(|t| t == want), "normalized={normalized}: runner never sent {want}; saw {seen:?}");
         }
     }

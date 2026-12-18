@@ -196,10 +196,10 @@ async fn vnd_native_verbs_over_http() {
         let fx = Fx::new(b.store.clone());
         let t = &fx.t;
         // N1 control.
-        let r = call(&fx.st, "POST", &format!("/v1/{t}nv:ok"), Some(&fx.bob), "").await;
+        let r = call(&fx.st, "POST", &format!("/act/{t}nv:ok"), Some(&fx.bob), "").await;
         assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "ok"), "[{n}] N1");
         // N2: neither a native nor an upload resolves.
-        let r = call(&fx.st, "POST", &format!("/v1/{t}nv:nosuch"), Some(&fx.bob), "").await;
+        let r = call(&fx.st, "POST", &format!("/act/{t}nv:nosuch"), Some(&fx.bob), "").await;
         assert_eq!(
             (r.status, r.code().as_str(), r.json["detail"].as_str()),
             (StatusCode::NOT_FOUND, "verb-not-deployed", Some("no verb deployed")),
@@ -207,14 +207,14 @@ async fn vnd_native_verbs_over_http() {
             r.text
         );
         // N4: a native whose result carries the code is answered not-found at its own frame, message kept.
-        let r = call(&fx.st, "POST", &format!("/v1/{t}nv:forge"), Some(&fx.bob), "").await;
+        let r = call(&fx.st, "POST", &format!("/act/{t}nv:forge"), Some(&fx.bob), "").await;
         assert_eq!((r.status, r.code().as_str()), (StatusCode::NOT_FOUND, "not-found"), "[{n}] N4: {}", r.text);
         assert!(r.text.contains("FORGED-NATIVE"), "[{n}] N4 keeps the message: {}", r.text);
         // Control: a native's own not-found.
-        let r = call(&fx.st, "POST", &format!("/v1/{t}nv:nf"), Some(&fx.bob), "").await;
+        let r = call(&fx.st, "POST", &format!("/act/{t}nv:nf"), Some(&fx.bob), "").await;
         assert_eq!((r.status, r.code().as_str()), (StatusCode::NOT_FOUND, "not-found"), "[{n}] {}", r.text);
         // H5 control: wrong method on a native action.
-        let r = call(&fx.st, "GET", &format!("/v1/{t}nv:ok"), Some(&fx.bob), "").await;
+        let r = call(&fx.st, "GET", &format!("/act/{t}nv:ok"), Some(&fx.bob), "").await;
         assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "[{n}] H5");
         // D5, native tier: what NativeCtx::compose returns, and C10 for a native callee.
         let want = [
@@ -223,11 +223,11 @@ async fn vnd_native_verbs_over_http() {
             ("callnf", "ERR:not-found:NATIVE-NF"),
         ];
         for (verb, expect) in want {
-            let r = call(&fx.st, "POST", &format!("/v1/{t}nv:{verb}"), Some(&fx.bob), "").await;
+            let r = call(&fx.st, "POST", &format!("/act/{t}nv:{verb}"), Some(&fx.bob), "").await;
             assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, expect), "[{n}] {verb}");
         }
         // C4 from a native: an unaddressable target is never absence.
-        let r = call(&fx.st, "POST", &format!("/v1/{t}nv:callbad"), Some(&fx.bob), "").await;
+        let r = call(&fx.st, "POST", &format!("/act/{t}nv:callbad"), Some(&fx.bob), "").await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
         assert!(r.text.starts_with("ERR:") && !r.text.starts_with("ERR:verb-not-deployed"), "[{n}] C4: {}", r.text);
     }
@@ -241,7 +241,7 @@ async fn vnd_a_native_verbs_malformed_code_becomes_invalid_input_with_the_messag
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone());
-        let r = call(&fx.st, "POST", &format!("/v1/{}nv:badcode", fx.t), Some(&fx.bob), "").await;
+        let r = call(&fx.st, "POST", &format!("/act/{}nv:badcode", fx.t), Some(&fx.bob), "").await;
         assert_eq!(
             (r.status, r.code().as_str()),
             (StatusCode::UNPROCESSABLE_ENTITY, "invalid-input"),
@@ -274,7 +274,7 @@ async fn deploy_probe(fx: &Fx, wasm: &[u8], route: &str, extra: &str) {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/v1/modules?{q}"))
+                .uri(format!("/act/modules?{q}"))
                 .header(header::AUTHORIZATION, format!("Bearer {}", fx.alice))
                 .header(header::CONTENT_TYPE, "application/wasm")
                 .body(Body::from(wasm.to_vec()))
@@ -302,7 +302,7 @@ async fn vnd_wasm_tier_composition_and_forgery() {
         let run = |route: String, script: String| {
             let st = fx.st.clone();
             let tok = fx.bob.clone();
-            async move { call(&st, "POST", &format!("/v1/{route}"), Some(&tok), &script).await }
+            async move { call(&st, "POST", &format!("/act/{route}"), Some(&tok), &script).await }
         };
         // The veto commands: `raise <code> <message>` ends the invocation with that error.
         // Control first (passes today when the probe has the new commands): a Wasm veto's own not-found.
@@ -373,7 +373,7 @@ async fn mcp_invoke(st: &Arc<AppState>, route: &str) -> Value {
 async fn the_mcp_facet_answers_an_over_cap_route_like_http() {
     let st = crate::tests::http_tests::with_mcp_enabled(crate::tests::http_tests::fresh_state());
     let route = format!("{}:v", "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES + 1));
-    let http = call(&st, "POST", &format!("/v1/{route}"), None, "").await;
+    let http = call(&st, "POST", &format!("/act/{route}"), None, "").await;
     let m = mcp_invoke(&st, &route).await;
     assert_eq!(m["result"]["isError"], true, "{m}");
     assert_eq!(http.status, StatusCode::BAD_REQUEST, "{}", http.text);
@@ -385,7 +385,7 @@ async fn the_mcp_facet_answers_an_over_cap_route_like_http() {
 #[tokio::test(flavor = "multi_thread")]
 async fn vnd_the_mcp_facet_answers_like_http() {
     let st = crate::tests::http_tests::with_mcp_enabled(crate::tests::http_tests::fresh_state());
-    let http = call(&st, "POST", "/v1/nope:nope", None, "").await;
+    let http = call(&st, "POST", "/act/nope:nope", None, "").await;
     let m = mcp_invoke(&st, "nope:nope").await;
     assert_eq!(m["result"]["isError"], true, "{m}");
     assert_eq!(m["result"]["structuredContent"]["status"], http.status.as_u16(), "same status as HTTP: {m}");

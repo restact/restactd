@@ -98,7 +98,7 @@ fn shape_wall_http_answers_504_timeout() {
                 let deploy = |q: String| {
                     let (st, wasm) = (st.clone(), wasm.clone());
                     async move {
-                        let (s, _, t) = http(&st, "POST", &format!("/v1/modules?{q}"), "application/wasm", wasm).await;
+                        let (s, _, t) = http(&st, "POST", &format!("/act/modules?{q}"), "application/wasm", wasm).await;
                         assert_eq!(s, StatusCode::CREATED, "deploy: {t}");
                     }
                 };
@@ -111,7 +111,7 @@ fn shape_wall_http_answers_504_timeout() {
                 for path in std::iter::once("p".to_string()).chain((0..CHILDREN).map(child)).chain(["sp/x".to_string()])
                 {
                     let (s, _, t) =
-                        http(&st, "PUT", &format!("/v1/{path}"), "application/json", br#"{"k":"1"}"#.to_vec()).await;
+                        http(&st, "PUT", &format!("/act/{path}"), "application/json", br#"{"k":"1"}"#.to_vec()).await;
                     assert_eq!(s, StatusCode::CREATED, "seed {path}: {t}");
                 }
                 st
@@ -120,7 +120,7 @@ fn shape_wall_http_answers_504_timeout() {
         rt.block_on(async {
             let spin = tokio::time::timeout(
                 MARGIN,
-                http(&st, "POST", "/v1/sp/x:spin", "text/plain", b"setbytes-spin text/plain x".to_vec()),
+                http(&st, "POST", "/act/sp/x:spin", "text/plain", b"setbytes-spin text/plain x".to_vec()),
             )
             .await
             .unwrap_or_else(|_| panic!("the spin verb was not cut within {MARGIN:?}"));
@@ -130,7 +130,7 @@ fn shape_wall_http_answers_504_timeout() {
             write_first_later(&d, &child(0), saved, wrote.clone());
             let t = Instant::now();
             let shape =
-                tokio::time::timeout(MARGIN, http(&st, "POST", "/v1/wl:shape", "text/plain", b"shapeat p".to_vec()))
+                tokio::time::timeout(MARGIN, http(&st, "POST", "/act/wl:shape", "text/plain", b"shapeat p".to_vec()))
                     .await
                     .unwrap_or_else(|_| panic!("the shape call never answered within {MARGIN:?}"));
             (spin, shape, t.elapsed(), wrote.get().is_some())

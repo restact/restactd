@@ -867,7 +867,7 @@ pub struct Query {
     pub order_by: Option<String>,
     /// Descending instead of ascending.
     pub descending: bool,
-    /// Optional single `key == value` equality predicate (the `GET /v1?filter=` grammar).
+    /// Optional single `key == value` equality predicate (the `GET /act?filter=` grammar).
     pub predicate: Option<(String, String)>,
     /// Max rows to return. `0` = unbounded (the caller bounds it).
     pub limit: usize,
@@ -2114,7 +2114,7 @@ pub trait Store: Send + Sync {
     }
 
     /// Delete an object's stored state and remove it from the object index, so it
-    /// no longer appears in `list_objects` (`GET /v1`). Backs `DELETE /v1/<obj>`
+    /// no longer appears in `list_objects` (`GET /act`). Backs `DELETE /act/<obj>`
     /// (ADR-0028 "prune-on-DELETE" / ADR-0030). Deleting a path that was never
     /// written is a silent no-op. The store is a pure persistence layer and does
     /// NOT apply the addressability rule (the caller does), so this also removes an
@@ -2146,7 +2146,7 @@ pub trait Store: Send + Sync {
     /// written, plus the internal `@shared/<def>` keys. The store is a pure
     /// persistence layer and does NOT apply the addressability rule; callers
     /// filter to client-addressable paths (`is_addressable_object_path`). Backs
-    /// the object-listing endpoint (`GET /v1`, ADR-0028).
+    /// the object-listing endpoint (`GET /act`, ADR-0028).
     ///
     /// Order is **unspecified** (`MemStore` returns hash-map order); a caller that
     /// needs a stable order must sort — the executor's `object_paths` does, and is
@@ -2613,7 +2613,7 @@ pub struct GrantSnapshot {
     pub claims: std::collections::BTreeMap<String, String>,
 }
 
-/// What `PATCH /v1/tokens/grants/{id}` may change (ADR-0109 D2). A patch writes
+/// What `PATCH /act/tokens/grants/{id}` may change (ADR-0109 D2). A patch writes
 /// ONLY these fields, so a stale PATCH can never write back a field an exchange
 /// owns (`last_used_at`, `secret_hash`, `exchanged_at`): see
 /// [`Store::patch_grant_fields`].
@@ -3402,7 +3402,7 @@ pub struct FsStore {
     /// Object-path index (`objects.json`). The state filename is a hash of the
     /// path (`state_path`), so a path is otherwise unrecoverable from disk — this
     /// records every key passed to `put_attrs` so `list_objects` can enumerate
-    /// them for `GET /v1` (ADR-0028). Holds raw keys (concrete paths AND the
+    /// them for `GET /act` (ADR-0028). Holds raw keys (concrete paths AND the
     /// internal `@shared/<def>` keys); the addressability filter is applied by the
     /// caller, not here.
     ///
@@ -5433,7 +5433,7 @@ impl Store for FsStore {
         // fresh, drop the path, write back, and update the per-process cache so a
         // later `list_objects`/`put_attrs` stays consistent. The state filename is
         // a hash of the path, so without this prune the path would linger in
-        // `objects.json` and `GET /v1` would list a deleted object.
+        // `objects.json` and `GET /act` would list a deleted object.
         let mut cached = self.objects.lock_safe();
         let mut idx = read_object_index(&self.objects_path)?;
         if idx.remove(object_path) {

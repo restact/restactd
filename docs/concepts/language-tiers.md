@@ -8,7 +8,7 @@ Every verb runs as a WebAssembly component in one sandbox. What differs is how i
 | JavaScript | a `.js` source file | no | the shared QuickJS runner |
 | Python | a `.py` source file | no | the shared monty runner |
 
-The upload names its language with the `?lang=` query parameter on `POST /v1/modules` (`lang=text/javascript` or `lang=text/x-python`), or with the `Content-Type` header on a `PUT` to `…:verb/code`. A server accepts only the languages in `service.acceptedSourceLanguages` in [discovery](discovery.md). A language the server does not offer returns `415 unsupported-language`. On `POST /v1/modules`, a body that is not WebAssembly and has no `?lang=` is read as a component and fails with `400 invalid-component`, whatever its `Content-Type`.
+The upload names its language with the `?lang=` query parameter on `POST /act/modules` (`lang=text/javascript` or `lang=text/x-python`), or with the `Content-Type` header on a `PUT` to `…:verb/code`. A server accepts only the languages in `service.acceptedSourceLanguages` in [discovery](discovery.md). A language the server does not offer returns `415 unsupported-language`. On `POST /act/modules`, a body that is not WebAssembly and has no `?lang=` is read as a component and fails with `400 invalid-component`, whatever its `Content-Type`.
 
 ## Components
 

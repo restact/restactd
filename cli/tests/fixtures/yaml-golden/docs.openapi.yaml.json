@@ -73,7 +73,7 @@
         "type": "object"
       },
       "RestactObjectPolicy": {
-        "description": "An object's effective object-level policy (ADR-0031), returned by GET /v1/<obj>?meta=policy. Each dimension is a list of canonical subject tokens (public / owner / sub: / role: / scope: / claim:); defaults are filled for any dimension $policy left unset.",
+        "description": "An object's effective object-level policy (ADR-0031), returned by GET /act/<obj>?meta=policy. Each dimension is a list of canonical subject tokens (public / owner / sub: / role: / scope: / claim:); defaults are filled for any dimension $policy left unset.",
         "properties": {
           "delete": {
             "items": {
@@ -311,7 +311,7 @@
         }
       ]
     },
-    "/v1": {
+    "/act": {
       "get": {
         "operationId": "listObjects",
         "parameters": [
@@ -380,7 +380,7 @@
         "summary": "List the objects that have stored data and are readable by the caller."
       }
     },
-    "/v1/docs/{id}": {
+    "/act/docs/{id}": {
       "delete": {
         "operationId": "deleteDoc",
         "responses": {
@@ -474,7 +474,7 @@
         "summary": "Merge string-valued members (the owner may also set the reserved $policy)."
       }
     },
-    "/v1/docs/{id}:archive": {
+    "/act/docs/{id}:archive": {
       "parameters": [
         {
           "$ref": "#/components/parameters/DocId"
@@ -503,7 +503,7 @@
         }
       }
     },
-    "/v1/docs/{id}:summarize": {
+    "/act/docs/{id}:summarize": {
       "parameters": [
         {
           "$ref": "#/components/parameters/DocId"
@@ -634,7 +634,7 @@
         }
       }
     },
-    "/v1/docs/{id}:wordCount": {
+    "/act/docs/{id}:wordCount": {
       "get": {
         "operationId": "wordCount",
         "responses": {

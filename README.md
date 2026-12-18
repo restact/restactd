@@ -13,8 +13,8 @@ AI agent. Review the code, add it to the library and share the **shortlist** lin
 The next member who opens it gets an answer from the current collection.
 
 ```http
-GET /v1/library                       # all the books
-GET /v1/library:shortlist?input=300    # titles that fit the page limit
+GET /act/library                       # all the books
+GET /act/library:shortlist?input=300    # titles that fit the page limit
 ```
 
 The shortlist is a **verb**, a small program attached to an object over HTTP.
@@ -59,7 +59,7 @@ In a second terminal, save three books on an object called `library`. The first
 
 ```sh
 BASE=http://127.0.0.1:8080
-curl -sS -i -X PUT "$BASE/v1/library" -H 'Content-Type: application/json' \
+curl -sS -i -X PUT "$BASE/act/library" -H 'Content-Type: application/json' \
   --data '{
     "books": [
       {"title":"Dune", "pages":412},
@@ -76,7 +76,7 @@ Send the JavaScript itself in the request body. Each time someone calls this
 Script verbs return JSON by default, so the array of titles needs no extra settings.
 
 ```sh
-curl -sS -X POST "$BASE/v1/modules?verb=library:shortlist&kind=function&lang=text/javascript" \
+curl -sS -X POST "$BASE/act/modules?verb=library:shortlist&kind=function&lang=text/javascript" \
   --data 'function invoke(input) {
     const limit = Number(input)
     return obj.get("books")
@@ -88,7 +88,7 @@ curl -sS -X POST "$BASE/v1/modules?verb=library:shortlist&kind=function&lang=tex
 The server describes the new verb. Now call it.
 
 ```sh
-curl -sS "$BASE/v1/library:shortlist?input=300"
+curl -sS "$BASE/act/library:shortlist?input=300"
 ```
 
 ```json

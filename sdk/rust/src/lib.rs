@@ -73,7 +73,7 @@
 //! ```
 //!
 //! The resulting `target/wasm32-wasip2/release/<crate>.wasm` is the component you upload to a
-//! REST:ACT host (`POST /v1/modules?verb=docs:wordCount&kind=function`).
+//! REST:ACT host (`POST /act/modules?verb=docs:wordCount&kind=function`).
 
 #[cfg(all(feature = "json", feature = "object"))]
 mod canonical;

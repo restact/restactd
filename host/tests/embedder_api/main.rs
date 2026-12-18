@@ -16,6 +16,7 @@ pub(crate) mod shared_compile_cache;
 
 mod adr0108_born_private_policy;
 mod adr0121_builder_seam;
+mod api_root_route_2251;
 mod boot_error_returned_844;
 mod boot_error_type_844;
 mod boot_logging_844;

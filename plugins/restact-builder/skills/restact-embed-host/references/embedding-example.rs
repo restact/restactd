@@ -49,7 +49,7 @@ fn main() -> std::process::ExitCode {
                 Ok(serde_json::to_vec(&serde_json::json!({ "count": n + 1 })).unwrap_or_default())
             }),
         )
-        // ── a custom route the /v1 protocol doesn't define: WebFinger ────────────────
+        // ── a custom route the /act protocol doesn't define: WebFinger ────────────────
         // The handler is a sync Fn(RouteContext) -> Result<RouteResponse, RouteError> run on
         // the blocking pool. Auth is the handler's own concern; this one is public.
         .register_route(

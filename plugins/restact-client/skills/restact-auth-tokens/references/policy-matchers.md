@@ -14,9 +14,9 @@ grants); a single matcher may be written as a bare string.
 | `scope:<s>` | caller's token carries the scope | `scope` (space-separated) |
 | `claim:<k>=<v>` | scalar claim equality | any other string/number/bool claim |
 | `prop:<name>` | caller's subject equals THIS object's `<name>` property value (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data. Use `obj.setSubject(name)` to store the real subject. On a pairwise host, outside the verb owner's own chain this requires `identity:disclose` on a non-delegated credential. The default `caller.subject()` is pairwise. |
-| `readers:<path>` | caller may currently `read` the object at `<path>` — the same decision a `GET /v1/<path>` by that caller would reach (feature `readers-matchers`, ADR-0108; valid ONLY in verb policy — `400` in object `$policy` and property ACLs) | the object's `$policy`/anchor at request time |
+| `readers:<path>` | caller may currently `read` the object at `<path>` — the same decision a `GET /act/<path>` by that caller would reach (feature `readers-matchers`, ADR-0108; valid ONLY in verb policy — `400` in object `$policy` and property ACLs) | the object's `$policy`/anchor at request time |
 
-## Verb policy (`GET`/`PUT /v1/<obj>:<verb>/policy`)
+## Verb policy (`GET`/`PUT /act/<obj>:<verb>/policy`)
 
 ```json
 { "read": "public", "execute": ["role:editor", "role:admin"], "write": "owner" }
@@ -25,7 +25,7 @@ grants); a single matcher may be written as a bare string.
 - Dimensions: `read` (see code/meta), `execute` (invoke), `write` (replace
   code/policy/props). `owner` is set at deploy and readable in `…/policy`.
 - Defaults: on a host advertising `verb-private-default` (ADR-0108) a verb
-  deployed through `POST /v1/modules` is born `owner` for `read`, `execute` and
+  deployed through `POST /act/modules` is born `owner` for `read`, `execute` and
   `write`; `exec=public` at deploy opens `execute`. Older hosts: `read`/`execute`
   = `public`, `write` = `owner`.
 - `readers:<path>` shares a verb with whoever can see an object, live: sharing
@@ -49,14 +49,14 @@ grants); a single matcher may be written as a bare string.
 
 ```sh
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/v1/rooms/lobby"
+  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 ```
 
 - Dimensions: `read`, `write`, `delete`. Default = public-read / owner-write /
   owner-delete. Writing a dimension **replaces** its list — include `owner`
   again if you still want it.
 - Set only by the object's owner (the anchor's owner when governed; a nested anchor's policy is managed by the anchor above it), who needs no `write` grant; read back, by the same principal only, with
-  `GET /v1/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
+  `GET /act/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
 - `$owner` is separate and **fixed**: it can only restate the current owner
   (a no-op); any other value or caller is `403`. Lend access with `$policy`. An operator can recover ownership via `POST /admin/reown` (`RESTACT_ADMIN_REOWN`).
 

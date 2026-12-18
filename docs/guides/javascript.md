@@ -38,7 +38,7 @@ A verb is a function or an action. A function has no side effects, is called wit
 
    ```sh
    curl -gX POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
-     'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript&produces=text/plain'
+     'localhost:8080/act/modules?verb=greet:hello&kind=function&lang=text/javascript&produces=text/plain'
    ```
 
    `produces=text/plain` declares that the response is text. A script verb answers `application/json` unless it declares another type, so a verb that returns text sets `produces=text/plain`.
@@ -48,19 +48,19 @@ A verb is a function or an action. A function has no side effects, is called wit
 3. Call it.
 
    ```sh
-   curl -g 'localhost:8080/v1/greet:hello?input=Ada'
+   curl -g 'localhost:8080/act/greet:hello?input=Ada'
    ```
 
    ```text
    Hello, Ada!
    ```
 
-   A request body works too: `curl -g -X GET --data-binary 'Grace' localhost:8080/v1/greet:hello`.
+   A request body works too: `curl -g -X GET --data-binary 'Grace' localhost:8080/act/greet:hello`.
 
 4. Try the wrong method. The host enforces the function/action split.
 
    ```sh
-   curl -gX POST localhost:8080/v1/greet:hello
+   curl -gX POST localhost:8080/act/greet:hello
    ```
 
    ```json
@@ -85,19 +85,19 @@ function invoke(input) {
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
-  'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript'
-curl -g 'localhost:8080/v1/greet:hello?input=Ada'
+  'localhost:8080/act/modules?verb=greet:hello&kind=function&lang=text/javascript'
+curl -g 'localhost:8080/act/greet:hello?input=Ada'
 ```
 
 ```json
 {"greeting":"Hello, Ada!","length":3}
 ```
 
-`GET /v1/greet:hello/code` with `Accept: text/javascript` returns the stored source. A script that does not parse is refused at upload with `422` and `restact_code: invalid-source`, and the stored version stays as it was:
+`GET /act/greet:hello/code` with `Accept: text/javascript` returns the stored source. A script that does not parse is refused at upload with `422` and `restact_code: invalid-source`, and the stored version stays as it was:
 
 ```sh
 curl -gX PUT -H 'Content-Type: text/javascript' --data-binary 'function invoke( {' \
-  localhost:8080/v1/greet:hello/code
+  localhost:8080/act/greet:hello/code
 ```
 
 ```json
@@ -120,10 +120,10 @@ function invoke(input) {
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/modules?verb=pages/%7Bid%7D:view&kind=action&lang=text/javascript'
-curl -gX POST localhost:8080/v1/pages/home:view
-curl -gX POST localhost:8080/v1/pages/home:view
-curl localhost:8080/v1/pages/home
+  'localhost:8080/act/modules?verb=pages/%7Bid%7D:view&kind=action&lang=text/javascript'
+curl -gX POST localhost:8080/act/pages/home:view
+curl -gX POST localhost:8080/act/pages/home:view
+curl localhost:8080/act/pages/home
 ```
 
 ```json
@@ -189,7 +189,7 @@ function invoke(input) {
 On a host with no authentication configured, every caller is anonymous and the answer is `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`. Absent values are `undefined`, so `JSON.stringify` leaves them out. With a bearer token for `alice` that carries `roles: ["editor"]`:
 
 ```sh
-curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
+curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/act/util:whoami
 ```
 
 ```json
@@ -205,13 +205,13 @@ curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return i.toUpperCase(); }' \
-  'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
+  'localhost:8080/act/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
 
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return compose("util:shout", "hello " + i); }' \
-  'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
+  'localhost:8080/act/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
 
-curl -g 'localhost:8080/v1/util:greetLoud?input=ada'
+curl -g 'localhost:8080/act/util:greetLoud?input=ada'
 ```
 
 ```text

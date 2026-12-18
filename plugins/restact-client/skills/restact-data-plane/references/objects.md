@@ -1,11 +1,11 @@
-# Object data semantics (`/v1/<obj>` — the noun)
+# Object data semantics (`/act/<obj>` — the noun)
 
 ## JSON writes are merges
 
 ```sh
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"title":"Hello","body":"…"}' "$BASE/v1/docs/page"     # → 201 created, 204 replaced
-curl -gsS "$BASE/v1/docs/page"        # → {"title":"Hello","body":"…"}
+  --data-binary '{"title":"Hello","body":"…"}' "$BASE/act/docs/page"     # → 201 created, 204 replaced
+curl -gsS "$BASE/act/docs/page"        # → {"title":"Hello","body":"…"}
 ```
 
 - `PUT` **merges** the members you send into the object (it does
@@ -34,17 +34,17 @@ and `404` if they cannot.
 ```sh
 # widen writes to a group; note a dimension write REPLACES its list — keep owner:
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/v1/rooms/lobby"
+  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 # Only the caller who can set the policy can read it back.
-curl -gsS "$BASE/v1/rooms/lobby?meta=policy"        # add &raw=1 for only-explicit
+curl -gsS "$BASE/act/rooms/lobby?meta=policy"        # add &raw=1 for only-explicit
 # who created / last wrote it (read-gated like a GET; needs `object-provenance`):
-curl -gsS "$BASE/v1/rooms/lobby?meta=provenance"    # {created,updated}:{subject,actor?,at}; never a grant id
+curl -gsS "$BASE/act/rooms/lobby?meta=provenance"    # {created,updated}:{subject,actor?,at}; never a grant id
 # what the caller itself may do (needs `object-access-read`; advisory, never cache it):
-curl -gsS "$BASE/v1/rooms/lobby?meta=access"        # {read:true,write,delete,manage}; false for write/delete/manage if anonymous under auth, read-only grant, or outside Restact-Write-Scope; a non-reader gets the GET's 404
+curl -gsS "$BASE/act/rooms/lobby?meta=access"        # {read:true,write,delete,manage}; false for write/delete/manage if anonymous under auth, read-only grant, or outside Restact-Write-Scope; a non-reader gets the GET's 404
 # ownership is FIXED: restating the current owner is a no-op (204), anything else is 403.
 # Share with $policy instead of handing the object over:
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"$policy":{"write":["owner","sub:bob"]}}' "$BASE/v1/rooms/lobby"
+  --data-binary '{"$policy":{"write":["owner","sub:bob"]}}' "$BASE/act/rooms/lobby"
 ```
 
 Any other `$`/`@` field in a `PUT` → `400` (reserved). An object path with a `.` or `..` segment
@@ -83,8 +83,8 @@ representation *is* those bytes:
 
 ```sh
 curl -gsS -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png \
-  "$BASE/v1/users/alice/avatar"
-curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ETag
+  "$BASE/act/users/alice/avatar"
+curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + ETag
 ```
 
 - Over the server's blob cap → `413`.
@@ -124,7 +124,7 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 
 ## DELETE
 
-`DELETE /v1/<obj>` removes the object (`$policy.delete` gated, default
+`DELETE /act/<obj>` removes the object (`$policy.delete` gated, default
 owner-only). Under `strict` binding (`service.objectBinding`) the delete **cascades to every verb anchored at the object**
 (bound to it, or an `{id}` pattern beneath it); it is all-or-nothing, `403` unless you may manage (own) every one.
 
@@ -132,10 +132,10 @@ owner-only). Under `strict` binding (`service.objectBinding`) the delete **casca
 
 When enabled and an accessor verb is deployed on the object (`:get`, `:list`,
 `:update`, `:set`, `:create`, `:delete`), a bare-object CRUD request dispatches
-to it instead of serving stored data — so `GET /v1/feed` may run `feed:get`.
+to it instead of serving stored data — so `GET /act/feed` may run `feed:get`.
 On a secrets-mount path no method dispatches to an accessor. A creating write there may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (a `read` list left out or empty takes the public default, so it is broader; an `inherit` mark is not judged); otherwise `400` `invalid-input` and nothing is created. With no `$policy` it is born owner-only.
 
-An accessor is not a read boundary: its `execute` policy governs only the method it serves, so `get-at`, `query`, the `GET /v1` listing, subscriptions, `?meta=` and `readers:` still read under the object's `$policy`. Set `$policy` (or sit under a governing anchor) to keep data private. Deploying a `get`/`list` accessor, or a `PUT …/policy` on one, whose `execute` is narrower than the read it fronts answers with `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`; it is advisory, and silence does not prove the data is private.
+An accessor is not a read boundary: its `execute` policy governs only the method it serves, so `get-at`, `query`, the `GET /act` listing, subscriptions, `?meta=` and `readers:` still read under the object's `$policy`. Set `$policy` (or sit under a governing anchor) to keep data private. Deploying a `get`/`list` accessor, or a `PUT …/policy` on one, whose `execute` is narrower than the read it fronts answers with `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`; it is advisory, and silence does not prove the data is private.
 If a data read returns something computed rather than what you `PUT`, an
 accessor is in play: read the raw stored data via the verb-free channels
 (`?meta=policy` for policy; check discovery for the object's deployed verbs).

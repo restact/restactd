@@ -3661,7 +3661,7 @@ impl HostState {
 impl HostState {
     /// `set-bytes` / `set-bytes-at` (#227, feature `object-binary-write`): write the BINARY
     /// representation of the bound object (`path` `None`) or of `path`, authorized as a binary
-    /// `PUT /v1/<path>` by the runs-as-caller principal would be. The bytes are written through
+    /// `PUT /act/<path>` by the runs-as-caller principal would be. The bytes are written through
     /// to the blob store at the call (idempotent, so ordering needs nothing else) and the
     /// REFERENCE (`$blob`/`$blob-type`/`$blob-size`) rides the same buffers and commit paths a
     /// `set` / `set-at` does.

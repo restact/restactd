@@ -70,7 +70,7 @@ fn router(st: &Arc<AppState>) -> axum::Router {
 async fn deploy_js(st: &Arc<AppState>, query: &str, tok: &str, src: &str) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000"))
+        .uri(format!("/act/modules?{query}&lang=text/javascript&wall_ms=30000"))
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(src.to_string()))
@@ -139,7 +139,7 @@ async fn object_k(st: &Arc<AppState>, path: &str, tok: &str) -> String {
 }
 
 async fn verb_policy(st: &Arc<AppState>, route: &str, tok: &str) -> crate::tests::grants_tests::Resp {
-    let r = call(st, "GET", &format!("/v1/{route}/policy"), Some(tok), None).await;
+    let r = call(st, "GET", &format!("/act/{route}/policy"), Some(tok), None).await;
     assert_eq!(r.status, StatusCode::OK, "GET {route}/policy: {}", r.text);
     r
 }
@@ -153,11 +153,11 @@ async fn own_object_owner_cannot_give_away() {
     for be in backends() {
         let st = state_on(be.store.clone());
         let alice = token("alice");
-        create_obj(&st, "/v1/o/1", &alice, json!({})).await;
-        let r = call(&st, "PUT", "/v1/o/1", Some(&alice), Some(json!({"$owner": "bob"}))).await;
+        create_obj(&st, "/act/o/1", &alice, json!({})).await;
+        let r = call(&st, "PUT", "/act/o/1", Some(&alice), Some(json!({"$owner": "bob"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] give-away: {}", be.name, r.text);
         assert_eq!(restact_code(&r), "forbidden", "[{}] {}", be.name, r.text);
-        assert_eq!(object_owner(&st, "/v1/o/1", &alice).await, "alice", "[{}]", be.name);
+        assert_eq!(object_owner(&st, "/act/o/1", &alice).await, "alice", "[{}]", be.name);
     }
 }
 
@@ -166,11 +166,11 @@ async fn own_object_refused_give_away_changes_nothing() {
     for be in backends() {
         let st = state_on(be.store.clone());
         let alice = token("alice");
-        create_obj(&st, "/v1/o/2", &alice, json!({})).await;
-        let r = call(&st, "PUT", "/v1/o/2", Some(&alice), Some(json!({"k": "changed", "$owner": "bob"}))).await;
+        create_obj(&st, "/act/o/2", &alice, json!({})).await;
+        let r = call(&st, "PUT", "/act/o/2", Some(&alice), Some(json!({"k": "changed", "$owner": "bob"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", be.name, r.text);
-        assert_eq!(object_k(&st, "/v1/o/2", &alice).await, "v", "[{}] k must keep its old value", be.name);
-        assert_eq!(object_owner(&st, "/v1/o/2", &alice).await, "alice", "[{}]", be.name);
+        assert_eq!(object_k(&st, "/act/o/2", &alice).await, "v", "[{}] k must keep its old value", be.name);
+        assert_eq!(object_owner(&st, "/act/o/2", &alice).await, "alice", "[{}]", be.name);
     }
 }
 
@@ -180,16 +180,16 @@ async fn own_object_restating_current_owner_is_a_noop() {
     for be in backends() {
         let st = state_on(be.store.clone());
         let alice = token("alice");
-        create_obj(&st, "/v1/o/3", &alice, json!({})).await;
-        let r = call(&st, "PUT", "/v1/o/3", Some(&alice), Some(json!({"k": "v2", "$owner": "alice"}))).await;
+        create_obj(&st, "/act/o/3", &alice, json!({})).await;
+        let r = call(&st, "PUT", "/act/o/3", Some(&alice), Some(json!({"k": "v2", "$owner": "alice"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.text);
-        assert_eq!(object_k(&st, "/v1/o/3", &alice).await, "v2", "[{}]", be.name);
-        assert_eq!(object_owner(&st, "/v1/o/3", &alice).await, "alice", "[{}]", be.name);
+        assert_eq!(object_k(&st, "/act/o/3", &alice).await, "v2", "[{}]", be.name);
+        assert_eq!(object_owner(&st, "/act/o/3", &alice).await, "alice", "[{}]", be.name);
         // The existing trim still applies.
-        let r = call(&st, "PUT", "/v1/o/3", Some(&alice), Some(json!({"k": "v3", "$owner": " alice "}))).await;
+        let r = call(&st, "PUT", "/act/o/3", Some(&alice), Some(json!({"k": "v3", "$owner": " alice "}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] trimmed restate: {}", be.name, r.text);
-        assert_eq!(object_k(&st, "/v1/o/3", &alice).await, "v3", "[{}]", be.name);
-        assert_eq!(object_owner(&st, "/v1/o/3", &alice).await, "alice", "[{}]", be.name);
+        assert_eq!(object_k(&st, "/act/o/3", &alice).await, "v3", "[{}]", be.name);
+        assert_eq!(object_owner(&st, "/act/o/3", &alice).await, "alice", "[{}]", be.name);
     }
 }
 
@@ -199,12 +199,12 @@ async fn own_object_non_owner_refused_whatever_value() {
     for be in backends() {
         let st = state_on(be.store.clone());
         let (alice, bob) = (token("alice"), token("bob"));
-        create_obj(&st, "/v1/o/4", &alice, json!({"$policy": {"write": ["owner", "sub:bob"]}})).await;
+        create_obj(&st, "/act/o/4", &alice, json!({"$policy": {"write": ["owner", "sub:bob"]}})).await;
         for v in ["bob", "alice"] {
-            let r = call(&st, "PUT", "/v1/o/4", Some(&bob), Some(json!({"$owner": v}))).await;
+            let r = call(&st, "PUT", "/act/o/4", Some(&bob), Some(json!({"$owner": v}))).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] bob names {v}: {}", be.name, r.text);
         }
-        assert_eq!(object_owner(&st, "/v1/o/4", &alice).await, "alice", "[{}]", be.name);
+        assert_eq!(object_owner(&st, "/act/o/4", &alice).await, "alice", "[{}]", be.name);
     }
 }
 
@@ -225,9 +225,9 @@ async fn own_object_empty_or_non_string_owner_is_400() {
     for be in backends() {
         let st = state_on(be.store.clone());
         let alice = token("alice");
-        create_obj(&st, "/v1/o/5", &alice, json!({})).await;
+        create_obj(&st, "/act/o/5", &alice, json!({})).await;
         for bad in [json!(""), json!("  "), json!(1), json!(null), json!([])] {
-            let r = call(&st, "PUT", "/v1/o/5", Some(&alice), Some(json!({"$owner": bad.clone()}))).await;
+            let r = call(&st, "PUT", "/act/o/5", Some(&alice), Some(json!({"$owner": bad.clone()}))).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] {bad}: {}", be.name, r.text);
             assert_eq!(restact_code(&r), "invalid-input", "[{}] {bad}: {}", be.name, r.text);
         }
@@ -240,9 +240,9 @@ async fn own_object_authenticated_create_with_owner_is_403() {
     for be in backends() {
         let st = state_on(be.store.clone());
         let alice = token("alice");
-        let r = call(&st, "PUT", "/v1/o/new", Some(&alice), Some(json!({"k": "v", "$owner": "alice"}))).await;
+        let r = call(&st, "PUT", "/act/o/new", Some(&alice), Some(json!({"k": "v", "$owner": "alice"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", be.name, r.text);
-        let g = call(&st, "GET", "/v1/o/new", Some(&alice), None).await;
+        let g = call(&st, "GET", "/act/o/new", Some(&alice), None).await;
         assert_eq!(g.status, StatusCode::NOT_FOUND, "[{}] nothing may be created: {}", be.name, g.text);
     }
 }
@@ -252,11 +252,11 @@ async fn own_object_authenticated_create_with_owner_is_403() {
 async fn own_object_anonymous_create_cannot_assign_owner() {
     for be in backends() {
         let st = anon_state_on(be.store.clone());
-        let r = call(&st, "PUT", "/v1/o/anon1", None, Some(json!({"k": "v", "$owner": "alice"}))).await;
+        let r = call(&st, "PUT", "/act/o/anon1", None, Some(json!({"k": "v", "$owner": "alice"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] assigning alice: {}", be.name, r.text);
-        let g = call(&st, "GET", "/v1/o/anon1", None, None).await;
+        let g = call(&st, "GET", "/act/o/anon1", None, None).await;
         assert_eq!(g.status, StatusCode::NOT_FOUND, "[{}] nothing may be created: {}", be.name, g.text);
-        let r = call(&st, "PUT", "/v1/o/anon2", None, Some(json!({"k": "v", "$owner": "anonymous"}))).await;
+        let r = call(&st, "PUT", "/act/o/anon2", None, Some(json!({"k": "v", "$owner": "anonymous"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] restating anonymous: {}", be.name, r.text);
     }
 }
@@ -267,10 +267,10 @@ async fn own_object_client_subject_refused() {
     for be in backends() {
         let st = state_on(be.store.clone());
         let alice = token("alice");
-        create_obj(&st, "/v1/o/8", &alice, json!({})).await;
-        let r = call(&st, "PUT", "/v1/o/8", Some(&alice), Some(json!({"$owner": "client:abc123"}))).await;
+        create_obj(&st, "/act/o/8", &alice, json!({})).await;
+        let r = call(&st, "PUT", "/act/o/8", Some(&alice), Some(json!({"$owner": "client:abc123"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", be.name, r.text);
-        assert_eq!(object_owner(&st, "/v1/o/8", &alice).await, "alice", "[{}]", be.name);
+        assert_eq!(object_owner(&st, "/act/o/8", &alice).await, "alice", "[{}]", be.name);
     }
 }
 
@@ -297,7 +297,7 @@ async fn own_verb_policy_owner_differs_is_403_and_nothing_applies() {
         let alice = token("alice");
         deploy_js(&st, "verb=x/1:v&kind=action&exec=owner", &alice, NOOP_JS).await;
         let before = verb_policy(&st, "x/1:v", &alice).await;
-        let r = call(&st, "PUT", "/v1/x/1:v/policy", Some(&alice), Some(json!({"owner": "bob", "execute": "public"})))
+        let r = call(&st, "PUT", "/act/x/1:v/policy", Some(&alice), Some(json!({"owner": "bob", "execute": "public"})))
             .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", be.name, r.text);
         assert_eq!(restact_code(&r), "forbidden", "[{}] {}", be.name, r.text);
@@ -319,14 +319,14 @@ async fn own_verb_policy_owner_equal_is_noop() {
         let alice = token("alice");
         deploy_js(&st, "verb=x/10:v&kind=action&exec=owner", &alice, NOOP_JS).await;
         let r =
-            call(&st, "PUT", "/v1/x/10:v/policy", Some(&alice), Some(json!({"owner": "alice", "execute": "public"})))
+            call(&st, "PUT", "/act/x/10:v/policy", Some(&alice), Some(json!({"owner": "alice", "execute": "public"})))
                 .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.text);
         let got = verb_policy(&st, "x/10:v", &alice).await;
         assert_eq!(owner_of(&got), "alice", "[{}]", be.name);
         assert_eq!(got.json["execute"], json!("public"), "[{}] execute must change: {}", be.name, got.text);
         // GET-then-PUT: the exact body round-trips.
-        let r = call(&st, "PUT", "/v1/x/10:v/policy", Some(&alice), Some(got.json.clone())).await;
+        let r = call(&st, "PUT", "/act/x/10:v/policy", Some(&alice), Some(got.json.clone())).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] round trip: {}", be.name, r.text);
         assert_eq!(verb_policy(&st, "x/10:v", &alice).await.json, got.json, "[{}]", be.name);
     }
@@ -347,7 +347,7 @@ async fn own_verb_policy_owner_non_string_is_400() {
             let r = call(
                 &st,
                 "PUT",
-                "/v1/x/11:v/policy",
+                "/act/x/11:v/policy",
                 Some(&alice),
                 Some(json!({"owner": bad.clone(), "execute": "public"})),
             )
@@ -374,7 +374,7 @@ async fn own_verb_policy_owner_compare_is_exact() {
         let alice = token("alice");
         deploy_js(&st, "verb=x/12:v&kind=action&exec=owner", &alice, NOOP_JS).await;
         for v in [" alice", "Alice"] {
-            let r = call(&st, "PUT", "/v1/x/12:v/policy", Some(&alice), Some(json!({"owner": v}))).await;
+            let r = call(&st, "PUT", "/act/x/12:v/policy", Some(&alice), Some(json!({"owner": v}))).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] owner={v:?}: {}", be.name, r.text);
         }
         assert_eq!(owner_of(&verb_policy(&st, "x/12:v", &alice).await), "alice", "[{}]", be.name);
@@ -401,7 +401,7 @@ async fn own_verb_client_subject_refused() {
         let st = js_state_on(be.store.clone());
         let alice = token("alice");
         deploy_js(&st, "verb=x/13:v&kind=action&exec=owner", &alice, NOOP_JS).await;
-        let r = call(&st, "PUT", "/v1/x/13:v/policy", Some(&alice), Some(json!({"owner": "client:abc123"}))).await;
+        let r = call(&st, "PUT", "/act/x/13:v/policy", Some(&alice), Some(json!({"owner": "client:abc123"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", be.name, r.text);
         assert_eq!(owner_of(&verb_policy(&st, "x/13:v", &alice).await), "alice", "[{}]", be.name);
     }
@@ -425,10 +425,10 @@ async fn own_254_variant_a_runs_as_owner_give_away_refused() {
             r#"function invoke(i){ return caller.subject() || "anon"; }"#,
         )
         .await;
-        let r = call(&st, "PUT", "/v1/bobw:act/policy", Some(&bob), Some(json!({"owner": "alice"}))).await;
+        let r = call(&st, "PUT", "/act/bobw:act/policy", Some(&bob), Some(json!({"owner": "alice"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] give-away: {}", be.name, r.text);
         // The "third party" is Alice: the verb still reports its deployer.
-        let (s, body) = raw(&st, "POST", "/v1/bobw:act", &alice, "").await;
+        let (s, body) = raw(&st, "POST", "/act/bobw:act", &alice, "").await;
         assert_eq!(s, StatusCode::OK, "[{}] {body}", be.name);
         let pw = |o: &str, c: &str| crate::tests::test_support::pw(be.store.as_ref(), o, c);
         assert!(
@@ -449,11 +449,11 @@ async fn own_254_variant_b_hook_give_away_refused() {
         let (alice, bob) = (token("alice"), token("bob"));
         deploy_js(&st, "verb=bobw/{id}:onCreate&kind=action", &bob, NOOP_JS).await;
         let route = "bobw/%7Bid%7D:onCreate";
-        let r = call(&st, "PUT", &format!("/v1/{route}/policy"), Some(&bob), Some(json!({"owner": "alice"}))).await;
+        let r = call(&st, "PUT", &format!("/act/{route}/policy"), Some(&bob), Some(json!({"owner": "alice"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] give-away: {}", be.name, r.text);
         assert_eq!(owner_of(&verb_policy(&st, route, &bob).await), "bob", "[{}]", be.name);
         // Alice holds no `manage` on it.
-        let g = call(&st, "GET", &format!("/v1/{route}/policy"), Some(&alice), None).await;
+        let g = call(&st, "GET", &format!("/act/{route}/policy"), Some(&alice), None).await;
         assert!(
             g.status == StatusCode::FORBIDDEN || g.status == StatusCode::NOT_FOUND,
             "[{}] alice must not read the policy: {} {}",
@@ -488,18 +488,18 @@ async fn own_p2_core_owned_runs_as_verb_cannot_change_hands() {
         let (alice, bob) = (token("alice"), token("bob"));
         deploy_js(&st, "verb=aw/1:act&kind=action&runs_as=owner&exec=public", &alice, who).await;
         deploy_js(&st, "verb=bw/1:act&kind=action&runs_as=owner&exec=public", &bob, who).await;
-        let r = call(&st, "PUT", "/v1/aw/1:act/policy", Some(&alice), Some(json!({"owner": "bob"}))).await;
+        let r = call(&st, "PUT", "/act/aw/1:act/policy", Some(&alice), Some(json!({"owner": "bob"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] alice gives away: {}", be.name, r.text);
-        let r = call(&st, "PUT", "/v1/bw/1:act/policy", Some(&bob), Some(json!({"owner": "alice"}))).await;
+        let r = call(&st, "PUT", "/act/bw/1:act/policy", Some(&bob), Some(json!({"owner": "alice"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] bob gives away: {}", be.name, r.text);
         // An unchanged re-save by each owner is a 204.
         for (route, tok) in [("aw/1:act", &alice), ("bw/1:act", &bob)] {
             let cur = verb_policy(&st, route, tok).await;
-            let r = call(&st, "PUT", &format!("/v1/{route}/policy"), Some(tok), Some(cur.json)).await;
+            let r = call(&st, "PUT", &format!("/act/{route}/policy"), Some(tok), Some(cur.json)).await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] re-save {route}: {}", be.name, r.text);
         }
         // Each verb still runs as its deployer, whoever invokes it.
-        let (s, b) = raw(&st, "POST", "/v1/aw/1:act", &bob, "").await;
+        let (s, b) = raw(&st, "POST", "/act/aw/1:act", &bob, "").await;
         assert_eq!(s, StatusCode::OK, "[{}] {b}", be.name);
         let pw = |o: &str, c: &str| crate::tests::test_support::pw(be.store.as_ref(), o, c);
         assert!(
@@ -507,7 +507,7 @@ async fn own_p2_core_owned_runs_as_verb_cannot_change_hands() {
             "[{}] aw runs as alice: {b}",
             be.name
         );
-        let (s, b) = raw(&st, "POST", "/v1/bw/1:act", &alice, "").await;
+        let (s, b) = raw(&st, "POST", "/act/bw/1:act", &alice, "").await;
         assert_eq!(s, StatusCode::OK, "[{}] {b}", be.name);
         assert!(b.contains(&pw("bob", "bob")) && !b.contains(&pw("bob", "alice")), "[{}] bw runs as bob: {b}", be.name);
     }
@@ -558,7 +558,7 @@ fn seed_ownerless(st: &Arc<AppState>, path: &str) {
 }
 
 async fn invoke_as(st: &Arc<AppState>, route: &str, tok: &str) -> (StatusCode, String) {
-    raw(st, "POST", &format!("/v1/{route}"), tok, "").await
+    raw(st, "POST", &format!("/act/{route}"), tok, "").await
 }
 
 /// 17. An object CREATED by a verb's bound `obj.set` records the caller as owner, the
@@ -656,16 +656,16 @@ async fn f1_plain_put_on_existing_ownerless_object_never_records_an_owner() {
             deploy_js(&st, "verb=nn/3:touch&kind=action&exec=public", &alice, TOUCH_JS).await;
             seed_ownerless(&st, "nn/3");
             // The give-away is still refused (unchanged behavior).
-            let r = call(&st, "PUT", "/v1/nn/3", Some(&carol), Some(json!({"$owner": "carol"}))).await;
+            let r = call(&st, "PUT", "/act/nn/3", Some(&carol), Some(json!({"$owner": "carol"}))).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "[{tag}] {}", r.text);
             // The plain write may or may not be admitted, but it must not be a server error
             // and must not record an owner.
-            let r = call(&st, "PUT", "/v1/nn/3", Some(&carol), Some(json!({"k": "mine"}))).await;
+            let r = call(&st, "PUT", "/act/nn/3", Some(&carol), Some(json!({"k": "mine"}))).await;
             assert!(!r.status.is_server_error(), "[{tag}] plain PUT: {} {}", r.status, r.text);
             assert_eq!(stored_owner(&st, "nn/3"), None, "[{tag}] carol's plain PUT must not claim the object");
             let (s, b) = invoke_as(&st, "nn/3:touch", &bob).await;
             assert_eq!(s, StatusCode::OK, "[{tag}] bob must still invoke alice's verb: {b}");
-            assert_eq!(object_k(&st, "/v1/nn/3", &bob).await, "v", "[{tag}] the verb's write must land");
+            assert_eq!(object_k(&st, "/act/nn/3", &bob).await, "v", "[{tag}] the verb's write must land");
             assert_eq!(stored_owner(&st, "nn/3"), None, "[{tag}] the verb's write must not claim it either");
         }
     }
@@ -729,7 +729,7 @@ async fn f1_review_seize_sequence_fails_on_a_verb_created_object() {
             .await;
             assert_eq!(invoke_as(&st, "nn/1:touch", &bob).await.0, StatusCode::OK, "[{tag}]");
             assert!(!st.store.get_attrs("nn/1").unwrap().is_empty(), "[{tag}] vacuity: object created");
-            let r = call(&st, "PUT", "/v1/nn/1", Some(&carol), Some(json!({"k": "mine"}))).await;
+            let r = call(&st, "PUT", "/act/nn/1", Some(&carol), Some(json!({"k": "mine"}))).await;
             assert!(r.status.is_client_error(), "[{tag}] carol's plain PUT must be refused: {} {}", r.status, r.text);
             let (s, b) = invoke_as(&st, "cm/1:claim", &carol).await;
             assert_ne!(s, StatusCode::OK, "[{tag}] carol's set-at must be refused: {b}");
@@ -770,7 +770,7 @@ async fn f1_policy_write_on_ownerless_object_is_refused_for_a_named_caller() {
         let r = call(
             &st,
             "PUT",
-            "/v1/nn/6",
+            "/act/nn/6",
             Some(&carol),
             Some(json!({"$policy": {"write": ["owner"], "read": ["owner"]}})),
         )
@@ -778,12 +778,12 @@ async fn f1_policy_write_on_ownerless_object_is_refused_for_a_named_caller() {
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", be.name, r.text);
         assert_eq!(st.store.get_attrs("nn/6").unwrap(), before, "[{}] nothing may change", be.name);
         // The ordinary data-member write is unchanged: admitted, and claims nothing.
-        let r = call(&st, "PUT", "/v1/nn/6", Some(&carol), Some(json!({"k": "mine"}))).await;
+        let r = call(&st, "PUT", "/act/nn/6", Some(&carol), Some(json!({"k": "mine"}))).await;
         assert!(r.status.is_success(), "[{}] data write: {} {}", be.name, r.status, r.text);
         assert_eq!(stored_owner(&st, "nn/6"), None, "[{}]", be.name);
         // Creation with a `$policy` (self-anchoring) is NOT an ownerless-object write.
         let r =
-            call(&st, "PUT", "/v1/nn/7", Some(&carol), Some(json!({"k": "v", "$policy": {"write": ["owner"]}}))).await;
+            call(&st, "PUT", "/act/nn/7", Some(&carol), Some(json!({"k": "v", "$policy": {"write": ["owner"]}}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] creating write with $policy: {}", be.name, r.text);
         assert_eq!(stored_owner(&st, "nn/7").as_deref(), Some("carol"), "[{}]", be.name);
     }
@@ -795,7 +795,7 @@ async fn f1_policy_write_on_ownerless_object_is_admitted_for_the_anonymous_calle
     for be in backends() {
         let st = anon_state_on(be.store.clone());
         seed_ownerless(&st, "nn/8");
-        let r = call(&st, "PUT", "/v1/nn/8", None, Some(json!({"$policy": {"write": ["owner"]}}))).await;
+        let r = call(&st, "PUT", "/act/nn/8", None, Some(json!({"$policy": {"write": ["owner"]}}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.text);
         assert!(st.store.get_attrs("nn/8").unwrap().contains_key("$policy"), "[{}] policy recorded", be.name);
         assert_eq!(stored_owner(&st, "nn/8"), None, "[{}] and still no owner recorded", be.name);
@@ -812,7 +812,7 @@ async fn f1_blob_put_on_existing_ownerless_object_never_records_an_owner() {
         seed_ownerless(&st, "nn/9");
         let req = Request::builder()
             .method("PUT")
-            .uri("/v1/nn/9")
+            .uri("/act/nn/9")
             .header(header::AUTHORIZATION, format!("Bearer {carol}"))
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .body(Body::from(vec![1u8, 2, 3]))
@@ -847,11 +847,11 @@ async fn f1_m6_bearer_with_sub_anonymous_is_refused() {
         let st = state_on(be.store.clone());
         seed_ownerless(&st, "nn/10");
         let before = st.store.get_attrs("nn/10").unwrap();
-        let c = call(&st, "PUT", "/v1/nn/10", Some(&token("mallory")), Some(json!({"$policy": {"write": ["owner"]}})))
+        let c = call(&st, "PUT", "/act/nn/10", Some(&token("mallory")), Some(json!({"$policy": {"write": ["owner"]}})))
             .await;
         assert_eq!(c.status, StatusCode::FORBIDDEN, "[{}] control: a non-owner's policy rewrite: {}", be.name, c.text);
         let r =
-            call(&st, "PUT", "/v1/nn/10", Some(&token("anonymous")), Some(json!({"$policy": {"write": ["owner"]}})))
+            call(&st, "PUT", "/act/nn/10", Some(&token("anonymous")), Some(json!({"$policy": {"write": ["owner"]}})))
                 .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{}] {}", be.name, r.text);
         assert_eq!(
@@ -892,20 +892,20 @@ async fn assert_dollar_declarations_inert(st: &Arc<AppState>, tag: &str) {
     let r = call(
         st,
         "PUT",
-        "/v1/lp/1",
+        "/act/lp/1",
         Some(&mallory),
         Some(json!({"$policy": {"read": ["public"], "write": ["public"]}})),
     )
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "[{tag}] $policy rewrite via declaration: {}", r.text);
-    let r = call(st, "PUT", "/v1/lp/1", Some(&mallory), Some(json!({"k": "pwned"}))).await;
+    let r = call(st, "PUT", "/act/lp/1", Some(&mallory), Some(json!({"k": "pwned"}))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "[{tag}] data write after refused policy rewrite: {}", r.text);
     // The second `$`-name is not resolved from its declaration either.
-    let r = call(st, "PUT", "/v1/lp/1", Some(&mallory), Some(json!({"$sys": "x"}))).await;
+    let r = call(st, "PUT", "/act/lp/1", Some(&mallory), Some(json!({"$sys": "x"}))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{tag}] $sys via declaration: {}", r.text);
     assert_eq!(st.store.get_attrs("lp/1").unwrap(), before, "[{tag}] nothing may change");
     // Alice's policy reads back unchanged, and alice still owns and can write her object.
-    let r = call(st, "GET", "/v1/lp/1?meta=policy", Some(&alice), None).await;
+    let r = call(st, "GET", "/act/lp/1?meta=policy", Some(&alice), None).await;
     assert_eq!(r.status, StatusCode::OK, "[{tag}] {}", r.text);
     assert_eq!(owner_of(&r), "alice", "[{tag}] {}", r.text);
     assert_eq!(r.json["write"], json!(["owner"]), "[{tag}] policy must read back unchanged: {}", r.text);
@@ -921,19 +921,19 @@ async fn i1_legacy_dollar_name_declarations_never_govern_data_writes() {
     for be in backends() {
         let st = js_state_on(be.store.clone());
         let (alice, mallory) = (token("alice"), token("mallory"));
-        create_obj(&st, "/v1/lp/1", &alice, json!({"$policy": {"read": ["public"], "write": ["owner"]}})).await;
+        create_obj(&st, "/act/lp/1", &alice, json!({"$policy": {"read": ["public"], "write": ["owner"]}})).await;
         deploy_js(&st, "verb=lp/{id}:v&kind=action&exec=public", &mallory, NOOP_JS).await;
         // Control: the F5 API path stays closed, and mallory cannot rewrite alice's policy.
         let r = call(
             &st,
             "PUT",
-            "/v1/lp/{id}:v/props",
+            "/act/lp/{id}:v/props",
             Some(&mallory),
             Some(json!({"dataProperties": [{"name": "$policy"}]})),
         )
         .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] F5 control: {}", be.name, r.text);
-        let r = call(&st, "PUT", "/v1/lp/1", Some(&mallory), Some(json!({"$policy": {"write": ["public"]}}))).await;
+        let r = call(&st, "PUT", "/act/lp/1", Some(&mallory), Some(json!({"$policy": {"write": ["public"]}}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] control: {}", be.name, r.text);
 
         seed_dollar_declarations(&st, "lp/{id}:v");
@@ -948,7 +948,7 @@ async fn i1_legacy_dollar_name_declarations_never_govern_data_writes() {
         // properties (`prior_props`) into the registry, bypassing the load-time drop.
         // Source path: mallory redeploys `lp/{id}:v`. Code path: a wasm verb `lp/{id}:w`
         // carrying the same legacy declarations is redeployed with different bytes.
-        create_obj(&st, "/v1/lp/2", &alice, json!({})).await;
+        create_obj(&st, "/act/lp/2", &alice, json!({})).await;
         deploy_wasm(
             &st,
             "verb=lp/{id}:w&kind=action&exec=public",
@@ -974,7 +974,7 @@ async fn i1_legacy_dollar_name_declarations_never_govern_data_writes() {
 async fn deploy_wasm(st: &Arc<AppState>, query: &str, tok: &str, bytes: &[u8]) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}"))
+        .uri(format!("/act/modules?{query}"))
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .header(header::CONTENT_TYPE, "application/wasm")
         .body(Body::from(bytes.to_vec()))
@@ -1003,14 +1003,14 @@ fn collect_names(v: &Value, out: &mut Vec<String>) {
 async fn assert_redeploy_inert(st: &Arc<AppState>, tag: &str, verb_route: &str) {
     assert_dollar_declarations_inert(st, tag).await;
     let bob = token("bob");
-    let r = call(st, "GET", "/v1/lp/2", Some(&bob), None).await;
+    let r = call(st, "GET", "/act/lp/2", Some(&bob), None).await;
     assert_eq!(r.status, StatusCode::OK, "[{tag}] {}", r.text);
     assert!(
         r.json.get("$policy").is_none(),
         "[{tag}] a legacy $policy declaration must not be inherited into lp/2: {}",
         r.text
     );
-    let r = call(st, "GET", &format!("/v1/{verb_route}/props"), Some(&token("mallory")), None).await;
+    let r = call(st, "GET", &format!("/act/{verb_route}/props"), Some(&token("mallory")), None).await;
     assert_eq!(r.status, StatusCode::OK, "[{tag}] props: {}", r.text);
     let mut names = Vec::new();
     collect_names(&r.json, &mut names);
@@ -1077,10 +1077,10 @@ async fn s375_data_plane_write_to_ownerless_object_honours_the_anchors_write_pol
         seed_governed_ownerless(&st);
         let (alice, bob) = (token("alice"), token("bob"));
         let before = st.store.get_attrs("ws/x").unwrap();
-        let r = call(&st, "PUT", "/v1/ws/x", Some(&bob), Some(json!({"k": "bob"}))).await;
+        let r = call(&st, "PUT", "/act/ws/x", Some(&bob), Some(json!({"k": "bob"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] bob's write must be refused: {}", r.text);
         assert_eq!(st.store.get_attrs("ws/x").unwrap(), before, "[{n}] ws/x must be unchanged");
-        let r = call(&st, "PUT", "/v1/ws/x", Some(&alice), Some(json!({"k": "alice"}))).await;
+        let r = call(&st, "PUT", "/act/ws/x", Some(&alice), Some(json!({"k": "alice"}))).await;
         assert!(r.status.is_success(), "[{n}] control: alice's write: {} {}", r.status, r.text);
         assert_eq!(k_of(&st, "ws/x").as_deref(), Some("alice"), "[{n}] control: alice's write landed");
         assert_eq!(stored_owner(&st, "ws/x"), None, "[{n}] and claimed nothing");
@@ -1287,7 +1287,7 @@ async fn s375_unreadable_anchor_refuses_the_bound_set_and_leaves_the_object_alon
             let (alice, bob) = (token("alice"), token("bob"));
             deploy_js(&st, "verb=ws/{id}:touch&kind=action&exec=public", &alice, TOUCH_JS).await;
             let before = st.store.get_attrs("ws/x").unwrap();
-            let r = call(&st, "PUT", "/v1/ws/x", Some(&bob), Some(json!({"k": "bob"}))).await;
+            let r = call(&st, "PUT", "/act/ws/x", Some(&bob), Some(json!({"k": "bob"}))).await;
             assert_eq!(r.status, StatusCode::NOT_FOUND, "[{tag}] data plane: {}", r.text);
             let (s, b) = invoke_as(&st, "ws/x:touch", &bob).await;
             assert!(
@@ -1313,7 +1313,7 @@ async fn s375_governed_creation_refuses_an_ownerless_write_with_no_anchor() {
                 seed_ownerless(&st, "plain/x");
                 let bob = token("bob");
                 deploy_js(&st, "verb=plain/{id}:touch&kind=action&exec=public", &bob, TOUCH_JS).await;
-                let r = call(&st, "PUT", "/v1/plain/x", Some(&bob), Some(json!({"k": "bob"}))).await;
+                let r = call(&st, "PUT", "/act/plain/x", Some(&bob), Some(json!({"k": "bob"}))).await;
                 let (s, b) = invoke_as(&st, "plain/x:touch", &bob).await;
                 if gc {
                     assert_eq!(r.status, StatusCode::FORBIDDEN, "[{tag}] data plane: {}", r.text);
@@ -1347,9 +1347,9 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
             let st = js_state_atomic(be.store.clone(), atomic);
             let (alice, bob) = (token("alice"), token("bob"));
             deploy_js(&st, "verb=ih:decl&kind=action&exec=public", &alice, NOOP_JS).await;
-            let r = call(&st, "PUT", "/v1/ih:decl/props", Some(&alice), Some(props.clone())).await;
+            let r = call(&st, "PUT", "/act/ih:decl/props", Some(&alice), Some(props.clone())).await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "[{tag}] props: {}", r.text);
-            let r = call(&st, "PUT", "/v1/ih", Some(&alice), Some(json!({"sec": "S3CRET", "pub": "OPEN"}))).await;
+            let r = call(&st, "PUT", "/act/ih", Some(&alice), Some(json!({"sec": "S3CRET", "pub": "OPEN"}))).await;
             assert_eq!(r.status, StatusCode::CREATED, "[{tag}] holder: {}", r.text);
             deploy_js(
                 &st,
@@ -1358,7 +1358,7 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
                 r#"function invoke(i){ obj.set("note","x"); return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
             )
             .await;
-            let r = call(&st, "PUT", "/v1/ih/%7Bid%7D:rd/props", Some(&alice), Some(props.clone())).await;
+            let r = call(&st, "PUT", "/act/ih/%7Bid%7D:rd/props", Some(&alice), Some(props.clone())).await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "[{tag}] probe props: {}", r.text);
 
             let (s, b) = invoke_as(&st, "ih/7:rd", &bob).await;
@@ -1378,9 +1378,9 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
             assert_eq!(s, StatusCode::OK, "[{tag}] {b}");
             assert!(b.contains("undefined|undefined"), "[{tag}] absent child must inherit nothing: {b}");
 
-            let r = call(&st, "PUT", "/v1/ih/8", Some(&bob), Some(json!({"x": "1"}))).await;
+            let r = call(&st, "PUT", "/act/ih/8", Some(&bob), Some(json!({"x": "1"}))).await;
             assert_eq!(r.status, StatusCode::CREATED, "[{tag}] child: {}", r.text);
-            let r = call(&st, "GET", "/v1/ih/8", Some(&bob), None).await;
+            let r = call(&st, "GET", "/act/ih/8", Some(&bob), None).await;
             assert_eq!(r.status, StatusCode::OK, "[{tag}] {}", r.text);
             assert!(r.text.contains("OPEN"), "[{tag}] vacuity: {}", r.text);
             assert!(!r.text.contains("S3CRET"), "[{tag}] owning the child unlocked the holder: {}", r.text);

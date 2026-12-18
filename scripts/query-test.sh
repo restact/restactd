@@ -6,7 +6,7 @@
 # `obj.query(opts)` JavaScript binding.
 #
 # The host has owned an ordered, prefix-scoped, ACL-filtered, cursor-paginated object
-# query since ADR-0053 (`Executor::query_objects`), but only the HTTP plane (`GET /v1`)
+# query since ADR-0053 (`Executor::query_objects`), but only the HTTP plane (`GET /act`)
 # and native verbs could reach it — an uploaded verb rendering a collection paid one
 # `get-at` crossing per row per column. ADR-0071 exposes the SAME primitive to the verb
 # tier behind the `verb-object-query` feature token. This black-box suite starts its own
@@ -41,12 +41,12 @@
 #       same runs-as principal;
 #  (10) the isolation worker only LOADS the page-token key: with the key file removed
 #       under a running host a worker invocation fails (5xx) and creates nothing, the
-#       server (which holds the key in memory) still serves `GET /v1` pages, and a
+#       server (which holds the key in memory) still serves `GET /act` pages, and a
 #       restart over the same data dir re-creates the file (32 bytes, mode 600);
-#  (11) the `GET /v1` `nextPageToken` is sealed the same way: URL-safe, not an object
+#  (11) the `GET /act` `nextPageToken` is sealed the same way: URL-safe, not an object
 #       path, a client-built `pageToken` is `400 invalid-input`, and alice's token is
 #       refused for bob (restact#380);
-#  (12) `GET /v1?prefix=` (feature `object-listing-prefix`, restact#456): the listing narrows to
+#  (12) `GET /act?prefix=` (feature `object-listing-prefix`, restact#456): the listing narrows to
 #       the subtree (`lp/a/` is not `lp/ab/`), a prefix that is not empty-or-ending-in-`/` or
 #       that no object path can begin with is `400 invalid-input`, a page token is bound to
 #       its prefix, and under auth the prefix never widens what bob may read; both backends.
@@ -140,7 +140,7 @@ Q_WALK='function invoke(i){ var o=JSON.parse(i); var cur=null, all=[], guard=0;
   return JSON.stringify({n:all.length, uniq:n, pages:guard, first:all[0], last:all[all.length-1]}); }'
 
 # GET a function verb with a JSON input document (feature `query-input`).
-q() { local verb="$1" input="$2"; shift 2; curl -gs -G --data-urlencode "input=$input" "$@" "$B/v1/$verb"; }
+q() { local verb="$1" input="$2"; shift 2; curl -gs -G --data-urlencode "input=$input" "$@" "$B/act/$verb"; }
 # The paths, and the orderValues, of a page in the order it lists them (comma-joined, one entry per row).
 paths_of() { grep -o '"path":"[^"]*"' | sed 's/^"path":"//; s/"$//' | paste -sd, -; }
 orderrows_of() { grep -o '"orderValue":"[^"]*"' | sed 's/^"orderValue":"//; s/"$//' | paste -sd, -; }
@@ -160,7 +160,7 @@ Q_PARENT='function invoke(i){ try { compose("q:child", i); return "no-error"; } 
 qrefused() {
   local d="$1" verb="$2" input="$3"; shift 3
   local out c
-  out="$(curl -gs -w '\n%{http_code}' -G --data-urlencode "input=$input" "$@" "$B/v1/$verb")"
+  out="$(curl -gs -w '\n%{http_code}' -G --data-urlencode "input=$input" "$@" "$B/act/$verb")"
   c="${out##*$'\n'}"
   case "$out" in
     *invalid-input*) [ "$c" = 422 ] && ok "$d (422 invalid-input)" || bad "$d — wanted 422, got HTTP $c: '$out'";;
@@ -176,9 +176,9 @@ matrix() {
   local p="$1"
 
   say "[$p] deploy the query verbs (functions — a pure read is not a side effect)"
-  code "[$p] deploy q:one"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE"   "$B/v1/modules?verb=q:one&kind=function&lang=text/javascript&$WALL"
-  code "[$p] deploy q:shape" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_SHAPE" "$B/v1/modules?verb=q:shape&kind=function&lang=text/javascript&$WALL"
-  code "[$p] deploy q:walk"  201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_WALK"  "$B/v1/modules?verb=q:walk&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy q:one"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE"   "$B/act/modules?verb=q:one&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy q:shape" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_SHAPE" "$B/act/modules?verb=q:shape&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy q:walk"  201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_WALK"  "$B/act/modules?verb=q:walk&kind=function&lang=text/javascript&$WALL"
 
   # `ord` is zero-padded so lexicographic == numeric — the only kind of ordering
   # ADR-0071 says is honest to push down to a string-typed store.
@@ -188,7 +188,7 @@ matrix() {
     k="$(printf '%04d' "$i")"
     case $((i % 3)) in 0) s=A;; 1) s=B;; *) s=C;; esac
     curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' \
-      --data "{\"ord\":\"$k\",\"slot\":\"$s\"}" "$B/v1/t/rows/$k"
+      --data "{\"ord\":\"$k\",\"slot\":\"$s\"}" "$B/act/t/rows/$k"
   done
 
   say "[$p] a page carries paths + the caller-readable property map"
@@ -201,7 +201,7 @@ matrix() {
   qnbody "[$p] no \$owner in a row's properties" '$owner'              q:one '{"prefix":"t/rows/","limit":50}'
   qnbody "[$p] no \$policy in a row's properties" '$policy'            q:one '{"prefix":"t/rows/","limit":50}'
   # The prefix really scopes: a sibling tree is not swept in.
-  code "[$p] seed a sibling tree" 201 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/v1/other/1"
+  code "[$p] seed a sibling tree" 201 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/act/other/1"
   qnbody "[$p] prefix excludes siblings" 'other/1' q:one '{"prefix":"t/rows/","limit":50}'
 
   say "[$p] ordering + equality predicate push down to the host"
@@ -235,7 +235,7 @@ matrix() {
 qprefix_refused() {
   local d="$1" verb="$2" input="$3"; shift 3
   local out c
-  out="$(curl -gs -w '\n%{http_code}' -G --data-urlencode "input=$input" "$@" "$B/v1/$verb")"
+  out="$(curl -gs -w '\n%{http_code}' -G --data-urlencode "input=$input" "$@" "$B/act/$verb")"
   c="${out##*$'\n'}"
   case "$out" in
     *invalid-input*prefix*|*prefix*invalid-input*)
@@ -275,19 +275,19 @@ prefix_grammar_leg() {
   qbody "[$p] no grant, prefix 't/rows': an empty page" '"objects":[]' q:nogrant '{"prefix":"t/rows","limit":5}'
   qbody "[$p] no grant, prefix 't/rows': and no cursor" '"cursor":null' q:nogrant '{"prefix":"t/rows","limit":5}'
   # A composing parent can catch the child's refusal as invalid-input.
-  code "[$p] deploy q:pchild" 201 -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return JSON.stringify(obj.query({prefix:"t/rows", limit:5})); }' "$B/v1/modules?verb=q:pchild&kind=function&lang=text/javascript&$WALL"
-  code "[$p] deploy q:pparent" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "${Q_PARENT//q:child/q:pchild}" "$B/v1/modules?verb=q:pparent&kind=function&lang=text/javascript&calls=q:pchild&$WALL"
-  body "[$p] a parent catches the child's prefix refusal" 'caught:invalid-input' -G --data-urlencode 'input={}' "$B/v1/q:pparent"
+  code "[$p] deploy q:pchild" 201 -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return JSON.stringify(obj.query({prefix:"t/rows", limit:5})); }' "$B/act/modules?verb=q:pchild&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy q:pparent" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "${Q_PARENT//q:child/q:pchild}" "$B/act/modules?verb=q:pparent&kind=function&lang=text/javascript&calls=q:pchild&$WALL"
+  body "[$p] a parent catches the child's prefix refusal" 'caught:invalid-input' -G --data-urlencode 'input={}' "$B/act/q:pparent"
 }
 
 # restact#291: the cursor is sealed, bound and refused when not issued.
 sealed_cursor_leg() {
   local p="$1" cur ov
   say "[$p] sealed cursor: shape, forgery, binding, cross-invocation"
-  code "[$p] deploy q:cur"     201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CUR"    "$B/v1/modules?verb=q:cur&kind=function&lang=text/javascript&$WALL"
-  code "[$p] deploy q:child"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CHILD"  "$B/v1/modules?verb=q:child&kind=function&lang=text/javascript&$WALL"
-  code "[$p] deploy q:parent"  201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_PARENT" "$B/v1/modules?verb=q:parent&kind=function&lang=text/javascript&calls=q:child&$WALL"
-  code "[$p] deploy q:nogrant (object=deny)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:nogrant&kind=function&lang=text/javascript&object=deny&$WALL"
+  code "[$p] deploy q:cur"     201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CUR"    "$B/act/modules?verb=q:cur&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy q:child"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CHILD"  "$B/act/modules?verb=q:child&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy q:parent"  201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_PARENT" "$B/act/modules?verb=q:parent&kind=function&lang=text/javascript&calls=q:child&$WALL"
+  code "[$p] deploy q:nogrant (object=deny)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/act/modules?verb=q:nogrant&kind=function&lang=text/javascript&object=deny&$WALL"
 
   # Cursor shape: path is "" and the order value names no row.
   cur="$(q q:cur '{"prefix":"t/rows/","limit":5}')"
@@ -313,47 +313,47 @@ sealed_cursor_leg() {
   qnbody "[$p] without repeating row 4"                't/rows/0004' q:one "{\"prefix\":\"t/rows/\",\"orderBy\":\"ord\",\"limit\":5,\"cursor\":$cur}"
 
   # Composition: the child's refusal reaches the parent as a catchable invalid-input.
-  body "[$p] parent catches the child's refusal" 'caught:invalid-input' -G --data-urlencode 'input={}' "$B/v1/q:parent"
+  body "[$p] parent catches the child's refusal" 'caught:invalid-input' -G --data-urlencode 'input={}' "$B/act/q:parent"
 
   # No `object` grant: deny-by-default answers first, an empty page whatever is passed.
   qbody  "[$p] no grant: an empty page"  '"objects":[]' q:nogrant '{"prefix":"t/rows/","cursor":{"orderValue":"garbage","path":"x"}}'
   qbody  "[$p] no grant: and no cursor"  '"cursor":null' q:nogrant '{"prefix":"t/rows/","cursor":{"orderValue":"garbage","path":"x"}}'
 
-  say "[$p] the GET /v1 listing token is sealed (restact#380)"
+  say "[$p] the GET /act listing token is sealed (restact#380)"
   local tok
-  tok="$(curl -gs "$B/v1?pageSize=2" | pagetok_of)"
+  tok="$(curl -gs "$B/act?pageSize=2" | pagetok_of)"
   urlsafe "[$p] listing nextPageToken is url-safe and not a path" "$tok"
-  code "[$p] an issued listing token is accepted" 200 "$B/v1?pageSize=2&pageToken=$tok"
-  code "[$p] a client-built pageToken is refused"   400 "$B/v1?pageSize=2&pageToken=t/rows/0003"
-  body "[$p] and named invalid-input"               'invalid-input' "$B/v1?pageSize=2&pageToken=t/rows/0003"
+  code "[$p] an issued listing token is accepted" 200 "$B/act?pageSize=2&pageToken=$tok"
+  code "[$p] a client-built pageToken is refused"   400 "$B/act?pageSize=2&pageToken=t/rows/0003"
+  body "[$p] and named invalid-input"               'invalid-input' "$B/act?pageSize=2&pageToken=t/rows/0003"
 
-  say "[$p] GET /v1?prefix= narrows the listing (restact#456)"
+  say "[$p] GET /act?prefix= narrows the listing (restact#456)"
   local lp
   for lp in lp/a/1 lp/a/2 lp/ab/1 lp/b/1; do
-    code "[$p] seed $lp" 201 -X PUT -H 'Content-Type: application/json' --data '{"k":"v"}' "$B/v1/$lp"
+    code "[$p] seed $lp" 201 -X PUT -H 'Content-Type: application/json' --data '{"k":"v"}' "$B/act/$lp"
   done
-  body  "[$p] prefix=lp/a/ lists lp/a/1"               '"path":"lp/a/1"'  "$B/v1?prefix=lp/a/"
-  nbody "[$p] prefix=lp/a/ does not list lp/ab/1"      '"path":"lp/ab/1"' "$B/v1?prefix=lp/a/"
-  nbody "[$p] prefix=lp/a/ does not list lp/b/1"       '"path":"lp/b/1"'  "$B/v1?prefix=lp/a/"
-  code  "[$p] prefix=lp/a (no trailing slash) is refused" 400 "$B/v1?prefix=lp/a"
-  body  "[$p] and names invalid-input"                 'invalid-input'    "$B/v1?prefix=lp/a"
-  code  "[$p] prefix=/lp/ (leading slash) is refused"  400 "$B/v1?prefix=/lp/"
-  body  "[$p] and names invalid-input"                 'invalid-input'    "$B/v1?prefix=/lp/"
+  body  "[$p] prefix=lp/a/ lists lp/a/1"               '"path":"lp/a/1"'  "$B/act?prefix=lp/a/"
+  nbody "[$p] prefix=lp/a/ does not list lp/ab/1"      '"path":"lp/ab/1"' "$B/act?prefix=lp/a/"
+  nbody "[$p] prefix=lp/a/ does not list lp/b/1"       '"path":"lp/b/1"'  "$B/act?prefix=lp/a/"
+  code  "[$p] prefix=lp/a (no trailing slash) is refused" 400 "$B/act?prefix=lp/a"
+  body  "[$p] and names invalid-input"                 'invalid-input'    "$B/act?prefix=lp/a"
+  code  "[$p] prefix=/lp/ (leading slash) is refused"  400 "$B/act?prefix=/lp/"
+  body  "[$p] and names invalid-input"                 'invalid-input'    "$B/act?prefix=/lp/"
   local ptok
-  ptok="$(curl -gs "$B/v1?prefix=lp/a/&pageSize=1" | pagetok_of)"
+  ptok="$(curl -gs "$B/act?prefix=lp/a/&pageSize=1" | pagetok_of)"
   urlsafe "[$p] a prefixed listing token is url-safe"  "$ptok"
-  code  "[$p] the token continues under the same prefix" 200 "$B/v1?prefix=lp/a/&pageSize=1&pageToken=$ptok"
-  body  "[$p] and the next row is lp/a/2"              '"path":"lp/a/2"'  "$B/v1?prefix=lp/a/&pageSize=1&pageToken=$ptok"
-  code  "[$p] the token is refused under prefix=lp/"   400 "$B/v1?prefix=lp/&pageSize=1&pageToken=$ptok"
-  body  "[$p] and names invalid-input"                 'invalid-input'    "$B/v1?prefix=lp/&pageSize=1&pageToken=$ptok"
+  code  "[$p] the token continues under the same prefix" 200 "$B/act?prefix=lp/a/&pageSize=1&pageToken=$ptok"
+  body  "[$p] and the next row is lp/a/2"              '"path":"lp/a/2"'  "$B/act?prefix=lp/a/&pageSize=1&pageToken=$ptok"
+  code  "[$p] the token is refused under prefix=lp/"   400 "$B/act?prefix=lp/&pageSize=1&pageToken=$ptok"
+  body  "[$p] and names invalid-input"                 'invalid-input'    "$B/act?prefix=lp/&pageSize=1&pageToken=$ptok"
 }
 
 cap_leg() { # the per-call limit cap — seeded once, in the in-process leg only
   say "[cap] seed $((CAP + 5)) objects (the cap is $CAP)"
   seq -f 'big/%04g' 0 $((CAP + 4)) | xargs -P 8 -I{} \
-    curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data '{"v":"x"}' "$B/v1/{}"
+    curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data '{"v":"x"}' "$B/act/{}"
   # Seed verification rides the binding itself: a chunked walk is the only way to see
-  # more than one cap's worth at all (`GET /v1` clamps its own page to the same bound),
+  # more than one cap's worth at all (`GET /act` clamps its own page to the same bound),
   # and it doubles as the proof that the cap costs nothing but extra crossings.
   qbody "[cap] chunked walk covers all $((CAP + 5))" "{\"n\":$((CAP + 5)),\"uniq\":$((CAP + 5))," \
         q:walk '{"prefix":"big/","limit":400}'
@@ -434,12 +434,12 @@ typed_query_matrix() {
       && ok "[$p] obj-probe builds against the typed WIT" \
       || bad "[$p] obj-probe does not build (see $RUN_DIR/restact-probe-build.log)"
   fi
-  code "[$p] deploy tq:probe" 201 -X POST --data-binary @"$PROBE" "$B/v1/modules?verb=tq:probe&kind=action&$WALL"
-  code "[$p] deploy tq:js" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_TYPED" "$B/v1/modules?verb=tq:js&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy tq:probe" 201 -X POST --data-binary @"$PROBE" "$B/act/modules?verb=tq:probe&kind=action&$WALL"
+  code "[$p] deploy tq:js" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_TYPED" "$B/act/modules?verb=tq:js&kind=function&lang=text/javascript&$WALL"
   # r9 has no `v` at all (absent sorts as "" in rank 1); r10 holds the STRING "10".
   local r
   for r in 'r1 {"v":"b"}' 'r2 {"v":10}' 'r3 {"v":9}' 'r4 {"v":true}' 'r5 {"v":false}' 'r6 {"v":[1]}' 'r7 {"v":{"a":1}}' 'r8 {"v":"a"}' 'r9 {"x":"only"}' 'r10 {"v":"10"}'; do
-    code "[$p] seed tq/${r%% *}" 201 -X PUT "${J[@]}" --data "${r#* }" "$B/v1/tq/${r%% *}"
+    code "[$p] seed tq/${r%% *}" 201 -X PUT "${J[@]}" --data "${r#* }" "$B/act/tq/${r%% *}"
   done
   # ascending: strings/absent (bytewise: "" "10" "a" "b"), numbers (9 < 10), booleans, array, object.
   # r9 carries the unrelated member x; its order value is the absent-as-"" text.
@@ -455,7 +455,7 @@ typed_query_matrix() {
         q:walk '{"prefix":"tq/","orderBy":"v","descending":true,"limit":1}'
 
   # The Rust probe: same rows, rendered with their WIT kinds.
-  g="$(curl -gs -X POST --data-binary 'qry tq/ v 0 50' "$B/v1/tq:probe")"
+  g="$(curl -gs -X POST --data-binary 'qry tq/ v 0 50' "$B/act/tq:probe")"
   case "$g" in
     *"tq/r2 ov=json:10 v=json:10"*) ok "[$p] probe: a numeric row is json:10 (property and order value)";;
     *) bad "[$p] probe: expected a 'tq/r2 ov=json:10 v=json:10' line, got '$g'";;
@@ -478,14 +478,14 @@ order_scope_leg() {
   # `body` stays readable so a row survives when m is hidden (a row with an empty readable map is dropped)
   local PUB='"$policy":{"read":["public"]}'
   say "[$p] An ordering column never discloses a value the caller cannot read"
-  code "[$p] deploy q:ord as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:ord&exec=public&kind=function&lang=text/javascript&$WALL"
-  code "[$p] declare ordo:decl (the verb that carries the declarations)" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/v1/modules?verb=ordo:decl&exec=public&kind=action&lang=text/javascript&$WALL"
+  code "[$p] deploy q:ord as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/act/modules?verb=q:ord&exec=public&kind=function&lang=text/javascript&$WALL"
+  code "[$p] declare ordo:decl (the verb that carries the declarations)" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/act/modules?verb=ordo:decl&exec=public&kind=action&lang=text/javascript&$WALL"
 
   # (a) the declared owner-only ACL: orderValue is the path, rows in path order (restact#261).
-  code "[$p] P declared instance, read owner" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/v1/ordo:decl/props"
-  code "[$p] alice seeds ordo/1 (m=b)"  201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"body\":\"x\",$PUB}" "$B/v1/ordo/1"
-  code "[$p] alice seeds ordo/2 (m=secret)" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"$SEC\",\"body\":\"x\",$PUB}" "$B/v1/ordo/2"
-  code "[$p] alice seeds ordo/3 (m=z)"  201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"z\",\"body\":\"x\",$PUB}" "$B/v1/ordo/3"
+  code "[$p] P declared instance, read owner" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/act/ordo:decl/props"
+  code "[$p] alice seeds ordo/1 (m=b)"  201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"body\":\"x\",$PUB}" "$B/act/ordo/1"
+  code "[$p] alice seeds ordo/2 (m=secret)" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"$SEC\",\"body\":\"x\",$PUB}" "$B/act/ordo/2"
+  code "[$p] alice seeds ordo/3 (m=z)"  201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"z\",\"body\":\"x\",$PUB}" "$B/act/ordo/3"
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
   case "$g" in *"$SEC"*) bad "[$p] owner-only P: bob's verb query leaks the value: '$g'";; *) ok "[$p] owner-only P: no value in bob's verb page";; esac
   # bob owns none of these rows, so the column is absent on every one: path order, orderValue text("").
@@ -497,7 +497,7 @@ order_scope_leg() {
   [ "$(printf '%s' "$g" | orderrows_of)" = "$SEC,b,z" ] && ok "[$p] owner-only P: the owner's orderValue is the stored value" || bad "[$p] owner-only P: alice wanted $SEC,b,z, got '$g'"
 
   # (b) the stale instance value: the same instance values, then P is redeployed shared + public.
-  code "[$p] P redeployed scope=shared, read public" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","scope":"shared","acl":{"read":["public"],"write":["owner"]}}]}' "$B/v1/ordo:decl/props"
+  code "[$p] P redeployed scope=shared, read public" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","scope":"shared","acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ordo:decl/props"
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
   case "$g" in *'"m"'*) bad "[$p] shared P: precondition, a row shows m: '$g'";; *) ok "[$p] shared P: precondition, no row shows m";; esac
   case "$g" in *"$SEC"*) bad "[$p] shared P: bob's verb query discloses the stale instance value: '$g'";; *) ok "[$p] shared P: no stale value in bob's verb page";; esac
@@ -510,13 +510,13 @@ order_scope_leg() {
   case "$g" in *"$SEC"*) bad "[$p] shared P: the one-row page discloses the stale value: '$g'";; *) ok "[$p] shared P: the one-row page carries no stale value";; esac
   case "$g" in *'"path":"ordo/1"'*) ok "[$p] shared P: the one-row page is ordo/1";; *) bad "[$p] shared P: the one-row page must be ordo/1, got '$g'";; esac
   # Guard: an instance-scope public P still orders (the column is not dropped needlessly).
-  code "[$p] P redeployed instance, read public" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["public"],"write":["owner"]}}]}' "$B/v1/ordo:decl/props"
+  code "[$p] P redeployed instance, read public" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ordo:decl/props"
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
   case "$g" in *'"path":"ordo/2"'*'"path":"ordo/1"'*'"path":"ordo/3"'*) ok "[$p] public instance P: rows ordered by m";; *) bad "[$p] public instance P: wanted ordo/2,1,3 (m order), got '$g'";; esac
 
   # (c) a read ACL that statically excludes bob on every row: the column sorts as absent, so each
   # row reports orderValue text("") (not its path) and descending reverses the path tie-break.
-  code "[$p] P redeployed instance, read sub:alice" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["sub:alice"],"write":["owner"]}}]}' "$B/v1/ordo:decl/props"
+  code "[$p] P redeployed instance, read sub:alice" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["sub:alice"],"write":["owner"]}}]}' "$B/act/ordo:decl/props"
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
   case "$g" in *"$SEC"*) bad "[$p] static-deny P: bob's verb page leaks the value: '$g'";; *) ok "[$p] static-deny P: no value in bob's verb page";; esac
   case "$g" in *'"path":"ordo/1"'*'"path":"ordo/2"'*'"path":"ordo/3"'*) ok "[$p] static-deny P: path order";; *) bad "[$p] static-deny P: wanted ordo/1,2,3, got '$g'";; esac
@@ -537,19 +537,19 @@ row_dependent_leg() {
   say "[$p] A row-dependent read ACL places each row by what the caller reads on it"
   local pfx
   for pfx in rowo rowp; do
-    code "[$p] declare $pfx:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/v1/modules?verb=$pfx:decl&exec=public&kind=action&lang=text/javascript&$WALL"
+    code "[$p] declare $pfx:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/act/modules?verb=$pfx:decl&exec=public&kind=action&lang=text/javascript&$WALL"
   done
-  code "[$p] rowo: m readable by its row's owner only" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/v1/rowo:decl/props"
-  code "[$p] rowp: m readable by the subject its row's reader names" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["prop:reader"],"write":["owner"]}}]}' "$B/v1/rowp:decl/props"
+  code "[$p] rowo: m readable by its row's owner only" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/act/rowo:decl/props"
+  code "[$p] rowp: m readable by the subject its row's reader names" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["prop:reader"],"write":["owner"]}}]}' "$B/act/rowp:decl/props"
   # owner-only: alice owns rowo/1 (c) and rowo/3 (a); bob owns rowo/2 (b) and rowo/4 (d).
-  code "[$p] alice seeds rowo/1" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"c\",\"body\":\"x\",$PUB}" "$B/v1/rowo/1"
-  code "[$p] bob seeds rowo/2"   201 "${BOB[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"body\":\"x\",$PUB}" "$B/v1/rowo/2"
-  code "[$p] alice seeds rowo/3" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"a\",\"body\":\"x\",$PUB}" "$B/v1/rowo/3"
-  code "[$p] bob seeds rowo/4"   201 "${BOB[@]}" "${JSON[@]}" --data "{\"m\":\"d\",\"body\":\"x\",$PUB}" "$B/v1/rowo/4"
+  code "[$p] alice seeds rowo/1" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"c\",\"body\":\"x\",$PUB}" "$B/act/rowo/1"
+  code "[$p] bob seeds rowo/2"   201 "${BOB[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"body\":\"x\",$PUB}" "$B/act/rowo/2"
+  code "[$p] alice seeds rowo/3" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"a\",\"body\":\"x\",$PUB}" "$B/act/rowo/3"
+  code "[$p] bob seeds rowo/4"   201 "${BOB[@]}" "${JSON[@]}" --data "{\"m\":\"d\",\"body\":\"x\",$PUB}" "$B/act/rowo/4"
   # prop:: alice names the reader on each row; bob reads rowp/1 (c) and rowp/3 (b), alice rowp/2 (a).
-  code "[$p] alice seeds rowp/1" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"c\",\"reader\":\"bob\",\"body\":\"x\",$PUB}" "$B/v1/rowp/1"
-  code "[$p] alice seeds rowp/2" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"a\",\"reader\":\"alice\",\"body\":\"x\",$PUB}" "$B/v1/rowp/2"
-  code "[$p] alice seeds rowp/3" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"reader\":\"bob\",\"body\":\"x\",$PUB}" "$B/v1/rowp/3"
+  code "[$p] alice seeds rowp/1" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"c\",\"reader\":\"bob\",\"body\":\"x\",$PUB}" "$B/act/rowp/1"
+  code "[$p] alice seeds rowp/2" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"a\",\"reader\":\"alice\",\"body\":\"x\",$PUB}" "$B/act/rowp/2"
+  code "[$p] alice seeds rowp/3" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"reader\":\"bob\",\"body\":\"x\",$PUB}" "$B/act/rowp/3"
 
   # cell NAME PREFIX DESC WHO PATHS VALUES
   rowcell() {
@@ -578,27 +578,27 @@ scan_bound_leg() {
   A=(-H "Authorization: Bearer $(mint alice)")
   say "[$p] A row-dependent ordering over more rows than one call may examine is 501"
   if [ "$mode" = seed ]; then
-    code "[$p] declare bnd:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/v1/modules?verb=bnd:decl&exec=public&kind=action&lang=text/javascript&$WALL"
-    code "[$p] bnd: m readable by its row's owner only" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/v1/bnd:decl/props"
-    code "[$p] deploy q:bord" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:bord&exec=public&kind=function&lang=text/javascript&$WALL"
+    code "[$p] declare bnd:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/act/modules?verb=bnd:decl&exec=public&kind=action&lang=text/javascript&$WALL"
+    code "[$p] bnd: m readable by its row's owner only" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/act/bnd:decl/props"
+    code "[$p] deploy q:bord" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/act/modules?verb=q:bord&exec=public&kind=function&lang=text/javascript&$WALL"
     # Rows go in through an action verb, 32 per call (the per-invocation write cap), as alice so she owns them.
     # Run under atomic-invocation, a chunk is one commit; a request per row costs minutes on a loaded runner.
-    code "[$p] deploy bnd:seed" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ var r=i.split(","), a=Number(r[0]), z=Number(r[1]); for (var k=a;k<z;k++){ var p="bnd/r"+("00000"+k).slice(-5); obj.setAt(p,"m","x"); obj.setAt(p,"body","x"); } return String(z-a); }' "$B/v1/modules?verb=bnd:seed&exec=public&kind=action&lang=text/javascript&$WALL"
+    code "[$p] deploy bnd:seed" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ var r=i.split(","), a=Number(r[0]), z=Number(r[1]); for (var k=a;k<z;k++){ var p="bnd/r"+("00000"+k).slice(-5); obj.setAt(p,"m","x"); obj.setAt(p,"body","x"); } return String(z-a); }' "$B/act/modules?verb=bnd:seed&exec=public&kind=action&lang=text/javascript&$WALL"
     for ((n = 0; n < rows; n += 32)); do
       hi=$((n + 32 < rows ? n + 32 : rows))
-      out="$(curl -gs "${A[@]}" -X POST --data-binary "$n,$hi" "$B/v1/bnd:seed")"
+      out="$(curl -gs "${A[@]}" -X POST --data-binary "$n,$hi" "$B/act/bnd:seed")"
       [ "$out" = "$((hi - n))" ] || { bad "[$p] seed chunk at $n answered '$out', wanted $((hi - n))"; break; }
       chunks=$((chunks + 1))
     done
     [ "$chunks" = $(((rows + 31) / 32)) ] && ok "[$p] all $chunks seed chunks answered" || bad "[$p] only $chunks seed chunks answered"
     # One row in a subtree of its own, for the narrower-prefix control below (a prefix ends in '/').
-    code "[$p] store bnd/sub/x" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"m":"x","body":"x"}' "$B/v1/bnd/sub/x"
+    code "[$p] store bnd/sub/x" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"m":"x","body":"x"}' "$B/act/bnd/sub/x"
     return
   fi
   # The listing counts what is stored: more than the bound, or the 501 below proves nothing.
   tok_next=""
   while :; do
-    out="$(curl -gs "${A[@]}" "$B/v1?prefix=bnd/&pageSize=1000${tok_next:+&pageToken=$tok_next}")"
+    out="$(curl -gs "${A[@]}" "$B/act?prefix=bnd/&pageSize=1000${tok_next:+&pageToken=$tok_next}")"
     n=$(printf '%s' "$out" | grep -o '"path":"bnd/' | wc -l); stored=$((stored + n))
     tok_next="$(printf '%s' "$out" | pagetok_of)"
     [ -n "$tok_next" ] || break
@@ -637,11 +637,11 @@ if command -v openssl >/dev/null 2>&1; then
   A=(-H "Authorization: Bearer $(mint alice)")
   BOB=(-H "Authorization: Bearer $(mint bob)")
 
-  code "deploy q:one as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:one&exec=public&kind=function&lang=text/javascript&$WALL"
+  code "deploy q:one as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/act/modules?verb=q:one&exec=public&kind=function&lang=text/javascript&$WALL"
   # Two owner-only objects and one public one, all under the same prefix.
-  code "alice seeds vault/1"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/v1/vault/1"
-  code "alice seeds vault/2"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s2","$policy":{"read":["owner"]}}' "$B/v1/vault/2"
-  code "alice seeds vault/3"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"open","$policy":{"read":["public"]}}' "$B/v1/vault/3"
+  code "alice seeds vault/1"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/act/vault/1"
+  code "alice seeds vault/2"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s2","$policy":{"read":["owner"]}}' "$B/act/vault/2"
+  code "alice seeds vault/3"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"open","$policy":{"read":["public"]}}' "$B/act/vault/3"
 
   qbody "owner's query sees s1"          '"body":"s1"'   q:one '{"prefix":"vault/","limit":50}' "${A[@]}"
   qbody "owner's query sees s2"          '"body":"s2"'   q:one '{"prefix":"vault/","limit":50}' "${A[@]}"
@@ -652,7 +652,7 @@ if command -v openssl >/dev/null 2>&1; then
   # The one-at-a-time path the query accelerates agrees, so the binding is parity: the
   # data plane refuses the read outright (404 — a read-denied object does not confirm
   # its own existence) and the query simply omits the row.
-  code "non-owner GET vault/1 refused"   404 "${BOB[@]}" "$B/v1/vault/1"
+  code "non-owner GET vault/1 refused"   404 "${BOB[@]}" "$B/act/vault/1"
   # A predicate on a read-denied value is no oracle: it matches nothing for bob and
   # matches for alice — the filter runs on the READABLE map, after the ACL.
   qbody "denied predicate matches nothing" '"objects":[]' q:one '{"prefix":"vault/","predicate":{"key":"body","value":"s1"},"limit":50}' "${BOB[@]}"
@@ -661,7 +661,7 @@ if command -v openssl >/dev/null 2>&1; then
   qnbody "anonymous query hides s1"      '"body":"s1"'   q:one '{"prefix":"vault/","limit":50}'
 
   say "Sealed cursors are bound to the caller (restact#291)"
-  code "deploy q:cur as alice"  201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CUR" "$B/v1/modules?verb=q:cur&exec=public&kind=function&lang=text/javascript&$WALL"
+  code "deploy q:cur as alice"  201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CUR" "$B/act/modules?verb=q:cur&exec=public&kind=function&lang=text/javascript&$WALL"
   ACUR="$(q q:cur '{"prefix":"vault/","limit":1}' "${A[@]}")"
   case "$ACUR" in *orderValue*) ok "alice's page returns a cursor";; *) bad "alice's page must return a cursor, got '$ACUR'";; esac
   qbody "alice resumes her own cursor"  'vault/2' q:one "{\"prefix\":\"vault/\",\"limit\":1,\"cursor\":$ACUR}" "${A[@]}"
@@ -670,8 +670,8 @@ if command -v openssl >/dev/null 2>&1; then
 
   # runs_as=owner: the verb queries as alice (its owner), so the cursor it hands bob is
   # sealed under alice. It is accepted back by the same runs-as principal only.
-  code "alice deploys q:own (runs_as=owner)"  201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:own&runs_as=owner&exec=public&kind=function&lang=text/javascript&$WALL"
-  code "alice deploys q:ownc (runs_as=owner)" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CUR" "$B/v1/modules?verb=q:ownc&runs_as=owner&exec=public&kind=function&lang=text/javascript&$WALL"
+  code "alice deploys q:own (runs_as=owner)"  201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/act/modules?verb=q:own&runs_as=owner&exec=public&kind=function&lang=text/javascript&$WALL"
+  code "alice deploys q:ownc (runs_as=owner)" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CUR" "$B/act/modules?verb=q:ownc&runs_as=owner&exec=public&kind=function&lang=text/javascript&$WALL"
   BCUR="$(q q:ownc '{"prefix":"vault/","limit":1}' "${BOB[@]}")"
   case "$BCUR" in *orderValue*) ok "bob gets a cursor from the runs_as=owner verb";; *) bad "bob must get a cursor from q:ownc, got '$BCUR'";; esac
   qbody "bob threads it back into q:own, the next row follows" 'vault/2' q:own "{\"prefix\":\"vault/\",\"limit\":1,\"cursor\":$BCUR}" "${BOB[@]}"
@@ -679,17 +679,17 @@ if command -v openssl >/dev/null 2>&1; then
   qbody "alice threads it into q:one (runs as alice)" 'vault/2' q:one "{\"prefix\":\"vault/\",\"limit\":1,\"cursor\":$BCUR}" "${A[@]}"
 
   # The listing token, same binding.
-  LTOK="$(curl -gs "${A[@]}" "$B/v1?pageSize=1" | pagetok_of)"
+  LTOK="$(curl -gs "${A[@]}" "$B/act?pageSize=1" | pagetok_of)"
   urlsafe "alice's listing token is url-safe" "$LTOK"
-  code "alice resumes her listing token" 200 "${A[@]}" "$B/v1?pageSize=1&pageToken=$LTOK"
-  code "bob presenting alice's listing token" 400 "${BOB[@]}" "$B/v1?pageSize=1&pageToken=$LTOK"
-  body "and it names invalid-input" 'invalid-input' "${BOB[@]}" "$B/v1?pageSize=1&pageToken=$LTOK"
+  code "alice resumes her listing token" 200 "${A[@]}" "$B/act?pageSize=1&pageToken=$LTOK"
+  code "bob presenting alice's listing token" 400 "${BOB[@]}" "$B/act?pageSize=1&pageToken=$LTOK"
+  body "and it names invalid-input" 'invalid-input' "${BOB[@]}" "$B/act?pageSize=1&pageToken=$LTOK"
 
   # A prefix only narrows: bob's prefixed listing omits alice's owner-only rows (restact#456).
-  body  "bob's prefix=vault/ listing still shows the public row" '"path":"vault/3"' "${BOB[@]}" "$B/v1?prefix=vault/"
-  nbody "bob's prefix=vault/ listing omits vault/1"             '"path":"vault/1"' "${BOB[@]}" "$B/v1?prefix=vault/"
-  nbody "bob's prefix=vault/ listing omits vault/2"             '"path":"vault/2"' "${BOB[@]}" "$B/v1?prefix=vault/"
-  body  "alice's prefix=vault/ listing shows vault/1"           '"path":"vault/1"' "${A[@]}" "$B/v1?prefix=vault/"
+  body  "bob's prefix=vault/ listing still shows the public row" '"path":"vault/3"' "${BOB[@]}" "$B/act?prefix=vault/"
+  nbody "bob's prefix=vault/ listing omits vault/1"             '"path":"vault/1"' "${BOB[@]}" "$B/act?prefix=vault/"
+  nbody "bob's prefix=vault/ listing omits vault/2"             '"path":"vault/2"' "${BOB[@]}" "$B/act?prefix=vault/"
+  body  "alice's prefix=vault/ listing shows vault/1"           '"path":"vault/1"' "${A[@]}" "$B/act?prefix=vault/"
 
   order_scope_leg "inproc"
   row_dependent_leg "inproc"
@@ -702,14 +702,14 @@ typed_query_matrix "isolation"
 
 say "The isolation worker only LOADS the page-token key (never creates it)"
 KEYFILE="$DATA/store/page-token.key"
-ITOK="$(curl -gs "$B/v1?pageSize=1" | pagetok_of)"
+ITOK="$(curl -gs "$B/act?pageSize=1" | pagetok_of)"
 urlsafe "[worker] a listing token to carry across the key removal" "$ITOK"
 rm -f "$KEYFILE"   # -f: the file does not exist before the fix
-c="$(curl -gs -o /dev/null -w '%{http_code}' -G --data-urlencode 'input={"prefix":"t/rows/","limit":2}' "$B/v1/q:one")"
+c="$(curl -gs -o /dev/null -w '%{http_code}' -G --data-urlencode 'input={"prefix":"t/rows/","limit":2}' "$B/act/q:one")"
 case "$c" in 5??) ok "[worker] with the key removed a worker invocation fails (HTTP $c)";; *) bad "[worker] a worker invocation without the key must fail 5xx, got HTTP $c";; esac
 [ ! -e "$KEYFILE" ] && ok "[worker] the worker created no key" || bad "[worker] $KEYFILE was re-created by a request path"
-code "[worker] the server still lists (it holds the key in memory)" 200 "$B/v1?pageSize=1"
-code "[worker] and still accepts its own earlier token"             200 "$B/v1?pageSize=1&pageToken=$ITOK"
+code "[worker] the server still lists (it holds the key in memory)" 200 "$B/act?pageSize=1"
+code "[worker] and still accepts its own earlier token"             200 "$B/act?pageSize=1&pageToken=$ITOK"
 KEEP_DATA=1 start_host RESTACT_ISOLATION=process || exit 1
 if [ -f "$KEYFILE" ]; then
   [ "$(file_size "$KEYFILE")" = 32 ] && ok "[worker] a restart re-creates a 32-byte key" || bad "[worker] key file is not 32 bytes"

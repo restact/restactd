@@ -138,17 +138,17 @@ export RESTACT_JWT_SECRET="$SECRET"     # the value the host was started with
 TOKEN=$(cargo run -q -p restactd -- token mint --sub alice)
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"value":"sk-live-EXAMPLE-0123456789abcdef"}' \
-  http://localhost:8080/v1/ws/1/secrets/key
+  http://localhost:8080/act/ws/1/secrets/key
 
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"connectors":"[\"ws/1/connectors/api\"]"}' \
-  http://localhost:8080/v1/ws/1/secrets/key
+  http://localhost:8080/act/ws/1/secrets/key
 ```
 
 The first creates the secret and answers `201`; the second updates it and answers `204`. Reading the secret back returns metadata only:
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/ws/1/secrets/key
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/ws/1/secrets/key
 ```
 
 ```json
@@ -173,7 +173,7 @@ A connector is an object under the connector prefix that names a destination, th
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d @connector.json http://localhost:8080/v1/ws/1/connectors/api
+  -d @connector.json http://localhost:8080/act/ws/1/connectors/api
 ```
 
 The `${secret:…}` placeholder in `splice` is the only place the host substitutes a value. `splice.headers` may not name `restact-hop-limit`, `restact-budget` or `restact-deadline`, which the protocol reserves, and the host sends none of them. The connector must carry its own `$policy` that limits `write` and `delete` to the owner. A create under the prefix without one is refused, because holding `read` on a connector lets someone use its owner's credential:

@@ -272,7 +272,7 @@ def cell_probe(port, pport):
         bad(f"P1 could not fill the main listener: {e}"); return
     full = refused(port)
     ok("P1 the main listener's cap is full") if full else bad("P1 the main listener's cap was not full")
-    for path, want in (("/healthz", "200"), ("/readyz", "200"), ("/v1/anything", "404")):
+    for path, want in (("/healthz", "200"), ("/readyz", "200"), ("/act/anything", "404")):
         try:
             s = conn(pport); s.sendall(head(path, "Connection: close\r\n", port=pport)); st, _ = read_response(s, 10); s.close()
         except OSError as e:
@@ -343,9 +343,9 @@ def put(port, path, body, ctype="application/json"):
     st, _ = read_response(s, 60); s.close(); return st
 
 def cell_B4(port):
-    st = put(port, "/v1/conn/sse", b'{"a":"1"}')
+    st = put(port, "/act/conn/sse", b'{"a":"1"}')
     if not (st or "").startswith("HTTP/1.1 2"): bad(f"B4 could not create the object: {st}"); return
-    s = conn(port); s.sendall(head("/v1/conn/sse", "Accept: text/event-stream\r\n", port=port))
+    s = conn(port); s.sendall(head("/act/conn/sse", "Accept: text/event-stream\r\n", port=port))
     t0 = time.monotonic(); seen = b""; eof = False
     while time.monotonic() - t0 < 5:
         r, _, _ = wait_readable(s, 0.25)
@@ -358,7 +358,7 @@ def cell_B4(port):
 
 def cell_B5(port):
     body = b'{"v":"' + b"a" * 12 + b'"}'
-    s = conn(port); s.sendall(head("/v1/conn/slow", f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n", method="PUT", port=port))
+    s = conn(port); s.sendall(head("/act/conn/slow", f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n", method="PUT", port=port))
     for i in range(len(body)): s.sendall(body[i:i+1]); time.sleep(0.2)
     st, _ = read_response(s, 30)
     ok(f"B5 a body trickled over 4 s is served ({st})") if (st or "").startswith("HTTP/1.1 2") else bad(f"B5 a slow body was cut or refused: {st}")
@@ -376,9 +376,9 @@ def cell_B7(port):
     if tcp_wmem_max() >= 10 * 1024 * 1024 or tcp_wmem_max() == 0 and os.path.exists("/proc/sys/net/ipv4/tcp_wmem"):
         print("SKIP B7 tcp_wmem max is 10 MiB or more: the kernel could queue the whole blob"); return
     blob = b"b" * (11 * 1024 * 1024)  # under the 12 MiB request-body cap
-    st = put(port, "/v1/conn/blob", blob, "application/octet-stream")
+    st = put(port, "/act/conn/blob", blob, "application/octet-stream")
     if not (st or "").startswith("HTTP/1.1 2"): bad(f"B7 could not store the blob: {st}"); return
-    s = conn(port, rcvbuf=4096); s.sendall(head("/v1/conn/blob", port=port)); time.sleep(6)
+    s = conn(port, rcvbuf=4096); s.sendall(head("/act/conn/blob", port=port)); time.sleep(6)
     total = 0; t0 = time.monotonic(); closed = False
     while time.monotonic() - t0 < 30:
         r, _, _ = wait_readable(s, 0.5)
@@ -408,7 +408,7 @@ def cell_B9(port, wasm):
         # The server splits `calls` on a raw comma before decoding, so each entry is quoted and the join stays raw.
         calls = ",".join(q(f"b9:{i:04d}" + "x" * 55) for i in range(n_calls))
         p = parts + ([f"calls={calls}"] if n_calls else [])
-        return "/v1/modules?" + "&".join(p)
+        return "/act/modules?" + "&".join(p)
     n = 0
     while n <= 256 and len(target(n)) < 64600: n += 8
     t = target(min(n, 256))
@@ -424,7 +424,7 @@ def cell_B9(port, wasm):
 def cell_B10(port, pid):
     body = json.dumps({"v": "d" * 400}).encode()
     s = conn(port)
-    s.sendall(head("/v1/conn/drain", f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\nExpect: 100-continue\r\n", method="PUT", port=port))
+    s.sendall(head("/act/conn/drain", f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\nExpect: 100-continue\r\n", method="PUT", port=port))
     seen, t0 = b"", time.monotonic()
     while b"HTTP/1.1 100" not in seen and time.monotonic() - t0 < 10:
         r, _, _ = wait_readable(s, 0.25)

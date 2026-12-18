@@ -74,11 +74,11 @@ fn call(
 
 /// A verb invocation of `route` (a path with its verb) carrying `input` as text.
 fn act(c: &Client, auth: &str, route: &str, input: &str, scope: Option<&str>) -> Result<Resp, String> {
-    call(c, auth, "POST", &format!("/v1/{route}"), scope, Some("text/plain"), Some(input.as_bytes()))
+    call(c, auth, "POST", &format!("/act/{route}"), scope, Some("text/plain"), Some(input.as_bytes()))
 }
 
 fn read(c: &Client, auth: &str, path: &str) -> Result<Resp, String> {
-    call(c, auth, "GET", &format!("/v1/{path}"), None, None, None)
+    call(c, auth, "GET", &format!("/act/{path}"), None, None, None)
 }
 
 /// A scope value of quoted members.
@@ -108,7 +108,7 @@ fn seed(c: &Client, auth: &str, path: &str, body: &str) -> Result<(), String> {
 
 /// Deletes `path` when it exists (404 is fine), so a "was never created" cell starts from nothing.
 fn wipe(c: &Client, auth: &str, path: &str) -> Result<(), String> {
-    let r = call(c, auth, "DELETE", &format!("/v1/{path}"), None, None, None)?;
+    let r = call(c, auth, "DELETE", &format!("/act/{path}"), None, None, None)?;
     if r.status == 404 || (200..300).contains(&r.status) {
         Ok(())
     } else {
@@ -148,14 +148,14 @@ fn lacks(c: &Client, who: &str, path: &str, needle: &str, what: &str) -> Result<
 
 fn deploy_wasm(c: &Client, auth: &str, verb: &str, kind: &str, wasm: &[u8], extra: &str) -> Result<(), String> {
     let h = [("authorization", auth), ("content-type", "application/wasm")];
-    let q = format!("/v1/modules?verb={verb}&kind={kind}&exec=public&object=allow&wall_ms=30000{extra}");
+    let q = format!("/act/modules?verb={verb}&kind={kind}&exec=public&object=allow&wall_ms=30000{extra}");
     deploy_replaced(&c.send("POST", &q, &h, Some(wasm))?)
 }
 
 fn deploy_js(c: &Client, auth: &str, verb: &str, kind: &str, src: &str, extra: &str) -> Result<(), String> {
     let h = [("authorization", auth), ("content-type", "text/javascript")];
     let q = format!(
-        "/v1/modules?verb={verb}&kind={kind}&lang=text/javascript&exec=public&object=allow&wall_ms=30000{extra}"
+        "/act/modules?verb={verb}&kind={kind}&lang=text/javascript&exec=public&object=allow&wall_ms=30000{extra}"
     );
     deploy_replaced(&c.send("POST", &q, &h, Some(src.as_bytes()))?)
 }
@@ -198,7 +198,7 @@ fn deny_then_allow(
 
 /// As `props_exposed`, read as the verb's owner, since a `props` read follows the verb's read policy.
 fn props_owned(c: &Client, owner: &str, route_q: &str) -> Result<(), String> {
-    let got = call(c, owner, "GET", &format!("/v1/{route_q}/props"), None, None, None)?;
+    let got = call(c, owner, "GET", &format!("/act/{route_q}/props"), None, None, None)?;
     if got.status == 200 {
         return Ok(());
     }
@@ -526,7 +526,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             let decl =
                 r#"{"dataProperties":[{"name":"g","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}"#;
             let h = [("authorization", b.as_str()), ("content-type", "application/json")];
-            status(&c.send("PUT", "/v1/wssh/%7Bid%7D:act/props", &h, Some(decl.as_bytes()))?, 204)?;
+            status(&c.send("PUT", "/act/wssh/%7Bid%7D:act/props", &h, Some(decl.as_bytes()))?, 204)?;
             seed(c, &a, "wssh/1", r#"{"seed":"1"}"#)?;
             let shared = || -> Result<String, String> {
                 let g = act(c, &a, "wssh/1:act", "get g", None)?;
@@ -560,7 +560,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         seed(c, &a, "wspub/t", r#"{"seed":"1"}"#)?;
         let answers: RefCell<Vec<Result<Resp, String>>> = RefCell::new(Vec::new());
         let frames = c.sse_frames(
-            "/v1/wspub/t",
+            "/act/wspub/t",
             &[("authorization", a.as_str())],
             Duration::from_secs(20),
             || {
@@ -603,15 +603,16 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     r.run("OPT/WSCOPE-PUT", opt, |c| {
         let json = Some("application/json");
         wipe(c, &a, "wsput/fresh")?;
-        let r1 = call(c, &a, "PUT", "/v1/wsput/fresh", Some(&list(&["wsput-elsewhere"])), json, Some(br#"{"k":"1"}"#))?;
+        let r1 =
+            call(c, &a, "PUT", "/act/wsput/fresh", Some(&list(&["wsput-elsewhere"])), json, Some(br#"{"k":"1"}"#))?;
         refused(&r1, "a PUT that would create, outside the scope")?;
         absent_obj(c, &a, "wsput/fresh", "the refused PUT")?;
         seed(c, &a, "wsput/held", r#"{"k":"orig"}"#)?;
         let r2 =
-            call(c, &a, "PUT", "/v1/wsput/held", Some(&list(&["wsput-elsewhere"])), json, Some(br#"{"k":"new"}"#))?;
+            call(c, &a, "PUT", "/act/wsput/held", Some(&list(&["wsput-elsewhere"])), json, Some(br#"{"k":"new"}"#))?;
         refused(&r2, "a PUT that would replace, outside the scope")?;
         has(c, &a, "wsput/held", r#""k":"orig""#, "the object the refused PUT named")?;
-        let r3 = call(c, &a, "PUT", "/v1/wsput/held", Some(&list(&["wsput"])), json, Some(br#"{"k":"new"}"#))?;
+        let r3 = call(c, &a, "PUT", "/act/wsput/held", Some(&list(&["wsput"])), json, Some(br#"{"k":"new"}"#))?;
         ok2xx(&r3, "a PUT inside the scope")?;
         has(c, &a, "wsput/held", r#""k":"new""#, "the permitted PUT")
     });
@@ -624,7 +625,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         r.run("OPT/WSCOPE-PATCH", opt, |c| {
             // Seeded before the accessor exists: with dispatch on, a PUT after the deploy would run it and write k itself.
             // A rerun drops the accessor an earlier run left (404 when there is none).
-            call(c, &a, "DELETE", "/v1/wspatch/%7Bid%7D:update/code", None, None, None)?;
+            call(c, &a, "DELETE", "/act/wspatch/%7Bid%7D:update/code", None, None, None)?;
             seed(c, &a, "wspatch/o1", r#"{"seed":"1"}"#)?;
             seed(c, &a, "wspatch/ctl", r#"{"seed":"1"}"#)?;
             deploy_js(
@@ -636,27 +637,27 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
                 "",
             )?;
             let tx = Some("text/plain");
-            let control = call(c, &a, "PATCH", "/v1/wspatch/ctl", None, tx, Some(b"x"))?;
+            let control = call(c, &a, "PATCH", "/act/wspatch/ctl", None, tx, Some(b"x"))?;
             if control.status == 405 {
                 return Err(format!(
                     "{UNAVAILABLE}the server answers 405 to a PATCH on an object with an :update accessor deployed"
                 ));
             }
             ok2xx(&control, "the control PATCH with no scope")?;
-            let r1 = call(c, &a, "PATCH", "/v1/wspatch/o1", Some(&list(&["wspatch-elsewhere"])), tx, Some(b"x"))?;
+            let r1 = call(c, &a, "PATCH", "/act/wspatch/o1", Some(&list(&["wspatch-elsewhere"])), tx, Some(b"x"))?;
             refused(&r1, "a PATCH outside the scope")?;
             lacks(c, &a, "wspatch/o1", r#""k":"v1""#, "the refused PATCH")?;
-            let r2 = call(c, &a, "PATCH", "/v1/wspatch/o1", Some(&list(&["wspatch/o1"])), tx, Some(b"x"))?;
+            let r2 = call(c, &a, "PATCH", "/act/wspatch/o1", Some(&list(&["wspatch/o1"])), tx, Some(b"x"))?;
             ok2xx(&r2, "a PATCH inside the scope")?;
             has(c, &a, "wspatch/o1", r#""k":"v1""#, "the permitted PATCH")
         });
     }
     r.run("OPT/WSCOPE-DELETE", opt, |c| {
         seed(c, &a, "wsdel/o1", r#"{"k":"1"}"#)?;
-        let r1 = call(c, &a, "DELETE", "/v1/wsdel/o1", Some(&list(&["wsdel-elsewhere"])), None, None)?;
+        let r1 = call(c, &a, "DELETE", "/act/wsdel/o1", Some(&list(&["wsdel-elsewhere"])), None, None)?;
         refused(&r1, "a DELETE outside the scope")?;
         has(c, &a, "wsdel/o1", r#""k":"1""#, "the object the refused DELETE named")?;
-        let r2 = call(c, &a, "DELETE", "/v1/wsdel/o1", Some(&list(&["wsdel"])), None, None)?;
+        let r2 = call(c, &a, "DELETE", "/act/wsdel/o1", Some(&list(&["wsdel"])), None, None)?;
         ok2xx(&r2, "a DELETE inside the scope")?;
         absent_obj(c, &a, "wsdel/o1", "the permitted DELETE")
     });
@@ -670,8 +671,15 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         if !r.header_values(FIELD).is_empty() {
             return Err(format!("{what}: the 400 carries {FIELD}"));
         }
-        let p =
-            call(c, &a, "PUT", &format!("/v1/{target}"), Some(value), Some("application/json"), Some(br#"{"k":"v"}"#))?;
+        let p = call(
+            c,
+            &a,
+            "PUT",
+            &format!("/act/{target}"),
+            Some(value),
+            Some("application/json"),
+            Some(br#"{"k":"v"}"#),
+        )?;
         vnd_problem(&p, 400, "invalid-input").map_err(|e| format!("{what} ({value:?}) on an object PUT: {e}"))?;
         absent_obj(c, &a, target, &format!("{what} ({value:?})"))
     };
@@ -738,7 +746,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         deploy_wasm(c, &b, "wsroute:act", "action", &probe, "")?;
         let scope = list(&["wsroute"]);
         for suffix in ["props", "policy"] {
-            let path = format!("/v1/wsroute:act/{suffix}");
+            let path = format!("/act/wsroute:act/{suffix}");
             let control = call(c, &b, "GET", &path, None, None, None)?;
             if control.status == 400 || control.status >= 500 {
                 return Err(format!("{UNAVAILABLE}GET {path} without the field answered {}", control.status));
@@ -761,7 +769,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         refused(&r1, "a write to the caller's own object under none")?;
         has(c, &a, "wsnone/own", r#""k":"orig""#, "the caller's own object")?;
         let r2 =
-            call(c, &a, "PUT", "/v1/wsnone/own", Some("none"), Some("application/json"), Some(br#"{"k":"changed"}"#))?;
+            call(c, &a, "PUT", "/act/wsnone/own", Some("none"), Some("application/json"), Some(br#"{"k":"changed"}"#))?;
         refused(&r2, "the request's own PUT under none")?;
         let r3 = act(c, &a, "wsnone:act", "getat wsnone/own k", Some("none"))?;
         ok2xx(&r3, "a read under none")?;
@@ -778,7 +786,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         deploy_wasm(c, &b, "wsfn:fn", "function", &probe, "")?;
         let scope = list(&["wsfn/x"]);
         let h = [("authorization", a.as_str()), (FIELD, scope.as_str())];
-        let r = c.send("GET", &qin("/v1/wsfn:fn", "anon"), &h, None)?;
+        let r = c.send("GET", &qin("/act/wsfn:fn", "anon"), &h, None)?;
         status(&r, 200)?;
         contains(&r.body, "false")?;
         let echo = r.header_values(FIELD).join(", ");
@@ -880,17 +888,17 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             }
         };
         echoed(&act(c, &a, "wsecho:act", "getat wsecho/own k", Some(&scope))?, "a verb answer")?;
-        echoed(&call(c, &a, "GET", "/v1/wsecho/own", Some(&scope), None, None)?, "an object GET")?;
+        echoed(&call(c, &a, "GET", "/act/wsecho/own", Some(&scope), None, None)?, "an object GET")?;
         echoed(
-            &call(c, &a, "PUT", "/v1/wsecho/own", Some(&scope), Some("application/json"), Some(br#"{"k":"2"}"#))?,
+            &call(c, &a, "PUT", "/act/wsecho/own", Some(&scope), Some("application/json"), Some(br#"{"k":"2"}"#))?,
             "an object PUT",
         )?;
-        echoed(&call(c, &a, "GET", "/v1/wsecho/never", Some(&scope), None, None)?, "a 404")?;
+        echoed(&call(c, &a, "GET", "/act/wsecho/never", Some(&scope), None, None)?, "a 404")?;
         let refusal = act(c, &a, "wsecho:act", "setat wsecho/else k v", Some(&scope))?;
         refused(&refusal, "a write outside the scope")?;
         echoed(&refusal, "the 403 refusal")?;
         // A cacheable response that carries the field varies on it.
-        let g = call(c, &a, "GET", "/v1/wsecho/own", Some(&scope), None, None)?;
+        let g = call(c, &a, "GET", "/act/wsecho/own", Some(&scope), None, None)?;
         let vary = g.vary.clone().unwrap_or_default().to_ascii_lowercase();
         if !vary.contains(FIELD) {
             return Err(format!("a GET that carries {FIELD} lists Vary: {vary:?}"));

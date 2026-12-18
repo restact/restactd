@@ -30,7 +30,7 @@ An app on another origin fetches the HTML and hands it to a frame itself. The ho
 
 <script type="module">
   const token = ""; // your bearer token; leave empty on a host with no authentication
-  const res = await fetch("http://127.0.0.1:8080/v1/demo:page", {
+  const res = await fetch("http://127.0.0.1:8080/act/demo:page", {
     headers: token ? { Authorization: "Bearer " + token } : {},
   });
   if (!res.ok) throw new Error("the verb answered " + res.status);

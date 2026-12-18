@@ -111,9 +111,9 @@ fn check_tail(fs: &[Frame], gap_count: usize, last: u64) -> usize {
 #[tokio::test]
 async fn r11_a_reader_the_window_left_behind_gets_gap_frames() {
     let st = state();
-    create_object(&st, "/v1/t").await;
-    let mut exact = open(&st, "/v1/t").await;
-    let mut scoped = open(&st, "/v1/t?scope=subtree").await;
+    create_object(&st, "/act/t").await;
+    let mut exact = open(&st, "/act/t").await;
+    let mut scoped = open(&st, "/act/t?scope=subtree").await;
 
     let data = "x".repeat(16 * KIB);
     for _ in 0..PUBLISHED {

@@ -90,10 +90,10 @@ stop_host2() {
 
 # deploy_js_at <base> <route> <kind> <calls|""> <bearer|""> <src> -> lib.sh's deploy_js hardcodes
 # $BASE (every suite before this one only ever drove one host); this is the same POST
-# /v1/modules call parameterized on an explicit base URL, needed to seed host B in round 4.
+# /act/modules call parameterized on an explicit base URL, needed to seed host B in round 4.
 deploy_js_at() {
   local base="$1" route="$2" kind="$3" calls="$4" bearer="$5" src="$6"
-  local url="$base/v1/modules?verb=$route&kind=$kind&lang=text/javascript&wall_ms=30000"
+  local url="$base/act/modules?verb=$route&kind=$kind&lang=text/javascript&wall_ms=30000"
   [ -n "$calls" ] && url="$url&calls=$calls"
   local args=(-gs -w $'\n%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$src" "$url")
   [ -n "$bearer" ] && args+=(-H "authorization: Bearer $bearer")
@@ -344,12 +344,12 @@ run_http_auth_round() {
 
   local secret_js='function invoke() { return { secret: "top-secret" }; }'
   # This host signs tokens: strict object binding by default (restact#282), so wiz creates the object first.
-  req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$WIZ_JWT"
+  req PUT "$BASE/act/demo" '{"s":"anchor"}' "$WIZ_JWT"
   is_2xx || bad "create demo object as wiz ($RC): $BODY"
   deploy_js "demo:secret" function "" "$WIZ_JWT" "$secret_js"
   if [ "$RC" = 201 ]; then ok "seed demo:secret as wiz (201)"; else bad "seed demo:secret as wiz ($RC): $BODY"; fi
 
-  req PUT "$BASE/v1/demo:secret/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE/act/demo:secret/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then
     ok "restrict demo:secret execute to sub:wiz ($RC)"
   else
@@ -485,10 +485,10 @@ run_multihost_anonymous_round() {
   deploy_js_at "$BASE2" "mh:thing" function "" "" "$mh_b_js"
   if [ "$RC" = 201 ]; then ok "seed mh:thing on host B (201)"; else bad "seed mh:thing host B ($RC): $BODY"; fi
 
-  req PUT "$BASE/v1/data/alphaObj" '{"marker":"alpha-data"}'
+  req PUT "$BASE/act/data/alphaObj" '{"marker":"alpha-data"}'
   if [ "$RC" = 201 ]; then ok "seed data/alphaObj on host A (201)"; else bad "seed data/alphaObj host A ($RC): $BODY"; fi
 
-  req PUT "$BASE2/v1/data/betaObj" '{"marker":"beta-data"}'
+  req PUT "$BASE2/act/data/betaObj" '{"marker":"beta-data"}'
   if [ "$RC" = 201 ]; then ok "seed data/betaObj on host B (201)"; else bad "seed data/betaObj host B ($RC): $BODY"; fi
 
   mcp_start RESTACT_MCP_HOSTS="alpha=$BASE,beta=$BASE2"
@@ -533,7 +533,7 @@ run_multihost_anonymous_round() {
   # -- assert 10: resources/list merges both hosts, alpha:/beta: name prefixes, absolute per-host
   # URIs (the M1 residual this closes: list_resources used to be first-host-only) --
   mcp_req resources/list '{}'
-  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg ua "$BASE/v1/data/alphaObj" --arg ub "$BASE2/v1/data/betaObj" '
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg ua "$BASE/act/data/alphaObj" --arg ub "$BASE2/act/data/betaObj" '
       ([.result.resources[]? | select(.uri == $ua) | .name] | index("alpha:data/alphaObj")) != null
       and ([.result.resources[]? | select(.uri == $ub) | .name] | index("beta:data/betaObj")) != null
     ' >/dev/null 2>&1; then
@@ -551,14 +551,14 @@ run_multihost_anonymous_round() {
     bad "deploy_verb forge:stamp host:beta ($BODY)"
   fi
 
-  req GET "$BASE2/v1/forge:stamp"
+  req GET "$BASE2/act/forge:stamp"
   if is_2xx && printf '%s' "$BODY" | jq -e '.landed == "beta"' >/dev/null 2>&1; then
     ok "deploy_verb host:beta actually landed on host B (curl GET host B's forge:stamp)"
   else
     bad "forge:stamp not found on host B after deploy_verb host:beta ($RC): $BODY"
   fi
 
-  req GET "$BASE/v1/forge:stamp"
+  req GET "$BASE/act/forge:stamp"
   if [ "$RC" = 404 ]; then
     ok "forge:stamp did NOT land on host A (the default) when host:beta was explicitly given"
   else
@@ -581,18 +581,18 @@ run_multihost_bearer_round() {
   local mh_b_js='function invoke() { return { who: "host-b" }; }'
 
   # Both hosts sign tokens: strict object binding by default (restact#282), so wiz creates `mh` on each first.
-  req PUT "$BASE/v1/mh" '{"s":"anchor"}' "$WIZ_JWT"
+  req PUT "$BASE/act/mh" '{"s":"anchor"}' "$WIZ_JWT"
   is_2xx || bad "create mh object on host A as wiz ($RC): $BODY"
-  req PUT "$BASE2/v1/mh" '{"s":"anchor"}' "$WIZ_JWT"
+  req PUT "$BASE2/act/mh" '{"s":"anchor"}' "$WIZ_JWT"
   is_2xx || bad "create mh object on host B as wiz ($RC): $BODY"
   deploy_js "mh:thing" function "" "$WIZ_JWT" "$mh_a_js"
   if [ "$RC" = 201 ]; then ok "seed mh:thing on host A as wiz (201)"; else bad "seed mh:thing host A as wiz ($RC): $BODY"; fi
-  req PUT "$BASE/v1/mh:thing/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE/act/mh:thing/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then ok "restrict mh:thing execute to sub:wiz on host A ($RC)"; else bad "PUT mh:thing/policy host A ($RC): $BODY"; fi
 
   deploy_js_at "$BASE2" "mh:thing" function "" "$WIZ_JWT" "$mh_b_js"
   if [ "$RC" = 201 ]; then ok "seed mh:thing on host B as wiz (201)"; else bad "seed mh:thing host B as wiz ($RC): $BODY"; fi
-  req PUT "$BASE2/v1/mh:thing/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE2/act/mh:thing/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then ok "restrict mh:thing execute to sub:wiz on host B ($RC)"; else bad "PUT mh:thing/policy host B ($RC): $BODY"; fi
 
   # No global RESTACT_MCP_BEARER: only alpha gets an env bearer, via the per-host override.
@@ -640,11 +640,11 @@ run_http_catalog_round() {
   start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
 
   # Strict object binding is the default on a host that signs tokens: each owner creates the
-  # object first. A verb uploaded through POST /v1/modules is born owner-only for read and execute.
+  # object first. A verb uploaded through POST /act/modules is born owner-only for read and execute.
   local who jwt
   for who in alice bob; do
     jwt="$alice_jwt"; [ "$who" = bob ] && jwt="$bob_jwt"
-    req PUT "$BASE/v1/cat$who" '{"s":"anchor"}' "$jwt"
+    req PUT "$BASE/act/cat$who" '{"s":"anchor"}' "$jwt"
     is_2xx || bad "create cat$who object as $who ($RC): $BODY"
     deploy_js "cat$who:priv" function "" "$jwt" 'function invoke() { return { ok: true }; }'
     if [ "$RC" = 201 ]; then ok "seed cat$who:priv as $who (201, born owner-only)"; else bad "seed cat$who:priv as $who ($RC): $BODY"; fi
@@ -844,12 +844,12 @@ run_listen_round() {
   mcp_wait_notification notifications/tools/list_changed 5
   drain 1
   local HIST SHA SSHA SMT CODE_ETAG
-  HIST=$(curl -gs "$BASE/v1/demo:shout/history" | jq -cS '.history')
+  HIST=$(curl -gs "$BASE/act/demo:shout/history" | jq -cS '.history')
   # History lists superseded versions only: entry 0 is the first deploy.
   SHA=$(printf '%s' "$HIST" | jq -r '.[0].sha256 // empty')
   SSHA=$(printf '%s' "$HIST" | jq -r '.[0].sourceSha256 // empty')
   SMT=$(printf '%s' "$HIST" | jq -r '.[0].sourceMediaType // empty')
-  CODE_ETAG=$(curl -gsI "$BASE/v1/demo:shout/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
+  CODE_ETAG=$(curl -gsI "$BASE/act/demo:shout/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
   if [ -z "$SHA" ]; then bad "setup: the host kept no earlier history entry for demo:shout ($HIST)"; fi
   NOTIFS=()   # the redeploy's own notification must not satisfy the rollback cell
   mcp26_req tools/call "$(jq -nc --arg s "$SHA" --arg ss "$SSHA" --arg m "$SMT" --arg e "$CODE_ETAG" \
@@ -953,11 +953,11 @@ run_legacy_round() {
   mcp_wait_notification notifications/tools/list_changed 5
   drain 1
   local HIST SHA SSHA SMT CODE_ETAG
-  HIST=$(curl -gs "$BASE/v1/demo:shout/history" | jq -cS '.history')
+  HIST=$(curl -gs "$BASE/act/demo:shout/history" | jq -cS '.history')
   SHA=$(printf '%s' "$HIST" | jq -r '.[0].sha256 // empty')
   SSHA=$(printf '%s' "$HIST" | jq -r '.[0].sourceSha256 // empty')
   SMT=$(printf '%s' "$HIST" | jq -r '.[0].sourceMediaType // empty')
-  CODE_ETAG=$(curl -gsI "$BASE/v1/demo:shout/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
+  CODE_ETAG=$(curl -gsI "$BASE/act/demo:shout/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
   NOTIFS=()
   mcp_req tools/call "$(jq -nc --arg s "$SHA" --arg ss "$SSHA" --arg m "$SMT" --arg e "$CODE_ETAG" \
     '{name:"rollback_verb", arguments:{object:"demo",verb:"shout",sha256:$s,sourceSha256:$ss,sourceMediaType:$m,if_match:$e}}')"
@@ -1246,7 +1246,7 @@ run_prefix_round() {
 
   deploy_js "demo:shout" function "" "" "$SHOUT_JS"
   is_2xx || { bad "seed deploy failed ($RC): $BODY"; return 0; }
-  req PUT "$BASE/v1/library/book/1" '{"title":"Book 1"}'
+  req PUT "$BASE/act/library/book/1" '{"title":"Book 1"}'
   [ "$RC" = 201 ] || { bad "seed library/book/1 failed ($RC): $BODY"; return 0; }
 
   # The proxy is the only way to the host that the bridge is given; the prefix is its path.
@@ -1276,23 +1276,23 @@ run_prefix_round() {
 
   mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:shout","input":{"name":"prefix"}}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true and .result.structuredContent.shout == "PREFIX!"' >/dev/null 2>&1 \
-      && m13_hit "GET $PREFIX/v1/demo:shout"; then
-    ok "tool call: invoke_verb reaches <base>/v1/demo:shout and returns the verb's output"
+      && m13_hit "GET $PREFIX/act/demo:shout"; then
+    ok "tool call: invoke_verb reaches <base>/act/demo:shout and returns the verb's output"
   else
     bad "tool call through the prefixed base ($MCP_ERR / $BODY) hits: $(tr '\n' ';' <"$PROXY_DIR/hits.log")"
   fi
 
   mcp_req resources/list '{}'
-  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg u "$PBASE/v1/library/book/1" '[.result.resources[].uri] | index($u) != null' >/dev/null 2>&1; then
-    ok "resources/list: the object's URI carries the prefix ($PBASE/v1/library/book/1)"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg u "$PBASE/act/library/book/1" '[.result.resources[].uri] | index($u) != null' >/dev/null 2>&1; then
+    ok "resources/list: the object's URI carries the prefix ($PBASE/act/library/book/1)"
   else
     bad "resources/list under the prefixed base ($MCP_ERR / $BODY)"
   fi
 
-  mcp_req resources/read "$(jq -nc --arg uri "$PBASE/v1/library/book/1" '{uri: $uri}')"
+  mcp_req resources/read "$(jq -nc --arg uri "$PBASE/act/library/book/1" '{uri: $uri}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.contents[0].text | fromjson | .title == "Book 1"' >/dev/null 2>&1 \
-      && m13_hit "GET $PREFIX/v1/library/book/1"; then
-    ok "resource read: <base>/v1/library/book/1 returns the object"
+      && m13_hit "GET $PREFIX/act/library/book/1"; then
+    ok "resource read: <base>/act/library/book/1 returns the object"
   else
     bad "resource read through the prefixed base ($MCP_ERR / $BODY) hits: $(tr '\n' ';' <"$PROXY_DIR/hits.log")"
   fi

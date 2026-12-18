@@ -155,16 +155,16 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
     // invocation fails closed (503) before the verb runs, and the snapshot-load
     // fault is the `restact.wasm` record emitted on the blocking hop.
     assert_eq!(host.deploy_js("c7bdef/{id}:touch", "action", SHARED_TOUCH_JS), 201, "deploy fixture verb");
-    let props = host.put("/v1/c7bdef/{id}:touch/props", r#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#);
+    let props = host.put("/act/c7bdef/{id}:touch/props", r#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#);
     assert_eq!(props, 204, "declare the shared property on the fixture verb");
     write_state_file(data.path(), "@shared/c7bdef/{id}", NOT_JSON);
 
     // Traffic carrying the sentinel in the CONCRETE path only (never in a
     // route pattern, which D4 admits as `http.route`/`restact.verb.route`).
-    let obj = format!("/v1/c7bws/{SENTINEL}/x");
+    let obj = format!("/act/c7bws/{SENTINEL}/x");
     assert!((200..300).contains(&host.put(&obj, r#"{"k":"v"}"#)), "PUT {obj}");
     assert_eq!(host.get(&obj), 200, "GET {obj}");
-    let inv = format!("/v1/c7bdef/{SENTINEL}:touch");
+    let inv = format!("/act/c7bdef/{SENTINEL}:touch");
     assert_eq!(host.post(&inv, ""), 503, "POST {inv}: the unreadable shared scope fails the invocation closed");
 
     let persist_marker = "object store read failed for '@shared/c7bdef/";
@@ -321,7 +321,7 @@ fn c7b_pin2_log_attributes_are_route_and_subject_only() {
         ("RESTACT_LOG_FORMAT", "json"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", HEADER),
     ]);
-    let path = "/v1/c7bauth/obj";
+    let path = "/act/c7bauth/obj";
     let put = status_of(
         ureq::put(&format!("{}{path}", host.base))
             .header("Content-Type", "application/json")

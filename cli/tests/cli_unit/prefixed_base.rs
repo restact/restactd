@@ -13,7 +13,7 @@ async fn discovery_and_object_reads_go_under_the_prefix() {
         "/restact/.well-known/restact" => {
             json_reply(200, &json!({"service": {"version": "1", "features": []}, "verbs": []}))
         }
-        "/restact/v1/docs/a" => json_reply(200, &json!({"a": 1})),
+        "/restact/act/docs/a" => json_reply(200, &json!({"a": 1})),
         _ => problem_reply(404, "no such route"),
     })
     .await;
@@ -22,5 +22,5 @@ async fn discovery_and_object_reads_go_under_the_prefix() {
     client.with_bearer(None).discover().await.unwrap();
     client.with_bearer(None).read_object("docs/a").await.unwrap();
     let seen: Vec<String> = host.requests().into_iter().map(|r| r.path).collect();
-    assert_eq!(seen, vec!["/restact/.well-known/restact", "/restact/v1/docs/a"]);
+    assert_eq!(seen, vec!["/restact/.well-known/restact", "/restact/act/docs/a"]);
 }

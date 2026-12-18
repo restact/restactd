@@ -144,11 +144,11 @@ async fn send(
     (status, h, String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// POST /v1/modules for `route` with `bytes`; `create_only` adds `If-None-Match: *`.
+/// POST /act/modules for `route` with `bytes`; `create_only` adds `If-None-Match: *`.
 async fn deploy(n: &Node, route: &str, tok: &str, create_only: bool, bytes: Vec<u8>) -> (StatusCode, String) {
     let inm: &[(&str, &str)] = if create_only { &[("if-none-match", "*")] } else { &[] };
     let (s, _, b) =
-        send(n, "POST", &format!("/v1/modules?verb={route}"), tok, Some("application/wasm"), inm, bytes).await;
+        send(n, "POST", &format!("/act/modules?verb={route}"), tok, Some("application/wasm"), inm, bytes).await;
     (s, b)
 }
 
@@ -178,7 +178,7 @@ fn unique_component() -> Vec<u8> {
 
 async fn policy_put(n: &Node, route: &str, tok: &str, if_match: Option<&str>, body: serde_json::Value) -> StatusCode {
     let im: Vec<(&str, &str)> = if_match.map(|e| vec![("if-match", e)]).unwrap_or_default();
-    send(n, "PUT", &format!("/v1/{route}/policy"), tok, Some("application/json"), &im, body.to_string().into_bytes())
+    send(n, "PUT", &format!("/act/{route}/policy"), tok, Some("application/json"), &im, body.to_string().into_bytes())
         .await
         .0
 }
@@ -254,7 +254,7 @@ async fn pg_vcr_stale_if_match_refused() {
     let (route, alice) = (route(), token("alice"));
     assert_eq!(deploy(&a, &route, &alice, false, v1()).await.0, StatusCode::CREATED);
     b.st.exec.reload_route(&route);
-    let (s, h, t) = send(&b, "GET", &format!("/v1/{route}/policy"), &alice, None, &[], vec![]).await;
+    let (s, h, t) = send(&b, "GET", &format!("/act/{route}/policy"), &alice, None, &[], vec![]).await;
     assert_eq!(s, StatusCode::OK, "{t}");
     let e1 = h.get(header::ETAG).expect("policy ETag").to_str().unwrap().to_string();
     assert_eq!(policy_put(&a, &route, &alice, None, json!({"execute": "public"})).await, StatusCode::NO_CONTENT);
@@ -279,7 +279,7 @@ async fn pg_vcr_native_default_survives_refresh() {
     let (s, body) = deploy(&b, &r, &alice, true, v1()).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a native's key takes no write: {body}");
     assert!(body.contains("provided by the server"), "the native-key refusal: {body}");
-    let (s, _, t) = send(&b, "GET", &format!("/v1/{r}"), &alice, None, &[], vec![]).await;
+    let (s, _, t) = send(&b, "GET", &format!("/act/{r}"), &alice, None, &[], vec![]).await;
     assert_eq!(s, StatusCode::OK, "the native default must still resolve: {t}");
 }
 
@@ -381,7 +381,7 @@ async fn pg_vcr_instance_write_sees_peer_specific_definition() {
     b.st.exec.reload_route(&generic); // B holds the generic definition and nothing more
     assert_eq!(deploy(&a, &format!("{o}/{{id}}/b/{{id}}:go"), &alice, false, v1()).await.0, StatusCode::CREATED); // owner-only
     let (s, _, body) =
-        send(&b, "PUT", &format!("/v1/{o}/x/b/y:go/code"), &bob, Some("application/wasm"), &[], v1()).await;
+        send(&b, "PUT", &format!("/act/{o}/x/b/y:go/code"), &bob, Some("application/wasm"), &[], v1()).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "B authorized against its stale generic definition: {body}");
     assert!(
         b.store.deployment(&format!("{o}/x/b/y:go")).expect("store read").is_none(),
@@ -395,7 +395,7 @@ async fn props_put(n: &Node, route: &str, tok: &str) -> (StatusCode, String) {
     let (s, _, b) = send(
         n,
         "PUT",
-        &format!("/v1/{route}/props"),
+        &format!("/act/{route}/props"),
         tok,
         Some("application/json"),
         &[],
@@ -476,7 +476,7 @@ async fn unlock_key(conn: &mut sqlx::PgConnection, key: &str) {
 
 async fn put_json(n: &Node, path: &str, who: &str) {
     let (s, _, b) =
-        send(n, "PUT", &format!("/v1/{path}"), &token(who), Some("application/json"), &[], br#"{"k":"v"}"#.to_vec())
+        send(n, "PUT", &format!("/act/{path}"), &token(who), Some("application/json"), &[], br#"{"k":"v"}"#.to_vec())
             .await;
     assert_eq!(s, StatusCode::CREATED, "{who} creates {path}: {b}");
 }
@@ -491,14 +491,14 @@ async fn pg_vcr_stale_peer_writes_do_not_resurrect_a_deleted_verb() {
         assert_eq!(s, StatusCode::CREATED, "{body}");
         b.st.exec.reload_route(&r);
         let sha = sha_of(&body);
-        let (s, _, body) = send(&a, "DELETE", &format!("/v1/{r}/code"), &alice, None, &[], vec![]).await;
+        let (s, _, body) = send(&a, "DELETE", &format!("/act/{r}/code"), &alice, None, &[], vec![]).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{op}] delete on A: {body}");
         let (s, _, body) = match op {
             "policy" => {
                 send(
                     &b,
                     "PUT",
-                    &format!("/v1/{r}/policy"),
+                    &format!("/act/{r}/policy"),
                     &alice,
                     Some("application/json"),
                     &[],
@@ -514,7 +514,7 @@ async fn pg_vcr_stale_peer_writes_do_not_resurrect_a_deleted_verb() {
                 send(
                     &b,
                     "POST",
-                    &format!("/v1/{r}/rollback"),
+                    &format!("/act/{r}/rollback"),
                     &alice,
                     Some("application/json"),
                     &[],
@@ -522,7 +522,7 @@ async fn pg_vcr_stale_peer_writes_do_not_resurrect_a_deleted_verb() {
                 )
                 .await
             }
-            _ => send(&b, "PUT", &format!("/v1/{r}/code"), &alice, Some("application/wasm"), &[], v2()).await,
+            _ => send(&b, "PUT", &format!("/act/{r}/code"), &alice, Some("application/wasm"), &[], v2()).await,
         };
         assert_eq!(s, StatusCode::NOT_FOUND, "[{op}] on the peer after the delete: {body}");
         assert!(a.store.deployment(&r).expect("store read").is_none(), "[{op}] the deleted verb was resurrected");
@@ -539,7 +539,7 @@ async fn pg_vcr_stale_peer_former_owner_cannot_undo_a_reown() {
     assert_eq!(stored(&a, &route).owner, "carol");
 
     assert_eq!(policy_put(&b, &route, &alice, None, json!({"execute": "public"})).await, StatusCode::FORBIDDEN);
-    let (s, _, body) = send(&b, "DELETE", &format!("/v1/{route}/code"), &alice, None, &[], vec![]).await;
+    let (s, _, body) = send(&b, "DELETE", &format!("/act/{route}/code"), &alice, None, &[], vec![]).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(policy_put(&b, &route, &carol, None, json!({"execute": "public"})).await, StatusCode::NO_CONTENT);
     assert_eq!(stored(&a, &route).owner, "carol");
@@ -560,7 +560,7 @@ async fn pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change() {
     let (s, h, body) = send(
         &b,
         "PUT",
-        &format!("/v1/{route}/policy"),
+        &format!("/act/{route}/policy"),
         &alice,
         Some("application/json"),
         &[],
@@ -575,7 +575,7 @@ async fn pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change() {
         None,
         crate::policy::ObjectBinding::Implicit,
     );
-    let (s, h, body) = send(&c, "GET", &format!("/v1/{route}/policy"), &alice, None, &[], vec![]).await;
+    let (s, h, body) = send(&c, "GET", &format!("/act/{route}/policy"), &alice, None, &[], vec![]).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(body.contains("sub:bob"), "A's change survived B's write: {body}");
     assert_eq!(
@@ -697,7 +697,7 @@ async fn pg_vcr_strict_create_only_races_a_delete_of_the_anchor() {
         };
         let x = {
             let (a, tag, alice) = (a.clone(), tag.clone(), alice.clone());
-            tokio::spawn(async move { send(&a, "DELETE", &format!("/v1/{tag}"), &alice, None, &[], vec![]).await.0 })
+            tokio::spawn(async move { send(&a, "DELETE", &format!("/act/{tag}"), &alice, None, &[], vec![]).await.0 })
         };
         let bound = RELEASE_WAIT;
         let d = tokio::time::timeout(bound, d).await.expect("the create-only deploy finishes (no deadlock)").unwrap();
@@ -736,14 +736,14 @@ async fn pg_vcr_strict_stale_peer_revoked_writer_rollback_refused() {
         StatusCode::NO_CONTENT,
         "revoke on A"
     );
-    let (_, _, stale) = send(&b, "GET", &format!("/v1/{route}/policy"), &alice, None, &[], vec![]).await;
+    let (_, _, stale) = send(&b, "GET", &format!("/act/{route}/policy"), &alice, None, &[], vec![]).await;
     assert!(stale.contains("sub:bob"), "B still lists bob: {stale}");
     let before = serde_json::to_value(stored(&a, &route)).unwrap();
 
     let (s, _, body) = send(
         &b,
         "POST",
-        &format!("/v1/{route}/rollback"),
+        &format!("/act/{route}/rollback"),
         &bob,
         Some("application/json"),
         &[],
@@ -785,7 +785,7 @@ async fn fenced_on(a: &Node, b: &Node, route: &str) -> (String, Vec<u8>) {
     let sha = sha_of(&body);
     drop_blob(a, &sha);
     crate::executors::Executor::reload_all(b.st.exec.as_ref());
-    let (s, _, t) = send(b, "POST", &format!("/v1/{route}"), &token("alice"), None, &[], Vec::new()).await;
+    let (s, _, t) = send(b, "POST", &format!("/act/{route}"), &token("alice"), None, &[], Vec::new()).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "control: the verb whose code is gone answers 503: {t}");
     (sha, code)
 }
@@ -805,10 +805,10 @@ async fn pg_vcr_fenced_verb_can_be_deleted_only_by_its_owner() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice, bob) = (route(), token("alice"), token("bob"));
     fenced_on(&a, &b, &route).await;
-    let (s, _, t) = send(&b, "DELETE", &format!("/v1/{route}/code"), &bob, None, &[], Vec::new()).await;
+    let (s, _, t) = send(&b, "DELETE", &format!("/act/{route}/code"), &bob, None, &[], Vec::new()).await;
     assert!(!s.is_success(), "a non-owner deleted a fenced verb: {s} {t}");
     assert!(a.store.deployment(&route).unwrap().is_some(), "a refused delete removed the record");
-    let (s, _, t) = send(&b, "DELETE", &format!("/v1/{route}/code"), &alice, None, &[], Vec::new()).await;
+    let (s, _, t) = send(&b, "DELETE", &format!("/act/{route}/code"), &alice, None, &[], Vec::new()).await;
     assert!(s.is_success(), "the owner could not delete a fenced verb on a multi-node store: {s} {t}");
     assert!(a.store.deployment(&route).unwrap().is_none(), "the record survived the owner's delete");
 }
@@ -822,7 +822,7 @@ async fn pg_vcr_fenced_verb_can_be_redeployed_only_by_its_owner() {
     assert_eq!(stored(&a, &route).sha256, sha, "a refused redeploy changed the record");
     let (s, t) = deploy(&b, &route, &alice, false, v2()).await;
     assert_eq!(s, StatusCode::CREATED, "the owner could not redeploy over a fenced verb on a multi-node store: {t}");
-    let (s, _, t) = send(&b, "POST", &format!("/v1/{route}"), &alice, None, &[], Vec::new()).await;
+    let (s, _, t) = send(&b, "POST", &format!("/act/{route}"), &alice, None, &[], Vec::new()).await;
     assert!(s.is_success(), "the fence lifted with the redeploy, so the verb runs: {s} {t}");
 }
 
@@ -833,7 +833,7 @@ async fn pg_vcr_fenced_verb_runs_again_when_the_next_reconcile_reads_its_code() 
     let (sha, code) = fenced_on(&a, &b, &route).await;
     a.store.put_blob(&sha, &code).expect("restore the blob");
     crate::executors::Executor::reload_all(b.st.exec.as_ref());
-    let (s, _, t) = send(&b, "POST", &format!("/v1/{route}"), &alice, None, &[], Vec::new()).await;
+    let (s, _, t) = send(&b, "POST", &format!("/act/{route}"), &alice, None, &[], Vec::new()).await;
     assert!(s.is_success(), "the reconcile did not lift the fence: {s} {t}");
 }
 
@@ -850,7 +850,7 @@ async fn pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_bl
     let (s, _, t) = send(
         &a,
         "PUT",
-        &format!("/v1/{route}/props"),
+        &format!("/act/{route}/props"),
         &alice,
         Some("application/json"),
         &[],
@@ -862,7 +862,7 @@ async fn pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_bl
     let (s, _, t) = send(
         &a,
         "PUT",
-        &format!("/v1/{tag}/1"),
+        &format!("/act/{tag}/1"),
         &alice,
         Some("application/json"),
         &[],
@@ -874,13 +874,13 @@ async fn pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_bl
     let url = std::env::var("RESTACT_DATABASE_URL").expect("the node pair already required the URL");
     let restarted =
         node(budget.split(crate::pg::test_support::POOLS_WEIGHT), &url, None, crate::policy::ObjectBinding::Implicit);
-    let (s, _, t) = send(&restarted, "GET", &format!("/v1/{tag}/1"), &bob, None, &[], Vec::new()).await;
+    let (s, _, t) = send(&restarted, "GET", &format!("/act/{tag}/1"), &bob, None, &[], Vec::new()).await;
     assert!(s.is_success() && t.contains("open"), "control: the object is readable: {s} {t}");
     assert!(
         !t.contains("S3CRET-1769"),
         "a restarted server served an owner-only property after the declaring blob went missing: {t}"
     );
-    let (_, _, own) = send(&restarted, "GET", &format!("/v1/{tag}/1"), &alice, None, &[], Vec::new()).await;
+    let (_, _, own) = send(&restarted, "GET", &format!("/act/{tag}/1"), &alice, None, &[], Vec::new()).await;
     assert!(own.contains("S3CRET-1769"), "control: the owner still reads it: {own}");
 }
 

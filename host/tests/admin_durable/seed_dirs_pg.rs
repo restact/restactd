@@ -174,7 +174,7 @@ impl Node {
 
     /// History is a write-gated plane, so a tenant-owned route is read with the owner's token.
     fn owner_as(&self, route: &str, token: Option<&str>) -> String {
-        let (c, b) = self.req("GET", &format!("/v1/{route}/history"), token, "application/json", b"");
+        let (c, b) = self.req("GET", &format!("/act/{route}/history"), token, "application/json", b"");
         assert_eq!(c, 200, "history of {route}: {b}");
         serde_json::from_str::<Value>(&b).unwrap()["owner"].as_str().unwrap_or("").to_string()
     }
@@ -235,9 +235,9 @@ fn two_nodes_booting_the_same_bundle_at_once_converge() {
     n2.wait_up();
     for (i, n) in [&n1, &n2].into_iter().enumerate() {
         assert_eq!(n.owner(&verb), "anonymous", "node {} sees one anonymous owner", i + 1);
-        let (c, body) = n.req("GET", &format!("/v1/{obj}"), None, "application/json", b"");
+        let (c, body) = n.req("GET", &format!("/act/{obj}"), None, "application/json", b"");
         assert_eq!(c, 200, "node {} serves the seeded object: {body}", i + 1);
-        let (c, out) = n.req("POST", &format!("/v1/{verb}"), None, "application/json", b"{}");
+        let (c, out) = n.req("POST", &format!("/act/{verb}"), None, "application/json", b"{}");
         assert_eq!(c, 200, "node {} runs the seeded verb: {out}", i + 1);
         assert!(out.contains("from-the-seed"), "{out}");
     }
@@ -259,14 +259,14 @@ fn a_seed_racing_a_tenant_deploy_of_the_same_route_ends_with_one_owner() {
     let mut tenant = Node::spawn(&url, None);
     tenant.wait_up();
     let alice = mint("alice");
-    let (c, b) = tenant.req("PUT", &format!("/v1/{anchor}"), Some(&alice), "application/json", br#"{"k":"v"}"#);
+    let (c, b) = tenant.req("PUT", &format!("/act/{anchor}"), Some(&alice), "application/json", br#"{"k":"v"}"#);
     assert_eq!(c / 100, 2, "the tenant's anchor: {b}");
 
     let bun = bundle(vec![json!({ "verb": route, "module": "seed.js", "optional": true })]);
     let dirs = bun.path().to_str().unwrap().to_string();
     // The tenant is first to the route; the design fixes the outcome: the seed refuses (optional: a warning)
     // and the tenant keeps the route, whatever the other node does while it boots.
-    let q = format!("/v1/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000");
+    let q = format!("/act/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000");
     let first = tenant.req("POST", &q, Some(&alice), "text/javascript", TENANT_JS.as_bytes()).0;
     assert_eq!(first, 201, "the tenant's first deploy");
     let mut seeded = Node::spawn(&url, Some(&dirs));
@@ -291,7 +291,7 @@ fn a_seed_racing_a_tenant_deploy_of_the_same_route_ends_with_one_owner() {
     assert_eq!(tenant.owner_as(&route, Some(&alice)), "alice", "the tenant owns {route} on its node");
     assert_eq!(seeded.owner_as(&route, Some(&alice)), "alice", "the tenant owns {route} on the seeding node");
     for (i, n) in [&tenant, &seeded].into_iter().enumerate() {
-        let (c, o) = n.req("POST", &format!("/v1/{route}"), Some(&alice), "application/json", b"{}");
+        let (c, o) = n.req("POST", &format!("/act/{route}"), Some(&alice), "application/json", b"{}");
         assert_eq!(c, 200, "node {} runs {route}: {o}", i + 1);
         assert!(
             o.contains("from-the-tenant") && !o.contains("from-the-seed"),
@@ -315,14 +315,14 @@ fn a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply() {
     let mut tenant = Node::spawn_with(&url, None, IMPLICIT);
     tenant.wait_up();
     let alice = mint("alice");
-    let (c, b) = tenant.req("PUT", &format!("/v1/{anchor}"), Some(&alice), "application/json", br#"{"k":"v"}"#);
+    let (c, b) = tenant.req("PUT", &format!("/act/{anchor}"), Some(&alice), "application/json", br#"{"k":"v"}"#);
     assert_eq!(c / 100, 2, "the tenant's anchor: {b}");
 
     let bun = bundle(vec![json!({ "verb": route, "module": "seed.js", "optional": true })]);
     let dirs = bun.path().to_str().unwrap().to_string();
     let mut seeded = Node::spawn_with(&url, Some(&dirs), IMPLICIT);
     // The tenant deploys without pause while the other node boots and seeds, so the owner depends on which write lands first (the deterministic interleave is the unit cell).
-    let q = format!("/v1/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000");
+    let q = format!("/act/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000");
     // Start deploying only once the other node is booting its tiers (its seeding follows), so either write can land first.
     let boot_end = Instant::now() + Duration::from_secs(30);
     while !text(&seeded.stdout).contains("javascript:") && Instant::now() < boot_end {
@@ -356,7 +356,7 @@ fn a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply() {
             "node {} agrees: the owner is alice iff a tenant deploy was accepted ({attempts} attempts)",
             i + 1
         );
-        let (c, o) = n.req("POST", &format!("/v1/{route}"), Some(&alice), "application/json", b"{}");
+        let (c, o) = n.req("POST", &format!("/act/{route}"), Some(&alice), "application/json", b"{}");
         assert_eq!(c, 200, "node {} runs {route}: {o}", i + 1);
         let code = if accepted { "from-the-tenant" } else { "from-the-seed" };
         assert!(o.contains(code), "node {} runs the winner's code ({code}): {o}", i + 1);

@@ -64,7 +64,7 @@ by every user and process on the machine, loopback included.
 
 **One tool per verb.** Each verb the server lists for the caller becomes a tool. The server lists a
 verb only to a caller who may read or invoke it, so two callers can see different tools. A function is called
-with `GET /v1/<object>:<verb>` and an action with `POST`. A tool's input and output schemas come
+with `GET /act/<object>:<verb>` and an action with `POST`. A tool's input and output schemas come
 from the schemas the verb declared at deploy, then from the server's OpenAPI document when it
 describes the route, and otherwise accept any object. Functions are marked read-only, since the
 server refuses any write a function attempts. A problem response from the server comes back as a
@@ -92,7 +92,7 @@ otherwise:
 | Tool | What it does | Needs |
 |---|---|---|
 | `invoke_verb` | Calls any verb by its route, including one deployed after the client listed its tools. | |
-| `list_objects`, `get_object` | List and read object data (`GET /v1`, `GET /v1/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
+| `list_objects`, `get_object` | List and read object data (`GET /act`, `GET /act/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
 | `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
 | `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. A deploy whose request target would pass 65,534 bytes (the host address counts) is refused before it is sent, as a tool error that names the largest field, usually `input_schema` or `output_schema`. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
 | `get_verb`, `verb_history` | A verb's descriptor, policy and, with `source: true`, its source; its deploy history. | |
@@ -282,7 +282,7 @@ The host refuses the field on a route it has no rule for rather than accept a bo
 would change state outside the scope; the bridge refuses it instead of sending it unbounded. A schedule or subscription fires later with no
 request scope, and a deploy can register lifecycle hooks, which run under their registrant (ADR-0187 D11). A call that starts a
 respond-async operation keeps the scope it started under, so polling it needs none (ADR-0187 D7). A resource read is classed by the route the host will see after the URL is normalised and decoded: only a plain
-`<object>:<verb>/<property>` goes without the scope, `resources/list` (`GET /v1`) goes without it, and every other read (an object, `?meta`,
+`<object>:<verb>/<property>` goes without the scope, `resources/list` (`GET /act`) goes without it, and every other read (an object, `?meta`,
 `<object>:<verb>`, anything with a percent escape) carries it. Under the variable, a verb-property read whose path needs a percent escape is
 therefore sent with the scope and the host answers 400. `resources/read` refuses, with or without the variable, a uri whose path holds a dot
 segment, a backslash, a control character or a bad escape, with nothing sent; an object whose name holds such a character is listed but not
@@ -329,7 +329,7 @@ URL.
 A request that carries the bearer follows no redirect, so a verb that answers `3xx` cannot send
 the token or a request body elsewhere. `invoke_verb` and the tool of a plain verb report a `302` or
 `303` as a success whose `structuredContent` is `{status, location, contentType}`, with one
-`HTTP <status>` line and, for a same-origin `/v1/` target, the `get_object` path to read it with.
+`HTTP <status>` line and, for a same-origin `/act/` target, the `get_object` path to read it with.
 An HTTP verb's tool reports a `302` from a function or a `303` from an action its `redirects`
 grants as the result envelope described under "What the agent gets". A `301`, `307` or `308`, or a redirect not granted, is a tool
 error naming the status and `Location`. Only requests that

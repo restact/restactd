@@ -222,7 +222,7 @@ async fn mine(st: &Arc<AppState>, tok: &str) -> String {
     let r = call(
         st,
         "PUT",
-        &format!("/v1/{obj}"),
+        &format!("/act/{obj}"),
         Some(tok),
         Some(json!({"k": "v", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})),
     )
@@ -239,7 +239,7 @@ async fn readable_by(st: &Arc<AppState>, tok: &str, readers: &[&str]) -> String 
     let r = call(
         st,
         "PUT",
-        &format!("/v1/{obj}"),
+        &format!("/act/{obj}"),
         Some(tok),
         Some(json!({"k": "v", "$policy": {"read": read, "write": ["owner"], "delete": ["owner"]}})),
     )
@@ -288,7 +288,7 @@ async fn d4_a_delegated_token_acts_as_the_subject() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let obj = mine(&st, &token(&alice)).await;
         let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         let r = call(&st, "GET", &uri, Some(&dt), None).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
         assert_eq!(r.json["k"], json!("v"), "[{n}] {}", r.text);
@@ -314,7 +314,7 @@ async fn d4_a_client_actor_delegated_token_acts_as_the_subject() {
         );
         let r = ok(xchg(&st, &gid, &secret, crate::tests::grants_exchange_tests::SECRET_TYPE).await);
         let dt = r.json["access_token"].as_str().expect("access_token").to_string();
-        let r = call(&st, "GET", &format!("/v1/{obj}"), Some(&dt), None).await;
+        let r = call(&st, "GET", &format!("/act/{obj}"), Some(&dt), None).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] client-actor token acts as the subject: {}", r.text);
         assert_eq!(r.json["k"], json!("v"), "[{n}] {}", r.text);
     }
@@ -330,10 +330,10 @@ async fn deleg_revoke_makes_the_next_request_401() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let obj = mine(&st, &token(&alice)).await;
         let (g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         assert_eq!(call(&st, "GET", &uri, Some(&dt), None).await.status, StatusCode::OK, "[{n}] live");
         assert_eq!(
-            call(&st, "DELETE", &format!("/v1/tokens/grants/{g}"), Some(&token(&alice)), None).await.status,
+            call(&st, "DELETE", &format!("/act/tokens/grants/{g}"), Some(&token(&alice)), None).await.status,
             StatusCode::NO_CONTENT
         );
         unauth(&call(&st, "GET", &uri, Some(&dt), None).await, &format!("[{n}] after DELETE"));
@@ -354,7 +354,7 @@ async fn deleg_expire_makes_the_next_request_401() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let obj = mine(&st, &token(&alice)).await;
         let (g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         assert_eq!(call(&st, "GET", &uri, Some(&dt), None).await.status, StatusCode::OK, "[{n}] live");
         let mut rec = stored(&b.store, &g).expect("grant");
         rec.expires_at = now_unix().saturating_sub(1);
@@ -385,7 +385,7 @@ async fn d4_a_grant_with_no_recorded_exchange_is_401() {
         // Control first: a real exchange of another grant works, so this test is
         // red until recognition exists, and its 401 below is about the exchange.
         let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         assert_eq!(call(&st, "GET", &uri, Some(&dt), None).await.status, StatusCode::OK, "[{n}] control");
 
         let g = create(&st, &token(&alice), &bob, ro()).await["id"].as_str().unwrap().to_string();
@@ -409,7 +409,7 @@ async fn d4_restore_without_the_exchange_refuses_a_previously_good_token() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let obj = mine(&st, &token(&alice)).await;
         let (g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         assert_eq!(call(&st, "GET", &uri, Some(&dt), None).await.status, StatusCode::OK, "[{n}] live");
         let mut rec = stored(&b.store, &g).unwrap();
         rec.exchanged_at = None;
@@ -438,7 +438,7 @@ async fn d4_each_mismatch_and_malformed_shape_is_401() {
         let st = st_of(&b.store);
         let (alice, bob, carol) = (uniq("alice"), uniq("bob"), uniq("carol"));
         let obj = mine(&st, &token(&alice)).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         let (g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
         assert_eq!(call(&st, "GET", &uri, Some(&dt), None).await.status, StatusCode::OK, "[{n}] control");
 
@@ -511,7 +511,7 @@ async fn d4_an_act_claim_on_any_other_credential_is_ignored() {
         let t = token_with(&alice, json!({"act": {"sub": bob}, "grant": g, "aud": "something-else"}));
         let obj = uniq("ws");
         // An ordinary bearer: a write is fine (it would be `delegation-bound` under the RO grant).
-        let r = call(&st, "PUT", &format!("/v1/{obj}"), Some(&t), Some(json!({"k": "v"}))).await;
+        let r = call(&st, "PUT", &format!("/act/{obj}"), Some(&t), Some(json!({"k": "v"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         // D4: an `act` claim on any other credential is "not matchable", whatever
         // its shape. A STRING `act` would be flattened to `claim:act=` by the scalar
@@ -522,12 +522,12 @@ async fn d4_an_act_claim_on_any_other_credential_is_ignored() {
         let by_dept = readable_by(&st, &token(&dave), &["claim:dept=eng"]).await;
         let s = token_with(&alice, json!({"act": bob, "dept": "eng"}));
         assert_eq!(
-            call(&st, "GET", &format!("/v1/{by_dept}"), Some(&s), None).await.status,
+            call(&st, "GET", &format!("/act/{by_dept}"), Some(&s), None).await.status,
             StatusCode::OK,
             "[{n}] control: a scalar claim matches"
         );
         denied_by_policy(
-            &call(&st, "GET", &format!("/v1/{by_act}"), Some(&s), None).await,
+            &call(&st, "GET", &format!("/act/{by_act}"), Some(&s), None).await,
             &format!("[{n}] claim:act= must match nothing"),
         );
     }
@@ -565,19 +565,19 @@ async fn deleg_ceiling_the_actor_adds_nothing() {
         // (1) only bob (matcher names the actor)
         let bobs = readable_by(&st, &token(&dave), &[&format!("sub:{bob}")]).await;
         assert_eq!(
-            call(&st, "GET", &format!("/v1/{bobs}"), Some(&token(&bob)), None).await.status,
+            call(&st, "GET", &format!("/act/{bobs}"), Some(&token(&bob)), None).await.status,
             StatusCode::OK,
             "[{n}] bob's own bearer reads it"
         );
         let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
         denied_by_policy(
-            &call(&st, "GET", &format!("/v1/{bobs}"), Some(&dt), None).await,
+            &call(&st, "GET", &format!("/act/{bobs}"), Some(&dt), None).await,
             &format!("[{n}] actor adds nothing"),
         );
         // (2) alice's own
         let alices = mine(&st, &token(&alice)).await;
         assert_eq!(
-            call(&st, "GET", &format!("/v1/{alices}"), Some(&dt), None).await.status,
+            call(&st, "GET", &format!("/act/{alices}"), Some(&dt), None).await.status,
             StatusCode::OK,
             "[{n}] subject's own"
         );
@@ -586,14 +586,14 @@ async fn deleg_ceiling_the_actor_adds_nothing() {
         let gated = readable_by(&st, &token(&dave), &["group:eng"]).await;
         let (_g, dt_grp) = deleg(&st, &grp_tok, &bob, ro()).await;
         assert_eq!(
-            call(&st, "GET", &format!("/v1/{gated}"), Some(&dt_grp), None).await.status,
+            call(&st, "GET", &format!("/act/{gated}"), Some(&dt_grp), None).await.status,
             StatusCode::OK,
             "[{n}] subject's groups apply"
         );
         // (4) actor = the groups principal
         let (_g, dt_a) = deleg(&st, &token(&alice), &grp, ro()).await;
         denied_by_policy(
-            &call(&st, "GET", &format!("/v1/{gated}"), Some(&dt_a), None).await,
+            &call(&st, "GET", &format!("/act/{gated}"), Some(&dt_a), None).await,
             &format!("[{n}] actor's groups never join"),
         );
     }
@@ -616,7 +616,7 @@ async fn d4_the_principal_comes_from_the_snapshot_and_envelope_claims_are_not_ma
         let (g, dt) = deleg(&st, &at, &bob, ro()).await;
         for m in ["role:admin", "scope:files:read", "group:eng", "claim:dept=eng"] {
             let o = readable_by(&st, &token(&dave), &[m]).await;
-            let uri = format!("/v1/{o}");
+            let uri = format!("/act/{o}");
             assert_eq!(
                 call(&st, "GET", &uri, Some(&dt), None).await.status,
                 StatusCode::OK,
@@ -635,7 +635,7 @@ async fn d4_the_principal_comes_from_the_snapshot_and_envelope_claims_are_not_ma
         ] {
             let o = readable_by(&st, &token(&dave), &[&m]).await;
             denied_by_policy(
-                &call(&st, "GET", &format!("/v1/{o}"), Some(&dt), None).await,
+                &call(&st, "GET", &format!("/act/{o}"), Some(&dt), None).await,
                 &format!("[{n}] {m} must match nothing"),
             );
         }
@@ -665,7 +665,7 @@ async fn deleg_readonly_data_plane() {
         let obj = mine(&st, &at).await;
         let theirs = mine(&st, &token(&dave)).await;
         let (g, dt) = deleg(&st, &at, &bob, ro()).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
 
         // Controls with the subject's own bearer: these are the allowed shapes below.
         for (m, u) in [("GET", uri.clone()), ("HEAD", uri.clone()), ("GET", format!("{uri}?meta=policy"))] {
@@ -679,15 +679,15 @@ async fn deleg_readonly_data_plane() {
             "[{n}] ?meta= facet read"
         );
 
-        let absent = format!("/v1/{}", uniq("absent"));
+        let absent = format!("/act/{}", uniq("absent"));
         for (m, u, body) in [
             ("PUT", uri.clone(), Some(json!({"k": "changed"}))),
             ("PUT", uri.clone(), Some(json!({"k": "v", "$policy": {"read": ["public"]}}))),
             ("PATCH", uri.clone(), Some(json!({"k": "changed"}))),
             ("DELETE", uri.clone(), None),
             ("POST", uri.clone(), Some(json!({}))),
-            ("PUT", format!("/v1/{theirs}"), Some(json!({"k": "x"}))),
-            ("DELETE", format!("/v1/{theirs}"), None),
+            ("PUT", format!("/act/{theirs}"), Some(json!({"k": "x"}))),
+            ("DELETE", format!("/act/{theirs}"), None),
             ("PUT", absent.clone(), Some(json!({"k": "x"}))),
             ("DELETE", absent.clone(), None),
         ] {
@@ -702,7 +702,7 @@ async fn deleg_readonly_data_plane() {
         );
 
         // The flag is the stored grant's, read per request.
-        let gu = format!("/v1/tokens/grants/{g}");
+        let gu = format!("/act/tokens/grants/{g}");
         let patch = |ro: bool| call(&st, "PATCH", &gu, Some(&at), Some(json!({"read_only": ro})));
         assert_eq!(patch(false).await.status, StatusCode::OK, "[{n}] PATCH read_only:false");
         let r = call(&st, "PUT", &uri, Some(&dt), Some(json!({"k": "changed"}))).await;
@@ -726,32 +726,32 @@ async fn deleg_write_grant_is_still_under_the_ceiling() {
         let theirs = mine(&st, &token(&dave)).await;
         // Controls with the subject's own bearer: the same two writes, same outcomes.
         denied_by_policy(
-            &call(&st, "PUT", &format!("/v1/{theirs}"), Some(&token(&alice)), Some(json!({"k": "x"}))).await,
+            &call(&st, "PUT", &format!("/act/{theirs}"), Some(&token(&alice)), Some(json!({"k": "x"}))).await,
             &format!("[{n}] control"),
         );
         let o2 = uniq("ws");
         assert_eq!(
-            call(&st, "PUT", &format!("/v1/{o2}"), Some(&token(&alice)), Some(json!({"k": "x"}))).await.status,
+            call(&st, "PUT", &format!("/act/{o2}"), Some(&token(&alice)), Some(json!({"k": "x"}))).await.status,
             StatusCode::CREATED,
             "[{n}] control new"
         );
         assert_eq!(
-            call(&st, "DELETE", &format!("/v1/{o2}"), Some(&token(&alice)), None).await.status,
+            call(&st, "DELETE", &format!("/act/{o2}"), Some(&token(&alice)), None).await.status,
             StatusCode::NO_CONTENT,
             "[{n}] control delete"
         );
         denied_by_policy(
-            &call(&st, "PUT", &format!("/v1/{theirs}"), Some(&dt), Some(json!({"k": "x"}))).await,
+            &call(&st, "PUT", &format!("/act/{theirs}"), Some(&dt), Some(json!({"k": "x"}))).await,
             &format!("[{n}] dave's object"),
         );
         let obj = uniq("ws");
         assert_eq!(
-            call(&st, "PUT", &format!("/v1/{obj}"), Some(&dt), Some(json!({"k": "x"}))).await.status,
+            call(&st, "PUT", &format!("/act/{obj}"), Some(&dt), Some(json!({"k": "x"}))).await.status,
             StatusCode::CREATED,
             "[{n}] new object"
         );
         assert_eq!(
-            call(&st, "DELETE", &format!("/v1/{obj}"), Some(&dt), None).await.status,
+            call(&st, "DELETE", &format!("/act/{obj}"), Some(&dt), None).await.status,
             StatusCode::NO_CONTENT,
             "[{n}] delete own"
         );
@@ -783,33 +783,33 @@ async fn deleg_readonly_verb_arm() {
         let at = token(&alice);
         // Controls: the subject's own bearer runs both natives (so only the bound refuses below).
         assert_eq!(
-            call(&st, "GET", "/v1/probe:peek", Some(&at), None).await.status,
+            call(&st, "GET", "/act/probe:peek", Some(&at), None).await.status,
             StatusCode::OK,
             "[{n}] control peek"
         );
         assert_eq!(
-            call(&st, "POST", "/v1/probe:poke", Some(&at), Some(json!({}))).await.status,
+            call(&st, "POST", "/act/probe:poke", Some(&at), Some(json!({}))).await.status,
             StatusCode::OK,
             "[{n}] control poke"
         );
         let (_g, dt) = deleg(&st, &at, &bob, ro()).await;
 
-        let r = call(&st, "GET", "/v1/probe:peek", Some(&dt), None).await;
+        let r = call(&st, "GET", "/act/probe:peek", Some(&dt), None).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] function GET: {}", r.text);
-        bound(&call(&st, "POST", "/v1/probe:poke", Some(&dt), Some(json!({}))).await, &format!("[{n}] action POST"));
+        bound(&call(&st, "POST", "/act/probe:poke", Some(&dt), Some(json!({}))).await, &format!("[{n}] action POST"));
         for (m, u) in [
-            ("PUT", "/v1/probe:poke/code"),
-            ("PUT", "/v1/probe:poke/policy"),
-            ("PUT", "/v1/probe:poke/props"),
-            ("DELETE", "/v1/probe:poke/policy"),
-            ("POST", "/v1/probe:poke/rollback"),
-            ("PUT", "/v1/probe:peek/code"),
+            ("PUT", "/act/probe:poke/code"),
+            ("PUT", "/act/probe:poke/policy"),
+            ("PUT", "/act/probe:poke/props"),
+            ("DELETE", "/act/probe:poke/policy"),
+            ("POST", "/act/probe:poke/rollback"),
+            ("PUT", "/act/probe:peek/code"),
         ] {
             bound(&call(&st, m, u, Some(&dt), Some(json!({}))).await, &format!("[{n}] {m} {u}"));
         }
 
         let (_g2, dw) = deleg(&st, &at, &bob, wr()).await;
-        let r = call(&st, "POST", "/v1/probe:poke", Some(&dw), Some(json!({}))).await;
+        let r = call(&st, "POST", "/act/probe:poke", Some(&dw), Some(json!({}))).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] write grant: the action runs: {}", r.text);
     }
 }
@@ -867,48 +867,48 @@ async fn deleg_registrations_list_allowed_create_and_delete_are_changes() {
         for noun in ["schedules", "subscriptions"] {
             let at = token(&alice);
             assert_eq!(
-                call(&st, "GET", &format!("/v1/{noun}"), Some(&at), None).await.status,
+                call(&st, "GET", &format!("/act/{noun}"), Some(&at), None).await.status,
                 StatusCode::OK,
                 "[{n}] control list {noun}"
             );
             assert_eq!(
-                call(&st, "GET", &format!("/v1/{noun}/absent"), Some(&at), None).await.status,
+                call(&st, "GET", &format!("/act/{noun}/absent"), Some(&at), None).await.status,
                 StatusCode::NOT_FOUND,
                 "[{n}] control item {noun}"
             );
             assert_eq!(
-                call(&st, "DELETE", &format!("/v1/{noun}/absent"), Some(&at), None).await.status,
+                call(&st, "DELETE", &format!("/act/{noun}/absent"), Some(&at), None).await.status,
                 StatusCode::NOT_FOUND,
                 "[{n}] control delete {noun}"
             );
         }
         let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
         for noun in ["schedules", "subscriptions"] {
-            let r = call(&st, "GET", &format!("/v1/{noun}"), Some(&dt), None).await;
+            let r = call(&st, "GET", &format!("/act/{noun}"), Some(&dt), None).await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] list {noun}: {}", r.text);
-            let r = call(&st, "GET", &format!("/v1/{noun}/absent"), Some(&dt), None).await;
+            let r = call(&st, "GET", &format!("/act/{noun}/absent"), Some(&dt), None).await;
             assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] get an absent {noun} item: {}", r.text);
             assert_ne!(code(&r), "delegation-bound", "[{n}]");
             bound(
-                &call(&st, "POST", &format!("/v1/{noun}"), Some(&dt), Some(json!({}))).await,
+                &call(&st, "POST", &format!("/act/{noun}"), Some(&dt), Some(json!({}))).await,
                 &format!("[{n}] create {noun}"),
             );
             bound(
-                &call(&st, "DELETE", &format!("/v1/{noun}/absent"), Some(&dt), None).await,
+                &call(&st, "DELETE", &format!("/act/{noun}/absent"), Some(&dt), None).await,
                 &format!("[{n}] delete {noun} item"),
             );
         }
         let (_g2, dw) = deleg(&st, &token(&alice), &bob, wr()).await;
         for noun in ["schedules", "subscriptions"] {
-            let r = call(&st, "POST", &format!("/v1/{noun}"), Some(&dw), Some(json!({}))).await;
+            let r = call(&st, "POST", &format!("/act/{noun}"), Some(&dw), Some(json!({}))).await;
             assert_ne!(code(&r), "delegation-bound", "[{n}] write grant, create {noun}: {}", r.text);
-            let r = call(&st, "DELETE", &format!("/v1/{noun}/absent"), Some(&dw), None).await;
+            let r = call(&st, "DELETE", &format!("/act/{noun}/absent"), Some(&dw), None).await;
             assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] write grant, delete {noun}: {}", r.text);
         }
     }
 }
 
-/// `GET /v1` (`server/dispatch.rs`): the listing is a READ. A delegated token (read-only or
+/// `GET /act` (`server/dispatch.rs`): the listing is a READ. A delegated token (read-only or
 /// write) lists the SUBJECT's readable objects, and the host does not refuse it
 /// (pinned: the sub-token refusal does not extend). Kills: a blanket
 /// `deny_unscoped`-style refusal copied onto the listing site.
@@ -918,11 +918,11 @@ async fn deleg_the_object_listing_is_a_read() {
         let st = st_of(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let obj = mine(&st, &token(&alice)).await;
-        let c = call(&st, "GET", "/v1?pageSize=1000", Some(&token(&alice)), None).await;
+        let c = call(&st, "GET", "/act?pageSize=1000", Some(&token(&alice)), None).await;
         assert!(c.status == StatusCode::OK && c.text.contains(&obj), "[{n}] control: {}", c.text);
         for (label, extra) in [("RO", ro()), ("WR", wr())] {
             let (_g, dt) = deleg(&st, &token(&alice), &bob, extra).await;
-            let r = call(&st, "GET", "/v1?pageSize=1000", Some(&dt), None).await;
+            let r = call(&st, "GET", "/act?pageSize=1000", Some(&dt), None).await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] {label}: {}", r.text);
             assert!(r.text.contains(&obj), "[{n}] {label}: the subject's object is listed: {}", r.text);
         }
@@ -954,7 +954,7 @@ async fn d7_sse_subscribe_is_refused() {
         let st = st_of(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let obj = mine(&st, &token(&alice)).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         let sse = |tok: String| {
             let (st, uri) = (st.clone(), uri.clone());
             async move {
@@ -1083,18 +1083,18 @@ async fn mcp_facet_read_only_token_reads_as_http_does() {
         let obj = mine(&st, &at).await;
         let (_g, dt) = deleg(&st, &at, &bob, ro()).await;
 
-        let http = call(&st, "GET", &format!("/v1/{obj}"), Some(&dt), None).await;
+        let http = call(&st, "GET", &format!("/act/{obj}"), Some(&dt), None).await;
         assert_eq!(http.status, StatusCode::OK, "[{n}] control: the HTTP read: {}", http.text);
         let r = mcp_tool(&st, &dt, "get_object", json!({"path": obj})).await;
         assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] get_object: {}", r.text);
         assert_eq!(structured(&r), &http.json, "[{n}] get_object answers what GET answers");
 
-        let http = call(&st, "GET", "/v1", Some(&dt), None).await;
+        let http = call(&st, "GET", "/act", Some(&dt), None).await;
         assert_eq!(http.status, StatusCode::OK, "[{n}] control: the HTTP listing: {}", http.text);
         let r = mcp_tool(&st, &dt, "list_objects", json!({})).await;
         assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] list_objects: {}", r.text);
         assert!(r.text.contains(&obj), "[{n}] non-vacuity: the listing names the subject's object {obj}: {}", r.text);
-        assert_eq!(structured(&r), &http.json, "[{n}] list_objects answers the page GET /v1 answers");
+        assert_eq!(structured(&r), &http.json, "[{n}] list_objects answers the page GET /act answers");
 
         // The delegated credential is never handed to a native verb, as on the HTTP plane; the
         // subject's own bearer through the facet is (so the probe can tell the two apart).
@@ -1136,7 +1136,7 @@ async fn mcp_facet_read_only_token_cannot_invoke_an_action() {
         let (_gw, wt) = deleg(&st, &at, &bob, wr()).await;
 
         for route in ["probe:poke", "carols:poke"] {
-            let http = call(&st, "POST", &format!("/v1/{route}"), Some(&dt), Some(json!({}))).await;
+            let http = call(&st, "POST", &format!("/act/{route}"), Some(&dt), Some(json!({}))).await;
             bound(&http, &format!("[{n}] control: the HTTP POST of {route}"));
             let r = mcp_tool(&st, &dt, "invoke_verb", json!({"route": route})).await;
             assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] {route}: {}", r.text);
@@ -1343,7 +1343,7 @@ async fn d7_embedder_custom_routes_are_refused() {
         // never-exchanged alike) is refused too, never run as anonymous.
         let (gid, dt) = deleg(&st, &token(&alice), &bob, wr()).await;
         assert_eq!(
-            call(&st, "DELETE", &format!("/v1/tokens/grants/{gid}"), Some(&token(&alice)), None).await.status,
+            call(&st, "DELETE", &format!("/act/tokens/grants/{gid}"), Some(&token(&alice)), None).await.status,
             StatusCode::NO_CONTENT,
             "[{n}] revoke"
         );
@@ -1351,7 +1351,7 @@ async fn d7_embedder_custom_routes_are_refused() {
         let forged = forge(&alice, &bob, "no-such-grant");
         bound(&get(forged).await, &format!("[{n}] unknown-grant delegated token on a custom route"));
         assert_eq!(hits.load(Ordering::SeqCst), 1, "[{n}] the handler never ran for a failing delegated token");
-        // An ordinary token that fails authentication is a plain 401, as on /v1.
+        // An ordinary token that fails authentication is a plain 401, as on /act.
         let c = get("not-a-token".to_string()).await;
         assert_eq!(c.status, StatusCode::UNAUTHORIZED, "[{n}] an invalid ordinary bearer is 401: {}", c.text);
         assert_eq!(hits.load(Ordering::SeqCst), 1, "[{n}] the handler never ran for an invalid bearer");
@@ -1469,14 +1469,14 @@ async fn d7_a_delegated_token_cannot_reach_the_grants_api_or_mint() {
         let obj = mine(&st, &token(&alice)).await;
         for (label, extra) in [("RO", ro()), ("WR", wr())] {
             let (g, dt) = deleg(&st, &token(&alice), &bob, extra).await;
-            let item = format!("/v1/tokens/grants/{g}");
+            let item = format!("/act/tokens/grants/{g}");
             for (m, u, body) in [
-                ("POST", "/v1/tokens/grants".to_string(), Some(json!({"actor": carol}))),
-                ("GET", "/v1/tokens/grants".to_string(), None),
+                ("POST", "/act/tokens/grants".to_string(), Some(json!({"actor": carol}))),
+                ("GET", "/act/tokens/grants".to_string(), None),
                 ("GET", item.clone(), None),
                 ("PATCH", item.clone(), Some(json!({"read_only": false}))),
                 ("DELETE", item.clone(), None),
-                ("POST", "/v1/tokens/sub".to_string(), Some(json!({"prefix": obj}))),
+                ("POST", "/act/tokens/sub".to_string(), Some(json!({"prefix": obj}))),
             ] {
                 bound(&call(&st, m, &u, Some(&dt), body).await, &format!("[{n}] {label} {m} {u}"));
             }
@@ -1503,15 +1503,15 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
         let st = build(b.store.clone(), Cfg { secrets: Some(sb.clone()), ..Cfg::default() });
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let (_g, dt) = deleg(&st, &token(&alice), &bob, wr()).await;
-        let slot = format!("/v1/ws/{}/secrets/stripe-key", uniq("w"));
+        let slot = format!("/act/ws/{}/secrets/stripe-key", uniq("w"));
 
         // Control first: the user's own bearer types the value; the backend is hit once.
-        let own = format!("/v1/ws/{}/secrets/own-key", uniq("w"));
+        let own = format!("/act/ws/{}/secrets/own-key", uniq("w"));
         let r = call(&st, "PUT", &own, Some(&token(&alice)), Some(json!({"value": "typed-by-the-user"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: {}", r.text);
         assert_eq!(sb.puts.load(Ordering::SeqCst), 1, "[{n}] control reached the backend");
         let before = sb.puts.load(Ordering::SeqCst);
-        let meta_only = format!("/v1/ws/{}/secrets/meta-only", uniq("w"));
+        let meta_only = format!("/act/ws/{}/secrets/meta-only", uniq("w"));
         let r = call(&st, "PUT", &meta_only, Some(&token(&alice)), Some(json!({}))).await;
         assert_eq!(
             r.status,
@@ -1558,7 +1558,7 @@ async fn d7_native_header_withholds_authorization_under_delegation() {
         let n = b.name;
         let st = st_of(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
-        let r = call(&st, "GET", "/v1/probe:peek", Some(&token(&alice)), None).await;
+        let r = call(&st, "GET", "/act/probe:peek", Some(&token(&alice)), None).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] control: {}", r.text);
         assert_eq!(
             r.json["auth"],
@@ -1568,7 +1568,7 @@ async fn d7_native_header_withholds_authorization_under_delegation() {
         );
         for (label, extra) in [("RO", ro()), ("WR", wr())] {
             let (_g, dt) = deleg(&st, &token(&alice), &bob, extra).await;
-            let r = call(&st, "GET", "/v1/probe:peek", Some(&dt), None).await;
+            let r = call(&st, "GET", "/act/probe:peek", Some(&dt), None).await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] {label}: {}", r.text);
             assert_eq!(
                 r.json["auth"],
@@ -1584,9 +1584,9 @@ async fn d7_native_header_withholds_authorization_under_delegation() {
         // delivered on each), then the write grant (a read-only grant refuses the
         // two actions before they run).
         let paths: [(&str, &str, Option<Value>); 3] = [
-            ("POST", "/v1/probe:peekact", Some(json!({}))),
-            ("GET", "/v1/acc", None),
-            ("PUT", "/v1/acc", Some(json!({}))),
+            ("POST", "/act/probe:peekact", Some(json!({}))),
+            ("GET", "/act/acc", None),
+            ("PUT", "/act/acc", Some(json!({}))),
         ];
         let (_g, dw) = deleg(&st, &token(&alice), &bob, wr()).await;
         for (m, uri, body) in paths {
@@ -1637,14 +1637,14 @@ async fn d4_trusted_header_with_a_delegated_bearer_is_401() {
         let put = send_h(
             &st,
             "PUT",
-            &format!("/v1/{hobj}"),
+            &format!("/act/{hobj}"),
             None,
             &[("x-auth-user", &hdr)],
             Some(json!({"k": "v", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})),
         )
         .await;
         assert_eq!(put.status, StatusCode::CREATED, "[{n}] setup via the header: {}", put.text);
-        let r = send_h(&st, "GET", &format!("/v1/{hobj}"), Some(&token(&alice)), &[("x-auth-user", &hdr)], None).await;
+        let r = send_h(&st, "GET", &format!("/act/{hobj}"), Some(&token(&alice)), &[("x-auth-user", &hdr)], None).await;
         assert_eq!(
             r.status,
             StatusCode::OK,
@@ -1652,7 +1652,7 @@ async fn d4_trusted_header_with_a_delegated_bearer_is_401() {
             r.text
         );
         let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         assert_eq!(
             send_h(&st, "GET", &uri, Some(&dt), &[], None).await.status,
             StatusCode::OK,
@@ -1698,7 +1698,7 @@ fn d4_principal_carries_no_delegation_field() {
         crate::auth::Principal::anonymous();
 }
 
-/// A deployment (`POST /v1/modules`, management.rs `upload_module_inner`) is a
+/// A deployment (`POST /act/modules`, management.rs `upload_module_inner`) is a
 /// change (D5): `403` `delegation-bound` under a read-only grant, before the body
 /// or the verb name is looked at. A write grant is not refused with the code (the
 /// ordinary validation answers). Added later: the original list had no
@@ -1708,7 +1708,7 @@ async fn deleg_readonly_deployment_is_a_change() {
         let n = b.name;
         let st = st_of(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
-        let uri = format!("/v1/modules?verb={}:v", uniq("dep"));
+        let uri = format!("/act/modules?verb={}:v", uniq("dep"));
         let r = call(&st, "POST", &uri, Some(&token(&alice)), Some(json!({}))).await;
         assert_ne!(code(&r), "delegation-bound", "[{n}] control, ordinary bearer: {}", r.text);
         let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;

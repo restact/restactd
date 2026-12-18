@@ -265,7 +265,7 @@ async fn the_same_verb_over_http_reads_the_accept_it_was_sent() {
     ]);
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/{route}"))
+        .uri(format!("/act/{route}"))
         .header(header::HOST, "localhost")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "text/plain, text/x-t15")
@@ -440,7 +440,7 @@ async fn a_non_utf8_answer_of_another_type_is_an_embedded_resource_at_the_route_
         assert_binary_envelope(&r, 200, 2);
         assert_eq!(r["content"][1]["type"], "resource", "[{ct}] {r}");
         let res = &r["content"][1]["resource"];
-        assert_eq!(res["uri"], format!("http://localhost/v1/{route}"), "[{ct}] the invoked route's URI: {r}");
+        assert_eq!(res["uri"], format!("http://localhost/act/{route}"), "[{ct}] the invoked route's URI: {r}");
         assert_eq!(res["mimeType"], ct, "[{ct}] {r}");
         assert_eq!(res["blob"], b64(&[0x25, 0x50, 0x44, 0x46, 0xff, 0x00, 0xc3]), "[{ct}] {r}");
         assert!(res.get("text").is_none(), "[{ct}] a blob, not text: {r}");
