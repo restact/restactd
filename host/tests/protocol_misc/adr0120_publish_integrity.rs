@@ -116,6 +116,10 @@ fn deploy(host: &HostProc, route: &str, kind: &str, src: &str, extra: &[(&str, &
         .query("kind", kind)
         .query("lang", "text/javascript")
         .query("wall_ms", "30000");
+    // A publisher holds `event` only when the deployment names it.
+    if !extra.iter().any(|(k, _)| *k == "event") {
+        req = req.query("event", "allow");
+    }
     for (k, v) in extra {
         req = req.query(*k, *v);
     }

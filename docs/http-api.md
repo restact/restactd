@@ -447,7 +447,7 @@ others read thereby discloses its deployed route to them. See [Configuration →
 ### Deploy a verb
 
 ```text
-POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&http=true][&request_headers=<name,...>][&http_produces=<media-type,...>][&redirects=none|same-origin|listed-origins][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
+POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=allow|deny][&compose=allow|deny][&event=allow|deny][&llm=allow|deny][&webhook=allow|deny][&http=true][&request_headers=<name,...>][&http_produces=<media-type,...>][&redirects=none|same-origin|listed-origins][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
 [If-None-Match: *]                     (create-only; feature verb-conditional-requests)
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
@@ -543,21 +543,45 @@ Python source over 65,536 bytes with no `fuel` says so in its `warnings`; those 
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
 response carries. Absent, a script verb (`lang=text/javascript` or `text/x-python`) declares `application/json`, the type its runner returns for an object or array, and a wasm component answers `application/octet-stream`. A verb that returns text sets `produces=text/plain`. A redeploy that leaves it out declares the default again; a code replacement keeps the declared type. It must be exactly one ASCII media type of at most 256 bytes, parameters included
-(optional parameters allowed, no comma list): anything else is `400 invalid-input`. `object=deny` / `compose=deny` /
-`event=deny` / `llm=deny` each withhold their gated capability if the component declares it (a
-grant can only withhold, never add) — `event` is the event-publish capability; `llm` is
-the typed-connector capability. Deploy refuses a `function`-kind wasm-component verb
-that declares `llm` at all. For a JavaScript or Python function, the host withholds the
-`llm` grant even though the shared runner imports that interface. Either way `llm=deny` has no effect on a `function`,
-since it never has the grant `deny` would withhold. `object`, `compose`, `event` and `llm` each take
-exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter. The host keeps what the
-deployment declared and grants it only while the code imports the capability, so `PUT :verb/code`, a
-rollback and a policy write keep the declaration: a replacement that drops an import and a later one that
-restores it end granted, and a declared `deny` stays denied.
+(optional parameters allowed, no comma list): anything else is `400 invalid-input`. **Capability grants.** A verb holds a gated capability when its code declares it and its deployment
+grants it. A component declares a capability by importing its interface; a JavaScript or Python verb
+declares every capability the shared runner imports. The grant flags `object`, `compose`, `event`,
+`llm` and `webhook` each take exactly `allow` or `deny`; any other value is `400 invalid-input`
+naming the parameter. What an omitted flag means depends on the capability, and is the same for every
+language:
 
-For JavaScript and Python, the shared runner imports a broad set of interfaces. Check the
-individual script's [discovery entry](#discovery) for its effective grants. For example, deploying
-a script with `object=deny` prevents it from reading object data through `obj`.
+- `object` and `compose` are granted when the flag is omitted or `allow`, and withheld with `deny`.
+- `event` (event publish), `llm` (the typed-connector capability) and `webhook` are granted only
+  with `allow`. An omitted flag withholds them, as `deny` does: they spend money, send data to a
+  third party, or reach subscribers and start other verbs, so the deployer names them.
+
+A flag never adds an import: `allow` for a capability the code does not declare is accepted and
+grants nothing. A verb whose declared capability is withheld deploys, and each call through that
+capability is refused `403 forbidden` with a detail that names the flag. When the frame lacks the
+capability because a verb that composed it does not hold it, the detail says so.
+
+`deny` is accepted for all five flags. `allow` for a capability this server does not implement is
+`400 invalid-input` naming the parameter, and nothing is deployed: `webhook=allow` always (this
+host has no `webhook` capability), and `llm=allow` on a server that does not advertise
+`llm-connector`. A request that sends `deny` for every capability a verb does not need works on
+every server.
+
+The `201` body's `imports` lists the interfaces the verb holds: what it declares, less each gated
+interface the deployment withheld. Its `warnings` has one string for each declared capability
+withheld because its flag was omitted (`event is withheld: …`). A function can hold neither
+`event` nor `llm`, so neither is named for one; deploy refuses a `function`-kind wasm component
+that declares `llm` at all.
+
+A redeploy to a route that already holds a verb keeps the stored grant, granted or withheld, for
+each flag it omits; only a stated flag changes it. The omitted-flag rule above applies at the first
+deploy, and at a redeploy whose code declares a capability no earlier deploy of the verb declared.
+`PUT :verb/code`, a rollback and a policy write change no grant: a replacement that drops an import
+and a later one that restores it end granted, and a stored `deny` stays denied. A verb stored
+before this rule keeps the grants it was deployed with.
+
+The verb's [discovery entry](#discovery) and `meta` list the same interfaces as `imports`. For
+example, a script deployed with `object=deny` cannot read object data through `obj`, and one
+deployed without `event=allow` cannot `publish`.
 
 > [!WARNING]
 > `produces: text/html` is attacker-controlled output. A verb that renders object data to

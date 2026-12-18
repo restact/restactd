@@ -87,14 +87,73 @@ pub enum CodeFault {
     Missing,
 }
 
-/// The grants a deployment declared (`?compose=`, `?object=`, `?event=`, `?llm=`; allow unless `deny`),
-/// before the code's imports narrow them. Mirrors the stored record's `granted_*` fields.
+/// The grants a verb's record holds (`?compose=`, `?object=`, `?event=`, `?llm=`), before the code's imports
+/// narrow them. Mirrors the stored record's `granted_*` fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeclaredGrants {
     pub compose: bool,
     pub data: bool,
     pub event: bool,
     pub llm: bool,
+    /// The capabilities the record holds a decision for; an omitted flag keeps the stored grant only for these.
+    pub held: HeldGrants,
+    /// False for a record stored before ADR-0204, whose grant for a capability it never declared is the old default.
+    pub settled: bool,
+}
+
+impl DeclaredGrants {
+    /// The grants a code or policy write carries forward: the stored ones, unchanged. A record stored before
+    /// ADR-0204 gets the omitted-flag rule for a capability its code never declared, so code that first declares
+    /// `event` or `llm` is not granted it by the old default.
+    pub fn carried(self) -> Self {
+        if self.settled {
+            return self;
+        }
+        let h = self.held;
+        Self {
+            settled: true,
+            compose: !h.compose || self.compose,
+            data: !h.data || self.data,
+            event: h.event && self.event,
+            llm: h.llm && self.llm,
+            held: h,
+        }
+    }
+}
+
+/// The gated capabilities that some deployment of a verb's code declared (ADR-0204). A replacement that omits a
+/// flag keeps the record's grant for these, and applies the omitted-flag rule to any other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldGrants {
+    pub compose: bool,
+    pub data: bool,
+    pub event: bool,
+    pub llm: bool,
+}
+
+impl HeldGrants {
+    pub(crate) fn union(self, o: Self) -> Self {
+        Self {
+            compose: self.compose || o.compose,
+            data: self.data || o.data,
+            event: self.event || o.event,
+            llm: self.llm || o.llm,
+        }
+    }
+
+    /// The grant-flag names, as the record stores them.
+    pub(crate) fn names(self) -> Vec<String> {
+        [("compose", self.compose), ("object", self.data), ("event", self.event), ("llm", self.llm)]
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(n, _)| n.to_string())
+            .collect()
+    }
+
+    pub(crate) fn from_names(names: &[String]) -> Self {
+        let has = |n: &str| names.iter().any(|x| x == n);
+        Self { compose: has("compose"), data: has("object"), event: has("event"), llm: has("llm") }
+    }
 }
 
 /// Who wrote a verb's current code, relative to its owner (ADR-0196 D2).

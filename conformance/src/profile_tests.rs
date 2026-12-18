@@ -537,6 +537,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/WEBHOOK-STRIPE",
     "OPT/JS-COMPOSE-DENY",
     "OPT/JS-OBJECT-DENY",
+    "OPT/GRANT-FLAGS",
     "OPT/LIM-03",
     "OPT/OBJACCESS-01",
     "OPT/OBJACCESS-02",

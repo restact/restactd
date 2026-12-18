@@ -457,35 +457,32 @@ run_deploy_round() {
   fi
 
   # --- D12 echo ---
-  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"spender","kind":"action","source":"function invoke(i){ return llm.complete({prompt:\"hi\"}); }","runs_as":"owner"}}'
-  if printf '%s' "$BODY" | jq -e '
-      .result.isError != true
-      and (.result.structuredContent.warnings | length) == 1
-      and (.result.structuredContent.warnings[0] | test("spend"; "i") and test("llm"; "i") and test("connector"; "i"))
-    ' >/dev/null 2>&1; then
-    ok "D12: runs_as=owner with an llm source deploys WITH a spend-policy warning"
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"spender","kind":"action","source":"function invoke(i){ return llm.complete({prompt:\"hi\"}); }","runs_as":"owner","event":"deny"}}'
+  # llm is granted only with llm=allow, so an owner verb deployed without it holds no llm and gets no warning;
+  # the warning itself is checked in the withhold round, whose host offers llm-connector.
+  if printf '%s' "$BODY" | jq -e '.result.isError != true and ((.result.structuredContent.warnings // []) | length) == 0' >/dev/null 2>&1; then
+    ok "D12: runs_as=owner with an llm source and no llm flag deploys without a spend-policy warning"
   else
-    bad "D12 warning missing for runs_as=owner + llm: $BODY"
+    bad "D12: an owner verb that holds no llm should carry no warning: $BODY"
   fi
   req GET "$BASE/.well-known/restact"
   printf '%s' "$BODY" | jq -e '[.verbs[].route] | index("demo:spender") != null' >/dev/null 2>&1 \
-    && ok "D12: the warning is non-blocking (demo:spender exists)" \
+    && ok "D12: demo:spender exists" \
     || bad "demo:spender was not deployed"
-  # Ruling Q1: the criterion is structural (runs as owner AND granted llm), not a source scan, so an
-  # owner ACTION warns even though its source never names llm; withholding llm silences it.
+  # A script action deployed with no event flag is told that event is withheld.
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"quiet","kind":"action","source":"function invoke(i){ return 1; }","runs_as":"owner"}}'
-  if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and ((.result.structuredContent.warnings // []) | length) == 1' >/dev/null 2>&1; then
-    ok "D12: an owner action warns on the grant alone (source never names llm)"
+  if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and (.result.structuredContent.warnings | length) == 1 and (.result.structuredContent.warnings[0] | test("event is withheld"))' >/dev/null 2>&1; then
+    ok "a script action deployed with no event flag carries the host's event-withheld warning"
   else
-    bad "owner action granted llm should carry the warning: $BODY"
+    bad "the host's event-withheld warning should reach the tool result: $BODY"
   fi
-  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"nollm","kind":"action","source":"function invoke(i){ return 1; }","runs_as":"owner","llm":"deny"}}'
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"nollm","kind":"action","source":"function invoke(i){ return 1; }","runs_as":"owner","llm":"deny","event":"deny"}}'
   if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and ((.result.structuredContent.warnings // []) | length) == 0' >/dev/null 2>&1; then
     ok "D12: an owner action with llm withheld carries no warning"
   else
     bad "llm=deny should silence the warning: $BODY"
   fi
-  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"plainllm","kind":"action","source":"function invoke(i){ return llm.complete({prompt:\"hi\"}); }"}}'
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"plainllm","kind":"action","source":"function invoke(i){ return llm.complete({prompt:\"hi\"}); }","event":"deny"}}'
   if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and ((.result.structuredContent.warnings // []) | length) == 0' >/dev/null 2>&1; then
     ok "D12: llm without runs_as carries no warning"
   else
@@ -586,10 +583,23 @@ run_withhold_round() {
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"fn","kind":"action","source":"function invoke(i){ return 2; }","description":"now an action"}}'
   if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
      && meta_of demo:fn | jq -e '[.capabilities.interfaces[]] as $i
-         | ($i | index("rest-act:plugin/compose")) == null and ($i | index("rest-act:plugin/llm")) != null' >/dev/null 2>&1; then
-    ok "a function turned action keeps its compose withhold and gains llm (no invented llm=deny)"
+         | ($i | index("rest-act:plugin/compose")) == null and ($i | index("rest-act:plugin/llm")) == null' >/dev/null 2>&1; then
+    ok "a function turned action keeps its compose withhold and holds no llm, since none was ever allowed"
   else
-    bad "function->action should carry compose=deny only: $BODY / $(meta_of demo:fn | jq -c '.capabilities.interfaces')"
+    bad "function->action should carry compose=deny and no llm: $BODY / $(meta_of demo:fn | jq -c '.capabilities.interfaces')"
+  fi
+  # D12: the criterion is structural (runs as owner AND granted llm), not a source scan, so an owner action
+  # deployed llm=allow warns even though its source never names llm.
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"spender2","kind":"action","source":"function invoke(i){ return 1; }","runs_as":"owner","llm":"allow","event":"deny"}}'
+  if printf '%s' "$BODY" | jq -e '
+      .result.isError != true
+      and (.result.structuredContent.warnings | length) == 1
+      and (.result.structuredContent.warnings[0] | test("spend"; "i") and test("llm"; "i") and test("connector"; "i"))
+    ' >/dev/null 2>&1 \
+     && meta_of demo:spender2 | jq -e '[.capabilities.interfaces[]] | index("rest-act:plugin/llm") != null' >/dev/null 2>&1; then
+    ok "D12: runs_as=owner with llm=allow deploys WITH a spend-policy warning, and the verb holds llm"
+  else
+    bad "D12 warning missing for runs_as=owner + llm=allow: $BODY"
   fi
   mcp_stop
   stop_host
@@ -1359,5 +1369,5 @@ m9r_run_gating_round
 
 force_stop_host
 MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round"
-MCP_EXPECT_ROWS=159
+MCP_EXPECT_ROWS=160
 summary

@@ -59,6 +59,7 @@ pub struct DeployArgs {
     pub object_data: Option<String>,
     pub event: Option<String>,
     pub llm: Option<String>,
+    pub webhook: Option<String>,
     /// ADR-0137 declared schemas (any JSON Schema value; the host validates the dialect).
     /// `Some(null)` means "declare none"; absent (`None`) keeps what the verb has.
     #[serde(default, deserialize_with = "some_value")]
@@ -110,6 +111,7 @@ impl Default for DeployArgs {
             object_data: None,
             event: None,
             llm: None,
+            webhook: None,
             input_schema: None,
             output_schema: None,
             http: None,
@@ -169,10 +171,12 @@ pub fn parse_deploy_args(arguments: Option<JsonObject>) -> Result<DeployArgs, Mc
     }
     require_closed("redirects", args.redirects.as_deref(), &["none", "same-origin", "listed-origins"])?;
     require_closed("exec", args.exec.as_deref(), &["public", "owner"])?;
-    for (name, value) in
-        [("compose", &args.compose), ("object_data", &args.object_data), ("event", &args.event), ("llm", &args.llm)]
-    {
+    for (name, value) in [("compose", &args.compose), ("object_data", &args.object_data)] {
         require_closed(name, value.as_deref(), &["deny"])?;
+    }
+    // The host grants these only when the deployment names them, so the tool can say `allow`.
+    for (name, value) in [("event", &args.event), ("llm", &args.llm), ("webhook", &args.webhook)] {
+        require_closed(name, value.as_deref(), &["allow", "deny"])?;
     }
     Ok(args)
 }
@@ -372,7 +376,8 @@ pub async fn deploy_impl(
         // A new verb is granted `llm` unless it withholds it; the host never grants a function
         // `llm` (the D12 criterion is structural, not a source scan).
         let names_scheme = args.verify.as_deref().is_some_and(|v| v != "none");
-        let llm = kind == "action" && args.llm.as_deref() != Some("deny") && !names_scheme;
+        // A new verb holds `llm` only when the deployment names it (ADR-0204).
+        let llm = kind == "action" && args.llm.as_deref() == Some("allow") && !names_scheme;
         (invocation, true, owner, llm)
     } else if options_redeploy {
         if !born_private {
@@ -398,7 +403,14 @@ pub async fn deploy_impl(
         }
         let owner = params.iter().any(|(k, v)| k == "runs_as" && v == "owner");
         let invocation = host.post_module_params(&params, &language, &args.source).await;
-        let llm = kind == "action" && !params.iter().any(|(k, v)| k == "llm" && v == "deny");
+        // The host keeps the stored grant when the flag is omitted, so read it off the descriptor.
+        let stated = params.iter().find(|(k, _)| k == "llm").map(|(_, v)| v.as_str());
+        let held = descriptor
+            .get("capabilities")
+            .and_then(|c| c.get("interfaces"))
+            .and_then(Value::as_array)
+            .is_none_or(|i| i.iter().any(|v| v.as_str() == Some("rest-act:plugin/llm")));
+        let llm = kind == "action" && (stated == Some("allow") || (stated.is_none() && held));
         (invocation, false, owner, llm)
     } else {
         via_post = false;
@@ -568,6 +580,7 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
         || args.object_data.is_some()
         || args.event.is_some()
         || args.llm.is_some()
+        || args.webhook.is_some()
         || args.input_schema.is_some()
         || args.output_schema.is_some()
         || args.http.is_some()
@@ -714,6 +727,7 @@ fn module_params(
         ("object", args.object_data.clone()),
         ("event", args.event.clone()),
         ("llm", args.llm.clone()),
+        ("webhook", args.webhook.clone()),
         // Never carried: discovery shows the scheme only, and the host keeps a gate that is omitted.
         ("verify", args.verify.clone()),
         ("verify_secret", args.verify_secret.clone()),
@@ -843,6 +857,7 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
         ("object_data", args.object_data.is_some()),
         ("event", args.event.is_some()),
         ("llm", args.llm.is_some()),
+        ("webhook", args.webhook.is_some()),
         ("input_schema", args.input_schema.is_some()),
         ("output_schema", args.output_schema.is_some()),
         ("http", args.http.is_some()),
@@ -2102,11 +2117,13 @@ mod m9_deploy_tests {
     async fn d12_llm_spend_warning_matrix() {
         for source in [LLM_SOURCE, "function invoke(i){ return 1; }"] {
             let host = host_for(World::absent()).await;
-            let (res, changed) = deploy(&host, json!({"kind": "action", "runs_as": "owner", "source": source})).await;
+            let (res, changed) =
+                deploy(&host, json!({"kind": "action", "runs_as": "owner", "llm": "allow", "source": source})).await;
             assert!(changed && module_posts(&host).len() == 1);
             assert_d12_warning(&res);
         }
         for (label, extra) in [
+            ("owner action omits llm", json!({"kind": "action", "runs_as": "owner", "source": LLM_SOURCE})),
             (
                 "owner action denies llm",
                 json!({"kind": "action", "runs_as": "owner", "llm": "deny", "source": LLM_SOURCE}),
@@ -2647,8 +2664,11 @@ mod m9_deploy_tests {
             ("POST", "/v1/modules") => (201, "content-type: application/json\r\nrestact-warning: accessor-read-boundary;verb=get;target=instance\r\n".into(), b"{}".to_vec()),
             _ => problem_reply(404, "mock"),
         }).await;
-        let (res, _) =
-            deploy(&h, json!({"kind": "action", "http": true, "runs_as": "owner", "source": LLM_SOURCE})).await;
+        let (res, _) = deploy(
+            &h,
+            json!({"kind": "action", "http": true, "runs_as": "owner", "llm": "allow", "source": LLM_SOURCE}),
+        )
+        .await;
         let ws = structured(&res)["warnings"].as_array().cloned().unwrap_or_default();
         assert!(
             ws.iter().any(|w| w == "accessor-read-boundary")

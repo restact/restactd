@@ -526,7 +526,8 @@ struct Evt {
 
 /// Deploy a JS action under `route_q` (URL-encoded). A redeploy by the same owner is fine too.
 fn evt_deploy(c: &Client, route_q: &str, src: &[u8]) -> Result<(), String> {
-    let path = format!("/v1/modules?verb={route_q}&kind=action&lang=text/javascript&wall_ms=30000");
+    // `event` is granted only when the deployment names it.
+    let path = format!("/v1/modules?verb={route_q}&kind=action&event=allow&lang=text/javascript&wall_ms=30000");
     let resp = c.send("POST", &path, &[("content-type", "text/javascript")], Some(src))?;
     if matches!(resp.status, 200 | 201) {
         Ok(())
@@ -1059,7 +1060,7 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
             let route_q = "q%22x%5Cy/%7Bid%7D:pub";
             let dep = c.send(
                 "POST",
-                &format!("/v1/modules?verb={route_q}&kind=action&lang=text/javascript&wall_ms=30000"),
+                &format!("/v1/modules?verb={route_q}&kind=action&event=allow&lang=text/javascript&wall_ms=30000"),
                 &[("content-type", "text/javascript")],
                 Some(EVT_PUBLISHER_SRC),
             )?;
@@ -1809,7 +1810,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=confpurepub:act&kind=action&lang=text/javascript&wall_ms=30000",
+                    "/v1/modules?verb=confpurepub:act&kind=action&event=allow&lang=text/javascript&wall_ms=30000",
                     &hs,
                     Some(src),
                 )?,
@@ -1819,7 +1820,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=confpurepub:fn&kind=function&lang=text/javascript&wall_ms=30000",
+                    "/v1/modules?verb=confpurepub:fn&kind=function&event=allow&lang=text/javascript&wall_ms=30000",
                     &hs,
                     Some(src),
                 )?,
@@ -3473,6 +3474,48 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
+    // The grant flags: `deny` is accepted for all five whether or not the server implements the
+    // capability, and `allow` for one it does not implement is refused, so nothing is deployed.
+    if disc.body.contains("text/javascript") {
+        let f = r.features.clone();
+        r.run("OPT/GRANT-FLAGS", Optional("source-languages"), move |c| {
+            let src = br#"function invoke(i){ return "ok"; }"#;
+            let h = [("content-type", "text/javascript")];
+            let base = "kind=action&lang=text/javascript&wall_ms=30000";
+            let all = c.send(
+                "POST",
+                &format!(
+                    "/v1/modules?verb=conf-gf:deny&{base}&compose=deny&object=deny&event=deny&llm=deny&webhook=deny"
+                ),
+                &h,
+                Some(src),
+            )?;
+            status(&all, 201).map_err(|e| format!("deny must be accepted for each of the five flags: {e}"))?;
+            for (flag, token) in [("llm", "llm-connector"), ("webhook", "webhook-connector")] {
+                if f.contains(token) {
+                    continue;
+                }
+                let route = format!("conf-gf:{flag}");
+                let refused =
+                    c.send("POST", &format!("/v1/modules?verb={route}&{base}&{flag}=allow"), &h, Some(src))?;
+                status(&refused, 400)
+                    .and_then(|_| contains(&refused.body, "invalid-input"))
+                    .and_then(|_| contains(&refused.body, flag))
+                    .map_err(|e| format!("{flag}=allow without {token} must be refused naming the parameter: {e}"))?;
+                let absent = c.send("POST", &format!("/v1/{route}"), &[], Some(b""))?;
+                if absent.status != 404 {
+                    return Err(format!(
+                        "the refused deployment left a verb at {route} (invoke answered {})",
+                        absent.status
+                    ));
+                }
+            }
+            Ok(())
+        });
+    } else {
+        r.skip("OPT/GRANT-FLAGS", "needs a JavaScript source tier to author the probe verb");
+    }
+
     // The read tier of the object capability: the tokens that imply `object-data-read` (reads) or
     // `object-data-access` (writes) are never advertised without it. A server advertising none of them skips.
     if READ_TIER_IMPLICATIONS.iter().any(|(t, _)| r.features.contains(*t)) {
@@ -3698,17 +3741,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 Ok(())
             });
         }
-        // Guest event.publish (ADR-0039) via a source runner: a granted verb may
-        // publish (200); the same source with ?event=deny is forbidden at publish
-        // (403), proving the gated capability + the deny knob end to end. Requires
-        // a runner that imports `event` (the reference runners do).
+        // Guest event.publish via a source runner: a verb deployed with ?event=allow may
+        // publish (200); the same source with ?event=deny, or with no event flag at all, is
+        // forbidden at publish (403). Requires a runner that imports `event` (the reference
+        // runners do).
         r.run("OPT/EVENT-PUBLISH", Optional("event-subscriptions"), |c| {
             let src = br#"function invoke(i){ publish("confpub/1","ping","{}"); return "ok"; }"#;
             let h = [("content-type", "text/javascript")];
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=confpub:go&kind=action&lang=text/javascript&wall_ms=30000",
+                    "/v1/modules?verb=confpub:go&kind=action&event=allow&lang=text/javascript&wall_ms=30000",
                     &h,
                     Some(src),
                 )?,
@@ -3725,7 +3768,21 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 201,
             )?;
             let denied = c.send("POST", "/v1/confpubd:go", &[], Some(b""))?;
-            status(&denied, 403).and_then(|_| contains(&denied.body, "forbidden"))
+            status(&denied, 403).and_then(|_| contains(&denied.body, "forbidden"))?;
+            // An omitted flag withholds `event`, as `deny` does.
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confpubo:go&kind=action&lang=text/javascript&wall_ms=30000",
+                    &h,
+                    Some(src),
+                )?,
+                201,
+            )?;
+            let omitted = c.send("POST", "/v1/confpubo:go", &[], Some(b""))?;
+            status(&omitted, 403)
+                .and_then(|_| contains(&omitted.body, "forbidden"))
+                .map_err(|e| format!("a verb deployed with no event flag must be refused at publish: {e}"))
         });
     } else {
         // MOD-T10: the hook/publish fixtures are JS source. On a host without a

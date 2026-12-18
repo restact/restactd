@@ -47,7 +47,7 @@ use crate::otlp_stub;
 use crate::private_tempdir;
 
 use c7a_host::{require_js_runner, HostProc};
-use c9_host::{call, call_body, deploy_js, named, stop_and_collect, HEADER};
+use c9_host::{call, call_body, deploy_js_llm, named, stop_and_collect, HEADER};
 use otlp_stub::{describe_points, needle_hits, OtlpStub};
 
 const MODEL: &str = "SENTINEL-MODEL";
@@ -91,7 +91,7 @@ fn c9_pin4_model_subject_path_and_caller_connector_never_label_a_metric() {
     let llm_js = format!(
         r#"function invoke(i){{ try {{ llm.complete({{connector:"ws/1/connectors/c9absent", model:"{MODEL}", messages:[{{role:"user",content:"hi"}}]}}); return "sent"; }} catch (e) {{ return "refused"; }} }}"#
     );
-    assert_eq!(deploy_js(&host, who, "c9llm/{id}:ask", "action", &llm_js), 201, "deploy llm fixture verb");
+    assert_eq!(deploy_js_llm(&host, who, "c9llm/{id}:ask", "action", &llm_js), 201, "deploy llm fixture verb");
     let inv = format!("/v1/c9llm/{PATH_SNT}:ask");
     let (st, body) = call_body(&host, "POST", &inv, who);
     assert_eq!(st, 200, "POST {inv}: {body}");

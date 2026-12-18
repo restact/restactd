@@ -308,29 +308,12 @@ fn a_stored_function_names_kind_unless_it_is_passed() {
 }
 
 #[test]
-fn a_withheld_script_capability_names_deny_unless_it_is_passed() {
+fn a_withheld_capability_names_no_flag_since_a_redeploy_keeps_the_stored_grant() {
     let host_only = json!({"capabilities": {"interfaces": ["rest-act:plugin/host", "rest-act:plugin/identity"]}});
-    let line = warned_flags(host_only.clone(), &[]);
-    for flag in ["--deny compose", "--deny object", "--deny event"] {
-        assert!(line.contains(flag), "{flag}: {line}");
-    }
-    let line = warned_flags(host_only.clone(), &["--deny", "object", "--deny", "llm"]);
-    assert!(line.contains("--deny compose") && line.contains("--deny event"), "{line}");
-    assert!(!line.contains("--deny object"), "{line}");
-    let all_three = ["--deny", "compose", "--deny", "object", "--deny", "event"];
-    assert_eq!(warned_flags(host_only, &all_three), "");
-    let all = json!({"capabilities": {"interfaces": ["rest-act:plugin/host", "rest-act:plugin/compose",
-        "rest-act:plugin/object", "rest-act:plugin/event", "rest-act:plugin/identity"]}});
-    assert_eq!(warned_flags(all, &[]), "");
-    let compiled = json!({"sourceMediaType": "application/wasm",
-        "capabilities": {"interfaces": ["rest-act:plugin/host"]}});
-    assert_eq!(warned_flags(compiled, &[]), "", "a compiled verb's interfaces are its imports, not a grant");
-    let native = json!({"sourceMediaType": "application/x-native",
-        "capabilities": {"interfaces": ["rest-act:plugin/host"]}});
-    assert_eq!(warned_flags(native, &[]), "", "a native verb's grants are not a deploy's to repeat");
+    assert_eq!(warned_flags(host_only, &[]), "");
     let python = json!({"sourceMediaType": "text/x-python",
         "capabilities": {"interfaces": ["rest-act:plugin/host"]}});
-    assert!(warned_flags(python, &[]).contains("--deny compose"));
+    assert_eq!(warned_flags(python, &[]), "");
 }
 
 #[test]

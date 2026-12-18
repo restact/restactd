@@ -96,11 +96,11 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    `RESTACT_URL` and the token in `RESTACT_TOKEN`. Further flags: `--description`,
    `--input-schema FILE`, `--output-schema FILE` (JSON Schema 2020-12, host feature
    `verb-schemas`), `--fuel`, `--mem-mb`, `--wall-ms`, `--runs-as owner|caller`,
-   `--deny <cap>`, `--create-only`, and for an HTTP-shaped verb `--http`,
-   `--request-header`, `--http-produces`, `--redirects` (host feature `verb-http-handler`). `--update` replaces only the code and takes no other option except `--lib`. A deploy of an existing route without `--update` resets every option it leaves out (the policy and data-property declarations are kept); `restact deploy` warns on stderr, naming the flags, before it does.
+   `--allow <cap>` (needed for `event`, `llm`, `webhook`), `--deny <cap>`, `--create-only`, and for an HTTP-shaped verb `--http`,
+   `--request-header`, `--http-produces`, `--redirects` (host feature `verb-http-handler`). `--update` replaces only the code and takes no other option except `--lib`. A deploy of an existing route without `--update` resets every option it leaves out (the policy, the data-property declarations and the capability grants are kept); `restact deploy` warns on stderr, naming the flags, before it does.
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
-   `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`, and the
+   `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose=deny`, `event/llm/webhook=allow`, and the
    HTTP-verb `http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret` (`references/verifiers.md`); `runs_as` is `owner|caller`, default `caller`):
    `references/publish-options.md`.
 4. **Test immediately** — invoke it (`restact-http-basics` skill,

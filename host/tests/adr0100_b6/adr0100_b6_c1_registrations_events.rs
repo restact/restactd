@@ -328,6 +328,8 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
+            // A publisher holds `event` only when the deployment names it.
+            .query("event", "allow")
             // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
@@ -348,6 +350,8 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
+            // A publisher holds `event` only when the deployment names it.
+            .query("event", "allow")
             // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))

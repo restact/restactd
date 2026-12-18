@@ -728,6 +728,14 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
             .iter()
             .filter(|i| i.starts_with("rest-act:plugin/"))
             .map(|i| i.split('@').next().unwrap_or(i).to_string())
+            // What the verb imports less what its record withholds (ADR-0204).
+            .filter(|i| match i.as_str() {
+                "rest-act:plugin/compose" => vi.granted_compose,
+                "rest-act:plugin/object" => vi.granted_data,
+                "rest-act:plugin/event" => vi.granted_event,
+                "rest-act:plugin/llm" => vi.granted_llm,
+                _ => true,
+            })
             .collect();
         let hc = ifaces.iter().any(|i| i == "rest-act:plugin/compose");
         let ho = ifaces.iter().any(|i| i == "rest-act:plugin/object");

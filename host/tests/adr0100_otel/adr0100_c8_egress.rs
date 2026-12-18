@@ -31,7 +31,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, ToSocketAddrs as _};
 use std::sync::{Arc, Mutex};
 
-use c8_support::{base_env, bearer, collect, deploy_js, dump, send, spans_in, start_js_host, Tp};
+use c8_support::{base_env, bearer, collect, deploy_js_llm, dump, send, spans_in, start_js_host, Tp};
 use otlp_stub::{span_name, OtlpStub};
 
 /// A loopback upstream bound to the FIRST address `localhost` resolves to
@@ -208,7 +208,7 @@ fn c8_pin7_egress_and_llm_requests_carry_no_trace_context() {
         }),
     );
     put_json(&base, &tok, "ws/1/secrets/llmkey", &serde_json::json!({"value": LLM_KEY}));
-    deploy_js(
+    deploy_js_llm(
         &base,
         &tok,
         "c8pinseven/{id}:ask",

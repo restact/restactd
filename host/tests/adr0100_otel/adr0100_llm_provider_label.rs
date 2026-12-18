@@ -21,7 +21,7 @@ use crate::otlp_stub;
 use std::io::{Read, Write};
 use std::net::{TcpListener, ToSocketAddrs as _};
 
-use c8_support::{base_env, bearer, deploy_js, send, start_js_host};
+use c8_support::{base_env, bearer, deploy_js_llm, send, start_js_host};
 use c9_host::{named, stop_and_collect};
 use otlp_stub::{describe_points, needle_hits, OtlpStub};
 
@@ -146,7 +146,7 @@ fn llm_metrics_carry_the_registered_provider_and_never_the_model() {
     );
     put_json(&base, &tok, "ws/1/secrets/llmkey", &serde_json::json!({"value": "sk-ant-llm222-credential-0123456789"}));
     assert_eq!(
-        deploy_js(
+        deploy_js_llm(
             &base,
             &tok,
             "llm222/{id}:ask",
@@ -158,7 +158,7 @@ fn llm_metrics_carry_the_registered_provider_and_never_the_model() {
     );
     // A call that never reaches a provider: no such connector.
     assert_eq!(
-        deploy_js(
+        deploy_js_llm(
             &base,
             &tok,
             "llm222/{id}:absent",

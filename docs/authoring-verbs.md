@@ -58,9 +58,11 @@ No world offers `wasi:sockets`, and `wasi:filesystem` provides no directories. A
 necessary to use an interface, but the deployer can withhold a grant. For example, even a
 component that imports `compose` needs the grant and a declared target in `calls`.
 A script's [discovery entry](http-api.md#discovery) lists its effective capabilities. The
-shared runner imports more interfaces than any one script may need. Use
-[`object=deny`, `compose=deny`, `event=deny` or `llm=deny`](http-api.md#deploy-a-verb)
-to withhold them.
+shared runner imports more interfaces than any one script may need. `object` and `compose` are
+granted unless the deploy says `object=deny` or `compose=deny`; `event`, `llm` and `webhook` are
+granted only with `event=allow`, `llm=allow` or `webhook=allow`
+([capability grants](http-api.md#deploy-a-verb)). The deploy response names each one that was
+withheld because its flag was left out.
 
 Inspect the contract with `wasm-tools`.
 

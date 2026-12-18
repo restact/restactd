@@ -327,6 +327,8 @@ impl HostProc {
             .query("lang", "text/javascript")
             // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
+        // A publishing fixture holds `event` only when the deployment names it.
+        let req = if kind == "action" { req.query("event", "allow") } else { req };
         status_of(req.send(src))
     }
 

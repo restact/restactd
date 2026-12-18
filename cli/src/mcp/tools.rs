@@ -1014,20 +1014,28 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             "object_data",
             "object data (reading and writing objects); the host's own `object=deny` parameter, renamed here because `object` is the route's object",
         ),
-        ("event", "event publishing"),
-        ("llm", "the llm connector capability"),
     ] {
-        let extra = if key == "llm" {
-            " A verb deployed before the server offered llm-connector has no llm, and this tool cannot grant it; redeploy it with POST /v1/modules."
-        } else {
-            ""
-        };
         properties.insert(
             key.to_string(),
             serde_json::json!({
                 "type": "string",
                 "enum": ["deny"],
-                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares; a grant is never offered here. A redeploy of an existing verb keeps its existing withholds, so this can only add one.{extra}")
+                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares. A redeploy of an existing verb keeps its existing withholds, so this can only add one.")
+            }),
+        );
+    }
+    // The host grants these only when the deployment names them.
+    for (key, what) in [
+        ("event", "event publishing"),
+        ("llm", "the llm connector capability, which spends the connector owner's budget"),
+        ("webhook", "webhook delivery"),
+    ] {
+        properties.insert(
+            key.to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["allow", "deny"],
+                "description": format!("\"allow\" grants {what} to the verb; \"deny\" withholds it. Omitted on a new verb, it is withheld, and the result's warnings name each capability the source declares that was withheld this way. Omitted on a redeploy, the verb keeps what it has. The host refuses \"allow\" (400) for a capability it does not implement.")
             }),
         );
     }
@@ -1122,7 +1130,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             serde_json::json!({
                 "type": "string",
                 "enum": ["owner", "caller"],
-                "description": "Who the verb runs as: its owner, or the caller (the default). Hazard of owner: an owner-run verb that is granted llm (every action is, unless you pass llm: \"deny\") makes its execute policy the spend policy of every connector it names; the result warns whenever the verb runs as its owner and is granted llm, whatever its source says."
+                "description": "Who the verb runs as: its owner, or the caller (the default). Hazard of owner: an owner-run verb that is granted llm (an action deployed with llm: \"allow\") makes its execute policy the spend policy of every connector it names; the result warns whenever the verb runs as its owner and is granted llm, whatever its source says."
             }),
         );
         properties.insert(
@@ -1162,8 +1170,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
              `redirects`) the verb is an HTTP handler, not a JSON function. Its tool result is \
              {{status, location?, body?}}: read what the verb returned at structuredContent.body, \
              and a status of 400 or more the verb set is a tool error with the same shape. \
-             `runs_as` takes owner or caller (with verb admin enabled); the llm option stays \
-             \"deny\" only. An options redeploy keeps the declaration unless you name it; \
+             `runs_as` takes owner or caller (with verb admin enabled). An options redeploy keeps the declaration unless you name it; \
              `http: false` drops it.\n\n\
              Webhook section: `verify` (a scheme) and `verify_secret` (the secret reference) make \
              the verb reachable only by a signed delivery, so it is no tool and the deploy gives \
@@ -3234,8 +3241,11 @@ mod tests {
             assert_eq!(props[key]["type"], "integer", "{key}");
             assert!(props[key].get("minimum").is_some(), "{key}");
         }
-        for key in ["compose", "object_data", "event", "llm"] {
+        for key in ["compose", "object_data"] {
             assert_eq!(props[key]["enum"], json!(["deny"]), "{key}");
+        }
+        for key in ["event", "llm", "webhook"] {
+            assert_eq!(props[key]["enum"], json!(["allow", "deny"]), "{key}");
         }
         assert_eq!(props["requires"]["type"], "array");
         assert_eq!(props["requires"]["items"]["type"], "string");
@@ -3860,7 +3870,6 @@ mod tests {
         for want in ["HTTP", "http", "redirects", "structuredContent.body"] {
             assert!(dd.contains(want), "{want}");
         }
-        assert!(dd.contains("llm") && dd.contains("deny"));
 
         let no_admin = build_catalog_with_gates(
             &[hd(0, "default", &doc)],

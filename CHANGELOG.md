@@ -98,6 +98,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Compatibility
 
+- A verb holds `event`, `llm` or `webhook` only when it is deployed with `event=allow`, `llm=allow` or `webhook=allow` (`restact deploy --allow CAP`; the bridge's `deploy_verb` takes `"allow"`). A deploy that leaves the flag out used to grant `event` and `llm`; it now withholds them, for a compiled verb and a script alike, the `201` names each one in `warnings`, and the call is refused `403 forbidden` with a detail that names the flag. `object` and `compose` are still granted unless denied. A redeploy that omits a flag keeps the stored grant, so a verb already stored keeps what it was deployed with. `deny` is accepted for all five flags; `allow` for a capability the server does not implement (`webhook`, or `llm` without `llm-connector`) is `400`. The `201` body's `imports`, discovery and `meta` list the interfaces a verb holds, a compiled verb's too (ADR-0204).
 - The `rest-act:plugin@0.1.0` WIT package is frozen from the first release that is not a release candidate; a release candidate's notes say it may still change. New capabilities arrive as additions to the same package, so a component built against it keeps linking. A breaking change needs a new package version.
 
 ### Known limits

@@ -112,8 +112,8 @@ pub struct DeploymentRecord {
     pub execute: Vec<String>,
     #[serde(default = "default_write_acl", deserialize_with = "de_string_or_vec")]
     pub write: Vec<String>,
-    // The DECLARED capability grants (`?compose=`/`?object=`/`?event=`/`?llm=`, allow unless `deny`),
-    // not the effective ones: the effective grant is the declaration AND the code's imports, computed
+    // The DECLARED capability grants (`?compose=`/`?object=`/`?event=`/`?llm=`; ADR-0204 says what an
+    // omitted flag records), not the effective ones: the effective grant is the declaration AND the code's imports, computed
     // where the verb is indexed. A code-only replacement keeps these, so one that drops an import and a
     // later one that restores it end granted.
     // Whether the host grants compose.
@@ -137,6 +137,11 @@ pub struct DeploymentRecord {
     // (`wasm_exec/deploy.rs`).
     #[serde(default)]
     pub granted_llm: bool,
+    // The capabilities (by grant-flag name) that some deployment of this verb's code declared, so the
+    // `granted_*` value above is a decision and not a default (ADR-0204). Absent in an older record,
+    // which holds a decision for each capability its current code imports (`held_grants`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants_held: Option<Vec<String>>,
     /// The HTTP-verb declaration (ADR-0161 D4); absent for a verb that is not one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<crate::http_verb::HttpDecl>,
@@ -7244,6 +7249,7 @@ mod tests {
             granted_data: true,
             granted_event: true,
             granted_llm: true,
+            grants_held: None,
             http: None,
             produces: Some("text/html".to_string()),
             description: None,

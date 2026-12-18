@@ -986,7 +986,7 @@ async fn clearing_with_runs_owner_gate_verify_cases() {
     );
 }
 
-async fn a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_is_refused() {
+async fn a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_grants_no_llm() {
     for be in backends() {
         let st = host(be.store.clone(), true);
         let r = route("llmput");
@@ -996,13 +996,11 @@ async fn a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_is_re
             "[{}] control: no llm import, no effective llm",
             be.name
         );
-        let before = record_json(&st, &r).expect("record");
-
+        // The verb was deployed with no llm flag, so the record holds no llm grant, and a code write changes no
+        // grant: the import is accepted and gives nothing (ADR-0204).
         let put =
             send(&st, "PUT", &format!("/v1/{r}/code"), Some(&token("alice")), "application/wasm", llm_code()).await;
-        assert_invalid(&put, &format!("[{}] code that adds llm to a verify-gated verb", be.name));
-        assert!(put.detail().contains(LLM_DETAIL), "[{}] the detail: {}", be.name, put.text);
-        assert_eq!(record_json(&st, &r).expect("record"), before, "[{}] unchanged on refusal", be.name);
+        assert!(put.status.is_success(), "[{}] code that adds an llm import: {} {}", be.name, put.status, put.text);
         assert!(!st.exec.verb_info(&r).expect("deployed").granted_llm, "[{}] still no llm", be.name);
 
         let ok = send(&st, "PUT", &format!("/v1/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
@@ -1062,7 +1060,7 @@ async fn http_with_object_cas_is_refused_naming_both() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_code_replacement_gated_parameter_object_cases() {
     crate::tests::test_support::run_async_cases!(
-        a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_is_refused,
+        a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_grants_no_llm,
         a_verify_gated_verb_that_does_not_import_llm_deploys_without_llm_deny,
         the_llm_parameter_stays_strict_under_verify,
         http_with_object_cas_is_refused_naming_both,

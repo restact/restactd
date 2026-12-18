@@ -497,7 +497,7 @@ publisher_check() {
   local REC='function invoke(i){ obj.set("log", (obj.get("log")||"") + "|" + String(i).replace(/[^A-Za-z0-9:,_{}]/g, "")); return "ok"; }'
   local OC='function invoke(i){ publish("pubint/t", "onChange", "{}"); return "x"; }'
   local PING='function invoke(i){ publish("pubint/t", "ping", "{}"); return "x"; }'
-  deploy_js() { code "[$p] deploy $1" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$2" "$B/v1/modules?verb=$1&kind=action&lang=text/javascript&$WALL"; }
+  deploy_js() { code "[$p] deploy $1" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$2" "$B/v1/modules?verb=$1&kind=action&lang=text/javascript&event=allow&$WALL"; }
   deploy_js pubr1:rec "$REC"; deploy_js pubr2:rec "$REC"; deploy_js pubint:onchg "$OC"; deploy_js pubint:ping "$PING"
   code "[$p] create the topic object" 201 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/pubint/t"
   local s1 s2

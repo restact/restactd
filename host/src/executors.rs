@@ -82,6 +82,8 @@ pub struct ExactRegistration {
     pub invoker_grant: bool,
     /// The HTTP declaration, which holds the verify gate a deployment keeps or clears (ADR-0161 D4).
     pub http: Option<crate::http_verb::HttpDecl>,
+    /// The grants the record holds, which a replacement that omits a flag keeps (ADR-0204).
+    pub declared: crate::registry::DeclaredGrants,
 }
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation

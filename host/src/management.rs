@@ -24,19 +24,21 @@ pub(crate) struct UploadParams {
     /// Execute visibility: `public` (default) or `owner` (MOO subset; ADR-0017).
     exec: Option<String>,
     /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the compose capability even if the
-    /// component imports it (E-3 attenuation). Default: grant what's declared.
+    /// component imports it (E-3 attenuation). Omitted: granted on a first deploy, else the stored grant (ADR-0204).
     compose: Option<String>,
     /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the object-data capability even if the
-    /// component imports it (ADR-0023). Default: grant what's declared.
+    /// component imports it (ADR-0023). Omitted: granted on a first deploy, else the stored grant (ADR-0204).
     object: Option<String>,
-    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the event-publish capability even if the
-    /// component imports it (ADR-0030). Default: grant what's declared.
+    /// Capability grant: `allow` or `deny`; anything else is 400. Only `allow` grants the event-publish capability
+    /// (ADR-0030). Omitted: withheld on a first deploy, else the stored grant (ADR-0204).
     event: Option<String>,
-    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the `llm` typed-connector capability
-    /// even if the component imports it (ADR-0095). Default: grant what's
-    /// declared — but D4's deploy-time purity check runs first, so a
-    /// `function` that imports `llm` is refused regardless of this param.
+    /// Capability grant: `allow` or `deny`; anything else is 400. Only `allow` grants the `llm` typed-connector
+    /// capability (ADR-0095). Omitted: withheld on a first deploy, else the stored grant (ADR-0204). D4's deploy-time
+    /// purity check runs first, so a `function` that imports `llm` is refused regardless of this param.
     llm: Option<String>,
+    /// Capability grant: `allow` or `deny`. This host has no `webhook` capability, so `deny` is accepted and
+    /// `allow` is refused (ADR-0204).
+    webhook: Option<String>,
     /// Output media type the invocation response should carry (e.g. `text/html`).
     /// Absent → `application/json` for a script verb (#2201), else the default `application/octet-stream` (ADR-0023).
     produces: Option<String>,
@@ -83,6 +85,7 @@ pub(crate) const DEPLOY_PARAMS: &[&str] = &[
     "object",
     "event",
     "llm",
+    "webhook",
     "produces",
     "calls",
     "fuel",
@@ -1238,17 +1241,29 @@ async fn upload_module_inner(
     if let Some(s) = &exec_override {
         policy.execute = vec![s.clone()];
     }
-    let grants = match rules.grants(
+    let stated_grants = match rules.grants(
         p.compose.as_deref(),
         p.object.as_deref(),
         p.event.as_deref(),
         p.llm.as_deref(),
-        p.lang.as_deref(),
+        p.webhook.as_deref(),
         &p.verb,
     ) {
         Ok(g) => g,
         Err(r) => return r.into_response(),
     };
+    let llm_offered = rules.llm_offered();
+    if stated_grants.llm == Some(true) && !llm_offered {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            crate::write_rules::unimplemented_grant_detail("llm"),
+            &p.verb,
+        );
+    }
+    // What a first deploy records; a replacement resolves each omitted flag against the stored record, in the
+    // verb's critical section.
+    let grants = stated_grants.resolve(None);
     let (grant_compose, grant_data, grant_event, grant_llm) = (grants.compose, grants.data, grants.event, grants.llm);
     // Validate `produces` at the management plane so a bad value fails visibly here.
     if let Some(pr) = &p.produces {
@@ -1662,6 +1677,10 @@ async fn upload_module_inner(
         }
         // The HTTP shape this deployment leaves: verify kept, set or cleared against the stored record.
         let prior = exec.verb_registration_at(&verb);
+        // ADR-0204: an omitted flag keeps the grant the stored record holds.
+        let recorded = stated_grants.resolve(prior.as_ref().map(|r| r.declared));
+        (opts.grant_compose, opts.grant_data, opts.grant_event, opts.grant_llm) =
+            (recorded.compose, recorded.data, recorded.event, recorded.llm);
         let warnings = resolve_verify(
             exec.as_ref(),
             &who,
@@ -1688,7 +1707,7 @@ async fn upload_module_inner(
             None => return Err(GateOrDeploy::Deploy(skipped_prepare_error())),
         };
         match exec.commit_deploy(&verb, &bytes, prepared, opts) {
-            Ok(info) => Ok((info, DeployExtras { warnings, http: effective_http })),
+            Ok(info) => Ok((info, DeployExtras { warnings, http: effective_http, grants: recorded })),
             Err(e) => Err(GateOrDeploy::Deploy(e)),
         }
         };
@@ -1705,30 +1724,31 @@ async fn upload_module_inner(
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "deploy", j).to_string()))));
     match result {
         Ok((info, advisory, extras)) => {
-            // A source-language verb shares the runner, whose imports are the world
-            // superset: report only the gated interfaces THIS deploy effectively granted.
-            let imports: Vec<String> = match info.script_grants {
-                Some(g) => info
-                    .imports
-                    .iter()
-                    .filter(|i| {
-                        let base = i.split('@').next().unwrap_or(i);
-                        base.strip_prefix("rest-act:plugin/").is_none_or(|n| g.holds(n))
-                    })
-                    .cloned()
-                    .collect(),
-                None => info.imports.clone(),
-            };
+            // `imports` lists what the verb holds: its declared imports less each gated interface this
+            // deployment withheld (ADR-0204). A script declares the runner's superset.
+            let recorded = extras.grants;
+            let held = info.script_grants.unwrap_or(crate::wasm_exec::ScriptGrants {
+                compose: crate::wasm_exec::declares_compose(&info.imports) && recorded.compose,
+                object: crate::wasm_exec::declares_data(&info.imports) && recorded.data,
+                event: crate::wasm_exec::declares_event(&info.imports) && recorded.event,
+                llm: crate::wasm_exec::effective_llm_grant(kind, &info.imports, recorded.llm),
+            });
+            let imports: Vec<String> = info
+                .imports
+                .iter()
+                .filter(|i| {
+                    let base = i.split('@').next().unwrap_or(i);
+                    base.strip_prefix("rest-act:plugin/").is_none_or(|n| held.holds(n))
+                })
+                .cloned()
+                .collect();
             // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110
             // §10.2.2) — its invocation path (the definition path for a `{id}` verb).
             let mut warnings = extras.warnings;
+            warnings.extend(withheld_warnings(stated_grants, &info.imports, held, kind, llm_offered));
             // The receiver's writes land under the shared anonymous account when it runs as the caller (ADR-0161 D20).
             let imports_object = imports.iter().any(|i| i.split('@').next() == Some("rest-act:plugin/object"));
-            if extras.http.as_ref().is_some_and(|h| h.verify.is_some())
-                && !runs_as_owner
-                && grant_data
-                && imports_object
-            {
+            if extras.http.as_ref().is_some_and(|h| h.verify.is_some()) && !runs_as_owner && imports_object {
                 warnings.push("this receiver's writes count against the shared anonymous storage".to_string());
             }
             warnings.extend(large_source_warning(p.lang.as_deref(), source_len, p.fuel, effective_fuel));
@@ -1816,9 +1836,35 @@ async fn upload_module_inner(
     }
 }
 
+/// One warning for each capability the verb declares and does not hold because its flag was omitted (ADR-0204).
+/// A function can hold neither `event` nor `llm`, and a host without `llm-connector` has no `llm` to withhold.
+fn withheld_warnings(
+    stated: crate::write_rules::Grants,
+    declared: &[String],
+    held: crate::wasm_exec::ScriptGrants,
+    kind: VerbKind,
+    llm_offered: bool,
+) -> Vec<String> {
+    let action = kind == VerbKind::Action;
+    [
+        ("compose", stated.compose, crate::wasm_exec::declares_compose(declared), held.compose, true),
+        ("object", stated.data, crate::wasm_exec::declares_data(declared), held.object, true),
+        ("event", stated.event, crate::wasm_exec::declares_event(declared), held.event, action),
+        ("llm", stated.llm, crate::wasm_exec::declares_llm(declared), held.llm, action && llm_offered),
+    ]
+    .into_iter()
+    .filter(|(_, stated, declared, held, grantable)| stated.is_none() && *declared && !*held && *grantable)
+    .map(|(name, ..)| {
+        format!("{name} is withheld: the verb declares it and no {name} flag was sent; deploy with {name}=allow to grant it")
+    })
+    .collect()
+}
+
 /// What a deploy reports beyond the stored hash: its warnings and the declaration it left (ADR-0161 D5).
 struct DeployExtras {
     warnings: Vec<String>,
+    /// The grants the deployment recorded, after an omitted flag kept the stored one (ADR-0204).
+    grants: crate::registry::DeclaredGrants,
     http: Option<crate::http_verb::HttpDecl>,
 }
 

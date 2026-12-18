@@ -40,6 +40,8 @@ fn setup(host: &HostProc) {
         .query("verb", "evt645:pub")
         .query("kind", "action")
         .query("lang", "text/javascript")
+        // A publisher holds `event` only when the deployment names it.
+        .query("event", "allow")
         .query("wall_ms", "30000")
         .send(PUB);
     assert_eq!(c7a_host::status_of(r), 201);
@@ -217,6 +219,8 @@ fn setup_loop(host: &HostProc) {
         .query("verb", "evt645:loop")
         .query("kind", "action")
         .query("lang", "text/javascript")
+        // A publisher holds `event` only when the deployment names it.
+        .query("event", "allow")
         .query("wall_ms", "30000")
         .query("fuel", "100000000000")
         .query("mem_mb", "256")
@@ -290,6 +294,8 @@ fn deploy(host: &HostProc, verb: &str, code: &str) {
         .query("verb", verb)
         .query("kind", "action")
         .query("lang", "text/javascript")
+        // A publisher holds `event` only when the deployment names it.
+        .query("event", "allow")
         .query("wall_ms", "30000")
         .query("fuel", "100000000000")
         .query("mem_mb", "256")

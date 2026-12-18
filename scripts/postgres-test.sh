@@ -1611,7 +1611,7 @@ else
     c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"k":"v"}' "$A/v1/$T")
     [ "$c" = 201 ] && ok "[$lbl] create $T on A" || bad "[$lbl] create $T: HTTP $c"
     c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$PUBJS" \
-      "$A/v1/modules?verb=$V:pub&kind=action&lang=text/javascript&exec=public&$WALL")
+      "$A/v1/modules?verb=$V:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL")
     [ "$c" = 201 ] && ok "[$lbl] deploy $V:pub" || bad "[$lbl] deploy $V:pub: HTTP $c"
     c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -d '{"n":"stamped","d":"{\"z\":1,\"n\":12345678901234567890}"}' "$A/v1/$V:pub")
     [ "$c" = 200 ] && ok "[$lbl] publish a stamped event" || bad "[$lbl] publish: HTTP $c"

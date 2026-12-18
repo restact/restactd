@@ -1077,6 +1077,7 @@ impl WasmtimeExecutor {
             .map(|(c, o)| (c.clone(), o.clone()))
             .collect();
         let policy = rec.policy();
+        let held = held_grants(rec);
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
         let granted_event = rec.granted_event && declares_event(&imports);
@@ -1124,6 +1125,8 @@ impl WasmtimeExecutor {
                     data: rec.granted_data,
                     event: rec.granted_event,
                     llm: rec.granted_llm,
+                    held,
+                    settled: rec.grants_held.is_some(),
                 },
                 http: rec.http.clone(),
                 source_media_type: rec.source_media_type.clone(),

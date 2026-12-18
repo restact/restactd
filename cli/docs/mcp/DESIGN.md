@@ -1578,8 +1578,10 @@ fixed vocabularies, and rebuilds the text itself, so nothing the host wrote reac
 `warnings: ["..."]` (also a model-visible text block): an elevated verb that can use `llm` makes its
 `execute` policy the spend policy of every connector it names (upstream ADR-0095 B4). Non-blocking. The
 criterion is structural, because scanning the source for the identifier `llm` misses an owner action
-that never names it and over-warns on strings: a create or options redeploy is granted
-`llm` when it is an action and does not withhold it (an options redeploy counts a carried `llm=deny`); a
+that never names it and over-warns on strings: a create is granted `llm` when it is an action
+deployed with `llm: "allow"` (the host withholds `llm`, `event` and `webhook` unless the deployment
+names them, upstream ADR-0204), and an options redeploy when it says `allow`, or says nothing and the
+descriptor shows the grant, which the host keeps; a
 source-only redeploy reads the grant off the verb's descriptor interfaces, and an unreadable capability
 list counts as granted (over-warning beats a silent miss). The runs-as comes from the argument (create)
 or discovery's `runsAs` (source-only redeploy). The bridge never withholds `llm` from an elevated

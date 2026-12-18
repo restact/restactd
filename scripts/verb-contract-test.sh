@@ -890,7 +890,7 @@ S((info[4][0], port), H).serve_forever()
     req -H "$ah" -X PUT -H "$JA" -d "{\"\$policy\":{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]},\"kind\":\"llm\",\"provider\":\"anthropic-messages/v1\",\"destination\":\"{\\\"host\\\":\\\"localhost\\\",\\\"port\\\":\\\"$port\\\",\\\"tls\\\":\\\"required\\\"}\",\"secretRefs\":\"[\\\"ws/1/secrets/key\\\"]\",\"models\":\"{\\\"default\\\":\\\"m\\\",\\\"allowed\\\":[\\\"m\\\"]}\",\"budget\":\"ws/$n/budget\"}" "$B/v1/ws/$n/connectors/llm"
     case "$ST" in 20?) ok "[$p] the connector ws/$n/connectors/llm exists" ;; *) bad "[$p] connector ws/$n/connectors/llm: $ST $BODY" ;; esac
   done
-  dep js "$BH" "$P-llm:act" action 'function invoke(i){ var r = llm.complete({connector: i, messages: [{role: "user", content: "hi"}]}); return String(r.text); }'
+  dep js "$BH" "$P-llm:act" action 'function invoke(i){ var r = llm.complete({connector: i, messages: [{role: "user", content: "hi"}]}); return String(r.text); }' '&llm=allow'
   # Control: with no scope the caller reaches the other owner's connector (nothing refuses it); the answer is whatever the model call gives.
   act "$AH" "$P-llm:act" "ws/2/connectors/llm"; ctl="$ST"
   [ "$ctl" != 403 ] && ok "[$p] control: another owner's connector is reachable with no scope (status $ctl)" || bad "[$p] control: another owner's connector is already refused with no scope: $BODY"
