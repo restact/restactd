@@ -41,7 +41,8 @@ async fn list_objects_handler_inner(
     }
     let page_size = params.get("pageSize").and_then(|s| s.parse::<usize>().ok());
     let page_token = params.get("pageToken").cloned();
-    let prefix = params.get("prefix").cloned();
+    // One leading '/' is not part of the prefix, so the page token is bound to the value without it.
+    let prefix = params.get("prefix").map(|p| crate::wasm_exec::without_leading_slash(p).to_string());
     // AIP-160 `filter=` and AIP-161 `read_mask=` query refinement (ADR-0038).
     let filter = params.get("filter").cloned();
     let read_mask = params.get("read_mask").or_else(|| params.get("readMask")).cloned();

@@ -718,7 +718,9 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     r.run("OPT/WSCOPE-400-ADDRESSABLE", opt, |c| {
         deploy400(c)?;
         for v in [
-            "/ws400/adr",
+            "//ws400/adr",
+            "%2Fws400/adr",
+            "/",
             "ws400/adr:act",
             "ws400/{id}",
             "ws400/*",
@@ -889,6 +891,15 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         let refusal = act(c, &a, "wsecho:act", "setat wsecho/else k v", Some(&scope))?;
         refused(&refusal, "a write outside the scope")?;
         echoed(&refusal, "the 403 refusal")?;
+        // One leading '/' on a member is removed before the scope is applied and is never echoed (core "API root").
+        let slashed = list(&["/wsecho/own", "/wsecho/other"]);
+        let put =
+            call(c, &a, "PUT", "/v1/wsecho/own", Some(&slashed), Some("application/json"), Some(br#"{"k":"3"}"#))?;
+        ok2xx(&put, "a write inside a scope sent with leading '/'")?;
+        echoed(&put, "a scope sent with leading '/'")?;
+        let outside = act(c, &a, "wsecho:act", "setat wsecho/else k v", Some(&slashed))?;
+        refused(&outside, "a write outside a scope sent with leading '/'")?;
+        echoed(&outside, "the refusal under a scope sent with leading '/'")?;
         // A cacheable response that carries the field varies on it.
         let g = call(c, &a, "GET", "/v1/wsecho/own", Some(&scope), None, None)?;
         let vary = g.vary.clone().unwrap_or_default().to_ascii_lowercase();
