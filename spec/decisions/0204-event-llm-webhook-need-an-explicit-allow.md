@@ -66,7 +66,9 @@ works on every server.
 its declared imports less each gated interface withheld, for a component as for a script. `warnings` gets one
 string per declared capability withheld because its flag was omitted. Two cases are left out because nothing
 could have been granted: `event` and `llm` on a function (C2 and ADR-0095 D4 refuse both), and `llm` on a host
-without `llm-connector`. Discovery and `meta` list the same interfaces.
+without `llm-connector`. Discovery and `meta` list the same interfaces. A component's `world` there still
+names the world it targets, from its declared imports, so a verb that keeps declared call edges with `compose`
+withheld stays valid against the x-restact schema.
 
 **D7. A refusal names the flag.** A call through a capability the frame does not hold is `403 forbidden` with a
 detail that names the grant flag. A frame's set is its own grants narrowed by every verb above it in the call
