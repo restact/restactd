@@ -379,7 +379,7 @@ open_matrix() { # open_matrix <label> <iso>
   done
 
   code "[$p] create the topic object" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/ptev/t"
-  pdep_with "$HPROBE_GATED" "[$p] deploy the publisher probe" 'ptev:act' action '&exec=public'
+  pdep_with "$HPROBE_GATED" "[$p] deploy the publisher probe" 'ptev:act' action '&exec=public&event=allow'
   r="$(pcall ptev:act '[{"op":"publish","topic":"ptev/t","name":"dropped","data":"{}"},{"op":"set-status","value":409}]')"
   expect "[$p] the 409 publisher answers 409" 409 '' '' "$r"
   r="$(pcall ptev:act '[{"op":"publish","topic":"ptev/t","name":"kept","data":"{}"},{"op":"set-status","value":200}]')"

@@ -42,6 +42,17 @@ pub enum DenyArg {
     Compose,
     Event,
     Llm,
+    Webhook,
+}
+
+/// The capabilities a deploy grants only when asked.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum AllowArg {
+    Object,
+    Compose,
+    Event,
+    Llm,
+    Webhook,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -88,6 +99,9 @@ pub struct DeployArgs {
     /// Who may invoke it: public, or owner (the default)
     #[arg(long, value_enum)]
     pub exec: Option<ExecArg>,
+    /// Grant a capability the verb declares; event, llm and webhook are granted only when named (repeatable)
+    #[arg(long, value_enum, value_name = "CAP")]
+    pub allow: Vec<AllowArg>,
     /// Withhold a capability (repeatable)
     #[arg(long, value_enum, value_name = "CAP")]
     pub deny: Vec<DenyArg>,
@@ -401,6 +415,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         || a.output_schema.is_some()
         || a.exec.is_some()
         || !a.deny.is_empty()
+        || !a.allow.is_empty()
         || a.fuel.is_some()
         || a.mem_mb.is_some()
         || a.wall_ms.is_some()
@@ -538,6 +553,15 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         }
         if let Some(e) = a.exec {
             q.push(("exec".into(), value_name(&e)));
+        }
+        for c in &a.allow {
+            if a.deny.iter().any(|d| value_name(d) == value_name(c)) {
+                return Err(CliError::usage(format!(
+                    "--allow {0} and --deny {0} contradict each other",
+                    value_name(c)
+                )));
+            }
+            q.push((value_name(c), "allow".into()));
         }
         for d in &a.deny {
             q.push((value_name(d), "deny".into()));
@@ -1223,25 +1247,7 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
         (limit("maxComputeUnits", false), limit("maxMemoryBytes", false), limit("maxDurationSeconds", true));
     // The host's default kind is action, so a stored function is lost without `--kind function`.
     let kind = verb.get("kind").and_then(Value::as_str) == Some("function");
-    // A script verb's interfaces are its granted capabilities, and a deploy grants compose, object and
-    // event unless denied; a compiled or native verb's list is its imports, not a grant.
-    let script = verb
-        .get("sourceMediaType")
-        .and_then(Value::as_str)
-        .is_some_and(|m| m == "text/javascript" || m == "text/x-python");
-    let interfaces = verb.get("capabilities").and_then(|c| c.get("interfaces")).and_then(Value::as_array);
-    let denies: Vec<&'static str> = match interfaces {
-        Some(l) if script && l.iter().any(|v| v.as_str() == Some("rest-act:plugin/host")) => {
-            let has = |i: &str| l.iter().any(|v| v.as_str() == Some(i));
-            let given = |c: &str| a.deny.iter().any(|d| value_name(d) == c);
-            [("compose", "--deny compose"), ("object", "--deny object"), ("event", "--deny event")]
-                .into_iter()
-                .filter(|(c, _)| !has(&format!("rest-act:plugin/{c}")) && !given(c))
-                .map(|(_, flag)| flag)
-                .collect()
-        }
-        _ => Vec::new(),
-    };
+    // Grants are not listed: a redeploy that omits a grant flag keeps the stored grant.
     // A webhook verify gate keeps the whole stored http declaration across a redeploy that gives no
     // --http; one that does replaces it and keeps only the gate.
     let gated = !a.http && http.is_some_and(|h| h.get("verify").is_some());
@@ -1266,9 +1272,8 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
             "--redirects",
         ),
     ];
-    let mut flags: Vec<&'static str> =
+    let flags: Vec<&'static str> =
         checks.iter().filter(|(set, given, _)| *set && !*given).map(|(_, _, flag)| *flag).collect();
-    flags.extend(denies);
     flags
 }
 

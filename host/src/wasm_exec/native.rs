@@ -602,6 +602,8 @@ impl WasmtimeExecutor {
                 data: spec.granted_data,
                 event: spec.granted_event,
                 llm: spec.granted_llm,
+                held: Default::default(),
+                settled: true,
             },
             source_media_type: super::NATIVE_SOURCE_MEDIA_TYPE.to_string(),
             source_sha256: None,

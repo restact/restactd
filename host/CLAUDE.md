@@ -121,7 +121,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component content
   `hash` (the lazy-compile/store key; for a `text/javascript` verb this is the shared runner and
   `source_sha256` is the stored script — ADR-0024), `imports` (the capability manifest),
-  `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data`/`granted_event`/`granted_llm` effective grants plus the `declared` grants they derive from (the stored record's `granted_*` hold the declared ones; a code-only replacement and a policy write carry them forward). A
+  `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data`/`granted_event`/`granted_llm` effective grants plus the `declared` grants they derive from (the stored record's `granted_*` hold the declared ones; a code-only replacement and a policy write carry them forward, and a redeploy that omits a flag keeps them for each capability in the record's `grants_held`, ADR-0205: `write_rules::Grants::resolve`). A
   `native` handle (ADR-0052) marks a host-implemented verb. An upload at its exact key is refused, and one at a more specific
   route is refused unless the native opted in (`Shadow::Allow`; `Registry::native_conflict`, checked in `handle_act` before any store read).
   `Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]` with the native first, so a record stored at a native's exact key is dormant until the native is not registered.

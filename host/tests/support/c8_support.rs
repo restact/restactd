@@ -286,6 +286,12 @@ pub fn deploy_js(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -
     deploy_js_query(base, bearer, route, kind, kind, &[("wall_ms", "30000")], src)
 }
 
+/// [`deploy_js`] for a verb that calls a model: `llm` is granted only when the deployment names it.
+#[allow(dead_code)]
+pub fn deploy_js_llm(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -> u16 {
+    deploy_js_query(base, bearer, route, kind, kind, &[("wall_ms", "30000"), ("llm", "allow")], src)
+}
+
 /// Like [`deploy_js`], but with an explicit `wall_ms` grant. An uploader who
 /// leaves `wall_ms` unset gets `Limits::default()`'s wall-clock budget
 /// (2,000 ms, `wasm_exec/types.rs`) — plenty for an ordinary verb, but a

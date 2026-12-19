@@ -4166,8 +4166,9 @@ mod tests {
         let server = single_host_server(host, true, None).with_opt_in(true, false, false);
         let mut args = deploy_args_json(None).unwrap();
         args.insert("runs_as".into(), serde_json::json!("owner"));
-        // Structural D12: only an ACTION is granted `llm`.
+        // Structural D12: only an ACTION deployed with `llm: "allow"` is granted `llm`.
         args.insert("kind".into(), serde_json::json!("action"));
+        args.insert("llm".into(), serde_json::json!("allow"));
         args.insert("source".into(), serde_json::json!("function invoke(i){ return llm.complete({}); }"));
         let (result, changed) =
             restact::testing::bounded(server.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None))

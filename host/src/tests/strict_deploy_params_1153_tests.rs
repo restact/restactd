@@ -215,7 +215,7 @@ async fn c1153_every_known_parameter_is_still_accepted_pin() {
         "compose=allow".into(),
         "object=allow".into(),
         "event=allow".into(),
-        "llm=allow".into(),
+        "webhook=deny".into(),
         "produces=text/plain".into(),
         "calls=other:thing".into(),
         "fuel=1000000".into(),

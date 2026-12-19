@@ -73,7 +73,7 @@ body "?input= feeds a function in the worker" "3" -X GET "$B/act/hk1092:online?i
 
 say "restact-sdk object + event worlds run in the worker (obj-probe-sdk)"
 OPS=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm
-code "upload ops/{id}:probe (SDK, object+event)" 201 -X POST --data-binary @"$OPS" "$B/act/modules?verb=ops/{id}:probe&kind=action&$WALL"
+code "upload ops/{id}:probe (SDK, object+event)" 201 -X POST --data-binary @"$OPS" "$B/act/modules?verb=ops/{id}:probe&kind=action&event=allow&$WALL"
 body "SDK set this (in worker)"            "ok"    -X POST --data-binary 'set greeting hello' "$B/act/ops/1:probe"
 body "SDK get this persists across workers" "hello" -X POST --data-binary 'get greeting' "$B/act/ops/1:probe"
 body "SDK get-at another object"           "hello" -X POST --data-binary 'getat ops/1 greeting' "$B/act/ops/2:probe"

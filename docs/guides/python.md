@@ -169,7 +169,7 @@ The host clamps `limit` to a per-call maximum. See [Store and query object data]
 
 ## Ask a model
 
-`llm.complete(request)` makes one text completion through a connector. The verb needs the `llm` grant and cannot be a `function`. The request is one dict:
+`llm.complete(request)` makes one text completion through a connector. The verb needs the `llm` grant (deploy it with `llm=allow`) and cannot be a `function`. The request is one dict:
 
 ```python
 def invoke(input):

@@ -700,7 +700,7 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
     // ARE its per-verb manifest. A source-language verb instead shares the runner
     // (which imports the superset), so advertise its EFFECTIVE (granted) caps —
     // otherwise every JS verb would over-report plugin-object-compose (ADR-0024).
-    let (interfaces, has_compose, has_object) = if vi.source_media_type != "application/wasm" {
+    let (interfaces, has_compose, has_object, has_event) = if vi.source_media_type != "application/wasm" {
         let mut ifaces = vec!["rest-act:plugin/host".to_string()];
         if vi.granted_compose {
             ifaces.push("rest-act:plugin/compose".to_string());
@@ -721,17 +721,30 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
         // `identity` is ambient (ADR-0027): every script can read its caller, so
         // it is always part of a source-language verb's effective manifest.
         ifaces.push("rest-act:plugin/identity".to_string());
-        (ifaces, vi.granted_compose, vi.granted_data)
+        (ifaces, vi.granted_compose, vi.granted_data, vi.granted_event)
     } else {
-        let ifaces: Vec<String> = vi
+        let declared: Vec<String> = vi
             .imports
             .iter()
             .filter(|i| i.starts_with("rest-act:plugin/"))
             .map(|i| i.split('@').next().unwrap_or(i).to_string())
             .collect();
-        let hc = ifaces.iter().any(|i| i == "rest-act:plugin/compose");
-        let ho = ifaces.iter().any(|i| i == "rest-act:plugin/object");
-        (ifaces, hc, ho)
+        // The world is the one the component targets, so it follows the declared imports.
+        let targets = |name: &str| declared.iter().any(|i| i == name);
+        let (hc, ho, he) =
+            (targets("rest-act:plugin/compose"), targets("rest-act:plugin/object"), targets("rest-act:plugin/event"));
+        let ifaces: Vec<String> = declared
+            .into_iter()
+            // What the verb imports less what its record withholds (ADR-0205).
+            .filter(|i| match i.as_str() {
+                "rest-act:plugin/compose" => vi.granted_compose,
+                "rest-act:plugin/object" => vi.granted_data,
+                "rest-act:plugin/event" => vi.granted_event,
+                "rest-act:plugin/llm" => vi.granted_llm,
+                _ => true,
+            })
+            .collect();
+        (ifaces, hc, ho, he)
     };
     // `identity` is ambient, not part of the gated world taxonomy — like `host`
     // it does not appear in the object/compose world names. It only distinguishes
@@ -741,7 +754,6 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
     // MIN-11: the `event` worlds were never reported. A verb granted `event` targets
     // a `…-event` world; in the taxonomy (and the x-restact schema enum) the event
     // worlds include object (`plugin-object-event` / `plugin-object-compose-event`).
-    let has_event = interfaces.iter().any(|i| i == "rest-act:plugin/event");
     let world = if has_event {
         if has_compose {
             "plugin-object-compose-event"

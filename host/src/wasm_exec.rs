@@ -1828,6 +1828,8 @@ struct HostState {
     invoker_granted: bool,
     /// This invocation's effective (attenuated) capability set (E-3).
     effective: CapSet,
+    /// The verb's own granted set, before the caller's narrows it: a refusal says which deployment withheld.
+    own: CapSet,
     /// Sub-invocations this instance has started.
     fan_out: u32,
     /// Object-data working state (ADR-0023), present only when this verb is
@@ -3030,7 +3032,7 @@ impl HostState {
     /// answer alike.
     fn write_refusal(&self) -> std::result::Result<(), InvocationError> {
         if !self.effective.data {
-            return Err(ie("forbidden", format!("verb '{}' is not granted the object-data capability", self.verb)));
+            return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
         }
         // Function purity (C2): a `function` may not mutate, so a `GET` tree stays safe and cacheable.
         if self.kind == VerbKind::Function {
@@ -3241,7 +3243,7 @@ impl HostState {
         // is in its EFFECTIVE (attenuated) capability set — even if its code
         // imports compose and the edge is declared.
         if !self.effective.compose {
-            return Err(ie("forbidden", format!("verb '{}' is not granted the compose capability", self.verb)));
+            return Err(ie("forbidden", not_granted(&self.verb, "compose", "compose", self.own.compose)));
         }
         // The tree's deadline gates a child's start; this frame's own wall can pass first.
         self.refuse_past_wall()?;
@@ -3605,7 +3607,7 @@ impl HostState {
     ) -> std::result::Result<(), InvocationError> {
         // Attenuation + deny-by-default, same as get/set/get-at/set-at.
         if !self.effective.data {
-            return Err(ie("forbidden", format!("verb '{}' is not granted the object-data capability", self.verb)));
+            return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
         }
         // Function purity (C2): a compare-and-swap is a write; a `function` may not
         // mutate observable state, so a `GET` stays safe/cacheable.
@@ -3672,7 +3674,7 @@ impl HostState {
         data: Vec<u8>,
     ) -> std::result::Result<(), InvocationError> {
         if !self.effective.data {
-            return Err(ie("forbidden", format!("verb '{}' is not granted the object-data capability", self.verb)));
+            return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
         }
         // Function purity (C2): refused before anything is checked or buffered.
         if self.kind == VerbKind::Function {
@@ -4271,7 +4273,7 @@ impl rest_act::plugin::object::Host for HostState {
     fn remove(&mut self, name: String) -> std::result::Result<(), InvocationError> {
         // D1 step 1: the `object` grant.
         if !self.effective.data {
-            return Err(ie("forbidden", format!("verb '{}' is not granted the object-data capability", self.verb)));
+            return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
         }
         // D1 step 2: function purity. Nothing is buffered.
         if self.kind == VerbKind::Function {
@@ -4405,7 +4407,7 @@ impl rest_act::plugin::object::Host for HostState {
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
             if !self.effective.data {
-                return Err(ie("forbidden", format!("verb '{}' is not granted the object-data capability", self.verb)));
+                return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
             }
             if self.kind == VerbKind::Function {
                 return Err(ie("forbidden-side-effect", format!("function '{}' may not write object data", self.verb)));
@@ -4606,10 +4608,7 @@ impl rest_act::plugin::event::Host for HostState {
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
             if !self.effective.event {
-                return Err(ie(
-                    "forbidden",
-                    format!("verb '{}' is not granted the event-publish capability", self.verb),
-                ));
+                return Err(ie("forbidden", not_granted(&self.verb, "event-publish", "event", self.own.event)));
             }
             // Function purity (C2): publishing an event is an observable side effect, so
             // a `function` (a `GET`) may not publish.
@@ -4696,7 +4695,7 @@ impl rest_act::plugin::event::Host for HostState {
 ///    function, but never granted the capability at all.
 ///
 /// [ADR-0094]: ../../spec/decisions/0094-mediated-outbound-call.md
-fn llm_refusal(in_worker: bool, granted: bool, kind: VerbKind, verb: &str) -> Option<InvocationError> {
+fn llm_refusal(in_worker: bool, granted: bool, own: bool, kind: VerbKind, verb: &str) -> Option<InvocationError> {
     if in_worker {
         return Some(ie(
             "typed-call-unavailable-under-isolation",
@@ -4731,7 +4730,7 @@ fn llm_refusal(in_worker: bool, granted: bool, kind: VerbKind, verb: &str) -> Op
         return Some(ie("forbidden-side-effect", format!("function '{verb}' may not call llm.complete")));
     }
     if !granted {
-        return Some(ie("forbidden", format!("verb '{verb}' is not granted the llm typed-connector capability")));
+        return Some(ie("forbidden", not_granted(verb, "llm typed-connector", "llm", own)));
     }
     None
 }
@@ -4939,7 +4938,7 @@ impl HostState {
         // BEFORE any policy read, budget reserve, or I/O — the budget plane is about
         // to insert a budget debit into this exact window, so this ordering
         // is load-bearing, not incidental.
-        if let Some(e) = llm_refusal(in_worker, self.effective.llm, self.kind, &self.verb) {
+        if let Some(e) = llm_refusal(in_worker, self.effective.llm, self.own.llm, self.kind, &self.verb) {
             return Err(e);
         }
         // A call started after the wall never reaches the provider or the ledger, and does not count
@@ -5732,6 +5731,19 @@ fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
     Ok(())
 }
 
+/// The `forbidden` detail of a call through a gated capability the frame does not hold. It names the grant flag
+/// and says whose deployment withheld it: the verb's own, or a verb above it in the call tree, whose set narrows
+/// every verb it composes (ADR-0205).
+fn not_granted(verb: &str, label: &str, flag: &str, own: bool) -> String {
+    if own {
+        format!(
+            "verb '{verb}' is not granted the {label} capability in this call: a verb that composes it does not hold it; deploy that verb with {flag}=allow"
+        )
+    } else {
+        format!("verb '{verb}' is not granted the {label} capability; deploy it with {flag}=allow")
+    }
+}
+
 /// What a calling frame contributes to a sub-invocation: its effective (attenuated)
 /// capability set — which flows DOWN the tree as an intersection so a descendant
 /// never exceeds an ancestor — and its kind. A `function` caller may not reach an
@@ -5980,12 +5992,9 @@ fn invoke_core_resolved(
     // Effective authority = caller's effective set ∩ this verb's GRANTED
     // capabilities (E-3). Flows down the tree; a descendant never exceeds an
     // ancestor.
-    let effective = caller.caps.intersect(CapSet {
-        compose: dv.granted_compose,
-        data: dv.granted_data,
-        event: dv.granted_event,
-        llm: dv.granted_llm,
-    });
+    let own =
+        CapSet { compose: dv.granted_compose, data: dv.granted_data, event: dv.granted_event, llm: dv.granted_llm };
+    let effective = caller.caps.intersect(own);
 
     // Authorization: execute is checked against the request's caller at EVERY
     // hop (runs-as-caller; ADR-0017). Anonymous denial → 401, otherwise 403.
@@ -6273,6 +6282,7 @@ fn invoke_core_resolved(
                 write_scope: write_scope.clone(),
                 invoker_granted: dv.invoker_grant,
                 effective,
+                own,
                 fan_out: 0,
                 data,
                 request: request.clone(),
@@ -6714,6 +6724,7 @@ fn invoke_native(
         write_scope: write_scope.clone(),
         invoker_granted: dv.invoker_grant,
         effective,
+        own: effective,
         fan_out: 0,
         data,
         request,
@@ -7966,7 +7977,7 @@ mod llm_seam_tests {
                 Some("forbidden-side-effect"),
             ),
         ] {
-            let got = llm_refusal(in_worker, granted, kind, "v").map(|e| e.code);
+            let got = llm_refusal(in_worker, granted, granted, kind, "v").map(|e| e.code);
             assert_eq!(got.as_deref(), want_code, "case: {label}");
         }
 
@@ -8200,6 +8211,7 @@ mod llm_call_site_tests {
             write_scope: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
+            own: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             fan_out: 0,
             data: None,
             request: None,
@@ -8469,6 +8481,7 @@ mod script_blob_read_tests {
             write_scope: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
+            own: CapSet { compose: false, data: object_grant, event: false, llm: false },
             fan_out: 0,
             data: bound.map(|p| ObjData {
                 object_path: p.to_string(),

@@ -556,7 +556,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     let publish_level = if r.features.contains(TOKEN) { Optional("event-subscriptions") } else { opt };
     r.run("OPT/WSCOPE-PUBLISH", publish_level, |c| {
         let probe = fixture("RESTACT_FIX_OBJPROBE_EVENT")?;
-        deploy_wasm(c, &b, "wspub:act", "action", &probe, "")?;
+        deploy_wasm(c, &b, "wspub:act", "action", &probe, "&event=allow")?;
         seed(c, &a, "wspub/t", r#"{"seed":"1"}"#)?;
         let answers: RefCell<Vec<Result<Resp, String>>> = RefCell::new(Vec::new());
         let frames = c.sse_frames(
