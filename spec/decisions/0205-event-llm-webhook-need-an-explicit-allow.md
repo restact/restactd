@@ -7,7 +7,7 @@ summary: >-
   capability the host does not implement is 400. The deploy answer lists what the verb holds and names each
   capability withheld for want of a flag.
 ---
-# ADR-0204 — `event`, `llm` and `webhook` need an explicit `allow` (restactd#2252)
+# ADR-0205 — `event`, `llm` and `webhook` need an explicit `allow` (restactd#2252)
 
 **Status.** Accepted 2026-12-18; the rule was ruled by a maintainer on restact/restact#295, 2026-12-17 ·
 **Date:** 2026-12-18 · **Amends:** ADR-0023, ADR-0024, ADR-0025, ADR-0039, ADR-0095 (what an omitted grant flag
@@ -17,7 +17,7 @@ state every grant). No `wit/` or x-restact schema change; the draft change is re
 
 ## Context
 
-`POST /v1/modules` takes one grant flag per gated capability, each `allow` or `deny`. An omitted flag granted
+`POST /act/modules` takes one grant flag per gated capability, each `allow` or `deny`. An omitted flag granted
 `compose`, `object`, `event` and `llm` (a script got `llm` only where the host offered `llm-connector`). A
 script declares no imports of its own: it runs in a shared runner that imports every interface. So a script
 deployed with no flag held the widest grant with the least said, and every capability added later would have

@@ -2797,17 +2797,17 @@ mod tests {
             Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
             let t = &pg.event_transport;
             let topic = "pgfl/x";
-            assert_eq!(http(&st, "PUT", "/v1/pgfl/x", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+            assert_eq!(http(&st, "PUT", "/act/pgfl/x", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
             let earlier = t.publish(topic, "note", "{\"m\":\"EARLIER-INCARNATION\"}", None);
             assert!(earlier > 0, "setup: the earlier incarnation's event is in the log");
-            assert_eq!(http(&st, "DELETE", "/v1/pgfl/x", "").await, axum::http::StatusCode::NO_CONTENT);
-            assert_eq!(http(&st, "PUT", "/v1/pgfl/x", r#"{"k":"again"}"#).await, axum::http::StatusCode::CREATED);
+            assert_eq!(http(&st, "DELETE", "/act/pgfl/x", "").await, axum::http::StatusCode::NO_CONTENT);
+            assert_eq!(http(&st, "PUT", "/act/pgfl/x", r#"{"k":"again"}"#).await, axum::http::StatusCode::CREATED);
 
             let resp = crate::grants::test_router(&st)
                 .oneshot(
                     axum::http::Request::builder()
                         .method("GET")
-                        .uri("/v1/pgfl/x")
+                        .uri("/act/pgfl/x")
                         .header(axum::http::header::ACCEPT, "text/event-stream")
                         .body(axum::body::Body::empty())
                         .unwrap(),
@@ -2996,7 +2996,7 @@ mod tests {
                 let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
                 Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
                 let topic = "pgrace/x";
-                assert_eq!(http(&st, "PUT", "/v1/pgrace/x", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+                assert_eq!(http(&st, "PUT", "/act/pgrace/x", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
                 let pool = pg.event_transport.backend.pool();
                 let mut last_seen = 0i64;
                 deliver_since(&pool, &bus, &mut last_seen).await;
@@ -3018,7 +3018,7 @@ mod tests {
                     .oneshot(
                         axum::http::Request::builder()
                             .method("GET")
-                            .uri("/v1/pgrace/x")
+                            .uri("/act/pgrace/x")
                             .header(axum::http::header::ACCEPT, "text/event-stream")
                             .body(axum::body::Body::empty())
                             .unwrap(),
@@ -3098,7 +3098,7 @@ mod tests {
             bus.set_transport(wrapper.clone());
             let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
             Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
-            assert_eq!(http(&st, "PUT", "/v1/pgrace/y", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+            assert_eq!(http(&st, "PUT", "/act/pgrace/y", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
             deliver_since(&pool, &bus, &mut last_seen).await;
@@ -3115,7 +3115,7 @@ mod tests {
                 .oneshot(
                     axum::http::Request::builder()
                         .method("GET")
-                        .uri("/v1/pgrace/y")
+                        .uri("/act/pgrace/y")
                         .header(axum::http::header::ACCEPT, "text/event-stream")
                         .body(axum::body::Body::empty())
                         .unwrap(),
@@ -3212,14 +3212,14 @@ mod tests {
             regs.test_insert(rec);
             st = crate::tests::http_tests::with_regs(st, regs);
         }
-        assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+        assert_eq!(http(&st, "PUT", &format!("/act/{topic}"), r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
         let parent = topic.rsplit_once('/').map(|(p, _)| p).expect("a nested topic");
         assert_eq!(
-            http(&st, "PUT", &format!("/v1/{parent}"), r#"{"k":"anchor"}"#).await,
+            http(&st, "PUT", &format!("/act/{parent}"), r#"{"k":"anchor"}"#).await,
             axum::http::StatusCode::CREATED
         );
-        let mut exact = open_stream(&st, &format!("/v1/{topic}")).await;
-        let mut subtree = open_stream(&st, &format!("/v1/{parent}?scope=subtree")).await;
+        let mut exact = open_stream(&st, &format!("/act/{topic}")).await;
+        let mut subtree = open_stream(&st, &format!("/act/{parent}?scope=subtree")).await;
         // The streams are open past their replay once their keep-alive-free preamble has been read.
         let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut exact)).await;
         let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut subtree)).await;
@@ -3228,7 +3228,7 @@ mod tests {
         let b = t.publish(topic, "note", "{\"m\":\"LATE-B\"}", None);
         assert!(a > 0 && b > a, "setup: both events are in the log");
         assert_eq!(
-            http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v2","$policy":{"read":["public"]}}"#).await,
+            http(&st, "PUT", &format!("/act/{topic}"), r#"{"k":"v2","$policy":{"read":["public"]}}"#).await,
             axum::http::StatusCode::NO_CONTENT,
             "setup: the policy change commits"
         );
@@ -3348,11 +3348,11 @@ mod tests {
             Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
             let topic = "pgfloor/shared";
             assert_eq!(
-                http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v","$policy":{"read":["public"]}}"#).await,
+                http(&st, "PUT", &format!("/act/{topic}"), r#"{"k":"v","$policy":{"read":["public"]}}"#).await,
                 axum::http::StatusCode::CREATED
             );
-            let mut a = open_stream(&st, &format!("/v1/{topic}")).await;
-            let mut b = open_stream(&st, &format!("/v1/{topic}")).await;
+            let mut a = open_stream(&st, &format!("/act/{topic}")).await;
+            let mut b = open_stream(&st, &format!("/act/{topic}")).await;
             let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut a)).await;
             let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut b)).await;
             pg.event_transport.publish(topic, "note", "{\"m\":\"SHARED\"}", None);
@@ -3365,7 +3365,7 @@ mod tests {
                 "control: the first subscriber's gate ran before the change and admits the event: {text_a:?}"
             );
             assert_eq!(
-                http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v2","$policy":{"read":["public","owner"]}}"#).await,
+                http(&st, "PUT", &format!("/act/{topic}"), r#"{"k":"v2","$policy":{"read":["public","owner"]}}"#).await,
                 axum::http::StatusCode::NO_CONTENT,
                 "setup: the harmless change commits"
             );
@@ -3392,15 +3392,15 @@ mod tests {
             Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
             let topic = "pglate/plain/x";
             assert_eq!(
-                http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await,
+                http(&st, "PUT", &format!("/act/{topic}"), r#"{"k":"v"}"#).await,
                 axum::http::StatusCode::CREATED
             );
-            let mut exact = open_stream(&st, &format!("/v1/{topic}")).await;
+            let mut exact = open_stream(&st, &format!("/act/{topic}")).await;
             let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut exact)).await;
             let t = &pg.event_transport;
             t.publish(topic, "note", "{\"m\":\"ONE\"}", None);
             assert_eq!(
-                http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v2"}"#).await,
+                http(&st, "PUT", &format!("/act/{topic}"), r#"{"k":"v2"}"#).await,
                 axum::http::StatusCode::NO_CONTENT
             );
             t.publish(topic, "note", "{\"m\":\"TWO\"}", None);

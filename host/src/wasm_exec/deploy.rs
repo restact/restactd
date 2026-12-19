@@ -768,7 +768,7 @@ impl WasmtimeExecutor {
                 ));
             }
         };
-        // The record holds a grant decision for each capability some deployment's code declared (ADR-0204).
+        // The record holds a grant decision for each capability some deployment's code declared (ADR-0205).
         let held = prior_rec.as_ref().map(held_grants).unwrap_or_default().union(declared_caps(&imports));
         let prior_props: Vec<PropertyDefRecord> = prior_rec
             .as_ref()
@@ -1171,7 +1171,7 @@ impl WasmtimeExecutor {
                 ));
             }
         };
-        // The record holds a grant decision for each capability some deployment's code declared (ADR-0204).
+        // The record holds a grant decision for each capability some deployment's code declared (ADR-0205).
         let held = prior_rec.as_ref().map(held_grants).unwrap_or_default().union(declared_caps(&runtime.imports));
         let prior_props: Vec<PropertyDefRecord> = prior_rec
             .as_ref()

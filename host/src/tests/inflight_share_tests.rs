@@ -353,7 +353,7 @@ async fn n8_the_health_probes_skip_the_share_and_the_permit_but_look_alike_paths
         let r = at_once(spawn(&app, get_req(probe, None)), probe).await;
         assert_eq!(r.status, StatusCode::OK, "{probe}: {}", r.body);
     }
-    for lookalike in ["/healthzx", "/v1/healthz", "/healthz/"] {
+    for lookalike in ["/healthzx", "/act/healthz", "/healthz/"] {
         let r = at_once(spawn(&app, get_req(lookalike, None)), lookalike).await;
         assert_slot_quota(&r, lookalike);
     }
@@ -733,10 +733,10 @@ async fn n11_with_cors_a_preflight_skips_the_share_and_without_it_the_options_re
     let (app, _) = guard(real_app(&st, &gate).layer(cors), &st, limits(4, Some(2), true), false);
     let held = vec![spawn(&app, get_req("/hold", None)), spawn(&app, get_req("/hold", None))];
     wait_reached(&gate, 2).await;
-    let r = at_once(spawn(&app, preflight("/v1/x:act")), "the preflight with the share full").await;
+    let r = at_once(spawn(&app, preflight("/act/x:act")), "the preflight with the share full").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(r.headers.contains_key("access-control-allow-origin"), "the CORS layer answered it: {:?}", r.headers);
-    let anon_get = at_once(spawn(&app, get_req("/v1/x", None)), "an anonymous GET with the share full").await;
+    let anon_get = at_once(spawn(&app, get_req("/act/x", None)), "an anonymous GET with the share full").await;
     assert_slot_quota(&anon_get, "only OPTIONS skips the share");
     gate.release_all();
     finish(held, "held").await;
@@ -746,7 +746,7 @@ async fn n11_with_cors_a_preflight_skips_the_share_and_without_it_the_options_re
     let (app, _) = guard(real_app(&st, &gate), &st, limits(4, Some(2), false), false);
     let held = vec![spawn(&app, get_req("/hold", None)), spawn(&app, get_req("/hold", None))];
     wait_reached(&gate, 2).await;
-    let rq = axum::http::Request::builder().method("OPTIONS").uri("/v1/x").body(Body::empty()).expect("request");
+    let rq = axum::http::Request::builder().method("OPTIONS").uri("/act/x").body(Body::empty()).expect("request");
     let r = at_once(spawn(&app, rq), "an OPTIONS request with CORS off and the share full").await;
     assert_slot_quota(&r, "OPTIONS with CORS off");
     gate.release_all();

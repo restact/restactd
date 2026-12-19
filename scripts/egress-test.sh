@@ -245,14 +245,14 @@ for ISO in "" "process"; do
   has "$LABEL: configured -> mediated-egress advertised" "$disc" '"mediated-egress"'
 
   # ---- (3) the creating-write rule ----------------------------------------
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/connectors/nogov" \
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/connectors/nogov" \
     -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}')
   chk "$LABEL: a create under the prefix with no \$policy is refused" "$code" "422"
-  body=$(curl -s -X PUT "http://$B/v1/ws/1/connectors/nogov2" -H "$JA" \
+  body=$(curl -s -X PUT "http://$B/act/ws/1/connectors/nogov2" -H "$JA" \
     -H "Authorization: Bearer $ALICE" \
     -d '{"$policy":{"read":["owner"],"write":["owner","role:ops"],"delete":["owner"]}}')
   has "$LABEL: ... and names the rule" "$body" "connector-birth-ungoverned"
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/plain/thing" \
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/plain/thing" \
     -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}')
   chk "$LABEL: the same create OUTSIDE the prefix is ordinary" "$code" "201"
 
@@ -267,39 +267,39 @@ for ISO in "" "process"; do
     for kind in novalue value; do
       p="ws/1/secrets/bp-$kind-$i"; body="{\"\$policy\":$pol}"
       [ "$kind" = value ] && body="{\"value\":\"birth-probe\",\"\$policy\":$pol}"
-      resp=$(curl -s -w ' HTTP:%{http_code}' -X PUT "http://$B/v1/$p" -H "$JA" -H "Authorization: Bearer $ALICE" -d "$body")
+      resp=$(curl -s -w ' HTTP:%{http_code}' -X PUT "http://$B/act/$p" -H "$JA" -H "Authorization: Bearer $ALICE" -d "$body")
       has "$LABEL: a broader \$policy on a creating write ($kind, $i) is 400" "$resp" "HTTP:400"
       has "$LABEL: ... invalid-input ($kind, $i)" "$resp" "invalid-input"
-      code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/v1/$p" -H "Authorization: Bearer $ALICE")
+      code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/$p" -H "Authorization: Bearer $ALICE")
       chk "$LABEL: ... and creates nothing ($kind, $i)" "$code" "404"
     done
   done
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/secrets/bp-ctl-owner" -H "$JA" \
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/secrets/bp-ctl-owner" -H "$JA" \
     -H "Authorization: Bearer $ALICE" -d '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}')
   chk "$LABEL: control: an owner-only policy on a creating write stands" "$code" "201"
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/secrets/bp-ctl-none" -H "$JA" \
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/secrets/bp-ctl-none" -H "$JA" \
     -H "Authorization: Bearer $ALICE" -d '{"label":"x"}')
   chk "$LABEL: control: a create with no policy is admitted" "$code" "201"
-  code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/v1/ws/1/secrets/bp-ctl-none" -H "Authorization: Bearer $BOB")
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/ws/1/secrets/bp-ctl-none" -H "Authorization: Bearer $BOB")
   chk "$LABEL: ... and is born owner-only" "$code" "404"
   # A caller who may not read a stored reference gets the answer an empty path gives: the same 400 for a
   # broader policy, and 404 for an owner-only one, so the refusal does not tell which names exist.
   BRD='{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
   OWN='{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/secrets/bp-ctl-none" -H "$JA" -H "Authorization: Bearer $BOB" -d "$BRD")
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/secrets/bp-ctl-none" -H "$JA" -H "Authorization: Bearer $BOB" -d "$BRD")
   chk "$LABEL: a non-reader's broader policy at a stored reference is 400" "$code" "400"
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/secrets/bp-oracle-absent" -H "$JA" -H "Authorization: Bearer $BOB" -d "$BRD")
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/secrets/bp-oracle-absent" -H "$JA" -H "Authorization: Bearer $BOB" -d "$BRD")
   chk "$LABEL: ... the same as at an absent path" "$code" "400"
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/secrets/bp-ctl-none" -H "$JA" -H "Authorization: Bearer $BOB" -d "$OWN")
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/secrets/bp-ctl-none" -H "$JA" -H "Authorization: Bearer $BOB" -d "$OWN")
   chk "$LABEL: a non-reader's owner-only policy at a stored reference is 404" "$code" "404"
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/plain/bp-open" -H "$JA" \
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/plain/bp-open" -H "$JA" \
     -H "Authorization: Bearer $ALICE" -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}')
   chk "$LABEL: control: the same broader policy outside the mount is ordinary" "$code" "201"
 
   # ---- the fixture: a governed connector + a bound, mount-resident secret ---
-  curl -s -o /dev/null -X PUT "http://$B/v1/ws/1/secrets/key" -H "$JA" \
+  curl -s -o /dev/null -X PUT "http://$B/act/ws/1/secrets/key" -H "$JA" \
     -H "Authorization: Bearer $ALICE" -d "{\"value\":\"$MARKER\"}"
-  curl -s -o /dev/null -X PUT "http://$B/v1/ws/1/secrets/key" -H "$JA" \
+  curl -s -o /dev/null -X PUT "http://$B/act/ws/1/secrets/key" -H "$JA" \
     -H "Authorization: Bearer $ALICE" -d '{"connectors":"[\"ws/1/connectors/api\"]"}'
   conn=$(cat <<JSON
 {"\$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},
@@ -309,7 +309,7 @@ for ISO in "" "process"; do
  "pathPrefixes":"[\"/v1\"]"}
 JSON
 )
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/connectors/api" \
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/connectors/api" \
     -H "$JA" -H "Authorization: Bearer $ALICE" -d "$conn")
   chk "$LABEL: a born-governed connector is created" "$code" "201"
 
@@ -318,25 +318,25 @@ JSON
   # and mount pattern, so a verb's create under the prefix is still refused and the mount's value stays
   # unwritable. A hand-over that is dropped makes both writes succeed on the isolation leg only.
   if [ -f "$JS_RUNNER" ]; then
-    curl -s -o /dev/null -X PUT "http://$B/v1/ws/1/vp" -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}'
+    curl -s -o /dev/null -X PUT "http://$B/act/ws/1/vp" -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}'
     for v in birth:'obj.setAt("ws/1/connectors/evil","k","v")' mount:'obj.setAt("ws/1/secrets/key","value","planted")' \
              policy:'obj.setAt("ws/1/secrets/vp-born","$policy","{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]}")'; do
-      curl -gs -o /dev/null -X POST "http://$B/v1/modules?verb=ws/1/vp:${v%%:*}&kind=action&lang=text/javascript&wall_ms=30000" \
+      curl -gs -o /dev/null -X POST "http://$B/act/modules?verb=ws/1/vp:${v%%:*}&kind=action&lang=text/javascript&wall_ms=30000" \
         -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }"
     done
-    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/v1/ws/1/vp:birth" -H "Authorization: Bearer $ALICE")
+    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/1/vp:birth" -H "Authorization: Bearer $ALICE")
     has "$LABEL: a verb's create under the connector prefix is refused born-governed" "$resp" "connector-birth-ungoverned"
     has "$LABEL: ... with status 422" "$resp" "HTTP:422"
-    code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/v1/ws/1/connectors/evil" -H "Authorization: Bearer $ALICE")
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/ws/1/connectors/evil" -H "Authorization: Bearer $ALICE")
     chk "$LABEL: ... and the object stays absent" "$code" "404"
-    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/v1/ws/1/vp:mount" -H "Authorization: Bearer $ALICE")
+    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/1/vp:mount" -H "Authorization: Bearer $ALICE")
     has "$LABEL: a verb's write of the mount's value is refused" "$resp" "HTTP:403"
     has "$LABEL: ... naming the secrets mount" "$resp" "reserved on the secrets mount"
-    resp=$(curl -s "http://$B/v1/ws/1/secrets/key" -H "Authorization: Bearer $ALICE")
+    resp=$(curl -s "http://$B/act/ws/1/secrets/key" -H "Authorization: Bearer $ALICE")
     hasnt "$LABEL: ... and the planted value is not stored" "$resp" "planted"
-    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/v1/ws/1/vp:policy" -H "Authorization: Bearer $ALICE")
+    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/1/vp:policy" -H "Authorization: Bearer $ALICE")
     has "$LABEL: a verb's creating write of a \$policy on the mount is refused" "$resp" "HTTP:403"
-    code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/v1/ws/1/secrets/vp-born" -H "Authorization: Bearer $ALICE")
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/ws/1/secrets/vp-born" -H "Authorization: Bearer $ALICE")
     chk "$LABEL: ... and the reference is never created" "$code" "404"
   elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
     bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
@@ -430,7 +430,7 @@ JSON
  "destination":"{\"host\":\"localhost\",\"port\":\"$ORIGIN_PORT\",\"tls\":\"required\"}"}
 JSON
 )
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/connectors/typed" \
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/connectors/typed" \
     -H "$JA" -H "Authorization: Bearer $ALICE" -d "$typed")
   chk   "$LABEL: the typed connector is created (control for the cell below)" "$code" "201"
   resp=$(curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Ftyped&target=%2Fv1%2Fthings" \

@@ -168,7 +168,7 @@ A verb that exceeds its own limit fails with `429` (fuel), `504` (wall clock) or
 
 ### Query cost
 
-A verb's `object.query`, the native `query` capability and the `GET /v1` listing page through a path prefix. The listing is always in path order; the other two can order by a property.
+A verb's `object.query`, the native `query` capability and the `GET /act` listing page through a path prefix. The listing is always in path order; the other two can order by a property.
 
 - **Path order** (no `orderBy`): on the filesystem and memory stores a page after the first starts at its cursor in the sorted path index, so it reads about two pages of objects (at least 65) when most of them are readable. A page where few are readable examines up to 10,000 rows, and the first page of a descending query reads the whole prefix.
 - **Property order** (`orderBy` set): no store keeps an index over property values. The filesystem and memory stores read every object under the prefix once per page and hold about 10,000 rows in memory, not the whole prefix. They do not read the prefix again when access control or the predicate leaves the page short. PostgreSQL scans and sorts the matching prefix in SQL on each call, and a page that filtering leaves short can take several calls, one per batch (64 rows, or twice the page size when larger). A property whose read access depends on the row (an `owner` or `prop:` ACL) is the exception on every store: each row is placed by what the caller may read on it, so PostgreSQL reads the prefix in path order, 256 rows per query, and keeps only the page's window in memory, as the other stores do. Either way the cost of walking a collection grows with the prefix size times the pages walked.
@@ -286,7 +286,7 @@ If a restore is cut off partway, the data directory holds `RESTORE-IN-PROGRESS.j
 
 `restore` creates a missing data directory, so it also restores onto a fresh volume. It refuses (exit 2) a directory that holds files that are not part of a store, so a wrong `RESTACT_DATA_DIR` is not overwritten. `--from` may not be the data directory or lie inside its `store/` directory. The same exit codes as `checkpoint` apply, minus 4 and 5.
 
-Keep the snapshot intact. Let `restactd restore` verify the files and move the old store aside. Test recovery in a separate data directory with the matching identity key and mode. Start the restored host on a free loopback port and check that `GET /v1` and a verb you care about answer.
+Keep the snapshot intact. Let `restactd restore` verify the files and move the old store aside. Test recovery in a separate data directory with the matching identity key and mode. Start the restored host on a free loopback port and check that `GET /act` and a verb you care about answer.
 
 ### Containers and Kubernetes
 

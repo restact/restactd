@@ -1,5 +1,5 @@
 //! An AUTHENTICATED MCP `tools/call` exports its telemetry with `enduser.id` = the raw
-//! subject, like every `/v1` request does, and a DELEGATED one (ADR-0188 D8) also carries
+//! subject, like every `/act` request does, and a DELEGATED one (ADR-0188 D8) also carries
 //! the delegation attributes.
 //!
 //! The facet authenticates through `authenticate_in_span`, so one `restact.auth` span is a
@@ -9,14 +9,14 @@
 //! trace to carry `enduser.id` = subject and every exported LOG record in that trace to carry it
 //! too (non-vacuous: at least one record must exist; the host runs with `RESTACT_ACCESS_LOG=1`).
 //!
-//! Positive control in the same host: a `/v1` bearer request's trace carries `enduser.id` =
+//! Positive control in the same host: a `/act` bearer request's trace carries `enduser.id` =
 //! subject. Negative control: an ANONYMOUS MCP `tools/call`'s trace carries no `enduser.id`
 //! (D4: no id for a caller with no identity).
 //!
 //! Second test: an authenticated CUSTOM ROUTE request's records
 //! carry `enduser.id` — see `c8_custom_route_authenticated_request_exports_enduser_id`.
 //!
-//! Third test: a delegated facet call matches the same token's `/v1` call — see
+//! Third test: a delegated facet call matches the same token's `/act` call — see
 //! `c8_mcp_delegated_tool_call_exports_the_delegation_attributes`.
 //!
 //! Fourth test: an unknown tool name is never written to the access line — see
@@ -61,10 +61,10 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
     let tok = bearer();
     deploy_js(&host.base, &tok, "c8mcp/{id}:hello", "action", r#"function invoke(i){ return "hello " + i; }"#);
 
-    // Positive control: the /v1 path.
+    // Positive control: the /act path.
     let r = send(
         "PUT",
-        &format!("{}/v1/c8mcpctl/obj", host.base),
+        &format!("{}/act/c8mcpctl/obj", host.base),
         &[("Authorization", &format!("Bearer {tok}")), ("Content-Type", "application/json")],
         Some(r#"{"k":"v"}"#),
     );
@@ -90,10 +90,10 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
     };
     let mut failures = Vec::new();
     // Positive control.
-    let v1_ok =
+    let act_ok =
         all.iter().any(|s| span_name(s) == "restact.auth" && attr_str(s, "enduser.id").as_deref() == Some(SUBJECT));
-    if !v1_ok {
-        failures.push(format!("control: the /v1 bearer PUT's `restact.auth` must carry enduser.id={SUBJECT:?}"));
+    if !act_ok {
+        failures.push(format!("control: the /act bearer PUT's `restact.auth` must carry enduser.id={SUBJECT:?}"));
     }
     // Which MCP trace is which: the authenticated call's invoke ran with a
     // `user` caller kind; the anonymous one's did not.
@@ -216,9 +216,9 @@ fn c8_custom_route_authenticated_request_exports_enduser_id() {
 }
 
 /// ADR-0188 D8: a delegated token's facet call exports the same identity attributes as the
-/// same token's `/v1` call. Exactly one `restact.auth` span sits under `restact.mcp.call_tool`,
+/// same token's `/act` call. Exactly one `restact.auth` span sits under `restact.mcp.call_tool`,
 /// carrying `enduser.id` = the subject, `restact.caller.kind=delegated`, the actor and the grant
-/// id; its attributes equal the `/v1` call's, and the facet's exported log records carry
+/// id; its attributes equal the `/act` call's, and the facet's exported log records carry
 /// `enduser.id` too. Kills: a facet that authenticates off the span (no id, no actor).
 fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
     let stub = OtlpStub::start();
@@ -232,7 +232,7 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
 
     let g = send(
         "POST",
-        &format!("{}/v1/tokens/grants", host.base),
+        &format!("{}/act/tokens/grants", host.base),
         &[("Authorization", &format!("Bearer {alice}")), ("Content-Type", "application/json")],
         Some(r#"{"actor":"c8-bob","read_only":false}"#),
     );
@@ -243,7 +243,7 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
     );
     let x = send(
         "POST",
-        &format!("{}/v1/tokens/exchange", host.base),
+        &format!("{}/act/tokens/exchange", host.base),
         &[("Content-Type", "application/x-www-form-urlencoded")],
         Some(&form),
     );
@@ -254,17 +254,17 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
         .to_string();
 
     // A data-plane write emits an access record under a delegated token (the control the facet is held to).
-    let v1 = send(
+    let act = send(
         "PUT",
-        &format!("{}/v1/c8dgctl/obj", host.base),
+        &format!("{}/act/c8dgctl/obj", host.base),
         &[("Authorization", &format!("Bearer {dt}")), ("Content-Type", "application/json")],
         Some(r#"{"k":"v"}"#),
     );
     assert!(
-        (200..300).contains(&v1.status),
-        "harness: the delegated /v1 write must succeed: {} {}",
-        v1.status,
-        v1.body
+        (200..300).contains(&act.status),
+        "harness: the delegated /act write must succeed: {} {}",
+        act.status,
+        act.body
     );
     let (st, body) = mcp_call(&host.base, Some(&dt), 1, "c8dg/b:hello");
     assert_eq!(st, 200, "harness: the delegated MCP call must be admitted; body: {body}");
@@ -274,7 +274,7 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
     let calls: Vec<_> = all.iter().filter(|s| span_name(s) == "restact.mcp.call_tool").collect();
     assert_eq!(calls.len(), 1, "harness: one restact.mcp.call_tool span:\n{}", dump(&all));
     let tid = trace_id(calls[0]);
-    let v1_auth: Vec<_> = all
+    let act_auth: Vec<_> = all
         .iter()
         .filter(|s| {
             trace_id(s) != tid
@@ -282,15 +282,15 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
                 && attr_str(s, "restact.caller.kind").as_deref() == Some("delegated")
         })
         .collect();
-    assert_eq!(v1_auth.len(), 1, "harness: the delegated /v1 call's restact.auth span:\n{}", dump(&all));
-    let v1_tid = trace_id(v1_auth[0]);
-    let v1_recs: Vec<_> = log_records(&reqs).into_iter().filter(|r| r.trace_id() == v1_tid).collect();
+    assert_eq!(act_auth.len(), 1, "harness: the delegated /act call's restact.auth span:\n{}", dump(&all));
+    let act_tid = trace_id(act_auth[0]);
+    let act_recs: Vec<_> = log_records(&reqs).into_iter().filter(|r| r.trace_id() == act_tid).collect();
     let keys = ["enduser.id", "restact.auth.actor", "restact.auth.grant_id"];
     for key in keys {
         assert!(
-            v1_recs.iter().any(|r| r.attr_str(key).is_some()),
-            "control: the /v1 access record carries {key}; its records: {:?}",
-            v1_recs.iter().map(|r| (r.scope.clone(), r.rec.to_string())).collect::<Vec<_>>()
+            act_recs.iter().any(|r| r.attr_str(key).is_some()),
+            "control: the /act access record carries {key}; its records: {:?}",
+            act_recs.iter().map(|r| (r.scope.clone(), r.rec.to_string())).collect::<Vec<_>>()
         );
     }
     assert!(body.contains("hello"), "the delegated MCP call must be admitted and reach the verb; body: {body}");
@@ -302,13 +302,13 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
         ["enduser.id", "restact.auth.mechanism", "restact.caller.kind", "restact.auth.actor", "restact.auth.grant_id"]
     {
         assert!(attr_str(fa, key).is_some(), "the facet's restact.auth span lacks {key}:\n{}", dump(&[(*fa).clone()]));
-        assert_eq!(attr_str(fa, key), attr_str(v1_auth[0], key), "{key} must equal the same token's /v1 call");
+        assert_eq!(attr_str(fa, key), attr_str(act_auth[0], key), "{key} must equal the same token's /act call");
     }
     assert_eq!(attr_str(fa, "enduser.id").as_deref(), Some(SUBJECT), "the subject, never the actor");
     assert_eq!(attr_str(fa, "restact.caller.kind").as_deref(), Some("delegated"));
     assert_eq!(attr_str(fa, "restact.auth.actor").as_deref(), Some("c8-bob"));
 
-    // The facet's access record carries what the same token's /v1 access record carries.
+    // The facet's access record carries what the same token's /act access record carries.
     let recs: Vec<_> = log_records(&reqs).into_iter().filter(|r| r.trace_id() == tid).collect();
     assert!(!recs.is_empty(), "non-vacuity: the delegated facet call's trace must hold an exported log record");
     for rec in &recs {
@@ -320,16 +320,16 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
         );
     }
     for key in &keys[1..] {
-        let want = v1_recs.iter().find_map(|r| r.attr_str(key));
+        let want = act_recs.iter().find_map(|r| r.attr_str(key));
         assert!(
             recs.iter().any(|r| r.attr_str(key).is_some() && r.attr_str(key) == want),
-            "the facet's access record must carry {key} as the /v1 record does ({want:?})"
+            "the facet's access record must carry {key} as the /act record does ({want:?})"
         );
     }
 }
 
 /// A `tools/call` naming no tool still gets exactly one access line, and the line carries a fixed
-/// token, not the caller's name: `/v1` bounds the logged path, and the facet's tool name is caller
+/// token, not the caller's name: `/act` bounds the logged path, and the facet's tool name is caller
 /// text of any length (ADR-0100 D10).
 fn c8_mcp_unknown_tool_name_is_not_logged() {
     let stub = OtlpStub::start();

@@ -95,7 +95,7 @@ impl Fx {
     }
 
     async fn call(&self, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: &str) -> Resp {
-        let mut b = Request::builder().method(method).uri(format!("/v1/{path}"));
+        let mut b = Request::builder().method(method).uri(format!("/act/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
@@ -148,7 +148,7 @@ impl Fx {
     }
     async fn answer(&self, who: &str, path: &str, body: &str) -> Answer {
         let r = self.put(who, path, body).await;
-        Answer { status: r.status, body: r.body.replace(&format!("/v1/{path}"), "<P>").replace(path, "<P>") }
+        Answer { status: r.status, body: r.body.replace(&format!("/act/{path}"), "<P>").replace(path, "<P>") }
     }
 
     /// Declare properties on a deployed JS verb `<root>/{id}:decl`, which applies them to every
@@ -232,7 +232,7 @@ struct Trace {
 async fn pn_discovery_advertises_put_null_removes() {
     for b in backends() {
         let fx = Fx::new(b.store.clone(), false, false, None).await;
-        // The router serves discovery at the root, not under /v1.
+        // The router serves discovery at the root, not under /act.
         let req = Request::builder().method("GET").uri("/.well-known/restact").body(Body::empty()).unwrap();
         let resp = crate::grants::test_router(&fx.st).oneshot(req).await.unwrap();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();

@@ -71,7 +71,7 @@ pub(crate) fn declares_llm(imports: &[String]) -> bool {
     imports.iter().any(|i| i.starts_with("rest-act:plugin/llm"))
 }
 
-/// The gated capabilities an import set declares, by grant flag (ADR-0204).
+/// The gated capabilities an import set declares, by grant flag (ADR-0205).
 pub(crate) fn declared_caps(imports: &[String]) -> crate::registry::HeldGrants {
     crate::registry::HeldGrants {
         compose: declares_compose(imports),

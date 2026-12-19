@@ -20,7 +20,7 @@ const DISCOVERY: &str = include_str!("../fixtures/discovery-real.json");
 const BEARER: &str = "bearer-that-must-not-travel";
 const STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
 /// Same host, different path: the case a same-origin check would wave through.
-const LANDING: &str = "/v1/landing/elsewhere";
+const LANDING: &str = "/act/landing/elsewhere";
 
 /// Answers discovery, redirects every other path to [`LANDING`], and serves a 200 at [`LANDING`]
 /// so a followed redirect is visible as a request there.
@@ -327,12 +327,12 @@ fn an_advertised_openapi_document_that_redirects_is_not_followed_with_the_bearer
 fn the_get_object_hint_appears_only_for_a_path_get_object_accepts() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let cases = [
-        ("/v1/landing/elsewhere", true),
-        ("/v1/../admin", false),
-        ("/v1/reports:latest", false),
-        ("/v1/a%2Fb?x=1", false),
-        ("https://other.example/v1/x", false),
-        ("/other/v1/x", false),
+        ("/act/landing/elsewhere", true),
+        ("/act/../admin", false),
+        ("/act/reports:latest", false),
+        ("/act/a%2Fb?x=1", false),
+        ("https://other.example/act/x", false),
+        ("/other/act/x", false),
     ];
     for (location, hinted) in cases {
         let host = rt.block_on(mock_router(move |req: &CapturedRequest| {

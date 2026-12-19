@@ -56,7 +56,7 @@
 //! scan finds the item's own matching close brace in a comment- and
 //! literal-blanked copy of the source, so production code BELOW an inline
 //! test module (`lib.rs` has three inline test modules with production
-//! functions between them, e.g. `handle_v1_inner` after
+//! functions between them, e.g. `handle_act_inner` after
 //! `event_to_sse_frame_tests`) is still scanned. It never stops at the
 //! first marker and never relies on a column-0 `}` (the c1-c7a
 //! `count_production_eprintln` convention, which the review n-7

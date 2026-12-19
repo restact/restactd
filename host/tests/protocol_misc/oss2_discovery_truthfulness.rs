@@ -163,7 +163,7 @@ macro_rules! require_runner {
 
 fn deploy_source(host: &HostProc, route: &str, kind: &str, media: &str, extra: &str, src: &str) -> u16 {
     let url = format!(
-        "{}/v1/modules?verb={}&kind={kind}&lang={media}&wall_ms=30000{extra}",
+        "{}/act/modules?verb={}&kind={kind}&lang={media}&wall_ms=30000{extra}",
         host.base,
         route.replace('{', "%7B").replace('}', "%7D"),
     );
@@ -171,7 +171,7 @@ fn deploy_source(host: &HostProc, route: &str, kind: &str, media: &str, extra: &
 }
 
 fn invoke_post(host: &HostProc, route_path: &str, body: &str) -> (u16, String) {
-    match http().post(&format!("{}/v1/{route_path}", host.base)).send(body) {
+    match http().post(&format!("{}/act/{route_path}", host.base)).send(body) {
         Ok(r) => (r.status().as_u16(), r.into_body().read_to_string().unwrap_or_default()),
         Err(e) => panic!("transport: {e}"),
     }
@@ -193,13 +193,13 @@ fn targeted_invalidation_is_truthful(isolation: Option<&str>) {
         assert!(advertised, "the in-process backend fills the read-set, so it advertises the token");
     }
 
-    assert_eq!(host.put("/v1/rs/a", r#"{"k":"v"}"#) / 100, 2);
+    assert_eq!(host.put("/act/rs/a", r#"{"k":"v"}"#) / 100, 2);
     let produces = UI_JSON.replace('+', "%2B");
     assert_eq!(
         deploy_source(&host, "rs/{id}:view", "function", "text/javascript", &format!("&produces={produces}"), VIEW_SRC),
         201
     );
-    let resp = http().get(&format!("{}/v1/rs/a:view", host.base)).call().expect("invoke the view");
+    let resp = http().get(&format!("{}/act/rs/a:view", host.base)).call().expect("invoke the view");
     assert_eq!(resp.status().as_u16(), 200);
     let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
     let content_type = header("content-type").unwrap_or_default();

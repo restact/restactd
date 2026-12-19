@@ -32,7 +32,7 @@ Generate a key and write it to the mount. GitHub accepts any length, and the hos
 KEY=$(openssl rand -hex 32)
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d "{\"value\":\"$KEY\",\"verifiers\":\"[{\\\"route\\\":\\\"github/acme:recv\\\",\\\"owner\\\":\\\"alice\\\"}]\"}" \
-  http://localhost:8080/v1/ws/1/secrets/github-acme
+  http://localhost:8080/act/ws/1/secrets/github-acme
 ```
 
 The `verifiers` member is a string that holds a JSON array. Each entry names a route, written as discovery writes it, and the subject that owns the verb. The host deploys a verb with `verify` only when the reference lists that exact route and owner, so a secret cannot be pointed at a route its owner did not approve, and a verb that another principal later deploys at the same route does not inherit the binding. Paste `$KEY` into the webhook's secret field at GitHub.
@@ -43,9 +43,9 @@ A receiver answers anonymous callers, because the signature is the authenticatio
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"purpose":"github receiver"}' http://localhost:8080/v1/github/acme
+  -d '{"purpose":"github receiver"}' http://localhost:8080/act/github/acme
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"purpose":"github work items"}' http://localhost:8080/v1/work/acme
+  -d '{"purpose":"github work items"}' http://localhost:8080/act/work/acme
 ```
 
 The second object is the parent of the work items the receiver writes; the receiver works without it, but you cannot read the parent itself until it exists.
@@ -77,7 +77,7 @@ function handle(input) {
 
 ```sh
 curl -gX POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/javascript' --data-binary @recv.js \
-  'http://localhost:8080/v1/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true&verify=github&verify_secret=ws/1/secrets/github-acme&exec=public&runs_as=owner&llm=deny'
+  'http://localhost:8080/act/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true&verify=github&verify_secret=ws/1/secrets/github-acme&exec=public&runs_as=owner&llm=deny'
 ```
 
 The response is `201`, and its `http.verify` member names the scheme, the secret reference and the principal that accepted the deliveries. A receiver may not hold `llm`; a new verb holds it only with `llm=allow`, so `llm=deny` here only states that. `runs_as=owner` lets the verb write under the owner's authority. Without it the verb runs as the anonymous principal and can write only where `anonymous` may. A function or action the receiver composes runs with that owner's authority too, so it starts only when its own owner wrote its current code with their own credential and belongs to the receiver's owner or to an owner the receiver's owner recorded for that exact call (see [Lent authority](../http-api.md#lent-authority)).
@@ -103,7 +103,7 @@ printf '{"ref":"refs/heads/main","after":"9f2c1a7","repository":{"id":424242}}' 
 SIG=$(openssl dgst -sha256 -hmac "$KEY" -r < push.json | cut -d' ' -f1)
 curl -gi -X POST -H "X-Hub-Signature-256: sha256=$SIG" -H 'X-GitHub-Event: push' \
   -H 'Content-Type: application/json' --data-binary @push.json \
-  http://localhost:8080/v1/github/acme:recv
+  http://localhost:8080/act/github/acme:recv
 ```
 
 ```http
@@ -115,8 +115,8 @@ queued
 The receiver wrote one work item, at `work/acme/` plus the key with each character outside `A-Za-z0-9-` replaced by `-`, so a timestamp's colons become dashes. List the items and read one:
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" 'http://localhost:8080/v1?prefix=work/acme/'
-curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/work/acme/push-424242-9f2c1a7
+curl -H "Authorization: Bearer $TOKEN" 'http://localhost:8080/act?prefix=work/acme/'
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/work/acme/push-424242-9f2c1a7
 ```
 
 Send the same request again. The host does not run the verb a second time:
@@ -160,9 +160,9 @@ function invoke(input) {
 
 ```sh
 curl -gX POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/javascript' --data-binary @drain.js \
-  'http://localhost:8080/v1/modules?verb=work/acme:drain&kind=action&lang=text/javascript'
+  'http://localhost:8080/act/modules?verb=work/acme:drain&kind=action&lang=text/javascript'
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"target":"work/acme:drain","intervalSeconds":10}' http://localhost:8080/v1/schedules
+  -d '{"target":"work/acme:drain","intervalSeconds":10}' http://localhost:8080/act/schedules
 ```
 
 After the next tick the item reads `{"state":"done","summary":"handled 9f2c1a7",…}`. See [Schedules and subscriptions](schedules.md) for the registration.
@@ -200,7 +200,7 @@ TS=$(date +%s)
 SIG=$({ printf 'v0:%s:' "$TS"; cat body.txt; } | openssl dgst -sha256 -hmac "$KEY" -r | cut -d' ' -f1)
 curl -gX POST -H "X-Slack-Request-Timestamp: $TS" -H "X-Slack-Signature: v0=$SIG" \
   -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @body.txt \
-  http://localhost:8080/v1/slack/acme:recv
+  http://localhost:8080/act/slack/acme:recv
 ```
 
 ### Stripe
@@ -211,13 +211,13 @@ The signed content is the timestamp, `.` and the body. The header is `Stripe-Sig
 TS=$(date +%s)
 SIG=$({ printf '%s.' "$TS"; cat body.json; } | openssl dgst -sha256 -hmac "$KEY" -r | cut -d' ' -f1)
 curl -gX POST -H "Stripe-Signature: t=$TS,v1=$SIG" -H 'Content-Type: application/json' \
-  --data-binary @body.json http://localhost:8080/v1/stripe/acme:recv
+  --data-binary @body.json http://localhost:8080/act/stripe/acme:recv
 ```
 
 With the Stripe CLI, `stripe listen` prints a signing secret that starts with `whsec_`. Store that string as the key, then forward real test events to the route:
 
 ```sh
-stripe listen --forward-to localhost:8080/v1/stripe/acme:recv
+stripe listen --forward-to localhost:8080/act/stripe/acme:recv
 stripe trigger invoice.paid
 ```
 
@@ -232,7 +232,7 @@ ID=msg_$(openssl rand -hex 8); TS=$(date +%s)
 SIG=$({ printf '%s.%s.' "$ID" "$TS"; cat body.json; } \
   | openssl dgst -sha256 -mac HMAC -macopt hexkey:"$KEYHEX" -binary | openssl base64 -A)
 curl -gX POST -H "webhook-id: $ID" -H "webhook-timestamp: $TS" -H "webhook-signature: v1,$SIG" \
-  -H 'Content-Type: application/json' --data-binary @body.json http://localhost:8080/v1/sw/acme:recv
+  -H 'Content-Type: application/json' --data-binary @body.json http://localhost:8080/act/sw/acme:recv
 ```
 
 The specification's example, with that secret, the id `msg_p5jXN8AQM9LWM0D4loKWxJek`, the timestamp `1614265330` and the body `{"test": 2432232314}`, signs to `g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=`.

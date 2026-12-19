@@ -165,7 +165,7 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
     {
         let mut seed = HostProc::start_in(data.path(), &[("RESTACT_JS_RUNNER_WASM", &runner_s)]);
         assert_eq!(seed.deploy_js("c7aw/{id}:touch", "action", TOUCH_JS), 201, "deploy the worker fixture verb");
-        assert_eq!(seed.post("/v1/c7aw/seed:touch", ""), 200, "the fixture verb runs in-process");
+        assert_eq!(seed.post("/act/c7aw/seed:touch", ""), 200, "the fixture verb runs in-process");
         seed.sigterm();
         assert!(seed.wait_exit(Duration::from_secs(15)).is_some(), "seed host must stop");
     }

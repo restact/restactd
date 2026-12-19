@@ -20,7 +20,7 @@ set -euo pipefail
 usage() {
 	cat >&2 <<'EOF'
 Usage: preflight.sh <base-url> [--require <feature>]... [--require-lang <mime>]...
-  <base-url>          e.g. http://127.0.0.1:8080 (no trailing /v1)
+  <base-url>          e.g. http://127.0.0.1:8080 (no trailing /act)
   --require <f>       a feature token that must appear in service.features (repeatable)
   --require-lang <m>  a source MIME that must appear in service.acceptedSourceLanguages
                       (e.g. text/javascript, text/x-python; repeatable)

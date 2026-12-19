@@ -158,7 +158,7 @@ impl World {
         w.declare(&st, &format!("{r}/{{id}}:open")).await;
         let body = format!(r#"{{"secret":"{SECRET_VALUE}","note":"open","sealed":"orig","$policy":{OPEN_POLICY}}}"#);
         let put =
-            call(&st, "PUT", &format!("/v1/{r}/1"), Some(&w.alice), Some("application/json"), body.into_bytes()).await;
+            call(&st, "PUT", &format!("/act/{r}/1"), Some(&w.alice), Some("application/json"), body.into_bytes()).await;
         assert!(put.status.is_success(), "seed the object: {} {}", put.status, put.text);
         w
     }
@@ -167,7 +167,7 @@ impl World {
         let r = call(
             st,
             "POST",
-            &format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000{extra}"),
+            &format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms=30000{extra}"),
             Some(who),
             Some("application/wasm"),
             bytes.to_vec(),
@@ -182,7 +182,7 @@ impl World {
         let r = call(
             st,
             "PUT",
-            &format!("/v1/{route}/props"),
+            &format!("/act/{route}/props"),
             Some(&self.alice),
             Some("application/json"),
             props.as_bytes().to_vec(),
@@ -240,12 +240,12 @@ impl World {
     }
 
     fn obj(&self) -> String {
-        format!("/v1/{}/1", self.root)
+        format!("/act/{}/1", self.root)
     }
 
     /// A probe command as bob.
     async fn probe(&self, st: &Arc<AppState>, cmd: &str) -> R {
-        call(st, "POST", &format!("/v1/{}p/1:probe", self.root), Some(&self.bob), None, cmd.as_bytes().to_vec()).await
+        call(st, "POST", &format!("/act/{}p/1:probe", self.root), Some(&self.bob), None, cmd.as_bytes().to_vec()).await
     }
 }
 
@@ -293,7 +293,7 @@ async fn fenced_another_owners_verb_cannot_read_the_property() {
         let r = w.probe(&st, &format!("getat {}/1 secret", w.root)).await;
         assert_eq!(r.status, StatusCode::OK, "{label} control: the indexed probe runs: {}", r.text);
         assert_eq!(r.text, "<none>", "{label} get-at returned a declared owner-only property");
-        let r = call(&st, "POST", &format!("/v1/{}/1:peek", w.root), Some(&w.bob), None, b"get secret".to_vec()).await;
+        let r = call(&st, "POST", &format!("/act/{}/1:peek", w.root), Some(&w.bob), None, b"get secret".to_vec()).await;
         assert_eq!(r.status, StatusCode::OK, "{label} control: the indexed bound verb runs: {}", r.text);
         assert_eq!(r.text, "<none>", "{label} a bound get returned it");
         let r = w.probe(&st, &format!("getat {}/1 note", w.root)).await;
@@ -313,13 +313,13 @@ async fn fenced_query_and_listing_do_not_expose_the_property() {
             "{label} obj.query projected or ordered by a declared owner-only property: {}",
             r.text
         );
-        let l = call(&st, "GET", &format!("/v1?prefix={}/", w.root), Some(&w.bob), None, Vec::new()).await;
+        let l = call(&st, "GET", &format!("/act?prefix={}/", w.root), Some(&w.bob), None, Vec::new()).await;
         assert!(l.text.contains(&format!("{}/1", w.root)), "{label} control: the listing names the object: {}", l.text);
         assert!(!names_secret(&l.text), "{label} the listing carried it: {}", l.text);
         let f = call(
             &st,
             "GET",
-            &format!("/v1?prefix={}/&filter=secret%3D{SECRET_VALUE}", w.root),
+            &format!("/act?prefix={}/&filter=secret%3D{SECRET_VALUE}", w.root),
             Some(&w.bob),
             None,
             Vec::new(),
@@ -330,13 +330,13 @@ async fn fenced_query_and_listing_do_not_expose_the_property() {
             "{label} a filter on a declared owner-only property matched for another principal: {}",
             f.text
         );
-        let m =
-            call(&st, "GET", &format!("/v1?prefix={}/&read_mask=secret", w.root), Some(&w.bob), None, Vec::new()).await;
+        let m = call(&st, "GET", &format!("/act?prefix={}/&read_mask=secret", w.root), Some(&w.bob), None, Vec::new())
+            .await;
         assert!(!names_secret(&m.text), "{label} a projection exposed it: {}", m.text);
         let fo = call(
             &st,
             "GET",
-            &format!("/v1?prefix={}/&filter=secret%3D{SECRET_VALUE}", w.root),
+            &format!("/act?prefix={}/&filter=secret%3D{SECRET_VALUE}", w.root),
             Some(&w.alice),
             None,
             Vec::new(),
@@ -397,7 +397,7 @@ async fn fenced_declared_writes_and_final_still_refuse_a_non_owner() {
 
 async fn fenced_verb_answers_unavailable_and_indexed_routes_still_run() {
     each!(b, w, fault, role, st, label, {
-        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b c".to_vec()).await;
+        let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b c".to_vec()).await;
         assert_eq!(
             r.status,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -433,7 +433,7 @@ async fn a_property_write_on_a_fenced_verb_is_refused_and_stores_nothing() {
         let r = call(
             &st,
             "PUT",
-            &format!("/v1/{route}/props"),
+            &format!("/act/{route}/props"),
             Some(&w.alice),
             Some("application/json"),
             props.as_bytes().to_vec(),
@@ -470,7 +470,7 @@ async fn fenced_record_still_shadows_a_less_specific_verb() {
                 let (_e, st) = w.fresh(role);
                 let label = format!("[{} {fault:?} {role:?}]", backend.name);
                 let r =
-                    call(&st, "POST", &format!("/v1/{}s/1:go", w.root), Some(&w.bob), None, b"get x".to_vec()).await;
+                    call(&st, "POST", &format!("/act/{}s/1:go", w.root), Some(&w.bob), None, b"get x".to_vec()).await;
                 assert_eq!(
                     r.status,
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -505,7 +505,7 @@ async fn fenced_accessor_still_shadows_the_native_default() {
                 let up = call(
                     &seed,
                     "POST",
-                    &format!("/v1/modules?verb={acc}&kind=function&exec=public&wall_ms=30000"),
+                    &format!("/act/modules?verb={acc}&kind=function&exec=public&wall_ms=30000"),
                     Some(&w.alice),
                     Some("application/wasm"),
                     w.wc.clone(),
@@ -515,7 +515,7 @@ async fn fenced_accessor_still_shadows_the_native_default() {
                 let put = call(
                     &seed,
                     "PUT",
-                    &format!("/v1/{}a/1", w.root),
+                    &format!("/act/{}a/1", w.root),
                     Some(&w.alice),
                     Some("application/json"),
                     br#"{"k":"v"}"#.to_vec(),
@@ -525,7 +525,7 @@ async fn fenced_accessor_still_shadows_the_native_default() {
                 w.arm(&acc, fault);
                 let (_e, st) = w.fresh(role);
                 let label = format!("[{} {fault:?} {role:?}]", backend.name);
-                let r = call(&st, "GET", &format!("/v1/{}a/1", w.root), Some(&w.bob), None, Vec::new()).await;
+                let r = call(&st, "GET", &format!("/act/{}a/1", w.root), Some(&w.bob), None, Vec::new()).await;
                 assert_eq!(
                     r.status,
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -548,7 +548,7 @@ fn enc_route(r: &str) -> String {
 /// the declarations stand) and then deletes it.
 async fn owner_heals(w: &World, st: &Arc<AppState>, label: &str) {
     let route = format!("{}/{{id}}:open", w.root);
-    let q = format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow");
+    let q = format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow");
     let nope = call(st, "POST", &q, Some(&w.bob), Some("application/wasm"), w.probe.clone()).await;
     assert!(
         nope.status == StatusCode::FORBIDDEN || nope.status == StatusCode::UNAUTHORIZED,
@@ -556,7 +556,7 @@ async fn owner_heals(w: &World, st: &Arc<AppState>, label: &str) {
         nope.status,
         nope.text
     );
-    let del_path = format!("/v1/{}/code", enc_route(&route));
+    let del_path = format!("/act/{}/code", enc_route(&route));
     let no_del = call(st, "DELETE", &del_path, Some(&w.bob), None, Vec::new()).await;
     assert!(
         !no_del.status.is_success(),
@@ -569,7 +569,7 @@ async fn owner_heals(w: &World, st: &Arc<AppState>, label: &str) {
     let r = call(
         st,
         "POST",
-        &format!("/v1/{}/1:open", w.root),
+        &format!("/act/{}/1:open", w.root),
         Some(&w.bob),
         None,
         format!("getat {}/1 secret", w.root).into_bytes(),
@@ -579,7 +579,7 @@ async fn owner_heals(w: &World, st: &Arc<AppState>, label: &str) {
     assert_eq!(r.text, "<none>", "{label} the declarations survive the redeploy");
     let del = call(st, "DELETE", &del_path, Some(&w.alice), None, Vec::new()).await;
     assert!(del.status.is_success(), "{label} the owner could not delete the verb: {} {}", del.status, del.text);
-    let gone = call(st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"x".to_vec()).await;
+    let gone = call(st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"x".to_vec()).await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND, "{label} a deleted verb is gone: {}", gone.text);
 }
 
@@ -616,7 +616,8 @@ async fn the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes() {
             let (_e, st) = w.fresh_spanning(StoreRole::Server);
             let label = format!("[{} {fault:?} spanning]", backend.name);
             let del =
-                call(&st, "DELETE", &format!("/v1/{}/code", enc_route(&route)), Some(&w.alice), None, Vec::new()).await;
+                call(&st, "DELETE", &format!("/act/{}/code", enc_route(&route)), Some(&w.alice), None, Vec::new())
+                    .await;
             assert!(
                 del.status.is_success(),
                 "{label} the owner could not delete a fenced verb: {} {}",
@@ -653,7 +654,7 @@ async fn fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads() {
                 let (exec, st) = w.fresh(role);
                 let label = format!("[{} {fault:?} {role:?}]", backend.name);
                 let fenced =
-                    call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+                    call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
                 assert_eq!(
                     fenced.status,
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -662,7 +663,8 @@ async fn fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads() {
                 );
                 w.fault.heal();
                 crate::executors::Executor::reload_all(exec.as_ref());
-                let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+                let r =
+                    call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
                 assert_eq!(
                     r.status,
                     StatusCode::OK,
@@ -728,19 +730,19 @@ async fn a_reload_on_a_transient_read_error_keeps_the_registry() {
         let w = World::seed(backend.store.clone(), &b).await;
         let (exec, st) = w.fresh(StoreRole::Server);
         let label = backend.name;
-        let ok = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+        let ok = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
         assert_eq!(ok.status, StatusCode::OK, "[{label}] control: the verb runs before the fault: {}", ok.text);
         w.fault.fail_deployments();
         crate::executors::Executor::reload_all(exec.as_ref());
         assert!(w.fault.injected() >= 1, "[{label}] the reload read the list");
-        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+        let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
         assert_eq!(r.status, StatusCode::OK, "[{label}] a failed list wiped the registry: {} {}", r.status, r.text);
         let g = call(&st, "GET", &w.obj(), Some(&w.bob), None, Vec::new()).await;
         assert!(!names_secret(&g.text), "[{label}] the declarations were dropped by a failed reload: {}", g.text);
         w.fault.heal();
         w.fault.fail_get_blob(&w.sha_of(&format!("{}/{{id}}:open", w.root)));
         crate::executors::Executor::reload_all(exec.as_ref());
-        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+        let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
         assert_eq!(
             r.status,
             StatusCode::OK,
@@ -775,7 +777,7 @@ async fn script_amplifier(rel: &str, lang: &str, src: &str, boot: fn(&AppState, 
                     let up = call(
                         &seed,
                         "POST",
-                        &format!("/v1/modules?verb={route}&kind=action&exec=public&lang={lang}&wall_ms=30000"),
+                        &format!("/act/modules?verb={route}&kind=action&exec=public&lang={lang}&wall_ms=30000"),
                         Some(&w.alice),
                         Some(lang),
                         src.as_bytes().to_vec(),
@@ -787,7 +789,7 @@ async fn script_amplifier(rel: &str, lang: &str, src: &str, boot: fn(&AppState, 
                     let put = call(
                         &seed,
                         "PUT",
-                        &format!("/v1/{}{v}/1", w.root),
+                        &format!("/act/{}{v}/1", w.root),
                         Some(&w.alice),
                         Some("application/json"),
                         body.into_bytes(),
@@ -803,7 +805,7 @@ async fn script_amplifier(rel: &str, lang: &str, src: &str, boot: fn(&AppState, 
                 );
                 let (_e, st) = w.fresh(role);
                 for v in ["j", "k"] {
-                    let g = call(&st, "GET", &format!("/v1/{}{v}/1", w.root), Some(&w.bob), None, Vec::new()).await;
+                    let g = call(&st, "GET", &format!("/act/{}{v}/1", w.root), Some(&w.bob), None, Vec::new()).await;
                     assert_eq!(g.status, StatusCode::OK, "{label} control: object {v} is readable: {}", g.text);
                     assert!(
                         !names_secret(&g.text),
@@ -870,7 +872,7 @@ async fn fenced_hook_still_shadows_the_ancestors_hook() {
                 let put = call(
                     &seed,
                     "PUT",
-                    &format!("/v1/{log}"),
+                    &format!("/act/{log}"),
                     Some(&w.alice),
                     Some("application/json"),
                     format!(r#"{{"x":"1","$policy":{OPEN_POLICY}}}"#).into_bytes(),
@@ -881,7 +883,7 @@ async fn fenced_hook_still_shadows_the_ancestors_hook() {
                     r#"function invoke(i){{ var e=JSON.parse(i); obj.setAt("{log}", String(e.object).replace(/[^A-Za-z0-9]/g,"_"), "1"); return "ok"; }}"#
                 );
                 let anc = format!("{}h/{{id}}:onCreate", w.root);
-                let up = call(&seed, "POST", &format!("/v1/modules?verb={anc}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), Some(&w.alice), Some("text/javascript"), src.into_bytes()).await;
+                let up = call(&seed, "POST", &format!("/act/modules?verb={anc}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), Some(&w.alice), Some("text/javascript"), src.into_bytes()).await;
                 assert_eq!(up.status, StatusCode::CREATED, "deploy the ancestor hook: {}", up.text);
                 let specific = format!("{}h/a/{{id}}:onCreate", w.root);
                 w.deploy(&seed, &w.alice, &specific, &w.wc, "").await;
@@ -893,7 +895,7 @@ async fn fenced_hook_still_shadows_the_ancestors_hook() {
                     let r = call(
                         &st,
                         "PUT",
-                        &format!("/v1/{}h/{o}/1", w.root),
+                        &format!("/act/{}h/{o}/1", w.root),
                         Some(&w.alice),
                         Some("application/json"),
                         br#"{"k":"v"}"#.to_vec(),
@@ -941,7 +943,7 @@ async fn a_failed_reset_keeps_every_declaration() {
         }
         let g = call(&st, "GET", &w.obj(), Some(&w.alice), None, Vec::new()).await;
         assert!(names_secret(&g.text), "[{label}] control: the owner still reads it: {}", g.text);
-        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b c".to_vec()).await;
+        let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b c".to_vec()).await;
         assert_eq!(
             r.status,
             StatusCode::OK,
@@ -965,7 +967,7 @@ async fn a_failed_reset_that_lost_the_code_blob_fences_the_verb() {
         assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
         let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
         assert!(!names_secret(&g.text), "[{label}] a failed reset served an owner-only property: {}", g.text);
-        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+        let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
         assert_eq!(
             r.status,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -998,7 +1000,10 @@ async fn a_failed_reset_that_cannot_list_deployments_refuses_until_a_reconcile()
         assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
         for (what, r) in [
             ("the data plane", call(&st, "GET", &w.obj(), None, None, Vec::new()).await),
-            ("a verb", call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await),
+            (
+                "a verb",
+                call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await,
+            ),
         ] {
             assert_eq!(
                 r.status,
@@ -1064,7 +1069,7 @@ async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() 
         w.fault.fail_deployments();
         assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
         let mcp = with_mcp(exec.clone(), st.store.clone());
-        let list = format!("/v1?prefix={}/&read_mask=secret&pageSize=100", w.root);
+        let list = format!("/act?prefix={}/&read_mask=secret&pageSize=100", w.root);
         let props = r#"{"dataProperties":[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]}"#;
         let mcp_list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
         let probe_body = w.probe.clone();
@@ -1073,38 +1078,38 @@ async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() 
         let cases: Vec<Case> = vec![
             ("the listing, anonymous", &st, "GET", list.clone(), anon, None, Vec::new()),
             ("the listing, another principal", &st, "GET", list.clone(), bob, None, Vec::new()),
-            ("the unfiltered listing", &st, "GET", "/v1".into(), bob, None, Vec::new()),
+            ("the unfiltered listing", &st, "GET", "/act".into(), bob, None, Vec::new()),
             ("an object subscribe", &st, "GET", w.obj(), bob, None, Vec::new()),
-            ("a host-topic subscribe", &st, "GET", "/v1/@host/checkpoint".into(), bob, None, Vec::new()),
+            ("a host-topic subscribe", &st, "GET", "/act/@host/checkpoint".into(), bob, None, Vec::new()),
             ("a data-plane write", &st, "PUT", w.obj(), bob, Some("application/json"), br#"{"secret":"x"}"#.to_vec()),
             ("a data-plane delete", &st, "DELETE", w.obj(), alice, None, Vec::new()),
             ("the policy meta read", &st, "GET", format!("{}?meta=policy", w.obj()), alice, None, Vec::new()),
-            ("a verb meta read", &st, "GET", format!("/v1/{route}/meta"), bob, None, Vec::new()),
-            ("a verb code read", &st, "GET", format!("/v1/{route}/code"), alice, None, Vec::new()),
+            ("a verb meta read", &st, "GET", format!("/act/{route}/meta"), bob, None, Vec::new()),
+            ("a verb code read", &st, "GET", format!("/act/{route}/code"), alice, None, Vec::new()),
             (
                 "a verb properties write",
                 &st,
                 "PUT",
-                format!("/v1/{route}/props"),
+                format!("/act/{route}/props"),
                 alice,
                 Some("application/json"),
                 props.as_bytes().to_vec(),
             ),
-            ("a verb delete", &st, "DELETE", format!("/v1/{route}"), alice, None, Vec::new()),
+            ("a verb delete", &st, "DELETE", format!("/act/{route}"), alice, None, Vec::new()),
             (
                 "a deploy over the verb",
                 &st,
                 "POST",
-                format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow"),
+                format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow"),
                 bob,
                 Some("application/wasm"),
                 probe_body,
             ),
             ("an operations listing", &st, "GET", "/operations".into(), bob, None, Vec::new()),
-            ("a schedule listing", &st, "GET", "/v1/schedules".into(), bob, None, Vec::new()),
-            ("a schedule read", &st, "GET", "/v1/schedules/none".into(), bob, None, Vec::new()),
-            ("a subscription listing", &st, "GET", "/v1/subscriptions".into(), bob, None, Vec::new()),
-            ("a subscription read", &st, "GET", "/v1/subscriptions/none".into(), bob, None, Vec::new()),
+            ("a schedule listing", &st, "GET", "/act/schedules".into(), bob, None, Vec::new()),
+            ("a schedule read", &st, "GET", "/act/schedules/none".into(), bob, None, Vec::new()),
+            ("a subscription listing", &st, "GET", "/act/subscriptions".into(), bob, None, Vec::new()),
+            ("a subscription read", &st, "GET", "/act/subscriptions/none".into(), bob, None, Vec::new()),
             (
                 "an MCP tool listing",
                 &mcp,
@@ -1286,7 +1291,7 @@ async fn an_isolating_parent_refuses_while_the_registry_is_unknown() {
         w.fault.fail_deployments();
         assert!(Executor::reset(pe.as_ref()).is_err(), "[{label}] the reset must report the failed wipe");
         assert!(pe.restore_refusal().is_some(), "[{label}] the wrapper reports what the inner executor knows");
-        let list = format!("/v1?prefix={}/&read_mask=secret", w.root);
+        let list = format!("/act?prefix={}/&read_mask=secret", w.root);
         for (what, method, path, who, ctype, body) in [
             ("the data plane", "GET", w.obj(), None, None, Vec::new()),
             ("a write", "PUT", w.obj(), Some(w.bob.as_str()), Some("application/json"), br#"{"secret":"x"}"#.to_vec()),
@@ -1322,7 +1327,7 @@ async fn a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_
             let r = call(
                 &seed,
                 "PUT",
-                &format!("/v1/{route}/props"),
+                &format!("/act/{route}/props"),
                 Some(&w.alice),
                 Some("application/json"),
                 loose.as_bytes().to_vec(),
@@ -1336,7 +1341,7 @@ async fn a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_
             let up = call(
                 &seed,
                 "POST",
-                &format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow"),
+                &format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow"),
                 Some(&w.alice),
                 Some("application/wasm"),
                 w.probe.clone(),
@@ -1356,7 +1361,7 @@ async fn a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_
                 "{label} this node kept the old, looser declaration after the peer narrowed it: {}",
                 g.text
             );
-            let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+            let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
             assert_eq!(
                 r.status,
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1379,7 +1384,7 @@ async fn a_damaged_code_blob_answers_unavailable_without_a_retry_hint() {
             w.fault.corrupt_get_blob(&w.sha_of(&format!("{}/{{id}}:open", w.root)));
             let (_e, st) = w.fresh(role);
             let label = format!("[{} {role:?}]", backend.name);
-            let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+            let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
             assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{label} a damaged blob answers 503: {}", r.text);
             assert_eq!(r.retry_after, None, "{label} a retry cannot clear damaged bytes");
             let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;

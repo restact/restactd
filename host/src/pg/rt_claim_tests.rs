@@ -90,7 +90,7 @@ fn pg_rt_a_claim_waiting_on_a_row_lock_leaves_the_runtime_serving() {
 
     // Control: the row key this test locks is the one the claim writes, so the lock below is not a guess.
     let ctl = format!("ctl-{tag}");
-    let (s, b) = rt.block_on(send(st.clone(), request("POST", &format!("/v1/{ROUTE}"), Some(&ctl), true)));
+    let (s, b) = rt.block_on(send(st.clone(), request("POST", &format!("/act/{ROUTE}"), Some(&ctl), true)));
     assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "control keyed call: {b}");
     let rows: i64 = aux
         .block_on(
@@ -121,7 +121,7 @@ fn pg_rt_a_claim_waiting_on_a_row_lock_leaves_the_runtime_serving() {
     let (post_tx, post_rx) = mpsc::channel();
     {
         let st = st.clone();
-        let uri = format!("/v1/{ROUTE}");
+        let uri = format!("/act/{ROUTE}");
         let key = key.clone();
         rt.spawn(async move {
             let _ = post_tx.send(send(st, request("POST", &uri, Some(&key), true)).await);
@@ -159,7 +159,7 @@ fn pg_rt_a_claim_waiting_on_a_row_lock_leaves_the_runtime_serving() {
         rx.recv_timeout(PROBE)
     };
     let health = probe(request("GET", "/healthz", None, false));
-    let data = probe(request("GET", "/v1/pgrt/obj", None, true));
+    let data = probe(request("GET", "/act/pgrt/obj", None, true));
     rollback(&mut locker);
 
     let (hs, _) = health
@@ -224,7 +224,7 @@ fn pg_rt_an_operation_create_waiting_on_the_owner_lock_leaves_the_runtime_servin
     let (post_tx, post_rx) = mpsc::channel();
     {
         let st = st.clone();
-        let uri = format!("/v1/{ROUTE}");
+        let uri = format!("/act/{ROUTE}");
         rt.spawn(async move {
             let mut req = request("POST", &uri, None, true);
             req.headers_mut().insert("prefer", "respond-async".parse().unwrap());
@@ -260,7 +260,7 @@ fn pg_rt_an_operation_create_waiting_on_the_owner_lock_leaves_the_runtime_servin
         rx.recv_timeout(PROBE)
     };
     let health = probe(request("GET", "/healthz", None, false));
-    let data = probe(request("GET", "/v1/pgrt/obj", None, true));
+    let data = probe(request("GET", "/act/pgrt/obj", None, true));
     rollback(&mut locker);
 
     let (hs, _) = health.unwrap_or_else(|_| {

@@ -32,7 +32,7 @@ info:
     features: [data-plane, object-listing]
 
 paths:
-  /v1/docs/{id}:wordCount:
+  /act/docs/{id}:wordCount:
     get:
       operationId: wordCount
       x-restact-verb:
@@ -57,7 +57,7 @@ paths:
                 properties:
                   count: { type: integer }
 
-  /v1/docs/{id}:summarize:
+  /act/docs/{id}:summarize:
     post:
       operationId: summarize
       x-restact-verb:
@@ -87,7 +87,7 @@ paths:
                   summary: { type: string }
                   language: { type: string }
 
-  /v1/docs/{id}:mismatched:
+  /act/docs/{id}:mismatched:
     get:
       operationId: mismatched
       x-restact-verb:
@@ -100,7 +100,7 @@ paths:
             application/json:
               schema: { type: object }
 
-  /v1/docs/{id}:bulkTag:
+  /act/docs/{id}:bulkTag:
     post:
       operationId: bulkTag
       x-restact-verb:
@@ -120,7 +120,7 @@ paths:
             application/json:
               schema: { type: object }
 
-  /v1/docs/{id}:legacyImport:
+  /act/docs/{id}:legacyImport:
     post:
       operationId: legacyImport
       x-restact-verb:
@@ -141,7 +141,7 @@ paths:
             application/json:
               schema: { type: object }
 
-  /v1/docs/{id}:
+  /act/docs/{id}:
     get:
       operationId: getDoc
       responses:
@@ -151,7 +151,7 @@ paths:
             application/json:
               schema: { type: object }
 
-  /v1/docs/{id}:refObject:
+  /act/docs/{id}:refObject:
     post:
       operationId: refObject
       x-restact-verb:
@@ -170,7 +170,7 @@ paths:
             application/json:
               schema: { type: object }
 
-  /v1/docs/{id}:refNonObject:
+  /act/docs/{id}:refNonObject:
     post:
       operationId: refNonObject
       x-restact-verb:

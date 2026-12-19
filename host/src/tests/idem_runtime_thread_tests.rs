@@ -339,7 +339,7 @@ fn keyed_post(
     respond_async: bool,
 ) -> impl std::future::Future<Output = (StatusCode, String)> {
     let st = st.clone();
-    let req = request("POST", &format!("/v1/{ROUTE}"), Some(key), respond_async);
+    let req = request("POST", &format!("/act/{ROUTE}"), Some(key), respond_async);
     async move { send(&st, req).await }
 }
 
@@ -389,7 +389,7 @@ async fn a_held_claim_leaves_the_runtime_serving_unrelated_requests() {
 
         let t = Instant::now();
         let health = tokio::time::timeout(PROBE, send(&fx.st, request("GET", "/healthz", None, false))).await;
-        let data = tokio::time::timeout(PROBE, send(&fx.st, request("GET", "/v1/rt/obj", None, false))).await;
+        let data = tokio::time::timeout(PROBE, send(&fx.st, request("GET", "/act/rt/obj", None, false))).await;
         let probed = t.elapsed();
         fx.rec.release();
 
@@ -550,7 +550,7 @@ fn post_as(
     key: &str,
 ) -> impl std::future::Future<Output = (StatusCode, axum::http::HeaderMap, String)> {
     let st = st.clone();
-    let req = request_as(who, "POST", &format!("/v1/{ROUTE}"), Some(key), false);
+    let req = request_as(who, "POST", &format!("/act/{ROUTE}"), Some(key), false);
     async move { send_h(&st, req).await }
 }
 
@@ -684,7 +684,7 @@ fn async_post(
     key: Option<&str>,
 ) -> impl std::future::Future<Output = (StatusCode, axum::http::HeaderMap, String)> {
     let st = st.clone();
-    let req = request_as(who, "POST", &format!("/v1/{ROUTE}"), key, true);
+    let req = request_as(who, "POST", &format!("/act/{ROUTE}"), key, true);
     async move { send_h(&st, req).await }
 }
 
@@ -731,7 +731,7 @@ async fn a_parked_operation_create_leaves_the_runtime_serving() {
 
         let t = Instant::now();
         let health = tokio::time::timeout(PROBE, send(&fx.st, request("GET", "/healthz", None, false))).await;
-        let data = tokio::time::timeout(PROBE, send(&fx.st, request("GET", "/v1/rt/obj", None, false))).await;
+        let data = tokio::time::timeout(PROBE, send(&fx.st, request("GET", "/act/rt/obj", None, false))).await;
         let probed = t.elapsed();
         fx.rec.release();
 

@@ -143,16 +143,16 @@ pol() { # <inherit 0|1> <read matcher>... -> a `$policy` body
   printf '{"$policy":{%s"read":[%s],"write":["owner"],"delete":["owner"]}}' "$([ "$inh" = 1 ] && printf '"inherit":true,')" "${r%,}"
 }
 put() { # <header> <path> <body> -> http code
-  curl -gs -o /dev/null -w '%{http_code}' -H "$1" -X PUT -H "$JA" -d "$3" "$B/v1/$2"
+  curl -gs -o /dev/null -w '%{http_code}' -H "$1" -X PUT -H "$JA" -d "$3" "$B/act/$2"
 }
 # pub <header> <topic> <marker>: a verb publishes {"m": marker} on topic (the deployed rfp/{id}:pub).
 pub() {
   curl -gs -o /dev/null -w '%{http_code}' -H "$1" -X POST -H "$JA" \
-    -d "$(printf '{"t":"%s","n":"note","d":"{\\"m\\":\\"%s\\"}"}' "$2" "$3")" "$B/v1/rfp/1:pub"
+    -d "$(printf '{"t":"%s","n":"note","d":"{\\"m\\":\\"%s\\"}"}' "$2" "$3")" "$B/act/rfp/1:pub"
 }
 # sse <header> <topic> <cursor|-> <hdr|after>: the frames a subscriber gets in 3 s (the stream stays open).
 sse() {
-  local args=(-gsN --max-time 3 -H "$1" -H 'Accept: text/event-stream') uri="$B/v1/$2"
+  local args=(-gsN --max-time 3 -H "$1" -H 'Accept: text/event-stream') uri="$B/act/$2"
   if [ "$3" != - ]; then
     if [ "$4" = after ]; then uri="$uri?after=$3"; else args+=(-H "Last-Event-ID: $3"); fi
   fi
@@ -182,18 +182,18 @@ matrix() {
   say "[$p] deploy the publisher verb"
   code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
 
   say "[$p] (1) the #78 scenario: narrow, publish, restore, resume"
   t="$p/r1"
-  code "[$p] alice creates $t readable by bob" 201 "-H" "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  code "[$p] alice creates $t readable by bob" 201 "-H" "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/act/$t"
   pubid "$AH" "$t" E0 >/dev/null
   e1="$(pubid "$AH" "$t" E1-before)"
   [ -n "$e1" ] && ok "[$p] the cursor event has an id ($e1)" || bad "[$p] no id for the cursor event"
-  code "[$p] alice narrows to owner" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner)" "$B/v1/$t"
+  code "[$p] alice narrows to owner" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner)" "$B/act/$t"
   pub "$AH" "$t" E2-hidden-while-out >/dev/null
   last="$(pubid "$AH" "$t" E2b-hidden-while-out)"
-  code "[$p] alice restores bob" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/v1/$t"
+  code "[$p] alice restores bob" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$t"
   pub "$AH" "$t" E3-after >/dev/null
   out="$(sse "$BH" "$t" "$e1" hdr)"
   resume "[$p] Last-Event-ID" "$out" E3-after E2-hidden-while-out E2b-hidden-while-out
@@ -208,35 +208,35 @@ matrix() {
 
   say "[$p] (2) inherited: an anchor's change, an intermediate policy created and removed"
   a="$p/a"; x="$p/a/x"; m="$p/a/m"; mx="$p/a/m/x"
-  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
-  code "[$p] child $x (no policy)" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$x"
+  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
+  code "[$p] child $x (no policy)" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
   e0="$(pubid "$AH" "$x" I0)"; pub "$AH" "$x" I1-secret >/dev/null
-  code "[$p] alice changes the anchor's policy" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob sub:carol)" "$B/v1/$a"
+  code "[$p] alice changes the anchor's policy" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob sub:carol)" "$B/act/$a"
   pub "$AH" "$x" I3-after >/dev/null
   resume "[$p] anchor change" "$(sse "$BH" "$x" "$e0" hdr)" I3-after I1-secret
   # a change the object does not depend on cuts nothing
   e0="$(pubid "$AH" "$x" J0)"; pub "$AH" "$x" J1-kept >/dev/null
   other="$p/other"
-  code "[$p] an unrelated anchor $other" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner)" "$B/v1/$other"
-  code "[$p] ...changes its policy" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$other"
+  code "[$p] an unrelated anchor $other" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner)" "$B/act/$other"
+  code "[$p] ...changes its policy" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$other"
   pub "$AH" "$x" J2 >/dev/null
   out="$(sse "$BH" "$x" "$e0" hdr)"
   has "[$p] an unrelated change withholds nothing" J1-kept "$out"
   [ "$(gaps "$out")" = 0 ] && ok "[$p] ...and sends no gap" || bad "[$p] an unrelated change produced a gap"
 
-  code "[$p] $mx under the anchor" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$mx"
+  code "[$p] $mx under the anchor" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$mx"
   e0="$(pubid "$AH" "$mx" M0)"; pub "$AH" "$mx" M1-secret >/dev/null
-  code "[$p] alice creates a policy on the intermediate $m" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$m"
+  code "[$p] alice creates a policy on the intermediate $m" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$m"
   pub "$AH" "$mx" M2-after >/dev/null
   resume "[$p] intermediate created" "$(sse "$BH" "$mx" "$e0" hdr)" M2-after M1-secret
   e0="$(pubid "$AH" "$mx" M3)"; pub "$AH" "$mx" M4-secret >/dev/null
-  code "[$p] alice removes the intermediate policy" 204 -H "$AH" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$m"
+  code "[$p] alice removes the intermediate policy" 204 -H "$AH" -X PUT -H "$JA" -d '{"$policy":null}' "$B/act/$m"
   pub "$AH" "$mx" M5-after >/dev/null
   resume "[$p] intermediate removed" "$(sse "$BH" "$mx" "$e0" hdr)" M5-after M4-secret
 
   say "[$p] (3) online reown cuts replay"
   o="$p/ro"
-  code "[$p] alice creates $o readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$o"
+  code "[$p] alice creates $o readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/act/$o"
   e0="$(pubid "$AH" "$o" R0)"; pub "$AH" "$o" R1-secret >/dev/null
   code "[$p] the operator reowns $o to carol" 200 -H "$OH" -X POST -H "$JA" -d "{\"from\":\"alice\",\"to\":\"carol\",\"path\":\"$o\",\"subtree\":false,\"dryRun\":false}" "$B/admin/reown"
   pub "$CH" "$o" R3-after >/dev/null
@@ -248,13 +248,13 @@ matrix() {
 
   say "[$p] (4) the mark is invisible and unwritable (the cargo test proves it exists)"
   for u in "$t" "$t?meta=policy" "$t?meta=provenance" "?prefix=$p/"; do
-    nbody "[$p] GET /v1/$u shows no mark" replay-floor -H "$AH" "$B/v1/$u"
+    nbody "[$p] GET /act/$u shows no mark" replay-floor -H "$AH" "$B/act/$u"
   done
-  code "[$p] a PUT naming \$replay-floor is 400" 400 -H "$AH" -X PUT -H "$JA" -d '{"$replay-floor":"x:0"}' "$B/v1/$t"
+  code "[$p] a PUT naming \$replay-floor is 400" 400 -H "$AH" -X PUT -H "$JA" -d '{"$replay-floor":"x:0"}' "$B/act/$t"
   code "[$p] deploy $p/{id}:inspect" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var r={}; try{ r.shape=JSON.stringify(obj.shape()); }catch(e){ r.shape="ERR"; } try{ r.get=String(obj.get("$replay-floor")); }catch(e){ r.get="ERR"; } try{ obj.set("$replay-floor","x:0"); r.set="WROTE"; }catch(e){ r.set="REFUSED"; } return JSON.stringify(r); }' \
-    "$B/v1/modules?verb=$p/%7Bid%7D:inspect&kind=action&object=allow&lang=text/javascript&$WALL"
-  out="$(curl -gs -H "$AH" -X POST -d x "$B/v1/$t:inspect")"
+    "$B/act/modules?verb=$p/%7Bid%7D:inspect&kind=action&object=allow&lang=text/javascript&$WALL"
+  out="$(curl -gs -H "$AH" -X POST -d x "$B/act/$t:inspect")"
   lacks "[$p] a verb's get/shape reveal no mark" replay-floor "$out"
   # The mark's value is "<epoch>:<seq>"; the name above would not appear in it.
   case "$out" in *'"get":"'[0-9a-z]*:[0-9]*'"'*) bad "[$p] a verb's get returned a mark-shaped value: $out";; *) ok "[$p] a verb's get returns no mark value";; esac
@@ -270,24 +270,24 @@ prop_cases() {
   say "[$p] (9) a write to a property a prop: matcher reads cuts replay (ADR-0158 D11)"
   code "[$p] deploy $p/{id}:setteam" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); obj.set(a.k, a.v); return "ok"; }' \
-    "$B/v1/modules?verb=$p/%7Bid%7D:setteam&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+    "$B/act/modules?verb=$p/%7Bid%7D:setteam&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
   code "[$p] deploy rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   for u in put verb; do
     t="$p/pr-$u"
-    code "[$p] $u: alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/v1/$t"
+    code "[$p] $u: alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/act/$t"
     e0="$(pubid "$AH" "$t" Z0)"; pub "$AH" "$t" Z1-secret >/dev/null
     if [ "$u" = put ]; then
-      code "[$p] $u: alice sets team=carol" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"carol"}' "$B/v1/$t"
+      code "[$p] $u: alice sets team=carol" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"carol"}' "$B/act/$t"
     else
-      code "[$p] $u: a verb sets team=carol" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"carol"}' "$B/v1/$t:setteam"
+      code "[$p] $u: a verb sets team=carol" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"carol"}' "$B/act/$t:setteam"
     fi
     pub "$AH" "$t" Z2-hidden-while-out >/dev/null
     if [ "$u" = put ]; then
-      code "[$p] $u: alice sets team=bob" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/v1/$t"
+      code "[$p] $u: alice sets team=bob" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/act/$t"
     else
-      code "[$p] $u: a verb sets team=bob" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"bob"}' "$B/v1/$t:setteam"
+      code "[$p] $u: a verb sets team=bob" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"bob"}' "$B/act/$t:setteam"
     fi
     pub "$AH" "$t" Z3-after >/dev/null
     out="$(sse "$BH" "$t" "$e0" hdr)"
@@ -295,12 +295,12 @@ prop_cases() {
   done
   say "[$p] (9) controls: a restated value and an unnamed property cut nothing"
   t="$p/pr-ctl"
-  code "[$p] alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/v1/$t"
+  code "[$p] alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/act/$t"
   e0="$(pubid "$AH" "$t" Y0)"; pub "$AH" "$t" Y1-kept >/dev/null
-  code "[$p] a PUT restating team" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/v1/$t"
-  code "[$p] a PUT of an unnamed property" 204 -H "$AH" -X PUT -H "$JA" -d '{"note":"n1"}' "$B/v1/$t"
-  code "[$p] a verb restating team" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"bob"}' "$B/v1/$t:setteam"
-  code "[$p] a verb writing an unnamed property" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"note","v":"n2"}' "$B/v1/$t:setteam"
+  code "[$p] a PUT restating team" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/act/$t"
+  code "[$p] a PUT of an unnamed property" 204 -H "$AH" -X PUT -H "$JA" -d '{"note":"n1"}' "$B/act/$t"
+  code "[$p] a verb restating team" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"bob"}' "$B/act/$t:setteam"
+  code "[$p] a verb writing an unnamed property" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"note","v":"n2"}' "$B/act/$t:setteam"
   pub "$AH" "$t" Y2 >/dev/null
   out="$(sse "$BH" "$t" "$e0" hdr)"
   has "[$p] the earlier event still replays" Y1-kept "$out"
@@ -315,9 +315,9 @@ prop_events_off_cases() {
   start_host $env RESTACT_DISABLE_EVENTS=1 || return
   code "[$p] (events off) deploy $p/{id}:setteam" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); obj.set(a.k, a.v); return "ok"; }' \
-    "$B/v1/modules?verb=$p/%7Bid%7D:setteam&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
-  code "[$p] (events off) alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/v1/$t"
-  code "[$p] (events off) a verb sets team=carol" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"carol"}' "$B/v1/$t:setteam"
+    "$B/act/modules?verb=$p/%7Bid%7D:setteam&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] (events off) alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/act/$t"
+  code "[$p] (events off) a verb sets team=carol" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"carol"}' "$B/act/$t:setteam"
   on_disk '"pending' && bad "[$p] (events off) a pending mark was left" || ok "[$p] (events off) no pending mark is left"
 }
 
@@ -325,10 +325,10 @@ tombstone_cases() {
   local p="$1" a x e0 u ux out k
   say "[$p] (8) deleting a marked anchor leaves a tombstone"
   a="$p/ta"; x="$p/ta/x"
-  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
-  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$x"
+  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
+  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
   e0="$(pubid "$AH" "$x" T0)"; pub "$AH" "$x" T1-secret >/dev/null
-  code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/v1/$a"
+  code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/act/$a"
   on_disk "@replay-floor/$a" && ok "[$p] the deletion stored a tombstone" || bad "[$p] no @replay-floor/$a key in the data dir after deleting a marked anchor"
   pub "$AH" "$x" T3-after >/dev/null
   out="$(sse "$CH" "$x" - hdr)"
@@ -340,16 +340,16 @@ tombstone_cases() {
   resume "[$p] bob after the deletion (?after=)" "$(sse "$BH" "$x" "$e0" after)" T3-after T1-secret
 
   say "[$p] (8) re-creating the path without a policy does not lift it"
-  code "[$p] alice re-creates $a with no policy" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$a"
+  code "[$p] alice re-creates $a with no policy" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$a"
   pub "$AH" "$x" T4-after >/dev/null
   resume "[$p] after the re-creation" "$(sse "$AH" "$x" "$e0" hdr)" T4-after T1-secret
 
   say "[$p] (8) an unmarked policy leaves no tombstone and cuts nothing"
   u="$p/tu"; ux="$p/tu/x"
-  code "[$p] $u with an unmarked policy" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/v1/$u"
-  code "[$p] child $ux" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$ux"
+  code "[$p] $u with an unmarked policy" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$u"
+  code "[$p] child $ux" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$ux"
   e0="$(pubid "$AH" "$ux" U0)"; pub "$AH" "$ux" U1-kept >/dev/null
-  code "[$p] alice deletes $u" 204 -H "$AH" -X DELETE "$B/v1/$u"
+  code "[$p] alice deletes $u" 204 -H "$AH" -X DELETE "$B/act/$u"
   pub "$AH" "$ux" U2 >/dev/null
   on_disk "@replay-floor/$u" && bad "[$p] an unmarked policy's deletion left a tombstone" || ok "[$p] no tombstone for an unmarked policy"
   out="$(sse "$AH" "$ux" "$e0" hdr)"
@@ -358,10 +358,10 @@ tombstone_cases() {
 
   say "[$p] (8) the reserved key is unreachable and unlisted (needs the tombstone above)"
   for k in GET PUT PATCH DELETE; do
-    code "[$p] $k /v1/@replay-floor/$a is 400" 400 -H "$AH" -X "$k" -H "$JA" -d '{"k":"v"}' "$B/v1/@replay-floor/$a"
+    code "[$p] $k /act/@replay-floor/$a is 400" 400 -H "$AH" -X "$k" -H "$JA" -d '{"k":"v"}' "$B/act/@replay-floor/$a"
   done
   for k in "" "?prefix=@replay-floor/" "?prefix=$p/"; do
-    nbody "[$p] GET /v1$k lists no tombstone" replay-floor -H "$AH" "$B/v1$k"
+    nbody "[$p] GET /act$k lists no tombstone" replay-floor -H "$AH" "$B/act$k"
   done
   on_disk "@replay-floor/$a" && ok "[$p] the refused requests left the tombstone" || bad "[$p] the tombstone is gone or never existed"
 }
@@ -372,14 +372,14 @@ durable_cases() {
   start_host $env RESTACT_DURABLE_EVENTS=1 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   t="$p/d1"; ctl="$p/dctl"
-  code "[$p] create $t" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
-  code "[$p] create the control $ctl (never changed)" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$ctl"
+  code "[$p] create $t" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/act/$t"
+  code "[$p] create the control $ctl (never changed)" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/act/$ctl"
   e1="$(pubid "$AH" "$t" D1)"; cursor="$(pubid "$AH" "$ctl" C1)"; pub "$AH" "$ctl" C2-kept >/dev/null
-  code "[$p] alice narrows" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner)" "$B/v1/$t"
+  code "[$p] alice narrows" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner)" "$B/act/$t"
   pub "$AH" "$t" D2-secret >/dev/null
-  code "[$p] alice restores" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/v1/$t"
+  code "[$p] alice restores" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$t"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
   out="$(sse "$BH" "$ctl" "$cursor" hdr)"
   has "[$p] control: the durable log replays after a restart (the log is live)" C2-kept "$out"
@@ -398,11 +398,11 @@ durable_cases() {
   start_host $env || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   t="$p/n1"; old="$p/noise"
-  code "[$p] create the noise topic" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$old"
+  code "[$p] create the noise topic" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$old"
   for i in 1 2 3 4 5 6 7 8; do pub "$AH" "$old" "noise$i" >/dev/null; done
-  code "[$p] create $t with a policy (a mark at a high seq)" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  code "[$p] create $t with a policy (a mark at a high seq)" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/act/$t"
   KEEP_DATA=1 start_host $env || return
   pub "$AH" "$t" N1-new >/dev/null
   out="$(sse "$BH" "$t" - hdr)"
@@ -423,12 +423,12 @@ tombstone_durable_cases() {
   start_host $env RESTACT_DURABLE_EVENTS=1 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/xa"; x="$p/xa/x"
-  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
-  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$x"
+  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
+  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
   e0="$(pubid "$AH" "$x" X0)"; pub "$AH" "$x" X1-secret >/dev/null
-  code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/v1/$a"
+  code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/act/$a"
   on_disk "@replay-floor/$a" && ok "[$p] the tombstone is stored" || bad "[$p] no tombstone after deleting a marked anchor"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
   sleep 1
@@ -442,8 +442,8 @@ tombstone_durable_cases() {
   sleep 2
   on_disk "@replay-floor/$a" && ok "[$p] a restart without the log keeps the tombstone of the epoch the log records" || bad "[$p] the boot sweep removed a tombstone whose epoch a durable boot resumes"
   b="$p/xb"
-  code "[$p] (no log) anchor $b" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$b"
-  code "[$p] (no log) alice deletes it" 204 -H "$AH" -X DELETE "$B/v1/$b"
+  code "[$p] (no log) anchor $b" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$b"
+  code "[$p] (no log) alice deletes it" 204 -H "$AH" -X DELETE "$B/act/$b"
   on_disk "@replay-floor/$b" && ok "[$p] (no log) a tombstone of this boot's epoch is stored" || bad "[$p] (no log) no tombstone"
   KEEP_DATA=1 start_host $env || return
   wait_gone "@replay-floor/$b" && ok "[$p] the next boot sweeps it: that epoch is neither logged nor retained" || bad "[$p] the tombstone of an epoch nothing can resume is still in the data dir 10 s after boot"
@@ -465,19 +465,19 @@ tombstone_budget_cases() {
   start_host $env RESTACT_DURABLE_EVENTS=1 RESTACT_EVENT_TOTAL_MAX_BYTES=4000 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/ba"; x="$p/ba/x"
-  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
-  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$x"
+  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
+  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
   e0="$(pubid "$AH" "$x" B0)"; pub "$AH" "$x" B1-secret >/dev/null
-  code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/v1/$a"
-  code "[$p] noise topic" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$p/bnoise"
+  code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/act/$a"
+  code "[$p] noise topic" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$p/bnoise"
   for i in $(seq 1 40); do pub "$AH" "$p/bnoise" "n$i" >/dev/null; done
   # A sweepable tombstone that sorts after $a's, made on a boot that keeps no log: once the small-budget boot has
   # swept it, that boot's sweep has passed $a.
   KEEP_DATA=1 start_host $env || return
-  code "[$p] (no log) anchor $p/bz" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$p/bz"
-  code "[$p] (no log) alice deletes it" 204 -H "$AH" -X DELETE "$B/v1/$p/bz"
+  code "[$p] (no log) anchor $p/bz" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$p/bz"
+  code "[$p] (no log) alice deletes it" 204 -H "$AH" -X DELETE "$B/act/$p/bz"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 RESTACT_EVENT_TOTAL_MAX_BYTES=4000 || return
   wait_gone "@replay-floor/$p/bz" && ok "[$p] the small-budget boot's sweep ran (the sibling tombstone is gone)" || bad "[$p] the boot sweep never removed the sibling tombstone"
   on_disk "@replay-floor/$a" && ok "[$p] the small-budget boot keeps the tombstone" || bad "[$p] the sweep read only the rings and removed a tombstone the log still needs"
@@ -496,17 +496,17 @@ tombstone_nondurable_cases() {
   start_host $env RESTACT_DURABLE_EVENTS=1 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/na"; x="$p/na/x"
-  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
-  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$x"
+  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
+  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
   e0="$(pubid "$AH" "$x" N0)"; pub "$AH" "$x" N1-secret >/dev/null
   KEEP_DATA=1 start_host $env || return
-  code "[$p] (no log) alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/v1/$a"
+  code "[$p] (no log) alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/act/$a"
   on_disk "@replay-floor/$a" && ok "[$p] (no log) the tombstone is stored" || bad "[$p] (no log) no tombstone"
   # A sweepable sibling: once the next boot has removed it, that boot's sweep has run.
-  code "[$p] (no log) anchor $p/nz" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$p/nz"
-  code "[$p] (no log) alice deletes it" 204 -H "$AH" -X DELETE "$B/v1/$p/nz"
+  code "[$p] (no log) anchor $p/nz" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$p/nz"
+  code "[$p] (no log) alice deletes it" 204 -H "$AH" -X DELETE "$B/act/$p/nz"
   KEEP_DATA=1 start_host $env || return
   wait_gone "@replay-floor/$p/nz" && ok "[$p] the second boot's sweep ran (the sibling tombstone is gone)" || bad "[$p] the boot sweep never removed the sibling tombstone"
   on_disk "@replay-floor/$a" && ok "[$p] a second boot without the log keeps it (the log holds events under the path)" || bad "[$p] the boot sweep removed a tombstone whose subtree the durable log still holds"
@@ -527,8 +527,8 @@ tombstone_events_off_cases() {
   start_host $env RESTACT_DISABLE_EVENTS=1 || return
   for i in 1 2 3; do
     a="$p/oa$i"
-    code "[$p] (events off) anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
-    code "[$p] (events off) alice deletes it" 204 -H "$AH" -X DELETE "$B/v1/$a"
+    code "[$p] (events off) anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
+    code "[$p] (events off) alice deletes it" 204 -H "$AH" -X DELETE "$B/act/$a"
   done
   on_disk "@replay-floor/$p/oa1" && ok "[$p] (events off) the tombstones are stored" || bad "[$p] (events off) no tombstone"
   KEEP_DATA=1 start_host $env RESTACT_DISABLE_EVENTS=1 || return
@@ -543,12 +543,12 @@ durable_toggle_cases() {
   start_host $env RESTACT_DURABLE_EVENTS=1 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   t="$p/tg1"
-  code "[$p] create $t readable by alice only" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  code "[$p] create $t readable by alice only" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner | sed 's/^{/{"k":"v",/')" "$B/act/$t"
   e1="$(pubid "$AH" "$t" G1)"; pub "$AH" "$t" G2-secret >/dev/null
   KEEP_DATA=1 start_host $env || return
-  code "[$p] with the log off, alice widens read to bob" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/v1/$t"
+  code "[$p] with the log off, alice widens read to bob" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$t"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
   pub "$AH" "$t" G3-after >/dev/null
   out="$(sse "$BH" "$t" - hdr)"
@@ -566,17 +566,17 @@ late_cases() {
   say "[$p] (10) a verb's events published while the topic's policy changes are replaced by a gap"
   code "[$p] alice deploys rfp/{id}:late" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); var s = Date.now(); while (Date.now() - s < a.s) {} return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:late&event=allow&kind=action&lang=text/javascript&exec=public&fuel=100000000000&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:late&event=allow&kind=action&lang=text/javascript&exec=public&fuel=100000000000&$WALL"
   f="$(mktemp "$RUN_DIR/late.XXXXXX")"
   late_body() { printf '{"t":"%s","n":"note","d":"{\\"m\\":\\"%s\\"}","s":%s}' "$1" "$2" "$3"; }
 
   # control: no policy change during the run, so the verb's event is delivered and no gap is sent
   t="$p/lv0"
-  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
-  curl -gsN --max-time 6 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/act/$t"
+  curl -gsN --max-time 6 -H "$BH" -H 'Accept: text/event-stream' "$B/act/$t" >"$f" 2>/dev/null &
   sp=$!
   sleep 1
-  code "[$p] the verb runs (control)" 200 -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LC-live 0)" "$B/v1/rfp/lc0:late"
+  code "[$p] the verb runs (control)" 200 -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LC-live 0)" "$B/act/rfp/lc0:late"
   wait "$sp" 2>/dev/null
   out="$(cat "$f")"
   has "[$p] with no change during the run the verb's event is delivered" LC-live "$out"
@@ -584,14 +584,14 @@ late_cases() {
 
   # the race: the policy change commits while the worker spins
   t="$p/lv1"
-  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
-  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/act/$t"
+  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/act/$t" >"$f" 2>/dev/null &
   sp=$!
   sleep 1
-  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LV-hidden 6000)" "$B/v1/rfp/lc1:late" >"$f.code" &
+  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LV-hidden 6000)" "$B/act/rfp/lc1:late" >"$f.code" &
   vp=$!
   sleep 1.5
-  code "[$p] alice changes $t's policy while the verb runs" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob sub:carol)" "$B/v1/$t"
+  code "[$p] alice changes $t's policy while the verb runs" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob sub:carol)" "$B/act/$t"
   wait "$vp" 2>/dev/null; wait "$sp" 2>/dev/null
   [ "$(cat "$f.code")" = 200 ] && ok "[$p] the verb ran to completion across the change" || bad "[$p] the held verb call answered $(cat "$f.code")"
   out="$(cat "$f")"
@@ -602,16 +602,16 @@ late_cases() {
 
   # a subscriber the change revokes is sent nothing for the dropped run, where a reader is sent the gap
   t="$p/lv2"
-  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
-  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/act/$t"
+  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/act/$t" >"$f" 2>/dev/null &
   sp=$!
-  curl -gsN --max-time 14 -H "$AH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.owner" 2>/dev/null &
+  curl -gsN --max-time 14 -H "$AH" -H 'Accept: text/event-stream' "$B/act/$t" >"$f.owner" 2>/dev/null &
   op=$!
   sleep 1
-  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LV-revoked 6000)" "$B/v1/rfp/lc2:late" >"$f.code" &
+  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LV-revoked 6000)" "$B/act/rfp/lc2:late" >"$f.code" &
   vp=$!
   sleep 1.5
-  code "[$p] alice revokes bob from $t while the verb runs" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner)" "$B/v1/$t"
+  code "[$p] alice revokes bob from $t while the verb runs" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner)" "$B/act/$t"
   wait "$vp" 2>/dev/null; wait "$sp" 2>/dev/null; wait "$op" 2>/dev/null
   out="$(cat "$f.owner")"
   [ "$(gaps "$out")" = 1 ] && ok "[$p] the owner's stream gets the one gap (the run's events were dropped)" || bad "[$p] wanted one gap on the owner's stream, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
@@ -631,27 +631,27 @@ own_commit_cases() {
   say "[$p] (11) a verb's event published before or after its own authorization commit"
   code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   code "[$p] alice deploys $p/{id}:planset" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, "note", a.d); var s = Date.now(); while (Date.now() - s < 1500) {} obj.set("team", a.v); return "ok"; }' \
-    "$B/v1/modules?verb=$p/%7Bid%7D:planset&event=allow&kind=action&lang=text/javascript&exec=public&object=allow&fuel=100000000000&$WALL"
+    "$B/act/modules?verb=$p/%7Bid%7D:planset&event=allow&kind=action&lang=text/javascript&exec=public&object=allow&fuel=100000000000&$WALL"
   code "[$p] alice deploys $p/{id}:setpub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); obj.set("team", a.v); publish(a.t, "note", a.d); return "ok"; }' \
-    "$B/v1/modules?verb=$p/%7Bid%7D:setpub&event=allow&kind=action&lang=text/javascript&exec=public&object=allow&$WALL"
+    "$B/act/modules?verb=$p/%7Bid%7D:setpub&event=allow&kind=action&lang=text/javascript&exec=public&object=allow&$WALL"
   f="$(mktemp "$RUN_DIR/own.XXXXXX")"
 
   # before: the event is published while bob may read the topic, then the run's commit hands it to carol
   t="$p/oc1"
-  code "[$p] $t created with team=carol" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj carol)" "$B/v1/$t"
+  code "[$p] $t created with team=carol" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj carol)" "$B/act/$t"
   e0="$(pubid "$AH" "$t" OC0)"
-  curl -gsN --max-time 14 -H "$CH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.carol" 2>/dev/null &
+  curl -gsN --max-time 14 -H "$CH" -H 'Accept: text/event-stream' "$B/act/$t" >"$f.carol" 2>/dev/null &
   cp=$!
   sleep 1
-  code "[$p] alice hands $t to bob" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/v1/$t"
-  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.bob" 2>/dev/null &
+  code "[$p] alice hands $t to bob" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/act/$t"
+  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/act/$t" >"$f.bob" 2>/dev/null &
   bp=$!
   sleep 1
-  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","d":"{\"m\":\"PLAN-FOR-BOB\"}","v":"carol"}' "$B/v1/$t:planset" >"$f.code"
+  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","d":"{\"m\":\"PLAN-FOR-BOB\"}","v":"carol"}' "$B/act/$t:planset" >"$f.code"
   [ "$(cat "$f.code")" = 200 ] && ok "[$p] the verb ran and handed $t to carol" || bad "[$p] the verb answered $(cat "$f.code")"
   pub "$AH" "$t" CTRL-pub-after >/dev/null
   wait "$cp" 2>/dev/null; wait "$bp" 2>/dev/null
@@ -674,12 +674,12 @@ own_commit_cases() {
 
   # after: the event is published after the run's own commit, so a capture point could not tell it from a late one
   t="$p/oc2"
-  code "[$p] $t created with team=carol" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj carol)" "$B/v1/$t"
-  curl -gsN --max-time 9 -H "$CH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.carol" 2>/dev/null &
+  code "[$p] $t created with team=carol" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj carol)" "$B/act/$t"
+  curl -gsN --max-time 9 -H "$CH" -H 'Accept: text/event-stream' "$B/act/$t" >"$f.carol" 2>/dev/null &
   cp=$!
   sleep 1
-  code "[$p] alice hands $t to bob" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/v1/$t"
-  code "[$p] a verb hands $t to carol and then publishes" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","d":"{\"m\":\"AFTER-THE-COMMIT\"}","v":"carol"}' "$B/v1/$t:setpub"
+  code "[$p] alice hands $t to bob" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/act/$t"
+  code "[$p] a verb hands $t to carol and then publishes" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","d":"{\"m\":\"AFTER-THE-COMMIT\"}","v":"carol"}' "$B/act/$t:setpub"
   pub "$AH" "$t" CTRL-pub-later >/dev/null
   wait "$cp" 2>/dev/null
   out="$(cat "$f.carol")"
@@ -699,16 +699,16 @@ quiet_runs_case() {
   say "[$p] (12) a resume across isolated runs that publish nothing gets no gap"
   code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   code "[$p] alice deploys rfp/{id}:nop" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:nop&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:nop&kind=action&lang=text/javascript&exec=public&$WALL"
   t="$p/qr"
-  code "[$p] alice creates $t" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$t"
+  code "[$p] alice creates $t" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$t"
   e1="$(pubid "$AH" "$t" QR1)"
   [ -n "$e1" ] && ok "[$p] the cursor event has an id ($e1)" || bad "[$p] no id for the cursor event"
   for i in 1 2 3; do
-    code "[$p] a run that publishes nothing ($i)" 200 -H "$AH" -X POST -H "$JA" -d '{}' "$B/v1/rfp/qr$i:nop"
+    code "[$p] a run that publishes nothing ($i)" 200 -H "$AH" -X POST -H "$JA" -d '{}' "$B/act/rfp/qr$i:nop"
   done
   pub "$AH" "$t" QR2 >/dev/null
   out="$(sse "$AH" "$t" "$e1" hdr)"
@@ -723,19 +723,19 @@ live_control_case() {
   say "[$p] (13) a stream that keeps up loses nothing across a harmless policy edit"
   code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   t="$p/lc"
-  code "[$p] $t created readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/v1/$t"
+  code "[$p] $t created readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$t"
   f="$(mktemp "$RUN_DIR/lc.XXXXXX")"
-  curl -gsN --max-time 8 -D "$f.hdr" -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  curl -gsN --max-time 8 -D "$f.hdr" -H "$BH" -H 'Accept: text/event-stream' "$B/act/$t" >"$f" 2>/dev/null &
   bp=$!
   # The response head is sent once the subscription is live, so a publish after it cannot miss the stream.
   for _ in $(seq 1 100); do grep -q '^HTTP/' "$f.hdr" 2>/dev/null && break; sleep 0.1; done
-  code "[$p] a verb publishes before the edit" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","n":"note","d":"{\"m\":\"LC-BEFORE\"}"}' "$B/v1/rfp/1:pub"
+  code "[$p] a verb publishes before the edit" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","n":"note","d":"{\"m\":\"LC-BEFORE\"}"}' "$B/act/rfp/1:pub"
   sleep 1
-  code "[$p] alice adds a reader (a harmless edit)" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob sub:carol)" "$B/v1/$t"
+  code "[$p] alice adds a reader (a harmless edit)" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob sub:carol)" "$B/act/$t"
   sleep 1
-  code "[$p] a verb publishes after the edit" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","n":"note","d":"{\"m\":\"LC-AFTER\"}"}' "$B/v1/rfp/1:pub"
+  code "[$p] a verb publishes after the edit" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","n":"note","d":"{\"m\":\"LC-AFTER\"}"}' "$B/act/rfp/1:pub"
   wait "$bp" 2>/dev/null
   out="$(cat "$f")"; rm -f "$f" "$f.hdr"
   has "[$p] the event before the edit is delivered" LC-BEFORE "$out"

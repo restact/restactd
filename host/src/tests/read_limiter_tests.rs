@@ -246,7 +246,7 @@ async fn l1_a_full_node_answers_503_after_the_wait() {
     let lim = ReadLimiter::new(Some(1), None, WAIT);
     let _held = lim.acquire(false, "").await.expect("first permit");
     let t = Instant::now();
-    let resp = lim.acquire(false, "/v1/x").await.err().expect("the node is full");
+    let resp = lim.acquire(false, "/act/x").await.err().expect("the node is full");
     let elapsed = t.elapsed();
     assert!(elapsed >= WAIT - Duration::from_millis(10), "refused after {elapsed:?}, before the wait");
     let r = read_resp(resp).await;
@@ -330,15 +330,15 @@ async fn busy_cell(authed: bool, method: &str, uri: &str, who: Option<&str>, wha
 }
 
 async fn s1_listing_get() {
-    busy_cell(true, "GET", "/v1", Some("alice"), "GET /v1").await;
+    busy_cell(true, "GET", "/act", Some("alice"), "GET /act").await;
 }
 
 async fn s2_listing_head() {
-    busy_cell(true, "HEAD", "/v1", Some("alice"), "HEAD /v1").await;
+    busy_cell(true, "HEAD", "/act", Some("alice"), "HEAD /act").await;
 }
 
 async fn s3_meta_facet() {
-    busy_cell(true, "GET", "/v1/doc?meta=policy", Some("alice"), "?meta=policy").await;
+    busy_cell(true, "GET", "/act/doc?meta=policy", Some("alice"), "?meta=policy").await;
 }
 
 async fn s4_discovery() {
@@ -361,11 +361,11 @@ async fn s5_openapi() {
 }
 
 async fn s6_verb_code_read() {
-    busy_cell(true, "GET", "/v1/gate:run/code", Some("alice"), ":verb/code").await;
+    busy_cell(true, "GET", "/act/gate:run/code", Some("alice"), ":verb/code").await;
 }
 
 async fn s7_verb_policy_read() {
-    busy_cell(true, "GET", "/v1/gate:run/policy", Some("alice"), ":verb/policy").await;
+    busy_cell(true, "GET", "/act/gate:run/policy", Some("alice"), ":verb/policy").await;
 }
 
 /// The facet tool answers a structured tool error carrying the status and code (MCP has no header).
@@ -409,8 +409,8 @@ async fn s10_uncovered_routes_are_not_held_up() {
     let (st, _store) = built(false, 1, None, WAIT);
     let _held = hold(&st).await;
     let t = Instant::now();
-    assert_busy(&send(&st, "GET", "/v1", None).await, t.elapsed(), "a listing is the covered control");
-    for (method, uri) in [("GET", "/v1/doc"), ("GET", "/healthz"), ("GET", "/readyz"), ("PUT", "/v1/other")] {
+    assert_busy(&send(&st, "GET", "/act", None).await, t.elapsed(), "a listing is the covered control");
+    for (method, uri) in [("GET", "/act/doc"), ("GET", "/healthz"), ("GET", "/readyz"), ("PUT", "/act/other")] {
         let t = Instant::now();
         let r = send(&st, method, uri, None).await;
         assert!(r.status.is_success(), "{method} {uri} with the read limiter full: {} {}", r.status, r.body);
@@ -443,7 +443,7 @@ async fn subscribe(st: &Arc<AppState>, uri: &str) -> Resp {
 async fn s11_subscribe_gate_reads_the_store_off_the_runtime_thread() {
     let (st, store) = built(false, 64, None, WAIT);
     store.record_reads();
-    let r = subscribe(&st, "/v1/doc").await;
+    let r = subscribe(&st, "/act/doc").await;
     assert_eq!(r.status, StatusCode::OK);
     let rt = std::thread::current().id();
     let reads = store.recorded_reads();
@@ -457,17 +457,17 @@ async fn s11_subscribe_gate_reads_the_store_off_the_runtime_thread() {
 
 async fn s12_subscribe_answers_503_when_the_read_limiter_is_full() {
     let (st, _store) = built(false, 1, None, WAIT);
-    let free = subscribe(&st, "/v1/doc").await;
+    let free = subscribe(&st, "/act/doc").await;
     assert_eq!(free.status, StatusCode::OK, "subscribe with a free permit");
     assert_eq!(st.read_limiter.available().0, 1, "the permit is returned once the gate's read ends");
     let held = hold(&st).await;
     let t = Instant::now();
-    let r = subscribe(&st, "/v1/doc").await;
+    let r = subscribe(&st, "/act/doc").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(r.headers.get(header::RETRY_AFTER).map(|v| v.as_bytes()), Some(&b"1"[..]), "Retry-After");
     assert!(t.elapsed() >= WAIT - Duration::from_millis(10), "refused after {:?}, before the wait", t.elapsed());
     drop(held);
-    assert_eq!(subscribe(&st, "/v1/doc").await.status, StatusCode::OK);
+    assert_eq!(subscribe(&st, "/act/doc").await.status, StatusCode::OK);
 }
 
 /// [`subscribe`] as `who`; a refusal's body is read, an opened stream is dropped unread.
@@ -544,7 +544,7 @@ fn assert_head_reads(probe: &HeadProbe, want: usize, what: &str) {
 async fn s13_subscribe_head_read_runs_on_the_blocking_pool_under_the_permit() {
     let (st, _store) = built(false, 1, None, WAIT);
     let probe = HeadProbe::install(&st);
-    assert_eq!(subscribe(&st, "/v1/doc").await.status, StatusCode::OK);
+    assert_eq!(subscribe(&st, "/act/doc").await.status, StatusCode::OK);
     assert_head_reads(&probe, 1, "object topic");
 }
 
@@ -560,7 +560,7 @@ fn s11_subscribe_gate_head_cases() {
 async fn s14_subtree_subscribe_head_reads_run_on_the_blocking_pool_under_the_permit() {
     let (st, _store) = built(false, 1, None, WAIT);
     let probe = HeadProbe::install(&st);
-    assert_eq!(subscribe(&st, "/v1/doc?scope=subtree").await.status, StatusCode::OK);
+    assert_eq!(subscribe(&st, "/act/doc?scope=subtree").await.status, StatusCode::OK);
     assert_head_reads(&probe, 2, "subtree scope");
     until("the permit to return", || st.read_limiter.available().0 == 1).await;
 }
@@ -570,11 +570,11 @@ async fn s15_subtree_subscribe_answers_503_without_a_head_read_when_the_limiter_
     let probe = HeadProbe::install(&st);
     let held = hold(&st).await;
     let t = Instant::now();
-    let r = subscribe_as(&st, "/v1/doc?scope=subtree", None).await;
+    let r = subscribe_as(&st, "/act/doc?scope=subtree", None).await;
     assert_busy(&r, t.elapsed(), "a subtree subscribe");
     assert!(probe.seen().is_empty(), "a refused subscribe read the log head: {:?}", probe.seen());
     drop(held);
-    assert_eq!(subscribe(&st, "/v1/doc?scope=subtree").await.status, StatusCode::OK);
+    assert_eq!(subscribe(&st, "/act/doc?scope=subtree").await.status, StatusCode::OK);
 }
 
 #[test]
@@ -588,15 +588,15 @@ fn s14_subtree_subscribe_answers_cases() {
 
 async fn s16_host_topic_subscribe_takes_a_read_permit_after_its_auth_check() {
     let (st, _store) = built(true, 1, None, WAIT);
-    let free = subscribe_as(&st, "/v1/@host/probe", Some("alice")).await;
+    let free = subscribe_as(&st, "/act/@host/probe", Some("alice")).await;
     assert_eq!(free.status, StatusCode::OK, "a host-topic subscribe with a free permit");
     until("the host-topic subscribe's permit to return", || st.read_limiter.available().0 == 1).await;
     let held = hold(&st).await;
     let t = Instant::now();
-    let r = subscribe_as(&st, "/v1/@host/probe", Some("alice")).await;
+    let r = subscribe_as(&st, "/act/@host/probe", Some("alice")).await;
     assert_busy(&r, t.elapsed(), "a host-topic subscribe");
     // The 401 comes first: an unauthenticated caller learns nothing about how busy the node is.
-    let anon = subscribe_as(&st, "/v1/@host/probe", None).await;
+    let anon = subscribe_as(&st, "/act/@host/probe", None).await;
     assert_eq!(anon.status, StatusCode::UNAUTHORIZED, "{}", anon.body);
     assert_eq!(st.read_limiter.available().0, 0, "the refusals took no permit");
     drop(held);
@@ -618,11 +618,11 @@ async fn s17_a_full_anonymous_share_answers_an_event_subscribe_429() {
     let (st, _store) = built(true, 2, Some(1), Duration::from_secs(10));
     let Ok(share) = st.read_limiter.acquire(true, "").await else { panic!("the share's one slot") };
     let t = Instant::now();
-    let r = subscribe_as(&st, "/v1/doc", None).await;
+    let r = subscribe_as(&st, "/act/doc", None).await;
     assert!(t.elapsed() < Duration::from_secs(5), "refused at once, not after the wait: {:?}", t.elapsed());
     assert_quota(&r, "an anonymous subscribe");
     assert_eq!(
-        subscribe_as(&st, "/v1/doc", Some("alice")).await.status,
+        subscribe_as(&st, "/act/doc", Some("alice")).await.status,
         StatusCode::OK,
         "an authenticated subscribe is spared"
     );
@@ -655,12 +655,12 @@ async fn d1_a_parked_listing_fills_the_limiter_and_the_data_plane_carries_on() {
     let (st, store) = built(false, 1, None, WAIT);
     let park = park_next_query(&store);
     let st2 = st.clone();
-    let parked = tokio::spawn(async move { send(&st2, "GET", "/v1", None).await });
+    let parked = tokio::spawn(async move { send(&st2, "GET", "/act", None).await });
     park.wait_reached().await;
     let t = Instant::now();
-    let r = send(&st, "GET", "/v1", None).await;
+    let r = send(&st, "GET", "/act", None).await;
     assert_busy(&r, t.elapsed(), "a further listing");
-    assert!(send(&st, "PUT", "/v1/during", None).await.status.is_success(), "a data-plane PUT completes meanwhile");
+    assert!(send(&st, "PUT", "/act/during", None).await.status.is_success(), "a data-plane PUT completes meanwhile");
     park.release();
     assert_eq!(parked.await.unwrap().status, StatusCode::OK);
 }
@@ -680,16 +680,16 @@ async fn d2_a_dropped_request_leaves_its_permit_with_the_running_read() {
     let (st, store) = built(false, 1, None, WAIT);
     let park = park_next_query(&store);
     let st2 = st.clone();
-    let task = tokio::spawn(async move { send(&st2, "GET", "/v1", None).await });
+    let task = tokio::spawn(async move { send(&st2, "GET", "/act", None).await });
     park.wait_reached().await;
     task.abort();
     let _ = task.await;
     assert_eq!(st.read_limiter.available().0, 0, "the dropped request's permit stays with its read");
     let t = Instant::now();
-    assert_busy(&send(&st, "GET", "/v1", None).await, t.elapsed(), "a listing after the drop");
+    assert_busy(&send(&st, "GET", "/act", None).await, t.elapsed(), "a listing after the drop");
     park.release();
     until("the permit to return", || st.read_limiter.available().0 == 1).await;
-    assert_eq!(send(&st, "GET", "/v1", None).await.status, StatusCode::OK);
+    assert_eq!(send(&st, "GET", "/act", None).await.status, StatusCode::OK);
 }
 
 async fn d3_a_request_dropped_while_waiting_holds_and_reads_nothing() {
@@ -697,7 +697,7 @@ async fn d3_a_request_dropped_while_waiting_holds_and_reads_nothing() {
     let held = hold(&st).await;
     store.record_reads();
     let st2 = st.clone();
-    let waiter = tokio::spawn(async move { send(&st2, "GET", "/v1", None).await });
+    let waiter = tokio::spawn(async move { send(&st2, "GET", "/act", None).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
     waiter.abort();
     let _ = waiter.await;
@@ -716,14 +716,14 @@ async fn a1_a_full_anonymous_share_answers_429_and_spares_authenticated_callers(
     let (st, store) = built(true, 2, Some(1), Duration::from_secs(10));
     let park = park_next_query(&store);
     let st2 = st.clone();
-    let parked = tokio::spawn(async move { send(&st2, "GET", "/v1", None).await });
+    let parked = tokio::spawn(async move { send(&st2, "GET", "/act", None).await });
     park.wait_reached().await;
     let t = Instant::now();
-    let r = send(&st, "GET", "/v1", None).await;
+    let r = send(&st, "GET", "/act", None).await;
     assert!(t.elapsed() < Duration::from_secs(5), "refused at once, not after the wait: {:?}", t.elapsed());
     assert_quota(&r, "a second anonymous listing");
     assert_eq!(
-        send(&st, "GET", "/v1", Some("alice")).await.status,
+        send(&st, "GET", "/act", Some("alice")).await.status,
         StatusCode::OK,
         "an authenticated listing still runs"
     );
@@ -745,12 +745,12 @@ async fn a2_a_dropped_anonymous_request_keeps_its_share_slot_until_the_read_ends
     let (st, store) = built(true, 2, Some(1), Duration::from_secs(1));
     let park = park_next_query(&store);
     let st2 = st.clone();
-    let task = tokio::spawn(async move { send(&st2, "GET", "/v1", None).await });
+    let task = tokio::spawn(async move { send(&st2, "GET", "/act", None).await });
     park.wait_reached().await;
     task.abort();
     let _ = task.await;
     assert_eq!(st.read_limiter.available(), (1, 0), "the permit and the share slot both stay with the read");
-    assert_quota(&send(&st, "GET", "/v1", None).await, "an anonymous listing after the drop");
+    assert_quota(&send(&st, "GET", "/act", None).await, "an anonymous listing after the drop");
     park.release();
     until("the permit and slot to return", || st.read_limiter.available() == (2, 1)).await;
 }
@@ -759,9 +759,9 @@ async fn a3_an_open_host_has_no_share() {
     let (st, store) = built(false, 2, Some(1), Duration::from_secs(1));
     let park = park_next_query(&store);
     let st2 = st.clone();
-    let parked = tokio::spawn(async move { send(&st2, "GET", "/v1", None).await });
+    let parked = tokio::spawn(async move { send(&st2, "GET", "/act", None).await });
     park.wait_reached().await;
-    let r = send(&st, "GET", "/v1", None).await;
+    let r = send(&st, "GET", "/act", None).await;
     assert_eq!(r.status, StatusCode::OK, "two anonymous listings proceed on an open host: {}", r.body);
     assert_eq!(st.read_limiter.available(), (1, 1), "the parked read holds a permit and no share slot was taken");
     park.release();

@@ -54,7 +54,7 @@ req() {
 }
 BRANCHES=()
 # snap <route>: everything stored for a verb (policy, history, code), for a before/after compare.
-snap() { local r="$1"; { curl -gs "$B/v1/$r/policy"; echo; curl -gs "$B/v1/$r/history"; echo; curl -gs "$B/v1/$r/code" | sha256sum; } 2>&1; }
+snap() { local r="$1"; { curl -gs "$B/act/$r/policy"; echo; curl -gs "$B/act/$r/history"; echo; curl -gs "$B/act/$r/code" | sha256sum; } 2>&1; }
 # judge <desc> <success-code> <snap-route|-> <before-snap> : judge the response held in R_*.
 # Success passes. A 503 passes only with Retry-After, type `unavailable` in a non-empty body,
 # and (when a route is given) an unchanged store. Anything else, 422 and 500 included, fails.
@@ -133,7 +133,7 @@ JSSZ=$(wc -c <"$SCRATCH/big.js"); PYSZ=$(wc -c <"$SCRATCH/big.py")
 [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ] || { echo "js runner missing (scripts/build-js-runner.sh)"; exit 2; }
 [ -f examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm ] || { echo "py runner missing (scripts/build-py-runner.sh)"; exit 2; }
 
-M="$B/v1/modules"
+M="$B/act/modules"
 # The big verbs run (not just validate): a run re-parses the source, which costs more than
 # the default per-verb run fuel (restact#491 follow-up), so the upload asks for fuel.
 WALL="wall_ms=30000&fuel=3000000000"
@@ -143,9 +143,9 @@ suite() {
   local m="$1"
   say "[$m] a valid ~250 KiB source is not rejected by the validation budget"
   code "[$m] deploy ~250 KiB valid JS -> 201" 201 -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:bigjs&kind=function&lang=text/javascript&$WALL"
-  body "[$m] the big JS verb invokes" "big:hey" "$B/v1/sv:bigjs?input=hey"
+  body "[$m] the big JS verb invokes" "big:hey" "$B/act/sv:bigjs?input=hey"
   code "[$m] deploy ~250 KiB valid Python -> 201" 201 -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:bigpy&kind=function&lang=text/x-python&$WALL"
-  body "[$m] the big Python verb invokes" "big:hey" "$B/v1/sv:bigpy?input=hey"
+  body "[$m] the big Python verb invokes" "big:hey" "$B/act/sv:bigpy?input=hey"
 
   say "[$m] a genuine parse error stays 422 invalid-source"
   code "[$m] JS syntax error -> 422" 422 -X POST -H "$JS" --data-binary 'function invoke(x){ return ' "$M?verb=sv:badjs&kind=function&lang=text/javascript&$WALL"
@@ -162,10 +162,10 @@ tiny_window_suite() {
   say "[$m] a validation timeout (window 100 ms) is 201, or 503 unavailable + Retry-After storing nothing"
   req -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs&kind=function&lang=text/javascript&$WALL"
   judge "[$m] ~250 KiB JS at 100 ms" 201 - ""
-  [ "$R_CODE" = 503 ] && code "[$m] nothing stored: GET :code of the timed-out JS verb -> 404" 404 "$B/v1/sv:tjs/code"
+  [ "$R_CODE" = 503 ] && code "[$m] nothing stored: GET :code of the timed-out JS verb -> 404" 404 "$B/act/sv:tjs/code"
   req -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:tpy&kind=function&lang=text/x-python&$WALL"
   judge "[$m] ~250 KiB Python at 100 ms" 201 - ""
-  [ "$R_CODE" = 503 ] && code "[$m] nothing stored: GET :code of the timed-out Python verb -> 404" 404 "$B/v1/sv:tpy/code"
+  [ "$R_CODE" = 503 ] && code "[$m] nothing stored: GET :code of the timed-out Python verb -> 404" 404 "$B/act/sv:tpy/code"
 }
 
 # A small source can't plausibly exceed even a 100 ms window, but a loaded CI box can, so the
@@ -198,21 +198,21 @@ write_timeouts() {
   code "[$m] deploy small Python (PUT :code target) -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "cd1"' "$M?verb=sv:cd&kind=function&lang=text/x-python&$WALL"
   code "[$m] deploy small v2 over it -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "v2"' "$M?verb=sv:rb&kind=function&lang=text/x-python&$WALL"
   local runner_sha big_sha rb
-  runner_sha="$(curl -gs "$B/v1/sv:rb/history" | python3 -c 'import sys,json;print(json.load(sys.stdin)["sha256"])')"
+  runner_sha="$(curl -gs "$B/act/sv:rb/history" | python3 -c 'import sys,json;print(json.load(sys.stdin)["sha256"])')"
   big_sha="$(sha256sum "$SCRATCH/big.py" | cut -d' ' -f1)"
   rb="{\"sha256\":\"$runner_sha\",\"sourceSha256\":\"$big_sha\",\"sourceMediaType\":\"text/x-python\"}"
   restart_keep RESTACT_SOURCE_VALIDATE_WALL_MS=100 "$@" || return
   local before
   before="$(snap sv:pol)"
-  req -X PUT -H 'Content-Type: application/json' --data '{"execute":"public"}' "$B/v1/sv:pol/policy"
+  req -X PUT -H 'Content-Type: application/json' --data '{"execute":"public"}' "$B/act/sv:pol/policy"
   judge "[$m] PUT policy of a big source verb" 204 sv:pol "$before"
   # :code has its OWN verb: when it succeeds in time the big source becomes current and leaves
   # sv:rb's history, which the rollback below still needs to hold it.
   before="$(snap sv:cd)"
-  req -X PUT -H "$PY" --data-binary @"$SCRATCH/big.py" "$B/v1/sv:cd/code"
+  req -X PUT -H "$PY" --data-binary @"$SCRATCH/big.py" "$B/act/sv:cd/code"
   judge "[$m] PUT :code with a big source" 204 sv:cd "$before"
   before="$(snap sv:rb)"
-  req -X POST -H 'Content-Type: application/json' --data "$rb" "$B/v1/sv:rb/rollback"
+  req -X POST -H 'Content-Type: application/json' --data "$rb" "$B/act/sv:rb/rollback"
   judge "[$m] POST rollback to the big source" 204 sv:rb "$before"
 }
 
@@ -252,7 +252,7 @@ no_fuel_warning() {
 # warn_suite <label>: the deploy warns of a source big enough to exhaust the default run fuel.
 warn_suite() {
   local m="$1" t lang ct limit
-  M0="$B/v1/modules"
+  M0="$B/act/modules"
   for t in js py; do
     if [ "$t" = js ]; then lang=text/javascript; ct="$JS"; limit=163840; else lang=text/x-python; ct="$PY"; limit=65536; fi
     say "[$m] $t: a source over $limit bytes deployed without fuel= warns that the run may exhaust the default fuel"
@@ -274,7 +274,7 @@ warn_suite() {
 # size line halves too: a source over half the default threshold warns, naming the effective fuel and the line.
 warn_scaled_suite() {
   local m="$1" t lang ct limit half
-  M0="$B/v1/modules"
+  M0="$B/act/modules"
   for t in js py; do
     if [ "$t" = js ]; then lang=text/javascript; ct="$JS"; limit=163840; else lang=text/x-python; ct="$PY"; limit=65536; fi
     half=$((limit / 2))

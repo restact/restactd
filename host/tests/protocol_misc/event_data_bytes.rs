@@ -33,9 +33,9 @@ fn start(isolation: bool, extra: &[(&str, &str)]) -> Option<HostProc> {
 }
 
 fn setup(host: &HostProc) {
-    assert_eq!(host.put(&format!("/v1/{TOPIC}"), r#"{"k":"v"}"#), 201);
+    assert_eq!(host.put(&format!("/act/{TOPIC}"), r#"{"k":"v"}"#), 201);
     let r = http()
-        .post(&format!("{}/v1/modules", host.base))
+        .post(&format!("{}/act/modules", host.base))
         .header("Content-Type", "text/javascript")
         .query("verb", "evt645:pub")
         .query("kind", "action")
@@ -49,7 +49,7 @@ fn setup(host: &HostProc) {
 
 fn publish(host: &HostProc, name: &str, data: &str) -> (u16, String) {
     let body = serde_json::json!({ "t": TOPIC, "n": name, "d": data }).to_string();
-    match http().post(&format!("{}/v1/evt645:pub", host.base)).send(body) {
+    match http().post(&format!("{}/act/evt645:pub", host.base)).send(body) {
         Ok(mut r) => {
             let code = r.status().as_u16();
             let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
@@ -66,7 +66,7 @@ fn blob(n: usize) -> String {
 /// The topic's SSE replay, as the raw text up to a short read deadline.
 fn replay_names(host: &HostProc) -> Vec<String> {
     let r = http()
-        .get(&format!("{}/v1/{TOPIC}", host.base))
+        .get(&format!("{}/act/{TOPIC}", host.base))
         .header("Accept", "text/event-stream")
         .config()
         .timeout_global(Some(Duration::from_secs(2)))
@@ -175,7 +175,7 @@ fn gap_on_resume(isolation: bool) {
         assert_eq!(publish(&host, &format!("e{i}"), &blob(60 * 1024)).0, 200, "isolation={isolation}");
     }
     let sse = |last: Option<&str>| -> String {
-        let mut req = http().get(&format!("{}/v1/{TOPIC}", host.base)).header("Accept", "text/event-stream");
+        let mut req = http().get(&format!("{}/act/{TOPIC}", host.base)).header("Accept", "text/event-stream");
         if let Some(l) = last {
             req = req.header("Last-Event-ID", l);
         }
@@ -214,7 +214,7 @@ const LOOP: &str = r#"function invoke(i){ var a = JSON.parse(i); var d = "{\"p\"
 
 fn setup_loop(host: &HostProc) {
     let r = http()
-        .post(&format!("{}/v1/modules", host.base))
+        .post(&format!("{}/act/modules", host.base))
         .header("Content-Type", "text/javascript")
         .query("verb", "evt645:loop")
         .query("kind", "action")
@@ -230,7 +230,7 @@ fn setup_loop(host: &HostProc) {
 
 fn run_loop(host: &HostProc, topic: &str, k: u32, n: usize) -> (u16, String) {
     let body = serde_json::json!({ "t": topic, "k": k, "n": n }).to_string();
-    match http().post(&format!("{}/v1/evt645:loop", host.base)).send(body) {
+    match http().post(&format!("{}/act/evt645:loop", host.base)).send(body) {
         Ok(mut r) => {
             let code = r.status().as_u16();
             let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
@@ -289,7 +289,7 @@ const HOOK: &str = r#"function invoke(i){ var d = "{\"p\":\"" + "x".repeat(61440
 
 fn deploy(host: &HostProc, verb: &str, code: &str) {
     let r = http()
-        .post(&format!("{}/v1/modules", host.base))
+        .post(&format!("{}/act/modules", host.base))
         .header("Content-Type", "text/javascript")
         .query("verb", verb)
         .query("kind", "action")
@@ -307,11 +307,11 @@ fn deploy(host: &HostProc, verb: &str, code: &str) {
 fn hook_shares_the_total(isolation: bool) {
     let Some(host) = start(isolation, &[("RESTACT_EVENT_RING_MAX_BYTES", "262144")]) else { return };
     setup(&host);
-    assert_eq!(host.put("/v1/evt645hk", r#"{"a":"0"}"#), 201);
+    assert_eq!(host.put("/act/evt645hk", r#"{"a":"0"}"#), 201);
     deploy(&host, "evt645:chain", CHAIN);
     deploy(&host, "evt645hk:onChange", HOOK);
     let body = serde_json::json!({ "t": TOPIC, "k": 3, "n": 61440, "v": 1 }).to_string();
-    let r = http().post(&format!("{}/v1/evt645:chain", host.base)).send(body);
+    let r = http().post(&format!("{}/act/evt645:chain", host.base)).send(body);
     assert_eq!(c7a_host::status_of(r), 200, "isolation={isolation}");
     let names = replay_names(&host);
     let verb = names.iter().filter(|n| n.starts_with('v')).count();
@@ -336,7 +336,7 @@ fn lifecycle_event_survives_a_full_total(isolation: bool) {
     };
     setup(&host);
     deploy(&host, "evt645/t:fill", FILL_THEN_WRITE);
-    let r = http().post(&format!("{}/v1/evt645/t:fill", host.base)).send("{}");
+    let r = http().post(&format!("{}/act/evt645/t:fill", host.base)).send("{}");
     assert_eq!(c7a_host::status_of(r), 200, "isolation={isolation}");
     let names = replay_names(&host);
     assert!(
@@ -353,7 +353,7 @@ fn long_error_detail_is_cut(isolation: bool) {
     let Some(host) = start(isolation, &[]) else { return };
     setup(&host);
     deploy(&host, "evt645:boom", WORKER_ERR);
-    let mut r = http().post(&format!("{}/v1/evt645:boom", host.base)).send("{}").expect("response");
+    let mut r = http().post(&format!("{}/act/evt645:boom", host.base)).send("{}").expect("response");
     let body = r.body_mut().read_to_string().unwrap_or_default();
     assert!(r.status().as_u16() >= 400);
     if isolation {

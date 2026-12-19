@@ -589,7 +589,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         if a.create_only {
             headers.push(("If-None-Match", "*".to_string()));
         }
-        let mut target = with_query("/v1/modules", &q);
+        let mut target = with_query("/act/modules", &q);
         if !a.calls.is_empty() {
             // Appended by hand: the entries are encoded one by one and joined by a raw comma (ADR-0043).
             target.push_str(&format!("&calls={}", restact::host::encode_calls(&a.calls)));
@@ -623,7 +623,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
                 if a.update {
                     "the verb is not there, or the server does not accept code replacement"
                 } else {
-                    "the server does not accept verb deployment at POST /v1/modules"
+                    "the server does not accept verb deployment at POST /act/modules"
                 },
             )
         })?;
@@ -1071,7 +1071,7 @@ async fn ls_objects(
         if let Some(t) = &token {
             q.push(("pageToken".into(), t.clone()));
         }
-        let reply = cx.client.get(&with_query("/v1", &q)).await?;
+        let reply = cx.client.get(&with_query("/act", &q)).await?;
         total = total.saturating_add(reply.body.len() as u64);
         if total > cx.max_bytes {
             return Err(CliError::transport(format!(

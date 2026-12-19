@@ -55,9 +55,9 @@ fn enc(s: &str) -> String {
     s.replace('{', "%7B").replace('}', "%7D").replace('+', "%2B")
 }
 
-/// `POST /v1/modules` of a script; `produces` is sent only when given.
+/// `POST /act/modules` of a script; `produces` is sent only when given.
 fn deploy(h: &HostProc, route: &str, kind: &str, lang: &str, produces: Option<&str>, src: &str) -> u16 {
-    let mut url = format!("{}/v1/modules?verb={}&kind={kind}&lang={lang}&wall_ms=30000", h.base, enc(route));
+    let mut url = format!("{}/act/modules?verb={}&kind={kind}&lang={lang}&wall_ms=30000", h.base, enc(route));
     if let Some(p) = produces {
         url.push_str(&format!("&produces={}", enc(p)));
     }
@@ -87,7 +87,7 @@ fn produces_of(h: &HostProc, route: &str) -> Option<String> {
 }
 
 fn invoke(h: &HostProc, method: &str, route: &str) -> (u16, Option<String>, String) {
-    let url = format!("{}/v1/{}", h.base, enc(route));
+    let url = format!("{}/act/{}", h.base, enc(route));
     let r = if method == "GET" { http().get(&url).call() } else { http().post(&url).send("x") };
     let resp = r.expect("invoke");
     let st = resp.status().as_u16();
@@ -154,7 +154,7 @@ fn put_code_preserves_a_declaration() {
     crate::batch::each(&BACKENDS, |iso| {
         let Some(h) = start(iso, &[]) else { return };
         let put = |route: &str, src: &str| {
-            status_of(http().put(&format!("{}/v1/{route}/code", h.base)).header("Content-Type", JS_LANG).send(src))
+            status_of(http().put(&format!("{}/act/{route}/code", h.base)).header("Content-Type", JS_LANG).send(src))
         };
         assert_eq!(deploy(&h, "sp/t:kept", "function", JS_LANG, Some("text/html"), JS_OBJ), 201);
         assert!(put("sp/t:kept", JS_OBJ) / 100 == 2, "[{iso:?}] PUT code replaces the source");
@@ -184,14 +184,14 @@ fn a_wasm_deploy_without_produces_keeps_the_octet_stream_fallback() {
             env.push(("RESTACT_ISOLATION", i));
         }
         let h = HostProc::start(&env);
-        let url = format!("{}/v1/modules?verb=sp/t:wc&kind=function&wall_ms=30000", h.base);
+        let url = format!("{}/act/modules?verb=sp/t:wc&kind=function&wall_ms=30000", h.base);
         assert_eq!(status_of(http().post(&url).header("Content-Type", "application/wasm").send(&wasm[..])), 201);
         let declared = produces_of(&h, "sp/t:wc");
         assert!(
             matches!(declared.as_deref(), None | Some(OCTET)),
             "[{iso:?}] a wasm verb is never declared JSON by default: {declared:?}"
         );
-        let resp = http().get(&format!("{}/v1/sp/t:wc", h.base)).call().expect("invoke wasm verb");
+        let resp = http().get(&format!("{}/act/sp/t:wc", h.base)).call().expect("invoke wasm verb");
         let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
         assert!(ct.starts_with(OCTET), "[{iso:?}] a wasm verb answers octet-stream: {ct}");
     });
@@ -205,7 +205,7 @@ fn a_script_verb_that_returns_an_object_answers_application_json() {
         let Some(h) = start(iso, &[]) else { return };
         for (route, lang, src) in [("sp/t:jsobj", JS_LANG, JS_OBJ), ("sp/t:pyobj", PY_LANG, PY_OBJ)] {
             assert_eq!(deploy(&h, route, "function", lang, None, src), 201, "[{iso:?}] {lang}");
-            let resp = http().get(&format!("{}/v1/{route}", h.base)).call().expect("invoke");
+            let resp = http().get(&format!("{}/act/{route}", h.base)).call().expect("invoke");
             let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
             let sniff = resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()).map(str::to_string);
             let body = resp.into_body().read_to_string().unwrap_or_default();
@@ -279,7 +279,7 @@ fn an_http_shaped_script_verb_without_produces_answers_json() {
         let route = "sp/t:httpjs";
         let src = r#"function handle(input){ return {status: 200, body: '{"a":1}'}; }"#;
         let url =
-            format!("{}/v1/modules?verb={}&kind=function&lang={JS_LANG}&http=true&wall_ms=30000", h.base, enc(route));
+            format!("{}/act/modules?verb={}&kind=function&lang={JS_LANG}&http=true&wall_ms=30000", h.base, enc(route));
         assert_eq!(status_of(http().post(&url).header("Content-Type", JS_LANG).send(src)), 201, "[{iso:?}] deploy");
         let d = descriptor(&h, route);
         assert_eq!(d["produces"], JSON, "[{iso:?}] the descriptor carries the default: {d}");

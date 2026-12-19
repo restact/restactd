@@ -2400,7 +2400,7 @@ mod otlp {
                         set_route_subject_ext(
                             &tracing::Span::current(),
                             RouteSubjectExt {
-                                http_route: Some("/v1/{*path}".to_string()),
+                                http_route: Some("/act/{*path}".to_string()),
                                 verb_route: Some("c8pinten/a:spin".to_string()),
                                 enduser_id: Some("subject-x".to_string()),
                                 auth_actor: Some("actor-x".to_string()),
@@ -2409,7 +2409,7 @@ mod otlp {
                         );
                         let cont = new_async_root_linked_to_kickoff();
                         let got = route_subject_ext_of(&cont).expect("copied RouteSubjectExt");
-                        assert_eq!(got.http_route.as_deref(), Some("/v1/{*path}"));
+                        assert_eq!(got.http_route.as_deref(), Some("/act/{*path}"));
                         assert_eq!(got.verb_route.as_deref(), Some("c8pinten/a:spin"));
                         assert_eq!(got.enduser_id.as_deref(), Some("subject-x"));
                         // ADR-0109 D9: the delegated actor and grant id are carried too.
@@ -2423,7 +2423,7 @@ mod otlp {
                         let _r = root.enter();
                         set_route_subject_ext(
                             &tracing::Span::current(),
-                            RouteSubjectExt { http_route: Some("/v1/{*path}".to_string()), ..Default::default() },
+                            RouteSubjectExt { http_route: Some("/act/{*path}".to_string()), ..Default::default() },
                         );
                         let child = tracing::info_span!("fake_invoke");
                         let _c = child.enter();
@@ -2433,7 +2433,7 @@ mod otlp {
                         );
                         let cont = new_async_root_linked_to_kickoff();
                         let got = route_subject_ext_of(&cont).expect("merged RouteSubjectExt");
-                        assert_eq!(got.http_route.as_deref(), Some("/v1/{*path}"));
+                        assert_eq!(got.http_route.as_deref(), Some("/act/{*path}"));
                         assert_eq!(got.verb_route.as_deref(), Some("c8pinten/a:spin"));
                     }
 
@@ -2442,15 +2442,15 @@ mod otlp {
                         let span = tracing::info_span!("fake_span");
                         set_route_subject_ext(
                             &span,
-                            RouteSubjectExt { http_route: Some("/v1/first".to_string()), ..Default::default() },
+                            RouteSubjectExt { http_route: Some("/act/first".to_string()), ..Default::default() },
                         );
                         set_route_subject_ext(
                             &span,
-                            RouteSubjectExt { http_route: Some("/v1/second".to_string()), ..Default::default() },
+                            RouteSubjectExt { http_route: Some("/act/second".to_string()), ..Default::default() },
                         );
                         assert_eq!(
                             route_subject_ext_of(&span).expect("value").http_route.as_deref(),
-                            Some("/v1/second")
+                            Some("/act/second")
                         );
                     }
                 });

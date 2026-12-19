@@ -278,7 +278,7 @@ impl Host {
 
     fn deploy_source(&self, route: &str, kind: &str, media: &str, src: &str) -> u16 {
         let url = format!(
-            "{}/v1/modules?verb={}&kind={kind}&lang={media}&wall_ms={VERB_WALL_MS}",
+            "{}/act/modules?verb={}&kind={kind}&lang={media}&wall_ms={VERB_WALL_MS}",
             self.base,
             route.replace('{', "%7B").replace('}', "%7D"),
         );
@@ -421,7 +421,7 @@ fn case5_installed_javascript_comes_from_the_share_dir_with_an_unrelated_cwd() {
     assert!(got.starts_with(&want), "want a line starting {want:?}, got {got:?}");
     assert!(host.languages().iter().any(|l| l == JS), "{:?}", host.languages());
     assert_eq!(host.deploy_source("inst:js", "action", JS, JS_VERB), 201);
-    assert_eq!(host.post("/v1/inst:js", "x"), (200, "js:x".to_string()), "stderr:\n{}", host.stderr_text());
+    assert_eq!(host.post("/act/inst:js", "x"), (200, "js:x".to_string()), "stderr:\n{}", host.stderr_text());
 }
 
 fn case5_installed_python_comes_from_the_share_dir_with_an_unrelated_cwd() {
@@ -435,7 +435,7 @@ fn case5_installed_python_comes_from_the_share_dir_with_an_unrelated_cwd() {
     assert!(got.starts_with(&want), "want a line starting {want:?}, got {got:?}");
     assert!(host.languages().iter().any(|l| l == PY), "{:?}", host.languages());
     assert_eq!(host.deploy_source("inst:py", "action", PY, PY_VERB), 201);
-    assert_eq!(host.post("/v1/inst:py", "x"), (200, "py:x".to_string()), "stderr:\n{}", host.stderr_text());
+    assert_eq!(host.post("/act/inst:py", "x"), (200, "py:x".to_string()), "stderr:\n{}", host.stderr_text());
 }
 
 fn case5_both_tiers_are_listed_together() {
@@ -458,7 +458,7 @@ fn case6_installed_runner_reaches_the_process_isolation_worker() {
     assert!(host.line("layout:").starts_with("layout: installed ("), "{}", host.stdout_text());
     assert_eq!(host.deploy_source("iso:js", "action", JS, JS_VERB), 201);
     assert_eq!(
-        host.post("/v1/iso:js", "w"),
+        host.post("/act/iso:js", "w"),
         (200, "js:w".to_string()),
         "the worker ran the verb on the share-dir runner; stderr:\n{}",
         host.stderr_text()
@@ -569,11 +569,11 @@ fn case12_a_source_build_whose_runner_file_has_gone_keeps_the_stored_runner() {
             &[("RESTACT_DATA_DIR", &data_s), ("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())],
         );
         assert_eq!(host.deploy_source("keep:js", "action", JS, JS_VERB), 201);
-        assert_eq!(host.post("/v1/keep:js", "a"), (200, "js:a".to_string()));
+        assert_eq!(host.post("/act/keep:js", "a"), (200, "js:a".to_string()));
     }
     let host = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_DATA_DIR", &data_s)]);
     assert!(host.languages().iter().any(|l| l == JS), "the stored runner keeps the tier: {:?}", host.languages());
-    assert_eq!(host.post("/v1/keep:js", "b"), (200, "js:b".to_string()));
+    assert_eq!(host.post("/act/keep:js", "b"), (200, "js:b".to_string()));
     // The line is honest: the tier is on with the stored runner, so it must not say `off`.
     let line = host.line("javascript:");
     assert!(
@@ -599,11 +599,11 @@ fn case12_python_a_source_build_whose_runner_file_has_gone_keeps_the_stored_runn
             &[("RESTACT_DATA_DIR", &data_s), ("RESTACT_PY_RUNNER_WASM", py.to_str().unwrap())],
         );
         assert_eq!(host.deploy_source("keep:py", "action", PY, PY_VERB), 201);
-        assert_eq!(host.post("/v1/keep:py", "a"), (200, "py:a".to_string()));
+        assert_eq!(host.post("/act/keep:py", "a"), (200, "py:a".to_string()));
     }
     let host = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_DATA_DIR", &data_s)]);
     assert!(host.languages().iter().any(|l| l == PY), "{:?}", host.languages());
-    assert_eq!(host.post("/v1/keep:py", "b"), (200, "py:b".to_string()));
+    assert_eq!(host.post("/act/keep:py", "b"), (200, "py:b".to_string()));
     let line = host.line("python:");
     assert!(
         line.starts_with("python: stored runner kept (no runner at ")
@@ -660,7 +660,7 @@ fn explicit_value_withdraws_the_tier(
     {
         let host = start(Some(runner.to_str().unwrap().to_string()));
         assert_eq!(host.deploy_source("exp:stored", "action", media, src), 201);
-        assert_eq!(host.post("/v1/exp:stored", "a"), (200, format!("{out_prefix}a")));
+        assert_eq!(host.post("/act/exp:stored", "a"), (200, format!("{out_prefix}a")));
     }
     let value = match bad {
         Bad::Missing => junk_dir.path().join("no/such/runner.wasm").to_str().unwrap().to_string(),
@@ -689,7 +689,7 @@ stderr:
     let line = host.line(&format!("{label}:"));
     assert!(line.starts_with(&format!("{label}: off (")), "{line} ({ctx})");
     assert_eq!(
-        host.post("/v1/exp:stored", "b"),
+        host.post("/act/exp:stored", "b"),
         (200, format!("{out_prefix}b")),
         "the deployed verb keeps running ({ctx})"
     );
@@ -750,7 +750,7 @@ fn case13_installed_mode_does_not_deploy_example_verbs_found_in_the_cwd() {
     let runner = prefix.share().join("runners/js_runner.wasm");
     let host = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap())]);
     assert!(host.languages().iter().any(|l| l == JS), "the tier is on, so the 404 is not for want of a runner");
-    let (code, body) = host.get("/v1/hello:greet");
+    let (code, body) = host.get("/act/hello:greet");
     assert_eq!(code, 404, "no layout seeds from its working directory; body: {body}");
     assert!(!host.stdout_text().contains("seed: "), "{}", host.stdout_text());
     assert!(host.line("layout:").starts_with("layout: installed ("), "{}", host.stdout_text());
@@ -768,7 +768,7 @@ fn case13_an_explicit_seed_dir_does_deploy_in_installed_mode() {
         cwd.path(),
         &[("RESTACT_SEED_DIRS", bundle.to_str().unwrap()), ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap())],
     );
-    let (code, body) = host.get("/v1/hello:greet");
+    let (code, body) = host.get("/act/hello:greet");
     assert_eq!((code, body.contains("hello from the cwd")), (200, true), "stderr:\n{}", host.stderr_text());
     assert!(host.stdout_text().lines().any(|l| l.starts_with("seed: ")), "{}", host.stdout_text());
 }
@@ -779,7 +779,7 @@ fn case13_control_checkout_mode_seeds_nothing_unset_and_resolves_a_relative_dir_
     let cwd = new_cwd();
     plant_examples_bundle(cwd.path());
     let unset = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())]);
-    let (code, _) = unset.get("/v1/hello:greet");
+    let (code, _) = unset.get("/act/hello:greet");
     assert_eq!(code, 404, "checkout mode no longer seeds from the cwd on its own; stderr:\n{}", unset.stderr_text());
     drop(unset);
     let rel = Host::start(
@@ -787,7 +787,7 @@ fn case13_control_checkout_mode_seeds_nothing_unset_and_resolves_a_relative_dir_
         cwd.path(),
         &[("RESTACT_SEED_DIRS", "examples"), ("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())],
     );
-    let (code, _) = rel.get("/v1/hello:greet");
+    let (code, _) = rel.get("/act/hello:greet");
     assert_eq!(code, 200, "a relative seed dir resolves against the working directory; stderr:\n{}", rel.stderr_text());
     assert!(rel.line("layout:").starts_with("layout: checkout ("), "{}", rel.stdout_text());
 }
@@ -844,7 +844,7 @@ fn seed_counters_claim_installed(prefix: &Prefix, data: &Path) {
     assert_eq!(code, 0, "token mint: {err}");
     let status = status_of(
         http()
-            .put(&format!("{}/v1/counters/alice1", host.base))
+            .put(&format!("{}/act/counters/alice1", host.base))
             .header("Authorization", &format!("Bearer {}", token.trim()))
             .header("Content-Type", "application/json")
             .send("{}"),

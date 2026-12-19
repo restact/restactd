@@ -444,7 +444,7 @@ fn query_wall_http_answers_504_timeout() {
             let wrote = Arc::new(wall_rig::Written::new());
             wall_rig::write_first_later(&d, &row(0), saved, wrote.clone());
             let t = Instant::now();
-            let resp = tokio::time::timeout(MARGIN, http(&st, "POST", "/v1/wl:rig", "text/plain", Vec::new()))
+            let resp = tokio::time::timeout(MARGIN, http(&st, "POST", "/act/wl:rig", "text/plain", Vec::new()))
                 .await
                 .unwrap_or_else(|_| panic!("the query call never answered within {MARGIN:?}"));
             (resp, t.elapsed(), wrote.get().is_some())

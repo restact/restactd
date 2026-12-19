@@ -395,7 +395,7 @@ async fn deploy_tick(st: &Arc<AppState>, tok: &str, root: &str) {
     let (s, b) = raw(
         st,
         "POST",
-        &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
+        &format!("/act/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
         tok,
         Some("text/javascript"),
         src,
@@ -408,7 +408,7 @@ async fn create_schedule(st: &Arc<AppState>, tok: &str, root: &str) -> String {
     let (s, b) = raw(
         st,
         "POST",
-        "/v1/schedules",
+        "/act/schedules",
         tok,
         Some("application/json"),
         &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#),
@@ -425,7 +425,7 @@ impl RFx {
         let (root, topic) = (format!("rd{n}"), format!("bellrd{n}/1"));
         deploy_tick(&self.st, &self.tok, &root).await;
         let (s, b) =
-            raw(&self.st, "PUT", &format!("/v1/{topic}"), &self.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+            raw(&self.st, "PUT", &format!("/act/{topic}"), &self.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
         assert!(s.is_success(), "PUT {topic}: {b}");
         (root, topic)
     }
@@ -434,7 +434,7 @@ impl RFx {
         raw_h(
             &self.st,
             "POST",
-            "/v1/subscriptions",
+            "/act/subscriptions",
             &self.tok,
             Some("application/json"),
             &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#),
@@ -507,7 +507,7 @@ async fn a_subscription_create_does_not_park_the_runtime() {
             let (s, _, b) = raw_h(
                 &st,
                 "POST",
-                "/v1/subscriptions",
+                "/act/subscriptions",
                 &tok,
                 Some("application/json"),
                 &format!(r#"{{"target":"{root}:tick","topic":"{t2}","event":"onChange"}}"#),
@@ -682,7 +682,7 @@ async fn read_behind_a_held_write(item: bool) {
                     g.release();
                 }
             });
-            let uri = if item { format!("/v1/schedules/{id}") } else { "/v1/schedules".to_string() };
+            let uri = if item { format!("/act/schedules/{id}") } else { "/act/schedules".to_string() };
             let read = tokio::spawn({
                 let (st, tok) = (f.st.clone(), f.tok.clone());
                 async move { raw(&st, "GET", &uri, &tok, None, "").await }
@@ -723,10 +723,11 @@ async fn a_registration_item_behind_a_held_write_does_not_park_the_runtime() {
 /// Returns the acl path; the caller arms the gate on it afterwards.
 async fn target_with_readers_policy(f: &RFx, root: &str) -> String {
     let acl = format!("aclrd{}", uniq());
-    let (s, b) = raw(&f.st, "PUT", &format!("/v1/{acl}"), &f.tok, Some("application/json"), r#"{"k":"v"}"#).await;
+    let (s, b) = raw(&f.st, "PUT", &format!("/act/{acl}"), &f.tok, Some("application/json"), r#"{"k":"v"}"#).await;
     assert!(s.is_success(), "PUT {acl}: {b}");
     let policy = format!(r#"{{"execute":["readers:{acl}","public"]}}"#);
-    let (s, b) = raw(&f.st, "PUT", &format!("/v1/{root}:tick/policy"), &f.tok, Some("application/json"), &policy).await;
+    let (s, b) =
+        raw(&f.st, "PUT", &format!("/act/{root}:tick/policy"), &f.tok, Some("application/json"), &policy).await;
     assert!(s.is_success(), "execute policy on {root}:tick: {s} {b}");
     acl
 }
@@ -735,7 +736,7 @@ async fn post_schedule(st: &Arc<AppState>, tok: &str, root: &str) -> (StatusCode
     raw_h(
         st,
         "POST",
-        "/v1/schedules",
+        "/act/schedules",
         tok,
         Some("application/json"),
         &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#),
@@ -760,7 +761,7 @@ async fn create_execute_check_cell(schedule: bool) {
                 raw_h(
                     &st,
                     "POST",
-                    "/v1/subscriptions",
+                    "/act/subscriptions",
                     &tok,
                     Some("application/json"),
                     &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#),
@@ -849,12 +850,12 @@ async fn registry_with_both(f: &crate::tests::registration_blocking_tests::Fx) -
     let n = uniq();
     let (root, topic) = (format!("snap{n}"), format!("bellsnap{n}/1"));
     deploy_tick(&f.st, &f.tok, &root).await;
-    let (s, b) = raw(&f.st, "PUT", &format!("/v1/{topic}"), &f.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+    let (s, b) = raw(&f.st, "PUT", &format!("/act/{topic}"), &f.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
     assert!(s.is_success(), "PUT {topic}: {b}");
     let (s, _, b) = raw_h(
         &f.st,
         "POST",
-        "/v1/subscriptions",
+        "/act/subscriptions",
         &f.tok,
         Some("application/json"),
         &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#),

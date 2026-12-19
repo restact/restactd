@@ -32,4 +32,4 @@
 
 **Runner.** The shared component that interprets script verbs: QuickJS for JavaScript and monty for Python. See [Language tiers](../concepts/language-tiers.md).
 
-**Verb.** A sandboxed program, uploaded over HTTP or registered by the embedding program as a native verb, and called at `/v1/<object>:<verb>`. It is either a *function* or an *action*.
+**Verb.** A sandboxed program, uploaded over HTTP or registered by the embedding program as a native verb, and called at `/act/<object>:<verb>`. It is either a *function* or an *action*.

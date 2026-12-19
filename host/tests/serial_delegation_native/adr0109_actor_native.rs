@@ -170,7 +170,7 @@ fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
     for o in ["natactor", "guestactor"] {
         let (s, b) = call(
             "PUT",
-            &format!("/v1/{o}"),
+            &format!("/act/{o}"),
             &jh(&at),
             r#"{"seed":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
         );
@@ -184,21 +184,21 @@ fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
     // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
     let (s, b) = call(
         "POST",
-        &format!("/v1/modules?verb={GUEST_ROUTE}&lang=text/javascript&wall_ms=30000&kind=action&exec=public"),
+        &format!("/act/modules?verb={GUEST_ROUTE}&lang=text/javascript&wall_ms=30000&kind=action&exec=public"),
         &js,
         guest,
     );
     assert!(s == 200 || s == 201, "deploy guest verb: {s} {b}");
 
     // A grant alice -> bob, exchanged.
-    let (s, g) = call("POST", "/v1/tokens/grants", &jh(&at), &format!(r#"{{"actor":"{bob}","read_only":false}}"#));
+    let (s, g) = call("POST", "/act/tokens/grants", &jh(&at), &format!(r#"{{"actor":"{bob}","read_only":false}}"#));
     assert_eq!(s, 201, "grant: {g}");
     let gid = json_get(&g, "id");
     let form = format!(
         "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={gid}&subject_token_type=urn%3Arestact%3Aparams%3Aoauth%3Atoken-type%3Agrant&actor_token={bt}&actor_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
     );
     let (s, x) =
-        req(port, "POST", "/v1/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
+        req(port, "POST", "/act/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
     assert_eq!(s, 200, "exchange: {x}");
     let dt = json_get(&x, "access_token");
 
@@ -211,11 +211,11 @@ fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
     ];
     let mut failures = Vec::new();
     // What the guest reads of the actor's own bearer: its pairwise name, which a delegated frame must not report as its actor.
-    let (_, own) = call("POST", &format!("/v1/{GUEST_ROUTE}"), &jh(bt.as_str()), "{}");
+    let (_, own) = call("POST", &format!("/act/{GUEST_ROUTE}"), &jh(bt.as_str()), "{}");
     let bob_as_read = json_get(&own, "s");
     for (label, tok, want) in &rows {
-        let (gs, gb) = call("POST", &format!("/v1/{GUEST_ROUTE}"), &jh(tok), "{}");
-        let (ns, nb) = call("POST", &format!("/v1/{NATIVE_ROUTE}"), &jh(tok), "{}");
+        let (gs, gb) = call("POST", &format!("/act/{GUEST_ROUTE}"), &jh(tok), "{}");
+        let (ns, nb) = call("POST", &format!("/act/{NATIVE_ROUTE}"), &jh(tok), "{}");
         if gs != 200 || ns != 200 {
             failures.push(format!("{label}: statuses guest={gs} native={ns} ({gb:?} / {nb:?})"));
             continue;

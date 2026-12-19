@@ -2,8 +2,8 @@
 //! `400 invalid-input` naming it, and nothing is deployed. A typo, or a parameter a newer protocol
 //! adds (a `verify` this server lacks), would otherwise be a silent no-op that fails open.
 //!
-//! The deploy paths are `POST /v1/modules?verb=...` (the only one that takes parameters) and
-//! `PUT /v1/<route>/code` (a redeploy, which takes none). The tests named `*_pin` already hold.
+//! The deploy paths are `POST /act/modules?verb=...` (the only one that takes parameters) and
+//! `PUT /act/<route>/code` (a redeploy, which takes none). The tests named `*_pin` already hold.
 //!
 //! Also here (restactd#1351): the grant parameters take only `allow` or `deny`.
 
@@ -51,20 +51,20 @@ fn auth_state(store: Arc<dyn Store>) -> Arc<AppState> {
 }
 
 async fn deploy(st: &Arc<AppState>, tok: Option<&str>, query: &str) -> R {
-    send(st, "POST", &format!("/v1/modules?{query}"), tok, "application/wasm", wasm()).await
+    send(st, "POST", &format!("/act/modules?{query}"), tok, "application/wasm", wasm()).await
 }
 
 /// The verb's meta document: 200 when deployed, 404 when not. A pin below proves a real deploy
 /// reads 200 here, so "not deployed" is never a vacuous 404.
 async fn meta(st: &Arc<AppState>, tok: &str, route: &str) -> R {
-    send(st, "GET", &format!("/v1/{route}/meta"), Some(tok), "application/json", Vec::new()).await
+    send(st, "GET", &format!("/act/{route}/meta"), Some(tok), "application/json", Vec::new()).await
 }
 
-/// The code validator `GET /v1/<route>/code` serves; it changes when the deployed code does.
+/// The code validator `GET /act/<route>/code` serves; it changes when the deployed code does.
 async fn code_etag(st: &Arc<AppState>, tok: &str, route: &str) -> String {
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/v1/{route}/code"))
+        .uri(format!("/act/{route}/code"))
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .body(Body::empty())
         .expect("request");
@@ -186,12 +186,12 @@ async fn c1153_put_code_redeploy_refuses_an_unknown_parameter() {
     let before = code_etag(&st, &alice, &route).await;
     let other = crate::tests::link_at_deploy_tests::verb_component("(core module)");
     let r =
-        send(&st, "PUT", &format!("/v1/{route}/code?frobnicate=1"), Some(&alice), "application/wasm", other.clone())
+        send(&st, "PUT", &format!("/act/{route}/code?frobnicate=1"), Some(&alice), "application/wasm", other.clone())
             .await;
     assert_refused_naming(&r, "PUT code ?frobnicate=1", &["frobnicate"]);
     let after = code_etag(&st, &alice, &route).await;
     assert_eq!(after, before, "the refused PUT left the deployed code untouched");
-    let ok = send(&st, "PUT", &format!("/v1/{route}/code"), Some(&alice), "application/wasm", other).await;
+    let ok = send(&st, "PUT", &format!("/act/{route}/code"), Some(&alice), "application/wasm", other).await;
     assert!(ok.status.is_success(), "an unparameterised PUT still redeploys: {}", ok.text);
     assert_ne!(code_etag(&st, &alice, &route).await, before, "the validator moves when the code does");
 }
@@ -310,7 +310,8 @@ async fn c1153_put_code_detail_says_it_takes_no_parameters() {
     let route = format!("{}:probe", uniq("s1153"));
     let first = deploy(&st, Some(&alice), &format!("verb={route}&kind=action")).await;
     assert_eq!(first.status, StatusCode::CREATED, "setup deploy: {}", first.text);
-    let r = send(&st, "PUT", &format!("/v1/{route}/code?frobnicate=1"), Some(&alice), "application/wasm", wasm()).await;
+    let r =
+        send(&st, "PUT", &format!("/act/{route}/code?frobnicate=1"), Some(&alice), "application/wasm", wasm()).await;
     let d = r.json["detail"].as_str().unwrap_or("");
     assert!(d.contains("'frobnicate'") && d.contains("takes no parameters"), "{d}");
 }
@@ -396,7 +397,7 @@ async fn the_grant_parameters_take_allow_or_deny_and_nothing_else() {
                 let r = send(
                     st,
                     "POST",
-                    &format!("/v1/modules?verb={route}&kind=action&{param}={ok}"),
+                    &format!("/act/modules?verb={route}&kind=action&{param}={ok}"),
                     Some(&alice),
                     "application/wasm",
                     component,

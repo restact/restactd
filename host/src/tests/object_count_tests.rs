@@ -260,28 +260,28 @@ async fn req(st: &Arc<AppState>, method: &str, uri: &str, who: Option<&str>, cty
 }
 
 async fn put_json(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    req(st, "PUT", &format!("/v1/{path}"), Some(who), Some("application/json"), r#"{"k":"v"}"#).await
+    req(st, "PUT", &format!("/act/{path}"), Some(who), Some("application/json"), r#"{"k":"v"}"#).await
 }
 
 async fn put_blob(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    req(st, "PUT", &format!("/v1/{path}"), Some(who), Some("application/octet-stream"), "raw-bytes").await
+    req(st, "PUT", &format!("/act/{path}"), Some(who), Some("application/octet-stream"), "raw-bytes").await
 }
 
 async fn put_secret(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    req(st, "PUT", &format!("/v1/{path}"), Some(who), Some("application/json"), r#"{"value":"s3cret"}"#).await
+    req(st, "PUT", &format!("/act/{path}"), Some(who), Some("application/json"), r#"{"value":"s3cret"}"#).await
 }
 
 async fn delete(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    req(st, "DELETE", &format!("/v1/{path}"), Some(who), None, "").await
+    req(st, "DELETE", &format!("/act/{path}"), Some(who), None, "").await
 }
 
 async fn deploy_js(st: &Arc<AppState>, who: &str, query: &str, src: &str) -> R {
-    let uri = format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000");
+    let uri = format!("/act/modules?{query}&lang=text/javascript&wall_ms=30000");
     req(st, "POST", &uri, Some(who), Some("text/javascript"), src).await
 }
 
 async fn invoke(st: &Arc<AppState>, who: Option<&str>, route: &str) -> R {
-    req(st, "POST", &format!("/v1/{route}"), who, None, "").await
+    req(st, "POST", &format!("/act/{route}"), who, None, "").await
 }
 
 /// The refusal: `429`, the code `quota`, a detail naming the objects, and no `Retry-After`.
@@ -1029,7 +1029,7 @@ async fn h9_a_delegated_write_charges_the_subject_not_the_actor() {
         let put = |tok: String, path: String| {
             let st = st.clone();
             async move {
-                call(&st, "PUT", &format!("/v1/{path}"), Some(&tok), &[], Some("application/json"), r#"{"k":"v"}"#)
+                call(&st, "PUT", &format!("/act/{path}"), Some(&tok), &[], Some("application/json"), r#"{"k":"v"}"#)
                     .await
             }
         };
@@ -1067,7 +1067,7 @@ async fn h10_anonymous_callers_share_one_count_on_an_open_host() {
                 call(
                     &st,
                     "PUT",
-                    &format!("/v1/{p}"),
+                    &format!("/act/{p}"),
                     None,
                     &[("x-forwarded-for", who)],
                     Some("application/json"),
@@ -1249,7 +1249,7 @@ async fn h13_the_operator_signal_does_not_exempt_the_count() {
             let st = st.clone();
             let tok = tok.clone();
             async move {
-                call(&st, "PUT", &format!("/v1/{p}"), Some(&tok), &signal, Some("application/json"), r#"{"k":"v"}"#)
+                call(&st, "PUT", &format!("/act/{p}"), Some(&tok), &signal, Some("application/json"), r#"{"k":"v"}"#)
                     .await
             }
         };

@@ -119,7 +119,7 @@ impl World {
             _dir: dir,
         };
         let q = format!("modules?verb={}&kind=action&exec=public&object=allow&wall_ms=30000", w.route);
-        let r = w.send("POST", &format!("/v1/{q}"), Some(&w.bob), &[("content-type", "application/wasm")], wasm).await;
+        let r = w.send("POST", &format!("/act/{q}"), Some(&w.bob), &[("content-type", "application/wasm")], wasm).await;
         assert_eq!(
             r.status,
             StatusCode::CREATED,
@@ -156,7 +156,7 @@ impl World {
         let route = format!("{}-h:act", self.p);
         let q = format!("modules?verb={route}&kind=action&exec=public&http=true&object=allow&wall_ms=30000");
         let r = self
-            .send("POST", &format!("/v1/{q}"), Some(&self.bob), &[("content-type", "application/wasm")], wasm)
+            .send("POST", &format!("/act/{q}"), Some(&self.bob), &[("content-type", "application/wasm")], wasm)
             .await;
         assert_eq!(
             r.status,
@@ -174,7 +174,7 @@ impl World {
             .into_bytes();
         let mut h = vec![("content-type", "application/json")];
         h.extend_from_slice(extra);
-        self.send("POST", &format!("/v1/{route}"), Some(&self.alice), &h, ops).await
+        self.send("POST", &format!("/act/{route}"), Some(&self.alice), &h, ops).await
     }
 
     fn path(&self, rest: &str) -> String {
@@ -191,7 +191,7 @@ impl World {
         let r = self
             .send(
                 "PUT",
-                &format!("/v1/{}", self.path(rest)),
+                &format!("/act/{}", self.path(rest)),
                 Some(who),
                 &[("content-type", "application/json")],
                 body.to_string().into_bytes(),
@@ -206,7 +206,7 @@ impl World {
         h.extend_from_slice(extra);
         self.send(
             "POST",
-            &format!("/v1/{}", self.route),
+            &format!("/act/{}", self.route),
             Some(&self.alice),
             &h,
             format!("setat {} {k} {v}", self.path(rest)).into_bytes(),
@@ -215,7 +215,7 @@ impl World {
     }
 
     async fn k_of(&self, who: &str, rest: &str) -> String {
-        let r = self.send("GET", &format!("/v1/{}", self.path(rest)), Some(who), &[], Vec::new()).await;
+        let r = self.send("GET", &format!("/act/{}", self.path(rest)), Some(who), &[], Vec::new()).await;
         serde_json::from_str::<Value>(&r.text)
             .ok()
             .and_then(|v| v["k"].as_str().map(str::to_string))
@@ -284,7 +284,7 @@ async fn write_scope_wire_a_scoped_invoke_is_bounded_in_process_and_in_a_worker(
             "orig",
             "[{leg}] the object past the segment boundary is unchanged"
         );
-        let r = w.send("GET", &format!("/v1/{}", w.path("a-new")), Some(&w.alice), &[], Vec::new()).await;
+        let r = w.send("GET", &format!("/act/{}", w.path("a-new")), Some(&w.alice), &[], Vec::new()).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{leg}] the refused creation left no object");
 
         let inside = q(&w.path("a-own"));
@@ -473,7 +473,7 @@ async fn write_scope_wire_an_http_verb_replay_carries_the_scope_the_original_ran
         w.seed(&w.alice, "hv", false).await;
         // The probe runs these ops as alice: it sets the property `value` of alice's own object.
         let value = || async {
-            let r = w.send("GET", &format!("/v1/{}", w.path("hv")), Some(&w.alice), &[], Vec::new()).await;
+            let r = w.send("GET", &format!("/act/{}", w.path("hv")), Some(&w.alice), &[], Vec::new()).await;
             serde_json::from_str::<Value>(&r.text)
                 .ok()
                 .and_then(|v| v["value"].as_str().map(str::to_string))

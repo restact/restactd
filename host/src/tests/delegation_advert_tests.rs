@@ -103,7 +103,7 @@ fn exchange_form(grant: &str, actor_tok: &str) -> String {
 async fn exchange_on(router: axum::Router, grant: &str, actor_tok: &str, peer: Option<std::net::SocketAddr>) -> Resp {
     let mut req = Request::builder()
         .method("POST")
-        .uri("/v1/tokens/exchange")
+        .uri("/act/tokens/exchange")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(exchange_form(grant, actor_tok)))
         .expect("request");
@@ -134,7 +134,7 @@ pub(crate) async fn mine(st: &Arc<AppState>, alice_tok: &str) -> String {
     let r = call(
         st,
         "PUT",
-        &format!("/v1/{obj}"),
+        &format!("/act/{obj}"),
         Some(alice_tok),
         Some(json!({"k": "v", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})),
     )
@@ -429,15 +429,15 @@ async fn stock_mounts_grants_exchange_and_redeem_when_advertised() {
         let st = on(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let created =
-            send(stock(&st), "POST", "/v1/tokens/grants", Some(&token(&alice)), Some(json!({"actor": bob}))).await;
+            send(stock(&st), "POST", "/act/tokens/grants", Some(&token(&alice)), Some(json!({"actor": bob}))).await;
         assert_eq!(created.status, StatusCode::CREATED, "[{n}] stock POST grants: {}", created.text);
         let gid = created.json["id"].as_str().unwrap_or_default().to_string();
-        let list = send(stock(&st), "GET", "/v1/tokens/grants", Some(&token(&alice)), None).await;
+        let list = send(stock(&st), "GET", "/act/tokens/grants", Some(&token(&alice)), None).await;
         assert_eq!(list.status, StatusCode::OK, "[{n}] {}", list.text);
         let x = exchange_on(stock(&st), &gid, &token(&bob), Some(([10, 9, 9, 9], 4000).into())).await;
         assert_eq!(x.status, StatusCode::OK, "[{n}] stock exchange: {}", x.text);
         assert_eq!(x.json["subject"], json!(alice), "[{n}] {}", x.text);
-        let redeem = send(stock(&st), "POST", "/v1/tokens/grants/redeem", None, Some(json!({}))).await;
+        let redeem = send(stock(&st), "POST", "/act/tokens/grants/redeem", None, Some(json!({}))).await;
         assert_ne!(redeem.status, StatusCode::NOT_FOUND, "[{n}] redeem is mounted on the stock host: {}", redeem.text);
         assert!(redeem.status.is_client_error(), "[{n}] a garbage redeem is refused, not served: {}", redeem.text);
     }
@@ -453,7 +453,7 @@ async fn stock_recognises_delegated_tokens_when_advertised() {
         let st = on(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let obj = mine(&st, &token(&alice)).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         let (_gid, dt) = deleg(&st, &token(&alice), &bob, json!({})).await;
         let control = send(stock(&st), "GET", &uri, Some(&token(&alice)), None).await;
         assert_eq!(control.status, StatusCode::OK, "[{n}] control: the owner's own bearer: {}", control.text);
@@ -481,7 +481,7 @@ async fn a_delegated_token_without_exp_is_401_even_with_a_real_grant() {
         let st = on(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let obj = mine(&st, &token(&alice)).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         let (_gid, dt) = deleg(&st, &token(&alice), &bob, json!({})).await;
         let real = send(stock(&st), "GET", &uri, Some(&dt), None).await;
         assert_eq!(real.status, StatusCode::OK, "[{n}] control: the exchanged token: {}", real.text);
@@ -509,7 +509,7 @@ async fn stock_switched_off_is_404_and_401_while_the_on_state_serves_the_same_to
         let on_st = on(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let obj = mine(&on_st, &token(&alice)).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         let (gid, dt) = deleg(&on_st, &token(&alice), &bob, json!({})).await;
         // Positive control (red until mounted + recognised): the on-state serves it.
         let served = send(stock(&on_st), "GET", &uri, Some(&dt), None).await;
@@ -526,12 +526,12 @@ async fn stock_switched_off_is_404_and_401_while_the_on_state_serves_the_same_to
         for (st, label) in [(&off_st, "off"), (&state(b.store.clone(), false, true), "no signing")] {
             for tok in [Some(token(&alice)), None] {
                 for (method, u, body) in [
-                    ("POST", "/v1/tokens/grants".to_string(), Some(json!({"actor": bob}))),
-                    ("GET", "/v1/tokens/grants".to_string(), None),
-                    ("GET", format!("/v1/tokens/grants/{gid}"), None),
-                    ("PATCH", format!("/v1/tokens/grants/{gid}"), Some(json!({"read_only": false}))),
-                    ("DELETE", format!("/v1/tokens/grants/{gid}"), None),
-                    ("POST", "/v1/tokens/exchange".to_string(), Some(json!({}))),
+                    ("POST", "/act/tokens/grants".to_string(), Some(json!({"actor": bob}))),
+                    ("GET", "/act/tokens/grants".to_string(), None),
+                    ("GET", format!("/act/tokens/grants/{gid}"), None),
+                    ("PATCH", format!("/act/tokens/grants/{gid}"), Some(json!({"read_only": false}))),
+                    ("DELETE", format!("/act/tokens/grants/{gid}"), None),
+                    ("POST", "/act/tokens/exchange".to_string(), Some(json!({}))),
                 ] {
                     let r = send(stock(st), method, &u, tok.as_deref(), body).await;
                     assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}/{label}] {method} {u} must be 404: {}", r.text);
@@ -553,7 +553,7 @@ async fn m8_two_routers_from_one_state_keep_independent_recognition() {
         let st = on(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let obj = mine(&st, &token(&alice)).await;
-        let uri = format!("/v1/{obj}");
+        let uri = format!("/act/{obj}");
         let (_gid, dt) = deleg(&st, &token(&alice), &bob, json!({})).await;
         let build = |live: bool| crate::build_router_assembled(st.clone(), Vec::new(), live);
         // Live router built FIRST, dark router built LAST ...
@@ -580,9 +580,9 @@ async fn m8_two_routers_from_one_state_keep_independent_recognition() {
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
         // The dark router's grants routes are dark and the live one's are mounted, whatever the order.
         let (live, dark) = (build(true), build(false));
-        let g = send(dark, "GET", "/v1/tokens/grants", Some(&token(&alice)), None).await;
+        let g = send(dark, "GET", "/act/tokens/grants", Some(&token(&alice)), None).await;
         assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] {}", g.text);
-        let g = send(live, "GET", "/v1/tokens/grants", Some(&token(&alice)), None).await;
+        let g = send(live, "GET", "/act/tokens/grants", Some(&token(&alice)), None).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}] {}", g.text);
     }
 }
@@ -663,7 +663,7 @@ async fn n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off() 
         // CONTROL (green today): a recognising router keeps M2's 403 for a revoked token.
         let live = crate::build_router_assembled(on_st.clone(), routes, true);
         assert_eq!(
-            call(&on_st, "DELETE", &format!("/v1/tokens/grants/{gid}"), Some(&token(&alice)), None).await.status,
+            call(&on_st, "DELETE", &format!("/act/tokens/grants/{gid}"), Some(&token(&alice)), None).await.status,
             StatusCode::NO_CONTENT
         );
         let (s, body) = get(live, dt).await;
@@ -727,7 +727,7 @@ async fn deleg_traces_a_delegated_data_plane_write_publishes_actor_beside_subjec
             ("PUT", Some(json!({"k": "2"})), StatusCode::NO_CONTENT),
             ("DELETE", None, StatusCode::NO_CONTENT),
         ] {
-            let r = call(&st, m, &format!("/v1/{own}"), Some(&token(&alice)), body).await;
+            let r = call(&st, m, &format!("/act/{own}"), Some(&token(&alice)), body).await;
             assert_eq!(r.status, want, "[{n}] control {m}: {}", r.text);
         }
         let ev = event_payloads(&bus, &own);
@@ -745,7 +745,7 @@ async fn deleg_traces_a_delegated_data_plane_write_publishes_actor_beside_subjec
             ("PUT", Some(json!({"k": "2"})), "onChange"),
             ("DELETE", None, "onDelete"),
         ] {
-            let r = call(&st, m, &format!("/v1/{obj}"), Some(&dt), body).await;
+            let r = call(&st, m, &format!("/act/{obj}"), Some(&dt), body).await;
             assert_eq!(
                 r.status,
                 if want == "onCreate" { StatusCode::CREATED } else { StatusCode::NO_CONTENT },
@@ -782,7 +782,7 @@ async fn control_deleg_traces_a_delegated_create_is_owned_by_the_subject() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let (gid, dt) = deleg(&st, &token(&alice), &bob, write_grant()).await;
         let obj = uniq("made");
-        let put = call(&st, "PUT", &format!("/v1/{obj}"), Some(&dt), Some(json!({"k": "v"}))).await;
+        let put = call(&st, "PUT", &format!("/act/{obj}"), Some(&dt), Some(json!({"k": "v"}))).await;
         assert_eq!(put.status, StatusCode::CREATED, "[{n}] {}", put.text);
         let hdrs = format!("{:?}", put.headers);
         assert!(
@@ -790,7 +790,7 @@ async fn control_deleg_traces_a_delegated_create_is_owned_by_the_subject() {
             "[{n}] no grant id in the write's response: {hdrs} {}",
             put.text
         );
-        let meta = call(&st, "GET", &format!("/v1/{obj}?meta=policy"), Some(&token(&alice)), None).await;
+        let meta = call(&st, "GET", &format!("/act/{obj}?meta=policy"), Some(&token(&alice)), None).await;
         assert_eq!(meta.status, StatusCode::OK, "[{n}] {}", meta.text);
         assert_eq!(meta.json["owner"], json!(alice), "[{n}] $owner is the subject: {}", meta.text);
         assert!(
@@ -798,14 +798,14 @@ async fn control_deleg_traces_a_delegated_create_is_owned_by_the_subject() {
             "[{n}] the policy facet names neither the actor nor the grant: {}",
             meta.text
         );
-        let got = call(&st, "GET", &format!("/v1/{obj}"), Some(&token(&alice)), None).await;
+        let got = call(&st, "GET", &format!("/act/{obj}"), Some(&token(&alice)), None).await;
         assert!(
             !got.text.contains(&gid) && !format!("{:?}", got.headers).contains(&gid),
             "[{n}] no grant id in the object representation: {}",
             got.text
         );
         // bob's OWN bearer does not own it (the actor stops owning what it builds for a user).
-        let bobs = call(&st, "GET", &format!("/v1/{obj}?meta=policy"), Some(&token(&bob)), None).await;
+        let bobs = call(&st, "GET", &format!("/act/{obj}?meta=policy"), Some(&token(&bob)), None).await;
         assert_ne!(bobs.status, StatusCode::OK, "[{n}] the actor is not the owner: {}", bobs.text);
     }
 }
@@ -850,16 +850,16 @@ async fn pg_a_revoke_on_one_node_is_seen_by_the_other() {
     let (a, b) = (on(&a_backend.store), on(&b_store));
     let (alice, bob) = (uniq("alice"), uniq("bob"));
     let obj = mine(&a, &token(&alice)).await;
-    let uri = format!("/v1/{obj}");
+    let uri = format!("/act/{obj}");
     let (gid, dt) = deleg(&a, &token(&alice), &bob, json!({})).await;
     let served = send(stock(&b), "GET", &uri, Some(&dt), None).await;
     assert_eq!(served.status, StatusCode::OK, "node B serves the token node A's exchange issued: {}", served.text);
-    let del = send(stock(&a), "DELETE", &format!("/v1/tokens/grants/{gid}"), Some(&token(&alice)), None).await;
+    let del = send(stock(&a), "DELETE", &format!("/act/tokens/grants/{gid}"), Some(&token(&alice)), None).await;
     assert_eq!(del.status, StatusCode::NO_CONTENT, "{}", del.text);
     let gone = send(stock(&b), "GET", &uri, Some(&dt), None).await;
     assert_eq!(gone.status, StatusCode::UNAUTHORIZED, "node B refuses on its next request (latency 0): {}", gone.text);
     // And B's own grants API no longer lists it.
-    let list = send(stock(&b), "GET", "/v1/tokens/grants", Some(&token(&alice)), None).await;
+    let list = send(stock(&b), "GET", "/act/tokens/grants", Some(&token(&alice)), None).await;
     assert!(!list.text.contains(&gid), "{}", list.text);
 }
 
@@ -880,7 +880,7 @@ async fn pg_an_off_boot_on_one_node_revokes_for_both_and_off_stays_off() {
     let b = on(&b_store);
     let (alice, bob) = (uniq("alice"), uniq("bob"));
     let obj = mine(&b, &token(&alice)).await;
-    let uri = format!("/v1/{obj}");
+    let uri = format!("/act/{obj}");
     let (old_gid, old_dt) = deleg(&b, &token(&alice), &bob, json!({})).await;
     // Node A boots with the switch off.
     let boot = crate::grants::boot_delegation_switch(a_backend.store.as_ref(), Some("off"));
@@ -908,7 +908,7 @@ async fn pg_an_off_boot_on_one_node_revokes_for_both_and_off_stays_off() {
         "node A (off) treats every grant as not live, even one created after it booted: {}",
         on_a.text
     );
-    let g = send(stock(&a), "GET", &format!("/v1/tokens/grants/{new_gid}"), Some(&token(&alice)), None).await;
+    let g = send(stock(&a), "GET", &format!("/act/tokens/grants/{new_gid}"), Some(&token(&alice)), None).await;
     assert_eq!(g.status, StatusCode::NOT_FOUND, "node A's grants routes are dark: {}", g.text);
 }
 
@@ -924,12 +924,12 @@ async fn control_pg_a_revoke_on_one_node_is_seen_by_the_other_on_the_test_router
     let (a, b) = (on(&a_backend.store), on(&b_store));
     let (alice, bob) = (uniq("alice"), uniq("bob"));
     let obj = mine(&a, &token(&alice)).await;
-    let uri = format!("/v1/{obj}");
+    let uri = format!("/act/{obj}");
     let (gid, dt) = deleg(&a, &token(&alice), &bob, json!({})).await;
     let served = send(crate::grants::test_router(&b), "GET", &uri, Some(&dt), None).await;
     assert_eq!(served.status, StatusCode::OK, "{}", served.text);
     assert_eq!(
-        call(&a, "DELETE", &format!("/v1/tokens/grants/{gid}"), Some(&token(&alice)), None).await.status,
+        call(&a, "DELETE", &format!("/act/tokens/grants/{gid}"), Some(&token(&alice)), None).await.status,
         StatusCode::NO_CONTENT
     );
     let gone = send(crate::grants::test_router(&b), "GET", &uri, Some(&dt), None).await;

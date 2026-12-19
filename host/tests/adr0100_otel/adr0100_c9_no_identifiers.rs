@@ -81,7 +81,7 @@ fn c9_pin4_model_subject_path_and_caller_connector_never_label_a_metric() {
     let who = Some(SUBJECT);
 
     // Object traffic on a concrete path carrying the path sentinel.
-    let obj = format!("/v1/c9ws/{PATH_SNT}/x");
+    let obj = format!("/act/c9ws/{PATH_SNT}/x");
     let put = call(&host, "PUT", &obj, who, Some("application/json"), r#"{"k":"v"}"#);
     assert!((200..300).contains(&put), "PUT {obj}: {put}");
     assert_eq!(call(&host, "GET", &obj, who, None, ""), 200, "GET {obj}");
@@ -92,7 +92,7 @@ fn c9_pin4_model_subject_path_and_caller_connector_never_label_a_metric() {
         r#"function invoke(i){{ try {{ llm.complete({{connector:"ws/1/connectors/c9absent", model:"{MODEL}", messages:[{{role:"user",content:"hi"}}]}}); return "sent"; }} catch (e) {{ return "refused"; }} }}"#
     );
     assert_eq!(deploy_js_llm(&host, who, "c9llm/{id}:ask", "action", &llm_js), 201, "deploy llm fixture verb");
-    let inv = format!("/v1/c9llm/{PATH_SNT}:ask");
+    let inv = format!("/act/c9llm/{PATH_SNT}:ask");
     let (st, body) = call_body(&host, "POST", &inv, who);
     assert_eq!(st, 200, "POST {inv}: {body}");
     assert!(body.contains("refused"), "control: the llm call must be refused at the connector read; body {body:?}");

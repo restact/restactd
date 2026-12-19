@@ -5,10 +5,10 @@
 //! - a deploy that CREATES a route (no `DeploymentRecord` at its canonical route) is refused with
 //!   `429`, the code `quota`, a detail naming verbs and no `Retry-After` when the new record's owner
 //!   already owns at least the cap many records; nothing is stored;
-//! - a replace (`POST /v1/modules` over an existing route, `PUT :verb/code`), a rollback, and a
+//! - a replace (`POST /act/modules` over an existing route, `PUT :verb/code`), a rollback, and a
 //!   policy or props write on an existing record are never refused, and a delete frees a slot;
 //! - the count is per owner (bob is unaffected by alice), and wasm and script verbs count together;
-//! - every creation entry is checked: `POST /v1/modules` for wasm and for script source (also with
+//! - every creation entry is checked: `POST /act/modules` for wasm and for script source (also with
 //!   `If-None-Match: *`), and `PUT :verb/code` and `PUT :verb/policy` at an instance path of a
 //!   wildcard definition, which shadow-write a NEW record at the concrete route (`:props` never
 //!   creates: it is a 404 without a stored record);
@@ -104,19 +104,19 @@ async fn call(
     R { status, headers, text, json }
 }
 
-/// `POST /v1/modules` of a wasm component (a different `variant` is different bytes: a real code change).
+/// `POST /act/modules` of a wasm component (a different `variant` is different bytes: a real code change).
 async fn deploy_wasm(st: &Arc<AppState>, who: &str, route: &str, variant: bool, extra: &[(&str, &str)]) -> R {
     let bytes = verb_component(if variant { "(core module)" } else { "" });
-    let uri = format!("/v1/modules?verb={route}&kind=action&exec=public");
+    let uri = format!("/act/modules?verb={route}&kind=action&exec=public");
     call(st, "POST", &uri, who, Some("application/wasm"), extra, bytes).await
 }
 
-/// `POST /v1/modules` with no `exec` override (a non-owner replace of a native route refuses `exec`).
+/// `POST /act/modules` with no `exec` override (a non-owner replace of a native route refuses `exec`).
 async fn upload_plain(st: &Arc<AppState>, who: &str, route: &str) -> R {
     call(
         st,
         "POST",
-        &format!("/v1/modules?verb={route}&kind=action"),
+        &format!("/act/modules?verb={route}&kind=action"),
         who,
         Some("application/wasm"),
         &[],
@@ -126,17 +126,17 @@ async fn upload_plain(st: &Arc<AppState>, who: &str, route: &str) -> R {
 }
 
 async fn deploy_js(st: &Arc<AppState>, who: &str, route: &str, src: &str, extra: &[(&str, &str)]) -> R {
-    let uri = format!("/v1/modules?verb={route}&lang=text/javascript&kind=action&exec=public&wall_ms=30000");
+    let uri = format!("/act/modules?verb={route}&lang=text/javascript&kind=action&exec=public&wall_ms=30000");
     call(st, "POST", &uri, who, Some("text/javascript"), extra, src.as_bytes().to_vec()).await
 }
 
 async fn put_code_wasm(st: &Arc<AppState>, who: &str, route: &str, variant: bool) -> R {
     let bytes = verb_component(if variant { "(core module)" } else { "" });
-    call(st, "PUT", &format!("/v1/{route}/code"), who, Some("application/wasm"), &[], bytes).await
+    call(st, "PUT", &format!("/act/{route}/code"), who, Some("application/wasm"), &[], bytes).await
 }
 
 async fn put_code_js(st: &Arc<AppState>, who: &str, route: &str, src: &str) -> R {
-    call(st, "PUT", &format!("/v1/{route}/code"), who, Some("text/javascript"), &[], src.as_bytes().to_vec()).await
+    call(st, "PUT", &format!("/act/{route}/code"), who, Some("text/javascript"), &[], src.as_bytes().to_vec()).await
 }
 
 async fn get(st: &Arc<AppState>, who: &str, uri: &str) -> R {
@@ -144,7 +144,7 @@ async fn get(st: &Arc<AppState>, who: &str, uri: &str) -> R {
 }
 
 async fn delete_verb(st: &Arc<AppState>, who: &str, route: &str) -> R {
-    call(st, "DELETE", &format!("/v1/{route}/code"), who, None, &[], Vec::new()).await
+    call(st, "DELETE", &format!("/act/{route}/code"), who, None, &[], Vec::new()).await
 }
 
 /// The refusal: `429`, the code `quota`, a detail naming verbs, no `Retry-After`, and nothing stored.
@@ -234,9 +234,9 @@ async fn vq_at_the_cap_a_replace_a_rollback_and_policy_and_props_writes_are_not_
         let r = put_code_wasm(&st, "alice", "q:a1", true).await;
         assert_ok(&r, &format!("[{n}] PUT :verb/code replace at the cap"));
         let r = deploy_wasm(&st, "alice", "q:a2", true, &[]).await;
-        assert_ok(&r, &format!("[{n}] POST /v1/modules redeploy of an existing route at the cap"));
+        assert_ok(&r, &format!("[{n}] POST /act/modules redeploy of an existing route at the cap"));
 
-        let h = get(&st, "alice", "/v1/q:a1/history").await;
+        let h = get(&st, "alice", "/act/q:a1/history").await;
         let entry = h.json["history"][0].clone();
         assert!(entry["sha256"].is_string(), "[{n}] setup: the superseded version is in the history: {}", h.text);
         let mut rb = json!({"sha256": entry["sha256"]});
@@ -245,21 +245,28 @@ async fn vq_at_the_cap_a_replace_a_rollback_and_policy_and_props_writes_are_not_
                 rb[k] = entry[k].clone();
             }
         }
-        let r =
-            call(&st, "POST", "/v1/q:a1/rollback", "alice", Some("application/json"), &[], rb.to_string().into_bytes())
-                .await;
+        let r = call(
+            &st,
+            "POST",
+            "/act/q:a1/rollback",
+            "alice",
+            Some("application/json"),
+            &[],
+            rb.to_string().into_bytes(),
+        )
+        .await;
         assert_ok(&r, &format!("[{n}] rollback at the cap"));
 
-        let pol = get(&st, "alice", "/v1/q:a1/policy").await;
+        let pol = get(&st, "alice", "/act/q:a1/policy").await;
         assert_eq!(pol.status, StatusCode::OK, "[{n}] setup: read the policy: {}", pol.text);
         let r =
-            call(&st, "PUT", "/v1/q:a1/policy", "alice", Some("application/json"), &[], pol.text.clone().into_bytes())
+            call(&st, "PUT", "/act/q:a1/policy", "alice", Some("application/json"), &[], pol.text.clone().into_bytes())
                 .await;
         assert_ok(&r, &format!("[{n}] policy write at the cap"));
         let r = call(
             &st,
             "PUT",
-            "/v1/q:a1/props",
+            "/act/q:a1/props",
             "alice",
             Some("application/json"),
             &[],
@@ -360,7 +367,7 @@ async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is
         let st = state(store, Some(2), None);
         assert_created(&deploy_wasm(&st, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] definition"));
         assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] 2nd"));
-        let pol = get(&st, "alice", "/v1/cap/7:v/policy").await;
+        let pol = get(&st, "alice", "/act/cap/7:v/policy").await;
         assert_eq!(
             pol.status,
             StatusCode::OK,
@@ -370,7 +377,7 @@ async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is
         let r = call(
             &st,
             "PUT",
-            "/v1/cap/7:v/policy",
+            "/act/cap/7:v/policy",
             "alice",
             Some("application/json"),
             &[],
@@ -381,7 +388,7 @@ async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is
         let r = call(
             &st,
             "PUT",
-            "/v1/cap/8:v/props",
+            "/act/cap/8:v/props",
             "alice",
             Some("application/json"),
             &[],
@@ -391,9 +398,9 @@ async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] props never creates a record, so never 429: {}", r.text);
         assert_eq!(r.json["restact_code"], "not-found", "[{n}] {}", r.text);
         // A policy write on an existing route at the cap still succeeds.
-        let own = get(&st, "alice", "/v1/q:a1/policy").await;
+        let own = get(&st, "alice", "/act/q:a1/policy").await;
         let r =
-            call(&st, "PUT", "/v1/q:a1/policy", "alice", Some("application/json"), &[], own.text.clone().into_bytes())
+            call(&st, "PUT", "/act/q:a1/policy", "alice", Some("application/json"), &[], own.text.clone().into_bytes())
                 .await;
         assert_ok(&r, &format!("[{n}] policy write on an existing route at the cap"));
     }
@@ -449,13 +456,13 @@ async fn vq_a_grantees_shadow_write_is_charged_to_the_definitions_owner() {
     for (n, store, _d) in stores() {
         let st = state(store, Some(2), None);
         assert_created(&deploy_wasm(&st, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] definition"));
-        let pol = get(&st, "alice", "/v1/cap/%7Bid%7D:v/policy").await;
+        let pol = get(&st, "alice", "/act/cap/%7Bid%7D:v/policy").await;
         let mut body = pol.json.clone();
         body["write"] = json!(["owner", "sub:bob"]);
         let r = call(
             &st,
             "PUT",
-            "/v1/cap/%7Bid%7D:v/policy",
+            "/act/cap/%7Bid%7D:v/policy",
             "alice",
             Some("application/json"),
             &[],
@@ -477,14 +484,14 @@ async fn vq_a_grantees_shadow_write_is_charged_to_the_definitions_owner() {
         // The reverse: alice has room, bob is at his own cap; bob's shadow-write is allowed.
         let st = state(store, Some(2), None);
         assert_created(&deploy_wasm(&st, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] definition"));
-        let pol = get(&st, "alice", "/v1/cap/%7Bid%7D:v/policy").await;
+        let pol = get(&st, "alice", "/act/cap/%7Bid%7D:v/policy").await;
         let mut body = pol.json.clone();
         body["write"] = json!(["owner", "sub:bob"]);
         assert_ok(
             &call(
                 &st,
                 "PUT",
-                "/v1/cap/%7Bid%7D:v/policy",
+                "/act/cap/%7Bid%7D:v/policy",
                 "alice",
                 Some("application/json"),
                 &[],
@@ -506,17 +513,17 @@ async fn vq_a_grantees_shadow_write_is_charged_to_the_definitions_owner() {
 async fn vq_a_grantee_who_would_get_403_gets_403_not_429_when_the_owner_is_at_the_cap() {
     for (n, store, _d) in stores() {
         let st = state(store, Some(2), None);
-        let uri = "/v1/modules?verb=cap/{id}:ro&kind=action&exec=public&runs_as=owner";
+        let uri = "/act/modules?verb=cap/{id}:ro&kind=action&exec=public&runs_as=owner";
         let r = call(&st, "POST", uri, "alice", Some("application/wasm"), &[], verb_component("")).await;
         assert_created(&r, &format!("[{n}] runs-as-owner definition"));
-        let pol = get(&st, "alice", "/v1/cap/%7Bid%7D:ro/policy").await;
+        let pol = get(&st, "alice", "/act/cap/%7Bid%7D:ro/policy").await;
         let mut body = pol.json.clone();
         body["write"] = json!(["owner", "sub:bob"]);
         assert_ok(
             &call(
                 &st,
                 "PUT",
-                "/v1/cap/%7Bid%7D:ro/policy",
+                "/act/cap/%7Bid%7D:ro/policy",
                 "alice",
                 Some("application/json"),
                 &[],

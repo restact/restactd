@@ -111,11 +111,11 @@ impl L {
 
 /// alice's `write`-share on `route` to `sub` (the policy read back and rewritten, so nothing else changes).
 async fn share_write(w: &W, at: &str, route: &str, sub: &str) {
-    let g = w.req("GET", &format!("/v1/{route}/policy"), Some(at), None).await;
+    let g = w.req("GET", &format!("/act/{route}/policy"), Some(at), None).await;
     assert_eq!(g.status, StatusCode::OK, "policy {route}: {}", g.text);
     let mut pol = g.json.clone();
     pol["write"] = json!(["owner", format!("sub:{sub}")]);
-    let r = w.req("PUT", &format!("/v1/{route}/policy"), Some(at), Some(pol)).await;
+    let r = w.req("PUT", &format!("/act/{route}/policy"), Some(at), Some(pol)).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "share {route}: {}", r.text);
 }
 
@@ -141,20 +141,20 @@ async fn world(w: &W, share: bool) -> L {
 
 /// A `PUT :verb/code` by `tok`, asserted accepted: the replacement itself stays allowed.
 async fn put_code(w: &W, tok: &str, route: &str, src: &str, what: &str) {
-    let r = w.src("PUT", &format!("/v1/{route}/code"), tok, src).await;
+    let r = w.src("PUT", &format!("/act/{route}/code"), tok, src).await;
     assert!(r.status.is_success(), "{what}: PUT {route}/code: {} {}", r.status, r.text);
 }
 
 /// The owner saves the current code again with her own bearer: the bytes are read back and written unchanged.
 async fn resave(w: &W, at: &str, route: &str) {
-    let g = w.req("GET", &format!("/v1/{route}/code"), Some(at), None).await;
+    let g = w.req("GET", &format!("/act/{route}/code"), Some(at), None).await;
     assert_eq!(g.status, StatusCode::OK, "GET {route}/code: {}", g.text);
     assert!(g.text.contains("function invoke"), "the code body: {}", g.text);
     put_code(w, at, route, &g.text, "re-save").await;
 }
 
 async fn run(w: &W, tok: Option<&str>, route: &str) -> Resp {
-    w.req("POST", &format!("/v1/{route}"), tok, Some(json!({}))).await
+    w.req("POST", &format!("/act/{route}"), tok, Some(json!({}))).await
 }
 
 fn body_of(r: &Resp) -> String {
@@ -274,7 +274,7 @@ async fn resave_ends(w: &W) {
     resave(w, &l.at, &l.child()).await;
     ran(&run(w, Some(&l.bt), &l.parent()).await, "bob-v2", "owner re-saved the bytes");
 
-    // (ii) a re-deployment through POST /v1/modules.
+    // (ii) a re-deployment through POST /act/modules.
     share_write(w, &l.at, &l.child(), &l.bob).await;
     put_code(w, &l.bt, &l.child(), &child_src("bob-v3"), "bob again").await;
     not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "bob's second replacement re-arms it");
@@ -285,7 +285,7 @@ async fn resave_ends(w: &W) {
     share_write(w, &l.at, &l.child(), &l.bob).await;
     put_code(w, &l.bt, &l.child(), &child_src("bob-v4"), "bob a third time").await;
     not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "bob's third replacement");
-    let r = w.req("POST", &format!("/v1/{}/rollback", l.child()), Some(&l.at), Some(first_entry)).await;
+    let r = w.req("POST", &format!("/act/{}/rollback", l.child()), Some(&l.at), Some(first_entry)).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "rollback: {}", r.text);
     ran(&run(w, Some(&l.bt), &l.parent()).await, "alice-v1", "owner rolled back");
 }
@@ -299,12 +299,12 @@ async fn not_a_resave(w: &W) {
     put_code(w, &l.bt, &l.child(), &child_src("bob-v2"), "bob").await;
     not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "control: refused");
     let route = l.child();
-    let g = w.req("GET", &format!("/v1/{route}/policy"), Some(&l.at), None).await;
-    let r = w.req("PUT", &format!("/v1/{route}/policy"), Some(&l.at), Some(g.json)).await;
+    let g = w.req("GET", &format!("/act/{route}/policy"), Some(&l.at), None).await;
+    let r = w.req("PUT", &format!("/act/{route}/policy"), Some(&l.at), Some(g.json)).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "unchanged policy write: {}", r.text);
     not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "after alice's unchanged policy write");
     let props = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
-    let r = w.req("PUT", &format!("/v1/{route}/props"), Some(&l.at), Some(props)).await;
+    let r = w.req("PUT", &format!("/act/{route}/props"), Some(&l.at), Some(props)).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "props write: {}", r.text);
     not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "after alice's props write");
     // The grantee cannot end it himself, with the same bytes or any others.
@@ -323,7 +323,7 @@ async fn delegated_write(w: &W) {
     assert_eq!(body_of(&run(w, Some(&l.at), &l.child()).await), "agent-v2", "control: a direct run takes the new code");
     written_under_delegation(&run(w, Some(&l.bt), &l.parent()).await, "grant live");
     // A delegated re-save is not the owner's own write.
-    let cur = w.req("GET", &format!("/v1/{}/code", l.child()), Some(&l.at), None).await;
+    let cur = w.req("GET", &format!("/act/{}/code", l.child()), Some(&l.at), None).await;
     put_code(w, &dt, &l.child(), &cur.text, "delegated re-save").await;
     written_under_delegation(&run(w, Some(&l.bt), &l.parent()).await, "after a delegated re-save");
     w.kill(&l.at, &g).await;
@@ -360,7 +360,7 @@ async fn delegated_deploy_and_rollback(w: &W) {
     w.must_deploy(&l.at, &l.child(), "kind=action&exec=owner", &child_src("alice-v2")).await;
     let (first, _) = head_entry(w, &l.at, &l.child(), 0).await;
     ran(&run(w, None, &l.parent()).await, "alice-v2", "control");
-    let r = w.req("POST", &format!("/v1/{}/rollback", l.child()), Some(&dt), Some(first)).await;
+    let r = w.req("POST", &format!("/act/{}/rollback", l.child()), Some(&dt), Some(first)).await;
     assert!(r.status.is_success(), "the agent's rollback: {} {}", r.status, r.text);
     written_under_delegation(&run(w, None, &l.parent()).await, "after the agent's rollback");
 }
@@ -543,12 +543,13 @@ async fn lent_c12_a_switch_to_the_anonymous_principal_lends_nothing() {
             ),
         ] {
             let (s, t) =
-                open("POST", format!("/v1/modules?verb={route}&lang=text/javascript&wall_ms=30000&{extra}"), src).await;
+                open("POST", format!("/act/modules?verb={route}&lang=text/javascript&wall_ms=30000&{extra}"), src)
+                    .await;
             assert_eq!(s, StatusCode::CREATED, "deploy {route}: {t}");
         }
-        let (s, t) = open("PUT", format!("/v1/{c}:run/code"), child_src("v2")).await;
+        let (s, t) = open("PUT", format!("/act/{c}:run/code"), child_src("v2")).await;
         assert!(s.is_success(), "replace: {s} {t}");
-        let (s, t) = open("POST", format!("/v1/{p}:run"), "{}".to_string()).await;
+        let (s, t) = open("POST", format!("/act/{p}:run"), "{}".to_string()).await;
         assert_eq!(s, StatusCode::OK, "an open host has no one to lend to: {t}");
         assert!(t.contains("v2"), "{t}");
     }
@@ -657,13 +658,13 @@ async fn accessor(w: &W) {
             &format!(r#"function invoke(i){{ return compose("{cf}:run",""); }}"#),
         )
         .await;
-        let r = w.req("PUT", &format!("/v1/{root}/1"), Some(&at), Some(json!({"v": "1"}))).await;
+        let r = w.req("PUT", &format!("/act/{root}/1"), Some(&at), Some(json!({"v": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     }
     let get = |root: &String| {
         let at = at.clone();
         let root = root.clone();
-        async move { w.req("GET", &format!("/v1/{root}/1"), Some(&at), None).await }
+        async move { w.req("GET", &format!("/act/{root}/1"), Some(&at), None).await }
     };
     assert!(get(&d).await.text.contains("alice-v1"), "control: the switching accessor");
     put_code(w, &bt, &format!("{cf}:run"), &fn_src("bob-v2"), "bob").await;
@@ -706,7 +707,7 @@ async fn hooks(w: &W) {
         let at = l.at.clone();
         let h = h.clone();
         async move {
-            let r = w.req("PUT", &format!("/v1/{h}/{n}"), Some(&at), Some(json!({"v": "1"}))).await;
+            let r = w.req("PUT", &format!("/act/{h}/{n}"), Some(&at), Some(json!({"v": "1"}))).await;
             assert_eq!(
                 r.status,
                 StatusCode::CREATED,
@@ -724,7 +725,7 @@ async fn hooks(w: &W) {
         "refused",
         "the hook's composed child is refused under the hook owner's authority"
     );
-    let r = w.req("POST", &format!("/v1/{mk}:go"), Some(&l.at), Some(json!({}))).await;
+    let r = w.req("POST", &format!("/act/{mk}:go"), Some(&l.at), Some(json!({}))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(w.text(&l.at, &m, "r").await, "refused", "the same through a write made by a runs_as=owner verb");
     resave(w, &l.at, &c).await;
@@ -745,7 +746,7 @@ async fn delegated_hook_control(w: &W) {
     let c = l.child();
     let hook = format!(r#"function invoke(i){{ obj.setAt("{m}","r",compose("{c}","")); return "ok"; }}"#);
     w.must_deploy(&dt, &format!("{h}/{{id}}:onCreate"), &format!("kind=action&calls={c}"), &hook).await;
-    let r = w.req("PUT", &format!("/v1/{h}/1"), Some(&l.at), Some(json!({"v": "1"}))).await;
+    let r = w.req("PUT", &format!("/act/{h}/1"), Some(&l.at), Some(json!({"v": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     assert_eq!(
         w.text(&l.at, &m, "r").await,
@@ -764,7 +765,7 @@ fn job_src(label: &str) -> String {
 }
 
 async fn record(w: &W, kind: &str, id: &str, tok: &str) -> Value {
-    let r = w.req("GET", &format!("/v1/{kind}/{id}"), Some(tok), None).await;
+    let r = w.req("GET", &format!("/act/{kind}/{id}"), Some(tok), None).await;
     assert_eq!(r.status, StatusCode::OK, "{kind} {id}: {}", r.text);
     r.json
 }
@@ -983,16 +984,16 @@ async fn record_member(w: &W) {
     assert_eq!(marks(w, &c), (true, false), "a deployment by the owner's own credential records full authority");
     put_code(w, &l.bt, &c, &child_src("bob-v2"), "bob").await;
     assert_eq!(marks(w, &c), (false, false), "another principal's code write clears both");
-    let g = w.req("GET", &format!("/v1/{c}/policy"), Some(&l.at), None).await;
-    w.req("PUT", &format!("/v1/{c}/policy"), Some(&l.at), Some(g.json)).await;
+    let g = w.req("GET", &format!("/act/{c}/policy"), Some(&l.at), None).await;
+    w.req("PUT", &format!("/act/{c}/policy"), Some(&l.at), Some(g.json)).await;
     assert_eq!(marks(w, &c), (false, false), "a policy write carries them");
     resave(w, &l.at, &c).await;
     assert_eq!(marks(w, &c), (true, false), "the owner's re-save sets full authority");
     let (_g, dt) = w.grant(&l.at, &l.bob, false).await;
     put_code(w, &dt, &c, &child_src("agent"), "agent").await;
     assert_eq!(marks(w, &c), (false, true), "a delegated write by the owner's subject records the delegation");
-    let g = w.req("GET", &format!("/v1/{c}/policy"), Some(&l.at), None).await;
-    w.req("PUT", &format!("/v1/{c}/policy"), Some(&l.at), Some(g.json)).await;
+    let g = w.req("GET", &format!("/act/{c}/policy"), Some(&l.at), None).await;
+    w.req("PUT", &format!("/act/{c}/policy"), Some(&l.at), Some(g.json)).await;
     assert_eq!(marks(w, &c), (false, true), "a policy write carries the delegation mark");
 }
 cell!(lent_record_marks_follow_the_credential_of_each_code_write, record_member);

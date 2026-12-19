@@ -96,7 +96,7 @@ fn probe_writer(tgt: &str) -> String {
 }
 
 async fn updated(w: &W, tok: &str, obj: &str) -> Value {
-    let r = w.req("GET", &format!("/v1/{obj}?meta=provenance"), Some(tok), None).await;
+    let r = w.req("GET", &format!("/act/{obj}?meta=provenance"), Some(tok), None).await;
     assert_eq!(r.status, StatusCode::OK, "provenance of {obj}: {}", r.text);
     r.json["updated"].clone()
 }
@@ -218,7 +218,7 @@ async fn mcpd_revoked_grant_is_401_at_the_facet() {
         let r = mcp(&w, &dt, "list_verbs", json!({})).await;
         assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] control: a live grant is admitted: {}", r.text);
         w.kill(&at, &gid).await;
-        let http = w.req("GET", "/v1", Some(&dt), None).await;
+        let http = w.req("GET", "/act", Some(&dt), None).await;
         assert_eq!(
             http.status,
             StatusCode::UNAUTHORIZED,

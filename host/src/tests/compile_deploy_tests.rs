@@ -526,7 +526,7 @@ pub(crate) async fn deploy_at(
 ) -> Reply {
     let mut req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?verb={verb}&wall_ms=30000"))
+        .uri(format!("/act/modules?verb={verb}&wall_ms=30000"))
         .header(header::CONTENT_TYPE, "application/wasm")
         .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
         .body(Body::from(bytes.to_vec()))
@@ -728,8 +728,8 @@ async fn t1b_u16_free_refusals_spawn_no_child_and_are_not_charged() {
     let r = rig(RigOpts { fuel_cap: Some(50_000_000), ..RigOpts::default() });
     // A malformed precondition, and a malformed verb name (a cheap static check).
     for (uri, extra) in [
-        ("/v1/modules?verb=t1b:pre&wall_ms=30000", Some(("if-match", "\"x\""))),
-        ("/v1/modules?verb=NOT%20A%20VERB&wall_ms=30000", None),
+        ("/act/modules?verb=t1b:pre&wall_ms=30000", Some(("if-match", "\"x\""))),
+        ("/act/modules?verb=NOT%20A%20VERB&wall_ms=30000", None),
     ] {
         let mut b = Request::builder()
             .method("POST")
@@ -1093,7 +1093,7 @@ fn js_rig(o: RigOpts) -> Option<Rig> {
 async fn deploy_js(st: &Arc<AppState>, who: &str, verb: &str) -> Reply {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"))
+        .uri(format!("/act/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
         .body(Body::from("export default () => 1"))
@@ -1334,7 +1334,7 @@ async fn verb_with_history(r: &Rig, verb: &str, a: usize, b: usize) {
         &r.st,
         "alice",
         "PUT",
-        &format!("/v1/{verb}/code"),
+        &format!("/act/{verb}/code"),
         "application/wasm",
         wat_unique(b),
         Some(Duration::from_secs(60)),
@@ -1355,7 +1355,7 @@ async fn write(
 ) -> Reply {
     match w {
         Write::Code => {
-            call(st, who, "PUT", &format!("/v1/{verb}/code"), "application/wasm", wat_unique(fresh), deadline).await
+            call(st, who, "PUT", &format!("/act/{verb}/code"), "application/wasm", wat_unique(fresh), deadline).await
         }
         Write::Rollback => {
             let sha = crate::store::sha256_hex(&wat_unique(a));
@@ -1363,7 +1363,7 @@ async fn write(
                 st,
                 who,
                 "POST",
-                &format!("/v1/{verb}/rollback"),
+                &format!("/act/{verb}/rollback"),
                 "application/json",
                 format!(r#"{{"sha256":"{sha}"}}"#).into_bytes(),
                 deadline,
@@ -1375,7 +1375,7 @@ async fn write(
                 st,
                 who,
                 "PUT",
-                &format!("/v1/{verb}/policy"),
+                &format!("/act/{verb}/policy"),
                 "application/json",
                 POLICY_BODY.as_bytes().to_vec(),
                 deadline,
@@ -1855,7 +1855,7 @@ async fn t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after
             &st,
             "alice",
             "PUT",
-            &format!("/v1/{v}/code"),
+            &format!("/act/{v}/code"),
             "application/wasm",
             tables(100),
             Some(Duration::from_secs(60)),
@@ -1918,7 +1918,7 @@ async fn t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_an
         &r.st,
         "alice",
         "POST",
-        &format!("/v1/{mine}/rollback"),
+        &format!("/act/{mine}/rollback"),
         "application/json",
         format!(r#"{{"sha256":"{foreign}"}}"#).into_bytes(),
         Some(Duration::from_secs(30)),
@@ -2072,11 +2072,11 @@ async fn t1c_u19_a_reset_with_no_slot_in_one_backstop_is_503_and_changes_nothing
     let d = deploy_at(&r.st, "alice", &verb, &wat_unique(320), Some(Duration::from_secs(60))).await;
     assert_eq!(d.status, StatusCode::CREATED, "{}", d.text);
     let put =
-        call(&r.st, "alice", "PUT", &format!("/v1/{obj}"), "application/json", br#"{"k":"v"}"#.to_vec(), None).await;
+        call(&r.st, "alice", "PUT", &format!("/act/{obj}"), "application/json", br#"{"k":"v"}"#.to_vec(), None).await;
     assert!(put.status.is_success(), "{} {}", put.status, put.text);
     let bytes = b"\x00\x01not json\xff".to_vec();
     let put =
-        call(&r.st, "alice", "PUT", &format!("/v1/{blob}"), "application/octet-stream", bytes.clone(), None).await;
+        call(&r.st, "alice", "PUT", &format!("/act/{blob}"), "application/octet-stream", bytes.clone(), None).await;
     assert!(put.status.is_success(), "{} {}", put.status, put.text);
     let wiped = Arc::new(AtomicBool::new(false));
     {
@@ -2102,14 +2102,14 @@ async fn t1c_u19_a_reset_with_no_slot_in_one_backstop_is_503_and_changes_nothing
     assert!(!wiped.load(Ordering::SeqCst), "no wipe call was made");
     assert_eq!(spawns(&r), base, "nothing was spawned");
     assert!(r.st.exec.verb_info(&verb).is_some(), "the verb is still there");
-    let got = call(&r.st, "alice", "GET", &format!("/v1/{obj}"), "application/json", Vec::new(), None).await;
+    let got = call(&r.st, "alice", "GET", &format!("/act/{obj}"), "application/json", Vec::new(), None).await;
     assert!(
         got.status.is_success() && got.text.contains("\"v\""),
         "the object is still there: {} {}",
         got.status,
         got.text
     );
-    let got = call(&r.st, "alice", "GET", &format!("/v1/{blob}"), "application/json", Vec::new(), None).await;
+    let got = call(&r.st, "alice", "GET", &format!("/act/{blob}"), "application/json", Vec::new(), None).await;
     assert!(got.status.is_success() && got.text.as_bytes() != b"", "the blob is still there: {}", got.status);
     assert_eq!(r.st.wasm_limiter.available_permits(), 256, "the quiesce permits were released");
     drop(held);

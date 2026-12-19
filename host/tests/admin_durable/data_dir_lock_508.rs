@@ -93,7 +93,7 @@ impl Host {
         )
     }
     fn deploy_js(&self, verb: &str, wall_ms: u32, src: &str) -> u16 {
-        let url = format!("{}/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms={wall_ms}", self.base);
+        let url = format!("{}/act/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms={wall_ms}", self.base);
         status_body(
             http()
                 .post(&url)
@@ -108,7 +108,7 @@ impl Host {
     /// Like `deploy_js`, with an explicit fuel budget so the verb ends on its wall budget.
     fn deploy_js_with_fuel(&self, verb: &str, wall_ms: u32, fuel: u64, src: &str) -> u16 {
         let url = format!(
-            "{}/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms={wall_ms}&fuel={fuel}",
+            "{}/act/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms={wall_ms}&fuel={fuel}",
             self.base
         );
         status_body(
@@ -360,9 +360,9 @@ fn case3_process_isolation_verb_writes_object_and_workers_leave_holder_alone() {
     let src =
         r#"function invoke(i){ var n = parseInt(obj.get("n")||"0",10)+1; obj.set("n", String(n)); return String(n); }"#;
     assert_eq!(a.deploy_js("ctr/1:bump", 30000, src), 201);
-    assert_eq!(a.post("/v1/ctr/1:bump", "x"), (200, "1".into()), "the verb ran in a worker and wrote");
-    assert_eq!(a.post("/v1/ctr/1:bump", "x"), (200, "2".into()));
-    let (code, body) = a.get("/v1/ctr/1");
+    assert_eq!(a.post("/act/ctr/1:bump", "x"), (200, "1".into()), "the verb ran in a worker and wrote");
+    assert_eq!(a.post("/act/ctr/1:bump", "x"), (200, "2".into()));
+    let (code, body) = a.get("/act/ctr/1");
     assert_eq!(code, 200);
     assert!(body.contains("\"n\""), "object data persisted: {body}");
     assert_server_holder(d.path(), a.pid());
@@ -447,7 +447,7 @@ fn host_with_a_spinning_worker(d: &Path, runner: &Path, dumpable: bool) -> (Host
         a.deploy_js_with_fuel("spin/1:burn", 15000, 100_000_000_000, "function invoke(i){ while(true){} }"),
         201
     );
-    let url = format!("{}/v1/spin/1:burn", a.base);
+    let url = format!("{}/act/spin/1:burn", a.base);
     std::thread::spawn(move || {
         let _ = http().post(&url).config().timeout_global(Some(Duration::from_secs(60))).build().send("x");
     });
@@ -578,7 +578,7 @@ fn case6_checkpoint_snapshot_does_not_contain_locks() {
     let a = boot(d.path(), &[("RESTACT_ADMIN_CHECKPOINT", "public")]);
     assert_server_holder(d.path(), a.pid());
     let put = status_body(
-        http().put(&format!("{}/v1/lk/1", a.base)).header("Content-Type", "application/json").send("{\"a\":\"1\"}"),
+        http().put(&format!("{}/act/lk/1", a.base)).header("Content-Type", "application/json").send("{\"a\":\"1\"}"),
     );
     assert_eq!(put.0, 201);
     let (code, body) = a.post("/admin/checkpoint", "");
@@ -667,7 +667,7 @@ fn c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs() {
     let mut a = boot(d.path(), &env);
     // Ends on its 8 s wall budget, not on fuel.
     assert_eq!(deploy_js_retry(&a, "spin/1:burn", 8000, 100_000_000_000, "function invoke(i){ while(true){} }"), 201);
-    let (code, _) = a.post("/v1/spin/1:burn", "x");
+    let (code, _) = a.post("/act/spin/1:burn", "x");
     assert_eq!(code, 504, "precondition: the request must time out while the verb keeps running");
 
     a.sigterm();
@@ -722,7 +722,7 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
     // This host's stdout is a line reader, not the boot text the marker needs; later boots record it.
     drop(first_compile);
     assert_eq!(deploy_js_retry(&a, "spin/1:burn", 8000, 100_000_000_000, "function invoke(i){ while(true){} }"), 201);
-    let (code, _) = a.post("/v1/spin/1:burn", "x");
+    let (code, _) = a.post("/act/spin/1:burn", "x");
     assert_eq!(code, 504, "precondition: the request must time out while the verb keeps running");
 
     drop(out); // the reader is gone: the host's next println! panics

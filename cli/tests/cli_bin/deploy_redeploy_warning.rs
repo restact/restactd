@@ -1,6 +1,6 @@
 //! A `restact deploy` without `--update` re-declares the whole descriptor, so every option it leaves
 //! out is reset on the host. Before such a deploy the client reads the route's current descriptor
-//! (`GET /v1/<route>/meta`) and prints one `warning:` line naming the flags that would be cleared.
+//! (`GET /act/<route>/meta`) and prints one `warning:` line naming the flags that would be cleared.
 //! The read never blocks the deploy: a 404 or a failure means no warning.
 //!
 //! Drives the real binary against a request-capturing mock host.
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 const DISCOVERY: &str = include_str!("../fixtures/discovery-real.json");
-const META: &str = "/v1/e2e:v/meta";
+const META: &str = "/act/e2e:v/meta";
 
 struct Work(PathBuf);
 impl Work {
@@ -113,7 +113,7 @@ fn meta_reads(h: &MockHost) -> usize {
 }
 
 fn deploy_posts(h: &MockHost) -> usize {
-    h.requests().iter().filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules")).count()
+    h.requests().iter().filter(|r| r.method == "POST" && r.path.starts_with("/act/modules")).count()
 }
 
 fn deployed(o: &Output) {

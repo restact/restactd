@@ -3663,7 +3663,7 @@ impl HostState {
 impl HostState {
     /// `set-bytes` / `set-bytes-at` (#227, feature `object-binary-write`): write the BINARY
     /// representation of the bound object (`path` `None`) or of `path`, authorized as a binary
-    /// `PUT /v1/<path>` by the runs-as-caller principal would be. The bytes are written through
+    /// `PUT /act/<path>` by the runs-as-caller principal would be. The bytes are written through
     /// to the blob store at the call (idempotent, so ordering needs nothing else) and the
     /// REFERENCE (`$blob`/`$blob-type`/`$blob-size`) rides the same buffers and commit paths a
     /// `set` / `set-at` does.
@@ -5733,7 +5733,7 @@ fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
 
 /// The `forbidden` detail of a call through a gated capability the frame does not hold. It names the grant flag
 /// and says whose deployment withheld it: the verb's own, or a verb above it in the call tree, whose set narrows
-/// every verb it composes (ADR-0204).
+/// every verb it composes (ADR-0205).
 fn not_granted(verb: &str, label: &str, flag: &str, own: bool) -> String {
     if own {
         format!(

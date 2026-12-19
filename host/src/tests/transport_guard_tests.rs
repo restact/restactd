@@ -67,13 +67,13 @@ const JSON_CT: (&str, &str) = ("content-type", "application/json");
 
 async fn host_guard_refuses_forged_host() {
     let st = fresh_state();
-    let r = send(&st, build("GET", "/v1", &[("host", "evil.example")], "")).await;
-    assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["evil.example"], "GET /v1 forged Host");
-    let r = send(&st, build("PUT", "/v1/hg/x", &[("host", "evil.example"), JSON_CT], r#"{"a":"1"}"#)).await;
+    let r = send(&st, build("GET", "/act", &[("host", "evil.example")], "")).await;
+    assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["evil.example"], "GET /act forged Host");
+    let r = send(&st, build("PUT", "/act/hg/x", &[("host", "evil.example"), JSON_CT], r#"{"a":"1"}"#)).await;
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["evil.example"], "PUT forged Host");
     // No write happened.
     assert_eq!(
-        status_of(&st, "GET", "/v1/hg/x", &[], "").await,
+        status_of(&st, "GET", "/act/hg/x", &[], "").await,
         StatusCode::NOT_FOUND,
         "the refused PUT must have no side effect"
     );
@@ -83,7 +83,7 @@ async fn host_guard_admits_loopback_names_any_port() {
     let st = fresh_state();
     for h in ["localhost", "localhost:9180", "LOCALHOST:1", "127.0.0.1:1", "[::1]:8080"] {
         assert_eq!(
-            status_of(&st, "GET", "/v1", &[("host", h)], "").await,
+            status_of(&st, "GET", "/act", &[("host", h)], "").await,
             StatusCode::OK,
             "Host {h:?} must be admitted by default"
         );
@@ -92,7 +92,7 @@ async fn host_guard_admits_loopback_names_any_port() {
 
 async fn host_guard_admits_request_without_host() {
     let st = fresh_state();
-    assert_eq!(status_of(&st, "GET", "/v1", &[], "").await, StatusCode::OK);
+    assert_eq!(status_of(&st, "GET", "/act", &[], "").await, StatusCode::OK);
 }
 
 async fn host_guard_exempts_health_probes() {
@@ -106,7 +106,7 @@ async fn host_guard_exempts_health_probes() {
     }
     // The exemption is the exact path, not a prefix of the API.
     assert_eq!(
-        status_of(&st, "GET", "/v1", &[("host", "10.1.2.3:8080")], "").await,
+        status_of(&st, "GET", "/act", &[("host", "10.1.2.3:8080")], "").await,
         StatusCode::FORBIDDEN,
         "control: the same Host is refused off the probe paths"
     );
@@ -115,31 +115,31 @@ async fn host_guard_exempts_health_probes() {
 async fn host_guard_ip_literal_must_be_listed() {
     let st = fresh_state();
     for h in ["192.168.1.5:8080", "127.0.0.2"] {
-        let r = send(&st, build("GET", "/v1", &[("host", h)], "")).await;
+        let r = send(&st, build("GET", "/act", &[("host", h)], "")).await;
         assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &[h], "unlisted IP literal");
     }
 }
 
 async fn host_guard_checks_request_target_authority() {
     let st = fresh_state();
-    let r = send(&st, build("GET", "http://evil.example/v1", &[("host", "localhost")], "")).await;
+    let r = send(&st, build("GET", "http://evil.example/act", &[("host", "localhost")], "")).await;
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["evil.example"], "absolute-form target authority");
-    let r = send(&st, build("GET", "http://localhost/v1", &[("host", "evil.example")], "")).await;
+    let r = send(&st, build("GET", "http://localhost/act", &[("host", "evil.example")], "")).await;
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["evil.example"], "forged Host with local target");
     // Control: both authorities local.
-    assert_eq!(status_of(&st, "GET", "http://localhost/v1", &[("host", "localhost")], "").await, StatusCode::OK);
+    assert_eq!(status_of(&st, "GET", "http://localhost/act", &[("host", "localhost")], "").await, StatusCode::OK);
 }
 
 async fn host_guard_rejects_malformed_host() {
     let st = fresh_state();
     // Two Host headers.
-    let r = send(&st, build("GET", "/v1", &[("host", "localhost"), ("host", "localhost")], "")).await;
+    let r = send(&st, build("GET", "/act", &[("host", "localhost"), ("host", "localhost")], "")).await;
     assert_refusal(&r, StatusCode::BAD_REQUEST, "invalid-input", &[], "two Host headers");
     // Userinfo.
-    let r = send(&st, build("GET", "/v1", &[("host", "a@localhost")], "")).await;
+    let r = send(&st, build("GET", "/act", &[("host", "a@localhost")], "")).await;
     assert_refusal(&r, StatusCode::BAD_REQUEST, "invalid-input", &["a@localhost"], "userinfo Host");
     // Non-UTF-8.
-    let mut req = build("GET", "/v1", &[], "");
+    let mut req = build("GET", "/act", &[], "");
     req.headers_mut().insert(header::HOST, HeaderValue::from_bytes(b"\xfflocalhost").unwrap());
     let r = send(&st, req).await;
     assert_refusal(&r, StatusCode::BAD_REQUEST, "invalid-input", &[], "non-UTF-8 Host");
@@ -147,7 +147,7 @@ async fn host_guard_rejects_malformed_host() {
 
 async fn host_guard_refuses_trailing_dot() {
     let st = fresh_state();
-    let r = send(&st, build("GET", "/v1", &[("host", "localhost.")], "")).await;
+    let r = send(&st, build("GET", "/act", &[("host", "localhost.")], "")).await;
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["localhost."], "trailing-dot Host");
 }
 
@@ -161,7 +161,7 @@ async fn cross_origin_refuses_cross_site_unsafe_requests() {
         &st,
         build(
             "PUT",
-            "/v1/co/x",
+            "/act/co/x",
             &[("host", "localhost"), JSON_CT, ("origin", evil), ("sec-fetch-site", "cross-site")],
             r#"{"a":"1"}"#,
         ),
@@ -169,7 +169,7 @@ async fn cross_origin_refuses_cross_site_unsafe_requests() {
     .await;
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &[evil, "evil.example"], "cross-site JSON PUT");
     assert_eq!(
-        status_of(&st, "GET", "/v1/co/x", &[("host", "localhost")], "").await,
+        status_of(&st, "GET", "/act/co/x", &[("host", "localhost")], "").await,
         StatusCode::NOT_FOUND,
         "the refused PUT must not have written"
     );
@@ -177,27 +177,27 @@ async fn cross_origin_refuses_cross_site_unsafe_requests() {
     // A simple (text/plain) POST with an Origin and no Sec-Fetch-Site.
     let r = send(
         &st,
-        build("POST", "/v1/co/p:act", &[("host", "localhost"), ("content-type", "text/plain"), ("origin", evil)], "x"),
+        build("POST", "/act/co/p:act", &[("host", "localhost"), ("content-type", "text/plain"), ("origin", evil)], "x"),
     )
     .await;
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["evil.example"], "text/plain cross-origin POST");
 
     // A DELETE marked same-site (sibling subdomain) is cross-origin; the object survives.
     assert!(
-        status_of(&st, "PUT", "/v1/co/keep", &[("host", "localhost"), JSON_CT], r#"{"k":"1"}"#).await.is_success(),
+        status_of(&st, "PUT", "/act/co/keep", &[("host", "localhost"), JSON_CT], r#"{"k":"1"}"#).await.is_success(),
         "setup: seed an object with a plain (no Origin) request"
     );
     let r =
-        send(&st, build("DELETE", "/v1/co/keep", &[("host", "localhost"), ("sec-fetch-site", "same-site")], "")).await;
+        send(&st, build("DELETE", "/act/co/keep", &[("host", "localhost"), ("sec-fetch-site", "same-site")], "")).await;
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &[], "same-site DELETE");
     assert_eq!(
-        status_of(&st, "GET", "/v1/co/keep", &[("host", "localhost")], "").await,
+        status_of(&st, "GET", "/act/co/keep", &[("host", "localhost")], "").await,
         StatusCode::OK,
         "the refused DELETE must not have deleted"
     );
 
     // Origin: null (sandboxed iframe, redirects) is cross-origin.
-    let r = send(&st, build("POST", "/v1/co/p:act", &[("host", "localhost"), ("origin", "null")], "x")).await;
+    let r = send(&st, build("POST", "/act/co/p:act", &[("host", "localhost"), ("origin", "null")], "x")).await;
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &[], "Origin: null POST");
 }
 
@@ -218,10 +218,10 @@ async fn cross_origin_admits_same_origin_and_non_browser() {
     for (i, (what, hs)) in cases.iter().enumerate() {
         let mut hdrs: Vec<(&str, &str)> = hs.to_vec();
         hdrs.push(JSON_CT);
-        let s = status_of(&st, "PUT", &format!("/v1/co/ok{i}"), &hdrs, r#"{"a":"1"}"#).await;
+        let s = status_of(&st, "PUT", &format!("/act/co/ok{i}"), &hdrs, r#"{"a":"1"}"#).await;
         assert!(s.is_success(), "{what}: write must succeed, got {s}");
         assert_eq!(
-            status_of(&st, "GET", &format!("/v1/co/ok{i}"), &[("host", "localhost")], "").await,
+            status_of(&st, "GET", &format!("/act/co/ok{i}"), &[("host", "localhost")], "").await,
             StatusCode::OK,
             "{what}: write must be visible"
         );
@@ -231,7 +231,7 @@ async fn cross_origin_admits_same_origin_and_non_browser() {
         &st,
         build(
             "PUT",
-            "/v1/co/portdiff",
+            "/act/co/portdiff",
             &[("host", "localhost:8080"), ("origin", "http://localhost:9999"), JSON_CT],
             r#"{"a":"1"}"#,
         ),
@@ -246,7 +246,7 @@ async fn cross_origin_ignores_safe_methods_off_mcp() {
         status_of(
             &st,
             "GET",
-            "/v1",
+            "/act",
             &[("host", "localhost"), ("origin", "http://evil.example"), ("sec-fetch-site", "cross-site")],
             ""
         )
@@ -254,7 +254,7 @@ async fn cross_origin_ignores_safe_methods_off_mcp() {
         StatusCode::OK
     );
     assert_eq!(
-        status_of(&st, "GET", "/v1", &[("host", "localhost"), ("origin", "null")], "").await,
+        status_of(&st, "GET", "/act", &[("host", "localhost"), ("origin", "null")], "").await,
         StatusCode::OK,
         "ADR-0092 D6: Origin: null reads are unchanged"
     );
@@ -265,17 +265,17 @@ async fn cross_origin_ignores_safe_methods_off_mcp() {
 async fn host_guard_admits_listed_name() {
     let st = with_allowed_hosts(fresh_state(), &["api.example.com"]);
     for h in ["api.example.com:443", "API.EXAMPLE.COM", "localhost"] {
-        assert_eq!(status_of(&st, "GET", "/v1", &[("host", h)], "").await, StatusCode::OK, "Host {h:?}");
+        assert_eq!(status_of(&st, "GET", "/act", &[("host", h)], "").await, StatusCode::OK, "Host {h:?}");
     }
-    let r = send(&st, build("GET", "/v1", &[("host", "other.example.com")], "")).await;
+    let r = send(&st, build("GET", "/act", &[("host", "other.example.com")], "")).await;
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["other.example.com"], "unlisted name");
 }
 
 async fn host_guard_star_disables_check() {
     let st = with_allowed_hosts(fresh_state(), &["*"]);
-    assert_eq!(status_of(&st, "GET", "/v1", &[("host", "evil.example")], "").await, StatusCode::OK);
+    assert_eq!(status_of(&st, "GET", "/act", &[("host", "evil.example")], "").await, StatusCode::OK);
     // ADR-0117 D1: a lone `*` turns the whole guard off, the 400 cases included.
-    assert_eq!(status_of(&st, "GET", "/v1", &[("host", "a@localhost")], "").await, StatusCode::OK);
+    assert_eq!(status_of(&st, "GET", "/act", &[("host", "a@localhost")], "").await, StatusCode::OK);
 }
 
 async fn cross_origin_admits_listed_cors_origin() {
@@ -284,7 +284,7 @@ async fn cross_origin_admits_listed_cors_origin() {
         &st,
         build(
             "PUT",
-            "/v1/co/listed",
+            "/act/co/listed",
             &[("host", "localhost"), JSON_CT, ("origin", "http://app.example"), ("sec-fetch-site", "cross-site")],
             r#"{"a":"1"}"#,
         ),
@@ -295,14 +295,14 @@ async fn cross_origin_admits_listed_cors_origin() {
         &st,
         build(
             "PUT",
-            "/v1/co/unlisted",
+            "/act/co/unlisted",
             &[("host", "localhost"), JSON_CT, ("origin", "http://other.example"), ("sec-fetch-site", "cross-site")],
             r#"{"a":"1"}"#,
         ),
     )
     .await;
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["other.example"], "unlisted origin");
-    assert_eq!(status_of(&st, "GET", "/v1/co/unlisted", &[("host", "localhost")], "").await, StatusCode::NOT_FOUND);
+    assert_eq!(status_of(&st, "GET", "/act/co/unlisted", &[("host", "localhost")], "").await, StatusCode::NOT_FOUND);
 }
 
 /// True when the cross-origin guard (not auth, not routing) refused the request: a 403 whose
@@ -326,15 +326,15 @@ async fn cross_origin_star_admits_preflighted_refuses_simple() {
     let st = with_cors_origins(fresh_state(), "*");
 
     // Not refused: JSON PUT, JSON POST, a DELETE method. Refused: Authorization on a simple request.
-    let put = send(&st, build("PUT", "/v1/co/star", &xsite(&[JSON_CT]), r#"{"a":"1"}"#)).await;
+    let put = send(&st, build("PUT", "/act/co/star", &xsite(&[JSON_CT]), r#"{"a":"1"}"#)).await;
     assert!(put.0.is_success(), "JSON PUT under *: {} {}", put.0, put.2);
-    let post = send(&st, build("POST", "/v1/co/p:act", &xsite(&[JSON_CT]), "{}")).await;
+    let post = send(&st, build("POST", "/act/co/p:act", &xsite(&[JSON_CT]), "{}")).await;
     assert!(!guard_refused(&post), "JSON POST under *: {} {}", post.0, post.2);
-    let del = send(&st, build("DELETE", "/v1/co/star", &xsite(&[]), "")).await;
+    let del = send(&st, build("DELETE", "/act/co/star", &xsite(&[]), "")).await;
     assert!(!guard_refused(&del), "DELETE under * (needs a preflight): {} {}", del.0, del.2);
     let auth = send(
         &st,
-        build("POST", "/v1/co/p:act", &xsite(&[("content-type", "text/plain"), ("authorization", "Bearer x")]), "x"),
+        build("POST", "/act/co/p:act", &xsite(&[("content-type", "text/plain"), ("authorization", "Bearer x")]), "x"),
     )
     .await;
     assert!(guard_refused(&auth), "Authorization is not preflight proof (ADR-0117 D3): {} {}", auth.0, auth.2);
@@ -342,7 +342,7 @@ async fn cross_origin_star_admits_preflighted_refuses_simple() {
         &st,
         build(
             "POST",
-            "/v1/co/p:act",
+            "/act/co/p:act",
             &xsite(&[("content-type", "application/x-www-form-urlencoded"), ("authorization", "Basic YWxpY2U6eA==")]),
             "a=1",
         ),
@@ -360,7 +360,7 @@ async fn cross_origin_star_admits_preflighted_refuses_simple() {
         ("two content-types", xsite(&[("content-type", "application/json"), ("content-type", "text/plain")])),
     ];
     for (what, hs) in simple {
-        let r = send(&st, build("POST", "/v1/co/p:act", hs, "x")).await;
+        let r = send(&st, build("POST", "/act/co/p:act", hs, "x")).await;
         assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["evil.example"], what);
         assert!(r.2.contains("RESTACT_CORS_ALLOW_ORIGIN"), "{what}: detail must name the knob: {}", r.2);
     }

@@ -43,10 +43,10 @@ async fn assert_left_wins(n: &Node, cell: &str) {
         Some(VerbKind::Function),
         "[{cell}] resolve_kind names the function on the leftmost-literal pattern"
     );
-    let r = raw(&n.st, "GET", &format!("/v1/{concrete}"), Some(n.tok("carol")), None, "").await;
+    let r = raw(&n.st, "GET", &format!("/act/{concrete}"), Some(n.tok("carol")), None, "").await;
     assert_eq!(r.status, StatusCode::OK, "[{cell}] dispatch reaches the leftmost-literal verb: {}", r.text);
     assert!(r.text.contains("ran:L") && !r.text.contains("ran:R"), "[{cell}] ran the wrong verb: {}", r.text);
-    let meta = raw(&n.st, "GET", &format!("/v1/{}/meta", enc(&concrete)), Some(n.tok("bob")), None, "").await;
+    let meta = raw(&n.st, "GET", &format!("/act/{}/meta", enc(&concrete)), Some(n.tok("bob")), None, "").await;
     if meta.status == StatusCode::OK {
         let route = meta.json["verb"]["route"].as_str().unwrap_or("");
         assert!(route.is_empty() || route == n.p(LEFT), "[{cell}] meta names {route}");
@@ -118,7 +118,7 @@ async fn a_crossed_pair_of_hooks_fires_the_leftmost_literal_one_in_every_cell() 
                 async move {
                     let q =
                         format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000&exec=public");
-                    raw(&n.st, "POST", &format!("/v1/modules?{q}"), Some(n.tok("bob")), Some("text/javascript"), &src)
+                    raw(&n.st, "POST", &format!("/act/modules?{q}"), Some(n.tok("bob")), Some("text/javascript"), &src)
                         .await
                 }
             };
@@ -136,7 +136,7 @@ async fn a_crossed_pair_of_hooks_fires_the_leftmost_literal_one_in_every_cell() 
             let fired = |who: &'static str| {
                 let (n, hits, target) = (&n, hits.clone(), target.clone());
                 async move {
-                    let g = raw(&n.st, "GET", &format!("/v1/{hits}"), Some(n.tok(who)), None, "").await;
+                    let g = raw(&n.st, "GET", &format!("/act/{hits}"), Some(n.tok(who)), None, "").await;
                     let key = target.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
                     (g.text.contains(&format!("\"L_{key}\"")), g.text.contains(&format!("\"R_{key}\"")))
                 }

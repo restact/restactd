@@ -161,7 +161,7 @@ async fn core_direct_and_hop(w: &W, n: &str) {
         None,
         &format!("[{n}] the actor's OWN bearer (no delegation bounds it)"),
     );
-    let r = w.req("POST", &format!("/v1/{d}:run"), None, Some(json!({}))).await;
+    let r = w.req("POST", &format!("/act/{d}:run"), None, Some(json!({}))).await;
     is_ok(&r, "anonymous");
     expect(w, &alice, &seen(&r.text), None, None, &format!("[{n}] anonymous"));
 
@@ -250,7 +250,7 @@ async fn core_stamped(w: &W, n: &str) {
         &format!("[{n}] control: an unstamped elevated verb, bob's bearer"),
     );
     for (who, tok) in [("bob's own bearer", Some(bt.as_str())), ("an anonymous caller", None)] {
-        let r = w.req("POST", &format!("/v1/{st}:run"), tok, Some(json!({}))).await;
+        let r = w.req("POST", &format!("/act/{st}:run"), tok, Some(json!({}))).await;
         is_ok(&r, who);
         expect(w, &alice, &seen(&r.text), Some(&alice), Some(&bob), &format!("[{n}] stamped verb, {who}"));
     }
@@ -275,7 +275,7 @@ async fn core_hooks(w: &W, n: &str) {
     let (_g, dt) = w.grant(&at, &bob, false).await;
 
     // Control: alice's own PUT fires the chain; no actor.
-    let r = w.req("PUT", &format!("/v1/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
+    let r = w.req("PUT", &format!("/act/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
     expect(
         w,
@@ -295,7 +295,7 @@ async fn core_hooks(w: &W, n: &str) {
     );
 
     // Delegated PUT: a hook still runs as its registrant (alice) but reports the actor.
-    let r = w.req("PUT", &format!("/v1/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
+    let r = w.req("PUT", &format!("/act/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
     expect(
         w,
@@ -442,7 +442,7 @@ async fn idactor_registration_firings() {
 async fn start_op(w: &W, tok: &str, route: &str) -> String {
     let rq = Request::builder()
         .method("POST")
-        .uri(format!("/v1/{route}"))
+        .uri(format!("/act/{route}"))
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .header(header::CONTENT_TYPE, "application/json")
         .header("prefer", "respond-async")

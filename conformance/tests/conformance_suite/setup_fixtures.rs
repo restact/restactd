@@ -7,7 +7,7 @@ use crate::stub::{self, dummy_fixture, run_conformance, serve, Reply, Req};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
-/// One recorded `POST /v1/modules`: the route id and the declarations it carried.
+/// One recorded `POST /act/modules`: the route id and the declarations it carried.
 #[derive(Clone, Debug)]
 struct Deploy {
     verb: String,
@@ -27,7 +27,7 @@ fn setup_server(
     });
     let srv = serve(move |req: &Req| match (req.method.as_str(), req.path()) {
         (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-        ("POST", "/v1/modules") => {
+        ("POST", "/act/modules") => {
             let d = Deploy {
                 verb: req.query("verb").unwrap_or_default(),
                 fuel: req.query("fuel"),

@@ -118,13 +118,13 @@ impl Fx {
     }
 
     async fn put(&self, path: &str, body: &str) {
-        let o = send(&self.st, "PUT", &format!("/v1/{path}"), &self.alice, body).await;
+        let o = send(&self.st, "PUT", &format!("/act/{path}"), &self.alice, body).await;
         assert!(o.status.is_success(), "PUT {path}: {} {}", o.status, o.text);
     }
 
     async fn deploy(&self, route: &str, query: &str, src: &str) {
         let q = format!("verb={route}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000{query}");
-        let o = send(&self.st, "POST", &format!("/v1/modules?{q}"), &self.alice, src).await;
+        let o = send(&self.st, "POST", &format!("/act/modules?{q}"), &self.alice, src).await;
         assert_eq!(o.status, StatusCode::CREATED, "deploy {route}: {}", o.text);
     }
 
@@ -154,9 +154,9 @@ impl Fx {
     }
 
     async fn seen(&self, path: &str) -> Seen {
-        let o = send(&self.st, "GET", &format!("/v1/{path}"), &self.alice, "").await;
+        let o = send(&self.st, "GET", &format!("/act/{path}"), &self.alice, "").await;
         assert_eq!(o.status, StatusCode::OK, "GET {path}: {}", o.text);
-        let p = send(&self.st, "GET", &format!("/v1/{path}?meta=provenance"), &self.alice, "").await;
+        let p = send(&self.st, "GET", &format!("/act/{path}?meta=provenance"), &self.alice, "").await;
         assert_eq!(p.status, StatusCode::OK, "provenance {path}: {}", p.text);
         let (replay, _rx) = self.exec.event_bus().subscribe(path, 0);
         let events = replay
@@ -181,7 +181,7 @@ impl Fx {
     }
 
     async fn go(&self) -> Out {
-        send(&self.st, "POST", &format!("/v1/{}:go", self.bnd()), &self.alice, "{}").await
+        send(&self.st, "POST", &format!("/act/{}:go", self.bnd()), &self.alice, "{}").await
     }
 
     /// Put the three objects back to `v0` and let the hooks settle, so the next observation is a delta of one call.

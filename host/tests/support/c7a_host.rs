@@ -320,7 +320,7 @@ impl HostProc {
 
     pub fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let req = http()
-            .post(&format!("{}/v1/modules", self.base))
+            .post(&format!("{}/act/modules", self.base))
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
@@ -335,7 +335,7 @@ impl HostProc {
     /// A few data-plane requests, each of which mints an `http.server` root
     /// span (plus `restact.auth` / `restact.store.op` children).
     pub fn drive_traffic(&self, tag: &str) {
-        let path = format!("/v1/c7a-traffic/{tag}");
+        let path = format!("/act/c7a-traffic/{tag}");
         let put = self.put(&path, r#"{"a":"1"}"#);
         assert!(
             (200..300).contains(&put),

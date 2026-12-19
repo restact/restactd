@@ -167,25 +167,25 @@ matrix() {
   say "[$label] B3 a parked listing fills a limit of 1"
   start_host RESTACT_MAX_BLOCKING_READS=1 "$@" || return
   arm
-  bg_get parked /v1
+  bg_get parked /act
   reached && ok "B3 the first listing parked inside its permit" || { bad "B3 the listing never reached the pause (is RESTACT_TEST_READ_PAUSE_DIR wired?)"; return; }
-  g="$(get /v1)"
+  g="$(get /act)"
   { [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && [ "$(f3 "$g")" -ge 800 ]; } && ok "B3 a further listing waits, then 503 + Retry-After: 1 ($(f3 "$g") ms)" || bad "B3 listing wanted 503/1/>=800ms, got: $g $(body_note)"
   g="$(get /.well-known/restact)"; [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && ok "B3 discovery 503 + Retry-After: 1" || bad "B3 discovery wanted 503/1, got: $g $(body_note)"
   g="$(get /openapi.json)"; [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && ok "B3 /openapi.json 503 + Retry-After: 1" || bad "B3 openapi wanted 503/1, got: $g $(body_note)"
-  g="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/v1/rl-obj")"
+  g="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/act/rl-obj")"
   case "$g" in 2??) ok "B3 a data-plane PUT completes meanwhile ($g)";; *) bad "B3 PUT wanted 2xx, got $g";; esac
-  g="$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/rl-obj")"; [ "$g" = 200 ] && ok "B3 a data-plane GET is not held up" || bad "B3 GET /v1/rl-obj wanted 200, got $g"
+  g="$(curl -s -o /dev/null -w '%{http_code}' "$B/act/rl-obj")"; [ "$g" = 200 ] && ok "B3 a data-plane GET is not held up" || bad "B3 GET /act/rl-obj wanted 200, got $g"
   [ "$(curl -s -o /dev/null -w '%{http_code}' "$B/readyz")" = 200 ] && ok "B3 /readyz answers" || bad "B3 /readyz did not answer 200"
 
   say "[$label] B4 a killed client does not return the permit"
   # curl is the subshell's child: kill it first, since once the subshell is gone `pkill -P` finds nothing and curl lives on.
   pkill -P "$LAST_BG" 2>/dev/null; kill "$LAST_BG" 2>/dev/null; sleep 0.5
-  pgrep -f "curl .*$B/v1\$" >/dev/null && bad "B4 the dropped client's curl is still running" || ok "B4 the client is really gone"
-  g="$(get /v1)"; [ "$(f1 "$g")" = 503 ] && ok "B4 after the client is gone the permit is still held (503)" || bad "B4 wanted 503 after the kill, got: $g"
+  pgrep -f "curl .*$B/act\$" >/dev/null && bad "B4 the dropped client's curl is still running" || ok "B4 the client is really gone"
+  g="$(get /act)"; [ "$(f1 "$g")" = 503 ] && ok "B4 after the client is gone the permit is still held (503)" || bad "B4 wanted 503 after the kill, got: $g"
   release
   got=
-  for _ in $(seq 1 100); do g="$(get /v1)"; [ "$(f1 "$g")" = 200 ] && { got=1; break; }; sleep 0.2; done
+  for _ in $(seq 1 100); do g="$(get /act)"; [ "$(f1 "$g")" = 200 ] && { got=1; break; }; sleep 0.2; done
   [ -n "$got" ] && ok "B4 once the read ends the next listing answers 200" || bad "B4 the permit never came back: $g"
 }
 
@@ -196,11 +196,11 @@ anon_matrix() {
   say "[$label] B5 the anonymous share"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOCKING_READS=4 RESTACT_MAX_BLOCKING_READS_ANONYMOUS=1 "$@" || return
   arm
-  bg_get anon1 /v1
+  bg_get anon1 /act
   reached && ok "B5 an anonymous listing parked" || { bad "B5 the anonymous listing never reached the pause (is RESTACT_TEST_READ_PAUSE_DIR wired?)"; return; }
-  g="$(get /v1)"
+  g="$(get /act)"
   { [ "$(f1 "$g")" = 429 ] && [ "$(f2 "$g")" = 1 ] && [ "$(f3 "$g")" -lt 700 ]; } && ok "B5 a second anonymous listing is 429 + Retry-After: 1 at once ($(f3 "$g") ms)" || bad "B5 wanted 429/1/<700ms, got: $g"
-  bg_get auth1 /v1 "$tok"
+  bg_get auth1 /act "$tok"
   sleep 1
   [ -z "$(code_of auth1)" ] && ok "B5 an authenticated listing is admitted (it parks, it is not refused)" || bad "B5 the authenticated listing was answered while parked: $(code_of auth1)"
   release
@@ -214,7 +214,7 @@ off_matrix() {
   say "[$label] B6 off: nothing is refused"
   start_host RESTACT_MAX_BLOCKING_READS=off "$@" || return
   arm
-  bg_get p1 /v1; bg_get p2 /v1
+  bg_get p1 /act; bg_get p2 /act
   reached || { bad "B6 the listings never reached the pause (is RESTACT_TEST_READ_PAUSE_DIR wired?)"; return; }
   sleep 2
   [ -z "$(code_of p1)$(code_of p2)" ] && ok "B6 two listings both park, neither answered 503 within 2 s" || bad "B6 a listing was answered while parked: p1='$(code_of p1)' p2='$(code_of p2)'"

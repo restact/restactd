@@ -124,7 +124,7 @@ A fresh upload is a new content hash, so the host has not seen it before. The co
 
 | Measure | Compile cache on | Compile cache off |
 |---|---|---|
-| Upload of a new Rust component (`POST /v1/modules`) | 23 ms | 22 ms |
+| Upload of a new Rust component (`POST /act/modules`) | 23 ms | 22 ms |
 | Upload of new JavaScript or Python source | 6 ms | 6 ms |
 | First call after upload, in process (Rust / JavaScript / Python) | 0.6 / 1.0 / 0.7 ms | 0.7 / 1.1 / 0.7 ms |
 | First call after upload, process isolation (Rust / JavaScript / Python) | 21 / 26 / 56 ms | 31–92 / 188–374 / 720–1,572 ms |

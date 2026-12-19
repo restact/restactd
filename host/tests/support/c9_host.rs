@@ -56,7 +56,7 @@ pub fn call_body(host: &HostProc, method: &str, path: &str, subject: Option<&str
     }
 }
 
-/// `POST /v1/modules?verb=..&kind=..&lang=text/javascript` as `subject`.
+/// `POST /act/modules?verb=..&kind=..&lang=text/javascript` as `subject`.
 pub fn deploy_js(host: &HostProc, subject: Option<&str>, route: &str, kind: &str, src: &str) -> u16 {
     deploy_js_granting(host, subject, route, kind, &[], src)
 }
@@ -75,7 +75,7 @@ fn deploy_js_granting(
     grants: &[&str],
     src: &str,
 ) -> u16 {
-    let mut req = with_subject(http().post(&format!("{}/v1/modules", host.base)), subject)
+    let mut req = with_subject(http().post(&format!("{}/act/modules", host.base)), subject)
         .header("Content-Type", "text/javascript")
         .query("verb", route)
         .query("kind", kind)

@@ -1,18 +1,18 @@
 //! restact#419 (a custom route answers 401 for a credential that is sent but fails)
-//! and restact#199 (a static embedder route under `/v1` must not shadow the object
+//! and restact#199 (a static embedder route under `/act` must not shadow the object
 //! plane). Written FIRST (TDD).
 //!
 //! #419 rule: a request that PRESENTS a credential which fails verification (a forged
 //! or expired bearer, an OIDC token that does not verify, a credential whose subject
-//! the host refuses) gets the same `401` Problem Details body as `/v1` answers, before
+//! the host refuses) gets the same `401` Problem Details body as `/act` answers, before
 //! the handler runs. A request with NO credential still reaches the handler as
 //! anonymous, so a public custom route keeps working. A delegated-audience bearer keeps
 //! its current answer (`403 delegation-bound` where delegation is live, `401` where it
 //! is not) and the handler never runs.
 //!
-//! #199 rule: `HostBuilder::register_route` records a path at or under `/v1` and the
+//! #199 rule: `HostBuilder::register_route` records a path at or under `/act` and the
 //! host refuses to start (`check_routes`), so the object at that path stays reachable
-//! and the handler never runs. Routes beside `/v1` (`/v1beta`, `/health`) are untouched.
+//! and the handler never runs. Routes beside `/act` (`/actbeta`, `/health`) are untouched.
 //!
 //! Every test name starts with `cr419_` or `cr199_`.
 
@@ -62,9 +62,9 @@ async fn via(app: &axum::Router, method: &str, uri: &str, tok: Option<&str>, hs:
     crate::tests::sec_principal_tests::rq(app.clone(), method, uri, tok, hs, ct, body).await
 }
 
-/// The custom route must answer exactly what `/v1` answers for the same credential,
+/// The custom route must answer exactly what `/act` answers for the same credential,
 /// and the handler must not have run.
-async fn assert_refused_like_v1(
+async fn assert_refused_like_act(
     st: &Arc<crate::app_state::AppState>,
     app: &axum::Router,
     probe: &Probe,
@@ -72,8 +72,13 @@ async fn assert_refused_like_v1(
     hs: &[(&str, &str)],
     what: &str,
 ) {
-    let v1 = stock(st, "GET", "/v1/cr419-reference", tok, hs, None).await;
-    assert_eq!(v1.status, StatusCode::UNAUTHORIZED, "{what}: reference: /v1 must refuse this credential: {}", v1.text);
+    let act = stock(st, "GET", "/act/cr419-reference", tok, hs, None).await;
+    assert_eq!(
+        act.status,
+        StatusCode::UNAUTHORIZED,
+        "{what}: reference: /act must refuse this credential: {}",
+        act.text
+    );
     let before = probe.hits();
     for method in ["GET", "POST"] {
         let r = via(app, method, "/cr419/ping", tok, hs).await;
@@ -84,7 +89,7 @@ async fn assert_refused_like_v1(
             r.status,
             r.text
         );
-        assert_eq!(r.text, v1.text, "{what}: {method} custom route body differs from the /v1 body");
+        assert_eq!(r.text, act.text, "{what}: {method} custom route body differs from the /act body");
         assert_eq!(r.json["restact_code"], json!("unauthorized"), "{what}: {}", r.text);
         assert_eq!(
             r.headers.get(axum::http::header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()),
@@ -114,7 +119,7 @@ async fn assert_controls(app: &axum::Router, probe: &Probe, good: (Option<&str>,
 // =========================================================================
 
 /// HS256: a forged signature, an expired token and a refused subject (`anonymous`)
-/// are all `401` on a custom route with the /v1 body, handler not run.
+/// are all `401` on a custom route with the /act body, handler not run.
 #[tokio::test(flavor = "multi_thread")]
 async fn cr419_hs256_failed_credential_is_401_and_the_handler_never_runs() {
     for b in backends() {
@@ -132,10 +137,10 @@ async fn cr419_hs256_failed_credential_is_401_and_the_handler_never_runs() {
         );
         let expired = crate::auth::mint_hs256(&json!({"sub": "alice", "exp": now - 600}), SECRET);
         let anon = token("anonymous");
-        assert_refused_like_v1(&st, &app, &probe, Some(&forged), &[], &format!("[{n}] forged signature")).await;
-        assert_refused_like_v1(&st, &app, &probe, Some(&expired), &[], &format!("[{n}] expired")).await;
-        assert_refused_like_v1(&st, &app, &probe, Some(&anon), &[], &format!("[{n}] refused subject")).await;
-        assert_refused_like_v1(&st, &app, &probe, Some("not-a-jwt"), &[], &format!("[{n}] malformed bearer")).await;
+        assert_refused_like_act(&st, &app, &probe, Some(&forged), &[], &format!("[{n}] forged signature")).await;
+        assert_refused_like_act(&st, &app, &probe, Some(&expired), &[], &format!("[{n}] expired")).await;
+        assert_refused_like_act(&st, &app, &probe, Some(&anon), &[], &format!("[{n}] refused subject")).await;
+        assert_refused_like_act(&st, &app, &probe, Some("not-a-jwt"), &[], &format!("[{n}] malformed bearer")).await;
     }
 }
 
@@ -154,8 +159,8 @@ async fn cr419_oidc_failed_credential_is_401_and_the_handler_never_runs() {
         let probe = Probe::default();
         let app = app_with(&st, "/cr419/ping", &probe);
         assert_controls(&app, &probe, (Some(&good), &[], "alice@example.com"), &format!("[{n}] oidc")).await;
-        assert_refused_like_v1(&st, &app, &probe, Some(&damaged), &[], &format!("[{n}] oidc damaged signature")).await;
-        assert_refused_like_v1(&st, &app, &probe, Some(&anon), &[], &format!("[{n}] oidc refused subject")).await;
+        assert_refused_like_act(&st, &app, &probe, Some(&damaged), &[], &format!("[{n}] oidc damaged signature")).await;
+        assert_refused_like_act(&st, &app, &probe, Some(&anon), &[], &format!("[{n}] oidc refused subject")).await;
     }
 }
 
@@ -171,8 +176,15 @@ async fn cr419_trusted_header_refused_subject_is_401_and_the_handler_never_runs(
         assert_controls(&app, &probe, (None, &[("X-Forwarded-User", "alice")], "alice"), &format!("[{n}] header"))
             .await;
         for v in ["anonymous", "  anonymous  "] {
-            assert_refused_like_v1(&st, &app, &probe, None, &[("X-Forwarded-User", v)], &format!("[{n}] header {v:?}"))
-                .await;
+            assert_refused_like_act(
+                &st,
+                &app,
+                &probe,
+                None,
+                &[("X-Forwarded-User", v)],
+                &format!("[{n}] header {v:?}"),
+            )
+            .await;
         }
     }
 }
@@ -214,12 +226,12 @@ async fn cr419_delegated_audience_bearer_keeps_its_current_answer() {
         let x = xchg(&st, &id, &token("bob"), ACCESS_TYPE).await;
         assert_eq!(x.status, StatusCode::OK, "[{n}] exchange: {}", x.text);
         let dt = x.json["access_token"].as_str().expect("access_token").to_string();
-        // The delegated token really is live on /v1 (so the 403 below is the surface rule).
-        let ok = call(&st, "GET", &format!("/v1/{}", uniq("cr419-live")), Some(&dt), None).await;
+        // The delegated token really is live on /act (so the 403 below is the surface rule).
+        let ok = call(&st, "GET", &format!("/act/{}", uniq("cr419-live")), Some(&dt), None).await;
         assert_ne!(
             ok.status,
             StatusCode::UNAUTHORIZED,
-            "[{n}] control: the delegated token is live on /v1: {}",
+            "[{n}] control: the delegated token is live on /act: {}",
             ok.text
         );
         let probe = Probe::default();
@@ -248,17 +260,17 @@ async fn cr419_delegated_audience_bearer_keeps_its_current_answer() {
 // #199
 // =========================================================================
 
-/// A route at or under `/v1` is refused at registration and the host refuses to
+/// A route at or under `/act` is refused at registration and the host refuses to
 /// start: `check_routes` (what `serve()` runs) names the path. Nothing is mounted,
 /// so the object at that path stays reachable and the handler never runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn cr199_a_route_under_v1_does_not_shadow_an_object() {
+async fn cr199_a_route_under_act_does_not_shadow_an_object() {
     let noop = || -> crate::RouteHandler {
         Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{}".to_vec())))
     };
-    for path in ["/v1", "/v1/", "/v1/cr199x", "/v1/cr199y/{id}"] {
+    for path in ["/act", "/act/", "/act/cr199x", "/act/cr199y/{id}"] {
         let hb = crate::HostBuilder::new().register_route("GET", path, noop());
-        let err = hb.check_routes().expect_err("a route under /v1 must fail the startup check");
+        let err = hb.check_routes().expect_err("a route under /act must fail the startup check");
         assert!(err.contains(path), "{path}: the error must name the path: {err}");
     }
     assert!(crate::HostBuilder::new().register_route("GET", "/cr199/ok", noop()).check_routes().is_ok());
@@ -266,7 +278,7 @@ async fn cr199_a_route_under_v1_does_not_shadow_an_object() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg::default());
         let alice = token("alice");
-        for (path, uri) in [("/v1/cr199x", "/v1/cr199x"), ("/v1/cr199y/{id}", "/v1/cr199y/1")] {
+        for (path, uri) in [("/act/cr199x", "/act/cr199x"), ("/act/cr199y/{id}", "/act/cr199y/1")] {
             let probe = Probe::default();
             let app = app_with(&st, path, &probe);
             let put = stock(&st, "PUT", uri, Some(&alice), &[], Some(json!({"k": "stored"}))).await;
@@ -298,15 +310,15 @@ async fn cr419_other_schemes_and_an_empty_bearer_reach_the_handler_as_anonymous(
     }
 }
 
-/// Controls: a route that merely looks like `/v1` (`/v1beta/x`, `/v10`, `/health/v1/x`)
+/// Controls: a route that merely looks like `/act` (`/actbeta/x`, `/actx`, `/health/act/x`)
 /// and an ordinary root route still register and run, so the refusal is exactly the
-/// `/v1` namespace and not a prefix-string match.
+/// `/act` namespace and not a prefix-string match.
 #[tokio::test(flavor = "multi_thread")]
-async fn cr199_routes_beside_v1_still_register() {
+async fn cr199_routes_beside_act_still_register() {
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg::default());
-        for path in ["/v1beta/x", "/v10", "/health/v1/x", "/cr199/ok"] {
+        for path in ["/actbeta/x", "/actx", "/health/act/x", "/cr199/ok"] {
             let probe = Probe::default();
             let app = app_with(&st, path, &probe);
             let r = via(&app, "GET", path, None, &[]).await;

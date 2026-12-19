@@ -97,13 +97,13 @@ pub struct DeclaredGrants {
     pub llm: bool,
     /// The capabilities the record holds a decision for; an omitted flag keeps the stored grant only for these.
     pub held: HeldGrants,
-    /// False for a record stored before ADR-0204, whose grant for a capability it never declared is the old default.
+    /// False for a record stored before ADR-0205, whose grant for a capability it never declared is the old default.
     pub settled: bool,
 }
 
 impl DeclaredGrants {
     /// The grants a code or policy write carries forward: the stored ones, unchanged. A record stored before
-    /// ADR-0204 gets the omitted-flag rule for a capability its code never declared, so code that first declares
+    /// ADR-0205 gets the omitted-flag rule for a capability its code never declared, so code that first declares
     /// `event` or `llm` is not granted it by the old default.
     pub fn carried(self) -> Self {
         if self.settled {
@@ -121,7 +121,7 @@ impl DeclaredGrants {
     }
 }
 
-/// The gated capabilities that some deployment of a verb's code declared (ADR-0204). A replacement that omits a
+/// The gated capabilities that some deployment of a verb's code declared (ADR-0205). A replacement that omits a
 /// flag keeps the record's grant for these, and applies the omitted-flag rule to any other.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeldGrants {
@@ -353,7 +353,7 @@ pub enum NativeConflict {
 /// The kind of write whose conflict with a native verb is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeWrite {
-    /// Defines or replaces code: `POST /v1/modules`, `PUT :verb/code`, `POST :verb/rollback`.
+    /// Defines or replaces code: `POST /act/modules`, `PUT :verb/code`, `POST :verb/rollback`.
     Define,
     /// `PUT :verb/policy`: also creates a definition at a route with no exact upload of its own (instance-path creation).
     Policy,

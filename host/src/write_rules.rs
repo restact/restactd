@@ -1,4 +1,4 @@
-//! The checks a write shares across its doors (ADR-0193 D15): `POST /v1/modules`, the data-plane
+//! The checks a write shares across its doors (ADR-0193 D15): `POST /act/modules`, the data-plane
 //! `PUT` and startup seeding all refuse the same input for the same reason, so one rule has one body.
 //!
 //! What stays in each handler is what only that door has: the caller's authority, M3, raw-query decoding,
@@ -71,7 +71,7 @@ pub(crate) struct Grants {
 }
 
 impl Grants {
-    /// The grants to record (ADR-0204). A stated flag decides. An omitted one keeps what `prior` holds for a
+    /// The grants to record (ADR-0205). A stated flag decides. An omitted one keeps what `prior` holds for a
     /// capability some deployment declared; otherwise `compose` and `object` are granted and the others, which
     /// spend money, send data out or reach subscribers, are withheld.
     pub(crate) fn resolve(&self, prior: Option<DeclaredGrants>) -> DeclaredGrants {
@@ -500,7 +500,7 @@ impl WriteRules {
 
     /// Each grant parameter is exactly `allow` or `deny`: a typo must not grant a capability the deployer meant to
     /// withhold. `deny` is accepted for all five; `webhook=allow` is refused, since this host has no `webhook`
-    /// capability and the deployer must learn the verb cannot work here (ADR-0204).
+    /// capability and the deployer must learn the verb cannot work here (ADR-0205).
     pub(crate) fn grants(
         &self,
         compose: Option<&str>,

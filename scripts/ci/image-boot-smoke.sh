@@ -117,19 +117,19 @@ exercise() {
   local c body
   # With auth on, object binding is strict: the object a verb binds to must exist first.
   for o in smk$label-js smk$label-py; do
-    c="$(code -H "$H" -X PUT -H 'Content-Type: application/json' --data '{}' "$B/v1/$o")"
+    c="$(code -H "$H" -X PUT -H 'Content-Type: application/json' --data '{}' "$B/act/$o")"
     case "$c" in 200|201|204) ;; *) bad "[$label] creating object $o answered $c" ;; esac
   done
-  c="$(code -H "$H" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "js:"+i; }' "$B/v1/modules?verb=smk$label-js:js&kind=function&lang=text/javascript&$W")"
+  c="$(code -H "$H" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "js:"+i; }' "$B/act/modules?verb=smk$label-js:js&kind=function&lang=text/javascript&$W")"
   [ "$c" = 201 ] && ok "[$label] JS verb deploys (201)" || bad "[$label] JS verb deploy answered $c, want 201"
-  body="$(curl -s -H "$H" "$B/v1/smk$label-js:js?input=hey")"
+  body="$(curl -s -H "$H" "$B/act/smk$label-js:js?input=hey")"
   case "$body" in *js:hey*) ok "[$label] JS verb invokes" ;; *) bad "[$label] JS invoke body: $(printf '%s' "$body" | head -c 200)" ;; esac
-  c="$(code -H "$H" -X POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i): return "py:"+i' "$B/v1/modules?verb=smk$label-py:py&kind=function&lang=text/x-python&$W")"
+  c="$(code -H "$H" -X POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i): return "py:"+i' "$B/act/modules?verb=smk$label-py:py&kind=function&lang=text/x-python&$W")"
   [ "$c" = 201 ] && ok "[$label] Python verb deploys (201)" || bad "[$label] Python verb deploy answered $c, want 201"
-  body="$(curl -s -H "$H" "$B/v1/smk$label-py:py?input=hey")"
+  body="$(curl -s -H "$H" "$B/act/smk$label-py:py?input=hey")"
   case "$body" in *py:hey*) ok "[$label] Python verb invokes" ;; *) bad "[$label] Python invoke body: $(printf '%s' "$body" | head -c 200)" ;; esac
   # A forged token must not mint access (the secret is the server's own).
-  c="$(code -H 'Authorization: Bearer not.a.token' -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){return i;}' "$B/v1/modules?verb=smk$label-js:forged&kind=function&lang=text/javascript&$W")"
+  c="$(code -H 'Authorization: Bearer not.a.token' -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){return i;}' "$B/act/modules?verb=smk$label-js:forged&kind=function&lang=text/javascript&$W")"
   [ "$c" = 401 ] && ok "[$label] a forged bearer is refused (401)" || bad "[$label] forged bearer answered $c, want 401"
 }
 
@@ -163,14 +163,14 @@ L="$(logs "$C1")"
 printf '%s' "$L" | grep -q 'compile cache disabled' && bad "[in-process] the log has a 'compile cache disabled' warning after invoke" || ok "[in-process] no 'compile cache disabled' warning after invoke"
 
 TOK="$(docker exec "$C1" restactd token mint --sub smoke --ttl 1h 2>/dev/null)"
-c="$(code -H "Authorization: Bearer $TOK" -X PUT -H 'Content-Type: application/json' --data '{"persisted":"yes-77"}' "$B/v1/smoke-persist/one")"
+c="$(code -H "Authorization: Bearer $TOK" -X PUT -H 'Content-Type: application/json' --data '{"persisted":"yes-77"}' "$B/act/smoke-persist/one")"
 case "$c" in 200|201|204) ok "[persist] PUT object accepted ($c)" ;; *) bad "[persist] PUT object answered $c" ;; esac
 # The writable layer dies with the container, so only data on the volume can come back.
 docker rm -f "$C1" >/dev/null 2>&1
 C1B="$TAG-a2"
 start "$C1B" "$V1"
 if wait_healthy "$C1B"; then ok "[persist] a NEW container on the same volume is healthy"; else bad "[persist] new container not healthy"; logs "$C1B" | tail -15; fi
-body="$(curl -s "$B/v1/smoke-persist/one")"
+body="$(curl -s "$B/act/smoke-persist/one")"
 case "$body" in *yes-77*) ok "[persist] object survived container removal on the same volume" ;; *) bad "[persist] object lost after the container was replaced: $(printf '%s' "$body" | head -c 200)" ;; esac
 docker rm -f "$C1B" >/dev/null 2>&1
 
@@ -202,9 +202,9 @@ CP="$TAG-pub"
 PUBLISHED=1 start "$CP" "$TAG-pubv"
 if wait_healthy "$CP"; then ok "[published] the README run line (no JWT secret) reaches healthy"
 else bad "[published] the README run line never became healthy"; logs "$CP" | tail -15; fi
-c="$(code -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "js:"+i; }' "$B/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript")"
+c="$(code -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "js:"+i; }' "$B/act/modules?verb=greeter:hello&kind=function&lang=text/javascript")"
 [ "$c" = 201 ] && ok "[published] an anonymous JavaScript deploy answers 201" || bad "[published] an anonymous deploy answered $c, want 201"
-body="$(curl -s "$B/v1/greeter:hello?input=Ada")"
+body="$(curl -s "$B/act/greeter:hello?input=Ada")"
 case "$body" in *js:Ada*) ok "[published] the deployed function is called with plain curl" ;; *) bad "[published] the call returned: $(printf '%s' "$body" | head -c 200)" ;; esac
 docker rm -f "$CP" >/dev/null 2>&1
 

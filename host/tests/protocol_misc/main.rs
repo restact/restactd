@@ -26,6 +26,7 @@ mod docs_allowlist_423;
 mod event_data_bytes;
 mod native_late_success_1407;
 mod no_builtin_site;
+mod old_api_root_2251;
 mod oss2_discovery_fixes;
 mod oss2_discovery_truthfulness;
 mod public_text_425;

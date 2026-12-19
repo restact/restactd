@@ -77,7 +77,7 @@ fn c8_r2_bounds_per_root_overflow_degrades_to_an_unmodified_local_flush_plus_lin
     let big = Tp::new(12, 2);
     let r = send(
         "PUT",
-        &format!("{}/v1/c8bounds/small", host.base),
+        &format!("{}/act/c8bounds/small", host.base),
         &[
             ("Authorization", &format!("Bearer {tok}")),
             ("traceparent", &small.header()),
@@ -88,7 +88,7 @@ fn c8_r2_bounds_per_root_overflow_degrades_to_an_unmodified_local_flush_plus_lin
     assert!((200..300).contains(&r.status), "control PUT: {} {}", r.status, r.body);
     let r = send(
         "POST",
-        &format!("{}/v1/c8bounds/a:many", host.base),
+        &format!("{}/act/c8bounds/a:many", host.base),
         &[("Authorization", &format!("Bearer {tok}")), ("traceparent", &big.header())],
         Some(""),
     );

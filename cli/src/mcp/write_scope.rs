@@ -77,7 +77,7 @@ pub enum Class {
     Local,
 }
 
-/// Every built-in tool and its class. A discovered verb's tool is `Send` (`GET`/`POST /v1/<obj>:<verb>`).
+/// Every built-in tool and its class. A discovered verb's tool is `Send` (`GET`/`POST /act/<obj>:<verb>`).
 const CLASSES: &[(&str, Class)] = &[
     (tools::INVOKE_VERB_TOOL_NAME, Class::Send),
     (tools::PUT_OBJECT_TOOL_NAME, Class::Send),
@@ -114,7 +114,7 @@ pub fn tool_class(name: &str) -> Class {
     class_of(name).unwrap_or(Class::Send)
 }
 
-/// The resource methods, in the same table as the tools: listing is `GET /v1`, which takes no scope; a read is
+/// The resource methods, in the same table as the tools: listing is `GET /act`, which takes no scope; a read is
 /// classed by the shape of its route, see [`resource_read_class`].
 const RESOURCE_METHODS: &[(&str, Class)] = &[("resources/list", Class::Plain), ("resources/read", Class::Send)];
 
@@ -130,11 +130,11 @@ pub fn resource_read_class(base_url: &str, path_and_query: &str) -> Class {
     let send = resource_method_class("resources/read").unwrap_or(Class::Send);
     let (Ok(base), Ok(url)) = (
         reqwest::Url::parse(base_url),
-        reqwest::Url::parse(&format!("{}/v1/{path_and_query}", base_url.trim_end_matches('/'))),
+        reqwest::Url::parse(&format!("{}/act/{path_and_query}", base_url.trim_end_matches('/'))),
     ) else {
         return send;
     };
-    let prefix = format!("{}/v1/", base.path().trim_end_matches('/'));
+    let prefix = format!("{}/act/", base.path().trim_end_matches('/'));
     let Some(decoded) = url.path().strip_prefix(prefix.as_str()).and_then(restact::cmdargs::percent_decode) else {
         return send;
     };

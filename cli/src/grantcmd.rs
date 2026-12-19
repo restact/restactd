@@ -565,7 +565,7 @@ fn ls(cli: &Cli, env: &Env) -> Result<(), CliError> {
     let mut views = Vec::new();
     let mut token: Option<String> = None;
     for _ in 0..MAX_PAGES {
-        let mut path = "/v1/tokens/grants".to_string();
+        let mut path = "/act/tokens/grants".to_string();
         if let Some(t) = &token {
             path.push_str("?pageToken=");
             path.push_str(t);
@@ -718,7 +718,7 @@ fn set(cli: &Cli, env: &Env, a: &SetArgs) -> Result<(), CliError> {
     let rt = crate::runtime()?;
     let reply = rt.block_on(client.request(
         "PATCH",
-        &format!("/v1/tokens/grants/{id}"),
+        &format!("/act/tokens/grants/{id}"),
         Opts {
             headers: vec![("content-type", "application/json".to_string()), ("accept", "application/json".to_string())],
             body: Some(Value::Object(body).to_string().into_bytes()),

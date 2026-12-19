@@ -1,7 +1,7 @@
 //! REST:ACT reference host, as a library.
 //!
 //! restactd serves the REST:ACT protocol: sandboxed WebAssembly verbs invoked as
-//! `GET /v1/<obj>:<function>` and `POST /v1/<obj>:<action>`, over objects that are also plain
+//! `GET /act/<obj>:<function>` and `POST /act/<obj>:<action>`, over objects that are also plain
 //! `GET`/`PUT` nouns. The `restactd` binary is a thin wrapper over this crate, so an
 //! application can embed the same host and add its own verbs and routes.
 //!
@@ -90,7 +90,7 @@ mod executors;
 #[cfg_attr(not(test), allow(dead_code))]
 mod frames;
 mod keyfile;
-// ADR-0109 D1/D2: delegation grants API (`/v1/tokens/grants`).
+// ADR-0109 D1/D2: delegation grants API (`/act/tokens/grants`).
 mod grants;
 // ADR-0100 D6 (stage A): the guest-log limiter (process ceiling + per-tenant
 // token bucket + the per-(tenant, route) drop marker) behind `wasm_exec.rs`'s
@@ -217,7 +217,7 @@ use http_util::{
 };
 
 // The HTTP handlers now live in the per-concern modules below; `build_router`
-// and the `handle_v1` dispatcher reference them by name.
+// and the `handle_act` dispatcher reference them by name.
 use app_state::AppState;
 use data_plane::{data_plane_op, meta_op, options_data_plane};
 use discovery::discovery;
@@ -263,7 +263,7 @@ const DEPLOY_FUEL: u64 = 50_000_000;
 /// Collects host EXTENSIONS to register before serving — the embedding seam
 /// (ADR-0052). Native (host-implemented) verbs are applied to the executor in BOTH the
 /// parent and each isolation worker (every process calls `configure_host`), so they
-/// resolve identically everywhere. Custom HTTP routes (non-`/v1`, e.g. WebFinger /
+/// resolve identically everywhere. Custom HTTP routes (non-`/act`, e.g. WebFinger /
 /// ActivityPub surfaces) are mounted only in the parent's router. A downstream binary
 /// that embeds the host swaps in its own builder. `Clone` is cheap — the handlers are
 /// `Arc`s — and lets the isolation worker re-apply the same native verbs.
@@ -271,7 +271,7 @@ const DEPLOY_FUEL: u64 = 50_000_000;
 pub struct HostBuilder {
     native_verbs: Vec<(String, wasm_exec::NativeVerbSpec, wasm_exec::NativeHandler)>,
     routes: Vec<RouteSpec>,
-    /// Paths `register_route` refused (at or under `/v1`); `serve()` stops on any.
+    /// Paths `register_route` refused (at or under `/act`); `serve()` stops on any.
     rejected_routes: Vec<String>,
     // Subject prefixes the embedder reserves against external identity sources
     // (restact#325); validated and merged with the environment's in `serve()`.
@@ -322,7 +322,7 @@ impl HostBuilder {
     /// Register a custom HTTP route (ADR-0052 Phase 2) at `path` for `method` — one of
     /// `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`. The path is an axum route
     /// pattern — `/.well-known/webfinger` or `/users/{id}` — so an embedder can mount
-    /// federation surfaces beside `/v1`; a `path` at or under `/v1` would shadow the
+    /// federation surfaces beside `/act`; a `path` at or under `/act` would shadow the
     /// object plane, so it is recorded and the host refuses to start. A `method` that is unparseable OR that the
     /// router can't dispatch (e.g. `CONNECT`/`TRACE`/an extension method, which have no
     /// `axum` `MethodFilter`) is warned to stderr and the route is **skipped** — never
@@ -353,10 +353,10 @@ impl HostBuilder {
             return self;
         }
         let path = path.into();
-        // A route at or under `/v1` would shadow the object plane. It is recorded
+        // A route at or under `/act` would shadow the object plane. It is recorded
         // here and the host refuses to start (see `check_routes`), so a dropped
         // route's path never silently becomes an ordinary object path.
-        if path == "/v1" || path.starts_with("/v1/") {
+        if path == "/act" || path.starts_with("/act/") {
             self.rejected_routes.push(path);
             return self;
         }
@@ -379,7 +379,7 @@ impl HostBuilder {
             return Ok(());
         }
         Err(format!(
-            "register_route: {} is at or under /v1, which is the object plane; mount custom routes beside /v1",
+            "register_route: {} is at or under /act, which is the object plane; mount custom routes beside /act",
             self.rejected_routes.join(", ")
         ))
     }
@@ -429,7 +429,7 @@ pub fn run_default() -> Result<(), BootError> {
 ///             Ok(b"[]".to_vec())
 ///         }),
 ///     )
-///     // A custom HTTP route mounted beside `/v1` (e.g. WebFinger).
+///     // A custom HTTP route mounted beside `/act` (e.g. WebFinger).
 ///     .register_route(
 ///         "GET",
 ///         "/.well-known/webfinger",

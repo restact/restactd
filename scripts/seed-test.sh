@@ -86,33 +86,33 @@ cells() {
 
   say "[$p] the variable is the only switch"
   start_host "$b1" "$@" || return 0
-  code "[$p] control: a named bundle seeds its object" 200 "$B/v1/$tag/a"
-  body "[$p] members are written as the manifest says" '"n":3' "$B/v1/$tag/a"
-  body "[$p] a text member is the file's text" 'text body' "$B/v1/$tag/a"
+  code "[$p] control: a named bundle seeds its object" 200 "$B/act/$tag/a"
+  body "[$p] members are written as the manifest says" '"n":3' "$B/act/$tag/a"
+  body "[$p] a text member is the file's text" 'text body' "$B/act/$tag/a"
   inlog "[$p] a seed: summary line is printed" '^seed:'
   if [ "$HAVE_JS" = 1 ]; then
-    body "[$p] the default execute is public" 'public' "$B/v1/$tag:pub/policy"
-    body "[$p] exec replaces the execute matcher" 'role:editor' "$B/v1/$tag:go/policy"
-    body "[$p] the owner is anonymous" '"owner":"anonymous"' "$B/v1/$tag:pub/history"
-    nbody "[$p] there is no deployer" 'deployedBy' "$B/v1/$tag:pub/history"
-    nbody "[$p] every grant is deny unless listed" 'plugin/object' "$B/v1/$tag:pub/meta"
+    body "[$p] the default execute is public" 'public' "$B/act/$tag:pub/policy"
+    body "[$p] exec replaces the execute matcher" 'role:editor' "$B/act/$tag:go/policy"
+    body "[$p] the owner is anonymous" '"owner":"anonymous"' "$B/act/$tag:pub/history"
+    nbody "[$p] there is no deployer" 'deployedBy' "$B/act/$tag:pub/history"
+    nbody "[$p] every grant is deny unless listed" 'plugin/object' "$B/act/$tag:pub/meta"
   fi
   start_host - "$@" || return 0
-  code "[$p] unset: nothing is seeded" 404 "$B/v1/$tag/a"
+  code "[$p] unset: nothing is seeded" 404 "$B/act/$tag/a"
   notinlog "[$p] unset: no seed: line" '^seed:'
   start_host "" "$@" || return 0
-  code "[$p] empty: nothing is seeded" 404 "$B/v1/$tag/a"
+  code "[$p] empty: nothing is seeded" 404 "$B/act/$tag/a"
   notinlog "[$p] empty: no seed: line" '^seed:'
-  [ "$HAVE_JS" = 1 ] && code "[$p] the JS tier still registers" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_HELLO" "$B/v1/modules?verb=mine:hello&kind=action&lang=text/javascript&$WALL"
+  [ "$HAVE_JS" = 1 ] && code "[$p] the JS tier still registers" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_HELLO" "$B/act/modules?verb=mine:hello&kind=action&lang=text/javascript&$WALL"
 
   say "[$p] a restart reapplies without duplicating (Fs)"
   start_host "$b1" "$@" || return 0
   local before after
-  before="$(curl -gs "$B/v1/$tag/a"; curl -gs "$B/v1/$tag/pol?meta=policy"; [ "$HAVE_JS" = 1 ] && curl -gs "$B/v1/$tag:pub/history" | strip)"
+  before="$(curl -gs "$B/act/$tag/a"; curl -gs "$B/act/$tag/pol?meta=policy"; [ "$HAVE_JS" = 1 ] && curl -gs "$B/act/$tag:pub/history" | strip)"
   start_host_same "$b1" "$@" || return 0
-  after="$(curl -gs "$B/v1/$tag/a"; curl -gs "$B/v1/$tag/pol?meta=policy"; [ "$HAVE_JS" = 1 ] && curl -gs "$B/v1/$tag:pub/history" | strip)"
+  after="$(curl -gs "$B/act/$tag/a"; curl -gs "$B/act/$tag/pol?meta=policy"; [ "$HAVE_JS" = 1 ] && curl -gs "$B/act/$tag:pub/history" | strip)"
   [ -n "$before" ] && [ "$before" = "$after" ] && ok "[$p] the records are the same after a restart" || bad "[$p] restart changed the records: '${before:0:200}' vs '${after:0:200}'"
-  [ "$HAVE_JS" = 1 ] && body "[$p] a restart adds no history entry" '"history":[]' "$B/v1/$tag:pub/history"
+  [ "$HAVE_JS" = 1 ] && body "[$p] a restart adds no history entry" '"history":[]' "$B/act/$tag:pub/history"
 
   say "[$p] plan errors: exit 1 and nothing written"
   local n=0 m
@@ -139,9 +139,9 @@ cells() {
   say "[$p] optional entries skip"
   mkbundle "$W/$p-opt" '{"restact_seed":1,"entries":[{"object":"sdop/a","text":{"body":"missing.txt"},"optional":true},{"verb":"sdop:js","module":"ok.js","optional":true},{"object":"sdop/ok","members":{"k":"v"}}]}'
   start_host "$W/$p-opt" RESTACT_JS_RUNNER_WASM=off "$@" || return 0
-  code "[$p] the valid entry seeds" 200 "$B/v1/sdop/ok"
-  code "[$p] the entry with a missing file is skipped" 404 "$B/v1/sdop/a"
-  code "[$p] the script entry without its tier is skipped" 404 "$B/v1/sdop:js/meta"
+  code "[$p] the valid entry seeds" 200 "$B/act/sdop/ok"
+  code "[$p] the entry with a missing file is skipped" 404 "$B/act/sdop/a"
+  code "[$p] the script entry without its tier is skipped" 404 "$B/act/sdop:js/meta"
   inlog "[$p] a skip line names the object" 'seed:.*sdop/a'
   inlog "[$p] a skip line names the verb" 'seed:.*sdop:js'
   inlog "[$p] the summary counts two skips and no failure" 'skipped 2.*failed 0\|failed 0.*skipped 2'
@@ -149,21 +149,21 @@ cells() {
   say "[$p] reset applies the seeds again; a broken manifest wipes nothing"
   mkbundle "$W/$p-rs" '{"restact_seed":1,"entries":[{"object":"sdrs/a","members":{"k":"v"}}]}'
   start_host "$W/$p-rs" RESTACT_ADMIN_RESET=public "$@" || return 0
-  curl -gs -o /dev/null -X PUT -H "$JA" -d '{"k":1}' "$B/v1/sdrs-tenant/x"
+  curl -gs -o /dev/null -X PUT -H "$JA" -d '{"k":1}' "$B/act/sdrs-tenant/x"
   code "[$p] reset" 200 -X POST "$B/admin/reset"
-  code "[$p] the wipe removed the tenant object" 404 "$B/v1/sdrs-tenant/x"
-  body "[$p] the reset applied the seeds again" '"k":"v"' "$B/v1/sdrs/a"
-  curl -gs -o /dev/null -X PUT -H "$JA" -d '{"k":2}' "$B/v1/sdrs-tenant/y"
+  code "[$p] the wipe removed the tenant object" 404 "$B/act/sdrs-tenant/x"
+  body "[$p] the reset applied the seeds again" '"k":"v"' "$B/act/sdrs/a"
+  curl -gs -o /dev/null -X PUT -H "$JA" -d '{"k":2}' "$B/act/sdrs-tenant/y"
   printf '{ broken' >"$W/$p-rs/restact-seed.json"
   code "[$p] a manifest that no longer plans refuses the reset" 500 -X POST "$B/admin/reset"
-  code "[$p] ... and nothing was wiped" 200 "$B/v1/sdrs-tenant/y"
+  code "[$p] ... and nothing was wiped" 200 "$B/act/sdrs-tenant/y"
   if [ "$HAVE_JS" = 1 ]; then
     mkbundle "$W/$p-rs2" '{"restact_seed":1,"entries":[{"object":"sdrf/a","members":{"k":"v"}},{"verb":"sdrf:go","module":"ok.js"}]}'
     start_host "$W/$p-rs2" RESTACT_ADMIN_RESET=public "$@" || return 0
-    curl -gs -o /dev/null -X PUT -H "$JA" -d '{"k":1}' "$B/v1/sdrf-tenant/x"
+    curl -gs -o /dev/null -X PUT -H "$JA" -d '{"k":1}' "$B/act/sdrf-tenant/x"
     printf 'function invoke( {{{' >"$W/$p-rs2/ok.js"
     body "[$p] a required entry that fails after the wipe is 500 'store reset'" 'store reset' -X POST "$B/admin/reset"
-    code "[$p] the wipe happened" 404 "$B/v1/sdrf-tenant/x"
+    code "[$p] the wipe happened" 404 "$B/act/sdrf-tenant/x"
     code "[$p] the host keeps serving" 200 "$B/healthz"
   fi
 
@@ -171,9 +171,9 @@ cells() {
   if [ "$HAVE_JS" = 1 ]; then
     start_host - RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=strict "$@" || return 0
     local alice; alice="$(mint alice)"; local AH=(-H "Authorization: Bearer $alice")
-    curl -gs -o /dev/null "${AH[@]}" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sdten"
-    curl -gs -o /dev/null "${AH[@]}" -X PUT -H "$JA" -d '{"title":"alice note"}' "$B/v1/notes"
-    code "[$p] the tenant deploys sdten:mine" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "tenant"; }' "$B/v1/modules?verb=sdten:mine&kind=action&lang=text/javascript&$WALL"
+    curl -gs -o /dev/null "${AH[@]}" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/sdten"
+    curl -gs -o /dev/null "${AH[@]}" -X PUT -H "$JA" -d '{"title":"alice note"}' "$B/act/notes"
+    code "[$p] the tenant deploys sdten:mine" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "tenant"; }' "$B/act/modules?verb=sdten:mine&kind=action&lang=text/javascript&$WALL"
     mkbundle "$W/$p-ten" '{"restact_seed":1,"entries":[{"verb":"sdten:mine","module":"ok.js"}]}'
     stop_host
     run_host RESTACT_DATA_DIR="$DATA" RESTACT_SEED_DIRS="$W/$p-ten" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=strict "$@"
@@ -183,11 +183,11 @@ cells() {
     mkbundle "$W/$p-ten2" '{"restact_seed":1,"entries":[{"verb":"sdten:mine","module":"ok.js","optional":true},{"verb":"notes:get","module":"ok.js","kind":"function","optional":true},{"verb":"ctrl:hello","module":"ok.js","kind":"function","optional":true}]}'
     start_host_same "$W/$p-ten2" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=strict "$@" || return 0
     inlog "[$p] an optional refusal warns" 'warning.*sdten:mine'
-    body "[$p] the tenant keeps the route" '"owner":"alice"' "${AH[@]}" "$B/v1/sdten:mine/history"
-    body "[$p] ... and its code still runs" 'tenant' "${AH[@]}" -X POST -d '{}' "$B/v1/sdten:mine"
-    code "[$p] no accessor on the tenant's anchor" 404 "${AH[@]}" "$B/v1/notes:get/meta"
-    body "[$p] the tenant's object is unchanged" 'alice note' "${AH[@]}" "$B/v1/notes"
-    body "[$p] control: a seed on an absent anchor deploys as anonymous" '"owner":"anonymous"' "$B/v1/ctrl:hello/history"
+    body "[$p] the tenant keeps the route" '"owner":"alice"' "${AH[@]}" "$B/act/sdten:mine/history"
+    body "[$p] ... and its code still runs" 'tenant' "${AH[@]}" -X POST -d '{}' "$B/act/sdten:mine"
+    code "[$p] no accessor on the tenant's anchor" 404 "${AH[@]}" "$B/act/notes:get/meta"
+    body "[$p] the tenant's object is unchanged" 'alice note' "${AH[@]}" "$B/act/notes"
+    body "[$p] control: a seed on an absent anchor deploys as anonymous" '"owner":"anonymous"' "$B/act/ctrl:hello/history"
   fi
 
   say "[$p] a verb entry is refused where an HTTP deploy would be, at a native verb"
@@ -197,13 +197,13 @@ cells() {
     inlog "[$p] an optional entry at a native's own key warns" 'warning.*ctr/{id}:bump.*cannot be written'
     inlog "[$p] one below a shadow-denying native warns" 'warning.*notes/7:get.*covers this route'
     inlog "[$p] the summary counts the two failures" 'seed: .*failed 2'
-    code "[$p] a native that allows shadowing leaves the route to the seed" 200 "$B/v1/ctr/7:bump/meta"
-    code "[$p] control: another route of the bundle was seeded" 200 "$B/v1/sdnat/{id}:go/meta"
+    code "[$p] a native that allows shadowing leaves the route to the seed" 200 "$B/act/ctr/7:bump/meta"
+    code "[$p] control: another route of the bundle was seeded" 200 "$B/act/sdnat/{id}:go/meta"
     # A native's history is always 404, so look again on the same data without the native or the seed.
     start_host_same "" "$@" || return 0
-    code "[$p] nothing was stored at the native's key" 404 "$B/v1/ctr/{id}:bump/history"
-    code "[$p] nothing was stored under the shadow-denying native" 404 "$B/v1/notes/7:get/history"
-    code "[$p] control: the allowed route's record is there" 200 "$B/v1/ctr/7:bump/history"
+    code "[$p] nothing was stored at the native's key" 404 "$B/act/ctr/{id}:bump/history"
+    code "[$p] nothing was stored under the shadow-denying native" 404 "$B/act/notes/7:get/history"
+    code "[$p] control: the allowed route's record is there" 200 "$B/act/ctr/7:bump/history"
     mkbundle "$W/$p-nat2" '{"restact_seed":1,"entries":[{"verb":"notes/7:get","module":"ok.js","kind":"function"}]}'
     REFUSE_PROBE='notes/7' refuses "[$p] a required entry under a shadow-denying native refuses the boot" "$W/$p-nat2" RESTACT_DEMO_NATIVE=1 "$@"
     inlog "[$p] ... naming the route" 'notes/7:get'
@@ -249,7 +249,7 @@ for d in dirs:
             route = e["verb"]
             if not os.path.isfile(os.path.join(d, e["module"])):
                 continue  # an optional artifact that was not built
-            meta = get("/v1/%s/meta" % route)
+            meta = get("/act/%s/meta" % route)
             if "__status" in meta:
                 bad.append("%s entry %d: %s is not deployed (%s)" % (d, i, route, meta["__status"]))
                 continue
@@ -275,17 +275,17 @@ for d in dirs:
             elif not e.get("produces") and e["module"].endswith((".js", ".py")) and v.get("produces") != "application/json":
                 # A script entry that names none is declared JSON, as a deploy over HTTP declares it.
                 bad.append("%s: a script entry with no produces is %s, not application/json" % (route, v.get("produces")))
-            pol = get("/v1/%s/policy" % route)
+            pol = get("/act/%s/policy" % route)
             ex = pol.get("execute")
             ex = [ex] if isinstance(ex, str) else ex
             if ex != [e.get("exec", "public")]:
                 bad.append("%s: execute %s" % (route, ex))
-            hist = get("/v1/%s/history" % route)
+            hist = get("/act/%s/history" % route)
             if hist.get("owner") != "anonymous" or "deployedBy" in hist:
                 bad.append("%s: owner/deployer %s" % (route, hist))
         else:
             path = e["object"]
-            obj = get("/v1/" + path)
+            obj = get("/act/" + path)
             if "__status" in obj:
                 bad.append("%s entry %d: object %s is missing" % (d, i, path))
                 continue

@@ -195,7 +195,7 @@ impl HostProc {
     }
 
     fn deploy_js(&self, route: &str, kind: &str, calls: Option<&str>, src: &str) -> u16 {
-        let url = format!("{}/v1/modules", self.base);
+        let url = format!("{}/act/modules", self.base);
         let mut req = http()
             .post(&url)
             .header("Content-Type", "text/javascript")
@@ -211,7 +211,7 @@ impl HostProc {
     }
 
     fn post_route(&self, route: &str, body: &str) -> u16 {
-        let url = format!("{}/v1/{route}", self.base);
+        let url = format!("{}/act/{route}", self.base);
         status_of(http().post(&url).send(body))
     }
 }
@@ -392,12 +392,12 @@ fn adr0100_b5b_access_log_and_guest_log_lines_stay_byte_exact_under_a_live_span_
 
     assert_eq!(host.deploy_js("stderr:accesslogger", "action", None, LOG_PASSTHROUGH), 201);
     assert_eq!(host.post_route("stderr:accesslogger", "byte-exact check"), 200);
-    // The OTHER access_log call site (`list_objects_handler`'s `GET /v1`),
+    // The OTHER access_log call site (`list_objects_handler`'s `GET /act`),
     // in the same run, so the formatter sees both an access line and a
     // guest-log line interleaved.
-    let status = match http().get(&format!("{}/v1", host.base)).call() {
+    let status = match http().get(&format!("{}/act", host.base)).call() {
         Ok(resp) => resp.status().as_u16(),
-        Err(e) => panic!("GET /v1 failed to even get a status: {e}"),
+        Err(e) => panic!("GET /act failed to even get a status: {e}"),
     };
     assert_eq!(status, 200);
 
@@ -412,10 +412,10 @@ fn adr0100_b5b_access_log_and_guest_log_lines_stay_byte_exact_under_a_live_span_
          full stderr:\n{stderr}"
     );
 
-    let access_lines = lines_starting_with(&stderr, "access method=GET path=/v1 subject=");
-    assert_eq!(access_lines.len(), 1, "expected exactly one GET /v1 access line; full stderr:\n{stderr}");
+    let access_lines = lines_starting_with(&stderr, "access method=GET path=/act subject=");
+    assert_eq!(access_lines.len(), 1, "expected exactly one GET /act access line; full stderr:\n{stderr}");
     assert_eq!(
-        access_lines[0], "access method=GET path=/v1 subject=anonymous status=200",
+        access_lines[0], "access method=GET path=/act subject=anonymous status=200",
         "the access-log grammar must be byte-identical to B.4's pre-span-tree baseline — no span \
          name, span id, or other prefix may appear on this line; full stderr:\n{stderr}"
     );
@@ -439,7 +439,7 @@ fn adr0100_b5_sse_subscribe_on_the_default_posture_adds_no_stderr_line() {
     // `@host/checkpoint` (ADR-0048) needs no backing object and admits an
     // anonymous caller on this auth-unconfigured host (`RESTACT_JWT_SECRET`
     // is stripped by `strip_telemetry_env`).
-    let url = format!("{}/v1/@host/checkpoint", host.base);
+    let url = format!("{}/act/@host/checkpoint", host.base);
     let resp = http().get(&url).header("Accept", "text/event-stream").call();
     assert!(resp.is_ok(), "SSE subscribe request failed: {resp:?}");
     drop(resp);

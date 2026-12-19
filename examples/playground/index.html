@@ -111,7 +111,7 @@
       </div>
       <div id="d-out" class="out"></div>
       <!-- Verb policy editor (MOO simple profile). Shown once a deployed verb is
-           loaded from discovery; GET/PUT /v1/<verb>/policy. read/execute/write are
+           loaded from discovery; GET/PUT /act/<verb>/policy. read/execute/write are
            each public (anyone) or owner (the uploader). -->
       <div id="policy-box" class="subform hidden">
         <label>policy <span id="pol-owner" class="dim plain-label"></span></label>
@@ -189,7 +189,7 @@
     <div class="panel reveal d5" data-n="05 · properties">
       <h2>Data properties</h2>
       <p class="hint">A verb declares the <b>data properties</b> it owns on its object.
-        <code>GET /v1/&lt;verb&gt;/props</code> reads the declarations; <code>PUT</code> replaces the
+        <code>GET /act/&lt;verb&gt;/props</code> reads the declarations; <code>PUT</code> replaces the
         whole set. Each has a <code>scope</code> (<code>instance</code> per-object, or
         <code>shared</code> across the collection), a <code>final</code> write-once flag, an advisory
         <code>type</code>, a <code>default</code>, an <code>inherit</code> flag (value inheritance up the
@@ -221,7 +221,7 @@
     <div class="panel reveal d6" data-n="06 · objects">
       <h2>Objects</h2>
       <p class="hint">The data plane &mdash; an object's stored data is a plain noun.
-        <code>GET /v1/&lt;obj&gt;</code> reads it; <code>PUT /v1/&lt;obj&gt;</code> merges a JSON object
+        <code>GET /act/&lt;obj&gt;</code> reads it; <code>PUT /act/&lt;obj&gt;</code> merges a JSON object
         of <b>string</b> values; <code>DELETE</code> removes it. Set the reserved <code>$policy</code>
         key (an object of <code>read</code>/<code>write</code>/<code>delete</code> token arrays) to govern
         object-level access. It's kept out of the representation, but a <b>manager</b> reads it

@@ -47,7 +47,7 @@ struct Sse {
 impl Sse {
     fn open(host: &HostProc, topic: &str) -> Sse {
         let r = http()
-            .get(&format!("{}/v1/{topic}", host.base))
+            .get(&format!("{}/act/{topic}", host.base))
             .header("Accept", "text/event-stream")
             .call()
             .unwrap_or_else(|e| panic!("subscribe {topic}: {e}\nhost stderr:\n{}", host.stderr_text()));
@@ -110,7 +110,7 @@ fn start(isolation: bool, extra: &[(&str, &str)]) -> Option<HostProc> {
 
 fn deploy(host: &HostProc, route: &str, kind: &str, src: &str, extra: &[(&str, &str)]) -> u16 {
     let mut req = http()
-        .post(&format!("{}/v1/modules", host.base))
+        .post(&format!("{}/act/modules", host.base))
         .header("Content-Type", "text/javascript")
         .query("verb", route)
         .query("kind", kind)
@@ -128,13 +128,13 @@ fn deploy(host: &HostProc, route: &str, kind: &str, src: &str, extra: &[(&str, &
 
 /// Create the topic object and deploy the shared publisher at `evt311:pub`.
 fn setup(host: &HostProc) {
-    assert_eq!(host.put(&format!("/v1/{TOPIC}"), r#"{"k":"v"}"#), 201);
+    assert_eq!(host.put(&format!("/act/{TOPIC}"), r#"{"k":"v"}"#), 201);
     assert_eq!(deploy(host, "evt311:pub", "action", PUB, &[]), 201);
 }
 
-/// Status and `restact_code` of a POST to `path` (a route under /v1) with a raw body.
+/// Status and `restact_code` of a POST to `path` (a route under /act) with a raw body.
 fn post_body(host: &HostProc, path: &str, body: &str) -> (u16, String) {
-    match http().post(&format!("{}/v1/{path}", host.base)).send(body) {
+    match http().post(&format!("{}/act/{path}", host.base)).send(body) {
         Ok(mut r) => {
             let code = r.status().as_u16();
             let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
@@ -146,7 +146,7 @@ fn post_body(host: &HostProc, path: &str, body: &str) -> (u16, String) {
 
 /// The Problem `detail` of a POST to `path` with a raw body (empty when the response has none).
 fn detail_of(host: &HostProc, path: &str, body: &str) -> String {
-    match http().post(&format!("{}/v1/{path}", host.base)).send(body) {
+    match http().post(&format!("{}/act/{path}", host.base)).send(body) {
         Ok(mut r) => {
             let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
             v["detail"].as_str().unwrap_or("").to_string()
@@ -216,7 +216,7 @@ fn refusal_order(isolation: bool) {
     // A function publishing a reserved name gets `forbidden-side-effect` (step 2 precedes step 5).
     let fsrc = r#"function invoke(i){ publish("evt311/t", "onChange", "{}"); return "x"; }"#;
     assert_eq!(deploy(&host, "evt311:fpub", "function", fsrc, &[]), 201);
-    match http().get(&format!("{}/v1/evt311:fpub", host.base)).call() {
+    match http().get(&format!("{}/act/evt311:fpub", host.base)).call() {
         Ok(mut r) => {
             let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
             assert_eq!((r.status().as_u16(), v["restact_code"].as_str().unwrap_or("")), (403, "forbidden-side-effect"));
@@ -377,9 +377,9 @@ fn host_publishers(isolation: bool) {
     // A lifecycle hook records its input, so the bus copy and the hook copy can be compared (D6).
     let rec = r#"function invoke(i){ obj.setAt("evt311rec/last", "in", i); return "ran"; }"#;
     assert_eq!(deploy(&host, "evt311h/{id}:onChange", "action", rec, &[("object", "allow")]), 201);
-    assert_eq!(host.put("/v1/evt311h/1", r#"{"k":"1"}"#), 201);
+    assert_eq!(host.put("/act/evt311h/1", r#"{"k":"1"}"#), 201);
     let mut sse = Sse::open(&host, "evt311h/1");
-    assert_eq!(host.put("/v1/evt311h/1", r#"{"k":"2"}"#), 204);
+    assert_eq!(host.put("/act/evt311h/1", r#"{"k":"2"}"#), 204);
     let frames = sse.until("onChange");
     let created = frames.iter().find(|f| f.event == "onCreate").expect("replayed onCreate");
     let changed = frames.iter().find(|f| f.event == "onChange").expect("live onChange");
@@ -390,7 +390,7 @@ fn host_publishers(isolation: bool) {
         assert_eq!(v["event"], label, "{label} keeps its existing members: {}", f.data);
         assert_eq!(v["object"], "evt311h/1", "{label} keeps its existing members: {}", f.data);
     }
-    assert_eq!(c7a_host::status_of(http().delete(&format!("{}/v1/evt311h/1", host.base)).call()), 204);
+    assert_eq!(c7a_host::status_of(http().delete(&format!("{}/act/evt311h/1", host.base)).call()), 204);
     let frames = sse.until("onDelete");
     let deleted = frames.iter().find(|f| f.event == "onDelete").unwrap();
     let v: Value = serde_json::from_str(&deleted.data)
@@ -406,7 +406,7 @@ fn host_publishers(isolation: bool) {
     // execute can call with any input, so the stamp there would be forgeable. Wait for the hook to have run.
     let end = Instant::now() + Duration::from_secs(15);
     let recorded = loop {
-        let r = http().get(&format!("{}/v1/evt311rec/last", host.base)).call();
+        let r = http().get(&format!("{}/act/evt311rec/last", host.base)).call();
         if let Ok(mut r) = r {
             if r.status().as_u16() == 200 {
                 break r.body_mut().read_to_string().unwrap_or_default();

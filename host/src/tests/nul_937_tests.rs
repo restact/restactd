@@ -40,7 +40,7 @@ fn principal(sub: &str) -> Principal {
 }
 
 async fn put(st: &Arc<AppState>, tok: &str, path: &str, body: Value) {
-    let r = call(st, "PUT", &format!("/v1/{path}"), Some(tok), Some(body)).await;
+    let r = call(st, "PUT", &format!("/act/{path}"), Some(tok), Some(body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "seed {path}: {}", r.text);
 }
 
@@ -51,7 +51,7 @@ fn paths(j: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-// ---- GET /v1?filter= ------------------------------------------------------------------------
+// ---- GET /act?filter= ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
@@ -64,7 +64,7 @@ async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
         put(&st, &alice, &format!("{t}/a"), json!({"color": "red", "$policy": pol})).await;
 
         // Control: a clean filter on the same store finds the object.
-        let ok = call(&st, "GET", &format!("/v1?prefix={t}/&filter=color%3Dred"), Some(&alice), None).await;
+        let ok = call(&st, "GET", &format!("/act?prefix={t}/&filter=color%3Dred"), Some(&alice), None).await;
         assert_eq!(ok.status, StatusCode::OK, "[{n}] control: {}", ok.text);
         assert_eq!(paths(&ok.json), vec![format!("{t}/a")], "[{n}] control finds the object: {}", ok.text);
 
@@ -75,7 +75,7 @@ async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
             ("key and value", "co%00lor=re%00d"),
             ("value only, empty rest", "color=%00"),
         ] {
-            let r = call(&st, "GET", &format!("/v1?prefix={t}/&filter={f}"), Some(&alice), None).await;
+            let r = call(&st, "GET", &format!("/act?prefix={t}/&filter={f}"), Some(&alice), None).await;
             assert_eq!(
                 r.status,
                 StatusCode::OK,
@@ -87,7 +87,7 @@ async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
             assert!(r.json.get("nextPageToken").is_none(), "[{n}] filter {what}: no continuation: {}", r.text);
         }
         // Without a prefix too (the whole-store listing path).
-        let r = call(&st, "GET", "/v1?filter=co%00lor%3Dred", Some(&alice), None).await;
+        let r = call(&st, "GET", "/act?filter=co%00lor%3Dred", Some(&alice), None).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] filter key, no prefix: {}", r.text);
         assert!(paths(&r.json).is_empty(), "[{n}] filter key, no prefix: {}", r.text);
     }
@@ -199,7 +199,7 @@ async fn exchange(st: &Arc<AppState>, subject_token: &str, actor_tok: &str, n: u
         .finish();
     let mut req = Request::builder()
         .method("POST")
-        .uri("/v1/tokens/exchange")
+        .uri("/act/tokens/exchange")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(body))
         .expect("request");

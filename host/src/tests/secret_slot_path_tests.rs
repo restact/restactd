@@ -13,7 +13,7 @@ use crate::tests::anchored_definitions_tests::raw;
 use crate::tests::grants_tests::{backends, token};
 
 async fn put(st: &Arc<AppState>, who: &str, uri_tail: &str, body: &str) -> (StatusCode, String) {
-    let r = raw(st, "PUT", &format!("/v1/{uri_tail}"), Some(&token(who)), Some("application/json"), body).await;
+    let r = raw(st, "PUT", &format!("/act/{uri_tail}"), Some(&token(who)), Some("application/json"), body).await;
     (r.status, r.text)
 }
 
@@ -49,7 +49,7 @@ async fn an_unnameable_slot_path_is_refused_for_every_body_shape() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let uri = format!("/v1/ws/{t}/secrets/a%3Fb");
+        let uri = format!("/act/ws/{t}/secrets/a%3Fb");
         for (ctype, body) in [(Some("application/json"), "{}"), (Some("application/octet-stream"), "raw")] {
             let r = raw(&st, "PUT", &uri, Some(&token("alice")), ctype, body).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {ctype:?}: {}", r.text);

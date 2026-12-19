@@ -1,23 +1,23 @@
 # The model in one page
 
 Take the book club’s [quickstart](../start/quickstart.md) URL apart.
-In `GET /v1/library:shortlist?input=300`, **library** names the object,
+In `GET /act/library:shortlist?input=300`, **library** names the object,
 **shortlist** names a program attached to it and **300** is the input for
 this call. REST:ACT calls the program a **verb**.
 
 ## One object, two verbs
 
-The club creates the library with `PUT /v1/library`. Its `books` property
-holds an array of titles and page counts. A plain `GET /v1/library` reads
+The club creates the library with `PUT /act/library`. Its `books` property
+holds an array of titles and page counts. A plain `GET /act/library` reads
 the data back.
 
-The club adds two verbs with [`POST /v1/modules`](../http-api.md#deploy-a-verb).
+The club adds two verbs with [`POST /act/modules`](../http-api.md#deploy-a-verb).
 Each has a different job.
 
 | | `library:shortlist` | `library:pick` |
 |---|---|---|
 | Kind | Function | Action |
-| Call | `GET /v1/library:shortlist?input=300` | `POST /v1/library:pick` |
+| Call | `GET /act/library:shortlist?input=300` | `POST /act/library:pick` |
 | Input | The page limit in the URL | The title in the request body |
 | Effect | Reads `books` and returns the titles that fit | Saves the title in `lastPick` |
 
@@ -37,7 +37,7 @@ At first the filter returns `["Dune Messiah","Foundation"]`. Choosing
 because all it checks is the page count.
 
 The verb’s code has its own URL. The author sends the revised filter to
-`PUT /v1/library:shortlist/code`. Now it reads `lastPick` as well as `books`,
+`PUT /act/library:shortlist/code`. Now it reads `lastPick` as well as `books`,
 so the very same `GET` returns `["Dune Messiah"]`. When the club picks
 something else, *Foundation* becomes eligible again.
 

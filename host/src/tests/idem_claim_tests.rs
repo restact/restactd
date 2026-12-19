@@ -93,7 +93,7 @@ fn call_with(
 }
 
 async fn deploy(st: &Arc<AppState>, verb: &str, extra: &str, wasm: &[u8]) {
-    let uri = format!("/v1/modules?verb={verb}&kind=action&exec=public{extra}");
+    let uri = format!("/act/modules?verb={verb}&kind=action&exec=public{extra}");
     let mut b = Request::builder()
         .method("POST")
         .uri(uri)
@@ -140,9 +140,9 @@ async fn a_dropped_keyed_request_keeps_its_claim_while_the_verb_still_runs() {
     let st = state();
     deploy(&st, "idem:drop", "&wall_ms=30000", &wasm).await;
 
-    let started = start_and_drop(&st, "/v1/idem:drop", "k-drop").await;
+    let started = start_and_drop(&st, "/act/idem:drop", "k-drop").await;
     // A second run would sleep RUN_MS again and answer 200; a held claim refuses it at once.
-    let (status, body) = call(&st, "POST", "/v1/idem:drop", Some("k-drop"), None, &format!("sleep:{RUN_MS}")).await;
+    let (status, body) = call(&st, "POST", "/act/idem:drop", Some("k-drop"), None, &format!("sleep:{RUN_MS}")).await;
     assert_eq!(
         status,
         StatusCode::CONFLICT,
@@ -156,7 +156,7 @@ async fn a_dropped_keyed_request_keeps_its_claim_while_the_verb_still_runs() {
     );
 
     // Let the orphaned run finish so the blocking pool is idle when the test ends.
-    retry_until_settled(&st, "/v1/idem:drop", "k-drop").await;
+    retry_until_settled(&st, "/act/idem:drop", "k-drop").await;
 }
 
 /// Once the orphaned run has ended, its result is what the key replays: the run's commit is not
@@ -166,9 +166,9 @@ async fn the_dropped_runs_result_is_replayed_once_the_verb_has_ended() {
     let st = state();
     deploy(&st, "idem:settle", "&wall_ms=30000", &wasm).await;
 
-    start_and_drop(&st, "/v1/idem:settle", "k-settle").await;
+    start_and_drop(&st, "/act/idem:settle", "k-settle").await;
     // The retry asks for sleep:10; a fresh run would answer slept:10, only a replay slept:RUN_MS.
-    let (status, body) = retry_until_settled(&st, "/v1/idem:settle", "k-settle").await;
+    let (status, body) = retry_until_settled(&st, "/act/idem:settle", "k-settle").await;
     assert_eq!(status, StatusCode::OK, "after the first run ended the key must be usable: {body}");
     assert_eq!(body, format!("slept:{RUN_MS}"), "the retry must replay the dropped run's result, not run again");
 }
@@ -180,10 +180,10 @@ async fn an_errored_run_releases_its_claim_and_a_retry_runs() {
     // A wall limit far below the sleep ends the run in an error.
     deploy(&st, "idem:err", "&wall_ms=300", &wasm).await;
 
-    let (status, body) = call(&st, "POST", "/v1/idem:err", Some("k-err"), None, "sleep:3000").await;
+    let (status, body) = call(&st, "POST", "/act/idem:err", Some("k-err"), None, "sleep:3000").await;
     assert!(!status.is_success(), "the first run must end in error: {status} {body}");
     assert_ne!(status, StatusCode::CONFLICT, "{body}");
-    let (status, body) = call(&st, "POST", "/v1/idem:err", Some("k-err"), None, "sleep:10").await;
+    let (status, body) = call(&st, "POST", "/act/idem:err", Some("k-err"), None, "sleep:10").await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "a released key runs again: {body}");
 }
 
@@ -202,12 +202,12 @@ async fn a_successful_run_is_replayed_for_the_same_key_without_running() {
     let st = state();
     deploy(&st, "idem:ok", "&wall_ms=30000", &wasm).await;
 
-    let (status, body) = call(&st, "POST", "/v1/idem:ok", Some("k-ok"), None, "sleep:10").await;
+    let (status, body) = call(&st, "POST", "/act/idem:ok", Some("k-ok"), None, "sleep:10").await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "{body}");
     // A different body under the same key replays the first result; a re-run would sleep 1500 ms
     // and answer slept:1500.
     let t = Instant::now();
-    let (status, body) = call(&st, "POST", "/v1/idem:ok", Some("k-ok"), None, "sleep:1500").await;
+    let (status, body) = call(&st, "POST", "/act/idem:ok", Some("k-ok"), None, "sleep:1500").await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "replay of the stored result: {body}");
     assert!(t.elapsed() < Duration::from_millis(1000), "a replay runs no guest code: {:?}", t.elapsed());
 }
@@ -390,7 +390,7 @@ async fn one_principal_at_its_held_claim_cap_does_not_block_another_principals_k
     }
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/idem:subcap")
+        .uri("/act/idem:subcap")
         .header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")))
         .header("idempotency-key", "k-alice")
         .body(Body::from("sleep:10"))
@@ -410,7 +410,7 @@ async fn one_principal_at_its_held_claim_cap_does_not_block_another_principals_k
         "a held claim was evicted"
     );
 
-    let (status, body) = call_as(&st, "bob", "POST", "/v1/idem:subcap", Some("k-bob"), "sleep:10").await;
+    let (status, body) = call_as(&st, "bob", "POST", "/act/idem:subcap", Some("k-bob"), "sleep:10").await;
     assert_eq!(
         (status, body.as_str()),
         (StatusCode::OK, "slept:10"),
@@ -427,7 +427,7 @@ async fn a_keyed_call_is_refused_503_while_the_cache_is_full_of_held_claims() {
     for i in 0..MAX_IDEMPOTENCY_ENTRIES {
         assert!(matches!(st.shared.idem_claim(&format!("held-{i}")), IdemOutcome::Claimed));
     }
-    let (status, body) = call(&st, "POST", "/v1/idem:full", Some("k-new"), None, "sleep:10").await;
+    let (status, body) = call(&st, "POST", "/act/idem:full", Some("k-new"), None, "sleep:10").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(matches!(st.shared.idem_claim("held-0"), IdemOutcome::InProgress), "a held claim was evicted");
 }
@@ -667,7 +667,7 @@ async fn a_victims_retry_replays_after_another_principal_floods_the_cache() {
     let st = state();
     deploy(&st, "idem:churn", "&wall_ms=30000", &wasm).await;
 
-    let (status, body) = call_as(&st, "bob", "POST", "/v1/idem:churn", Some("k-bob"), "sleep:10").await;
+    let (status, body) = call_as(&st, "bob", "POST", "/act/idem:churn", Some("k-bob"), "sleep:10").await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "{body}");
 
     for i in 0..MAX_IDEMPOTENCY_ENTRIES * 2 {
@@ -678,7 +678,7 @@ async fn a_victims_retry_replays_after_another_principal_floods_the_cache() {
 
     // A re-run would sleep 1500 ms and answer slept:1500.
     let t = Instant::now();
-    let (status, body) = call_as(&st, "bob", "POST", "/v1/idem:churn", Some("k-bob"), "sleep:1500").await;
+    let (status, body) = call_as(&st, "bob", "POST", "/act/idem:churn", Some("k-bob"), "sleep:1500").await;
     assert_eq!(
         (status, body.as_str()),
         (StatusCode::OK, "slept:10"),
@@ -695,13 +695,13 @@ async fn anonymous_keyed_calls_under_auth_store_nothing_and_evict_nothing() {
     let st = state();
     deploy(&st, "idem:anon", "&wall_ms=30000", &wasm).await;
 
-    let (status, body) = call_as(&st, "bob", "POST", "/v1/idem:anon", Some("k-bob"), "sleep:10").await;
+    let (status, body) = call_as(&st, "bob", "POST", "/act/idem:anon", Some("k-bob"), "sleep:10").await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "{body}");
 
     for i in 0..8 {
         let req = Request::builder()
             .method("POST")
-            .uri("/v1/idem:anon")
+            .uri("/act/idem:anon")
             .header("idempotency-key", format!("anon-{i}"))
             .body(Body::from("sleep:10"))
             .unwrap();
@@ -734,7 +734,7 @@ async fn a_victims_settled_operation_still_polls_after_another_principal_floods_
 
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/idem:ops")
+        .uri("/act/idem:ops")
         .header(header::AUTHORIZATION, format!("Bearer {}", mint("bob")))
         .header("prefer", "respond-async")
         .body(Body::from("sleep:10"))
@@ -825,7 +825,7 @@ mod key_cap {
     ) -> (StatusCode, String) {
         let mut b = Request::builder()
             .method("POST")
-            .uri("/v1/idem:cap")
+            .uri("/act/idem:cap")
             .header("idempotency-key", header::HeaderValue::from_bytes(key).unwrap());
         if let Some(who) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {}", mint(who)));
@@ -1086,7 +1086,7 @@ mod async_key {
     ) -> (StatusCode, Option<String>, String) {
         let mut b = Request::builder()
             .method("POST")
-            .uri(format!("/v1/{route}"))
+            .uri(format!("/act/{route}"))
             .header("prefer", "respond-async")
             .header(header::AUTHORIZATION, format!("Bearer {}", mint(who)));
         if let Some(k) = key {
@@ -1208,13 +1208,13 @@ mod async_key {
     /// the 202 to a synchronous one.
     async fn a_key_is_shared_by_both_modes() {
         let (st, runs) = counting_state();
-        let (s, b) = call_as(&st, "alice", "POST", "/v1/idem:a", Some("sh-1"), "").await;
+        let (s, b) = call_as(&st, "alice", "POST", "/act/idem:a", Some("sh-1"), "").await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"));
         let (s, _, b) = post_async(&st, "alice", "idem:a", Some("sh-1")).await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "an async request must replay the sync result");
         let (s, l, b1) = post_async(&st, "alice", "idem:b", Some("sh-2")).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{b1}");
-        let (s, b2) = call_as(&st, "alice", "POST", "/v1/idem:b", Some("sh-2"), "").await;
+        let (s, b2) = call_as(&st, "alice", "POST", "/act/idem:b", Some("sh-2"), "").await;
         assert_eq!((s, b2.as_str()), (StatusCode::ACCEPTED, b1.as_str()), "a sync request must replay the 202");
         settled(&st, "alice", l.as_deref().unwrap()).await;
         assert_eq!(runs.load(Ordering::SeqCst), 2);
@@ -1240,9 +1240,9 @@ mod async_key {
     /// A sync run's stored result is not an async replay: the async decoder leaves a sync record alone.
     async fn a_key_settled_by_a_synchronous_call_still_replays_synchronously() {
         let (st, runs) = counting_state();
-        let (s, b) = call_as(&st, "alice", "POST", "/v1/idem:a", Some("ak-3"), "").await;
+        let (s, b) = call_as(&st, "alice", "POST", "/act/idem:a", Some("ak-3"), "").await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"));
-        let (s, b) = call_as(&st, "alice", "POST", "/v1/idem:a", Some("ak-3"), "").await;
+        let (s, b) = call_as(&st, "alice", "POST", "/act/idem:a", Some("ak-3"), "").await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }

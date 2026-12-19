@@ -108,7 +108,7 @@ const FORBIDDEN: &[&str] = &["traceparent", "tracestate", "baggage"];
 fn put_json(base: &str, tok: &str, path: &str, body: &serde_json::Value) {
     let r = send(
         "PUT",
-        &format!("{base}/v1/{path}"),
+        &format!("{base}/act/{path}"),
         &[("Authorization", &format!("Bearer {tok}")), ("Content-Type", "application/json")],
         Some(&body.to_string()),
     );
@@ -228,7 +228,7 @@ fn c8_pin7_egress_and_llm_requests_carry_no_trace_context() {
     assert_eq!(r.status, 200, "harness: the mediated egress call must succeed; body: {}", r.body);
     let r = send(
         "POST",
-        &format!("{base}/v1/c8pinseven/a:ask"),
+        &format!("{base}/act/c8pinseven/a:ask"),
         &[("Authorization", &format!("Bearer {tok}")), ("traceparent", &llm_tp.header())],
         Some(""),
     );

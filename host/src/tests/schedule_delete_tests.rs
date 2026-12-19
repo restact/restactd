@@ -1,4 +1,4 @@
-//! restact#609: once `DELETE /v1/schedules/{id}` answers 204, the schedule never fires again, in
+//! restact#609: once `DELETE /act/schedules/{id}` answers 204, the schedule never fires again, in
 //! memory, in the store, or after a restart.
 //!
 //! Two races. A schedule deleted while its firing is QUEUED: the sweep claims both due schedules
@@ -122,7 +122,7 @@ impl HoldCoord {
 
     fn delete_over_http(&self, st: Arc<AppState>, victim: &str) -> StatusCode {
         let tok = self.token.clone();
-        let uri = format!("/v1/schedules/{victim}");
+        let uri = format!("/act/schedules/{victim}");
         // Own thread + runtime: the caller may be on a current-thread runtime.
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
@@ -610,7 +610,7 @@ impl Fx {
         let (s, b) = raw(
             &self.st,
             "POST",
-            &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
+            &format!("/act/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
             &self.tok,
             Some("text/javascript"),
             src,
@@ -623,7 +623,7 @@ impl Fx {
         let (s, b) = raw(
             &self.st,
             "POST",
-            "/v1/schedules",
+            "/act/schedules",
             &self.tok,
             Some("application/json"),
             &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#),
@@ -636,7 +636,7 @@ impl Fx {
     }
 
     async fn count(&self, root: &str) -> Option<String> {
-        let (s, b) = raw(&self.st, "GET", &format!("/v1/{root}"), &self.tok, None, "").await;
+        let (s, b) = raw(&self.st, "GET", &format!("/act/{root}"), &self.tok, None, "").await;
         if s != StatusCode::OK {
             return None;
         }
@@ -726,7 +726,7 @@ async fn a_schedule_deleted_mid_sweep_is_not_restored_to_the_live_table() {
                 "[{}] control: the other schedule stays live",
                 leg.name
             );
-            let (s, _) = raw(&f.st, "GET", &format!("/v1/schedules/{victim}"), &f.tok, None, "").await;
+            let (s, _) = raw(&f.st, "GET", &format!("/act/schedules/{victim}"), &f.tok, None, "").await;
             assert_eq!(s, StatusCode::NOT_FOUND, "[{}] GET of the deleted schedule", leg.name);
         }
     }
@@ -910,7 +910,7 @@ async fn a_schedule_deleted_while_waiting_for_a_permit_does_not_fire() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(f.st.regs.firings_pending(), "[{}] the firing was not parked on the permit", leg.name);
-        let (s, b) = raw(&f.st, "DELETE", &format!("/v1/schedules/{id}"), &f.tok, None, "").await;
+        let (s, b) = raw(&f.st, "DELETE", &format!("/act/schedules/{id}"), &f.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{}] DELETE while the firing waits: {b}", leg.name);
         drop(held);
         tokio::time::timeout(Duration::from_secs(30), sweep)
@@ -941,12 +941,12 @@ async fn a_subscription_deleted_while_waiting_for_a_permit_does_not_fire() {
         let (root, topic) = (format!("ssp{n}"), format!("bellsp{n}/1"));
         f.deploy_tick(&root).await;
         let (s, b) =
-            raw(&f.st, "PUT", &format!("/v1/{topic}"), &f.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+            raw(&f.st, "PUT", &format!("/act/{topic}"), &f.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
         assert!(s.is_success(), "[{}] PUT {topic}: {b}", leg.name);
         let (s, b) = raw(
             &f.st,
             "POST",
-            "/v1/subscriptions",
+            "/act/subscriptions",
             &f.tok,
             Some("application/json"),
             &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#),
@@ -978,7 +978,7 @@ async fn a_subscription_deleted_while_waiting_for_a_permit_does_not_fire() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(f.st.regs.firings_pending(), "[{}] the delivery was not parked on the permit", leg.name);
-        let (s, b) = raw(&f.st, "DELETE", &format!("/v1/subscriptions/{id}"), &f.tok, None, "").await;
+        let (s, b) = raw(&f.st, "DELETE", &format!("/act/subscriptions/{id}"), &f.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{}] DELETE while the delivery waits: {b}", leg.name);
         drop(held);
         tokio::time::timeout(Duration::from_secs(30), delivery)
@@ -1018,7 +1018,7 @@ async fn a_reload_does_not_drop_a_registration_created_while_it_ran() {
             let st = f.st.clone();
             let tok = f.tok.clone();
             let body = format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#);
-            async move { raw(&st, "POST", "/v1/schedules", &tok, Some("application/json"), &body).await }
+            async move { raw(&st, "POST", "/act/schedules", &tok, Some("application/json"), &body).await }
         });
         // Once the create has persisted, let the reload swap. A reload that holds the writer mutex
         // keeps the create's own publish waiting, so give the row a bounded time to appear.
@@ -1106,7 +1106,7 @@ async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(b.st.regs.firings_pending(), "node B's firing was not parked on the permit");
-        let (s, body) = raw(&a.st, "DELETE", &format!("/v1/schedules/{id}"), &a.tok, None, "").await;
+        let (s, body) = raw(&a.st, "DELETE", &format!("/act/schedules/{id}"), &a.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "DELETE on node A while B's firing waits: {body}");
         assert!(b.st.regs.snapshot().contains_key(&id), "control: B's table is still stale (no notice reached it)");
         drop(held);
@@ -1139,7 +1139,7 @@ async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
         let (s, b_) = raw(
             &a.st,
             "POST",
-            &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
+            &format!("/act/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
             &a.tok,
             Some("text/javascript"),
             src,
@@ -1147,12 +1147,12 @@ async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
         .await;
         assert_eq!(s, StatusCode::CREATED, "deploy {root}:tick: {b_}");
         let (s, b_) =
-            raw(&a.st, "PUT", &format!("/v1/{topic}"), &a.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+            raw(&a.st, "PUT", &format!("/act/{topic}"), &a.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
         assert!(s.is_success(), "PUT {topic}: {b_}");
         let (s, b_) = raw(
             &a.st,
             "POST",
-            "/v1/subscriptions",
+            "/act/subscriptions",
             &a.tok,
             Some("application/json"),
             &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#),
@@ -1162,7 +1162,7 @@ async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
         let id = serde_json::from_str::<serde_json::Value>(&b_).unwrap()["id"].as_str().unwrap().to_string();
         let b = second_node(&leg, &runner, &id).expect("node B");
         assert!(b.st.regs.snapshot().contains_key(&id), "control: node B holds the subscription A registered");
-        let (s, body) = raw(&a.st, "DELETE", &format!("/v1/subscriptions/{id}"), &a.tok, None, "").await;
+        let (s, body) = raw(&a.st, "DELETE", &format!("/act/subscriptions/{id}"), &a.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "DELETE on node A: {body}");
         assert!(b.st.regs.snapshot().contains_key(&id), "control: B's table is still stale (no notice reached it)");
         let ev = crate::events::Event {
@@ -1240,19 +1240,19 @@ async fn a_subscription_event_from_before_a_delete_is_not_delivered_by_a_node_th
     let (s, b_) = raw(
         &a,
         "POST",
-        &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
+        &format!("/act/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
         &tok,
         Some("text/javascript"),
         src,
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "deploy {root}:tick: {b_}");
-    let (s, b_) = raw(&a, "PUT", &format!("/v1/{topic}"), &tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+    let (s, b_) = raw(&a, "PUT", &format!("/act/{topic}"), &tok, Some("application/json"), r#"{"k":"v0"}"#).await;
     assert!(s.is_success(), "PUT {topic}: {b_}");
     let (s, b_) = raw(
         &a,
         "POST",
-        "/v1/subscriptions",
+        "/act/subscriptions",
         &tok,
         Some("application/json"),
         &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#),
@@ -1264,9 +1264,9 @@ async fn a_subscription_event_from_before_a_delete_is_not_delivered_by_a_node_th
     // After the subscription, so its cursor is below this row; before the delete.
     let earlier = crate::events::EventTransport::publish(&*pg_a.event_transport, &topic, "onChange", "{}", None);
     assert!(earlier > 0, "setup: the earlier incarnation's event is in the log");
-    let (s, b_) = raw(&a, "DELETE", &format!("/v1/{topic}"), &tok, None, "").await;
+    let (s, b_) = raw(&a, "DELETE", &format!("/act/{topic}"), &tok, None, "").await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b_}");
-    let (s, b_) = raw(&a, "PUT", &format!("/v1/{topic}"), &tok, Some("application/json"), r#"{"k":"again"}"#).await;
+    let (s, b_) = raw(&a, "PUT", &format!("/act/{topic}"), &tok, Some("application/json"), r#"{"k":"again"}"#).await;
     assert_eq!(s, StatusCode::CREATED, "{b_}");
     let later = crate::events::EventTransport::publish(&*pg_a.event_transport, &topic, "onChange", "{}", None);
     assert!(later > earlier, "setup: the re-created object's event follows");
@@ -1281,7 +1281,7 @@ async fn a_subscription_event_from_before_a_delete_is_not_delivered_by_a_node_th
         let st = st.clone();
         let (tok, root) = (tok.clone(), root.clone());
         async move {
-            let (s, body) = raw(&st, "GET", &format!("/v1/{root}"), &tok, None, "").await;
+            let (s, body) = raw(&st, "GET", &format!("/act/{root}"), &tok, None, "").await;
             if s != StatusCode::OK {
                 return None;
             }

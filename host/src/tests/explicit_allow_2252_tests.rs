@@ -1,4 +1,4 @@
-//! Capability grants (ADR-0204): `event`, `llm` and `webhook` are granted only with `allow`, a replacement that
+//! Capability grants (ADR-0205): `event`, `llm` and `webhook` are granted only with `allow`, a replacement that
 //! omits a flag keeps the stored grant, and the deploy answer lists what the verb holds and what was withheld.
 //! Run with `cargo test -p restactd --lib explicit_allow`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -27,7 +27,7 @@ fn importing(iface: &str) -> Vec<u8> {
 async fn deploy(state: &Arc<AppState>, query: &str, wasm: &[u8]) -> (StatusCode, serde_json::Value) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}"))
+        .uri(format!("/act/modules?{query}"))
         .header(header::CONTENT_TYPE, "application/wasm")
         .body(Body::from(wasm.to_vec()))
         .unwrap();
