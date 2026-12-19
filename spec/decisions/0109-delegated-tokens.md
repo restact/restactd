@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0109 — Delegated tokens: a user's grant, exchanged by an agent, carrying both identities
 
+Amended by [ADR-0206](0206-verb-meta-body-and-head.md): D6 c's `boundVia` is a top-level member of `meta`, not of `meta`'s `verb` (amended 2026-12-19).
+
 Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): code written under a delegation never runs below a lent frame unless it runs as its owner itself.
 
 Amended by [ADR-0173](0173-pairwise-caller-identity.md): D11's `actor()` returns the fixed string `delegated` unless the operator discloses (amended 2026-11-17), and native verbs see what guest verbs see (restored 2026-11-18; the real actor through `NativeCtx::real_actor()`).

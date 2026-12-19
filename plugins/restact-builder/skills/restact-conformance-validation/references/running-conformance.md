@@ -123,7 +123,7 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   cycle / depth / fan-out → `508`, a shared budget that ends a runaway callee at the compute or the
   wall-clock limit, wildcard targets, runs-as-owner); capability
   denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
-  replace policy), per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code
+  replace policy), per-property `OPTIONS` Allow sets, `CORE/META-ENTRY` (`meta`'s `route`/`verb` equal the discovery entry) and `CORE/VPROP-HEAD` (`Allow` names `HEAD` wherever it names `GET`), `415`, oversized-upload `413`, and the code
   DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async
   operations (`202`/poll/cancel); the data plane (object listing, declared data properties,
   property inheritance, object policy, object binding); the JavaScript and Python tiers; lifecycle

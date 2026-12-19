@@ -36,8 +36,8 @@ declarations (a write by another principal, changed or not, makes it `false`, as
 advice, not authority; with the token absent, treat every verb as another principal's. Act on `true` only when the
 request path resolves over the listed routes to exactly one entry, the request is not on object data, the path holds no
 percent-encoded octet, and you accept that it says nothing of the verbs the entry composes (`callGraph`). Descriptors are redacted (per-property `default`/`acl`
-stripped); an authenticated read of `…:<verb>/meta` that the verb's `read`
-policy admits serves the full descriptor (a born-private verb's `meta` is
+stripped), and `…:<verb>/meta` carries the same `route` and `verb` plus `owner`, `grants` and more; the full declarations are at `…:<verb>/props`. A read the verb's `read`
+policy admits gets the one body (a born-private verb's `meta` is
 owner-only, `403` for others).
 
 ## Service fields that change client behavior

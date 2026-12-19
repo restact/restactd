@@ -122,7 +122,7 @@ Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
 |---|---|---|---|
 | `…:<verb>/code` | effective code (`Accept` negotiates source vs wasm) | replace (`Content-Type` = language) → `204` | remove → `204` |
 | `…:<verb>/policy` | current policy | `{owner?, read, execute, write}` matchers (omitted actions keep their value) → `204`; bad matcher → `400` | — |
-| `…:<verb>/meta` | kind, limits, caps, call graph, description, inputSchema, outputSchema (each if declared) | — | — |
+| `…:<verb>/meta` | the discovery entry (`route`, `verb`: kind, limits, caps, call graph, description, schemas) plus `owner`, `grants`, `limits`, `sourceMediaType`, `boundVia`, `paused`; `HEAD` wherever `GET` | — | — |
 | `…:<verb>/props` | declared data-property profile | declare properties → `204` | — |
 
 Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,

@@ -76,12 +76,11 @@ proportionally. The warning suggests increasing `?fuel=`. When the default alrea
 ceiling, reduce the source size or ask the operator to raise the ceiling. `PUT …/code` (`204`)
 carries none of these warnings.
 
-## `…/meta` — read-only descriptor
+## `…/meta` — read-only entry and members
 
-`GET …/meta` → `{route, verb}`: the descriptor with kind, **effective** limits
-(after server clamping), declared capabilities, and call graph, plus `httpVerb` (`requestHeaders`, `produces` with its own type first, `redirects`) for an HTTP verb. The first place
+`GET …/meta` → the verb's discovery entry plus members: `route` and `verb` (kind, **effective** limits (after server clamping), declared capabilities, call graph, `httpVerb` for an HTTP verb; no data-property `default` or `acl`, read those at `…/props`), `owner`, `grants` (the gated capabilities the verb holds), `limits`, `sourceMediaType` (a verb deployed from source), `boundVia` (while stamped) and `paused: true` (while a hook is paused). The first place
 to look when a verb behaves unexpectedly ("did my `?fuel=` request survive the
-clamp?"). The owner is in `…/policy`, not `…/meta`.
+clamp?"). Every reader gets the same body. Every property that serves `GET` also serves `HEAD`.
 
 ## `…/props` — declared data properties
 

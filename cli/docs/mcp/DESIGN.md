@@ -1807,7 +1807,7 @@ sends nothing. The path, the refusals and the 404/403/503 mapping are `get_prove
 `verb_admin.rs` arm shape. The answer is advisory: a declared member's ACL, a precondition, a quota or an accessor
 verb can still refuse the call it allows. A GET, so the foreign-actions rule (D34) does not apply.
 
-`get_verb` and `verb_history` pass the host's `boundVia` (descriptor) and `deployedVia` (per history
+`get_verb` and `verb_history` pass the host's `boundVia` (a top-level member of `meta`) and `deployedVia` (per history
 entry) through verbatim; the bridge neither reads nor reshapes them. Only the tool descriptions
 changed, so a model knows to look for them.
 
