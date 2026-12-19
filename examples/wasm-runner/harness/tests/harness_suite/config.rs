@@ -56,7 +56,7 @@ fn restactd_default_table_elements() -> u64 {
 fn wasm_runner_json_engine_proposals_and_limits_match_restactd() {
     let j = json();
     let e = &j["engine"];
-    assert_eq!(j["wasmtime"], "51.0.1");
+    assert_eq!(j["wasmtime"], "51.0.2");
     assert_eq!(e["target"], "pulley32");
     assert_eq!(e["consume_fuel"], true);
     assert_eq!(e["epoch_interruption"], false);

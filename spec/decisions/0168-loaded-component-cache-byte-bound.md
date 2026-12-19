@@ -134,7 +134,7 @@ variant a Wasmtime upgrade adds, or a counted field whose type changes, fails th
 component-level type tables keep their fields private, so they are counted by their encoded size, which follows any
 table an upgrade adds; `ModuleTypes`, `CompiledFunctionsTable`, `StringPool` and `WasmFuncType` also keep private
 fields, counted through public lengths or bounded by the table, and a collection an upgrade adds inside one of them is
-caught by the full-size charge test, not the build. By that classification nothing in Wasmtime 51.0.1 that grows with the input is uncounted, so the
+caught by the full-size charge test, not the build. By that classification nothing in Wasmtime 51.0.2 that grows with the input is uncounted, so the
 charge needs no refusal cap beyond the ceiling. Memory a call's instantiation builds belongs to the call, not to the
 entry.
 
@@ -522,7 +522,7 @@ is no interim version that evicts without them.
 8. **Heap the census does not count.** A Wasmtime upgrade's structural changes fail the build, the lock test or the
    strict decode, and an item past its coefficient's headroom fails the scaled charge test. What remains is a collection inside a type with private fields (D1 names them), a cost
    only full size shows, or a structure an upgrade adds to what the load builds beyond the decode. The charge test
-   covers every field and every expansion at the upload cap on Wasmtime 51.0.1, and runs at full size again with each
+   covers every field and every expansion at the upload cap on Wasmtime 51.0.2, and runs at full size again with each
    upgrade.
 9. **The fit is for 64-bit glibc Linux.** Another allocator or architecture has twice the measured heap as headroom,
    and no measurement.
@@ -552,8 +552,8 @@ is no interim version that evicts without them.
   `scripts/compile-ceiling-test.sh`.
 - `docs/configuration.md`, `docs/operate/performance.md`,
   `docs/architecture/subsystems/restact-execution-engine.md`.
-- Wasmtime 51.0.1: `Component::image_range`, the copy-on-write memory images (`vm/cow.rs`), `ModuleInner::drop` and
-  `purge_module`, `Component::from_parts`. `wasmtime-environ` 51.0.1: `component::ComponentArtifacts`,
+- Wasmtime 51.0.2: `Component::image_range`, the copy-on-write memory images (`vm/cow.rs`), `ModuleInner::drop` and
+  `purge_module`, `Component::from_parts`. `wasmtime-environ` 51.0.2: `component::ComponentArtifacts`,
   `obj::ELF_WASMTIME_INFO`, the inliner (`component/translate/inline.rs`, `component/dfg.rs`,
   `component/translate.rs`) and table initialization (`compile/module_environ.rs`). wasmparser 0.263's limits
   (`limits.rs`).
