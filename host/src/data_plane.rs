@@ -1,7 +1,7 @@
 //! The bare-object data plane (the noun; ADR-0023).
 //!
-//! `GET /v1/<obj>` reads an object's stored representation (filtered to the
-//! properties the caller may read); `PUT /v1/<obj>` merges string-valued
+//! `GET /act/<obj>` reads an object's stored representation (filtered to the
+//! properties the caller may read); `PUT /act/<obj>` merges string-valued
 //! properties, honoring per-property write ACL/`final` and the per-tenant write
 //! quota. Reserved `@`-namespace paths and `$`-prefixed system fields are refused.
 
@@ -55,7 +55,7 @@ fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
         }
         // The 404 of a write or delete names object data, as a read's does.
         InvokeError::NotFound => {
-            problem(StatusCode::NOT_FOUND, "not-found", format!("no object data at /v1/{object_path}"), object_path)
+            problem(StatusCode::NOT_FOUND, "not-found", format!("no object data at /act/{object_path}"), object_path)
         }
         e => invoke_error_to_problem(object_path, e),
     }
@@ -64,7 +64,7 @@ fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
 fn get_precondition_failed(object_path: &str) -> Response {
     invoke_error_to_problem(
         object_path,
-        InvokeError::PreconditionFailed(format!("If-Match did not match the current state of /v1/{object_path}")),
+        InvokeError::PreconditionFailed(format!("If-Match did not match the current state of /act/{object_path}")),
     )
 }
 
@@ -94,7 +94,7 @@ pub(crate) fn data_plane_op(
     if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
         && crate::grants::is_reserved_object_path(object_path)
     {
-        return problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at /v1/{object_path}"), object_path);
+        return problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at /act/{object_path}"), object_path);
     }
     // ADR-0087 D4: is `object_path` under the configured secrets mount? `None`
     // (the feature not configured, the default) makes this always `false` —
@@ -191,7 +191,7 @@ pub(crate) fn data_plane_op(
                 ObjectRepr::Absent => problem(
                     StatusCode::NOT_FOUND,
                     "not-found",
-                    format!("no object data at /v1/{object_path}"),
+                    format!("no object data at /act/{object_path}"),
                     object_path,
                 ),
                 // restact#205: a store fault fails closed with a 5xx, never a 404.
@@ -225,8 +225,8 @@ pub(crate) fn data_plane_op(
             // inspects only requests labelled JSON would otherwise let an unlabelled body
             // through unread, and the host would apply it as JSON. The check reads the body
             // length and headers only and runs after authentication and the M3
-            // anonymous-mutation gate (both in `handle_v1`, before this function) and
-            // after accessor dispatch (`handle_v1_inner`, which hands a `:update` accessor
+            // anonymous-mutation gate (both in `handle_act`, before this function) and
+            // after accessor dispatch (`handle_act_inner`, which hands a `:update` accessor
             // the body unparsed), ahead of every store access. An empty
             // body keeps its own 400. Metered against the per-tenant write quota like a
             // JSON PUT.
@@ -494,7 +494,7 @@ pub(crate) fn data_plane_op(
     }
 }
 
-/// The object metadata channel (ADR-0031): `GET /v1/<obj>?meta=<facet>`. Reads
+/// The object metadata channel (ADR-0031): `GET /act/<obj>?meta=<facet>`. Reads
 /// object-level information that is deliberately NOT part of the representation
 /// (concepts §13). `policy` is the object's `$policy`, gated
 /// on manage authority (see [`Executor::object_policy`]); `$policy` is otherwise
@@ -533,7 +533,7 @@ pub(crate) fn meta_op(
         "policy" if state.is_anonymous_under_auth(principal) => problem(
             StatusCode::NOT_FOUND,
             "not-found",
-            format!("no readable object policy at /v1/{object_path}"),
+            format!("no readable object policy at /act/{object_path}"),
             object_path,
         ),
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
@@ -563,7 +563,7 @@ pub(crate) fn meta_op(
             Ok(None) => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
-                format!("no readable object policy at /v1/{object_path}"),
+                format!("no readable object policy at /act/{object_path}"),
                 object_path,
             ),
         },
@@ -573,9 +573,12 @@ pub(crate) fn meta_op(
             Err(_) => store_fault_problem(object_path),
             Ok(Some(body)) => json_response(StatusCode::OK, body),
             Ok(None) if state.exec.object_governance_fault(object_path) => store_fault_problem(object_path),
-            Ok(None) => {
-                problem(StatusCode::NOT_FOUND, "not-found", format!("no object data at /v1/{object_path}"), object_path)
-            }
+            Ok(None) => problem(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("no object data at /act/{object_path}"),
+                object_path,
+            ),
         },
         // The caller's own access (ADR-0201): a refusal is the `GET`'s, so it is no oracle; `may_change`
         // (the request's own bounds) only turns `write`, `delete` and `manage` false.
@@ -597,9 +600,12 @@ pub(crate) fn meta_op(
                 resp
             }
             Ok(None) if state.exec.object_governance_fault(object_path) => store_fault_problem(object_path),
-            Ok(None) => {
-                problem(StatusCode::NOT_FOUND, "not-found", format!("no object data at /v1/{object_path}"), object_path)
-            }
+            Ok(None) => problem(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("no object data at /act/{object_path}"),
+                object_path,
+            ),
         },
         other => problem(
             StatusCode::BAD_REQUEST,

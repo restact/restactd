@@ -419,10 +419,10 @@ mod prefixed_base_tests {
     async fn a_request_goes_to_the_prefixed_path_exactly_once() {
         let host = mock_router(|_| (200, String::new(), b"{}".to_vec())).await;
         let c = client(&format!("{}/restact/", host.url));
-        c.get("/v1/a").await.unwrap();
-        c.request("POST", "/v1/a:act", Opts::default()).await.unwrap();
+        c.get("/act/a").await.unwrap();
+        c.request("POST", "/act/a:act", Opts::default()).await.unwrap();
         let seen: Vec<String> = host.requests().into_iter().map(|r| r.path).collect();
-        assert_eq!(seen, vec!["/restact/v1/a", "/restact/v1/a:act"]);
+        assert_eq!(seen, vec!["/restact/act/a", "/restact/act/a:act"]);
     }
 
     #[tokio::test]
@@ -430,7 +430,7 @@ mod prefixed_base_tests {
         let body = br#"{"callId":"1","statusUrl":"/restact/operations/1"}"#.to_vec();
         let host = mock_router(move |_| (202, "content-type: application/json\r\n".into(), body.clone())).await;
         let c = client(&format!("{}/restact", host.url));
-        let reply = c.request("POST", "/v1/a:act", Opts::default()).await.unwrap();
+        let reply = c.request("POST", "/act/a:act", Opts::default()).await.unwrap();
         assert_eq!(reply.status, 202);
         let v: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(v["statusUrl"], "/restact/operations/1");

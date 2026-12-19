@@ -49,11 +49,11 @@ async fn call(st: &Arc<AppState>, method: &str, uri: &str, ctype: Option<&str>, 
 }
 
 async fn put_policy(st: &Arc<AppState>, body: &Value) -> (StatusCode, String) {
-    call(st, "PUT", &format!("/v1/{ROUTE}/policy"), Some("application/json"), body.to_string().into_bytes()).await
+    call(st, "PUT", &format!("/act/{ROUTE}/policy"), Some("application/json"), body.to_string().into_bytes()).await
 }
 
 async fn stored_policy(st: &Arc<AppState>) -> Value {
-    let (s, t) = call(st, "GET", &format!("/v1/{ROUTE}/policy"), None, Vec::new()).await;
+    let (s, t) = call(st, "GET", &format!("/act/{ROUTE}/policy"), None, Vec::new()).await;
     assert_eq!(s, StatusCode::OK, "{t}");
     serde_json::from_str(&t).expect("policy JSON")
 }
@@ -77,7 +77,7 @@ async fn deployed(store: Arc<dyn Store>) -> Arc<AppState> {
     let (s, t) = call(
         &st,
         "POST",
-        &format!("/v1/modules?verb={ROUTE}&kind=action&exec=public"),
+        &format!("/act/modules?verb={ROUTE}&kind=action&exec=public"),
         Some("application/wasm"),
         verb_component(""),
     )

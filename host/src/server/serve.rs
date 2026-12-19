@@ -39,7 +39,7 @@ pub(crate) async fn serve(
     if governed_creation_refused() {
         return Err(BootError::refused("RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"));
     }
-    // A custom route under `/v1` would shadow the object plane: refuse to start.
+    // A custom route under `/act` would shadow the object plane: refuse to start.
     if let Err(e) = builder.check_routes() {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
@@ -1048,7 +1048,7 @@ pub(crate) async fn serve(
             move |req: axum::extract::Request, next: axum::middleware::Next| async move {
                 // restact#215(a): a HARD deadline on the whole request-body transfer, on
                 // EVERY route including the SSE-subscribe shape that is exempt from the
-                // timeout below (`handle_v1` still buffers its body, so a trickled body
+                // timeout below (`handle_act` still buffers its body, so a trickled body
                 // would otherwise hold a global concurrency permit indefinitely).
                 // A cut body is flagged so the response is the 408 `timeout` problem, not axum's
                 // 400 text/plain extractor rejection.
@@ -1088,7 +1088,7 @@ pub(crate) async fn serve(
                                 StatusCode::GATEWAY_TIMEOUT,
                                 "timeout",
                                 "request exceeded the deadline".into(),
-                                "/v1",
+                                "/act",
                             )
                         }
                     }
@@ -1103,7 +1103,7 @@ pub(crate) async fn serve(
                         StatusCode::REQUEST_TIMEOUT,
                         "timeout",
                         "request body exceeded the deadline".into(),
-                        "/v1",
+                        "/act",
                     );
                     for (k, v) in resp.headers() {
                         if k.as_str().starts_with("access-control-") || k == axum::http::header::VARY {

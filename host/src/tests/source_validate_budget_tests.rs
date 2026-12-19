@@ -172,7 +172,7 @@ impl World {
 
     /// Deploy `src` at `route`; returns the whole response.
     async fn deploy(&self, route: &str, t: Tier, src: &str) -> Resp {
-        let uri = format!("/v1/modules?verb={route}&kind=function&lang={}&{BUDGET}", t.media);
+        let uri = format!("/act/modules?verb={route}&kind=function&lang={}&{BUDGET}", t.media);
         self.call("POST", &uri, Some(t.media), src.as_bytes().to_vec()).await
     }
 
@@ -184,16 +184,16 @@ impl World {
     /// The route's stored state, as a comparable snapshot: policy, history (shas and all),
     /// the stored source bytes, and what the verb answers.
     async fn snapshot(&self, route: &str, invoke: bool) -> Value {
-        let policy = self.get(&format!("/v1/{route}/policy")).await;
-        let history = self.get(&format!("/v1/{route}/history")).await;
-        let code = self.get(&format!("/v1/{route}/code")).await;
+        let policy = self.get(&format!("/act/{route}/policy")).await;
+        let history = self.get(&format!("/act/{route}/history")).await;
+        let code = self.get(&format!("/act/{route}/code")).await;
         let mut v = json!({
             "policy": [policy.status.as_u16(), policy.text()],
             "history": [history.status.as_u16(), history.text()],
             "code": [code.status.as_u16(), crate::store::sha256_hex(&code.body)],
         });
         if invoke {
-            let r = self.get(&format!("/v1/{route}?input=x")).await;
+            let r = self.get(&format!("/act/{route}?input=x")).await;
             v["serves"] = json!([r.status.as_u16(), r.text()]);
         }
         v
@@ -233,7 +233,7 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
     p1.must_deploy(&route_rb, t, &t.big("big")).await;
     p1.must_deploy(&route_rb, t, &t.small("v2")).await;
     p1.must_deploy(&route_rd, t, &t.small("rd1")).await;
-    let hist = p1.get(&format!("/v1/{route_rb}/history")).await.json();
+    let hist = p1.get(&format!("/act/{route_rb}/history")).await.json();
     let runner_sha = hist["sha256"].as_str().expect("history sha256").to_string();
     drop(p1);
 
@@ -246,14 +246,14 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
     let r = w.deploy(&route_new, t, &big).await;
     assert_timeout(&r, &ctx("deploy of a new verb"));
     assert_eq!(
-        w.get(&format!("/v1/{route_new}/code")).await.status,
+        w.get(&format!("/act/{route_new}/code")).await.status,
         StatusCode::NOT_FOUND,
         "{}",
         ctx("timed-out deploy stored code")
     );
     if invoke {
         assert_eq!(
-            w.get(&format!("/v1/{route_new}?input=x")).await.status,
+            w.get(&format!("/act/{route_new}?input=x")).await.status,
             StatusCode::NOT_FOUND,
             "{}",
             ctx("timed-out deploy registered a verb")
@@ -267,7 +267,7 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
     assert_eq!(w.snapshot(&route_rd, invoke).await, before, "{}", ctx("redeploy changed the stored verb"));
     if invoke {
         assert_eq!(
-            w.get(&format!("/v1/{route_rd}?input=x")).await.text(),
+            w.get(&format!("/act/{route_rd}?input=x")).await.text(),
             "rd1",
             "{}",
             ctx("rd serves its prior version")
@@ -276,12 +276,12 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
 
     // PUT :code
     let before = w.snapshot(&route_code, invoke).await;
-    let r = w.call("PUT", &format!("/v1/{route_code}/code"), Some(t.media), big.clone().into_bytes()).await;
+    let r = w.call("PUT", &format!("/act/{route_code}/code"), Some(t.media), big.clone().into_bytes()).await;
     assert_timeout(&r, &ctx("PUT :code"));
     assert_eq!(w.snapshot(&route_code, invoke).await, before, "{}", ctx("PUT :code changed the stored verb"));
     if invoke {
         assert_eq!(
-            w.get(&format!("/v1/{route_code}?input=x")).await.text(),
+            w.get(&format!("/act/{route_code}?input=x")).await.text(),
             "v1",
             "{}",
             ctx("code verb serves its prior version")
@@ -291,7 +291,7 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
     // PUT :policy of a source verb (re-validates the stored source).
     let before = w.snapshot(&route_pol, false).await;
     let r = w
-        .call("PUT", &format!("/v1/{route_pol}/policy"), Some("application/json"), br#"{"execute":"public"}"#.to_vec())
+        .call("PUT", &format!("/act/{route_pol}/policy"), Some("application/json"), br#"{"execute":"public"}"#.to_vec())
         .await;
     assert_timeout(&r, &ctx("PUT :policy"));
     assert_eq!(w.snapshot(&route_pol, false).await, before, "{}", ctx("PUT :policy changed the policy or the verb"));
@@ -304,12 +304,12 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
         "sourceMediaType": t.media,
     });
     let r = w
-        .call("POST", &format!("/v1/{route_rb}/rollback"), Some("application/json"), body.to_string().into_bytes())
+        .call("POST", &format!("/act/{route_rb}/rollback"), Some("application/json"), body.to_string().into_bytes())
         .await;
     assert_timeout(&r, &ctx("POST :rollback"));
     assert_eq!(w.snapshot(&route_rb, invoke).await, before, "{}", ctx("rollback changed the stored verb"));
     if invoke {
-        assert_eq!(w.get(&format!("/v1/{route_rb}?input=x")).await.text(), "v2", "{}", ctx("rb serves v2"));
+        assert_eq!(w.get(&format!("/act/{route_rb}?input=x")).await.text(), "v2", "{}", ctx("rb serves v2"));
     }
 
     // Not a verdict on the source: a genuine syntax error is still 422 under the same window.
@@ -365,7 +365,7 @@ async fn built_in_examples_seed_under_a_tight_window_but_uploads_still_time_out(
             crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), std::slice::from_ref(&examples))
                 .expect("the bundle plans");
         crate::seed::apply(&w.st, &plan).expect("the bundle applies");
-        let r = w.get(&format!("/v1/{route}?input=Ada")).await;
+        let r = w.get(&format!("/act/{route}?input=Ada")).await;
         assert_eq!(
             r.status,
             StatusCode::OK,

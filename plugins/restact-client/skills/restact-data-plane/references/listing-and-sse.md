@@ -1,13 +1,13 @@
 # Listing objects and live event streams
 
-## The object collection — `GET /v1` (feature `object-listing`)
+## The object collection — `GET /act` (feature `object-listing`)
 
 ```sh
-curl -gsS "$BASE/v1"                                   # first page
-curl -gsS "$BASE/v1?pageSize=50&pageToken=$NEXT"       # keyset pagination
-curl -gsS "$BASE/v1?prefix=library/book/"              # feature object-listing-prefix
-curl -gsS "$BASE/v1?filter=kind=note"                  # feature object-query
-curl -gsS "$BASE/v1?filter=kind=note&read_mask=title,kind"
+curl -gsS "$BASE/act"                                   # first page
+curl -gsS "$BASE/act?pageSize=50&pageToken=$NEXT"       # keyset pagination
+curl -gsS "$BASE/act?prefix=library/book/"              # feature object-listing-prefix
+curl -gsS "$BASE/act?filter=kind=note"                  # feature object-query
+curl -gsS "$BASE/act?filter=kind=note&read_mask=title,kind"
 ```
 
 - `nextPageToken` is opaque and issued by the server, bound to the filter and the
@@ -34,7 +34,7 @@ A bare-object `GET` content-negotiated to SSE returns a live stream of the
 object's events instead of its representation:
 
 ```sh
-curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
+curl -N -gsS -H 'Accept: text/event-stream' "$BASE/act/rooms/lobby"
 ```
 
 - **Read-gated** exactly like a data-plane `GET`.
@@ -59,7 +59,7 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
 ### Browser caveat: same-origin or bust
 
 `EventSource` cannot send an `Authorization` header cross-origin. Browser apps
-against a REST:ACT API on another origin either (a) reverse-proxy `/v1`,
+against a REST:ACT API on another origin either (a) reverse-proxy `/act`,
 `/operations`, and `/.well-known` through the app's own origin, or (b) rely on the server's CORS config
 (`RESTACT_CORS_ALLOW_ORIGIN` on the reference host) for non-SSE calls and keep
 SSE same-origin. curl/server-side clients are unaffected.

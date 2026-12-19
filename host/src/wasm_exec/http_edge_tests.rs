@@ -189,11 +189,11 @@ fn compose(route: &str) -> Value {
 /// GET a function; its ops ride in `?input=`.
 async fn get(e: &Edge, route: &str, script: &[Value], extra: &[(&str, &str)]) -> R {
     let input = String::from_utf8(ops(script)).unwrap();
-    send(e, "GET", &format!("/v1/{route}?input={}", enc(&input)), "alice", extra, "application/json", Vec::new()).await
+    send(e, "GET", &format!("/act/{route}?input={}", enc(&input)), "alice", extra, "application/json", Vec::new()).await
 }
 
 async fn post(e: &Edge, route: &str, who: &str, script: &[Value], extra: &[(&str, &str)]) -> R {
-    send(e, "POST", &format!("/v1/{route}"), who, extra, "application/json", ops(script)).await
+    send(e, "POST", &format!("/act/{route}"), who, extra, "application/json", ops(script)).await
 }
 
 fn value_of(e: &Edge, path: &str) -> Option<String> {
@@ -408,12 +408,12 @@ async fn the_cors_layer_exposes_content_disposition() {
         None,
     )
     .expect("CORS on");
-    let app = axum::Router::new().route("/v1", axum::routing::get(|| async { "ok" })).layer(layer);
+    let app = axum::Router::new().route("/act", axum::routing::get(|| async { "ok" })).layer(layer);
     let resp = app
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/v1")
+                .uri("/act")
                 .header(header::ORIGIN, "http://localhost:8090")
                 .body(Body::empty())
                 .unwrap(),

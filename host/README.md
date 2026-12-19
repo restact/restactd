@@ -10,9 +10,9 @@ everyone with access a link to the titles that fit a page limit.
 
 | Request | What it does |
 |---|---|
-| `GET /v1/library` | Reads the library’s data. |
-| `GET /v1/library:shortlist?input=300` | Calls a function that returns titles with 300 pages or fewer. |
-| `POST /v1/library:pick` | Calls an action that records the club’s choice. |
+| `GET /act/library` | Reads the library’s data. |
+| `GET /act/library:shortlist?input=300` | Calls a function that returns titles with 300 pages or fewer. |
+| `POST /act/library:pick` | Calls an action that records the club’s choice. |
 
 The [quickstart](https://github.com/restact/restactd/blob/main/docs/start/quickstart.md)
 creates the library, uploads both verbs and changes the filter at the same URL.

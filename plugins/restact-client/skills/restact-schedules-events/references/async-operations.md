@@ -31,7 +31,7 @@ Send `Idempotency-Key: <your-key>` on any action you may retry:
 
 ```sh
 curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
-  -H "Authorization: Bearer $TOKEN" "$BASE/v1/billing:charge"
+  -H "Authorization: Bearer $TOKEN" "$BASE/act/billing:charge"
 ```
 
 - The key is at most **255 bytes** of printable ASCII, sent once; any other one is `400`

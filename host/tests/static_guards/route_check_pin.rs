@@ -1,5 +1,5 @@
 //! Pins that `serve()` runs `HostBuilder::check_routes()` before it takes the custom
-//! routes, so a `register_route` path under `/v1` stops the host at startup. A
+//! routes, so a `register_route` path under `/act` stops the host at startup. A
 //! source-order scan, like the `adr0100_b6_*` log-site pins: deleting or moving the
 //! call below `take_routes()` turns it red.
 

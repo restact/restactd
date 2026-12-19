@@ -1,7 +1,7 @@
 //! restact#469 - on a host with any authentication configured, a verb deployed at the
 //! service root (`:name`, no object path) is operator-only, in every binding mode and
-//! through every verb-defining route: `POST /v1/modules`, `PUT /v1/:name/code` and
-//! `POST /v1/:name/rollback`. The operator is the `RESTACT_ADMIN_RESET` subject; a
+//! through every verb-defining route: `POST /act/modules`, `PUT /act/:name/code` and
+//! `POST /act/:name/rollback`. The operator is the `RESTACT_ADMIN_RESET` subject; a
 //! path-scoped sub-token never qualifies, even one the operator minted. With no
 //! authentication the host is open and a root deploy is unchanged, and a verb bound
 //! to an object the caller owns is unaffected.
@@ -162,7 +162,7 @@ fn deploy(port: u16, tok: Option<&str>, verb: &str, src: &str) -> (u16, String) 
     http(
         port,
         "POST",
-        &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"),
+        &format!("/act/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"),
         tok,
         "text/javascript",
         src,
@@ -170,12 +170,12 @@ fn deploy(port: u16, tok: Option<&str>, verb: &str, src: &str) -> (u16, String) 
 }
 
 fn put_code(port: u16, tok: Option<&str>, route: &str, src: &str) -> (u16, String) {
-    http(port, "PUT", &format!("/v1/{route}/code"), tok, "text/javascript", src)
+    http(port, "PUT", &format!("/act/{route}/code"), tok, "text/javascript", src)
 }
 
 /// `target` is the rollback body: a history entry's hash triple (see `history_target`).
 fn rollback(port: u16, tok: Option<&str>, route: &str, target: &str) -> (u16, String) {
-    http(port, "POST", &format!("/v1/{route}/rollback"), tok, "application/json", target)
+    http(port, "POST", &format!("/act/{route}/rollback"), tok, "application/json", target)
 }
 
 /// A well-formed rollback body naming no real version (a refusal must not depend on the body).
@@ -186,7 +186,7 @@ fn bogus_target() -> String {
 /// The operator's view of whether `route` has a deployed verb (the intercept: the same read
 /// answers 200 once the operator deploys, so a 404 means "absent", not "route broken").
 fn code_of(port: u16, route: &str) -> (u16, String) {
-    http(port, "GET", &format!("/v1/{route}/code"), Some(&bearer(OPERATOR)), "application/json", "")
+    http(port, "GET", &format!("/act/{route}/code"), Some(&bearer(OPERATOR)), "application/json", "")
 }
 
 fn assert_absent(b: &str, port: u16, route: &str, what: &str) {
@@ -221,15 +221,15 @@ fn a_non_operator_root_deploy_is_refused_on_all_three_routes_in_every_binding_mo
                 assert_eq!(code_of(port, ":control").0, 200, "[{tag}] control read");
 
                 let (s, body) = deploy(port, Some(&alice), "%3Aping", SRC_V1);
-                assert_eq!(s, 403, "[{tag}] POST /v1/modules at root by a non-operator: {s} {body}");
-                assert_absent(&tag, port, ":ping", "after POST /v1/modules");
+                assert_eq!(s, 403, "[{tag}] POST /act/modules at root by a non-operator: {s} {body}");
+                assert_absent(&tag, port, ":ping", "after POST /act/modules");
 
                 let (s, body) = put_code(port, Some(&alice), ":ping", SRC_V1);
-                assert_eq!(s, 403, "[{tag}] PUT /v1/:ping/code by a non-operator: {s} {body}");
+                assert_eq!(s, 403, "[{tag}] PUT /act/:ping/code by a non-operator: {s} {body}");
                 assert_absent(&tag, port, ":ping", "after PUT code");
 
                 let (s, body) = rollback(port, Some(&alice), ":ping", &bogus_target());
-                assert_eq!(s, 403, "[{tag}] POST /v1/:ping/rollback by a non-operator: {s} {body}");
+                assert_eq!(s, 403, "[{tag}] POST /act/:ping/rollback by a non-operator: {s} {body}");
                 assert_absent(&tag, port, ":ping", "after rollback");
 
                 // An anonymous caller on an auth host is refused too (401 or 403), and deploys nothing.
@@ -255,7 +255,7 @@ fn a_non_operator_cannot_replace_or_roll_back_an_operator_root_verb() {
                 assert_eq!(s, 201, "[{tag}] operator deploy: {body}");
                 let (s, body) = put_code(port, Some(&op), ":ping", SRC_V2);
                 assert!(ok(s), "[{tag}] operator replace: {s} {body}");
-                let (s, hist) = http(port, "GET", "/v1/:ping/history", Some(&op), "application/json", "");
+                let (s, hist) = http(port, "GET", "/act/:ping/history", Some(&op), "application/json", "");
                 assert_eq!(s, 200, "[{tag}] operator reads history: {hist}");
                 let entry = serde_json::from_str::<serde_json::Value>(&hist)
                     .ok()
@@ -297,7 +297,7 @@ fn the_operator_can_deploy_a_root_verb_by_every_route() {
             let tag = format!("{b}/{mode}");
             with_host(true, Some(mode), iso, |port| {
                 let (s, body) = deploy(port, Some(&op), "%3Aping", SRC_V1);
-                assert_eq!(s, 201, "[{tag}] POST /v1/modules: {body}");
+                assert_eq!(s, 201, "[{tag}] POST /act/modules: {body}");
                 let (s, body) = put_code(port, Some(&op), ":ping", SRC_V2);
                 assert!(ok(s), "[{tag}] PUT code: {s} {body}");
                 let (s, body) = code_of(port, ":ping");
@@ -314,9 +314,10 @@ fn a_path_scoped_sub_token_is_never_the_operator() {
     let op = bearer(OPERATOR);
     for (b, iso) in backends() {
         with_host(true, Some("implicit"), iso, |port| {
-            let (s, body) = http(port, "PUT", "/v1/ws/1", Some(&op), "application/json", r#"{"a":"1"}"#);
+            let (s, body) = http(port, "PUT", "/act/ws/1", Some(&op), "application/json", r#"{"a":"1"}"#);
             assert!(ok(s), "[{b}] seed: {s} {body}");
-            let (s, body) = http(port, "POST", "/v1/tokens/sub", Some(&op), "application/json", r#"{"prefix":"ws/1"}"#);
+            let (s, body) =
+                http(port, "POST", "/act/tokens/sub", Some(&op), "application/json", r#"{"prefix":"ws/1"}"#);
             assert_eq!(s, 200, "[{b}] the operator mints a sub-token (control): {body}");
             let v: serde_json::Value = serde_json::from_str(&body).expect("mint JSON");
             let tok = v["token"].as_str().unwrap_or_else(|| panic!("token member in {body}")).to_string();
@@ -342,7 +343,7 @@ fn an_open_host_still_accepts_an_anonymous_root_deploy() {
             assert_eq!(s, 201, "[{b}] no auth configured: root deploy stays open: {body}");
             let (s, body) = put_code(port, None, ":ping", SRC_V2);
             assert!(ok(s), "[{b}] open-host PUT code: {s} {body}");
-            let (s, body) = http(port, "GET", "/v1/:ping/code", None, "application/json", "");
+            let (s, body) = http(port, "GET", "/act/:ping/code", None, "application/json", "");
             assert!(s == 200 && body.contains("second-version"), "[{b}] {s} {body}");
         });
     }
@@ -357,7 +358,7 @@ fn a_verb_on_an_object_the_caller_owns_is_unaffected() {
         for mode in MODES {
             let tag = format!("{b}/{mode}");
             with_host(true, Some(mode), iso, |port| {
-                let (s, body) = http(port, "PUT", "/v1/thing", Some(&alice), "application/json", r#"{"k":"v"}"#);
+                let (s, body) = http(port, "PUT", "/act/thing", Some(&alice), "application/json", r#"{"k":"v"}"#);
                 assert!(ok(s), "[{tag}] alice creates her object: {s} {body}");
                 let (s, body) = deploy(port, Some(&alice), "thing:ping", SRC_V1);
                 assert_eq!(s, 201, "[{tag}] alice deploys a verb on her own object: {body}");

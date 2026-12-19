@@ -100,27 +100,27 @@ async fn the_listing_prefix_drops_one_leading_slash_and_shares_page_tokens() {
         for leaf in ["a", "b", "c"] {
             seed(&st, &format!("{t}/{leaf}"));
         }
-        let plain = get(&st, &format!("/v1?prefix={t}/")).await;
+        let plain = get(&st, &format!("/act?prefix={t}/")).await;
         assert_eq!(plain.status, StatusCode::OK, "[{n}] control: {}", plain.text);
         assert_eq!(plain.json["objects"].as_array().map(Vec::len), Some(3), "[{n}] control: {}", plain.text);
         for form in [format!("/{t}/"), format!("%2F{t}/")] {
-            let r = get(&st, &format!("/v1?prefix={form}")).await;
+            let r = get(&st, &format!("/act?prefix={form}")).await;
             assert_eq!((r.status, &r.json), (plain.status, &plain.json), "[{n}] prefix={form}: {}", r.text);
         }
         assert!(!plain.text.contains(&format!("\"/{t}")), "[{n}] a returned path has no leading '/': {}", plain.text);
         // A page token is bound to the prefix without the '/', so either spelling continues the other's listing.
         for (first, second) in [(format!("{t}/"), format!("/{t}/")), (format!("/{t}/"), format!("{t}/"))] {
-            let r = get(&st, &format!("/v1?prefix={first}&pageSize=2")).await;
+            let r = get(&st, &format!("/act?prefix={first}&pageSize=2")).await;
             let tok = r.json["nextPageToken"].as_str().unwrap_or_else(|| panic!("[{n}] no token: {}", r.text));
-            let r = get(&st, &format!("/v1?prefix={second}&pageSize=2&pageToken={tok}")).await;
+            let r = get(&st, &format!("/act?prefix={second}&pageSize=2&pageToken={tok}")).await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] {first} then {second}: {}", r.text);
             assert_eq!(r.json["objects"][0]["path"], format!("{t}/c"), "[{n}] {first} then {second}: {}", r.text);
         }
         // A lone '/' is the empty prefix.
-        let (all, lone) = (get(&st, "/v1?prefix=").await, get(&st, "/v1?prefix=/").await);
+        let (all, lone) = (get(&st, "/act?prefix=").await, get(&st, "/act?prefix=/").await);
         assert_eq!((lone.status, &lone.json), (all.status, &all.json), "[{n}] prefix=/: {}", lone.text);
         for bad in [format!("//{t}/"), "//".to_string(), format!("/{t}")] {
-            let r = get(&st, &format!("/v1?prefix={bad}")).await;
+            let r = get(&st, &format!("/act?prefix={bad}")).await;
             assert_400(n, &format!("prefix={bad}"), &r);
         }
     }
@@ -130,7 +130,7 @@ const SET_K: &str = r#"function invoke(i){ obj.set("k","v"); return "ran"; }"#;
 
 async fn deploy_js(st: &Arc<AppState>, route: &str, src: &str, extra: &str) -> R {
     let q = format!("verb={route}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000{extra}");
-    raw(st, "POST", &format!("/v1/modules?{q}"), Some(&token("alice")), Some("text/javascript"), src).await
+    raw(st, "POST", &format!("/act/modules?{q}"), Some(&token("alice")), Some("text/javascript"), src).await
 }
 
 async fn a_verb_policy_stores_a_readers_path_without_the_slash() {
@@ -141,7 +141,7 @@ async fn a_verb_policy_stores_a_readers_path_without_the_slash() {
         let t = tag();
         let r = deploy_js(&st, &format!("{t}:go"), r#"function invoke(i){ return "ran"; }"#, "").await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy: {}", r.text);
-        let uri = format!("/v1/{t}:go/policy");
+        let uri = format!("/act/{t}:go/policy");
         let put = |body: String| {
             let (st, uri) = (st.clone(), uri.clone());
             async move { raw(&st, "PUT", &uri, Some(&token("alice")), Some("application/json"), &body).await }
@@ -163,12 +163,12 @@ async fn a_verb_policy_stores_a_readers_path_without_the_slash() {
         let r = put(format!(r#"{{"execute":["readers:/{t}/doc"]}}"#)).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         let run = |who: &'static str| {
-            let (st, uri) = (st.clone(), format!("/v1/{t}:go"));
+            let (st, uri) = (st.clone(), format!("/act/{t}:go"));
             async move { raw(&st, "POST", &uri, Some(&token(who)), None, "").await }
         };
         assert_ne!(run("bob").await.status, StatusCode::OK, "[{n}] control: no object, no reader");
         let body = r#"{"k":"v","$policy":{"read":["sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
-        let r = raw(&st, "PUT", &format!("/v1/{t}/doc"), Some(&token("alice")), Some("application/json"), body).await;
+        let r = raw(&st, "PUT", &format!("/act/{t}/doc"), Some(&token("alice")), Some("application/json"), body).await;
         assert!(r.status.is_success(), "[{n}] share the object: {}", r.text);
         assert_eq!(run("bob").await.status, StatusCode::OK, "[{n}] a reader of <t>/doc runs the verb");
         assert_ne!(run("carol").await.status, StatusCode::OK, "[{n}] a non-reader does not");
@@ -197,7 +197,7 @@ async fn probe_state(runner: &str, store: Arc<dyn crate::store::Store>, t: &str)
 }
 
 async fn probe(st: &Arc<AppState>, t: &str, args: Value) -> R {
-    let uri = format!("/v1/{t}/1:probe");
+    let uri = format!("/act/{t}/1:probe");
     raw(st, "POST", &uri, Some(&token("alice")), Some("application/json"), &args.to_string()).await
 }
 
@@ -252,7 +252,7 @@ async fn the_object_interface_reads_a_path_without_its_leading_slash() {
         let r = probe(&st, &t, json!({"op": "rm", "p": slashed})).await;
         assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "removed"), "[{n}] rm {slashed}");
         assert_eq!(st.store.get_attrs(&plain).expect("attrs").str_of("k"), None, "[{n}] removed at {plain}");
-        let r = raw(&st, "PUT", &format!("/v1/{t}/blob"), Some(&token("alice")), Some("text/plain"), "hi").await;
+        let r = raw(&st, "PUT", &format!("/act/{t}/blob"), Some(&token("alice")), Some("text/plain"), "hi").await;
         assert!(r.status.is_success(), "[{n}] store a blob: {}", r.text);
         for p in [format!("{t}/blob"), format!("/{t}/blob")] {
             assert_eq!(probe(&st, &t, json!({"op": "rbytes", "p": p})).await.text, "bytes", "[{n}] get-bytes-at {p}");
@@ -309,7 +309,7 @@ async fn compose_reads_a_route_without_its_leading_slash() {
         let r = deploy_js(&st, &format!("{t}c:go"), composer, &format!("&calls={t}/1:put")).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy caller: {}", r.text);
         let go = |target: String| {
-            let (st, url) = (st.clone(), format!("/v1/{t}c:go"));
+            let (st, url) = (st.clone(), format!("/act/{t}c:go"));
             async move { raw(&st, "POST", &url, Some(&token("alice")), Some("text/plain"), &target).await }
         };
         let r = go(format!("/{t}/1:put")).await;
@@ -374,13 +374,13 @@ async fn an_event_topic_drops_one_leading_slash_in_publish_and_in_a_subscription
         let sub = |topic: String| {
             let (st, body) = (st.clone(), json!({"target": format!("{t}s:rec"), "topic": topic}).to_string());
             async move {
-                raw(&st, "POST", "/v1/subscriptions", Some(&token("alice")), Some("application/json"), &body).await
+                raw(&st, "POST", "/act/subscriptions", Some(&token("alice")), Some("application/json"), &body).await
             }
         };
         let r = sub(format!("/{topic}")).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] subscribe /<topic>: {}", r.text);
         assert_eq!(r.json["topic"], topic, "[{n}] the returned topic has no leading '/': {}", r.text);
-        let list = get(&st, "/v1/subscriptions").await;
+        let list = get(&st, "/act/subscriptions").await;
         assert!(list.text.contains(&format!("\"{topic}\"")), "[{n}] listed: {}", list.text);
         assert!(
             !list.text.contains(&format!("\"/{topic}\"")),

@@ -76,7 +76,7 @@ fn value_rules_give_the_routes_reason_text() {
     assert_eq!(why("", "a", "ws"), "'from' must be non-empty and free of control characters");
     assert_eq!(why(" bob", "a", "ws"), "'from' must not have leading or trailing whitespace");
     assert_eq!(why("bob", "a\u{1}b", "ws"), "'to' must be non-empty and free of control characters");
-    for p in ["", "/ws", "v1/ws", "ws:v", "ws/@t", "ws/../x", "ws//x", "tokens/grants"] {
+    for p in ["", "/ws", "act/ws", "ws:v", "ws/@t", "ws/../x", "ws//x", "tokens/grants"] {
         assert_eq!(why("bob", "alice", p), "'path' is not a data-plane object path", "{p}");
     }
     assert!(ReownRequest::new("anonymous", "alice", "ws/a", true, true).is_ok(), "from anonymous is allowed");

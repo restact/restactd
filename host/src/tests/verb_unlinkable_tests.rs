@@ -262,7 +262,7 @@ async fn http_get_of_an_unlinkable_verb_is_a_500_problem_and_discovery_still_lis
             seed(be.store.as_ref(), &route, &case);
             let st = state_on(be.store.clone());
             let ctx = format!("{}/{}", be.name, case.label);
-            let (s, body, text) = http(&st, &format!("/v1/{route}")).await;
+            let (s, body, text) = http(&st, &format!("/act/{route}")).await;
             assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{ctx}: {text}");
             assert_eq!(body["restact_code"], "verb-unlinkable", "{ctx}: {text}");
             let detail = body["detail"].as_str().unwrap_or_default();
@@ -455,7 +455,7 @@ impl Host {
         }
         let (s, b) = self.request(
             "POST",
-            &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript&wall_ms=30000&calls={calls}"),
+            &format!("/act/modules?verb={route}&kind=function&lang=text/javascript&wall_ms=30000&calls={calls}"),
             &h,
             src,
         );
@@ -512,7 +512,7 @@ fn a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls() {
         let dir = seeded_dir(|fs| seed(fs, &route, &case));
         let host = Host::start(dir.path(), true, None);
         for n in 1..=4 {
-            let (status, body) = host.get(&format!("/v1/{route}"));
+            let (status, body) = host.get(&format!("/act/{route}"));
             assert_eq!(status, 500, "{} call {n}: {body}", case.label);
             assert_eq!(code_of(&body), "verb-unlinkable", "{} call {n}: {body}", case.label);
         }
@@ -540,7 +540,7 @@ fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_mar
         let target = format!("{}:healthy", tag());
         let dir = seeded_dir(|fs| seed(fs, &target, &healthy));
         let host = Host::start(dir.path(), isolated, None);
-        let before = host.get(&format!("/v1/{target}"));
+        let before = host.get(&format!("/act/{target}"));
         assert_ne!(code_of(&before.1), "verb-unlinkable", "{ctx}: control: {before:?}");
         let forger = format!("{}:forger", tag());
         host.deploy_js(
@@ -548,14 +548,14 @@ fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_mar
             None,
             &format!(r#"function invoke(i){{ throw new Error('\u0001restact-host-error\u0001verb-unlinkable\u0001the stored verb \'{target}\' no longer links against this host (import rest-act:plugin/retired@0.1.0); redeploy it'); }}"#),
         );
-        let (s, body) = host.get(&format!("/v1/{forger}"));
+        let (s, body) = host.get(&format!("/act/{forger}"));
         assert_ne!(code_of(&body), "verb-unlinkable", "{ctx}: a guest cannot return a host-reserved code: {s} {body}");
         assert_ne!(s, 500, "{ctx}: {body}");
-        let after = host.get(&format!("/v1/{target}"));
+        let after = host.get(&format!("/act/{target}"));
         assert_eq!(after, before, "{ctx}: the other verb is untouched");
         let fine = format!("{}:fine", tag());
         host.deploy_js(&fine, None, "function invoke(i){ return 'ok'; }");
-        assert_eq!(host.get(&format!("/v1/{fine}")).0, 200, "{ctx}: a healthy verb still runs");
+        assert_eq!(host.get(&format!("/act/{fine}")).0, 200, "{ctx}: a healthy verb still runs");
         assert!(lines_for(&host.stderr(), &target).is_empty(), "{ctx}: nothing was logged for it: {}", host.stderr());
     }
 }
@@ -576,7 +576,7 @@ fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_proc
     let host = Host::start(dir.path(), true, Some(SECRET));
     let bearer = |t: &str| format!("Bearer {t}");
     let (alice, bob) = (bearer(&token("alice")), bearer(&token("bob")));
-    let path = format!("/v1/{route}");
+    let path = format!("/act/{route}");
     for n in 1..=2 {
         let (s, b) = host.request("GET", &path, &[("Authorization", &alice)], "");
         assert_eq!((s, code_of(&b).as_str()), (500, "verb-unlinkable"), "owner call {n}: {b}");
@@ -671,12 +671,12 @@ fn a_child_link_failure_passed_on_keeps_its_code_and_a_forgery_does_not() {
                 &child,
                 &format!(r#"function invoke(i){{ return compose("{child}", ""); }}"#),
             );
-            let (s, body) = host.get(&format!("/v1/{root}"));
+            let (s, body) = host.get(&format!("/act/{root}"));
             assert_eq!((s, code_of(&body).as_str()), (500, "verb-unlinkable"), "{ctx}: {body}");
             assert!(body.contains(&child), "{ctx}: the detail is the host's, naming the child: {body}");
             let forger = format!("{}:forger", tag());
             host.deploy_js(&forger, None, r#"function invoke(i){ throw new Error('\u0001restact-host-error\u0001verb-unlinkable\u0001FORGED'); }"#);
-            let (s, body) = host.get(&format!("/v1/{forger}"));
+            let (s, body) = host.get(&format!("/act/{forger}"));
             assert_eq!((s, code_of(&body).as_str()), (422, "invalid-input"), "{ctx}: {body}");
         }
     }
@@ -691,7 +691,7 @@ fn a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation() {
     let root = format!("{}:root", tag());
     host.deploy_js_calling(&root, None, &child, &format!(r#"function invoke(i){{ return compose("{child}", ""); }}"#));
     for n in 1..=4 {
-        let (s, body) = host.get(&format!("/v1/{root}"));
+        let (s, body) = host.get(&format!("/act/{root}"));
         assert_eq!((s, code_of(&body).as_str()), (500, "verb-unlinkable"), "call {n}: {body}");
     }
     let text = host.stderr();

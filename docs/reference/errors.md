@@ -7,7 +7,7 @@ restactd reports errors as RFC 9457 problem documents with two extension members
 An error response has the content type `application/problem+json`.
 
 ```sh
-curl -si localhost:8080/v1/nope:verb
+curl -si localhost:8080/act/nope:verb
 ```
 
 ```http
@@ -83,7 +83,7 @@ So when in doubt, save again, with your own credential, each verb you own that t
 
 ## An invalid component
 
-A `400` `invalid-component` on a deploy (`POST /v1/modules` or `PUT /v1/<verb>/code`) carries the reason in `detail`: the engine's own explanation of a refused feature, or the host's own count when the component is over the size cap (below):
+A `400` `invalid-component` on a deploy (`POST /act/modules` or `PUT /act/<verb>/code`) carries the reason in `detail`: the engine's own explanation of a refused feature, or the host's own count when the component is over the size cap (below):
 
 ```json
 {"detail":"not a valid WebAssembly component: failed to parse WebAssembly module: exceptions proposal not enabled (at offset 0x1b)","restact_code":"invalid-component","restact_verb":":summarize","status":400,"title":"Bad Request","type":"about:blank"}

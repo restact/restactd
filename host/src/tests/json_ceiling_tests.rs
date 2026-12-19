@@ -287,11 +287,11 @@ async fn json_ceiling_data_plane_put_over_the_ceiling_is_400_and_stores_nothing(
         let t = tag();
         // Control first (the route is live, and a body at the ceiling is stored); the body's own object is one of the counted objects.
         let at = format!("{t}/at");
-        let r = rq(&st, "PUT", &format!("/v1/{at}"), &alice, member("k", MAX_JSON_OBJECTS - 1)).await;
+        let r = rq(&st, "PUT", &format!("/act/{at}"), &alice, member("k", MAX_JSON_OBJECTS - 1)).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] a body at the ceiling: {}", r.text);
 
         let over = format!("{t}/over");
-        let r = rq(&st, "PUT", &format!("/v1/{over}"), &alice, member("k", MAX_JSON_OBJECTS + 1)).await;
+        let r = rq(&st, "PUT", &format!("/act/{over}"), &alice, member("k", MAX_JSON_OBJECTS + 1)).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {}", r.text);
         assert_eq!(r.json["restact_code"], "invalid-input", "[{n}] {}", r.text);
         refusal_names(
@@ -300,7 +300,7 @@ async fn json_ceiling_data_plane_put_over_the_ceiling_is_400_and_stores_nothing(
             MAX_JSON_OBJECTS,
             "non-empty objects",
         );
-        let g = rq(&st, "GET", &format!("/v1/{over}"), &alice, vec![]).await;
+        let g = rq(&st, "GET", &format!("/act/{over}"), &alice, vec![]).await;
         assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] a refused PUT stores nothing: {}", g.text);
     }
 }
@@ -312,11 +312,11 @@ async fn json_ceiling_a_stored_object_at_the_ceiling_reads_back_and_writes_back(
         let st = state_on(b.store.clone());
         let alice = token(&uniq("alice"));
         let path = format!("{}/full", tag());
-        let r = rq(&st, "PUT", &format!("/v1/{path}"), &alice, member("k", MAX_JSON_OBJECTS - 1)).await;
+        let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, member("k", MAX_JSON_OBJECTS - 1)).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
-        let g = rq(&st, "GET", &format!("/v1/{path}"), &alice, vec![]).await;
+        let g = rq(&st, "GET", &format!("/act/{path}"), &alice, vec![]).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}]");
-        let r = rq(&st, "PUT", &format!("/v1/{path}"), &alice, g.text.clone().into_bytes()).await;
+        let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, g.text.clone().into_bytes()).await;
         assert!(r.status.is_success(), "[{n}] the stored body written back: {} {}", r.status, r.text);
     }
 }
@@ -327,16 +327,16 @@ async fn json_ceiling_data_plane_writes_cannot_merge_past_the_ceiling() {
         let st = state_on(b.store.clone());
         let alice = token(&uniq("alice"));
         let path = format!("{}/merge", tag());
-        let r = rq(&st, "PUT", &format!("/v1/{path}"), &alice, member("a", 40_000)).await;
+        let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, member("a", 40_000)).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] first half: {}", r.text);
-        let r = rq(&st, "PUT", &format!("/v1/{path}"), &alice, member("b", 40_000)).await;
+        let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, member("b", 40_000)).await;
         assert!(
             r.status == StatusCode::BAD_REQUEST || r.status == StatusCode::PAYLOAD_TOO_LARGE,
             "[{n}] second half must be refused, got {}: {}",
             r.status,
             r.text
         );
-        let g = rq(&st, "GET", &format!("/v1/{path}"), &alice, vec![]).await;
+        let g = rq(&st, "GET", &format!("/act/{path}"), &alice, vec![]).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}] {}", g.text);
         assert!(
             g.json.get("a").is_some() && g.json.get("b").is_none(),

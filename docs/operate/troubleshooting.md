@@ -295,7 +295,7 @@ Once any authentication is configured, anonymous callers cannot deploy, change v
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" --data-binary @verb.wasm \
-  'localhost:8080/v1/modules?verb=mine:hi&kind=function'
+  'localhost:8080/act/modules?verb=mine:hi&kind=function'
 ```
 
 If you do send a token and still get `401`, the body says why:
@@ -304,19 +304,19 @@ If you do send a token and still get `401`, the body says why:
 {"detail":"invalid bearer token: bad signature encoding","restact_code":"unauthorized",…}
 ```
 
-Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same value on every node of a cluster), has not expired, and, for OIDC, that the issuer, audience and JWKS URL match. Custom routes give a token that fails verification the same `401` as `/v1`; it is never served as anonymous.
+Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same value on every node of a cluster), has not expired, and, for OIDC, that the issuer, audience and JWKS URL match. Custom routes give a token that fails verification the same `401` as `/act`; it is never served as anonymous.
 
 ### `409 object-binding` when deploying a verb
 
 ```json
-{"detail":"object 'mine' does not exist; create it (PUT /v1/mine) before deploying a verb on it (strict object-binding)","restact_code":"object-binding",…}
+{"detail":"object 'mine' does not exist; create it (PUT /act/mine) before deploying a verb on it (strict object-binding)","restact_code":"object-binding",…}
 ```
 
 With authentication on, `RESTACT_OBJECT_BINDING` defaults to `strict`: a verb can bind only to an object that already exists. Create the object first, then deploy:
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"name":"mine"}' localhost:8080/v1/mine
+  -d '{"name":"mine"}' localhost:8080/act/mine
 ```
 
 For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`) first. Property values on the data plane are typed, so `{"a":1}` is stored as a number; a value outside the rules (a number beyond ±(2^53−1) such as `1e21`, nesting past 64 levels, a non-string `$owner`) is refused with `400` `invalid-input`.
@@ -486,20 +486,20 @@ If the feature is missing from the list, the host does not support it. If it is 
 ### curl changes the `{id}` in a route
 
 ```sh
-curl -X POST --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=things/{id}:poke&kind=function'
+curl -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
 ```
 
-This deploys the verb as `things/id:poke`. curl treats `{id}` as a glob set and sends only `id`. The same happens when you call `GET /v1/things/{id}:poke`. Pass `-g` (globoff), or URL-encode the braces as `%7B` and `%7D`:
+This deploys the verb as `things/id:poke`. curl treats `{id}` as a glob set and sends only `id`. The same happens when you call `GET /act/things/{id}:poke`. Pass `-g` (globoff), or URL-encode the braces as `%7B` and `%7D`:
 
 ```sh
-curl -g -X POST --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=things/{id}:poke&kind=function'
+curl -g -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
 ```
 
-Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `204`), then deploy again with `-g`.
+Remove the wrongly named verb with `DELETE /act/things/id:poke/code` (answers `204`), then deploy again with `-g`.
 
 ## Deploy validation errors
 
-`POST /v1/modules` rejects a bad upload with a specific code:
+`POST /act/modules` rejects a bad upload with a specific code:
 
 | Status | `restact_code` | Cause |
 |---|---|---|
@@ -541,7 +541,7 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 | `503` | `unavailable` | `the server is fetching its identity provider's keys; retry later` | OIDC is configured and 256 requests are already waiting on one fetch of the identity provider's keys, each carrying a token whose `kid` the host does not hold (a new or rotated key, or a flood of made-up ones). The request did nothing, so retry after `Retry-After: 1`. The default anonymous share answers `429` before this, so it appears only where that share or the request cap was raised or turned off. If it recurs, check that the host can reach `RESTACT_OIDC_JWKS_URL`. |
 | `503` | `unavailable` | `too many concurrent event subscriptions`, `backing store is unreachable` | `RESTACT_MAX_SSE_STREAMS` reached, or `/readyz` reporting the store down. Retry later; the first case clears when a subscriber disconnects. |
 
-The per-verb limits are set at deploy time, with `fuel`, `mem_mb` and `wall_ms` query parameters on `POST /v1/modules`. The host clamps each to its ceiling, so a request above the ceiling is silently lowered, not refused. A real example, a verb deployed with `fuel=1`:
+The per-verb limits are set at deploy time, with `fuel`, `mem_mb` and `wall_ms` query parameters on `POST /act/modules`. The host clamps each to its ceiling, so a request above the ceiling is silently lowered, not refused. A real example, a verb deployed with `fuel=1`:
 
 ```json
 {"detail":"CPU budget exhausted","restact_code":"cpu-budget","restact_verb":":b1","status":429,"title":"Too Many Requests",…}

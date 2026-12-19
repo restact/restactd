@@ -61,10 +61,10 @@ fn wasm_verb(imports: &[&str], http: Option<HttpDecl>) -> VerbInfo {
         action_calls: vec![],
         limits: crate::wasm_exec::Limits::default(),
         source_media_type: "application/wasm".to_string(),
-        granted_compose: false,
-        granted_data: false,
-        granted_event: false,
-        granted_llm: false,
+        granted_compose: imports.contains(&"compose"),
+        granted_data: imports.contains(&"object"),
+        granted_event: imports.contains(&"event"),
+        granted_llm: imports.contains(&"llm"),
         produces: Some("text/html".to_string()),
         description: None,
         requires: Vec::new(),
@@ -402,7 +402,8 @@ async fn call(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: &str, 
 async fn operation(st: &Arc<AppState>, verb: &str, query: &str) -> Value {
     let tok = token("alice");
     let wasm = crate::tests::link_at_deploy_tests::verb_component("");
-    let (s, body) = call(st, "POST", &format!("/v1/modules?verb={verb}&{query}"), &tok, "application/wasm", wasm).await;
+    let (s, body) =
+        call(st, "POST", &format!("/act/modules?verb={verb}&{query}"), &tok, "application/wasm", wasm).await;
     assert_eq!(s, StatusCode::CREATED, "deploy {verb}: {body}");
     let (s, doc) = call(st, "GET", "/openapi.json", &tok, "application/json", Vec::new()).await;
     assert_eq!(s, StatusCode::OK, "{doc}");

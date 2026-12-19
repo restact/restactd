@@ -299,7 +299,7 @@ fn assembled_204_redirects_and_accessor_subset() {
     put(&e, "pb/fn1", "view", VerbKind::Function, Some(decl(&[], Redirects::SameOrigin)), None, &[]);
     put(&e, "pb/ac0", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
     put(&e, "pb/ac1", "run", VerbKind::Action, Some(decl(&[], Redirects::SameOrigin)), None, &[]);
-    let go = |s: u16| vec![status(s), hdr("location", "/v1/x")];
+    let go = |s: u16| vec![status(s), hdr("location", "/act/x")];
     // 302 without the grant.
     let d = refused(run(&e, "pb/fn0:view", go(302)));
     assert!(d.contains("302") && d.contains("grant"), "{d}");
@@ -320,12 +320,12 @@ fn assembled_204_redirects_and_accessor_subset() {
     for (r, s) in [("pb/fn1:view", 302u16), ("pb/ac1:run", 303)] {
         let o = ok(run(&e, r, go(s)));
         assert_eq!(o.status, s, "{r}");
-        assert_eq!(header(&o, "location"), Some("/v1/x"), "{r}: the Location the server sends");
+        assert_eq!(header(&o, "location"), Some("/act/x"), "{r}: the Location the server sends");
     }
     // The granted redirect still needs its Location, and a Location needs a status that carries one.
     let d = refused(run(&e, "pb/ac1:run", vec![status(303)]));
     assert!(d.contains("303") && d.contains("Location"), "{d}");
-    let d = refused(run(&e, "pb/ac1:run", vec![status(200), hdr("location", "/v1/x")]));
+    let d = refused(run(&e, "pb/ac1:run", vec![status(200), hdr("location", "/act/x")]));
     assert!(d.contains("Location"), "{d}");
 
     // Accessor-named verbs get the accessor status subset.

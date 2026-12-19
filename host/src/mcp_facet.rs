@@ -22,7 +22,7 @@
 //!
 //! Authentication (D3) is the host's OWN identity chain, run per call inside
 //! [`RestactMcpServer::call_tool_core`] via `authenticate_in_span` (a `restact.auth`
-//! span around the `authenticate_request` every `/v1` request runs) over
+//! span around the `authenticate_request` every `/act` request runs) over
 //! headers recovered from the HTTP request `rmcp` threads into
 //! `RequestContext::extensions` (`extract_headers`). Path-scoped sub-tokens
 //! (ADR-0092) are refused centrally, before any tool dispatch, per D3/D6: this
@@ -544,7 +544,7 @@ fn invoke_verb_tool() -> Tool {
             "type": "object",
             "additionalProperties": true,
             "description": "The verb's JSON input object, sent as the request body exactly \
-                as an equivalent GET/POST /v1/... call would send it. Omit for no input."
+                as an equivalent GET/POST /act/... call would send it. Omit for no input."
         }),
     );
     Tool::new(
@@ -597,7 +597,7 @@ fn list_objects_tool() -> Tool {
     Tool::new(
         LIST_OBJECTS_TOOL,
         "Lists the REST:ACT objects the caller may read (ACL-filtered, ordered by path, \
-         paginated) — the object data plane's collection view (GET /v1).",
+         paginated) — the object data plane's collection view (GET /act).",
         exact_schema(properties, &[]),
     )
 }
@@ -608,12 +608,12 @@ fn get_object_tool() -> Tool {
         "path".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /v1 prefix)."
+            "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /act prefix)."
         }),
     );
     Tool::new(
         GET_OBJECT_TOOL,
-        "Reads one REST:ACT object's stored representation (GET /v1/<path>) — the \
+        "Reads one REST:ACT object's stored representation (GET /act/<path>) — the \
          properties the caller may read. Not found if the object has no stored data \
          (or the caller may not read any of it).",
         exact_schema(properties, &["path"]),
@@ -645,7 +645,7 @@ impl ServerHandler for RestactMcpServer {
                 "This server IS a REST:ACT host (https://github.com/restact/restactd) \
                  speaking MCP directly over its own HTTP listener — there is no \
                  bridge process and no separate credential: the bearer token on THIS request \
-                 authenticates exactly as it would against GET/POST /v1/... on the same host, \
+                 authenticates exactly as it would against GET/POST /act/... on the same host, \
                  and an absent bearer is anonymous, following whatever posture the HTTP plane \
                  itself has. Workflow: 1) call list_verbs to see the routes you may \
                  use and their kinds; 2) invoke one with invoke_verb, passing its CONCRETE route plus an \
@@ -754,7 +754,7 @@ impl RestactMcpServer {
 
         // D3: the SAME identity chain the HTTP plane uses, run per call — an
         // invalid bearer refuses here, before any tool-specific logic, exactly
-        // as it would on any `/v1` request. It runs in a `restact.auth` span, as
+        // as it would on any `/act` request. It runs in a `restact.auth` span, as
         // discovery's does, so a delegated call records its actor and grant id
         // (ADR-0188 D8).
         let (principal, deleg) = match crate::with_delegation_recognised(
@@ -795,7 +795,7 @@ impl RestactMcpServer {
         // exist in an MCP call's trace (previously none did — the facet
         // emitted no access line and no `restact.*` event fires inside a
         // tool call). Reuses the SAME `restact.access` target/gate
-        // (`RESTACT_ACCESS_LOG`) the `/v1` plane uses, never a second
+        // (`RESTACT_ACCESS_LOG`) the `/act` plane uses, never a second
         // mechanism; the `restact.auth` span's `enduser.id`, actor and grant id
         // carry onto it via the log appender's request-root walk.
         crate::access_log("MCP", logged_tool_name(name), principal.label(), StatusCode::OK);
@@ -850,7 +850,7 @@ impl RestactMcpServer {
         let Some(route) = route.filter(|r| !r.is_empty()) else {
             return Err(McpError::invalid_params("invoke_verb requires a non-empty 'route' string", None));
         };
-        // The `a/:x` spelling is the route `a:x`, as on `/v1`.
+        // The `a/:x` spelling is the route `a:x`, as on `/act`.
         let route = crate::registry::join_verb_alias(route).into_owned();
 
         // HTTP parity (ADR-0138 D7): a dot segment is `400 invalid-input`, an unaddressable route
@@ -894,7 +894,7 @@ impl RestactMcpServer {
         };
 
         // D6.1 parity, exactly: the HTTP `:verb` dispatch arm's own action
-        // branch (`handle_v1`'s `None => match method { ... Method::POST =>
+        // branch (`handle_act`'s `None => match method { ... Method::POST =>
         // invoke_action(...) }`) does NOT call `deny_anonymous_mutation` —
         // that gate exists only for the SIBLING management-plane arm
         // (`:verb/code|policy|props`, owner-gated mutation). A plain action
@@ -911,7 +911,7 @@ impl RestactMcpServer {
         if kind == VerbKind::Action {
             if let Some(resp) = crate::delegation::deny_change(&deleg, &Method::POST, &route) {
                 return Ok(
-                    response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await
+                    response_to_tool_result(resp, version, &format!("{origin}/act/{}", encode_path(&route))).await
                 );
             }
         }
@@ -977,7 +977,7 @@ impl RestactMcpServer {
             )
             .await
         };
-        Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
+        Ok(response_to_tool_result(resp, version, &format!("{origin}/act/{}", encode_path(&route))).await)
     }
 
     async fn list_verbs(
@@ -1042,7 +1042,7 @@ impl RestactMcpServer {
             _ = ct.cancelled() => return cancelled_result(),
             r = self.state.acquire_read(principal, "") => match r {
                 Ok(p) => p,
-                Err(resp) => return response_to_tool_result(resp, version, &format!("{origin}/v1")).await,
+                Err(resp) => return response_to_tool_result(resp, version, &format!("{origin}/act")).await,
             },
         };
         let (st, pr, head_owned) = (self.state.clone(), principal.clone(), head.to_string());
@@ -1067,7 +1067,7 @@ impl RestactMcpServer {
                 "",
             )
         });
-        let result = response_to_tool_result(resp, version, &format!("{origin}/v1")).await;
+        let result = response_to_tool_result(resp, version, &format!("{origin}/act")).await;
         if tail.is_empty() {
             result
         } else {
@@ -1094,7 +1094,7 @@ impl RestactMcpServer {
         };
         // The same admission as a data-plane GET (ADR-0144): the per-principal slot first, then a wasm
         // permit, with the read on the blocking pool holding both until it ends.
-        let route_uri = format!("{origin}/v1/{}", encode_path(path));
+        let route_uri = format!("{origin}/act/{}", encode_path(path));
         let slot = match self.state.principal_inflight.try_acquire(&self.state, principal, path) {
             Ok(s) => s,
             Err(resp) => return response_to_tool_result(resp, version, &route_uri).await,
@@ -1383,12 +1383,12 @@ mod tests {
             assert_eq!(entry["verb"]["description"], "Rolls a die.", "{body}");
         }
 
-        // Declared input/output schemas via POST /v1/modules.
+        // Declared input/output schemas via POST /act/modules.
         {
             let state = fresh_state();
             let req = Request::builder()
                 .method("POST")
-                .uri("/v1/modules?verb=mcp:schemas&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
+                .uri("/act/modules?verb=mcp:schemas&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
                 .header(header::CONTENT_TYPE, "application/wasm")
                 .body(Body::from(crate::tests::link_at_deploy_tests::verb_component("")))
                 .unwrap();
@@ -1462,7 +1462,7 @@ mod tests {
     async fn http_body(state: &Arc<AppState>, route: &str) -> String {
         let req = Request::builder()
             .method("GET")
-            .uri(format!("/v1/{route}"))
+            .uri(format!("/act/{route}"))
             .header(header::HOST, "localhost")
             .body(Body::empty())
             .unwrap();
@@ -1701,8 +1701,12 @@ mod tests {
 
         // PUT blob objects (plain + percent-encoded URI path) and read via get_object.
         for (put_uri, path, want_uri) in [
-            ("/v1/files/raw", "files/raw", "http://localhost/v1/files/raw"),
-            ("/v1/files/q3%20report%232.bin", "files/q3 report#2.bin", "http://localhost/v1/files/q3%20report%232.bin"),
+            ("/act/files/raw", "files/raw", "http://localhost/act/files/raw"),
+            (
+                "/act/files/q3%20report%232.bin",
+                "files/q3 report#2.bin",
+                "http://localhost/act/files/q3%20report%232.bin",
+            ),
         ] {
             let put = Request::builder()
                 .method("PUT")
@@ -1728,7 +1732,7 @@ mod tests {
         let (uri, mime, bytes) = sole_blob(&r);
         assert_eq!(
             (bytes.as_slice(), mime.as_str(), uri.as_str()),
-            (NON_UTF8.as_slice(), "application/octet-stream", "http://localhost/v1/demo:bin")
+            (NON_UTF8.as_slice(), "application/octet-stream", "http://localhost/act/demo:bin")
         );
 
         // invoke_verb image/png -> image block, base64-exact.
@@ -1826,7 +1830,7 @@ mod tests {
     /// The media-type matrix, driven straight at the conversion (uri threaded as the last argument).
     async fn convert(content_type: Option<&str>, body: &[u8], version: &rmcp::model::ProtocolVersion) -> Value {
         let resp = typed_response(content_type, body.to_vec());
-        serde_json::to_value(super::response_to_tool_result(resp, Some(version), "http://h.example/v1/x").await)
+        serde_json::to_value(super::response_to_tool_result(resp, Some(version), "http://h.example/act/x").await)
             .unwrap()
     }
 
@@ -1849,7 +1853,7 @@ mod tests {
             (Some("audio"), Some("audio/mpeg"), Some(b64.as_str()))
         );
         let r = convert(None, bytes, &v25).await;
-        assert_eq!(r["content"][0]["resource"]["uri"], "http://h.example/v1/x");
+        assert_eq!(r["content"][0]["resource"]["uri"], "http://h.example/act/x");
         assert_eq!(r["content"][0]["resource"]["mimeType"], "application/octet-stream");
         assert_eq!(r["content"][0]["resource"]["blob"], b64.as_str());
         let r = convert(Some("application/pdf"), b"%PDF-1.7", &v25).await;
@@ -1891,7 +1895,7 @@ mod tests {
             .status(StatusCode::INTERNAL_SERVER_ERROR)
             .body(Body::from("[1]"))
             .unwrap();
-        let r = serde_json::to_value(super::response_to_tool_result(resp, Some(&v25), "http://h.example/v1/x").await)
+        let r = serde_json::to_value(super::response_to_tool_result(resp, Some(&v25), "http://h.example/act/x").await)
             .unwrap();
         assert_eq!(r["isError"], true);
         assert!(r.get("structuredContent").is_none());
@@ -1921,7 +1925,7 @@ mod tests {
             };
             let state =
                 state_with_native(VerbKind::Action, "demo:bump", owner_only, Some(b"mcp-facet-test-secret".to_vec()));
-            let http_req = Request::builder().method("POST").uri("/v1/demo:bump").body(Body::empty()).unwrap();
+            let http_req = Request::builder().method("POST").uri("/act/demo:bump").body(Body::empty()).unwrap();
             let (http_status, http_body) = send(&state, http_req).await;
             assert_eq!(http_status, StatusCode::UNAUTHORIZED);
             // The facet's answer, over invoke_verb, for the IDENTICAL anonymous caller.

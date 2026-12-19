@@ -1541,7 +1541,7 @@ mod tests {
     async fn pg_idem_claim_waiting_on_a_committed_pending_row_is_in_progress() {
         with_scratch("pg_idem_claim_waiting_on_a_committed_pending_row_is_in_progress", None, |url| async move {
             let (got, stored) =
-                claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-pending", OtherNode::CommitPending).await;
+                claim_against_open_row(&url, "alice\0POST /act/c/x:inc\0k-pending", OtherNode::CommitPending).await;
             assert_eq!(got, "InProgress", "a second node must not be granted the claim");
             assert_eq!(stored.as_deref(), Some("pending"));
         })
@@ -1554,7 +1554,7 @@ mod tests {
     async fn pg_idem_claim_waiting_on_a_committed_done_row_replays_its_result() {
         with_scratch("pg_idem_claim_waiting_on_a_committed_done_row_replays_its_result", None, |url| async move {
             let (got, stored) =
-                claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-done", OtherNode::CommitDone).await;
+                claim_against_open_row(&url, "alice\0POST /act/c/x:inc\0k-done", OtherNode::CommitDone).await;
             assert_eq!(got, "Replay(first-result)");
             assert_eq!(stored.as_deref(), Some("done"));
         })
@@ -1567,7 +1567,7 @@ mod tests {
     async fn pg_idem_claim_waiting_on_a_rolled_back_row_is_claimed() {
         with_scratch("pg_idem_claim_waiting_on_a_rolled_back_row_is_claimed", None, |url| async move {
             let (got, stored) =
-                claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-rollback", OtherNode::Rollback).await;
+                claim_against_open_row(&url, "alice\0POST /act/c/x:inc\0k-rollback", OtherNode::Rollback).await;
             assert_eq!(got, "Claimed");
             assert_eq!(stored.as_deref(), Some("pending"), "the claim's own row exists");
         })
@@ -1581,7 +1581,7 @@ mod tests {
             // Two states over one backend: the scratch scope reserves one backend's connections.
             let backend = op_backend(&url);
             let (a, b) = (PgSharedState::new(backend.clone()), PgSharedState::new(backend));
-            let ck = "alice\0POST /v1/c/x:inc\0k-seq";
+            let ck = "alice\0POST /act/c/x:inc\0k-seq";
             let outcomes = tokio::task::spawn_blocking(move || {
                 let r1 = idem_shape(&a.idem_claim(ck));
                 let r2 = idem_shape(&b.idem_claim(ck));
@@ -1608,7 +1608,7 @@ mod tests {
                 let claimer = PgSharedState::new(op_backend(&url));
                 let mut other = crate::pg::test_support::raw_connect(&url).await.expect("other node connection");
                 let mut deleter = crate::pg::test_support::raw_connect(&url).await.expect("deleter connection");
-                let ck = "alice\0POST /v1/c/x:inc\0k-vanish";
+                let ck = "alice\0POST /act/c/x:inc\0k-vanish";
                 let key = ck_key(ck);
                 sqlx::query("BEGIN").execute(&mut other).await.expect("begin");
                 sqlx::query(

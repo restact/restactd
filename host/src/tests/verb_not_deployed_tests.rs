@@ -95,13 +95,13 @@ async fn rq(
     Resp { status, headers, text, json }
 }
 
-/// `POST /v1/<route>` with a text body.
+/// `POST /act/<route>` with a text body.
 async fn post(w: &W, tok: Option<&str>, route: &str, body: &str) -> Resp {
-    rq(w, "POST", &format!("/v1/{route}"), tok, Some("text/plain"), &[], body).await
+    rq(w, "POST", &format!("/act/{route}"), tok, Some("text/plain"), &[], body).await
 }
 
 async fn get(w: &W, tok: Option<&str>, route: &str) -> Resp {
-    rq(w, "GET", &format!("/v1/{route}"), tok, None, &[], "").await
+    rq(w, "GET", &format!("/act/{route}"), tok, None, &[], "").await
 }
 
 /// The `restact_code` of a problem body.
@@ -137,7 +137,7 @@ async fn must_deploy_py(w: &W, tok: &str, route: &str, extra: &str, src: &str) {
     let r = w
         .raw(
             "POST",
-            &format!("/v1/modules?verb={route}&lang=text/x-python&wall_ms=30000&{extra}"),
+            &format!("/act/modules?verb={route}&lang=text/x-python&wall_ms=30000&{extra}"),
             tok,
             "text/x-python",
             src.as_bytes().to_vec(),
@@ -150,7 +150,7 @@ async fn must_deploy_py(w: &W, tok: &str, route: &str, extra: &str, src: &str) {
 async fn sub_token(w: &W, tok: &str) -> String {
     let obj = t();
     w.obj(tok, &obj).await;
-    let m = w.req("POST", "/v1/tokens/sub", Some(tok), Some(json!({"prefix": obj}))).await;
+    let m = w.req("POST", "/act/tokens/sub", Some(tok), Some(json!({"prefix": obj}))).await;
     assert_eq!(m.status, StatusCode::OK, "mint a sub-token: {}", m.text);
     m.json["token"].as_str().expect("sub-token").to_string()
 }
@@ -184,7 +184,7 @@ async fn direct(w: &W) {
             ("POST", format!(":{unbound}")),
             ("GET", format!(":{unbound}")),
         ] {
-            let r = rq(w, method, &format!("/v1/{route}"), tok, Some("text/plain"), &[], "").await;
+            let r = rq(w, method, &format!("/act/{route}"), tok, Some("text/plain"), &[], "").await;
             vnd(&r, &format!("H4 {who} {method} {route}"));
             let want = route.split_once(':').map(|(_, v)| format!(":{v}")).unwrap_or_default();
             assert_eq!(
@@ -195,10 +195,10 @@ async fn direct(w: &W) {
             );
         }
         // HEAD carries no body: the status is the whole observable answer.
-        let r = rq(w, "HEAD", &format!("/v1/{c}:nosuch"), tok, None, &[], "").await;
+        let r = rq(w, "HEAD", &format!("/act/{c}:nosuch"), tok, None, &[], "").await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "H4 {who} HEAD");
     }
-    let r = rq(w, "HEAD", &format!("/v1/{c}:fn"), Some(&bt), None, &[], "").await;
+    let r = rq(w, "HEAD", &format!("/act/{c}:fn"), Some(&bt), None, &[], "").await;
     assert_eq!(r.status, StatusCode::OK, "control: HEAD on a deployed function");
 
     // B1: an unbound `/:verb` resolves at the root only. `a:verb` existing does not count.
@@ -271,7 +271,7 @@ async fn direct(w: &W) {
     // part is `not-found`, never "absent".
     for tail in [format!("{c}/@b:nosuch"), format!("@host{c}:nosuch")] {
         for method in ["GET", "POST"] {
-            let r = rq(w, method, &format!("/v1/{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
+            let r = rq(w, method, &format!("/act/{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
             // The HTTP edge refuses an `@` segment before resolution (400 invalid-input, pinned by
             // `dot_segment_tests`); what matters here is that it is never the new code.
             assert_eq!(
@@ -318,14 +318,14 @@ async fn credential_refusals(w: &W) {
         let present = rq(
             w,
             method,
-            &format!("/v1/{c}:{}", if method == "GET" { "fn" } else { "ping" }),
+            &format!("/act/{c}:{}", if method == "GET" { "fn" } else { "ping" }),
             Some(&sub),
             Some("text/plain"),
             &[],
             "",
         )
         .await;
-        let absent = rq(w, method, &format!("/v1/{c}:nosuch"), Some(&sub), Some("text/plain"), &[], "").await;
+        let absent = rq(w, method, &format!("/act/{c}:nosuch"), Some(&sub), Some("text/plain"), &[], "").await;
         assert_eq!(
             present.status,
             StatusCode::FORBIDDEN,
@@ -385,14 +385,14 @@ async fn execute_denied(w: &W) {
     for (route, method) in
         [(format!("{c}own:act"), "POST"), (format!("{c}born:act"), "POST"), (format!("{c}ownf:fn"), "GET")]
     {
-        let r = rq(w, method, &format!("/v1/{route}"), Some(&bt), Some("text/plain"), &[], "").await;
+        let r = rq(w, method, &format!("/act/{route}"), Some(&bt), Some("text/plain"), &[], "").await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "H7 bob {method} {route}: {}", r.text);
         assert_ne!(rc(&r), "verb-not-deployed", "H7 bob {route}: a denied execute is never 'absent'");
         assert!(!r.text.contains("secret"), "{}", r.text);
-        let r = rq(w, method, &format!("/v1/{route}"), None, Some("text/plain"), &[], "").await;
+        let r = rq(w, method, &format!("/act/{route}"), None, Some("text/plain"), &[], "").await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "H7 anonymous {method} {route}: {}", r.text);
         assert_ne!(rc(&r), "verb-not-deployed", "H7 anonymous {route}");
-        let r = rq(w, method, &format!("/v1/{route}"), Some(&at), Some("text/plain"), &[], "").await;
+        let r = rq(w, method, &format!("/act/{route}"), Some(&at), Some("text/plain"), &[], "").await;
         assert_eq!(r.status, StatusCode::OK, "control: the owner runs it: {}", r.text);
     }
 }
@@ -467,7 +467,7 @@ async fn async_absent(w: &W) {
     w.must_deploy(&at, &format!("{c}:ping"), "kind=action&exec=public", r#"function invoke(i){ return "pong"; }"#)
         .await;
     let r =
-        rq(w, "POST", &format!("/v1/{c}:nosuch"), Some(&bt), Some("text/plain"), &[("prefer", "respond-async")], "")
+        rq(w, "POST", &format!("/act/{c}:nosuch"), Some(&bt), Some("text/plain"), &[("prefer", "respond-async")], "")
             .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "H11: 202 before resolution: {}", r.text);
     let id = r.json["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix");
@@ -484,7 +484,7 @@ async fn async_absent(w: &W) {
     let loc = format!("/operations/{id}");
     let mut op = Value::Null;
     for _ in 0..200 {
-        let p = get(w, Some(&bt), loc.trim_start_matches("/v1/")).await;
+        let p = get(w, Some(&bt), loc.trim_start_matches("/act/")).await;
         let p = if p.status == StatusCode::OK { p } else { rq(w, "GET", &loc, Some(&bt), None, &[], "").await };
         assert_eq!(p.status, StatusCode::OK, "poll {loc}: {}", p.text);
         if p.json["done"] == true {
@@ -520,7 +520,7 @@ async fn no_oracle(w: &W) {
     let put = w
         .req(
             "PUT",
-            &format!("/v1/{private}"),
+            &format!("/act/{private}"),
             Some(&at),
             Some(json!({"k": "topsecret", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})),
         )
@@ -538,8 +538,8 @@ async fn no_oracle(w: &W) {
         )
     };
     for (method, tail) in [("POST", "/x:nosuch"), ("GET", "/x:nosuch"), ("POST", ":nosuch"), ("GET", ":nosuch")] {
-        let a = rq(w, method, &format!("/v1/{private}{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
-        let b = rq(w, method, &format!("/v1/{never}{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
+        let a = rq(w, method, &format!("/act/{private}{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
+        let b = rq(w, method, &format!("/act/{never}{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
         assert_eq!(
             norm(&a, &private),
             norm(&b, &never),
@@ -845,7 +845,7 @@ async fn soh_forgery(w: &W, py: bool) {
     let r = w
         .raw(
             "POST",
-            &format!("/v1/modules?verb={probe}&kind=action&exec=public&object=allow&wall_ms=30000"),
+            &format!("/act/modules?verb={probe}&kind=action&exec=public&object=allow&wall_ms=30000"),
             &at,
             "application/wasm",
             wasm,

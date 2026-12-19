@@ -58,7 +58,7 @@ curl -sS -X POST "$BASE/mcp" \
 |---|---|
 | `list_verbs` | Lists the same verbs as the caller's discovery document, including each route and its descriptor. |
 | `invoke_verb` | Calls a concrete route with an optional `input` object. Functions run as `GET`, actions as `POST`. Only this tool accepts the [`Restact-Write-Scope` header](../http-api.md#write-scope-invocation-write-scope) on the request. Any other message carrying it gets `400`. |
-| `list_objects` | Lists readable objects, like `GET /v1`. End a `prefix` with `/`. Keep paging while there's a `nextPageToken`, even if a page is empty. |
+| `list_objects` | Lists readable objects, like `GET /act`. End a `prefix` with `/`. Keep paging while there's a `nextPageToken`, even if a page is empty. |
 | `get_object` | Reads one object by `path`. |
 
 On this server, [create the library](../start/quickstart.md#create-the-library)
@@ -347,7 +347,7 @@ const reply = llm.complete({
 // reply: { text, stopReason, model, usage: { inputTokens, outputTokens, … } }
 ```
 
-The verb must be an action, because a completion has a cost and varies between calls. A verb deployed with `llm=deny` loses the capability. The connector uses the same destination allowlist, secrets and response scrubbing as [mediated egress](egress.md), and the discovery document lists the `llm-connector` feature.
+The verb must be an action, because a completion has a cost and varies between calls. It holds the capability only when it is deployed with `llm=allow` (`restact deploy --allow llm`): a deploy that leaves the flag out withholds it, says so in its `warnings`, and the call is refused `403 forbidden`. A redeploy that omits the flag keeps what the verb has. The connector uses the same destination allowlist, secrets and response scrubbing as [mediated egress](egress.md), and the discovery document lists the `llm-connector` feature.
 
 ## Next steps
 

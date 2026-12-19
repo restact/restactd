@@ -150,7 +150,7 @@ async fn run(st: &Arc<AppState>, op: Op, enc: &str, who: Option<&str>) -> (u16, 
             rq(
                 router,
                 "POST",
-                &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript&exec=public"),
+                &format!("/act/modules?verb={route}&kind=function&lang=text/javascript&exec=public"),
                 who,
                 &[],
                 Some("text/javascript"),
@@ -158,11 +158,11 @@ async fn run(st: &Arc<AppState>, op: Op, enc: &str, who: Option<&str>) -> (u16, 
             )
             .await
         }
-        Op::Replace => rq(router, "PUT", &format!("/v1/{enc}/code"), who, &[], Some("text/javascript"), SRC).await,
+        Op::Replace => rq(router, "PUT", &format!("/act/{enc}/code"), who, &[], Some("text/javascript"), SRC).await,
         Op::Rollback => {
-            rq(router, "POST", &format!("/v1/{enc}/rollback"), who, &[], Some("application/json"), ROLLBACK).await
+            rq(router, "POST", &format!("/act/{enc}/rollback"), who, &[], Some("application/json"), ROLLBACK).await
         }
-        Op::Props => rq(router, "PUT", &format!("/v1/{enc}/props"), who, &[], Some("application/json"), PROPS).await,
+        Op::Props => rq(router, "PUT", &format!("/act/{enc}/props"), who, &[], Some("application/json"), PROPS).await,
     };
     (r.status.as_u16(), r.json["restact_code"].as_str().unwrap_or("").to_string())
 }
@@ -536,7 +536,7 @@ async fn root_scope_rollback_refusal_ignores_a_stale_expected_echo() {
             let carol = rq(
                 router(),
                 "POST",
-                &format!("/v1/{enc}/rollback"),
+                &format!("/act/{enc}/rollback"),
                 Some(&token("carol")),
                 &[],
                 Some("application/json"),
@@ -551,7 +551,7 @@ async fn root_scope_rollback_refusal_ignores_a_stale_expected_echo() {
             let ops = rq(
                 router(),
                 "POST",
-                &format!("/v1/{enc}/rollback"),
+                &format!("/act/{enc}/rollback"),
                 Some(&token("ops")),
                 &[],
                 Some("application/json"),
@@ -577,7 +577,7 @@ async fn root_scope_operator_can_delete_a_root_verb_another_principal_owns() {
             let got = rq(
                 crate::grants::test_router(&st),
                 "DELETE",
-                &format!("/v1/{enc}/code"),
+                &format!("/act/{enc}/code"),
                 Some(&token("ops")),
                 &[],
                 None,
@@ -633,7 +633,7 @@ async fn root_scope_upload_refusal_comes_before_the_replacement_checks() {
         let got = rq(
             crate::grants::test_router(&st),
             "POST",
-            &format!("/v1/modules?verb={enc}&kind=function&lang=text/javascript&exec=public"),
+            &format!("/act/modules?verb={enc}&kind=function&lang=text/javascript&exec=public"),
             Some(&token("carol")),
             &[],
             Some("text/javascript"),
@@ -676,9 +676,16 @@ async fn root_scope_operator_delete_is_refused_for_everyone_else() {
             } else {
                 token_with("dana", json!({ claim: serde_json::from_str::<serde_json::Value>(val).expect("json") }))
             };
-            let got =
-                rq(crate::grants::test_router(&st), "DELETE", &format!("/v1/{enc}/code"), Some(&holder), &[], None, "")
-                    .await;
+            let got = rq(
+                crate::grants::test_router(&st),
+                "DELETE",
+                &format!("/act/{enc}/code"),
+                Some(&holder),
+                &[],
+                None,
+                "",
+            )
+            .await;
             if got.status.as_u16() == 204 || st.exec.verb_policy(route).is_none() {
                 fails.push(format!(
                     "{route}: a holder of '{matcher}' deleted carol's verb: got {} {}",
@@ -691,7 +698,7 @@ async fn root_scope_operator_delete_is_refused_for_everyone_else() {
         let deleg = delegated_ops(&st).await;
         for (who, tok) in [("operator sub-token", subtoken_ops()), ("operator delegated", deleg)] {
             let got =
-                rq(crate::grants::test_router(&st), "DELETE", &format!("/v1/{enc}/code"), Some(&tok), &[], None, "")
+                rq(crate::grants::test_router(&st), "DELETE", &format!("/act/{enc}/code"), Some(&tok), &[], None, "")
                     .await;
             if got.status.as_u16() == 204 || st.exec.verb_policy(route).is_none() {
                 fails.push(format!("{route}: {who} deleted carol's verb: got {} {}", got.status, got.text));

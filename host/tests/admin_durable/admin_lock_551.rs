@@ -148,12 +148,12 @@ fn only_snapshot(ckpt: &Path) -> PathBuf {
     snaps[0].clone()
 }
 
-/// Seeds `/v1/blobby`. A host booted with a short request timeout can refuse the PUT with 504, or
+/// Seeds `/act/blobby`. A host booted with a short request timeout can refuse the PUT with 504, or
 /// 408 for a cut body, on a loaded machine; the PUT is idempotent, so either is retried for up to 30 s.
 fn seed_blob(h: &Host) {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
-        let (st, body) = send(&h.base, "PUT", "/v1/blobby", "application/octet-stream", &vec![7u8; 4096]);
+        let (st, body) = send(&h.base, "PUT", "/act/blobby", "application/octet-stream", &vec![7u8; 4096]);
         if (200..300).contains(&st) {
             return;
         }
@@ -204,7 +204,7 @@ fn reset_during_checkpoint(backend: &[(&str, &str)]) {
     assert_eq!(code, 0, "the snapshot must verify (a reset must not strip blobs its index names): {err}");
 
     // The refused reset changed nothing: the object is still there.
-    let (st, _) = send(&h.base, "GET", "/v1/blobby", "application/json", b"");
+    let (st, _) = send(&h.base, "GET", "/act/blobby", "application/json", b"");
     assert_eq!(st, 200, "a refused reset leaves the data in place");
 }
 

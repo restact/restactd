@@ -55,7 +55,7 @@ fn main() -> std::process::ExitCode {
 /// The verb answers 200, and both futures ran: the bound is on the answer the handler read back, not the status.
 fn probe(isolated: bool) {
     let host = native_driver::start(CHILD, isolated, &[]);
-    let (status, _, body) = native_driver::post(host.port, "/v1/natblock:probe");
+    let (status, _, body) = native_driver::post(host.port, "/act/natblock:probe");
     assert_eq!(status, 200, "the native verb answers: {body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("a JSON body ({e}): {body}"));
     assert_eq!(v["plain"], 42, "block_on(async {{ 42 }}) returned Some(42) (backend isolated={isolated}): {body}");

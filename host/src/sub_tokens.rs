@@ -1,11 +1,11 @@
-//! Path-scoped sub-tokens (ADR-0092): mint (`POST /v1/tokens/sub`, D2), the
+//! Path-scoped sub-tokens (ADR-0092): mint (`POST /act/tokens/sub`, D2), the
 //! deny-only enforcement gate consulted at every relevant HTTP entry point (D4,
 //! D5), and the narrow `Origin: null` CORS allowance (D6).
 //!
 //! `auth.rs` owns the credential shape (`Principal.sub_scope`, D1) and the
 //! verifier that recognizes `aud: SUBTOKEN_AUD` on the ordinary HS256 bearer
 //! path (D3); this module owns everything HTTP-layer: minting, and the
-//! attenuation gate every `/v1`-family handler consults before doing its
+//! attenuation gate every `/act`-family handler consults before doing its
 //! ordinary work.
 //!
 //! **Enforcement scope — v1 AMENDMENT (see the dated addendum in
@@ -22,24 +22,24 @@
 //! enforced STRUCTURALLY, not just at the same layer the original method-only
 //! gate lived at:
 //!
-//! - [`enforce_object_scope`]: the bare-object arm of `handle_v1` — GET/HEAD
+//! - [`enforce_object_scope`]: the bare-object arm of `handle_act` — GET/HEAD
 //!   only, in-prefix only, AND refuses the SSE/`?meta=` sub-branches of that
 //!   same arm before they can run (both flagged in by the caller, since this
 //!   function has no header/query access of its own).
-//! - `handle_v1`'s verb arm (`obj:verb[...]`) no longer calls
+//! - `handle_act`'s verb arm (`obj:verb[...]`) no longer calls
 //!   `enforce_object_scope` at all — ANY path containing verb syntax is
 //!   refused for a sub-token via [`deny_unscoped`], unconditionally, closing
 //!   verb invocation (function/action), `:verb/history`, `:verb/code`, and
 //!   every other property-management GET in one structural cut (a `:` can
 //!   never appear in a bare in-scope object path, so this is a clean
 //!   partition, not a heuristic).
-//! - `handle_v1`'s accessor-dispatch branch (ADR-0031, bare-path CRUD
+//! - `handle_act`'s accessor-dispatch branch (ADR-0031, bare-path CRUD
 //!   mediated by a deployed `:get`/`:list` accessor VERB) is skipped
 //!   entirely for a sub-scoped principal — an in-scope GET always falls
 //!   through to the raw stored-representation read, never to a verb.
-//! - [`deny_unscoped`]: every OTHER authenticated surface (`POST /v1/modules`,
-//!   `GET /v1` collection listing, `/operations*`, `/admin/*`,
-//!   `/v1/schedules*`, `/v1/subscriptions*`) — refused outright for a
+//! - [`deny_unscoped`]: every OTHER authenticated surface (`POST /act/modules`,
+//!   `GET /act` collection listing, `/operations*`, `/admin/*`,
+//!   `/act/schedules*`, `/act/subscriptions*`) — refused outright for a
 //!   sub-scoped principal, as before.
 //! - `custom_routes.rs`'s `custom_route_handler` wrapper (every embedder-registered
 //!   route, e.g. a downstream `/chat` proxy) refuses a request that verifies
@@ -96,7 +96,7 @@ const ROUTE: &str = "tokens/sub";
 // ---- D4/D5: the deny-only enforcement pre-gate -----------------------------
 
 /// Deny-only pre-gate (ADR-0092 D4, v1-amended) for the bare-object arm of
-/// `handle_v1` — the ONE operation a v1 sub-token may ever perform: a direct
+/// `handle_act` — the ONE operation a v1 sub-token may ever perform: a direct
 /// GET/HEAD read of the stored representation of an in-scope object. `None`
 /// for an ordinary principal (unaffected — this can only ever turn an allow
 /// into a deny, never the reverse). For a sub-scoped principal:
@@ -211,7 +211,7 @@ struct MintRequest {
     ttl_seconds: Option<u64>,
 }
 
-/// `POST /v1/tokens/sub` (ADR-0092 D2): mint a path-scoped, read-only,
+/// `POST /act/tokens/sub` (ADR-0092 D2): mint a path-scoped, read-only,
 /// short-lived sub-token strictly attenuated from the caller's own authority.
 pub(crate) async fn mint_sub_token(
     State(state): State<Arc<AppState>>,
@@ -323,7 +323,7 @@ pub(crate) async fn mint_sub_token(
     // D2's load-bearing attenuation check: can the CALLER itself read `prefix`,
     // against LIVE policy (the same read gate the data plane uses:
     // `Executor::object_directly_readable_checked`: `false` for absent-OR-denied,
-    // indistinguishable, like `GET /v1/<path>`; `Err` for a store fault, which is a 503, not a
+    // indistinguishable, like `GET /act/<path>`; `Err` for a store fault, which is a 503, not a
     // refusal of authority). Synchronous FsStore I/O, so run it off the reactor — carrying
     // the span and dispatch across that hop (the same carry `list_objects_handler`
     // and `meta_op`'s blocking hop use), or the `restact.policy` span

@@ -2,7 +2,7 @@
 //!
 //! With serde_json's `raw_value` feature on (feature unification), deserializing into `Value` re-parses
 //! the string under an object member named `$serde_json::private::RawValue`. A stored property holding that
-//! name reads back garbled on Fs, fails the whole store scan (`GET /v1` answers 503) or comes back as a
+//! name reads back garbled on Fs, fails the whole store scan (`GET /act` answers 503) or comes back as a
 //! value that never passed the strict body rules (ADR-0136), so every write surface refuses the name.
 //!
 //! The HTTP tests loop [`backends`] (Mem, Fs and, with the `postgres` feature and `RESTACT_DATABASE_URL`,
@@ -149,20 +149,20 @@ async fn raw_value_key_data_plane_put_is_refused_and_stores_nothing() {
         let t = tag();
         for (i, (what, body)) in bodies().iter().enumerate() {
             let path = format!("{t}/d{i}");
-            let r = rq(&st, "PUT", &format!("/v1/{path}"), &alice, body).await;
+            let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, body).await;
             assert_key_refused(&r, &format!("[{n}] PUT {what}"));
-            let g = rq(&st, "GET", &format!("/v1/{path}"), &alice, "").await;
+            let g = rq(&st, "GET", &format!("/act/{path}"), &alice, "").await;
             assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] {what}: a refused PUT stores nothing: {}", g.text);
         }
         // Over an existing object: unchanged.
         let path = format!("{t}/exists");
-        let ok = rq(&st, "PUT", &format!("/v1/{path}"), &alice, r#"{"k":"keep"}"#).await;
+        let ok = rq(&st, "PUT", &format!("/act/{path}"), &alice, r#"{"k":"keep"}"#).await;
         assert_eq!(ok.status, StatusCode::CREATED, "[{n}] control PUT: {}", ok.text);
         for (what, body) in bodies() {
-            let r = rq(&st, "PUT", &format!("/v1/{path}"), &alice, &body).await;
+            let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, &body).await;
             assert_key_refused(&r, &format!("[{n}] PUT over an existing object, {what}"));
         }
-        let g = rq(&st, "GET", &format!("/v1/{path}"), &alice, "").await;
+        let g = rq(&st, "GET", &format!("/act/{path}"), &alice, "").await;
         assert_eq!(g.json, json!({"k": "keep"}), "[{n}] a refused PUT changes nothing: {}", g.text);
     }
 }
@@ -175,19 +175,19 @@ async fn raw_value_key_a_refused_write_leaves_reads_and_listings_healthy() {
         let st = state_on(b.store.clone());
         let alice = token(&uniq("alice"));
         let t = tag();
-        let ok = rq(&st, "PUT", &format!("/v1/{t}/good"), &alice, r#"{"k":"v"}"#).await;
+        let ok = rq(&st, "PUT", &format!("/act/{t}/good"), &alice, r#"{"k":"v"}"#).await;
         assert_eq!(ok.status, StatusCode::CREATED, "[{n}] control PUT: {}", ok.text);
         for (i, (_, body)) in bodies().iter().enumerate() {
-            let _ = rq(&st, "PUT", &format!("/v1/{t}/bad{i}"), &alice, body).await;
+            let _ = rq(&st, "PUT", &format!("/act/{t}/bad{i}"), &alice, body).await;
         }
-        let l = rq(&st, "GET", &format!("/v1?prefix={t}/"), &alice, "").await;
+        let l = rq(&st, "GET", &format!("/act?prefix={t}/"), &alice, "").await;
         assert_eq!(l.status, StatusCode::OK, "[{n}] the listing must stay readable: {}", l.text);
         let paths: Vec<&str> = l.json["objects"]
             .as_array()
             .map(|a| a.iter().filter_map(|o| o["path"].as_str()).collect())
             .unwrap_or_default();
         assert_eq!(paths, vec![format!("{t}/good").as_str()], "[{n}] only the clean object is listed: {}", l.text);
-        let g = rq(&st, "GET", &format!("/v1/{t}/good"), &alice, "").await;
+        let g = rq(&st, "GET", &format!("/act/{t}/good"), &alice, "").await;
         assert_eq!(g.json, json!({"k": "v"}), "[{n}] {}", g.text);
         assert!(
             st.store.get_attrs(&format!("{t}/bad0")).map(|m| m.is_empty()).unwrap_or(true),
@@ -204,9 +204,9 @@ async fn raw_value_key_lookalikes_and_values_are_stored_and_read_back_unchanged(
         let alice = token(&uniq("alice"));
         let path = format!("{}/ctl", tag());
         let body = json!({"p": {"$serde_json::private::RawValue2": "x", "v": KEY}, "q": KEY});
-        let r = rq(&st, "PUT", &format!("/v1/{path}"), &alice, &body.to_string()).await;
+        let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, &body.to_string()).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] control PUT: {}", r.text);
-        let g = rq(&st, "GET", &format!("/v1/{path}"), &alice, "").await;
+        let g = rq(&st, "GET", &format!("/act/{path}"), &alice, "").await;
         assert_eq!(g.json, body, "[{n}] {}", g.text);
     }
 }

@@ -29,7 +29,7 @@ Bind the hook to the `notes/{id}` pattern so it applies to every note. Deploy th
 for h in onCreate onChange onDelete; do
   curl -gs -o /dev/null -w "$h %{http_code}\n" -X POST \
     -H 'Content-Type: text/javascript' --data-binary @audit.js \
-    "http://localhost:8080/v1/modules?verb=notes/{id}:$h&kind=action&lang=text/javascript"
+    "http://localhost:8080/act/modules?verb=notes/{id}:$h&kind=action&lang=text/javascript"
 done
 ```
 
@@ -50,8 +50,8 @@ A hook must be an action. Deploying one with `kind=function` is refused at deplo
 Write, rewrite and delete a note, then read the audit object after each step:
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' -d '{"title":"first"}'  http://localhost:8080/v1/notes/1
-curl http://localhost:8080/v1/audit
+curl -X PUT -H 'Content-Type: application/json' -d '{"title":"first"}'  http://localhost:8080/act/notes/1
+curl http://localhost:8080/act/audit
 ```
 
 ```json
@@ -59,9 +59,9 @@ curl http://localhost:8080/v1/audit
 ```
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' -d '{"title":"second"}' http://localhost:8080/v1/notes/1
-curl -X DELETE http://localhost:8080/v1/notes/1
-curl http://localhost:8080/v1/audit
+curl -X PUT -H 'Content-Type: application/json' -d '{"title":"second"}' http://localhost:8080/act/notes/1
+curl -X DELETE http://localhost:8080/act/notes/1
+curl http://localhost:8080/act/audit
 ```
 
 ```json
@@ -94,19 +94,19 @@ A hook runs with its owner’s subject and quota. It receives none of the owner�
 To see it, start a host with authentication ([Add authentication](authentication.md)); it uses strict binding by default, so create the parents first. As Alice, create `notes`, and create `audit` so that only its owner may write it:
 
 ```sh
-curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' http://localhost:8080/v1/notes
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' http://localhost:8080/act/notes
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  --data '{"$policy":{"write":["owner"]}}' http://localhost:8080/v1/audit
+  --data '{"$policy":{"write":["owner"]}}' http://localhost:8080/act/audit
 ```
 
 Deploy the three hooks as Alice (add `-H "Authorization: Bearer $ALICE"` to the deploy command from step 2), then let Bob create `notes/b2`. The hook runs as Alice and writes the audit entry; the entry names Bob as the subject:
 
 ```sh
-curl -X PUT -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' -d '{"title":"b"}' http://localhost:8080/v1/notes/b2
+curl -X PUT -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' -d '{"title":"b"}' http://localhost:8080/act/notes/b2
 ```
 
 ```sh
-curl http://localhost:8080/v1/audit
+curl http://localhost:8080/act/audit
 ```
 
 ```json
@@ -130,11 +130,11 @@ Hooks are best-effort. If a hook throws, restactd logs the failure and keeps the
 ```sh
 echo 'function invoke(i){ throw new Error("boom"); }' > boom.js
 curl -gs -X POST -H 'Content-Type: text/javascript' --data-binary @boom.js \
-  'http://localhost:8080/v1/modules?verb=flaky/{id}:onCreate&kind=action&lang=text/javascript' -o /dev/null
-curl -i -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' http://localhost:8080/v1/flaky/1
+  'http://localhost:8080/act/modules?verb=flaky/{id}:onCreate&kind=action&lang=text/javascript' -o /dev/null
+curl -i -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' http://localhost:8080/act/flaky/1
 ```
 
-The `PUT` still answers `201 Created` and `GET /v1/flaky/1` returns `{"k":"v"}`. The host log has the reason:
+The `PUT` still answers `201 Created` and `GET /act/flaky/1` returns `{"k":"v"}`. The host log has the reason:
 
 ```text
 [hook flaky/1:onCreate] not fired: script-error: Error: boom …
@@ -150,7 +150,7 @@ Set `RESTACT_LIFECYCLE_HOOKS=off` (also `0` or `false`) when you start restactd:
 RESTACT_LIFECYCLE_HOOKS=off cargo run -p restactd
 ```
 
-Deployed hooks stay deployed but no write fires them. Discovery reports `service.lifecycleHooks: false` and omits the `lifecycle-hooks` feature. You can still call a hook directly, as with any action: `POST /v1/notes/1:onCreate`.
+Deployed hooks stay deployed but no write fires them. Discovery reports `service.lifecycleHooks: false` and omits the `lifecycle-hooks` feature. You can still call a hook directly, as with any action: `POST /act/notes/1:onCreate`.
 
 ## Next steps
 

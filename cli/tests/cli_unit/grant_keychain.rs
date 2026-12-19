@@ -186,7 +186,7 @@ async fn keychain_remove_revoke_and_delete_errors() {
     let s = store(&d, &v);
     s.save(CTX, &rec(&h.url(), Some(SECRET0))).unwrap();
     bounded(remove(&s, CTX, USER_TOKEN, false)).await.unwrap();
-    assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).len(), 1);
+    assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{GRANT_ID}")).len(), 1);
     assert!(v.peek(GRANT_ID).is_none() && !d.grant_file(CTX).exists());
     assert!(v.ops().into_iter().all(|o| !o.starts_with("get ")), "remove never reads secret");
 
@@ -233,7 +233,7 @@ async fn keychain_remove_revoke_and_delete_errors() {
             && !t.contains(SECRET0),
         "{t}"
     );
-    assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).len(), 1);
+    assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{GRANT_ID}")).len(), 1);
 }
 
 #[test]

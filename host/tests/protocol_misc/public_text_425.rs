@@ -556,14 +556,14 @@ fn problem_bodies_carry_no_design_record_id() {
     let cases: Vec<(&str, String, u16, &str)> = vec![
         (
             "forged Host header",
-            "GET /v1 HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n".to_string(),
+            "GET /act HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n".to_string(),
             403,
             "RESTACT_ALLOWED_HOSTS",
         ),
         (
             "cross-origin unsafe request",
             format!(
-                "PUT /v1/probe HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n\
+                "PUT /act/probe HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n\
                  Authorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
             ),
             403,
@@ -572,7 +572,7 @@ fn problem_bodies_carry_no_design_record_id() {
         (
             "binary PUT on a secrets mount path",
             format!(
-                "PUT /v1/ws/w1/secrets/s1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\n\
+                "PUT /act/ws/w1/secrets/s1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\n\
                  Content-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
             ),
             0,

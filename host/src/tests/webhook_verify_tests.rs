@@ -446,7 +446,7 @@ async fn write_ref(st: &Arc<AppState>, who: &str, path: &str, value: &str, verif
         body["verifiers"] = Value::String(v.to_string());
     }
     let r =
-        send(st, "PUT", &format!("/v1/{path}"), Some(&token(who)), "application/json", json_bytes(&body), &[]).await;
+        send(st, "PUT", &format!("/act/{path}"), Some(&token(who)), "application/json", json_bytes(&body), &[]).await;
     assert!(r.status.is_success(), "setup: the reference is written: {} {}", r.status, r.text);
 }
 
@@ -471,7 +471,7 @@ async fn deploy_gated(
     let r = send(
         st,
         "POST",
-        &format!("/v1/modules?{q}"),
+        &format!("/act/modules?{q}"),
         Some(&token(who)),
         "text/javascript",
         src.as_bytes().to_vec(),
@@ -487,7 +487,7 @@ async fn plain(st: &Arc<AppState>, who: &str, route: &str, kind: &str, src: &str
     let r = send(
         st,
         "POST",
-        &format!("/v1/modules?{q}"),
+        &format!("/act/modules?{q}"),
         Some(&token(who)),
         "text/javascript",
         src.as_bytes().to_vec(),
@@ -498,7 +498,7 @@ async fn plain(st: &Arc<AppState>, who: &str, route: &str, kind: &str, src: &str
 }
 
 fn path_of(route: &str) -> String {
-    format!("/v1/{route}")
+    format!("/act/{route}")
 }
 
 /// A delivery of `body` to `route`, signed by `headers`, with no credential.
@@ -507,7 +507,7 @@ pub(crate) async fn deliver(st: &Arc<AppState>, route: &str, body: &[u8], header
 }
 
 async fn count(st: &Arc<AppState>, who: &str, object: &str) -> u64 {
-    let r = send(st, "GET", &format!("/v1/{object}"), Some(&token(who)), "application/json", Vec::new(), &[]).await;
+    let r = send(st, "GET", &format!("/act/{object}"), Some(&token(who)), "application/json", Vec::new(), &[]).await;
     match &r.json["n"] {
         Value::String(s) => s.parse().unwrap_or(0),
         Value::Number(n) => n.as_u64().unwrap_or(0),
@@ -617,7 +617,7 @@ async fn a_verifiers_entry_written_as_the_alias_lists_the_canonical_route() {
         assert_eq!(count(&rig.st, "alice", &object).await, 1, "[{be:?}] one run");
         // The alias entry lists `ns:recv` only: it does not bind a different verb on the same object.
         let other = format!("{object}:other");
-        let r = send(&rig.st, "POST", &format!("/v1/modules?verb={other}&kind=action&exec=public&http=true&request_headers=x-github-event&verify=github&verify_secret={reference}&llm=deny&lang=text/javascript&wall_ms=30000&runs_as=owner"), Some(&token("alice")), "text/javascript", RUN.as_bytes().to_vec(), &[]).await;
+        let r = send(&rig.st, "POST", &format!("/act/modules?verb={other}&kind=action&exec=public&http=true&request_headers=x-github-event&verify=github&verify_secret={reference}&llm=deny&lang=text/javascript&wall_ms=30000&runs_as=owner"), Some(&token("alice")), "text/javascript", RUN.as_bytes().to_vec(), &[]).await;
         assert_eq!(
             r.status,
             StatusCode::FORBIDDEN,
@@ -767,7 +767,7 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
         let d = send(
             &rig.st,
             "DELETE",
-            &format!("/v1/{}", g.reference),
+            &format!("/act/{}", g.reference),
             Some(&token("alice")),
             "application/json",
             Vec::new(),
@@ -859,7 +859,7 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{latch}"),
+            &format!("/act/{latch}"),
             Some(&token("alice")),
             "application/json",
             json_bytes(&json!({"release": "0"})),
@@ -898,7 +898,7 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{latch}"),
+            &format!("/act/{latch}"),
             Some(&token("alice")),
             "application/json",
             json_bytes(&json!({"release": "1"})),
@@ -1502,7 +1502,7 @@ async fn a_runs_as_owner_receiver_refuses_a_composed_function_its_owner_did_not_
         let pol = send(
             &rig.st,
             "GET",
-            &format!("/v1/{child}/policy"),
+            &format!("/act/{child}/policy"),
             Some(&token("alice")),
             "application/json",
             Vec::new(),
@@ -1514,7 +1514,7 @@ async fn a_runs_as_owner_receiver_refuses_a_composed_function_its_owner_did_not_
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{child}/policy"),
+            &format!("/act/{child}/policy"),
             Some(&token("alice")),
             "application/json",
             json_bytes(&policy),
@@ -1535,7 +1535,7 @@ async fn a_runs_as_owner_receiver_refuses_a_composed_function_its_owner_did_not_
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{child}/code"),
+            &format!("/act/{child}/code"),
             Some(&token("bob")),
             "text/javascript",
             br#"function invoke(i){ return "bob-v2"; }"#.to_vec(),
@@ -1557,7 +1557,7 @@ async fn a_runs_as_owner_receiver_refuses_a_composed_function_its_owner_did_not_
         let code = send(
             &rig.st,
             "GET",
-            &format!("/v1/{child}/code"),
+            &format!("/act/{child}/code"),
             Some(&token("alice")),
             "text/javascript",
             Vec::new(),
@@ -1567,7 +1567,7 @@ async fn a_runs_as_owner_receiver_refuses_a_composed_function_its_owner_did_not_
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{child}/code"),
+            &format!("/act/{child}/code"),
             Some(&token("alice")),
             "text/javascript",
             code.text.into_bytes(),
@@ -1590,7 +1590,7 @@ async fn a_native_compose_to_a_verify_gated_verb_is_refused() {
     let r = send(
         &rig.st,
         "POST",
-        "/v1/t22nv:caller",
+        "/act/t22nv:caller",
         Some(&token("alice")),
         "application/json",
         g.route.clone().into_bytes(),
@@ -1660,7 +1660,7 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
         let created = send(
             st,
             "POST",
-            "/v1/schedules",
+            "/act/schedules",
             Some(&alice),
             "application/json",
             json_bytes(&json!({"target": sched_route, "intervalSeconds": 10})),
@@ -1683,7 +1683,7 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
             "[{be:?}] the verify-gated verb did not run from the schedule"
         );
         let s =
-            send(st, "GET", &format!("/v1/schedules/{sid}"), Some(&alice), "application/json", Vec::new(), &[]).await;
+            send(st, "GET", &format!("/act/schedules/{sid}"), Some(&alice), "application/json", Vec::new(), &[]).await;
         // A registration records only the code of its last error, so the gate's detail is pinned by the compose cell.
         assert!(s.text.contains("forbidden"), "[{be:?}] the firing recorded the 403: {}", s.text);
 
@@ -1695,7 +1695,7 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
         let t = send(
             st,
             "PUT",
-            &format!("/v1/{topic}"),
+            &format!("/act/{topic}"),
             Some(&alice),
             "application/json",
             json_bytes(&json!({"k": "v"})),
@@ -1706,7 +1706,7 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
         let c = send(
             st,
             "POST",
-            "/v1/subscriptions",
+            "/act/subscriptions",
             Some(&alice),
             "application/json",
             json_bytes(&json!({"topic": topic, "target": sub_route})),
@@ -1730,7 +1730,7 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
         let t = send(
             st,
             "PUT",
-            &format!("/v1/{topic2}"),
+            &format!("/act/{topic2}"),
             Some(&alice),
             "application/json",
             json_bytes(&json!({"k": "v"})),
@@ -1741,7 +1741,7 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
         let c = send(
             st,
             "POST",
-            "/v1/subscriptions",
+            "/act/subscriptions",
             Some(&alice),
             "application/json",
             json_bytes(&json!({"topic": topic2, "target": sub_route})),
@@ -1871,7 +1871,7 @@ async fn gated_with_readers_gate(rig: &Rig, src: &str) -> (Gated, String) {
     let r = send(
         &rig.st,
         "PUT",
-        &format!("/v1/{acl}"),
+        &format!("/act/{acl}"),
         Some(&token("alice")),
         "application/json",
         json_bytes(&json!({"k": "v"})),
@@ -1884,7 +1884,7 @@ async fn gated_with_readers_gate(rig: &Rig, src: &str) -> (Gated, String) {
     let r = send(
         &rig.st,
         "PUT",
-        &format!("/v1/{}/policy", g.route),
+        &format!("/act/{}/policy", g.route),
         Some(&token("alice")),
         "application/json",
         json_bytes(&policy),
@@ -1915,7 +1915,7 @@ async fn repeated_readers_entries_cost_one_pre_signature_read_per_delivery() {
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{acl}"),
+            &format!("/act/{acl}"),
             Some(&token("alice")),
             "application/json",
             json_bytes(&json!({"k": "v", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})),
@@ -1928,7 +1928,7 @@ async fn repeated_readers_entries_cost_one_pre_signature_read_per_delivery() {
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{}/policy", g.route),
+            &format!("/act/{}/policy", g.route),
             Some(&token("alice")),
             "application/json",
             json_bytes(&json!({"execute": execute})),
@@ -1999,7 +1999,7 @@ async fn a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{latch}"),
+            &format!("/act/{latch}"),
             Some(&token("alice")),
             "application/json",
             json_bytes(&json!({"release": "0"})),
@@ -2033,7 +2033,7 @@ async fn a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{latch}"),
+            &format!("/act/{latch}"),
             Some(&token("alice")),
             "application/json",
             json_bytes(&json!({"release": "1"})),

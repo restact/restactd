@@ -35,7 +35,7 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
 
    ```sh
    curl -gX POST -H 'Content-Type: text/x-python' --data-binary @hello.py \
-     'localhost:8080/v1/modules?verb=py:hello&kind=function&lang=text/x-python'
+     'localhost:8080/act/modules?verb=py:hello&kind=function&lang=text/x-python'
    ```
 
    The `201` body lists the imports the verb ended up with and its content hash.
@@ -43,7 +43,7 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
 3. Call it.
 
    ```sh
-   curl -g 'localhost:8080/v1/py:hello?input=Ada'
+   curl -g 'localhost:8080/act/py:hello?input=Ada'
    ```
 
    ```json
@@ -52,13 +52,13 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
 
 What just happened: the return value is turned into a response body. A `str` passes through unchanged, so a verb that returns text deploys with `produces=text/plain` (a script verb answers `application/json` unless it declares another type). `bytes` pass through as bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). `None` is an empty body, and a `dict`, `list`, number or `bool` is serialized as JSON. A tuple serializes as `{"$tuple":[...]}`, so return a list when a client will read it.
 
-Replace a verb's source with `PUT /v1/py:hello/code` and the same `Content-Type`; the response is `204`. `GET` on the same path with `Accept: text/x-python` returns the stored source.
+Replace a verb's source with `PUT /act/py:hello/code` and the same `Content-Type`; the response is `204`. `GET` on the same path with `Accept: text/x-python` returns the stored source.
 
 A script that does not parse is refused at upload. Unsupported syntax is caught there too, with the interpreter's own message:
 
 ```sh
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i):
-    yield i' 'localhost:8080/v1/modules?verb=py:bad&kind=function&lang=text/x-python'
+    yield i' 'localhost:8080/act/modules?verb=py:bad&kind=function&lang=text/x-python'
 ```
 
 ```json
@@ -110,10 +110,10 @@ def invoke(input):
 
 ```sh
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary @visit.py \
-  'localhost:8080/v1/modules?verb=guests/%7Bid%7D:visit&kind=action&lang=text/x-python'
-curl -gX POST localhost:8080/v1/guests/g1:visit
-curl -gX POST localhost:8080/v1/guests/g1:visit
-curl localhost:8080/v1/guests/g1
+  'localhost:8080/act/modules?verb=guests/%7Bid%7D:visit&kind=action&lang=text/x-python'
+curl -gX POST localhost:8080/act/guests/g1:visit
+curl -gX POST localhost:8080/act/guests/g1:visit
+curl localhost:8080/act/guests/g1
 ```
 
 ```json
@@ -169,7 +169,7 @@ The host clamps `limit` to a per-call maximum. See [Store and query object data]
 
 ## Ask a model
 
-`llm.complete(request)` makes one text completion through a connector. The verb needs the `llm` grant and cannot be a `function`. The request is one dict:
+`llm.complete(request)` makes one text completion through a connector. The verb needs the `llm` grant (deploy it with `llm=allow`) and cannot be a `function`. The request is one dict:
 
 ```python
 def invoke(input):
@@ -216,8 +216,8 @@ def invoke(input):
 
 ```sh
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary @loud.py \
-  'localhost:8080/v1/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout&produces=text/plain'
-curl -gX POST --data-binary ada localhost:8080/v1/py:loud
+  'localhost:8080/act/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout&produces=text/plain'
+curl -gX POST --data-binary ada localhost:8080/act/py:loud
 ```
 
 ```text

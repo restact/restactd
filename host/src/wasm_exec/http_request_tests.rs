@@ -121,9 +121,9 @@ fn enc(s: &str) -> String {
 async fn call(f: &Fix, route: &str, method: &str, headers: &[(&str, &[u8])], ops: &[Value]) -> R {
     let script = serde_json::to_string(ops).unwrap();
     let (uri, body) = if method == "GET" {
-        (format!("/v1/{route}?input={}", enc(&script)), Body::empty())
+        (format!("/act/{route}?input={}", enc(&script)), Body::empty())
     } else {
-        (format!("/v1/{route}"), Body::from(script))
+        (format!("/act/{route}"), Body::from(script))
     };
     let mut b = Request::builder()
         .method(method)

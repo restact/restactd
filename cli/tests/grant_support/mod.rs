@@ -105,7 +105,7 @@ impl GrantHost {
         self.requests().into_iter().filter(|r| r.method == method && r.path == path).collect()
     }
     pub fn exchange_requests(&self) -> Vec<CapturedRequest> {
-        self.to("POST", "/v1/tokens/exchange")
+        self.to("POST", "/act/tokens/exchange")
     }
     pub fn with<R>(&self, f: impl FnOnce(&mut St) -> R) -> R {
         f(&mut self.st.lock().unwrap())
@@ -193,7 +193,7 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             Some(_) => json_reply(200, s.openapi.as_ref().unwrap()),
             None => json_reply(401, &json!({"status": 401})),
         },
-        ("POST", "/v1/tokens/grants") => {
+        ("POST", "/act/tokens/grants") => {
             if auth.as_deref() != Some(&format!("Bearer {USER_TOKEN}")) {
                 return json_reply(401, &json!({"status": 401, "detail": "unauthorized"}));
             }
@@ -213,7 +213,7 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             }
             json_reply(201, &g)
         }
-        ("POST", "/v1/tokens/grants/redeem") => {
+        ("POST", "/act/tokens/grants/redeem") => {
             if auth.is_some() {
                 s.protocol_errors.push("redeem carried an Authorization header".into());
             }
@@ -232,7 +232,7 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
                         "actor": {"kind": "client", "id": ACTOR, "label": "x"}}),
             )
         }
-        ("DELETE", p) if p == format!("/v1/tokens/grants/{}", s.grant_id) => {
+        ("DELETE", p) if p == format!("/act/tokens/grants/{}", s.grant_id) => {
             if auth.as_deref() != Some(&format!("Bearer {USER_TOKEN}")) {
                 s.protocol_errors.push("revoke without the user's bearer".into());
             }
@@ -241,17 +241,17 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             }
             (s.delete_status, String::new(), Vec::new())
         }
-        ("PATCH", p) if p == format!("/v1/tokens/grants/{}", s.grant_id) => {
+        ("PATCH", p) if p == format!("/act/tokens/grants/{}", s.grant_id) => {
             let ro = body["read_only"].as_bool().unwrap_or(true);
             let ttl = body["ttl_seconds"].as_u64().unwrap_or(3600);
             let label = body["label"].as_str().unwrap_or("x").to_string();
             json_reply(200, &grant_json(&s.grant_id, ro, &label, now() + ttl))
         }
-        ("GET", "/v1/tokens/grants") => {
+        ("GET", "/act/tokens/grants") => {
             json_reply(200, &json!({"grants": [grant_json(&s.grant_id, true, "listed-label", now() + 3600)]}))
         }
-        ("POST", "/v1/tokens/exchange") => exchange(&mut s, req, auth.is_some()),
-        ("GET", p) if p == "/v1" || p.starts_with("/v1/") => match s.data_script.pop_front() {
+        ("POST", "/act/tokens/exchange") => exchange(&mut s, req, auth.is_some()),
+        ("GET", p) if p == "/act" || p.starts_with("/act/") => match s.data_script.pop_front() {
             Some(code) if code != 200 => json_reply(code, &json!({"status": code, "detail": "scripted"})),
             _ => json_reply(200, &json!({"ok": true})),
         },

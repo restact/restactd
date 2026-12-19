@@ -97,17 +97,17 @@ impl Fx {
     }
 
     async fn get(&self, who: &str, path: &str) -> Resp {
-        self.call("GET", &format!("/v1/{path}"), who, None, "", &[]).await
+        self.call("GET", &format!("/act/{path}"), who, None, "", &[]).await
     }
     async fn meta(&self, who: &str, path: &str, raw: bool) -> Resp {
         let q = if raw { "?meta=policy&raw=1" } else { "?meta=policy" };
-        self.call("GET", &format!("/v1/{path}{q}"), who, None, "", &[]).await
+        self.call("GET", &format!("/act/{path}{q}"), who, None, "", &[]).await
     }
     async fn put(&self, who: &str, path: &str, body: &str, hdrs: &[(&str, &str)]) -> Resp {
-        self.call("PUT", &format!("/v1/{path}"), who, Some("application/json"), body, hdrs).await
+        self.call("PUT", &format!("/act/{path}"), who, Some("application/json"), body, hdrs).await
     }
     async fn delete(&self, who: &str, path: &str, hdrs: &[(&str, &str)]) -> Resp {
-        self.call("DELETE", &format!("/v1/{path}"), who, None, "", hdrs).await
+        self.call("DELETE", &format!("/act/{path}"), who, None, "", hdrs).await
     }
     async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body, &[]).await;
@@ -434,7 +434,7 @@ async fn wnr_an_anonymous_caller_never_reads_a_policy_back_when_auth_is_on() {
         attrs.insert("$owner".to_string(), json!("anonymous"));
         fx.st.store.put_attrs(&o, &attrs).expect("seed");
         let req =
-            Request::builder().method("GET").uri(format!("/v1/{o}?meta=policy")).body(Body::empty()).expect("request");
+            Request::builder().method("GET").uri(format!("/act/{o}?meta=policy")).body(Body::empty()).expect("request");
         let resp = crate::grants::test_router(&fx.st).oneshot(req).await.expect("response");
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "[{n}] anonymous");
         let own = fx.p("alice-owned");

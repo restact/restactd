@@ -6,7 +6,7 @@
 //! visibility. Every test name starts with `prov_` so one filter selects the file:
 //! `cargo test -p restactd --lib prov_` (CI: see the `prov_` steps in ci.yml).
 //!
-//! **How the tests observe anything.** Only over HTTP (`GET /v1/<obj>?meta=provenance`,
+//! **How the tests observe anything.** Only over HTTP (`GET /act/<obj>?meta=provenance`,
 //! reads, deploys) and the executor's event bus (the payload a subscriber would receive:
 //! `event`, `subject`, `actor`). Never through a stored field: where provenance lives in
 //! the store is the implementer's to name.
@@ -124,15 +124,15 @@ impl Pw {
     }
 }
 
-/// `GET /v1/<obj>?meta=provenance` as `tok`.
+/// `GET /act/<obj>?meta=provenance` as `tok`.
 async fn facet(w: &W, tok: Option<&str>, obj: &str) -> Resp {
-    w.req("GET", &format!("/v1/{obj}?meta=provenance"), tok, None).await
+    w.req("GET", &format!("/act/{obj}?meta=provenance"), tok, None).await
 }
 
 /// The facet body, asserted `200` (this is the assertion that is red today).
 async fn prov(w: &W, tok: &str, obj: &str) -> Value {
     let r = facet(w, Some(tok), obj).await;
-    assert_eq!(r.status, StatusCode::OK, "GET /v1/{obj}?meta=provenance: {} {}", r.status, r.text);
+    assert_eq!(r.status, StatusCode::OK, "GET /act/{obj}?meta=provenance: {} {}", r.status, r.text);
     r.json
 }
 
@@ -177,7 +177,7 @@ fn pol(read: &str, write_extra: &str) -> Value {
 async fn put_if(w: &W, tok: &str, obj: &str, if_match: Option<&str>, body: &str) -> StatusCode {
     let mut rq = Request::builder()
         .method("PUT")
-        .uri(format!("/v1/{obj}"))
+        .uri(format!("/act/{obj}"))
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .header(header::CONTENT_TYPE, "application/json");
     if let Some(m) = if_match {
@@ -220,7 +220,7 @@ async fn prov_records_every_committed_mutation_kind() {
         // Control (passes today): the data-plane writes themselves succeed.
         let put = |tok: String, body: Value| {
             let (w, o) = (&w, o.clone());
-            async move { w.req("PUT", &format!("/v1/{o}"), Some(&tok), Some(body)).await }
+            async move { w.req("PUT", &format!("/act/{o}"), Some(&tok), Some(body)).await }
         };
         let r = put(at.clone(), json!({"k": "1", "$policy": pol("public", &format!("sub:{bob}"))})).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] create: {}", r.text);
@@ -290,7 +290,7 @@ async fn prov_records_every_committed_mutation_kind() {
 
         // blob write: created and updated both recorded at creation.
         let blob = uniq("blob");
-        let r = w.raw("PUT", &format!("/v1/{blob}"), &bt, "application/octet-stream", vec![1, 2, 3, 4]).await;
+        let r = w.raw("PUT", &format!("/act/{blob}"), &bt, "application/octet-stream", vec![1, 2, 3, 4]).await;
         assert!(r.status.is_success(), "[{n}] blob write: {} {}", r.status, r.text);
         let p = prov(&w, &bt, &blob).await;
         stamp(&p, "created", &bob, None, &format!("[{n}] blob create"));
@@ -317,7 +317,7 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
         let r = w
             .req(
                 "PUT",
-                &format!("/v1/{o}"),
+                &format!("/act/{o}"),
                 Some(&dt),
                 Some(json!({"k": "1", "$policy": pol("public", &format!("sub:{bob}"))})),
             )
@@ -334,21 +334,21 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
         let created0 = p["created"].clone();
 
         // The representation never surfaces provenance.
-        let rep = w.req("GET", &format!("/v1/{o}"), Some(&at), None).await;
+        let rep = w.req("GET", &format!("/act/{o}"), Some(&at), None).await;
         assert_eq!(rep.status, StatusCode::OK);
         for banned in ["provenance", "created", "updated", "\"actor\""] {
             assert!(!rep.text.contains(banned), "[{n}] the representation surfaces `{banned}`: {}", rep.text);
         }
 
         // An ordinary write by bob afterwards: `updated` has NO actor; `created` keeps its.
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&bt), Some(json!({"k": "2"}))).await;
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&bt), Some(json!({"k": "2"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         let p = prov(&w, &at, &o).await;
         stamp(&p, "updated", &bob, None, &format!("[{n}] an ordinary write after a delegated one"));
         assert_eq!(p["created"], created0, "[{n}] `created` keeps its actor");
 
         // Delegated update: back to actor = bob, subject = alice.
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&dt), Some(json!({"k": "3"}))).await;
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&dt), Some(json!({"k": "3"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         let r = facet(&w, Some(&at), &o).await;
         stamp(&r.json, "updated", &alice, Some(&bob), &format!("[{n}] delegated update"));
@@ -356,7 +356,7 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
 
         // A delegated BLOB write is a mutation too.
         let blob = uniq("pdb");
-        let r = w.raw("PUT", &format!("/v1/{blob}"), &dt, "application/octet-stream", vec![9, 9, 9]).await;
+        let r = w.raw("PUT", &format!("/act/{blob}"), &dt, "application/octet-stream", vec![9, 9, 9]).await;
         assert!(r.status.is_success(), "[{n}] delegated blob write: {} {}", r.status, r.text);
         let r = facet(&w, Some(&at), &blob).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
@@ -366,7 +366,7 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
 
         // Delegated `$policy` write by a read-write grant.
         let r = w
-            .req("PUT", &format!("/v1/{o}"), Some(&dt), Some(json!({"$policy": pol("public", &format!("sub:{bob}"))})))
+            .req("PUT", &format!("/act/{o}"), Some(&dt), Some(json!({"$policy": pol("public", &format!("sub:{bob}"))})))
             .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         stamp(&prov(&w, &at, &o).await, "updated", &alice, Some(&bob), &format!("[{n}] delegated $policy write"));
@@ -392,13 +392,13 @@ async fn prov_a_pre_feature_object_has_no_members_until_it_is_written() {
         attrs.insert("$owner".to_string(), serde_json::Value::from(alice.clone()));
         w.store.put_attrs(&o, &attrs).expect("legacy object");
         // Control (passes today): the object is readable.
-        assert_eq!(w.req("GET", &format!("/v1/{o}"), Some(&at), None).await.status, StatusCode::OK);
+        assert_eq!(w.req("GET", &format!("/act/{o}"), Some(&at), None).await.status, StatusCode::OK);
         let p = prov(&w, &at, &o).await;
         assert!(
             p.get("created").is_none() && p.get("updated").is_none(),
             "[{n}] a legacy object has no provenance members: {p}"
         );
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"k": "w"}))).await;
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&at), Some(json!({"k": "w"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         stamp(&prov(&w, &at, &o).await, "updated", &alice, None, &format!("[{n}] after a first post-feature write"));
     }
@@ -419,12 +419,12 @@ async fn prov_facet_is_read_gated_exactly_like_get() {
         let ct = token(&uniq("carol"));
         let (private, open, ghost) = (uniq("priv"), uniq("open"), uniq("ghost"));
         // private: read owner + bob; open: read public, write owner only.
-        let r = w.req("PUT", &format!("/v1/{private}"), Some(&at), Some(json!({"k": "1", "$policy": {"read": ["owner", format!("sub:{bob}")], "write": ["owner"], "delete": ["owner"]}}))).await;
+        let r = w.req("PUT", &format!("/act/{private}"), Some(&at), Some(json!({"k": "1", "$policy": {"read": ["owner", format!("sub:{bob}")], "write": ["owner"], "delete": ["owner"]}}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let r = w
             .req(
                 "PUT",
-                &format!("/v1/{open}"),
+                &format!("/act/{open}"),
                 Some(&at),
                 Some(json!({"k": "1", "$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}})),
             )
@@ -433,10 +433,10 @@ async fn prov_facet_is_read_gated_exactly_like_get() {
 
         // Controls (pass today): the unknown facet is 400, the policy facet works for the owner.
         assert_eq!(
-            w.req("GET", &format!("/v1/{private}?meta=nonsense"), Some(&at), None).await.status,
+            w.req("GET", &format!("/act/{private}?meta=nonsense"), Some(&at), None).await.status,
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(w.req("GET", &format!("/v1/{private}?meta=policy"), Some(&at), None).await.status, StatusCode::OK);
+        assert_eq!(w.req("GET", &format!("/act/{private}?meta=policy"), Some(&at), None).await.status, StatusCode::OK);
 
         // Readers get the facet -- including a reader who cannot WRITE (so not manage-gated).
         assert_eq!(facet(&w, Some(&at), &private).await.status, StatusCode::OK, "[{n}] owner");
@@ -445,19 +445,19 @@ async fn prov_facet_is_read_gated_exactly_like_get() {
         let r = facet(&w, Some(&ct), &open).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] a stranger reads a public object's provenance: {}", r.text);
         let r = facet(&w, None, &open).await;
-        let get_anon = w.req("GET", &format!("/v1/{open}"), None, None).await;
+        let get_anon = w.req("GET", &format!("/act/{open}"), None, None).await;
         assert_eq!(r.status, get_anon.status, "[{n}] anonymous: the facet answers as GET does");
 
         // Non-readers get EXACTLY the object's own refusal.
         for (who, tok) in [("stranger", Some(ct.as_str())), ("anonymous", None)] {
-            let g = w.req("GET", &format!("/v1/{private}"), tok, None).await;
+            let g = w.req("GET", &format!("/act/{private}"), tok, None).await;
             assert_ne!(g.status, StatusCode::OK, "[{n}] control: {who} cannot read the object");
             let f = facet(&w, tok, &private).await;
             assert_eq!(f.status, g.status, "[{n}] {who}: facet {} vs GET {}: {}", f.status, g.status, f.text);
             assert_eq!(code(&f), code(&g), "[{n}] {who}: same problem code as GET");
         }
         // An absent object answers as GET does.
-        let g = w.req("GET", &format!("/v1/{ghost}"), Some(&at), None).await;
+        let g = w.req("GET", &format!("/act/{ghost}"), Some(&at), None).await;
         let f = facet(&w, Some(&at), &ghost).await;
         assert_eq!(f.status, g.status, "[{n}] absent object: facet {} vs GET {}", f.status, g.status);
 
@@ -481,9 +481,9 @@ async fn prov_a_failed_write_leaves_no_provenance_change() {
         let (_alice, at, bob, bt) = pair();
         let ct = token(&uniq("carol"));
         let o = uniq("atom");
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"k": "1", "$policy": {"read": ["public"], "write": ["owner", format!("sub:{bob}")], "delete": ["owner"]}}))).await;
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&at), Some(json!({"k": "1", "$policy": {"read": ["public"], "write": ["owner", format!("sub:{bob}")], "delete": ["owner"]}}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&bt), Some(json!({"k": "2"}))).await;
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&bt), Some(json!({"k": "2"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
         let before = prov(&w, &at, &o).await;
         stamp(&before, "updated", &bob, None, &format!("[{n}] baseline"));
@@ -650,7 +650,7 @@ async fn core_stamped_frame(p: &Pw, n: &str) {
 
     for (who, tok) in [("bob's own bearer", Some(bt.as_str())), ("an anonymous caller", None)] {
         let before = p.write_count(&tgt);
-        let r = w.req("POST", &format!("/v1/{st}:run"), tok, Some(json!({}))).await;
+        let r = w.req("POST", &format!("/act/{st}:run"), tok, Some(json!({}))).await;
         is_ok(&r, who);
         let ev = p.writes_after(&tgt, before);
         assert_eq!(ev.len(), 1, "[{n}] {who}: {ev:?}");
@@ -737,7 +737,7 @@ async fn prov_hooks_and_hook_chains_carry_the_actor() {
 
         // Control: alice's own write fires the chain; no actor on either hop.
         let (bq, br) = (p.write_count(&q), p.write_count(&rec));
-        let r = w.req("PUT", &format!("/v1/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
+        let r = w.req("PUT", &format!("/act/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let (eq, er) = (p.writes_after(&q, bq), p.writes_after(&rec, br));
         assert!(!eq.is_empty() && !er.is_empty(), "[{n}] control: the chain fires: q={eq:?} rec={er:?}");
@@ -748,7 +748,7 @@ async fn prov_hooks_and_hook_chains_carry_the_actor() {
 
         // Delegated.
         let (bq, br) = (p.write_count(&q), p.write_count(&rec));
-        let r = w.req("PUT", &format!("/v1/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
+        let r = w.req("PUT", &format!("/act/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let (eq, er) = (p.writes_after(&q, bq), p.writes_after(&rec, br));
         assert!(!eq.is_empty() && !er.is_empty(), "[{n}] the chain fires: q={eq:?} rec={er:?}");
@@ -811,7 +811,7 @@ async fn prov_a_registration_firing_carries_the_actor() {
 async fn start_op(w: &W, tok: &str, route: &str) -> String {
     let rq = Request::builder()
         .method("POST")
-        .uri(format!("/v1/{route}"))
+        .uri(format!("/act/{route}"))
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .header(header::CONTENT_TYPE, "application/json")
         .header("prefer", "respond-async")
@@ -938,7 +938,7 @@ async fn prov_a_stamped_hook_carries_the_stamps_actor_for_an_ordinary_write() {
         let (_g, dt) = w.grant(&at, &bob, false).await;
         w.must_deploy(&dt, &format!("{c}/{{id}}:onCreate"), "kind=action", &hook_src(&mark)).await;
         let before = p.write_count(&mark);
-        let r = w.req("PUT", &format!("/v1/{c}/a"), Some(&at), Some(json!({"v": "1"}))).await;
+        let r = w.req("PUT", &format!("/act/{c}/a"), Some(&at), Some(json!({"v": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let evs = p.writes_after(&mark, before);
         assert!(!evs.is_empty(), "[{n}] the stamped hook fires");
@@ -965,7 +965,7 @@ async fn prov_a_client_cannot_write_the_record() {
         let r = w
             .req(
                 "PUT",
-                &format!("/v1/{o}"),
+                &format!("/act/{o}"),
                 Some(&at),
                 Some(json!({"$provenance": "{\"updated\":{\"subject\":\"mallory\"}}"})),
             )
@@ -992,7 +992,7 @@ async fn prov_a_keyed_action_carries_the_actor() {
         let (_g, dt) = w.grant(&at, &bob, false).await;
         let rq = Request::builder()
             .method("POST")
-            .uri(format!("/v1/{a}:run"))
+            .uri(format!("/act/{a}:run"))
             .header(header::AUTHORIZATION, format!("Bearer {dt}"))
             .header(header::CONTENT_TYPE, "application/json")
             .header("Idempotency-Key", uniq("idem"))
@@ -1050,7 +1050,7 @@ async fn at_key_cap(w: &W, tok: &str, name: &str) {
 
 async fn at_key_cap_n(w: &W, tok: &str, name: &str, props: usize) {
     let body: serde_json::Map<String, Value> = (0..props).map(|i| (format!("p{i}"), json!("v"))).collect();
-    let r = w.req("PUT", &format!("/v1/{name}"), Some(tok), Some(Value::Object(body))).await;
+    let r = w.req("PUT", &format!("/act/{name}"), Some(tok), Some(Value::Object(body))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{name} at the key cap: {}", r.text);
 }
 
@@ -1075,7 +1075,7 @@ async fn prov_an_object_at_the_key_cap_stays_writable() {
             }
             // Data-plane PUT of an existing key, twice.
             for k in 0..2 {
-                let r = w.req("PUT", &format!("/v1/{dp}"), Some(&at), Some(json!({"p0": format!("w{k}")}))).await;
+                let r = w.req("PUT", &format!("/act/{dp}"), Some(&at), Some(json!({"p0": format!("w{k}")}))).await;
                 assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] data-plane write {k} at the cap: {}", r.text);
             }
             // The bound instance's own `object.set` (buffered, or the atomic batch), twice.
@@ -1105,7 +1105,7 @@ async fn prov_an_object_at_the_key_cap_stays_writable() {
                 let r = w
                     .req(
                         "PUT",
-                        &format!("/v1/{pol}"),
+                        &format!("/act/{pol}"),
                         Some(&at),
                         Some(json!({"$policy": {"write": ["owner"], "read": ["owner"]}, "p1": format!("{k}")})),
                     )
@@ -1113,7 +1113,7 @@ async fn prov_an_object_at_the_key_cap_stays_writable() {
                 assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] $policy write {k} at the cap: {}", r.text);
             }
             // Over the cap by one USER key is still refused (the cap did not move).
-            let r = w.req("PUT", &format!("/v1/{dp}"), Some(&at), Some(json!({"extra": "x"}))).await;
+            let r = w.req("PUT", &format!("/act/{dp}"), Some(&at), Some(json!({"extra": "x"}))).await;
             assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "[{n}] the documented cap still binds: {}", r.text);
         }
     }
@@ -1136,7 +1136,7 @@ async fn prov_an_object_at_the_byte_cap_stays_writable() {
         let big = "x".repeat(1024 * 1024 - 20 - used);
         for k in 0..2 {
             let r = w
-                .req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"big": big.clone(), "small": format!("{k}")})))
+                .req("PUT", &format!("/act/{o}"), Some(&at), Some(json!({"big": big.clone(), "small": format!("{k}")})))
                 .await;
             assert_eq!(
                 r.status,
@@ -1160,9 +1160,9 @@ async fn prov_the_record_never_surfaces_outside_the_facet() {
         let (n, w) = (b.name, &p.w);
         let (_alice, at, _bob, _bt) = pair();
         let (o, v) = (uniq("sf"), uniq("sv"));
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"k": "1"}))).await;
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&at), Some(json!({"k": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-        let g = w.req("GET", &format!("/v1/{o}"), Some(&at), None).await;
+        let g = w.req("GET", &format!("/act/{o}"), Some(&at), None).await;
         assert!(!g.text.contains("provenance"), "[{n}] representation: {}", g.text);
         w.obj(&at, &v).await;
         w.must_deploy(
@@ -1191,7 +1191,7 @@ async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_re
         };
         let (n, w, wn) = (b.name, &p.w, &pn.w);
         let (anon, named) = (uniq("an"), uniq("nm"));
-        let r = w.req("PUT", &format!("/v1/{anon}"), None, Some(json!({"k": "1"}))).await;
+        let r = w.req("PUT", &format!("/act/{anon}"), None, Some(json!({"k": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] anonymous create: {}", r.text);
         let f = facet(w, None, &anon).await;
         assert_eq!(f.status, StatusCode::OK, "[{n}] {}", f.text);
@@ -1204,12 +1204,12 @@ async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_re
         // anonymous principal by being REFUSED (restact#276: the subject is reserved), so
         // no record can carry it; an ordinary subject records itself.
         let tok = token("anonymous");
-        let r = wn.req("PUT", &format!("/v1/{named}"), Some(&tok), Some(json!({"k": "1"}))).await;
+        let r = wn.req("PUT", &format!("/act/{named}"), Some(&tok), Some(json!({"k": "1"}))).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] named-anonymous create: {}", r.text);
-        let g = wn.req("GET", &format!("/v1/{named}"), Some(&token("alice")), None).await;
+        let g = wn.req("GET", &format!("/act/{named}"), Some(&token("alice")), None).await;
         assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] the refused create left an object: {}", g.text);
         let tok = token("alice");
-        let r = wn.req("PUT", &format!("/v1/{named}"), Some(&tok), Some(json!({"k": "1"}))).await;
+        let r = wn.req("PUT", &format!("/act/{named}"), Some(&tok), Some(json!({"k": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: an ordinary subject creates: {}", r.text);
         let rec = prov(wn, &tok, &named).await;
         stamp(&rec, "created", "alice", None, &format!("[{n}] an ordinary subject"));

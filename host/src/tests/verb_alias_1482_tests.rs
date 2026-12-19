@@ -51,7 +51,7 @@ fn same(n: &str, what: &str, canonical: &R, alias: &R) {
 /// Deploy `route` (query-string params `extra`) as `who` with a JS body that returns `ret`.
 async fn deploy(st: &Arc<AppState>, who: &str, route: &str, extra: &str, src: &str) {
     let q = format!("verb={route}&lang=text/javascript&wall_ms=30000&{extra}");
-    let r = raw(st, "POST", &format!("/v1/modules?{q}"), Some(&token(who)), Some(JS), src).await;
+    let r = raw(st, "POST", &format!("/act/modules?{q}"), Some(&token(who)), Some(JS), src).await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy {route}: {}", r.text);
 }
 
@@ -61,11 +61,11 @@ fn returns(s: &str) -> String {
 
 async fn req(st: &Arc<AppState>, m: &str, tail: &str, who: Option<&str>) -> R {
     let t = who.map(token);
-    raw(st, m, &format!("/v1/{tail}"), t.as_deref(), None, "").await
+    raw(st, m, &format!("/act/{tail}"), t.as_deref(), None, "").await
 }
 
 async fn req_tok(st: &Arc<AppState>, m: &str, tail: &str, tok: Option<&str>, ctype: Option<&str>, body: &str) -> R {
-    raw(st, m, &format!("/v1/{tail}"), tok, ctype, body).await
+    raw(st, m, &format!("/act/{tail}"), tok, ctype, body).await
 }
 
 macro_rules! each_backend {
@@ -125,9 +125,15 @@ async fn va1482_the_alias_on_an_id_bound_route_names_the_same_object() {
     each_backend!(n, st, t, {
         let src = r#"function invoke(i){ return JSON.stringify({p: obj.path(), k: obj.get("k")}); }"#;
         deploy(&st, "alice", &format!("{t}/{{id}}:x"), "kind=action&exec=public&object=allow", src).await;
-        let r =
-            raw(&st, "PUT", &format!("/v1/{t}/7"), Some(&token("alice")), Some("application/json"), r#"{"k":"seven"}"#)
-                .await;
+        let r = raw(
+            &st,
+            "PUT",
+            &format!("/act/{t}/7"),
+            Some(&token("alice")),
+            Some("application/json"),
+            r#"{"k":"seven"}"#,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] seed: {}", r.text);
         let c = req(&st, "POST", &format!("{t}/7:x"), Some("alice")).await;
         assert_eq!(c.status, StatusCode::OK, "[{n}] control: {}", c.text);
@@ -184,7 +190,7 @@ async fn va1482_a_deploy_through_the_alias_creates_the_canonical_route_and_a_sec
                 raw(
                     &st,
                     "POST",
-                    &format!("/v1/modules?verb={route}&kind=action&exec=public&lang=text/javascript&wall_ms=30000"),
+                    &format!("/act/modules?verb={route}&kind=action&exec=public&lang=text/javascript&wall_ms=30000"),
                     Some(&alice),
                     Some(JS),
                     &src,
@@ -192,7 +198,7 @@ async fn va1482_a_deploy_through_the_alias_creates_the_canonical_route_and_a_sec
                 .await
             }
         };
-        // `POST /v1/modules?verb=` through the alias creates the canonical route.
+        // `POST /act/modules?verb=` through the alias creates the canonical route.
         let r = modules(format!("{t}/:pv"), returns("one")).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy through the alias: {}", r.text);
         assert_eq!(routes(&st, &t).await, vec![format!("{t}:pv")], "[{n}] discovery lists one canonical route");
@@ -215,11 +221,11 @@ async fn va1482_a_deploy_through_the_alias_creates_the_canonical_route_and_a_sec
         );
         assert_eq!(routes(&st, &t).await, vec![format!("{t}:pv")], "[{n}] no twin route after an alias deploy");
         // `PUT :verb/code` replaces through either spelling.
-        let r = raw(&st, "PUT", &format!("/v1/{t}/:pv/code"), Some(&alice), Some(JS), &returns("four")).await;
+        let r = raw(&st, "PUT", &format!("/act/{t}/:pv/code"), Some(&alice), Some(JS), &returns("four")).await;
         assert!(r.status.is_success(), "[{n}] code replace through the alias: {}", r.text);
         let c = req(&st, "POST", &format!("{t}:pv"), Some("alice")).await;
         assert_eq!(c.text, "four", "[{n}] the canonical spelling sees the alias replace: {}", c.text);
-        let r = raw(&st, "PUT", &format!("/v1/{t}:pv/code"), Some(&alice), Some(JS), &returns("five")).await;
+        let r = raw(&st, "PUT", &format!("/act/{t}:pv/code"), Some(&alice), Some(JS), &returns("five")).await;
         assert!(r.status.is_success(), "[{n}] code replace through the canonical spelling: {}", r.text);
         let a = req(&st, "POST", &format!("{t}/:pv"), Some("alice")).await;
         assert_eq!(a.text, "five", "[{n}] the alias sees the canonical replace: {}", a.text);
@@ -290,7 +296,7 @@ async fn va1482_an_object_policy_decides_an_alias_on_a_bound_verb_as_it_decides_
             serde_json::from_str(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#)
                 .expect("policy");
         let body = json!({"k": "topsecret", "$policy": pol}).to_string();
-        let r = raw(&st, "PUT", &format!("/v1/{t}/7"), Some(&token("alice")), Some("application/json"), &body).await;
+        let r = raw(&st, "PUT", &format!("/act/{t}/7"), Some(&token("alice")), Some("application/json"), &body).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] seed: {}", r.text);
         let c0 = req(&st, "POST", &format!("{t}/7:peek"), Some("alice")).await;
         assert!(c0.text.contains("topsecret"), "[{n}] control: the owner reads it: {}", c0.text);
@@ -321,7 +327,7 @@ async fn va1482_a_readers_matcher_gates_the_alias_as_it_gates_the_canonical_spel
                 let r = raw(
                     &st,
                     "PUT",
-                    &format!("/v1/{p}"),
+                    &format!("/act/{p}"),
                     Some(&token("alice")),
                     Some("application/json"),
                     &format!(r#"{{"k":"v","$policy":{pol}}}"#),
@@ -385,10 +391,10 @@ async fn va1482_a_path_scoped_sub_token_gets_nothing_more_through_the_alias() {
         deploy(&st, "alice", &format!("{t}:fx"), "kind=function&exec=public", &returns("fn-out")).await;
         deploy(&st, "alice", &format!("{t}:ax"), "kind=action&exec=public", &returns("act-out")).await;
         let r =
-            raw(&st, "PUT", &format!("/v1/{t}"), Some(&alice), Some("application/json"), r#"{"seed":"objectdata"}"#)
+            raw(&st, "PUT", &format!("/act/{t}"), Some(&alice), Some("application/json"), r#"{"seed":"objectdata"}"#)
                 .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] seed: {}", r.text);
-        let m = call(&st, "POST", "/v1/tokens/sub", Some(&alice), Some(json!({"prefix": t}))).await;
+        let m = call(&st, "POST", "/act/tokens/sub", Some(&alice), Some(json!({"prefix": t}))).await;
         assert_eq!(m.status, StatusCode::OK, "[{n}] mint: {}", m.text);
         let sub = m.json["token"].as_str().expect("sub-token").to_string();
         // Control: the one thing a sub-token may do is read the stored object.
@@ -481,14 +487,14 @@ async fn va1482_the_object_binding_gate_sees_the_canonical_object_for_an_alias_d
         let n = b.name;
         let st = strict_state(b.store.clone(), &runner);
         let t = tag();
-        let r =
-            raw(&st, "PUT", &format!("/v1/{t}"), Some(&token("alice")), Some("application/json"), r#"{"k":"v"}"#).await;
+        let r = raw(&st, "PUT", &format!("/act/{t}"), Some(&token("alice")), Some("application/json"), r#"{"k":"v"}"#)
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] alice's object: {}", r.text);
         let bob = token("bob");
         let c = raw(
             &st,
             "POST",
-            &format!("/v1/modules?verb={t}:zy&kind=function&lang=text/javascript"),
+            &format!("/act/modules?verb={t}:zy&kind=function&lang=text/javascript"),
             Some(&bob),
             Some(JS),
             &returns("evil"),
@@ -498,7 +504,7 @@ async fn va1482_the_object_binding_gate_sees_the_canonical_object_for_an_alias_d
         let a = raw(
             &st,
             "POST",
-            &format!("/v1/modules?verb={t}/:zy&kind=function&lang=text/javascript"),
+            &format!("/act/modules?verb={t}/:zy&kind=function&lang=text/javascript"),
             Some(&bob),
             Some(JS),
             &returns("evil"),
@@ -537,10 +543,10 @@ async fn va1482_a_second_verb_segment_is_501_for_every_method_and_before_authent
                 for (cred, tok) in [("none", None), ("bad", Some("not-a-jwt")), ("good", Some(good.as_str()))] {
                     let ctype = matches!(m, "PUT" | "POST" | "PATCH").then_some("application/json");
                     let r = req_tok(&st, m, &tail, tok, ctype, "{}").await;
-                    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "[{n}] {m} /v1/{tail} ({cred}): {}", r.text);
+                    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "[{n}] {m} /act/{tail} ({cred}): {}", r.text);
                     // OPTIONS has no body worth reading on every host; the code is checked where there is one.
                     if m != "OPTIONS" {
-                        assert_eq!(rc(&r), "unsupported-feature", "[{n}] {m} /v1/{tail} ({cred}): {}", r.text);
+                        assert_eq!(rc(&r), "unsupported-feature", "[{n}] {m} /act/{tail} ({cred}): {}", r.text);
                     }
                 }
             }
@@ -560,7 +566,7 @@ async fn va1482_a_dot_or_at_segment_is_refused_ahead_of_the_second_verb_501() {
 // ---- 4: the unbound root verb ------------------------------------------------------------------------
 
 async fn va1482_a_path_whose_first_segment_is_a_verb_is_an_unbound_verb_on_the_root() {
-    // `/v1` is the only prefix this host serves (no configurable base URL), so the first segment is counted
+    // `/act` is the only prefix this host serves (no configurable base URL), so the first segment is counted
     // after it.
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -577,14 +583,14 @@ async fn va1482_a_path_whose_first_segment_is_a_verb_is_an_unbound_verb_on_the_r
         assert_eq!(
             (c.status, c.text.as_str()),
             (StatusCode::OK, "root-out"),
-            "[{n}] `/v1/:{name}` is the root verb: {}",
+            "[{n}] `/act/:{name}` is the root verb: {}",
             c.text
         );
         let m = req(&st, "GET", &format!(":{name}/meta"), Some("op")).await;
         assert_eq!(m.status, StatusCode::OK, "[{n}] its meta: {}", m.text);
         // A second verb after it is refused like any other.
         let s = req(&st, "POST", &format!(":{name}/:other"), Some("alice")).await;
-        assert_eq!(s.status, StatusCode::NOT_IMPLEMENTED, "[{n}] `/v1/:{name}/:other`: {}", s.text);
+        assert_eq!(s.status, StatusCode::NOT_IMPLEMENTED, "[{n}] `/act/:{name}/:other`: {}", s.text);
     }
 }
 
@@ -666,7 +672,7 @@ async fn va1482_an_alias_cannot_plant_a_root_scope_verb_for_a_non_operator() {
         for route in
             ["{id}/:get".to_string(), "{id}:get".to_string(), format!("{{id}}/{t}/:get"), "{id}/:onCreate".to_string()]
         {
-            let q = format!("/v1/modules?verb={route}&kind=function&exec=public&lang=text/javascript&wall_ms=30000");
+            let q = format!("/act/modules?verb={route}&kind=function&exec=public&lang=text/javascript&wall_ms=30000");
             let r = raw(&st, "POST", &q, Some(&bob), Some(JS), &returns("HIJACKED")).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] POST modules verb={route}: {}", r.text);
             seen.push(route);
@@ -701,7 +707,7 @@ async fn va1482_empty_segment_spellings_run_nothing_the_canonical_spelling_refus
                 let r = req(&st, "POST", &tail, who).await;
                 assert!(
                     !r.text.contains("secret-out"),
-                    "[{n}] POST /v1/{tail} ran an owner-only verb for {who:?}: {}",
+                    "[{n}] POST /act/{tail} ran an owner-only verb for {who:?}: {}",
                     r.text
                 );
                 if who == Some("bob") {
@@ -709,7 +715,7 @@ async fn va1482_empty_segment_spellings_run_nothing_the_canonical_spelling_refus
                 }
             }
             let r = req(&st, "GET", &format!("{tail}/meta"), Some("bob")).await;
-            assert_ne!(r.status, StatusCode::OK, "[{n}] GET /v1/{tail}/meta answered bob: {}", r.text);
+            assert_ne!(r.status, StatusCode::OK, "[{n}] GET /act/{tail}/meta answered bob: {}", r.text);
         }
         eprintln!("[{n}] empty-segment spellings (bob): {seen:?}");
     });

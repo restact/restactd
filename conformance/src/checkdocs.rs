@@ -453,6 +453,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-STRIPE" HttpVerbs "Scheme rules";
     "OPT/JS-OBJECT-DENY" Core "Capability Model";
+    "OPT/GRANT-FLAGS" Core "Verb declaration (deployment profile)";
     "OPT/LIM-03" Core "Resource Limits";
     "OPT/OBJACCESS-01" Core "Native representation";
     "OPT/OBJACCESS-02" Core "Native representation";

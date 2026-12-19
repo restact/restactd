@@ -38,7 +38,7 @@ A verb is a function or an action. A function has no side effects, is called wit
 
    ```sh
    curl -gX POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
-     'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript&produces=text/plain'
+     'localhost:8080/act/modules?verb=greet:hello&kind=function&lang=text/javascript&produces=text/plain'
    ```
 
    `produces=text/plain` declares that the response is text. A script verb answers `application/json` unless it declares another type, so a verb that returns text sets `produces=text/plain`.
@@ -48,19 +48,19 @@ A verb is a function or an action. A function has no side effects, is called wit
 3. Call it.
 
    ```sh
-   curl -g 'localhost:8080/v1/greet:hello?input=Ada'
+   curl -g 'localhost:8080/act/greet:hello?input=Ada'
    ```
 
    ```text
    Hello, Ada!
    ```
 
-   A request body works too: `curl -g -X GET --data-binary 'Grace' localhost:8080/v1/greet:hello`.
+   A request body works too: `curl -g -X GET --data-binary 'Grace' localhost:8080/act/greet:hello`.
 
 4. Try the wrong method. The host enforces the function/action split.
 
    ```sh
-   curl -gX POST localhost:8080/v1/greet:hello
+   curl -gX POST localhost:8080/act/greet:hello
    ```
 
    ```json
@@ -85,19 +85,19 @@ function invoke(input) {
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
-  'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript'
-curl -g 'localhost:8080/v1/greet:hello?input=Ada'
+  'localhost:8080/act/modules?verb=greet:hello&kind=function&lang=text/javascript'
+curl -g 'localhost:8080/act/greet:hello?input=Ada'
 ```
 
 ```json
 {"greeting":"Hello, Ada!","length":3}
 ```
 
-`GET /v1/greet:hello/code` with `Accept: text/javascript` returns the stored source. A script that does not parse is refused at upload with `422` and `restact_code: invalid-source`, and the stored version stays as it was:
+`GET /act/greet:hello/code` with `Accept: text/javascript` returns the stored source. A script that does not parse is refused at upload with `422` and `restact_code: invalid-source`, and the stored version stays as it was:
 
 ```sh
 curl -gX PUT -H 'Content-Type: text/javascript' --data-binary 'function invoke( {' \
-  localhost:8080/v1/greet:hello/code
+  localhost:8080/act/greet:hello/code
 ```
 
 ```json
@@ -120,10 +120,10 @@ function invoke(input) {
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/modules?verb=pages/%7Bid%7D:view&kind=action&lang=text/javascript'
-curl -gX POST localhost:8080/v1/pages/home:view
-curl -gX POST localhost:8080/v1/pages/home:view
-curl localhost:8080/v1/pages/home
+  'localhost:8080/act/modules?verb=pages/%7Bid%7D:view&kind=action&lang=text/javascript'
+curl -gX POST localhost:8080/act/pages/home:view
+curl -gX POST localhost:8080/act/pages/home:view
+curl localhost:8080/act/pages/home
 ```
 
 ```json
@@ -189,7 +189,7 @@ function invoke(input) {
 On a host with no authentication configured, every caller is anonymous and the answer is `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`. Absent values are `undefined`, so `JSON.stringify` leaves them out. With a bearer token for `alice` that carries `roles: ["editor"]`:
 
 ```sh
-curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
+curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/act/util:whoami
 ```
 
 ```json
@@ -205,13 +205,13 @@ curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return i.toUpperCase(); }' \
-  'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
+  'localhost:8080/act/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
 
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return compose("util:shout", "hello " + i); }' \
-  'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
+  'localhost:8080/act/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
 
-curl -g 'localhost:8080/v1/util:greetLoud?input=ada'
+curl -g 'localhost:8080/act/util:greetLoud?input=ada'
 ```
 
 ```text
@@ -276,7 +276,7 @@ function invoke(input) {
 |---|---|
 | Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `Uint8Array.fromBase64`, `toBase64`, `fromHex` and `toHex`, iterator helpers, `atob`/`btoa`, `encodeURIComponent`, `performance.now`, `DOMException` | `fetch`, `XMLHttpRequest`, `WebSocket`, sockets, a filesystem, `Request`, `Response`, `FormData`, `Worker`, `WebAssembly` |
 | `TextEncoder`, `TextDecoder`, `crypto`, `structuredClone`, `URL`, `URLSearchParams`, `self`, `navigator.userAgent` and `reportError`, with the limits [below](#web-platform-globals) | `setTimeout`, `setInterval`, `setImmediate`, `require`, ES `import`, `Buffer`, `process`, `Intl`, `Temporal`, streams, `localStorage`, `indexedDB`; the rest are [listed below](#left-out-on-purpose) with a reason each |
-| `log` and `console.log`, `info`, `debug`, `warn` and `error` (below), `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb has the event grant), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | Other `console` methods (`table`, `group`, `time`, `assert`, `trace` and the rest) |
+| `log` and `console.log`, `info`, `debug`, `warn` and `error` (below), `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb is deployed with `event=allow`), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | Other `console` methods (`table`, `group`, `time`, `assert`, `trace` and the rest) |
 | Promises: an `async` entry point, `.then`, `await` and `queueMicrotask` | Waiting on anything outside the call: a promise that never settles ends the call `422` `script-error` |
 
 ### Web platform globals

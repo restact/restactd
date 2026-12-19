@@ -232,13 +232,13 @@ fn spinning_worker(env: &[(&str, &str)]) -> Option<(Host, u32, Reap)> {
     let code = http(
         h.port,
         "POST",
-        "/v1/modules?verb=spin/1:burn&kind=action&lang=text/javascript&wall_ms=20000&fuel=100000000000",
+        "/act/modules?verb=spin/1:burn&kind=action&lang=text/javascript&wall_ms=20000&fuel=100000000000",
         "function invoke(i){ while(true){} }",
     );
     assert_eq!(code, 201, "deploying the spinning verb");
     let port = h.port;
     std::thread::spawn(move || {
-        http(port, "POST", "/v1/spin/1:burn", "x");
+        http(port, "POST", "/act/spin/1:burn", "x");
     });
     let end = Instant::now() + Duration::from_secs(60);
     let mut seen_since: Option<Instant> = None;

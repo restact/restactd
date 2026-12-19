@@ -51,23 +51,23 @@ async fn req(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: Option<
 }
 
 async fn put_obj(st: &Arc<AppState>, obj: &str, tok: &str, body: Value) -> Resp {
-    req(st, "PUT", &format!("/v1/{obj}"), tok, Some("application/json"), body.to_string().into_bytes()).await
+    req(st, "PUT", &format!("/act/{obj}"), tok, Some("application/json"), body.to_string().into_bytes()).await
 }
 
 async fn deploy(st: &Arc<AppState>, obj: &str, tok: &str) -> Resp {
-    req(st, "POST", &format!("/v1/modules?verb={obj}:v&kind=action"), tok, Some("application/wasm"), wasm()).await
+    req(st, "POST", &format!("/act/modules?verb={obj}:v&kind=action"), tok, Some("application/wasm"), wasm()).await
 }
 
 /// The verb's meta document, the observable "nothing changed" witness (404 when absent).
 async fn meta(st: &Arc<AppState>, obj: &str, tok: &str) -> Resp {
-    req(st, "GET", &format!("/v1/{obj}:v/meta"), tok, None, Vec::new()).await
+    req(st, "GET", &format!("/act/{obj}:v/meta"), tok, None, Vec::new()).await
 }
 
 /// Every route that defines, replaces or removes the verb `obj:v`, with a label.
 async fn mutate_every_way(st: &Arc<AppState>, obj: &str, tok: &str) -> Vec<(&'static str, Resp)> {
-    let u = format!("/v1/{obj}:v");
+    let u = format!("/act/{obj}:v");
     vec![
-        ("POST /v1/modules (replace)", deploy(st, obj, tok).await),
+        ("POST /act/modules (replace)", deploy(st, obj, tok).await),
         ("PUT :v/code", req(st, "PUT", &format!("{u}/code"), tok, Some("application/wasm"), wasm()).await),
         (
             "PUT :v/policy",
@@ -150,9 +150,9 @@ async fn an_owner_the_object_write_policy_admits_still_manages_its_verbs() {
         }
         assert_eq!(put_obj(&st, &obj, &tok, body).await.status, StatusCode::CREATED);
         assert_eq!(deploy(&st, &obj, &tok).await.status, StatusCode::CREATED, "{policy:?} deploy");
-        let r = req(&st, "PUT", &format!("/v1/{obj}:v/code"), &tok, Some("application/wasm"), wasm()).await;
+        let r = req(&st, "PUT", &format!("/act/{obj}:v/code"), &tok, Some("application/wasm"), wasm()).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "{policy:?} replace: {}", r.text);
-        let r = req(&st, "DELETE", &format!("/v1/{obj}:v/code"), &tok, None, Vec::new()).await;
+        let r = req(&st, "DELETE", &format!("/act/{obj}:v/code"), &tok, None, Vec::new()).await;
         assert!(r.status.is_success(), "{policy:?} remove: {} {}", r.status, r.text);
     }
 }
@@ -218,7 +218,7 @@ async fn a_write_delegation_for_an_owner_left_out_is_refused_and_one_for_an_admi
     let open = uniq("open");
     assert_eq!(put_obj(&st, &open, &a, json!({"k": "v"})).await.status, StatusCode::CREATED);
     assert_eq!(deploy(&st, &open, &a).await.status, StatusCode::CREATED);
-    let r = req(&st, "PUT", &format!("/v1/{open}:v/code"), &dt, Some("application/wasm"), wasm()).await;
+    let r = req(&st, "PUT", &format!("/act/{open}:v/code"), &dt, Some("application/wasm"), wasm()).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "a write delegation on an admitted owner's object: {}", r.text);
 }
 
@@ -232,7 +232,7 @@ async fn a_path_scoped_sub_token_and_a_read_only_delegation_define_no_verb() {
     let obj = uniq("conf");
     assert_eq!(put_obj(&st, &obj, &a, json!({"k": "v"})).await.status, StatusCode::CREATED);
     assert_eq!(deploy(&st, &obj, &a).await.status, StatusCode::CREATED);
-    let m = call(&st, "POST", "/v1/tokens/sub", Some(&a), Some(json!({"prefix": obj}))).await;
+    let m = call(&st, "POST", "/act/tokens/sub", Some(&a), Some(json!({"prefix": obj}))).await;
     assert_eq!(m.status, StatusCode::OK, "mint sub-token: {}", m.text);
     let sub = m.json["token"].as_str().expect("sub-token").to_string();
     let g = create(&st, &a, &actor, json!({"read_only": true})).await;
@@ -242,7 +242,7 @@ async fn a_path_scoped_sub_token_and_a_read_only_delegation_define_no_verb() {
         .expect("access_token")
         .to_string();
     // Control: the sub-token reads in its prefix, so a 403 below is the write refusal.
-    assert_eq!(req(&st, "GET", &format!("/v1/{obj}"), &sub, None, Vec::new()).await.status, StatusCode::OK);
+    assert_eq!(req(&st, "GET", &format!("/act/{obj}"), &sub, None, Vec::new()).await.status, StatusCode::OK);
     let before = meta(&st, &obj, &a).await;
     for (who, tok) in [("sub-token", &sub), ("read-only delegation", &ro)] {
         for (label, r) in mutate_every_way(&st, &obj, tok).await {

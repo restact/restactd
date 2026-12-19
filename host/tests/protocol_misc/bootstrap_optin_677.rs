@@ -89,14 +89,14 @@ impl Host {
     }
     /// The demo verb is an action; the body is incidental.
     fn demo_run(&self) -> u16 {
-        self.call("POST", "/v1/demo:run", "text/plain", b"count w x y z")
+        self.call("POST", "/act/demo:run", "text/plain", b"count w x y z")
     }
     fn deploy_js(&self, verb: &str) -> u16 {
-        let q = format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000");
+        let q = format!("/act/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000");
         self.call("POST", &q, "text/javascript", JS_HELLO.as_bytes())
     }
     fn deploy_py(&self, verb: &str) -> u16 {
-        let q = format!("/v1/modules?verb={verb}&kind=function&lang=text/x-python&wall_ms=30000");
+        let q = format!("/act/modules?verb={verb}&kind=function&lang=text/x-python&wall_ms=30000");
         self.call("POST", &q, "text/x-python", b"def invoke(input):\n    return 'hello'\n")
     }
     fn reset(&self) -> u16 {
@@ -203,10 +203,10 @@ fn assert_seeded(name: &str, h: &Host) {
         h.output()
     );
     assert_eq!(h.demo_run() / 100, 2, "[{name}] demo:run is deployed");
-    assert_eq!(h.get("/v1/hello:greet"), 200, "[{name}] hello:greet is deployed");
-    assert_eq!(h.get("/v1/whoami:me"), 200, "[{name}] whoami:me is deployed");
-    assert_eq!(h.get("/v1/docs/README"), 200, "[{name}] the docs object is seeded");
-    assert_eq!(h.get("/v1/docs/README:renderHTML"), 200, "[{name}] docs:renderHTML is deployed");
+    assert_eq!(h.get("/act/hello:greet"), 200, "[{name}] hello:greet is deployed");
+    assert_eq!(h.get("/act/whoami:me"), 200, "[{name}] whoami:me is deployed");
+    assert_eq!(h.get("/act/docs/README"), 200, "[{name}] the docs object is seeded");
+    assert_eq!(h.get("/act/docs/README:renderHTML"), 200, "[{name}] docs:renderHTML is deployed");
 }
 
 /// Nothing is seeded: none of the surfaces exist, and no line claims they do.
@@ -216,10 +216,10 @@ fn assert_unseeded(name: &str, h: &Host) {
     let out = h.output();
     assert!(!out.contains("seed: "), "[{name}] no 'seed: ...' line is printed:\n{out}");
     assert_eq!(h.demo_run(), 404, "[{name}] no demo:run");
-    assert_eq!(h.get("/v1/hello:greet"), 404, "[{name}] no hello:greet");
-    assert_eq!(h.get("/v1/whoami:me"), 404, "[{name}] no whoami:me");
-    assert_eq!(h.get("/v1/docs/README"), 404, "[{name}] no docs/<page> object");
-    assert_eq!(h.get("/v1/docs/README:renderHTML"), 404, "[{name}] no docs:renderHTML");
+    assert_eq!(h.get("/act/hello:greet"), 404, "[{name}] no hello:greet");
+    assert_eq!(h.get("/act/whoami:me"), 404, "[{name}] no whoami:me");
+    assert_eq!(h.get("/act/docs/README"), 404, "[{name}] no docs/<page> object");
+    assert_eq!(h.get("/act/docs/README:renderHTML"), 404, "[{name}] no docs:renderHTML");
     let disc =
         ureq::get(&format!("{}/.well-known/restact", h.base)).call().unwrap().into_body().read_to_string().unwrap();
     assert!(!disc.contains("docs:renderHTML"), "[{name}] discovery does not list docs:renderHTML");
@@ -240,7 +240,11 @@ fn unset_seeds_no_content_but_registers_the_runner() {
         assert_unseeded(name, &h);
         // The JS runner is the scripting tier, not seeded content: a deploy still works.
         assert_eq!(h.deploy_js("mine:hello"), 201, "[{name}] the runner is registered with nothing seeded");
-        assert_eq!(h.call("POST", "/v1/mine:hello", "application/json", b"{}"), 200, "[{name}] the deployed verb runs");
+        assert_eq!(
+            h.call("POST", "/act/mine:hello", "application/json", b"{}"),
+            200,
+            "[{name}] the deployed verb runs"
+        );
         assert_eq!(h.deploy_py("minepy:hello"), 201, "[{name}] the Python runner is registered with nothing seeded");
     }
 }
@@ -276,8 +280,8 @@ fn admin_reset_with_nothing_seeded_reseeds_nothing_and_with_bundles_reseeds() {
         assert_eq!(h.demo_run() / 100, 2, "[{name}] control: seeded at boot");
         assert_eq!(h.reset(), 200);
         assert_eq!(h.demo_run() / 100, 2, "[{name}] set: reset re-seeds demo:run");
-        assert_eq!(h.get("/v1/hello:greet"), 200, "[{name}] set: reset re-seeds hello:greet");
-        assert_eq!(h.get("/v1/docs/README:renderHTML"), 200, "[{name}] set: reset re-seeds docs");
+        assert_eq!(h.get("/act/hello:greet"), 200, "[{name}] set: reset re-seeds hello:greet");
+        assert_eq!(h.get("/act/docs/README:renderHTML"), 200, "[{name}] set: reset re-seeds docs");
     }
 }
 

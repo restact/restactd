@@ -602,13 +602,15 @@ impl WasmtimeExecutor {
                 data: spec.granted_data,
                 event: spec.granted_event,
                 llm: spec.granted_llm,
+                held: Default::default(),
+                settled: true,
             },
             source_media_type: super::NATIVE_SOURCE_MEDIA_TYPE.to_string(),
             source_sha256: None,
             produces: spec.produces,
             // ADR-0102: native (host-registered) verbs carry no description —
             // the ADR's declared-at-deploy surface is `?description=` on
-            // `POST /v1/modules`, which a native verb never goes through.
+            // `POST /act/modules`, which a native verb never goes through.
             description: None,
             requires: Vec::new(),
             schemas: Default::default(),

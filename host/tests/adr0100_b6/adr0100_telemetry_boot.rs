@@ -222,7 +222,7 @@ impl HostProc {
     }
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
-        let url = format!("{}/v1/modules", self.base);
+        let url = format!("{}/act/modules", self.base);
         let req = http()
             .post(&url)
             .header("Content-Type", "text/javascript")
@@ -235,7 +235,7 @@ impl HostProc {
     }
 
     fn post_route(&self, route: &str, body: &str) -> u16 {
-        let url = format!("{}/v1/{route}", self.base);
+        let url = format!("{}/act/{route}", self.base);
         status_of(http().post(&url).send(body))
     }
 
@@ -537,7 +537,7 @@ fn adr0100_t2_worker_child_prints_no_telemetry_line_under_process_isolation() {
 /// is the conversion gate B.6 must not break).
 fn adr0100_t3i_access_log_line_is_byte_identical_baseline() {
     let host = HostProc::start(None, &[("RESTACT_ACCESS_LOG", "1")]);
-    assert_eq!(host.get_url("/v1"), 200);
+    assert_eq!(host.get_url("/act"), 200);
     host.settle();
     let stderr = host.stderr_text();
     // Line-anchored on purpose: a substring count would still pass if the
@@ -545,11 +545,11 @@ fn adr0100_t3i_access_log_line_is_byte_identical_baseline() {
     // which is exactly the regression this gate exists to catch (ADR-0100 D3,
     // RA6). The line must START with the grammar and end with `status=200`.
     let access_lines: Vec<&str> =
-        stderr.lines().filter(|l| l.contains("access method=GET path=/v1 subject=")).collect();
+        stderr.lines().filter(|l| l.contains("access method=GET path=/act subject=")).collect();
     assert_eq!(access_lines.len(), 1, "exactly one access line expected; full stderr:\n{stderr}");
     let line = access_lines[0];
     assert!(
-        line.starts_with("access method=GET path=/v1 subject=") && line.ends_with(" status=200"),
+        line.starts_with("access method=GET path=/act subject=") && line.ends_with(" status=200"),
         "the access-log line must be byte-identical today and after conversion — no prefix, \
          no suffix; got {line:?}\nfull stderr:\n{stderr}"
     );
@@ -642,7 +642,7 @@ fn adr0100_i4_invalid_restact_log_filter_is_a_fatal_boot_refusal() {
 /// with no exemption.
 fn adr0100_t4_json_format_every_line_after_boot_parses_and_access_message_matches_text() {
     let host = HostProc::start(None, &[("RESTACT_LOG_FORMAT", "json"), ("RESTACT_ACCESS_LOG", "1")]);
-    assert_eq!(host.get_url("/v1"), 200);
+    assert_eq!(host.get_url("/act"), 200);
     host.settle();
     let stderr = host.stderr_text();
     let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -669,7 +669,7 @@ fn adr0100_t4_json_format_every_line_after_boot_parses_and_access_message_matche
             assert!(obj.contains_key(field), "JSON line missing required field `{field}`: {line}");
         }
         if let Some(msg) = obj.get("message").and_then(|m| m.as_str()) {
-            if msg.starts_with("access method=GET path=/v1 subject=") {
+            if msg.starts_with("access method=GET path=/act subject=") {
                 saw_access_message = true;
             }
         }
@@ -677,7 +677,7 @@ fn adr0100_t4_json_format_every_line_after_boot_parses_and_access_message_matche
     assert!(
         saw_access_message,
         "expected one JSON line whose `message` field equals the text-format access-log \
-         grammar (`access method=GET path=/v1 subject=…`); full stderr:\n{stderr}"
+         grammar (`access method=GET path=/act subject=…`); full stderr:\n{stderr}"
     );
 }
 
@@ -693,11 +693,11 @@ fn adr0100_t5_restact_log_error_hides_access_but_not_fatal() {
     // (a) RED — the access line (info) must be filtered out.
     {
         let host = HostProc::start(None, &[("RESTACT_LOG", "error"), ("RESTACT_ACCESS_LOG", "1")]);
-        assert_eq!(host.get_url("/v1"), 200);
+        assert_eq!(host.get_url("/act"), 200);
         host.settle();
         let stderr = host.stderr_text();
         assert!(
-            !stderr.contains("access method=GET path=/v1 subject="),
+            !stderr.contains("access method=GET path=/act subject="),
             "RESTACT_LOG=error must hide the info-level access line via a live EnvFilter; \
              full stderr:\n{stderr}"
         );
@@ -730,9 +730,9 @@ fn adr0100_t5_restact_log_error_hides_access_but_not_fatal() {
 
 fn adr0100_m6_get_sse_access_line_is_logged() {
     let host = HostProc::start(None, &[("RESTACT_ACCESS_LOG", "1")]);
-    assert_eq!(host.put_url("/v1/m6sse/1", r#"{"v":"1"}"#), 201, "seed object PUT should succeed");
+    assert_eq!(host.put_url("/act/m6sse/1", r#"{"v":"1"}"#), 201, "seed object PUT should succeed");
     assert_eq!(
-        host.get_sse_url("/v1/m6sse/1"),
+        host.get_sse_url("/act/m6sse/1"),
         200,
         "an SSE subscribe on an existing bare object should open the event stream"
     );
@@ -891,14 +891,14 @@ fn visit_rs_files(dir: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {
 // ═════════════════════════════════════════════════════════════════════════
 
 // ═════════════════════════════════════════════════════════════════════════
-// B.5b item 7 — RESTACT_LOG_FORMAT=json: the access line for `GET /v1` (the
+// B.5b item 7 — RESTACT_LOG_FORMAT=json: the access line for `GET /act` (the
 // object COLLECTION endpoint, `list_objects_handler`) carries a non-empty
 // `span_id` once its request is wrapped in a span.
 //
-// `GET /v1` is deliberately chosen over the `/v1/{*path}` wildcard: it was
+// `GET /act` is deliberately chosen over the `/act/{*path}` wildcard: it was
 // originally picked because `http_server_span_middleware` was scoped to the
 // wildcard route only, making a wildcard GET vacuously green. B3
-// later made `http.server` ROUTER-WIDE, so `GET /v1` now
+// later made `http.server` ROUTER-WIDE, so `GET /act` now
 // gets exactly the same span coverage every other route does — the pin
 // below is a plain regression guard today, not a B.5b RED, but the request
 // choice is kept for continuity with the rest of this file's history.
@@ -916,7 +916,7 @@ fn visit_rs_files(dir: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {
 // ═════════════════════════════════════════════════════════════════════════
 fn adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonempty_span_id() {
     let host = HostProc::start(None, &[("RESTACT_LOG_FORMAT", "json"), ("RESTACT_ACCESS_LOG", "1")]);
-    assert_eq!(host.get_url("/v1"), 200);
+    assert_eq!(host.get_url("/act"), 200);
     host.settle();
     let stderr = host.stderr_text();
 
@@ -930,16 +930,16 @@ fn adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonem
             continue;
         };
         let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
-        if msg.starts_with("access method=GET path=/v1 subject=") {
+        if msg.starts_with("access method=GET path=/act subject=") {
             access_span_id = v.get("span_id").and_then(|s| s.as_str()).map(str::to_string);
             access_trace_id = v.get("trace_id").and_then(|s| s.as_str()).map(str::to_string);
         }
     }
     let access_span_id =
-        access_span_id.unwrap_or_else(|| panic!("expected a JSON access line for GET /v1; full stderr:\n{stderr}"));
+        access_span_id.unwrap_or_else(|| panic!("expected a JSON access line for GET /act; full stderr:\n{stderr}"));
     assert!(
         !access_span_id.is_empty() && access_span_id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-        "GET /v1's access line must carry a non-empty LOWERCASE-hex span_id once the request is \
+        "GET /act's access line must carry a non-empty LOWERCASE-hex span_id once the request is \
          wrapped in a span (ADR-0100 B.5b — router-wide http.server, B3); got {access_span_id:?}; \
          full stderr:\n{stderr}"
     );
@@ -1032,11 +1032,11 @@ fn adr0100_d3_explicit_restact_log_info_still_admits_third_party_events() {
 /// `restact`-prefixed targets, not silence them along with everything else.
 fn adr0100_d3_default_filter_still_admits_restact_access() {
     let host = HostProc::start(None, &[("RESTACT_ACCESS_LOG", "1")]);
-    assert_eq!(host.get_url("/v1"), 200);
+    assert_eq!(host.get_url("/act"), 200);
     host.settle();
     let stderr = host.stderr_text();
     assert!(
-        stderr.contains("access method=GET path=/v1 subject="),
+        stderr.contains("access method=GET path=/act subject="),
         "the default filter must still admit this crate's own `restact.access` target at info; \
          full stderr:\n{stderr}"
     );

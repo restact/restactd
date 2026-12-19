@@ -1,4 +1,4 @@
-//! Delegation grants API (ADR-0109 D1/D2): `/v1/tokens/grants`.
+//! Delegation grants API (ADR-0109 D1/D2): `/act/tokens/grants`.
 //!
 //! A **grant** is a durable, server-held record: one principal (the subject)
 //! lets one actor act for them, within bounds. This module is the subject's
@@ -10,7 +10,7 @@
 //!
 //! **Unadvertised.** While a server does not advertise `delegated-tokens` (D12), the
 //! router mounts [`dark_routes`]: every method on the grants paths and
-//! on `/v1/tokens/exchange` answers `404`, the same problem a path that does
+//! on `/act/tokens/exchange` answers `404`, the same problem a path that does
 //! not exist answers. [`live_routes`] is mounted when delegation is live
 //! (`delegation_live`), and by the test-only [`test_router`].
 //!
@@ -70,17 +70,17 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
     use axum::routing::{get, post};
     axum::Router::new()
         .route(
-            "/v1/tokens/grants",
+            "/act/tokens/grants",
             post(create_grant).get(list_grants).options(options_collection).fallback(collection_not_allowed),
         )
         .route(
-            "/v1/tokens/grants/{id}",
+            "/act/tokens/grants/{id}",
             get(get_grant).patch(patch_grant).delete(delete_grant).options(options_item).fallback(item_not_allowed),
         )
         // The exchange (D3) and the client-actor redeem (D8). The static
         // `redeem` segment wins over `{id}`.
-        .route("/v1/tokens/exchange", post(exchange).options(options_post).fallback(post_not_allowed))
-        .route("/v1/tokens/grants/redeem", post(redeem).options(options_post).fallback(post_not_allowed))
+        .route("/act/tokens/exchange", post(exchange).options(options_post).fallback(post_not_allowed))
+        .route("/act/tokens/grants/redeem", post(redeem).options(options_post).fallback(post_not_allowed))
         // The fallback 405 and the framework's 413 / path-rejection responses are `no-store`
         // too (D2: every response).
         .layer(axum::middleware::map_response(|r: Response| async move { ns(r) }))
@@ -108,9 +108,9 @@ pub(crate) fn is_reserved_object_path(p: &str) -> bool {
 /// answers `404`, `OPTIONS` and `HEAD` included, with no auth work done.
 pub(crate) fn dark_routes() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
-        .route("/v1/tokens/grants", any(crate::http_util::not_found))
-        .route("/v1/tokens/grants/{id}", any(crate::http_util::not_found))
-        .route("/v1/tokens/exchange", any(crate::http_util::not_found))
+        .route("/act/tokens/grants", any(crate::http_util::not_found))
+        .route("/act/tokens/grants/{id}", any(crate::http_util::not_found))
+        .route("/act/tokens/exchange", any(crate::http_util::not_found))
 }
 
 /// How long a client actor's one-time `code` lives (D8 step 3).
@@ -438,7 +438,7 @@ fn rate_limited(subject: &str) -> Option<Response> {
 
 // ---- handlers -----------------------------------------------------------------
 
-/// `POST /v1/tokens/grants` (D2): `201` with the grant.
+/// `POST /act/tokens/grants` (D2): `201` with the grant.
 async fn create_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let (principal, subject) = match gate(&state, &headers, true, &body).await {
         Ok(v) => v,
@@ -525,7 +525,7 @@ async fn create_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, bo
     .await;
     match made {
         Ok(true) => {
-            crate::access_log("POST", "/v1/tokens/grants", &subject, StatusCode::CREATED);
+            crate::access_log("POST", "/act/tokens/grants", &subject, StatusCode::CREATED);
             let mut body = wire(&rec);
             if let (Some(code), Some(o)) = (code, body.as_object_mut()) {
                 // Shown once, here; the list and the read never carry it.
@@ -543,7 +543,7 @@ async fn create_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, bo
     }
 }
 
-/// `GET /v1/tokens/grants` (D2): the caller's own live grants, newest first,
+/// `GET /act/tokens/grants` (D2): the caller's own live grants, newest first,
 /// `pageSize` / `pageToken` / `nextPageToken` as draft §Collections defines.
 async fn list_grants(State(state): State<Arc<AppState>>, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
     let (_, subject) = match gate(&state, &headers, false, &[]).await {
@@ -614,7 +614,7 @@ fn own_live(st: &AppState, subject: &str, id: &str, now: u64) -> std::io::Result
     Ok(st.store.grants_of_subject(subject)?.into_iter().find(|g| g.id == id && g.is_live(now)))
 }
 
-/// `GET /v1/tokens/grants/{id}` (D2).
+/// `GET /act/tokens/grants/{id}` (D2).
 async fn get_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
@@ -628,7 +628,7 @@ async fn get_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(
     }
 }
 
-/// `PATCH /v1/tokens/grants/{id}` (D2): any of `read_only`, `ttl_seconds`
+/// `PATCH /act/tokens/grants/{id}` (D2): any of `read_only`, `ttl_seconds`
 /// (resets `expires_at` from now, clamped) and `label`. Every PATCH re-captures
 /// the snapshot from the PRESENTING credential (replace, not merge), whether or
 /// not it changed any other field. All validation precedes any write, so a
@@ -675,7 +675,7 @@ async fn patch_grant(
     .await;
     match updated {
         Ok(Some(g)) => {
-            crate::access_log("PATCH", "/v1/tokens/grants", &subject, StatusCode::OK);
+            crate::access_log("PATCH", "/act/tokens/grants", &subject, StatusCode::OK);
             ok_json(StatusCode::OK, wire(&g))
         }
         Ok(None) => not_found(),
@@ -683,7 +683,7 @@ async fn patch_grant(
     }
 }
 
-/// `DELETE /v1/tokens/grants/{id}` (D2): `204`, the grant is revoked (its
+/// `DELETE /act/tokens/grants/{id}` (D2): `204`, the grant is revoked (its
 /// record is removed). Again, or for another's grant: `404`.
 async fn delete_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let (_, subject) = match gate(&state, &headers, false, &[]).await {
@@ -702,7 +702,7 @@ async fn delete_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Pa
     .await;
     match revoked {
         Ok(true) => {
-            crate::access_log("DELETE", "/v1/tokens/grants", &subject, StatusCode::NO_CONTENT);
+            crate::access_log("DELETE", "/act/tokens/grants", &subject, StatusCode::NO_CONTENT);
             ns(crate::http_util::empty_response(StatusCode::NO_CONTENT))
         }
         Ok(false) => not_found(),
@@ -954,7 +954,7 @@ enum Proof {
     Secret(String),
 }
 
-/// `POST /v1/tokens/exchange` (D3): RFC 8693 token exchange for a delegated
+/// `POST /act/tokens/exchange` (D3): RFC 8693 token exchange for a delegated
 /// token. The refusal order is the ADR's: (1) any `Authorization` header, (2)
 /// `resource`/`audience`/`scope`/`requested_token_type`, (3) verify, then
 /// classify, the actor's bearer, (4) load the grant, (5) check the proof against
@@ -1128,7 +1128,7 @@ async fn exchange(State(state): State<Arc<AppState>>, req: axum::extract::Reques
         if let (Some(s), Some(o)) = (new_secret, out.as_object_mut()) {
             o.insert("grant_secret".into(), json!(s));
         }
-        crate::access_log("POST", "/v1/tokens/exchange", &actor_id, StatusCode::OK);
+        crate::access_log("POST", "/act/tokens/exchange", &actor_id, StatusCode::OK);
         return ok_json(StatusCode::OK, out);
     }
     fail()
@@ -1142,7 +1142,7 @@ fn is_pkce_verifier(v: &str) -> bool {
         && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
-/// `POST /v1/tokens/grants/redeem` (D8): unauthenticated JSON `{code,
+/// `POST /act/tokens/grants/redeem` (D8): unauthenticated JSON `{code,
 /// code_verifier}` answers `{grant_id, grant_secret, actor}` once. The code is
 /// consumed by its first attempt, successful or not, so a verifier cannot be
 /// guessed online; every failure past that is the same `401`.
@@ -1216,7 +1216,7 @@ async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request)
         Ok(false) => return fail(),
         Err(r) => return r,
     }
-    crate::access_log("POST", "/v1/tokens/grants/redeem", client_id, StatusCode::OK);
+    crate::access_log("POST", "/act/tokens/grants/redeem", client_id, StatusCode::OK);
     ok_json(
         StatusCode::OK,
         json!({

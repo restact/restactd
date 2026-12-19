@@ -1,4 +1,4 @@
-//! A caller's own access to an object: `GET /v1/<obj>?meta=access` (feature `object-access-read`).
+//! A caller's own access to an object: `GET /act/<obj>?meta=access` (feature `object-access-read`).
 //!
 //! The facet answers `{"read","write","delete","manage"}` for the request's principal and credential. The
 //! central test is agreement with trying: every bit equals whether the matching probe (`GET`, a `PUT` of an
@@ -150,25 +150,25 @@ impl Fx {
         self.send("GET", uri, tok, None, "", hdrs).await
     }
     async fn get(&self, who: &str, path: &str) -> Resp {
-        self.get_tok(self.tok(who), &format!("/v1/{path}"), &[]).await
+        self.get_tok(self.tok(who), &format!("/act/{path}"), &[]).await
     }
     async fn facet(&self, who: &str, path: &str) -> Resp {
-        self.get_tok(self.tok(who), &format!("/v1/{path}?meta=access"), &[]).await
+        self.get_tok(self.tok(who), &format!("/act/{path}?meta=access"), &[]).await
     }
     async fn facet_tok(&self, tok: Option<&str>, path: &str, hdrs: &[(&str, &str)]) -> Resp {
-        self.get_tok(tok, &format!("/v1/{path}?meta=access"), hdrs).await
+        self.get_tok(tok, &format!("/act/{path}?meta=access"), hdrs).await
     }
     async fn meta_policy(&self, who: &str, path: &str) -> Resp {
-        self.get_tok(self.tok(who), &format!("/v1/{path}?meta=policy"), &[]).await
+        self.get_tok(self.tok(who), &format!("/act/{path}?meta=policy"), &[]).await
     }
     async fn put(&self, who: &str, path: &str, body: &str) -> Resp {
-        self.send("PUT", &format!("/v1/{path}"), self.tok(who), Some("application/json"), body, &[]).await
+        self.send("PUT", &format!("/act/{path}"), self.tok(who), Some("application/json"), body, &[]).await
     }
     async fn delete(&self, who: &str, path: &str) -> Resp {
-        self.send("DELETE", &format!("/v1/{path}"), self.tok(who), None, "", &[]).await
+        self.send("DELETE", &format!("/act/{path}"), self.tok(who), None, "", &[]).await
     }
     async fn must_put_tok(&self, tok: &str, path: &str, body: &str) {
-        let r = self.send("PUT", &format!("/v1/{path}"), Some(tok), Some("application/json"), body, &[]).await;
+        let r = self.send("PUT", &format!("/act/{path}"), Some(tok), Some("application/json"), body, &[]).await;
         assert!(
             matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
             "setup PUT {path}: {} {}",
@@ -464,7 +464,7 @@ async fn oar_a_caller_who_cannot_read_gets_the_get_404() {
             assert!(same_answer(&f, &g), "[{n}] {what}: want GET's {} got {}", g.body, f.body);
             // A precondition header changes nothing for a refused caller either: still exactly the GET's answer.
             for hdr in [("If-None-Match", "*"), ("If-Match", "*"), ("If-None-Match", "garbage")] {
-                let g = fx.get_tok(fx.tok(who), &format!("/v1/{path}"), &[hdr]).await;
+                let g = fx.get_tok(fx.tok(who), &format!("/act/{path}"), &[hdr]).await;
                 let f = fx.facet_tok(fx.tok(who), &path, &[hdr]).await;
                 assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] {what} with {hdr:?}: control, GET: {}", g.body);
                 assert!(
@@ -486,8 +486,8 @@ async fn oar_a_non_reader_head_is_the_object_head() {
         let n = b.name;
         let fx = Fx::on(b.store.clone(), true);
         let private = seed(&fx, "owner-only").await;
-        let h = fx.send("HEAD", &format!("/v1/{private}"), fx.tok("sam"), None, "", &[]).await;
-        let f = fx.send("HEAD", &format!("/v1/{private}?meta=access"), fx.tok("sam"), None, "", &[]).await;
+        let h = fx.send("HEAD", &format!("/act/{private}"), fx.tok("sam"), None, "", &[]).await;
+        let f = fx.send("HEAD", &format!("/act/{private}?meta=access"), fx.tok("sam"), None, "", &[]).await;
         assert_eq!(h.status, StatusCode::NOT_FOUND, "[{n}] control: HEAD of the object");
         assert!(
             f.status == h.status && stable_headers(&f) == stable_headers(&h),
@@ -513,7 +513,7 @@ async fn oar_a_role_matcher_decides_the_bits() {
             let tok = token_with(&uniq("rhea"), json!({ "roles": roles }));
             let f = fx.facet_tok(Some(&tok), &obj, &[]).await;
             let w =
-                fx.send("PUT", &format!("/v1/{obj}"), Some(&tok), Some("application/json"), r#"{"p":"x"}"#, &[]).await;
+                fx.send("PUT", &format!("/act/{obj}"), Some(&tok), Some("application/json"), r#"{"p":"x"}"#, &[]).await;
             assert_eq!(admitted(w.status), want, "[{n}] control: the write probe for {roles}: {}", w.body);
             assert_eq!(f.bits(), Some([true, want, false, false]), "[{n}] {roles}: {}", f.body);
         }
@@ -547,12 +547,12 @@ async fn oar_a_path_scoped_sub_token_is_refused_403() {
         let fx = Fx::on(b.store.clone(), true);
         let obj = fx.fresh();
         fx.must_put(&obj, r#"{"k":"v"}"#).await;
-        let m = call(&fx.st, "POST", "/v1/tokens/sub", Some(&fx.alice), Some(json!({"prefix": obj}))).await;
+        let m = call(&fx.st, "POST", "/act/tokens/sub", Some(&fx.alice), Some(json!({"prefix": obj}))).await;
         assert_eq!(m.status, StatusCode::OK, "[{n}] setup: mint a sub-token: {}", m.text);
         let sub = m.json["token"].as_str().expect("sub-token").to_string();
-        let read = fx.get_tok(Some(&sub), &format!("/v1/{obj}"), &[]).await;
+        let read = fx.get_tok(Some(&sub), &format!("/act/{obj}"), &[]).await;
         assert_eq!(read.status, StatusCode::OK, "[{n}] control: the sub-token reads its object: {}", read.body);
-        let sibling = fx.get_tok(Some(&sub), &format!("/v1/{obj}?meta=policy"), &[]).await;
+        let sibling = fx.get_tok(Some(&sub), &format!("/act/{obj}?meta=policy"), &[]).await;
         assert_eq!(sibling.status, StatusCode::FORBIDDEN, "[{n}] control: ?meta=policy is refused: {}", sibling.body);
         let f = fx.facet_tok(Some(&sub), &obj, &[]).await;
         assert_eq!(f.status, StatusCode::FORBIDDEN, "[{n}] {}", f.body);
@@ -629,7 +629,7 @@ async fn oar_a_read_only_grant_cannot_write_delete_or_manage() {
         let (_g, ro) =
             crate::tests::delegation_advert_tests::deleg(&fx.st, &otok, &actor, json!({"read_only": true})).await;
         let refused =
-            fx.send("PUT", &format!("/v1/{obj}"), Some(&ro), Some("application/json"), r#"{"k":"x"}"#, &[]).await;
+            fx.send("PUT", &format!("/act/{obj}"), Some(&ro), Some("application/json"), r#"{"k":"x"}"#, &[]).await;
         assert_eq!(refused.status, StatusCode::FORBIDDEN, "[{n}] control: the grant is read-only: {}", refused.body);
         let f = fx.facet_tok(Some(&ro), &obj, &[]).await;
         assert_eq!(f.status, StatusCode::OK, "[{n}] {}", f.body);
@@ -663,7 +663,7 @@ async fn oar_a_write_scope_bounds_the_answer_and_is_echoed() {
         let refused = fx
             .send(
                 "PUT",
-                &format!("/v1/{inside}"),
+                &format!("/act/{inside}"),
                 Some(&fx.alice),
                 Some("application/json"),
                 r#"{"k":"x"}"#,
@@ -696,7 +696,7 @@ async fn oar_a_write_scope_bounds_the_answer_and_is_echoed() {
 
         let hdr = [(SCOPE_FIELD, q(&inside))];
         let hdr: Vec<(&str, &str)> = hdr.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let g = fx.get_tok(Some(&fx.sam), &format!("/v1/{inside}"), &hdr).await;
+        let g = fx.get_tok(Some(&fx.sam), &format!("/act/{inside}"), &hdr).await;
         assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] control: sam cannot read it: {}", g.body);
         let f = fx.facet_tok(Some(&fx.sam), &inside, &hdr).await;
         assert!(same_answer(&f, &g), "[{n}] a non-reader under a scope gets GET's 404: {} {}", f.status, f.body);
@@ -779,7 +779,7 @@ async fn oar_other_methods_behave_as_for_provenance() {
                 } else {
                     (None, "")
                 };
-                let r = fx.send(method, &format!("/v1/{obj}?meta={facet}"), Some(&fx.alice), ctype, body, &[]).await;
+                let r = fx.send(method, &format!("/act/{obj}?meta={facet}"), Some(&fx.alice), ctype, body, &[]).await;
                 seen.push((r.status, r.header("content-type")));
             }
             assert_eq!(seen[0], seen[1], "[{n}] {method}: ?meta=access vs ?meta=provenance");

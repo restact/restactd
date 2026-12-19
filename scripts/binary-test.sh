@@ -51,56 +51,56 @@ run_matrix() {  # run_matrix <label> [extra env...]
   # A tiny PNG-ish payload (binary, with a NUL + CR to ensure it is not valid JSON).
   printf '\x89PNG\r\n\x1a\nhello-\x00-avatar' > "$TMP/avatar.png"
   code "[$label] PUT binary avatar (image/png)" 201 \
-       -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar.png" "$B/v1/users/alice/avatar"
-  hdr  "[$label] GET avatar serves image/png" "image/png" -X GET "$B/v1/users/alice/avatar"
-  hdr  "[$label] GET avatar carries an ETag" "etag:" -X GET "$B/v1/users/alice/avatar"
-  hdr  "[$label] GET avatar is private-cacheable" "cache-control: private, max-age=3600" -X GET "$B/v1/users/alice/avatar"
-  hdr  "[$label] GET avatar varies on Authorization" "vary: authorization" -X GET "$B/v1/users/alice/avatar"
-  curl -gs "$B/v1/users/alice/avatar" -o "$TMP/back.png"
+       -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar.png" "$B/act/users/alice/avatar"
+  hdr  "[$label] GET avatar serves image/png" "image/png" -X GET "$B/act/users/alice/avatar"
+  hdr  "[$label] GET avatar carries an ETag" "etag:" -X GET "$B/act/users/alice/avatar"
+  hdr  "[$label] GET avatar is private-cacheable" "cache-control: private, max-age=3600" -X GET "$B/act/users/alice/avatar"
+  hdr  "[$label] GET avatar varies on Authorization" "vary: authorization" -X GET "$B/act/users/alice/avatar"
+  curl -gs "$B/act/users/alice/avatar" -o "$TMP/back.png"
   if cmp -s "$TMP/avatar.png" "$TMP/back.png"; then
     ok "[$label] avatar round-trips byte-identical"
   else
     bad "[$label] avatar bytes differ after round-trip"
   fi
   # Conditional GET: the content-hash ETag drives a 304 on a matching If-None-Match.
-  ET="$(curl -gs -o /dev/null -D - -X GET "$B/v1/users/alice/avatar" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
-  code "[$label] conditional GET (If-None-Match → 304)" 304 -X GET -H "If-None-Match: $ET" "$B/v1/users/alice/avatar"
-  hdr  "[$label] 304 refreshes Cache-Control" "cache-control: private, max-age=3600" -X GET -H "If-None-Match: $ET" "$B/v1/users/alice/avatar"
+  ET="$(curl -gs -o /dev/null -D - -X GET "$B/act/users/alice/avatar" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  code "[$label] conditional GET (If-None-Match → 304)" 304 -X GET -H "If-None-Match: $ET" "$B/act/users/alice/avatar"
+  hdr  "[$label] 304 refreshes Cache-Control" "cache-control: private, max-age=3600" -X GET -H "If-None-Match: $ET" "$B/act/users/alice/avatar"
   # ADR-0148 cell 9 (restact#252): a binary object's ETag is an opaque keyed tag covering its
   # `$policy` and content type, not the content hash.
   local eo="etag/bin" e0 e1 e2 asha
   asha="$(sha256sum "$TMP/avatar.png" | cut -d' ' -f1)"
-  code "[$label] ADR-0148: PUT $eo (image/png)" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar.png" "$B/v1/$eo"
-  e0="$(curl -gs -o /dev/null -D - "$B/v1/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  code "[$label] ADR-0148: PUT $eo (image/png)" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar.png" "$B/act/$eo"
+  e0="$(curl -gs -o /dev/null -D - "$B/act/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
   if [ -n "$e0" ] && [ "$e0" != "\"$asha\"" ]; then ok "[$label] ADR-0148: the binary tag is not the content hash"; else bad "[$label] ADR-0148: the binary tag is the content hash ($e0)"; fi
-  code "[$label] ADR-0148: a 304 repeats the tag" 304 -H "If-None-Match: $e0" "$B/v1/$eo"
-  code "[$label] ADR-0148: a JSON \$policy PUT on a binary object" 204 -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$eo"
-  e1="$(curl -gs -o /dev/null -D - "$B/v1/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  code "[$label] ADR-0148: a 304 repeats the tag" 304 -H "If-None-Match: $e0" "$B/act/$eo"
+  code "[$label] ADR-0148: a JSON \$policy PUT on a binary object" 204 -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/$eo"
+  e1="$(curl -gs -o /dev/null -D - "$B/act/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
   if [ -n "$e1" ] && [ "$e1" != "$e0" ]; then ok "[$label] ADR-0148: a \$policy write changed the binary tag"; else bad "[$label] ADR-0148: binary tag unchanged by a \$policy write ($e0 -> $e1)"; fi
-  code "[$label] ADR-0148: binary PUT with the pre-policy tag -> 412" 412 -X PUT -H 'Content-Type: image/png' -H "If-Match: $e0" --data-binary @"$TMP/avatar.png" "$B/v1/$eo"
-  code "[$label] ADR-0148: DELETE with the pre-policy tag -> 412" 412 -X DELETE -H "If-Match: $e0" "$B/v1/$eo"
-  code "[$label] ADR-0148: binary PUT with the current tag -> 204" 204 -X PUT -H 'Content-Type: image/png' -H "If-Match: $e1" --data-binary @"$TMP/avatar.png" "$B/v1/$eo"
-  e2="$(curl -gs -o /dev/null -D - "$B/v1/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
-  code "[$label] ADR-0148: DELETE with the current tag -> 204" 204 -X DELETE -H "If-Match: $e2" "$B/v1/$eo"
-  code "[$label] ADR-0148: PUT $eo again (image/png)" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar.png" "$B/v1/$eo"
-  e0="$(curl -gs -o /dev/null -D - "$B/v1/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
-  code "[$label] ADR-0148: the same bytes as image/jpeg" 204 -X PUT -H 'Content-Type: image/jpeg' --data-binary @"$TMP/avatar.png" "$B/v1/$eo"
-  e1="$(curl -gs -o /dev/null -D - "$B/v1/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  code "[$label] ADR-0148: binary PUT with the pre-policy tag -> 412" 412 -X PUT -H 'Content-Type: image/png' -H "If-Match: $e0" --data-binary @"$TMP/avatar.png" "$B/act/$eo"
+  code "[$label] ADR-0148: DELETE with the pre-policy tag -> 412" 412 -X DELETE -H "If-Match: $e0" "$B/act/$eo"
+  code "[$label] ADR-0148: binary PUT with the current tag -> 204" 204 -X PUT -H 'Content-Type: image/png' -H "If-Match: $e1" --data-binary @"$TMP/avatar.png" "$B/act/$eo"
+  e2="$(curl -gs -o /dev/null -D - "$B/act/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  code "[$label] ADR-0148: DELETE with the current tag -> 204" 204 -X DELETE -H "If-Match: $e2" "$B/act/$eo"
+  code "[$label] ADR-0148: PUT $eo again (image/png)" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar.png" "$B/act/$eo"
+  e0="$(curl -gs -o /dev/null -D - "$B/act/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  code "[$label] ADR-0148: the same bytes as image/jpeg" 204 -X PUT -H 'Content-Type: image/jpeg' --data-binary @"$TMP/avatar.png" "$B/act/$eo"
+  e1="$(curl -gs -o /dev/null -D - "$B/act/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
   if [ -n "$e1" ] && [ "$e1" != "$e0" ]; then ok "[$label] ADR-0148: another content type changed the binary tag"; else bad "[$label] ADR-0148: binary tag unchanged by a content-type change ($e0 -> $e1)"; fi
   # Overwrite: a second binary PUT replaces the stored bytes.
   printf 'COMPLETELY-NEW-avatar-bytes' > "$TMP/avatar2.png"
-  code "[$label] overwrite avatar" 204 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar2.png" "$B/v1/users/alice/avatar"
+  code "[$label] overwrite avatar" 204 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar2.png" "$B/act/users/alice/avatar"
   # A tab is legal in an HTTP field value but never in a content type: the blob write refuses it (ADR-0126 D3).
-  code "[$label] PUT blob with a tab in its Content-Type" 422 -X PUT -H $'Content-Type: image/png\tx' --data-binary @"$TMP/avatar2.png" "$B/v1/users/alice/tabbed"
-  code "[$label] the refused tabbed blob was not stored" 404 -X GET "$B/v1/users/alice/tabbed"
-  body "[$label] the tabbed Content-Type is invalid-input" 'invalid-input' -X PUT -H $'Content-Type: image/png\tx' --data-binary @"$TMP/avatar2.png" "$B/v1/users/alice/tabbed"
+  code "[$label] PUT blob with a tab in its Content-Type" 422 -X PUT -H $'Content-Type: image/png\tx' --data-binary @"$TMP/avatar2.png" "$B/act/users/alice/tabbed"
+  code "[$label] the refused tabbed blob was not stored" 404 -X GET "$B/act/users/alice/tabbed"
+  body "[$label] the tabbed Content-Type is invalid-input" 'invalid-input' -X PUT -H $'Content-Type: image/png\tx' --data-binary @"$TMP/avatar2.png" "$B/act/users/alice/tabbed"
   # restact#660: a non-empty body with no Content-Type is refused, not read as a JSON merge.
   # '-H "Content-Type:"' removes the header curl would add for --data-binary.
-  code "[$label] unlabelled JSON PUT is refused" 415 -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
-  body "[$label] the unlabelled PUT is an invalid-input problem" 'invalid-input' -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
-  code "[$label] the refused unlabelled PUT wrote nothing" 404 -X GET "$B/v1/nolabel660/a"
-  code "[$label] the same body labelled application/json merges" 201 -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
-  curl -gs "$B/v1/users/alice/avatar" -o "$TMP/back2.png"
+  code "[$label] unlabelled JSON PUT is refused" 415 -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/act/nolabel660/a"
+  body "[$label] the unlabelled PUT is an invalid-input problem" 'invalid-input' -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/act/nolabel660/a"
+  code "[$label] the refused unlabelled PUT wrote nothing" 404 -X GET "$B/act/nolabel660/a"
+  code "[$label] the same body labelled application/json merges" 201 -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/act/nolabel660/a"
+  curl -gs "$B/act/users/alice/avatar" -o "$TMP/back2.png"
   if cmp -s "$TMP/avatar2.png" "$TMP/back2.png"; then
     ok "[$label] overwrite serves the new bytes"
   else
@@ -109,10 +109,10 @@ run_matrix() {  # run_matrix <label> [extra env...]
   # An oversized upload is refused (413) by the RESTACT_MAX_BLOB_BYTES cap.
   head -c 2000000 /dev/zero > "$TMP/big.bin"
   code "[$label] PUT over the blob cap → 413" 413 \
-       -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/big.bin" "$B/v1/users/alice/big"
+       -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/big.bin" "$B/act/users/alice/big"
   # A JSON PUT to a different object still works (the binary branch is Content-Type-gated).
   code "[$label] JSON PUT still works" 201 \
-       -X PUT -H 'Content-Type: application/json' -d '{"name":"alice"}' "$B/v1/users/alice"
+       -X PUT -H 'Content-Type: application/json' -d '{"name":"alice"}' "$B/act/users/alice"
 
   # ADR-0053 verb capability: an UPLOADED verb reads the bound object's binary value
   # via `object::get-bytes` / `get-bytes-at` (the WIT path, distinct from NativeCtx).
@@ -121,19 +121,19 @@ run_matrix() {  # run_matrix <label> [extra env...]
     # A fresh, known-length payload so the reported length is deterministic.
     printf 'PNGDATA12345' > "$TMP/known.png"   # 12 bytes
     code "[$label] PUT known avatar (12 bytes)" 201 \
-         -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/known.png" "$B/v1/users/carol/avatar"
+         -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/known.png" "$B/act/users/carol/avatar"
     code "[$label] deploy users/carol/avatar:probe (action)" 201 \
-         -X POST --data-binary @"$OP" "$B/v1/modules?verb=users/carol/avatar:probe&kind=action&$WALL"
+         -X POST --data-binary @"$OP" "$B/act/modules?verb=users/carol/avatar:probe&kind=action&$WALL"
     body "[$label] VERB object.get-bytes reads this blob" 'type=image/png len=12' \
-         -X POST --data-binary 'bytes' "$B/v1/users/carol/avatar:probe"
+         -X POST --data-binary 'bytes' "$B/act/users/carol/avatar:probe"
     # get-bytes-at: a verb bound elsewhere reads a FOREIGN object's blob, ACL-gated.
     code "[$label] deploy tools:probe (action)" 201 \
-         -X POST --data-binary @"$OP" "$B/v1/modules?verb=tools:probe&kind=action&$WALL"
+         -X POST --data-binary @"$OP" "$B/act/modules?verb=tools:probe&kind=action&$WALL"
     body "[$label] VERB object.get-bytes-at reads foreign blob" 'type=image/png len=12' \
-         -X POST --data-binary 'bytesat users/carol/avatar' "$B/v1/tools:probe"
+         -X POST --data-binary 'bytesat users/carol/avatar' "$B/act/tools:probe"
     # A non-binary object yields <none> (the JSON-valued users/alice has no $blob).
     body "[$label] get-bytes-at on a non-binary object → <none>" '<none>' \
-         -X POST --data-binary 'bytesat users/alice' "$B/v1/tools:probe"
+         -X POST --data-binary 'bytesat users/alice' "$B/act/tools:probe"
   fi
 }
 
@@ -198,21 +198,21 @@ script_matrix() {  # script_matrix <label> <js|py> [extra env...]
   head -c 3000 /dev/urandom > "$TMP/rand.bin"
 
   # Stored values (alice owns them): at the cap, one over, a private pair, a JSON object, 12 MiB.
-  code "$P PUT blob at the cap"      201 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$CAP" "$B/v1/media/atcap"
-  code "$P PUT blob one byte over"   201 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$((CAP+1))" "$B/v1/media/over"
-  code "$P PUT 12 MiB blob"          201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/blob-12582912" "$B/v1/media/big12"
-  code "$P PUT random 3000 B blob"   201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/rand.bin" "$B/v1/media/rand"
-  code "$P PUT JSON object"          201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"alice"}' "$B/v1/users/alice"
+  code "$P PUT blob at the cap"      201 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$CAP" "$B/act/media/atcap"
+  code "$P PUT blob one byte over"   201 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$((CAP+1))" "$B/act/media/over"
+  code "$P PUT 12 MiB blob"          201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/blob-12582912" "$B/act/media/big12"
+  code "$P PUT random 3000 B blob"   201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/rand.bin" "$B/act/media/rand"
+  code "$P PUT JSON object"          201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"alice"}' "$B/act/users/alice"
   for pv in "private-small:3000" "private-over:$((CAP+1))"; do
     local pn="${pv%%:*}" pl="${pv##*:}"; mkblob "$pl"
-    code "$P PUT \$policy read=alice on media/$pn" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["sub:alice"]}}' "$B/v1/media/$pn"
-    code "$P PUT blob onto media/$pn"              204 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$pl" "$B/v1/media/$pn"
+    code "$P PUT \$policy read=alice on media/$pn" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["sub:alice"]}}' "$B/act/media/$pn"
+    code "$P PUT blob onto media/$pn"              204 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$pl" "$B/act/media/$pn"
   done
 
   # Authenticated hosts bind strictly: a verb must sit on an object its deployer owns.
-  code "$P PUT tools/x (alice's host object for the readers)" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"readers"}' "$B/v1/tools/x"
+  code "$P PUT tools/x (alice's host object for the readers)" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"readers"}' "$B/act/tools/x"
   # Deploy: an unbound reader (tools/x:rdat), bound readers, a catching pair, a function, a raw returner.
-  local U="$B/v1/modules"
+  local U="$B/act/modules"
   code "$P deploy tools/x:rdat"          201 "${A[@]}" -X POST -H "$ct" --data-binary "$at"       "$U?verb=tools/x:rdat&kind=action&lang=$L&$DEP"
   code "$P deploy tools/x:rdcatch"       201 "${A[@]}" -X POST -H "$ct" --data-binary "$catch_at" "$U?verb=tools/x:rdcatch&kind=action&lang=$L&$DEP"
   code "$P deploy tools/x:rdraw"         201 "${A[@]}" -X POST -H "$ct" --data-binary "$raw"      "$U?verb=tools/x:rdraw&kind=action&lang=$L&$DEP"
@@ -225,50 +225,50 @@ script_matrix() {  # script_matrix <label> <js|py> [extra env...]
   code "$P deploy users/alice:rd"      201 "${A[@]}" -X POST -H "$ct" --data-binary "$bound"    "$U?verb=users/alice:rd&kind=action&lang=$L&$DEP"
 
   # At the cap: both reads succeed with the whole value (0xAB = 171 at both ends).
-  body "$P bound read at the cap"   "image/png:$CAP:171:171:$tru" "${A[@]}" -X POST "$B/v1/media/atcap:rd"
-  body "$P at-read at the cap"      "image/png:$CAP:171:171:$tru" "${A[@]}" -X POST --data-binary 'media/atcap' "$B/v1/tools/x:rdat"
-  body "$P a function may read (GET)" "image/png:$CAP:171:171:$tru" "${A[@]}" -X GET "$B/v1/media/atcap:fnrd"
-  body "$P a small value reads whole" "application/octet-stream:3000:" "${A[@]}" -X POST "$B/v1/media/rand:rd"
+  body "$P bound read at the cap"   "image/png:$CAP:171:171:$tru" "${A[@]}" -X POST "$B/act/media/atcap:rd"
+  body "$P at-read at the cap"      "image/png:$CAP:171:171:$tru" "${A[@]}" -X POST --data-binary 'media/atcap' "$B/act/tools/x:rdat"
+  body "$P a function may read (GET)" "image/png:$CAP:171:171:$tru" "${A[@]}" -X GET "$B/act/media/atcap:fnrd"
+  body "$P a small value reads whole" "application/octet-stream:3000:" "${A[@]}" -X POST "$B/act/media/rand:rd"
 
   # One byte over, uncaught: 507 memory-limit, the D4 detail (host constants only).
-  code "$P bound read one over, uncaught -> 507"  507 "${A[@]}" -X POST "$B/v1/media/over:rd"
-  code "$P at-read one over, uncaught -> 507"     507 "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdat"
-  body "$P 507 names the code"           'memory-limit'   "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdat"
-  body "$P 507 names the limit"          '6291456'        "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdat"
-  body "$P 507 points at compiled verbs" 'compiled verb'  "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdat"
-  nbody "$P 507 does not echo the object's path" 'media/over' "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdat"
+  code "$P bound read one over, uncaught -> 507"  507 "${A[@]}" -X POST "$B/act/media/over:rd"
+  code "$P at-read one over, uncaught -> 507"     507 "${A[@]}" -X POST --data-binary 'media/over' "$B/act/tools/x:rdat"
+  body "$P 507 names the code"           'memory-limit'   "${A[@]}" -X POST --data-binary 'media/over' "$B/act/tools/x:rdat"
+  body "$P 507 names the limit"          '6291456'        "${A[@]}" -X POST --data-binary 'media/over' "$B/act/tools/x:rdat"
+  body "$P 507 points at compiled verbs" 'compiled verb'  "${A[@]}" -X POST --data-binary 'media/over' "$B/act/tools/x:rdat"
+  nbody "$P 507 does not echo the object's path" 'media/over' "${A[@]}" -X POST --data-binary 'media/over' "$B/act/tools/x:rdat"
   # Caught: the script's own 200.
-  body "$P bound read one over, caught"  "caught:$tru" "${A[@]}" -X POST "$B/v1/media/over:rdcatch"
-  code "$P bound read one over, caught is 200" 200 "${A[@]}" -X POST "$B/v1/media/over:rdcatch"
-  body "$P at-read one over, caught"     "caught:$tru" "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdcatch"
+  body "$P bound read one over, caught"  "caught:$tru" "${A[@]}" -X POST "$B/act/media/over:rdcatch"
+  code "$P bound read one over, caught is 200" 200 "${A[@]}" -X POST "$B/act/media/over:rdcatch"
+  body "$P at-read one over, caught"     "caught:$tru" "${A[@]}" -X POST --data-binary 'media/over' "$B/act/tools/x:rdcatch"
 
   # none: absent, a JSON object, an unaddressable path, a bound JSON object.
-  body "$P absent -> $undef"           "$undef" "${A[@]}" -X POST --data-binary 'media/nope' "$B/v1/tools/x:rdat"
-  body "$P JSON object -> $undef"      "$undef" "${A[@]}" -X POST --data-binary 'users/alice' "$B/v1/tools/x:rdat"
-  body "$P unaddressable path -> $undef" "$undef" "${A[@]}" -X POST --data-raw '@shared/x' "$B/v1/tools/x:rdat"
-  body "$P bound JSON object -> $undef" "$undef" "${A[@]}" -X POST "$B/v1/users/alice:rd"
+  body "$P absent -> $undef"           "$undef" "${A[@]}" -X POST --data-binary 'media/nope' "$B/act/tools/x:rdat"
+  body "$P JSON object -> $undef"      "$undef" "${A[@]}" -X POST --data-binary 'users/alice' "$B/act/tools/x:rdat"
+  body "$P unaddressable path -> $undef" "$undef" "${A[@]}" -X POST --data-raw '@shared/x' "$B/act/tools/x:rdat"
+  body "$P bound JSON object -> $undef" "$undef" "${A[@]}" -X POST "$B/act/users/alice:rd"
 
   # The read gate: bob may not read alice's private blobs, at any size, and learns nothing of
   # their size (never the over-cap refusal).
-  body  "$P bob: private small -> $undef"      "$undef" "${BOB[@]}" -X POST --data-binary 'media/private-small' "$B/v1/tools/x:rdat"
-  body  "$P bob: private over-cap -> $undef"   "$undef" "${BOB[@]}" -X POST --data-binary 'media/private-over' "$B/v1/tools/x:rdat"
-  nbody "$P bob: private over-cap shows no limit" 'memory-limit' "${BOB[@]}" -X POST --data-binary 'media/private-over' "$B/v1/tools/x:rdat"
-  code  "$P bob: private over-cap is a 200, not a 507" 200 "${BOB[@]}" -X POST --data-binary 'media/private-over' "$B/v1/tools/x:rdat"
-  body  "$P alice reads her private small blob" "image/png:3000:171:171:$tru" "${A[@]}" -X POST --data-binary 'media/private-small' "$B/v1/tools/x:rdat"
-  body  "$P bob reads a public blob at the cap" "image/png:$CAP:171:171:$tru" "${BOB[@]}" -X POST --data-binary 'media/atcap' "$B/v1/tools/x:rdat"
+  body  "$P bob: private small -> $undef"      "$undef" "${BOB[@]}" -X POST --data-binary 'media/private-small' "$B/act/tools/x:rdat"
+  body  "$P bob: private over-cap -> $undef"   "$undef" "${BOB[@]}" -X POST --data-binary 'media/private-over' "$B/act/tools/x:rdat"
+  nbody "$P bob: private over-cap shows no limit" 'memory-limit' "${BOB[@]}" -X POST --data-binary 'media/private-over' "$B/act/tools/x:rdat"
+  code  "$P bob: private over-cap is a 200, not a 507" 200 "${BOB[@]}" -X POST --data-binary 'media/private-over' "$B/act/tools/x:rdat"
+  body  "$P alice reads her private small blob" "image/png:3000:171:171:$tru" "${A[@]}" -X POST --data-binary 'media/private-small' "$B/act/tools/x:rdat"
+  body  "$P bob reads a public blob at the cap" "image/png:$CAP:171:171:$tru" "${BOB[@]}" -X POST --data-binary 'media/atcap' "$B/act/tools/x:rdat"
 
   # A 12 MiB value (RESTACT_MAX_BLOB_BYTES=16 MiB): the script tier refuses it ...
-  code "$P 12 MiB bound read, uncaught -> 507" 507 "${A[@]}" -X POST "$B/v1/media/big12:rd"
-  code "$P 12 MiB at-read, uncaught -> 507"    507 "${A[@]}" -X POST --data-binary 'media/big12' "$B/v1/tools/x:rdat"
+  code "$P 12 MiB bound read, uncaught -> 507" 507 "${A[@]}" -X POST "$B/act/media/big12:rd"
+  code "$P 12 MiB at-read, uncaught -> 507"    507 "${A[@]}" -X POST --data-binary 'media/big12' "$B/act/tools/x:rdat"
   # ... while a compiled verb reads it whole (the cap is for script frames only).
   if [ -n "$OP" ]; then
     code "$P deploy tools/x:probe (compiled)" 201 "${A[@]}" -X POST --data-binary @"$OP" "$U?verb=tools/x:probe&kind=action&$DEP"
-    body "$P compiled verb reads the 12 MiB value whole" 'type=application/octet-stream len=12582912' "${A[@]}" -X POST --data-binary 'bytesat media/big12' "$B/v1/tools/x:probe"
-    body "$P compiled verb reads one-over whole"         "type=image/png len=$((CAP+1))" "${A[@]}" -X POST --data-binary "bytesat media/over" "$B/v1/tools/x:probe"
+    body "$P compiled verb reads the 12 MiB value whole" 'type=application/octet-stream len=12582912' "${A[@]}" -X POST --data-binary 'bytesat media/big12' "$B/act/tools/x:probe"
+    body "$P compiled verb reads one-over whole"         "type=image/png len=$((CAP+1))" "${A[@]}" -X POST --data-binary "bytesat media/over" "$B/act/tools/x:probe"
   fi
 
   # restact#561 (ADR-0126 D7): a verb that returns the bytes it read returns them unchanged.
-  curl -gs "${A[@]}" -X POST --data-binary 'media/rand' "$B/v1/tools/x:rdraw" -o "$TMP/raw-back.bin"
+  curl -gs "${A[@]}" -X POST --data-binary 'media/rand' "$B/act/tools/x:rdraw" -o "$TMP/raw-back.bin"
   if cmp -s "$TMP/rand.bin" "$TMP/raw-back.bin"; then ok "$P a verb returns the stored bytes unchanged"; else bad "$P returned bytes differ from the stored bytes ($(wc -c < "$TMP/raw-back.bin") of 3000)"; fi
 }
 
@@ -295,27 +295,27 @@ oversize_script_matrix() {  # oversize_script_matrix <label> [extra env...]
   local label="$1"; shift
   local P="[$label/js]" CEIL=16777216 SRC_CEIL=262144
   local A=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)")
-  local U="$B/v1/modules" DEP="exec=public&$WALL"
+  local U="$B/act/modules" DEP="exec=public&$WALL"
   say "Oversize blob reads, script tier — $label"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=$CEIL "$@" || return
   local rd='function invoke(i){ var r = obj.getBytesAt(i); return r === undefined ? "undefined" : "read:" + r.data.length; }'
-  code "$P PUT tools/x" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"readers"}' "$B/v1/tools/x"
+  code "$P PUT tools/x" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"readers"}' "$B/act/tools/x"
   code "$P deploy tools/x:rd" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$rd" "$U?verb=tools/x:rd&kind=action&lang=text/javascript&$DEP"
   mkblob 8388608
-  code "$P PUT an 8 MiB value (between heap/4 and the ceiling)" 201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/blob-8388608" "$B/v1/media/mid"
-  code "$P 8 MiB script get-bytes is memory-limit (507), as before" 507 "${A[@]}" -X POST --data-binary 'media/mid' "$B/v1/tools/x:rd"
+  code "$P PUT an 8 MiB value (between heap/4 and the ceiling)" 201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/blob-8388608" "$B/act/media/mid"
+  code "$P 8 MiB script get-bytes is memory-limit (507), as before" 507 "${A[@]}" -X POST --data-binary 'media/mid' "$B/act/tools/x:rd"
   # A file planted over the ceiling under an honest, small `$blob-size`: the size pre-check passes, so the store's
   # bound is what refuses it, as damage and not as the caller's memory-limit.
   head -c 3000 /dev/urandom > "$TMP/small.bin"
-  code "$P PUT a 3000-byte value" 201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/small.bin" "$B/v1/media/small"
+  code "$P PUT a 3000-byte value" 201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/small.bin" "$B/act/media/small"
   local sha f; sha="$(sha256sum "$TMP/small.bin" | cut -d' ' -f1)"
   f="$(find "$DATA/store/blobs" -name "$sha.*" -type f | head -1)"
   if [ -z "$f" ]; then bad "$P no blob file for $sha"; else
     cp "$f" "$TMP/small.blob"
     truncate -s $((CEIL + 1)) "$f"
     local before n; before="$(wc -l <"$LOG")"
-    code "$P a blob planted over the ceiling is a 500, not memory-limit" 500 "${A[@]}" -X POST --data-binary 'media/small' "$B/v1/tools/x:rd"
-    nbody "$P ... and the body does not say memory-limit" 'memory-limit' "${A[@]}" -X POST --data-binary 'media/small' "$B/v1/tools/x:rd"
+    code "$P a blob planted over the ceiling is a 500, not memory-limit" 500 "${A[@]}" -X POST --data-binary 'media/small' "$B/act/tools/x:rd"
+    nbody "$P ... and the body does not say memory-limit" 'memory-limit' "${A[@]}" -X POST --data-binary 'media/small' "$B/act/tools/x:rd"
     sleep 0.3
     n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$sha.*$((CEIL + 1))\|$((CEIL + 1)).*$sha")"
     [ "$n" -ge 1 ] && ok "$P the log names the sha and the stored size" || bad "$P no log line names $sha and $((CEIL + 1))"
@@ -324,18 +324,18 @@ oversize_script_matrix() {  # oversize_script_matrix <label> [extra env...]
 
   # media/priv is readable by alice only; its blob is planted over the ceiling. Bob gets what an absent object gets.
   head -c 3000 /dev/urandom > "$TMP/priv.bin"
-  code "$P PUT \$policy read=alice on media/priv" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["sub:alice"]}}' "$B/v1/media/priv"
-  code "$P PUT blob onto media/priv" 204 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/priv.bin" "$B/v1/media/priv"
+  code "$P PUT \$policy read=alice on media/priv" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["sub:alice"]}}' "$B/act/media/priv"
+  code "$P PUT blob onto media/priv" 204 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/priv.bin" "$B/act/media/priv"
   local psha pf; psha="$(sha256sum "$TMP/priv.bin" | cut -d' ' -f1)"
   pf="$(find "$DATA/store/blobs" -name "$psha.*" -type f | head -1)"
   if [ -z "$pf" ]; then bad "$P no blob file for $psha"; else
     cp "$pf" "$TMP/priv.blob"; truncate -s $((CEIL + 1)) "$pf"
     local absent planted
-    absent="$(curl -gs -w ' %{http_code}' "${BOB[@]}" -X POST --data-binary 'media/nope' "$B/v1/tools/x:rd")"
-    planted="$(curl -gs -w ' %{http_code}' "${BOB[@]}" -X POST --data-binary 'media/priv' "$B/v1/tools/x:rd")"
+    absent="$(curl -gs -w ' %{http_code}' "${BOB[@]}" -X POST --data-binary 'media/nope' "$B/act/tools/x:rd")"
+    planted="$(curl -gs -w ' %{http_code}' "${BOB[@]}" -X POST --data-binary 'media/priv' "$B/act/tools/x:rd")"
     [ "$absent" = "$planted" ] && [ -n "$absent" ] && ok "$P a denied caller gets the absent answer for a planted object ($absent)" || bad "$P absent='$absent' planted='$planted'"
-    code "$P the denied caller's data-plane GET is 404, as for an absent object" 404 "${BOB[@]}" "$B/v1/media/priv"
-    code "$P the owner's GET of the planted object is 500" 500 "${A[@]}" "$B/v1/media/priv"
+    code "$P the denied caller's data-plane GET is 404, as for an absent object" 404 "${BOB[@]}" "$B/act/media/priv"
+    code "$P the owner's GET of the planted object is 500" 500 "${A[@]}" "$B/act/media/priv"
     cp "$TMP/priv.blob" "$pf"
   fi
 
@@ -349,13 +349,13 @@ oversize_script_matrix() {  # oversize_script_matrix <label> [extra env...]
     stop_host; truncate -s $((SRC_CEIL + 1)) "$sf"
     KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=$CEIL "$@" || return
     local before n; before="$(wc -l <"$LOG")"
-    code "$P invoking a verb whose source is over 256 KiB -> 500" 500 "${A[@]}" -X POST "$B/v1/tools/x:src"
+    code "$P invoking a verb whose source is over 256 KiB -> 500" 500 "${A[@]}" -X POST "$B/act/tools/x:src"
     sleep 0.3
     n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$ssha.*$((SRC_CEIL + 1))\|$((SRC_CEIL + 1)).*$ssha")"
     [ "$n" -ge 1 ] && ok "$P the log names the source sha and its stored size" || bad "$P no log line names $ssha and $((SRC_CEIL + 1))"
     stop_host; cp "$TMP/src.blob" "$sf"
     KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=$CEIL "$@" || return
-    body "$P the source put back runs again" "src-ok" "${A[@]}" -X POST "$B/v1/tools/x:src"
+    body "$P the source put back runs again" "src-ok" "${A[@]}" -X POST "$B/act/tools/x:src"
   fi
   stop_host; rm -rf "$DATA"; DATA=
 }
@@ -380,14 +380,14 @@ code_in() {  # code_in <desc> "<code> <code>..." <curl args>: the status must be
 write_matrix() {  # write_matrix <label> [extra env...]
   local label="$1"; shift
   local P="[$label]" ATT=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)")
-  local JSONH='Content-Type: application/json' U="$B/v1/modules" DEP="exec=public&$WALL"
+  local JSONH='Content-Type: application/json' U="$B/act/modules" DEP="exec=public&$WALL"
   say "Verbs write binary values (set-bytes) — $label"
   start_host RESTACT_JWT_SECRET="$SECRET" "$@" || return
   # alice's objects: wr/home (only she may write), wr/shared (bob may write too), wr/private (nobody else
   # reads or writes). Each carries a JSON property that must survive a binary write.
-  code "$P PUT wr/home"    201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"]}}' "$B/v1/wr/home"
-  code "$P PUT wr/shared"  201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["public"],"write":["owner","sub:bob"]}}' "$B/v1/wr/shared"
-  code "$P PUT wr/private" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["owner"],"write":["owner"]}}' "$B/v1/wr/private"
+  code "$P PUT wr/home"    201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"]}}' "$B/act/wr/home"
+  code "$P PUT wr/shared"  201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["public"],"write":["owner","sub:bob"]}}' "$B/act/wr/shared"
+  code "$P PUT wr/private" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["owner"],"write":["owner"]}}' "$B/act/wr/private"
   local o
   for o in home shared private; do
     code "$P deploy wr/$o:probe" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$U?verb=wr/$o:probe&kind=action&$DEP"
@@ -395,60 +395,60 @@ write_matrix() {  # write_matrix <label> [extra env...]
 
   # Write, then read it back over HTTP: byte-identical, with the stored type and the content-hash ETag
   # (the same ETag a binary PUT of the same bytes carries).
-  body "$P owner's verb writes its own object" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytes image/png hello-set-bytes' "$B/v1/wr/home:probe"
+  body "$P owner's verb writes its own object" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytes image/png hello-set-bytes' "$B/act/wr/home:probe"
   printf 'hello-set-bytes' > "$TMP/want.bin"
-  curl -gs "${ATT[@]}" "$B/v1/wr/home" -o "$TMP/wr-back.bin"
+  curl -gs "${ATT[@]}" "$B/act/wr/home" -o "$TMP/wr-back.bin"
   if cmp -s "$TMP/want.bin" "$TMP/wr-back.bin"; then ok "$P the written bytes read back byte-identical"; else bad "$P the written bytes differ ($(wc -c < "$TMP/wr-back.bin") bytes read)"; fi
-  hdr "$P GET serves the written type" 'content-type: image/png' "${ATT[@]}" "$B/v1/wr/home"
+  hdr "$P GET serves the written type" 'content-type: image/png' "${ATT[@]}" "$B/act/wr/home"
   local e1 e2
-  e1="$(curl -gs -o /dev/null -D - "${ATT[@]}" "$B/v1/wr/home" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  e1="$(curl -gs -o /dev/null -D - "${ATT[@]}" "$B/act/wr/home" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
   # ADR-0148: the tag is bound to the path, so compare ONE path's tag after the verb write and after a PUT of the same bytes and type.
-  code "$P a binary PUT of the same bytes and type over the verb's write" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/want.bin" "$B/v1/wr/home"
-  e2="$(curl -gs -o /dev/null -D - "${ATT[@]}" "$B/v1/wr/home" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  code "$P a binary PUT of the same bytes and type over the verb's write" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/want.bin" "$B/act/wr/home"
+  e2="$(curl -gs -o /dev/null -D - "${ATT[@]}" "$B/act/wr/home" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
   if [ -n "$e1" ] && [ "$e1" = "$e2" ]; then ok "$P the verb-written ETag equals a PUT's (same path)"; else bad "$P ETag differs from a PUT's ($e1 vs $e2)"; fi
-  body "$P the JSON property survives a binary write" 'v' "${ATT[@]}" -X POST --data-binary 'getat wr/home k' "$B/v1/wr/shared:probe"
+  body "$P the JSON property survives a binary write" 'v' "${ATT[@]}" -X POST --data-binary 'getat wr/home k' "$B/act/wr/shared:probe"
   # The empty type is stored as application/octet-stream.
-  body "$P empty content type" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytes - raw' "$B/v1/wr/home:probe"
-  hdr "$P ... is served as application/octet-stream" 'content-type: application/octet-stream' "${ATT[@]}" "$B/v1/wr/home"
+  body "$P empty content type" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytes - raw' "$B/act/wr/home:probe"
+  hdr "$P ... is served as application/octet-stream" 'content-type: application/octet-stream' "${ATT[@]}" "$B/act/wr/home"
 
   # Authorization is the binary PUT's: a listed writer may, a non-writer gets 403, and a caller who may
   # not even read gets the same answer a binary PUT gets there (the free-path answer, no oracle).
-  code "$P bob (listed writer) writes wr/shared" 200 "${BOB[@]}" -X POST --data-binary 'setbytes text/plain by-bob' "$B/v1/wr/shared:probe"
-  body "$P ... and it reads back" 'by-bob' "${BOB[@]}" "$B/v1/wr/shared"
-  code "$P bob (reader, not a writer) is refused on wr/home" 403 "${BOB[@]}" -X POST --data-binary 'setbytes text/plain nope' "$B/v1/wr/home:probe"
-  nbody "$P ... and nothing was written" 'nope' "${ATT[@]}" "$B/v1/wr/home"
-  local put_st; put_st="$(status_of "${BOB[@]}" -X PUT -H 'Content-Type: text/plain' --data-binary nope "$B/v1/wr/private")"
-  code "$P bob (non-reader) gets the answer a binary PUT gets ($put_st)" "$put_st" "${BOB[@]}" -X POST --data-binary 'setbytes text/plain nope' "$B/v1/wr/private:probe"
-  nbody "$P ... nothing was written to wr/private" 'nope' "${ATT[@]}" "$B/v1/wr/private"
+  code "$P bob (listed writer) writes wr/shared" 200 "${BOB[@]}" -X POST --data-binary 'setbytes text/plain by-bob' "$B/act/wr/shared:probe"
+  body "$P ... and it reads back" 'by-bob' "${BOB[@]}" "$B/act/wr/shared"
+  code "$P bob (reader, not a writer) is refused on wr/home" 403 "${BOB[@]}" -X POST --data-binary 'setbytes text/plain nope' "$B/act/wr/home:probe"
+  nbody "$P ... and nothing was written" 'nope' "${ATT[@]}" "$B/act/wr/home"
+  local put_st; put_st="$(status_of "${BOB[@]}" -X PUT -H 'Content-Type: text/plain' --data-binary nope "$B/act/wr/private")"
+  code "$P bob (non-reader) gets the answer a binary PUT gets ($put_st)" "$put_st" "${BOB[@]}" -X POST --data-binary 'setbytes text/plain nope' "$B/act/wr/private:probe"
+  nbody "$P ... nothing was written to wr/private" 'nope' "${ATT[@]}" "$B/act/wr/private"
 
   # Refusals: a JSON type, a comma list, and a control character are 4xx and store nothing.
-  code "$P a JSON type is refused (422)" 422 "${BOB[@]}" -X POST --data-binary 'setbytes application/json {"x":1}' "$B/v1/wr/shared:probe"
-  code "$P a comma-list type is refused (422)" 422 "${BOB[@]}" -X POST --data-binary 'setbytes text/plain,text/html x' "$B/v1/wr/shared:probe"
-  code "$P a control character in the type is refused (422)" 422 "${BOB[@]}" -X POST --data-binary 'setbytes text/plain%01x x' "$B/v1/wr/shared:probe"
-  body "$P wr/shared still serves bob's bytes" 'by-bob' "${BOB[@]}" "$B/v1/wr/shared"
+  code "$P a JSON type is refused (422)" 422 "${BOB[@]}" -X POST --data-binary 'setbytes application/json {"x":1}' "$B/act/wr/shared:probe"
+  code "$P a comma-list type is refused (422)" 422 "${BOB[@]}" -X POST --data-binary 'setbytes text/plain,text/html x' "$B/act/wr/shared:probe"
+  code "$P a control character in the type is refused (422)" 422 "${BOB[@]}" -X POST --data-binary 'setbytes text/plain%01x x' "$B/act/wr/shared:probe"
+  body "$P wr/shared still serves bob's bytes" 'by-bob' "${BOB[@]}" "$B/act/wr/shared"
 
   # The cap (RESTACT_MAX_BLOB_BYTES=1 MiB here): exactly the cap is stored, one byte over is 413.
-  code "$P a write of exactly the cap" 200 "${BOB[@]}" -X POST --data-binary 'setbytesn application/octet-stream 1048576' "$B/v1/wr/shared:probe"
-  curl -gs "${BOB[@]}" "$B/v1/wr/shared" -o "$TMP/wr-cap.bin"
+  code "$P a write of exactly the cap" 200 "${BOB[@]}" -X POST --data-binary 'setbytesn application/octet-stream 1048576' "$B/act/wr/shared:probe"
+  curl -gs "${BOB[@]}" "$B/act/wr/shared" -o "$TMP/wr-cap.bin"
   [ "$(wc -c < "$TMP/wr-cap.bin")" -eq 1048576 ] && ok "$P exactly the cap reads back whole" || bad "$P the cap-sized write reads back $(wc -c < "$TMP/wr-cap.bin") bytes"
-  code "$P a write one byte over the cap → 413" 413 "${BOB[@]}" -X POST --data-binary 'setbytesn application/octet-stream 1048577' "$B/v1/wr/shared:probe"
+  code "$P a write one byte over the cap → 413" 413 "${BOB[@]}" -X POST --data-binary 'setbytesn application/octet-stream 1048577' "$B/act/wr/shared:probe"
   cmp -s <(head -c 1048576 "$TMP/wr-cap.bin") "$TMP/wr-cap.bin" && ok "$P ... and the stored value is the cap-sized one" || bad "$P the over-cap write replaced the value"
 
   # A trap after a write discards it (the bound reference is buffered until the invocation succeeds).
-  body "$P control: a write that does not trap" 'ok' "${BOB[@]}" -X POST --data-binary 'setbytes text/plain before-trap' "$B/v1/wr/shared:probe"
-  body "$P a write followed by a trap ends in the probe's trap (not a refused write)" 'probe-trap' "${BOB[@]}" -X POST --data-binary 'setbytes-trap text/plain TRAPPED' "$B/v1/wr/shared:probe"
-  body  "$P ... and the trapped write is not visible" 'before-trap' "${BOB[@]}" "$B/v1/wr/shared"
+  body "$P control: a write that does not trap" 'ok' "${BOB[@]}" -X POST --data-binary 'setbytes text/plain before-trap' "$B/act/wr/shared:probe"
+  body "$P a write followed by a trap ends in the probe's trap (not a refused write)" 'probe-trap' "${BOB[@]}" -X POST --data-binary 'setbytes-trap text/plain TRAPPED' "$B/act/wr/shared:probe"
+  body  "$P ... and the trapped write is not visible" 'before-trap' "${BOB[@]}" "$B/act/wr/shared"
 
   # A foreign write (another object than the bound one, whose -at is buffered like set-bytes): committed
   # at the call by default, discarded by a trap under atomic-invocation.
-  body "$P setbytesat then a trap ends in the probe's trap (not a refused write)" 'probe-trap' "${BOB[@]}" -X POST --data-binary 'setbytesat-trap wr/foreign-trap text/plain foreign-trapped' "$B/v1/wr/shared:probe"
+  body "$P setbytesat then a trap ends in the probe's trap (not a refused write)" 'probe-trap' "${BOB[@]}" -X POST --data-binary 'setbytesat-trap wr/foreign-trap text/plain foreign-trapped' "$B/act/wr/shared:probe"
   if [ "${RESTACT_CONSISTENCY:-}" = atomic-invocation ] || printf '%s ' "$@" | grep -q 'RESTACT_CONSISTENCY=atomic-invocation'; then
-    nbody "$P atomic-invocation: the foreign write was discarded by the trap" 'foreign-trapped' "${BOB[@]}" "$B/v1/wr/foreign-trap"
+    nbody "$P atomic-invocation: the foreign write was discarded by the trap" 'foreign-trapped' "${BOB[@]}" "$B/act/wr/foreign-trap"
   else
-    body  "$P conditional: the foreign write committed at the call and survived the trap" 'foreign-trapped' "${BOB[@]}" "$B/v1/wr/foreign-trap"
+    body  "$P conditional: the foreign write committed at the call and survived the trap" 'foreign-trapped' "${BOB[@]}" "$B/act/wr/foreign-trap"
   fi
   # Reading what the invocation wrote, before it ends.
-  body "$P read-your-writes inside one invocation" 'type=text/plain text=ryw' "${BOB[@]}" -X POST --data-binary $'multi\nsetbytes text/plain ryw\nbytestext' "$B/v1/wr/shared:probe"
+  body "$P read-your-writes inside one invocation" 'type=text/plain text=ryw' "${BOB[@]}" -X POST --data-binary $'multi\nsetbytes text/plain ryw\nbytestext' "$B/act/wr/shared:probe"
 }
 
 quota_matrix() {  # quota_matrix <label> [env...]: the owner's second object is refused once the cap is held
@@ -457,18 +457,18 @@ quota_matrix() {  # quota_matrix <label> [env...]: the owner's second object is 
   local POL='"$policy":{"read":["public"],"write":["owner","sub:bob"]}'
   say "set-bytes against RESTACT_QUOTA_STORAGE_BYTES — $label"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || return
-  code "$P PUT wr/q" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",$POL}" "$B/v1/wr/q"
-  code "$P PUT wr/q2 (a second object of alice's)" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",$POL}" "$B/v1/wr/q2"
-  code "$P deploy wr/q:probe" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=wr/q:probe&kind=action&exec=public&$WALL"
+  code "$P PUT wr/q" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",$POL}" "$B/act/wr/q"
+  code "$P PUT wr/q2 (a second object of alice's)" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",$POL}" "$B/act/wr/q2"
+  code "$P deploy wr/q:probe" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=wr/q:probe&kind=action&exec=public&$WALL"
   local sixty; sixty="$(head -c 60 /dev/zero | tr '\0' 'a')"
-  code "$P the first 60 bytes fit under the 100-byte cap" 200 "${BOB[@]}" -X POST --data-binary "setbytes text/plain $sixty" "$B/v1/wr/q:probe"
+  code "$P the first 60 bytes fit under the 100-byte cap" 200 "${BOB[@]}" -X POST --data-binary "setbytes text/plain $sixty" "$B/act/wr/q:probe"
   # Residency: an overwrite of the held object fits (60 replaces 60); only a second object adds bytes.
-  code "$P overwriting the same object fits" 200 "${BOB[@]}" -X POST --data-binary "setbytes text/plain $sixty" "$B/v1/wr/q:probe"
-  local r; r="$(curl -gsi "${BOB[@]}" -X POST --data-binary "setbytesat wr/q2 text/plain $sixty" "$B/v1/wr/q:probe" | tr -d '\r')"
+  code "$P overwriting the same object fits" 200 "${BOB[@]}" -X POST --data-binary "setbytes text/plain $sixty" "$B/act/wr/q:probe"
+  local r; r="$(curl -gsi "${BOB[@]}" -X POST --data-binary "setbytesat wr/q2 text/plain $sixty" "$B/act/wr/q:probe" | tr -d '\r')"
   case "$r" in HTTP/*" 429"*) ok "$P a second object over the cap -> 429";; *) bad "$P second object: wanted 429, got $(printf '%s' "$r" | head -1)";; esac
   case "$r" in *'"restact_code":"quota"'*) ok "$P ... code quota (never closed/503)";; *) bad "$P ... no quota code in: $(printf '%s' "$r" | tail -1)";; esac
-  body "$P control: the bound object still holds its blob" 'text/plain' "${BOB[@]}" -X POST --data-binary 'bytes' "$B/v1/wr/q:probe"
-  nbody "$P ... wr/q2 holds no bytes" "$sixty" "${BOB[@]}" "$B/v1/wr/q2"
+  body "$P control: the bound object still holds its blob" 'text/plain' "${BOB[@]}" -X POST --data-binary 'bytes' "$B/act/wr/q:probe"
+  nbody "$P ... wr/q2 holds no bytes" "$sixty" "${BOB[@]}" "$B/act/wr/q2"
 }
 
 if [ -n "$OP" ] && command -v openssl >/dev/null 2>&1; then
@@ -493,15 +493,15 @@ mount_matrix() {  # mount_matrix <label> [extra env...]
   start_host RESTACT_JWT_SECRET="$SECRET" "$@" || return
   printf 'PRE-MOUNT-PNG-BYTES' > "$TMP/pre.png"
   code "[$label] (no mount yet) PUT binary at the future slot" 201 -X PUT -H "Authorization: Bearer $tok" \
-       -H 'Content-Type: image/png' --data-binary @"$TMP/pre.png" "$B/v1/$slot"
+       -H 'Content-Type: image/png' --data-binary @"$TMP/pre.png" "$B/act/$slot"
   code "[$label] (no mount yet) PUT binary at a non-mount path" 201 -X PUT -H "Authorization: Bearer $tok" \
-       -H 'Content-Type: image/png' --data-binary @"$TMP/pre.png" "$B/v1/$other"
-  body "[$label] (no mount yet) the slot serves its bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/v1/$slot"
+       -H 'Content-Type: image/png' --data-binary @"$TMP/pre.png" "$B/act/$other"
+  body "[$label] (no mount yet) the slot serves its bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/act/$slot"
   KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_SECRETS_URL="file:$sfile" \
        RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' "$@" || return
-  nbody "[$label] GET of the slot never serves the pre-mount bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/v1/$slot"
-  nbody "[$label] GET (Accept: image/png) never serves them" 'PRE-MOUNT-PNG-BYTES' -H 'Accept: image/png' -H "Authorization: Bearer $tok" "$B/v1/$slot"
-  local h; h="$(curl -gs -o /dev/null -D - -H "Authorization: Bearer $tok" "$B/v1/$slot" | tr -d '\r')"
+  nbody "[$label] GET of the slot never serves the pre-mount bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/act/$slot"
+  nbody "[$label] GET (Accept: image/png) never serves them" 'PRE-MOUNT-PNG-BYTES' -H 'Accept: image/png' -H "Authorization: Bearer $tok" "$B/act/$slot"
+  local h; h="$(curl -gs -o /dev/null -D - -H "Authorization: Bearer $tok" "$B/act/$slot" | tr -d '\r')"
   case "$h" in *'content-type: image/png'*) bad "[$label] the slot is still answered as image/png";; *) ok "[$label] the slot is not answered as image/png";; esac
   # A slot answers as a mount object with no blob: its metadata representation carries the usual
   # weak representation ETag, never the blob's content hash.
@@ -509,17 +509,17 @@ mount_matrix() {  # mount_matrix <label> [extra env...]
   case "$h" in *"$bsha"*) bad "[$label] the slot GET carries a content-hash ETag";; *) ok "[$label] the slot GET carries no blob ETag";; esac
   # ADR-0148: the slot ETag is an opaque keyed tag now, so only its presence and not-the-hash are pinned.
   case "$h" in *'etag: "'*) ok "[$label] the slot GET carries an ETag";; *) bad "[$label] the slot GET carries no ETag ($h)";; esac
-  body "[$label] guard: the non-mount blob is still served" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/v1/$other"
+  body "[$label] guard: the non-mount blob is still served" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/act/$other"
   if [ -n "$OP" ]; then
-    code "[$label] deploy $slot:probe" 201 -X POST -H "Authorization: Bearer $tok" --data-binary @"$OP" "$B/v1/modules?verb=$slot:probe&kind=action&$WALL"
-    body "[$label] VERB get-bytes on the slot -> <none>" '<none>' -X POST -H "Authorization: Bearer $tok" --data-binary 'bytes' "$B/v1/$slot:probe"
-    code "[$label] deploy $other:probe" 201 -X POST -H "Authorization: Bearer $tok" --data-binary @"$OP" "$B/v1/modules?verb=$other:probe&kind=action&$WALL"
-    body "[$label] VERB get-bytes-at the slot -> <none>" '<none>' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $slot" "$B/v1/$other:probe"
-    body "[$label] guard: get-bytes-at a non-mount blob still reads it" 'type=image/png' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $other" "$B/v1/$other:probe"
+    code "[$label] deploy $slot:probe" 201 -X POST -H "Authorization: Bearer $tok" --data-binary @"$OP" "$B/act/modules?verb=$slot:probe&kind=action&$WALL"
+    body "[$label] VERB get-bytes on the slot -> <none>" '<none>' -X POST -H "Authorization: Bearer $tok" --data-binary 'bytes' "$B/act/$slot:probe"
+    code "[$label] deploy $other:probe" 201 -X POST -H "Authorization: Bearer $tok" --data-binary @"$OP" "$B/act/modules?verb=$other:probe&kind=action&$WALL"
+    body "[$label] VERB get-bytes-at the slot -> <none>" '<none>' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $slot" "$B/act/$other:probe"
+    body "[$label] guard: get-bytes-at a non-mount blob still reads it" 'type=image/png' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $other" "$B/act/$other:probe"
   fi
-  code "[$label] a mediated PUT of the slot" 204 -X PUT -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -d '{"value":"rotated"}' "$B/v1/$slot"
-  nbody "[$label] after the mediated PUT: still no pre-mount bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/v1/$slot"
-  nbody "[$label] after the mediated PUT: no blob reference in the representation" '$blob' -H "Authorization: Bearer $tok" "$B/v1/$slot"
+  code "[$label] a mediated PUT of the slot" 204 -X PUT -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -d '{"value":"rotated"}' "$B/act/$slot"
+  nbody "[$label] after the mediated PUT: still no pre-mount bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/act/$slot"
+  nbody "[$label] after the mediated PUT: no blob reference in the representation" '$blob' -H "Authorization: Bearer $tok" "$B/act/$slot"
   stop_host; rm -rf "$DATA"; DATA=
 }
 mount_matrix "in-process"
@@ -540,27 +540,27 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
   local obj=users/dave/avatar other=tools
   printf 'PNGDATA12345' > "$TMP/dave.png"
   local sha f; sha="$(sha256sum "$TMP/dave.png" | cut -d' ' -f1)"
-  code "[$label] PUT the binary value" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/dave.png" "$B/v1/$obj"
+  code "[$label] PUT the binary value" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/dave.png" "$B/act/$obj"
   f="$(find "$DATA/store/blobs" -name "$sha.*" -type f | head -1)"
   if [ -z "$f" ]; then bad "[$label] could not find the blob file for $sha under the data dir"; return; fi
   cp "$f" "$TMP/dave.blob"
   if [ -n "$OP" ]; then
-    code "[$label] deploy $obj:probe" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=$obj:probe&kind=action&$WALL"
-    code "[$label] deploy $other:probe" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=$other:probe&kind=action&$WALL"
+    code "[$label] deploy $obj:probe" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=$obj:probe&kind=action&$WALL"
+    code "[$label] deploy $other:probe" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=$other:probe&kind=action&$WALL"
   fi
   reads() {  # reads <tag> <want GET> <want verb status>
     local tag="$1" wg="$2" wv="$3"
-    code "[$label] $tag: GET" "$wg" "$B/v1/$obj"
+    code "[$label] $tag: GET" "$wg" "$B/act/$obj"
     if [ -n "$OP" ]; then
-      code "[$label] $tag: VERB get-bytes" "$wv" -X POST --data-binary 'bytes' "$B/v1/$obj:probe"
-      code "[$label] $tag: VERB get-bytes-at" "$wv" -X POST --data-binary "bytesat $obj" "$B/v1/$other:probe"
+      code "[$label] $tag: VERB get-bytes" "$wv" -X POST --data-binary 'bytes' "$B/act/$obj:probe"
+      code "[$label] $tag: VERB get-bytes-at" "$wv" -X POST --data-binary "bytesat $obj" "$B/act/$other:probe"
     fi
   }
   reads "control" 200 200
   # Absent: the plain answers, unchanged by the faults below.
   absent() {
-    code "[$label] $1: GET of an absent object stays 404" 404 "$B/v1/users/dave/nope"
-    [ -n "$OP" ] && body "[$label] $1: get-bytes-at of an absent object stays <none>" '<none>' -X POST --data-binary 'bytesat users/dave/nope' "$B/v1/$other:probe"
+    code "[$label] $1: GET of an absent object stays 404" 404 "$B/act/users/dave/nope"
+    [ -n "$OP" ] && body "[$label] $1: get-bytes-at of an absent object stays <none>" '<none>' -X POST --data-binary 'bytesat users/dave/nope' "$B/act/$other:probe"
   }
   absent "control"
 
@@ -577,7 +577,7 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
   rm -f "$f"; mkdir "$f"
   # A directory in place of the blob file is not a stored blob: damage, like a link.
   reads "blob path is a directory (not a regular file)" 500 500
-  nbody "[$label] the 500 never names a host path" "$DATA" "$B/v1/$obj"
+  nbody "[$label] the 500 never names a host path" "$DATA" "$B/act/$obj"
   rmdir "$f"; cp "$TMP/dave.blob" "$f"
   if [ "$(id -u)" != 0 ]; then
     chmod 000 "$f"
@@ -602,30 +602,30 @@ oversize_matrix() {  # oversize_matrix <label> [extra env...]
   local obj=users/erin/avatar over=$((CAP + 1)) sha f
   printf 'PNGDATA-1690' > "$TMP/erin.png"
   sha="$(sha256sum "$TMP/erin.png" | cut -d' ' -f1)"
-  code "[$label] PUT the binary value" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/erin.png" "$B/v1/$obj"
+  code "[$label] PUT the binary value" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/erin.png" "$B/act/$obj"
   f="$(find "$DATA/store/blobs" -name "$sha.*" -type f | head -1)"
   if [ -z "$f" ]; then bad "[$label] no blob file for $sha"; return; fi
   cp "$f" "$TMP/erin.blob"
-  code "[$label] control: GET" 200 "$B/v1/$obj"
+  code "[$label] control: GET" 200 "$B/act/$obj"
   # the planted file is the damaged-value 500; the log names the sha and the stored size, exactly once.
   big_planted "$over" "$f"
   local before n; before="$(wc -l <"$LOG")"
-  code "[$label] GET of a blob one byte over RESTACT_MAX_BLOB_BYTES -> 500" 500 "$B/v1/$obj"
+  code "[$label] GET of a blob one byte over RESTACT_MAX_BLOB_BYTES -> 500" 500 "$B/act/$obj"
   sleep 0.3
   n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$sha.*$over\|$over.*$sha")"
   [ "$n" -eq 1 ] && ok "[$label] exactly one log line names the sha and the stored size ($over)" || bad "[$label] $n log lines name $sha and $over, wanted 1"
-  body "[$label] the body says the value is damaged" "damaged" "$B/v1/$obj"
-  nbody "[$label] the body never names the stored size" "$over" "$B/v1/$obj"
-  nbody "[$label] the body never names a host path" "$DATA" "$B/v1/$obj"
+  body "[$label] the body says the value is damaged" "damaged" "$B/act/$obj"
+  nbody "[$label] the body never names the stored size" "$over" "$B/act/$obj"
+  nbody "[$label] the body never names a host path" "$DATA" "$B/act/$obj"
   cp "$TMP/erin.blob" "$f"
-  code "[$label] the original put back reads again -> 200" 200 "$B/v1/$obj"
+  code "[$label] the original put back reads again -> 200" 200 "$B/act/$obj"
   # Compiled get-bytes: the verb tier is refused the same way.
   if [ -n "$OP" ]; then
-    code "[$label] deploy $obj:probe" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=$obj:probe&kind=action&$WALL"
+    code "[$label] deploy $obj:probe" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=$obj:probe&kind=action&$WALL"
     big_planted "$over" "$f"
-    code "[$label] compiled get-bytes of an oversize blob -> 500" 500 -X POST --data-binary 'bytes' "$B/v1/$obj:probe"
+    code "[$label] compiled get-bytes of an oversize blob -> 500" 500 -X POST --data-binary 'bytes' "$B/act/$obj:probe"
     cp "$TMP/erin.blob" "$f"
-    code "[$label] restored -> 200" 200 -X POST --data-binary 'bytes' "$B/v1/$obj:probe"
+    code "[$label] restored -> 200" 200 -X POST --data-binary 'bytes' "$B/act/$obj:probe"
     # a planted component is refused as damaged, logged with its size, and reads again once restored.
     local csha cf; csha="$(sha256sum "$OP" | cut -d' ' -f1)"
     cf="$(find "$DATA/store/blobs" -name "$csha.*" -type f | head -1)"
@@ -634,13 +634,13 @@ oversize_matrix() {  # oversize_matrix <label> [extra env...]
       stop_host; big_planted $((10 * 1048576 + 1)) "$cf"
       KEEP_DATA=1 start_host "$@" || return
       # The index load at boot reads the component (and logs it); a restart starts a fresh log.
-      code "[$label] GET :verb/code of an oversize component -> 404" 404 "$B/v1/$obj:probe/code"
+      code "[$label] GET :verb/code of an oversize component -> 404" 404 "$B/act/$obj:probe/code"
       sleep 0.3
       n="$(grep -c -- "$csha.*10485761\|10485761.*$csha" "$LOG")"
       [ "$n" -ge 1 ] && ok "[$label] the log names the component sha and its stored size" || bad "[$label] no log line names $csha and 10485761"
       stop_host; cp "$TMP/probe.blob" "$cf"
       KEEP_DATA=1 start_host "$@" || return
-      code "[$label] restored component -> GET :verb/code 200" 200 "$B/v1/$obj:probe/code"
+      code "[$label] restored component -> GET :verb/code 200" 200 "$B/act/$obj:probe/code"
     fi
   fi
   stop_host; rm -rf "$DATA"; DATA=
@@ -656,15 +656,15 @@ lowered_cap_matrix() {  # lowered_cap_matrix <label> [extra env...]
   start_host "$@" || return
   head -c 2048 /dev/zero | LC_ALL=C tr '\0' 'x' > "$TMP/two-k.bin"
   local sha; sha="$(sha256sum "$TMP/two-k.bin" | cut -d' ' -f1)"
-  code "[$label] PUT 2 KiB under the 1 MiB cap" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/two-k.bin" "$B/v1/lowcap/v"
+  code "[$label] PUT 2 KiB under the 1 MiB cap" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/two-k.bin" "$B/act/lowcap/v"
   stop_host
   KEEP_DATA=1 start_host "$@" RESTACT_MAX_BLOB_BYTES=1024 || return
-  code "[$label] GET with the cap lowered to 1024 -> 500" 500 "$B/v1/lowcap/v"
+  code "[$label] GET with the cap lowered to 1024 -> 500" 500 "$B/act/lowcap/v"
   sleep 0.3
   grep -q -- "$sha.*2048\|2048.*$sha" "$LOG" && ok "[$label] the log names the sha and the stored size (2048)" || bad "[$label] no log line names $sha and 2048"
   stop_host
   KEEP_DATA=1 start_host "$@" RESTACT_MAX_BLOB_BYTES=4096 || return
-  curl -gs "$B/v1/lowcap/v" -o "$TMP/two-k.back"
+  curl -gs "$B/act/lowcap/v" -o "$TMP/two-k.back"
   cmp -s "$TMP/two-k.bin" "$TMP/two-k.back" && ok "[$label] cap raised, the same bytes read again" || bad "[$label] bytes differ or the read failed after raising the cap"
   stop_host; rm -rf "$DATA"; DATA=
 }
@@ -703,52 +703,52 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
   start_host "$@" || return
   # G1: an overwrite deletes the old bytes.
   a="g1-a-$t"; b="g1-b-$t"; sa="$(sha_of "$a")"; sb="$(sha_of "$b")"
-  code "$P G1 PUT A" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/v1/gc/g1"
+  code "$P G1 PUT A" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/act/gc/g1"
   blob_is "$P G1 A is stored" present "$sa"
-  code "$P G1 PUT B over it" 204 -X PUT -H 'Content-Type: image/png' --data-binary "$b" "$B/v1/gc/g1"
+  code "$P G1 PUT B over it" 204 -X PUT -H 'Content-Type: image/png' --data-binary "$b" "$B/act/gc/g1"
   blob_is "$P G1 A's file is gone" absent "$sa"
   blob_is "$P G1 B's file is present" present "$sb"
-  body "$P G1 GET serves B" "$b" "$B/v1/gc/g1"
+  body "$P G1 GET serves B" "$b" "$B/act/gc/g1"
   assert_closed "$P after G1" 1
   # G2: a delete deletes the bytes.
-  code "$P G2 DELETE" 204 -X DELETE "$B/v1/gc/g1"
+  code "$P G2 DELETE" 204 -X DELETE "$B/act/gc/g1"
   blob_is "$P G2 B's file is gone" absent "$sb"
   assert_closed "$P after G2" 0
   # G3: dedup. Two paths hold the same bytes; the file goes with the last reference.
   a="g3-$t"; sa="$(sha_of "$a")"
-  code "$P G3 PUT at the first path" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/v1/gc/g3a"
-  code "$P G3 PUT the same bytes at the second path" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/v1/gc/g3b"
-  code "$P G3 DELETE the first" 204 -X DELETE "$B/v1/gc/g3a"
+  code "$P G3 PUT at the first path" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/act/gc/g3a"
+  code "$P G3 PUT the same bytes at the second path" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/act/gc/g3b"
+  code "$P G3 DELETE the first" 204 -X DELETE "$B/act/gc/g3a"
   blob_is "$P G3 the file stays for the other path" present "$sa"
-  body "$P G3 the other path still serves it" "$a" "$B/v1/gc/g3b"
+  body "$P G3 the other path still serves it" "$a" "$B/act/gc/g3b"
   assert_closed "$P after G3's first delete" 1
-  code "$P G3 DELETE the second" 204 -X DELETE "$B/v1/gc/g3b"
+  code "$P G3 DELETE the second" 204 -X DELETE "$B/act/gc/g3b"
   blob_is "$P G3 the file is gone with the last reference" absent "$sa"
   assert_closed "$P after G3" 0
   if [ -n "$OP" ]; then
-    local V="$B/v1/modules?exec=public&kind=action&$WALL" one="g4-one-$t" two="g4-two-$t"
+    local V="$B/act/modules?exec=public&kind=action&$WALL" one="g4-one-$t" two="g4-two-$t"
     # G4: two set-bytes in one invocation keep the last.
     code "$P deploy gc/g4:probe" 201 -X POST --data-binary @"$OP" "$V&verb=gc/g4:probe"
-    code "$P G4 create the object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/gc/g4"
-    body "$P G4 the invocation succeeds" 'ok' -X POST --data-binary $'multi\nsetbytes text/plain '"$one"$'\nsetbytes text/plain '"$two" "$B/v1/gc/g4:probe"
+    code "$P G4 create the object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/gc/g4"
+    body "$P G4 the invocation succeeds" 'ok' -X POST --data-binary $'multi\nsetbytes text/plain '"$one"$'\nsetbytes text/plain '"$two" "$B/act/gc/g4:probe"
     blob_is "$P G4 the first write's file is gone" absent "$(sha_of "$one")"
     blob_is "$P G4 the last write's file is present" present "$(sha_of "$two")"
-    body "$P G4 the object serves the last write" "$two" "$B/v1/gc/g4"
+    body "$P G4 the object serves the last write" "$two" "$B/act/gc/g4"
     assert_closed "$P after G4" 1
     # G5: a write whose invocation traps. Bound: never committed, so reclaimed. Foreign (-at): discarded
     # and reclaimed under atomic-invocation, committed (so kept) under conditional.
     local bound="g5-bound-$t" foreign="g5-foreign-$t"
     code "$P deploy gc/g5:probe" 201 -X POST --data-binary @"$OP" "$V&verb=gc/g5:probe"
-    code "$P G5 create the bound object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/gc/g5"
-    code "$P G5 create the foreign object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/gc/g5f"
-    body "$P G5 setbytes-trap ends in the probe's trap" 'probe-trap' -X POST --data-binary "setbytes-trap text/plain $bound" "$B/v1/gc/g5:probe"
+    code "$P G5 create the bound object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/gc/g5"
+    code "$P G5 create the foreign object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/gc/g5f"
+    body "$P G5 setbytes-trap ends in the probe's trap" 'probe-trap' -X POST --data-binary "setbytes-trap text/plain $bound" "$B/act/gc/g5:probe"
     blob_is "$P G5 the trapped bound write is gone" absent "$(sha_of "$bound")"
-    body "$P G5 setbytesat-trap ends in the probe's trap" 'probe-trap' -X POST --data-binary "setbytesat-trap gc/g5f text/plain $foreign" "$B/v1/gc/g5:probe"
+    body "$P G5 setbytesat-trap ends in the probe's trap" 'probe-trap' -X POST --data-binary "setbytesat-trap gc/g5f text/plain $foreign" "$B/act/gc/g5:probe"
     if [ "$atomic" = 1 ]; then
       blob_is "$P G5 atomic-invocation: the discarded foreign write is gone" absent "$(sha_of "$foreign")"
     else
       blob_is "$P G5 conditional: the committed foreign write is kept" present "$(sha_of "$foreign")"
-      body "$P G5 conditional: and served" "$foreign" "$B/v1/gc/g5f"
+      body "$P G5 conditional: and served" "$foreign" "$B/act/gc/g5f"
     fi
     assert_closed "$P after G5" 0
     # G6: a data value byte-identical to a deployed component shares its blob; deleting the value must
@@ -756,21 +756,21 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
     local csha; csha="$(sha256sum "$OP" | cut -d' ' -f1)"
     code "$P deploy gc/g6:probe" 201 -X POST --data-binary @"$OP" "$V&verb=gc/g6:probe"
     blob_is "$P G6 control: the component's blob is stored" present "$csha"
-    code "$P G6 PUT the component's own bytes as a value" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$OP" "$B/v1/gc/g6"
-    code "$P G6 DELETE the value" 204 -X DELETE "$B/v1/gc/g6"
+    code "$P G6 PUT the component's own bytes as a value" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$OP" "$B/act/gc/g6"
+    code "$P G6 DELETE the value" 204 -X DELETE "$B/act/gc/g6"
     blob_is "$P G6 the component's file remains" present "$csha"
-    code "$P G6 the verb still invokes" 200 -X POST --data-binary 'bytes' "$B/v1/gc/g6:probe"
+    code "$P G6 the verb still invokes" 200 -X POST --data-binary 'bytes' "$B/act/gc/g6:probe"
     assert_closed "$P after G6" 0
     # G9 (isolation only): a worker killed at the deadline after a set-bytes reports nothing, and the
     # parent still reclaims what it wrote. The watcher proves the worker wrote before the kill.
     if [ "$iso" = 1 ]; then
       local spin="g9-spin-$t" ssha seen="$TMP/g9.seen"; ssha="$(sha_of "$spin")"; rm -f "$seen"
       stop_host; KEEP_DATA=1 start_host RESTACT_WORKER_TIMEOUT_MS=6000 "$@" || return
-      code "$P deploy gc/g9:probe" 201 -X POST --data-binary @"$OP" "$B/v1/modules?exec=public&kind=action&wall_ms=120000&fuel=100000000000000&verb=gc/g9:probe"
-      code "$P G9 create the object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/gc/g9"
+      code "$P deploy gc/g9:probe" 201 -X POST --data-binary @"$OP" "$B/act/modules?exec=public&kind=action&wall_ms=120000&fuel=100000000000000&verb=gc/g9:probe"
+      code "$P G9 create the object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/gc/g9"
       ( for _ in $(seq 1 1000); do [ -f "$(blob_file "$ssha")" ] && { : > "$seen"; break; }; sleep 0.02; done ) &
       local wp=$!
-      code "$P G9 the spinning worker is killed at the deadline" 504 -X POST --data-binary "setbytes-spin text/plain $spin" "$B/v1/gc/g9:probe"
+      code "$P G9 the spinning worker is killed at the deadline" 504 -X POST --data-binary "setbytes-spin text/plain $spin" "$B/act/gc/g9:probe"
       kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
       [ -f "$seen" ] && ok "$P G9 the worker wrote its blob before the kill" || bad "$P G9 the worker never wrote before the kill (vacuous)"
       blob_is "$P G9 the killed worker's blob is gone" absent "$ssha"
@@ -785,15 +785,15 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
   # host is down) is swept at boot.
   start_host "$@" || return
   a="g7-a-$t"; b="g7-b-$t"; sa="$(sha_of "$a")"; sb="$(sha_of "$b")"
-  code "$P G7 PUT A" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/v1/gc/g7"
+  code "$P G7 PUT A" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/act/gc/g7"
   stop_host
   local orphan="g7-orphan-$t" osha; osha="$(sha_of "$orphan")"
   printf '%s' "$orphan" > "$(blob_file "$osha")"
   KEEP_DATA=1 start_host "$@" || return
   blob_is "$P G7 the planted orphan is swept at boot" absent "$osha"
   blob_is "$P G7 the referenced blob survives the boot" present "$sa"
-  body "$P G7 and is served" "$a" "$B/v1/gc/g7"
-  code "$P G7 overwrite after the restart" 204 -X PUT -H 'Content-Type: image/png' --data-binary "$b" "$B/v1/gc/g7"
+  body "$P G7 and is served" "$a" "$B/act/gc/g7"
+  code "$P G7 overwrite after the restart" 204 -X PUT -H 'Content-Type: image/png' --data-binary "$b" "$B/act/gc/g7"
   blob_is "$P G7 A is reclaimed after the restart" absent "$sa"
   blob_is "$P G7 B is present" present "$sb"
   assert_closed "$P after G7" 1
@@ -804,16 +804,16 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
     local W=(-H "Authorization: Bearer $(mint_wizard)") snap
     start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_CHECKPOINT=role:wizard "$@" || return
     a="g8-a-$t"; b="g8-b-$t"; sa="$(sha_of "$a")"; sb="$(sha_of "$b")"
-    code "$P G8 PUT A" 201 "${W[@]}" -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/v1/gc/g8"
+    code "$P G8 PUT A" 201 "${W[@]}" -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/act/gc/g8"
     snap="$(curl -gs "${W[@]}" -X POST "$B/admin/checkpoint" | sed -n 's/.*"snapshot":"\([^"]*\)".*/\1/p')"
     [ -n "$snap" ] && [ -d "$DATA/snapshots/$snap" ] && ok "$P G8 checkpoint taken ($snap)" || bad "$P G8 no checkpoint snapshot"
-    code "$P G8 overwrite with B" 204 "${W[@]}" -X PUT -H 'Content-Type: image/png' --data-binary "$b" "$B/v1/gc/g8"
+    code "$P G8 overwrite with B" 204 "${W[@]}" -X PUT -H 'Content-Type: image/png' --data-binary "$b" "$B/act/gc/g8"
     blob_is "$P G8 A is reclaimed by the overwrite" absent "$sa"
     local snapdir="$DATA/snapshots/$snap"
     stop_host
     if env RESTACT_DATA_DIR="$DATA" ./target/debug/restactd restore --from "$snapdir" >"$TMP/restore.out" 2>&1; then ok "$P G8 offline restore"; else bad "$P G8 restore failed: $(head -c 300 "$TMP/restore.out")"; fi
     KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_CHECKPOINT=role:wizard "$@" || return
-    body "$P G8 the restored value reads back" "$a" "${W[@]}" "$B/v1/gc/g8"
+    body "$P G8 the restored value reads back" "$a" "${W[@]}" "$B/act/gc/g8"
     blob_is "$P G8 the restored value's blob exists" present "$sa"
     blob_is "$P G8 the overwritten-then-restored-away blob is swept at boot" absent "$sb"
     assert_closed "$P after G8" 1
@@ -877,9 +877,9 @@ events_matrix() {  # events_matrix <label> [extra env...]
   printf '\x89PNG\r\n\x1a\nev-one-\x00' > "$TMP/ev1.png"; printf '\x89PNG\r\n\x1a\nev-two-\x00' > "$TMP/ev2.png"
 
   # An exact-topic subscriber: the create is replayed from the start of the object's life, the overwrite is live.
-  code "$P binary PUT creates evb/one" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evb/one"
-  sse_start "$S1" "$B/v1/evb/one" "${ATT[@]}" -H 'Last-Event-ID: 0'; P1=$SSE_PID
-  code "$P binary PUT overwrites evb/one" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev2.png" "$B/v1/evb/one"
+  code "$P binary PUT creates evb/one" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/act/evb/one"
+  sse_start "$S1" "$B/act/evb/one" "${ATT[@]}" -H 'Last-Event-ID: 0'; P1=$SSE_PID
+  code "$P binary PUT overwrites evb/one" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev2.png" "$B/act/evb/one"
   sse_has   "$P the binary create published onCreate" "$S1" '^event: onCreate'
   sse_has   "$P the binary overwrite published onChange" "$S1" '^event: onChange'
   sse_stop "$P1"
@@ -890,10 +890,10 @@ events_matrix() {  # events_matrix <label> [extra env...]
   sse_lacks "$P the payload has no \$blob member" "$S1" '\$blob'
 
   # A subtree subscriber on the parent sees the descendant's binary writes (ADR-0083).
-  code "$P PUT parent evs" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evs"
-  sse_start "$S2" "$B/v1/evs?scope=subtree" "${ATT[@]}"; P1=$SSE_PID
-  code "$P binary PUT creates evs/child" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evs/child"
-  code "$P binary PUT overwrites evs/child" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev2.png" "$B/v1/evs/child"
+  code "$P PUT parent evs" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/act/evs"
+  sse_start "$S2" "$B/act/evs?scope=subtree" "${ATT[@]}"; P1=$SSE_PID
+  code "$P binary PUT creates evs/child" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/act/evs/child"
+  code "$P binary PUT overwrites evs/child" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev2.png" "$B/act/evs/child"
   sse_has   "$P the subtree subscriber saw the descendant's onCreate" "$S2" '^event: onCreate'
   sse_has   "$P ... and its onChange" "$S2" '^event: onChange'
   sse_stop "$P1"
@@ -901,42 +901,42 @@ events_matrix() {  # events_matrix <label> [extra env...]
   sse_lacks "$P the subtree payload has no \$blob member" "$S2" '\$blob'
 
   # A write refused before it commits publishes nothing: the stream stays at the control's frames.
-  code "$P PUT evr JSON (control object)" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evr"
-  sse_start "$S3" "$B/v1/evr" "${ATT[@]}"; P1=$SSE_PID
+  code "$P PUT evr JSON (control object)" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/act/evr"
+  sse_start "$S3" "$B/act/evr" "${ATT[@]}"; P1=$SSE_PID
   head -c 2000000 /dev/zero > "$TMP/ev-big.bin"
-  code "$P over the blob cap is refused (413)" 413 "${ATT[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/ev-big.bin" "$B/v1/evr"
-  code "$P a body with no Content-Type is refused (415)" 415 "${ATT[@]}" -X PUT -H 'Content-Type:' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
-  code "$P a failed If-Match is refused (412)" 412 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' -H 'If-Match: "nope"' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
-  code "$P control: a binary PUT that is accepted" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
+  code "$P over the blob cap is refused (413)" 413 "${ATT[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/ev-big.bin" "$B/act/evr"
+  code "$P a body with no Content-Type is refused (415)" 415 "${ATT[@]}" -X PUT -H 'Content-Type:' --data-binary @"$TMP/ev1.png" "$B/act/evr"
+  code "$P a failed If-Match is refused (412)" 412 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' -H 'If-Match: "nope"' --data-binary @"$TMP/ev1.png" "$B/act/evr"
+  code "$P control: a binary PUT that is accepted" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/act/evr"
   # The accepted write's frame comes first: an onDelete moves the deletion floor when it is published, and a stream
   # still unread at it loses its earlier events (ADR-0156), so the marker below could drop the frame being counted.
   # The settle covers a frame a refused write would wrongly have published just before it.
   sse_await "$S3" '^event: onChange' || bad "$P the accepted write's onChange never reached the stream"
   sleep 1
   # Events on one topic arrive in order, so once the delete's onDelete is here nothing earlier is still in flight.
-  code "$P DELETE evr (the marker that ends the stream's expected frames)" 204 "${ATT[@]}" -X DELETE "$B/v1/evr"
+  code "$P DELETE evr (the marker that ends the stream's expected frames)" 204 "${ATT[@]}" -X DELETE "$B/act/evr"
   sse_await "$S3" '^event: onDelete' || bad "$P the delete marker's onDelete never reached the stream"
   sse_stop "$P1"
   local nch; nch="$(grep -c '^event: onChange' "$S3")"
   [ "$nch" = 1 ] && ok "$P exactly one onChange: the accepted write's, none from the three refusals" || bad "$P wanted exactly 1 onChange frame, got $nch ($(tr '\n' ' ' < "$S3" | head -c 300))"
 
   # DELETE of a binary object is an ordinary delete.
-  code "$P binary PUT creates evd" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evd"
-  sse_start "$S4" "$B/v1/evd" "${ATT[@]}" -H 'Last-Event-ID: 0'; P1=$SSE_PID
-  code "$P DELETE evd" 204 "${ATT[@]}" -X DELETE "$B/v1/evd"
+  code "$P binary PUT creates evd" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/act/evd"
+  sse_start "$S4" "$B/act/evd" "${ATT[@]}" -H 'Last-Event-ID: 0'; P1=$SSE_PID
+  code "$P DELETE evd" 204 "${ATT[@]}" -X DELETE "$B/act/evd"
   sse_has   "$P pins: the delete of a binary object published onDelete" "$S4" '^event: onDelete'
   sse_stop "$P1"
 
   # A verb's writes (obj-probe): set-bytes on the bound object, set-bytes-at on another.
   if [ -n "$OP" ]; then
     local V1="$TMP/ev5.sse" V2="$TMP/ev6.sse"
-    code "$P PUT evv/home" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evv/home"
-    code "$P PUT evv/foreign" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evv/foreign"
-    code "$P deploy evv/home:probe" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=evv/home:probe&kind=action&object=allow&exec=public&$WALL"
-    sse_start "$V1" "$B/v1/evv/home" "${ATT[@]}"; P1=$SSE_PID
-    sse_start "$V2" "$B/v1/evv/foreign" "${ATT[@]}"; P2=$SSE_PID
-    body "$P the verb's set-bytes" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytes image/png via-verb' "$B/v1/evv/home:probe"
-    body "$P the verb's set-bytes-at" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytesat evv/foreign image/png via-verb-at' "$B/v1/evv/home:probe"
+    code "$P PUT evv/home" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/act/evv/home"
+    code "$P PUT evv/foreign" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/act/evv/foreign"
+    code "$P deploy evv/home:probe" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=evv/home:probe&kind=action&object=allow&exec=public&$WALL"
+    sse_start "$V1" "$B/act/evv/home" "${ATT[@]}"; P1=$SSE_PID
+    sse_start "$V2" "$B/act/evv/foreign" "${ATT[@]}"; P2=$SSE_PID
+    body "$P the verb's set-bytes" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytes image/png via-verb' "$B/act/evv/home:probe"
+    body "$P the verb's set-bytes-at" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytesat evv/foreign image/png via-verb-at' "$B/act/evv/home:probe"
     sse_has   "$P set-bytes published onChange on the bound object" "$V1" '^event: onChange'
     sse_has   "$P ... naming it" "$V1" '"object":"evv/home"'
     sse_has   "$P set-bytes-at published onChange on the other object" "$V2" '^event: onChange'
@@ -951,16 +951,16 @@ events_matrix() {  # events_matrix <label> [extra env...]
     # REPLAY_N (a command substitution would lose the verdicts).
     replay_changes() {
       local f="$TMP/ev7.sse"
-      sse_start "$f" "$B/v1/evv/home" "${ATT[@]}" -H 'Last-Event-ID: 0'
+      sse_start "$f" "$B/act/evv/home" "${ATT[@]}" -H 'Last-Event-ID: 0'
       sse_await "$f" '^event: onChange' || bad "$P the replay holds no onChange within ${SSE_WAIT}s"
       sleep 1
       sse_stop "$SSE_PID"
       REPLAY_N="$(grep -c '^event: onChange' "$f")"
     }
-    code "$P deploy evv/home:fprobe (function)" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=evv/home:fprobe&kind=function&object=allow&exec=public&$WALL"
+    code "$P deploy evv/home:fprobe (function)" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=evv/home:fprobe&kind=function&object=allow&exec=public&$WALL"
     replay_changes; n0=$REPLAY_N
     [ "$n0" -ge 1 ] && ok "$P control: the bound object's replay holds the verb write's onChange ($n0)" || bad "$P control: no onChange in the bound object's replay"
-    code "$P a function's set-bytes is refused (403)" 403 "${ATT[@]}" -X GET --data-binary 'setbytes image/png nope' "$B/v1/evv/home:fprobe"
+    code "$P a function's set-bytes is refused (403)" 403 "${ATT[@]}" -X GET --data-binary 'setbytes image/png nope' "$B/act/evv/home:fprobe"
     replay_changes; n1=$REPLAY_N
     [ "$n1" = "$n0" ] && ok "$P a refused verb write published nothing (onChange count stays $n1)" || bad "$P a refused verb write published ($n0 -> $n1 onChange events)"
   fi
@@ -982,62 +982,62 @@ fi
 sdk_write_matrix() {  # sdk_write_matrix <label> [extra env...]
   local label="$1"; shift
   local P="[$label]" ATT=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)")
-  local JSONH='Content-Type: application/json' U="$B/v1/modules" DEP="exec=public&$WALL"
+  local JSONH='Content-Type: application/json' U="$B/act/modules" DEP="exec=public&$WALL"
   say "restact-sdk set_bytes / set_bytes_at (bytes-sdk) — $label"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=1048576 "$@" || return
-  code "$P PUT sdkw/home (only alice writes)" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"]}}' "$B/v1/sdkw/home"
-  code "$P PUT sdkw/shared (bob may write)" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["public"],"write":["owner","sub:bob"]}}' "$B/v1/sdkw/shared"
+  code "$P PUT sdkw/home (only alice writes)" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"]}}' "$B/act/sdkw/home"
+  code "$P PUT sdkw/shared (bob may write)" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["public"],"write":["owner","sub:bob"]}}' "$B/act/sdkw/shared"
   local o
   for o in home shared; do
     code "$P deploy sdkw/$o:w" 201 "${ATT[@]}" -X POST --data-binary @"$BS" "$U?verb=sdkw/$o:w&kind=action&$DEP"
   done
 
   # set_bytes: the bound object serves the exact bytes with the written type.
-  body "$P set_bytes on the bound object" 'ok' "${ATT[@]}" -X POST --data-binary 'set image/png sdk-bytes-1' "$B/v1/sdkw/home:w"
+  body "$P set_bytes on the bound object" 'ok' "${ATT[@]}" -X POST --data-binary 'set image/png sdk-bytes-1' "$B/act/sdkw/home:w"
   printf 'sdk-bytes-1' > "$TMP/sdk-want.bin"
-  curl -gs "${ATT[@]}" "$B/v1/sdkw/home" -o "$TMP/sdk-back.bin"
+  curl -gs "${ATT[@]}" "$B/act/sdkw/home" -o "$TMP/sdk-back.bin"
   if cmp -s "$TMP/sdk-want.bin" "$TMP/sdk-back.bin"; then ok "$P GET serves the exact bytes written"; else bad "$P GET bytes differ ($(wc -c < "$TMP/sdk-back.bin") read)"; fi
-  hdr "$P GET serves the written content type" 'content-type: image/png' "${ATT[@]}" "$B/v1/sdkw/home"
+  hdr "$P GET serves the written content type" 'content-type: image/png' "${ATT[@]}" "$B/act/sdkw/home"
 
   # set_bytes_at: a verb writes a foreign object its caller may write; the bytes and type read back.
-  body "$P set_bytes_at on a foreign object the caller may write (alice)" 'ok' "${ATT[@]}" -X POST --data-binary 'setat sdkw/shared text/plain by-alice' "$B/v1/sdkw/home:w"
-  body "$P ... and it reads back" 'by-alice' "${ATT[@]}" "$B/v1/sdkw/shared"
-  hdr "$P ... with its type" 'content-type: text/plain' "${ATT[@]}" "$B/v1/sdkw/shared"
+  body "$P set_bytes_at on a foreign object the caller may write (alice)" 'ok' "${ATT[@]}" -X POST --data-binary 'setat sdkw/shared text/plain by-alice' "$B/act/sdkw/home:w"
+  body "$P ... and it reads back" 'by-alice' "${ATT[@]}" "$B/act/sdkw/shared"
+  hdr "$P ... with its type" 'content-type: text/plain' "${ATT[@]}" "$B/act/sdkw/shared"
   # Thumbnail: read one value, write a derived one.
-  body "$P thumb reads one object and writes the bound one" 'len=8' "${BOB[@]}" -X POST --data-binary 'thumb sdkw/home' "$B/v1/sdkw/shared:w"
-  body "$P ... the thumbnail is the first 8 bytes" 'sdk-byte' "${BOB[@]}" "$B/v1/sdkw/shared"
-  hdr "$P ... with the source's type" 'content-type: image/png' "${BOB[@]}" "$B/v1/sdkw/shared"
-  nbody "$P ... and only those" 'sdk-bytes-1' "${BOB[@]}" "$B/v1/sdkw/shared"
+  body "$P thumb reads one object and writes the bound one" 'len=8' "${BOB[@]}" -X POST --data-binary 'thumb sdkw/home' "$B/act/sdkw/shared:w"
+  body "$P ... the thumbnail is the first 8 bytes" 'sdk-byte' "${BOB[@]}" "$B/act/sdkw/shared"
+  hdr "$P ... with the source's type" 'content-type: image/png' "${BOB[@]}" "$B/act/sdkw/shared"
+  nbody "$P ... and only those" 'sdk-bytes-1' "${BOB[@]}" "$B/act/sdkw/shared"
 
   # Authority: bob's verb may not write alice's object, by either wrapper; the refusal stores nothing.
-  code "$P foreign set_bytes_at without authority is refused (403)" 403 "${BOB[@]}" -X POST --data-binary 'setat sdkw/home text/plain nope' "$B/v1/sdkw/shared:w"
-  nbody "$P ... and nothing was written there" 'nope' "${ATT[@]}" "$B/v1/sdkw/home"
-  code "$P bound set_bytes without authority is refused (403)" 403 "${BOB[@]}" -X POST --data-binary 'set text/plain nope' "$B/v1/sdkw/home:w"
-  nbody "$P ... and nothing was written (bound)" 'nope' "${ATT[@]}" "$B/v1/sdkw/home"
-  code "$P the reserved @ namespace is refused (403)" 403 "${ATT[@]}" -X POST --data-binary 'setat @/x text/plain nope' "$B/v1/sdkw/home:w"
-  code "$P a JSON type is refused (422)" 422 "${BOB[@]}" -X POST --data-binary 'set application/json {"x":1}' "$B/v1/sdkw/shared:w"
-  body "$P the bytes bob last wrote survive the refusals" 'sdk-byte' "${BOB[@]}" "$B/v1/sdkw/shared"
+  code "$P foreign set_bytes_at without authority is refused (403)" 403 "${BOB[@]}" -X POST --data-binary 'setat sdkw/home text/plain nope' "$B/act/sdkw/shared:w"
+  nbody "$P ... and nothing was written there" 'nope' "${ATT[@]}" "$B/act/sdkw/home"
+  code "$P bound set_bytes without authority is refused (403)" 403 "${BOB[@]}" -X POST --data-binary 'set text/plain nope' "$B/act/sdkw/home:w"
+  nbody "$P ... and nothing was written (bound)" 'nope' "${ATT[@]}" "$B/act/sdkw/home"
+  code "$P the reserved @ namespace is refused (403)" 403 "${ATT[@]}" -X POST --data-binary 'setat @/x text/plain nope' "$B/act/sdkw/home:w"
+  code "$P a JSON type is refused (422)" 422 "${BOB[@]}" -X POST --data-binary 'set application/json {"x":1}' "$B/act/sdkw/shared:w"
+  body "$P the bytes bob last wrote survive the refusals" 'sdk-byte' "${BOB[@]}" "$B/act/sdkw/shared"
 
   # Caps: exactly RESTACT_MAX_BLOB_BYTES is stored, one over is 413 and leaves the value alone.
-  code "$P a write of exactly the cap" 200 "${BOB[@]}" -X POST --data-binary 'setn application/octet-stream 1048576' "$B/v1/sdkw/shared:w"
-  code "$P a write one byte over the cap -> 413" 413 "${BOB[@]}" -X POST --data-binary 'setn application/octet-stream 1048577' "$B/v1/sdkw/shared:w"
-  curl -gs "${BOB[@]}" "$B/v1/sdkw/shared" -o "$TMP/sdk-cap.bin"
+  code "$P a write of exactly the cap" 200 "${BOB[@]}" -X POST --data-binary 'setn application/octet-stream 1048576' "$B/act/sdkw/shared:w"
+  code "$P a write one byte over the cap -> 413" 413 "${BOB[@]}" -X POST --data-binary 'setn application/octet-stream 1048577' "$B/act/sdkw/shared:w"
+  curl -gs "${BOB[@]}" "$B/act/sdkw/shared" -o "$TMP/sdk-cap.bin"
   [ "$(wc -c < "$TMP/sdk-cap.bin")" -eq 1048576 ] && ok "$P ... the stored value is still the cap-sized one" || bad "$P the over-cap write changed the value ($(wc -c < "$TMP/sdk-cap.bin") bytes)"
 
   # Storage residency (ADR-0152), a fresh host with a 100-byte cap: the owner's holdings are capped, so an
   # overwrite of the held object fits and only a second object that adds bytes is refused.
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || return
   local pol='"$policy":{"read":["public"],"write":["owner","sub:bob"]}'
-  code "$P PUT sdkw/q" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d "{\"k\":\"v\",$pol}" "$B/v1/sdkw/q"
-  code "$P PUT sdkw/q2 (a second object of alice's)" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d "{\"k\":\"v\",$pol}" "$B/v1/sdkw/q2"
+  code "$P PUT sdkw/q" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d "{\"k\":\"v\",$pol}" "$B/act/sdkw/q"
+  code "$P PUT sdkw/q2 (a second object of alice's)" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d "{\"k\":\"v\",$pol}" "$B/act/sdkw/q2"
   code "$P deploy sdkw/q:w" 201 "${ATT[@]}" -X POST --data-binary @"$BS" "$U?verb=sdkw/q:w&kind=action&$DEP"
   local sixty; sixty="$(head -c 60 /dev/zero | tr '\0' 'a')"
-  code "$P the first 60 bytes fit under the 100-byte cap" 200 "${BOB[@]}" -X POST --data-binary "set text/plain $sixty" "$B/v1/sdkw/q:w"
-  code "$P overwriting the held object with set_bytes fits (replaces its own bytes)" 200 "${BOB[@]}" -X POST --data-binary "set text/plain $sixty" "$B/v1/sdkw/q:w"
-  code "$P overwriting it with set_bytes_at fits too" 200 "${BOB[@]}" -X POST --data-binary "setat sdkw/q text/plain $sixty" "$B/v1/sdkw/q:w"
-  code "$P set_bytes_at onto a second object past the cap -> 429" 429 "${BOB[@]}" -X POST --data-binary "setat sdkw/q2 text/plain $sixty" "$B/v1/sdkw/q:w"
-  nbody "$P ... the refused write stored nothing on the second object" "$sixty" "${BOB[@]}" "$B/v1/sdkw/q2"
-  body "$P ... and the first object still holds its blob" "$sixty" "${BOB[@]}" "$B/v1/sdkw/q"
+  code "$P the first 60 bytes fit under the 100-byte cap" 200 "${BOB[@]}" -X POST --data-binary "set text/plain $sixty" "$B/act/sdkw/q:w"
+  code "$P overwriting the held object with set_bytes fits (replaces its own bytes)" 200 "${BOB[@]}" -X POST --data-binary "set text/plain $sixty" "$B/act/sdkw/q:w"
+  code "$P overwriting it with set_bytes_at fits too" 200 "${BOB[@]}" -X POST --data-binary "setat sdkw/q text/plain $sixty" "$B/act/sdkw/q:w"
+  code "$P set_bytes_at onto a second object past the cap -> 429" 429 "${BOB[@]}" -X POST --data-binary "setat sdkw/q2 text/plain $sixty" "$B/act/sdkw/q:w"
+  nbody "$P ... the refused write stored nothing on the second object" "$sixty" "${BOB[@]}" "$B/act/sdkw/q2"
+  body "$P ... and the first object still holds its blob" "$sixty" "${BOB[@]}" "$B/act/sdkw/q"
   stop_host
 }
 if [ -n "$BS_OK" ] && command -v openssl >/dev/null 2>&1; then
@@ -1054,17 +1054,17 @@ say "Storage quota — RESTACT_QUOTA_STORAGE_BYTES bounds the blob bytes held"
 start_host RESTACT_QUOTA_STORAGE_BYTES=1500 || true
 head -c 1000 /dev/zero > "$TMP/k1.bin"
 code "[quota] 1st blob (1000B, under 1500 cap) -> 201" 201 \
-     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/a"
+     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/act/store/a"
 code "[quota] overwriting the held object, repeatedly, fits -> 204" 204 \
-     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/a"
+     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/act/store/a"
 code "[quota] ... and again -> 204" 204 \
-     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/a"
+     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/act/store/a"
 code "[quota] 2nd object (→2000B held, over cap) -> 429" 429 \
-     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/b"
+     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/act/store/b"
 # ADR-0057 signaling: a STORAGE 429 is not a "wait and retry" condition (stored
 # bytes don't expire with time), so it names the dimension and carries NO
 # Retry-After — unlike a windowed fuel/calls 429.
-sresp="$(curl -gsi -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/c")"
+sresp="$(curl -gsi -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/act/store/c")"
 case "$sresp" in
   *'per-tenant storage quota exhausted'*) ok "[quota] storage 429 names the storage dimension" ;;
   *) bad "[quota] storage 429 detail: $(printf '%s' "$sresp" | tail -1)" ;;
@@ -1075,14 +1075,14 @@ else
   ok "[quota] storage 429 carries no Retry-After (waiting never helps)"
 fi
 # A delete frees the bytes: the refused object now fits, and is then refused again behind a third.
-code "[quota] DELETE the held object -> 204" 204 -X DELETE "$B/v1/store/a"
+code "[quota] DELETE the held object -> 204" 204 -X DELETE "$B/act/store/a"
 code "[quota] the refused blob now fits -> 201" 201 \
-     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/b"
+     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/act/store/b"
 code "[quota] and a further object is refused again -> 429" 429 \
-     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/d"
+     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/act/store/d"
 # A JSON PUT is unaffected by the storage cap (storage ≠ compute/calls).
 code "[quota] JSON PUT unaffected by storage cap -> 201" 201 \
-     -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/store/json"
+     -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/store/json"
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

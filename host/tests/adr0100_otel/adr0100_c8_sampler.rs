@@ -90,7 +90,7 @@ fn c8_pin1_a_sampled_remote_context_never_raises_the_local_ratio() {
     for i in 0..N {
         let tp = Tp::new(1, i);
         remote_ids.insert(tp.trace.clone());
-        let mut req = agent.get(&format!("{}/v1/c8pinone/o{i}", host.base)).header("traceparent", &tp.header());
+        let mut req = agent.get(&format!("{}/act/c8pinone/o{i}", host.base)).header("traceparent", &tp.header());
         if i % 2 == 0 {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         }

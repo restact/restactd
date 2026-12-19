@@ -30,7 +30,7 @@ const byName = (items) => Object.fromEntries(items.map((p) => [p.name ?? p.verb,
 const regions = {
   versions() {
     const v = R.versions, m = R.workerd.meta;
-    return table(['', 'Version'], ['l', 'l'], [['Wasmtime (native)', v.wasmtime], ['Node', `${v.node} (V8 ${v.v8.split('.').slice(0, 2).join('.')})`], ['jco, preview2-shim', `${v.jco}, ${v.preview2_shim}`], ['workerd', `${m.workerd}, compatibility date ${m.compat_date}`], ['CPU', v.cpu.replace(/ \d+-Core Processor/, '') + `, ${R.versions.cpu.match(/(\d+)-Core/)?.[1] ?? ''} cores`]]);
+    return table(['', 'Version'], ['l', 'l'], [['Wasmtime (native)', v.wasmtime], ['Node', `${v.node} (V8 ${v.v8.split('.').slice(0, 2).join('.')})`], ['jco, preview2-shim', `${v.jco}, ${v.preview2_shim}`], ['workerd', `${m.workerd}, compatibility date ${m.compat_date}`], ['CPU', v.cpu.replace(/ \d+-Core Processor/, '') + (v.cpu.match(/(\d+)-Core/) ? `, ${v.cpu.match(/(\d+)-Core/)[1]} cores` : '')]]);
   },
   tenmib() {
     const p = R.ten_mib_point.native;

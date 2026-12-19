@@ -132,7 +132,7 @@ impl Fx {
     /// Bob registers a JS action under `route` (a pattern route like `pw<tag>/{id}:onCreate`).
     async fn deploy(&self, route: &str, src: &str, extra: &str) -> Resp {
         let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000{extra}");
-        raw(&self.st, "POST", &format!("/v1/modules?{q}"), &self.bob, Some("text/javascript"), src).await
+        raw(&self.st, "POST", &format!("/act/modules?{q}"), &self.bob, Some("text/javascript"), src).await
     }
 
     async fn deploy_ok(&self, route: &str, src: &str) {
@@ -141,17 +141,19 @@ impl Fx {
     }
 
     async fn put_code(&self, route: &str, src: &str) -> Resp {
-        raw(&self.st, "PUT", &format!("/v1/{}/code", enc(route)), &self.bob, Some("text/javascript"), src).await
+        raw(&self.st, "PUT", &format!("/act/{}/code", enc(route)), &self.bob, Some("text/javascript"), src).await
     }
 
     /// Alice creates the object at `path`.
     async fn create(&self, path: &str) -> StatusCode {
-        raw(&self.st, "PUT", &format!("/v1/{path}"), &self.alice, Some("application/json"), r#"{"k":"v"}"#).await.status
+        raw(&self.st, "PUT", &format!("/act/{path}"), &self.alice, Some("application/json"), r#"{"k":"v"}"#)
+            .await
+            .status
     }
 
     /// The marker object's text as bob (empty when nothing has fired yet).
     async fn hits(&self) -> String {
-        raw(&self.st, "GET", &format!("/v1/mk{}/hits", self.tag), &self.bob, None, "").await.text
+        raw(&self.st, "GET", &format!("/act/mk{}/hits", self.tag), &self.bob, None, "").await.text
     }
 
     async fn fired(&self, label: &str, object: &str) -> bool {
@@ -160,7 +162,7 @@ impl Fx {
     }
 
     async fn meta(&self, route: &str) -> Value {
-        let r = raw(&self.st, "GET", &format!("/v1/{}/meta", enc(route)), &self.bob, None, "").await;
+        let r = raw(&self.st, "GET", &format!("/act/{}/meta", enc(route)), &self.bob, None, "").await;
         assert_eq!(r.status, StatusCode::OK, "meta {route}: {}", r.text);
         r.json
     }
@@ -248,7 +250,7 @@ async fn paused_hook_direct_invocation_runs_as_caller() {
         let pol = raw(
             &fx.st,
             "PUT",
-            &format!("/v1/{}/policy", enc(&route)),
+            &format!("/act/{}/policy", enc(&route)),
             &fx.bob,
             Some("application/json"),
             r#"{"execute":["owner","sub:carol"]}"#,
@@ -258,7 +260,7 @@ async fn paused_hook_direct_invocation_runs_as_caller() {
         fx.seed_paused(&route);
         let p1 = format!("{}/1", fx.root("pw"));
         fx.assert_paused(&route, "h", &p1).await;
-        let r = raw(&fx.st, "POST", &format!("/v1/{}/9:onCreate", fx.root("pw")), &token("carol"), None, "").await;
+        let r = raw(&fx.st, "POST", &format!("/act/{}/9:onCreate", fx.root("pw")), &token("carol"), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "a direct invocation still works: {}", r.text);
         assert!(
             r.text.contains(&fx.pw("bob", "carol")),
@@ -279,7 +281,7 @@ async fn paused_hook_scheduled_invocation_unaffected() {
         let r = raw(
             &fx.st,
             "POST",
-            "/v1/schedules",
+            "/act/schedules",
             &fx.bob,
             Some("application/json"),
             &json!({"target": target, "intervalSeconds": 10}).to_string(),
@@ -309,7 +311,7 @@ async fn paused_hook_composed_invocation_unaffected() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         fx.seed_paused(&route);
         fx.assert_paused(&route, "h", &format!("{}/1", fx.root("pw"))).await;
-        let r = raw(&fx.st, "POST", &format!("/v1/cp{}:wrap", fx.tag), &fx.bob, None, "").await;
+        let r = raw(&fx.st, "POST", &format!("/act/cp{}:wrap", fx.tag), &fx.bob, None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         assert!(
             r.text.contains(&format!("ran:{}", fx.pw("bob", "bob"))),
@@ -359,7 +361,7 @@ async fn resume_by(act: &str) {
                 assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
             }
             "rollback" => {
-                let h = raw(&fx.st, "GET", &format!("/v1/{}/history", enc(&route)), &fx.bob, None, "").await;
+                let h = raw(&fx.st, "GET", &format!("/act/{}/history", enc(&route)), &fx.bob, None, "").await;
                 let v1_sha = crate::store::sha256_hex(v1.as_bytes());
                 let entry = h.json["history"]
                     .as_array()
@@ -370,7 +372,7 @@ async fn resume_by(act: &str) {
                 let r = raw(
                     &fx.st,
                     "POST",
-                    &format!("/v1/{}/rollback", enc(&route)),
+                    &format!("/act/{}/rollback", enc(&route)),
                     &fx.bob,
                     Some("application/json"),
                     &body.to_string(),
@@ -412,7 +414,7 @@ async fn carried_by(act: &str) {
         fx.deploy_ok(&route, &marker(&fx.tag, "h", 1)).await;
         fx.seed_paused(&route);
         fx.assert_paused(&route, "h", &format!("{}/1", fx.root("pw"))).await;
-        let url = |what: &str| format!("/v1/{}/{what}", enc(&route));
+        let url = |what: &str| format!("/act/{}/{what}", enc(&route));
         let r = match act {
             "policy" => {
                 raw(&fx.st, "PUT", &url("policy"), &fx.bob, Some("application/json"), r#"{"execute":"public"}"#).await
@@ -474,7 +476,7 @@ async fn paused_inherited_by_an_instance_path_policy_shadow() {
         let r = raw(
             &fx.st,
             "PUT",
-            &format!("/v1/{}/policy", enc(&inst)),
+            &format!("/act/{}/policy", enc(&inst)),
             &fx.bob,
             Some("application/json"),
             r#"{"execute":"public"}"#,

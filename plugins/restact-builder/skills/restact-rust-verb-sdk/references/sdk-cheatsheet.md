@@ -76,7 +76,7 @@ use restact_sdk::http;
 http::request::method()                  -> String                   // the method of the request that started this frame
 http::request::header("accept-language") -> Result<Option<String>, Error>   // only names declared in `request_headers`; undeclared = invalid-input
 http::response::set_status(201)?;                                    // checked now and again at return; outside the verb's table = 500 invalid-verb-response
-http::response::set_header("Location", "/v1/notes/7")?;             // Content-Disposition, Cache-Control, Content-Language, Location only
+http::response::set_header("Location", "/act/notes/7")?;             // Content-Disposition, Cache-Control, Content-Language, Location only
 http::response::set_content_type("text/plain")?;                    // must be the verb's `produces` or one of its `http_produces`
 // then return the body as usual: Ok(b"created".to_vec())
 ```

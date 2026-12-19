@@ -151,7 +151,7 @@ impl Policy {
         }
     }
 
-    /// ADR-0108 D1: the profile a verb is born with through `POST /v1/modules`:
+    /// ADR-0108 D1: the profile a verb is born with through `POST /act/modules`:
     /// every stored action owner-only. `default_for` keeps its public profile.
     pub fn owner_only(owner: &str) -> Self {
         Self {
@@ -620,7 +620,7 @@ impl PropertyDef {
 }
 
 /// A baseline object-level authorization policy (ADR-0031). Gates the bare-object
-/// data plane (`GET`/`PUT`/`DELETE /v1/<obj>`) at the OBJECT level, layered under
+/// data plane (`GET`/`PUT`/`DELETE /act/<obj>`) at the OBJECT level, layered under
 /// the per-property ACLs (ADR-0020) and, when a CRUD request dispatches to an
 /// accessor verb, under that verb's `execute` policy. Stored as the reserved
 /// `$policy` attribute; absent → [`ObjectPolicy::default`], which reproduces the

@@ -17,7 +17,7 @@
 # properties round-trip as strings; a consuming verb does its own `Number(...)`
 # parse).
 #
-# `PUT /v1/<path>` is an upsert (draft's data-plane semantics), so re-running this
+# `PUT /act/<path>` is an upsert (draft's data-plane semantics), so re-running this
 # against an already-seeded host just rewrites the same values rather than
 # erroring — safe to call more than once, including back to back.
 #
@@ -42,7 +42,7 @@ slugify() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
 }
 
-# put PATH JSON_BODY — PUT $BASE/v1/PATH with JSON_BODY, fail loudly (with the
+# put PATH JSON_BODY — PUT $BASE/act/PATH with JSON_BODY, fail loudly (with the
 # path + response body) on any non-2xx.
 put() {
   local path="$1" body="$2" out status
@@ -50,15 +50,15 @@ put() {
     -H 'Content-Type: application/json' \
     -d "$body" \
     -w '\n%{http_code}' \
-    "$BASE/v1/$path" 2>&1)" || {
-    echo "seed-demo.sh: PUT /v1/$path failed (curl error): $out" >&2
+    "$BASE/act/$path" 2>&1)" || {
+    echo "seed-demo.sh: PUT /act/$path failed (curl error): $out" >&2
     exit 1
   }
   status="${out##*$'\n'}"
   case "$status" in
     2??) ;;
     *)
-      echo "seed-demo.sh: PUT /v1/$path returned $status: ${out%$'\n'*}" >&2
+      echo "seed-demo.sh: PUT /act/$path returned $status: ${out%$'\n'*}" >&2
       exit 1
       ;;
   esac
@@ -136,7 +136,7 @@ series_count=${#series_names[@]}
 
 # Verify one book, one author, and one series read back with the expected
 # content — a 2xx PUT doesn't by itself prove the host stored what we think.
-verify_book="$(curl -fsS --max-time "$MAX_TIME" "$BASE/v1/library/book/1")"
+verify_book="$(curl -fsS --max-time "$MAX_TIME" "$BASE/act/library/book/1")"
 case "$verify_book" in
   *'"title":"Dune"'*) ;;
   *)
@@ -146,7 +146,7 @@ case "$verify_book" in
 esac
 
 verify_author_slug="$(slugify "${author_names[0]}")"
-verify_author="$(curl -fsS --max-time "$MAX_TIME" "$BASE/v1/library/author/$verify_author_slug")"
+verify_author="$(curl -fsS --max-time "$MAX_TIME" "$BASE/act/library/author/$verify_author_slug")"
 case "$verify_author" in
   *"\"name\":\"${author_names[0]}\""*) ;;
   *)
@@ -156,7 +156,7 @@ case "$verify_author" in
 esac
 
 verify_series_slug="$(slugify "${series_names[0]}")"
-verify_series="$(curl -fsS --max-time "$MAX_TIME" "$BASE/v1/library/series/$verify_series_slug")"
+verify_series="$(curl -fsS --max-time "$MAX_TIME" "$BASE/act/library/series/$verify_series_slug")"
 case "$verify_series" in
   *"\"name\":\"${series_names[0]}\""*) ;;
   *)

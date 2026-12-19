@@ -10,7 +10,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::server::dispatch::{v1_shape, V1Shape};
+use crate::server::dispatch::{act_shape, ActShape};
 use crate::store::Store;
 use crate::tests::ancestry_guard_tests::{state, tag, Cfg};
 use crate::tests::fault_store_tests::FaultStore;
@@ -111,7 +111,7 @@ fn seventeen_members_are_refused_sixteen_are_not() {
     assert!(WriteScope::parse_value(&n(200)).is_err());
 }
 
-fn a_member_is_a_concrete_object_path_as_written_after_v1() {
+fn a_member_is_a_concrete_object_path_as_written_after_act() {
     for ok in ["ws", "ws/1", "a.b/c", "x@y", "a~b", "a,b", "a;b", "ws%2F1", "ws/%7E", "...", "a/.../b"] {
         assert!(WriteScope::parse_value(&format!("\"{ok}\"")).is_ok(), "{ok:?} names an object");
     }
@@ -212,19 +212,19 @@ fn field_lines_are_combined_before_parsing() {
 
 fn the_dispatcher_and_the_scope_check_classify_a_tail_alike() {
     for (tail, want) in [
-        ("o/1", V1Shape::Data),
-        ("o", V1Shape::Data),
-        ("o/1:act", V1Shape::Invoke),
-        ("o/{id}:act", V1Shape::Invoke),
-        ("o/1/:act", V1Shape::Invoke),
-        ("o/1:act/props", V1Shape::Property),
-        ("o/1:act/policy", V1Shape::Property),
-        ("o/1:act/code/x", V1Shape::Property),
-        ("o/1/:act/props", V1Shape::Property),
-        ("o:a:b", V1Shape::Property),
-        ("o:a:b/props", V1Shape::Property),
+        ("o/1", ActShape::Data),
+        ("o", ActShape::Data),
+        ("o/1:act", ActShape::Invoke),
+        ("o/{id}:act", ActShape::Invoke),
+        ("o/1/:act", ActShape::Invoke),
+        ("o/1:act/props", ActShape::Property),
+        ("o/1:act/policy", ActShape::Property),
+        ("o/1:act/code/x", ActShape::Property),
+        ("o/1/:act/props", ActShape::Property),
+        ("o:a:b", ActShape::Property),
+        ("o:a:b/props", ActShape::Property),
     ] {
-        assert_eq!(v1_shape(tail), want, "{tail}");
+        assert_eq!(act_shape(tail), want, "{tail}");
     }
 }
 
@@ -301,14 +301,14 @@ async fn a_route_that_does_not_read_the_field_refuses_it() {
     let tok = token("alice");
     let scope = r#""ws""#;
     for (method, uri) in [
-        ("GET", "/v1"),
-        ("POST", "/v1/modules"),
+        ("GET", "/act"),
+        ("POST", "/act/modules"),
         ("GET", "/operations"),
         ("GET", "/operations/abc"),
-        ("GET", "/v1/schedules"),
-        ("POST", "/v1/subscriptions"),
-        ("POST", "/v1/tokens/sub"),
-        ("GET", "/v1/tokens/grants"),
+        ("GET", "/act/schedules"),
+        ("POST", "/act/subscriptions"),
+        ("POST", "/act/tokens/sub"),
+        ("GET", "/act/tokens/grants"),
         ("GET", "/.well-known/restact"),
         ("GET", "/openapi.json"),
         ("GET", "/healthz"),
@@ -340,15 +340,15 @@ async fn a_verb_property_route_refuses_the_field_for_every_method() {
         ("POST", "rollback"),
     ] {
         let o =
-            send(&st, method, &format!("/v1/{t}/{{id}}:act/{suffix}"), Some(&tok), Some(r#""x""#), Some("{}")).await;
+            send(&st, method, &format!("/act/{t}/{{id}}:act/{suffix}"), Some(&tok), Some(r#""x""#), Some("{}")).await;
         refused_400(&o, &format!("{method} :act/{suffix}"));
         // The alias spelling is the same route.
         let o =
-            send(&st, method, &format!("/v1/{t}/{{id}}/:act/{suffix}"), Some(&tok), Some(r#""x""#), Some("{}")).await;
+            send(&st, method, &format!("/act/{t}/{{id}}/:act/{suffix}"), Some(&tok), Some(r#""x""#), Some("{}")).await;
         refused_400(&o, &format!("{method} /:act/{suffix}"));
     }
     // Control: with no field the same request is not this refusal.
-    let c = send(&st, "GET", &format!("/v1/{t}/{{id}}:act/props"), Some(&tok), None, None).await;
+    let c = send(&st, "GET", &format!("/act/{t}/{{id}}:act/props"), Some(&tok), None, None).await;
     assert_ne!(c.status, StatusCode::BAD_REQUEST, "{}", c.text);
 }
 
@@ -371,11 +371,11 @@ async fn a_malformed_field_on_a_reading_route_is_a_400_that_runs_nothing() {
         many.as_str(),
     ] {
         for (method, uri, body) in [
-            ("PUT", format!("/v1/{t}/o"), Some(r#"{"k":"v"}"#)),
-            ("DELETE", format!("/v1/{t}/o"), None),
-            ("GET", format!("/v1/{t}/o"), None),
-            ("POST", format!("/v1/{t}:act"), Some("{}")),
-            ("GET", format!("/v1/{t}:fn"), None),
+            ("PUT", format!("/act/{t}/o"), Some(r#"{"k":"v"}"#)),
+            ("DELETE", format!("/act/{t}/o"), None),
+            ("GET", format!("/act/{t}/o"), None),
+            ("POST", format!("/act/{t}:act"), Some("{}")),
+            ("GET", format!("/act/{t}:fn"), None),
         ] {
             let o = send(&st, method, &uri, Some(&tok), Some(v), body).await;
             refused_400(&o, &format!("{method} {uri} with {v:?}"));
@@ -384,7 +384,7 @@ async fn a_malformed_field_on_a_reading_route_is_a_400_that_runs_nothing() {
             refused_400(&o, &format!("anonymous {method} {uri} with {v:?}"));
         }
     }
-    let g = send(&st, "GET", &format!("/v1/{t}/o"), Some(&tok), None, None).await;
+    let g = send(&st, "GET", &format!("/act/{t}/o"), Some(&tok), None, None).await;
     assert_eq!(g.status, StatusCode::NOT_FOUND, "nothing was created: {}", g.text);
 }
 
@@ -394,32 +394,32 @@ async fn an_applied_scope_is_echoed_on_every_answer_but_the_400() {
     let t = tag();
     let scope = format!("\"{t}/own\", \"{t}/other\"");
     let json = Some(r#"{"k":"1"}"#);
-    let put = send(&st, "PUT", &format!("/v1/{t}/own"), Some(&tok), Some(&scope), json).await;
+    let put = send(&st, "PUT", &format!("/act/{t}/own"), Some(&tok), Some(&scope), json).await;
     assert!(put.status.is_success(), "{}", put.text);
     assert_eq!(put.echo(), vec![scope.clone()], "a PUT");
     // A 200, a 404, a 403 refusal, a 401, an unknown verb and an OPTIONS all echo.
-    let get = send(&st, "GET", &format!("/v1/{t}/own"), Some(&tok), Some(&scope), None).await;
+    let get = send(&st, "GET", &format!("/act/{t}/own"), Some(&tok), Some(&scope), None).await;
     assert_eq!((get.status, get.echo()), (StatusCode::OK, vec![scope.clone()]));
-    let miss = send(&st, "GET", &format!("/v1/{t}/never"), Some(&tok), Some(&scope), None).await;
+    let miss = send(&st, "GET", &format!("/act/{t}/never"), Some(&tok), Some(&scope), None).await;
     assert_eq!((miss.status, miss.echo()), (StatusCode::NOT_FOUND, vec![scope.clone()]));
-    let out = send(&st, "PUT", &format!("/v1/{t}/elsewhere"), Some(&tok), Some(&scope), json).await;
+    let out = send(&st, "PUT", &format!("/act/{t}/elsewhere"), Some(&tok), Some(&scope), json).await;
     forbidden(&out, "a PUT outside");
     assert_eq!(out.echo(), vec![scope.clone()], "the 403");
-    let anon = send(&st, "PUT", &format!("/v1/{t}/own"), None, Some(&scope), json).await;
+    let anon = send(&st, "PUT", &format!("/act/{t}/own"), None, Some(&scope), json).await;
     assert_eq!(
         (anon.status, anon.echo()),
         (StatusCode::UNAUTHORIZED, vec![scope.clone()]),
         "an anonymous write under auth"
     );
-    let verb = send(&st, "POST", &format!("/v1/{t}/own:nov"), Some(&tok), Some(&scope), Some("x")).await;
+    let verb = send(&st, "POST", &format!("/act/{t}/own:nov"), Some(&tok), Some(&scope), Some("x")).await;
     assert_eq!(verb.echo(), vec![scope.clone()], "an invocation of a verb that is not deployed: {}", verb.text);
-    let opts = send(&st, "OPTIONS", &format!("/v1/{t}/own"), Some(&tok), Some(&scope), None).await;
+    let opts = send(&st, "OPTIONS", &format!("/act/{t}/own"), Some(&tok), Some(&scope), None).await;
     assert_eq!(opts.echo(), vec![scope.clone()], "an OPTIONS");
     // None is echoed as the token.
-    let none = send(&st, "GET", &format!("/v1/{t}/own"), Some(&tok), Some("none"), None).await;
+    let none = send(&st, "GET", &format!("/act/{t}/own"), Some(&tok), Some("none"), None).await;
     assert_eq!(none.echo(), vec!["none".to_string()]);
     // No field, no echo, and no Vary for it.
-    let plain = send(&st, "GET", &format!("/v1/{t}/own"), Some(&tok), None, None).await;
+    let plain = send(&st, "GET", &format!("/act/{t}/own"), Some(&tok), None, None).await;
     assert!(plain.echo().is_empty());
     assert!(!plain.vary().contains(FIELD), "{}", plain.vary());
 }
@@ -429,16 +429,16 @@ async fn a_cacheable_read_that_carries_the_field_varies_on_it() {
     let tok = token("alice");
     let t = tag();
     let scope = format!("\"{t}/o\"");
-    send(&st, "PUT", &format!("/v1/{t}/o"), Some(&tok), None, Some(r#"{"k":"1"}"#)).await;
+    send(&st, "PUT", &format!("/act/{t}/o"), Some(&tok), None, Some(r#"{"k":"1"}"#)).await;
     for method in ["GET", "HEAD"] {
-        let o = send(&st, method, &format!("/v1/{t}/o"), Some(&tok), Some(&scope), None).await;
+        let o = send(&st, method, &format!("/act/{t}/o"), Some(&tok), Some(&scope), None).await;
         assert!(o.vary().contains(FIELD), "{method}: {}", o.vary());
         assert_eq!(o.echo(), vec![scope.clone()], "{method}");
         // The field is listed once, and the members the response already listed stay.
         assert_eq!(o.vary().matches(FIELD).count(), 1, "{method}: {}", o.vary());
     }
     // A conditional read that answers 304 still varies.
-    let first = send(&st, "GET", &format!("/v1/{t}/o"), Some(&tok), None, None).await;
+    let first = send(&st, "GET", &format!("/act/{t}/o"), Some(&tok), None, None).await;
     let etag = first
         .headers
         .get(header::ETAG)
@@ -448,7 +448,7 @@ async fn a_cacheable_read_that_carries_the_field_varies_on_it() {
     {
         let req = Request::builder()
             .method("GET")
-            .uri(format!("/v1/{t}/o"))
+            .uri(format!("/act/{t}/o"))
             .header(header::AUTHORIZATION, format!("Bearer {tok}"))
             .header(FIELD, scope.as_str())
             .header(header::IF_NONE_MATCH, etag)
@@ -461,7 +461,7 @@ async fn a_cacheable_read_that_carries_the_field_varies_on_it() {
         assert!(resp.headers().contains_key(FIELD));
     }
     // A write does not take a Vary; a response that said no-store takes none.
-    let put = send(&st, "PUT", &format!("/v1/{t}/o"), Some(&tok), Some(&scope), Some(r#"{"k":"2"}"#)).await;
+    let put = send(&st, "PUT", &format!("/act/{t}/o"), Some(&tok), Some(&scope), Some(r#"{"k":"2"}"#)).await;
     assert!(!put.vary().contains(FIELD), "{}", put.vary());
 }
 
@@ -471,7 +471,7 @@ fn vary_keeps_what_is_listed_and_defers_to_a_star_or_no_store() {
         // A stand-in reading route on the real route pattern, behind the real gate and echo layers.
         let app = axum::Router::new()
             .route(
-                "/v1/{*path}",
+                "/act/{*path}",
                 axum::routing::get(move |axum::Extension(ws): axum::Extension<RequestWriteScope>| async move {
                     ws.applied();
                     let mut r = axum::response::Response::new(Body::empty());
@@ -486,7 +486,7 @@ fn vary_keeps_what_is_listed_and_defers_to_a_star_or_no_store() {
             )
             .layer(axum::middleware::from_fn(gate_layer))
             .layer(axum::middleware::from_fn(echo_layer));
-        let req = Request::builder().uri("/v1/x").header(FIELD, "none").body(Body::empty()).expect("request");
+        let req = Request::builder().uri("/act/x").header(FIELD, "none").body(Body::empty()).expect("request");
         app.oneshot(req).await.expect("response").headers().clone()
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
@@ -517,14 +517,14 @@ fn the_cors_layer_lists_the_field_both_ways() {
         None,
     )
     .expect("CORS on");
-    let app = axum::Router::new().route("/v1", axum::routing::get(|| async { "ok" })).layer(layer);
+    let app = axum::Router::new().route("/act", axum::routing::get(|| async { "ok" })).layer(layer);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     let (simple, preflight) = rt.block_on(async {
         let simple = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/v1")
+                    .uri("/act")
                     .header(header::ORIGIN, "http://localhost:8090")
                     .body(Body::empty())
                     .expect("request"),
@@ -535,7 +535,7 @@ fn the_cors_layer_lists_the_field_both_ways() {
             .oneshot(
                 Request::builder()
                     .method("OPTIONS")
-                    .uri("/v1")
+                    .uri("/act")
                     .header(header::ORIGIN, "http://localhost:8090")
                     .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
                     .header(header::ACCESS_CONTROL_REQUEST_HEADERS, FIELD)
@@ -591,7 +591,7 @@ async fn an_own_write_outside_the_scope_is_refused_whatever_is_at_the_target() {
             let path = format!("{t}/{target}");
             for (method, body) in [("PUT", Some(r#"{"k":"new"}"#)), ("DELETE", None), ("PATCH", Some(r#"{"k":"new"}"#))]
             {
-                let o = send(&st, method, &format!("/v1/{path}"), Some(&tok), Some(&scope), body).await;
+                let o = send(&st, method, &format!("/act/{path}"), Some(&tok), Some(&scope), body).await;
                 forbidden(&o, &format!("[{n}] {method} {target}"));
                 assert_eq!(o.echo(), vec![scope.clone()], "[{n}] {method} {target}");
                 bodies.push((method.to_string(), o.text.replace(&path, "<t>")));
@@ -606,7 +606,7 @@ async fn an_own_write_outside_the_scope_is_refused_whatever_is_at_the_target() {
         assert!(reads.is_empty(), "[{n}] a refused own write read stored state at the target: {reads:?}");
         // Control: the log does record a read at a target when a request is let through.
         let mark = faulty.get_attrs_log().len();
-        let ok = send(&st, "GET", &format!("/v1/{t}/mine"), Some(&tok), None, None).await;
+        let ok = send(&st, "GET", &format!("/act/{t}/mine"), Some(&tok), None, None).await;
         assert_eq!(ok.status, StatusCode::OK, "[{n}] {}", ok.text);
         assert!(
             faulty.get_attrs_log().into_iter().skip(mark).any(|p| p == format!("{t}/mine")),
@@ -628,19 +628,19 @@ async fn an_own_write_inside_the_scope_behaves_as_it_does_with_none() {
         let t = tag();
         let tok = token("alice");
         let scope = format!("\"{t}/1\"");
-        let put = send(&st, "PUT", &format!("/v1/{t}/1"), Some(&tok), Some(&scope), Some(r#"{"k":"in"}"#)).await;
+        let put = send(&st, "PUT", &format!("/act/{t}/1"), Some(&tok), Some(&scope), Some(r#"{"k":"in"}"#)).await;
         assert!(put.status.is_success(), "[{n}] {}", put.text);
         assert_eq!(stored_k(&st, &format!("{t}/1")).as_deref(), Some("in"));
-        let child = send(&st, "PUT", &format!("/v1/{t}/1/c"), Some(&tok), Some(&scope), Some(r#"{"k":"in"}"#)).await;
+        let child = send(&st, "PUT", &format!("/act/{t}/1/c"), Some(&tok), Some(&scope), Some(r#"{"k":"in"}"#)).await;
         assert!(child.status.is_success(), "[{n}] a descendant: {}", child.text);
         // The boundary is a segment: 10 is not under 1.
-        let sibling = send(&st, "PUT", &format!("/v1/{t}/10"), Some(&tok), Some(&scope), Some(r#"{"k":"x"}"#)).await;
+        let sibling = send(&st, "PUT", &format!("/act/{t}/10"), Some(&tok), Some(&scope), Some(r#"{"k":"x"}"#)).await;
         forbidden(&sibling, &format!("[{n}] a sibling that shares the member's characters"));
         // PATCH with no accessor is the same 405 inside the scope as with no scope.
-        let plain = send(&st, "PATCH", &format!("/v1/{t}/1"), Some(&tok), None, Some("{}")).await;
-        let scoped = send(&st, "PATCH", &format!("/v1/{t}/1"), Some(&tok), Some(&scope), Some("{}")).await;
+        let plain = send(&st, "PATCH", &format!("/act/{t}/1"), Some(&tok), None, Some("{}")).await;
+        let scoped = send(&st, "PATCH", &format!("/act/{t}/1"), Some(&tok), Some(&scope), Some("{}")).await;
         assert_eq!(scoped.status, plain.status, "[{n}] PATCH inside the scope: {}", scoped.text);
-        let del = send(&st, "DELETE", &format!("/v1/{t}/1"), Some(&tok), Some(&scope), None).await;
+        let del = send(&st, "DELETE", &format!("/act/{t}/1"), Some(&tok), Some(&scope), None).await;
         assert!(del.status.is_success(), "[{n}] {}", del.text);
         assert!(st.store.get_attrs(&format!("{t}/1")).expect("attrs").is_empty(), "[{n}] the permitted DELETE");
     }
@@ -652,12 +652,12 @@ async fn none_refuses_every_own_write_and_admits_a_read() {
     let tok = token("alice");
     seed(&st, &format!("{t}/own"), "alice", None);
     for (method, body) in [("PUT", Some(r#"{"k":"new"}"#)), ("DELETE", None), ("PATCH", Some("{}"))] {
-        let o = send(&st, method, &format!("/v1/{t}/own"), Some(&tok), Some("none"), body).await;
+        let o = send(&st, method, &format!("/act/{t}/own"), Some(&tok), Some("none"), body).await;
         forbidden(&o, method);
         assert_eq!(o.echo(), vec!["none".to_string()]);
     }
     assert_eq!(stored_k(&st, &format!("{t}/own")).as_deref(), Some("orig"));
-    let get = send(&st, "GET", &format!("/v1/{t}/own"), Some(&tok), Some("none"), None).await;
+    let get = send(&st, "GET", &format!("/act/{t}/own"), Some(&tok), Some("none"), None).await;
     assert_eq!(get.status, StatusCode::OK, "{}", get.text);
 }
 
@@ -669,14 +669,14 @@ async fn the_scope_does_not_replace_authentication_or_the_policy_gate() {
     seed(&st, &format!("{t}/theirs"), "bob", Some(PRIVATE));
     // Inside the scope the existing gates still answer: another principal's private object stays refused or hidden.
     let scope = format!("\"{t}/theirs\"");
-    let o = send(&st, "PUT", &format!("/v1/{t}/theirs"), Some(&alice), Some(&scope), Some(r#"{"k":"x"}"#)).await;
+    let o = send(&st, "PUT", &format!("/act/{t}/theirs"), Some(&alice), Some(&scope), Some(r#"{"k":"x"}"#)).await;
     assert!(o.status == StatusCode::FORBIDDEN || o.status == StatusCode::NOT_FOUND, "{}: {}", o.status, o.text);
     assert_eq!(stored_k(&st, &format!("{t}/theirs")).as_deref(), Some("orig"));
     // The owner inside the scope still writes.
-    let ok = send(&st, "PUT", &format!("/v1/{t}/theirs"), Some(&bob), Some(&scope), Some(r#"{"k":"x"}"#)).await;
+    let ok = send(&st, "PUT", &format!("/act/{t}/theirs"), Some(&bob), Some(&scope), Some(r#"{"k":"x"}"#)).await;
     assert!(ok.status.is_success(), "{}", ok.text);
     // An anonymous write is the M3 401, not the scope's 403, even outside the scope.
-    let anon = send(&st, "PUT", &format!("/v1/{t}/theirs"), None, Some(r#""elsewhere""#), Some(r#"{"k":"x"}"#)).await;
+    let anon = send(&st, "PUT", &format!("/act/{t}/theirs"), None, Some(r#""elsewhere""#), Some(r#"{"k":"x"}"#)).await;
     assert_eq!(anon.status, StatusCode::UNAUTHORIZED, "{}", anon.text);
 }
 
@@ -706,7 +706,7 @@ async fn the_facet_route_passes_the_field_through_the_gate() {
     }
 }
 
-/// The probe listener has no `/v1` route, so the field is refused there as on any other route, and an ordinary probe
+/// The probe listener has no `/act` route, so the field is refused there as on any other route, and an ordinary probe
 /// is unchanged.
 async fn the_probe_router_refuses_the_field_and_answers_a_plain_probe() {
     let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
@@ -728,7 +728,7 @@ fn write_scope_parsing_matching_vary_and_cors_cases() {
         the_token_none_is_the_only_bare_item,
         everything_else_is_refused,
         seventeen_members_are_refused_sixteen_are_not,
-        a_member_is_a_concrete_object_path_as_written_after_v1,
+        a_member_is_a_concrete_object_path_as_written_after_act,
         contains_matches_on_a_segment_boundary,
         field_lines_are_combined_before_parsing,
         the_dispatcher_and_the_scope_check_classify_a_tail_alike,

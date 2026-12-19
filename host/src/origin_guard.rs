@@ -284,7 +284,7 @@ pub(crate) async fn host_guard(State(state): State<Arc<AppState>>, req: Request,
     if path == "/healthz" || path == "/readyz" {
         return next.run(req).await;
     }
-    let invalid = |detail: &str| problem(StatusCode::BAD_REQUEST, "invalid-input", detail.to_string(), "/v1");
+    let invalid = |detail: &str| problem(StatusCode::BAD_REQUEST, "invalid-input", detail.to_string(), "/act");
     let mut authorities: Vec<String> = Vec::new();
     let mut hosts = req.headers().get_all(HOST).iter();
     if let Some(first) = hosts.next() {
@@ -312,7 +312,7 @@ pub(crate) async fn host_guard(State(state): State<Arc<AppState>>, req: Request,
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "the request's Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use".into(),
-                "/v1",
+                "/act",
             );
         }
     }
@@ -397,6 +397,6 @@ pub(crate) async fn cross_origin_guard(State(state): State<Arc<AppState>>, req: 
         StatusCode::FORBIDDEN,
         "forbidden",
         "cross-origin request refused; list the caller's origin in RESTACT_CORS_ALLOW_ORIGIN".into(),
-        "/v1",
+        "/act",
     )
 }

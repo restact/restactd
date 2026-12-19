@@ -35,7 +35,7 @@ entry or an object entry.
 
 ### Verb entries
 
-A verb entry takes the parameters of `POST /v1/modules` under their HTTP names.
+A verb entry takes the parameters of `POST /act/modules` under their HTTP names.
 
 | Field | Meaning |
 |---|---|

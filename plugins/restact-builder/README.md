@@ -2,8 +2,8 @@
 
 Agent Skills for **building** REST:ACT systems — the platform-builder's side of the
 protocol. REST:ACT extends REST so clients invoke sandboxed WebAssembly (or JavaScript /
-Python) **verbs** over HTTP: `GET /v1/obj:fn` (function, safe/cacheable) and
-`POST /v1/obj:action` (side-effecting). Verbs are capability-confined, metered, compose
+Python) **verbs** over HTTP: `GET /act/obj:fn` (function, safe/cacheable) and
+`POST /act/obj:action` (side-effecting). Verbs are capability-confined, metered, compose
 under one shared budget, and run as the caller.
 
 This plugin is for the reader who is **operating or extending the host**: embedding it as

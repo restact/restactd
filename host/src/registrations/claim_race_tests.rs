@@ -99,7 +99,7 @@ async fn deliver_behind_a_held_cursor(commit_delete: bool) -> Option<(usize, usi
     let (s, b) = http(
         &fx.st,
         Method::POST,
-        "/v1/subscriptions",
+        "/act/subscriptions",
         &json!({"target": TARGET, "topic": topic, "event": "onChange"}).to_string(),
     )
     .await;
@@ -159,7 +159,7 @@ async fn deliver_behind_a_held_cursor(commit_delete: bool) -> Option<(usize, usi
     fx.st.regs.firings_idle().await;
     let ran = fx.inputs.lock().unwrap().len();
     // Leave the shared database as found.
-    let _ = http(&fx.st, Method::DELETE, &format!("/v1/subscriptions/{id}"), "").await;
+    let _ = http(&fx.st, Method::DELETE, &format!("/act/subscriptions/{id}"), "").await;
     Some((delivered, ran))
 }
 
@@ -200,7 +200,7 @@ async fn a_pre_delete_skip_is_logged_once_across_two_nodes() {
     let (s, body) = http(
         &a.st,
         Method::POST,
-        "/v1/subscriptions",
+        "/act/subscriptions",
         &json!({"target": TARGET, "topic": topic, "event": "onChange"}).to_string(),
     )
     .await;
@@ -247,7 +247,7 @@ async fn a_pre_delete_skip_is_logged_once_across_two_nodes() {
         .filter_map(|e| e.fields.get("message").cloned())
         .filter(|m| m.contains("delivery skipped by the read gate"))
         .collect();
-    let _ = http(&a.st, Method::DELETE, &format!("/v1/subscriptions/{id}"), "").await;
+    let _ = http(&a.st, Method::DELETE, &format!("/act/subscriptions/{id}"), "").await;
     assert_eq!(delivered, 0, "an event from before the delete is delivered by neither node");
     assert_eq!(a.inputs.lock().unwrap().len() + b.inputs.lock().unwrap().len(), 0, "the target never ran");
     assert_eq!(lines.len(), 1, "exactly one node logs the skip: {lines:?}");

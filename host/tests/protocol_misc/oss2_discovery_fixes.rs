@@ -76,12 +76,12 @@ fn offers(host: &HostProc, media: &str) -> bool {
 }
 
 fn deploy(host: &HostProc, route: &str, media: &str, src: &str) -> u16 {
-    let url = format!("{}/v1/modules?verb={route}&kind=action&lang={media}&wall_ms=30000", host.base);
+    let url = format!("{}/act/modules?verb={route}&kind=action&lang={media}&wall_ms=30000", host.base);
     status_of(http().post(&url).header("Content-Type", media).send(src))
 }
 
 fn invoke(host: &HostProc, route: &str) -> (u16, String) {
-    match http().post(&format!("{}/v1/{route}", host.base)).send("x") {
+    match http().post(&format!("{}/act/{route}", host.base)).send("x") {
         Ok(r) => (r.status().as_u16(), r.into_body().read_to_string().unwrap_or_default()),
         Err(e) => panic!("transport: {e}"),
     }
@@ -153,7 +153,7 @@ fn policy_write_on_withdrawn_tier(t: &Tier, runner: PathBuf, isolation: Option<&
     let host = HostProc::start_in(data.path(), &env2);
     assert!(!offers(&host, t.media));
 
-    let url = format!("{}/v1/pol:old/policy", host.base);
+    let url = format!("{}/act/pol:old/policy", host.base);
     let mut pol: serde_json::Value =
         serde_json::from_str(&http().get(&url).call().unwrap().into_body().read_to_string().unwrap()).unwrap();
     pol["write"] = serde_json::json!(["owner", "sub:bob"]);

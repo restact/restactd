@@ -85,7 +85,7 @@ async fn send(
 }
 
 async fn deploy(st: &Arc<AppState>, tok: &str, query: &str) -> R {
-    send(st, "POST", &format!("/v1/modules?{query}"), tok, "application/wasm", code_a(), &[]).await
+    send(st, "POST", &format!("/act/modules?{query}"), tok, "application/wasm", code_a(), &[]).await
 }
 
 fn record(st: &Arc<AppState>, route: &str) -> Option<DeploymentRecord> {
@@ -173,7 +173,7 @@ async fn a_verb_that_is_not_http_carries_no_stamp() {
         let r = deploy(&st, &tok, &format!("verb={route}&kind=function")).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
         assert!(requires_of(&st, &route).is_empty(), "[{}] a plain verb requires nothing", be.name);
-        let r = send(&st, "PUT", &format!("/v1/{route}/code"), &tok, "application/wasm", code_b(), &[]).await;
+        let r = send(&st, "PUT", &format!("/act/{route}/code"), &tok, "application/wasm", code_b(), &[]).await;
         assert!(r.status.is_success(), "[{}] {}", be.name, r.text);
         assert!(requires_of(&st, &route).is_empty(), "[{}] a code replacement does not invent one", be.name);
 
@@ -223,7 +223,7 @@ async fn stamp_profile_write() {
         let r = send(
             &st,
             "PUT",
-            &format!("/v1/{route}/props"),
+            &format!("/act/{route}/props"),
             &tok,
             "application/json",
             br#"{"dataProperties":[{"name":"ok"}]}"#.to_vec(),
@@ -242,7 +242,7 @@ async fn stamp_policy_write() {
         let r = send(
             &st,
             "PUT",
-            &format!("/v1/{route}/policy"),
+            &format!("/act/{route}/policy"),
             &tok,
             "application/json",
             br#"{"write":["owner","sub:bob"]}"#.to_vec(),
@@ -258,7 +258,7 @@ async fn stamp_code_replacement() {
     for be in backends() {
         let tok = token("alice");
         let (st, route) = unstamped_http_verb(be.store.clone(), &tok, "cr").await;
-        let r = send(&st, "PUT", &format!("/v1/{route}/code"), &tok, "application/wasm", code_b(), &[]).await;
+        let r = send(&st, "PUT", &format!("/act/{route}/code"), &tok, "application/wasm", code_b(), &[]).await;
         assert!(r.status.is_success(), "[{}] {} {}", be.name, r.status, r.text);
         assert_stamped(&st, &route, be.name, "code replacement");
     }
@@ -269,13 +269,13 @@ async fn stamp_rollback() {
         let tok = token("alice");
         let (st, route) = unstamped_http_verb(be.store.clone(), &tok, "rb").await;
         let first = record(&st, &route).expect("record").sha256;
-        let r = send(&st, "PUT", &format!("/v1/{route}/code"), &tok, "application/wasm", code_b(), &[]).await;
+        let r = send(&st, "PUT", &format!("/act/{route}/code"), &tok, "application/wasm", code_b(), &[]).await;
         assert!(r.status.is_success(), "[{}] replace: {}", be.name, r.text);
         // The replacement stamped; drop it again so the rollback is the write under test.
         unstamp(&st, &route);
         let st = open(be.store.clone(), true);
         let body = json!({ "sha256": first }).to_string().into_bytes();
-        let r = send(&st, "POST", &format!("/v1/{route}/rollback"), &tok, "application/json", body, &[]).await;
+        let r = send(&st, "POST", &format!("/act/{route}/rollback"), &tok, "application/json", body, &[]).await;
         assert!(r.status.is_success(), "[{}] rollback: {} {}", be.name, r.status, r.text);
         assert_eq!(record(&st, &route).expect("record").sha256, first, "[{}] rolled back", be.name);
         assert_stamped(&st, &route, be.name, "rollback");
@@ -337,21 +337,22 @@ async fn a_stored_http_verb_answers_501_through_the_verb_route_when_the_switch_i
         let on = open(p.store.clone(), true);
         // The control: with the switch on, neither is refused for a missing feature.
         for (m, route) in [("GET", &p.func), ("POST", &p.action)] {
-            let r = send(&on, m, &format!("/v1/{route}"), &p.tok, "application/json", b"{}".to_vec(), &[]).await;
+            let r = send(&on, m, &format!("/act/{route}"), &p.tok, "application/json", b"{}".to_vec(), &[]).await;
             assert_ne!(r.status, StatusCode::NOT_IMPLEMENTED, "[{}] control {m} {route}: {}", be.name, r.text);
         }
         let off = open(p.store.clone(), false);
         for (m, route) in [("GET", &p.func), ("POST", &p.action)] {
-            let r = send(&off, m, &format!("/v1/{route}"), &p.tok, "application/json", b"{}".to_vec(), &[]).await;
+            let r = send(&off, m, &format!("/act/{route}"), &p.tok, "application/json", b"{}".to_vec(), &[]).await;
             assert_refused_naming(&r, HTTP_TOKEN, &format!("[{}] {m} {route}", be.name));
         }
         // An idempotency key is not spent by the refusal: the same key runs once the switch is on.
         let key = [("idempotency-key", "t7a-key")];
         let r =
-            send(&off, "POST", &format!("/v1/{}", p.action), &p.tok, "application/json", b"{}".to_vec(), &key).await;
+            send(&off, "POST", &format!("/act/{}", p.action), &p.tok, "application/json", b"{}".to_vec(), &key).await;
         assert_refused_naming(&r, HTTP_TOKEN, "keyed POST");
         let on = open(p.store.clone(), true);
-        let r = send(&on, "POST", &format!("/v1/{}", p.action), &p.tok, "application/json", b"{}".to_vec(), &key).await;
+        let r =
+            send(&on, "POST", &format!("/act/{}", p.action), &p.tok, "application/json", b"{}".to_vec(), &key).await;
         assert_ne!(r.status, StatusCode::NOT_IMPLEMENTED, "[{}] the key was not spent: {}", be.name, r.text);
     }
 }
@@ -363,7 +364,7 @@ async fn an_async_start_settles_with_the_refusal_when_the_switch_is_off() {
         let r = send(
             &off,
             "POST",
-            &format!("/v1/{}", p.action),
+            &format!("/act/{}", p.action),
             &p.tok,
             "application/json",
             b"{}".to_vec(),
@@ -392,7 +393,7 @@ async fn a_schedule_firing_a_stored_http_verb_fails_when_the_switch_is_off() {
         let p = pair(be.store.clone()).await;
         let off = open(p.store.clone(), false);
         let body = json!({"target": p.action, "intervalSeconds": 10}).to_string().into_bytes();
-        let c = send(&off, "POST", "/v1/schedules", &p.tok, "application/json", body, &[]).await;
+        let c = send(&off, "POST", "/act/schedules", &p.tok, "application/json", body, &[]).await;
         assert_eq!(c.status, StatusCode::CREATED, "[{}] {}", be.name, c.text);
         let id = c.json["id"].as_str().expect("id").to_string();
         let t0 = crate::store::now_unix();
@@ -403,7 +404,7 @@ async fn a_schedule_firing_a_stored_http_verb_fails_when_the_switch_is_off() {
             be.name
         );
         off.regs.firings_idle().await;
-        let s = send(&off, "GET", &format!("/v1/schedules/{id}"), &p.tok, "application/json", Vec::new(), &[]).await;
+        let s = send(&off, "GET", &format!("/act/schedules/{id}"), &p.tok, "application/json", Vec::new(), &[]).await;
         assert_eq!(s.json["lastOutcome"], "error", "[{}] a failed firing: {}", be.name, s.text);
         assert!(s.text.contains("unsupported-feature"), "[{}] it records the code: {}", be.name, s.text);
     }
@@ -501,7 +502,7 @@ async fn the_stamp_appears_in_requires_features_merged_with_the_declared_tokens(
             disc.json["verbs"].as_array().expect("verbs").iter().find(|e| e["route"] == route).cloned().expect("listed")
         };
         let op = |route: &str| {
-            oa.json["paths"][format!("/v1/{route}")]
+            oa.json["paths"][format!("/act/{route}")]
                 .as_object()
                 .and_then(|m| m.values().find(|o| o.get("x-restact-verb").is_some()))
                 .map(|o| o["x-restact-verb"].clone())
@@ -537,12 +538,12 @@ async fn a_record_planted_without_the_stamp_is_refused_and_hidden_the_same() {
         let (st, route) = unstamped_http_verb(be.store.clone(), &tok, "pl").await;
         assert!(requires_of(&st, &route).is_empty(), "[{}] setup: planted without the stamp", be.name);
 
-        let on_run = send(&st, "GET", &format!("/v1/{route}"), &tok, "application/json", Vec::new(), &[]).await;
+        let on_run = send(&st, "GET", &format!("/act/{route}"), &tok, "application/json", Vec::new(), &[]).await;
         assert_ne!(on_run.status, StatusCode::NOT_IMPLEMENTED, "[{}] control, switch on: {}", be.name, on_run.text);
         assert!(surfaces(&st, &tok).await.0.contains(&route), "[{}] control: listed while on", be.name);
 
         let off = open(be.store.clone(), false);
-        let r = send(&off, "GET", &format!("/v1/{route}"), &tok, "application/json", Vec::new(), &[]).await;
+        let r = send(&off, "GET", &format!("/act/{route}"), &tok, "application/json", Vec::new(), &[]).await;
         assert_refused_naming(&r, HTTP_TOKEN, &format!("[{}] planted record", be.name));
         let (routes, oa) = surfaces(&off, &tok).await;
         assert!(!routes.contains(&route), "[{}] hidden from discovery", be.name);
@@ -600,7 +601,7 @@ fn open_scripts(store: Arc<dyn Store>, switch: bool, js: &str, py: Option<&str>)
 /// A composing cell runs several frames under one wall, and the 2 s default 504s it on a loaded runner (restactd#2107);
 /// none of these cells asserts timing, so a deploy gets a generous wall.
 async fn deploy_src(st: &Arc<AppState>, tok: &str, query: &str, ct: &str, src: &str) -> R {
-    send(st, "POST", &format!("/v1/modules?{query}&wall_ms=30000"), tok, ct, src.as_bytes().to_vec(), &[]).await
+    send(st, "POST", &format!("/act/modules?{query}&wall_ms=30000"), tok, ct, src.as_bytes().to_vec(), &[]).await
 }
 
 async fn a_plain_verb_composing_a_stored_http_verb_gets_the_mapped_501_when_the_switch_is_off() {
@@ -632,7 +633,7 @@ async fn a_plain_verb_composing_a_stored_http_verb_gets_the_mapped_501_when_the_
         assert_eq!(r.status, StatusCode::CREATED, "[{}] setup outer: {}", be.name, r.text);
         assert!(requires_of(&on, &outer).is_empty(), "[{}] the composing verb is not itself stamped", be.name);
 
-        let ok = send(&on, "POST", &format!("/v1/{outer}"), &tok, "application/json", b"{}".to_vec(), &[]).await;
+        let ok = send(&on, "POST", &format!("/act/{outer}"), &tok, "application/json", b"{}".to_vec(), &[]).await;
         assert_eq!(
             ok.status,
             StatusCode::OK,
@@ -643,7 +644,7 @@ async fn a_plain_verb_composing_a_stored_http_verb_gets_the_mapped_501_when_the_
         assert!(ok.text.contains("inner-ran"), "[{}] control: the inner verb ran: {}", be.name, ok.text);
 
         let off = open_scripts(be.store.clone(), false, &js, None);
-        let r = send(&off, "POST", &format!("/v1/{outer}"), &tok, "application/json", b"{}".to_vec(), &[]).await;
+        let r = send(&off, "POST", &format!("/act/{outer}"), &tok, "application/json", b"{}".to_vec(), &[]).await;
         assert_refused_naming(&r, HTTP_TOKEN, &format!("[{}] the outer verb propagates the refusal", be.name));
         assert!(!r.text.contains("inner-ran"), "[{}] the composed verb must not run: {}", be.name, r.text);
     }
@@ -671,7 +672,7 @@ async fn an_accessor_dispatched_to_a_stored_http_verb_answers_501_when_the_switc
             be.name
         );
 
-        let ok = send(&on, "GET", &format!("/v1/{base}/x1"), &tok, "application/json", Vec::new(), &[]).await;
+        let ok = send(&on, "GET", &format!("/act/{base}/x1"), &tok, "application/json", Vec::new(), &[]).await;
         assert_eq!(
             ok.status,
             StatusCode::OK,
@@ -682,7 +683,7 @@ async fn an_accessor_dispatched_to_a_stored_http_verb_answers_501_when_the_switc
         assert!(ok.text.contains("accessor-ran"), "[{}] control: the accessor ran: {}", be.name, ok.text);
 
         let off = open_scripts(be.store.clone(), false, &js, None);
-        let r = send(&off, "GET", &format!("/v1/{base}/x1"), &tok, "application/json", Vec::new(), &[]).await;
+        let r = send(&off, "GET", &format!("/act/{base}/x1"), &tok, "application/json", Vec::new(), &[]).await;
         assert_refused_naming(&r, HTTP_TOKEN, &format!("[{}] GET through the accessor", be.name));
         assert!(!r.text.contains("accessor-ran"), "[{}] the accessor verb must not run: {}", be.name, r.text);
     }
@@ -778,7 +779,7 @@ async fn a_script_http_verb_that_returns_a_string_still_answers_200_through_the_
                 "[{}] {tag}: control, the verb is an HTTP verb",
                 be.name
             );
-            let r = send(&st, "GET", &format!("/v1/{route}"), &tok, "application/json", Vec::new(), &[]).await;
+            let r = send(&st, "GET", &format!("/act/{route}"), &tok, "application/json", Vec::new(), &[]).await;
             assert_eq!(r.status, StatusCode::OK, "[{}] {tag}: {}", be.name, r.text);
             assert_eq!(r.text.trim_matches('"'), "A", "[{}] {tag}", be.name);
         }

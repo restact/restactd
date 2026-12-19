@@ -272,7 +272,7 @@ function onLangChange() {
 
 // When editing an existing verb (loaded from the discovery table), holds the
 // verb's route + the ETag of the source we loaded, so Deploy becomes a
-// conditional PUT …/code (update in place) instead of a POST /v1/modules
+// conditional PUT …/code (update in place) instead of a POST /act/modules
 // (create). `null` in create mode. wasm verbs are never editable as text.
 let editing = null;
 
@@ -323,7 +323,7 @@ async function loadVerb(route) {
   const status = $("d-status");
   status.textContent = "loading " + route + "…";
   let m;
-  try { m = await api("GET", "/v1/" + encPath(route) + "/meta"); }
+  try { m = await api("GET", "/act/" + encPath(route) + "/meta"); }
   catch (e) { status.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
   if (m.status !== 200) {
     status.innerHTML = `<span class="bad">meta ${m.status}</span>`;
@@ -351,7 +351,7 @@ async function loadVerb(route) {
   setSelect("d-lang", lang);
   $("src-label").textContent = "source (" + srcLabel(lang) + ")";
   let c;
-  try { c = await api("GET", "/v1/" + encPath(route) + "/code", { headers: { accept: lang } }); }
+  try { c = await api("GET", "/act/" + encPath(route) + "/code", { headers: { accept: lang } }); }
   catch (e) { status.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
   if (c.status !== 200) {
     status.innerHTML = `<span class="bad">code ${c.status}</span>`;
@@ -364,7 +364,7 @@ async function loadVerb(route) {
 }
 
 // Deploy the editor's source to the host. In CREATE mode this POSTs to
-// /v1/modules; the host stores the source and interprets it server-side via the
+// /act/modules; the host stores the source and interprets it server-side via the
 // shared runner — no client-side compile. In EDIT mode it PUTs to
 // …/code with the loaded ETag (If-Match) to update the verb in place.
 async function authorAndDeploy() {
@@ -378,7 +378,7 @@ async function authorAndDeploy() {
     status.textContent = "updating…";
     const headers = { "content-type": lang };
     if (editing.etag) headers["if-match"] = editing.etag;
-    const r = await api("PUT", "/v1/" + encPath(editing.route) + "/code", {
+    const r = await api("PUT", "/act/" + encPath(editing.route) + "/code", {
       headers,
       body: $("code").value,
     });
@@ -395,7 +395,7 @@ async function authorAndDeploy() {
   // ---- create mode -----------------------------------------------------------
   const route = $("d-route").value.trim();
   status.textContent = "deploying…";
-  const q = `/v1/modules?verb=${encodeURIComponent(route)}&kind=${kind}&lang=${encodeURIComponent(lang)}`
+  const q = `/act/modules?verb=${encodeURIComponent(route)}&kind=${kind}&lang=${encodeURIComponent(lang)}`
     + (loadedProduces ? `&produces=${encodeURIComponent(loadedProduces)}` : "");
   const r = await api("POST", q, {
     headers: { "content-type": lang },
@@ -405,7 +405,7 @@ async function authorAndDeploy() {
   // If the example declares data properties, set them right after deploy.
   if (r.status === 201 && loadedProps) {
     status.textContent = "declaring data properties…";
-    const path = "/v1/" + route.replace(/\{/g, "%7B").replace(/\}/g, "%7D") + "/props";
+    const path = "/act/" + route.replace(/\{/g, "%7B").replace(/\}/g, "%7D") + "/props";
     const pr = await api("PUT", path, {
       headers: { "content-type": "application/json" },
       body: loadedProps,
@@ -420,7 +420,7 @@ async function authorAndDeploy() {
 
 // ---- verb lifecycle: delete + policy -----------------------------------------
 
-// Delete the loaded verb. `DELETE /v1/<verb>/code` removes the deployment whole —
+// Delete the loaded verb. `DELETE /act/<verb>/code` removes the deployment whole —
 // its code, policy, and declared properties — not just the source blob.
 async function deleteVerb() {
   const route = (loadedVerb && loadedVerb.route) || (editing && editing.route);
@@ -432,7 +432,7 @@ async function deleteVerb() {
   const out = $("d-out");
   out.textContent = "deleting…";
   let r;
-  try { r = await api("DELETE", "/v1/" + encPath(route) + "/code"); }
+  try { r = await api("DELETE", "/act/" + encPath(route) + "/code"); }
   catch (e) { out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
   out.innerHTML = fmtResponse(r);
   if (r.status === 204) {
@@ -443,12 +443,12 @@ async function deleteVerb() {
   }
 }
 
-// Load a verb's policy (GET /v1/<verb>/policy) into the policy editor: the owner
+// Load a verb's policy (GET /act/<verb>/policy) into the policy editor: the owner
 // label plus the read/execute/write visibility selects (MOO simple profile).
 async function loadPolicy(route) {
   const owner = $("pol-owner");
   let r;
-  try { r = await api("GET", "/v1/" + encPath(route) + "/policy"); }
+  try { r = await api("GET", "/act/" + encPath(route) + "/policy"); }
   catch (_) { if (owner) owner.textContent = ""; return; }
   if (r.status !== 200) { if (owner) owner.textContent = ""; return; }
   let p;
@@ -461,7 +461,7 @@ async function loadPolicy(route) {
   if ($("pol-out")) $("pol-out").textContent = "";
 }
 
-// Save the policy editor back (PUT /v1/<verb>/policy). Omitted fields keep their
+// Save the policy editor back (PUT /act/<verb>/policy). Omitted fields keep their
 // current value server-side; we send all three.
 async function savePolicy() {
   const route = loadedVerb && loadedVerb.route;
@@ -475,7 +475,7 @@ async function savePolicy() {
   out.textContent = "saving policy…";
   let r;
   try {
-    r = await api("PUT", "/v1/" + encPath(route) + "/policy", {
+    r = await api("PUT", "/act/" + encPath(route) + "/policy", {
       headers: { "content-type": "application/json" },
       body,
     });
@@ -524,7 +524,7 @@ async function loadExample(name) {
   if (!ex) return;
   currentExample = name;
   // Loading an example means authoring a fresh verb — leave both source-edit mode
-  // (so Deploy creates via POST /v1/modules instead of updating the last-loaded
+  // (so Deploy creates via POST /act/modules instead of updating the last-loaded
   // verb in place) and the manage UI for that loaded verb.
   enterEditMode(null);
   hideManage();
@@ -567,14 +567,14 @@ async function invoke() {
     route += (route.includes("?") ? "&" : "?") + "input=" + encodeURIComponent(input);
   }
   out.textContent = "invoking…";
-  const r = await api(method, "/v1/" + route, opts);
+  const r = await api(method, "/act/" + route, opts);
   out.innerHTML = fmtResponse(r);
 }
 
 async function quick(cmd) {
   const out = $("q-out");
-  out.textContent = `POST /v1/demo:run  «${cmd}»…`;
-  const r = await api("POST", "/v1/demo:run", { body: cmd });
+  out.textContent = `POST /act/demo:run  «${cmd}»…`;
+  const r = await api("POST", "/act/demo:run", { body: cmd });
   out.innerHTML = `<span class="hint">demo:run «${esc(cmd)}»</span>\n` + fmtResponse(r);
 }
 
@@ -618,14 +618,14 @@ function addPropRow(def) {
   if (tb) tb.insertAdjacentHTML("beforeend", propRowHtml(def));
 }
 
-// Read a verb's declared data properties (GET /v1/<verb>/props) into the grid.
+// Read a verb's declared data properties (GET /act/<verb>/props) into the grid.
 async function loadProps() {
   const route = $("p-route").value.trim().replace(/^\//, "");
   const out = $("p-out");
   if (!route) { out.innerHTML = `<span class="bad">enter a verb route</span>`; return; }
   out.textContent = "loading…";
   let r;
-  try { r = await api("GET", "/v1/" + encPath(route) + "/props"); }
+  try { r = await api("GET", "/act/" + encPath(route) + "/props"); }
   catch (e) { out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
   $("p-rows").innerHTML = "";
   if (r.status === 200) {
@@ -641,7 +641,7 @@ async function loadProps() {
 }
 
 // Replace a verb's data-property declarations with the grid's contents
-// (PUT /v1/<verb>/props). The PUT is a whole-set replace, so removing a row and
+// (PUT /act/<verb>/props). The PUT is a whole-set replace, so removing a row and
 // saving deletes that property; blank-named rows are skipped.
 async function saveProps() {
   const route = $("p-route").value.trim().replace(/^\//, "");
@@ -680,7 +680,7 @@ async function saveProps() {
   out.textContent = "saving…";
   let r;
   try {
-    r = await api("PUT", "/v1/" + encPath(route) + "/props", {
+    r = await api("PUT", "/act/" + encPath(route) + "/props", {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ dataProperties: props }),
     });
@@ -702,14 +702,14 @@ function objPath(out) {
   return p;
 }
 
-// Read an object's stored data (GET /v1/<obj>) into the JSON editor.
+// Read an object's stored data (GET /act/<obj>) into the JSON editor.
 async function objectGet() {
   const out = $("o-out");
   const path = objPath(out);
   if (!path) return;
   out.textContent = "fetching…";
   let r;
-  try { r = await api("GET", "/v1/" + encPath(path)); }
+  try { r = await api("GET", "/act/" + encPath(path)); }
   catch (e) { out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
   out.innerHTML = fmtResponse(r);
   if (r.status === 200) {
@@ -723,7 +723,7 @@ async function objectGet() {
     try { doc = JSON.parse(r.text); } catch (_) { doc = null; }
     if (doc && typeof doc === "object" && !Array.isArray(doc)) {
       try {
-        const pr = await api("GET", "/v1/" + encPath(path) + "?meta=policy");
+        const pr = await api("GET", "/act/" + encPath(path) + "?meta=policy");
         if (pr.status === 200) {
           const pol = JSON.parse(pr.text);
           doc.$policy = { read: pol.read, write: pol.write, delete: pol.delete };
@@ -774,7 +774,7 @@ function normalizeOutgoing(parsed) {
   return { outgoing };
 }
 
-// Save the JSON editor to an object (PUT /v1/<obj>). Validates locally via
+// Save the JSON editor to an object (PUT /act/<obj>). Validates locally via
 // normalizeOutgoing so mistakes get a friendly message instead of a 400
 // round-trip.
 async function objectSave() {
@@ -796,7 +796,7 @@ async function objectSave() {
   out.textContent = "saving…";
   let r;
   try {
-    r = await api("PUT", "/v1/" + encPath(path), {
+    r = await api("PUT", "/act/" + encPath(path), {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(norm.outgoing),
     });
@@ -808,7 +808,7 @@ async function objectSave() {
   if (r.status >= 200 && r.status < 300) listObjects();
 }
 
-// Delete an object's stored data (DELETE /v1/<obj>). In a coupled object-binding
+// Delete an object's stored data (DELETE /act/<obj>). In a coupled object-binding
 // mode the host also cascades to the verbs bound here; here it's just
 // the data plane.
 async function objectDelete() {
@@ -816,12 +816,12 @@ async function objectDelete() {
   const path = objPath(out);
   if (!path) return;
   if (typeof confirm === "function" &&
-      !confirm(`Delete object "/v1/${path}"? This removes its stored data.`)) {
+      !confirm(`Delete object "/act/${path}"? This removes its stored data.`)) {
     return;
   }
   out.textContent = "deleting…";
   let r;
-  try { r = await api("DELETE", "/v1/" + encPath(path)); }
+  try { r = await api("DELETE", "/act/" + encPath(path)); }
   catch (e) { out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
   out.innerHTML = fmtResponse(r);
   if (r.status === 204) {
@@ -830,12 +830,12 @@ async function objectDelete() {
   }
 }
 
-// Populate the object browser from GET /v1 (the object-listing feature). Hidden
+// Populate the object browser from GET /act (the object-listing feature). Hidden
 // when the host doesn't advertise it (checked by the caller in refresh()).
 async function listObjects() {
   const wrap = $("o-browser-wrap");
   let r;
-  try { r = await api("GET", "/v1"); }
+  try { r = await api("GET", "/act"); }
   catch (_) { setShown(wrap, false); return; }
   if (r.status !== 200) { setShown(wrap, false); return; }
   let doc;

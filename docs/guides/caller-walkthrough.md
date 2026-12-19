@@ -148,7 +148,7 @@ RESTACT_TOKEN=$BOB restact get library/book/2
 ```
 
 ```text
-restact: not-found (HTTP 404): no object data at /v1/library/book/2
+restact: not-found (HTTP 404): no object data at /act/library/book/2
 ```
 
 ```sh

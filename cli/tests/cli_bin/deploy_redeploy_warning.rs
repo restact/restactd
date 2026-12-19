@@ -1,6 +1,6 @@
 //! A `restact deploy` without `--update` re-declares the whole descriptor, so every option it leaves
 //! out is reset on the host. Before such a deploy the client reads the route's current descriptor
-//! (`GET /v1/<route>/meta`) and prints one `warning:` line naming the flags that would be cleared.
+//! (`GET /act/<route>/meta`) and prints one `warning:` line naming the flags that would be cleared.
 //! The read never blocks the deploy: a 404 or a failure means no warning.
 //!
 //! Drives the real binary against a request-capturing mock host.
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 const DISCOVERY: &str = include_str!("../fixtures/discovery-real.json");
-const META: &str = "/v1/e2e:v/meta";
+const META: &str = "/act/e2e:v/meta";
 
 struct Work(PathBuf);
 impl Work {
@@ -113,7 +113,7 @@ fn meta_reads(h: &MockHost) -> usize {
 }
 
 fn deploy_posts(h: &MockHost) -> usize {
-    h.requests().iter().filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules")).count()
+    h.requests().iter().filter(|r| r.method == "POST" && r.path.starts_with("/act/modules")).count()
 }
 
 fn deployed(o: &Output) {
@@ -308,29 +308,12 @@ fn a_stored_function_names_kind_unless_it_is_passed() {
 }
 
 #[test]
-fn a_withheld_script_capability_names_deny_unless_it_is_passed() {
+fn a_withheld_capability_names_no_flag_since_a_redeploy_keeps_the_stored_grant() {
     let host_only = json!({"capabilities": {"interfaces": ["rest-act:plugin/host", "rest-act:plugin/identity"]}});
-    let line = warned_flags(host_only.clone(), &[]);
-    for flag in ["--deny compose", "--deny object", "--deny event"] {
-        assert!(line.contains(flag), "{flag}: {line}");
-    }
-    let line = warned_flags(host_only.clone(), &["--deny", "object", "--deny", "llm"]);
-    assert!(line.contains("--deny compose") && line.contains("--deny event"), "{line}");
-    assert!(!line.contains("--deny object"), "{line}");
-    let all_three = ["--deny", "compose", "--deny", "object", "--deny", "event"];
-    assert_eq!(warned_flags(host_only, &all_three), "");
-    let all = json!({"capabilities": {"interfaces": ["rest-act:plugin/host", "rest-act:plugin/compose",
-        "rest-act:plugin/object", "rest-act:plugin/event", "rest-act:plugin/identity"]}});
-    assert_eq!(warned_flags(all, &[]), "");
-    let compiled = json!({"sourceMediaType": "application/wasm",
-        "capabilities": {"interfaces": ["rest-act:plugin/host"]}});
-    assert_eq!(warned_flags(compiled, &[]), "", "a compiled verb's interfaces are its imports, not a grant");
-    let native = json!({"sourceMediaType": "application/x-native",
-        "capabilities": {"interfaces": ["rest-act:plugin/host"]}});
-    assert_eq!(warned_flags(native, &[]), "", "a native verb's grants are not a deploy's to repeat");
+    assert_eq!(warned_flags(host_only, &[]), "");
     let python = json!({"sourceMediaType": "text/x-python",
         "capabilities": {"interfaces": ["rest-act:plugin/host"]}});
-    assert!(warned_flags(python, &[]).contains("--deny compose"));
+    assert_eq!(warned_flags(python, &[]), "");
 }
 
 #[test]

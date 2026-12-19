@@ -188,7 +188,7 @@ fn the_real_accessors_answer_the_real_identity_and_the_defaults_do_not() {
     let (alice, bob) = (format!("alice{u}"), format!("bob{u}"));
     let (at, bt) = (mint(&alice), mint(&bob));
 
-    let (s, b) = call(port, "POST", "/v1/natreal:who", Some(&at), "{}");
+    let (s, b) = call(port, "POST", "/act/natreal:who", Some(&at), "{}");
     assert_eq!(s, 200, "natreal:who as alice: {b}");
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
     // The real accessors answer the real identity.
@@ -203,13 +203,13 @@ fn the_real_accessors_answer_the_real_identity_and_the_defaults_do_not() {
     assert_eq!(field(&v, "k").as_deref(), Some("pairwise"), "subject_kind(): {b}");
     assert_eq!(field(&v, "i"), field(&v, "s"), "an unswitched frame's invoker equals its subject: {b}");
     // Control: another caller gets another pairwise name and its own real one.
-    let (s2, b2) = call(port, "POST", "/v1/natreal:who", Some(&bt), "{}");
+    let (s2, b2) = call(port, "POST", "/act/natreal:who", Some(&bt), "{}");
     assert_eq!(s2, 200, "natreal:who as bob: {b2}");
     let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
     assert_eq!(field(&v2, "rs").as_deref(), Some(bob.as_str()), "real_subject() follows the caller: {b2}");
     assert_ne!(field(&v2, "s"), field(&v, "s"), "two callers, two pairwise names: {b2}");
     // Anonymous: no real subject either.
-    let (s3, b3) = call(port, "POST", "/v1/natreal:who", None, "{}");
+    let (s3, b3) = call(port, "POST", "/act/natreal:who", None, "{}");
     assert_eq!(s3, 200, "natreal:who anonymous: {b3}");
     let v3: serde_json::Value = serde_json::from_str(&b3).unwrap();
     assert!(v3["rs"].is_null() && v3["ri"].is_null() && v3["s"].is_null(), "anonymous reads none everywhere: {b3}");
@@ -229,7 +229,7 @@ fn set_subject_names_the_caller_for_a_prop_matcher() {
     let u = std::process::id();
     let (alice, bob, carol) = (format!("alice{u}"), format!("bob{u}"), format!("carol{u}"));
     let (at, bt, ct) = (mint(&alice), mint_consenting(&bob), mint(&carol));
-    let obj = "/v1/natset/x";
+    let obj = "/act/natset/x";
     let (s, b) = call(
         port,
         "PUT",
@@ -240,7 +240,7 @@ fn set_subject_names_the_caller_for_a_prop_matcher() {
     assert!(s == 200 || s == 201 || s == 204, "create: {s} {b}");
     // Control: bob is not admitted before the property names him.
     assert_ne!(call(port, "GET", obj, Some(&bt), "").0, 200, "control: bob does not read before owner_ref names him");
-    let (s, b) = call(port, "POST", "/v1/natset/x:name", Some(&bt), "{}");
+    let (s, b) = call(port, "POST", "/act/natset/x:name", Some(&bt), "{}");
     assert_eq!(s, 200, "bob runs natset/x:name: {b}");
     assert_eq!(
         call(port, "GET", obj, Some(&bt), "").0,
@@ -253,7 +253,7 @@ fn set_subject_names_the_caller_for_a_prop_matcher() {
         "control: carol, whom owner_ref does not name, stays refused"
     );
     // Anonymous has no subject to name: refused as `set` of that value would be (ADR-0173 D7).
-    let (s, b) = call(port, "POST", "/v1/natset/x:name", None, "{}");
+    let (s, b) = call(port, "POST", "/act/natset/x:name", None, "{}");
     assert_eq!(s, 403, "anonymous set_subject is forbidden: {b}");
     assert!(b.contains("no subject to write"), "anonymous is refused for having no subject, not for consent: {b}");
 
@@ -273,7 +273,7 @@ fn set_subject_without_the_consent_scope_is_refused_and_stores_nothing() {
     let (alice, carol) = (format!("alice{u}"), format!("carol{u}"));
     let (at, ct) = (mint(&alice), mint(&carol));
     let policy = r#"{"seed":"1","$policy":{"read":["owner","prop:owner_ref"],"write":["public"],"delete":["owner"]}}"#;
-    for (path, verb) in [("/v1/natset/c", "/v1/natset/c:name"), ("/v1/natset/atx", "/v1/natsetat:name")] {
+    for (path, verb) in [("/act/natset/c", "/act/natset/c:name"), ("/act/natset/atx", "/act/natsetat:name")] {
         let (s, b) = call(port, "PUT", path, Some(&at), policy);
         assert!(s == 200 || s == 201 || s == 204, "create {path}: {s} {b}");
         let (s, b) = call(port, "POST", verb, Some(&ct), "{}");

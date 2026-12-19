@@ -5,7 +5,7 @@ use crate::*;
 /// A safe read/query/invoke view of the execution backend for a custom route handler
 /// (ADR-0052 Phase 2). Deliberately a NARROW facade: it surfaces the principal-gated
 /// data-plane + query + verb-invocation methods, and **not** the `Executor`
-/// control-plane methods (`reset`/`remove`/`set_policy`/`replace_code`/…) the `/v1` HTTP
+/// control-plane methods (`reset`/`remove`/`set_policy`/`replace_code`/…) the `/act` HTTP
 /// plane gates — so a custom route can't reach them by construction. Every
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
@@ -353,7 +353,7 @@ pub(crate) fn custom_route_handler(
             // A sub-token has no authority on any custom route (refused below,
             // before the handler runs), and a request that presents a credential
             // which fails verification is refused here with the same `401` body
-            // `/v1` answers. A request with no credential runs as anonymous. This
+            // `/act` answers. A request with no credential runs as anonymous. This
             // one resolution is also the principal `RouteContext::mediated_call`
             // spends.
             let (principal, deleg) = match authenticate_in_span(&state, &parts.headers).await {

@@ -193,11 +193,11 @@ impl HostProc {
         wait_for(&self.out, &ready)
     }
 
-    /// `POST /v1/modules` of a JS action as `tok`; returns the status.
+    /// `POST /act/modules` of a JS action as `tok`; returns the status.
     fn deploy_js(&self, tok: &str, route: &str, src: &str) -> u16 {
         status_of(
             http()
-                .post(&format!("{}/v1/modules", self.base))
+                .post(&format!("{}/act/modules", self.base))
                 .header("Authorization", &format!("Bearer {tok}"))
                 .header("Content-Type", "text/javascript")
                 .query("verb", route)
@@ -209,12 +209,12 @@ impl HostProc {
         )
     }
 
-    /// `PUT /v1/{raw_path}` as `tok`; `raw_path` is sent AS WRITTEN (a `%0A` reaches the host
+    /// `PUT /act/{raw_path}` as `tok`; `raw_path` is sent AS WRITTEN (a `%0A` reaches the host
     /// percent-encoded).
     fn put_json(&self, tok: &str, raw_path: &str, body: &str) -> u16 {
         status_of(
             http()
-                .put(&format!("{}/v1/{raw_path}", self.base))
+                .put(&format!("{}/act/{raw_path}", self.base))
                 .header("Authorization", &format!("Bearer {tok}"))
                 .header("Content-Type", "application/json")
                 .send(body),

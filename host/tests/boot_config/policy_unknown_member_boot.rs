@@ -131,7 +131,7 @@ fn an_unknown_policy_member_is_refused_and_nothing_is_stored() {
     for (b, iso) in backends() {
         with_host(iso, |port| {
             for (i, (what, policy)) in UNKNOWN.iter().enumerate() {
-                let obj = format!("/v1/pol/u{i}");
+                let obj = format!("/act/pol/u{i}");
                 let (s, body) = http(port, "PUT", &obj, &format!(r#"{{"k":"v","$policy":{policy}}}"#));
                 assert_eq!(s, 400, "[{b}] {what}: unknown member must be 400, got {s}: {body}");
                 let v: serde_json::Value =
@@ -149,9 +149,9 @@ fn an_unknown_policy_member_is_refused_and_nothing_is_stored() {
             }
             // Control: the same object with a known-only policy is accepted, so the
             // 404s above mean "refused", not "route broken".
-            let (s, body) = http(port, "PUT", "/v1/pol/ok", r#"{"k":"v","$policy":{"read":["public"]}}"#);
+            let (s, body) = http(port, "PUT", "/act/pol/ok", r#"{"k":"v","$policy":{"read":["public"]}}"#);
             assert!(s == 200 || s == 201 || s == 204, "[{b}] control: {s} {body}");
-            assert_eq!(http(port, "GET", "/v1/pol/ok", "").0, 200, "[{b}] control read");
+            assert_eq!(http(port, "GET", "/act/pol/ok", "").0, 200, "[{b}] control read");
         });
     }
 }
@@ -160,9 +160,9 @@ fn known_policy_members_still_round_trip() {
     for (b, iso) in backends() {
         with_host(iso, |port| {
             let policy = r#"{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}"#;
-            let (s, body) = http(port, "PUT", "/v1/pol/known", &format!(r#"{{"k":"v","$policy":{policy}}}"#));
+            let (s, body) = http(port, "PUT", "/act/pol/known", &format!(r#"{{"k":"v","$policy":{policy}}}"#));
             assert!(s == 200 || s == 201 || s == 204, "[{b}] {s} {body}");
-            let (s, raw) = http(port, "GET", "/v1/pol/known?meta=policy&raw=1", "");
+            let (s, raw) = http(port, "GET", "/act/pol/known?meta=policy&raw=1", "");
             assert_eq!(s, 200, "[{b}] {raw}");
             let v: serde_json::Value = serde_json::from_str(&raw).expect("policy JSON");
             let text = v.to_string();
@@ -182,7 +182,7 @@ fn a_rules_form_policy_is_not_silently_accepted_as_all_defaults() {
         let (s, body) = http(
             port,
             "PUT",
-            "/v1/pol/rules",
+            "/act/pol/rules",
             r#"{"k":"v","$policy":{"rules":[{"effect":"deny","subject":"public","action":"read"}]}}"#,
         );
         assert_eq!(
@@ -192,7 +192,7 @@ fn a_rules_form_policy_is_not_silently_accepted_as_all_defaults() {
     });
 }
 
-/// The verb-policy write (`PUT /v1/<verb>/policy`) has the same fail-open: an
+/// The verb-policy write (`PUT /act/<verb>/policy`) has the same fail-open: an
 /// unknown member (`deny`, `rules`, a typo) is ignored and the rest applied.
 /// It must be `400 invalid-input` and leave the stored policy untouched; the
 /// known members (`read`/`execute`/`write`, and a restated `owner`) still apply.
@@ -209,12 +209,12 @@ fn an_unknown_verb_policy_member_is_refused_and_the_policy_is_unchanged() {
             let (s, body) = http_ct(
                 port,
                 "POST",
-                "/v1/modules?verb=polv:op&kind=action&lang=text/javascript&wall_ms=30000",
+                "/act/modules?verb=polv:op&kind=action&lang=text/javascript&wall_ms=30000",
                 "text/javascript",
                 r#"function invoke(i){ return "ok"; }"#,
             );
             assert_eq!(s, 201, "[{b}] deploy the verb: {body}");
-            let (s, before) = http(port, "GET", "/v1/polv:op/policy", "");
+            let (s, before) = http(port, "GET", "/act/polv:op/policy", "");
             assert_eq!(s, 200, "[{b}] control: policy readable: {before}");
             let bad: &[(&str, &str)] = &[
                 ("deny list", r#"{"execute":"owner","deny":["sub:mallory"]}"#),
@@ -227,7 +227,7 @@ fn an_unknown_verb_policy_member_is_refused_and_the_policy_is_unchanged() {
                 ("U+0000 member name", "{\"execute\":\"owner\",\"x\\u0000\":1}"),
             ];
             for (what, body) in bad {
-                let (s, resp) = http(port, "PUT", "/v1/polv:op/policy", body);
+                let (s, resp) = http(port, "PUT", "/act/polv:op/policy", body);
                 assert_eq!(s, 400, "[{b}] {what}: {s} {resp}");
                 let v: serde_json::Value =
                     serde_json::from_str(&resp).unwrap_or_else(|e| panic!("[{b}] {what}: problem JSON ({e}): {resp}"));
@@ -237,16 +237,16 @@ fn an_unknown_verb_policy_member_is_refused_and_the_policy_is_unchanged() {
                     !detail.chars().any(char::is_control),
                     "[{b}] {what}: detail has control characters: {detail:?}"
                 );
-                let (_, after) = http(port, "GET", "/v1/polv:op/policy", "");
+                let (_, after) = http(port, "GET", "/act/polv:op/policy", "");
                 assert_eq!(
                     after, before,
                     "[{b}] {what}: a refused body must change nothing (including its known members)"
                 );
             }
             // Known members still apply.
-            let (s, resp) = http(port, "PUT", "/v1/polv:op/policy", r#"{"execute":"public"}"#);
+            let (s, resp) = http(port, "PUT", "/act/polv:op/policy", r#"{"execute":"public"}"#);
             assert_eq!(s, 204, "[{b}] known member: {resp}");
-            let (_, after) = http(port, "GET", "/v1/polv:op/policy", "");
+            let (_, after) = http(port, "GET", "/act/polv:op/policy", "");
             assert_ne!(after, before, "[{b}] the known-member write must apply");
         });
     }

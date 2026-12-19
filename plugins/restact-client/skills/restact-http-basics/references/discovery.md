@@ -45,7 +45,7 @@ owner-only, `403` for others).
 | Field | Acting on it |
 |---|---|
 | `consistency` | `atomic-invocation` = a verb's whole write set commits/discards together; `conditional` = per-key last-writer-wins |
-| `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns and may write — `PUT /v1/<obj>` first, then deploy, else `409`. `implicit`: independent planes |
+| `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns and may write — `PUT /act/<obj>` first, then deploy, else `409`. `implicit`: independent planes |
 | `accessorDispatch` | when true, bare-object CRUD may dispatch to accessor verbs (`:get`/`:list`/`:update`/`:set`/`:create`/`:delete`) instead of serving stored data |
 | `lifecycleHooks` | when true, data-plane PUT/DELETE fire a deployed `onCreate`/`onChange`/`onDelete` hook |
 | `acceptedSourceLanguages` | the ONLY upload `Content-Type`s that won't `415`. No `text/javascript` here = no JS tier on this host |
@@ -55,8 +55,8 @@ owner-only, `403` for others).
 
 | Token | Unlocks |
 |---|---|
-| `data-plane` | bare-object `GET`/`PUT`/`DELETE /v1/<obj>` |
-| `code-management` | `:verb/code` and the verb-property plane (`POST /v1/modules` is `verb-reference-deployment`, though older hosts offer it unadvertised) |
+| `data-plane` | bare-object `GET`/`PUT`/`DELETE /act/<obj>` |
+| `code-management` | `:verb/code` and the verb-property plane (`POST /act/modules` is `verb-reference-deployment`, though older hosts offer it unadvertised) |
 | `composition` | verbs calling verbs (`?calls=` declarations) |
 | `source-languages` | non-wasm source uploads (with `acceptedSourceLanguages`) |
 | `conditional-requests` | `ETag` / `If-Match` / `If-None-Match` |
@@ -65,8 +65,8 @@ owner-only, `403` for others).
 | `data-properties` | declared per-property ACL/scope/final profiles (`:verb/props`) |
 | `object-data-access` | verbs reading/writing object data (the `object` capability) |
 | `object-data-read` | verbs reading object data (`get`, `get-at`; the other reads under their own tokens); restactd advertises it with `object-data-access` |
-| `object-listing` / `object-query` | `GET /v1` collection / `?filter=`+`read_mask=` |
-| `object-listing-prefix` | `GET /v1?prefix=<path>/` narrows the listing |
+| `object-listing` / `object-query` | `GET /act` collection / `?filter=`+`read_mask=` |
+| `object-listing-prefix` | `GET /act?prefix=<path>/` narrows the listing |
 | `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` |
 | `object-binding` | the coupled verb↔object mode (`strict`) is in effect (see `objectBinding`) |
 | `ancestor-creation-guard` | creating an object (or a verb) above another principal's object or verb is refused `409` `ancestor-claim` |
@@ -79,21 +79,21 @@ owner-only, `403` for others).
 | `verb-not-deployed` | a route that resolves to no verb answers `404 verb-not-deployed`; a verb that ran never passes that code up (its caller gets `not-found`) |
 | `runs-as-owner` | `?runs_as=owner` deploys (setuid-style verbs) |
 | `verb-private-default` | new verbs are born owner-only; `exec=public`\|`owner` is strict; an owner re-upload keeps the policy (ADR-0108) |
-| `verb-reference-deployment` | `POST /v1/modules` (the reference deployment profile) is offered; absent on older hosts that offer it anyway (ADR-0108) |
-| `verb-conditional-requests` | per-facet `ETag`s on `:verb/code`/`policy`/`props`, `If-Match` on every verb-management write, `If-None-Match: *` create-only `POST /v1/modules` (ADR-0108) |
+| `verb-reference-deployment` | `POST /act/modules` (the reference deployment profile) is offered; absent on older hosts that offer it anyway (ADR-0108) |
+| `verb-conditional-requests` | per-facet `ETag`s on `:verb/code`/`policy`/`props`, `If-Match` on every verb-management write, `If-None-Match: *` create-only `POST /act/modules` (ADR-0108) |
 | `active-properties` / `bare-path-accessor-dispatch` / `set-list-accessors` | accessor-verb dispatch details |
 | `lifecycle-hooks` | `onCreate`/`onChange`/`onDelete` hook firing |
-| `event-subscriptions` / `verb-subscriptions` | SSE object streams / `POST /v1/subscriptions` |
+| `event-subscriptions` / `verb-subscriptions` | SSE object streams / `POST /act/subscriptions` |
 | `verb-subscriptions-read-gate` | subscriptions need `read` on the topic at registration and every delivery (`404`/`403` refusals) |
-| `delegated-tokens` | grants API `/v1/tokens/grants` (`POST`, `GET`, `GET`/`PATCH`/`DELETE {id}`) and `POST /v1/tokens/exchange` (RFC 8693); until advertised all answer `404`. `prefixes` in a grant body is refused `400`; a sub-token or delegated token gets `403` `delegation-bound` on the grants API and the exchange, and the actor of a live grant it has exchanged gets it on `POST`/`PATCH` of grants (and on minting sub-tokens) |
-| `delegated-client-actors` | a grant's actor may be a client program (`client:<id>`), redeemed at `POST /v1/tokens/grants/redeem` |
+| `delegated-tokens` | grants API `/act/tokens/grants` (`POST`, `GET`, `GET`/`PATCH`/`DELETE {id}`) and `POST /act/tokens/exchange` (RFC 8693); until advertised all answer `404`. `prefixes` in a grant body is refused `400`; a sub-token or delegated token gets `403` `delegation-bound` on the grants API and the exchange, and the actor of a live grant it has exchanged gets it on `POST`/`PATCH` of grants (and on minting sub-tokens) |
+| `delegated-client-actors` | a grant's actor may be a client program (`client:<id>`), redeemed at `POST /act/tokens/grants/redeem` |
 | `identity-actor` | `identity.actor()` returns `delegated` under a delegation (the actor id on a disclosing host) |
 | `mcp-delegated-tokens` | the `/mcp` facet admits a delegated token, each tool bounded as the equivalent HTTP request (a read-only grant refuses an action there); with `mcp-facet` and `delegated-tokens`; a path-scoped sub-token stays refused |
 | `identity-subject-kind` / `identity-real` | `identity.subject-kind()` (always advertised); `identity-real` only when the operator discloses real subjects (`RESTACT_IDENTITY_DISCLOSE_REAL`), else verbs read pairwise ids (ADR-0173) |
 | `object-set-subject` | verbs store the caller's real subject in a property with `set-subject`/`set-subject-at` |
-| `object-access-read` | `GET /v1/<obj>?meta=access` (the caller's own `read`/`write`/`delete`/`manage`; always advertised) |
-| `object-provenance` | `GET /v1/<obj>?meta=provenance` (who created/updated, with the delegation actor) |
-| `schedules` | `POST /v1/schedules` timers |
+| `object-access-read` | `GET /act/<obj>?meta=access` (the caller's own `read`/`write`/`delete`/`manage`; always advertised) |
+| `object-provenance` | `GET /act/<obj>?meta=provenance` (who created/updated, with the delegation actor) |
+| `schedules` | `POST /act/schedules` timers |
 | `registration-outcomes` | schedule and subscription records carry `lastOutcome`, `lastError`, `consecutiveFailures` |
 | `admin-reset` / `admin-checkpoint` | `POST /admin/reset` / `POST /admin/checkpoint` |
 | `admin-reown` | `POST /admin/reown` (operator ownership recovery; `RESTACT_ADMIN_REOWN`) |
@@ -115,5 +115,5 @@ a bug — calling it anyway typically yields `501`, `415`, or `404`.
 vendored x-restact extension schema (`references/x-restact-extension.schema.json`)
 — useful to confirm a server is well-formed before debugging your own requests.
 
-Per-resource discovery: `OPTIONS /v1/<obj>:<verb>` answers `204` with an `Allow` header (the verb's
-method and `OPTIONS`); accepted source languages are in the discovery document; `OPTIONS /v1/<obj>:<verb>/<prop>` lists the Allow set.
+Per-resource discovery: `OPTIONS /act/<obj>:<verb>` answers `204` with an `Allow` header (the verb's
+method and `OPTIONS`); accepted source languages are in the discovery document; `OPTIONS /act/<obj>:<verb>/<prop>` lists the Allow set.
