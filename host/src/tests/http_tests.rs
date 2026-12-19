@@ -9536,17 +9536,23 @@ async fn seeded_demo_and_docs_cases() {
 
         // Case 3: deploy_201_imports_keep_llm_for_a_js_action_on_an_egress_host
         {
-            let imports = js_deploy_imports(&egress, "verb=imp932:egress&kind=action").await;
+            let imports = js_deploy_imports(&egress, "verb=imp932:egress&kind=action&llm=allow").await;
             assert!(
                 has_iface(&imports, "llm"),
                 "[egress] granted llm on a connector host must stay listed: {imports:?}"
             );
+            let imports = js_deploy_imports(&egress, "verb=imp932:egressomit&kind=action").await;
+            assert!(!has_iface(&imports, "llm"), "[egress] llm needs llm=allow: {imports:?}");
         }
 
         // Case 4: deploy_js_llm_grant_follows_connector_availability
         {
-            for (label, st, want) in [("no egress", &no_egress, false), ("egress configured", &egress, true)] {
-                let imports = js_deploy_imports(st, "verb=g932:act&kind=action").await;
+            // `llm=allow` is refused where no connector is offered, so that host deploys without the flag.
+            for (label, st, q, want) in [
+                ("no egress", &no_egress, "verb=g932:act&kind=action", false),
+                ("egress configured", &egress, "verb=g932:act&kind=action&llm=allow", true),
+            ] {
+                let imports = js_deploy_imports(st, q).await;
                 assert_eq!(has_iface(&imports, "llm"), want, "{label}: 201 imports {imports:?}");
                 let vi = st.exec.verb_info("g932:act").expect("deployed");
                 assert_eq!(vi.granted_llm, want, "{label}: stored granted_llm");
@@ -9599,7 +9605,7 @@ async fn seeded_demo_and_docs_cases() {
         exec1.set_egress_config(cfg.clone());
         let st1 = with_egress(mk_state(Arc::new(exec1), None, Default::default()), cfg);
         crate::bootstrap::bootstrap_js_runner(&st1, artifact(JS_RUNNER).to_str().unwrap());
-        js_deploy_imports(&st1, "verb=k932:keep&kind=action").await;
+        js_deploy_imports(&st1, "verb=k932:keep&kind=action&llm=allow").await;
         assert!(st1.exec.verb_info("k932:keep").expect("deployed").granted_llm, "granted with the connector");
 
         // A restart without the connector, over the same store.
@@ -10035,8 +10041,8 @@ fn js_llm_state(port: u16) -> Option<Arc<AppState>> {
 
 #[tokio::test]
 async fn deploy_201_imports_cases() {
-    /// A wasm component's 201 `imports` are its manifest, unchanged by the source rule:
-    /// a component importing compose and deployed `compose=deny` still lists compose.
+    /// A wasm component's 201 `imports` are what it holds: its manifest less what is withheld,
+    /// so a component importing compose lists it, and deployed `compose=deny` does not (ADR-0205).
     async fn deploy_201_imports_of_a_wasm_component_are_unchanged() {
         let st = fresh_state();
         let wasm = component_importing("rest-act:plugin/compose@0.1.0");
@@ -10047,7 +10053,13 @@ async fn deploy_201_imports_cases() {
         let v: serde_json::Value = serde_json::from_str(&b).unwrap();
         let imports: Vec<String> =
             v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
-        assert!(has_iface(&imports, "compose"), "a component's own import stays listed: {imports:?}");
+        assert!(!has_iface(&imports, "compose"), "a withheld import is not listed: {imports:?}");
+        let (s, b) = upload(&st, "verb=imp932:held&kind=action&wall_ms=30000", Some("application/wasm"), &wasm).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let imports: Vec<String> =
+            v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+        assert!(has_iface(&imports, "compose"), "a held import is listed: {imports:?}");
     }
     async fn js_tier_discovery_errors_and_data_properties() {
         let st = match js_state() {
@@ -10240,9 +10252,14 @@ async fn deploy_201_imports_cases() {
             });
             return JSON.stringify(r);
         }"#;
-        let (s, body) =
-            upload_src_as(&st, "verb=llm/js:granted&kind=action&lang=text/javascript", &alice, "text/javascript", src)
-                .await;
+        let (s, body) = upload_src_as(
+            &st,
+            "verb=llm/js:granted&kind=action&llm=allow&lang=text/javascript",
+            &alice,
+            "text/javascript",
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/act/llm/js:granted", &alice, b"").await;
         assert_eq!(s, StatusCode::OK, "{b}");
@@ -10371,9 +10388,14 @@ async fn js_action_verb_cases() {
             for (let n = 0; n < 65; n++) { messages.push({role: "user", content: "hi"}); }
             return JSON.stringify(llm.complete({connector: "ws/1/connectors/anthropic", messages}));
         }"#;
-        let (s, body) =
-            upload_src_as(&st, "verb=llm/js:overcap&kind=action&lang=text/javascript", &alice, "text/javascript", src)
-                .await;
+        let (s, body) = upload_src_as(
+            &st,
+            "verb=llm/js:overcap&kind=action&llm=allow&lang=text/javascript",
+            &alice,
+            "text/javascript",
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/act/llm/js:overcap", &alice, b"").await;
         assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{b}");
@@ -10409,9 +10431,14 @@ async fn js_action_verb_cases() {
             for (let n = 0; n < 64; n++) { messages.push({role: "user", content: "hi"}); }
             return JSON.stringify(llm.complete({connector: "ws/1/connectors/anthropic", messages}));
         }"#;
-        let (s, body) =
-            upload_src_as(&st, "verb=llm/js:atcap&kind=action&lang=text/javascript", &alice, "text/javascript", src)
-                .await;
+        let (s, body) = upload_src_as(
+            &st,
+            "verb=llm/js:atcap&kind=action&llm=allow&lang=text/javascript",
+            &alice,
+            "text/javascript",
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/act/llm/js:atcap", &alice, b"").await;
         assert_eq!(s, StatusCode::OK, "exactly the cap must be admitted, not refused: {b}");
@@ -10437,7 +10464,7 @@ async fn js_action_verb_cases() {
         }"#;
         let (s, body) = upload_src_as(
             &st,
-            "verb=llm/js:malformed&kind=action&lang=text/javascript",
+            "verb=llm/js:malformed&kind=action&llm=allow&lang=text/javascript",
             &alice,
             "text/javascript",
             src,
@@ -10464,9 +10491,14 @@ async fn js_action_verb_cases() {
             return llm.complete({connector: "ws/1/connectors/anthropic",
                 messages: [{role: "user", content: "hi"}, {role: "system", content: "x"}]}).text;
         }"#;
-        let (s, body) =
-            upload_src_as(&st, "verb=llm/js:badrole&kind=action&lang=text/javascript", &alice, "text/javascript", src)
-                .await;
+        let (s, body) = upload_src_as(
+            &st,
+            "verb=llm/js:badrole&kind=action&llm=allow&lang=text/javascript",
+            &alice,
+            "text/javascript",
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/act/llm/js:badrole", &alice, b"").await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
@@ -10514,7 +10546,7 @@ async fn js_composed_llm_call_cases() {
         }"#;
         let (s, body) = upload_src_as(
             &st,
-            "verb=llm/js:treeCallee&kind=action&lang=text/javascript",
+            "verb=llm/js:treeCallee&kind=action&llm=allow&lang=text/javascript",
             &alice,
             "text/javascript",
             callee_src,
@@ -10535,7 +10567,7 @@ async fn js_composed_llm_call_cases() {
         }"#;
         let (s, body) = upload_src_as(
             &st,
-            "verb=llm/js:treeCaller&kind=action&calls=llm/js:treeCallee&lang=text/javascript",
+            "verb=llm/js:treeCaller&kind=action&llm=allow&calls=llm/js:treeCallee&lang=text/javascript",
             &alice,
             "text/javascript",
             caller_src,
@@ -10718,9 +10750,14 @@ async fn py_action_verb_completes_cases() {
             },
         }
     "#;
-        let (s, body) =
-            upload_src_as(&st, "verb=llm/py:granted&kind=action&lang=text/x-python", &alice, "text/x-python", src)
-                .await;
+        let (s, body) = upload_src_as(
+            &st,
+            "verb=llm/py:granted&kind=action&llm=allow&lang=text/x-python",
+            &alice,
+            "text/x-python",
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/act/llm/py:granted", &alice, b"").await;
         assert_eq!(s, StatusCode::OK, "{b}");
@@ -10783,8 +10820,14 @@ async fn py_action_verb_completes_cases() {
         })
         return r.text
     "#;
-        let (s, body) =
-            upload_src_as(&st, "verb=llm/py:nones&kind=action&lang=text/x-python", &alice, "text/x-python", src).await;
+        let (s, body) = upload_src_as(
+            &st,
+            "verb=llm/py:nones&kind=action&llm=allow&lang=text/x-python",
+            &alice,
+            "text/x-python",
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/act/llm/py:nones", &alice, b"").await;
         assert_eq!(s, StatusCode::OK, "{b}");
@@ -10837,8 +10880,14 @@ async fn py_action_verb_completes_cases() {
         r = llm.complete({"connector": "ws/1/connectors/anthropic", "messages": messages})
         return r.text
     "#;
-        let (s, body) =
-            upload_src_as(&st, "verb=llm/py:cap&kind=action&lang=text/x-python", &alice, "text/x-python", src).await;
+        let (s, body) = upload_src_as(
+            &st,
+            "verb=llm/py:cap&kind=action&llm=allow&lang=text/x-python",
+            &alice,
+            "text/x-python",
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/act/llm/py:cap", &alice, b"65").await;
         assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{b}");
@@ -10895,9 +10944,14 @@ async fn py_malformed_llm_request_cases() {
             req = {"connector": c, "messages": good, "temperature": "hot"}
         return llm.complete(req).text
     "#;
-        let (s, body) =
-            upload_src_as(&st, "verb=llm/py:malformed&kind=action&lang=text/x-python", &alice, "text/x-python", src)
-                .await;
+        let (s, body) = upload_src_as(
+            &st,
+            "verb=llm/py:malformed&kind=action&llm=allow&lang=text/x-python",
+            &alice,
+            "text/x-python",
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         for (variant, detail) in [
             ("no_connector", "`connector` is required"),
@@ -10935,9 +10989,14 @@ async fn py_malformed_llm_request_cases() {
         return llm.complete({"connector": "ws/1/connectors/anthropic",
             "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": "x"}]}).text
     "#;
-        let (s, body) =
-            upload_src_as(&st, "verb=llm/py:badrole&kind=action&lang=text/x-python", &alice, "text/x-python", src)
-                .await;
+        let (s, body) = upload_src_as(
+            &st,
+            "verb=llm/py:badrole&kind=action&llm=allow&lang=text/x-python",
+            &alice,
+            "text/x-python",
+            src,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (s, b) = post_as(&st, "/act/llm/py:badrole", &alice, b"").await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
@@ -10960,7 +11019,7 @@ async fn py_malformed_llm_request_cases() {
     "#;
         let (s, body) = upload_src_as(
             &st,
-            "verb=llm/py:treeCallee&kind=action&lang=text/x-python",
+            "verb=llm/py:treeCallee&kind=action&llm=allow&lang=text/x-python",
             &alice,
             "text/x-python",
             callee_src,
@@ -10977,7 +11036,7 @@ async fn py_malformed_llm_request_cases() {
     "#;
         let (s, body) = upload_src_as(
             &st,
-            "verb=llm/py:treeCaller&kind=action&calls=llm/py:treeCallee&lang=text/x-python",
+            "verb=llm/py:treeCaller&kind=action&llm=allow&calls=llm/py:treeCallee&lang=text/x-python",
             &alice,
             "text/x-python",
             caller_src,

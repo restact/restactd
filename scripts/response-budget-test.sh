@@ -313,7 +313,7 @@ matrix() { # LABEL MODE [KEY=VAL...]
 
     say "[$label] an SSE replay that does not fit is refused"
     local pub='function invoke(i){ var d = JSON.stringify({d: "e".repeat(63 * 1024 - 20)}); for (var n = 0; n < 56; n++) publish("rbev/t", "say", d); return "ok"; }'
-    [ "$(code -X POST -H 'Content-Type: text/javascript' --data-binary "$pub" "$B/act/modules?verb=rbev:pub&kind=action&lang=text/javascript&fuel=100000000000000&wall_ms=30000")" = 201 ] || bad "deploy the publisher"
+    [ "$(code -X POST -H 'Content-Type: text/javascript' --data-binary "$pub" "$B/act/modules?verb=rbev:pub&event=allow&kind=action&lang=text/javascript&fuel=100000000000000&wall_ms=30000")" = 201 ] || bad "deploy the publisher"
     curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/rbev/t"
     [ "$(code -X POST -d x "$B/act/rbev:pub")" = 200 ] && ok "publish 56 events of 63 KiB" || bad "publish 56 events"
     out="$(py sub /act/rbev/t 0 3)"
@@ -361,7 +361,7 @@ live_window() { # LABEL MODE [KEY=VAL...]
   local mk
   for mk in pub last; do
     local src="function invoke(i){ ${body//MARK/${mk^^}} }"
-    [ "$(code -X POST -H 'Content-Type: text/javascript' --data-binary "$src" "$B/act/modules?verb=rbw:$mk&kind=action&lang=text/javascript&fuel=100000000000000&wall_ms=30000")" = 201 ] || bad "B8 deploy rbw:$mk"
+    [ "$(code -X POST -H 'Content-Type: text/javascript' --data-binary "$src" "$B/act/modules?verb=rbw:$mk&event=allow&kind=action&lang=text/javascript&fuel=100000000000000&wall_ms=30000")" = 201 ] || bad "B8 deploy rbw:$mk"
   done
   curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/rbw/t"
   curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/rbw/t/c"

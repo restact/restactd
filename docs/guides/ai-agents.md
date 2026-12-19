@@ -347,7 +347,7 @@ const reply = llm.complete({
 // reply: { text, stopReason, model, usage: { inputTokens, outputTokens, … } }
 ```
 
-The verb must be an action, because a completion has a cost and varies between calls. A verb deployed with `llm=deny` loses the capability. The connector uses the same destination allowlist, secrets and response scrubbing as [mediated egress](egress.md), and the discovery document lists the `llm-connector` feature.
+The verb must be an action, because a completion has a cost and varies between calls. It holds the capability only when it is deployed with `llm=allow` (`restact deploy --allow llm`): a deploy that leaves the flag out withholds it, says so in its `warnings`, and the call is refused `403 forbidden`. A redeploy that omits the flag keeps what the verb has. The connector uses the same destination allowlist, secrets and response scrubbing as [mediated egress](egress.md), and the discovery document lists the `llm-connector` feature.
 
 ## Next steps
 

@@ -1136,7 +1136,7 @@ check_body "discovery advertises object-data" "object-data-access" "$B/.well-kno
 
 say "restact-sdk object + event worlds (obj-probe-sdk: plugin-object-event; ADR-0036, restact#233)"
 OPS=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm
-check_code "deploy ops/{id}:probe (SDK, object+event)" 201 -X POST --data-binary @"$OPS" "$B/act/modules?verb=ops/{id}:probe&kind=action&$WALL"
+check_code "deploy ops/{id}:probe (SDK, object+event)" 201 -X POST --data-binary @"$OPS" "$B/act/modules?verb=ops/{id}:probe&kind=action&event=allow&$WALL"
 check_body "SDK world is plugin-object-event"  'plugin-object-event' -X GET "$B/act/ops/{id}:probe/meta"
 check_body "SDK set this -> ok"                'ok'      -X POST --data-binary 'set greeting hello' "$B/act/ops/1:probe"
 check_body "SDK get this"                      'hello'   -X POST --data-binary 'get greeting' "$B/act/ops/1:probe"
@@ -1620,7 +1620,7 @@ fi
 say "Events: publisher stamp and reserved names (restact#311)"
 if [ -f "$RUNNER" ]; then
   EVPUB='function invoke(i){ var a = JSON.parse(i); publish("evsmk/t", a.n, a.d); return "ok"; }'
-  check_code "deploy evsmk:pub (js action) -> 201" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$EVPUB" "$B/act/modules?verb=evsmk:pub&kind=action&lang=text/javascript&$WALL"
+  check_code "deploy evsmk:pub (js action) -> 201" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$EVPUB" "$B/act/modules?verb=evsmk:pub&event=allow&kind=action&lang=text/javascript&$WALL"
   check_code "create the topic object -> 201" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/evsmk/t"
   check_code "a verb publishing ping -> 200" 200 -X POST -d '{"n":"ping","d":"{}"}' "$B/act/evsmk:pub"
   check_code "a verb publishing a forged onDelete is refused -> 403" 403 -X POST -d '{"n":"onDelete","d":"{}"}' "$B/act/evsmk:pub"

@@ -106,7 +106,7 @@ Deploy a new verb:
 POST /act/modules?verb=<route>[&kind=function|action][&calls=a,b][&produces=<mime>]
      [&description=<text>][&input_schema=<json>][&output_schema=<json>][&lang=<mime>][&fuel=N][&mem_mb=N][&wall_ms=N][&runs_as=caller|owner]
      [&exec=public|owner]
-     [&object=deny][&compose=deny][&event=deny][&llm=deny]
+     [&object=deny][&compose=deny][&event=allow][&llm=allow]   # event/llm/webhook: withheld unless allow
      [&http=true][&request_headers=a,b][&http_produces=<mime>,…][&redirects=none|same-origin|listed-origins]
 Content-Type: application/wasm | text/javascript | text/x-python
 <bytes / source>                                          → 201 Created

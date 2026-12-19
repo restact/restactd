@@ -355,6 +355,10 @@ pub(crate) mod call_edge_kind_tests;
 #[cfg(test)]
 pub(crate) mod declared_grants_1947_tests;
 
+// An omitted grant flag: what it grants, what a replacement keeps, what the deploy answer says (ADR-0205).
+#[cfg(test)]
+mod explicit_allow_2252_tests;
+
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]
 pub(crate) mod http_verb_js_tests;

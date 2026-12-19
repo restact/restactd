@@ -182,7 +182,7 @@ matrix() {
   say "[$p] deploy the publisher verb"
   code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
 
   say "[$p] (1) the #78 scenario: narrow, publish, restore, resume"
   t="$p/r1"
@@ -273,7 +273,7 @@ prop_cases() {
     "$B/act/modules?verb=$p/%7Bid%7D:setteam&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
   code "[$p] deploy rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   for u in put verb; do
     t="$p/pr-$u"
     code "[$p] $u: alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/act/$t"
@@ -372,7 +372,7 @@ durable_cases() {
   start_host $env RESTACT_DURABLE_EVENTS=1 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   t="$p/d1"; ctl="$p/dctl"
   code "[$p] create $t" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/act/$t"
   code "[$p] create the control $ctl (never changed)" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/act/$ctl"
@@ -398,7 +398,7 @@ durable_cases() {
   start_host $env || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   t="$p/n1"; old="$p/noise"
   code "[$p] create the noise topic" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$old"
   for i in 1 2 3 4 5 6 7 8; do pub "$AH" "$old" "noise$i" >/dev/null; done
@@ -423,7 +423,7 @@ tombstone_durable_cases() {
   start_host $env RESTACT_DURABLE_EVENTS=1 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/xa"; x="$p/xa/x"
   code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
   code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
@@ -465,7 +465,7 @@ tombstone_budget_cases() {
   start_host $env RESTACT_DURABLE_EVENTS=1 RESTACT_EVENT_TOTAL_MAX_BYTES=4000 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/ba"; x="$p/ba/x"
   code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
   code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
@@ -496,7 +496,7 @@ tombstone_nondurable_cases() {
   start_host $env RESTACT_DURABLE_EVENTS=1 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/na"; x="$p/na/x"
   code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
   code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
@@ -543,7 +543,7 @@ durable_toggle_cases() {
   start_host $env RESTACT_DURABLE_EVENTS=1 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   t="$p/tg1"
   code "[$p] create $t readable by alice only" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner | sed 's/^{/{"k":"v",/')" "$B/act/$t"
   e1="$(pubid "$AH" "$t" G1)"; pub "$AH" "$t" G2-secret >/dev/null
@@ -566,7 +566,7 @@ late_cases() {
   say "[$p] (10) a verb's events published while the topic's policy changes are replaced by a gap"
   code "[$p] alice deploys rfp/{id}:late" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); var s = Date.now(); while (Date.now() - s < a.s) {} return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:late&kind=action&lang=text/javascript&exec=public&fuel=100000000000&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:late&event=allow&kind=action&lang=text/javascript&exec=public&fuel=100000000000&$WALL"
   f="$(mktemp "$RUN_DIR/late.XXXXXX")"
   late_body() { printf '{"t":"%s","n":"note","d":"{\\"m\\":\\"%s\\"}","s":%s}' "$1" "$2" "$3"; }
 
@@ -631,13 +631,13 @@ own_commit_cases() {
   say "[$p] (11) a verb's event published before or after its own authorization commit"
   code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   code "[$p] alice deploys $p/{id}:planset" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, "note", a.d); var s = Date.now(); while (Date.now() - s < 1500) {} obj.set("team", a.v); return "ok"; }' \
-    "$B/act/modules?verb=$p/%7Bid%7D:planset&kind=action&lang=text/javascript&exec=public&object=allow&fuel=100000000000&$WALL"
+    "$B/act/modules?verb=$p/%7Bid%7D:planset&event=allow&kind=action&lang=text/javascript&exec=public&object=allow&fuel=100000000000&$WALL"
   code "[$p] alice deploys $p/{id}:setpub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); obj.set("team", a.v); publish(a.t, "note", a.d); return "ok"; }' \
-    "$B/act/modules?verb=$p/%7Bid%7D:setpub&kind=action&lang=text/javascript&exec=public&object=allow&$WALL"
+    "$B/act/modules?verb=$p/%7Bid%7D:setpub&event=allow&kind=action&lang=text/javascript&exec=public&object=allow&$WALL"
   f="$(mktemp "$RUN_DIR/own.XXXXXX")"
 
   # before: the event is published while bob may read the topic, then the run's commit hands it to carol
@@ -699,7 +699,7 @@ quiet_runs_case() {
   say "[$p] (12) a resume across isolated runs that publish nothing gets no gap"
   code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   code "[$p] alice deploys rfp/{id}:nop" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ return "ok"; }' \
     "$B/act/modules?verb=rfp/%7Bid%7D:nop&kind=action&lang=text/javascript&exec=public&$WALL"
@@ -723,7 +723,7 @@ live_control_case() {
   say "[$p] (13) a stream that keeps up loses nothing across a harmless policy edit"
   code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
-    "$B/act/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+    "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   t="$p/lc"
   code "[$p] $t created readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$t"
   f="$(mktemp "$RUN_DIR/lc.XXXXXX")"

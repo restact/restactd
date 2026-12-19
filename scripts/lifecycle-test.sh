@@ -363,7 +363,7 @@ republish_floor_checks() {
   code "[$p] alice creates the control objects" 201 -X PUT -H "$A" -H "$JA" -d '{"v":"0"}' "$B/act/ctl1020/started"
   code "[$p] alice creates ctl1020/go" 201 -X PUT -H "$A" -H "$JA" -d '{"v":"0"}' "$B/act/ctl1020/go"
   code "[$p] alice deploys the waiting verb" 201 -X POST -H "$A" -H 'Content-Type: text/javascript' --data-binary "$src" \
-    "$B/act/modules?verb=rooms1020/%7Bid%7D:hold&kind=action&lang=text/javascript&exec=public&object=allow&wall_ms=60000&fuel=100000000000"
+    "$B/act/modules?verb=rooms1020/%7Bid%7D:hold&event=allow&kind=action&lang=text/javascript&exec=public&object=allow&wall_ms=60000&fuel=100000000000"
   done_="$(mktemp "${TMPDIR:-/tmp}/rf1020.XXXXXX")"; live="$(mktemp "${TMPDIR:-/tmp}/rf1020l.XXXXXX")"
   curl -gs -m 55 -H "$A" -X POST -d x "$B/act/rooms1020/h:hold" >"$done_" 2>/dev/null &
   pid=$!
