@@ -893,10 +893,11 @@ fn assert_moved_state(h: &Host, subject: &str, history: &BTreeMap<String, serde_
     // A lifecycle hook is paused; a plain verb is not.
     for hook in ["ws/acme/{id}:onCreate", "ws/acme/x:onCreate"] {
         let m = h.json(&alice, &format!("/act/{}/meta", enc(hook)));
-        assert_eq!(m["verb"]["paused"], serde_json::json!(true), "{hook} is paused: {m}");
+        assert_eq!(m["paused"], serde_json::json!(true), "{hook} is paused: {m}");
+        assert!(m["verb"].get("paused").is_none(), "{hook}: paused is not in verb: {m}");
     }
     let m = h.json(&alice, &format!("/act/{}/meta", enc("ws/acme:v")));
-    assert!(m["verb"].get("paused").is_none(), "a plain verb is not paused: {m}");
+    assert!(m.get("paused").is_none(), "a plain verb is not paused: {m}");
     // Deployer and history are kept.
     for (route, before) in history {
         let after = h.json(&alice, &format!("/act/{}/history", enc(route)));
@@ -2148,7 +2149,7 @@ fn pg_a_live_node_converges() {
     let (alice, bob, carol) = (mint("alice"), mint("bob"), mint("carol"));
     let hook = format!("/act/{}/meta", enc("ws/acme/{id}:onCreate"));
     let m = node.json(&bob, &hook);
-    assert!(m["verb"].get("paused").is_none(), "control: the hook is live before the move: {m}");
+    assert!(m.get("paused").is_none(), "control: the hook is live before the move: {m}");
     let o = pg::go_pg(&db, "bob", "alice", "ws/acme", &["--subtree", "--yes"]);
     assert_eq!(o.code, 0, "{}", o.dump());
     let end = Instant::now() + Duration::from_secs(30);

@@ -39,4 +39,4 @@ transport-test.sh 106 3
 verb-contract-test.sh 620 8
 webhook-test.sh 204 1
 worker-env-test.sh 19 1
-spike-smoke.sh 806 0
+spike-smoke.sh 814 0

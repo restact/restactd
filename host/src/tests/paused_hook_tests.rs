@@ -181,14 +181,15 @@ impl Fx {
     /// fire the hook (`object` must be a path not yet created).
     async fn assert_paused(&self, route: &str, label: &str, object: &str) {
         let meta = self.meta(route).await;
-        assert_eq!(meta["verb"]["paused"], json!(true), "precondition: meta shows paused: {meta}");
+        assert_eq!(meta["paused"], json!(true), "precondition: meta shows paused: {meta}");
+        assert!(meta["verb"].get("paused").is_none(), "paused is a meta member, never inside verb: {meta}");
         assert_eq!(self.create(object).await, StatusCode::CREATED);
         assert!(!self.fired(label, object).await, "precondition: the paused hook must not fire: {}", self.hits().await);
     }
 
     async fn assert_resumed(&self, route: &str, label: &str, object: &str) {
         let meta = self.meta(route).await;
-        assert!(meta["verb"].get("paused").is_none(), "meta must carry no `paused` member: {meta}");
+        assert!(meta.get("paused").is_none(), "meta must carry no `paused` member: {meta}");
         assert_eq!(self.create(object).await, StatusCode::CREATED);
         assert!(self.fired(label, object).await, "the resumed hook must fire for {object}: {}", self.hits().await);
     }
@@ -330,9 +331,10 @@ async fn paused_hook_meta_shows_paused_and_discovery_does_not() {
         fx.deploy_ok(&plain, &marker(&fx.tag, "c", 1)).await;
         fx.seed_paused(&route);
         let meta = fx.meta(&route).await;
-        assert_eq!(meta["verb"]["paused"], json!(true), "meta of the paused hook: {meta}");
+        assert_eq!(meta["paused"], json!(true), "meta of the paused hook: {meta}");
+        assert!(meta["verb"].get("paused").is_none(), "paused stays out of the discovery descriptor: {meta}");
         let other = fx.meta(&plain).await;
-        assert!(other["verb"].get("paused").is_none(), "an unpaused verb's meta has no `paused`: {other}");
+        assert!(other.get("paused").is_none(), "an unpaused verb's meta has no `paused`: {other}");
         let d = raw(&fx.st, "GET", "/.well-known/restact", &fx.bob, None, "").await;
         assert_eq!(d.status, StatusCode::OK, "{}", d.text);
         assert!(d.text.contains(&fx.root("pw")), "the paused route is in discovery: {}", d.text);
@@ -438,12 +440,12 @@ async fn carried_by(act: &str) {
         };
         assert_eq!(r.status, StatusCode::NO_CONTENT, "the {act} write: {}", r.text);
         let meta = fx.meta(&route).await;
-        assert_eq!(meta["verb"]["paused"], json!(true), "still paused after a {act} write: {meta}");
+        assert_eq!(meta["paused"], json!(true), "still paused after a {act} write: {meta}");
         // The DURABLE record carries it too (the process-isolation worker, PostgreSQL peers and
         // the next restart read this, not the in-memory registry).
         let rec = fx.st.store.deployment(&route).expect("read record").expect("deployment record");
         assert!(rec.paused, "durable record still paused after a {act} write");
-        assert!(fx.reloaded().meta(&route).await["verb"]["paused"] == json!(true), "reload after a {act} write");
+        assert!(fx.reloaded().meta(&route).await["paused"] == json!(true), "reload after a {act} write");
         let p2 = format!("{}/2", fx.root("pw"));
         assert_eq!(fx.create(&p2).await, StatusCode::CREATED);
         assert!(!fx.fired("h", &p2).await, "and still not fired: {}", fx.hits().await);
@@ -486,7 +488,7 @@ async fn paused_inherited_by_an_instance_path_policy_shadow() {
         let rec = fx.st.store.deployment(&inst).expect("read record").expect("the shadow has its own record");
         assert!(rec.paused, "the shadow record is born paused");
         let meta = fx.meta(&inst).await;
-        assert_eq!(meta["verb"]["paused"], json!(true), "shadow meta shows paused: {meta}");
+        assert_eq!(meta["paused"], json!(true), "shadow meta shows paused: {meta}");
         let obj = format!("{}/7", fx.root("pw"));
         assert_eq!(fx.create(&obj).await, StatusCode::CREATED);
         assert!(!fx.fired("h", &obj).await, "the shadow's hook must not fire: {}", fx.hits().await);
@@ -513,7 +515,7 @@ async fn paused_new_verb_is_never_paused() {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
         fx.deploy_ok(&route, &marker(&fx.tag, "h", 1)).await;
         let meta = fx.meta(&route).await;
-        assert!(meta["verb"].get("paused").is_none(), "a fresh deploy's meta has no `paused`: {meta}");
+        assert!(meta.get("paused").is_none(), "a fresh deploy's meta has no `paused`: {meta}");
         let p1 = format!("{}/1", fx.root("pw"));
         assert_eq!(fx.create(&p1).await, StatusCode::CREATED);
         assert!(fx.fired("h", &p1).await, "and it fires: {}", fx.hits().await);

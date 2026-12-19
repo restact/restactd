@@ -490,6 +490,9 @@ pub(crate) mod set_subject_consent_tests;
 #[cfg(test)]
 pub(crate) mod set_subject_tests;
 pub(crate) mod sse_event_gate_tests;
+/// ADR-0206: the `meta` body (route/verb equal the discovery entry, grants, limits, owner) and `HEAD` on verb properties.
+#[cfg(test)]
+pub(crate) mod verb_meta_2229_tests;
 
 /// ADR-0187: the invocation write scope across the isolation worker, an async operation and an idempotent replay.
 #[cfg(test)]

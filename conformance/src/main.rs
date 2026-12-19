@@ -2507,6 +2507,183 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 200).and_then(|_| contains(&r.body, "function"))
     });
 
+    // The `meta` body: `route` and `verb` equal the discovery entry the same caller is served, the optional
+    // members agree with it, and every reader gets one body. Draft §Verb properties.
+    let meta_has_cm = r.features.contains("code-management");
+    let meta_has_dp = r.features.contains("data-properties");
+    let meta_has_src = r.features.contains("source-languages");
+    r.run_cond("CORE/META-ENTRY", |c| {
+        let served = c.send("OPTIONS", "/act/conf:wc/meta", &[], None)?;
+        if served.status == 404 || !served.allow.clone().unwrap_or_default().contains("GET") {
+            return Ok(Some("the server does not serve GET on a verb's meta".into()));
+        }
+        let wasm = [("content-type", "application/wasm")];
+        let entry_of = |route: &str| -> Result<serde_json::Value, String> {
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"].as_str() == Some(route)))
+                .cloned()
+                .ok_or_else(|| format!("{route} is missing from discovery"))
+        };
+        let meta_of = |route: &str| -> Result<(Resp, serde_json::Value), String> {
+            let m = c.send("GET", &format!("/act/{route}/meta"), &[], None)?;
+            status(&m, 200).map_err(|e| format!("{route}: {e}"))?;
+            let v = json_of(&m);
+            Ok((m, v))
+        };
+        let flags = ["compose", "object", "event", "llm", "webhook"];
+        let check = |route: &str, deployed_as_wasm: bool| -> Result<serde_json::Value, String> {
+            let (m, v) = meta_of(route)?;
+            if !v.is_object() {
+                return Err(format!("{route}: meta is not a JSON object: {}", truncate(&m.body)));
+            }
+            let entry = entry_of(route)?;
+            if v["route"] != entry["route"] {
+                return Err(format!("{route}: meta route {} is not the entry's {}", v["route"], entry["route"]));
+            }
+            if v["verb"] != entry["verb"] {
+                return Err(format!(
+                    "{route}: meta verb must equal the discovery entry's verb.\n meta:  {}\n entry: {}",
+                    truncate(&v["verb"].to_string()),
+                    truncate(&entry["verb"].to_string())
+                ));
+            }
+            if v.get("ownedByCaller").is_some() {
+                return Err(format!("{route}: ownedByCaller is not a meta member: {}", truncate(&m.body)));
+            }
+            if let Some(g) = v.get("grants") {
+                let names: Vec<&str> = g
+                    .as_array()
+                    .ok_or_else(|| format!("{route}: grants is not an array: {g}"))?
+                    .iter()
+                    .map(|n| n.as_str().ok_or_else(|| format!("{route}: grants holds a non-string: {g}")))
+                    .collect::<Result<_, _>>()?;
+                let distinct: std::collections::HashSet<&&str> = names.iter().collect();
+                if distinct.len() != names.len() || names.iter().any(|n| !flags.contains(n)) {
+                    return Err(format!("{route}: grants must be distinct names from {flags:?}, got {g}"));
+                }
+            }
+            if let Some(l) = v.get("limits") {
+                for (k, val) in l.as_object().ok_or_else(|| format!("{route}: limits is not an object: {l}"))? {
+                    let cap = &entry["verb"]["capabilities"][k];
+                    if !cap.is_null() && cap != val {
+                        return Err(format!("{route}: limits.{k} is {val} but capabilities.{k} is {cap}"));
+                    }
+                }
+            }
+            if deployed_as_wasm && v.get("sourceMediaType").is_some() {
+                return Err(format!("{route}: a verb deployed as an executable has no top-level sourceMediaType"));
+            }
+            Ok(v)
+        };
+        check("conf:wc", true)?;
+        // One body: the caller's credential and the anonymous one see the same bytes where both may read.
+        let mine = c.send("GET", "/act/conf:wc/meta", &[], None)?;
+        let anon = c.anonymous().send("GET", "/act/conf:wc/meta", &[], None)?;
+        if mine.status == 200 && anon.status == 200 && mine.body != anon.body {
+            return Err("meta differs between two readers of the same verb".into());
+        }
+        if !meta_has_cm {
+            return Ok(None);
+        }
+        let probe = fixture("RESTACT_FIX_OBJPROBE")?;
+        let up = |route: &str, query: &str, bytes: &[u8]| -> Result<(), String> {
+            let r = c.send("POST", &format!("/act/modules?verb={route}&kind=action{query}"), &wasm, Some(bytes))?;
+            if ![200, 201].contains(&r.status) {
+                return Err(format!("{UNAVAILABLE}the server did not deploy {route} (answered {})", r.status));
+            }
+            Ok(())
+        };
+        up("confmeta:og", "", &probe)?;
+        up("confmeta:od", "&object=deny", &probe)?;
+        let granted = check("confmeta:og", true)?;
+        let denied = check("confmeta:od", true)?;
+        let holds_object = |route: &str| -> Result<bool, String> {
+            Ok(entry_of(route)?["verb"]["capabilities"]["interfaces"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|i| i.as_str().is_some_and(|s| s.starts_with("rest-act:plugin/object")))))
+        };
+        // The server gates object when a deny removes the import a default deploy holds: it then owes the grants member.
+        if holds_object("confmeta:og")? && !holds_object("confmeta:od")? {
+            let names = |v: &serde_json::Value| -> Result<Vec<String>, String> {
+                v["grants"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
+                    .ok_or_else(|| format!("a server that gates object must send grants: {}", truncate(&v.to_string())))
+            };
+            if !names(&granted)?.iter().any(|n| n == "object") {
+                return Err("grants must name object for a verb that holds it".into());
+            }
+            if names(&denied)?.iter().any(|n| n == "object") {
+                return Err("grants must not name object for a verb deployed with object=deny".into());
+            }
+        }
+        if meta_has_dp {
+            up("confmeta:props", "", &probe)?;
+            dp_props(
+                c,
+                "confmeta:props",
+                r#"[{"name":"apikey","default":"conf-secret","acl":{"read":["owner"],"write":["owner"]}}]"#,
+            )?;
+            check("confmeta:props", true)?;
+        }
+        if meta_has_src {
+            let js = c.send(
+                "POST",
+                "/act/modules?verb=confmeta:js&kind=action&lang=text/javascript&wall_ms=30000",
+                &[("content-type", "text/javascript")],
+                Some(br#"function invoke(i){ return "x"; }"#),
+            )?;
+            if js.status == 201 {
+                let v = check("confmeta:js", false)?;
+                if v.get("sourceMediaType").is_some_and(|s| s != "text/javascript") {
+                    return Err(format!("a JavaScript verb's sourceMediaType is text/javascript: {}", v["sourceMediaType"]));
+                }
+            }
+        }
+        Ok(None)
+    });
+
+    // Every verb property that serves GET serves HEAD under the same authorization, and OPTIONS names it.
+    r.run_cond("CORE/VPROP-HEAD", |c| {
+        let mut compared = 0;
+        for prop in ["code", "policy", "meta", "props", "history", "rollback"] {
+            let path = format!("/act/conf:wc/{prop}");
+            let o = c.send("OPTIONS", &path, &[], None)?;
+            if o.status == 404 {
+                continue;
+            }
+            let allow: Vec<String> =
+                o.allow.clone().unwrap_or_default().split(',').map(|m| m.trim().to_ascii_uppercase()).collect();
+            if !allow.iter().any(|m| m == "GET") {
+                continue;
+            }
+            if !allow.iter().any(|m| m == "HEAD") {
+                return Err(format!("{prop}: Allow names GET but not HEAD: {}", o.allow.clone().unwrap_or_default()));
+            }
+            let g = c.send("GET", &path, &[], None)?;
+            let h = c.send("HEAD", &path, &[], None)?;
+            if h.status != g.status {
+                return Err(format!("{prop}: HEAD answered {} but GET answered {}", h.status, g.status));
+            }
+            if !h.body.is_empty() {
+                return Err(format!("{prop}: HEAD carried a body: {}", truncate(&h.body)));
+            }
+            if g.etag.is_some() && h.etag != g.etag {
+                return Err(format!("{prop}: HEAD ETag {:?} differs from GET's {:?}", h.etag, g.etag));
+            }
+            if g.status == 200 {
+                compared += 1;
+            }
+        }
+        if compared == 0 {
+            return Ok(Some("no verb property answered a GET for conf:wc".into()));
+        }
+        Ok(None)
+    });
+
     // `?input=` is a core rule (#1092): every server accepts a function's input from `?input=` and
     // advertises `query-input`, so these two are `Must`, not feature-gated.
     r.run("CORE/QINPUT-01", Must, |c| {
@@ -9331,7 +9508,10 @@ fn authz_checks(
                     }
                     let hk = c.send("GET", "/act/confrw2/%7Bid%7D:onCreate/meta", &a_only, None)?;
                     status(&hk, 200)?;
-                    contains(&hk.body, "\"paused\":true")?;
+                    let hv = json_of(&hk);
+                    if hv["paused"] != true || hv["verb"].get("paused").is_some() {
+                        return Err(format!("meta carries paused: true at its top level only: {}", truncate(&hk.body)));
+                    }
                     // A write under the hook's pattern does not run the paused hook.
                     stored(&c.send("PUT", "/act/confrw2/c1", &a_json, Some(br#"{"k":"v"}"#))?)?;
                     status(&c.send("GET", "/act/confrw2hits/h", &a_only, None)?, 404)?;
@@ -10609,7 +10789,11 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     let meta_bound_via = |c: &Client, auth: &str, route: &str| -> Result<Option<String>, String> {
         let m = c.anonymous().send("GET", &format!("/act/{route}/meta"), &[("authorization", auth)], None)?;
         status(&m, 200)?;
-        Ok(json_of(&m)["verb"]["boundVia"].as_str().map(String::from))
+        let body = json_of(&m);
+        if body["verb"].get("boundVia").is_some() {
+            return Err(format!("boundVia is a member of meta, never of its verb: {}", truncate(&m.body)));
+        }
+        Ok(body["boundVia"].as_str().map(String::from))
     };
     let hit = |c: &Client, auth: &str, route: &str| {
         c.anonymous().send("POST", &format!("/act/{route}"), &[("authorization", auth)], Some(b"x"))
@@ -10836,7 +11020,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     }
                     let meta = c.anonymous().send("GET", "/act/dgrr:act/meta", &[("authorization", ah)], None)?;
                     let mv = json_of(&meta);
-                    if mv["verb"]["runsAs"] != "owner" || mv["verb"]["boundVia"] != "bob" {
+                    if mv["verb"]["runsAs"] != "owner" || mv["boundVia"] != "bob" || mv["verb"].get("boundVia").is_some() {
                         return Err(format!(
                             "the rollback keeps runs_as=owner and re-stamps boundVia = bob: {}",
                             truncate(&meta.body)

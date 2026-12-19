@@ -615,7 +615,7 @@ async fn reown_body_refusals_are_400_and_change_nothing() {
         assert_eq!(fx.verb_owner("bob", &fx.hook()).await, "bob");
         let m = fx.meta("bob", &fx.elev()).await;
         assert_eq!(m["verb"]["runsAs"], json!("owner"), "still elevated: {m}");
-        assert!(fx.meta("bob", &fx.hook()).await["verb"].get("paused").is_none(), "still unpaused");
+        assert!(fx.meta("bob", &fx.hook()).await.get("paused").is_none(), "still unpaused");
     });
 }
 
@@ -874,7 +874,8 @@ async fn reown_pauses_a_moved_hook() {
         assert_eq!(e["paused"], json!(true), "{e}");
         assert_eq!(e["runsAsCleared"], json!(false), "{e}");
         let m = fx.meta("alice", &fx.hook()).await;
-        assert_eq!(m["verb"]["paused"], json!(true), "{m}");
+        assert_eq!(m["paused"], json!(true), "{m}");
+        assert!(m["verb"].get("paused").is_none(), "paused is not in verb: {m}");
         let n1 = format!("{}/n1", fx.acme);
         fx.create(&n1).await;
         assert!(!fx.fired_under_any_owner("bob", "h", &n1).await, "the paused hook must not fire as bob");
@@ -944,7 +945,7 @@ async fn reown_new_owner_resumes_the_hook_and_it_runs_as_new_owner() {
         fx.op_ok(&fx.acme, true).await;
         let n1 = format!("{}/n1", fx.acme);
         fx.create(&n1).await;
-        assert_eq!(fx.meta("alice", &fx.hook()).await["verb"]["paused"], json!(true), "precondition: paused");
+        assert_eq!(fx.meta("alice", &fx.hook()).await["paused"], json!(true), "precondition: paused");
         assert!(
             !fx.fired_under_any_owner("bob", "h", &n1).await && !fx.fired_under_any_owner("alice", "h", &n1).await,
             "precondition: not fired"
@@ -961,7 +962,7 @@ async fn reown_new_owner_resumes_the_hook_and_it_runs_as_new_owner() {
         )
         .await;
         assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
-        assert!(fx.meta("alice", &fx.hook()).await["verb"].get("paused").is_none(), "paused is gone");
+        assert!(fx.meta("alice", &fx.hook()).await.get("paused").is_none(), "paused is gone");
         let n2 = format!("{}/n2", fx.acme);
         fx.create(&n2).await;
         assert!(fx.fired("alice", "alice", "h", &n2).await, "it runs as alice now");
@@ -1008,13 +1009,13 @@ async fn reown_policy_resave_does_not_resume() {
     each_backend!(fx, {
         fx.seed().await;
         fx.op_ok(&fx.acme, true).await;
-        assert_eq!(fx.meta("alice", &fx.hook()).await["verb"]["paused"], json!(true), "precondition: paused");
+        assert_eq!(fx.meta("alice", &fx.hook()).await["paused"], json!(true), "precondition: paused");
         let url = format!("/act/{}/policy", enc(&fx.hook()));
         let g = raw(&fx.st, "GET", &url, Some(&fx.alice), None, "").await;
         assert_eq!(g.status, StatusCode::OK, "{}", g.text);
         let p = raw(&fx.st, "PUT", &url, Some(&fx.alice), Some("application/json"), &g.text).await;
         assert_eq!(p.status, StatusCode::NO_CONTENT, "{}", p.text);
-        assert_eq!(fx.meta("alice", &fx.hook()).await["verb"]["paused"], json!(true), "still paused after a re-save");
+        assert_eq!(fx.meta("alice", &fx.hook()).await["paused"], json!(true), "still paused after a re-save");
     });
 }
 
@@ -1174,7 +1175,7 @@ async fn reown_dry_run_changes_nothing_and_matches_the_real_shape() {
         assert_eq!(fx.obj_owner(&format!("{}/x", fx.acme)).await, "bob");
         assert_eq!(fx.verb_owner("bob", &fx.elev()).await, "bob");
         assert_eq!(fx.meta("bob", &fx.elev()).await["verb"]["runsAs"], json!("owner"), "still elevated");
-        assert!(fx.meta("bob", &fx.hook()).await["verb"].get("paused").is_none(), "no hook paused");
+        assert!(fx.meta("bob", &fx.hook()).await.get("paused").is_none(), "no hook paused");
         let pre = format!("{}/pre", fx.acme);
         fx.create(&pre).await;
         assert!(fx.fired("bob", "bob", "h", &pre).await, "bob's hook still fires");
@@ -1441,7 +1442,7 @@ async fn reown_is_visible_to_a_peer_after_reload_route() {
             peer.st.exec.reload_route(&route);
         }
         assert_eq!(peer.verb_owner("alice", &a.hook()).await, "alice", "[{}] node B sees the new owner", b.name);
-        assert_eq!(peer.meta("alice", &a.hook()).await["verb"]["paused"], json!(true), "[{}] and paused", b.name);
+        assert_eq!(peer.meta("alice", &a.hook()).await["paused"], json!(true), "[{}] and paused", b.name);
         let m = peer.meta("alice", &a.elev()).await;
         assert!(m["verb"].get("runsAs").is_none(), "[{}] and no runsAs: {m}", b.name);
         // The peer does not fire the paused hook either.
