@@ -120,14 +120,14 @@ m0_run_anonymous_round() {
     bad "tools/call demo__record ($BODY)"
   fi
 
-  req GET "$BASE/v1/demo"
+  req GET "$BASE/act/demo"
   if is_2xx && printf '%s' "$BODY" | grep -q '"recorded":"true"'; then
-    ok "action side effect visible via curl GET /v1/demo"
+    ok "action side effect visible via curl GET /act/demo"
   else
-    bad "GET /v1/demo after record ($RC): $BODY"
+    bad "GET /act/demo after record ($RC): $BODY"
   fi
 
-  req GET "$BASE/v1/demo:record"
+  req GET "$BASE/act/demo:record"
   if [ "$RC" = 405 ]; then
     ok "GET on an action is 405 (taxonomy mismatch)"
   else
@@ -172,7 +172,7 @@ m0_run_auth_round() {
 
   # This host signs tokens, so it defaults to strict object binding (restact#282): a verb deploys only
   # onto an existing object its subject owns. wiz creates the demo object first.
-  req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$WIZ_JWT"
+  req PUT "$BASE/act/demo" '{"s":"anchor"}' "$WIZ_JWT"
   is_2xx || bad "create demo object as wiz ($RC): $BODY"
   deploy_js "demo:greet" function "" "$WIZ_JWT" "$GREET_JS"
   if [ "$RC" = 201 ]; then ok "seed demo:greet as wiz (201)"; else bad "seed demo:greet as wiz ($RC): $BODY"; fi
@@ -181,7 +181,7 @@ m0_run_auth_round() {
   # under RESTACT_JWT_SECRET — restrict execute to the deploying subject so the anonymous-denied
   # assertion below actually exercises the 401 path (ADR-0017: 401 for the anonymous principal,
   # 403 for an authenticated-but-non-matching one).
-  req PUT "$BASE/v1/demo:greet/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE/act/demo:greet/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then
     ok "restrict demo:greet execute to sub:wiz ($RC)"
   else
@@ -192,7 +192,7 @@ m0_run_auth_round() {
   # own dynamic tool must still reach the host's execute gate: the 401 comes from the host.
   deploy_js "demo:peek" function "" "$WIZ_JWT" "$GREET_JS"
   if [ "$RC" = 201 ]; then ok "seed demo:peek as wiz (201)"; else bad "seed demo:peek as wiz ($RC): $BODY"; fi
-  req PUT "$BASE/v1/demo:peek/policy" '{"read":"public","execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE/act/demo:peek/policy" '{"read":"public","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then ok "demo:peek: read public, execute sub:wiz ($RC)"; else bad "PUT demo:peek/policy ($RC): $BODY"; fi
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$WIZ_JWT"
@@ -249,8 +249,8 @@ m0_run_anonymous_round
 m0_run_auth_round
 
 # === M1: Resources ===
-# M1 — objects as MCP resources. Host `GET /v1` (feature `object-listing`) -> MCP
-# `resources/list`; host `GET /v1/<obj>` (feature `data-plane`) -> MCP `resources/read`, with the
+# M1 — objects as MCP resources. Host `GET /act` (feature `object-listing`) -> MCP
+# `resources/list`; host `GET /act/<obj>` (feature `data-plane`) -> MCP `resources/read`, with the
 # object's real URL as the resource URI (query string, including `$`-field reads like
 # `?meta=policy`, passed through verbatim). M1 deploys no JS verbs, so unlike m0-bridge.sh this
 # suite does NOT call require_js_runner: verified empirically (see below) that the reference host
@@ -273,13 +273,13 @@ m1_run_anonymous_round() {
   # -- seed 3 objects via curl (precondition, not an assert — verified with a direct GET below) --
   local n
   for n in 1 2 3; do
-    req PUT "$BASE/v1/library/book/$n" "{\"title\":\"Book $n\",\"pages\":\"$((n * 100))\"}"
+    req PUT "$BASE/act/library/book/$n" "{\"title\":\"Book $n\",\"pages\":\"$((n * 100))\"}"
     if [ "$RC" != 201 ]; then
       bad "seed library/book/$n failed ($RC): $BODY"
       return 0
     fi
   done
-  req GET "$BASE/v1/library/book/1"
+  req GET "$BASE/act/library/book/1"
   if ! is_2xx || ! printf '%s' "$BODY" | jq -e '.title == "Book 1"' >/dev/null 2>&1; then
     bad "seed verification (GET library/book/1) failed ($RC): $BODY"
     return 0
@@ -293,7 +293,7 @@ m1_run_anonymous_round() {
   local expected actual
   expected=$(jq -nc --arg base "$BASE" '
     [1,2,3]
-    | map({uri: "\($base)/v1/library/book/\(.)", name: "library/book/\(.)", mimeType: "application/json"})
+    | map({uri: "\($base)/act/library/book/\(.)", name: "library/book/\(.)", mimeType: "application/json"})
     | sort_by(.uri)')
   # M5 adds a bridge-defined `restact-mcp:guide/authoring` resource, listed alongside every
   # host's objects on the first page (DESIGN.md M5, D6) — filter it out of every exact-count/
@@ -341,7 +341,7 @@ m1_run_anonymous_round() {
   fi
 
   local expected_all combined
-  expected_all=$(jq -nc --arg base "$BASE" '[1,2,3] | map("\($base)/v1/library/book/\(.)") | sort')
+  expected_all=$(jq -nc --arg base "$BASE" '[1,2,3] | map("\($base)/act/library/book/\(.)") | sort')
   combined=$(jq -nc --argjson a "${page1_uris:-[]}" --argjson b "${page2_uris:-[]}" '($a + $b) | sort')
   if [ "$combined" = "$expected_all" ]; then
     ok "union of both pages = the 3 seeded paths, no duplicates"
@@ -351,7 +351,7 @@ m1_run_anonymous_round() {
 
   # -- resources/read: JSON body round-trips ------------------------------------------------------
 
-  mcp_req resources/read "$(jq -nc --arg uri "$BASE/v1/library/book/1" '{uri: $uri}')"
+  mcp_req resources/read "$(jq -nc --arg uri "$BASE/act/library/book/1" '{uri: $uri}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.contents[0].mimeType == "application/json")
       and ((.result.contents[0].text | fromjson).title == "Book 1")
@@ -371,7 +371,7 @@ m1_run_anonymous_round() {
   # ADR-0034 says "`?meta=policy` already echoes `owner`" and the live host confirms it
   # (`{"delete":[...],"owner":"anonymous","read":[...],"write":[...]}`); `$owner` is only the
   # write-side member name; since ADR-0111 a `PUT` may only restate the current owner there, and it is not the read-back key.
-  mcp_req resources/read "$(jq -nc --arg uri "$BASE/v1/library/book/1?meta=policy" '{uri: $uri}')"
+  mcp_req resources/read "$(jq -nc --arg uri "$BASE/act/library/book/1?meta=policy" '{uri: $uri}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.contents[0].mimeType == "application/json")
       and ((.result.contents[0].text | fromjson) | has("owner"))
@@ -383,7 +383,7 @@ m1_run_anonymous_round() {
 
   # -- missing object -> JSON-RPC resource-not-found (-32002) --------------------------------------
 
-  mcp_req resources/read "$(jq -nc --arg uri "$BASE/v1/library/book/999" '{uri: $uri}')"
+  mcp_req resources/read "$(jq -nc --arg uri "$BASE/act/library/book/999" '{uri: $uri}')"
   if printf '%s' "$MCP_ERR" | jq -e '.code == -32002' >/dev/null 2>&1 \
       && printf '%s' "$MCP_ERR" | jq -r '.message' | grep -qiE '404|not.?found'; then
     ok "resources/read of a missing object: JSON-RPC -32002, message mentions 404/not-found"
@@ -393,7 +393,7 @@ m1_run_anonymous_round() {
 
   # -- foreign URI -> JSON-RPC invalid params (-32602) ---------------------------------------------
 
-  mcp_req resources/read '{"uri":"http://evil.example/v1/library/book/1"}'
+  mcp_req resources/read '{"uri":"http://evil.example/act/library/book/1"}'
   if printf '%s' "$MCP_ERR" | jq -e '.code == -32602' >/dev/null 2>&1; then
     ok "resources/read of a foreign-host URI: JSON-RPC -32602 invalid params"
   else
@@ -411,7 +411,7 @@ m1_run_auth_round() {
   start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
 
   # -- seed as wiz, then restrict the object's read policy to owner-only (precondition) -----------
-  req PUT "$BASE/v1/vault/secret" '{"title":"classified"}' "$WIZ_JWT"
+  req PUT "$BASE/act/vault/secret" '{"title":"classified"}' "$WIZ_JWT"
   if [ "$RC" != 201 ]; then
     bad "seed vault/secret as wiz failed ($RC): $BODY"
     return 0
@@ -422,7 +422,7 @@ m1_run_auth_round() {
   # anonymous-open default quietly admitting it.
   # The '$policy' below is a literal JSON member name, not a shell variable to expand.
   # shellcheck disable=SC2016
-  req PUT "$BASE/v1/vault/secret" '{"$policy":{"read":["owner"]}}' "$WIZ_JWT"
+  req PUT "$BASE/act/vault/secret" '{"$policy":{"read":["owner"]}}' "$WIZ_JWT"
   if ! is_2xx; then
     bad "restrict vault/secret read policy failed ($RC): $BODY"
     return 0
@@ -431,14 +431,14 @@ m1_run_auth_round() {
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$WIZ_JWT"
 
   mcp_req resources/list '{}'
-  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg uri "$BASE/v1/vault/secret" \
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg uri "$BASE/act/vault/secret" \
       '[.result.resources[]?.uri] | index($uri) != null' >/dev/null 2>&1; then
     ok "resources/list as wiz (owner bearer) shows the read-restricted object"
   else
     bad "resources/list as wiz ($BODY)"
   fi
 
-  mcp_req resources/read "$(jq -nc --arg uri "$BASE/v1/vault/secret" '{uri: $uri}')"
+  mcp_req resources/read "$(jq -nc --arg uri "$BASE/act/vault/secret" '{uri: $uri}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e \
       '(.result.contents[0].text | fromjson).title == "classified"' >/dev/null 2>&1; then
     ok "resources/read as wiz (owner bearer) succeeds"
@@ -461,7 +461,7 @@ m1_run_auth_round() {
   # authorization-shaped denial into a clean protocol error and stays alive, not that data-plane
   # reads get their own auth-error channel (they don't, by spec).
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
-  mcp_req resources/read "$(jq -nc --arg uri "$BASE/v1/vault/secret" '{uri: $uri}')"
+  mcp_req resources/read "$(jq -nc --arg uri "$BASE/act/vault/secret" '{uri: $uri}')"
   if printf '%s' "$MCP_ERR" | jq -e '.code == -32002' >/dev/null 2>&1; then
     ok "resources/read anonymous on a read-restricted object -> JSON-RPC resource-not-found (host masks a denied read as absent, per spec)"
   else
@@ -485,8 +485,8 @@ m1_run_auth_round
 
 # === M2: Forge ===
 # M2 — the forge. Built-in `deploy_verb`/`delete_verb` MCP tools bridging the host's management
-# plane (`POST /v1/modules` for a brand-new route, `PUT /v1/{route}/code` to redeploy an existing
-# one, `DELETE /v1/{route}/code`), plus `notifications/tools/list_changed` firing on the SAME
+# plane (`POST /act/modules` for a brand-new route, `PUT /act/{route}/code` to redeploy an existing
+# one, `DELETE /act/{route}/code`), plus `notifications/tools/list_changed` firing on the SAME
 # session so a forged verb is usable without the client guessing to re-list. `RESTACT_MCP_ALLOW_DEPLOY`
 # gates both tools out of discovery AND out of the call layer. This suite deploys JS verbs, so
 # (unlike m1-resources.sh) it requires the js-runner, same as m0-bridge.sh.
@@ -574,7 +574,7 @@ run_forge_loop_round() {
     bad "tools/list deploy_verb/delete_verb schema check failed: $BODY"
   fi
 
-  # -- deploy_verb a NEW JS function (new route -> POST /v1/modules under the hood) ---------------
+  # -- deploy_verb a NEW JS function (new route -> POST /act/modules under the hood) ---------------
   mcp_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
     '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
@@ -634,7 +634,7 @@ run_forge_loop_round() {
   # -- deploy_verb with intentionally broken JS source -> tool error, not a protocol error -----------
   #
   # Empirical finding (delegated in the brief, verified with curl against a real host — see
-  # report): POST /v1/modules with unparseable JS is rejected at DEPLOY time, `422` with
+  # report): POST /act/modules with unparseable JS is rejected at DEPLOY time, `422` with
   # `restact_code: invalid-source`, not merely at first invoke. The bridge maps host problems to
   # MCP tool errors (M0's "problems become tool errors" posture, DESIGN.md), so this must surface
   # as `isError: true` carrying that detail, not a JSON-RPC-level error.
@@ -749,7 +749,7 @@ run_forge_loop_round
 # 8 `library/book/<n>` objects, each `{title, pages}` (pages as a numeric STRING —
 # REST:ACT property values are strings; the forged JS verb below does the
 # `Number(...)` parse, the same idiom as every other JS verb in this repo, e.g.
-# m0-bridge.sh's GREET_JS reading `body.name`). `PUT /v1/<path>` is an upsert (draft's
+# m0-bridge.sh's GREET_JS reading `body.name`). `PUT /act/<path>` is an upsert (draft's
 # data-plane semantics), so re-running this against an already-seeded host just
 # rewrites the same values rather than erroring — safe to call twice per run below.
 #
@@ -771,7 +771,7 @@ seed_library() {
     n=$((n + 1))
     title="${entry%%|*}"
     pages="${entry##*|}"
-    req PUT "$BASE/v1/library/book/$n" "$(printf '{"title":"%s","pages":"%s"}' "$title" "$pages")"
+    req PUT "$BASE/act/library/book/$n" "$(printf '{"title":"%s","pages":"%s"}' "$title" "$pages")"
     if ! is_2xx; then
       echo "seed library/book/$n failed ($RC): $BODY"
       return 1
@@ -779,7 +779,7 @@ seed_library() {
   done
   # Verify at least one book reads back before declaring victory — a 2xx PUT doesn't by
   # itself prove the host stored what we think it did.
-  req GET "$BASE/v1/library/book/1"
+  req GET "$BASE/act/library/book/1"
   if ! is_2xx || ! printf '%s' "$BODY" | grep -q '"title":"Dune"'; then
     echo "seed verification (GET library/book/1) failed ($RC): $BODY"
     return 1
@@ -796,7 +796,7 @@ seed_library() {
 # segments below `library` — so a verb BOUND to `library` (`obj.shape()`) sees no
 # children there; it must instead reach two segments down with `obj.shapeAt("library/book")`,
 # which needs no binding at "library/book" itself (`shape-at` takes an arbitrary path,
-# gated the same way `GET /v1/library/book` would be — no existence requirement on the
+# gated the same way `GET /act/library/book` would be — no existence requirement on the
 # bound object). This keeps the route `library:totalPages` (matching the task brief's
 # named tool `library__totalPages`) rather than forcing the object arg to
 # `library/book`. `obj.getAt(path, "pages")` then reads each book's `pages` property
@@ -804,7 +804,7 @@ seed_library() {
 #
 # No `calls` declaration is needed for any of this: `calls` gates the COMPOSE call
 # graph (`compose(verb, input)`), not the `object` data capability. Deploying via
-# `POST /v1/modules` with no `object=deny` query param (which `deploy_verb`'s bridge
+# `POST /act/modules` with no `object=deny` query param (which `deploy_verb`'s bridge
 # args have no way to send — see src/host.rs's post_module) grants the object data
 # capability by default (host/src/management.rs: `grant_data = p.object.as_deref() !=
 # Some("deny")`), so the anonymous caller this suite runs as can read the seeded books
@@ -829,7 +829,7 @@ run_forge_loop_demo() {
 
   # -- seed the library (seed_library, above) -----------------------------------------
   seed_library || { bad "seed_library failed"; return 0; }
-  req GET "$BASE/v1/library/book/1"
+  req GET "$BASE/act/library/book/1"
   if is_2xx && printf '%s' "$BODY" | jq -e '.title == "Dune" and .pages == "100"' >/dev/null 2>&1; then
     ok "seed_library: library/book/1 reads back {title: Dune, pages: 100}"
   else
@@ -842,23 +842,23 @@ run_forge_loop_demo() {
   # seed_library must be re-runnable against an already-seeded host (PUT's upsert semantics). A
   # round that boots a virgin host never re-seeds one, and a reset host is empty again, so this is
   # the one place a populated host is re-seeded for real: the second run exits 0, AND the host
-  # still has exactly the 8 expected library/book objects (GET /v1 listing, ADR-0028) with
+  # still has exactly the 8 expected library/book objects (GET /act listing, ADR-0028) with
   # book-1's value unchanged.
   local second_book1_ok=false
   if seed_library; then
-    req GET "$BASE/v1/library/book/1"
+    req GET "$BASE/act/library/book/1"
     if is_2xx && printf '%s' "$BODY" | jq -e '.title == "Dune" and .pages == "100"' >/dev/null 2>&1; then
       second_book1_ok=true
     fi
   fi
-  req GET "$BASE/v1"
+  req GET "$BASE/act"
   local expected_objects
   expected_objects=$(jq -nc '[1,2,3,4,5,6,7,8] | map({path: "library/book/\(.)", properties: 2})')
   if [ "$second_book1_ok" = true ] && is_2xx \
       && [ "$(printf '%s' "$BODY" | jq -c '.objects | sort_by(.path)' 2>/dev/null)" = "$expected_objects" ]; then
     ok "seed_library re-run against an already-seeded host: exits 0, library/book/1 unchanged, still exactly the 8 seeded library/book/<n> objects"
   else
-    bad "seed_library re-run idempotency check failed (book1 unchanged=$second_book1_ok, GET /v1: $BODY)"
+    bad "seed_library re-run idempotency check failed (book1 unchanged=$second_book1_ok, GET /act: $BODY)"
   fi
 
   # One coproc session spans the whole loop — the point of the demo is a SINGLE agent
@@ -881,7 +881,7 @@ run_forge_loop_demo() {
   local expected
   expected=$(jq -nc --arg base "$BASE" '
     [1,2,3,4,5,6,7,8]
-    | map({uri: "\($base)/v1/library/book/\(.)", name: "library/book/\(.)", mimeType: "application/json"})
+    | map({uri: "\($base)/act/library/book/\(.)", name: "library/book/\(.)", mimeType: "application/json"})
     | sort_by(.uri)')
   # M5 adds a bridge-defined `restact-mcp:guide/authoring` resource, listed alongside every
   # host's objects on the first page (DESIGN.md M5, D6) — filter it out so this exact-list
@@ -1101,7 +1101,7 @@ m5_run_suite() {
   deploy_js "demo:record" action "" "" "$RECORD_JS"
   if [ "$RC" = 201 ]; then ok "seed demo:record (201; action, NOT in $FIXTURE)"; else bad "seed demo:record ($RC): $BODY"; fi
 
-  req PUT "$BASE/v1/notes/hello" '{"text":"hi"}'
+  req PUT "$BASE/act/notes/hello" '{"text":"hi"}'
   if [ "$RC" = 201 ]; then ok "seed notes/hello (201; a plain data object)"; else bad "seed notes/hello ($RC): $BODY"; fi
 
   ### Round 1 — enriched bridge (RESTACT_MCP_OPENAPI points at the fixture) ###################
@@ -1270,9 +1270,9 @@ m5_run_suite() {
   mcp_req resources/templates/list '{}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg base "$BASE" '
       [.result.resourceTemplates[]?] as $ts
-      | any($ts[]; .name=="restact-object" and .uriTemplate==($base + "/v1/{+path}") and .mimeType=="application/json")
+      | any($ts[]; .name=="restact-object" and .uriTemplate==($base + "/act/{+path}") and .mimeType=="application/json")
     ' >/dev/null 2>&1; then
-    ok "resources/templates/list: restact-object template ($BASE/v1/{+path}, application/json)"
+    ok "resources/templates/list: restact-object template ($BASE/act/{+path}, application/json)"
   else
     bad "resources/templates/list missing the pinned template ($BODY)"
   fi
@@ -1289,7 +1289,7 @@ m5_run_suite() {
 
   # 12. deploy_verb with an invalid verb NAME -> tool error carrying the host's OWN 400.
   # Empirical finding (curled directly against the reference host before this assert was
-  # pinned): POST /v1/modules?verb=demo:Bad-Name rejects a non-camelCase verb name at DEPLOY
+  # pinned): POST /act/modules?verb=demo:Bad-Name rejects a non-camelCase verb name at DEPLOY
   # time with 400, restact_code "invalid-input" (detail: "verb name 'Bad-Name' is not a valid
   # identifier (camelCase: [a-z][a-zA-Z0-9]*)") — a distinct problem/status from the
   # broken-source 422 above, so this is its own assert rather than folded into #11.
@@ -1429,7 +1429,7 @@ m5_run_suite() {
   # deploy_schema_js <route> <kind> <input-schema|""> <output-schema|""> -> RC/BODY
   deploy_schema_js() {
     local route="$1" kind="$2" ins="$3" outs="$4"
-    local url="$BASE/v1/modules?verb=$route&kind=$kind&lang=text/javascript&produces=application/json&wall_ms=30000"
+    local url="$BASE/act/modules?verb=$route&kind=$kind&lang=text/javascript&produces=application/json&wall_ms=30000"
     [ -n "$ins" ] && url="$url&input_schema=$(printf '%s' "$ins" | jq -sRr @uri)"
     [ -n "$outs" ] && url="$url&output_schema=$(printf '%s' "$outs" | jq -sRr @uri)"
     local out
@@ -1701,7 +1701,7 @@ m6_run_suite() {
   local owner_jwt
   owner_jwt=$(mint_sub alice)
   start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
-  req PUT "$BASE/v1/mine" '{"s":"anchor"}' "$owner_jwt"
+  req PUT "$BASE/act/mine" '{"s":"anchor"}' "$owner_jwt"
   is_2xx || bad "create mine object as alice ($RC): $BODY"
   deploy_js "mine:priv" function "" "$owner_jwt" 'function invoke() { return { ok: true }; }'
   if [ "$RC" = 201 ]; then ok "seed mine:priv as alice (201, born owner-only)"; else bad "seed mine:priv as alice ($RC): $BODY"; fi

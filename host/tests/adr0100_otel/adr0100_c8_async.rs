@@ -59,7 +59,7 @@ fn kick(base: &str, tok: &str, route: &str, tp: Option<&Tp>) -> (String, u64) {
     if let Some(v) = &tph {
         h.push(("traceparent", v));
     }
-    let r = send("POST", &format!("{base}/v1/{route}"), &h, Some("x"));
+    let r = send("POST", &format!("{base}/act/{route}"), &h, Some("x"));
     let at = now_ns();
     assert_eq!(r.status, 202, "harness: `Prefer: respond-async` must answer 202; body: {}", r.body);
     let loc = r.header("location").expect("harness: a 202 carries Location").to_string();

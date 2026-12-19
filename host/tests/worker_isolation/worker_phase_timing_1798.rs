@@ -116,7 +116,7 @@ fn start_with(timing: Option<&str>, extra: &[(&str, &str)]) -> Host {
 
 /// One isolated call, then the host's stderr. Both sides' lines are written before the answer, and stderr is a file.
 fn call(host: &Host) -> (Vec<u8>, String) {
-    let (status, body) = get(host.port, "/v1/sys:objects").expect("the call answers");
+    let (status, body) = get(host.port, "/act/sys:objects").expect("the call answers");
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     (body, host.log("host.err"))
 }
@@ -284,7 +284,7 @@ fn concurrent_isolated_calls_write_whole_lines_and_every_worker_has_every_phase_
         .map(|_| {
             std::thread::spawn(move || {
                 for _ in 0..4 {
-                    let (status, _) = get(port, "/v1/sys:objects").expect("the call answers");
+                    let (status, _) = get(port, "/act/sys:objects").expect("the call answers");
                     assert_eq!(status, 200);
                 }
             })
@@ -309,12 +309,13 @@ fn a_component_verb_reports_the_artifact_phases_on_both_sides() {
         return;
     };
     let host = start(Some("1"));
-    let (status, body) = request(host.port, "POST", "/v1/modules?verb=bench:a&kind=action", "application/wasm", &bytes)
-        .expect("deploy answers");
+    let (status, body) =
+        request(host.port, "POST", "/act/modules?verb=bench:a&kind=action", "application/wasm", &bytes)
+            .expect("deploy answers");
     assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
     let mut answer = Vec::new();
     for _ in 0..2 {
-        let (status, body) = request(host.port, "POST", "/v1/bench:a", "text/plain", b"a b c").expect("call answers");
+        let (status, body) = request(host.port, "POST", "/act/bench:a", "text/plain", b"a b c").expect("call answers");
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         answer = body;
     }

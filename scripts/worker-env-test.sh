@@ -63,20 +63,20 @@ for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep
 grep -q 'per-request worker process' "$LOG" && ok "host enabled per-request worker isolation" || bad "isolation not enabled (see $LOG)"
 
 say "A worker still serves with the rebuilt environment"
-got="$(curl -gs -H "$AH" -X POST --data-binary 'echo hello' "$B/v1/demo:run")"
+got="$(curl -gs -H "$AH" -X POST --data-binary 'echo hello' "$B/act/demo:run")"
 case "$got" in *hello*) ok "demo:run echoes through a worker (got: $got)";; *) bad "worker invoke: got '$got'";; esac
 
 say "Capture a live worker's environment (a verb that spins to its wall bound keeps it alive)"
 # The default 200M fuel ends a spin in tens of milliseconds, before the capture below can read the worker, so the
 # spin verb gets a fuel ceiling it cannot reach and a wall bound of its own, which outlasts the capture.
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
-curl -gs -o /dev/null -H "$AH" -X PUT -H 'Content-Type: application/json' --data '{}' "$B/v1/we"
-dc="$(curl -gs -o "$RUN_DIR/deploy.out" -w '%{http_code}' -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=we:spin&kind=action&fuel=100000000000&wall_ms=8000")"
+curl -gs -o /dev/null -H "$AH" -X PUT -H 'Content-Type: application/json' --data '{}' "$B/act/we"
+dc="$(curl -gs -o "$RUN_DIR/deploy.out" -w '%{http_code}' -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=we:spin&kind=action&fuel=100000000000&wall_ms=8000")"
 [ "$dc" = 201 ] && ok "deployed the spin verb (HTTP $dc)" || bad "deploy the spin verb: wanted 201, got $dc: $(cut -c1-300 "$RUN_DIR/deploy.out")"
 ENVF="$RUN_DIR/worker.environ"; : >"$ENVF"
 LOOPS=
 for _ in 1 2 3; do
-  curl -gs -o /dev/null -m 30 -H "$AH" -X POST --data-binary 'loop' "$B/v1/we:spin" &
+  curl -gs -o /dev/null -m 30 -H "$AH" -X POST --data-binary 'loop' "$B/act/we:spin" &
   LOOPS="$LOOPS $!"
 done
 for _ in $(seq 1 1000); do

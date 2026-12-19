@@ -1109,7 +1109,7 @@ fn b6c6_oidc_partially_configured_warning_byte_identical() {
 
 /// Build a JWT whose header `kid` and payload `iss`/`aud`/`sub` all carry
 /// the `c6-SENTINEL-*` marker (review's own Check 3/m-1 recipe) and send it
-/// as a bearer token against `host`'s `GET /v1`, returning the response
+/// as a bearer token against `host`'s `GET /act`, returning the response
 /// status. The signature segment is left empty -- `decode_header` (the only
 /// thing this path reaches before the JWKS-unreachable rejection) never
 /// looks at it, matching this crate's own `oidc.rs` test convention.
@@ -1118,7 +1118,7 @@ fn send_sentinel_oidc_bearer(host: &HostProc) -> u16 {
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(r#"{"iss":"c6-SENTINEL-ISS","aud":"c6-SENTINEL-AUD","sub":"c6-SENTINEL-SUB"}"#);
     let token = format!("{header}.{payload}.");
-    match http().get(&format!("{}/v1", host.base)).header("Authorization", &format!("Bearer {token}")).call() {
+    match http().get(&format!("{}/act", host.base)).header("Authorization", &format!("Bearer {token}")).call() {
         Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
@@ -1280,7 +1280,7 @@ impl PipedHostProc {
     }
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
-        let url = format!("{}/v1/modules", self.base);
+        let url = format!("{}/act/modules", self.base);
         let req = http()
             .post(&url)
             .header("Content-Type", "text/javascript")
@@ -1293,7 +1293,7 @@ impl PipedHostProc {
     }
 
     fn post_route_body(&self, route: &str, body: &str) -> (u16, String) {
-        let url = format!("{}/v1/{route}", self.base);
+        let url = format!("{}/act/{route}", self.base);
         match http().post(&url).send(body) {
             Ok(resp) => {
                 let status = resp.status().as_u16();

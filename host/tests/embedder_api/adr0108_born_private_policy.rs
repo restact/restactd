@@ -1,5 +1,5 @@
 //! ADR-0108 D1 — the second `Policy` constructor, beside
-//! `Policy::default_for`, that a verb created through `POST /v1/modules` is
+//! `Policy::default_for`, that a verb created through `POST /act/modules` is
 //! born with: owner-only for every stored action.
 //!
 //! RED-BEFORE-GREEN: `Policy::owner_only` does not exist yet, so this target

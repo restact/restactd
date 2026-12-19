@@ -1,7 +1,7 @@
-# Publish options — `POST /v1/modules` query parameters
+# Publish options — `POST /act/modules` query parameters
 
 ```
-POST /v1/modules?verb=<route>[&…]
+POST /act/modules?verb=<route>[&…]
 Content-Type: application/wasm | text/javascript | text/x-python
 <component bytes / script source>                → 201 Created
 ```
@@ -28,9 +28,9 @@ An unrecognised parameter is refused `400 invalid-input` and nothing is deployed
 | `http_produces` | comma list of media types, at most 16 | types the verb may set as its content type besides `produces`; the server-written types (`application/problem+json`, `application/problem+xml`, `text/event-stream`) are refused. A `set-content-type` outside `produces` and this list is `500 invalid-verb-response` |
 | `verify` / `verify_secret` | scheme name or `none` / a reference under the secrets mount (feature `webhook-verification`) | the host checks a webhook's signature before the verb runs; needs `http=true`, an action, a concrete route and `exec=public`; see `references/verifiers.md` |
 | `redirects` | `none` (default) \| `same-origin` \| `listed-origins` | grants `302` (function) or `303` (action) with a `Location`: a path, or under `listed-origins` an absolute `https` URL to an origin the operator listed. An accessor verb takes only `none` |
-| `object` / `compose` / `event` / `llm` | `allow` \| `deny` | withhold a gated capability the component declares — a grant can only withhold, never add. `llm` is the ADR-0095 typed-connector capability; deploy refuses a `function`-kind **wasm-component** verb that declares `llm` at all, and never grants `llm` to a `function`-kind **source-language** verb either — so `llm=deny` is moot for a function either way. The host keeps the declaration across `PUT :verb/code`, a rollback and a policy write, granting it only while the code imports the capability. Each takes exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter |
+| `object` / `compose` / `event` / `llm` / `webhook` | `allow` \| `deny` | grant or withhold a gated capability the verb declares (a script declares all the runner imports) — a flag never adds an import. Omitted: `object` and `compose` are granted; `event`, `llm` and `webhook` are **withheld** (send `event=allow` to publish, `llm=allow` to call a model), and the `201` `warnings` names each one withheld this way. `imports` in the `201` lists what the verb holds. A redeploy that omits a flag keeps the stored grant. `deny` is always accepted; `allow` for a capability the server lacks (`webhook`; `llm` without `llm-connector`) is `400`. A call through a withheld capability is `403 forbidden` naming the flag. `llm` is the ADR-0095 typed-connector capability; deploy refuses a `function`-kind **wasm-component** verb that declares `llm` at all, and never grants `llm` to a `function`-kind **source-language** verb either — so `llm=deny` is moot for a function either way. The host keeps the declaration across `PUT :verb/code`, a rollback and a policy write, granting it only while the code imports the capability. Each takes exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter |
 
-`PUT …:verb/code` and rollback keep an HTTP declaration; a `POST /v1/modules` redeploy that omits `http` declares none, with a `warnings` entry.
+`PUT …:verb/code` and rollback keep an HTTP declaration; a `POST /act/modules` redeploy that omits `http` declares none, with a `warnings` entry.
 
 Success is `201 Created`; its body carries a `warnings` array, empty when the deploy drew none. Deploying over an existing route you own replaces it. On a host
 advertising `verb-private-default`, the replacement **keeps the verb's current policy** (`exec`, if
@@ -46,7 +46,7 @@ Any other `If-None-Match`, or an `If-Match`, on this endpoint is `400`. Without 
 header is ignored, so check discovery first.
 
 **Is this endpoint there?** A host advertising `verb-reference-deployment` (ADR-0108) accepts
-`POST /v1/modules` as documented here. Older hosts accept it without advertising it, so you may
+`POST /act/modules` as documented here. Older hosts accept it without advertising it, so you may
 still try; if the host refuses it as unsupported (`404`/`405`/`501`), tell the user this host does
 not accept deployment this way, and do not retry.
 
@@ -59,7 +59,7 @@ not accept deployment this way, and do not retry.
 | `401` | anonymous mutation on an authed server — send a bearer token |
 | `403` | not the owner of the existing route/object, or an owner the object's `$policy.write` leaves out (`strict`); or a wasm import outside the allow-list or one the host does not provide (`disallowed-import` — no world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories) |
 | `412` | `precondition-failed` — `If-None-Match: *` and the route already holds a verb (feature `verb-conditional-requests`) |
-| `409` | object-binding `strict`: the target object doesn't exist or isn't yours — `PUT /v1/<obj>` first |
+| `409` | object-binding `strict`: the target object doesn't exist or isn't yours — `PUT /act/<obj>` first |
 | `413` | module/source over the size cap (`payload-too-large`) |
 | `415` | `unsupported-language` — no runner registered for that `Content-Type` |
 | `422` | `invalid-source` — the JS/Python failed the deploy-time parse; `detail` carries the engine message + line |
@@ -68,7 +68,7 @@ not accept deployment this way, and do not retry.
 ## Binding modes (check `service.objectBinding`)
 
 - `implicit` (default only when the host has no authentication configured): verbs and object data are independent planes. An authenticated host defaults to `strict`.
-- `strict`: deploy requires the object to exist (`409` otherwise) AND be owned by the deployer, who must also be allowed to write it (`403` when its `$policy.write` leaves the owner out). `DELETE /v1/<obj>` cascades to every
+- `strict`: deploy requires the object to exist (`409` otherwise) AND be owned by the deployer, who must also be allowed to write it (`403` when its `$policy.write` leaves the owner out). `DELETE /act/<obj>` cascades to every
   verb anchored at the object (bound to it, or an `{id}` pattern beneath it); all-or-nothing, `403`
   unless you may manage (own) every one.
 
@@ -76,7 +76,7 @@ not accept deployment this way, and do not retry.
 
 The server clamps every request to its own ceilings, so ask for what the verb
 needs and let the clamp protect the host. Read back the *effective* limits from
-`GET /v1/<obj>:<verb>/meta` after deploying.
+`GET /act/<obj>:<verb>/meta` after deploying.
 
 ## Hook names must be actions
 
@@ -87,6 +87,6 @@ by this host and get the owner-only treatment below. `on`, `online` and `onboard
 ## Lifecycle-hook code is owner-only
 
 Replacing the code of a lifecycle hook (`onCreate`, `onChange`, `onDelete`) is owner-only for every
-caller, whatever `$policy` grants: a non-owner's `POST /v1/modules` redeploy, `PUT …:verb/code`
+caller, whatever `$policy` grants: a non-owner's `POST /act/modules` redeploy, `PUT …:verb/code`
 or `POST …:verb/rollback` on a hook answers `403 forbidden`. A `write` grant in the hook verb's own
 `policy` does not let the grantee change what the hook runs as the owner. No discovery token gates this.

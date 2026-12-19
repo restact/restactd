@@ -141,7 +141,7 @@ impl Host {
         )
     }
     fn deploy_wasm(&self, verb: &str, kind: &str, wasm: &[u8]) -> u16 {
-        let url = format!("{}/v1/modules?verb={verb}&kind={kind}&wall_ms=30000", self.base);
+        let url = format!("{}/act/modules?verb={verb}&kind={kind}&wall_ms=30000", self.base);
         status_body(
             http()
                 .post(&url)
@@ -196,7 +196,7 @@ impl Host {
         }
     }
     fn deploy_js(&self, verb: &str, src: &str) -> u16 {
-        let url = format!("{}/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000", self.base);
+        let url = format!("{}/act/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000", self.base);
         status_body(
             http()
                 .post(&url)
@@ -349,9 +349,9 @@ fn a_verb_reads_and_writes_its_object_through_a_confined_worker() {
     let d = private_tempdir::private_tempdir();
     let h = boot(d.path(), &runner, &[(VAR, "required")]);
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
-    assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "1".into()));
-    assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "2".into()), "the second worker read the first one's write");
-    let (code, body) = h.get("/v1/ctr/1");
+    assert_eq!(h.post("/act/ctr/1:bump", "x"), (200, "1".into()));
+    assert_eq!(h.post("/act/ctr/1:bump", "x"), (200, "2".into()), "the second worker read the first one's write");
+    let (code, body) = h.get("/act/ctr/1");
     assert_eq!(code, 200);
     assert!(body.contains("\"n\""), "the parent reads what the workers wrote: {body}");
 }
@@ -367,7 +367,7 @@ fn a_confined_worker_cannot_read_a_canary_or_the_parents_environ_that_an_unconfi
         // Dumpable, so the parent's environ is readable to an unconfined worker: the confinement alone is what denies it.
         let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, &probe), ("RESTACT_PARENT_DUMPABLE", "1")]);
         assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
-        assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+        assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
         h.probe_lines_at_least(6).into_iter().filter(|l| l.starts_with("read ")).collect()
     };
     let off = run("off");
@@ -390,7 +390,7 @@ fn the_worker_applies_its_plan_while_single_threaded() {
     let d = private_tempdir::private_tempdir();
     let h = boot(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")]);
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
-    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let lines = h.probe_lines_at_least(3);
     assert_eq!(
         fact(&lines, "threads="),
@@ -406,9 +406,9 @@ fn a_worker_that_cannot_confine_refuses_to_serve_and_the_verb_does_not_run() {
     let d = private_tempdir::private_tempdir();
     let h = boot(d.path(), &runner, &[(VAR, "required"), (SEAM, "worker-apply")]);
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
-    let (code, body) = h.post("/v1/ctr/1:bump", "x");
+    let (code, body) = h.post("/act/ctr/1:bump", "x");
     assert!(!(200..300).contains(&code), "the request must not succeed unconfined, got {code}: {body}");
-    let (_, obj) = h.get("/v1/ctr/1");
+    let (_, obj) = h.get("/act/ctr/1");
     assert!(!obj.contains("\"n\""), "the verb ran despite the refused confinement: {obj}");
     let end = Instant::now() + Duration::from_secs(10);
     while !h.stderr().contains(VAR) && Instant::now() < end {
@@ -419,7 +419,7 @@ fn a_worker_that_cannot_confine_refuses_to_serve_and_the_verb_does_not_run() {
     let d2 = private_tempdir::private_tempdir();
     let ok = boot(d2.path(), &runner, &[(VAR, "required")]);
     assert_eq!(ok.deploy_js("ctr/1:bump", BUMP), 201);
-    assert_eq!(ok.post("/v1/ctr/1:bump", "x").0, 200, "control: without the seam the same request serves");
+    assert_eq!(ok.post("/act/ctr/1:bump", "x").0, 200, "control: without the seam the same request serves");
 }
 
 /// A worker carries the same preference as the compile child (1000). It writes the value itself, first thing,
@@ -429,7 +429,7 @@ fn a_confined_worker_carries_the_oom_score_adj_preference() {
     let d = private_tempdir::private_tempdir();
     let h = boot(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")]);
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
-    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let lines = h.probe_lines_at_least(3);
     assert_eq!(fact(&lines, "oom_score_adj="), "1000", "{lines:?}");
 }
@@ -441,7 +441,7 @@ fn a_confined_worker_runs_under_the_socket_filter() {
         let d = private_tempdir::private_tempdir();
         let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, "/dev/null")]);
         assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
-        assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+        assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
         fact(&h.probe_lines_at_least(3), "seccomp=")
     };
     assert_eq!(mode_of("off"), "0", "control: an unconfined worker has no filter (and the seam is live)");
@@ -456,7 +456,7 @@ fn best_effort_without_the_filter_still_confines_the_filesystem() {
     let probe = canary.display().to_string();
     let h = boot(d.path(), &runner, &[(VAR, "best-effort"), (SEAM, "seccomp"), (PROBE, &probe)]);
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
-    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let lines = h.probe_lines_at_least(5);
     assert_eq!(fact(&lines, "seccomp="), "0", "{lines:?}");
     assert!(
@@ -472,7 +472,7 @@ fn a_confined_worker_holds_only_the_three_standard_descriptors() {
     let d = private_tempdir::private_tempdir();
     let h = boot_with(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")], true);
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
-    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let lines = h.probe_lines_at_least(4);
     assert_eq!(fact(&lines, "fds="), "0,1,2", "a worker inherited a descriptor from the server: {lines:?}");
 }
@@ -488,7 +488,7 @@ fn probe_read(runner: &Path, mode: &str, cache: Option<&Path>, path: &str) -> St
     }
     let h = boot(d.path(), runner, &env);
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
-    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let want = format!("read {path}: ");
     h.probe_lines_at_least(4)
         .into_iter()
@@ -517,7 +517,7 @@ fn an_entry_under(runner: &Path, cc: &Path) -> PathBuf {
     let cc_s = cc.display().to_string();
     let h = boot(d.path(), runner, &[(VAR, "off"), ("RESTACT_COMPILE_CACHE_DIR", &cc_s)]);
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
-    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     drop(h);
     let v1 = cc.join("v1");
     for fp in std::fs::read_dir(&v1).unwrap_or_else(|e| panic!("no {}: {e}", v1.display())).flatten() {
@@ -547,8 +547,8 @@ fn a_demo_verb_runs_under_isolation_over_the_artifact_query() {
         let d = private_tempdir::private_tempdir();
         let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, path), ("RESTACT_COMPILE_CACHE_DIR", &cc_s)]);
         assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
-        assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "1".into()), "{}", h.stderr());
-        assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "2".into()), "{}", h.stderr());
+        assert_eq!(h.post("/act/ctr/1:bump", "x"), (200, "1".into()), "{}", h.stderr());
+        assert_eq!(h.post("/act/ctr/1:bump", "x"), (200, "2".into()), "{}", h.stderr());
         let prefix = format!("read {path}: ");
         let line = h
             .probe_lines_at_least(4)
@@ -618,7 +618,7 @@ fn a_worker_does_not_inherit_a_descriptor_the_server_was_started_with() {
     let d = private_tempdir::private_tempdir();
     let h = boot_holding(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")], true, Some(&held));
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
-    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let lines = h.fds_lines(WORKER_FDS, 1);
     assert_eq!(lines, ["0,1,2"], "a worker inherited the server's descriptor 3: {lines:?}");
     assert_server_holds_fd3(&h, &held);

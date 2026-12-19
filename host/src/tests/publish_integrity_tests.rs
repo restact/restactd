@@ -87,7 +87,7 @@ async fn data_plane_writes_publish_host_stamped_lifecycle_events() {
     let req = |m: &str, body: &str| {
         Request::builder()
             .method(m)
-            .uri("/v1/lc311/o")
+            .uri("/act/lc311/o")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
@@ -164,14 +164,14 @@ async fn the_gap_frame_carries_the_host_stamp_and_no_missed_count() {
     let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
     let put = Request::builder()
         .method("PUT")
-        .uri("/v1/gap311/t")
+        .uri("/act/gap311/t")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"{"k":"v"}"#))
         .unwrap();
     assert_eq!(crate::grants::test_router(&st).oneshot(put).await.unwrap().status(), StatusCode::CREATED);
     let req = Request::builder()
         .method("GET")
-        .uri("/v1/gap311/t")
+        .uri("/act/gap311/t")
         .header(header::ACCEPT, "text/event-stream")
         .body(Body::empty())
         .unwrap();
@@ -346,7 +346,7 @@ async fn a_stream_is_refused_when_the_head_read_fails() {
     let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
     let put = Request::builder()
         .method("PUT")
-        .uri("/v1/head503/t")
+        .uri("/act/head503/t")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"{"k":"v"}"#))
         .unwrap();
@@ -361,13 +361,13 @@ async fn a_stream_is_refused_when_the_head_read_fails() {
         crate::grants::test_router(st).oneshot(req)
     };
     assert_eq!(
-        open(&st, "/v1/head503/t").await.unwrap().status(),
+        open(&st, "/act/head503/t").await.unwrap().status(),
         StatusCode::OK,
         "control: a readable head opens the stream"
     );
     let down = Arc::new(HeadDown { good: Default::default() });
     st.event_bus.set_transport(down.clone());
-    for (uri, good) in [("/v1/head503/t", 0), ("/v1/head503/t?scope=subtree", 1)] {
+    for (uri, good) in [("/act/head503/t", 0), ("/act/head503/t?scope=subtree", 1)] {
         down.good.store(good, std::sync::atomic::Ordering::SeqCst);
         let resp = open(&st, uri).await.unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");

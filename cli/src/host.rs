@@ -335,7 +335,7 @@ pub enum Invocation {
     Problem(Problem),
 }
 
-/// What an unauthenticated `OPTIONS /v1/<route>` says about a verb route. Discovery lists a
+/// What an unauthenticated `OPTIONS /act/<route>` says about a verb route. Discovery lists a
 /// verb only to a caller who may read or invoke it, so a route missing from a caller's
 /// listing may still be deployed; `OPTIONS` is the one probe that confirms a route by name
 /// without a credential.
@@ -352,7 +352,7 @@ pub enum RouteProbe {
     Unknown,
 }
 
-/// The meaning of an `OPTIONS /v1/<route>` answer: `status` and the joined `Allow` header
+/// The meaning of an `OPTIONS /act/<route>` answer: `status` and the joined `Allow` header
 /// values. A 404 is the only "not deployed"; a 200 or 204 with exactly one of GET or POST names
 /// the kind; anything else is unknown. Shared by the bridge's client and the command line's.
 pub fn classify_route_probe(status: u16, allow: &str) -> RouteProbe {
@@ -520,19 +520,19 @@ impl HostClient {
         self.execute(request, ctx).await
     }
 
-    /// `GET {base}/v1/<path_and_query>` — the object data-plane read (draft
-    /// §Addressing; `docs/http-api.md` "Object collection (GET /v1)").
-    /// `path_and_query` is appended after `/v1/` completely verbatim, including any
+    /// `GET {base}/act/<path_and_query>` — the object data-plane read (draft
+    /// §Addressing; `docs/http-api.md` "Object collection (GET /act)").
+    /// `path_and_query` is appended after `/act/` completely verbatim, including any
     /// query string: a caller that addresses objects by their real URL can pass
-    /// whatever followed `/v1/` in it, and the host sees exactly that; the client never
+    /// whatever followed `/act/` in it, and the host sees exactly that; the client never
     /// interprets it.
     async fn read_object(&self, path_and_query: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
         crate::route::check_data_url(path_and_query)?;
-        let url = format!("{}/v1/{path_and_query}", self.base_url);
+        let url = format!("{}/act/{path_and_query}", self.base_url);
         self.execute(self.client.get(&url), ctx).await
     }
 
-    /// `GET {base}/v1?pageSize=N&pageToken=T` — the object collection listing (draft
+    /// `GET {base}/act?pageSize=N&pageToken=T` — the object collection listing (draft
     /// §Addressing; http-api.md "Object collection"). Callers gate this on the
     /// `object-listing` feature token before ever calling it. `page_token` is opaque
     /// per the spec and may contain characters `reqwest`'s `.query()` must
@@ -547,7 +547,7 @@ impl HostClient {
         prefix: Option<&str>,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1", self.base_url);
+        let url = format!("{}/act", self.base_url);
         let mut params: Vec<(&str, String)> = Vec::new();
         if let Some(size) = page_size {
             params.push(("pageSize", size.to_string()));
@@ -577,7 +577,7 @@ impl HostClient {
         &self.base_url
     }
 
-    /// `PUT {base}/v1/<path>` — the object data-plane write (draft §Addressing;
+    /// `PUT {base}/act/<path>` — the object data-plane write (draft §Addressing;
     /// `docs/http-api.md` "Data plane (the noun)"): an upsert-merge of `value`'s
     /// string-valued fields into the object's existing stored properties (creating the
     /// object if it doesn't exist), honoring per-property write ACL and `final`. Sibling
@@ -586,12 +586,12 @@ impl HostClient {
     /// `delete_code` do.
     async fn put_object(&self, path: &str, value: &Value, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
         crate::route::check_data_url(path)?;
-        let url = format!("{}/v1/{path}", self.base_url);
+        let url = format!("{}/act/{path}", self.base_url);
         let request = self.client.put(&url).json(value);
         self.execute(request, ctx).await
     }
 
-    /// One request to a fixed host path (`/v1/schedules`, `/operations/<id>`, ...). The
+    /// One request to a fixed host path (`/act/schedules`, `/operations/<id>`, ...). The
     /// caller builds `path` from validated segments only; a JSON `body` is sent as such.
     async fn registry_request(
         &self,
@@ -608,25 +608,25 @@ impl HostClient {
         self.execute(request, ctx).await
     }
 
-    /// `DELETE {base}/v1/<path>` — remove an object's stored data (draft §Addressing;
+    /// `DELETE {base}/act/<path>` — remove an object's stored data (draft §Addressing;
     /// ADR-0030's `strict` object binding may cascade this to the object's bound
     /// verbs/shared state, entirely a host-side decision). See
     /// `put_object`'s doc comment for how this differs from
     /// `delete_code`, which removes a VERB's code, not an object's data.
     async fn delete_object(&self, path: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
         crate::route::check_data_url(path)?;
-        let url = format!("{}/v1/{path}", self.base_url);
+        let url = format!("{}/act/{path}", self.base_url);
         self.execute(self.client.delete(&url), ctx).await
     }
 
-    /// `PUT {base}/v1/<route>/code` — redeploy an EXISTING route's source (management
+    /// `PUT {base}/act/<route>/code` — redeploy an EXISTING route's source (management
     /// surface; draft §Addressing + ADR-0010). `Content-Type` is the source language
     /// (`application/wasm`/absent = component, anything else = a source-language token
     /// for a host interpreter tier; an unregistered language 415s) — verbatim, no
     /// client-side validation, since the host is authoritative on which languages it
     /// accepts. A caller should have confirmed in fresh discovery that `route` already
     /// exists; `route` is interpolated into the path raw, same as `invoke`'s own
-    /// `/v1/<route>` (it's a path segment here, not a query value, so `.query()`'s
+    /// `/act/<route>` (it's a path segment here, not a query value, so `.query()`'s
     /// encoding doesn't apply).
     async fn put_code(
         &self,
@@ -640,7 +640,7 @@ impl HostClient {
         self.execute(request, ctx).await
     }
 
-    /// `POST {base}/v1/modules?verb=<route>&kind=<kind>&lang=<language>[&calls=<csv>]
+    /// `POST {base}/act/modules?verb=<route>&kind=<kind>&lang=<language>[&calls=<csv>]
     /// [&produces=<media>]` — deploy a NEW route (management surface bridging
     /// `deploy_verb`; draft §Addressing). `verb` is REST:ACT's own query parameter name
     /// for the target route (distinct from `VerbDescriptor.name`). Query values can
@@ -678,12 +678,12 @@ impl HostClient {
         self.execute(request, ctx).await
     }
 
-    /// The `POST /v1/modules` URL with `params` as its query, built once so the length check
+    /// The `POST /act/modules` URL with `params` as its query, built once so the length check
     /// and the request use the same bytes. A `calls` value is already `encode_calls` output and is
     /// appended as is: the host splits it on a raw comma before it decodes (ADR-0043).
     fn module_url(&self, params: &[(String, String)]) -> anyhow::Result<reqwest::Url> {
         let (calls, rest): (Vec<_>, Vec<_>) = params.iter().partition(|(k, _)| k == "calls");
-        let mut url = reqwest::Url::parse_with_params(&format!("{}/v1/modules", self.base_url), rest)?;
+        let mut url = reqwest::Url::parse_with_params(&format!("{}/act/modules", self.base_url), rest)?;
         if let Some((_, calls)) = calls.last() {
             let q = url.query().map_or(String::new(), |q| format!("{q}&"));
             url.set_query(Some(&format!("{q}calls={calls}")));
@@ -691,7 +691,7 @@ impl HostClient {
         Ok(url)
     }
 
-    /// `POST {base}/v1/modules?<params>` with an explicit query (the deploy), which
+    /// `POST {base}/act/modules?<params>` with an explicit query (the deploy), which
     /// carries every declaration the caller (or a redeploy's rebuilt descriptor) names.
     /// `params` must include `verb`, `kind` and `lang`.
     async fn post_module_params(
@@ -706,7 +706,7 @@ impl HostClient {
         self.execute(request, ctx).await
     }
 
-    /// `DELETE {base}/v1/<route>/code` — remove a route's code (management surface
+    /// `DELETE {base}/act/<route>/code` — remove a route's code (management surface
     /// bridging `delete_verb`; draft §Addressing). 204 on success, folded into
     /// `Invocation::Ok` by `execute` the same way any other empty 2xx body is (the
     /// `$raw` fallback with `is_json = false`).
@@ -715,19 +715,19 @@ impl HostClient {
         self.execute(self.client.delete(&url), ctx).await
     }
 
-    /// THE one place a verb route becomes a URL: `{base}/v1/<route>[/<facet>]`. The route is
+    /// THE one place a verb route becomes a URL: `{base}/act/<route>[/<facet>]`. The route is
     /// checked by `route::check_route` here, at the last step, so no caller can reach the
     /// wire with a route the safe builder refuses even by skipping its own
     /// caller-level check. A refusal is an error, never an encoding.
     fn verb_url(&self, route: &str, facet: Option<&str>) -> anyhow::Result<String> {
         crate::route::check_route(route).map_err(|why| anyhow::Error::new(crate::route::UnsafeRoute(why)))?;
         Ok(match facet {
-            Some(facet) => format!("{}/v1/{route}/{facet}", self.base_url),
-            None => format!("{}/v1/{route}", self.base_url),
+            Some(facet) => format!("{}/act/{route}/{facet}", self.base_url),
+            None => format!("{}/act/{route}", self.base_url),
         })
     }
 
-    /// `OPTIONS {base}/v1/<route>` sent WITHOUT a credential (a credential is never needed to
+    /// `OPTIONS {base}/act/<route>` sent WITHOUT a credential (a credential is never needed to
     /// confirm a route, and a refused one would turn a probe into an authentication test).
     pub async fn route_probe(&self, route: &str) -> anyhow::Result<RouteProbe> {
         let url = self.verb_url(route, None)?;
@@ -743,14 +743,14 @@ impl HostClient {
         Ok(classify_route_probe(response.status().as_u16(), &allow))
     }
 
-    /// `GET {base}/v1/<route>/<facet>` for a readable verb facet (`meta`, `history`,
+    /// `GET {base}/act/<route>/<facet>` for a readable verb facet (`meta`, `history`,
     /// `policy`), JSON-parsed like every other host read.
     async fn verb_get(&self, route: &str, facet: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
         let url = self.verb_url(route, Some(facet))?;
         self.execute(self.client.get(&url), ctx).await
     }
 
-    /// `GET {base}/v1/<route>/code` as TEXT, bounded: the reply is read chunk by chunk and
+    /// `GET {base}/act/<route>/code` as TEXT, bounded: the reply is read chunk by chunk and
     /// abandoned the moment it passes `max_bytes`, so a huge source is never held whole and
     /// is never truncated into a success. The body is NOT JSON-parsed first (a source that
     /// happens to be valid JSON is still text).
@@ -792,7 +792,7 @@ impl HostClient {
         })
     }
 
-    /// `PUT`/`POST {base}/v1/<route>/<facet>` with a JSON body (`policy`, `props`,
+    /// `PUT`/`POST {base}/act/<route>/<facet>` with a JSON body (`policy`, `props`,
     /// `rollback`).
     async fn verb_write(
         &self,
@@ -937,7 +937,7 @@ impl HostClient {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestOptions {
     pub if_match: Option<String>,
-    /// `If-None-Match: *` (create-only), only ever on `POST /v1/modules` (ADR-0108 D10).
+    /// `If-None-Match: *` (create-only), only ever on `POST /act/modules` (ADR-0108 D10).
     pub if_none_match: Option<String>,
     pub idempotency_key: Option<String>,
 }
@@ -950,13 +950,13 @@ pub const OBJECT_ACCESS_READ: &str = "object-access-read";
 /// always advertises it, and it is never tied to `delegated-tokens`.
 pub const OBJECT_PROVENANCE: &str = "object-provenance";
 /// ADR-0108 D12: `If-Match` on every verb-management write and `If-None-Match: *` on
-/// `POST /v1/modules`.
+/// `POST /act/modules`.
 pub const VERB_CONDITIONAL_REQUESTS: &str = "verb-conditional-requests";
 /// `service.features` token: verbs may declare `inputSchema`/`outputSchema` (ADR-0137).
 pub const VERB_SCHEMAS: &str = "verb-schemas";
 /// ADR-0108 D5: a verb is born owner-only and an owner replacement keeps its policy.
 pub const VERB_PRIVATE_DEFAULT: &str = "verb-private-default";
-/// ADR-0108 D13: the host accepts verb creation through `POST /v1/modules`.
+/// ADR-0108 D13: the host accepts verb creation through `POST /act/modules`.
 pub const VERB_REFERENCE_DEPLOYMENT: &str = "verb-reference-deployment";
 
 impl RequestOptions {
@@ -964,7 +964,7 @@ impl RequestOptions {
     /// `features` lack; an option is never silently dropped. `if_match_tokens` are the tokens
     /// of which ANY one makes `If-Match` honoured on the route being written (the
     /// data plane's and the verb plane's differ, ADR-0108 D12). `If-None-Match` exists only
-    /// on `POST /v1/modules` and needs `verb-conditional-requests`. `Idempotency-Key` carries
+    /// on `POST /act/modules` and needs `verb-conditional-requests`. `Idempotency-Key` carries
     /// no feature token: the host's discovery advertises none for it, and a host that ignores
     /// the header simply does not dedupe.
     pub fn check_advertised(&self, features: &[String], if_match_tokens: &[&str]) -> Result<(), String> {
@@ -1170,7 +1170,7 @@ impl HostCall<'_> {
         self.host.post_module(route, kind, language, source, calls, produces, &self.ctx()).await
     }
 
-    /// The refusal for a deploy whose `POST /v1/modules` request would exceed the request-target
+    /// The refusal for a deploy whose `POST /act/modules` request would exceed the request-target
     /// limit; it measures the same URL `post_module_params` sends.
     pub fn check_module_target(&self, params: &[(String, String)]) -> Result<(), crate::cmdargs::TargetTooLong> {
         let Ok(url) = self.host.module_url(params) else {
@@ -1291,18 +1291,18 @@ impl HostCall<'_> {
         self.host.registry_request(method, path, body, &self.ctx()).await
     }
 
-    /// `PUT {base}/v1/<path>` with the RAW `bytes` and `Content-Type: content_type`
+    /// `PUT {base}/act/<path>` with the RAW `bytes` and `Content-Type: content_type`
     /// (the host stores a non-JSON body as a content-addressed blob). `path` goes
     /// through `check_blob_path` before anything is sent; a non-2xx reply is
     /// `Invocation::Problem` (the host's own 413 included).
     pub async fn put_blob(&self, path: &str, bytes: Vec<u8>, content_type: &str) -> anyhow::Result<Invocation> {
         crate::route::check_blob_path(path, crate::route::DEFAULT_FACET_HINT)?;
-        let url = format!("{}/v1/{path}", self.host.base_url);
+        let url = format!("{}/act/{path}", self.host.base_url);
         let request = self.host.client.put(&url).header(reqwest::header::CONTENT_TYPE, content_type).body(bytes);
         self.host.execute(request, &self.ctx()).await
     }
 
-    /// `GET {base}/v1/<path>` returning the body BYTES verbatim (never lossy-decoded as
+    /// `GET {base}/act/<path>` returning the body BYTES verbatim (never lossy-decoded as
     /// text), the stored `Content-Type` and the `ETag`. Same path rules as `put_blob`.
     /// Unbounded, so only tests use it; callers use `get_blob_bounded`.
     #[cfg(test)]
@@ -1315,7 +1315,7 @@ impl HostCall<'_> {
     /// `BlobTooLarge` rather than truncating.
     pub async fn get_blob_bounded(&self, path: &str, max_bytes: usize) -> anyhow::Result<BlobFetch> {
         crate::route::check_blob_path(path, crate::route::DEFAULT_FACET_HINT)?;
-        let url = format!("{}/v1/{path}", self.host.base_url);
+        let url = format!("{}/act/{path}", self.host.base_url);
         let mut request = self.host.client.get(&url);
         if let Some(token) = self.bearer {
             request = request.bearer_auth(token);
@@ -1512,13 +1512,13 @@ mod tests {
     #[tokio::test]
     async fn invoke_methods_bodies_and_response_shapes() {
         let mock = mock_router(|req| match req.path.as_str() {
-            "/v1/docs:problem" => (
+            "/act/docs:problem" => (
                 429,
                 "content-type: application/problem+json\r\n".to_string(),
                 br#"{"status": 429, "restact_code": "cpu-budget"}"#.to_vec(),
             ),
-            "/v1/docs:text" => (200, "content-type: text/plain\r\n".to_string(), b"plain text, not json".to_vec()),
-            "/v1/docs:thumbnail" => {
+            "/act/docs:text" => (200, "content-type: text/plain\r\n".to_string(), b"plain text, not json".to_vec()),
+            "/act/docs:thumbnail" => {
                 (200, "content-type: image/png\r\n".to_string(), b"\x89PNG\r\n\x1a\n\xff\xfe\x00".to_vec())
             }
             _ => crate::testing::json_reply(200, &json!({})),
@@ -1560,8 +1560,8 @@ mod tests {
         }
 
         let reqs = mock.requests();
-        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/v1/docs:summarize"));
-        assert_eq!((reqs[1].method.as_str(), reqs[1].path.as_str()), ("POST", "/v1/:bulkImport"));
+        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/act/docs:summarize"));
+        assert_eq!((reqs[1].method.as_str(), reqs[1].path.as_str()), ("POST", "/act/:bulkImport"));
         assert_eq!(serde_json::from_slice::<Value>(&reqs[1].body).unwrap(), input);
     }
 
@@ -1607,9 +1607,11 @@ mod tests {
     #[tokio::test]
     async fn object_reads_and_listings() {
         let mock = mock_router(|req| match req.path.as_str() {
-            "/v1/docs/architecture?meta=policy" => crate::testing::json_reply(200, &json!({})),
-            "/v1/docs/architecture" => crate::testing::json_reply(200, &json!({"$version": 3, "name": "architecture"})),
-            "/v1/docs/missing" => problem_reply(404, "no such object"),
+            "/act/docs/architecture?meta=policy" => crate::testing::json_reply(200, &json!({})),
+            "/act/docs/architecture" => {
+                crate::testing::json_reply(200, &json!({"$version": 3, "name": "architecture"}))
+            }
+            "/act/docs/missing" => problem_reply(404, "no such object"),
             _ => crate::testing::json_reply(200, &json!({"objects": []})),
         })
         .await;
@@ -1636,11 +1638,11 @@ mod tests {
         call.list_objects(Some(5), Some("tok en&more")).await.unwrap();
 
         let reqs = mock.requests();
-        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/v1/docs/architecture?meta=policy"));
-        assert_eq!((reqs[3].method.as_str(), reqs[3].path.as_str()), ("GET", "/v1"));
+        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/act/docs/architecture?meta=policy"));
+        assert_eq!((reqs[3].method.as_str(), reqs[3].path.as_str()), ("GET", "/act"));
         assert!(reqs[4].path.contains("prefix=ws%2Fa+b%26c%2F"), "{}", reqs[4].path);
         assert!(
-            reqs[5].path.starts_with("/v1?")
+            reqs[5].path.starts_with("/act?")
                 && reqs[5].path.contains("pageSize=5")
                 && reqs[5].path.contains("pageToken=tok+en%26more"),
             "{}",
@@ -1651,8 +1653,8 @@ mod tests {
     #[tokio::test]
     async fn object_writes_deletes_and_whitespace_path_refusal() {
         let mock = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
-            ("PUT", "/v1/library/book/forbidden") => problem_reply(403, "not the owner"),
-            ("DELETE", "/v1/library/book/missing") => problem_reply(404, "no object data"),
+            ("PUT", "/act/library/book/forbidden") => problem_reply(403, "not the owner"),
+            ("DELETE", "/act/library/book/missing") => problem_reply(404, "no object data"),
             _ => (204, String::new(), Vec::new()),
         })
         .await;
@@ -1676,17 +1678,17 @@ mod tests {
         assert_eq!(mock.requests().len(), sent_before, "whitespace-padded paths send nothing");
 
         let reqs = mock.requests();
-        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("PUT", "/v1/library/book/1"));
+        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("PUT", "/act/library/book/1"));
         assert!(reqs[0].header("content-type").unwrap_or_default().starts_with("application/json"));
         assert_eq!(serde_json::from_slice::<Value>(&reqs[0].body).unwrap(), value);
-        assert_eq!((reqs[2].method.as_str(), reqs[2].path.as_str()), ("DELETE", "/v1/library/book/1"));
+        assert_eq!((reqs[2].method.as_str(), reqs[2].path.as_str()), ("DELETE", "/act/library/book/1"));
     }
 
     #[tokio::test]
     async fn code_and_module_management_calls() {
         let mock = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
-            ("DELETE", "/v1/demo:shout/code") => (204, String::new(), Vec::new()),
-            ("DELETE", "/v1/demo:missing/code") => problem_reply(404, "no such route"),
+            ("DELETE", "/act/demo:shout/code") => (204, String::new(), Vec::new()),
+            ("DELETE", "/act/demo:missing/code") => problem_reply(404, "no such route"),
             _ => crate::testing::json_reply(200, &json!({})),
         })
         .await;
@@ -1713,13 +1715,13 @@ mod tests {
         );
 
         let reqs = mock.requests();
-        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("PUT", "/v1/demo:shout/code"));
+        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("PUT", "/act/demo:shout/code"));
         assert_eq!(reqs[0].header("content-type"), Some("text/javascript"));
         assert_eq!(reqs[0].body, b"function shout(s){return s}");
 
         assert_eq!(reqs[1].method, "POST");
         assert!(
-            reqs[1].path.starts_with("/v1/modules?")
+            reqs[1].path.starts_with("/act/modules?")
                 && reqs[1].path.contains("verb=demo%3Ashout")
                 && reqs[1].path.contains("kind=function")
                 && reqs[1].path.contains("lang=text%2Fjavascript")
@@ -1734,7 +1736,7 @@ mod tests {
             "{}",
             reqs[2].path
         );
-        assert_eq!((reqs[3].method.as_str(), reqs[3].path.as_str()), ("DELETE", "/v1/demo:shout/code"));
+        assert_eq!((reqs[3].method.as_str(), reqs[3].path.as_str()), ("DELETE", "/act/demo:shout/code"));
     }
 
     #[tokio::test]
@@ -1795,7 +1797,7 @@ mod tests {
         call().verb_put("d:act", "policy", &v).await.unwrap();
         call().verb_post("d:act", "rollback", &v).await.unwrap();
         call().post_module_params(&[("verb".into(), "d:x".into())], "text/javascript", "1").await.unwrap();
-        call().registry_request(reqwest::Method::POST, "/v1/schedules", Some(&v)).await.unwrap();
+        call().registry_request(reqwest::Method::POST, "/act/schedules", Some(&v)).await.unwrap();
         for r in mock.requests() {
             assert_eq!(r.header("restact-write-scope"), Some("\"a/b\""), "{} {}", r.method, r.path);
         }
@@ -1814,7 +1816,7 @@ mod tests {
         let plain = || call().with_plain_read();
         assert!(plain().put_object("a/b", &v).await.is_err());
         assert!(plain().delete_code("d:act").await.is_err());
-        assert!(plain().registry_request(reqwest::Method::DELETE, "/v1/schedules/s", None).await.is_err());
+        assert!(plain().registry_request(reqwest::Method::DELETE, "/act/schedules/s", None).await.is_err());
         assert!(plain().invoke("d:act", VerbKind::Action, None).await.is_err());
         let mut unmarked = call();
         unmarked.write_scope = None;
@@ -1968,12 +1970,12 @@ mod tests {
     #[tokio::test]
     async fn blob_put_get_problems_and_unsafe_paths() {
         let mock = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
-            ("PUT", "/v1/art/logo") => (201, String::new(), Vec::new()),
-            ("PUT", "/v1/art/too-big") => problem_reply(413, "blob exceeds the cap"),
-            ("GET", "/v1/art/logo") => {
+            ("PUT", "/act/art/logo") => (201, String::new(), Vec::new()),
+            ("PUT", "/act/art/too-big") => problem_reply(413, "blob exceeds the cap"),
+            ("GET", "/act/art/logo") => {
                 (200, "content-type: image/png\r\netag: \"abc123\"\r\n".to_string(), PNGISH.to_vec())
             }
-            ("GET", "/v1/art/missing") => problem_reply(404, "no such object"),
+            ("GET", "/act/art/missing") => problem_reply(404, "no such object"),
             _ => (204, String::new(), Vec::new()),
         })
         .await;
@@ -2006,7 +2008,7 @@ mod tests {
                 mock.requests()[0].header("content-type"),
                 mock.requests()[0].header("authorization")
             ),
-            ("PUT", "/v1/art/logo", Some("image/png"), Some("Bearer tok"))
+            ("PUT", "/act/art/logo", Some("image/png"), Some("Bearer tok"))
         );
         assert_eq!(mock.requests()[0].body, PNGISH.to_vec());
         assert_eq!(
@@ -2015,7 +2017,7 @@ mod tests {
                 mock.requests()[2].path.as_str(),
                 mock.requests()[2].header("authorization")
             ),
-            ("GET", "/v1/art/logo", Some("Bearer tok"))
+            ("GET", "/act/art/logo", Some("Bearer tok"))
         );
 
         for p in [

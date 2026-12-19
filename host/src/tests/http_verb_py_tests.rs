@@ -2,7 +2,7 @@
 //! contract in frame mode `0x03`, the `request` and `response` host dataclasses in both modes, and
 //! the setter refusals naming the call as Python spells it (`response.set_status`).
 //!
-//! Each cell deploys a Python source verb through `POST /v1/modules` on every store backend, with
+//! Each cell deploys a Python source verb through `POST /act/modules` on every store backend, with
 //! the HTTP-verb switch on, then runs it through `Executor::invoke_http`; the cells at the end send
 //! requests through the router to pin what a client sees. The runner is required, never skipped,
 //! under `RESTACT_REQUIRE_PY=1`.
@@ -65,7 +65,7 @@ pub(crate) async fn deploy(st: &Arc<AppState>, route: &str, extra: &str, src: &s
     let wall = if extra.contains("wall_ms=") { "" } else { "&wall_ms=30000" };
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?verb={route}&lang=text/x-python&{extra}{wall}"))
+        .uri(format!("/act/modules?verb={route}&lang=text/x-python&{extra}{wall}"))
         .header(header::HOST, "localhost")
         .header(header::CONTENT_TYPE, "text/x-python")
         .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
@@ -529,7 +529,7 @@ struct Out {
 async fn post_route(st: &Arc<AppState>, route: &str) -> Out {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/{route}"))
+        .uri(format!("/act/{route}"))
         .header(header::HOST, "localhost")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
@@ -599,7 +599,7 @@ async fn a_client_sees_returned_request_cases() {
 async fn post_headers(st: &Arc<AppState>, route: &str, headers: &[(&str, &str)]) -> Out {
     let mut b = Request::builder()
         .method("POST")
-        .uri(format!("/v1/{route}"))
+        .uri(format!("/act/{route}"))
         .header(header::HOST, "localhost")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")));
@@ -711,7 +711,7 @@ async fn a_lifecycle_hook_fired_by_a_python_http_verb_reads_none() {
         assert_eq!(o.text, "self=alpha", "[{be}] control: {}", o.text);
         let req = Request::builder()
             .method("GET")
-            .uri(format!("/v1/{log}"))
+            .uri(format!("/act/{log}"))
             .header(header::HOST, "localhost")
             .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
             .body(Body::empty())
@@ -790,7 +790,7 @@ async fn a_caught_callee_trap_keeps_the_callers_writes_in_python() {
                 }
                 let req = Request::builder()
                     .method("GET")
-                    .uri(format!("/v1/{ns}/o1"))
+                    .uri(format!("/act/{ns}/o1"))
                     .header(header::HOST, "localhost")
                     .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
                     .body(Body::empty())

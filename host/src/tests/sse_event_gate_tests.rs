@@ -127,7 +127,7 @@ fn assert_off_runtime(reads: &[bool], what: &str) {
 /// A live event's gate read parks its thread on PostgreSQL, so it must not run on a runtime worker.
 async fn e1_the_object_topic_live_gate_reads_off_the_runtime_thread() {
     let (st, store) = built(false, 64, None, WAIT);
-    let mut f = open(&st, "/v1/doc", None, None).await;
+    let mut f = open(&st, "/act/doc", None, None).await;
     store.record_reads();
     st.event_bus.publish("doc", "ping", "{}");
     assert!(f.gets("ping", ARRIVES).await, "the event was not delivered");
@@ -139,7 +139,7 @@ async fn e2_the_subtree_live_gate_reads_off_the_runtime_thread() {
     st.exec
         .object_put("doc/child", &registrant_principal("alice"), [("k".to_string(), "v".into())].into(), None)
         .expect("seed descendant");
-    let mut f = open(&st, "/v1/doc?scope=subtree", None, None).await;
+    let mut f = open(&st, "/act/doc?scope=subtree", None, None).await;
     store.record_reads();
     st.event_bus.publish("doc/child", "ping", "{}");
     assert!(f.gets("ping", ARRIVES).await, "the descendant's event was not delivered");
@@ -151,7 +151,7 @@ async fn e2_the_subtree_live_gate_reads_off_the_runtime_thread() {
 /// A full limiter delays the event; it neither drops nor refuses it, and the stream keeps no permit between events.
 async fn e3_a_full_limiter_delays_an_event_instead_of_dropping_it() {
     let (st, _store) = built(false, 1, None, WAIT);
-    let mut f = open(&st, "/v1/doc", None, None).await;
+    let mut f = open(&st, "/act/doc", None, None).await;
     until_free(&st, 1).await;
     let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
     st.event_bus.publish("doc", "ping", "{}");
@@ -171,7 +171,7 @@ async fn e4_a_full_limiter_delays_a_subtree_event_instead_of_dropping_it() {
     st.exec
         .object_put("doc/child", &registrant_principal("alice"), [("k".to_string(), "v".into())].into(), None)
         .expect("seed descendant");
-    let mut f = open(&st, "/v1/doc?scope=subtree", None, None).await;
+    let mut f = open(&st, "/act/doc?scope=subtree", None, None).await;
     until_free(&st, 1).await;
     let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
     st.event_bus.publish("doc/child", "ping", "{}");
@@ -184,7 +184,7 @@ async fn e4_a_full_limiter_delays_a_subtree_event_instead_of_dropping_it() {
 /// The anonymous share applies to an anonymous stream's events too: the share is held by someone else, so the event waits.
 async fn e5_a_full_anonymous_share_delays_an_anonymous_streams_event() {
     let (st, _store) = built(true, 4, Some(1), WAIT);
-    let mut f = open(&st, "/v1/doc", None, None).await;
+    let mut f = open(&st, "/act/doc", None, None).await;
     until_free(&st, 4).await;
     let Ok(share) = st.read_limiter.acquire(true, "").await else { panic!("the share's one slot") };
     st.event_bus.publish("doc", "ping", "{}");
@@ -196,7 +196,7 @@ async fn e5_a_full_anonymous_share_delays_an_anonymous_streams_event() {
 /// The share does not hold an authenticated stream back.
 async fn e6_a_full_anonymous_share_does_not_delay_an_authenticated_streams_event() {
     let (st, store) = built(true, 4, Some(1), WAIT);
-    let mut f = open(&st, "/v1/doc", Some("alice"), None).await;
+    let mut f = open(&st, "/act/doc", Some("alice"), None).await;
     until_free(&st, 4).await;
     let Ok(_share) = st.read_limiter.acquire(true, "").await else { panic!("the share's one slot") };
     store.record_reads();
@@ -210,7 +210,7 @@ async fn e6_a_full_anonymous_share_does_not_delay_an_authenticated_streams_event
 /// An `onDelete` is decided from the read set it carries: no store read, no permit.
 async fn e7_a_live_ondelete_reads_nothing_and_takes_no_permit() {
     let (st, store) = built(false, 1, None, WAIT);
-    let mut f = open(&st, "/v1/doc", None, None).await;
+    let mut f = open(&st, "/act/doc", None, None).await;
     until_free(&st, 1).await;
     let _held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
     store.record_reads();
@@ -237,7 +237,7 @@ async fn e8_a_replayed_ondelete_adds_no_store_read() {
         }
         st.event_bus.publish("doc", "after", "{}");
         store.record_reads();
-        let _f = open(&st, "/v1/doc", None, Some(0)).await;
+        let _f = open(&st, "/act/doc", None, Some(0)).await;
         store.recorded_reads().len()
     }
     assert_eq!(open_reads(true).await, open_reads(false).await, "a replayed onDelete read the store");
@@ -246,7 +246,7 @@ async fn e8_a_replayed_ondelete_adds_no_store_read() {
 /// A host topic has no backing object: its events are delivered with no read and no permit.
 async fn e9_a_host_topic_event_reads_nothing_and_takes_no_permit() {
     let (st, store) = built(true, 1, None, WAIT);
-    let mut f = open(&st, "/v1/@host/probe", Some("alice"), None).await;
+    let mut f = open(&st, "/act/@host/probe", Some("alice"), None).await;
     until_free(&st, 1).await;
     let _held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
     store.record_reads();
@@ -263,8 +263,8 @@ async fn e9_a_host_topic_event_reads_nothing_and_takes_no_permit() {
 /// shared bus of a real host records it before the store delete.
 async fn rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld() {
     let (st, _store) = built(true, 1, None, WAIT);
-    put_json(&st, "/v1/doc/secret", "alice", r#"{"k":"v","$policy":{"read":["owner"]}}"#).await;
-    let mut f = open(&st, "/v1/doc?scope=subtree", Some("bob"), None).await;
+    put_json(&st, "/act/doc/secret", "alice", r#"{"k":"v","$policy":{"read":["owner"]}}"#).await;
+    let mut f = open(&st, "/act/doc?scope=subtree", Some("bob"), None).await;
     until_free(&st, 1).await;
     let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
     st.event_bus.publish("doc/secret", "secret", "{}");
@@ -275,8 +275,8 @@ async fn rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld() 
         "{}",
         Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Sub("alice".into())])),
     );
-    delete_obj(&st, "/v1/doc/secret", "alice").await;
-    put_json(&st, "/v1/doc/secret", "alice", r#"{"k":"public"}"#).await;
+    delete_obj(&st, "/act/doc/secret", "alice").await;
+    put_json(&st, "/act/doc/secret", "alice", r#"{"k":"public"}"#).await;
     drop(held);
     st.event_bus.publish("doc/secret", "later", "{}");
     assert!(
@@ -289,10 +289,10 @@ async fn rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld() 
 
 async fn rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withheld() {
     let (st, _store) = built(true, 1, None, WAIT);
-    put_json(&st, "/v1/sec", "alice", r#"{"k":"v"}"#).await;
-    let mut f = open(&st, "/v1/sec", Some("bob"), None).await;
+    put_json(&st, "/act/sec", "alice", r#"{"k":"v"}"#).await;
+    let mut f = open(&st, "/act/sec", Some("bob"), None).await;
     until_free(&st, 1).await;
-    put_json(&st, "/v1/sec", "alice", r#"{"k":"v2","$policy":{"read":["owner"]}}"#).await;
+    put_json(&st, "/act/sec", "alice", r#"{"k":"v2","$policy":{"read":["owner"]}}"#).await;
     let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
     st.event_bus.publish("sec", "secret", "{}");
     assert!(!f.gets("secret", ABSENT).await, "setup: the event must wait for the permit");
@@ -302,8 +302,8 @@ async fn rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withh
         "{}",
         Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Sub("alice".into())])),
     );
-    delete_obj(&st, "/v1/sec", "alice").await;
-    put_json(&st, "/v1/sec", "alice", r#"{"k":"public"}"#).await;
+    delete_obj(&st, "/act/sec", "alice").await;
+    put_json(&st, "/act/sec", "alice", r#"{"k":"public"}"#).await;
     drop(held);
     st.event_bus.publish("sec", "later", "{}");
     assert!(
@@ -319,7 +319,7 @@ async fn rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withh
 /// A gate read that dies withholds its event and tells the stream it missed one; the next event is gated normally.
 async fn f1_a_gate_read_task_that_panics_withholds_the_event_and_sends_a_gap() {
     let (st, store) = built(false, 64, None, WAIT);
-    let mut f = open(&st, "/v1/doc", None, None).await;
+    let mut f = open(&st, "/act/doc", None, None).await;
     store.panic_next_get_attrs("doc");
     st.event_bus.publish("doc", "lost", "{}");
     assert!(f.gets("gap", ARRIVES).await, "the stream was not told of the withheld event: {:?}", f.seen);
@@ -335,7 +335,7 @@ async fn f1_a_gate_read_task_that_panics_withholds_the_event_and_sends_a_gap() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn t1_the_lifetime_bound_ends_a_stream_waiting_for_a_permit() {
     let (st, _store) = built(false, 1, None, WAIT);
-    let mut f = open(&st, "/v1/doc", None, None).await;
+    let mut f = open(&st, "/act/doc", None, None).await;
     until_free(&st, 1).await;
     let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
     st.event_bus.publish("doc", "ping", "{}");
@@ -353,11 +353,11 @@ async fn t1_the_lifetime_bound_ends_a_stream_waiting_for_a_permit() {
 /// A reader revoked after the stream opened stops receiving its events, through the offloaded gate.
 async fn e10_a_revoked_reader_gets_no_further_events() {
     let (st, store) = built(true, 64, None, WAIT);
-    put_json(&st, "/v1/rev", "alice", r#"{"k":"v"}"#).await;
-    let mut f = open(&st, "/v1/rev", Some("bob"), None).await;
+    put_json(&st, "/act/rev", "alice", r#"{"k":"v"}"#).await;
+    let mut f = open(&st, "/act/rev", Some("bob"), None).await;
     st.event_bus.publish("rev", "before", "{}");
     assert!(f.gets("before", ARRIVES).await, "the reader gets events while it may read");
-    put_json(&st, "/v1/rev", "alice", r#"{"k":"v2","$policy":{"read":["owner"]}}"#).await;
+    put_json(&st, "/act/rev", "alice", r#"{"k":"v2","$policy":{"read":["owner"]}}"#).await;
     store.record_reads();
     st.event_bus.publish("rev", "after", "{}");
     assert!(!f.gets("after", Duration::from_secs(1)).await, "an event reached a revoked reader");

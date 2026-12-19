@@ -45,7 +45,7 @@ async fn serve(st: &Arc<AppState>, send_buf: usize) -> std::net::SocketAddr {
 async fn seed_blob(st: &Arc<AppState>) {
     let rq = axum::http::Request::builder()
         .method("PUT")
-        .uri("/v1/sock-blob")
+        .uri("/act/sock-blob")
         .header("content-type", "application/octet-stream")
         .body(axum::body::Body::from(vec![b'k'; BODY]))
         .expect("request");
@@ -60,7 +60,7 @@ fn stalled_client(addr: std::net::SocketAddr) -> std::net::TcpStream {
     sock.connect(&addr.into()).expect("connect");
     let mut s: std::net::TcpStream = sock.into();
     s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
-    write!(s, "GET /v1/sock-blob HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("send");
+    write!(s, "GET /act/sock-blob HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("send");
     let mut head = Vec::new();
     let mut one = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {

@@ -135,7 +135,7 @@ impl Host {
         self.call("PUT", path, "application/json", body.as_bytes()).0
     }
     fn deploy_wasm(&self, verb: &str, kind: &str, wasm: &[u8]) -> u16 {
-        self.call("POST", &format!("/v1/modules?verb={verb}&kind={kind}&wall_ms=30000"), "application/wasm", wasm).0
+        self.call("POST", &format!("/act/modules?verb={verb}&kind={kind}&wall_ms=30000"), "application/wasm", wasm).0
     }
     /// SIGTERM, then wait for the process itself: the data-dir lock is released at exit.
     fn stop(mut self) {
@@ -253,19 +253,19 @@ fn replay_record(tag: u8) -> Vec<u8> {
 /// schedule and a grant (so `deployments`, `objects`, blobs, `registrations` and `grants` all exist).
 fn seed(wasm: &[u8], dir: &Path, value: &str, env: &[(&str, &str)]) {
     let h = boot(dir, env);
-    assert_eq!(h.put_json("/v1/tally", r#"{"o":"1"}"#) / 100, 2, "create the bound object");
+    assert_eq!(h.put_json("/act/tally", r#"{"o":"1"}"#) / 100, 2, "create the bound object");
     assert_eq!(h.deploy_wasm("tally:wordCount", "function", wasm), 201, "deploy the Wasm verb");
     assert_eq!(h.deploy_wasm("tally:count", "action", wasm), 201, "deploy the schedule target");
-    assert_eq!(h.put_json("/v1/things/a", &format!("{{\"v\":\"{value}\"}}")) / 100, 2, "json put");
-    let (c, _) = h.call("PUT", "/v1/blobs/b", "application/octet-stream", format!("binary-{value}").as_bytes());
+    assert_eq!(h.put_json("/act/things/a", &format!("{{\"v\":\"{value}\"}}")) / 100, 2, "json put");
+    let (c, _) = h.call("PUT", "/act/blobs/b", "application/octet-stream", format!("binary-{value}").as_bytes());
     assert_eq!(c / 100, 2, "binary put");
     let (c, b) =
-        h.call("POST", "/v1/schedules", "application/json", br#"{"target":"tally:count","intervalSeconds":3600}"#);
+        h.call("POST", "/act/schedules", "application/json", br#"{"target":"tally:count","intervalSeconds":3600}"#);
     assert_eq!(c, 201, "register a schedule: {b}");
-    let (c, b) = h.call("POST", "/v1/tokens/grants", "application/json", br#"{"actor":"bob"}"#);
+    let (c, b) = h.call("POST", "/act/tokens/grants", "application/json", br#"{"actor":"bob"}"#);
     assert_eq!(c, 201, "create a grant: {b}");
     // Under process isolation this runs the verb in a worker, which opens the store itself.
-    let (c, b) = h.call("GET", "/v1/tally:wordCount", "text/plain", b"the quick brown fox jumps");
+    let (c, b) = h.call("GET", "/act/tally:wordCount", "text/plain", b"the quick brown fox jumps");
     assert_eq!((c, b.as_str()), (200, "5"), "the verb runs");
     h.stop();
 }
@@ -439,7 +439,7 @@ fn round_trip(env: &[(&str, &str)]) {
     // Change the directory and the replay log: the restore must bring both back.
     {
         let h = boot(d.path(), env);
-        assert_eq!(h.put_json("/v1/things/a", r#"{"v":"new"}"#) / 100, 2);
+        assert_eq!(h.put_json("/act/things/a", r#"{"v":"new"}"#) / 100, 2);
         h.stop();
     }
     let replaced_log = replay_record(0x6B);
@@ -490,11 +490,11 @@ fn round_trip(env: &[(&str, &str)]) {
     assert!(!kept.join("store/webhook-replay.log").exists(), "and not inside its store/");
 
     let h = boot(d.path(), env);
-    let (c, b) = h.get("/v1/things/a");
+    let (c, b) = h.get("/act/things/a");
     assert!(c == 200 && b.contains("old") && !b.contains("new"), "the object is back: {c} {b}");
-    let (c, b) = h.call("GET", "/v1/tally:wordCount", "text/plain", b"a b c");
+    let (c, b) = h.call("GET", "/act/tally:wordCount", "text/plain", b"a b c");
     assert_eq!((c, b.as_str()), (200, "3"), "the verb is back");
-    let (c, b) = h.get("/v1/blobs/b");
+    let (c, b) = h.get("/act/blobs/b");
     assert!(c == 200 && b == "binary-old", "the binary object is back: {c} {b}");
     h.stop();
     assert_layout(d.path(), env == PROCESS);

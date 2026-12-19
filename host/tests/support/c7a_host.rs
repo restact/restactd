@@ -320,20 +320,22 @@ impl HostProc {
 
     pub fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let req = http()
-            .post(&format!("{}/v1/modules", self.base))
+            .post(&format!("{}/act/modules", self.base))
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
             // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
+        // A publishing fixture holds `event` only when the deployment names it.
+        let req = if kind == "action" { req.query("event", "allow") } else { req };
         status_of(req.send(src))
     }
 
     /// A few data-plane requests, each of which mints an `http.server` root
     /// span (plus `restact.auth` / `restact.store.op` children).
     pub fn drive_traffic(&self, tag: &str) {
-        let path = format!("/v1/c7a-traffic/{tag}");
+        let path = format!("/act/c7a-traffic/{tag}");
         let put = self.put(&path, r#"{"a":"1"}"#);
         assert!(
             (200..300).contains(&put),

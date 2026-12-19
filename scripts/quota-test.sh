@@ -46,19 +46,19 @@ for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/n
 curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 || { echo "host did not start (see $LOG)"; cat "$LOG" 2>/dev/null; exit 2; }
 
 say "Anonymous tenant: 3 calls allowed, then fail-closed"
-code "call 1 -> 200" 200 -X POST --data-binary 'echo a' "$B/v1/demo:run"
-code "call 2 -> 200" 200 -X POST --data-binary 'echo b' "$B/v1/demo:run"
-code "call 3 -> 200" 200 -X POST --data-binary 'echo c' "$B/v1/demo:run"
-code "call 4 -> 429 (quota)" 429 -X POST --data-binary 'echo d' "$B/v1/demo:run"
-body4="$(curl -gs -X POST --data-binary 'echo e' "$B/v1/demo:run")"
+code "call 1 -> 200" 200 -X POST --data-binary 'echo a' "$B/act/demo:run"
+code "call 2 -> 200" 200 -X POST --data-binary 'echo b' "$B/act/demo:run"
+code "call 3 -> 200" 200 -X POST --data-binary 'echo c' "$B/act/demo:run"
+code "call 4 -> 429 (quota)" 429 -X POST --data-binary 'echo d' "$B/act/demo:run"
+body4="$(curl -gs -X POST --data-binary 'echo e' "$B/act/demo:run")"
 case "$body4" in *'"restact_code":"quota"'*) ok "over-quota body carries restact_code=quota" ;; *) bad "expected quota code, got: $body4" ;; esac
 
 # Data-plane writes are metered too (ADR-0023 / review H-sec3): once the call
-# cap is hit, PUT /v1/<obj> is refused, bounding an unauthenticated disk-fill.
-code "data-plane PUT over quota -> 429" 429 -X PUT -H 'content-type: application/json' -d '{"a":"b"}' "$B/v1/qobj/1"
+# cap is hit, PUT /act/<obj> is refused, bounding an unauthenticated disk-fill.
+code "data-plane PUT over quota -> 429" 429 -X PUT -H 'content-type: application/json' -d '{"a":"b"}' "$B/act/qobj/1"
 # MOD-D1: a wasm DEPLOY is metered too — an over-quota tenant can't keep deploying
 # verbs (denial-of-wallet / disk exhaustion), just like data-plane writes.
-code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=qd:op&$WALL"
+code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=qd:op&$WALL"
 
 # Windowed quota (ADR-0057): with RESTACT_QUOTA_WINDOW_SECS set, a tripped tenant
 # recovers once the window elapses (lazy reset — no restart / admin reset needed),
@@ -69,13 +69,13 @@ RESTACT_QUOTA_CALLS=2 RESTACT_QUOTA_WINDOW_SECS=2 ./target/debug/restactd >"$LOG
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 || { echo "windowed host did not start (see $LOG)"; cat "$LOG" 2>/dev/null; exit 2; }
-code "windowed call 1 -> 200" 200 -X POST --data-binary 'echo a' "$B/v1/demo:run"
-code "windowed call 2 -> 200" 200 -X POST --data-binary 'echo b' "$B/v1/demo:run"
-code "windowed call 3 -> 429 (tripped)" 429 -X POST --data-binary 'echo c' "$B/v1/demo:run"
+code "windowed call 1 -> 200" 200 -X POST --data-binary 'echo a' "$B/act/demo:run"
+code "windowed call 2 -> 200" 200 -X POST --data-binary 'echo b' "$B/act/demo:run"
+code "windowed call 3 -> 429 (tripped)" 429 -X POST --data-binary 'echo c' "$B/act/demo:run"
 # ADR-0057 signaling: the windowed 429 names the tripped dimension in its detail
 # and carries an honest window-aware Retry-After (≤ the 2s window), not the
 # generic advisory 1s stamp.
-resp="$(curl -gsi -X POST --data-binary 'echo c2' "$B/v1/demo:run")"
+resp="$(curl -gsi -X POST --data-binary 'echo c2' "$B/act/demo:run")"
 case "$resp" in
   *'per-tenant calls quota exhausted; window resets in ~'*) ok "429 detail names the calls dimension + rollover" ;;
   *) bad "429 detail should name calls + rollover, got: $(printf '%s' "$resp" | tail -1)" ;;
@@ -88,9 +88,9 @@ esac
 grep -q 'quota: .*window=2s' "$LOG" && ok "startup echoes the resolved quota posture" \
   || bad "startup quota echo missing (see $LOG)"
 sleep 3
-code "after the window elapses -> 200 (recovered, no restart)" 200 -X POST --data-binary 'echo d' "$B/v1/demo:run"
-code "second call in the new window -> 200" 200 -X POST --data-binary 'echo e' "$B/v1/demo:run"
-code "third call in the new window -> 429 (cap re-enforces)" 429 -X POST --data-binary 'echo f' "$B/v1/demo:run"
+code "after the window elapses -> 200 (recovered, no restart)" 200 -X POST --data-binary 'echo d' "$B/act/demo:run"
+code "second call in the new window -> 200" 200 -X POST --data-binary 'echo e' "$B/act/demo:run"
+code "third call in the new window -> 429 (cap re-enforces)" 429 -X POST --data-binary 'echo f' "$B/act/demo:run"
 
 # --- Hook metering parity -------------------------------------------------------
 # A lifecycle hook's compute is charged to its REGISTRANT's quota ledger identically on both
@@ -138,19 +138,19 @@ hook_quota_matrix() { # hook_quota_matrix <label> [KEY=VAL env...]
   local HOOKSRC='function invoke(i){ var x=0; for(var k=0;k<'"${HQ_SPIN:-300000}"';k++){ x=(x+k)%1000003; } var n=parseInt(obj.getAt("hqlog","n")||"0",10)+1; obj.setAt("hqlog","n",String(n)); return String(x); }'
   local PINGSRC='function invoke(i){ return "pong"; }'
   local POKESRC='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
-  code "[$p] bob deploys hq/{id}:onChange" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$HOOKSRC" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$WALL"
-  code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PINGSRC" "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$WALL"
-  code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKESRC" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
-  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
-  code "[$p] control: bob can invoke before any hook has run" 200 -X POST -H "$Bo" --data-binary 'x' "$B/v1/bobping:ping"
+  code "[$p] bob deploys hq/{id}:onChange" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$HOOKSRC" "$B/act/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$WALL"
+  code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PINGSRC" "$B/act/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKESRC" "$B/act/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/act/hq/w"
+  code "[$p] control: bob can invoke before any hook has run" 200 -X POST -H "$Bo" --data-binary 'x' "$B/act/bobping:ping"
 
-  code "[$p] alice's verb write fires the hook -> 200" 200 -X POST -H "$A" --data-binary 'one' "$B/v1/poke:go"
-  body "[$p] control: the hook ran once (intercept is live)" '"n":"1"' -H "$Bo" "$B/v1/hqlog"
-  code "[$p] the hook's compute was charged to bob: his next invocation is 429" 429 -X POST -H "$Bo" --data-binary 'x' "$B/v1/bobping:ping"
+  code "[$p] alice's verb write fires the hook -> 200" 200 -X POST -H "$A" --data-binary 'one' "$B/act/poke:go"
+  body "[$p] control: the hook ran once (intercept is live)" '"n":"1"' -H "$Bo" "$B/act/hqlog"
+  code "[$p] the hook's compute was charged to bob: his next invocation is 429" 429 -X POST -H "$Bo" --data-binary 'x' "$B/act/bobping:ping"
 
-  code "[$p] alice's second write -> 200 (the verb itself is alice's, in quota)" 200 -X POST -H "$A" --data-binary 'two' "$B/v1/poke:go"
-  body "[$p] over-quota registrant: the hook did not run again" '"n":"1"' -H "$Bo" "$B/v1/hqlog"
-  nbody "[$p] ... and the counter never advanced" '"n":"2"' -H "$Bo" "$B/v1/hqlog"
+  code "[$p] alice's second write -> 200 (the verb itself is alice's, in quota)" 200 -X POST -H "$A" --data-binary 'two' "$B/act/poke:go"
+  body "[$p] over-quota registrant: the hook did not run again" '"n":"1"' -H "$Bo" "$B/act/hqlog"
+  nbody "[$p] ... and the counter never advanced" '"n":"2"' -H "$Bo" "$B/act/hqlog"
   rm -rf "$data"
 }
 
@@ -185,21 +185,21 @@ timeout_matrix() { # timeout_matrix <label> [KEY=VAL env...]: a run cut off at i
   local TW='wall_ms=8000&fuel=100000000000000'
   local SPIN='function invoke(i){ while(true){} }' PING='function invoke(i){ return "pong"; }'
   local POKE='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
-  code "[$p] bob deploys a hook that spins to its time limit" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$SPIN" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$TW"
-  code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PING" "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$TW"
-  code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$TW"
-  code "[$p] carol deploys spin:go (her own verb spins to its time limit)" 201 -X POST -H "$Ca" -H "$JSH" --data-binary "$SPIN" "$B/v1/modules?verb=spin:go&kind=action&exec=public&lang=text/javascript&$TW"
-  code "[$p] carol deploys carolping:ping" 201 -X POST -H "$Ca" -H "$JSH" --data-binary "$PING" "$B/v1/modules?verb=carolping:ping&kind=action&exec=public&lang=text/javascript&$TW"
-  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
-  code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
-  code "[$p] control: carol can invoke" 200 -X POST -H "$Ca" --data-binary x "$B/v1/carolping:ping"
+  code "[$p] bob deploys a hook that spins to its time limit" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$SPIN" "$B/act/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$TW"
+  code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PING" "$B/act/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$TW"
+  code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE" "$B/act/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$TW"
+  code "[$p] carol deploys spin:go (her own verb spins to its time limit)" 201 -X POST -H "$Ca" -H "$JSH" --data-binary "$SPIN" "$B/act/modules?verb=spin:go&kind=action&exec=public&lang=text/javascript&$TW"
+  code "[$p] carol deploys carolping:ping" 201 -X POST -H "$Ca" -H "$JSH" --data-binary "$PING" "$B/act/modules?verb=carolping:ping&kind=action&exec=public&lang=text/javascript&$TW"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/act/hq/w"
+  code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/act/bobping:ping"
+  code "[$p] control: carol can invoke" 200 -X POST -H "$Ca" --data-binary x "$B/act/carolping:ping"
 
-  secs "[$p] alice's write fires bob's spinning hook (the hook really ran to its limit)" 7 -X POST -H "$A" --data-binary one "$B/v1/poke:go"
-  code "[$p] a hook cut off at its time limit is charged to its registrant: bob's next call is 429" 429 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
-  code "[$p] ... and alice, who only wrote, is not charged for it" 200 -X POST -H "$A" --data-binary two "$B/v1/poke:go"
+  secs "[$p] alice's write fires bob's spinning hook (the hook really ran to its limit)" 7 -X POST -H "$A" --data-binary one "$B/act/poke:go"
+  code "[$p] a hook cut off at its time limit is charged to its registrant: bob's next call is 429" 429 -X POST -H "$Bo" --data-binary x "$B/act/bobping:ping"
+  code "[$p] ... and alice, who only wrote, is not charged for it" 200 -X POST -H "$A" --data-binary two "$B/act/poke:go"
 
-  secs "[$p] carol invokes her own spinning verb (it really ran to its limit)" 7 -X POST -H "$Ca" --data-binary x "$B/v1/spin:go"
-  code "[$p] an invocation cut off at its time limit is charged to its caller: carol's next call is 429" 429 -X POST -H "$Ca" --data-binary x "$B/v1/carolping:ping"
+  secs "[$p] carol invokes her own spinning verb (it really ran to its limit)" 7 -X POST -H "$Ca" --data-binary x "$B/act/spin:go"
+  code "[$p] an invocation cut off at its time limit is charged to its caller: carol's next call is 429" 429 -X POST -H "$Ca" --data-binary x "$B/act/carolping:ping"
   rm -rf "$HQ_DATA"
 }
 
@@ -213,21 +213,21 @@ undeploy_matrix() { # undeploy_matrix <label> [KEY=VAL env...]: a hook that fini
   # returns normally.
   local LONG='function invoke(i){ var x=0, e=Date.now()+6000; while(Date.now()<e){ for(var k=0;k<200000;k++){ x=(x+k)%1000003; } } obj.setAt("hqlog","n","1"); return String(x); }'
   local PING='function invoke(i){ return "pong"; }' POKE='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
-  code "[$p] bob deploys a long-running hook" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$LONG" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$W"
-  code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PING" "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$W"
-  code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$W"
-  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
-  code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
+  code "[$p] bob deploys a long-running hook" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$LONG" "$B/act/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$W"
+  code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PING" "$B/act/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$W"
+  code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE" "$B/act/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$W"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/act/hq/w"
+  code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/act/bobping:ping"
 
   local t0 t1; t0=$(mono_s)
-  curl -gs -o /dev/null -X POST -H "$A" --data-binary one "$B/v1/poke:go" &
+  curl -gs -o /dev/null -X POST -H "$A" --data-binary one "$B/act/poke:go" &
   local poke=$!
   sleep 1.5
-  code "[$p] bob deletes the hook's code while it is running" 204 -X DELETE -H "$Bo" "$B/v1/hq/{id}:onChange/code"
+  code "[$p] bob deletes the hook's code while it is running" 204 -X DELETE -H "$Bo" "$B/act/hq/{id}:onChange/code"
   wait "$poke"; t1=$(mono_s)
   [ $((t1 - t0)) -ge 3 ] && ok "[$p] control: the run outlasted the delete ($((t1 - t0))s)" \
     || bad "[$p] the hook finished in $((t1 - t0))s, before the delete could land mid-run"
-  code "[$p] the run is charged to bob although its code was deleted mid-run: his next call is 429" 429 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
+  code "[$p] the run is charged to bob although its code was deleted mid-run: his next call is 429" 429 -X POST -H "$Bo" --data-binary x "$B/act/bobping:ping"
   rm -rf "$HQ_DATA"
 }
 
@@ -237,14 +237,14 @@ cap_in_invocation_matrix() { # cap_in_invocation_matrix <label> [KEY=VAL env...]
   hq_start "$p" "$HQ_CAP" "$@" || return 1
   local HOOKSRC='function invoke(i){ var x=0; for(var k=0;k<'"${HQ_SPIN:-300000}"';k++){ x=(x+k)%1000003; } var n=parseInt(obj.getAt("hqlog","n")||"0",10)+1; obj.setAt("hqlog","n",String(n)); return String(x); }'
   local POKE5='function invoke(i){ for (var j=0;j<5;j++){ obj.setAt("hq/w","c",String(j)); } return "ok"; }'
-  code "[$p] bob deploys hq/{id}:onChange" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$HOOKSRC" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$WALL"
-  code "[$p] bob deploys bobping:ping (his deploys leave him just under the cap)" 201 -X POST -H "$Bo" -H "$JSH" --data-binary 'function invoke(i){ return "p"; }' "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$WALL"
-  code "[$p] alice deploys poke:go (five writes in one invocation)" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE5" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
-  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"x"}' "$B/v1/hq/w"
-  code "[$p] control: bob can invoke before any hook has run" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
-  code "[$p] one invocation writes the hooked object five times -> 200" 200 -X POST -H "$A" --data-binary one "$B/v1/poke:go"
-  body "[$p] control: the first hook run landed (intercept is live)" '"n":' -H "$Bo" "$B/v1/hqlog"
-  body "[$p] once bob is over the cap after the first run, the later runs in the same invocation are refused" '"n":"1"' -H "$Bo" "$B/v1/hqlog"
+  code "[$p] bob deploys hq/{id}:onChange" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$HOOKSRC" "$B/act/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$WALL"
+  code "[$p] bob deploys bobping:ping (his deploys leave him just under the cap)" 201 -X POST -H "$Bo" -H "$JSH" --data-binary 'function invoke(i){ return "p"; }' "$B/act/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] alice deploys poke:go (five writes in one invocation)" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE5" "$B/act/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"x"}' "$B/act/hq/w"
+  code "[$p] control: bob can invoke before any hook has run" 200 -X POST -H "$Bo" --data-binary x "$B/act/bobping:ping"
+  code "[$p] one invocation writes the hooked object five times -> 200" 200 -X POST -H "$A" --data-binary one "$B/act/poke:go"
+  body "[$p] control: the first hook run landed (intercept is live)" '"n":' -H "$Bo" "$B/act/hqlog"
+  body "[$p] once bob is over the cap after the first run, the later runs in the same invocation are refused" '"n":"1"' -H "$Bo" "$B/act/hqlog"
   rm -rf "$HQ_DATA"
 }
 
@@ -296,26 +296,26 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
   grep -q 'per-request worker process' "$LOG" && [ "${1:-}" = "RESTACT_ISOLATION=process" ] && ok "[$p] worker isolation enabled"
 
-  for i in 1 2 3; do code "[$p] alice creates objs/a$i" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a$i"; done
-  refused "[$p] alice's fourth creation" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a4"
-  code "[$p] the refused creation stored nothing" 404 -H "$A" "$B/v1/objs/a4"
-  code "[$p] an update at the cap -> 204" 204 -X PUT -H "$A" -H "$J" -d '{"k":"w"}' "$B/v1/objs/a1"
-  code "[$p] bob has his own count: his creation -> 201" 201 -X PUT -H "$Bo" -H "$J" -d '{"k":"v"}' "$B/v1/objs/b1"
+  for i in 1 2 3; do code "[$p] alice creates objs/a$i" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/act/objs/a$i"; done
+  refused "[$p] alice's fourth creation" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/act/objs/a4"
+  code "[$p] the refused creation stored nothing" 404 -H "$A" "$B/act/objs/a4"
+  code "[$p] an update at the cap -> 204" 204 -X PUT -H "$A" -H "$J" -d '{"k":"w"}' "$B/act/objs/a1"
+  code "[$p] bob has his own count: his creation -> 201" 201 -X PUT -H "$Bo" -H "$J" -d '{"k":"v"}' "$B/act/objs/b1"
 
   # A verb creating past the cap: the guest sees the code at the call.
   local MK='function invoke(i){ obj.setAt("objs/vmade-" + i,"k","v"); return "ok"; }'
   local TRY='function invoke(i){ try { obj.setAt("objs/vtried-" + i,"k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }'
-  code "[$p] alice deploys objmk:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$MK" "$B/v1/modules?verb=objmk:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
-  code "[$p] alice deploys objtry:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$TRY" "$B/v1/modules?verb=objtry:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
-  refused "[$p] alice's verb creating at her cap, uncaught" -X POST -H "$A" --data-binary alice "$B/v1/objmk:go"
-  body "[$p] a verb that catches sees the code quota" 'caught:quota' -X POST -H "$A" --data-binary alice "$B/v1/objtry:go"
-  code "[$p] nothing the refused verbs wrote is stored" 404 -H "$A" "$B/v1/objs/vmade-alice"
-  code "[$p] ... nor the catching verb's object" 404 -H "$A" "$B/v1/objs/vtried-alice"
-  code "[$p] control: bob runs the same verb below his cap -> 200" 200 -X POST -H "$Bo" --data-binary bob "$B/v1/objmk:go"
-  code "[$p] control: bob's verb creation is stored" 200 -H "$Bo" "$B/v1/objs/vmade-bob"
+  code "[$p] alice deploys objmk:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$MK" "$B/act/modules?verb=objmk:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] alice deploys objtry:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$TRY" "$B/act/modules?verb=objtry:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  refused "[$p] alice's verb creating at her cap, uncaught" -X POST -H "$A" --data-binary alice "$B/act/objmk:go"
+  body "[$p] a verb that catches sees the code quota" 'caught:quota' -X POST -H "$A" --data-binary alice "$B/act/objtry:go"
+  code "[$p] nothing the refused verbs wrote is stored" 404 -H "$A" "$B/act/objs/vmade-alice"
+  code "[$p] ... nor the catching verb's object" 404 -H "$A" "$B/act/objs/vtried-alice"
+  code "[$p] control: bob runs the same verb below his cap -> 200" 200 -X POST -H "$Bo" --data-binary bob "$B/act/objmk:go"
+  code "[$p] control: bob's verb creation is stored" 200 -H "$Bo" "$B/act/objs/vmade-bob"
 
-  code "[$p] alice deletes objs/a1" 204 -X DELETE -H "$A" "$B/v1/objs/a1"
-  code "[$p] a creation after the delete -> 201" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a4"
+  code "[$p] alice deletes objs/a1" 204 -X DELETE -H "$A" "$B/act/objs/a1"
+  code "[$p] a creation after the delete -> 201" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/act/objs/a4"
 
   # Restart/counts-file/unset/bad-value boots are parent-side store checks; run them once in-process.
   if [ "$iso" = 1 ]; then
@@ -326,24 +326,24 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
 
   # Restart on the same data directory: still at the cap.
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-  refused "[$p] after a restart alice is still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
+  refused "[$p] after a restart alice is still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/act/objs/a5"
   # The counts file is rebuilt at boot when it is missing or wrong.
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   [ -f "$OBJ_DATA/store/object-counts.json" ] && ok "[$p] control: the host keeps a counts file" || bad "[$p] no object-counts.json in the data directory"
   rm -f "$OBJ_DATA/store/object-counts.json"
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-  refused "[$p] with the counts file deleted, still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
+  refused "[$p] with the counts file deleted, still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/act/objs/a5"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   printf '{"alice":{"n":0,"bytes":0},"bob":{"n":0,"bytes":0}}' > "$OBJ_DATA/store/object-counts.json"
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-  refused "[$p] with wrong counts on disk, still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
+  refused "[$p] with wrong counts on disk, still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/act/objs/a5"
 
   # The counts are kept with no cap; a cap set at the next start binds at once.
   obj_start "$p" "" "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-  code "[$p] with the variable unset, alice's fourth object -> 201" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
-  code "[$p] ... and a fifth" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a6"
+  code "[$p] with the variable unset, alice's fourth object -> 201" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/act/objs/a5"
+  code "[$p] ... and a fifth" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/act/objs/a6"
   obj_start "$p" 5 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-  refused "[$p] cap set to the count the unset run reached: the next creation is refused" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a7"
+  refused "[$p] cap set to the count the unset run reached: the next creation is refused" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/act/objs/a7"
 
   # A bad value stops the host before it serves.
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
@@ -407,48 +407,48 @@ storage_matrix() { # storage_matrix <label> [KEY=VAL env...]
     grep -q 'per-request worker process' "$LOG" && ok "[$p] worker isolation enabled" || bad "[$p] isolation not enabled (see $LOG)"
   fi
 
-  code "[$p] alice stores 60 bytes at st/a" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/a"
-  code "[$p] overwriting the object she holds fits" 204 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/a"
-  sq_refused "[$p] a second 60-byte object of alice's" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/b"
-  code "[$p] the refused object stored nothing" 404 -H "$A" "$B/v1/st/b"
-  code "[$p] bob is metered on his own holdings: 60 bytes -> 201" 201 -X PUT -H "$Bo" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/c"
-  code "[$p] alice deletes st/a" 204 -X DELETE -H "$A" "$B/v1/st/a"
-  code "[$p] the delete freed the bytes: st/b -> 201" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/b"
+  code "[$p] alice stores 60 bytes at st/a" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/act/st/a"
+  code "[$p] overwriting the object she holds fits" 204 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/act/st/a"
+  sq_refused "[$p] a second 60-byte object of alice's" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/act/st/b"
+  code "[$p] the refused object stored nothing" 404 -H "$A" "$B/act/st/b"
+  code "[$p] bob is metered on his own holdings: 60 bytes -> 201" 201 -X PUT -H "$Bo" -H "$O" --data-binary @"$SIXTY_FILE" "$B/act/st/c"
+  code "[$p] alice deletes st/a" 204 -X DELETE -H "$A" "$B/act/st/a"
+  code "[$p] the delete freed the bytes: st/b -> 201" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/act/st/b"
 
   # Restart/counts-file checks are parent-side store logic; run them once in-process.
   if [ "$iso" = 0 ]; then
     # Restart on the same data directory: the holdings are still counted, even over a wrong counts file.
     obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-    sq_refused "[$p] after a restart alice still holds 60 bytes" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/d"
+    sq_refused "[$p] after a restart alice still holds 60 bytes" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/act/st/d"
     kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
     printf '{"alice":{"n":0,"bytes":0},"bob":{"n":0,"bytes":0}}' > "$OBJ_DATA/store/object-counts.json"
     obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-    sq_refused "[$p] with wrong counts on disk, still held" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/d"
+    sq_refused "[$p] with wrong counts on disk, still held" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/act/st/d"
   fi
 
   # Verb tier. The write runs in the worker under isolation, which has only the cap the parent handed it:
   # no cap would admit the second object, a wrong one would refuse the first.
-  code "[$p] carol creates st/v" 201 -X PUT -H "$Ca" -H "$J" -d '{"k":"v"}' "$B/v1/st/v"
-  code "[$p] carol creates st/w" 201 -X PUT -H "$Ca" -H "$J" -d '{"k":"v"}' "$B/v1/st/w"
-  code "[$p] carol deploys st/v:probe" 201 -X POST -H "$Ca" --data-binary @"$OP" "$B/v1/modules?verb=st/v:probe&kind=action&exec=public&$WALL"
-  body "[$p] a verb's 60 bytes under the cap are stored" 'ok' -X POST -H "$Ca" --data-binary "setbytes text/plain $sixty" "$B/v1/st/v:probe"
-  body "[$p] ... and read back" "text=$sixty" -X POST -H "$Ca" --data-binary 'bytestext' "$B/v1/st/v:probe"
-  sq_refused "[$p] a verb's second object past carol's cap" -X POST -H "$Ca" --data-binary "setbytesat st/w text/plain $sixty" "$B/v1/st/v:probe"
-  nbody "[$p] ... the refused verb write stored nothing" "$sixty" -H "$Ca" "$B/v1/st/w"
-  body "[$p] ... st/w still holds its JSON" '"k":"v"' -H "$Ca" "$B/v1/st/w"
+  code "[$p] carol creates st/v" 201 -X PUT -H "$Ca" -H "$J" -d '{"k":"v"}' "$B/act/st/v"
+  code "[$p] carol creates st/w" 201 -X PUT -H "$Ca" -H "$J" -d '{"k":"v"}' "$B/act/st/w"
+  code "[$p] carol deploys st/v:probe" 201 -X POST -H "$Ca" --data-binary @"$OP" "$B/act/modules?verb=st/v:probe&kind=action&exec=public&$WALL"
+  body "[$p] a verb's 60 bytes under the cap are stored" 'ok' -X POST -H "$Ca" --data-binary "setbytes text/plain $sixty" "$B/act/st/v:probe"
+  body "[$p] ... and read back" "text=$sixty" -X POST -H "$Ca" --data-binary 'bytestext' "$B/act/st/v:probe"
+  sq_refused "[$p] a verb's second object past carol's cap" -X POST -H "$Ca" --data-binary "setbytesat st/w text/plain $sixty" "$B/act/st/v:probe"
+  nbody "[$p] ... the refused verb write stored nothing" "$sixty" -H "$Ca" "$B/act/st/w"
+  body "[$p] ... st/w still holds its JSON" '"k":"v"' -H "$Ca" "$B/act/st/w"
   # One invocation: bound setbytes 60 then 60 (the first is staged, so the second is refused at the call).
-  code "[$p] dave creates st/t" 201 -X PUT -H "$D" -H "$J" -d '{"k":"v"}' "$B/v1/st/t"
-  code "[$p] dave deploys st/t:probe" 201 -X POST -H "$D" --data-binary @"$OP" "$B/v1/modules?verb=st/t:probe&kind=action&exec=public&$WALL"
-  local mr; mr="$(curl -gs -X POST -H "$D" --data-binary $'multi\nsetbytes text/plain '"$sixty"$'\nsetbytes text/plain '"$sixty" "$B/v1/st/t:probe")"
+  code "[$p] dave creates st/t" 201 -X PUT -H "$D" -H "$J" -d '{"k":"v"}' "$B/act/st/t"
+  code "[$p] dave deploys st/t:probe" 201 -X POST -H "$D" --data-binary @"$OP" "$B/act/modules?verb=st/t:probe&kind=action&exec=public&$WALL"
+  local mr; mr="$(curl -gs -X POST -H "$D" --data-binary $'multi\nsetbytes text/plain '"$sixty"$'\nsetbytes text/plain '"$sixty" "$B/act/st/t:probe")"
   case "$mr" in *ok*ERR:quota*) ok "[$p] one invocation: the first 60 passes, the second is refused quota";; *) bad "[$p] in-invocation refusal: got '${mr:0:200}'";; esac
 
   # 0/off/junk config checks run at parent boot; run them once in-process.
   if [ "$iso" = 0 ]; then
     # 0 is a real cap, `off` is unset, a bad value stops the host.
     obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=0 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-    sq_refused "[$p] a cap of 0 refuses a 60-byte blob" -X PUT -H "$Bo" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/z"
+    sq_refused "[$p] a cap of 0 refuses a 60-byte blob" -X PUT -H "$Bo" -H "$O" --data-binary @"$SIXTY_FILE" "$B/act/st/z"
     obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=off "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-    code "[$p] RESTACT_QUOTA_STORAGE_BYTES=off is unset: no cap" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/z"
+    code "[$p] RESTACT_QUOTA_STORAGE_BYTES=off is unset: no cap" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/act/st/z"
     sq_junk 10GB
     sq_junk -5
   else
@@ -484,12 +484,12 @@ wasi_wall_matrix() { # wasi_wall_matrix <label> [KEY=VAL env...]
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; return 1; }
-  code "[$p] deploy the probe with a 1500 ms wall limit" 201 -X POST --data-binary @"$CLOCK" "$B/v1/modules?verb=wl:probe&kind=action&wall_ms=1500"
-  body "[$p] control: a short sleep under the limit still answers" "slept:50" -X POST --data-binary 'sleep:50' "$B/v1/wl:probe"
+  code "[$p] deploy the probe with a 1500 ms wall limit" 201 -X POST --data-binary @"$CLOCK" "$B/act/modules?verb=wl:probe&kind=action&wall_ms=1500"
+  body "[$p] control: a short sleep under the limit still answers" "slept:50" -X POST --data-binary 'sleep:50' "$B/act/wl:probe"
   for mode in sleep:max poll:never; do
-    code "[$p] $mode -> 504 (the wall-limit status)" 504 -m 30 -X POST --data-binary "$mode" "$B/v1/wl:probe"
-    under "[$p] $mode ended near the wall limit, not at the worker kill" 8 -X POST --data-binary "$mode" "$B/v1/wl:probe"
-    body "[$p] the next call runs (the in-flight permit was released)" "slept:10" -m 10 -X POST --data-binary 'sleep:10' "$B/v1/wl:probe"
+    code "[$p] $mode -> 504 (the wall-limit status)" 504 -m 30 -X POST --data-binary "$mode" "$B/act/wl:probe"
+    under "[$p] $mode ended near the wall limit, not at the worker kill" 8 -X POST --data-binary "$mode" "$B/act/wl:probe"
+    body "[$p] the next call runs (the in-flight permit was released)" "slept:10" -m 10 -X POST --data-binary 'sleep:10' "$B/act/wl:probe"
   done
   # SIGKILL: a host with a verb still parked in a WASI call (the regression) ignores a graceful stop.
   kill -9 "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
@@ -525,9 +525,9 @@ pi_fire() { # pi_fire <outdir> <n> <token|-> <ms>: n parallel sleepers; one "<co
   PI_PIDS=()
   for i in $(seq 1 "$n"); do
     ( if [ "$tok" = - ]; then
-        curl -gs -m 30 -o "$out/$i.body" -D "$out/$i.hdr" -w '%{http_code} %{time_total}' -X POST --data-binary "sleep:$ms" "$B/v1/pi:sleep" >"$out/$i.res"
+        curl -gs -m 30 -o "$out/$i.body" -D "$out/$i.hdr" -w '%{http_code} %{time_total}' -X POST --data-binary "sleep:$ms" "$B/act/pi:sleep" >"$out/$i.res"
       else
-        curl -gs -m 30 -o "$out/$i.body" -D "$out/$i.hdr" -w '%{http_code} %{time_total}' -H "Authorization: Bearer $tok" -X POST --data-binary "sleep:$ms" "$B/v1/pi:sleep" >"$out/$i.res"
+        curl -gs -m 30 -o "$out/$i.body" -D "$out/$i.hdr" -w '%{http_code} %{time_total}' -H "Authorization: Bearer $tok" -X POST --data-binary "sleep:$ms" "$B/act/pi:sleep" >"$out/$i.res"
       fi ) &
     PI_PIDS+=($!)
   done
@@ -546,14 +546,14 @@ pi_matrix() { # pi_matrix <label> [KEY=VAL env...]
   local p="$1"; shift
   pi_start "$p" RESTACT_MAX_WASM_INFLIGHT=4 RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL=2 RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS=3 "$@" || return 1
   local A; A="$(mint alice)"; local Bo; Bo="$(mint bob)"
-  code "[$p] alice deploys the public sleeper (wall_ms=10000)" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=pi:sleep&kind=action&exec=public&wall_ms=10000"
+  code "[$p] alice deploys the public sleeper (wall_ms=10000)" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/act/modules?verb=pi:sleep&kind=action&exec=public&wall_ms=10000"
 
   local out; out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
   pi_fire "$out" 4 "$A" 5000
   sleep 1
   # bob, while alice holds her two slots and has two refusals: prompt, successful.
   local bt
-  bt="$(curl -gs -m 10 -o "$out/bob.body" -w '%{http_code} %{time_total}' -H "Authorization: Bearer $Bo" -X POST --data-binary 'sleep:10' "$B/v1/pi:sleep")"
+  bt="$(curl -gs -m 10 -o "$out/bob.body" -w '%{http_code} %{time_total}' -H "Authorization: Bearer $Bo" -X POST --data-binary 'sleep:10' "$B/act/pi:sleep")"
   wait "${PI_PIDS[@]}"
   [ "$(pi_count "$out" 200 -)" = 2 ] && ok "[$p] alice: exactly 2 of 4 parallel sleepers ran (200)" || bad "[$p] alice: wanted 2 x 200, got $(pi_count "$out" 200 -); results: $(cat "$out"/*.res | tr '\n' ' ')"
   [ "$(pi_count "$out" 429 1)" = 2 ] && ok "[$p] alice: the other 2 were refused 429 in under 1 s" || bad "[$p] alice: wanted 2 x 429 under 1 s, got $(pi_count "$out" 429 1); results: $(cat "$out"/*.res | tr '\n' ' ')"
@@ -562,7 +562,7 @@ pi_matrix() { # pi_matrix <label> [KEY=VAL env...]
   case "$bt" in "200 "*) ok "[$p] bob answered 200 while alice was at her cap (${bt#* }s)";; *) bad "[$p] bob wanted 200, got '$bt'";; esac
   awk -v t="${bt#* }" 'BEGIN{exit !(t+0<2.5)}' && ok "[$p] ... in under 2.5 s" || bad "[$p] bob took ${bt#* }s"
   grep -q 'slept:10' "$out/bob.body" && ok "[$p] ... with slept:10" || bad "[$p] bob's body: $(cat "$out/bob.body")"
-  code "[$p] alice is served again once her sleepers finished" 200 -m 10 -H "Authorization: Bearer $A" -X POST --data-binary 'sleep:10' "$B/v1/pi:sleep"
+  code "[$p] alice is served again once her sleepers finished" 200 -m 10 -H "Authorization: Bearer $A" -X POST --data-binary 'sleep:10' "$B/act/pi:sleep"
   rm -rf "$out"
 
   # Anonymous callers share their OWN bucket (3), not the per-principal cap (2).
@@ -576,28 +576,28 @@ pi_matrix() { # pi_matrix <label> [KEY=VAL env...]
   # Object reads are charged to the same buckets: a held anonymous share refuses an
   # anonymous GET/HEAD at once, and alice's full cap refuses her next GET; bob and alice-vs-anonymous
   # are untouched. The holders are sleepers, so the share is full for a known time.
-  curl -gsf -o /dev/null -X PUT -H "Authorization: Bearer $A" -H 'Content-Type: application/json' --data-binary '{"a":1}' "$B/v1/pi-read/obj" && ok "[$p] alice seeds an object to read" || bad "[$p] seeding the object failed"
+  curl -gsf -o /dev/null -X PUT -H "Authorization: Bearer $A" -H 'Content-Type: application/json' --data-binary '{"a":1}' "$B/act/pi-read/obj" && ok "[$p] alice seeds an object to read" || bad "[$p] seeding the object failed"
   out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
   pi_fire "$out" 3 - 3000
   sleep 1
   local g
-  g="$(curl -gs -m 5 -o "$out/rd.body" -D "$out/rd.hdr" -w '%{http_code} %{time_total}' "$B/v1/pi-read/obj")"
+  g="$(curl -gs -m 5 -o "$out/rd.body" -D "$out/rd.hdr" -w '%{http_code} %{time_total}' "$B/act/pi-read/obj")"
   case "$g" in "429 "*) ok "[$p] anonymous GET past the share -> 429 (${g#* }s)";; *) bad "[$p] anonymous GET past the share: wanted 429, got '$g'";; esac
   grep -q '"restact_code":"quota"' "$out/rd.body" && ok "[$p] ... carrying restact_code=quota" || bad "[$p] anonymous GET refusal body: $(cat "$out/rd.body")"
-  g="$(curl -gs -m 5 -I -o /dev/null -w '%{http_code}' "$B/v1/pi-read/obj")"
+  g="$(curl -gs -m 5 -I -o /dev/null -w '%{http_code}' "$B/act/pi-read/obj")"
   [ "$g" = 429 ] && ok "[$p] anonymous HEAD past the share -> 429" || bad "[$p] anonymous HEAD past the share: wanted 429, got '$g'"
-  g="$(curl -gs -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $A" "$B/v1/pi-read/obj")"
+  g="$(curl -gs -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $A" "$B/act/pi-read/obj")"
   [ "$g" = 200 ] && ok "[$p] an authenticated GET is not charged to the anonymous share" || bad "[$p] authenticated GET while the share is full: wanted 200, got '$g'"
   wait "${PI_PIDS[@]}"
-  code "[$p] an anonymous GET is served again once the share is free" 200 -m 5 "$B/v1/pi-read/obj"
+  code "[$p] an anonymous GET is served again once the share is free" 200 -m 5 "$B/act/pi-read/obj"
   rm -rf "$out"
 
   out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
   pi_fire "$out" 2 "$A" 3000
   sleep 1
-  g="$(curl -gs -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $A" "$B/v1/pi-read/obj")"
+  g="$(curl -gs -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $A" "$B/act/pi-read/obj")"
   [ "$g" = 429 ] && ok "[$p] alice's GET at her per-principal cap -> 429" || bad "[$p] alice's GET at her cap: wanted 429, got '$g'"
-  g="$(curl -gs -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $Bo" "$B/v1/pi-read/obj")"
+  g="$(curl -gs -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $Bo" "$B/act/pi-read/obj")"
   [ "$g" = 200 ] && ok "[$p] bob's GET is unaffected" || bad "[$p] bob's GET: wanted 200, got '$g'"
   wait "${PI_PIDS[@]}"
   rm -rf "$out"
@@ -636,12 +636,12 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   local p="$1"; shift
   pi_start "$p" "$@" || return 1
   local A; A="$(mint alice)"
-  code "[$p] alice deploys the public sleeper" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=ik:sleep&kind=action&exec=public&wall_ms=10000"
-  curl -gs -o /dev/null -m 0.4 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ik-drop' --data-binary 'sleep:2000' "$B/v1/ik:sleep"
-  code "[$p] an immediate retry while the dropped run still executes -> 409" 409 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ik-drop' --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  code "[$p] alice deploys the public sleeper" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/act/modules?verb=ik:sleep&kind=action&exec=public&wall_ms=10000"
+  curl -gs -o /dev/null -m 0.4 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ik-drop' --data-binary 'sleep:2000' "$B/act/ik:sleep"
+  code "[$p] an immediate retry while the dropped run still executes -> 409" 409 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ik-drop' --data-binary 'sleep:10' "$B/act/ik:sleep"
   local i c=409 g=
   for i in $(seq 1 100); do
-    g="$(curl -gs -m 5 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ik-drop' --data-binary 'sleep:10' "$B/v1/ik:sleep")"
+    g="$(curl -gs -m 5 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ik-drop' --data-binary 'sleep:10' "$B/act/ik:sleep")"
     c="${g##*$'\n'}"
     [ "$c" != 409 ] && break
     sleep 0.1
@@ -655,24 +655,24 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   local k255 k256 kmb255 kmb256 g2 t
   k255="$(printf 'k%.0s' $(seq 1 255))"; k256="${k255}k"
   kmb256="$(printf '\303\251%.0s' $(seq 1 128))"; kmb255="$(printf '\303\251%.0s' $(seq 1 127))k"
-  g2="$(curl -gs -m 5 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $k255" --data-binary 'sleep:10' "$B/v1/ik:sleep")"
+  g2="$(curl -gs -m 5 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $k255" --data-binary 'sleep:10' "$B/act/ik:sleep")"
   case "$g2" in "slept:10"$'\n'200) ok "[$p] a 255-byte key is accepted and runs" ;; *) bad "[$p] a 255-byte key: '$g2'" ;; esac
-  g2="$(curl -gs -m 5 -w '\n%{http_code} %{time_total}' -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $k256" --data-binary 'sleep:1500' "$B/v1/ik:sleep")"
+  g2="$(curl -gs -m 5 -w '\n%{http_code} %{time_total}' -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $k256" --data-binary 'sleep:1500' "$B/act/ik:sleep")"
   t="${g2##*$'\n'}"
   case "$t" in 400\ *) ok "[$p] a 256-byte key -> 400" ;; *) bad "[$p] a 256-byte key: wanted 400, got '$t'" ;; esac
   case "$g2" in *invalid-input*) ok "[$p] the refusal is invalid-input" ;; *) bad "[$p] refusal is not invalid-input: '$g2'" ;; esac
   case "$g2" in *[Ii]dempotency-[Kk]ey*) ok "[$p] the refusal names the header" ;; *) bad "[$p] refusal does not name the header: '$g2'" ;; esac
   awk -v t="${t#* }" 'BEGIN{exit !(t<1.0)}' && ok "[$p] the refused request did not run the verb" || bad "[$p] the refused request took ${t#* }s, so the verb ran"
-  code "[$p] a repeat of the refused key is 400 again, not 409 (no claim was left)" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $k256" --data-binary 'sleep:10' "$B/v1/ik:sleep"
-  code "[$p] a 256-byte multibyte key (128 two-byte characters) -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kmb256" --data-binary 'sleep:10' "$B/v1/ik:sleep"
-  code "[$p] a multibyte key is refused for its characters, whatever its length" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kmb255" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  code "[$p] a repeat of the refused key is 400 again, not 409 (no claim was left)" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $k256" --data-binary 'sleep:10' "$B/act/ik:sleep"
+  code "[$p] a 256-byte multibyte key (128 two-byte characters) -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kmb256" --data-binary 'sleep:10' "$B/act/ik:sleep"
+  code "[$p] a multibyte key is refused for its characters, whatever its length" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kmb255" --data-binary 'sleep:10' "$B/act/ik:sleep"
   # The cap holds in async mode too: 400, no operation created, no run; the 255-byte key is accepted (202).
-  g2="$(curl -gs -m 5 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $k256" --data-binary 'sleep:10' "$B/v1/ik:sleep")"
+  g2="$(curl -gs -m 5 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $k256" --data-binary 'sleep:10' "$B/act/ik:sleep")"
   case "$g2" in *invalid-input*$'\n'400) ok "[$p] a 256-byte key with respond-async -> 400 invalid-input" ;; *) bad "[$p] 256-byte key with respond-async: '$g2'" ;; esac
   g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
   case "$g2" in *operations/*) bad "[$p] the refused async request created an operation: '$g2'" ;; *) ok "[$p] the refused async request created no operation" ;; esac
   # A different 255-byte key: k255 is already settled by the synchronous run above, so it would replay that.
-  code "[$p] a 255-byte key with respond-async -> 202" 202 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: j${k255#k}" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  code "[$p] a 255-byte key with respond-async -> 202" 202 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: j${k255#k}" --data-binary 'sleep:10' "$B/act/ik:sleep"
   g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
   n="$(printf '%s' "$g2" | grep -oE '"name": ?"operations/' | wc -l)"
   [ "$n" -eq 1 ] && ok "[$p] the listing shows exactly the control's operation" || bad "[$p] expected exactly one operation, got $n: '$g2'"
@@ -682,17 +682,17 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   local knu kob
   knu=$'caf\303\251-1'; kob=$'k\351y-1'
   for kk in "$knu" "$kob"; do
-    g2="$(curl -gs -m 5 -w '\n%{http_code} %{time_total}' -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kk" --data-binary 'sleep:1500' "$B/v1/ik:sleep")"
+    g2="$(curl -gs -m 5 -w '\n%{http_code} %{time_total}' -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kk" --data-binary 'sleep:1500' "$B/act/ik:sleep")"
     t="${g2##*$'\n'}"
     case "$t" in 400\ *) ok "[$p] a non-ASCII key -> 400" ;; *) bad "[$p] a non-ASCII key: wanted 400, got '$t'" ;; esac
     case "$g2" in *invalid-input*) ok "[$p] the non-ASCII refusal is invalid-input" ;; *) bad "[$p] non-ASCII refusal is not invalid-input: '$g2'" ;; esac
     case "$g2" in *[Ii]dempotency-[Kk]ey*) ok "[$p] the non-ASCII refusal names the header" ;; *) bad "[$p] non-ASCII refusal does not name the header: '$g2'" ;; esac
     awk -v t="${t#* }" 'BEGIN{exit !(t<1.0)}' && ok "[$p] the non-ASCII request did not run the verb" || bad "[$p] the non-ASCII request took ${t#* }s, so the verb ran"
-    code "[$p] a repeat of the non-ASCII key is 400 again (no claim left)" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kk" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+    code "[$p] a repeat of the non-ASCII key is 400 again (no claim left)" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kk" --data-binary 'sleep:10' "$B/act/ik:sleep"
   done
-  code "[$p] a repeated Idempotency-Key field -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: dup-1' -H 'Idempotency-Key: dup-2' --data-binary 'sleep:10' "$B/v1/ik:sleep"
-  code "[$p] a repeated Idempotency-Key field with respond-async -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: dup-1' -H 'Idempotency-Key: dup-1' --data-binary 'sleep:10' "$B/v1/ik:sleep"
-  code "[$p] a non-ASCII key with respond-async -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $knu" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  code "[$p] a repeated Idempotency-Key field -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: dup-1' -H 'Idempotency-Key: dup-2' --data-binary 'sleep:10' "$B/act/ik:sleep"
+  code "[$p] a repeated Idempotency-Key field with respond-async -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: dup-1' -H 'Idempotency-Key: dup-1' --data-binary 'sleep:10' "$B/act/ik:sleep"
+  code "[$p] a non-ASCII key with respond-async -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $knu" --data-binary 'sleep:10' "$B/act/ik:sleep"
   g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
   n="$(printf '%s' "$g2" | grep -oE '"name": ?"operations/' | wc -l)"
   [ "$n" -eq 1 ] && ok "[$p] the refused non-ASCII async request created no operation" || bad "[$p] expected still one operation, got $n: '$g2'"
@@ -702,19 +702,19 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   # cannot pass.
   local Bk r1 r2 l1 l2 l3 l4 b1 b2 lr
   Bk="$(mint bob)"
-  code "[$p] alice deploys a second sleeper route" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=ik:sleep2&kind=action&exec=public&wall_ms=10000"
-  r1="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:600' "$B/v1/ik:sleep" | tr -d '\r')"
+  code "[$p] alice deploys a second sleeper route" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/act/modules?verb=ik:sleep2&kind=action&exec=public&wall_ms=10000"
+  r1="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:600' "$B/act/ik:sleep" | tr -d '\r')"
   case "$r1" in HTTP/*" 202"*) ok "[$p] the keyed async POST -> 202" ;; *) bad "[$p] the keyed async POST: '$(printf '%s' "$r1" | head -1)'" ;; esac
   l1="$(printf '%s' "$r1" | sed -n 's/^[Ll]ocation: *//p')"; b1="$(printf '%s' "$r1" | tail -1)"
   [ -n "$l1" ] && ok "[$p] the 202 carries a Location" || bad "[$p] the 202 has no Location"
-  r2="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:600' "$B/v1/ik:sleep" | tr -d '\r')"
+  r2="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:600' "$B/act/ik:sleep" | tr -d '\r')"
   case "$r2" in HTTP/*" 202"*) ok "[$p] the keyed async repeat -> 202" ;; *) bad "[$p] the keyed async repeat: '$(printf '%s' "$r2" | head -1)'" ;; esac
   l2="$(printf '%s' "$r2" | sed -n 's/^[Ll]ocation: *//p')"; b2="$(printf '%s' "$r2" | tail -1)"
   [ "$l1" = "$l2" ] && ok "[$p] the repeat names the original operation" || bad "[$p] repeat Location '$l2' differs from '$l1'"
   [ "$b1" = "$b2" ] && ok "[$p] the repeat body is the original body" || bad "[$p] repeat body '$b2' differs from '$b1'"
-  l3="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:10' "$B/v1/ik:sleep2" | tr -d '\r' | sed -n 's/^[Ll]ocation: *//p')"
+  l3="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:10' "$B/act/ik:sleep2" | tr -d '\r' | sed -n 's/^[Ll]ocation: *//p')"
   [ -n "$l3" ] && [ "$l3" != "$l1" ] && ok "[$p] the same key on another route is another operation" || bad "[$p] another route: Location '$l3' (first '$l1')"
-  l4="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $Bk" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:10' "$B/v1/ik:sleep" | tr -d '\r' | sed -n 's/^[Ll]ocation: *//p')"
+  l4="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $Bk" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:10' "$B/act/ik:sleep" | tr -d '\r' | sed -n 's/^[Ll]ocation: *//p')"
   [ -n "$l4" ] && [ "$l4" != "$l1" ] && ok "[$p] the same key for another caller is another operation" || bad "[$p] another caller: Location '$l4' (first '$l1')"
   settled=
   for i in $(seq 1 50); do
@@ -723,7 +723,7 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
     sleep 0.1
   done
   [ -n "$settled" ] && ok "[$p] the first operation settled" || bad "[$p] the first operation never settled: '$g2'"
-  r2="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:10' "$B/v1/ik:sleep" | tr -d '\r')"
+  r2="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:10' "$B/act/ik:sleep" | tr -d '\r')"
   case "$r2" in HTTP/*" 202"*) ok "[$p] a repeat after the operation settled -> 202" ;; *) bad "[$p] settled repeat: '$(printf '%s' "$r2" | head -1)'" ;; esac
   [ "$(printf '%s' "$r2" | sed -n 's/^[Ll]ocation: *//p')" = "$l1" ] && ok "[$p] the settled repeat still names the original operation" || bad "[$p] settled repeat Location differs from '$l1'"
   g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
@@ -731,7 +731,7 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   [ "$n" -eq 3 ] && ok "[$p] alice has exactly three operations (control, ak-1 on two routes)" || bad "[$p] expected three operations, got $n: '$g2'"
   # Concurrent repeats: one operation (a loser replays the 202 or is refused 409 while the claim is pending).
   # The subshell waits on its own pids: a bare wait there also waits on the parent's $HOST under bash 5.3 (#1992).
-  lr="$(pids=(); for i in 1 2 3 4 5 6; do curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-race' --data-binary 'sleep:300' "$B/v1/ik:sleep" | tr -d '\r' & pids+=($!); done; wait "${pids[@]}")"
+  lr="$(pids=(); for i in 1 2 3 4 5 6; do curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-race' --data-binary 'sleep:300' "$B/act/ik:sleep" | tr -d '\r' & pids+=($!); done; wait "${pids[@]}")"
   n="$(printf '%s' "$lr" | sed -n 's/^[Ll]ocation: *//p' | sort -u | wc -l)"
   [ "$n" -eq 1 ] && ok "[$p] six concurrent keyed async POSTs name one operation" || bad "[$p] concurrent repeats named $n operations: '$lr'"
   sleep 0.5
@@ -776,34 +776,34 @@ verbs_matrix() { # verbs_matrix <label> [KEY=VAL env...]
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; rm -rf "$VQ_DATA"; return 1; }
   grep -q 'per-request worker process' "$LOG" && [ "${1:-}" = "RESTACT_ISOLATION=process" ] && ok "[$p] worker isolation enabled"
 
-  code "[$p] alice deploys vq:a1 (script)" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a1&$M&$WALL"
-  code "[$p] alice deploys vq:a2 (wasm)" 201 -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/v1/modules?verb=vq:a2&kind=action&exec=public"
-  vq_refused "[$p] alice's third create (script)" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a3&$M&$WALL"
-  code "[$p] the refused create stored nothing" 404 -H "$A" "$B/v1/vq:a3/code"
-  vq_refused "[$p] alice's third create (wasm)" -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/v1/modules?verb=vq:a4&kind=action&exec=public"
-  code "[$p] ... nor the wasm one" 404 -H "$A" "$B/v1/vq:a4/code"
-  vq_refused "[$p] a create-only deploy at the cap" -X POST -H "$A" -H "$JSJ" -H 'If-None-Match: *' --data-binary "$SRC1" "$B/v1/modules?verb=vq:a5&$M&$WALL"
+  code "[$p] alice deploys vq:a1 (script)" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a1&$M&$WALL"
+  code "[$p] alice deploys vq:a2 (wasm)" 201 -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/act/modules?verb=vq:a2&kind=action&exec=public"
+  vq_refused "[$p] alice's third create (script)" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a3&$M&$WALL"
+  code "[$p] the refused create stored nothing" 404 -H "$A" "$B/act/vq:a3/code"
+  vq_refused "[$p] alice's third create (wasm)" -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/act/modules?verb=vq:a4&kind=action&exec=public"
+  code "[$p] ... nor the wasm one" 404 -H "$A" "$B/act/vq:a4/code"
+  vq_refused "[$p] a create-only deploy at the cap" -X POST -H "$A" -H "$JSJ" -H 'If-None-Match: *' --data-binary "$SRC1" "$B/act/modules?verb=vq:a5&$M&$WALL"
 
-  code "[$p] a redeploy of an existing route at the cap -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC2" "$B/v1/modules?verb=vq:a1&$M&$WALL"
-  code "[$p] PUT :verb/code replace at the cap -> 204" 204 -X PUT -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/vq:a1/code"
-  local pol; pol="$(curl -gs -H "$A" "$B/v1/vq:a1/policy")"
-  code "[$p] a policy write at the cap -> 204" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d "$pol" "$B/v1/vq:a1/policy"
-  code "[$p] control: the replaced verb answers" 200 -X POST -H "$A" --data-binary x "$B/v1/vq:a1"
+  code "[$p] a redeploy of an existing route at the cap -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC2" "$B/act/modules?verb=vq:a1&$M&$WALL"
+  code "[$p] PUT :verb/code replace at the cap -> 204" 204 -X PUT -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/vq:a1/code"
+  local pol; pol="$(curl -gs -H "$A" "$B/act/vq:a1/policy")"
+  code "[$p] a policy write at the cap -> 204" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d "$pol" "$B/act/vq:a1/policy"
+  code "[$p] control: the replaced verb answers" 200 -X POST -H "$A" --data-binary x "$B/act/vq:a1"
 
-  code "[$p] bob has his own count: first create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:b1&$M&$WALL"
-  code "[$p] bob's second create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:b2&$M&$WALL"
-  vq_refused "[$p] bob's third create" -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:b3&$M&$WALL"
+  code "[$p] bob has his own count: first create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b1&$M&$WALL"
+  code "[$p] bob's second create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b2&$M&$WALL"
+  vq_refused "[$p] bob's third create" -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b3&$M&$WALL"
 
-  code "[$p] alice deletes vq:a1" 204 -X DELETE -H "$A" "$B/v1/vq:a1/code"
-  code "[$p] a create after the delete -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a3&$M&$WALL"
-  vq_refused "[$p] and back at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a6&$M&$WALL"
+  code "[$p] alice deletes vq:a1" 204 -X DELETE -H "$A" "$B/act/vq:a1/code"
+  code "[$p] a create after the delete -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a3&$M&$WALL"
+  vq_refused "[$p] and back at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a6&$M&$WALL"
 
   # The count is rebuilt from the stored records: still at the cap after a restart.
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   env RESTACT_DATA_DIR="$VQ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_VERBS=2 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
-  vq_refused "[$p] after a restart alice is still at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a7&$M&$WALL"
+  vq_refused "[$p] after a restart alice is still at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a7&$M&$WALL"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
   rm -rf "$VQ_DATA"

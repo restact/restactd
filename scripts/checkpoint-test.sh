@@ -108,19 +108,19 @@ code "GET /admin/reset is 404 when unconfigured (route not revealed)" 404 "$B/ad
 code "PUT /admin/reset is 404 when unconfigured (route not revealed)" 404 -X PUT "$B/admin/reset"
 
 # Persistence leg (ADR-0016, ADR-0071, ADR-0148): upload verb + page-token + keyed ETags, then restart.
-code "uploaded persist:echo" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=persist:echo&$WALL"
-got=$(curl -gs -X POST --data-binary 'echo durable' "$B/v1/persist:echo")
+code "uploaded persist:echo" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=persist:echo&$WALL"
+got=$(curl -gs -X POST --data-binary 'echo durable' "$B/act/persist:echo")
 [ "$got" = "durable" ] && ok "invoke before restart -> '$got'" || bad "invoke before restart -> '$got'"
 for o in pg/1 pg/2; do
-  curl -gs -o /dev/null -X PUT -H "$JA" --data '{"k":"v"}' "$B/v1/$o"
+  curl -gs -o /dev/null -X PUT -H "$JA" --data '{"k":"v"}' "$B/act/$o"
 done
-PAGE1=$(curl -gs "$B/v1?pageSize=1")
+PAGE1=$(curl -gs "$B/act?pageSize=1")
 TOK=$(printf '%s' "$PAGE1" | sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p')
 P1=$(printf '%s' "$PAGE1" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
 [ -n "$TOK" ] && ok "first page carries a nextPageToken" || bad "first page has no nextPageToken: $PAGE1"
-etag_of() { curl -gs -o /dev/null -D - "$B/v1/$1" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'; }
-curl -gs -o /dev/null -X PUT -H "$JA" --data '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/etag/json"
-curl -gs -o /dev/null -X PUT -H 'Content-Type: image/png' --data-binary 'persist-bytes' "$B/v1/etag/bin"
+etag_of() { curl -gs -o /dev/null -D - "$B/act/$1" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'; }
+curl -gs -o /dev/null -X PUT -H "$JA" --data '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/etag/json"
+curl -gs -o /dev/null -X PUT -H 'Content-Type: image/png' --data-binary 'persist-bytes' "$B/act/etag/bin"
 EJ0="$(etag_of etag/json)"; EB0="$(etag_of etag/bin)"
 [ -n "$EJ0" ] && [ -n "$EB0" ] && ok "JSON and binary objects carry ETags" || bad "missing ETag (json='$EJ0' bin='$EB0')"
 [ "$EJ0" != "\"$(printf '%s' '{"k":"v"}' | sha256sum | cut -d' ' -f1)\"" ] && ok "ADR-0148: the JSON tag is not sha256 of the readable map" || bad "ADR-0148: the JSON tag is sha256 of the readable map"
@@ -139,16 +139,16 @@ grep -q 'persist:echo' "$DATA/store/deployments.json" 2>/dev/null && ok "manifes
 
 say "(2) restart over the same data dir — verb, page token, ETags, and legacy manifest fallback"
 start_host_same || exit 1
-got=$(curl -gs -X POST --data-binary 'echo survived' "$B/v1/persist:echo")
+got=$(curl -gs -X POST --data-binary 'echo survived' "$B/act/persist:echo")
 [ "$got" = "survived" ] && ok "invoke after restart -> '$got' (restored from store)" || bad "invoke after restart -> '$got'"
 curl -gs "$B/.well-known/restact" | grep -q 'persist:echo' && ok "discovery lists restored verb" || bad "discovery missing restored verb"
-PAGE2=$(curl -gs -w '\n%{http_code}' "$B/v1?pageSize=1&pageToken=$TOK")
+PAGE2=$(curl -gs -w '\n%{http_code}' "$B/act?pageSize=1&pageToken=$TOK")
 c2="${PAGE2##*$'\n'}"
 [ "$c2" = 200 ] && ok "a pre-restart listing token is accepted after the restart" || bad "pre-restart token refused after restart (HTTP $c2): $PAGE2"
 case "$PAGE2" in *"\"path\":\"$P1\""*) bad "the resumed page repeats $P1";; *'"path"'*) ok "and returns the next page, not the first";; *) bad "resumed page has no object: $PAGE2";; esac
 [ "$(etag_of etag/json)" = "$EJ0" ] && ok "the JSON object's tag survives the restart" || bad "JSON tag changed across the restart ($EJ0 -> $(etag_of etag/json))"
 [ "$(etag_of etag/bin)" = "$EB0" ] && ok "the binary object's tag survives the restart" || bad "binary tag changed across the restart ($EB0 -> $(etag_of etag/bin))"
-c3=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "$JA" -H "If-Match: $EJ0" --data '{"k":"v2"}' "$B/v1/etag/json")
+c3=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "$JA" -H "If-Match: $EJ0" --data '{"k":"v2"}' "$B/act/etag/json")
 [ "$c3" = 204 ] && ok "a pre-restart If-Match is honoured after the restart" || bad "pre-restart If-Match refused after restart (HTTP $c3)"
 stop_host
 
@@ -163,7 +163,7 @@ json.dump(recs, open(p, "w"), indent=2)
 PY
 if grep -q '"imports"' "$DATA/store/deployments.json"; then bad "imports not stripped from manifest"; else ok "stripped imports from manifest (simulates old store)"; fi
 start_host_same || exit 1
-got=$(curl -gs -X POST --data-binary 'echo legacy' "$B/v1/persist:echo")
+got=$(curl -gs -X POST --data-binary 'echo legacy' "$B/act/persist:echo")
 [ "$got" = "legacy" ] && ok "invoke after import-strip -> '$got' (compile-fallback)" || bad "invoke after import-strip -> '$got'"
 stop_host
 
@@ -176,16 +176,16 @@ registry_restart_cell() {
   start_host_same "$@" || { DATA="$OUTER_DATA"; OUTER_DATA=; return 1; }
   local spec c
   for spec in "reg:a&description=first" "reg:a&description=second" "reg/{id}:b&description=wild" "reg/7:b&description=lit" "reg:c&description=third"; do
-    c=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=$spec&$WALL")
+    c=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=$spec&$WALL")
     [ "$c" = "201" ] && ok "[$label] deployed $spec (201)" || bad "[$label] deploy $spec -> HTTP $c"
   done
   reg_state() {
     local r
     curl -gs "$B/.well-known/restact" | python3 -c 'import json,sys; print(" ".join(v["route"] for v in json.load(sys.stdin)["verbs"] if v["route"].startswith("reg")))'
     for r in reg:a reg/7:b reg/8:b reg:c; do
-      printf '%s=%s ' "$r" "$(curl -gs "$B/v1/$r/meta" | python3 -c 'import json,sys; v=json.load(sys.stdin); print(v["route"], v["verb"].get("description"))')"
+      printf '%s=%s ' "$r" "$(curl -gs "$B/act/$r/meta" | python3 -c 'import json,sys; v=json.load(sys.stdin); print(v["route"], v["verb"].get("description"))')"
     done
-    printf 'invoke=%s' "$(curl -gs -X POST --data-binary 'echo hi' "$B/v1/reg/8:b")"
+    printf 'invoke=%s' "$(curl -gs -X POST --data-binary 'echo hi' "$B/act/reg/8:b")"
   }
   local WANT_REG='reg/7:b reg/{id}:b reg:a reg:c reg:a=reg:a second reg/7:b=reg/7:b lit reg/8:b=reg/{id}:b wild reg:c=reg:c third invoke=hi'
   local BEFORE_REG AFTER_REG
@@ -210,11 +210,11 @@ ckpt_matrix() {
   code "[$label] OPTIONS answers when configured" 204 -X OPTIONS "$B/admin/checkpoint"
 
   code "[$label] probe write lands" 201 -X PUT -H "$JA" -H "Authorization: Bearer $WIZ" \
-    --data-binary '{"v":"before"}' "$B/v1/ck/probe"
+    --data-binary '{"v":"before"}' "$B/act/ck/probe"
 
   local sse="$RUN_DIR/ckpt-sse.$label.txt"
   curl -gsN -m 8 -H 'Accept: text/event-stream' -H "Authorization: Bearer $WIZ" \
-    "$B/v1/@host/checkpoint" >"$sse" 2>/dev/null &
+    "$B/act/@host/checkpoint" >"$sse" 2>/dev/null &
   local SSE_PID=$!
   sleep 0.5
   local resp; resp="$(curl -gs -X POST -H "Authorization: Bearer $WIZ" "$B/admin/checkpoint")"
@@ -248,14 +248,14 @@ code "a non-matching principal is 403" 403 -X POST -H "Authorization: Bearer $PL
 
 say "(4) the restore story: snapshot -> mutate -> restore -> pre-mutation value"
 code "mutate AFTER the snapshot" 204 -X PUT -H "$JA" -H "Authorization: Bearer $WIZ" \
-  --data-binary '{"v":"after"}' "$B/v1/ck/probe"
-body "the live value is the mutation" '"after"' -H "Authorization: Bearer $WIZ" "$B/v1/ck/probe"
+  --data-binary '{"v":"after"}' "$B/act/ck/probe"
+body "the live value is the mutation" '"after"' -H "Authorization: Bearer $WIZ" "$B/act/ck/probe"
 stop_host
 rm -rf "$DATA/store"
 cp -R "$DATA/snapshots/$SNAP/." "$DATA/"
 rm -f "$DATA/CHECKPOINT.json"
 start_host_same RESTACT_ADMIN_CHECKPOINT=role:wizard RESTACT_ADMIN_RESET=role:admin RESTACT_JWT_SECRET="$SECRET" || exit 1
-body "the pre-mutation value is restored" '"before"' -H "Authorization: Bearer $WIZ" "$B/v1/ck/probe"
+body "the pre-mutation value is restored" '"before"' -H "Authorization: Bearer $WIZ" "$B/act/ck/probe"
 body "role:admin resets (200)" '"reset":true' -X POST -H "Authorization: Bearer $ADMIN" "$B/admin/reset"
 
 say "(5) the format stamp guards the store root"
@@ -302,44 +302,44 @@ wipe_matrix() {
   local label="$1"
   body "[$label] discovery advertises admin-reset" 'admin-reset' "$B/.well-known/restact"
   code "[$label] deploy a JS counter" 201 -X POST -H "$JS" --data-binary "$COUNTER" \
-    "$B/v1/modules?verb=ctr/1:bump&kind=action&lang=text/javascript&$WALL"
-  bodyeq "[$label] counter increments" '1' -X POST "$B/v1/ctr/1:bump"
-  body "[$label] object data exists" '"n"' "$B/v1/ctr/1"
-  body "[$label] object listed" 'ctr/1' "$B/v1"
+    "$B/act/modules?verb=ctr/1:bump&kind=action&lang=text/javascript&$WALL"
+  bodyeq "[$label] counter increments" '1' -X POST "$B/act/ctr/1:bump"
+  body "[$label] object data exists" '"n"' "$B/act/ctr/1"
+  body "[$label] object listed" 'ctr/1' "$B/act"
   body "[$label] SSE replay ring holds the event" 'onCreate' \
-    -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' -m 2 "$B/v1/ctr/1"
+    -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' -m 2 "$B/act/ctr/1"
   body "[$label] reset returns {\"reset\":true}" '"reset":true' -X POST "$B/admin/reset"
-  code "[$label] the deployed verb is gone" 404 -X POST "$B/v1/ctr/1:bump"
-  code "[$label] the object data is gone" 404 "$B/v1/ctr/1"
-  nbody "[$label] the object listing is clean" 'ctr/1' "$B/v1"
+  code "[$label] the deployed verb is gone" 404 -X POST "$B/act/ctr/1:bump"
+  code "[$label] the object data is gone" 404 "$B/act/ctr/1"
+  nbody "[$label] the object listing is clean" 'ctr/1' "$B/act"
   nbody "[$label] the SSE replay ring is empty" 'onCreate' \
-    -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' -m 2 "$B/v1/ctr/1"
+    -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' -m 2 "$B/act/ctr/1"
   body "[$label] bootstrapped demo:run survives (reseeded)" '4' \
-    -X POST --data-binary 'count w x y z' "$B/v1/demo:run"
+    -X POST --data-binary 'count w x y z' "$B/act/demo:run"
   code "[$label] a JS verb deploys after the reset" 201 -X POST -H "$JS" --data-binary "$COUNTER" \
-    "$B/v1/modules?verb=ctr/1:bump&kind=action&lang=text/javascript&$WALL"
-  bodyeq "[$label] the post-reset JS verb runs" '1' -X POST "$B/v1/ctr/1:bump"
+    "$B/act/modules?verb=ctr/1:bump&kind=action&lang=text/javascript&$WALL"
+  bodyeq "[$label] the post-reset JS verb runs" '1' -X POST "$B/act/ctr/1:bump"
   body "[$label] a second reset is idempotent" '"reset":true' -X POST "$B/admin/reset"
 }
 
 refusal_cell() {
   local label="$1"
   code "[$label] cap 0: a JS verb deploys" 201 -X POST -H "$JS" --data-binary "$COUNTER" \
-    "$B/v1/modules?verb=ctr/1:bump&kind=action&lang=text/javascript&$WALL"
-  bodyeq "[$label] cap 0: the counter increments" '1' -X POST "$B/v1/ctr/1:bump"
+    "$B/act/modules?verb=ctr/1:bump&kind=action&lang=text/javascript&$WALL"
+  bodyeq "[$label] cap 0: the counter increments" '1' -X POST "$B/act/ctr/1:bump"
   code "[$label] cap 0: the reset refuses 503" 503 -X POST "$B/admin/reset"
   body "[$label] cap 0: the refusal says it changed nothing" 'changed nothing' -X POST "$B/admin/reset"
-  bodyeq "[$label] cap 0: the verb and its object survive" '2' -X POST "$B/v1/ctr/1:bump"
+  bodyeq "[$label] cap 0: the verb and its object survive" '2' -X POST "$B/act/ctr/1:bump"
 }
 
 if [ "$HAVE_JS" = 1 ]; then
   say "(7) clean-reset wipe matrix (seeded, in-process + restart persistence)"
   start_host RESTACT_ADMIN_RESET=public RESTACT_SEED_DIRS="$SEED_DEFAULT" || exit 1
   wipe_matrix "in-process"
-  code "post-reset write lands" 201 -X PUT -H "$JA" --data-binary '{"alive":"yes"}' "$B/v1/fresh/1"
+  code "post-reset write lands" 201 -X PUT -H "$JA" --data-binary '{"alive":"yes"}' "$B/act/fresh/1"
   start_host_same RESTACT_ADMIN_RESET=public RESTACT_SEED_DIRS="$SEED_DEFAULT" || exit 1
-  code "the pre-reset object stays gone across restart" 404 "$B/v1/ctr/1"
-  body "the post-reset object survived the restart" '"alive"' "$B/v1/fresh/1"
+  code "the pre-reset object stays gone across restart" 404 "$B/act/ctr/1"
+  body "the post-reset object survived the restart" '"alive"' "$B/act/fresh/1"
 
   say "(8) clean-reset wipe matrix under process isolation (seeded)"
   start_host RESTACT_ADMIN_RESET=public RESTACT_SEED_DIRS="$SEED_DEFAULT" RESTACT_ISOLATION=process || exit 1

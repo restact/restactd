@@ -57,17 +57,17 @@ An object is a path with data attached. Start with the collection root `links`, 
 
 ```sh
 curl -i -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  --data '{"title":"Link shelf"}' localhost:8080/v1/links
+  --data '{"title":"Link shelf"}' localhost:8080/act/links
 
 curl -i -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
   --data '{"title":"The Rust Book","url":"https://doc.rust-lang.org/book/","tag":"rust"}' \
-  localhost:8080/v1/links/rust-book
+  localhost:8080/act/links/rust-book
 ```
 
 Each creates its object and returns `201 Created`. Read the link back as Bob:
 
 ```sh
-curl -H "Authorization: Bearer $BOB" localhost:8080/v1/links/rust-book
+curl -H "Authorization: Bearer $BOB" localhost:8080/act/links/rust-book
 ```
 
 ```json
@@ -80,10 +80,10 @@ an anonymous caller can't create a link with `PUT`.
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' \
-  --data '{"title":"mine"}' localhost:8080/v1/links/rust-book
+  --data '{"title":"mine"}' localhost:8080/act/links/rust-book
 
 curl -i -X PUT -H 'Content-Type: application/json' \
-  --data '{"title":"anon"}' localhost:8080/v1/links/anon
+  --data '{"title":"anon"}' localhost:8080/act/links/anon
 ```
 
 ```json
@@ -121,7 +121,7 @@ Alice deploys it. Two extra parameters decide who can call it and as whom it run
 
 ```sh
 curl -g -X POST -H "Authorization: Bearer $ALICE" --data-binary @visit.js \
-  'localhost:8080/v1/modules?verb=links/{id}:visit&kind=action&lang=text/javascript&runs_as=owner&exec=public'
+  'localhost:8080/act/modules?verb=links/{id}:visit&kind=action&lang=text/javascript&runs_as=owner&exec=public'
 ```
 
 Each successful deploy in this tutorial returns `201 Created` and a JSON
@@ -137,8 +137,8 @@ keeps control of the link.
 Bob and an anonymous caller can both click:
 
 ```sh
-curl -X POST -H "Authorization: Bearer $BOB" localhost:8080/v1/links/rust-book:visit
-curl -X POST localhost:8080/v1/links/rust-book:visit
+curl -X POST -H "Authorization: Bearer $BOB" localhost:8080/act/links/rust-book:visit
+curl -X POST localhost:8080/act/links/rust-book:visit
 ```
 
 ```json
@@ -149,7 +149,7 @@ curl -X POST localhost:8080/v1/links/rust-book:visit
 The count is now part of the object's data, readable with a plain `GET`:
 
 ```sh
-curl localhost:8080/v1/links/rust-book
+curl localhost:8080/act/links/rust-book
 ```
 
 ```json
@@ -178,13 +178,13 @@ function invoke(input) {
 }
 EOF
 curl -X POST -H "Authorization: Bearer $ALICE" --data-binary @search.js \
-  'localhost:8080/v1/modules?verb=links:search&kind=function&lang=text/javascript&exec=public'
+  'localhost:8080/act/modules?verb=links:search&kind=function&lang=text/javascript&exec=public'
 ```
 
 It is a function because it only reads, so you call it with `GET`:
 
 ```sh
-curl localhost:8080/v1/links:search
+curl localhost:8080/act/links:search
 ```
 
 ```json
@@ -218,7 +218,7 @@ function invoke(input) {
 }
 EOF
 curl -X POST -H "Authorization: Bearer $ALICE" --data-binary @add.js \
-  'localhost:8080/v1/modules?verb=links:add&kind=action&lang=text/javascript&exec=public'
+  'localhost:8080/act/modules?verb=links:add&kind=action&lang=text/javascript&exec=public'
 ```
 
 `add` keeps the default of running as the caller. For Alice's verb to record
@@ -240,11 +240,11 @@ Add two links as Bob.
 ```sh
 curl -X POST -H "Authorization: Bearer $BOB" \
   --data '{"id":"axum","title":"Axum","url":"https://docs.rs/axum","tag":"rust"}' \
-  localhost:8080/v1/links:add
+  localhost:8080/act/links:add
 
 curl -X POST -H "Authorization: Bearer $BOB" \
   --data '{"id":"docs-rs","title":"docs.rs","url":"https://docs.rs","tag":"tools"}' \
-  localhost:8080/v1/links:add
+  localhost:8080/act/links:add
 ```
 
 ```json
@@ -257,7 +257,7 @@ Bob now owns those two objects. Because the verb runs as Bob, it cannot be used 
 ```sh
 curl -X POST -H "Authorization: Bearer $BOB" \
   --data '{"id":"rust-book","url":"https://evil.example"}' \
-  localhost:8080/v1/links:add
+  localhost:8080/act/links:add
 ```
 
 ```json
@@ -271,7 +271,7 @@ explicitly chose `runs_as=owner` for that action. See [Identity and authority](.
 Search again, filtering on a tag. `input` is a query parameter; `--data-urlencode` with `-G` encodes it:
 
 ```sh
-curl -G --data-urlencode 'input={"tag":"rust"}' localhost:8080/v1/links:search
+curl -G --data-urlencode 'input={"tag":"rust"}' localhost:8080/act/links:search
 ```
 
 ```json
@@ -284,7 +284,7 @@ A lifecycle hook is a verb with a reserved name that the host calls after a writ
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  --data '{"title":"Latest link"}' localhost:8080/v1/feed
+  --data '{"title":"Latest link"}' localhost:8080/act/feed
 
 cat > oncreate.js <<'EOF'
 // links/{id}:onCreate  runs after a new link object is first written
@@ -294,7 +294,7 @@ function invoke(event) {
 }
 EOF
 curl -g -X POST -H "Authorization: Bearer $ALICE" --data-binary @oncreate.js \
-  'localhost:8080/v1/modules?verb=links/{id}:onCreate&kind=action&lang=text/javascript'
+  'localhost:8080/act/modules?verb=links/{id}:onCreate&kind=action&lang=text/javascript'
 ```
 
 The hook runs as Alice, its owner, so it can write to her `feed`. The event
@@ -305,9 +305,9 @@ write and grant no permissions. Bob adds one more link with his own token.
 ```sh
 curl -X POST -H "Authorization: Bearer $BOB" \
   --data '{"id":"tokio","title":"Tokio","url":"https://tokio.rs","tag":"rust"}' \
-  localhost:8080/v1/links:add
-curl localhost:8080/v1/feed
-curl localhost:8080/v1/links/tokio
+  localhost:8080/act/links:add
+curl localhost:8080/act/feed
+curl localhost:8080/act/links/tokio
 ```
 
 ```json

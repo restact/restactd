@@ -63,17 +63,17 @@ deployed verbs (the example verbs below are there because the host started with 
 ```sh
 curl -fsS http://127.0.0.1:8080/openapi.json | jq '.paths | keys'
 # -> [
-#      "/v1",
-#      "/v1/counters/{id}:increment",
-#      "/v1/demo:other",
-#      "/v1/demo:run",
-#      "/v1/docs:renderHTML",
-#      "/v1/docs:renderPDF",
-#      "/v1/hello:greet",
-#      "/v1/library/author/{id}",     <- from the base document
-#      "/v1/library/book/{id}",       <- from the base document
-#      "/v1/library/series/{id}",     <- from the base document
-#      "/v1/whoami:me"
+#      "/act",
+#      "/act/counters/{id}:increment",
+#      "/act/demo:other",
+#      "/act/demo:run",
+#      "/act/docs:renderHTML",
+#      "/act/docs:renderPDF",
+#      "/act/hello:greet",
+#      "/act/library/author/{id}",     <- from the base document
+#      "/act/library/book/{id}",       <- from the base document
+#      "/act/library/series/{id}",     <- from the base document
+#      "/act/whoami:me"
 #    ]
 ```
 

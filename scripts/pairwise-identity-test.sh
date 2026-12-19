@@ -109,10 +109,10 @@ copy_dir()  { local d; d="$(fresh_dir)"; cp -Rp "$1/." "$d/"; printf '%s' "$d"; 
 # --- verbs ----------------------------------------------------------------------------------------
 deploy_js() {  # deploy_js ROUTE QUERY SRC [TOKEN]
   curl -gs -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer ${4:-$ALICE}" -H 'Content-Type: text/javascript' \
-    --data-binary "$3" "$B/v1/modules?verb=$1&kind=action&exec=public&lang=text/javascript&wall_ms=30000$2"
+    --data-binary "$3" "$B/act/modules?verb=$1&kind=action&exec=public&lang=text/javascript&wall_ms=30000$2"
 }
 WHO_SRC='function invoke(i){ return caller.subject()||"anon"; }'
-read_as() { curl -gs -X POST -H "Authorization: Bearer $1" --data-binary x "$B/v1/$2"; }
+read_as() { curl -gs -X POST -H "Authorization: Bearer $1" --data-binary x "$B/act/$2"; }
 # pairwise NAME VALUE: the reference host's form of a subject (43 base64url characters), and not the name itself.
 pairwise() { printf '%s' "$2" | grep -Eq '^[A-Za-z0-9_-]{43}$' && [ "$2" != "$1" ]; }
 discovery() { curl -gs "$B/.well-known/restact"; }
@@ -163,17 +163,17 @@ matrix() {
     CLAIM_SRC='function invoke(i){ if (i === "pw") { obj.set("for", caller.subject()); } else { obj.setSubject("for"); } return "ok"; }'
     [ "$(deploy_js 'pwss/%7Bid%7D:claim' '&object=allow' "$CLAIM_SRC")" = 201 ] && ok "[$LABEL] claim verb deployed" || bad "[$LABEL] claim verb deploy failed"
     code "[$LABEL] props declared" 204 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" \
-      --data-binary '{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]}' "$B/v1/pwss/%7Bid%7D:claim/props"
-    for n in 1 2; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/pwss/$n"; done
-    get_as() { curl -gs -H "Authorization: Bearer $1" "$B/v1/pwss/$2"; }
+      --data-binary '{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]}' "$B/act/pwss/%7Bid%7D:claim/props"
+    for n in 1 2; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/act/pwss/$n"; done
+    get_as() { curl -gs -H "Authorization: Bearer $1" "$B/act/pwss/$2"; }
     case "$(get_as "$BOB" 1)" in *'private note'*) bad "[$LABEL] control: bob read the gated body before any claim";; *) ok "[$LABEL] control: bob cannot read the gated body yet";; esac
-    code "[$LABEL] bob's set-subject call succeeds" 200 -X POST -H "Authorization: Bearer $(mint bob '"scope":"identity:disclose"')" --data-binary sv "$B/v1/pwss/1:claim"
+    code "[$LABEL] bob's set-subject call succeeds" 200 -X POST -H "Authorization: Bearer $(mint bob '"scope":"identity:disclose"')" --data-binary sv "$B/act/pwss/1:claim"
     case "$(get_as "$BOB" 1)" in *'private note'*) ok "[$LABEL] after set-subject the prop:for matcher admits bob";; *) bad "[$LABEL] bob still cannot read after set-subject";; esac
     case "$(get_as "$ALICE" 1)" in *'private note'*) bad "[$LABEL] alice (not the claimant) reads the gated body";; *) ok "[$LABEL] alice, who is not named, still cannot read it";; esac
-    code "[$LABEL] a verb writing subject() with set succeeds" 200 -X POST -H "Authorization: Bearer $BOB" --data-binary pw "$B/v1/pwss/2:claim"
+    code "[$LABEL] a verb writing subject() with set succeeds" 200 -X POST -H "Authorization: Bearer $BOB" --data-binary pw "$B/act/pwss/2:claim"
     get_as "$ALICE" 2 | grep -Eq '"for":"[A-Za-z0-9_-]{43}"' && ok "[$LABEL] the pw write landed: for holds a pairwise identifier" || bad "[$LABEL] the pw write did not land (for is absent or not pairwise)"
     case "$(get_as "$BOB" 2)" in *'private note'*) bad "[$LABEL] a pairwise subject written with set admitted its caller";; *) ok "[$LABEL] a pairwise subject written with set admits nobody";; esac
-    anon="$(curl -gs -w '\n%{http_code}' -X POST --data-binary sv "$B/v1/pwss/2:claim")"
+    anon="$(curl -gs -w '\n%{http_code}' -X POST --data-binary sv "$B/act/pwss/2:claim")"
     case "$anon" in *forbidden*'no subject to write'*403|*'no subject to write'*forbidden*403) ok "[$LABEL] the anonymous caller's set-subject is forbidden";; *) bad "[$LABEL] anonymous set-subject: $anon";; esac
     stop_host
   fi
@@ -187,10 +187,10 @@ matrix() {
     nat_subject() { sed -n 's/.*"subject":"\([^"]*\)".*/\1/p'; }
     W="$(copy_dir "$SEED")"
     runs "[$LABEL] host with the demo native verb" "$W" RESTACT_DEMO_NATIVE=1 || return 1
-    NAT_A="$(curl -gs -H "Authorization: Bearer $ALICE" "$B/v1/sys:objects" | nat_subject)"
+    NAT_A="$(curl -gs -H "Authorization: Bearer $ALICE" "$B/act/sys:objects" | nat_subject)"
     [ -n "$NAT_A" ] && [ "$NAT_A" = "$WANT_A" ] && ok "[$LABEL] sys:objects answers alice's identifier over owner anonymous" || bad "[$LABEL] sys:objects subject is '$NAT_A', wanted '$WANT_A'"
     [ "$NAT_A" != alice ] && ok "[$LABEL] sys:objects does not answer the real name" || bad "[$LABEL] sys:objects answered the real name"
-    case "$(curl -gs "$B/v1/sys:objects")" in *'"subject":null'*) ok "[$LABEL] control: an anonymous caller reads a null subject";; *) bad "[$LABEL] anonymous sys:objects subject is not null";; esac
+    case "$(curl -gs "$B/act/sys:objects")" in *'"subject":null'*) ok "[$LABEL] control: an anonymous caller reads a null subject";; *) bad "[$LABEL] anonymous sys:objects subject is not null";; esac
     COMP_SRC='function invoke(i){ return JSON.stringify({mine: caller.subject()||null, got: JSON.parse(compose("sys:objects",""))}); }'
     [ "$(deploy_js 'pwnat:comp' '&calls=sys:objects' "$COMP_SRC" "$BOB")" = 201 ] && ok "[$LABEL] composer of sys:objects deployed by bob" || bad "[$LABEL] composer deploy failed"
     got="$(read_as "$ALICE" pwnat:comp)"
@@ -203,7 +203,7 @@ matrix() {
     W="$(copy_dir "$SEED")"
     ctl "$W" identity-key mode real; want_rc "[$LABEL] the native cell's copy switched to real" 0
     runs "[$LABEL] a disclosing host with the demo native verb" "$W" RESTACT_DEMO_NATIVE=1 RESTACT_IDENTITY_DISCLOSE_REAL=1 || return 1
-    case "$(curl -gs -H "Authorization: Bearer $ALICE" "$B/v1/sys:objects")" in *'"subject":"alice"'*) ok "[$LABEL] disclosing: sys:objects answers the real name";; *) bad "[$LABEL] disclosing: sys:objects did not answer alice";; esac
+    case "$(curl -gs -H "Authorization: Bearer $ALICE" "$B/act/sys:objects")" in *'"subject":"alice"'*) ok "[$LABEL] disclosing: sys:objects answers the real name";; *) bad "[$LABEL] disclosing: sys:objects did not answer alice";; esac
     [ "$(deploy_js 'pwnat:comp' '&calls=sys:objects' "$COMP_SRC" "$BOB")" = 201 ] && ok "[$LABEL] composer deployed on the disclosing host" || bad "[$LABEL] disclosing composer deploy failed"
     case "$(read_as "$ALICE" pwnat:comp)" in *'"subject":"alice"'*) ok "[$LABEL] disclosing: the composed native answers the real name";; *) bad "[$LABEL] disclosing: the composed native did not answer alice";; esac
     stop_host
@@ -350,11 +350,11 @@ matrix() {
   say "($LABEL) an online reset keeps the key id, so a later checkpoint still refuses a different key"
   W="$(copy_dir "$SEED")"
   runs "[$LABEL] host with reset and checkpoints on" "$W" RESTACT_ADMIN_RESET=role:wizard RESTACT_ADMIN_CHECKPOINT=role:wizard
-  code "[$LABEL] a write before the reset" 201 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"a":"1"}' "$B/v1/rst/one"
+  code "[$LABEL] a write before the reset" 201 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"a":"1"}' "$B/act/rst/one"
   code "[$LABEL] POST /admin/reset" 200 -X POST -H "Authorization: Bearer $WIZ" "$B/admin/reset"
   [ -f "$W/store/identity.key-id" ] && ok "[$LABEL] the reset kept identity.key-id" || bad "[$LABEL] the reset removed identity.key-id"
   [ "$(tr -d '[:space:]' <"$W/store/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] the reset kept identity.mode" || bad "[$LABEL] the reset removed identity.mode"
-  code "[$LABEL] a write after the reset" 201 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"a":"2"}' "$B/v1/rst/two"
+  code "[$LABEL] a write after the reset" 201 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"a":"2"}' "$B/act/rst/two"
   resp="$(curl -gs -X POST -H "Authorization: Bearer $WIZ" "$B/admin/checkpoint")"
   SNAP="$(printf '%s' "$resp" | sed -n 's/.*"snapshot":"\([^"]*\)".*/\1/p')"
   [ -n "$SNAP" ] && ok "[$LABEL] checkpoint after the reset ($SNAP)" || bad "[$LABEL] no snapshot in: $resp"
@@ -386,30 +386,30 @@ consent_matrix() {
   [ "$(deploy_js 'pwco/%7Bid%7D:claim' '&object=allow' "$CLAIM_SRC")" = 201 ] && ok "[$LABEL] claim verb deployed" || bad "[$LABEL] claim verb deploy failed"
   [ "$(deploy_js 'pwco/%7Bid%7D:ownclaim' '&object=allow&runs_as=owner' "$CLAIM_SRC")" = 201 ] && ok "[$LABEL] runs_as=owner claim verb deployed" || bad "[$LABEL] owner claim verb deploy failed"
   code "[$LABEL] props declared" 204 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" \
-    --data-binary '{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]}' "$B/v1/pwco/%7Bid%7D:claim/props"
-  for n in 1 2 3; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/pwco/$n"; done
-  get_as() { curl -gs -H "Authorization: Bearer $1" "$B/v1/pwco/$2"; }
+    --data-binary '{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]}' "$B/act/pwco/%7Bid%7D:claim/props"
+  for n in 1 2 3; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/act/pwco/$n"; done
+  get_as() { curl -gs -H "Authorization: Bearer $1" "$B/act/pwco/$2"; }
 
-  out="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $BOB" --data-binary sv "$B/v1/pwco/1:claim")"
+  out="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $BOB" --data-binary sv "$B/act/pwco/1:claim")"
   case "$out" in *403) ok "[$LABEL] a caller without the scope is refused 403";; *) bad "[$LABEL] unscoped set-subject: $out";; esac
   case "$out" in *forbidden*) ok "[$LABEL] the refusal is forbidden";; *) bad "[$LABEL] the refusal is not forbidden: $out";; esac
   case "$out" in *"set-subject needs the caller's consent to store their identity: the caller's credential must carry the identity:disclose scope (a delegated credential cannot give it); a verb deployed with runs_as=owner stores its owner's subject instead"*) ok "[$LABEL] the refusal carries the fixed message";; *) bad "[$LABEL] the refusal message differs: $out";; esac
   case "$(get_as "$BOB" 1)" in *'private note'*) bad "[$LABEL] a refused set-subject admitted bob";; *) ok "[$LABEL] nothing was stored for the refused caller";; esac
 
-  code "[$LABEL] a caller with identity:disclose succeeds" 200 -X POST -H "Authorization: Bearer $SCOPED_BOB" --data-binary sv "$B/v1/pwco/2:claim"
+  code "[$LABEL] a caller with identity:disclose succeeds" 200 -X POST -H "Authorization: Bearer $SCOPED_BOB" --data-binary sv "$B/act/pwco/2:claim"
   case "$(get_as "$BOB" 2)" in *'private note'*) ok "[$LABEL] the prop:for matcher admits the consenting caller";; *) bad "[$LABEL] the consenting caller is not admitted";; esac
   case "$(get_as "$ALICE" 2)" in *'private note'*) bad "[$LABEL] alice, not the claimant, reads the gated body";; *) ok "[$LABEL] alice, who is not named, still cannot read it";; esac
 
-  code "[$LABEL] a runs_as=owner verb succeeds for an unscoped caller" 200 -X POST -H "Authorization: Bearer $BOB" --data-binary sv "$B/v1/pwco/3:ownclaim"
+  code "[$LABEL] a runs_as=owner verb succeeds for an unscoped caller" 200 -X POST -H "Authorization: Bearer $BOB" --data-binary sv "$B/act/pwco/3:ownclaim"
   case "$(get_as "$ALICE" 3)" in *'private note'*) ok "[$LABEL] it stored the owner's subject: prop:for admits alice";; *) bad "[$LABEL] the owner's subject was not stored";; esac
   case "$(get_as "$BOB" 3)" in *'private note'*) bad "[$LABEL] the invoker was named instead of the owner";; *) ok "[$LABEL] the unscoped invoker is not named";; esac
 
   # A subscription delivery runs as its registrant (alice, unscoped): no caller consents, so none is asked for.
-  for n in 4 5; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/pwco/$n"; done
+  for n in 4 5; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/act/pwco/$n"; done
   local SUB
-  SUB="$(curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"topic":"pwco/4","target":"pwco/5:claim"}' "$B/v1/subscriptions")"
+  SUB="$(curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"topic":"pwco/4","target":"pwco/5:claim"}' "$B/act/subscriptions")"
   case "$SUB" in *'"id"'*) ok "[$LABEL] subscription registered";; *) bad "[$LABEL] subscription registration failed: $SUB";; esac
-  curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"tick"}' "$B/v1/pwco/4"
+  curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"tick"}' "$B/act/pwco/4"
   local seen=0
   for _ in $(seq 1 50); do
     case "$(get_as "$ALICE" 5)" in *'private note'*) seen=1; break;; esac
@@ -424,17 +424,17 @@ consent_matrix() {
   [ "$(deploy_js 'pwco/%7Bid%7D:mark' '&object=allow' "$MARK_SRC")" = 201 ] && ok "[$LABEL] alice's marking verb deployed" || bad "[$LABEL] alice's marking verb deploy failed"
   [ "$(deploy_js 'pwbob/%7Bid%7D:mark' '&object=allow' "$MARK_SRC" "$BOB")" = 201 ] && ok "[$LABEL] bob's public marking verb deployed" || bad "[$LABEL] bob's marking verb deploy failed"
   local POL='"$policy":{"read":["public"],"write":["public"]}' n
-  for n in 10 11 12 13 20 21 22 23; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary "{\"body\":\"x\",$POL}" "$B/v1/pwco/$n"; done
-  for n in 12 13 22 23; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $BOB" --data-binary "{\"body\":\"x\",$POL}" "$B/v1/pwbob/$n"; done
+  for n in 10 11 12 13 20 21 22 23; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary "{\"body\":\"x\",$POL}" "$B/act/pwco/$n"; done
+  for n in 12 13 22 23; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $BOB" --data-binary "{\"body\":\"x\",$POL}" "$B/act/pwbob/$n"; done
   # fired OBJ: wait for the probe's `ran`, print the object's body (empty when it never ran).
-  fired() { local b i; for i in $(seq 1 60); do b="$(curl -gs -H "Authorization: Bearer $ALICE" "$B/v1/$1")"; case "$b" in *'"ran"'*) printf '%s' "$b"; return 0;; esac; sleep 0.2; done; return 1; }
+  fired() { local b i; for i in $(seq 1 60); do b="$(curl -gs -H "Authorization: Bearer $ALICE" "$B/act/$1")"; case "$b" in *'"ran"'*) printf '%s' "$b"; return 0;; esac; sleep 0.2; done; return 1; }
   local SUBS="" SCHS=""
-  sub_to() { curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" -d "{\"topic\":\"pwco/$1\",\"target\":\"$2\"}" "$B/v1/subscriptions"; }
-  sch_to() { curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" -d "{\"target\":\"$1\",\"intervalSeconds\":1}" "$B/v1/schedules"; }
+  sub_to() { curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" -d "{\"topic\":\"pwco/$1\",\"target\":\"$2\"}" "$B/act/subscriptions"; }
+  sch_to() { curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" -d "{\"target\":\"$1\",\"intervalSeconds\":1}" "$B/act/schedules"; }
   local R10 R12 body
   R10="$(sub_to 10 pwco/11:mark)"; R12="$(sub_to 12 pwbob/12:mark)"
   case "$R10$R12" in *'"id"'*'"id"'*) ok "[$LABEL] both subscriptions registered";; *) bad "[$LABEL] subscription registration: $R10 $R12";; esac
-  for n in 10 12; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"tick"}' "$B/v1/pwco/$n"; done
+  for n in 10 12; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"tick"}' "$B/act/pwco/$n"; done
   body="$(fired pwco/11)"; case "$body" in *'"for":"'*) ok "[$LABEL] a subscription firing alice's own verb stores her subject";; *) bad "[$LABEL] alice's own verb stored nothing: $body";; esac
   body="$(fired pwbob/12)" && ok "[$LABEL] the subscription fired bob's verb (the cell is not vacuous)" || bad "[$LABEL] the subscription never fired bob's verb"
   case "$body" in *'"for"'*) bad "[$LABEL] a subscription firing bob's verb stored alice's subject for bob: $body";; *) ok "[$LABEL] a subscription firing another owner's verb stores no subject";; esac
@@ -448,7 +448,7 @@ consent_matrix() {
   body="$(fired pwbob/22)" && ok "[$LABEL] the schedule fired bob's verb (the cell is not vacuous)" || bad "[$LABEL] the schedule never fired bob's verb"
   case "$body" in *'"for"'*) bad "[$LABEL] a schedule firing bob's verb stored alice's subject for bob: $body";; *) ok "[$LABEL] a schedule firing another owner's verb stores no subject";; esac
   case "$body" in *"set-subject needs the caller's consent"*) ok "[$LABEL] the schedule firing was refused with the consent message";; *) bad "[$LABEL] the schedule's refusal is not the consent message: $body";; esac
-  for id1 in $(printf '%s\n%s' "$S1" "$S2" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); do curl -gs -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$id1"; done
+  for id1 in $(printf '%s\n%s' "$S1" "$S2" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); do curl -gs -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$B/act/schedules/$id1"; done
 
   # A third party's public verb composing alice's own set-subject-at verb steers it: the composed frame's principal
   # owns its verb, but bob's frame above it chose the route and the input, so alice's subject must not be stored.
@@ -458,26 +458,26 @@ consent_matrix() {
   [ "$(deploy_js 'pwco/%7Bid%7D:add' '&object=allow' "$ADD_SRC")" = 201 ] && ok "[$LABEL] alice's set-subject-at verb deployed" || bad "[$LABEL] alice's add verb deploy failed"
   [ "$(deploy_js 'pwbob/%7Bid%7D:proxy' '&object=allow&calls=*:add' "$PROXY_SRC" "$BOB")" = 201 ] && ok "[$LABEL] bob's public proxy deployed" || bad "[$LABEL] bob's proxy deploy failed"
   for n in 31 32 33; do
-    curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $BOB" --data-binary "{\"a\":\"1\",$POL}" "$B/v1/pwbob/$n"                    # bob's steered target
-    curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $BOB" --data-binary "{\"target\":\"pwbob/$n\",$POL}" "$B/v1/pwbob/4$n"    # its proxy object
+    curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $BOB" --data-binary "{\"a\":\"1\",$POL}" "$B/act/pwbob/$n"                    # bob's steered target
+    curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $BOB" --data-binary "{\"target\":\"pwbob/$n\",$POL}" "$B/act/pwbob/4$n"    # its proxy object
   done
   local PRX
-  PRX="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" --data-binary x "$B/v1/pwbob/431:proxy")"
+  PRX="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" --data-binary x "$B/act/pwbob/431:proxy")"
   case "$PRX" in *"set-subject needs the caller's consent"*) ok "[$LABEL] alice calling bob's proxy: the composed set-subject-at is refused with the consent message";; *) bad "[$LABEL] alice calling bob's proxy was not refused for consent: $PRX";; esac
-  case "$(curl -gs -H "Authorization: Bearer $BOB" "$B/v1/pwbob/31")" in *'"for"'*) bad "[$LABEL] bob's proxy collected alice's subject in his object";; *) ok "[$LABEL] bob's object holds no subject of alice";; esac
-  curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary "{\"body\":\"x\",$POL}" "$B/v1/pwco/60"
-  SUB="$(curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"topic":"pwco/60","target":"pwbob/432:proxy"}' "$B/v1/subscriptions")"
+  case "$(curl -gs -H "Authorization: Bearer $BOB" "$B/act/pwbob/31")" in *'"for"'*) bad "[$LABEL] bob's proxy collected alice's subject in his object";; *) ok "[$LABEL] bob's object holds no subject of alice";; esac
+  curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary "{\"body\":\"x\",$POL}" "$B/act/pwco/60"
+  SUB="$(curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"topic":"pwco/60","target":"pwbob/432:proxy"}' "$B/act/subscriptions")"
   case "$SUB" in *'"id"'*) ok "[$LABEL] subscription at bob's proxy registered";; *) bad "[$LABEL] subscription registration: $SUB";; esac
-  curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary "{\"body\":\"tick\",$POL}" "$B/v1/pwco/60"
+  curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary "{\"body\":\"tick\",$POL}" "$B/act/pwco/60"
   body="$(fired pwbob/432)" && ok "[$LABEL] the subscription fired bob's proxy (the cell is not vacuous)" || bad "[$LABEL] the subscription never fired bob's proxy"
   case "$body" in *"set-subject needs the caller's consent"*) ok "[$LABEL] the subscription's composed set-subject-at was refused with the consent message";; *) bad "[$LABEL] the subscription's compose result is not the consent refusal: $body";; esac
-  case "$(curl -gs -H "Authorization: Bearer $BOB" "$B/v1/pwbob/32")" in *'"for"'*) bad "[$LABEL] a subscription steered alice's verb into bob's object";; *) ok "[$LABEL] the subscription stored no subject of alice for bob";; esac
+  case "$(curl -gs -H "Authorization: Bearer $BOB" "$B/act/pwbob/32")" in *'"for"'*) bad "[$LABEL] a subscription steered alice's verb into bob's object";; *) ok "[$LABEL] the subscription stored no subject of alice for bob";; esac
   S3="$(sch_to pwbob/433:proxy)"
   case "$S3" in *'"id"'*) ok "[$LABEL] schedule at bob's proxy registered";; *) bad "[$LABEL] schedule registration: $S3";; esac
   body="$(fired pwbob/433)" && ok "[$LABEL] the schedule fired bob's proxy (the cell is not vacuous)" || bad "[$LABEL] the schedule never fired bob's proxy"
   case "$body" in *"set-subject needs the caller's consent"*) ok "[$LABEL] the schedule's composed set-subject-at was refused with the consent message";; *) bad "[$LABEL] the schedule's compose result is not the consent refusal: $body";; esac
-  case "$(curl -gs -H "Authorization: Bearer $BOB" "$B/v1/pwbob/33")" in *'"for"'*) bad "[$LABEL] a schedule steered alice's verb into bob's object";; *) ok "[$LABEL] the schedule stored no subject of alice for bob";; esac
-  for id1 in $(printf '%s' "$S3" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); do curl -gs -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$id1"; done
+  case "$(curl -gs -H "Authorization: Bearer $BOB" "$B/act/pwbob/33")" in *'"for"'*) bad "[$LABEL] a schedule steered alice's verb into bob's object";; *) ok "[$LABEL] the schedule stored no subject of alice for bob";; esac
+  for id1 in $(printf '%s' "$S3" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); do curl -gs -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$B/act/schedules/$id1"; done
   stop_host
 }
 

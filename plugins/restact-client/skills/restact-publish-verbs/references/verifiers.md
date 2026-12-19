@@ -5,7 +5,7 @@ An HTTP verb deployed with `verify` accepts only deliveries whose signature the 
 ## Deploy
 
 ```
-POST /v1/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true
+POST /act/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true
     &verify=github&verify_secret=ws/1/secrets/github-acme&exec=public&runs_as=owner&llm=deny
 ```
 
@@ -18,7 +18,7 @@ Requires `http=true`, `kind=action`, a concrete route (no `{id}`), `exec=public`
 
 ## The secret reference
 
-An object at the mount, for example `PUT /v1/ws/1/secrets/github-acme`:
+An object at the mount, for example `PUT /act/ws/1/secrets/github-acme`:
 
 ```json
 {"value": "<key, at least 16 bytes>", "verifiers": "[{\"route\":\"github/acme:recv\",\"owner\":\"alice\"}]"}

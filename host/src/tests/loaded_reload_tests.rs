@@ -134,13 +134,13 @@ impl Cold {
     }
 
     async fn call_as(&self, who: &str, r: &str, deadline: Duration) -> Reply {
-        call(&self.st, who, "POST", &format!("/v1/{r}"), "application/octet-stream", Vec::new(), Some(deadline)).await
+        call(&self.st, who, "POST", &format!("/act/{r}"), "application/octet-stream", Vec::new(), Some(deadline)).await
     }
 
     fn start_call(&self, who: &str, r: &str, deadline: Duration) -> tokio::task::JoinHandle<Reply> {
         let (st, who, r) = (self.st.clone(), who.to_string(), r.to_string());
         tokio::spawn(async move {
-            call(&st, &who, "POST", &format!("/v1/{r}"), "application/octet-stream", Vec::new(), Some(deadline)).await
+            call(&st, &who, "POST", &format!("/act/{r}"), "application/octet-stream", Vec::new(), Some(deadline)).await
         })
     }
 
@@ -377,7 +377,7 @@ async fn storm(seed_base: usize) -> Storm {
                             &st,
                             "alice",
                             "POST",
-                            &format!("/v1/{r}"),
+                            &format!("/act/{r}"),
                             "application/octet-stream",
                             Vec::new(),
                             Some(Duration::from_secs(60)),
@@ -506,7 +506,7 @@ async fn w8_an_anonymous_deploy_on_an_open_host_charges_the_anonymous_key() {
     let (status, text) = req(
         &st,
         "POST",
-        &format!("/v1/modules?verb={}&wall_ms=30000", route("anon")),
+        &format!("/act/modules?verb={}&wall_ms=30000", route("anon")),
         None,
         "application/wasm",
         bytes.clone(),
@@ -527,11 +527,11 @@ async fn w8_an_anonymous_rollback_and_policy_write_charge_the_anonymous_key() {
     seeder.deploy(&pr, &pol, opts(Some("bob"))).expect("deploy the policy verb");
     let (st, exec) = world(store, false);
     let body = format!(r#"{{"sha256":"{}"}}"#, sha256_hex(&old)).into_bytes();
-    let (status, text) = req(&st, "POST", &format!("/v1/{rb}/rollback"), None, "application/json", body).await;
+    let (status, text) = req(&st, "POST", &format!("/act/{rb}/rollback"), None, "application/json", body).await;
     assert!(status.is_success(), "{status} {text}");
     charged_to(&exec, &sha256_hex(&old), "anonymous", "an anonymous rollback on an open host");
     let (status, text) =
-        req(&st, "PUT", &format!("/v1/{pr}/policy"), None, "application/json", br#"{"execute":["public"]}"#.to_vec())
+        req(&st, "PUT", &format!("/act/{pr}/policy"), None, "application/json", br#"{"execute":["public"]}"#.to_vec())
             .await;
     assert!(status.is_success(), "{status} {text}");
     charged_to(&exec, &sha256_hex(&pol), "anonymous", "an anonymous policy write on an open host");
@@ -544,7 +544,7 @@ async fn w8_a_deploy_by_a_named_caller_over_http_charges_that_caller() {
     let (status, text) = req(
         &st,
         "POST",
-        &format!("/v1/modules?verb={}&wall_ms=30000", route("named")),
+        &format!("/act/modules?verb={}&wall_ms=30000", route("named")),
         Some("alice"),
         "application/wasm",
         bytes.clone(),
@@ -644,7 +644,7 @@ async fn w8_a_put_firing_a_hook_registered_by_someone_else_charges_the_writer() 
         let (status, text) = req(
             &st,
             "PUT",
-            &format!("/v1/{root}/o1"),
+            &format!("/act/{root}/o1"),
             Some("carol"),
             "application/json",
             format!(r#"{{"n":{n}}}"#).into_bytes(),
@@ -663,11 +663,11 @@ async fn w8_a_delete_firing_a_hook_registered_by_someone_else_charges_the_delete
     let shas = hook_shas(&seeder, &root, &["onDelete"], 820);
     let (st, exec) = world(store, true);
     let (status, text) =
-        req(&st, "PUT", &format!("/v1/{root}/o1"), Some("carol"), "application/json", br#"{"n":1}"#.to_vec()).await;
+        req(&st, "PUT", &format!("/act/{root}/o1"), Some("carol"), "application/json", br#"{"n":1}"#.to_vec()).await;
     assert!(status.is_success(), "carol's PUT: {status} {text}");
     assert!(!probe::contains(&exec, &shas[0]), "setup: the onDelete hook has not run before the DELETE");
     let (status, text) =
-        req(&st, "DELETE", &format!("/v1/{root}/o1"), Some("carol"), "application/json", Vec::new()).await;
+        req(&st, "DELETE", &format!("/act/{root}/o1"), Some("carol"), "application/json", Vec::new()).await;
     assert!(status.is_success(), "carol's DELETE: {status} {text}");
     hooks_charged_to(&exec, &shas, "principal:carol", "the onDelete hook bob registered, fired by carol's DELETE");
 }
@@ -691,7 +691,7 @@ async fn w8_a_capability_write_firing_a_hook_charges_the_root_caller() {
     let shas = hook_shas(&seeder, &root, &["onCreate", "onChange"], 830);
     let (st, exec) = world(store, true);
     let (status, text) =
-        req(&st, "POST", &format!("/v1/{root}:run"), Some("carol"), "application/octet-stream", Vec::new()).await;
+        req(&st, "POST", &format!("/act/{root}:run"), Some("carol"), "application/octet-stream", Vec::new()).await;
     assert!(status.is_success(), "carol's call: {status} {text}");
     charged_to(&exec, &sha256_hex(&verb), "principal:carol", "the writing verb");
     hooks_charged_to(&exec, &shas, "principal:carol", "the hook bob registered, fired by the verb's write under carol");
@@ -709,7 +709,7 @@ async fn w8_a_schedules_call_charges_its_registrant() {
     seeder.deploy(&target, &bytes, owned).expect("deploy the target as alice");
     let (st, exec) = world(store, true);
     let body = format!(r#"{{"target":"{target}","intervalSeconds":10}}"#).into_bytes();
-    let (status, text) = req(&st, "POST", "/v1/schedules", Some("carol"), "application/json", body).await;
+    let (status, text) = req(&st, "POST", "/act/schedules", Some("carol"), "application/json", body).await;
     assert_eq!(status, StatusCode::CREATED, "{text}");
     assert!(!probe::contains(&exec, &sha256_hex(&bytes)), "setup: nothing has fired yet");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();

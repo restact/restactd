@@ -16,7 +16,7 @@
 //! verb over HTTP, and greps the child's captured stderr — mirroring the
 //! `scripts/*-test.sh` house convention, but as a `cargo test`-able harness.
 //!
-//! Fixture: a JS verb deployed via `POST /v1/modules?...&lang=text/javascript`
+//! Fixture: a JS verb deployed via `POST /act/modules?...&lang=text/javascript`
 //! (the js-runner wasm component, `RESTACT_JS_RUNNER_WASM`). Its ambient
 //! global `log(msg)` calls `host.log(Info, msg)`
 //! (`examples/js-runner/src/lib.rs:332-334`), giving every test attacker
@@ -264,7 +264,7 @@ impl HostProc {
     }
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str, extra_qs: &[(&str, &str)], bearer: Option<&str>) -> u16 {
-        let url = format!("{}/v1/modules", self.base);
+        let url = format!("{}/act/modules", self.base);
         let mut req = http()
             .post(&url)
             .header("Content-Type", "text/javascript")
@@ -283,7 +283,7 @@ impl HostProc {
     }
 
     fn put_policy(&self, route: &str, json_body: &str, bearer: Option<&str>) -> u16 {
-        let url = format!("{}/v1/{route}/policy", self.base);
+        let url = format!("{}/act/{route}/policy", self.base);
         let mut req = http().put(&url).header("Content-Type", "application/json");
         if let Some(b) = bearer {
             req = req.header("Authorization", &format!("Bearer {b}"));
@@ -292,7 +292,7 @@ impl HostProc {
     }
 
     fn post_route(&self, route: &str, body: &str, bearer: Option<&str>) -> u16 {
-        let url = format!("{}/v1/{route}", self.base);
+        let url = format!("{}/act/{route}", self.base);
         let mut req = http().post(&url);
         if let Some(b) = bearer {
             req = req.header("Authorization", &format!("Bearer {b}"));
@@ -313,7 +313,7 @@ impl HostProc {
     /// the fix-round T-I5 pin to set `Prefer: respond-async`, which none of
     /// the other helpers expose.
     fn post_route_headers(&self, route: &str, body: &str, extra_headers: &[(&str, &str)], bearer: Option<&str>) -> u16 {
-        let url = format!("{}/v1/{route}", self.base);
+        let url = format!("{}/act/{route}", self.base);
         let mut req = http().post(&url);
         for (k, v) in extra_headers {
             req = req.header(*k, *v);
@@ -700,7 +700,7 @@ fn adr0100_d10_access_log_escapes_newline_in_object_path() {
     // colon-free (`forged-line`, not `notice: forged`) to isolate the
     // escaping assertion from that routing ambiguity. See the report for
     // this decision.
-    let status = host.get_url("/v1/a%0Aforged-line", None);
+    let status = host.get_url("/act/a%0Aforged-line", None);
     assert!(
         status == 404 || status == 200,
         "expected a bare-object GET to resolve (404 absent or 200 present), got {status}"
@@ -738,7 +738,7 @@ fn adr0100_d10_access_log_escapes_newline_in_subject() {
     let secret = "test-secret-padding-to-32-bytes-or-more";
     let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)]);
     let token = mint_hs256(secret, "bob\nforged-subject-line");
-    let status = host.get_url("/v1/probe-subject/1", Some(&token));
+    let status = host.get_url("/act/probe-subject/1", Some(&token));
     // A control character in an HS256 subject is refused on every ordinary path
     // (restact#325), so no authentication path admits a newline subject; subject
     // escaping stays covered by the `egress::escape_field` unit tests.
@@ -769,24 +769,24 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     );
     let alice = mint_hs256(secret, "alice");
 
-    // Site 1: GET /v1 (collection listing) — lib.rs:2237.
-    assert_eq!(host.get_url("/v1", None), 200);
+    // Site 1: GET /act (collection listing) — lib.rs:2237.
+    assert_eq!(host.get_url("/act", None), 200);
     host.settle();
     let s1 = host.stderr_text();
     assert_eq!(
-        count_occurrences(&s1, "access method=GET path=/v1 subject="),
+        count_occurrences(&s1, "access method=GET path=/act subject="),
         1,
-        "GET /v1 should log exactly one access line; stderr:\n{s1}"
+        "GET /act should log exactly one access line; stderr:\n{s1}"
     );
 
     // Site 4/5: bare-object data plane exit — a PUT then a GET, lib.rs:2783.
     assert_eq!(
-        host.get_url("/v1/sitepin/obj", None).min(999),
+        host.get_url("/act/sitepin/obj", None).min(999),
         404 // absent-then-created below; first read is a miss, still logs
     );
     let before = host.stderr_len();
     let put_status = {
-        let url = format!("{}/v1/sitepin/obj", host.base);
+        let url = format!("{}/act/sitepin/obj", host.base);
         status_of(
             http()
                 .put(&url)
@@ -803,7 +803,7 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     let after = host.stderr_text();
     let new_slice = &after[before.min(after.len())..];
     assert_eq!(
-        count_occurrences(new_slice, "access method=PUT path=/v1/sitepin/obj subject="),
+        count_occurrences(new_slice, "access method=PUT path=/act/sitepin/obj subject="),
         1,
         "bare-object PUT should log exactly one access line; new stderr:\n{new_slice}"
     );
@@ -821,19 +821,19 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
         201
     );
     let before2 = host.stderr_len();
-    assert_eq!(host.get_url("/v1/acc/1", None), 200);
+    assert_eq!(host.get_url("/act/acc/1", None), 200);
     host.settle();
     let after2 = host.stderr_text();
     let slice2 = &after2[before2.min(after2.len())..];
     assert_eq!(
-        count_occurrences(slice2, "access method=GET path=/v1/acc/1 subject="),
+        count_occurrences(slice2, "access method=GET path=/act/acc/1 subject="),
         1,
         "accessor-dispatched GET should log exactly one access line; new stderr:\n{slice2}"
     );
 
     // Site 2: `?meta=` facet read (lib.rs:2698) — policy facet on sitepin/obj.
     let before3 = host.stderr_len();
-    let meta_status = host.get_url("/v1/sitepin/obj?meta=policy", Some(&alice));
+    let meta_status = host.get_url("/act/sitepin/obj?meta=policy", Some(&alice));
     assert!(
         meta_status == 200 || meta_status == 401 || meta_status == 403,
         "unexpected ?meta=policy status {meta_status}"
@@ -847,12 +847,12 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
         "the ?meta= facet read should log exactly one access line; new stderr:\n{slice3}"
     );
 
-    // Site 6: POST /v1/schedules registration create (registrations.rs:423).
+    // Site 6: POST /act/schedules registration create (registrations.rs:423).
     assert_eq!(host.deploy_js("schedtgt:t7", "action", LOG_PASSTHROUGH, &[], Some(&alice)), 201);
     let before4 = host.stderr_len();
     let sched_body = r#"{"target":"schedtgt:t7","intervalSeconds":10}"#;
     let sched_status = {
-        let url = format!("{}/v1/schedules", host.base);
+        let url = format!("{}/act/schedules", host.base);
         status_of(
             http()
                 .post(&url)
@@ -866,13 +866,13 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     let after4 = host.stderr_text();
     let slice4 = &after4[before4.min(after4.len())..];
     assert_eq!(
-        count_occurrences(slice4, "access method=POST path=/v1/schedules subject="),
+        count_occurrences(slice4, "access method=POST path=/act/schedules subject="),
         1,
         "schedule creation should log exactly one access line; new stderr:\n{slice4}"
     );
     // Extract the created id for the delete site below.
     let sched_id = {
-        let list_url = format!("{}/v1/schedules", host.base);
+        let list_url = format!("{}/act/schedules", host.base);
         let body = http()
             .get(&list_url)
             .header("Authorization", &format!("Bearer {alice}"))
@@ -891,24 +891,24 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
             .unwrap_or_default()
     };
 
-    // Site 7: DELETE /v1/schedules/{id} (registrations.rs:527).
+    // Site 7: DELETE /act/schedules/{id} (registrations.rs:527).
     if !sched_id.is_empty() {
         let before5 = host.stderr_len();
-        let del_url = format!("{}/v1/schedules/{sched_id}", host.base);
+        let del_url = format!("{}/act/schedules/{sched_id}", host.base);
         let del_status = status_of(http().delete(&del_url).header("Authorization", &format!("Bearer {alice}")).call());
         assert_eq!(del_status, 204, "alice deleting her own schedule should succeed");
         host.settle();
         let after5 = host.stderr_text();
         let slice5 = &after5[before5.min(after5.len())..];
         assert_eq!(
-            count_occurrences(slice5, &format!("access method=DELETE path=/v1/schedules/{sched_id} subject=")),
+            count_occurrences(slice5, &format!("access method=DELETE path=/act/schedules/{sched_id} subject=")),
             1,
             "schedule deletion should log exactly one access line; new stderr:\n{slice5}"
         );
     }
 
     // Site 8: POST /tokens/sub mint (sub_tokens.rs:328) — pinned BYTE-FOR-
-    // BYTE per the brief: it keeps its current `/tokens/sub` form (no `/v1`
+    // BYTE per the brief: it keeps its current `/tokens/sub` form (no `/act`
     // prefix, unlike every other site).
     let before6 = host.stderr_len();
     let sub_url = format!("{}/tokens/sub", host.base);
@@ -927,7 +927,7 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
             count_occurrences(slice6, "access method=POST path=/tokens/sub subject="),
             1,
             "sub-token mint should log exactly one access line at the byte-for-byte \
-             `/tokens/sub` (no /v1 prefix) form; new stderr:\n{slice6}"
+             `/tokens/sub` (no /act prefix) form; new stderr:\n{slice6}"
         );
     }
 }
@@ -948,11 +948,11 @@ fn adr0100_d10_access_log_invocations_switch_gates_the_invocation_branch() {
         let after = host.stderr_text();
         let slice = &after[before.min(after.len())..];
         assert_eq!(
-            count_occurrences(slice, "access method=POST path=/v1/invlog:t8a subject="),
+            count_occurrences(slice, "access method=POST path=/act/invlog:t8a subject="),
             1,
             "with RESTACT_ACCESS_LOG=1 and RESTACT_ACCESS_LOG_INVOCATIONS=1, a verb invocation \
              must log exactly one access line naming the matched concrete route \
-             (path=/v1/invlog:t8a); new stderr:\n{slice}"
+             (path=/act/invlog:t8a); new stderr:\n{slice}"
         );
     }
 
@@ -968,7 +968,7 @@ fn adr0100_d10_access_log_invocations_switch_gates_the_invocation_branch() {
         let after = host.stderr_text();
         let slice = &after[before.min(after.len())..];
         assert!(
-            !slice.contains("path=/v1/invlog:t8b"),
+            !slice.contains("path=/act/invlog:t8b"),
             "RESTACT_ACCESS_LOG alone must not log verb invocations (the count-preserving \
              control); new stderr:\n{slice}"
         );
@@ -1018,7 +1018,7 @@ const LOG_SIZE_THEN_RATE: &str =
 // operator-facing `access …` line. Review probe 1, reproduced live before
 // this commit (see report): the raw route splits the one `eprintln!` call
 // into two physical stderr lines, and the second IS the guest's forged text,
-// verbatim `access method=DELETE path=/v1/victim subject=alice status=204:noisy log info] hi`.
+// verbatim `access method=DELETE path=/act/victim subject=alice status=204:noisy log info] hi`.
 
 fn adr0100_fix_t_b1_guest_log_names_the_deployed_pattern_and_cannot_forge_an_access_line() {
     let runner = require_js_runner!();
@@ -1036,7 +1036,7 @@ fn adr0100_fix_t_b1_guest_log_names_the_deployed_pattern_and_cannot_forge_an_acc
     // are what let `Registry::resolve`'s ancestor walk still match the
     // 2-segment `ws/{id}` pattern using only the first two path segments,
     // exactly as the review's probe 1 demonstrated live.
-    let forged = "x%0Aaccess%20method=DELETE%20path=/v1/victim%20subject=alice%20status=204";
+    let forged = "x%0Aaccess%20method=DELETE%20path=/act/victim%20subject=alice%20status=204";
     let route = format!("ws/{forged}:noisy");
     assert_eq!(
         host.post_route(&route, "hi", None),
@@ -1241,7 +1241,7 @@ fn an_over_long_idempotency_key_refusal_logs_one_access_line_on_both_arms() {
 
     // Accessor arm.
     let before = host.stderr_len();
-    let url = format!("{}/v1/idemacc/1", host.base);
+    let url = format!("{}/act/idemacc/1", host.base);
     let st = status_of(
         http()
             .put(&url)
@@ -1256,7 +1256,7 @@ fn an_over_long_idempotency_key_refusal_logs_one_access_line_on_both_arms() {
     let lines: Vec<&str> = slice.lines().filter(|l| l.starts_with("access ")).collect();
     assert_eq!(lines.len(), 1, "the accessor-arm refusal must log exactly one access line:\n{slice}");
     assert!(
-        lines[0].contains("status=400") && lines[0].contains("path=/v1/idemacc/1"),
+        lines[0].contains("status=400") && lines[0].contains("path=/act/idemacc/1"),
         "the line carries the 400: {}",
         lines[0]
     );
@@ -1409,8 +1409,8 @@ fn adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included() {
 // text must not let a first-occurrence parser read the ATTACKER's
 // `subject=`/`status=` before the host's own real ones. Review B4(a),
 // reproduced live at d26982d (unauthenticated, no deploy needed):
-//   GET /v1/axx/y2%20subject=root%20status=200%20z  (404, no verb needed)
-//   -> access method=GET path=/v1/axx/y2 subject=root status=200 z \
+//   GET /act/axx/y2%20subject=root%20status=200%20z  (404, no verb needed)
+//   -> access method=GET path=/act/axx/y2 subject=root status=200 z \
 //        subject=anonymous status=404
 // A first-occurrence parser reads `subject=root status=204` as the record —
 // R8 fixes this by escaping the SPACE (0x20) in `path=`/`subject=`, so the
@@ -1420,7 +1420,7 @@ fn adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included() {
 fn adr0100_fix_t_b4a_access_line_path_field_with_embedded_kv_pairs_stays_one_token_r8() {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1")]);
-    let status = host.get_url("/v1/axx/y2%20subject=root%20status=200%20z", None);
+    let status = host.get_url("/act/axx/y2%20subject=root%20status=200%20z", None);
     assert!(
         status == 404 || status == 200,
         "expected a bare-object GET to resolve (404 absent or 200 present), got {status}"
@@ -1446,10 +1446,10 @@ fn adr0100_fix_t_b4a_access_line_path_field_with_embedded_kv_pairs_stays_one_tok
     );
 
     assert!(
-        line.contains(r"path=/v1/axx/y2\x20subject=root\x20status=200\x20z"),
+        line.contains(r"path=/act/axx/y2\x20subject=root\x20status=200\x20z"),
         "R8: the decoded path's embedded spaces must each escape to `\\x20`, making `path=` \
-         ONE token (`path=/v1/axx/y2\\x20subject=root\\x20status=200\\x20z`) instead of \
-         splitting into `path=/v1/axx/y2 subject=root status=200 z`; full line:\n{line}"
+         ONE token (`path=/act/axx/y2\\x20subject=root\\x20status=200\\x20z`) instead of \
+         splitting into `path=/act/axx/y2 subject=root status=200 z`; full line:\n{line}"
     );
 }
 
@@ -1467,7 +1467,7 @@ fn adr0100_fix_t_b4b_jwt_subject_with_embedded_status_stays_one_token_r8() {
     let secret = "test-secret-padding-to-32-bytes-or-more";
     let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)]);
     let token = mint_hs256(secret, "root status=200");
-    let status = host.get_url("/v1/b4bprobe/1", Some(&token));
+    let status = host.get_url("/act/b4bprobe/1", Some(&token));
     assert!(status == 404 || status == 200, "unexpected status {status} probing the data plane");
     host.settle();
     let stderr = host.stderr_text();
@@ -1505,7 +1505,7 @@ fn adr0100_fix_t_b4b_jwt_subject_with_embedded_status_stays_one_token_r8() {
 // let the marker's `route=` field forge the very abuse signal D6's marker
 // exists to carry. Review B4(b), reproduced live at d26982d:
 //   deploy ?verb=inj n=0 reason=none window=99999s/{id}:noisy -> 201
-//   POST /v1/inj%20n=0%20reason=none%20window=99999s/x:noisy  -> 200
+//   POST /act/inj%20n=0%20reason=none%20window=99999s/x:noisy  -> 200
 //   -> telemetry: guest log dropped route=inj n=0 reason=none \
 //        window=99999s/{id}:noisy n=1 reason=size window=60s
 // A first-occurrence parser reads `n=0 reason=none window=99999s` —
@@ -1579,7 +1579,7 @@ fn adr0100_fix_t_b4c_marker_and_guest_line_route_field_stays_one_token_r8() {
 fn adr0100_fix_t_b4d_tab_in_object_path_is_escaped_not_passed_through_r8() {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1")]);
-    let status = host.get_url("/v1/a%09tabbed", None);
+    let status = host.get_url("/act/a%09tabbed", None);
     assert!(
         status == 404 || status == 200,
         "expected a bare-object GET to resolve (404 absent or 200 present), got {status}"
@@ -1590,7 +1590,7 @@ fn adr0100_fix_t_b4d_tab_in_object_path_is_escaped_not_passed_through_r8() {
     assert_eq!(access_lines.len(), 1, "expected exactly one access line; got {}:\n{stderr}", access_lines.len());
     let line = access_lines[0];
     assert!(
-        line.contains(r"path=/v1/a\x09tabbed"),
+        line.contains(r"path=/act/a\x09tabbed"),
         "R8: a tab in the object path must be escaped to `\\x09`, forming ONE unsplittable \
          `path=` token; `escape_for_audit`'s deliberate pass-through of `\\t` must not carry \
          into the new shared `escape_field` helper; full line:\n{line}"

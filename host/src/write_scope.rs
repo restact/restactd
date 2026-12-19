@@ -1,6 +1,6 @@
 //! The invocation write scope (ADR-0187): the `Restact-Write-Scope` request field bounds what one request may write.
 //!
-//! The value is an RFC 9651 List of 1 to 16 Strings (no parameters), each an object path as written after `/v1/`, or the
+//! The value is an RFC 9651 List of 1 to 16 Strings (no parameters), each an object path as written after `/act/`, or the
 //! single Token `none`. The scope only ever turns an allow into a deny: it is parsed here, from the request, and carried by
 //! the host, never by a `Principal` or by a guest. This module holds the parser, the two request layers (the gate that
 //! refuses a malformed or misplaced field before anything runs, and the layer that echoes an applied scope) and the data
@@ -206,12 +206,12 @@ fn parse_string(b: &[u8], i: usize) -> Option<(String, usize)> {
     None
 }
 
-/// RFC 3986 `pchar` or `/`: what a path after `/v1/` may be spelled with. A space, a brace or a quote is not.
+/// RFC 3986 `pchar` or `/`: what a path after `/act/` may be spelled with. A space, a brace or a quote is not.
 fn is_path_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@/".contains(&c)
 }
 
-/// A member as the `/v1/{*path}` extractor would see it (one percent-decode), if it names one concrete, addressable
+/// A member as the `/act/{*path}` extractor would see it (one percent-decode), if it names one concrete, addressable
 /// object. A verb, a `*` and a `{...}` segment are refused: the scope names objects, as ADR-0108's `readers:` does.
 fn decode_member(raw: &str) -> Option<String> {
     if !raw.bytes().all(is_path_byte) {
@@ -286,8 +286,8 @@ pub(crate) struct EchoSlot(Arc<OnceLock<HeaderValue>>);
 
 /// Which kind of route a request matched, as far as the field is concerned.
 enum Route {
-    /// `/v1/{*path}`: the dispatcher decides from the decoded path whether the route reads the field.
-    V1,
+    /// `/act/{*path}`: the dispatcher decides from the decoded path whether the route reads the field.
+    Act,
     /// `/mcp`: the facet reads the field on a tool call.
     Facet,
     /// Every other route, the fallback and an unmatched path: no rule for the field, so it is refused.
@@ -296,7 +296,7 @@ enum Route {
 
 fn classify(req: &axum::extract::Request) -> Route {
     match req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str()) {
-        Some("/v1/{*path}") => Route::V1,
+        Some("/act/{*path}") => Route::Act,
         Some(p) if p == "/mcp" || p.starts_with("/mcp/") => Route::Facet,
         _ => Route::Other,
     }
@@ -315,13 +315,13 @@ pub(crate) async fn gate_layer(mut req: axum::extract::Request, next: axum::midd
     }
     match (classify(&req), parse_headers(req.headers())) {
         (Route::Other, _) => return refuse("this route does not take Restact-Write-Scope"),
-        (Route::V1, Parsed::Malformed(m)) => return refuse(m),
-        (Route::V1, Parsed::Valid(scope)) => {
+        (Route::Act, Parsed::Malformed(m)) => return refuse(m),
+        (Route::Act, Parsed::Valid(scope)) => {
             let slot = req.extensions().get::<EchoSlot>().cloned();
             req.extensions_mut().insert(RequestWriteScope { scope, slot });
         }
         // The facet decides per message; an absent field cannot reach here.
-        (Route::Facet, _) | (Route::V1, Parsed::Absent) => {}
+        (Route::Facet, _) | (Route::Act, Parsed::Absent) => {}
     }
     next.run(req).await
 }

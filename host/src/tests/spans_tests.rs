@@ -26,7 +26,7 @@
 //! js_runner.wasm` is required — the wasm DEMO/WC/SUM fixtures `http_tests.rs`
 //! uses are NOT built in this worktree (confirmed before writing this file),
 //! so every scenario below is authored as a `text/javascript` source verb
-//! through the shared js-runner, deployed via `POST /v1/modules?...&lang=
+//! through the shared js-runner, deployed via `POST /act/modules?...&lang=
 //! text/javascript`. Every test SKIPS with an `eprintln!` (never a silent
 //! pass) if that one artifact is absent, matching `http_tests.rs`'s own
 //! `require!` idiom.
@@ -184,7 +184,7 @@ async fn post_as(state: &Arc<AppState>, uri: &str, token: &str, body: &str) -> (
 async fn deploy_js(state: &Arc<AppState>, query: &str, src: &str) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000"))
+        .uri(format!("/act/modules?{query}&lang=text/javascript&wall_ms=30000"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(src.to_string()))
         .unwrap();
@@ -196,7 +196,7 @@ async fn deploy_js(state: &Arc<AppState>, query: &str, src: &str) {
 async fn deploy_js_as(state: &Arc<AppState>, query: &str, token: &str, src: &str) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000"))
+        .uri(format!("/act/modules?{query}&lang=text/javascript&wall_ms=30000"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(src.to_string()))
@@ -213,7 +213,7 @@ async fn deploy_js_as(state: &Arc<AppState>, query: &str, token: &str, src: &str
 async fn deploy_js_hdr(state: &Arc<AppState>, query: &str, hdr: (&str, &str), src: &str) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000"))
+        .uri(format!("/act/modules?{query}&lang=text/javascript&wall_ms=30000"))
         .header(hdr.0, hdr.1)
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(src.to_string()))
@@ -284,7 +284,7 @@ async fn http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route()
     // `install_capture()` must start AFTER the deploy —
     // once `http.server` becomes router-wide (this file's new
     // `http_server_and_auth_spans_are_router_wide_for_a_management_deploy_
-    // request` pin below), a management deploy (`POST /v1/modules`) under
+    // request` pin below), a management deploy (`POST /act/modules`) under
     // the SAME capture window would add a second `http.server` span here,
     // making `servers.len() == 1` brittle for the wrong reason (the deploy,
     // not the GET under test). Capturing only the driven request selects it
@@ -295,7 +295,7 @@ async fn http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route()
     // `server.address` is grammar-checked, so an absent Host header would
     // leave the field simply ABSENT rather than present-and-empty — a valid
     // Host header keeps the field present, as the comment above explains.
-    let (s, b) = get_hdr(&st, "/v1/spans:echo?input=hi", ("host", "example.test")).await;
+    let (s, b) = get_hdr(&st, "/act/spans:echo?input=hi", ("host", "example.test")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let servers = layer.spans_named("http.server");
@@ -377,30 +377,30 @@ async fn adr0194_embedder_get_slash_records_http_route() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // 1b. ADR-0100 D4 "one trace per inbound HTTP request":
-//     `http.server` is ROUTER-WIDE, not scoped to `/v1/{*path}`:
+//     `http.server` is ROUTER-WIDE, not scoped to `/act/{*path}`:
 //     `server/router.rs`'s router applies
 //     `http_server_span_middleware` at the outermost router layer, so
-//     `GET /v1`, `GET /operations/{id}`, and every static management route
-//     (`/v1/modules`, `/v1/schedules`, …) get exactly one http.server span.
+//     `GET /act`, `GET /operations/{id}`, and every static management route
+//     (`/act/modules`, `/act/schedules`, …) get exactly one http.server span.
 // ═════════════════════════════════════════════════════════════════════════
 
 async fn http_server_span_is_router_wide_for_the_object_collection_route() {
     let (layer, _guard) = install_capture();
     let st = js_state();
 
-    let (s, b) = get(&st, "/v1").await;
+    let (s, b) = get(&st, "/act").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let servers = layer.spans_named("http.server");
     assert_eq!(
         servers.len(),
         1,
-        "GET /v1 (list_objects_handler, a static route today unwrapped by \
+        "GET /act (list_objects_handler, a static route today unwrapped by \
          http_server_span_middleware) must produce exactly one http.server \
          span; captured: {:?}",
         layer.spans()
     );
-    assert_eq!(servers[0].fields.get("http.route").map(String::as_str), Some("/v1"), "got {:?}", servers[0].fields);
+    assert_eq!(servers[0].fields.get("http.route").map(String::as_str), Some("/act"), "got {:?}", servers[0].fields);
 }
 
 async fn http_server_span_is_router_wide_for_an_operation_item_route() {
@@ -409,7 +409,7 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
     deploy_js(&st, "verb=spans:opitem&kind=action", "function invoke(i){ return i; }").await;
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/spans:opitem")
+        .uri("/act/spans:opitem")
         .header("prefer", "respond-async")
         .body(Body::from("hi"))
         .unwrap();
@@ -495,7 +495,7 @@ async fn async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace
     let (layer, _guard) = install_capture();
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/spans:asynccarry")
+        .uri("/act/spans:asynccarry")
         .header("prefer", "respond-async")
         .body(Body::from("hi"))
         .unwrap();
@@ -527,7 +527,7 @@ async fn async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace
         .iter()
         .filter(|s| {
             s.fields.get("http.request.method").map(String::as_str) == Some("POST")
-                && s.fields.get("http.route").map(String::as_str) == Some("/v1/{*path}")
+                && s.fields.get("http.route").map(String::as_str) == Some("/act/{*path}")
         })
         .collect();
     assert_eq!(
@@ -625,7 +625,7 @@ async fn http_server_and_auth_spans_are_router_wide_for_a_management_deploy_requ
     assert_eq!(
         servers.len(),
         1,
-        "a management deploy (POST /v1/modules, a static route today \
+        "a management deploy (POST /act/modules, a static route today \
          unwrapped by http_server_span_middleware) must produce exactly one \
          http.server span, per D4's \"one trace per inbound HTTP request\"; \
          captured: {:?}",
@@ -633,14 +633,14 @@ async fn http_server_and_auth_spans_are_router_wide_for_a_management_deploy_requ
     );
     assert_eq!(
         servers[0].fields.get("http.route").map(String::as_str),
-        Some("/v1/modules"),
+        Some("/act/modules"),
         "got {:?}",
         servers[0].fields
     );
 
     // B3's second half: a management request must ALSO get its own
-    // restact.auth span (today only the /v1/{*path} wildcard's
-    // `handle_v1_inner` creates one), parented under THIS request's
+    // restact.auth span (today only the /act/{*path} wildcard's
+    // `handle_act_inner` creates one), parented under THIS request's
     // http.server span.
     let auths = layer.spans_named("restact.auth");
     assert_eq!(
@@ -658,7 +658,7 @@ async fn http_server_and_auth_spans_are_router_wide_for_a_management_deploy_requ
 }
 
 /// The same http.server → restact.auth parent-chain
-/// pin as the management-deploy test above, for the ORDINARY (`/v1/{*path}`)
+/// pin as the management-deploy test above, for the ORDINARY (`/act/{*path}`)
 /// dispatch path — a `CapturedSpan.parent` id comparison, not just a name
 /// match (two spans can share a name; only the id proves parentage). This
 /// leg of the chain was already wired by B.5a, so it is a REGRESSION guard
@@ -670,7 +670,7 @@ async fn auth_span_is_a_child_of_http_server_for_an_ordinary_verb_dispatch() {
     deploy_js(&st, "verb=spans:authparent&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    let (s, b) = get(&st, "/v1/spans:authparent?input=hi").await;
+    let (s, b) = get(&st, "/act/spans:authparent?input=hi").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let servers = layer.spans_named("http.server");
@@ -708,7 +708,7 @@ async fn http_request_method_falls_back_to_other_for_a_non_standard_method() {
     let sentinel = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJQUk9CRS1TRU5USU5FTCJ9.c2lnbmF0dXJlLXNlbnRpbmVs";
     let req = Request::builder()
         .method(sentinel)
-        .uri("/v1/spans:i1method?input=hi")
+        .uri("/act/spans:i1method?input=hi")
         .header("host", "example.test")
         .body(Body::empty())
         .unwrap();
@@ -737,7 +737,7 @@ async fn url_scheme_is_absent_for_a_non_http_https_scheme() {
     deploy_js(&st, "verb=spans:i1scheme&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    let uri: axum::http::Uri = "secret-scheme-sentinel://example.test/v1/spans:i1scheme?input=hi".parse().unwrap();
+    let uri: axum::http::Uri = "secret-scheme-sentinel://example.test/act/spans:i1scheme?input=hi".parse().unwrap();
     let req = Request::builder().method("GET").uri(uri).header("host", "example.test").body(Body::empty()).unwrap();
     let (_s, _b) = send(&st, req).await;
 
@@ -794,27 +794,27 @@ async fn sub_token_mint_gets_exactly_one_auth_span_child_of_http_server() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    let _ = post_as(&st, "/v1/tokens/sub", &alice, "{}").await;
+    let _ = post_as(&st, "/act/tokens/sub", &alice, "{}").await;
 
-    assert_auth_span_is_a_child_of_http_server(&layer, "POST /v1/tokens/sub (sub-token mint)");
+    assert_auth_span_is_a_child_of_http_server(&layer, "POST /act/tokens/sub (sub-token mint)");
 }
 
 async fn schedule_create_gets_exactly_one_auth_span_child_of_http_server() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    let _ = post_as(&st, "/v1/schedules", &alice, "{}").await;
+    let _ = post_as(&st, "/act/schedules", &alice, "{}").await;
 
-    assert_auth_span_is_a_child_of_http_server(&layer, "POST /v1/schedules (schedule create)");
+    assert_auth_span_is_a_child_of_http_server(&layer, "POST /act/schedules (schedule create)");
 }
 
 async fn subscription_create_gets_exactly_one_auth_span_child_of_http_server() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    let _ = post_as(&st, "/v1/subscriptions", &alice, "{}").await;
+    let _ = post_as(&st, "/act/subscriptions", &alice, "{}").await;
 
-    assert_auth_span_is_a_child_of_http_server(&layer, "POST /v1/subscriptions (subscription create)");
+    assert_auth_span_is_a_child_of_http_server(&layer, "POST /act/subscriptions (subscription create)");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -833,7 +833,7 @@ async fn server_address_is_absent_for_an_oversized_host_header() {
     let (layer, _guard) = install_capture();
 
     let huge_host = "a".repeat(300);
-    let (s, b) = get_hdr(&st, "/v1/spans:hostoversized?input=hi", ("host", &huge_host)).await;
+    let (s, b) = get_hdr(&st, "/act/spans:hostoversized?input=hi", ("host", &huge_host)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let servers = layer.spans_named("http.server");
@@ -852,7 +852,7 @@ async fn server_address_is_absent_for_a_host_header_carrying_userinfo() {
     deploy_js(&st, "verb=spans:hostuserinfo&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    let (s, b) = get_hdr(&st, "/v1/spans:hostuserinfo?input=hi", ("host", "user:pw@x")).await;
+    let (s, b) = get_hdr(&st, "/act/spans:hostuserinfo?input=hi", ("host", "user:pw@x")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let servers = layer.spans_named("http.server");
@@ -883,7 +883,7 @@ async fn server_address_is_recorded_verbatim_for_a_valid_host_header() {
     deploy_js(&st, "verb=spans:hostok&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    let (s, b) = get_hdr(&st, "/v1/spans:hostok?input=hi", ("host", "example.test:8080")).await;
+    let (s, b) = get_hdr(&st, "/act/spans:hostok?input=hi", ("host", "example.test:8080")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let servers = layer.spans_named("http.server");
@@ -914,7 +914,7 @@ async fn auth_span_records_hs256_mechanism_when_a_bearer_is_presented() {
     deploy_js_as(&st, "verb=spans:auth1", &alice, "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    let (s, b) = post_as(&st, "/v1/spans:auth1", &alice, "hi").await;
+    let (s, b) = post_as(&st, "/act/spans:auth1", &alice, "hi").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let auths = layer.spans_named("restact.auth");
@@ -955,7 +955,7 @@ async fn auth_span_records_trusted_header_mechanism_when_presented() {
     .await;
     let (layer, _guard) = install_capture();
 
-    let (s, b) = get_hdr(&st, "/v1/spans:auth2?input=hi", ("x-spans-subject", "carol")).await;
+    let (s, b) = get_hdr(&st, "/act/spans:auth2?input=hi", ("x-spans-subject", "carol")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let auths = layer.spans_named("restact.auth");
@@ -976,7 +976,7 @@ async fn auth_span_has_no_mechanism_field_for_an_anonymous_caller() {
     deploy_js(&st, "verb=spans:auth3&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    let (s, b) = get(&st, "/v1/spans:auth3?input=hi").await;
+    let (s, b) = get(&st, "/act/spans:auth3?input=hi").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let auths = layer.spans_named("restact.auth");
@@ -1008,7 +1008,7 @@ async fn invoke_span_records_the_deployed_route_pattern_never_the_concrete_path(
     let st = js_state();
     deploy_js(&st, "verb=spans/{id}:x&kind=function", "function invoke(i){ return i; }").await;
 
-    let (s, b) = get(&st, "/v1/spans/SENTINEL-CONCRETE-OBJECT-ID-4471:x?input=hi").await;
+    let (s, b) = get(&st, "/act/spans/SENTINEL-CONCRETE-OBJECT-ID-4471:x?input=hi").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let invokes = layer.spans_named("restact.invoke");
@@ -1044,7 +1044,7 @@ async fn invoke_outcome_is_ok_on_success() {
     let st = js_state();
     deploy_js(&st, "verb=spans:ok&kind=function", "function invoke(i){ return i; }").await;
 
-    let (s, b) = get(&st, "/v1/spans:ok?input=hi").await;
+    let (s, b) = get(&st, "/act/spans:ok?input=hi").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let invokes = layer.spans_named("restact.invoke");
@@ -1058,7 +1058,7 @@ async fn invoke_outcome_is_verb_error_on_a_thrown_guest_exception() {
     let st = js_state();
     deploy_js(&st, "verb=spans:boom", r#"function invoke(i){ throw new Error("boom"); }"#).await;
 
-    let (s, b) = post(&st, "/v1/spans:boom", "x").await;
+    let (s, b) = post(&st, "/act/spans:boom", "x").await;
     assert!(s.is_client_error() || s.is_server_error(), "{s} {b}");
 
     let invokes = layer.spans_named("restact.invoke");
@@ -1080,7 +1080,7 @@ async fn invoke_outcome_is_policy_denied_for_an_owner_only_verb_invoked_by_a_non
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     deploy_js_as(&st, "verb=spans:ownerOnly&exec=owner", &alice, "function invoke(i){ return i; }").await;
 
-    let (s, b) = post_as(&st, "/v1/spans:ownerOnly", &bob, "x").await;
+    let (s, b) = post_as(&st, "/act/spans:ownerOnly", &bob, "x").await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
 
     let invokes = layer.spans_named("restact.invoke");
@@ -1099,7 +1099,7 @@ async fn invoke_outcome_is_fuel_exhausted_on_a_busy_loop() {
     let st = js_state();
     deploy_js(&st, "verb=spans:loop", "function invoke(i){ while(true){} }").await;
 
-    let (s, b) = post(&st, "/v1/spans:loop", "x").await;
+    let (s, b) = post(&st, "/act/spans:loop", "x").await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
 
     let invokes = layer.spans_named("restact.invoke");
@@ -1124,7 +1124,7 @@ async fn invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation() {
     )
     .await;
 
-    let (s, b) = post(&st, "/v1/spans:outer", "x").await;
+    let (s, b) = post(&st, "/act/spans:outer", "x").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("inner:x"), "{b}");
 
@@ -1623,7 +1623,7 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
             // files, assert against the facade's OUTPUT (e.g.
             // `process_exec.rs`'s worker-exit tests) and are skipped —
             // production code before AND after such a block (`server/dispatch.rs` has
-            // `handle_v1` above one) stays policed. The block is recognised
+            // `handle_act` above one) stays policed. The block is recognised
             // ONLY at column 0 (attribute, `mod` line, and the closing `}`
             // alone on its line), the shape rustfmt gives a top-level item;
             // braces are deliberately NOT counted, because a `"{"` string
@@ -1666,7 +1666,7 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
 /// set of enclosing functions a direct `authenticate_request(` call may
 /// appear in TODAY — the helper's own body, the six named ad-hoc wrappers
 /// that predate the helper and mint their own `restact.auth` span by hand
-/// (`list_objects_handler_inner`, `handle_v1_inner`, `upload_module`,
+/// (`list_objects_handler_inner`, `handle_act_inner`, `upload_module`,
 /// `list_operations_inner`, `get_operation_inner`, `cancel_operation_inner`).
 /// The MCP facet authenticates through the helper like every other surface
 /// (ADR-0188 D8), so it has no entry. A FUTURE authenticating call site belongs in `authenticate_in_span`;
@@ -1677,7 +1677,7 @@ fn no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers() {
     const ALLOWED_FNS: &[&str] = &[
         "authenticate_in_span", // the helper's own body
         "list_objects_handler_inner",
-        "handle_v1_inner",
+        "handle_act_inner",
         "upload_module",
         "list_operations_inner",
         "get_operation_inner",
@@ -1932,7 +1932,7 @@ async fn battery_bearer_token_never_leaks_into_any_captured_field() {
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     deploy_js_as(&st, "verb=spans:battery1", &alice, "function invoke(i){ return i; }").await;
-    let (s, _) = post_as(&st, "/v1/spans:battery1", &alice, "x").await;
+    let (s, _) = post_as(&st, "/act/spans:battery1", &alice, "x").await;
     assert_eq!(s, StatusCode::OK);
 
     let haystack = layer.all_text();
@@ -1950,7 +1950,7 @@ async fn battery_request_body_and_verb_result_never_leak() {
     let st = js_state();
     deploy_js(&st, "verb=spans:battery2", r#"function invoke(i){ return "RESULT-SENTINEL-UNRELATED-TO-INPUT-7788"; }"#)
         .await;
-    let (s, b) = post(&st, "/v1/spans:battery2", "BODY-SENTINEL-REQUEST-INPUT-3344").await;
+    let (s, b) = post(&st, "/act/spans:battery2", "BODY-SENTINEL-REQUEST-INPUT-3344").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("RESULT-SENTINEL"), "the caller's own response still carries it: {b}");
 
@@ -1973,7 +1973,7 @@ async fn battery_guest_error_message_never_leaks() {
         r#"function invoke(i){ throw new Error("GUEST-ERROR-MESSAGE-SENTINEL-5566"); }"#,
     )
     .await;
-    let (_, _) = post(&st, "/v1/spans:battery3", "x").await;
+    let (_, _) = post(&st, "/act/spans:battery3", "x").await;
 
     let haystack = layer.all_text();
     assert_sentinel_absent_every_form(&haystack, "GUEST-ERROR-MESSAGE-SENTINEL-5566", "guest error message");
@@ -2004,7 +2004,7 @@ async fn battery_guest_log_line_never_leaks() {
     let st = js_state();
     deploy_js(&st, "verb=spans:battery4", r#"function invoke(i){ log("GUEST-LOG-LINE-SENTINEL-2233"); return "ok"; }"#)
         .await;
-    let (s, b) = post(&st, "/v1/spans:battery4", "x").await;
+    let (s, b) = post(&st, "/act/spans:battery4", "x").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let haystack = layer.all_text();
@@ -2019,7 +2019,7 @@ async fn battery_concrete_object_path_never_leaks() {
     let (layer, _guard) = install_capture();
     let st = js_state();
     deploy_js(&st, "verb=battery/{id}:x&kind=function", "function invoke(i){ return i; }").await;
-    let (s, _) = get(&st, "/v1/battery/OBJECT-PATH-SENTINEL-8899:x?input=hi").await;
+    let (s, _) = get(&st, "/act/battery/OBJECT-PATH-SENTINEL-8899:x?input=hi").await;
     assert_eq!(s, StatusCode::OK);
 
     let haystack = layer.all_text();
@@ -2220,7 +2220,7 @@ async fn policy_span_records_allow_when_the_owner_reads_its_own_governed_object(
     assert_eq!(
         put_as(
             &st,
-            "/v1/spans/policyOwn",
+            "/act/spans/policyOwn",
             &alice,
             r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
@@ -2229,7 +2229,7 @@ async fn policy_span_records_allow_when_the_owner_reads_its_own_governed_object(
         StatusCode::CREATED
     );
 
-    let (s, b) = get_as(&st, "/v1/spans/policyOwn", &alice).await;
+    let (s, b) = get_as(&st, "/act/spans/policyOwn", &alice).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let policies = layer.spans_named("restact.policy");
@@ -2257,7 +2257,7 @@ async fn policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner
     assert_eq!(
         put_as(
             &st,
-            "/v1/spans/policyDeny",
+            "/act/spans/policyDeny",
             &alice,
             r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
@@ -2269,7 +2269,7 @@ async fn policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner
     // No-oracle read refusal (this codebase's standing convention for an
     // unreadable object): 404, not 403 — the deny REASON is what this pin
     // cares about, independent of the caller-visible status.
-    let (s, b) = get_as(&st, "/v1/spans/policyDeny", &bob).await;
+    let (s, b) = get_as(&st, "/act/spans/policyDeny", &bob).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
 
     let policies = layer.spans_named("restact.policy");
@@ -2295,16 +2295,16 @@ async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_rea
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    assert_eq!(put_as(&st, "/v1/spans/subIn", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
-    assert_eq!(put_as(&st, "/v1/spans/subOut", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
+    assert_eq!(put_as(&st, "/act/spans/subIn", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
+    assert_eq!(put_as(&st, "/act/spans/subOut", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (s, b) =
-        post_as(&st, "/v1/tokens/sub", &alice, &serde_json::json!({ "prefix": "spans/subIn" }).to_string()).await;
+        post_as(&st, "/act/tokens/sub", &alice, &serde_json::json!({ "prefix": "spans/subIn" }).to_string()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let minted: serde_json::Value = serde_json::from_str(&b).unwrap();
     let sub_token = minted["token"].as_str().unwrap();
 
-    let (s, b) = get_as(&st, "/v1/spans/subOut", sub_token).await;
+    let (s, b) = get_as(&st, "/act/spans/subOut", sub_token).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
 
     let policies = layer.spans_named("restact.policy");
@@ -2331,7 +2331,7 @@ async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_rea
 /// this request's `http.server`.
 ///
 /// The mint authenticates through `authenticate_in_span`, which instruments
-/// only the authentication call itself (unlike `handle_v1`/
+/// only the authentication call itself (unlike `handle_act`/
 /// `list_objects_handler`, which hold their own `restact.auth` span open
 /// around their WHOLE dispatch) — so by the time this attenuation check
 /// runs, the span that is actually ambient again is this request's
@@ -2344,10 +2344,11 @@ async fn sub_token_mint_attenuation_read_gate_is_not_an_orphan_root() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    assert_eq!(put_as(&st, "/v1/spans/subReadGate", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
+    assert_eq!(put_as(&st, "/act/spans/subReadGate", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (s, b) =
-        post_as(&st, "/v1/tokens/sub", &alice, &serde_json::json!({ "prefix": "spans/subReadGate" }).to_string()).await;
+        post_as(&st, "/act/tokens/sub", &alice, &serde_json::json!({ "prefix": "spans/subReadGate" }).to_string())
+            .await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     // Two http.server spans are captured: one from the setup PUT above, one
@@ -2380,7 +2381,7 @@ async fn policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto
     let (layer, _guard) = install_capture();
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/modules?verb=spansStrict:absent&kind=function&lang=text/javascript")
+        .uri("/act/modules?verb=spansStrict:absent&kind=function&lang=text/javascript")
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from("function invoke(i){ return i; }"))
         .unwrap();
@@ -2423,7 +2424,7 @@ async fn hidden_object_deploy_span_reason(binding: crate::policy::ObjectBinding)
     assert_eq!(
         put_as(
             &st,
-            "/v1/spansHidden",
+            "/act/spansHidden",
             &alice,
             r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
@@ -2431,12 +2432,12 @@ async fn hidden_object_deploy_span_reason(binding: crate::policy::ObjectBinding)
         .0,
         StatusCode::CREATED
     );
-    assert_eq!(get_as(&st, "/v1/spansHidden", &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read it");
+    assert_eq!(get_as(&st, "/act/spansHidden", &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read it");
 
     let (layer, _guard) = install_capture();
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/modules?verb=spansHidden:x&kind=function&lang=text/javascript")
+        .uri("/act/modules?verb=spansHidden:x&kind=function&lang=text/javascript")
         .header(header::AUTHORIZATION, format!("Bearer {bob}"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from("function invoke(i){ return i; }"))
@@ -2472,7 +2473,7 @@ async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
     assert_eq!(
         put_as(
             &st,
-            "/v1/spans/policyWriteDeny",
+            "/act/spans/policyWriteDeny",
             &alice,
             r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
@@ -2481,7 +2482,7 @@ async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
         StatusCode::CREATED
     );
 
-    let (s, b) = put_as(&st, "/v1/spans/policyWriteDeny", &bob, r#"{"k":"v2"}"#).await;
+    let (s, b) = put_as(&st, "/act/spans/policyWriteDeny", &bob, r#"{"k":"v2"}"#).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
 
     let policies = layer.spans_named("restact.policy");
@@ -2517,7 +2518,7 @@ async fn policy_span_is_recorded_for_a_denied_delete() {
     assert_eq!(
         put_as(
             &st,
-            "/v1/spans/policyDeleteDeny",
+            "/act/spans/policyDeleteDeny",
             &alice,
             r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
@@ -2526,7 +2527,7 @@ async fn policy_span_is_recorded_for_a_denied_delete() {
         StatusCode::CREATED
     );
 
-    let status = delete_as(&st, "/v1/spans/policyDeleteDeny", &bob).await;
+    let status = delete_as(&st, "/act/spans/policyDeleteDeny", &bob).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let policies = layer.spans_named("restact.policy");
@@ -2551,7 +2552,7 @@ async fn policy_span_is_recorded_for_a_denied_blob_put() {
     assert_eq!(
         put_as(
             &st,
-            "/v1/spans/policyBlobDeny",
+            "/act/spans/policyBlobDeny",
             &alice,
             r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#
         )
@@ -2560,7 +2561,7 @@ async fn policy_span_is_recorded_for_a_denied_blob_put() {
         StatusCode::CREATED
     );
 
-    let (s, b) = put_blob_as(&st, "/v1/spans/policyBlobDeny", &bob, "image/png", vec![0x89, b'P', b'N', b'G']).await;
+    let (s, b) = put_blob_as(&st, "/act/spans/policyBlobDeny", &bob, "image/png", vec![0x89, b'P', b'N', b'G']).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
 
     let policies = layer.spans_named("restact.policy");
@@ -2589,7 +2590,7 @@ async fn policy_span_is_recorded_for_a_denied_policy_meta_read() {
     assert_eq!(
         put_as(
             &st,
-            "/v1/spans/policyMetaReadDeny",
+            "/act/spans/policyMetaReadDeny",
             &alice,
             r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#
         )
@@ -2598,7 +2599,7 @@ async fn policy_span_is_recorded_for_a_denied_policy_meta_read() {
         StatusCode::CREATED
     );
 
-    let (s, b) = get_as(&st, "/v1/spans/policyMetaReadDeny?meta=policy", &bob).await;
+    let (s, b) = get_as(&st, "/act/spans/policyMetaReadDeny?meta=policy", &bob).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}"); // absent-indistinguishable, per data.rs's own doc comment
 
     let policies = layer.spans_named("restact.policy");
@@ -2625,7 +2626,7 @@ async fn one_policy_span_per_put_regardless_of_property_count() {
     assert_eq!(
         put_as(
             &st,
-            "/v1/spans/policyWriteAllowMulti",
+            "/act/spans/policyWriteAllowMulti",
             &alice,
             r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
@@ -2635,7 +2636,7 @@ async fn one_policy_span_per_put_regardless_of_property_count() {
     );
 
     // Three UNDECLARED properties in one PUT, all admitted (alice is owner).
-    let (s, b) = put_as(&st, "/v1/spans/policyWriteAllowMulti", &alice, r#"{"a":"1","b":"2","c":"3"}"#).await;
+    let (s, b) = put_as(&st, "/act/spans/policyWriteAllowMulti", &alice, r#"{"a":"1","b":"2","c":"3"}"#).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
 
     let policies = layer.spans_named("restact.policy");
@@ -2663,7 +2664,7 @@ async fn invoke_span_is_a_child_of_the_verb_arm_policy_span() {
     deploy_js(&st, "verb=spans:invokeParent&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    let (s, b) = get(&st, "/v1/spans:invokeParent?input=hi").await;
+    let (s, b) = get(&st, "/act/spans:invokeParent?input=hi").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let policies = layer.spans_named("restact.policy");
@@ -2711,7 +2712,7 @@ fn policy_span_recorded_denied_meta_regardless_cases() {
 
 async fn store_op_records_get_with_fs_backend_and_never_the_concrete_object_id() {
     const SENTINEL: &str = "storeop-get-SENTINEL-4471";
-    let path = format!("/v1/spans/{SENTINEL}");
+    let path = format!("/act/spans/{SENTINEL}");
     let (st, _dir) = js_fs_state();
     assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
@@ -2728,7 +2729,7 @@ async fn store_op_records_get_with_fs_backend_and_never_the_concrete_object_id()
 
 async fn store_op_records_put_with_fs_backend_and_never_the_concrete_object_id() {
     const SENTINEL: &str = "storeop-put-SENTINEL-5582";
-    let path = format!("/v1/spans/{SENTINEL}");
+    let path = format!("/act/spans/{SENTINEL}");
     let (st, _dir) = js_fs_state();
 
     let (layer, _guard) = install_capture();
@@ -2744,7 +2745,7 @@ async fn store_op_records_put_with_fs_backend_and_never_the_concrete_object_id()
 
 async fn store_op_records_cas_for_an_if_match_gated_write() {
     const SENTINEL: &str = "storeop-cas-SENTINEL-6693";
-    let path = format!("/v1/spans/{SENTINEL}");
+    let path = format!("/act/spans/{SENTINEL}");
     let (st, _dir) = js_fs_state();
     assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
@@ -2766,7 +2767,7 @@ async fn store_op_records_cas_for_an_if_match_gated_write() {
 
 async fn store_op_records_delete_with_fs_backend_and_never_the_concrete_object_id() {
     const SENTINEL: &str = "storeop-delete-SENTINEL-7714";
-    let path = format!("/v1/spans/{SENTINEL}");
+    let path = format!("/act/spans/{SENTINEL}");
     let (st, _dir) = js_fs_state();
     assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
@@ -2782,18 +2783,18 @@ async fn store_op_records_delete_with_fs_backend_and_never_the_concrete_object_i
 
 async fn store_op_records_list_for_the_object_collection_endpoint() {
     const SENTINEL: &str = "storeop-list-SENTINEL-8825";
-    let path = format!("/v1/spans/{SENTINEL}");
+    let path = format!("/act/spans/{SENTINEL}");
     let (st, _dir) = js_fs_state();
     assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
-    let (s, b) = get(&st, "/v1").await;
+    let (s, b) = get(&st, "/act").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let ops = layer.spans_named("restact.store.op");
     assert!(
         ops.iter().any(|o| o.fields.get("restact.store.op").map(String::as_str) == Some("list")),
-        "expected a restact.store.op span with op=list for GET /v1; captured: {:?}",
+        "expected a restact.store.op span with op=list for GET /act; captured: {:?}",
         layer.spans()
     );
     assert!(ops.iter().all(|o| o.fields.get("restact.store.backend").map(String::as_str) == Some("fs")), "got {ops:?}");
@@ -2823,7 +2824,7 @@ async fn store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb() {
     deploy_js(&st, "verb=spans:storeOpViaVerb&kind=action", r#"function invoke(i){ obj.set("k", "v"); return "ok"; }"#)
         .await;
 
-    let (s, b) = post(&st, "/v1/spans:storeOpViaVerb", "x").await;
+    let (s, b) = post(&st, "/act/spans:storeOpViaVerb", "x").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let invokes = layer.spans_named("restact.invoke");
@@ -2851,7 +2852,7 @@ async fn store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb() {
 /// from each op's own paired-presence assertions.
 async fn store_op_concrete_object_id_never_leaks_in_any_encoded_form() {
     const SENTINEL: &str = "storeop-battery-SENTINEL-9931";
-    let path = format!("/v1/spans/{SENTINEL}");
+    let path = format!("/act/spans/{SENTINEL}");
     let (st, _dir) = js_fs_state();
     assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
@@ -2877,7 +2878,7 @@ async fn verb_deploy_span_wraps_upload_module() {
     deploy_js(&st, "verb=spans:deploySpan&kind=function", "function invoke(i){ return i; }").await;
 
     let deploys = layer.spans_named("restact.verb.deploy");
-    assert_eq!(deploys.len(), 1, "one restact.verb.deploy span per POST /v1/modules; captured: {:?}", layer.spans());
+    assert_eq!(deploys.len(), 1, "one restact.verb.deploy span per POST /act/modules; captured: {:?}", layer.spans());
 }
 
 async fn verb_property_span_wraps_a_props_write() {
@@ -2887,7 +2888,7 @@ async fn verb_property_span_wraps_a_props_write() {
     deploy_js(&st, "verb=spans:propSpan&kind=function", "function invoke(i){ return i; }").await;
     let req = Request::builder()
         .method("PUT")
-        .uri("/v1/spans:propSpan/props")
+        .uri("/act/spans:propSpan/props")
         .body(Body::from(r#"{"dataProperties":[{"name":"tag"}]}"#))
         .unwrap();
     let (s, b) = send(&st, req).await;
@@ -2906,7 +2907,7 @@ async fn verb_rollback_span_wraps_the_rollback_post_arm() {
     let v1_sha = crate::store::sha256_hex(v1_src.as_bytes());
     deploy_js_as(&st, "verb=spans:rbSpan&kind=action", &alice, r#"function invoke(i){ return "v2"; }"#).await;
 
-    let (_, hist) = get_as(&st, "/v1/spans:rbSpan/history", &alice).await;
+    let (_, hist) = get_as(&st, "/act/spans:rbSpan/history", &alice).await;
     let hist: serde_json::Value = serde_json::from_str(&hist).unwrap();
     let entries = hist["history"].as_array().unwrap();
     assert_eq!(entries.len(), 1, "{hist}");
@@ -2915,7 +2916,7 @@ async fn verb_rollback_span_wraps_the_rollback_post_arm() {
     let (layer, _guard) = install_capture();
     let (s, b) = rollback_as(
         &st,
-        "/v1/spans:rbSpan/rollback",
+        "/act/spans:rbSpan/rollback",
         &alice,
         entries[0]["sha256"].as_str().unwrap(),
         Some(&v1_sha),
@@ -2944,12 +2945,12 @@ async fn object_delete_span_recorded_when_the_deleted_object_binds_a_verb() {
     require_js_runner!();
     let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::Strict);
     crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
-    assert_eq!(put_plain(&st, "/v1/spansObjDel", r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
+    assert_eq!(put_plain(&st, "/act/spansObjDel", r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
     deploy_js(&st, "verb=spansObjDel:act&kind=action", "function invoke(i){ return i; }").await;
-    assert_eq!(get(&st, "/v1/spansObjDel:act/code").await.0, StatusCode::OK);
+    assert_eq!(get(&st, "/act/spansObjDel:act/code").await.0, StatusCode::OK);
 
     let (layer, _guard) = install_capture();
-    assert_eq!(delete(&st, "/v1/spansObjDel").await, StatusCode::NO_CONTENT);
+    assert_eq!(delete(&st, "/act/spansObjDel").await, StatusCode::NO_CONTENT);
 
     let dels = layer.spans_named("restact.object.delete");
     assert_eq!(
@@ -2962,10 +2963,10 @@ async fn object_delete_span_recorded_when_the_deleted_object_binds_a_verb() {
 
 async fn object_delete_span_not_recorded_when_the_deleted_object_is_plain() {
     let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::Strict);
-    assert_eq!(put_plain(&st, "/v1/spansObjDelPlain", r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
+    assert_eq!(put_plain(&st, "/act/spansObjDelPlain", r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
-    assert_eq!(delete(&st, "/v1/spansObjDelPlain").await, StatusCode::NO_CONTENT);
+    assert_eq!(delete(&st, "/act/spansObjDelPlain").await, StatusCode::NO_CONTENT);
 
     let dels = layer.spans_named("restact.object.delete");
     assert!(
@@ -2999,7 +3000,7 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
     require_js_runner!();
     let st = js_state();
     deploy_js(&st, "verb=spans:scheduleTick&kind=action", r#"function invoke(i){ return "ticked"; }"#).await;
-    let (s, b) = post(&st, "/v1/schedules", r#"{"target":"spans:scheduleTick","intervalSeconds":10}"#).await;
+    let (s, b) = post(&st, "/act/schedules", r#"{"target":"spans:scheduleTick","intervalSeconds":10}"#).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
     let (layer, _guard) = install_capture();
@@ -3054,7 +3055,7 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
     deploy_js(&st, "verb=spans:subDeliverTick&kind=action", r#"function invoke(i){ return "delivered"; }"#).await;
     let (s, b) = post(
         &st,
-        "/v1/subscriptions",
+        "/act/subscriptions",
         r#"{"target":"spans:subDeliverTick","topic":"@host/checkpoint","event":"checkpoint-finished"}"#,
     )
     .await;
@@ -3207,7 +3208,7 @@ async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
 
 async fn sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscribe_without_the_topic() {
     const TOPIC_SENTINEL: &str = "sse-topic-SENTINEL-9911";
-    let path = format!("/v1/spans/{TOPIC_SENTINEL}");
+    let path = format!("/act/spans/{TOPIC_SENTINEL}");
     let st = js_state();
     assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
@@ -3246,7 +3247,7 @@ async fn sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscr
 /// every-form battery (`assert_sentinel_absent_every_form`).
 async fn sse_subscribe_topic_never_leaks_in_any_encoded_form() {
     const TOPIC_SENTINEL: &str = "sse-topic-battery-SENTINEL-2244";
-    let path = format!("/v1/spans/{TOPIC_SENTINEL}");
+    let path = format!("/act/spans/{TOPIC_SENTINEL}");
     let st = js_state();
     assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
@@ -3296,7 +3297,7 @@ async fn turn_id_is_recorded_with_the_exact_value_for_a_non_anonymous_caller() {
 
     let req = Request::builder()
         .method("GET")
-        .uri("/v1/spans:turnId1?input=hi")
+        .uri("/act/spans:turnId1?input=hi")
         .header(header::AUTHORIZATION, format!("Bearer {alice}"))
         .header(TURN_ID_HEADER, "turn-ABC_123")
         .body(Body::empty())
@@ -3325,7 +3326,7 @@ async fn turn_id_is_absent_for_a_value_that_fails_the_grammar() {
 
     let req = Request::builder()
         .method("GET")
-        .uri("/v1/spans:turnId2?input=hi")
+        .uri("/act/spans:turnId2?input=hi")
         .header(header::AUTHORIZATION, format!("Bearer {alice}"))
         .header(TURN_ID_HEADER, "not a valid turn id!!")
         .body(Body::empty())
@@ -3355,7 +3356,7 @@ async fn turn_id_is_absent_for_a_value_over_64_characters() {
 
     let req = Request::builder()
         .method("GET")
-        .uri("/v1/spans:turnId3?input=hi")
+        .uri("/act/spans:turnId3?input=hi")
         .header(header::AUTHORIZATION, format!("Bearer {alice}"))
         .header(TURN_ID_HEADER, too_long.clone())
         .body(Body::empty())
@@ -3382,7 +3383,7 @@ async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present(
 
     let req = Request::builder()
         .method("GET")
-        .uri("/v1/spans:turnId4?input=hi")
+        .uri("/act/spans:turnId4?input=hi")
         .header(TURN_ID_HEADER, "turn-should-be-ignored")
         .body(Body::empty())
         .unwrap();
@@ -3413,7 +3414,7 @@ fn turn_id_is_recorded_absent_value_anonymous_cases() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // B.6 step 0 — span-VOLUME measurement the reviews asked for (B.5 review
-// Minor 12): `object_list.rs`'s `GET /v1` mints one `restact.policy` span per
+// Minor 12): `object_list.rs`'s `GET /act` mints one `restact.policy` span per
 // scanned row (`data.rs`'s `query_objects_capped`, `read_object_from_attrs`),
 // up to `max_scan` — so a listing of 50 objects should record roughly 50 such
 // spans. Printed with `--nocapture`; asserted only as a sanity floor (never
@@ -3422,7 +3423,7 @@ fn turn_id_is_recorded_absent_value_anonymous_cases() {
 // pre-conversion baseline row.
 // ═════════════════════════════════════════════════════════════════════════
 
-async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
+async fn b6_step0_span_volume_get_act_listing_of_fifty_objects() {
     // `install_capture()` must start AFTER the 50 seed PUTs (this file's own
     // convention, `:275` above) — installing it first is only honest today
     // because a first write to an unowned object mints no `restact.policy`
@@ -3433,7 +3434,7 @@ async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
     for i in 0..50u32 {
         let req = Request::builder()
             .method("PUT")
-            .uri(format!("/v1/spanvol/{i:02}"))
+            .uri(format!("/act/spanvol/{i:02}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"v":"1"}"#.to_string()))
             .unwrap();
@@ -3441,10 +3442,10 @@ async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
         assert_eq!(status, StatusCode::CREATED, "seed PUT spanvol/{i:02} failed: {body}");
     }
     let (layer, _guard) = install_capture();
-    let (status, body) = get(&st, "/v1").await;
+    let (status, body) = get(&st, "/act").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let policies = layer.spans_named("restact.policy");
-    println!("B.6 step 0 span-volume: {} restact.policy spans for a GET /v1 listing of 50 objects", policies.len());
+    println!("B.6 step 0 span-volume: {} restact.policy spans for a GET /act listing of 50 objects", policies.len());
     // Sanity floor only — never an exact-count regression pin (that is a
     // per-cluster test-engineer job, not step 0's): a `>= 50` floor would pin
     // today's one-span-per-row design and go red the moment a future change
@@ -4032,7 +4033,7 @@ async fn deleg_traces_the_auth_span_carries_delegated_kind_actor_and_grant_id() 
         serde_json::json!({}),
     )
     .await;
-    let uri = format!("/v1/{obj}");
+    let uri = format!("/act/{obj}");
 
     let (layer, _guard) = install_capture();
     let r = crate::tests::grants_tests::send(
@@ -4088,7 +4089,7 @@ async fn deleg_traces_a_refused_delegated_token_never_records_delegated() {
         serde_json::json!({}),
     )
     .await;
-    let uri = format!("/v1/{obj}");
+    let uri = format!("/act/{obj}");
     {
         let (layer, _g) = install_capture();
         assert_eq!(
@@ -4104,7 +4105,7 @@ async fn deleg_traces_a_refused_delegated_token_never_records_delegated() {
         crate::tests::grants_tests::call(
             &st,
             "DELETE",
-            &format!("/v1/tokens/grants/{gid}"),
+            &format!("/act/tokens/grants/{gid}"),
             Some(&crate::tests::grants_tests::token(&alice)),
             None
         )
@@ -4134,7 +4135,7 @@ async fn deleg_traces_a_refused_delegated_token_never_records_delegated() {
 async fn refused_request_records_one_http_server_span() {
     let st = crate::tests::http_tests::fresh_state();
     let (layer, _guard) = install_capture();
-    let (s, b) = get_hdr(&st, "/v1", ("host", "evil.example")).await;
+    let (s, b) = get_hdr(&st, "/act", ("host", "evil.example")).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
 
     let servers = layer.spans_named("http.server");
@@ -4151,7 +4152,7 @@ async fn refused_request_records_one_http_server_span() {
 fn b6_step0_span_auth_refused_records_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
-        b6_step0_span_volume_get_v1_listing_of_fifty_objects,
+        b6_step0_span_volume_get_act_listing_of_fifty_objects,
         deleg_traces_the_auth_span_carries_delegated_kind_actor_and_grant_id,
         deleg_traces_a_refused_delegated_token_never_records_delegated,
         refused_request_records_one_http_server_span,

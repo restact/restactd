@@ -24,7 +24,7 @@ fn host() -> (stub::Stub, Deploys) {
     });
     let srv = serve(move |req: &Req| match (req.method.as_str(), req.path()) {
         (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-        ("POST", "/v1/modules") => {
+        ("POST", "/act/modules") => {
             seen.lock().unwrap().push((req.query("verb").unwrap_or_default(), req.body.clone()));
             Reply::json(201, json!({}))
         }

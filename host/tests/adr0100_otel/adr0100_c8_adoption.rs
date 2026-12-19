@@ -10,7 +10,7 @@
 //! - from an anonymous caller it is a LINK only: the root keeps its own local
 //!   trace, has no parent, carries a link to the inbound context, and
 //!   `parent_source="local"`; a request whose credential FAILS verification is
-//!   refused `401` first (on the custom-route site as on `/v1`) and neither
+//!   refused `401` first (on the custom-route site as on `/act`) and neither
 //!   parents nor links;
 //! - a malformed header is ignored entirely (neither), never an error;
 //! - nothing inbound is echoed in any response, and `tracestate`/`baggage`
@@ -19,7 +19,7 @@
 //! Sites re-derived at restact `3c4185c` (the plan's numbers were 6b1c3316):
 //! the custom-route resolution `lib.rs:1810` (inside `custom_route_handler`,
 //! `:1775`), `list_objects_handler_inner` `:2531`, the data plane in
-//! `handle_v1_inner` `:3036`, the verb/management arm `:3247`.
+//! `handle_act_inner` `:3036`, the verb/management arm `:3247`.
 //!
 //! RED before C.8: nothing is adopted or linked today, so each test fails on
 //! its adoption/link presence half (the absence halves of 5, 6 and 8 are
@@ -194,20 +194,20 @@ fn c8_pin2_anonymous_inbound_context_is_a_link_never_a_parent() {
     let data = Tp::new(2, 1);
     let list = Tp::new(2, 2);
     let verb = Tp::new(2, 3);
-    let r = req(&host.base, "GET", "/v1/c8pintwo/absent", None, Some(&data), None);
+    let r = req(&host.base, "GET", "/act/c8pintwo/absent", None, Some(&data), None);
     assert!(r.status < 500, "data-plane GET: {} {}", r.status, r.body);
-    let r = req(&host.base, "GET", "/v1", None, Some(&list), None);
-    assert!(r.status < 500, "GET /v1: {} {}", r.status, r.body);
+    let r = req(&host.base, "GET", "/act", None, Some(&list), None);
+    assert!(r.status < 500, "GET /act: {} {}", r.status, r.body);
     let with_verb = runner.is_some();
     if with_verb {
         deploy_js(&host.base, &tok, "c8pintwo/{id}:peek", "function", r#"function invoke(i){ return "peek"; }"#);
-        let r = req(&host.base, "GET", "/v1/c8pintwo/a:peek", None, Some(&verb), None);
+        let r = req(&host.base, "GET", "/act/c8pintwo/a:peek", None, Some(&verb), None);
         assert!(r.status < 500, "anonymous verb GET: {} {}", r.status, r.body);
     }
     let reqs = collect(&stub, &mut host);
     let mut failures = Vec::new();
     assert_linked(&reqs, &data, "data plane", &mut failures);
-    assert_linked(&reqs, &list, "GET /v1", &mut failures);
+    assert_linked(&reqs, &list, "GET /act", &mut failures);
     if with_verb {
         assert_linked(&reqs, &verb, "verb arm", &mut failures);
     }
@@ -215,7 +215,7 @@ fn c8_pin2_anonymous_inbound_context_is_a_link_never_a_parent() {
 }
 
 /// Pin 3 — D8 (iii): a BEARER request's inbound context becomes the parent
-/// (grafted at export), on all three `/v1` deciding sites; the same bearer
+/// (grafted at export), on all three `/act` deciding sites; the same bearer
 /// without a `traceparent` (and an anonymous one with) stays `local`
 /// (the "(else `local`)" half). The request's exported LOG record
 /// (`restact.access`) is regrafted too (C.8a Q3).
@@ -233,27 +233,27 @@ fn c8_pin3_bearer_inbound_context_becomes_the_remote_parent() {
     let list = Tp::new(3, 2);
     let verb = Tp::new(3, 3);
     let anon = Tp::new(3, 4);
-    let r = req(&host.base, "PUT", "/v1/c8pinthree/obj", Some(&tok), Some(&data), Some(r#"{"k":"v"}"#));
+    let r = req(&host.base, "PUT", "/act/c8pinthree/obj", Some(&tok), Some(&data), Some(r#"{"k":"v"}"#));
     assert!((200..300).contains(&r.status), "bearer PUT: {} {}", r.status, r.body);
-    let r = req(&host.base, "GET", "/v1", Some(&tok), Some(&list), None);
-    assert!(r.status < 500, "bearer GET /v1: {} {}", r.status, r.body);
+    let r = req(&host.base, "GET", "/act", Some(&tok), Some(&list), None);
+    assert!(r.status < 500, "bearer GET /act: {} {}", r.status, r.body);
     let with_verb = runner.is_some();
     if with_verb {
         deploy_js(&host.base, &tok, "c8pinthree/{id}:act", "action", r#"function invoke(i){ return "acted"; }"#);
-        let r = req(&host.base, "POST", "/v1/c8pinthree/a:act", Some(&tok), Some(&verb), None);
+        let r = req(&host.base, "POST", "/act/c8pinthree/a:act", Some(&tok), Some(&verb), None);
         assert_eq!(r.status, 200, "bearer verb POST: {}", r.body);
     }
     // "(else local)": a bearer request with NO traceparent, and an anonymous
     // one WITH one.
-    let r = req(&host.base, "GET", "/v1/c8pinthree/noctx", Some(&tok), None, None);
+    let r = req(&host.base, "GET", "/act/c8pinthree/noctx", Some(&tok), None, None);
     assert!(r.status < 500, "bearer GET without traceparent: {} {}", r.status, r.body);
-    let r = req(&host.base, "GET", "/v1/c8pinthree/anon", None, Some(&anon), None);
+    let r = req(&host.base, "GET", "/act/c8pinthree/anon", None, Some(&anon), None);
     assert!(r.status < 500, "anonymous GET: {} {}", r.status, r.body);
 
     let reqs = collect(&stub, &mut host);
     let mut failures = Vec::new();
     assert_grafted(&reqs, &data, "data plane PUT", &mut failures);
-    assert_grafted(&reqs, &list, "GET /v1", &mut failures);
+    assert_grafted(&reqs, &list, "GET /act", &mut failures);
     if with_verb {
         assert_grafted(&reqs, &verb, "verb POST", &mut failures);
     }
@@ -289,7 +289,7 @@ fn c8_pin3_bearer_inbound_context_becomes_the_remote_parent() {
 
 /// Pin 4 — D8 (iv): the custom-route site (`custom_route_handler`,
 /// `lib.rs`) authenticates first. A VALID bearer grafts a parent; no bearer
-/// yields a link; a FORGED bearer is refused `401` (as on `/v1`) and neither
+/// yields a link; a FORGED bearer is refused `401` (as on `/act`) and neither
 /// parents nor links. The route is the stock
 /// binary's `GET /.well-known/demo-webfinger` (`RESTACT_DEMO_NATIVE=1`).
 fn c8_pin4_custom_route_valid_bearer_parents_forged_bearer_refused() {
@@ -354,9 +354,9 @@ fn c8_pin5_no_response_echoes_inbound_context() {
     // GET response that returns it.
     let planted = "c8c8feedc8c8feedc8c8feedc8c8feed";
     let put =
-        req(&host.base, "PUT", "/v1/c8pinfive/planted", Some(&tok), None, Some(&format!(r#"{{"v":"{planted}"}}"#)));
+        req(&host.base, "PUT", "/act/c8pinfive/planted", Some(&tok), None, Some(&format!(r#"{{"v":"{planted}"}}"#)));
     assert!((200..300).contains(&put.status), "seed PUT: {} {}", put.status, put.body);
-    let got = req(&host.base, "GET", "/v1/c8pinfive/planted", Some(&tok), None, None);
+    let got = req(&host.base, "GET", "/act/c8pinfive/planted", Some(&tok), None, None);
     assert!(
         got.text().contains(planted),
         "scanner control: the planted value must be visible in its own GET response; got:\n{}",
@@ -370,16 +370,16 @@ fn c8_pin5_no_response_echoes_inbound_context() {
         n += 1;
         Tp::new(5, n)
     };
-    let r = req(&host.base, "PUT", "/v1/c8pinfive/obj", Some(&tok), Some(&adopted), Some(r#"{"k":"v"}"#));
+    let r = req(&host.base, "PUT", "/act/c8pinfive/obj", Some(&tok), Some(&adopted), Some(r#"{"k":"v"}"#));
     responses.push(("bearer PUT".into(), adopted.clone(), r));
     let cases: Vec<Case<'_>> = vec![
-        ("bearer GET", "GET", "/v1/c8pinfive/obj", Some(tok.as_str()), None),
-        ("anonymous GET", "GET", "/v1/c8pinfive/obj", None, None),
-        ("bearer GET 404", "GET", "/v1/c8pinfive/absent", Some(tok.as_str()), None),
-        ("forged bearer 401", "GET", "/v1/c8pinfive/obj", Some(bad.as_str()), None),
-        ("anonymous PUT 401", "PUT", "/v1/c8pinfive/obj2", None, Some(r#"{"k":"v"}"#)),
-        ("bearer GET /v1", "GET", "/v1", Some(tok.as_str()), None),
-        ("anonymous GET /v1", "GET", "/v1", None, None),
+        ("bearer GET", "GET", "/act/c8pinfive/obj", Some(tok.as_str()), None),
+        ("anonymous GET", "GET", "/act/c8pinfive/obj", None, None),
+        ("bearer GET 404", "GET", "/act/c8pinfive/absent", Some(tok.as_str()), None),
+        ("forged bearer 401", "GET", "/act/c8pinfive/obj", Some(bad.as_str()), None),
+        ("anonymous PUT 401", "PUT", "/act/c8pinfive/obj2", None, Some(r#"{"k":"v"}"#)),
+        ("bearer GET /act", "GET", "/act", Some(tok.as_str()), None),
+        ("anonymous GET /act", "GET", "/act", None, None),
         (
             "custom route, bearer",
             "GET",
@@ -398,12 +398,12 @@ fn c8_pin5_no_response_echoes_inbound_context() {
     if runner.is_some() {
         deploy_js(&host.base, &tok, "c8pinfive/{id}:act", "action", r#"function invoke(i){ return "acted:" + i; }"#);
         let tp = next();
-        let r = req(&host.base, "POST", "/v1/c8pinfive/a:act", Some(&tok), Some(&tp), Some("x"));
+        let r = req(&host.base, "POST", "/act/c8pinfive/a:act", Some(&tok), Some(&tp), Some("x"));
         responses.push(("bearer verb POST".into(), tp, r));
         let tp = next();
         let mut h = hdrs(Some(&tok), Some(&tp));
         h.push(("Prefer".into(), "respond-async".into()));
-        let r = send("POST", &url(&host.base, "/v1/c8pinfive/a:act"), &as_refs(&h), Some("y"));
+        let r = send("POST", &url(&host.base, "/act/c8pinfive/a:act"), &as_refs(&h), Some("y"));
         let status_url = r.header("location").map(str::to_string);
         responses.push(("bearer verb POST 202".into(), tp, r));
         if let Some(loc) = status_url {
@@ -413,7 +413,7 @@ fn c8_pin5_no_response_echoes_inbound_context() {
             responses.push(("operation poll".into(), tp, r));
         }
         let tp = next();
-        let r = req(&host.base, "GET", "/v1/c8pinfive/a:missing", Some(&tok), Some(&tp), None);
+        let r = req(&host.base, "GET", "/act/c8pinfive/a:missing", Some(&tok), Some(&tp), None);
         responses.push(("bearer verb 404".into(), tp, r));
     }
 
@@ -442,7 +442,7 @@ fn c8_pin6_malformed_traceparent_is_neither_parent_nor_link_nor_error() {
     let stub = OtlpStub::start();
     let mut host = start_host(&base_env(&stub));
     let tok = bearer();
-    let seed = req(&host.base, "PUT", "/v1/c8pinsix/obj", Some(&tok), None, Some(r#"{"k":"v"}"#));
+    let seed = req(&host.base, "PUT", "/act/c8pinsix/obj", Some(&tok), None, Some(r#"{"k":"v"}"#));
     assert!((200..300).contains(&seed.status), "seed PUT: {} {}", seed.status, seed.body);
     let good = Tp::new(6, 0);
     let t = Tp::new(6, 1);
@@ -463,7 +463,7 @@ fn c8_pin6_malformed_traceparent_is_neither_parent_nor_link_nor_error() {
     for (label, value) in &malformed {
         let r = send(
             "GET",
-            &url(&host.base, "/v1/c8pinsix/obj"),
+            &url(&host.base, "/act/c8pinsix/obj"),
             &[("Authorization", &format!("Bearer {tok}")), ("traceparent", value)],
             None,
         );
@@ -473,7 +473,7 @@ fn c8_pin6_malformed_traceparent_is_neither_parent_nor_link_nor_error() {
             r.status, r.body
         );
     }
-    let r = req(&host.base, "GET", "/v1/c8pinsix/obj", Some(&tok), Some(&good), None);
+    let r = req(&host.base, "GET", "/act/c8pinsix/obj", Some(&tok), Some(&good), None);
     assert_eq!(r.status, 200, "well-formed control GET: {}", r.body);
 
     // The exit after SIGTERM joins the stderr reader at EOF, so the text read after it holds every line the
@@ -536,7 +536,7 @@ fn c8_pin8_inbound_tracestate_and_baggage_reach_no_signal() {
     let tp = Tp::new(8, 1);
     let r = send(
         "PUT",
-        &url(&host.base, "/v1/c8pineight/obj"),
+        &url(&host.base, "/act/c8pineight/obj"),
         &[
             ("Authorization", &format!("Bearer {tok}")),
             ("traceparent", &tp.header()),

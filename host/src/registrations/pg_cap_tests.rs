@@ -115,7 +115,7 @@ async fn send(
 }
 
 async fn create(st: &Arc<AppState>, owner: &str, kind: &str) -> (StatusCode, HeaderMap, Value) {
-    send(st, Method::POST, &format!("/v1/{}", noun(kind)), owner, &body(kind).to_string()).await
+    send(st, Method::POST, &format!("/act/{}", noun(kind)), owner, &body(kind).to_string()).await
 }
 
 /// The refusal an owner at its cap has always had: 429, the registered `quota` code, no `Retry-After`.
@@ -264,7 +264,7 @@ async fn pg_reg_cap_a_delete_frees_capacity() {
         assert_eq!(made.0, StatusCode::CREATED, "setup: {kind} reaches the cap: {}", made.2);
         let id = made.2["id"].as_str().unwrap().to_string();
         let full = create(&a.st, &owner, kind).await;
-        let (s, _, v) = send(&a.st, Method::DELETE, &format!("/v1/{}/{id}", noun(kind)), &owner, "").await;
+        let (s, _, v) = send(&a.st, Method::DELETE, &format!("/act/{}/{id}", noun(kind)), &owner, "").await;
         assert!(s.is_success(), "setup: the delete answers {s}: {v}");
         let after = create(&a.st, &owner, kind).await;
         let held = rows(&b, &owner, kind);

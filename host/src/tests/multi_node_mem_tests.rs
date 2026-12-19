@@ -129,12 +129,12 @@ fn send_bg(
 }
 
 fn deploy(n: &Node, route: &str) {
-    let (s, b) = send(&n.st, "POST", &format!("/v1/modules?verb={route}"), "application/wasm", verb_component(""));
+    let (s, b) = send(&n.st, "POST", &format!("/act/modules?verb={route}"), "application/wasm", verb_component(""));
     assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
 }
 
 fn policy_uri(route: &str) -> String {
-    format!("/v1/{route}/policy")
+    format!("/act/{route}/policy")
 }
 
 const PUBLIC: &str = r#"{"execute":"public"}"#;
@@ -243,7 +243,7 @@ fn generic_for_bob(a: &Node, b: &Node, o: &str) {
 }
 
 fn bob_puts_code(b: &Node, o: &str) -> Reply {
-    send_as(&b.st, "bob", "PUT", &format!("/v1/{o}/x/b/y:go/code"), "application/wasm", verb_component(""))
+    send_as(&b.st, "bob", "PUT", &format!("/act/{o}/x/b/y:go/code"), "application/wasm", verb_component(""))
 }
 
 fn instance_stored(a: &Node, o: &str) -> bool {
@@ -288,7 +288,7 @@ fn mn_instance_write_sees_peer_removed_specific_definition() {
         assert!(b.exec.verb_registration_at(specific).is_some(), "control: B holds {specific}");
     }
     for specific in ["mnr/{id}/b/{id}:go", "mnr/{id}/b:go"] {
-        let (s, body) = send(&a.st, "DELETE", &format!("/v1/{specific}/code"), "application/json", vec![]);
+        let (s, body) = send(&a.st, "DELETE", &format!("/act/{specific}/code"), "application/json", vec![]);
         assert!(s.is_success(), "A removes {specific}: {s} {body}");
         assert!(a.st.store.deployment(specific).expect("store read").is_none(), "control: the {specific} row is gone");
     }
@@ -346,11 +346,11 @@ fn mn_stale_exact_instance_key_falls_back_to_a_fresh_wildcard() {
     deploy(&a, "mnf/7:go");
     b.exec.reload_route("mnf/7:go");
     assert!(b.exec.verb_registration_at("mnf/7:go").is_some(), "control: B holds K");
-    let (s, body) = send(&a.st, "DELETE", "/v1/mnf/7:go/code", "application/json", vec![]);
+    let (s, body) = send(&a.st, "DELETE", "/act/mnf/7:go/code", "application/json", vec![]);
     assert!(s.is_success(), "a peer deletes K: {s} {body}");
     let (s, body) = send(&a.st, "PUT", &policy_uri("mnf/{id}:go"), "application/json", r#"{"write":["owner"]}"#.into());
     assert_eq!(s, StatusCode::NO_CONTENT, "the peer takes bob's write away on the wildcard: {body}");
-    let (s, body) = send_as(&b.st, "bob", "PUT", "/v1/mnf/7:go/code", "application/wasm", verb_component(""));
+    let (s, body) = send_as(&b.st, "bob", "PUT", "/act/mnf/7:go/code", "application/wasm", verb_component(""));
     assert_eq!(s, StatusCode::FORBIDDEN, "B decided on its stale copy of the wildcard policy: {body}");
     assert!(a.st.store.deployment("mnf/7:go").expect("store read").is_none(), "a refused write stores nothing");
 }
@@ -360,7 +360,7 @@ fn mn_stale_exact_instance_key_falls_back_to_a_fresh_wildcard() {
 const COUNT: &str = r#"{"dataProperties":[{"name":"count"}]}"#;
 
 fn props_uri(route: &str) -> String {
-    format!("/v1/{route}/props")
+    format!("/act/{route}/props")
 }
 
 fn put_props(n: &Node, route: &str, body: &str) -> Reply {
@@ -509,7 +509,7 @@ fn mn_instance_write_sees_peer_leading_wildcard_definition() {
     b.exec.reload_route(":go");
     store_root_scope(&a, "{id}:go", vec!["owner".into()]);
     assert!(b.exec.verb_registration_at("{id}:go").is_none(), "control: B has not loaded {{id}}:go");
-    let (s, body) = send_as(&b.st, "bob", "PUT", "/v1/x:go/code", "application/wasm", verb_component(""));
+    let (s, body) = send_as(&b.st, "bob", "PUT", "/act/x:go/code", "application/wasm", verb_component(""));
     assert_eq!(s, StatusCode::FORBIDDEN, "B decided on the root definition, not the stored {{id}}:go: {body}");
     assert!(a.st.store.deployment("x:go").expect("store read").is_none(), "a refused write stores nothing");
 }
@@ -519,7 +519,7 @@ fn mn_instance_write_sees_peer_root_definition() {
     let (a, b) = pair();
     store_root_scope(&a, ":go", vec!["owner".into()]);
     assert!(b.exec.verb_registration_at(":go").is_none(), "control: B has not loaded :go");
-    let (s, body) = send_as(&b.st, "bob", "PUT", "/v1/x:go/code", "application/wasm", verb_component(""));
+    let (s, body) = send_as(&b.st, "bob", "PUT", "/act/x:go/code", "application/wasm", verb_component(""));
     assert_eq!(s, StatusCode::FORBIDDEN, "B decided without the stored root definition: {body}");
     assert!(a.st.store.deployment("x:go").expect("store read").is_none(), "a refused write stores nothing");
 }
@@ -695,7 +695,7 @@ fn mn_scan_does_not_hold_the_reconcile_mutex() {
     let (fs, a, b) = fault_pair();
     generic_for_bob(&a, &b, "mns");
     let park = fs.park_next_deployment_routes();
-    let rx = send_bg(&b.st, "PUT", "/v1/mns/x/b/y:go/code".into(), "application/wasm", verb_component(""));
+    let rx = send_bg(&b.st, "PUT", "/act/mns/x/b/y:go/code".into(), "application/wasm", verb_component(""));
     assert!(
         park.wait_reached(Duration::from_secs(10)),
         "the deployment_routes scan never ran (intercept did not fire)"
@@ -718,7 +718,7 @@ fn mn_stale_local_entry_inserted_during_the_scan_is_dropped() {
     let (fs, a, b) = fault_pair();
     generic_for_bob(&a, &b, "mnt");
     let park = fs.park_next_deployment_routes();
-    let rx = send_bg(&b.st, "PUT", "/v1/mnt/x/b/y:go/code".into(), "application/wasm", verb_component(""));
+    let rx = send_bg(&b.st, "PUT", "/act/mnt/x/b/y:go/code".into(), "application/wasm", verb_component(""));
     assert!(park.wait_reached(Duration::from_secs(10)), "the deployment_routes scan never ran");
     let k = "mnt/{id}/b/{id}:go";
     deploy(&a, k);
@@ -763,7 +763,7 @@ fn mn_anonymous_mutation_under_auth_never_scans() {
     let (fs, a, b) = fault_pair();
     generic_for_bob(&a, &b, "mna");
     let (scans, reads) = (fs.route_scans(), fs.deployment_reads());
-    let (s, body) = send_with(&b.st, None, "PUT", "/v1/mna/x/b/y:go/policy", "application/json", PUBLIC.into());
+    let (s, body) = send_with(&b.st, None, "PUT", "/act/mna/x/b/y:go/policy", "application/json", PUBLIC.into());
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(
         (fs.route_scans() - scans, fs.deployment_reads() - reads),
@@ -777,14 +777,14 @@ fn mn_anonymous_mutation_under_auth_never_scans() {
 fn mn_out_of_scope_delegation_never_scans() {
     let (fs, a, b) = fault_pair();
     generic_for_bob(&a, &b, "mnd");
-    let (s, body) = send(&a.st, "PUT", "/v1/elsewhere", "application/json", br#"{"name":"x"}"#.to_vec());
+    let (s, body) = send(&a.st, "PUT", "/act/elsewhere", "application/json", br#"{"name":"x"}"#.to_vec());
     assert_eq!(s, StatusCode::CREATED, "{body}");
-    let (s, body) = send(&a.st, "POST", "/v1/tokens/sub", "application/json", br#"{"prefix":"elsewhere"}"#.to_vec());
+    let (s, body) = send(&a.st, "POST", "/act/tokens/sub", "application/json", br#"{"prefix":"elsewhere"}"#.to_vec());
     assert_eq!(s, StatusCode::OK, "{body}");
     let sub =
         serde_json::from_str::<serde_json::Value>(&body).expect("json")["token"].as_str().expect("token").to_string();
     let (scans, reads) = (fs.route_scans(), fs.deployment_reads());
-    let (s, body) = send_with(&b.st, Some(&sub), "PUT", "/v1/mnd/x/b/y:go/policy", "application/json", PUBLIC.into());
+    let (s, body) = send_with(&b.st, Some(&sub), "PUT", "/act/mnd/x/b/y:go/policy", "application/json", PUBLIC.into());
     assert!(s.is_client_error(), "an out-of-scope sub-token must be refused: {s} {body}");
     assert_eq!(
         (fs.route_scans() - scans, fs.deployment_reads() - reads),
@@ -872,7 +872,7 @@ fn post_module_full(
 ) -> (StatusCode, HeaderMap, String) {
     let hdrs: &[(&str, &str)] = if create_only { &[("if-none-match", "*")] } else { &[] };
     let q = if query.is_empty() { String::new() } else { format!("&{query}") };
-    send_full(&n.st, who, "POST", &format!("/v1/modules?verb={route}{q}"), Some("application/wasm"), hdrs, c.to_vec())
+    send_full(&n.st, who, "POST", &format!("/act/modules?verb={route}{q}"), Some("application/wasm"), hdrs, c.to_vec())
 }
 
 fn post_module(n: &Node, who: &str, route: &str, query: &str, create_only: bool, c: &[u8]) -> Reply {
@@ -890,7 +890,7 @@ fn put_facet(
     body: &[u8],
 ) -> (StatusCode, HeaderMap, String) {
     let hdrs: Vec<(&str, &str)> = if_match.map(|t| ("if-match", t)).into_iter().collect();
-    let uri = format!("/v1/{}/{facet}", route.replace('{', "%7B").replace('}', "%7D"));
+    let uri = format!("/act/{}/{facet}", route.replace('{', "%7B").replace('}', "%7D"));
     send_full(&n.st, who, "PUT", &uri, Some(ctype), &hdrs, body.to_vec())
 }
 
@@ -899,7 +899,7 @@ fn put_policy_as(n: &Node, who: &str, route: &str, body: Value) -> (StatusCode, 
 }
 
 fn get_policy_as(n: &Node, who: &str, route: &str) -> (StatusCode, HeaderMap, String) {
-    send_full(&n.st, who, "GET", &format!("/v1/{route}/policy"), None, &[], Vec::new())
+    send_full(&n.st, who, "GET", &format!("/act/{route}/policy"), None, &[], Vec::new())
 }
 
 fn etag_of(h: &HeaderMap) -> String {
@@ -983,7 +983,7 @@ fn stale_peer_create_plain_owner_cases() {
     );
 }
 
-/// A writer revoked on A cannot replace the code from B, by `PUT code`, `POST /v1/modules`, or an
+/// A writer revoked on A cannot replace the code from B, by `PUT code`, `POST /act/modules`, or an
 /// instance-path write against the revoked wildcard definition.
 fn stale_peer_revoked_writer_cannot_replace_code() {
     let (a, b) = pair();
@@ -1042,7 +1042,7 @@ fn stale_peer_writes_do_not_resurrect_a_deleted_verb() {
             assert_eq!(s, StatusCode::NO_CONTENT, "control: the props body is valid on a live verb: {body}");
         }
         let sha = stored_row(&a, &route).expect("stored").sha256;
-        let (s, _, body) = send_full(&a.st, "alice", "DELETE", &format!("/v1/{route}/code"), None, &[], Vec::new());
+        let (s, _, body) = send_full(&a.st, "alice", "DELETE", &format!("/act/{route}/code"), None, &[], Vec::new());
         assert_eq!(s, StatusCode::NO_CONTENT, "[{op}] delete on A: {body}");
         assert!(stored_row(&a, &route).is_none(), "[{op}] precondition: deleted");
 
@@ -1053,7 +1053,7 @@ fn stale_peer_writes_do_not_resurrect_a_deleted_verb() {
                 &b.st,
                 "alice",
                 "POST",
-                &format!("/v1/{route}/rollback"),
+                &format!("/act/{route}/rollback"),
                 Some("application/json"),
                 &[],
                 json!({"sha256": sha}).to_string().into_bytes(),
@@ -1085,7 +1085,7 @@ fn stale_peer_former_owner_cannot_undo_a_reown() {
 
     let (s, _, body) = put_policy_as(&b, "alice", route, json!({"execute": "public"}));
     assert_eq!(s, StatusCode::FORBIDDEN, "the old owner's policy write on B: {body}");
-    let (s, _, body) = send_full(&b.st, "alice", "DELETE", &format!("/v1/{route}/code"), None, &[], Vec::new());
+    let (s, _, body) = send_full(&b.st, "alice", "DELETE", &format!("/act/{route}/code"), None, &[], Vec::new());
     assert_eq!(s, StatusCode::FORBIDDEN, "the old owner's DELETE on B: {body}");
     assert_eq!(stored_row(&a, route).map(|r| r.owner), Some("carol".to_string()), "the reown stands");
     let (s, _, body) = put_policy_as(&b, "carol", route, json!({"execute": "public"}));
@@ -1115,13 +1115,13 @@ fn stale_peer_store_read_failure_fails_closed_on_every_verb_write() {
                 &b.st,
                 "alice",
                 "POST",
-                &format!("/v1/{route}/rollback"),
+                &format!("/act/{route}/rollback"),
                 Some("application/json"),
                 &[],
                 json!({"sha256": sha}).to_string().into_bytes(),
             ),
         ),
-        ("DELETE code", send_full(&b.st, "alice", "DELETE", &format!("/v1/{route}/code"), None, &[], Vec::new())),
+        ("DELETE code", send_full(&b.st, "alice", "DELETE", &format!("/act/{route}/code"), None, &[], Vec::new())),
     ];
     let injected = fs.injected();
     fs.heal();
@@ -1175,10 +1175,10 @@ fn stale_peer_process_isolation_node_syncs_too() {
     let before = row_json(&a, route);
 
     let (s, _, body) =
-        send_full(&st, "bob", "POST", &format!("/v1/modules?verb={route}"), Some("application/wasm"), &[], comp(2));
+        send_full(&st, "bob", "POST", &format!("/act/modules?verb={route}"), Some("application/wasm"), &[], comp(2));
     assert_eq!(s, StatusCode::FORBIDDEN, "bob through a process-isolation node: {body}");
     assert_eq!(row_json(&a, route), before);
-    let (s, _, body) = send_full(&st, "alice", "GET", &format!("/v1/{route}/policy"), None, &[], Vec::new());
+    let (s, _, body) = send_full(&st, "alice", "GET", &format!("/act/{route}/policy"), None, &[], Vec::new());
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["owner"], json!("alice"), "{body}");
 }

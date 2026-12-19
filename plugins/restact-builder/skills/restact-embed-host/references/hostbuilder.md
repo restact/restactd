@@ -43,7 +43,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
 - `register_route` `method` is one of `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`;
   an unparseable or unsupported method (e.g. `CONNECT`/`TRACE`) is **warned to stderr and
   skipped**, never silently downgraded. `path` is an axum route pattern
-  (`/.well-known/webfinger`, `/users/{id}`). A `path` at or under `/v1` would
+  (`/.well-known/webfinger`, `/users/{id}`). A `path` at or under `/act` would
   shadow an object, so the host refuses to start and names it. A request carrying a credential that
   fails verification gets `401` before the handler runs.
 - `compile_child_exe(path)`: uploaded Wasm is compiled in a child that is your binary re-executed (default: the running
@@ -110,7 +110,7 @@ return `unavailable` (503).
 means "call again from here" even when fewer than `limit` rows came back (the query caps the
 candidates it scans per call); only `next == None` means the collection is exhausted.
 
-**Default-vs-override:** no upload can write a native's own `(object, verb)` key: `POST /v1/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` there are `403`, whatever the native's policy. A record stored at a native's own key before the native was registered is dormant: never resolved, listed or served, and live again if the host stops registering the native. An upload at a more specific pattern (deeper, or the same depth with a literal where the native has `{id}`, same verb name) outranks the native on the paths it matches, but is refused `403` unless the native is registered with `.shadow(Shadow::Allow)`. Un-deploy an admitted upload and the native re-appears. A stored definition at a more specific route that already wins when the host starts keeps winning and can be removed, not replaced. List the verb names an application relies on before registering a native verb under one with the default.
+**Default-vs-override:** no upload can write a native's own `(object, verb)` key: `POST /act/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` there are `403`, whatever the native's policy. A record stored at a native's own key before the native was registered is dormant: never resolved, listed or served, and live again if the host stops registering the native. An upload at a more specific pattern (deeper, or the same depth with a literal where the native has `{id}`, same verb name) outranks the native on the paths it matches, but is refused `403` unless the native is registered with `.shadow(Shadow::Allow)`. Un-deploy an admitted upload and the native re-appears. A stored definition at a more specific route that already wins when the host starts keeps winning and can be removed, not replaced. List the verb names an application relies on before registering a native verb under one with the default.
 
 ## Custom routes
 

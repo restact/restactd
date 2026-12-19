@@ -1,4 +1,4 @@
-//! ADR-0109 D1/D2 — the delegation grants API (`/v1/tokens/grants`).
+//! ADR-0109 D1/D2 — the delegation grants API (`/act/tokens/grants`).
 //!
 //! Written FIRST (TDD by dispatch order): every test here fails against a tree
 //! without the grant store and the grants handlers.
@@ -305,7 +305,7 @@ pub(crate) async fn create(st: &Arc<AppState>, tok: &str, actor: &str, extra: Va
             b.insert(k.clone(), v.clone());
         }
     }
-    let r = expect(call(st, "POST", "/v1/tokens/grants", Some(tok), Some(body)).await, StatusCode::CREATED);
+    let r = expect(call(st, "POST", "/act/tokens/grants", Some(tok), Some(body)).await, StatusCode::CREATED);
     assert!(r.json["id"].is_string(), "{}", r.text);
     r.json
 }
@@ -423,17 +423,17 @@ async fn deleg_grant_crud() {
         assert!(c >= before && c <= now_unix() + 1, "[{n}] created_at is now (unix seconds)");
         assert!(e > c && e <= c + GRANT_MAX_TTL, "[{n}] expires_at in (created_at, created_at + max]");
 
-        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert!(list_ids(&list.json).contains(&id), "[{n}] the caller's list contains it: {}", list.text);
 
-        let got = expect(call(&st, "GET", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await, StatusCode::OK);
+        let got = expect(call(&st, "GET", &format!("/act/tokens/grants/{id}"), Some(&at), None).await, StatusCode::OK);
         assert_eq!(got.json["id"], json!(id), "[{n}]");
 
         let patched = expect(
             call(
                 &st,
                 "PATCH",
-                &format!("/v1/tokens/grants/{id}"),
+                &format!("/act/tokens/grants/{id}"),
                 Some(&at),
                 Some(json!({"read_only": false, "label": "x"})),
             )
@@ -445,18 +445,18 @@ async fn deleg_grant_crud() {
         assert_eq!(stored(&b.store, &id).map(|r| r.read_only), Some(false), "[{n}] the PATCH is persisted");
 
         let del = expect(
-            call(&st, "DELETE", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await,
+            call(&st, "DELETE", &format!("/act/tokens/grants/{id}"), Some(&at), None).await,
             StatusCode::NO_CONTENT,
         );
         assert!(del.text.is_empty(), "[{n}] 204 has no body");
-        expect(call(&st, "GET", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NOT_FOUND);
-        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        expect(call(&st, "GET", &format!("/act/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NOT_FOUND);
+        let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert!(!list_ids(&list.json).contains(&id), "[{n}] a revoked grant is not listed");
         // Again: 404 (D2).
-        expect(call(&st, "DELETE", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NOT_FOUND);
+        expect(call(&st, "DELETE", &format!("/act/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NOT_FOUND);
         // ...and a revoked grant cannot be revived by PATCH.
         expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&at), Some(json!({"label": "z"}))).await,
+            call(&st, "PATCH", &format!("/act/tokens/grants/{id}"), Some(&at), Some(json!({"label": "z"}))).await,
             StatusCode::NOT_FOUND,
         );
     }
@@ -483,7 +483,7 @@ async fn deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch() {
         let id = g["id"].as_str().unwrap();
 
         let p = expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&at), Some(json!({"ttl_seconds": 120}))).await,
+            call(&st, "PATCH", &format!("/act/tokens/grants/{id}"), Some(&at), Some(json!({"ttl_seconds": 120}))).await,
             StatusCode::OK,
         );
         let now = now_unix();
@@ -498,7 +498,7 @@ async fn deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch() {
             call(
                 &st,
                 "PATCH",
-                &format!("/v1/tokens/grants/{id}"),
+                &format!("/act/tokens/grants/{id}"),
                 Some(&at),
                 Some(json!({"ttl_seconds": 4_000_000_000u64})),
             )
@@ -529,17 +529,17 @@ async fn deleg_grant_list_is_newest_first_and_paginated() {
         }
         let newest_first: Vec<String> = ids.iter().rev().map(|(_, id)| id.clone()).collect();
 
-        let all = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        let all = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert_eq!(list_ids(&all.json), newest_first, "[{n}] newest first");
         assert!(all.json.get("nextPageToken").is_none(), "[{n}] no nextPageToken when everything fit");
 
-        let p1 = expect(call(&st, "GET", "/v1/tokens/grants?pageSize=2", Some(&at), None).await, StatusCode::OK);
+        let p1 = expect(call(&st, "GET", "/act/tokens/grants?pageSize=2", Some(&at), None).await, StatusCode::OK);
         assert_eq!(list_ids(&p1.json), newest_first[..2].to_vec(), "[{n}] page 1");
         let tok = p1.json["nextPageToken"]
             .as_str()
             .unwrap_or_else(|| panic!("[{n}] nextPageToken while more remain: {}", p1.text));
         let p2 = expect(
-            call(&st, "GET", &format!("/v1/tokens/grants?pageSize=2&pageToken={tok}"), Some(&at), None).await,
+            call(&st, "GET", &format!("/act/tokens/grants?pageSize=2&pageToken={tok}"), Some(&at), None).await,
             StatusCode::OK,
         );
         assert_eq!(list_ids(&p2.json), newest_first[2..].to_vec(), "[{n}] page 2 resumes exactly after page 1");
@@ -563,10 +563,10 @@ async fn deleg_grant_expired_is_not_live_everywhere() {
         b.store.put_grant(&dead).expect("put");
         b.store.put_grant(&live).expect("put");
 
-        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert_eq!(list_ids(&list.json), vec![live.id.clone()], "[{n}] only the live grant is listed");
-        expect(call(&st, "GET", &format!("/v1/tokens/grants/{}", live.id), Some(&at), None).await, StatusCode::OK);
-        let uri = format!("/v1/tokens/grants/{}", dead.id);
+        expect(call(&st, "GET", &format!("/act/tokens/grants/{}", live.id), Some(&at), None).await, StatusCode::OK);
+        let uri = format!("/act/tokens/grants/{}", dead.id);
         expect(call(&st, "GET", &uri, Some(&at), None).await, StatusCode::NOT_FOUND);
         expect(call(&st, "PATCH", &uri, Some(&at), Some(json!({"ttl_seconds": 600}))).await, StatusCode::NOT_FOUND);
         assert!(
@@ -630,11 +630,11 @@ async fn deleg_grant_not_yours() {
                     continue;
                 }
                 let theirs = expect(
-                    call(&st, method, &format!("/v1/tokens/grants/{id}"), Some(&who), body.clone()).await,
+                    call(&st, method, &format!("/act/tokens/grants/{id}"), Some(&who), body.clone()).await,
                     StatusCode::NOT_FOUND,
                 );
                 let absent = expect(
-                    call(&st, method, &format!("/v1/tokens/grants/{ghost}"), Some(&who), body).await,
+                    call(&st, method, &format!("/act/tokens/grants/{ghost}"), Some(&who), body).await,
                     StatusCode::NOT_FOUND,
                 );
                 assert_eq!(
@@ -643,11 +643,11 @@ async fn deleg_grant_not_yours() {
                     "[{n}] {method}: not-yours must be indistinguishable from absent"
                 );
             }
-            let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&who), None).await, StatusCode::OK);
+            let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&who), None).await, StatusCode::OK);
             assert!(!list_ids(&list.json).contains(&id), "[{n}] list is the caller's OWN grants only");
         }
         assert_eq!(stored(&b.store, &id), Some(before), "[{n}] the refused PATCH/DELETE changed nothing");
-        expect(call(&st, "GET", &format!("/v1/tokens/grants/{id}"), Some(&token(&alice)), None).await, StatusCode::OK);
+        expect(call(&st, "GET", &format!("/act/tokens/grants/{id}"), Some(&token(&alice)), None).await, StatusCode::OK);
     }
 }
 
@@ -669,11 +669,11 @@ async fn deleg_grant_anon() {
 
         for tok in [None, Some(forged.as_str())] {
             for (method, uri, body) in [
-                ("POST", "/v1/tokens/grants".to_string(), Some(json!({"actor": bob}))),
-                ("GET", "/v1/tokens/grants".to_string(), None),
-                ("GET", format!("/v1/tokens/grants/{id}"), None),
-                ("PATCH", format!("/v1/tokens/grants/{id}"), Some(json!({"read_only": false}))),
-                ("DELETE", format!("/v1/tokens/grants/{id}"), None),
+                ("POST", "/act/tokens/grants".to_string(), Some(json!({"actor": bob}))),
+                ("GET", "/act/tokens/grants".to_string(), None),
+                ("GET", format!("/act/tokens/grants/{id}"), None),
+                ("PATCH", format!("/act/tokens/grants/{id}"), Some(json!({"read_only": false}))),
+                ("DELETE", format!("/act/tokens/grants/{id}"), None),
             ] {
                 let r = expect(call(&st, method, &uri, tok, body).await, StatusCode::UNAUTHORIZED);
                 assert!(
@@ -706,7 +706,7 @@ async fn deleg_grant_self_actor() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let at = token(&alice);
         let r = expect(
-            call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"actor": alice}))).await,
+            call(&st, "POST", "/act/tokens/grants", Some(&at), Some(json!({"actor": alice}))).await,
             StatusCode::BAD_REQUEST,
         );
         assert_eq!(code(&r), "invalid-input", "[{n}] {}", r.text);
@@ -738,7 +738,7 @@ async fn deleg_prefixes_refused() {
 
         for prefixes in [json!(["ws/1"]), json!([]), Value::Null, json!("ws/1"), json!({}), json!(false)] {
             let r = expect(
-                call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"actor": bob, "prefixes": prefixes})))
+                call(&st, "POST", "/act/tokens/grants", Some(&at), Some(json!({"actor": bob, "prefixes": prefixes})))
                     .await,
                 StatusCode::BAD_REQUEST,
             );
@@ -754,7 +754,7 @@ async fn deleg_prefixes_refused() {
                 call(
                     &st,
                     "PATCH",
-                    &format!("/v1/tokens/grants/{id}"),
+                    &format!("/act/tokens/grants/{id}"),
                     Some(&at),
                     Some(json!({"read_only": false, "label": "changed", "prefixes": prefixes})),
                 )
@@ -802,11 +802,11 @@ async fn stored_prefixes_grant_is_not_live() {
             b.store.put_grant(r).expect("put");
         }
 
-        expect(call(&st, "GET", &format!("/v1/tokens/grants/{}", control.id), Some(&at), None).await, StatusCode::OK);
-        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        expect(call(&st, "GET", &format!("/act/tokens/grants/{}", control.id), Some(&at), None).await, StatusCode::OK);
+        let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert_eq!(list_ids(&list.json), vec![control.id.clone()], "[{n}] only the prefix-free grant is listed");
         for dead in [&with_list, &with_empty] {
-            let uri = format!("/v1/tokens/grants/{}", dead.id);
+            let uri = format!("/act/tokens/grants/{}", dead.id);
             expect(call(&st, "GET", &uri, Some(&at), None).await, StatusCode::NOT_FOUND);
             expect(call(&st, "PATCH", &uri, Some(&at), Some(json!({"read_only": false}))).await, StatusCode::NOT_FOUND);
             assert_eq!(stored(&b.store, &dead.id).as_ref(), Some(dead), "[{n}] a PATCH never edits a not-live grant");
@@ -851,7 +851,7 @@ async fn deleg_snapshot_is_captured_and_recaptured() {
         // A label-only PATCH from a NARROWER credential re-captures (replaces).
         let narrow = token_with(&alice, json!({"roles": ["user"], "groups": [], "scope": "read"}));
         expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&narrow), Some(json!({"label": "again"})))
+            call(&st, "PATCH", &format!("/act/tokens/grants/{id}"), Some(&narrow), Some(json!({"label": "again"})))
                 .await,
             StatusCode::OK,
         );
@@ -882,9 +882,9 @@ async fn deleg_stored_secrets_never_reach_the_wire() {
             claims: [("k".to_string(), "SENTINEL-CLAIM".to_string())].into(),
         };
         b.store.put_grant(&r).expect("put");
-        let uri = format!("/v1/tokens/grants/{}", r.id);
+        let uri = format!("/act/tokens/grants/{}", r.id);
         let got = expect(call(&st, "GET", &uri, Some(&at), None).await, StatusCode::OK);
-        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         // PATCH re-captures the snapshot from alice's token; the SENTINELs are gone from the store
         // but a handler that echoed the stored record before the update would still leak them.
         let patched = expect(call(&st, "PATCH", &uri, Some(&at), Some(json!({"label": "p"}))).await, StatusCode::OK);
@@ -914,21 +914,21 @@ async fn deleg_subtoken_caller_is_refused_on_the_grants_api() {
 
         let obj = uniq("ws");
         let put =
-            send(crate::grants::test_router(&st), "PUT", &format!("/v1/{obj}"), Some(&at), Some(json!({"name": "x"})))
+            send(crate::grants::test_router(&st), "PUT", &format!("/act/{obj}"), Some(&at), Some(json!({"name": "x"})))
                 .await;
         assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
         let m =
-            send(crate::grants::test_router(&st), "POST", "/v1/tokens/sub", Some(&at), Some(json!({"prefix": obj})))
+            send(crate::grants::test_router(&st), "POST", "/act/tokens/sub", Some(&at), Some(json!({"prefix": obj})))
                 .await;
         assert_eq!(m.status, StatusCode::OK, "{}", m.text);
         let sub = m.json["token"].as_str().expect("sub-token").to_string();
 
         for (method, uri, body) in [
-            ("POST", "/v1/tokens/grants".to_string(), Some(json!({"actor": bob}))),
-            ("GET", "/v1/tokens/grants".to_string(), None),
-            ("GET", format!("/v1/tokens/grants/{id}"), None),
-            ("PATCH", format!("/v1/tokens/grants/{id}"), Some(json!({"read_only": false}))),
-            ("DELETE", format!("/v1/tokens/grants/{id}"), None),
+            ("POST", "/act/tokens/grants".to_string(), Some(json!({"actor": bob}))),
+            ("GET", "/act/tokens/grants".to_string(), None),
+            ("GET", format!("/act/tokens/grants/{id}"), None),
+            ("PATCH", format!("/act/tokens/grants/{id}"), Some(json!({"read_only": false}))),
+            ("DELETE", format!("/act/tokens/grants/{id}"), None),
         ] {
             let r = expect(call(&st, method, &uri, Some(&sub), body).await, StatusCode::FORBIDDEN);
             assert_eq!(code(&r), "delegation-bound", "[{n}] {method} {uri}: {}", r.text);
@@ -970,12 +970,12 @@ async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
         mark_exchanged(&b.store, &ag_id);
 
         let r = expect(
-            call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
+            call(&st, "POST", "/act/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
             StatusCode::FORBIDDEN,
         );
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
         let r = expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"read_only": false})))
+            call(&st, "PATCH", &format!("/act/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"read_only": false})))
                 .await,
             StatusCode::FORBIDDEN,
         );
@@ -986,19 +986,19 @@ async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
             "[{n}] the refused PATCH changed nothing"
         );
 
-        expect(call(&st, "GET", "/v1/tokens/grants", Some(&bt), None).await, StatusCode::OK);
-        expect(call(&st, "GET", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), None).await, StatusCode::OK);
+        expect(call(&st, "GET", "/act/tokens/grants", Some(&bt), None).await, StatusCode::OK);
+        expect(call(&st, "GET", &format!("/act/tokens/grants/{mine_id}"), Some(&bt), None).await, StatusCode::OK);
         // The stranger mints normally.
         create(&st, &token(&stranger), &carol, json!({})).await;
         // Revoking is always allowed.
         expect(
-            call(&st, "DELETE", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), None).await,
+            call(&st, "DELETE", &format!("/act/tokens/grants/{mine_id}"), Some(&bt), None).await,
             StatusCode::NO_CONTENT,
         );
 
         // Alice revokes: bob is no longer an actor of a live grant.
         expect(
-            call(&st, "DELETE", &format!("/v1/tokens/grants/{ag_id}"), Some(&token(&alice)), None).await,
+            call(&st, "DELETE", &format!("/act/tokens/grants/{ag_id}"), Some(&token(&alice)), None).await,
             StatusCode::NO_CONTENT,
         );
         create(&st, &bt, &carol, json!({})).await;
@@ -1041,11 +1041,11 @@ async fn pr1_every_grants_route_is_404_on_the_ordinary_router() {
         let id = &live.id;
         for tok in [Some(at.as_str()), None] {
             for (method, uri, body) in [
-                ("POST", "/v1/tokens/grants".to_string(), Some(json!({"actor": bob}))),
-                ("GET", "/v1/tokens/grants".to_string(), None),
-                ("GET", format!("/v1/tokens/grants/{id}"), None),
-                ("PATCH", format!("/v1/tokens/grants/{id}"), Some(json!({"read_only": false}))),
-                ("DELETE", format!("/v1/tokens/grants/{id}"), None),
+                ("POST", "/act/tokens/grants".to_string(), Some(json!({"actor": bob}))),
+                ("GET", "/act/tokens/grants".to_string(), None),
+                ("GET", format!("/act/tokens/grants/{id}"), None),
+                ("PATCH", format!("/act/tokens/grants/{id}"), Some(json!({"read_only": false}))),
+                ("DELETE", format!("/act/tokens/grants/{id}"), None),
             ] {
                 let r = send(crate::build_router(st.clone(), Vec::new()), method, &uri, tok, body).await;
                 assert_eq!(
@@ -1087,7 +1087,7 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
         let put = send(
             crate::build_router(st.clone(), Vec::new()),
             "PUT",
-            &format!("/v1/{obj}"),
+            &format!("/act/{obj}"),
             Some(&at),
             Some(json!({"name": "x"})),
         )
@@ -1095,7 +1095,7 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
         assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
 
         let control =
-            send(crate::build_router(st.clone(), Vec::new()), "GET", &format!("/v1/{obj}"), Some(&at), None).await;
+            send(crate::build_router(st.clone(), Vec::new()), "GET", &format!("/act/{obj}"), Some(&at), None).await;
         assert_eq!(control.status, StatusCode::OK, "[{n}] control: the ordinary bearer is served: {}", control.text);
 
         for aud in [json!("restact-delegated"), json!(["other", "restact-delegated"])] {
@@ -1110,7 +1110,7 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
                 let r = send(
                     crate::build_router(st.clone(), Vec::new()),
                     method,
-                    &format!("/v1/{obj}"),
+                    &format!("/act/{obj}"),
                     Some(&delegated),
                     None,
                 )
@@ -1124,7 +1124,7 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
                 // Positive control: the very same token IS recognised, as alice, by a
                 // router assembled with the grants routes live.
                 let live_r =
-                    send(crate::grants::test_router(&st), method, &format!("/v1/{obj}"), Some(&delegated), None).await;
+                    send(crate::grants::test_router(&st), method, &format!("/act/{obj}"), Some(&delegated), None).await;
                 assert_eq!(
                     live_r.status,
                     StatusCode::OK,
@@ -1279,21 +1279,21 @@ async fn s2_reserved_namespace_refuses_writes_on_the_ordinary_router() {
                 let r = send(
                     crate::build_router(st.clone(), Vec::new()),
                     method,
-                    &format!("/v1/{p}"),
+                    &format!("/act/{p}"),
                     Some(&at),
                     Some(json!({"name": "x"})),
                 )
                 .await;
-                assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] {method} /v1/{p} must be 404: {}", r.text);
+                assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] {method} /act/{p} must be 404: {}", r.text);
             }
             let r =
-                send(crate::build_router(st.clone(), Vec::new()), "GET", &format!("/v1/{p}"), Some(&at), None).await;
-            assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] nothing exists at /v1/{p}: {}", r.text);
+                send(crate::build_router(st.clone(), Vec::new()), "GET", &format!("/act/{p}"), Some(&at), None).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] nothing exists at /act/{p}: {}", r.text);
         }
         let ok = send(
             crate::build_router(st.clone(), Vec::new()),
             "PUT",
-            "/v1/tokens/grantsx",
+            "/act/tokens/grantsx",
             Some(&at),
             Some(json!({"name": "x"})),
         )
@@ -1307,7 +1307,7 @@ async fn m1_fallback_405_on_live_routes_is_no_store() {
     let b = backends().into_iter().next().expect("a backend");
     let st = state_on(b.store.clone());
     let at = token(&uniq("alice"));
-    for uri in ["/v1/tokens/grants", "/v1/tokens/grants/abc"] {
+    for uri in ["/act/tokens/grants", "/act/tokens/grants/abc"] {
         let r = send(crate::grants::test_router(&st), "PUT", uri, Some(&at), Some(json!({}))).await;
         assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{uri}");
         let cc = r.headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -1370,7 +1370,7 @@ async fn e1_named_but_unexchanged_actor_is_not_bound_exchanged_is() {
         let mine = create(&st, &bt, &carol, json!({})).await;
         let mine_id = mine["id"].as_str().unwrap().to_string();
         let r = expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"label": "ok"}))).await,
+            call(&st, "PATCH", &format!("/act/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"label": "ok"}))).await,
             StatusCode::OK,
         );
         assert!(!r.text.contains("exchanged"), "[{n}] exchanged_at is never on the wire: {}", r.text);
@@ -1378,22 +1378,22 @@ async fn e1_named_but_unexchanged_actor_is_not_bound_exchanged_is() {
         // Bob exchanges alice's grant: now bound.
         mark_exchanged(&b.store, &ag_id);
         let r = expect(
-            call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
+            call(&st, "POST", "/act/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
             StatusCode::FORBIDDEN,
         );
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
         let r = expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"label": "no"}))).await,
+            call(&st, "PATCH", &format!("/act/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"label": "no"}))).await,
             StatusCode::FORBIDDEN,
         );
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
         let got =
-            expect(call(&st, "GET", &format!("/v1/tokens/grants/{ag_id}"), Some(&at), None).await, StatusCode::OK);
+            expect(call(&st, "GET", &format!("/act/tokens/grants/{ag_id}"), Some(&at), None).await, StatusCode::OK);
         assert!(!got.text.contains("exchanged"), "[{n}] the subject does not see exchanged_at either: {}", got.text);
 
         // Alice revokes: released.
         expect(
-            call(&st, "DELETE", &format!("/v1/tokens/grants/{ag_id}"), Some(&at), None).await,
+            call(&st, "DELETE", &format!("/act/tokens/grants/{ag_id}"), Some(&at), None).await,
             StatusCode::NO_CONTENT,
         );
         create(&st, &bt, &carol, json!({})).await;

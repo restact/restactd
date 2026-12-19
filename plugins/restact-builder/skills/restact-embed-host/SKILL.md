@@ -1,6 +1,6 @@
 ---
 name: restact-embed-host
-description: Embed the REST:ACT restactd as a Rust library to build a trusted platform on top of it. Use when the task is to embed restactd, register native verbs (host-implemented, in-binary trusted verbs), add custom HTTP routes (register_route) for non-/v1 URLs like WebFinger or ActivityPub, or apply the two-tier trusted-platform/untrusted-experience pattern where a Rust binary exposes privileged primitives that sandboxed uploaded verbs compose but cannot bypass. Covers HostBuilder (run, run_default, register_native_verb, register_route), NativeCtx, the deterministic-builder rule under process isolation, and when to embed versus run the stock binary.
+description: Embed the REST:ACT restactd as a Rust library to build a trusted platform on top of it. Use when the task is to embed restactd, register native verbs (host-implemented, in-binary trusted verbs), add custom HTTP routes (register_route) for non-/act URLs like WebFinger or ActivityPub, or apply the two-tier trusted-platform/untrusted-experience pattern where a Rust binary exposes privileged primitives that sandboxed uploaded verbs compose but cannot bypass. Covers HostBuilder (run, run_default, register_native_verb, register_route), NativeCtx, the deterministic-builder rule under process isolation, and when to embed versus run the stock binary.
 ---
 
 # Embedding restactd as a Rust library
@@ -8,7 +8,7 @@ description: Embed the REST:ACT restactd as a Rust library to build a trusted pl
 > If the restactd repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
 
 Embed the host when your platform must do something an *uploaded* verb can't be handed
-directly: talk to another server (federation, outbound HTTP), serve a non-`/v1` URL
+directly: talk to another server (federation, outbound HTTP), serve a non-`/act` URL
 (WebFinger, an ActivityPub actor document), or expose a privileged primitive (a cross-user
 indexed query) that users may **compose but not bypass**. If everything fits into uploaded
 verbs over object data, do **not** embed — run the stock `restactd` binary and deploy
@@ -98,11 +98,11 @@ per-tenant quota.
 ## Custom routes — URLs the protocol doesn't define
 
 `register_route(method, path, handler)` mounts a plain HTTP route (WebFinger, an
-ActivityPub actor/inbox, an OAuth callback) beside `/v1`. The handler is a synchronous
+ActivityPub actor/inbox, an OAuth callback) beside `/act`. The handler is a synchronous
 `Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the blocking pool (so it may
 `block_on` outbound I/O). `RouteContext.exec` is a **narrowed** read/query/invoke handle —
 it deliberately omits the control plane, so a route can't reach `reset`/`remove`/`set_policy`.
-The host rejects a presented-but-invalid credential with `401` before the handler runs; no credential runs as anonymous. Beyond that, auth is the handler's concern (verify HTTP signatures, or use `Principal::anonymous`). A path at or under `/v1` makes the host refuse to start.
+The host rejects a presented-but-invalid credential with `401` before the handler runs; no credential runs as anonymous. Beyond that, auth is the handler's concern (verify HTTP signatures, or use `Principal::anonymous`). A path at or under `/act` makes the host refuse to start.
 
 ## Non-negotiable rules
 

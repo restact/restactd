@@ -24,7 +24,7 @@ use crate::*;
 /// CURRENT, rather than minting its own — this function is shared by every
 /// authenticated call site. Most call sites mint their span through
 /// [`authenticate_in_span`] below, the MCP facet's included; a handful that
-/// predate that helper (`handle_v1`, `list_objects_handler`, `upload_module`,
+/// predate that helper (`handle_act`, `list_objects_handler`, `upload_module`,
 /// and the async-operations listing/poll/cancel handlers) mint their own by
 /// hand around a direct call to this function instead. Either way, exactly
 /// one `restact.auth` span exists per request by the time this function
@@ -68,11 +68,11 @@ pub(crate) async fn authenticate_request(
 /// ADR-0100 D4: the ONE facade helper for a call site
 /// that authenticates with no dedicated `restact.auth` span already wrapping
 /// it. `/admin/reset`, checkpoint restore, the sub-token mint, the three
-/// `/v1/schedules*`/`/v1/subscriptions*` handlers, the MCP facet's tool calls
+/// `/act/schedules*`/`/act/subscriptions*` handlers, the MCP facet's tool calls
 /// (ADR-0188 D8) and every embedder-registered custom route route through this
 /// instead of calling `authenticate_request` directly. A call site may still
 /// mint its own span by hand and call `authenticate_request` directly
-/// (`handle_v1`, `list_objects_handler`, `upload_module`, and the
+/// (`handle_act`, `list_objects_handler`, `upload_module`, and the
 /// async-operations listing/poll/cancel handlers do; they predate this
 /// helper). What closes the gap is a structural pin, `spans_tests.rs`'s
 /// `no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers`:
@@ -325,7 +325,7 @@ async fn delegated_principal(
 /// mutating method (`POST`/`PUT`/`PATCH`/`DELETE`); reads (`GET`/`OPTIONS`/`HEAD`)
 /// are always allowed, and with no auth configured the deployment is intentionally
 /// open so anonymous may write. Apply right after `authenticate_request` on every
-/// mutating path (`handle_v1`'s data-plane and verb branches, module upload).
+/// mutating path (`handle_act`'s data-plane and verb branches, module upload).
 pub(crate) fn deny_anonymous_mutation(state: &AppState, principal: &Principal, method: &Method) -> Option<Response> {
     let mutating = matches!(*method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
     if mutating && state.is_anonymous_under_auth(principal) {
@@ -333,7 +333,7 @@ pub(crate) fn deny_anonymous_mutation(state: &AppState, principal: &Principal, m
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "authentication required to mutate on this server".into(),
-            "/v1",
+            "/act",
         ));
     }
     None

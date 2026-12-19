@@ -176,30 +176,30 @@ fn run(process: bool) {
     let hdr_a: Vec<(&str, &str)> = auth_a.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let (s, b) = host.req(
         "PUT",
-        &format!("/v1/{sw}"),
+        &format!("/act/{sw}"),
         &hdr_a,
         r#"{"seed":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#,
     );
     assert!(s == 201 || s == 204 || s == 200, "create: {s} {b}");
-    let (s, g) = host.req("POST", "/v1/tokens/grants", &hdr_a, &format!(r#"{{"actor":"{bob}","read_only":false}}"#));
+    let (s, g) = host.req("POST", "/act/tokens/grants", &hdr_a, &format!(r#"{{"actor":"{bob}","read_only":false}}"#));
     assert_eq!(s, 201, "grant: {g}");
     let gid = json_get(&g, "id");
     let form = format!(
         "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={gid}&subject_token_type=urn%3Arestact%3Aparams%3Aoauth%3Atoken-type%3Agrant&actor_token={bt}&actor_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
     );
     let (s, x) =
-        host.req("POST", "/v1/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
+        host.req("POST", "/act/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
     assert_eq!(s, 200, "exchange: {x}");
     let dt = json_get(&x, "access_token");
     let (s, b) = host.req(
         "POST",
         // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
-        &format!("/v1/modules?verb={sw}:act&lang=text/javascript&wall_ms=30000&kind=action&runs_as=owner&exec=public"),
+        &format!("/act/modules?verb={sw}:act&lang=text/javascript&wall_ms=30000&kind=action&runs_as=owner&exec=public"),
         &[("Authorization", &format!("Bearer {dt}")), ("Content-Type", "text/javascript")],
         COUNT,
     );
     assert!(s == 200 || s == 201, "deploy: {s} {b}");
-    let anon = |h: &Host| h.req("POST", &format!("/v1/{sw}:act"), &[("Content-Type", "application/json")], "{}");
+    let anon = |h: &Host| h.req("POST", &format!("/act/{sw}:act"), &[("Content-Type", "application/json")], "{}");
     let (s, b) = anon(&host);
     assert_eq!(s, 200, "control (live grant): {b}");
     host.stop();

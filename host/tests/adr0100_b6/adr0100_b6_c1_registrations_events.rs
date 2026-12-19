@@ -321,13 +321,15 @@ impl HostProc {
     }
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
-        let url = format!("{}/v1/modules", self.base);
+        let url = format!("{}/act/modules", self.base);
         let req = http()
             .post(&url)
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
+            // A publisher holds `event` only when the deployment names it.
+            .query("event", "allow")
             // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
@@ -340,7 +342,7 @@ impl HostProc {
     }
 
     fn deploy_js_as(&self, tok: &str, route: &str, kind: &str, src: &str) -> u16 {
-        let url = format!("{}/v1/modules", self.base);
+        let url = format!("{}/act/modules", self.base);
         let req = http()
             .post(&url)
             .header("Authorization", &format!("Bearer {tok}"))
@@ -348,6 +350,8 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
+            // A publisher holds `event` only when the deployment names it.
+            .query("event", "allow")
             // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
@@ -365,7 +369,7 @@ impl HostProc {
     }
 
     fn post_route_as(&self, tok: &str, route: &str, body: &str) -> u16 {
-        let url = format!("{}/v1/{route}", self.base);
+        let url = format!("{}/act/{route}", self.base);
         status_of(http().post(&url).header("Authorization", &format!("Bearer {tok}")).send(body))
     }
 
@@ -390,11 +394,11 @@ impl HostProc {
     }
 
     fn post_route(&self, route: &str, body: &str) -> u16 {
-        let url = format!("{}/v1/{route}", self.base);
+        let url = format!("{}/act/{route}", self.base);
         status_of(http().post(&url).send(body))
     }
 
-    /// `GET` an arbitrary `/v1/...` path and parse the body as JSON — used to
+    /// `GET` an arbitrary `/act/...` path and parse the body as JSON — used to
     /// observe a registration record's own state (e.g. `lastFiredAt`) as
     /// positive proof that a tick reached a code path, rather than inferring
     /// it only from stderr's absence (m-4).
@@ -409,7 +413,7 @@ impl HostProc {
             .unwrap_or_else(|e| panic!("GET {path}: response body is not valid JSON: {e}\n{body}"))
     }
 
-    /// `POST` a JSON body to an arbitrary `/v1/...` path (schedule/subscription
+    /// `POST` a JSON body to an arbitrary `/act/...` path (schedule/subscription
     /// registration; neither is a verb route). Returns `(status, location)`,
     /// where `location` is the `Location` response header's last path segment
     /// (the registration id) when present.
@@ -462,7 +466,7 @@ fn b6c1_quota_exceeded_stderr_byte_identical() {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[("RESTACT_QUOTA_CALLS", "1"), ("RESTACT_SCHEDULE_MIN_INTERVAL_SECS", "1")]);
     assert_eq!(host.deploy_js("b6c1q:t", "action", r#"function invoke(i){ return "ok"; }"#), 201);
-    let (status, id) = host.post_json("/v1/schedules", r#"{"target":"b6c1q:t","intervalSeconds":1}"#);
+    let (status, id) = host.post_json("/act/schedules", r#"{"target":"b6c1q:t","intervalSeconds":1}"#);
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the schedule id");
 
@@ -487,7 +491,7 @@ fn b6c1_firing_failed_stderr_byte_identical() {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[("RESTACT_SCHEDULE_MIN_INTERVAL_SECS", "1")]);
     assert_eq!(host.deploy_js("b6c1f:t", "action", r#"function invoke(i){ return "ok"; }"#), 201);
-    let (status, id) = host.post_json("/v1/schedules", r#"{"target":"b6c1f:t","intervalSeconds":1}"#);
+    let (status, id) = host.post_json("/act/schedules", r#"{"target":"b6c1f:t","intervalSeconds":1}"#);
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the schedule id");
     assert_eq!(host.deploy_js("b6c1f:t", "function", r#"function invoke(i){ return "ok"; }"#), 201);
@@ -521,9 +525,9 @@ fn b6c1_min_gap_drop_stderr_byte_identical() {
         201
     );
     // ADR-0110: a subscription binds an EXISTING, readable topic object.
-    assert_eq!(host.put_json("/v1/b6c1/gaptopic", r#"{}"#), 201);
+    assert_eq!(host.put_json("/act/b6c1/gaptopic", r#"{}"#), 201);
     let (status, id) =
-        host.post_json("/v1/subscriptions", r#"{"target":"b6c1g:tgt","topic":"b6c1/gaptopic","event":"ev1"}"#);
+        host.post_json("/act/subscriptions", r#"{"target":"b6c1g:tgt","topic":"b6c1/gaptopic","event":"ev1"}"#);
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the subscription id");
 
@@ -633,7 +637,7 @@ fn b6c1_json_format_quota_exceeded_is_a_warn_event_on_restact_registrations() {
         &[("RESTACT_QUOTA_CALLS", "1"), ("RESTACT_SCHEDULE_MIN_INTERVAL_SECS", "1"), ("RESTACT_LOG_FORMAT", "json")],
     );
     assert_eq!(host.deploy_js("b6c1qj:t", "action", r#"function invoke(i){ return "ok"; }"#), 201);
-    let (status, id) = host.post_json("/v1/schedules", r#"{"target":"b6c1qj:t","intervalSeconds":1}"#);
+    let (status, id) = host.post_json("/act/schedules", r#"{"target":"b6c1qj:t","intervalSeconds":1}"#);
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the schedule id");
     let expected_msg = format!("[schedule {id}] not fired: registrant 'anonymous' over quota");
@@ -646,7 +650,7 @@ fn b6c1_json_format_firing_failed_is_an_error_event_on_restact_guest_registratio
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[("RESTACT_SCHEDULE_MIN_INTERVAL_SECS", "1"), ("RESTACT_LOG_FORMAT", "json")]);
     assert_eq!(host.deploy_js("b6c1fj:t", "action", r#"function invoke(i){ return "ok"; }"#), 201);
-    let (status, id) = host.post_json("/v1/schedules", r#"{"target":"b6c1fj:t","intervalSeconds":1}"#);
+    let (status, id) = host.post_json("/act/schedules", r#"{"target":"b6c1fj:t","intervalSeconds":1}"#);
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the schedule id");
     assert_eq!(host.deploy_js("b6c1fj:t", "function", r#"function invoke(i){ return "ok"; }"#), 201);
@@ -670,9 +674,9 @@ fn b6c1_json_format_min_gap_drop_is_a_warn_event_on_restact_registrations() {
         201
     );
     // ADR-0110: a subscription binds an EXISTING, readable topic object.
-    assert_eq!(host.put_json("/v1/b6c1/gaptopicj", r#"{}"#), 201);
+    assert_eq!(host.put_json("/act/b6c1/gaptopicj", r#"{}"#), 201);
     let (status, id) =
-        host.post_json("/v1/subscriptions", r#"{"target":"b6c1gj:tgt","topic":"b6c1/gaptopicj","event":"ev1"}"#);
+        host.post_json("/act/subscriptions", r#"{"target":"b6c1gj:tgt","topic":"b6c1/gaptopicj","event":"ev1"}"#);
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the subscription id");
     assert_eq!(host.post_route("b6c1gj:pub", ""), 200);
@@ -757,13 +761,13 @@ fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
         &[("RESTACT_QUOTA_CALLS", "1"), ("RESTACT_SCHEDULE_MIN_INTERVAL_SECS", "1"), ("RESTACT_LOG", "error")],
     );
     assert_eq!(host.deploy_js("b6c1qe:t", "action", r#"function invoke(i){ return "ok"; }"#), 201);
-    let (status, id) = host.post_json("/v1/schedules", r#"{"target":"b6c1qe:t","intervalSeconds":1}"#);
+    let (status, id) = host.post_json("/act/schedules", r#"{"target":"b6c1qe:t","intervalSeconds":1}"#);
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the schedule id");
 
     // The first firing lands up to ~2 s after the create (due at the next whole
     // second, swept once a second), later on a loaded runner.
-    let path = format!("/v1/schedules/{id}");
+    let path = format!("/act/schedules/{id}");
     let end = Instant::now() + Duration::from_secs(15);
     loop {
         let v = host.get_json(&path);
@@ -792,7 +796,7 @@ fn b6c1_restact_log_error_does_not_hide_the_error_level_firing_failed_line() {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[("RESTACT_SCHEDULE_MIN_INTERVAL_SECS", "1"), ("RESTACT_LOG", "error")]);
     assert_eq!(host.deploy_js("b6c1fe:t", "action", r#"function invoke(i){ return "ok"; }"#), 201);
-    let (status, id) = host.post_json("/v1/schedules", r#"{"target":"b6c1fe:t","intervalSeconds":1}"#);
+    let (status, id) = host.post_json("/act/schedules", r#"{"target":"b6c1fe:t","intervalSeconds":1}"#);
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the schedule id");
     assert_eq!(host.deploy_js("b6c1fe:t", "function", r#"function invoke(i){ return "ok"; }"#), 201);
@@ -1086,13 +1090,13 @@ fn drive_read_gate_skip(host: &HostProc) -> (String, String) {
         ),
         201
     );
-    assert_eq!(host.put_json("/v1/b6c1r/topic", r#"{"x":"1"}"#), 201);
+    assert_eq!(host.put_json("/act/b6c1r/topic", r#"{"x":"1"}"#), 201);
     let (status, id) =
-        host.post_json("/v1/subscriptions", r#"{"topic":"b6c1r/topic","target":"b6c1r:tgt","event":"rgev"}"#);
+        host.post_json("/act/subscriptions", r#"{"topic":"b6c1r/topic","target":"b6c1r:tgt","event":"rgev"}"#);
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the subscription id");
     // Revoke: the anonymous owner can still write; nobody can read.
-    assert_eq!(host.put_json("/v1/b6c1r/topic", r#"{"x":"2","$policy":{"read":["sub:nobody"]}}"#), 204);
+    assert_eq!(host.put_json("/act/b6c1r/topic", r#"{"x":"2","$policy":{"read":["sub:nobody"]}}"#), 204);
     assert_eq!(host.post_route("b6c1r:pub", ""), 200);
     let prefix = format!(
         "[subscription {id}] delivery skipped by the read gate: registrant 'anonymous', reason=not-readable, seq="
@@ -1173,7 +1177,7 @@ fn b6c1_read_gate_skip_line_omits_the_causing_principal() {
     let alice = mint_hs256(secret, "alice");
     let bob = mint_hs256(secret, "bob");
     assert_eq!(
-        host.put_json_as(&alice, "/v1/alicetopic/x", r#"{"x":"1","$policy":{"read":["owner","sub:bob"]}}"#),
+        host.put_json_as(&alice, "/act/alicetopic/x", r#"{"x":"1","$policy":{"read":["owner","sub:bob"]}}"#),
         201
     );
     assert_eq!(
@@ -1187,10 +1191,10 @@ fn b6c1_read_gate_skip_line_omits_the_causing_principal() {
     );
     assert_eq!(host.deploy_js_as(&bob, "bobt:tgt", "action", r#"function invoke(i){ return "ok"; }"#), 201);
     let (status, id) =
-        host.post_json_as(&bob, "/v1/subscriptions", r#"{"topic":"alicetopic/x","target":"bobt:tgt","event":"rgev"}"#);
+        host.post_json_as(&bob, "/act/subscriptions", r#"{"topic":"alicetopic/x","target":"bobt:tgt","event":"rgev"}"#);
     assert_eq!(status, 201, "control: bob can read the topic, so registration succeeds");
     let id = id.expect("Location carries the subscription id");
-    assert_eq!(host.put_json_as(&alice, "/v1/alicetopic/x", r#"{"x":"2","$policy":{"read":["owner"]}}"#), 204);
+    assert_eq!(host.put_json_as(&alice, "/act/alicetopic/x", r#"{"x":"2","$policy":{"read":["owner"]}}"#), 204);
     assert_eq!(host.post_route_as(&alice, "alicepub:go", ""), 200);
     let prefix =
         format!("[subscription {id}] delivery skipped by the read gate: registrant 'bob', reason=not-readable, seq=");

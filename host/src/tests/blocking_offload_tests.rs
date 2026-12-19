@@ -238,7 +238,7 @@ async fn webhook_execute_policy_reads_the_store_off_the_runtime_thread() {
     store.record_reads();
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/hook:recv")
+        .uri("/act/hook:recv")
         .header(header::HOST, "localhost")
         .body(Body::empty())
         .unwrap();

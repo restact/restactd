@@ -747,7 +747,7 @@ async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
         async move {
             let mut b = Request::builder()
                 .method(method)
-                .uri(format!("/v1/{REF}"))
+                .uri(format!("/act/{REF}"))
                 .header(header::HOST, "localhost")
                 .header(header::AUTHORIZATION, format!("Bearer {tok}"));
             if body.is_some() {

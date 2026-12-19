@@ -849,7 +849,7 @@ pub(crate) fn verb_rollback_span() -> tracing::Span {
     tracing::info_span!(SPAN_VERB_ROLLBACK)
 }
 
-/// `restact.object.delete` (D4): ONLY for a `DELETE /v1/<obj>` whose object
+/// `restact.object.delete` (D4): ONLY for a `DELETE /act/<obj>` whose object
 /// binds a verb (the coupled-mode cascade) — a plain object delete gets no
 /// such span (paired negative control).
 pub(crate) fn object_delete_span() -> tracing::Span {

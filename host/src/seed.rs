@@ -546,16 +546,20 @@ fn plan_verb(
         return Err(format!("'calls' entry '{}' is not a route ('<object path>:<verb>')", field(c)));
     }
     let grant = |k: &str| -> Result<String, String> { Ok(f.str(k)?.unwrap_or("deny").to_string()) };
-    let grants = rules
+    // A manifest states every grant (an absent member is `deny`), so there is no stored grant to keep.
+    let mut grants = rules
         .grants(
             Some(&grant("compose")?),
             Some(&grant("object")?),
             Some(&grant("event")?),
             Some(&grant("llm")?),
-            Some(media),
+            None,
             route,
         )
-        .map_err(refusal)?;
+        .map_err(refusal)?
+        .resolve(None);
+    // A script verb is granted `llm` only on a host that offers `llm-connector`.
+    grants.llm = grants.llm && (media == "application/wasm" || rules.llm_offered());
     let produces = f.str("produces")?;
     if let Some(p) = produces {
         check_produces_len(Some(p), route).map_err(refusal)?;
@@ -737,7 +741,7 @@ impl SeedVerb {
         use crate::policy::render_subjects;
         // Exhaustive on purpose: a new record field must be classed compared or excluded here.
         // Excluded: `imports` and `component` (derived from the component or runner), the runner `sha256` of a source
-        // verb (shared by every script verb, derived by the host), `action_calls`, `call_owners`, the three times and the history ring.
+        // verb (shared by every script verb, derived by the host), `grants_held` (derived from the imports), `action_calls`, `call_owners`, the three times and the history ring.
         let store::DeploymentRecord {
             route: _,
             kind,
@@ -759,6 +763,7 @@ impl SeedVerb {
             granted_data,
             granted_event,
             granted_llm,
+            grants_held: _,
             http,
             produces,
             description,

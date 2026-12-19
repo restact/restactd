@@ -33,7 +33,7 @@ fn bare_server(doc: Value) -> stub::Stub {
             .path()
             .split('/')
             .any(|seg| matches!(stub::percent_decode(seg).split(':').next(), Some(".") | Some("..")))
-            || (req.path().starts_with("/v1/") && stub::percent_decode(req.path()).contains('\u{FFFD}'))
+            || (req.path().starts_with("/act/") && stub::percent_decode(req.path()).contains('\u{FFFD}'))
         {
             // A dot segment, or a path that is not UTF-8 once decoded, is a client error with a problem body.
             Reply {
@@ -43,9 +43,9 @@ fn bare_server(doc: Value) -> stub::Stub {
                 location: None,
                 headers: Vec::new(),
             }
-        } else if req.path() == "/v1/nocolon" {
+        } else if req.path() == "/act/nocolon" {
             Reply::json(400, json!({"title": "bad request"}))
-        } else if req.path().starts_with("/v1/") && req.path().contains(':') {
+        } else if req.path().starts_with("/act/") && req.path().contains(':') {
             Reply {
                 status: 404,
                 content_type: "application/problem+json",
@@ -154,7 +154,7 @@ fn missing_and_unreadable_fixtures_skip_without_blocking_other_checks() {
     doc["service"]["features"] = json!(["verb-private-default"]);
     let srv_self = serve(move |req: &Req| match (req.method.as_str(), req.path()) {
         (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-        ("POST", "/v1/modules") => Reply::json(201, json!({})),
+        ("POST", "/act/modules") => Reply::json(201, json!({})),
         ("PUT", p) if p.ends_with("/policy") => Reply::empty(204),
         _ => Reply::json(404, json!({"title": "not found"})),
     });
@@ -217,7 +217,7 @@ fn description_server(mode: Mode) -> stub::Stub {
                     .collect();
                 Reply::json(200, discovery_doc(Value::Array(entries)))
             }
-            ("POST", "/v1/modules") => {
+            ("POST", "/act/modules") => {
                 let route = req.query("verb").unwrap_or_default();
                 let desc = req.query("description").filter(|d| !d.is_empty());
                 verbs.retain(|(r, _)| *r != route);
@@ -225,7 +225,7 @@ fn description_server(mode: Mode) -> stub::Stub {
                 Reply::empty(201)
             }
             ("PUT", p) if p.ends_with("/code") => {
-                let route = p.trim_start_matches("/v1/").trim_end_matches("/code").to_string();
+                let route = p.trim_start_matches("/act/").trim_end_matches("/code").to_string();
                 if mode == Mode::LosesItOnCodePut {
                     for v in verbs.iter_mut().filter(|(r, _)| *r == route) {
                         v.1 = None;
@@ -311,7 +311,7 @@ fn schema_server(mode: SchemaMode) -> stub::Stub {
                 doc["service"]["features"] = json!(["verb-schemas", "code-management"]);
                 Reply::json(200, doc)
             }
-            ("POST", "/v1/modules") => {
+            ("POST", "/act/modules") => {
                 let route = req.query("verb").unwrap_or_default();
                 let (Ok(i), Ok(o)) = (parse("input_schema"), parse("output_schema")) else {
                     return Reply {
@@ -328,7 +328,7 @@ fn schema_server(mode: SchemaMode) -> stub::Stub {
                 Reply::empty(201)
             }
             ("GET", p) if p.ends_with("/meta") => {
-                let route = p.trim_start_matches("/v1/").trim_end_matches("/meta");
+                let route = p.trim_start_matches("/act/").trim_end_matches("/meta");
                 let d = verbs.iter().find(|(r, ..)| r == route).map(|(_, d, _)| d.clone()).unwrap_or_default();
                 let mut verb = json!({"name": "v"});
                 if let Some(v) = d.0 {
@@ -340,7 +340,7 @@ fn schema_server(mode: SchemaMode) -> stub::Stub {
                 Reply::json(200, json!({ "verb": verb }))
             }
             ("PUT", p) if p.ends_with("/code") => {
-                let route = p.trim_start_matches("/v1/").trim_end_matches("/code").to_string();
+                let route = p.trim_start_matches("/act/").trim_end_matches("/code").to_string();
                 if mode == SchemaMode::LosesItOnCodePut {
                     for v in verbs.iter_mut().filter(|(r, ..)| *r == route) {
                         v.1 = (None, None);
@@ -460,7 +460,7 @@ fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset()
     // Accepts every module deploy and every policy write, like a host that stores the verb.
     let srv = serve(move |req: &Req| match (req.method.as_str(), req.path()) {
         (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-        ("POST", "/v1/modules") => {
+        ("POST", "/act/modules") => {
             seen.lock().unwrap().push((req.query("verb").unwrap_or_default(), req.body.clone()));
             Reply::json(201, json!({}))
         }
@@ -544,13 +544,13 @@ fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset()
 fn slow_addr_server() -> stub::Stub {
     let doc = discovery_doc(json!([]));
     serve(move |req: &Req| {
-        if req.path() == "/v1/nocolon" {
+        if req.path() == "/act/nocolon" {
             std::thread::sleep(std::time::Duration::from_millis(400));
             return Reply::json(400, json!({"title": "bad request"}));
         }
         match req.path() {
             "/.well-known/restact" => Reply::json(200, doc.clone()),
-            p if p.starts_with("/v1/") && p.contains(':') => Reply {
+            p if p.starts_with("/act/") && p.contains(':') => Reply {
                 status: 404,
                 content_type: "application/problem+json",
                 body: json!({"title": "not found", "restact_code": "not-found", "restact_verb": "x"}).to_string(),
@@ -750,7 +750,7 @@ fn a_prefixed_base_is_requested_under_the_prefix_once_by_the_async_and_openapi_c
                     "verbs": []
                 }),
             ),
-            ("POST", "/restact/v1/conf:run") => {
+            ("POST", "/restact/act/conf:run") => {
                 Reply::located(202, "/restact/operations/1", json!({"name": "operations/1", "done": false}))
             }
             ("GET", "/restact/operations/1") => Reply::json(200, json!({"done": true, "output": "polled"})),
@@ -846,11 +846,11 @@ fn script_compose_server(composition: bool) -> stub::Stub {
     doc["service"]["acceptedSourceLanguages"] = json!(["text/javascript", "text/x-python"]);
     serve(move |req: &Req| match req.path() {
         "/.well-known/restact" => Reply::json(200, doc.clone()),
-        "/v1/modules" => Reply::json(201, json!({})),
-        "/v1/jsx-nc:go" | "/v1/pyx-nc:go" if composition => {
+        "/act/modules" => Reply::json(201, json!({})),
+        "/act/jsx-nc:go" | "/act/pyx-nc:go" if composition => {
             Reply::json(403, json!({"title": "forbidden", "restact_code": "not-declared"}))
         }
-        "/v1/jsx-nc:go" | "/v1/pyx-nc:go" => {
+        "/act/jsx-nc:go" | "/act/pyx-nc:go" => {
             Reply::json(501, json!({"title": "unsupported", "restact_code": "unsupported-feature"}))
         }
         _ => Reply::json(404, json!({"title": "not found"})),
@@ -924,13 +924,13 @@ fn chain_server(composition: bool, seen: Seen) -> stub::Stub {
         seen.lock().unwrap().push(format!("{} {}", req.method, req.target));
         match (req.method.as_str(), req.path()) {
             (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-            ("POST", "/v1/modules") => Reply::json(201, json!({})),
-            ("POST", "/v1/jschain:outer" | "/v1/pychain:outer")
+            ("POST", "/act/modules") => Reply::json(201, json!({})),
+            ("POST", "/act/jschain:outer" | "/act/pychain:outer")
                 if req.header("authorization") == Some("Bearer bob-tok") =>
             {
                 Reply::json(403, json!({"title": "forbidden", "restact_code": "forbidden"}))
             }
-            ("POST", "/v1/jschain:outer" | "/v1/pychain:outer") => Reply::json(200, json!("inner")),
+            ("POST", "/act/jschain:outer" | "/act/pychain:outer") => Reply::json(200, json!("inner")),
             _ => Reply::json(404, json!({"title": "not found"})),
         }
     })
@@ -941,7 +941,7 @@ const WHOLE_GATED: [(&str, &str, &str); 4] = [
     ("AUTHZ/JS-COMPOSE-CALLER", "jschain:", "verb=jschain:inner"),
     ("AUTHZ/PY-COMPOSE-CALLER", "pychain:", "verb=pychain:inner"),
     ("AUTHZ/READERS-COMPOSE", "rdchain:", "confrdc/ws"),
-    ("AUTHZ/DELEG-BOUND-NOT-FORGEABLE", "dgbf:", "/v1/tokens/grants"),
+    ("AUTHZ/DELEG-BOUND-NOT-FORGEABLE", "dgbf:", "/act/tokens/grants"),
 ];
 
 #[test]
@@ -1009,7 +1009,7 @@ fn identity_server(real: bool, composition: bool, langs: &[&str], seen: Seen) ->
         let caller = who(req);
         match (req.method.as_str(), path) {
             (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-            ("POST", "/v1/modules") => {
+            ("POST", "/act/modules") => {
                 let verb = req.query("verb").unwrap_or_default();
                 if req.query("calls").is_some() && !composition {
                     return Reply::json(501, json!({"title": "unsupported", "restact_code": "unsupported-feature"}));
@@ -1019,11 +1019,11 @@ fn identity_server(real: bool, composition: bool, langs: &[&str], seen: Seen) ->
                 Reply::json(201, json!({}))
             }
             ("PUT", _) => Reply::empty(204),
-            ("POST", "/v1/tokens/grants") => no_store(Reply::json(201, json!({"id": "g1"}))),
-            ("POST", "/v1/tokens/exchange") => Reply::json(200, json!({"access_token": "dtok"})),
-            ("DELETE", p) if p.starts_with("/v1/tokens/grants/") => no_store(Reply::empty(204)),
-            ("POST", p) if p.starts_with("/v1/") && p.contains(':') => {
-                let (obj, verb) = p["/v1/".len()..].split_once(':').unwrap_or_default();
+            ("POST", "/act/tokens/grants") => no_store(Reply::json(201, json!({"id": "g1"}))),
+            ("POST", "/act/tokens/exchange") => Reply::json(200, json!({"access_token": "dtok"})),
+            ("DELETE", p) if p.starts_with("/act/tokens/grants/") => no_store(Reply::empty(204)),
+            ("POST", p) if p.starts_with("/act/") && p.contains(':') => {
+                let (obj, verb) = p["/act/".len()..].split_once(':').unwrap_or_default();
                 let Some(owner) = owners.lock().unwrap().get(obj).cloned() else {
                     return Reply::json(404, json!({"title": "not found"}));
                 };
@@ -1068,8 +1068,8 @@ struct Leg {
 }
 
 const LEGS: [Leg; 4] = [
-    Leg { id: "AUTHZ/DELEG-ACTOR", lang: JS, real: true, non_hop: "/v1/dgac", hop: "h:run" },
-    Leg { id: "AUTHZ/DELEG-ACTOR-PY", lang: PY, real: true, non_hop: "/v1/dgacpy", hop: "h:run" },
+    Leg { id: "AUTHZ/DELEG-ACTOR", lang: JS, real: true, non_hop: "/act/dgac", hop: "h:run" },
+    Leg { id: "AUTHZ/DELEG-ACTOR-PY", lang: PY, real: true, non_hop: "/act/dgacpy", hop: "h:run" },
     Leg { id: "IDENT/PAIRWISE", lang: JS, real: false, non_hop: ":one", hop: ":hop" },
     Leg { id: "IDENT/PAIRWISE-PY", lang: PY, real: false, non_hop: ":one", hop: ":hop" },
 ];
@@ -1079,7 +1079,7 @@ fn posted(seen: &Seen, needle: &str) -> bool {
     seen.lock()
         .unwrap()
         .iter()
-        .any(|l| l.starts_with("POST /v1/") && !l.starts_with("POST /v1/modules") && l.contains(needle))
+        .any(|l| l.starts_with("POST /act/") && !l.starts_with("POST /act/modules") && l.contains(needle))
 }
 
 #[test]
@@ -1122,7 +1122,7 @@ fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub
     doc["service"]["features"] = json!(features);
     serve(move |req: &Req| match (req.method.as_str(), req.path()) {
         (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-        ("POST", "/v1/modules") => {
+        ("POST", "/act/modules") => {
             deploys.lock().unwrap().push(req.target.clone());
             if !runs_as_owner && req.target.contains("runs_as") {
                 Reply::json(
@@ -1133,7 +1133,7 @@ fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub
                 Reply::json(201, json!({}))
             }
         }
-        ("PUT", p) if p.starts_with("/v1/confsecrets/") => Reply::json(201, json!({})),
+        ("PUT", p) if p.starts_with("/act/confsecrets/") => Reply::json(201, json!({})),
         ("POST", p) if p.ends_with(":recv") => Reply::json(
             403,
             json!({"title": "forbidden", "restact_code": "signature-invalid", "detail": "this route accepts only signed deliveries: missing-header"}),
@@ -1229,11 +1229,11 @@ fn webhook_stub(mode: WhMode) -> (stub::Stub, WhLog) {
         let deleted = req.method == "DELETE";
         match (req.method.as_str(), req.path()) {
             (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-            ("POST", "/v1/modules") if mode == WhMode::DeployRefused => {
+            ("POST", "/act/modules") if mode == WhMode::DeployRefused => {
                 Reply::json(400, json!({"title": "bad request", "restact_code": "invalid-input", "detail": "refused"}))
             }
-            ("POST", "/v1/modules") => Reply::json(201, json!({})),
-            ("PUT", p) if p.starts_with("/v1/confsecrets/") => {
+            ("POST", "/act/modules") => Reply::json(201, json!({})),
+            ("PUT", p) if p.starts_with("/act/confsecrets/") => {
                 let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 secrets.lock().unwrap().insert(p.to_string(), v["value"].as_str().unwrap_or("").to_string());
                 Reply::json(201, json!({}))
@@ -1241,10 +1241,11 @@ fn webhook_stub(mode: WhMode) -> (stub::Stub, WhLog) {
             (_, p) if deleted && p.ends_with("/code") && mode == WhMode::VerbDeleteFails => {
                 Reply::json(500, json!({"title": "boom"}))
             }
-            (_, p) if deleted && (p.ends_with("/code") || p.starts_with("/v1/confsecrets/")) => Reply::empty(204),
+            (_, p) if deleted && (p.ends_with("/code") || p.starts_with("/act/confsecrets/")) => Reply::empty(204),
             ("POST", p) if p.ends_with(":recv") && mode == WhMode::Verify && p.contains("confwh-github") => {
                 let Some(sig) = req.header("x-hub-signature-256") else { return refuse("missing-header") };
-                let secret_path = format!("/v1/confsecrets/{}", p.trim_start_matches("/v1/").trim_end_matches(":recv"));
+                let secret_path =
+                    format!("/act/confsecrets/{}", p.trim_start_matches("/act/").trim_end_matches(":recv"));
                 let key = secrets.lock().unwrap().get(&secret_path).cloned().unwrap_or_default();
                 let mut m = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key.as_bytes()).unwrap();
                 m.update(&req.body);
@@ -1292,10 +1293,10 @@ const WH_CHECKS: [(&str, &str); 5] = [
 /// The value written to each secret in a run, by secret name.
 fn wh_keys(log: &[(String, String, Vec<u8>)]) -> Vec<(String, String)> {
     log.iter()
-        .filter(|(m, t, _)| m == "PUT" && t.starts_with("/v1/confsecrets/"))
+        .filter(|(m, t, _)| m == "PUT" && t.starts_with("/act/confsecrets/"))
         .map(|(_, t, b)| {
             let v: Value = serde_json::from_slice(b).unwrap();
-            (t.trim_start_matches("/v1/confsecrets/").to_string(), v["value"].as_str().unwrap().to_string())
+            (t.trim_start_matches("/act/confsecrets/").to_string(), v["value"].as_str().unwrap().to_string())
         })
         .collect()
 }
@@ -1303,12 +1304,12 @@ fn wh_keys(log: &[(String, String, Vec<u8>)]) -> Vec<(String, String)> {
 /// Asserts the verb and the secret were deleted after the check's last request to its receiver route, and
 /// returns the positions of the verb delete and the secret delete.
 fn assert_torn_down(log: &[(String, String, Vec<u8>)], route_name: &str, ctx: &str) -> (usize, usize) {
-    let recv = format!("/v1/{route_name}:recv");
+    let recv = format!("/act/{route_name}:recv");
     let last_delivery = log
         .iter()
         .rposition(|(_, t, _)| t.split('?').next() == Some(recv.as_str()))
         .unwrap_or_else(|| panic!("{ctx}: the check never sent a request to {recv}"));
-    let del_secret = wh_pos(log, "DELETE", &format!("/v1/confsecrets/{route_name}"));
+    let del_secret = wh_pos(log, "DELETE", &format!("/act/confsecrets/{route_name}"));
     let del_verb = wh_pos(log, "DELETE", &format!("{recv}/code"));
     let (Some(secret), Some(verb)) = (del_secret, del_verb) else {
         panic!("{ctx}: teardown incomplete for {route_name}: verb delete {del_verb:?}, secret delete {del_secret:?}")
@@ -1395,7 +1396,7 @@ fn webhook_keys_and_standard_message_ids_are_random_and_unleaked() {
                 continue;
             }
             let text = String::from_utf8_lossy(body).into_owned();
-            let name = t.trim_start_matches("/v1/").split(':').next().unwrap().to_string();
+            let name = t.trim_start_matches("/act/").split(':').next().unwrap().to_string();
             let key = &keys.iter().find(|(n, _)| *n == name).unwrap().1;
             let raw = secret_key_bytes(key);
             for needle in [
@@ -1468,10 +1469,10 @@ fn webhook_teardown_on_fail_pass_and_refused_deploy() {
         let entries = wh_entries(&log);
         for (id, name) in WH_CHECKS {
             assert_ne!(r.tag(id), "PASS", "{id}: {}", r.dump());
-            let put = wh_pos(&entries, "PUT", &format!("/v1/confsecrets/{name}"))
+            let put = wh_pos(&entries, "PUT", &format!("/act/confsecrets/{name}"))
                 .unwrap_or_else(|| panic!("{id}: no secret write"));
             assert!(
-                wh_pos(&entries, "DELETE", &format!("/v1/confsecrets/{name}")).is_some_and(|i| i > put),
+                wh_pos(&entries, "DELETE", &format!("/act/confsecrets/{name}")).is_some_and(|i| i > put),
                 "{id}: the secret {name} written before the refused deploy was left in the mount"
             );
         }
@@ -1545,7 +1546,7 @@ fn patch_server(
         let mut st = s.lock().unwrap();
         match (req.method.as_str(), path.as_str()) {
             (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-            ("POST", "/v1/modules") => {
+            ("POST", "/act/modules") => {
                 let verb = req.query("verb").unwrap_or_default();
                 st.deploys.push(verb.clone());
                 match (verb.ends_with(":update"), accessor_status) {
@@ -1554,19 +1555,19 @@ fn patch_server(
                     (false, _) => Reply::json(201, json!({})),
                 }
             }
-            ("PUT", p) if p.starts_with("/v1/wspatch/") => {
+            ("PUT", p) if p.starts_with("/act/wspatch/") => {
                 st.objects.insert(p.to_string(), String::from_utf8_lossy(&req.body).into_owned());
                 Reply::json(201, json!({}))
             }
-            ("GET", p) if p.starts_with("/v1/wspatch/") => match st.objects.get(p) {
+            ("GET", p) if p.starts_with("/act/wspatch/") => match st.objects.get(p) {
                 Some(b) => Reply::json(200, serde_json::from_str(b).unwrap_or(json!({}))),
                 None => Reply::json(404, json!({"title": "not found"})),
             },
-            ("DELETE", p) if p.starts_with("/v1/wspatch/") => match st.objects.remove(p) {
+            ("DELETE", p) if p.starts_with("/act/wspatch/") => match st.objects.remove(p) {
                 Some(_) => Reply::empty(204),
                 None => Reply::json(404, json!({"title": "not found"})),
             },
-            ("PATCH", p) if p.starts_with("/v1/wspatch/") => {
+            ("PATCH", p) if p.starts_with("/act/wspatch/") => {
                 st.patches.push(p.to_string());
                 let on_o1 = st.patches.iter().filter(|q| q.ends_with("/o1")).count();
                 if p.ends_with("/o1") && on_o1 == 1 {
@@ -1640,7 +1641,7 @@ fn wscope_server(extra: &[&str], props: u16) -> stub::Stub {
     doc["service"]["features"] = json!(features);
     serve(move |req: &Req| match (req.method.as_str(), req.path()) {
         (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-        ("POST", "/v1/modules") => Reply::json(201, json!({})),
+        ("POST", "/act/modules") => Reply::json(201, json!({})),
         ("GET", p) if p.ends_with("/props") => Reply::json(props, json!({})),
         _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
     })

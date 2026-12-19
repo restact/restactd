@@ -48,7 +48,7 @@ pub struct Principal {
 }
 
 /// Path-scoped read-only confinement carried by a sub-token principal (ADR-0092
-/// D1). Minted by `POST /v1/tokens/sub` ([`crate::sub_tokens`]) and recognized on
+/// D1). Minted by `POST /act/tokens/sub` ([`crate::sub_tokens`]) and recognized on
 /// the ordinary HS256 bearer path by [`authenticate`] when the token's `aud`
 /// claim is [`SUBTOKEN_AUD`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,7 +160,7 @@ struct Claims {
     roles: Option<Vec<String>>,
     groups: Option<Vec<String>>,
     /// `aud` (ADR-0092 D2/D3): when a member equals [`SUBTOKEN_AUD`], this
-    /// token is a path-scoped sub-token minted by `POST /v1/tokens/sub`, not
+    /// token is a path-scoped sub-token minted by `POST /act/tokens/sub`, not
     /// an ordinary bearer — routed to [`sub_token_principal`] instead of the
     /// ordinary path. RFC 7519 §4.1.3 permits `aud` to be EITHER a single
     /// string OR an array of strings; [`AudClaim`]'s deserializer accepts
@@ -358,7 +358,7 @@ fn sub_token_principal(claims: Claims) -> Result<Principal, AuthError> {
 }
 
 /// Mint an HS256 JWT over `claims` with `secret` — the sole production signer
-/// (ADR-0092 D2; `POST /v1/tokens/sub`). The verifier side (`verify_hs256`
+/// (ADR-0092 D2; `POST /act/tokens/sub`). The verifier side (`verify_hs256`
 /// below) always checks HS256 regardless of a token's header, so minting always
 /// declares it truthfully.
 pub(crate) fn mint_hs256(claims: &serde_json::Value, secret: &[u8]) -> String {

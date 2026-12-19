@@ -78,7 +78,7 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
     let mark_g = host.stderr_text().len();
     let r = send(
         "PUT",
-        &format!("{}/v1/c8pineleven/g", host.base),
+        &format!("{}/act/c8pineleven/g", host.base),
         &[
             ("Authorization", &format!("Bearer {tok}")),
             ("traceparent", &grafted.header()),
@@ -88,7 +88,7 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
     );
     assert!((200..300).contains(&r.status), "bearer PUT: {} {}", r.status, r.body);
     let mark_a = wait_for_access_line(&host, mark_g, "c8pineleven/g");
-    let r = send("GET", &format!("{}/v1/c8pineleven/g", host.base), &[("traceparent", &anon.header())], None);
+    let r = send("GET", &format!("{}/act/c8pineleven/g", host.base), &[("traceparent", &anon.header())], None);
     assert_eq!(r.status, 200, "anonymous GET: {}", r.body);
     // SIGTERM, then the exit joins the stderr reader at EOF: the text read after it holds every line,
     // including the GET's access line, which the negative control below needs to be there.
@@ -259,7 +259,7 @@ fn c8_correlation_text_always_off_says_not_grafted() {
     let mark = host.stderr_text().len();
     let r = send(
         "PUT",
-        &format!("{}/v1/c8notgrafted/g", host.base),
+        &format!("{}/act/c8notgrafted/g", host.base),
         &[
             ("Authorization", &format!("Bearer {tok}")),
             ("traceparent", &tp.header()),

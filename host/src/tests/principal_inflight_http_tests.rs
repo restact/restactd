@@ -85,7 +85,7 @@ async fn send(st: &Arc<AppState>, method: &str, uri: &str, who: Option<&str>, ct
 }
 
 async fn deploy(st: &Arc<AppState>, who: Option<&str>, query: &str, wasm: &[u8]) -> Resp {
-    send(st, "POST", &format!("/v1/modules?{query}&wall_ms=30000"), who, Some("application/wasm"), wasm.to_vec()).await
+    send(st, "POST", &format!("/act/modules?{query}&wall_ms=30000"), who, Some("application/wasm"), wasm.to_vec()).await
 }
 
 async fn deploy_ok(st: &Arc<AppState>, who: Option<&str>, query: &str, wasm: &[u8]) {
@@ -100,7 +100,7 @@ fn spawn_call(
     who: Option<&str>,
     input: String,
 ) -> tokio::task::JoinHandle<(Resp, Duration)> {
-    let (st, uri, who) = (st.clone(), format!("/v1/{verb}"), who.map(str::to_string));
+    let (st, uri, who) = (st.clone(), format!("/act/{verb}"), who.map(str::to_string));
     tokio::spawn(async move {
         let t = Instant::now();
         let r = send(&st, "POST", &uri, who.as_deref(), None, input.into_bytes()).await;
@@ -143,17 +143,17 @@ async fn third_concurrent_sleeper_is_refused_while_another_principal_runs() {
     let held = park(&st, "pi:sleep", Some("alice"), 2).await;
 
     let t = Instant::now();
-    let third = send(&st, "POST", "/v1/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
+    let third = send(&st, "POST", "/act/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
     assert_quota_429(&third, "alice's third concurrent call");
     assert!(t.elapsed() < Duration::from_secs(1), "the refusal is immediate, not queued: {:?}", t.elapsed());
 
     let t = Instant::now();
-    let bob = send(&st, "POST", "/v1/pi:sleep", Some("bob"), None, b"sleep:10".to_vec()).await;
+    let bob = send(&st, "POST", "/act/pi:sleep", Some("bob"), None, b"sleep:10".to_vec()).await;
     assert_eq!((bob.status, bob.body.as_str()), (StatusCode::OK, "slept:10"), "bob is not affected by alice's slots");
     assert!(t.elapsed() < Duration::from_secs(1), "bob answers promptly: {:?}", t.elapsed());
 
     finish_ok(held, "alice's first two").await;
-    let after = send(&st, "POST", "/v1/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
+    let after = send(&st, "POST", "/act/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
     assert_eq!(
         (after.status, after.body.as_str()),
         (StatusCode::OK, "slept:10"),
@@ -169,11 +169,11 @@ async fn runs_as_owner_counts_the_requester_not_the_owner() {
 
     // Bob holds his single slot in alice's owner-run verb.
     let held = park(&st, "pi:own", Some("bob"), 1).await;
-    let again = send(&st, "POST", "/v1/pi:own", Some("bob"), None, b"sleep:10".to_vec()).await;
+    let again = send(&st, "POST", "/act/pi:own", Some("bob"), None, b"sleep:10".to_vec()).await;
     assert_quota_429(&again, "bob's second concurrent call is charged to bob");
     // Alice (the owner) and carol are untouched: bob's call did not consume the OWNER's slot.
     for who in ["alice", "carol"] {
-        let r = send(&st, "POST", "/v1/pi:own", Some(who), None, b"sleep:10".to_vec()).await;
+        let r = send(&st, "POST", "/act/pi:own", Some(who), None, b"sleep:10".to_vec()).await;
         assert_eq!(
             (r.status, r.body.as_str()),
             (StatusCode::OK, "slept:10"),
@@ -191,7 +191,7 @@ async fn anonymous_under_auth_is_limited_by_the_anonymous_cap() {
     let st = with_caps(true, Some(1), Some(2));
     deploy_ok(&st, Some("alice"), "verb=pi:pub&kind=action&exec=public", &clock).await;
     // Precondition: anonymous invocation of the public action works at all.
-    let r = send(&st, "POST", "/v1/pi:pub", None, None, b"sleep:10".to_vec()).await;
+    let r = send(&st, "POST", "/act/pi:pub", None, None, b"sleep:10".to_vec()).await;
     assert_eq!(
         (r.status, r.body.as_str()),
         (StatusCode::OK, "slept:10"),
@@ -200,10 +200,10 @@ async fn anonymous_under_auth_is_limited_by_the_anonymous_cap() {
     );
 
     let held = park(&st, "pi:pub", None, 2).await;
-    let third = send(&st, "POST", "/v1/pi:pub", None, None, b"sleep:10".to_vec()).await;
+    let third = send(&st, "POST", "/act/pi:pub", None, None, b"sleep:10".to_vec()).await;
     assert_quota_429(&third, "the third anonymous call (anonymous cap 2)");
     // An authenticated principal still has her own bucket.
-    let alice = send(&st, "POST", "/v1/pi:pub", Some("alice"), None, b"sleep:10".to_vec()).await;
+    let alice = send(&st, "POST", "/act/pi:pub", Some("alice"), None, b"sleep:10".to_vec()).await;
     assert_eq!(
         alice.status,
         StatusCode::OK,
@@ -220,7 +220,7 @@ async fn anonymous_cap_is_not_the_per_principal_cap() {
     let st = with_caps(true, Some(1), Some(3));
     deploy_ok(&st, Some("alice"), "verb=pi:pub2&kind=action&exec=public", &clock).await;
     let held = park(&st, "pi:pub2", None, 3).await;
-    let fourth = send(&st, "POST", "/v1/pi:pub2", None, None, b"sleep:10".to_vec()).await;
+    let fourth = send(&st, "POST", "/act/pi:pub2", None, None, b"sleep:10".to_vec()).await;
     assert_quota_429(&fourth, "the fourth anonymous call (anonymous cap 3)");
     finish_ok(held, "three anonymous calls under an anonymous cap of 3").await;
 }
@@ -231,7 +231,7 @@ async fn anonymous_on_an_open_host_is_not_capped() {
     let st = with_caps(false, Some(1), Some(1));
     deploy_ok(&st, None, "verb=pi:open&kind=action&exec=public", &clock).await;
     let held = park(&st, "pi:open", None, 3).await;
-    let fourth = send(&st, "POST", "/v1/pi:open", None, None, b"sleep:10".to_vec()).await;
+    let fourth = send(&st, "POST", "/act/pi:open", None, None, b"sleep:10".to_vec()).await;
     assert_eq!(
         (fourth.status, fourth.body.as_str()),
         (StatusCode::OK, "slept:10"),
@@ -248,7 +248,7 @@ async fn a_composed_child_takes_no_second_slot() {
     deploy_ok(&st, Some("alice"), "verb=wcsdk:count&kind=function", &wc).await;
     deploy_ok(&st, Some("alice"), "verb=ssdk:run&kind=action&exec=public&calls=wcsdk:count", &sum).await;
     // Cap 1: the root takes the one slot; its child must not need another.
-    let r = send(&st, "POST", "/v1/ssdk:run", Some("alice"), None, b"alpha beta gamma".to_vec()).await;
+    let r = send(&st, "POST", "/act/ssdk:run", Some("alice"), None, b"alpha beta gamma".to_vec()).await;
     assert_eq!((r.status, r.body.trim()), (StatusCode::OK, "words=3"), "depth-2 compose at cap 1: {}", r.body);
 
     // Pin that the cap is live in this same state, so the success above is not vacuous.
@@ -257,17 +257,17 @@ async fn a_composed_child_takes_no_second_slot() {
         .try_acquire(&st, &principal("alice"), "pi:q")
         .expect("first slot")
         .expect("alice is capped");
-    let refused = send(&st, "POST", "/v1/ssdk:run", Some("alice"), None, b"alpha".to_vec()).await;
+    let refused = send(&st, "POST", "/act/ssdk:run", Some("alice"), None, b"alpha".to_vec()).await;
     assert_quota_429(&refused, "alice holding her only slot");
     drop(held);
-    let ok = send(&st, "POST", "/v1/ssdk:run", Some("alice"), None, b"alpha".to_vec()).await;
+    let ok = send(&st, "POST", "/act/ssdk:run", Some("alice"), None, b"alpha".to_vec()).await;
     assert_eq!(ok.status, StatusCode::OK, "released: {}", ok.body);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn data_plane_get_and_write_both_take_a_slot() {
     let st = with_caps(true, Some(1), Some(1));
-    let put = send(&st, "PUT", "/v1/pi/obj", Some("alice"), Some("application/json"), br#"{"a":1}"#.to_vec()).await;
+    let put = send(&st, "PUT", "/act/pi/obj", Some("alice"), Some("application/json"), br#"{"a":1}"#.to_vec()).await;
     assert!(put.status.is_success(), "seed write: {} {}", put.status, put.body);
 
     let held = st
@@ -276,16 +276,17 @@ async fn data_plane_get_and_write_both_take_a_slot() {
         .expect("first slot")
         .expect("alice is capped");
     // A write can fire a lifecycle hook (guest code), so it needs a slot.
-    let blocked = send(&st, "PUT", "/v1/pi/obj", Some("alice"), Some("application/json"), br#"{"a":2}"#.to_vec()).await;
+    let blocked =
+        send(&st, "PUT", "/act/pi/obj", Some("alice"), Some("application/json"), br#"{"a":2}"#.to_vec()).await;
     assert_quota_429(&blocked, "a data-plane PUT at the cap");
     // A GET holds a wasm permit too, so it is charged like a write.
-    let get = send(&st, "GET", "/v1/pi/obj", Some("alice"), None, Vec::new()).await;
+    let get = send(&st, "GET", "/act/pi/obj", Some("alice"), None, Vec::new()).await;
     assert_quota_429(&get, "a data-plane GET at the cap");
     drop(held);
-    let put = send(&st, "PUT", "/v1/pi/obj", Some("alice"), Some("application/json"), br#"{"a":3}"#.to_vec()).await;
+    let put = send(&st, "PUT", "/act/pi/obj", Some("alice"), Some("application/json"), br#"{"a":3}"#.to_vec()).await;
     assert!(put.status.is_success(), "released: {} {}", put.status, put.body);
     // And the GET itself did not leak a slot: another hold-and-release cycle is still possible.
-    let _ = send(&st, "GET", "/v1/pi/obj", Some("alice"), None, Vec::new()).await;
+    let _ = send(&st, "GET", "/act/pi/obj", Some("alice"), None, Vec::new()).await;
     assert_eq!(st.principal_inflight.live_keys(), 0, "a GET leaves no live entry");
 }
 
@@ -308,7 +309,7 @@ async fn deploy_and_async_start_at_the_cap_are_refused_cleanly() {
     let req = |who: &str| {
         Request::builder()
             .method("POST")
-            .uri("/v1/pi:q")
+            .uri("/act/pi:q")
             .header("prefer", "respond-async")
             .header(header::AUTHORIZATION, format!("Bearer {}", mint(who)))
             .body(Body::from("sleep:10"))
@@ -333,12 +334,12 @@ async fn the_slot_is_held_until_the_wasm_finishes_even_if_the_client_disconnects
     h.abort(); // the client goes away; the blocking wasm keeps running
     let _ = h.await;
 
-    let r = send(&st, "POST", "/v1/pi:dc", Some("alice"), None, b"sleep:10".to_vec()).await;
+    let r = send(&st, "POST", "/act/pi:dc", Some("alice"), None, b"sleep:10".to_vec()).await;
     assert_quota_429(&r, "alice's slot is still held by the abandoned wasm");
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let r = loop {
-        let r = send(&st, "POST", "/v1/pi:dc", Some("alice"), None, b"sleep:10".to_vec()).await;
+        let r = send(&st, "POST", "/act/pi:dc", Some("alice"), None, b"sleep:10".to_vec()).await;
         if r.status == StatusCode::OK || Instant::now() > deadline {
             break r;
         }
@@ -368,15 +369,15 @@ async fn idempotent_path_refuses_at_the_cap_releases_the_claim_and_replays_a_don
     deploy_ok(&st, Some("alice"), "verb=pi:idem&kind=action&exec=public", &clock).await;
 
     // A completed key, run while below the cap.
-    let done = send_idem(&st, "/v1/pi:idem", "alice", "k-done", "sleep:10").await;
+    let done = send_idem(&st, "/act/pi:idem", "alice", "k-done", "sleep:10").await;
     assert_eq!((done.status, done.body.as_str()), (StatusCode::OK, "slept:10"), "{}", done.body);
 
     let held = st.principal_inflight.try_acquire(&st, &principal("alice"), "pi:idem").expect("slot").expect("capped");
-    let refused = send_idem(&st, "/v1/pi:idem", "alice", "k-new", "sleep:10").await;
+    let refused = send_idem(&st, "/act/pi:idem", "alice", "k-new", "sleep:10").await;
     assert_quota_429(&refused, "a keyed POST at the cap");
     assert!(refused.body.contains("\"restact_verb\":\":idem\""), "the 429 names the verb: {}", refused.body);
     // A stored result is replayed even at the cap: replay runs no guest code.
-    let replay = send_idem(&st, "/v1/pi:idem", "alice", "k-done", "sleep:10").await;
+    let replay = send_idem(&st, "/act/pi:idem", "alice", "k-done", "sleep:10").await;
     assert_eq!(
         (replay.status, replay.body.as_str()),
         (StatusCode::OK, "slept:10"),
@@ -386,7 +387,7 @@ async fn idempotent_path_refuses_at_the_cap_releases_the_claim_and_replays_a_don
     drop(held);
 
     // The refused key's claim was released: the same key now runs (a leaked claim would be 409).
-    let again = send_idem(&st, "/v1/pi:idem", "alice", "k-new", "sleep:10").await;
+    let again = send_idem(&st, "/act/pi:idem", "alice", "k-new", "sleep:10").await;
     assert_eq!(
         (again.status, again.body.as_str()),
         (StatusCode::OK, "slept:10"),
@@ -402,9 +403,9 @@ async fn validation_writes_at_the_cap_are_429_not_503() {
     deploy_ok(&st, Some("alice"), "verb=pi:val&kind=action&exec=public", &clock).await;
     let held = st.principal_inflight.try_acquire(&st, &principal("alice"), "pi:val").expect("slot").expect("capped");
 
-    let code = send(&st, "PUT", "/v1/pi:val/code", Some("alice"), Some("application/wasm"), clock.clone()).await;
+    let code = send(&st, "PUT", "/act/pi:val/code", Some("alice"), Some("application/wasm"), clock.clone()).await;
     assert_quota_429(&code, "PUT :verb/code at the cap");
-    let rb = send(&st, "POST", "/v1/pi:val/rollback", Some("alice"), None, Vec::new()).await;
+    let rb = send(&st, "POST", "/act/pi:val/rollback", Some("alice"), None, Vec::new()).await;
     assert_quota_429(&rb, "POST :verb/rollback at the cap");
     drop(held);
 }
@@ -412,13 +413,13 @@ async fn validation_writes_at_the_cap_are_429_not_503() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn data_plane_delete_at_the_cap_is_429() {
     let st = with_caps(true, Some(1), Some(1));
-    let put = send(&st, "PUT", "/v1/pi/del", Some("alice"), Some("application/json"), br#"{"a":1}"#.to_vec()).await;
+    let put = send(&st, "PUT", "/act/pi/del", Some("alice"), Some("application/json"), br#"{"a":1}"#.to_vec()).await;
     assert!(put.status.is_success(), "seed write: {} {}", put.status, put.body);
     let held = st.principal_inflight.try_acquire(&st, &principal("alice"), "pi/del").expect("slot").expect("capped");
-    let del = send(&st, "DELETE", "/v1/pi/del", Some("alice"), None, Vec::new()).await;
+    let del = send(&st, "DELETE", "/act/pi/del", Some("alice"), None, Vec::new()).await;
     assert_quota_429(&del, "a data-plane DELETE at the cap");
     drop(held);
-    let del = send(&st, "DELETE", "/v1/pi/del", Some("alice"), None, Vec::new()).await;
+    let del = send(&st, "DELETE", "/act/pi/del", Some("alice"), None, Vec::new()).await;
     assert!(del.status.is_success(), "released: {} {}", del.status, del.body);
 }
 
@@ -480,13 +481,13 @@ mod route_executor_invoke {
         tokio::time::sleep(SETTLE).await;
         assert_eq!(st.wasm_limiter.available_permits(), 3, "the embedder call holds a global permit");
         assert_eq!(st.principal_inflight.live_keys(), 1, "the embedder call holds a slot");
-        let builtin = send(&st, "POST", "/v1/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
+        let builtin = send(&st, "POST", "/act/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
         assert_quota_429(&builtin, "a built-in call by the same principal while the embedder call runs");
 
         assert!(h.await.unwrap().is_ok());
         assert_eq!(st.wasm_limiter.available_permits(), 4, "the permit is released");
         assert_eq!(st.principal_inflight.live_keys(), 0, "the slot is released");
-        let after = send(&st, "POST", "/v1/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
+        let after = send(&st, "POST", "/act/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
         assert_eq!(after.status, StatusCode::OK, "{}", after.body);
     }
 
@@ -576,7 +577,7 @@ mod route_executor_invoke {
         })
         .await;
         assert_eq!(code(again, "a second anonymous request"), "quota");
-        let alice = send(&st, "POST", "/v1/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
+        let alice = send(&st, "POST", "/act/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
         assert_eq!(
             (alice.status, alice.body.as_str()),
             (StatusCode::OK, "slept:10"),

@@ -46,7 +46,7 @@ async fn raw_query(extra: &[&str]) -> String {
         .unwrap();
     assert!(out.status.success(), "deploy failed: {}", String::from_utf8_lossy(&out.stderr));
     let posts: Vec<_> =
-        h.requests().into_iter().filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules")).collect();
+        h.requests().into_iter().filter(|r| r.method == "POST" && r.path.starts_with("/act/modules")).collect();
     assert_eq!(posts.len(), 1, "{posts:?}");
     let _ = std::fs::remove_dir_all(&dir);
     posts[0].path.split_once('?').map_or("", |(_, q)| q).to_string()

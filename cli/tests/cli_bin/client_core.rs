@@ -86,7 +86,7 @@ async fn discover_parsing_trailing_slash_bearer_truncation_and_transport_error()
 #[tokio::test]
 async fn invoke_method_mapping_problems_and_unsafe_routes() {
     let host = mock_router(|req| match req.path.as_str() {
-        "/v1/demo:summarize" => (
+        "/act/demo:summarize" => (
             429,
             "content-type: application/problem+json; charset=utf-8\r\n".into(),
             json!({"title": "CPU budget exhausted", "status": 429, "restact_code": "cpu-budget", "restact_verb": ":summarize", "detail": "slow down"}).to_string().into_bytes(),
@@ -121,8 +121,8 @@ async fn invoke_method_mapping_problems_and_unsafe_routes() {
     }
     let reqs = host.requests();
     assert_eq!(reqs.len(), sent_before, "unsafe routes never reach wire");
-    assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/v1/demo:shout"));
-    assert_eq!((reqs[1].method.as_str(), reqs[1].path.as_str()), ("POST", "/v1/ws/a:rowCreate"));
+    assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/act/demo:shout"));
+    assert_eq!((reqs[1].method.as_str(), reqs[1].path.as_str()), ("POST", "/act/ws/a:rowCreate"));
     assert_eq!(serde_json::from_slice::<Value>(&reqs[1].body).unwrap(), input);
 }
 

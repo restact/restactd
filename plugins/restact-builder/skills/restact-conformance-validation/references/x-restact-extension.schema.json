@@ -695,7 +695,7 @@
           "description": "Default capability/resource envelope applied to verbs that do not override it."
         },
         "subTokenTtl": {
-          "description": "The sub-token lifetime the service applies when minting a path-scoped sub-credential (POST /v1/tokens/sub; ADR-0092 D2): the TTL used when the request omits ttl_seconds, and the ceiling an over-long request is clamped to. Both are host constants. Present only when the path-scoped-tokens feature is advertised; a client can otherwise learn the clamp only by minting and inspecting expires_at.",
+          "description": "The sub-token lifetime the service applies when minting a path-scoped sub-credential (POST /act/tokens/sub; ADR-0092 D2): the TTL used when the request omits ttl_seconds, and the ceiling an over-long request is clamped to. Both are host constants. Present only when the path-scoped-tokens feature is advertised; a client can otherwise learn the clamp only by minting and inspecting expires_at.",
           "type": "object",
           "additionalProperties": false,
           "required": ["defaultSeconds", "maxSeconds"],
@@ -719,7 +719,7 @@
           "required": ["tokenTtl", "grantTtl", "revocationLatencySeconds"],
           "properties": {
             "tokenTtl": {
-              "description": "Delegated-token lifetime (POST /v1/tokens/exchange): the TTL applied, and the ceiling. The token's exp is also capped by the grant's expires_at.",
+              "description": "Delegated-token lifetime (POST /act/tokens/exchange): the TTL applied, and the ceiling. The token's exp is also capped by the grant's expires_at.",
               "type": "object",
               "additionalProperties": false,
               "required": ["defaultSeconds", "maxSeconds"],
@@ -729,7 +729,7 @@
               }
             },
             "grantTtl": {
-              "description": "Grant lifetime (POST/PATCH /v1/tokens/grants): the TTL used when the request omits ttl_seconds, and the ceiling a longer one is clamped to (never refused).",
+              "description": "Grant lifetime (POST/PATCH /act/tokens/grants): the TTL used when the request omits ttl_seconds, and the ceiling a longer one is clamped to (never refused).",
               "type": "object",
               "additionalProperties": false,
               "required": ["defaultSeconds", "maxSeconds"],

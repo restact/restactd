@@ -15,7 +15,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`boot.rs`** (env helpers, auth-env and OIDC checks, the data-dir lock, coordinator selection,
   `open_backends`, the `fatal_*` boot refusals), **`server/`** (`serve.rs` the `serve()` boot sequence and
   shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
-  CORS layers, `listen.rs` the owned accept loop (connection cap, header and send deadlines, head limit, open-file plan, probe listener; ADR-0166), `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
+  CORS layers, `listen.rs` the owned accept loop (connection cap, header and send deadlines, head limit, open-file plan, probe listener; ADR-0166), `dispatch.rs` the `handle_act` dispatcher and `GET /act` listing, `access_log.rs`),
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
   framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp `socket()` filter; ADR-0177),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
@@ -23,18 +23,18 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`tests.rs`** and live under **`tests/`** (`host/tests/static_guards/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
   just calls `restactd::cli::main()` (argument parser, then `run_default()`, the stock extension set). The HTTP handlers are split into per-concern sibling modules over
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
-  (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
+  (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /act/modules` upload + the
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
   idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
-  **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /v1/<obj>` — the noun,
+  **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /act/<obj>` — the noun,
   ADR-0023; `DELETE` + the coupled-mode verb cascade (`Store::deployments_anchored_under`, built on `Store::deployments_where`, refined by `registry::anchored_at`: every definition anchored at the object, read from the store, so one another node deployed counts before this node has loaded it) are ADR-0030/0118; after a successful mutation the
   engine's `publish_write_event`/`fire_write_hook`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
   `onCreate`/`onChange`/`onDelete` hook under registrant authority, ADR-0039), and
-  **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
+  **`object_list.rs`** (the **object collection** `GET /act` — lists the caller's readable objects,
   ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`, optional `prefix`; features
   `object-listing`, `object-listing-prefix`, ADR-0028), and **`registrations.rs`** (ADR-0045: schedules + topic subscriptions
   as owner-scoped registered resources — `RegState` (live registry + `registrations.json`
-  persistence + env bounds), the `/v1/schedules` + `/v1/subscriptions` handlers, and the firing
+  persistence + env bounds), the `/act/schedules` + `/act/subscriptions` handlers, and the firing
   loops: a ~1s schedule sweep (`fire_due_schedules`) and the event-bus-tap delivery loop
   (`deliver_event`), each firing through `Executor::invoke` under the registrant's
   `registrant_principal` authority so quota/limits/isolation apply as for an HTTP request).
@@ -121,17 +121,17 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component content
   `hash` (the lazy-compile/store key; for a `text/javascript` verb this is the shared runner and
   `source_sha256` is the stored script — ADR-0024), `imports` (the capability manifest),
-  `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data`/`granted_event`/`granted_llm` effective grants plus the `declared` grants they derive from (the stored record's `granted_*` hold the declared ones; a code-only replacement and a policy write carry them forward). A
+  `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data`/`granted_event`/`granted_llm` effective grants plus the `declared` grants they derive from (the stored record's `granted_*` hold the declared ones; a code-only replacement and a policy write carry them forward, and a redeploy that omits a flag keeps them for each capability in the record's `grants_held`, ADR-0205: `write_rules::Grants::resolve`). A
   `native` handle (ADR-0052) marks a host-implemented verb. An upload at its exact key is refused, and one at a more specific
-  route is refused unless the native opted in (`Shadow::Allow`; `Registry::native_conflict`, checked in `handle_v1` before any store read).
+  route is refused unless the native opted in (`Shadow::Allow`; `Registry::native_conflict`, checked in `handle_act` before any store read).
   `Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]` with the native first, so a record stored at a native's exact key is dormant until the native is not registered.
   `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
   data plane and `object.get-at`); it ranks with `most_specific` (`(rank, is_native)`), and verb resolution does not use it.
 - **`store.rs`** — `Store` trait (a `DeploymentRecord` carries `component`, set by the host at every code write and never a deploy parameter: an isolation worker indexes such a record without reading its blob and checks the code at invoke, #1816): `MemStore` (ephemeral) and durable `FsStore` (content-addressed,
   reference-counted and pinned `blobs/` — ADR-0151 —, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
-  backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
+  backing `list_objects`/`GET /act` since the `state/<sha256(path)>.json` filenames don't preserve the
   path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered
-  `query(prefix/order_by/predicate/cursor)` primitive (ADR-0053) backs `GET /v1` (`query_objects` adds
+  `query(prefix/order_by/predicate/cursor)` primitive (ADR-0053) backs `GET /act` (`query_objects` adds
   the ACL filter), the native `query` capability, and — since ADR-0071 — the UPLOADED-verb
   `object.query` binding (`ExecCtx::verb_query`, which is `query_objects` with the page size clamped
   to `MAX_VERB_QUERY_LIMIT`) — a default scan on Mem/Fs, an indexed SQL query on

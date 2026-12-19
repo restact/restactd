@@ -123,7 +123,7 @@ impl Gx {
 
     async fn deploy_as(&self, who: &str, route: &str, src: &str, extra: &str) -> Resp {
         let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000{extra}");
-        raw(&self.st, "POST", &format!("/v1/modules?{q}"), who, Some("text/javascript"), src).await
+        raw(&self.st, "POST", &format!("/act/modules?{q}"), who, Some("text/javascript"), src).await
     }
 
     async fn hook_as(&self, who: &str, route: &str, label: &str, marker_tag: &str) {
@@ -137,15 +137,15 @@ impl Gx {
     }
 
     async fn put(&self, who: &str, path: &str, body: &str) -> StatusCode {
-        raw(&self.st, "PUT", &format!("/v1/{path}"), who, Some("application/json"), body).await.status
+        raw(&self.st, "PUT", &format!("/act/{path}"), who, Some("application/json"), body).await.status
     }
 
     async fn delete(&self, who: &str, path: &str) -> StatusCode {
-        raw(&self.st, "DELETE", &format!("/v1/{path}"), who, None, "").await.status
+        raw(&self.st, "DELETE", &format!("/act/{path}"), who, None, "").await.status
     }
 
     async fn hits_of(&self, who: &str, tag: &str) -> String {
-        raw(&self.st, "GET", &format!("/v1/mk{tag}/hits"), who, None, "").await.text
+        raw(&self.st, "GET", &format!("/act/mk{tag}/hits"), who, None, "").await.text
     }
 
     async fn fired(&self, label: &str, object: &str) -> bool {
@@ -394,7 +394,7 @@ async fn a_runs_as_owner_writer_does_not_stand_in_for_the_registrant() {
             gx.hits_of(&gx.bob, &gx.tag).await
         );
         assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
-        let r = raw(&gx.st, "POST", &format!("/v1/wr{}:poke", gx.tag), &token("carol"), None, "").await;
+        let r = raw(&gx.st, "POST", &format!("/act/wr{}:poke", gx.tag), &token("carol"), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         assert!(!gx.fired("chg", &obj).await, "the hook is skipped: {}", gx.hits_of(&gx.bob, &gx.tag).await);
     });
@@ -405,7 +405,7 @@ async fn deploy_poke(gx: &Gx, name: &str, target: &str) -> Resp {
     let route = format!("{name}{}:poke", gx.tag);
     let r = gx.deploy_as(&gx.alice, &route, &src, "&exec=public").await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy {route}: {}", r.text);
-    raw(&gx.st, "POST", &format!("/v1/{route}"), &gx.alice, None, "").await
+    raw(&gx.st, "POST", &format!("/act/{route}"), &gx.alice, None, "").await
 }
 
 // 17c
@@ -430,7 +430,7 @@ async fn a_role_group_scope_or_claim_only_registrant_is_refused() {
             // Control (the token really carries the credential): bob reads it directly.
             let obj = format!("{}/1", gx.root());
             assert_eq!(gx.put(&gx.alice, &obj, &body).await, StatusCode::CREATED);
-            let direct = raw(&gx.st, "GET", &format!("/v1/{obj}"), &gx.bob, None, "").await;
+            let direct = raw(&gx.st, "GET", &format!("/act/{obj}"), &gx.bob, None, "").await;
             assert_eq!(
                 direct.status,
                 StatusCode::OK,
@@ -477,7 +477,7 @@ async fn write_path_is_gated(atomic: bool, bound: bool) {
         let (open_route, open_src) = poke(&open);
         let r = gx.deploy_as(&gx.alice, &open_route, &open_src, "&exec=public").await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {open_route}: {}", r.text);
-        let r = raw(&gx.st, "POST", &format!("/v1/{open_route}"), &gx.alice, None, "").await;
+        let r = raw(&gx.st, "POST", &format!("/act/{open_route}"), &gx.alice, None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         assert!(
             gx.fired("chg", &open).await,
@@ -487,7 +487,7 @@ async fn write_path_is_gated(atomic: bool, bound: bool) {
         let (closed_route, closed_src) = poke(&closed);
         let r = gx.deploy_as(&gx.alice, &closed_route, &closed_src, "&exec=public").await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {closed_route}: {}", r.text);
-        let r = raw(&gx.st, "POST", &format!("/v1/{closed_route}"), &gx.alice, None, "").await;
+        let r = raw(&gx.st, "POST", &format!("/act/{closed_route}"), &gx.alice, None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         assert!(
             !gx.fired("chg", &closed).await,
@@ -531,14 +531,14 @@ async fn gate_covers_an_accessor_mediated_write() {
             .deploy_as(&gx.alice, &acc, r#"function invoke(i){ obj.set("k", "viaacc"); return "ok"; }"#, "&exec=public")
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {acc}: {}", r.text);
-        let r = raw(&gx.st, "PATCH", &format!("/v1/{open}"), &gx.alice, None, "x").await;
+        let r = raw(&gx.st, "PATCH", &format!("/act/{open}"), &gx.alice, None, "x").await;
         assert!(r.status.is_success(), "accessor dispatch on the open object: {} {}", r.status, r.text);
         assert!(
             gx.fired("chg", &open).await,
             "control: the accessor write fires the hook: {}",
             gx.hits_of(&gx.bob, &gx.tag).await
         );
-        let r = raw(&gx.st, "PATCH", &format!("/v1/{closed}"), &gx.alice, None, "x").await;
+        let r = raw(&gx.st, "PATCH", &format!("/act/{closed}"), &gx.alice, None, "x").await;
         assert!(r.status.is_success(), "accessor dispatch on the closed object: {} {}", r.status, r.text);
         assert!(!gx.fired("chg", &closed).await, "the hook is skipped: {}", gx.hits_of(&gx.bob, &gx.tag).await);
     });

@@ -25,12 +25,12 @@ Auth mode is **deployment config, not advertised in discovery** — you probe it
 
 | Probe | Result | Conclusion |
 |---|---|---|
-| `PUT /v1/__probe` (tiny JSON body, no token) | `2xx` | no auth configured — anonymous-open (dev server); everything works untokened |
+| `PUT /act/__probe` (tiny JSON body, no token) | `2xx` | no auth configured — anonymous-open (dev server); everything works untokened |
 | same | `401` | auth IS configured; you need a credential for any mutation |
 | request with your bearer token | still `401` | token invalid for this server: wrong secret, expired, wrong issuer/audience, or the server only trusts a proxy header |
 | request with token | `403` | token accepted — the *policy* denies this subject (see policy-matchers.md) |
 
-Clean up a successful probe object (`DELETE /v1/__probe`) or use an object you
+Clean up a successful probe object (`DELETE /act/__probe`) or use an object you
 were going to write anyway.
 
 ## Getting a credential, by mode

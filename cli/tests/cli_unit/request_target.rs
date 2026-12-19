@@ -6,7 +6,7 @@
 use restact::cmdargs::{check_request_target, with_query, MAX_REQUEST_TARGET};
 
 fn target_of_len(n: usize) -> String {
-    let head = "/v1/modules?verb=a&input_schema=";
+    let head = "/act/modules?verb=a&input_schema=";
     format!("{head}{}", "x".repeat(n - head.len()))
 }
 
@@ -30,7 +30,7 @@ fn a_target_one_byte_over_is_refused_naming_the_limit_and_the_field() {
 #[test]
 fn the_largest_field_is_named_not_the_first_or_last() {
     let q =
-        format!("/v1/modules?verb=a&description={}&input_schema={}&requires=b", "d".repeat(1000), "s".repeat(70_000));
+        format!("/act/modules?verb=a&description={}&input_schema={}&requires=b", "d".repeat(1000), "s".repeat(70_000));
     let err = check_request_target(&q).unwrap_err().to_string();
     assert!(err.contains("input_schema"), "{err}");
     assert!(!err.contains("description"), "{err}");
@@ -38,8 +38,8 @@ fn the_largest_field_is_named_not_the_first_or_last() {
 
 #[test]
 fn a_short_target_and_one_without_a_query_pass() {
-    check_request_target("/v1/modules?verb=a").unwrap();
-    check_request_target("/v1/demo:shout/code").unwrap();
+    check_request_target("/act/modules?verb=a").unwrap();
+    check_request_target("/act/demo:shout/code").unwrap();
 }
 
 /// The length counted is the percent-encoded one: 30,000 `{` is 30 KB raw and 90 KB on the wire.
@@ -47,7 +47,7 @@ fn a_short_target_and_one_without_a_query_pass() {
 fn the_encoded_length_is_what_counts_not_the_raw_length() {
     let raw = "{".repeat(30_000);
     assert!(raw.len() < MAX_REQUEST_TARGET);
-    let target = with_query("/v1/modules", &[("verb".into(), "a".into()), ("input_schema".into(), raw)]);
+    let target = with_query("/act/modules", &[("verb".into(), "a".into()), ("input_schema".into(), raw)]);
     assert!(target.len() > MAX_REQUEST_TARGET);
     let err = check_request_target(&target).unwrap_err().to_string();
     assert!(err.contains("input_schema"), "{err}");
@@ -55,10 +55,10 @@ fn the_encoded_length_is_what_counts_not_the_raw_length() {
 
 #[test]
 fn braces_that_encode_to_exactly_the_limit_are_allowed() {
-    let base = with_query("/v1/modules", &[("verb".into(), "a".into()), ("input_schema".into(), String::new())]);
+    let base = with_query("/act/modules", &[("verb".into(), "a".into()), ("input_schema".into(), String::new())]);
     let room = MAX_REQUEST_TARGET - base.len();
     let value = format!("{}{}", "{".repeat(room / 3), "x".repeat(room % 3));
-    let target = with_query("/v1/modules", &[("verb".into(), "a".into()), ("input_schema".into(), value)]);
+    let target = with_query("/act/modules", &[("verb".into(), "a".into()), ("input_schema".into(), value)]);
     assert_eq!(target.len(), MAX_REQUEST_TARGET);
     check_request_target(&target).unwrap();
 }

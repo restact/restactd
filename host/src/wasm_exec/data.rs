@@ -1,7 +1,7 @@
 //! The object data plane (the noun; ADR-0023).
 //!
 //! Reading and writing a bare object's instance-scoped attributes over REST
-//! (`GET`/`PUT /v1/<obj>`), honoring per-property scope/ACL/`final`, object
+//! (`GET`/`PUT /act/<obj>`), honoring per-property scope/ACL/`final`, object
 //! ownership (`$owner`), and the per-object size caps. The shared scope/ACL
 //! decision logic lives in `super::props`; the I/O lifecycle is owned here.
 
@@ -41,7 +41,7 @@ pub(crate) fn blob_row_owner(current: &crate::store::Attrs, principal: &Principa
 /// Record `path` in the current HTTP request's ADR-0083 read-set collector, if this
 /// call is running inside a verb invocation that has a live [`crate::request`]
 /// context. A no-op otherwise — a lifecycle hook / schedule / subscription firing
-/// (no HTTP request), and the plain data-plane `GET /v1` listing, which shares
+/// (no HTTP request), and the plain data-plane `GET /act` listing, which shares
 /// `query_objects_capped` with the verb-tier `object.query` (ADR-0071) but never
 /// runs inside [`crate::request::with_request`]. Called only from the `object`
 /// CAPABILITY's read surfaces (`buffered_prop_read`, `object_get_at_in`,
@@ -103,7 +103,7 @@ impl WasmtimeExecutor {
     }
 
     /// Ordered, prefix-scoped, ACL-filtered object query (the Collections query
-    /// conventions; backs `GET /v1` and the native `query` capability). Delegates to
+    /// conventions; backs `GET /act` and the native `query` capability). Delegates to
     /// the [`ExecCtx::query_objects`] core on the listing plane; the token is sealed
     /// (ADR-0071 amendment A1).
     #[allow(clippy::too_many_arguments)]
@@ -191,7 +191,7 @@ impl WasmtimeExecutor {
     }
 
     /// ADR-0083 half 1 disclosure filter: could `principal` read `path` directly
-    /// right now (a `GET /v1/<path>` would `200`, not `404`)? Used at response-
+    /// right now (a `GET /act/<path>` would `200`, not `404`)? Used at response-
     /// header emission time (`invoke.rs`) to filter an invocation's raw, host-
     /// observed read-set down to what the REQUESTING principal — as opposed to a
     /// `runs_as=owner` invocation's actual runtime principal — is allowed to know
@@ -268,7 +268,7 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<bool, InvokeError> {
         refuse_over_cap(object_path)?;
         // Reserved internal keys are not writable through the data plane
-        // (review C1: a `PUT /v1/@shared/<def>` would forge component-private
+        // (review C1: a `PUT /act/@shared/<def>` would forge component-private
         // shared state, bypassing the declaring property's ACL/`final`).
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
@@ -327,7 +327,7 @@ impl WasmtimeExecutor {
         self.ctx.object_provenance(object_path, principal)
     }
 
-    /// The caller's own object-level access, for `GET /v1/<obj>?meta=access`: see [`ExecCtx::object_access`].
+    /// The caller's own object-level access, for `GET /act/<obj>?meta=access`: see [`ExecCtx::object_access`].
     pub fn object_access(
         &self,
         object_path: &str,
@@ -440,14 +440,14 @@ impl WasmtimeExecutor {
     }
 
     /// The object's owner (`$owner`), or `None` if unset / the object has no data.
-    /// Host-side ACL helper for `DELETE /v1/<obj>`, mirroring the ownership rule
+    /// Host-side ACL helper for `DELETE /act/<obj>`, mirroring the ownership rule
     /// `object_put` enforces on undeclared writes (the first writer owns it).
     pub fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         self.ctx.object_owner(object_path)
     }
 
     /// Read a bare object's effective object-level policy (`$policy`, ADR-0031) for
-    /// the metadata channel `GET /v1/<obj>?meta=policy`. `$policy` is never part of
+    /// the metadata channel `GET /act/<obj>?meta=policy`. `$policy` is never part of
     /// the representation (filtered in `object_get`), so this is the read-back path.
     ///
     /// **Manage-authority gate:** only whoever may *set* `$policy` may read it
@@ -547,7 +547,7 @@ impl WasmtimeExecutor {
         }
     }
 
-    /// Delete a bare object's stored data (the noun; `DELETE /v1/<obj>`). In a
+    /// Delete a bare object's stored data (the noun; `DELETE /act/<obj>`). In a
     /// COUPLED object-binding mode (`cascade = true`, ADR-0030) the object is the
     /// entity that owns its verbs, so also remove every uploaded definition ANCHORED
     /// at this concrete path (`Store::deployments_anchored_under`: the verbs bound to it
@@ -577,7 +577,7 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<(), InvokeError> {
         refuse_over_cap(object_path)?;
         // Reserved internal keys are not client-addressable objects (a
-        // `DELETE /v1/@shared/<def>` would forge component-private state, review C1).
+        // `DELETE /act/@shared/<def>` would forge component-private state, review C1).
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
         }
@@ -1145,7 +1145,7 @@ filled: delete and recreate the slot as the anchor owner"
 const MAX_SHAPE_CHILDREN: usize = 10_000;
 
 /// Hard per-call page cap for the VERB-TIER `object.query` binding (ADR-0071,
-/// feature `verb-object-query`). Mirrors the HTTP plane's `GET /v1` page bound
+/// feature `verb-object-query`). Mirrors the HTTP plane's `GET /act` page bound
 /// (`object_list::MAX_PAGE_SIZE`), so the two planes over the same primitive cannot
 /// promise different envelopes. It is a CAP, not a suggestion: `ExecCtx::verb_query`
 /// clamps to it and maps `limit = 0` onto it, so a guest can never ask the host to
@@ -1210,7 +1210,7 @@ impl ExecCtx {
     /// batches until the page (`limit`) fills or the store is exhausted (so ACL drops
     /// after the store's `LIMIT` never silently truncate a page). Returns each object's
     /// FULL readable map (callers project `read_mask`) + the next cursor (`None` when
-    /// exhausted). Backs both `GET /v1` (`object_list.rs`) and the native `query`
+    /// exhausted). Backs both `GET /act` (`object_list.rs`) and the native `query`
     /// capability (ADR-0052).
     ///
     /// The continuation is a SEALED token (ADR-0071 amendment A1): `token` in, token out, bound
@@ -1377,7 +1377,7 @@ impl ExecCtx {
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         // Every caller's prefix follows the listing grammar, checked before any store read so a refusal is no
         // timing probe of what lives under a path the caller cannot name (ADR-0028 L2, ADR-0071). It runs for both
-        // planes: `GET /v1`, a verb's `query` and a custom route's `RouteExecutor::query_objects` all land here.
+        // planes: `GET /act`, a verb's `query` and a custom route's `RouteExecutor::query_objects` all land here.
         if let Some(why) = crate::object_list::prefix_refusal(prefix) {
             return Err(PageTokenError::PrefixRefused(why));
         }
@@ -1392,7 +1392,7 @@ impl ExecCtx {
         };
         // Collect up to `limit + 1` READABLE objects: the extra one tells us whether a
         // further page exists, so a continuation cursor is emitted ONLY when a further
-        // readable object really remains (matching `GET /v1`'s no-silent-token rule).
+        // readable object really remains (matching `GET /act`'s no-silent-token rule).
         // restact#261: ordering must not leak what the caller cannot read. A reserved
         // `$`-key (`$policy`, `$owner`, `$provenance`, …) is never an ordering column
         // (refused as an empty page, like any read-denied result). A declared member
@@ -1577,7 +1577,7 @@ impl ExecCtx {
                 }
                 // ADR-0083 half 1: each row surviving ACL + predicate filtering is an
                 // object this call actually read (covers the `verb-object-query`
-                // fast path, ADR-0071; a no-op for the shared `GET /v1` listing use,
+                // fast path, ADR-0071; a no-op for the shared `GET /act` listing use,
                 // which never runs inside a request context — see `observe_read`).
                 observe_read(&row.path);
                 // restact#449: an inherited value in the row depends on its holder.
@@ -1809,7 +1809,7 @@ impl ExecCtx {
     /// data), or the object-level read is denied. Value inheritance only *enriches*
     /// an existing object's unset declared properties — it never resurrects a
     /// never-created path (the `attrs.is_empty()` guard), so the data plane agrees
-    /// with the `GET /v1` listing on what exists.
+    /// with the `GET /act` listing on what exists.
     ///
     /// `Err` is a store fault (`Unavailable`, 503), never "absent": absent and read-denied are
     /// `Ok(None)`.
@@ -1968,7 +1968,7 @@ impl ExecCtx {
     ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError> {
         // Existence is "has its own stored data" (ADR-0031). An object with NO local
         // attrs has never been created, so it is absent — `None` → 404, consistent
-        // with the `GET /v1` listing (`list_objects`, which only enumerates objects
+        // with the `GET /act` listing (`list_objects`, which only enumerates objects
         // that hold stored data). This guard MUST precede the value-inheritance loop
         // below: inheritance only *enriches* an existing object's unset declared
         // properties; it must never make a never-created path readable just because
@@ -1985,7 +1985,7 @@ impl ExecCtx {
         // layered above the per-property ACLs below. The default policy is
         // public-read, so this is transparent until an owner sets a restrictive
         // `$policy` (or a governing anchor does). A denial reads as `None` → 404
-        // (and the object is omitted from `GET /v1` listing), matching the
+        // (and the object is omitted from `GET /act` listing), matching the
         // absent-indistinguishable convention — no existence oracle.
         if !self.object_read_allowed_checked(object_path, attrs, principal)? {
             return Ok(None);
@@ -2050,7 +2050,7 @@ impl ExecCtx {
         // never-created path), so it is always `Some` here — even when `readable` is
         // empty because every property was ACL-filtered or is `shared`-scoped. That
         // matches the listing convention: an object you own but can read no property
-        // of still exists (a `{}` representation), it is just omitted from `GET /v1`
+        // of still exists (a `{}` representation), it is just omitted from `GET /act`
         // (which requires a non-empty readable map).
         Ok(Some((readable, holders)))
     }
@@ -2223,7 +2223,7 @@ impl ExecCtx {
                         hide(InvokeError::PropertyFinal(m))
                     } else {
                         InvokeError::PreconditionFailed(format!(
-                            "set-at-if: property '{name}' of /v1/{object_path} did not match the expected value"
+                            "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
                         ))
                     }
                 }
@@ -2458,7 +2458,7 @@ impl ExecCtx {
         // The write-authorization core lives in `check_object_write` (shared with
         // the atomic-invocation buffered/commit paths, ADR-0046).
         // Was-created (ADR-0035): true iff the object had NO stored data before this
-        // write — the same notion of existence the object listing (`GET /v1`) uses, so
+        // write — the same notion of existence the object listing (`GET /act`) uses, so
         // a `PUT` to an object that already exists (however it was first written —
         // data-plane PUT, `object.set-at`, OR the buffered `object.set`, which stamps
         // `$owner` only when it creates) is correctly an `onChange`, not an `onCreate`. Decided
@@ -2970,7 +2970,7 @@ impl ExecCtx {
         Ok(Some(crate::provenance::body(&attrs)))
     }
 
-    /// A caller's own object-level access to `path` (`GET /v1/<obj>?meta=access`, ADR-0201): `None` is the
+    /// A caller's own object-level access to `path` (`GET /act/<obj>?meta=access`, ADR-0201): `None` is the
     /// `GET`'s refusal. Every member is the decision its enforcing path takes, judged on one ancestor snapshot;
     /// only the read gate records a policy outcome, so an advisory deny is no refusal in the metrics.
     pub(crate) fn object_access(
@@ -3156,7 +3156,7 @@ impl ExecCtx {
             Vec::new()
         };
         // Direct children: an addressable object path exactly one segment deeper,
-        // included on the SAME rule as `GET /v1` (ADR-0028, so shape's children ⊆
+        // included on the SAME rule as `GET /act` (ADR-0028, so shape's children ⊆
         // what the collection listing would show — no extra existence oracle): a
         // child with ≥1 caller-readable property is listed; one with no readable
         // property only to its owner; a read-denied object (read_object → None)
@@ -3256,7 +3256,7 @@ impl ExecCtx {
     /// `inherit` property the target does not store locally takes the nearest
     /// ancestor's value / default ONLY when the target object EXISTS (has its own
     /// stored data): inheritance enriches an existing object, it never reads a value
-    /// off a FOREIGN phantom path that the data plane (`GET /v1/<path>`) would 404
+    /// off a FOREIGN phantom path that the data plane (`GET /act/<path>`) would 404
     /// (ADR-0031 existence semantics — no inheritance oracle past the existence gate).
     ///
     /// `Err` is a store fault on the target's record or the `@shared/<def>` record
@@ -3772,7 +3772,7 @@ impl ExecCtx {
     }
 
     /// `object.set-at` (ADR-0033): write one declared property on a FOREIGN object
-    /// `path`, gated exactly as a data-plane `PUT /v1/<path>` by the same caller
+    /// `path`, gated exactly as a data-plane `PUT /act/<path>` by the same caller
     /// (cross-object write-policy intersection — the confused-deputy mitigation).
     /// Rejects the reserved `@`/`$` namespaces (a verb may not set another object's
     /// `$policy`/`$owner` or forge `@shared` state); `shared`-scoped declared
@@ -3923,7 +3923,7 @@ impl ExecCtx {
                 let tag = self.current_etag(object_path, principal, current)?;
                 if !crate::data_plane::if_match_satisfied(&tag, want) {
                     return Err(InvokeError::PreconditionFailed(format!(
-                        "If-Match did not match the current state of /v1/{object_path}"
+                        "If-Match did not match the current state of /act/{object_path}"
                     )));
                 }
                 Ok(())
@@ -3937,13 +3937,13 @@ impl ExecCtx {
                 // apply, whatever `expected` is: a comparison would otherwise leak the value.
                 if !current.is_empty() && !self.may_read_property(object_path, name, principal, current)? {
                     return Err(InvokeError::PreconditionFailed(format!(
-                        "set-at-if: property '{name}' of /v1/{object_path} did not match the expected value"
+                        "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
                     )));
                 }
                 let observed = self.object_get_at_in(object_path, name, principal, current, false)?;
                 if &observed != expected {
                     return Err(InvokeError::PreconditionFailed(format!(
-                        "set-at-if: property '{name}' of /v1/{object_path} did not match the expected value"
+                        "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
                     )));
                 }
                 Ok(())
@@ -4084,7 +4084,7 @@ impl ExecCtx {
             });
             if !satisfied {
                 return Err(InvokeError::PreconditionFailed(format!(
-                    "If-Match did not match the current state of /v1/{object_path}"
+                    "If-Match did not match the current state of /act/{object_path}"
                 )));
             }
         }
@@ -4095,7 +4095,7 @@ impl ExecCtx {
             };
             if refused {
                 return Err(InvokeError::PreconditionFailed(format!(
-                    "If-None-Match matched the current state of /v1/{object_path}"
+                    "If-None-Match matched the current state of /act/{object_path}"
                 )));
             }
         }
@@ -4476,7 +4476,7 @@ impl ExecCtx {
     }
 
     /// ADR-0083 half 1 disclosure filter: would `principal` be able to read `path`
-    /// DIRECTLY right now — i.e. would a `GET /v1/<path>` by `principal` return `200`
+    /// DIRECTLY right now — i.e. would a `GET /act/<path>` by `principal` return `200`
     /// rather than `404`? That is exactly "exists" (`attrs` non-empty) AND the
     /// object-level read gate ([`object_read_allowed_checked`](Self::object_read_allowed_checked)),
     /// the same two conditions [`read_object_from_attrs`](Self::read_object_from_attrs)
@@ -4855,7 +4855,7 @@ fn check_mount_preconditions(
     }
     if pre.is_create_only() && exists {
         return Err(InvokeError::PreconditionFailed(format!(
-            "If-None-Match: * refused, /v1/{object_path} already exists"
+            "If-None-Match: * refused, /act/{object_path} already exists"
         )));
     }
     Ok(())
@@ -5609,7 +5609,7 @@ mod tests {
         /// prototype that declares an `inherit` default must be ABSENT (`read_object`
         /// → `None`, the data plane 404 and the SSE gate's `object_get` denial), while
         /// an object that DOES have stored data still inherits the unset default. This
-        /// is the bug where `GET /v1/things/anything` returned 200 `{"aura": …}` for a
+        /// is the bug where `GET /act/things/anything` returned 200 `{"aura": …}` for a
         /// path that was never created.
         fn inherited_default_never_resurrects_a_phantom_path() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());

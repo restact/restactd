@@ -4,7 +4,7 @@
 //! and `host.rs` re-checks at the last step (`HostClient::verb_url` for verb routes,
 //! `check_data_url` for the data plane's whitespace trim), so a path that skips a caller-level
 //! check still cannot reach the wire. Why: a route is text a model or user supplies, and
-//! raw interpolation into `/v1/<route>/code` let a literal `a%2Fb`, `demo/../demo`, `a?b` or
+//! raw interpolation into `/act/<route>/code` let a literal `a%2Fb`, `demo/../demo`, `a?b` or
 //! `a#b` address a DIFFERENT verb than the one named (the URL layer collapses dot segments,
 //! even percent-encoded ones, and `?`/`#` end the path): live runs overwrote and deleted the
 //! wrong verb. The rule is a refusal, never an encoding. The host does store and address verbs
@@ -19,7 +19,7 @@
 //!   `[A-Za-z0-9._~{}-]` and never a `.` or `..` segment, the verb is `[A-Za-z0-9_-]+` (the
 //!   host deploys `[a-z][a-zA-Z0-9]*`);
 //! - an object PATH for the data plane, checked by [`check_data_path`]: no `?`, `#` or `:` (the
-//!   host splits a `/v1/` path on its last `:`, so each begins a verb facet or a metadata
+//!   host splits a `/act/` path on its last `:`, so each begins a verb facet or a metadata
 //!   channel and has a dedicated call), no `%`, `\`, control character or dot segment.
 //!
 //! The module also holds the route-to-kind lookup over a discovery catalog

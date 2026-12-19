@@ -58,9 +58,11 @@ No world offers `wasi:sockets`, and `wasi:filesystem` provides no directories. A
 necessary to use an interface, but the deployer can withhold a grant. For example, even a
 component that imports `compose` needs the grant and a declared target in `calls`.
 A script's [discovery entry](http-api.md#discovery) lists its effective capabilities. The
-shared runner imports more interfaces than any one script may need. Use
-[`object=deny`, `compose=deny`, `event=deny` or `llm=deny`](http-api.md#deploy-a-verb)
-to withhold them.
+shared runner imports more interfaces than any one script may need. `object` and `compose` are
+granted unless the deploy says `object=deny` or `compose=deny`; `event`, `llm` and `webhook` are
+granted only with `event=allow`, `llm=allow` or `webhook=allow`
+([capability grants](http-api.md#deploy-a-verb)). The deploy response names each one that was
+withheld because its flag was left out.
 
 Inspect the contract with `wasm-tools`.
 
@@ -153,14 +155,14 @@ cargo component build --release
 # component lands in target/wasm32-wasip1/release/<crate>.wasm
 
 curl -X POST --data-binary @target/wasm32-wasip1/release/word_count.wasm \
-  'localhost:8080/v1/modules?verb=docs:wordCount&kind=function'        # -> 201
+  'localhost:8080/act/modules?verb=docs:wordCount&kind=function'        # -> 201
 ```
 
 Or upload as a verb property after the route exists:
 
 ```sh
 curl -X PUT -H 'Content-Type: application/wasm' \
-  --data-binary @path/to/verb.wasm  localhost:8080/v1/docs:wordCount/code   # -> 204
+  --data-binary @path/to/verb.wasm  localhost:8080/act/docs:wordCount/code   # -> 204
 ```
 
 See [HTTP API → Management plane](http-api.md#management-plane) for the full deploy surface
@@ -214,7 +216,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
   bound object before the verb runs.
 - `set-at(path, name, value)` writes a property on another object. The host checks the same
-  permissions as for `PUT /v1/<path>`. Each `set-at` commits immediately unless the host uses
+  permissions as for `PUT /act/<path>`. Each `set-at` commits immediately unless the host uses
   `atomic-invocation` or the verb is an HTTP verb, in which case the host buffers it.
 - `remove(name)` removes a property of the bound object and `remove-at(path, name)` removes one
   from another object (feature `object-remove`). Each is authorized exactly as the matching
@@ -228,7 +230,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
   ones among them, so the bound counts children the caller cannot read. Use `obj.query` to see them all.
   A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
-- `query` reads a page of objects under a path prefix. A non-empty prefix must end in `/`, as the `GET /v1` listing prefix does; any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` (`422` for a verb call) before anything is read. A verb without the `object` grant still gets an empty page. A call still running past the invocation's wall-clock limit ends it with
+- `query` reads a page of objects under a path prefix. A non-empty prefix must end in `/`, as the `GET /act` listing prefix does; any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` (`422` for a verb call) before anything is read. A verb without the `object` grant still gets an empty page. A call still running past the invocation's wall-clock limit ends it with
   `timeout`, as any overrun does, and that stop returns no partial page.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
@@ -258,7 +260,7 @@ The [`render-html`](../examples/render-html) example is the reference consumer: 
 `this.document` (Markdown) and returns HTML.
 
 A verb reads and writes data through the capability. The data is stored through the
-[data plane](http-api.md#data-plane-the-noun) (`PUT /v1/<obj>`) or by another verb's `set`.
+[data plane](http-api.md#data-plane-the-noun) (`PUT /act/<obj>`) or by another verb's `set`.
 
 ## Reading the caller (identity)
 
@@ -325,7 +327,7 @@ let counted = call_verb("docs:wordCount", text.as_bytes())
 ```sh
 # declare the call graph with ?calls=
 curl -X POST --data-binary @summarize.wasm \
-  'localhost:8080/v1/modules?verb=docs:summarize&calls=docs:wordCount'
+  'localhost:8080/act/modules?verb=docs:summarize&calls=docs:wordCount'
 ```
 
 The host enforces the declared graph (undeclared edge → `403`), a shared per-request budget,
@@ -405,18 +407,18 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 
 The JavaScript runner also provides `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `crypto.getRandomValues`, `crypto.randomUUID`, `self`, `navigator.userAgent` and `reportError`, which bridge to nothing and need no grant; [Write verbs in JavaScript](guides/javascript.md#web-platform-globals) has their limits and the names left out (`fetch`, timers, `Buffer`, `crypto.subtle`, streams).
 
-Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
+Deploy the source the same way as a component. On `POST /act/modules` the `lang` query parameter
 declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
 the `Content-Type` selects it:
 
 ```sh
-# As a new route (POST /v1/modules), declaring the source language:
+# As a new route (POST /act/modules), declaring the source language:
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript&produces=text/plain'   # -> 201
+  'localhost:8080/act/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript&produces=text/plain'   # -> 201
 
 # Or as a verb's code property after the route exists:
 curl -gX PUT -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/profiles/{id}:view/code'                                            # -> 204
+  'localhost:8080/act/profiles/{id}:view/code'                                            # -> 204
 ```
 
 `GET …:verb/code` with `Accept: text/javascript` returns the stored source (the source representation
@@ -594,18 +596,18 @@ it must be a string, and `None` is not a string: unlike `set_at_if` and `query`,
 object, so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier
 also throws on a missing or non-string argument.
 
-Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
+Deploy the source the same way as a component. On `POST /act/modules` the `lang` query parameter
 declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
 the `Content-Type` selects it:
 
 ```sh
-# As a new route (POST /v1/modules), declaring the source language:
+# As a new route (POST /act/modules), declaring the source language:
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary @view.py \
-  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/x-python'   # -> 201
+  'localhost:8080/act/modules?verb=profiles/{id}:view&kind=action&lang=text/x-python'   # -> 201
 
 # Or replace an existing verb's code in place (here the `Content-Type` selects the language):
 curl -gX PUT -H 'Content-Type: text/x-python' --data-binary @view.py \
-  'localhost:8080/v1/profiles/{id}:view/code'                                          # -> 204
+  'localhost:8080/act/profiles/{id}:view/code'                                          # -> 204
 ```
 
 `GET …:verb/code` with `Accept: text/x-python` returns the stored source (the source representation
@@ -661,7 +663,7 @@ restact deploy make.js --verb 'demo:make' --kind action --exec public \
   --http --request-header accept-language --http-produces text/plain
 ```
 
-The same deploy over HTTP is `POST /v1/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain`.
+The same deploy over HTTP is `POST /act/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain`.
 A code replacement and a rollback keep the declaration; a profile deployment states it again.
 
 ### Read the request
@@ -696,7 +698,7 @@ Whole-response rules:
 - `204` has no body. `Location` comes only with `201`, `302` or `303`, `302` and `303` need one, and `202` never
   has one. (`202` here is the verb's own answer; it is not the asynchronous-operation `202`, and
   `Prefer: respond-async` is ignored for an HTTP verb.)
-- A `Location` is a path (`/v1/notes/7`) or, under `redirects=listed-origins`, an absolute `https` URL whose
+- A `Location` is a path (`/act/notes/7`) or, under `redirects=listed-origins`, an absolute `https` URL whose
   origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). The host re-parses it, sends the normalized
   form it checked, never your text. A path that resolves to another host, such as
   `//evil.example`, `/.//evil.example` or `/\evil.example`, is refused under every grant, and a `Location` longer
@@ -737,18 +739,18 @@ function handle(input) {
   const lang = request.header("accept-language");        // null when the request has none
   return {
     status: 201,
-    headers: { "location": "/v1/demo/notes/" + n, "content-type": "text/plain" },
+    headers: { "location": "/act/demo/notes/" + n, "content-type": "text/plain" },
     body: lang === null ? "created" : "created (" + lang + ")",
   };
 }
 ```
 
 ```sh
-curl -gX PUT -H 'Content-Type: application/json' -d '{}' localhost:8080/v1/demo        # the object the verb is bound to
+curl -gX PUT -H 'Content-Type: application/json' -d '{}' localhost:8080/act/demo        # the object the verb is bound to
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @make.js \
-  'localhost:8080/v1/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain'
-curl -si -X POST -H 'Accept-Language: en' --data 'buy milk' localhost:8080/v1/demo:make
-# HTTP/1.1 201 Created, Location: /v1/demo/notes/1, Cache-Control: no-store, body "created (en)"
+  'localhost:8080/act/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain'
+curl -si -X POST -H 'Accept-Language: en' --data 'buy milk' localhost:8080/act/demo:make
+# HTTP/1.1 201 Created, Location: /act/demo/notes/1, Cache-Control: no-store, body "created (en)"
 ```
 
 ### Python example: a function with a `404`
@@ -792,7 +794,7 @@ export_verb!(HttpSdk);
 ```sh
 cargo build --release --target wasm32-wasip2        # in examples/http-sdk
 curl -gX POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip2/release/http_sdk.wasm \
-  'localhost:8080/v1/modules?verb=demo:make&kind=action&exec=public&http=true&produces=text/plain'
+  'localhost:8080/act/modules?verb=demo:make&kind=action&exec=public&http=true&produces=text/plain'
 ```
 
 A type passed to `set_content_type` must be the verb's `produces` type or one declared in `http_produces`. A
@@ -857,7 +859,7 @@ same failure when it answers `400` or more. A native verb is never an HTTP verb.
 
 ## Language-agnostic uploads
 
-WASM is the substrate, but the upload declares the source language (`?lang=` on `POST /v1/modules`, `Content-Type` on a `PUT …/code`) and the host
+WASM is the substrate, but the upload declares the source language (`?lang=` on `POST /act/modules`, `Content-Type` on a `PUT …/code`) and the host
 decides how to store and run it: either compiling the source to a component, or storing it and
 interpreting it through a host-provided runtime component:
 
@@ -884,7 +886,7 @@ which source languages a host accepts; an unsupported one returns `415`.
   read boundary: its `execute` policy governs only the method it serves, and every other read of the
   object stays under its `$policy`. A `get` or `list` deploy whose `execute` is narrower than that read
   answers with a `Restact-Warning` header ([HTTP API](http-api.md#deploy-a-verb)). Every deploy under one of these names, with accessor dispatch on, also says so in the `warnings` of its answer and in an `accessor-name` member of that header.
-- Delete a `{id}` verb with `DELETE /v1/<pattern-with-{id}>:verb/code`, using `curl -g` so the braces
+- Delete a `{id}` verb with `DELETE /act/<pattern-with-{id}>:verb/code`, using `curl -g` so the braces
   survive.
 
 ## Describing a verb (OpenAPI)

@@ -175,7 +175,7 @@ async fn t1_a_regrant_while_the_gate_waits_withholds_what_was_published_in_betwe
         let fx = limited(b.store.clone(), false);
         let o = fx.p("t1");
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob"], false)).await;
-        let bob = Live::open_reading(&fx, &fx.bob, &format!("/v1/{o}")).await;
+        let bob = Live::open_reading(&fx, &fx.bob, &format!("/act/{o}")).await;
         until_free(&fx).await;
         fx.must_put(&fx.alice, &o, &obj(&["owner"], false)).await;
         bob.quiet().await;
@@ -204,7 +204,7 @@ async fn t1b_a_harmless_edit_before_the_gate_withholds_the_run_with_one_gap() {
         let fx = Fx::on(b.store.clone(), false);
         let o = fx.p("t1b");
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob"], false)).await;
-        let mut bob = Live::open(&fx, &fx.bob, &format!("/v1/{o}")).await;
+        let mut bob = Live::open(&fx, &fx.bob, &format!("/act/{o}")).await;
         fx.publish(&o, "E1-t1b");
         fx.publish(&o, "E2-t1b");
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob", "sub:carol"], false)).await;
@@ -236,7 +236,7 @@ async fn t3_a_prop_matcher_property_set_away_and_back_withholds_what_was_publish
         let fx = Fx::on(b.store.clone(), false);
         let o = fx.p("t3");
         fx.must_put(&fx.alice, &o, &team_obj("bob")).await;
-        let mut bob = Live::open(&fx, &fx.bob, &format!("/v1/{o}")).await;
+        let mut bob = Live::open(&fx, &fx.bob, &format!("/act/{o}")).await;
         fx.must_put(&fx.alice, &o, &team_obj("carol")).await;
         fx.publish(&o, "SECRET-t3");
         fx.must_put(&fx.alice, &o, &team_obj("bob")).await;
@@ -260,7 +260,7 @@ async fn t4_an_ancestor_regrant_withholds_a_childs_events_published_in_between()
         let (a, c) = (fx.p("t4"), fx.p("t4/c"));
         fx.must_put(&fx.alice, &a, &obj(&["owner", "sub:bob"], true)).await;
         fx.must_put(&fx.alice, &c, r#"{"k":"v"}"#).await;
-        let bob = Live::open_reading(&fx, &fx.bob, &format!("/v1/{c}")).await;
+        let bob = Live::open_reading(&fx, &fx.bob, &format!("/act/{c}")).await;
         until_free(&fx).await;
         fx.must_put(&fx.alice, &a, &obj(&["owner"], true)).await;
         bob.quiet().await;
@@ -290,7 +290,7 @@ async fn t2_a_subtree_stream_withholds_a_regranted_childs_events_and_sends_no_ga
         let (a, c) = (fx.p("t2"), fx.p("t2/c"));
         fx.must_put(&fx.alice, &a, &obj(&["owner", "sub:bob"], false)).await;
         fx.must_put(&fx.alice, &c, &obj(&["owner", "sub:bob"], false)).await;
-        let mut bob = Live::open(&fx, &fx.bob, &format!("/v1/{a}?scope=subtree")).await;
+        let mut bob = Live::open(&fx, &fx.bob, &format!("/act/{a}?scope=subtree")).await;
         fx.must_put(&fx.alice, &c, &obj(&["owner"], false)).await;
         fx.publish(&c, "SECRET-t2");
         fx.must_put(&fx.alice, &c, &obj(&["owner", "sub:bob"], false)).await;
@@ -323,7 +323,7 @@ async fn t5_a_stream_that_keeps_up_loses_nothing_across_a_harmless_edit() {
         let fx = Fx::on(b.store.clone(), false);
         let o = fx.p("t5");
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob"], false)).await;
-        let bob = Live::open_reading(&fx, &fx.bob, &format!("/v1/{o}")).await;
+        let bob = Live::open_reading(&fx, &fx.bob, &format!("/act/{o}")).await;
         fx.publish(&o, "E-t5");
         assert!(
             bob.until("E-t5", Duration::from_secs(10)).await,
@@ -550,7 +550,7 @@ async fn a_subscriber_narrowed_out_between_the_open_check_and_the_snapshot_gets_
         );
         let req = Request::builder()
             .method("GET")
-            .uri(format!("/v1/{o}"))
+            .uri(format!("/act/{o}"))
             .header(header::ACCEPT, "text/event-stream")
             .header(header::AUTHORIZATION, format!("Bearer {}", fx.bob))
             .body(Body::empty())

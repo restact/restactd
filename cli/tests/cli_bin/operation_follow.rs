@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 async fn server() -> MockHost {
     mock_router(|req| match req.path.as_str() {
-        "/restact/operations/7" | "/restact/v1/operations/7" => {
+        "/restact/operations/7" | "/restact/act/operations/7" => {
             json_reply(200, &json!({"name": "operations/7", "done": true}))
         }
         _ => problem_reply(404, "no such operation"),
@@ -27,7 +27,7 @@ fn paths(host: &MockHost) -> Vec<String> {
 async fn follow(host: &MockHost, location: Option<&str>, started: &Value) -> anyhow::Result<Invocation> {
     // A trailing slash on the base, as a root URL is often written.
     let client = HostClient::new(&format!("{}/restact/", host.url), Some("tok".into())).unwrap();
-    let request_url = format!("{}/restact/v1/conf:run", host.url);
+    let request_url = format!("{}/restact/act/conf:run", host.url);
     client.with_bearer(Some("tok")).follow_operation(&request_url, location, started).await
 }
 
@@ -38,7 +38,7 @@ async fn any_path_server() -> MockHost {
 
 async fn follow_under(host: &MockHost, base_path: &str, location: &str) -> anyhow::Result<Invocation> {
     let client = HostClient::new(&format!("{}{base_path}", host.url), Some("tok".into())).unwrap();
-    let request_url = format!("{}{base_path}/v1/conf:run", host.url);
+    let request_url = format!("{}{base_path}/act/conf:run", host.url);
     client.with_bearer(Some("tok")).follow_operation(&request_url, Some(location), &json!({"done": false})).await
 }
 
@@ -53,9 +53,9 @@ async fn location_and_name_resolution_rules() {
         ),
         (
             "relative location resolves against request_url",
-            Some("../v1/operations/7"),
+            Some("../act/operations/7"),
             json!({"name": "operations/7", "done": false}),
-            Some("/restact/v1/operations/7"),
+            Some("/restact/act/operations/7"),
         ),
         (
             "location wins over disagreeing name",
@@ -118,7 +118,7 @@ async fn hostile_operation_names_refused_or_strip_bearer() {
     // 2. Encoded separators never carry the bearer to another app.
     let host = any_path_server().await;
     let client = HostClient::new(&format!("{}/restact", host.url), Some("tok".into())).unwrap();
-    let request_url = format!("{}/restact/v1/conf:run", host.url);
+    let request_url = format!("{}/restact/act/conf:run", host.url);
     for name in
         ["operations/..%2F..%2Fother-app/x", "operations/..%2f..%2fother-app/x", "operations/..%5C..%5Cother-app/x"]
     {

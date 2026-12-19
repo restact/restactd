@@ -183,7 +183,7 @@ fn n_of(auth: &str) -> u32 {
 }
 
 fn greets(h: &GrantHost) -> Vec<String> {
-    h.to("GET", "/v1/demo:greet").iter().map(|r| r.header("authorization").unwrap_or("-").to_string()).collect()
+    h.to("GET", "/act/demo:greet").iter().map(|r| r.header("authorization").unwrap_or("-").to_string()).collect()
 }
 
 fn no_secret(text: &str, what: &str) {
@@ -209,7 +209,7 @@ async fn no_host_call_goes_out_without_the_grants_bearer() {
     assert_ok(&b.call("demo:greet"), "invoke_verb");
     assert_ok(&b.rpc("resources/list", json!({})), "resources/list");
     assert_ok(&b.rpc("resources/templates/list", json!({})), "resources/templates/list");
-    let uri = format!("{}/v1/demo", h.url());
+    let uri = format!("{}/act/demo", h.url());
     assert_ok(&b.rpc("resources/read", json!({"uri": uri})), "resources/read of an object");
     assert_ok(&b.rpc("resources/read", json!({"uri": "restact-mcp:guide/authoring"})), "resources/read of the guide");
     let (err, stray) = b.close_and_collect();
@@ -220,10 +220,10 @@ async fn no_host_call_goes_out_without_the_grants_bearer() {
     // The intercept fired: discovery, the verb call, the object read and the exchange all happened.
     assert!(!h.to("GET", "/.well-known/restact").is_empty(), "{reqs:?}");
     assert_eq!(greets(&h).len(), 1, "{reqs:?}");
-    assert!(!h.to("GET", "/v1/demo").is_empty(), "the object read never reached the host: {reqs:?}");
+    assert!(!h.to("GET", "/act/demo").is_empty(), "the object read never reached the host: {reqs:?}");
     assert!(!h.exchange_requests().is_empty());
     for r in &reqs {
-        if r.path == "/v1/tokens/exchange" {
+        if r.path == "/act/tokens/exchange" {
             assert_eq!(r.header("authorization"), None);
             continue;
         }
@@ -237,7 +237,7 @@ async fn no_host_call_goes_out_without_the_grants_bearer() {
 async fn a_grant_context_enriches_tool_schemas_from_the_hosts_own_document_fetched_with_the_grants_bearer() {
     let h = bridge_host(900).await;
     h.with(|s| {
-        s.openapi = Some(json!({"openapi": "3.1.0", "paths": {"/v1/demo:greet": {"get": {
+        s.openapi = Some(json!({"openapi": "3.1.0", "paths": {"/act/demo:greet": {"get": {
             "x-restact-verb": {},
             "requestBody": {"content": {"application/json": {"schema": {
                 "type": "object", "properties": {"grant_doc_marker": {"type": "string"}}}}}}}}}}))
@@ -359,7 +359,7 @@ async fn a_secret_rotated_by_another_process_is_picked_up_and_the_bridge_keeps_w
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
-    assert_eq!(h.to("GET", "/v1/x").len(), 1, "the CLI's own exchange and call must have happened");
+    assert_eq!(h.to("GET", "/act/x").len(), 1, "the CLI's own exchange and call must have happened");
     // The token has 2 s left, so the next call exchanges: with the secret the CLI left on disk.
     assert_ok(&b.call("demo:greet"), "the call after the other process rotated");
     assert_ok(&b.call("demo:greet"), "and the one after");

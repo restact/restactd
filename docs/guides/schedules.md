@@ -22,7 +22,7 @@ function invoke(input) {
 ```sh
 curl -gs -o /dev/null -w '%{http_code}\n' -X POST \
   -H 'Content-Type: text/javascript' --data-binary @tick.js \
-  'http://localhost:8080/v1/modules?verb=heartbeat:tick&kind=action&lang=text/javascript'
+  'http://localhost:8080/act/modules?verb=heartbeat:tick&kind=action&lang=text/javascript'
 ```
 
 ```text
@@ -34,12 +34,12 @@ curl -gs -o /dev/null -w '%{http_code}\n' -X POST \
 ```sh
 curl -i -X POST -H 'Content-Type: application/json' \
   -d '{"target":"heartbeat:tick","intervalSeconds":10}' \
-  http://localhost:8080/v1/schedules
+  http://localhost:8080/act/schedules
 ```
 
 ```http
 HTTP/1.1 201 Created
-location: /v1/schedules/sch-0-AdKFRNknAN1IU5xghK6QBA
+location: /act/schedules/sch-0-AdKFRNknAN1IU5xghK6QBA
 
 {"createdAt":1792341560,"id":"sch-0-AdKFRNknAN1IU5xghK6QBA","intervalSeconds":10,"kind":"schedule","nextFireAt":1792341570,"owner":"anonymous","target":"heartbeat:tick"}
 ```
@@ -47,14 +47,14 @@ location: /v1/schedules/sch-0-AdKFRNknAN1IU5xghK6QBA
 Wait half a minute and read the counter:
 
 ```sh
-curl http://localhost:8080/v1/heartbeat
+curl http://localhost:8080/act/heartbeat
 ```
 
 ```json
 {"count":"3"}
 ```
 
-`lastFiredAt` appears on the schedule record after its first run and advances each time it runs. List schedules with `GET /v1/schedules` and remove one with `DELETE /v1/schedules/<id>`, which answers `204`. Once that answers `204` (or an operator reset returns), the schedule never fires again and a restart does not bring it back; a run already under way may finish.
+`lastFiredAt` appears on the schedule record after its first run and advances each time it runs. List schedules with `GET /act/schedules` and remove one with `DELETE /act/schedules/<id>`, which answers `204`. Once that answers `204` (or an operator reset returns), the schedule never fires again and a restart does not bring it back; a run already under way may finish.
 
 A body with a member the host does not know is refused `400`.
 
@@ -80,11 +80,11 @@ Registration is validated up front:
 A subscription binds a topic, which is an object path, to an action. Any change to that object fires the action.
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' -d '{"color":"red"}' http://localhost:8080/v1/widget/7
+curl -X PUT -H 'Content-Type: application/json' -d '{"color":"red"}' http://localhost:8080/act/widget/7
 
 curl -X POST -H 'Content-Type: application/json' \
   -d '{"topic":"widget/7","target":"heartbeat:tick"}' \
-  http://localhost:8080/v1/subscriptions
+  http://localhost:8080/act/subscriptions
 ```
 
 ```json
@@ -94,8 +94,8 @@ curl -X POST -H 'Content-Type: application/json' \
 Change the widget and read the counter again:
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' -d '{"color":"teal"}' http://localhost:8080/v1/widget/7
-curl http://localhost:8080/v1/heartbeat
+curl -X PUT -H 'Content-Type: application/json' -d '{"color":"teal"}' http://localhost:8080/act/widget/7
+curl http://localhost:8080/act/heartbeat
 ```
 
 The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases. A host that is busy with reads can answer the create `503` with `Retry-After: 1`; nothing was registered, so retry it.
@@ -137,7 +137,7 @@ To check it, register the 10-second schedule above, stop the host for about 35 s
 Once you configure authentication ([Add authentication](authentication.md)), an anonymous caller cannot register or delete anything (`401`). Schedules and subscriptions are owned by the caller who made them, and an anonymous caller owns none: its lists are empty and a `GET` of an id is `404`:
 
 ```sh
-curl -H "Authorization: Bearer $BOB" http://localhost:8080/v1/schedules
+curl -H "Authorization: Bearer $BOB" http://localhost:8080/act/schedules
 ```
 
 ```json

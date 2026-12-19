@@ -1,5 +1,5 @@
 //! Characterisation of today's refusals and outcomes on the two write doors a seed bundle shares
-//! with a tenant: POST /v1/modules and the data-plane PUT (ADR-0193 D15, one set of validators).
+//! with a tenant: POST /act/modules and the data-plane PUT (ADR-0193 D15, one set of validators).
 //! Each row pins the status, the restact_code and a detail fragment (or the stored record for a clamp),
 //! so moving the checks into a shared module cannot change an answer.
 
@@ -24,7 +24,7 @@ async fn send(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, String) {
 async fn upload(st: &Arc<AppState>, query: &str, ctype: &str, body: Vec<u8>) -> (StatusCode, String) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}"))
+        .uri(format!("/act/modules?{query}"))
         .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
         .header(header::CONTENT_TYPE, ctype)
         .body(Body::from(body))
@@ -112,7 +112,7 @@ fn enc(s: &str) -> String {
 const WASM: &str = "application/wasm";
 
 // =========================================================================
-// POST /v1/modules
+// POST /act/modules
 // =========================================================================
 
 /// Each request is refused before any deploy side effect.
@@ -309,7 +309,7 @@ async fn write_rules_char_script_llm_needs_the_connector() {
 }
 
 // =========================================================================
-// PUT /v1/<obj>
+// PUT /act/<obj>
 // =========================================================================
 
 async fn write_rules_char_put_refusals() {
@@ -343,7 +343,7 @@ async fn write_rules_char_put_refusals() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
         for (r, name, body) in &cases {
-            let uri = format!("/v1/{t}/{name}");
+            let uri = format!("/act/{t}/{name}");
             let got = put(&st, &uri, body.as_bytes()).await;
             check(b.name, r, &got, &mut misses);
         }
@@ -352,11 +352,11 @@ async fn write_rules_char_put_refusals() {
             ("2^53-1", "okint", r#"{"n":9007199254740991,"m":-9007199254740991}"#.to_string()),
             ("a plain object", "okplain", r#"{"a":"x"}"#.to_string()),
         ] {
-            let (s, body) = put(&st, &format!("/v1/{t}/{name}"), body.as_bytes()).await;
+            let (s, body) = put(&st, &format!("/act/{t}/{name}"), body.as_bytes()).await;
             assert_eq!(s, StatusCode::CREATED, "[{}] control {what}: {body}", b.name);
         }
         assert_eq!(
-            get_json(&st, &format!("/v1/{t}/okplain")).await["a"],
+            get_json(&st, &format!("/act/{t}/okplain")).await["a"],
             "x",
             "[{}] the accepted plain object reads back",
             b.name
@@ -370,17 +370,17 @@ async fn write_rules_char_put_paths() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
         let body = br#"{"a":"x"}"#;
-        let (s, over) = put(&st, &format!("/v1/{t}/{}", "z".repeat(1025)), body).await;
+        let (s, over) = put(&st, &format!("/act/{t}/{}", "z".repeat(1025)), body).await;
         assert_eq!((s, code_of(&over).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "[{}] {over}", b.name);
         assert!(
             over.contains("longer than 1024 bytes") && over.len() < 600,
             "[{}] names the cap, does not echo the path: {over}",
             b.name
         );
-        let (s, at) = put(&st, &format!("/v1/{}", "z".repeat(1024)), body).await;
+        let (s, at) = put(&st, &format!("/act/{}", "z".repeat(1024)), body).await;
         assert_eq!(s, StatusCode::CREATED, "[{}] control at exactly 1024 bytes: {at}", b.name);
 
-        let (s, at_sign) = put(&st, &format!("/v1/{t}/@x"), body).await;
+        let (s, at_sign) = put(&st, &format!("/act/{t}/@x"), body).await;
         assert_eq!(
             (s, code_of(&at_sign).as_str()),
             (StatusCode::BAD_REQUEST, "invalid-input"),
@@ -390,12 +390,12 @@ async fn write_rules_char_put_paths() {
         assert!(at_sign.contains("reserved '@' namespace"), "[{}] {at_sign}", b.name);
 
         // A colon makes the segment a verb route, so the write is a verb-management request, not an object write.
-        let (s, colon) = put(&st, &format!("/v1/{t}/a:b"), body).await;
+        let (s, colon) = put(&st, &format!("/act/{t}/a:b"), body).await;
         assert_eq!((s, code_of(&colon).as_str()), (StatusCode::NOT_FOUND, "not-found"), "[{}] {colon}", b.name);
-        assert!(absent(&st, &format!("/v1/{t}/a")).await, "[{}] no object a was created", b.name);
+        assert!(absent(&st, &format!("/act/{t}/a")).await, "[{}] no object a was created", b.name);
 
         // A control character in a path is accepted today and the object reads back.
-        let uri = format!("/v1/{t}/ctl%01x");
+        let uri = format!("/act/{t}/ctl%01x");
         assert_eq!(put(&st, &uri, body).await.0, StatusCode::CREATED, "[{}] control character in a path", b.name);
         assert_eq!(get_json(&st, &uri).await["a"], "x", "[{}]", b.name);
     }
@@ -406,7 +406,7 @@ async fn write_rules_char_put_owner_and_null() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let u = format!("/v1/{t}/own");
+        let u = format!("/act/{t}/own");
         for (what, body) in [
             ("create naming the caller as owner", r#"{"a":1,"$owner":"alice"}"#),
             ("create naming another owner", r#"{"a":1,"$owner":"bob"}"#),
@@ -437,7 +437,7 @@ async fn write_rules_char_put_owner_and_null() {
         );
         assert_eq!(get_json(&st, &u).await["a"], 2, "[{}] the refused write left the value", b.name);
 
-        let rm = format!("/v1/{t}/rm");
+        let rm = format!("/act/{t}/rm");
         assert_eq!(put(&st, &rm, br#"{"a":1,"b":2}"#).await.0, StatusCode::CREATED, "[{}]", b.name);
         let (s, out) = put(&st, &rm, br#"{"a":1,"b":null}"#).await;
         assert_eq!((s, out.as_str()), (StatusCode::NO_CONTENT, ""), "[{}] null removes", b.name);
@@ -450,7 +450,7 @@ async fn write_rules_char_put_owner_and_null() {
 async fn write_rules_char_put_secrets_mount() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
-        let m = format!("/v1/ws/{}/secrets/key", tag());
+        let m = format!("/act/ws/{}/secrets/key", tag());
         for body in [r#"{"version":2}"#, r#"{"value":"s","version":1}"#] {
             let (s, out) = put(&st, &m, body.as_bytes()).await;
             assert_eq!((s, code_of(&out).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "[{}] {out}", b.name);
@@ -716,7 +716,7 @@ async fn write_rules_char_put_members_exact() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
         for (i, (label, body, detail, prefix)) in cases.iter().enumerate() {
-            let uri = format!("/v1/{t}/m{i}");
+            let uri = format!("/act/{t}/m{i}");
             let got = put(&st, &uri, body.as_bytes()).await;
             let d = field(&got.1, "detail");
             let ok = got.0 == StatusCode::BAD_REQUEST
@@ -751,7 +751,7 @@ async fn write_rules_char_put_strict_json_details() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
         for (i, (label, body, frag)) in cases.iter().enumerate() {
-            let uri = format!("/v1/{t}/j{i}");
+            let uri = format!("/act/{t}/j{i}");
             let got = put(&st, &uri, body.as_bytes()).await;
             let d = field(&got.1, "detail");
             if !(got.0 == StatusCode::BAD_REQUEST
@@ -771,7 +771,7 @@ async fn write_rules_char_put_policy_set_and_null() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let u = format!("/v1/{t}/pol");
+        let u = format!("/act/{t}/pol");
         let (s, out) = put(&st, &u, br#"{"a":1,"$policy":{"read":["public","sub:bob"]}}"#).await;
         assert_eq!(s, StatusCode::CREATED, "[{}] {out}", b.name);
         let meta = get_json(&st, &format!("{u}?meta=policy")).await;
@@ -790,8 +790,8 @@ async fn write_rules_char_path_refusals_on_every_method() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let over = format!("/v1/{t}/{}", "z".repeat(1025));
-        let at = format!("/v1/{t}/@x");
+        let over = format!("/act/{t}/{}", "z".repeat(1025));
+        let at = format!("/act/{t}/@x");
         for (uri, detail) in [(over.as_str(), cap), (at.as_str(), reserved)] {
             for (method, suffix) in [("GET", ""), ("DELETE", ""), ("GET", "?meta=policy")] {
                 let req = Request::builder()

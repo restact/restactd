@@ -1,4 +1,4 @@
-//! restact#625: a component is accepted at deploy (`POST /v1/modules`, `PUT <verb>/code`) and at
+//! restact#625: a component is accepted at deploy (`POST /act/modules`, `PUT <verb>/code`) and at
 //! script-runner registration only if it links against the host's world. A component importing
 //! something the host does not provide is refused with `403 disallowed-import` naming the import; a
 //! component that links but lacks the world's `invoke` export is refused with `400
@@ -427,7 +427,7 @@ async fn http_deploy_refuses_a_component_that_does_not_link_with_disallowed_impo
             let (s, body, text) = req(
                 &st,
                 "POST",
-                &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+                &format!("/act/modules?verb={route}&kind=function&wall_ms=30000"),
                 Some(&alice),
                 Some(&bytes),
             )
@@ -440,7 +440,7 @@ async fn http_deploy_refuses_a_component_that_does_not_link_with_disallowed_impo
             let sha = crate::store::sha256_hex(&bytes);
             assert!(store.blob_unbounded(&sha).unwrap().is_none(), "{ctx}: the bytes are not stored");
 
-            let (s, _, text) = req(&st, "GET", &format!("/v1/{route}"), Some(&alice), None).await;
+            let (s, _, text) = req(&st, "GET", &format!("/act/{route}"), Some(&alice), None).await;
             assert_eq!(s, StatusCode::NOT_FOUND, "{ctx}: the refused verb must not resolve: {text}");
             let (s, _, disc) = req(&st, "GET", "/.well-known/restact", None, None).await;
             assert_eq!(s, StatusCode::OK, "{ctx}");
@@ -458,7 +458,7 @@ async fn http_deploy_refuses_a_component_without_the_world_export_with_invalid_c
             let (s, body, text) = req(
                 &st,
                 "POST",
-                &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+                &format!("/act/modules?verb={route}&kind=function&wall_ms=30000"),
                 Some(&alice),
                 Some(&bytes),
             )
@@ -471,7 +471,7 @@ async fn http_deploy_refuses_a_component_without_the_world_export_with_invalid_c
                 store.blob_unbounded(&crate::store::sha256_hex(&bytes)).unwrap().is_none(),
                 "{ctx}: the bytes are not stored"
             );
-            let (s, _, text) = req(&st, "GET", &format!("/v1/{route}"), Some(&alice), None).await;
+            let (s, _, text) = req(&st, "GET", &format!("/act/{route}"), Some(&alice), None).await;
             assert_eq!(s, StatusCode::NOT_FOUND, "{ctx}: the refused verb must not resolve: {text}");
         }
     }
@@ -486,7 +486,7 @@ async fn http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_
         let (s, _, text) = req(
             &st,
             "POST",
-            &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+            &format!("/act/modules?verb={route}&kind=function&wall_ms=30000"),
             Some(&alice),
             Some(&good),
         )
@@ -498,7 +498,7 @@ async fn http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_
             .chain(missing_export().into_iter().map(|c| (c, StatusCode::BAD_REQUEST, "invalid-component")));
         for ((case, bytes, names), status, code) in refused {
             let ctx = format!("{ctx0}/{case}");
-            let (s, body, text) = req(&st, "PUT", &format!("/v1/{route}/code"), Some(&alice), Some(&bytes)).await;
+            let (s, body, text) = req(&st, "PUT", &format!("/act/{route}/code"), Some(&alice), Some(&bytes)).await;
             assert_eq!(s, status, "{ctx}: {text}");
             assert_eq!(body["restact_code"], code, "{ctx}: {text}");
             assert_names(&text, names, &ctx);
@@ -539,7 +539,7 @@ async fn http_deploy_refusal_of_a_hostile_import_name_is_clean_text() {
         let (s, body, text) = req(
             &st,
             "POST",
-            &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+            &format!("/act/modules?verb={route}&kind=function&wall_ms=30000"),
             Some(&alice),
             Some(&bytes),
         )
@@ -559,13 +559,13 @@ async fn http_code_replace_refusal_of_a_hostile_import_name_is_clean_text() {
         let (s, _, text) = req(
             &st,
             "POST",
-            &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+            &format!("/act/modules?verb={route}&kind=function&wall_ms=30000"),
             Some(&alice),
             Some(&good),
         )
         .await;
         assert_eq!(s, StatusCode::CREATED, "{ctx}: {text}");
-        let (s, body, text) = req(&st, "PUT", &format!("/v1/{route}/code"), Some(&alice), Some(&bytes)).await;
+        let (s, body, text) = req(&st, "PUT", &format!("/act/{route}/code"), Some(&alice), Some(&bytes)).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{ctx}: {text}");
         assert_eq!(body["restact_code"], "invalid-component", "{ctx}: {text}");
         assert_detail_is_clean(&body, &ctx);
@@ -584,7 +584,7 @@ async fn http_deploy_still_accepts_well_formed_components_of_every_world() {
             let (s, _, text) = req(
                 &st,
                 "POST",
-                &format!("/v1/modules?verb={obj}:{}&kind=action&wall_ms=30000", verb_name(world)),
+                &format!("/act/modules?verb={obj}:{}&kind=action&wall_ms=30000", verb_name(world)),
                 Some(&alice),
                 Some(&with_invoke(open)),
             )
@@ -671,7 +671,7 @@ async fn http_deploy_of_a_missing_function_answers_403_disallowed_import_with_th
             let (s, body, text) = req(
                 &st,
                 "POST",
-                &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"),
+                &format!("/act/modules?verb={route}&kind=function&wall_ms=30000"),
                 Some(&alice),
                 Some(&bytes),
             )

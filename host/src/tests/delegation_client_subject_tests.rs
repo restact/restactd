@@ -127,11 +127,11 @@ fn client_sub_token(sub: &str) -> String {
 /// be `401` (the refusal), and none may have any effect.
 async fn assert_probe_refused(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str, &str)], what: &str) {
     let obj = uniq("probe");
-    let g = req(st, "GET", "/v1/tokens/grants", tok, hs, None).await;
-    assert_eq!(g.status, StatusCode::UNAUTHORIZED, "{what}: GET /v1/tokens/grants: {}", g.text);
-    let p = req(st, "PUT", &format!("/v1/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
+    let g = req(st, "GET", "/act/tokens/grants", tok, hs, None).await;
+    assert_eq!(g.status, StatusCode::UNAUTHORIZED, "{what}: GET /act/tokens/grants: {}", g.text);
+    let p = req(st, "PUT", &format!("/act/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
     assert_eq!(p.status, StatusCode::UNAUTHORIZED, "{what}: PUT: {}", p.text);
-    let f = req(st, "GET", &format!("/v1/{obj}?meta=provenance"), tok, hs, None).await;
+    let f = req(st, "GET", &format!("/act/{obj}?meta=provenance"), tok, hs, None).await;
     assert_eq!(f.status, StatusCode::UNAUTHORIZED, "{what}: GET ?meta=provenance: {}", f.text);
 }
 
@@ -139,11 +139,11 @@ async fn assert_probe_refused(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str
 /// provenance facet records that subject.
 async fn assert_probe_served(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str, &str)], subject: &str, what: &str) {
     let obj = uniq("probe");
-    let g = req(st, "GET", "/v1/tokens/grants", tok, hs, None).await;
-    assert_eq!(g.status, StatusCode::OK, "{what}: GET /v1/tokens/grants: {}", g.text);
-    let p = req(st, "PUT", &format!("/v1/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
+    let g = req(st, "GET", "/act/tokens/grants", tok, hs, None).await;
+    assert_eq!(g.status, StatusCode::OK, "{what}: GET /act/tokens/grants: {}", g.text);
+    let p = req(st, "PUT", &format!("/act/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
     assert_eq!(p.status, StatusCode::CREATED, "{what}: PUT: {}", p.text);
-    let f = req(st, "GET", &format!("/v1/{obj}?meta=provenance"), tok, hs, None).await;
+    let f = req(st, "GET", &format!("/act/{obj}?meta=provenance"), tok, hs, None).await;
     assert_eq!(f.status, StatusCode::OK, "{what}: provenance: {}", f.text);
     assert_eq!(f.json["created"]["subject"], json!(subject), "{what}: {}", f.text);
 }
@@ -185,14 +185,14 @@ async fn d8cs_refused_write_creates_nothing() {
         let p = req(
             &st,
             "PUT",
-            &format!("/v1/{obj}"),
+            &format!("/act/{obj}"),
             Some(&client_sub_token("client:abc123")),
             &[],
             Some(json!({"k": "v"})),
         )
         .await;
         assert_eq!(p.status, StatusCode::UNAUTHORIZED, "[{n}] {}", p.text);
-        let g = req(&st, "GET", &format!("/v1/{obj}"), Some(&alice), &[], None).await;
+        let g = req(&st, "GET", &format!("/act/{obj}"), Some(&alice), &[], None).await;
         assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] the refused write left an object: {}", g.text);
     }
 }
@@ -207,9 +207,9 @@ async fn d8cs_refusal_is_the_ordinary_unauthorized_problem() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg::default());
         let forged = format!("{}x", token("alice"));
-        let ordinary = req(&st, "GET", "/v1/tokens/grants", Some(&forged), &[], None).await;
+        let ordinary = req(&st, "GET", "/act/tokens/grants", Some(&forged), &[], None).await;
         assert_eq!(ordinary.status, StatusCode::UNAUTHORIZED, "[{n}] control: {}", ordinary.text);
-        let r = req(&st, "GET", "/v1/tokens/grants", Some(&client_sub_token("client:abc123")), &[], None).await;
+        let r = req(&st, "GET", "/act/tokens/grants", Some(&client_sub_token("client:abc123")), &[], None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
         let ct = r.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
         assert!(ct.starts_with("application/problem+json"), "[{n}] content-type {ct}");
@@ -256,14 +256,14 @@ async fn d8cs_sub_token_with_client_subject_is_refused() {
                 SECRET,
             )
         };
-        let ok = req(&st, "GET", "/v1/d8cs/x", Some(&mk("alice")), &[], None).await;
+        let ok = req(&st, "GET", "/act/d8cs/x", Some(&mk("alice")), &[], None).await;
         assert_ne!(
             ok.status,
             StatusCode::UNAUTHORIZED,
             "[{n}] control: a sub-token for alice authenticates: {}",
             ok.text
         );
-        let r = req(&st, "GET", "/v1/d8cs/x", Some(&mk("client:abc123")), &[], None).await;
+        let r = req(&st, "GET", "/act/d8cs/x", Some(&mk("client:abc123")), &[], None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
     }
 }
@@ -346,7 +346,7 @@ async fn d8cs_exchange_actor_token_with_client_subject_is_refused() {
         let alice = token(&uniq("alice"));
         let actor = "client:abc123";
         let g =
-            req(&st, "POST", "/v1/tokens/grants", Some(&alice), &[], Some(json!({"actor": actor, "read_only": true})))
+            req(&st, "POST", "/act/tokens/grants", Some(&alice), &[], Some(json!({"actor": actor, "read_only": true})))
                 .await;
         // naming a `client:` principal actor stays accepted (it is
         // unusable, since its bearer is refused). Assert that, so the loop body can
@@ -370,7 +370,7 @@ async fn d8cs_exchange_actor_token_with_client_subject_is_refused() {
         let r = {
             let rq = Request::builder()
                 .method("POST")
-                .uri("/v1/tokens/exchange")
+                .uri("/act/tokens/exchange")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::from(form))
                 .unwrap();
@@ -399,14 +399,14 @@ async fn d8cs_refusal_body_is_byte_identical_to_the_forged_credential_401() {
             &json!({"sub": "alice", "exp": now + 600}),
             b"not-the-host-secret-0123456789abcdef",
         );
-        let ordinary = req(&st, "GET", "/v1/tokens/grants", Some(&forged), &[], None).await;
+        let ordinary = req(&st, "GET", "/act/tokens/grants", Some(&forged), &[], None).await;
         assert_eq!(ordinary.status, StatusCode::UNAUTHORIZED, "[{n}] control: {}", ordinary.text);
         assert!(
             ordinary.text.contains("signature mismatch"),
             "[{n}] control is a forged-signature 401: {}",
             ordinary.text
         );
-        let r = req(&st, "GET", "/v1/tokens/grants", Some(&client_sub_token("client:abc123")), &[], None).await;
+        let r = req(&st, "GET", "/act/tokens/grants", Some(&client_sub_token("client:abc123")), &[], None).await;
         assert_eq!(r.text, ordinary.text, "[{n}] hs256 refusal body differs from the forged-signature 401");
 
         // OIDC: a token whose signature was damaged.
@@ -414,14 +414,14 @@ async fn d8cs_refusal_body_is_byte_identical_to_the_forged_credential_401() {
         let mut damaged = OIDC_ALICE_TOKEN.to_string();
         let last = damaged.pop().unwrap();
         damaged.push(if last == 'A' { 'B' } else { 'A' });
-        let ordinary = req(&st, "GET", "/v1/tokens/grants", Some(&damaged), &[], None).await;
+        let ordinary = req(&st, "GET", "/act/tokens/grants", Some(&damaged), &[], None).await;
         assert_eq!(ordinary.status, StatusCode::UNAUTHORIZED, "[{n}] oidc control: {}", ordinary.text);
-        let r = req(&st, "GET", "/v1/tokens/grants", Some(OIDC_CLIENT_TOKEN), &[], None).await;
+        let r = req(&st, "GET", "/act/tokens/grants", Some(OIDC_CLIENT_TOKEN), &[], None).await;
         assert_eq!(r.text, ordinary.text, "[{n}] oidc refusal body differs from the invalid-token 401");
 
         // Trusted header: no bearer was sent, so no refusal may speak of one.
         let st = build(b.store.clone(), Cfg { trusted: trusted_x_user(), external_allow: "colon", ..Cfg::default() });
-        let r = req(&st, "GET", "/v1/tokens/grants", None, &[("X-Forwarded-User", "client:abc123")], None).await;
+        let r = req(&st, "GET", "/act/tokens/grants", None, &[("X-Forwarded-User", "client:abc123")], None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
         assert!(
             !r.text.to_lowercase().contains("bearer"),
@@ -486,21 +486,27 @@ async fn d8cs_delegation_off_does_not_reserve_the_prefix() {
         let p = req(
             &st,
             "PUT",
-            &format!("/v1/{obj}"),
+            &format!("/act/{obj}"),
             Some(&client_sub_token("client:abc123")),
             &[],
             Some(json!({"k": "v"})),
         )
         .await;
         assert_eq!(p.status, StatusCode::CREATED, "[{n}] {}", p.text);
-        let f =
-            req(&st, "GET", &format!("/v1/{obj}?meta=provenance"), Some(&client_sub_token("client:abc123")), &[], None)
-                .await;
+        let f = req(
+            &st,
+            "GET",
+            &format!("/act/{obj}?meta=provenance"),
+            Some(&client_sub_token("client:abc123")),
+            &[],
+            None,
+        )
+        .await;
         assert_eq!(f.json["created"]["subject"], json!("client:abc123"), "[{n}] {}", f.text);
         let h = req(
             &st,
             "PUT",
-            &format!("/v1/{}", uniq("probe")),
+            &format!("/act/{}", uniq("probe")),
             None,
             &[("X-Forwarded-User", "client:abc123")],
             Some(json!({"k": "v"})),
@@ -524,7 +530,7 @@ async fn d8cs_without_a_signing_secret_does_not_reserve_the_prefix() {
         let h = req(
             &st,
             "PUT",
-            &format!("/v1/{}", uniq("probe")),
+            &format!("/act/{}", uniq("probe")),
             None,
             &[("X-Forwarded-User", "client:abc123")],
             Some(json!({"k": "v"})),

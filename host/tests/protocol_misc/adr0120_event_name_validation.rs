@@ -34,7 +34,7 @@ fn start(isolation: bool) -> Option<HostProc> {
     assert_eq!(
         c7a_host::status_of(
             http()
-                .put(&format!("{}/v1/{TOPIC}", host.base))
+                .put(&format!("{}/act/{TOPIC}", host.base))
                 .header("Content-Type", "application/json")
                 .send(r#"{"k":"v"}"#)
         ),
@@ -46,13 +46,13 @@ fn start(isolation: bool) -> Option<HostProc> {
 
 fn publish(host: &HostProc, name: &str) -> u16 {
     c7a_host::status_of(
-        http().post(&format!("{}/v1/evt408:pub", host.base)).send(&serde_json::to_string(name).unwrap()),
+        http().post(&format!("{}/act/evt408:pub", host.base)).send(&serde_json::to_string(name).unwrap()),
     )
 }
 
 /// Status and the problem body's `restact_code` for a publish attempt.
 fn publish_body(host: &HostProc, name: &str) -> (u16, String) {
-    match http().post(&format!("{}/v1/evt408:pub", host.base)).send(&serde_json::to_string(name).unwrap()) {
+    match http().post(&format!("{}/act/evt408:pub", host.base)).send(&serde_json::to_string(name).unwrap()) {
         Ok(mut r) => {
             let code = r.status().as_u16();
             let v: serde_json::Value =
@@ -96,7 +96,7 @@ fn wasm_publish_refuses_malformed_event_names_under_process_isolation() {
 /// (attached before AND after) still receives the following good event.
 fn stream_survives(isolation: bool) {
     let Some(host) = start(isolation) else { return };
-    let url = format!("{}/v1/{TOPIC}", host.base);
+    let url = format!("{}/act/{TOPIC}", host.base);
     let open = || {
         let r = http()
             .get(&url)

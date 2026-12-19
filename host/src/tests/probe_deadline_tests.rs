@@ -841,10 +841,10 @@ async fn commit_cell(atomic: bool, what: &'static str) {
                 rt.block_on(async {
                     let st = app(store.clone(), atomic);
                     crate::bootstrap::bootstrap_js_runner(&st, &runner);
-                    let put = http(&st, "PUT", &format!("/v1/{t}"), "application/json", r#"{"k":"v"}"#, None).await;
+                    let put = http(&st, "PUT", &format!("/act/{t}"), "application/json", r#"{"k":"v"}"#, None).await;
                     assert_eq!(put.status, StatusCode::CREATED, "seed {t}: {}", put.text);
                     let src = r#"function invoke(i){ obj.set("k","v"); try { obj.getAt("gate","k"); } catch (e) {} return "ok"; }"#;
-                    let uri = format!("/v1/modules?verb={t}/{{id}}:mk&kind=action&exec=public&lang=text/javascript&wall_ms=1000");
+                    let uri = format!("/act/modules?verb={t}/{{id}}:mk&kind=action&exec=public&lang=text/javascript&wall_ms=1000");
                     let dep = http(&st, "POST", &uri, "text/javascript", src, None).await;
                     assert_eq!(dep.status, StatusCode::CREATED, "deploy: {}", dep.text);
                     st
@@ -879,7 +879,7 @@ async fn commit_cell(atomic: bool, what: &'static str) {
                     }
                 });
                 let t0 = Instant::now();
-                let r = http(&st, "POST", &format!("/v1/{bound2}:mk"), "text/plain", "", None).await;
+                let r = http(&st, "POST", &format!("/act/{bound2}:mk"), "text/plain", "", None).await;
                 (r, t0.elapsed())
             })
         })
@@ -934,7 +934,7 @@ fn a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it()
             let t = Instant::now();
             let r = tokio::time::timeout(
                 MARGIN,
-                http(&st, "PUT", "/v1/p", "application/json", r#"{"k":"v"}"#, Some(Duration::from_millis(300))),
+                http(&st, "PUT", "/act/p", "application/json", r#"{"k":"v"}"#, Some(Duration::from_millis(300))),
             )
             .await
             .unwrap_or_else(|_| panic!("the PUT never answered within {MARGIN:?}"));
@@ -968,6 +968,6 @@ async fn a_data_plane_create_with_a_distant_request_deadline_is_unchanged() {
     let store: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).unwrap());
     seed_children(&*store, "p");
     let st = app(store, false);
-    let r = http(&st, "PUT", "/v1/p", "application/json", r#"{"k":"v"}"#, Some(Duration::from_secs(3600))).await;
+    let r = http(&st, "PUT", "/act/p", "application/json", r#"{"k":"v"}"#, Some(Duration::from_secs(3600))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
 }

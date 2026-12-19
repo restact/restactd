@@ -246,7 +246,7 @@ run_timeout_round() {
   # cpu-budget, whose default 200M a fast CPU burns in under 1 s. The only deadline that can
   # fire inside the 1 s window is then the bridge's.
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
-    --data-binary "$SLOW_JS" "$BASE/v1/modules?verb=demo:slow&kind=function&lang=text/javascript&wall_ms=20000&fuel=100000000000")
+    --data-binary "$SLOW_JS" "$BASE/act/modules?verb=demo:slow&kind=function&lang=text/javascript&wall_ms=20000&fuel=100000000000")
   [ "$RC" = "201" ] || bad "seed of demo:slow failed (RC=$RC)"
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_REQUEST_TIMEOUT_SECS=1
@@ -270,7 +270,7 @@ run_ifmatch_scope_round() {
   say "ADR-0108 — if_match on the verb-management writes (verb-conditional-requests): a stale ETag is a 412 and the verb survives"
   start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
-    --data-binary 'function invoke(i){return {ok:true}}' "$BASE/v1/modules?verb=demo:keep&kind=function&lang=text/javascript")
+    --data-binary 'function invoke(i){return {ok:true}}' "$BASE/act/modules?verb=demo:keep&kind=function&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:keep failed (RC=$RC)"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
 
@@ -300,7 +300,7 @@ run_ifmatch_scope_round() {
 
   # The code ETag is the quoted sourceSha256 (ADR-0108 D8); the matching ETag deletes.
   local ETAG
-  ETAG=$(curl -gsI "$BASE/v1/demo:keep/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
+  ETAG=$(curl -gsI "$BASE/act/demo:keep/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
   [ -n "$ETAG" ] || bad "GET :code returned no ETag"
   mcp_req tools/call "$(jq -nc --arg e "$ETAG" '{name:"delete_verb",arguments:{object:"demo",verb:"keep",if_match:$e}}')"
   req GET "$BASE/.well-known/restact"
@@ -312,11 +312,11 @@ run_ifmatch_scope_round() {
 
   # Create-only: deploy_verb if_none_match "*" on an existing route is a 412 and replaces nothing.
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
-    --data-binary 'function invoke(i){return {v:1}}' "$BASE/v1/modules?verb=demo:once&kind=function&lang=text/javascript")
+    --data-binary 'function invoke(i){return {v:1}}' "$BASE/act/modules?verb=demo:once&kind=function&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:once failed (RC=$RC)"
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"once","kind":"function","source":"function invoke(i){return {v:2}}","if_none_match":"*"}}'
   if printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
-     && [ "$(curl -gs "$BASE/v1/demo:once/code")" = 'function invoke(i){return {v:1}}' ]; then
+     && [ "$(curl -gs "$BASE/act/demo:once/code")" = 'function invoke(i){return {v:1}}' ]; then
     ok "deploy_verb if_none_match=* on an existing route is refused and the source is unchanged"
   else
     bad "create-only on an existing route should be refused with nothing replaced: $BODY"
@@ -330,8 +330,8 @@ run_ifmatch_scope_round() {
 # structuredContent of the last tools/call, as compact JSON.
 sc() { printf '%s' "$BODY" | jq -c '.result.structuredContent'; }
 # The verb descriptor and the policy of a route, read straight from the host (key-sorted).
-meta_of()   { curl -gs "$BASE/v1/$1/meta" | jq -S '.verb'; }
-policy_of() { curl -gs "$BASE/v1/$1/policy" | jq -S '.'; }
+meta_of()   { curl -gs "$BASE/act/$1/meta" | jq -S '.verb'; }
+policy_of() { curl -gs "$BASE/act/$1/policy" | jq -S '.'; }
 
 run_deploy_round() {
   say "M9 task 2 — deploy_verb options: create, options redeploy refused, created, D12 echo"
@@ -360,12 +360,12 @@ run_deploy_round() {
   # do not depend on the create path working ---
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
     --data-binary 'function invoke(i){ return {ok:true}; }' \
-    "$BASE/v1/modules?verb=demo:pol&kind=action&lang=text/javascript&runs_as=owner&invoker=1&description=Owns+it.&calls=*:accept")
+    "$BASE/act/modules?verb=demo:pol&kind=action&lang=text/javascript&runs_as=owner&invoker=1&description=Owns+it.&calls=*:accept")
   [ "$RC" = "201" ] || bad "seed of demo:pol failed (RC=$RC)"
 
   # --- an options redeploy of an EXISTING route (verb-private-default): ONE request, the policy
   # is kept (D3), every declaration not named is carried over, and `exec` moves execute alone ---
-  req PUT "$BASE/v1/demo:pol/policy" '{"execute":["owner"]}'
+  req PUT "$BASE/act/demo:pol/policy" '{"execute":["owner"]}'
   is_2xx || bad "seed policy PUT failed ($RC): $BODY"
   BEFORE=$(meta_of demo:pol)
   PBEFORE=$(policy_of demo:pol)
@@ -457,35 +457,32 @@ run_deploy_round() {
   fi
 
   # --- D12 echo ---
-  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"spender","kind":"action","source":"function invoke(i){ return llm.complete({prompt:\"hi\"}); }","runs_as":"owner"}}'
-  if printf '%s' "$BODY" | jq -e '
-      .result.isError != true
-      and (.result.structuredContent.warnings | length) == 1
-      and (.result.structuredContent.warnings[0] | test("spend"; "i") and test("llm"; "i") and test("connector"; "i"))
-    ' >/dev/null 2>&1; then
-    ok "D12: runs_as=owner with an llm source deploys WITH a spend-policy warning"
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"spender","kind":"action","source":"function invoke(i){ return llm.complete({prompt:\"hi\"}); }","runs_as":"owner","event":"deny"}}'
+  # llm is granted only with llm=allow, so an owner verb deployed without it holds no llm and gets no warning;
+  # the warning itself is checked in the withhold round, whose host offers llm-connector.
+  if printf '%s' "$BODY" | jq -e '.result.isError != true and ((.result.structuredContent.warnings // []) | length) == 0' >/dev/null 2>&1; then
+    ok "D12: runs_as=owner with an llm source and no llm flag deploys without a spend-policy warning"
   else
-    bad "D12 warning missing for runs_as=owner + llm: $BODY"
+    bad "D12: an owner verb that holds no llm should carry no warning: $BODY"
   fi
   req GET "$BASE/.well-known/restact"
   printf '%s' "$BODY" | jq -e '[.verbs[].route] | index("demo:spender") != null' >/dev/null 2>&1 \
-    && ok "D12: the warning is non-blocking (demo:spender exists)" \
+    && ok "D12: demo:spender exists" \
     || bad "demo:spender was not deployed"
-  # Ruling Q1: the criterion is structural (runs as owner AND granted llm), not a source scan, so an
-  # owner ACTION warns even though its source never names llm; withholding llm silences it.
+  # A script action deployed with no event flag is told that event is withheld.
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"quiet","kind":"action","source":"function invoke(i){ return 1; }","runs_as":"owner"}}'
-  if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and ((.result.structuredContent.warnings // []) | length) == 1' >/dev/null 2>&1; then
-    ok "D12: an owner action warns on the grant alone (source never names llm)"
+  if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and (.result.structuredContent.warnings | length) == 1 and (.result.structuredContent.warnings[0] | test("event is withheld"))' >/dev/null 2>&1; then
+    ok "a script action deployed with no event flag carries the host's event-withheld warning"
   else
-    bad "owner action granted llm should carry the warning: $BODY"
+    bad "the host's event-withheld warning should reach the tool result: $BODY"
   fi
-  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"nollm","kind":"action","source":"function invoke(i){ return 1; }","runs_as":"owner","llm":"deny"}}'
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"nollm","kind":"action","source":"function invoke(i){ return 1; }","runs_as":"owner","llm":"deny","event":"deny"}}'
   if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and ((.result.structuredContent.warnings // []) | length) == 0' >/dev/null 2>&1; then
     ok "D12: an owner action with llm withheld carries no warning"
   else
     bad "llm=deny should silence the warning: $BODY"
   fi
-  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"plainllm","kind":"action","source":"function invoke(i){ return llm.complete({prompt:\"hi\"}); }"}}'
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"plainllm","kind":"action","source":"function invoke(i){ return llm.complete({prompt:\"hi\"}); }","event":"deny"}}'
   if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and ((.result.structuredContent.warnings // []) | length) == 0' >/dev/null 2>&1; then
     ok "D12: llm without runs_as carries no warning"
   else
@@ -507,11 +504,11 @@ run_noconnector_round() {
   fi
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
     --data-binary 'function invoke(i){ return 1; }' \
-    "$BASE/v1/modules?verb=demo:nc&kind=action&lang=text/javascript")
+    "$BASE/act/modules?verb=demo:nc&kind=action&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:nc failed (RC=$RC)"
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
     --data-binary 'function invoke(i){ return 1; }' \
-    "$BASE/v1/modules?verb=demo:nc2&kind=action&lang=text/javascript")
+    "$BASE/act/modules?verb=demo:nc2&kind=action&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of the control demo:nc2 failed (RC=$RC)"
   nc_ok() { meta_of demo:nc | jq -e '([.capabilities.interfaces[]] | index("rest-act:plugin/llm")) == null and .capabilities.networkAccess == "none"' >/dev/null 2>&1; }
   if nc_ok; then ok "a default script action shows no llm and networkAccess none"; else bad "demo:nc should show no llm: $(meta_of demo:nc | jq -c '.capabilities')"; fi
@@ -563,11 +560,11 @@ run_withhold_round() {
   fi
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
     --data-binary 'function invoke(i){ return 1; }' \
-    "$BASE/v1/modules?verb=demo:wh&kind=action&lang=text/javascript&compose=deny&llm=deny")
+    "$BASE/act/modules?verb=demo:wh&kind=action&lang=text/javascript&compose=deny&llm=deny")
   [ "$RC" = "201" ] || bad "seed of demo:wh failed (RC=$RC)"
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
     --data-binary 'function invoke(i){ return 1; }' \
-    "$BASE/v1/modules?verb=demo:fn&kind=function&lang=text/javascript&compose=deny")
+    "$BASE/act/modules?verb=demo:fn&kind=function&lang=text/javascript&compose=deny")
   [ "$RC" = "201" ] || bad "seed of demo:fn failed (RC=$RC)"
   PBEFORE=$(policy_of demo:wh)
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
@@ -586,10 +583,23 @@ run_withhold_round() {
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"fn","kind":"action","source":"function invoke(i){ return 2; }","description":"now an action"}}'
   if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
      && meta_of demo:fn | jq -e '[.capabilities.interfaces[]] as $i
-         | ($i | index("rest-act:plugin/compose")) == null and ($i | index("rest-act:plugin/llm")) != null' >/dev/null 2>&1; then
-    ok "a function turned action keeps its compose withhold and gains llm (no invented llm=deny)"
+         | ($i | index("rest-act:plugin/compose")) == null and ($i | index("rest-act:plugin/llm")) == null' >/dev/null 2>&1; then
+    ok "a function turned action keeps its compose withhold and holds no llm, since none was ever allowed"
   else
-    bad "function->action should carry compose=deny only: $BODY / $(meta_of demo:fn | jq -c '.capabilities.interfaces')"
+    bad "function->action should carry compose=deny and no llm: $BODY / $(meta_of demo:fn | jq -c '.capabilities.interfaces')"
+  fi
+  # D12: the criterion is structural (runs as owner AND granted llm), not a source scan, so an owner action
+  # deployed llm=allow warns even though its source never names llm.
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"spender2","kind":"action","source":"function invoke(i){ return 1; }","runs_as":"owner","llm":"allow","event":"deny"}}'
+  if printf '%s' "$BODY" | jq -e '
+      .result.isError != true
+      and (.result.structuredContent.warnings | length) == 1
+      and (.result.structuredContent.warnings[0] | test("spend"; "i") and test("llm"; "i") and test("connector"; "i"))
+    ' >/dev/null 2>&1 \
+     && meta_of demo:spender2 | jq -e '[.capabilities.interfaces[]] | index("rest-act:plugin/llm") != null' >/dev/null 2>&1; then
+    ok "D12: runs_as=owner with llm=allow deploys WITH a spend-policy warning, and the verb holds llm"
+  else
+    bad "D12 warning missing for runs_as=owner + llm=allow: $BODY"
   fi
   mcp_stop
   stop_host
@@ -601,9 +611,9 @@ run_etag_round() {
   say "ADR-0108 B1 — get_verb returns etags; if_match with them succeeds once and a stale one is a 412 (policy, props, rollback)"
   start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary 'function invoke(i){return {v:1}}' \
-    "$BASE/v1/modules?verb=demo:et&kind=function&lang=text/javascript")
+    "$BASE/act/modules?verb=demo:et&kind=function&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:et failed (RC=$RC)"
-  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: text/javascript' --data-binary 'function invoke(i){return {v:2}}' "$BASE/v1/demo:et/code")
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: text/javascript' --data-binary 'function invoke(i){return {v:2}}' "$BASE/act/demo:et/code")
   [ "$RC" = "204" ] || bad "redeploy of demo:et failed (RC=$RC)"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
 
@@ -617,8 +627,8 @@ run_etag_round() {
   else
     bad "get_verb should return all three etags: $BODY"
   fi
-  [ "$EP" = "$(curl -gsI "$BASE/v1/demo:et/policy" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')" ] \
-    && [ "$EC" = "$(curl -gsI "$BASE/v1/demo:et/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')" ] \
+  [ "$EP" = "$(curl -gsI "$BASE/act/demo:et/policy" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')" ] \
+    && [ "$EC" = "$(curl -gsI "$BASE/act/demo:et/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')" ] \
     && ok "the returned etags are the host's own headers" || bad "etags differ from the host's headers: $EP / $EC"
 
   call set_verb_policy "$(jq -nc --arg e "$EP" '{object:"demo",verb:"et",policy:{execute:["public"]},if_match:$e}')"
@@ -635,14 +645,14 @@ run_etag_round() {
   tool_ok && ok "set_verb_props with etags.props succeeds" || bad "set_verb_props with the current etag should succeed: $BODY"
   call set_verb_props "$(jq -nc --arg e "$EPR" '{object:"demo",verb:"et",dataProperties:[],if_match:$e}')"
   if printf '%s' "$BODY" | jq -e '.result.isError == true and (.result.structuredContent.status == 412)' >/dev/null 2>&1 \
-     && curl -gs "$BASE/v1/demo:et/props" | jq -e '[.dataProperties[].name] == ["note"]' >/dev/null 2>&1; then
+     && curl -gs "$BASE/act/demo:et/props" | jq -e '[.dataProperties[].name] == ["note"]' >/dev/null 2>&1; then
     ok "the now-stale props etag is a 412 and the declarations survive"
   else
     bad "a stale props etag should be a 412: $BODY"
   fi
 
   local HIST SHA SSHA SMT
-  HIST=$(curl -gs "$BASE/v1/demo:et/history" | jq -cS '.history')
+  HIST=$(curl -gs "$BASE/act/demo:et/history" | jq -cS '.history')
   SHA=$(printf '%s' "$HIST" | jq -r '.[0].sha256')
   SSHA=$(printf '%s' "$HIST" | jq -r '.[0].sourceSha256')
   SMT=$(printf '%s' "$HIST" | jq -r '.[0].sourceMediaType')
@@ -668,15 +678,15 @@ run_deploy_auth_round() {
   BOB=$(mint_sub bob)
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
   # This host signs tokens: strict object binding by default (restact#282), so wiz creates the object first.
-  req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$WIZ"
+  req PUT "$BASE/act/demo" '{"s":"anchor"}' "$WIZ"
   is_2xx || bad "create demo object as wiz ($RC): $BODY"
   deploy_js "demo:co" function "" "$WIZ" 'function invoke(i){ return {ok:true}; }'
   [ "$RC" = 201 ] || bad "seed demo:co as wiz failed ($RC): $BODY"
-  req PUT "$BASE/v1/demo:co/policy" '{"write":["owner","sub:bob"]}' "$WIZ"
+  req PUT "$BASE/act/demo:co/policy" '{"write":["owner","sub:bob"]}' "$WIZ"
   is_2xx || bad "grant bob write failed ($RC): $BODY"
-  PBEFORE=$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/v1/demo:co/policy" | jq -S '.')
+  PBEFORE=$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/act/demo:co/policy" | jq -S '.')
 
-  CBEFORE=$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/v1/demo:co/code")
+  CBEFORE=$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/act/demo:co/code")
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB" RESTACT_MCP_ALLOW_VERB_ADMIN=1
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"co","kind":"function","source":"function invoke(i){ return {ok:2}; }","exec":"public"}}'
   if printf '%s' "$BODY" | jq -e '
@@ -686,9 +696,9 @@ run_deploy_auth_round() {
   else
     bad "expected the descriptor-read refusal for exec on an existing verb: $BODY"
   fi
-  [ "$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/v1/demo:co/code")" = "$CBEFORE" ] \
+  [ "$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/act/demo:co/code")" = "$CBEFORE" ] \
     && ok "the refused redeploy left demo:co's code as it was" || bad "demo:co's code was replaced"
-  PAFTER=$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/v1/demo:co/policy" | jq -S '.')
+  PAFTER=$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/act/demo:co/policy" | jq -S '.')
   [ "$PBEFORE" = "$PAFTER" ] && ok "the refused redeploy left demo:co's policy as it was" || bad "policy moved: $PAFTER"
   mcp_stop
   stop_host
@@ -701,17 +711,17 @@ call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,ar
 tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
 # a tool error OR a JSON-RPC error: the call did not succeed.
 # the policy of a route as sorted JSON with every matcher list normalised to an array.
-npolicy_of() { curl -gs "$BASE/v1/$1/policy" | jq -S '{owner, read: ([.read]|flatten), execute: ([.execute]|flatten), write: ([.write]|flatten)}'; }
-code_of() { curl -gs "$BASE/v1/$1/code"; }
+npolicy_of() { curl -gs "$BASE/act/$1/policy" | jq -S '{owner, read: ([.read]|flatten), execute: ([.execute]|flatten), write: ([.write]|flatten)}'; }
+code_of() { curl -gs "$BASE/act/$1/code"; }
 
 run_verb_admin_round() {
   say "M9 task 3 — verb admin tools: get_verb, verb_history, rollback_verb, set_verb_policy, set_verb_props, get_policy"
   start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   local V1='function invoke(i){return {v:1}}' V2='function invoke(i){return {v:2}}'
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$V1" \
-    "$BASE/v1/modules?verb=demo:adm&kind=function&lang=text/javascript")
+    "$BASE/act/modules?verb=demo:adm&kind=function&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:adm failed (RC=$RC)"
-  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: text/javascript' --data-binary "$V2" "$BASE/v1/demo:adm/code")
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: text/javascript' --data-binary "$V2" "$BASE/act/demo:adm/code")
   [ "$RC" = "204" ] || bad "redeploy of demo:adm failed (RC=$RC)"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
 
@@ -737,7 +747,7 @@ run_verb_admin_round() {
   else
     bad "get_verb should return the descriptor only: $BODY"
   fi
-  if [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent.policy')" = "$(curl -gs "$BASE/v1/demo:adm/policy" | jq -cS '.')" ]; then
+  if [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent.policy')" = "$(curl -gs "$BASE/act/demo:adm/policy" | jq -cS '.')" ]; then
     ok "get_verb includes the verb's policy (owner, read, execute, write), as the host reports it"
   else
     bad "get_verb should return the policy: $BODY"
@@ -751,7 +761,7 @@ run_verb_admin_round() {
 
   # --- verb_history is the host's own, newest first ---
   local HOSTHIST
-  HOSTHIST=$(curl -gs "$BASE/v1/demo:adm/history" | jq -cS '.history')
+  HOSTHIST=$(curl -gs "$BASE/act/demo:adm/history" | jq -cS '.history')
   call verb_history '{"object":"demo","verb":"adm"}'
   if tool_ok && [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent.history')" = "$HOSTHIST" ] \
      && [ "$(printf '%s' "$HOSTHIST" | jq 'length')" = "1" ]; then
@@ -766,7 +776,7 @@ run_verb_admin_round() {
   SHA=$(printf '%s' "$HOSTHIST" | jq -r '.[0].sha256')
   SSHA=$(printf '%s' "$HOSTHIST" | jq -r '.[0].sourceSha256')
   SMT=$(printf '%s' "$HOSTHIST" | jq -r '.[0].sourceMediaType')
-  CURSRC=$(curl -gs "$BASE/v1/demo:adm/history" | jq -r '.sourceSha256')
+  CURSRC=$(curl -gs "$BASE/act/demo:adm/history" | jq -r '.sourceSha256')
   [ "$SSHA" != "$CURSRC" ] || bad "precondition: the history entry should differ from the current source"
   call rollback_verb '{"object":"demo","verb":"adm","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}'
   if refused_as tool 'rollback target does not match any entry currently in the deployment history' && [ "$(code_of demo:adm)" = "$V2" ]; then
@@ -775,7 +785,7 @@ run_verb_admin_round() {
     bad "an unknown rollback target should fail with nothing changed: $BODY"
   fi
   call rollback_verb "$(jq -nc --arg s "$SHA" --arg ss "$SSHA" --arg m "$SMT" '{object:"demo",verb:"adm",sha256:$s,sourceSha256:$ss,sourceMediaType:$m}')"
-  if tool_ok && [ "$(code_of demo:adm)" = "$V1" ] && [ "$(curl -gs "$BASE/v1/demo:adm/history" | jq -r '.sourceSha256')" = "$SSHA" ]; then
+  if tool_ok && [ "$(code_of demo:adm)" = "$V1" ] && [ "$(curl -gs "$BASE/act/demo:adm/history" | jq -r '.sourceSha256')" = "$SSHA" ]; then
     ok "rollback_verb restores the prior version: the host serves the first source again"
   else
     bad "rollback_verb should restore source $SSHA (current was $CURSRC): $BODY / now $(code_of demo:adm)"
@@ -790,7 +800,7 @@ run_verb_admin_round() {
   # --- set_verb_policy merges per action: execute only, read and write untouched ---
   # A verb is born owner-only (ADR-0108), so the seed names execute: public itself — the
   # precondition below then proves the seed took, and the merge test starts from a known state.
-  req PUT "$BASE/v1/demo:adm/policy" '{"read":"owner","execute":"public","write":["owner","sub:bob"]}'
+  req PUT "$BASE/act/demo:adm/policy" '{"read":"owner","execute":"public","write":["owner","sub:bob"]}'
   is_2xx || bad "seed policy PUT failed ($RC): $BODY"
   local PBEFORE PAFTER
   PBEFORE=$(npolicy_of demo:adm)
@@ -836,36 +846,36 @@ run_verb_admin_round() {
 
   # --- set_verb_props takes the declarations array ---
   call set_verb_props '{"object":"demo","verb":"adm","dataProperties":[{"name":"note","scope":"shared","default":"hi"}]}'
-  if tool_ok && curl -gs "$BASE/v1/demo:adm/props" | jq -e '[.dataProperties[].name] == ["note"]' >/dev/null 2>&1; then
+  if tool_ok && curl -gs "$BASE/act/demo:adm/props" | jq -e '[.dataProperties[].name] == ["note"]' >/dev/null 2>&1; then
     ok "set_verb_props declares the property on the host"
   else
-    bad "set_verb_props should declare 'note': $BODY / $(curl -gs "$BASE/v1/demo:adm/props")"
+    bad "set_verb_props should declare 'note': $BODY / $(curl -gs "$BASE/act/demo:adm/props")"
   fi
   call set_verb_props '{"object":"demo","verb":"adm","dataProperties":{"note":"x"}}'
-  if refused_as params "'dataProperties' must be an array" && curl -gs "$BASE/v1/demo:adm/props" | jq -e '[.dataProperties[].name] == ["note"]' >/dev/null 2>&1; then
+  if refused_as params "'dataProperties' must be an array" && curl -gs "$BASE/act/demo:adm/props" | jq -e '[.dataProperties[].name] == ["note"]' >/dev/null 2>&1; then
     ok "set_verb_props with an object (not an array) is refused and the declarations survive"
   else
     bad "an object dataProperties should be refused: $BODY"
   fi
   # #1220: the schema's acl and non-string default reach the host as declared
   call set_verb_props '{"object":"demo","verb":"adm","dataProperties":[{"name":"note","scope":"shared","default":"hi"},{"name":"hp","default":{"max":10},"acl":{"read":["role:editor"],"write":["owner"]}}]}'
-  if tool_ok && curl -gs "$BASE/v1/demo:adm/props" | jq -e '.dataProperties[] | select(.name=="hp") | .default == {"max":10} and .acl.read == ["role:editor"] and .acl.write == ["owner"]' >/dev/null 2>&1; then
+  if tool_ok && curl -gs "$BASE/act/demo:adm/props" | jq -e '.dataProperties[] | select(.name=="hp") | .default == {"max":10} and .acl.read == ["role:editor"] and .acl.write == ["owner"]' >/dev/null 2>&1; then
     ok "set_verb_props sets a declaration with an acl and an object default"
   else
-    bad "set_verb_props should store hp's acl and object default: $BODY / $(curl -gs "$BASE/v1/demo:adm/props")"
+    bad "set_verb_props should store hp's acl and object default: $BODY / $(curl -gs "$BASE/act/demo:adm/props")"
   fi
 
   # --- get_policy reads ?meta=policy, raw adds raw=1 ---
-  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"title":"Dune"}' "$BASE/v1/library/book/1")
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"title":"Dune"}' "$BASE/act/library/book/1")
   [ "$RC" = "201" ] || bad "seed object library/book/1 failed (RC=$RC)"
   call get_policy '{"path":"library/book/1"}'
-  if tool_ok && [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent')" = "$(curl -gs "$BASE/v1/library/book/1?meta=policy" | jq -cS '.')" ]; then
+  if tool_ok && [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent')" = "$(curl -gs "$BASE/act/library/book/1?meta=policy" | jq -cS '.')" ]; then
     ok "get_policy returns the host's ?meta=policy body"
   else
     bad "get_policy should return the object's policy: $BODY"
   fi
   call get_policy '{"path":"library/book/1","raw":true}'
-  if tool_ok && [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent')" = "$(curl -gs "$BASE/v1/library/book/1?meta=policy&raw=1" | jq -cS '.')" ]; then
+  if tool_ok && [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent')" = "$(curl -gs "$BASE/act/library/book/1?meta=policy&raw=1" | jq -cS '.')" ]; then
     ok "get_policy raw:true returns the stored (raw=1) policy"
   else
     bad "get_policy raw:true should send raw=1: $BODY"
@@ -907,7 +917,7 @@ run_verb_admin_round() {
     bad "alias spelling should reach demo:adm: $BODY / $(npolicy_of demo:adm)"
   fi
   local H0
-  H0=$(curl -gs "$BASE/v1/demo:adm/history" | jq -c '.history[0]')
+  H0=$(curl -gs "$BASE/act/demo:adm/history" | jq -c '.history[0]')
   PBEFORE=$(npolicy_of demo:adm)
   call rollback_verb "$(printf '%s' "$H0" | jq -c '{object:"demo/",verb:"adm",sha256:.sha256,sourceSha256:.sourceSha256,sourceMediaType:.sourceMediaType}')"
   if tool_ok && [ "$(code_of demo:adm)" = "$V2" ] && [ "$(npolicy_of demo:adm)" = "$PBEFORE" ]; then
@@ -934,11 +944,11 @@ run_literal_route_round() {
   local R1='function invoke(i){return {real:1}}' R2='function invoke(i){return {real:2}}'
   for spec in "a%252Fb:pol|function invoke(i){return {lit:1}}" "a/b:pol|$R1" "demo:pol|$R2"; do
     RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "${spec#*|}" \
-      "$BASE/v1/modules?verb=${spec%%|*}&kind=function&lang=text/javascript")
+      "$BASE/act/modules?verb=${spec%%|*}&kind=function&lang=text/javascript")
     [ "$RC" = "201" ] || bad "seed of ${spec%%|*} failed (RC=$RC)"
   done
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
-    --data-binary 'function invoke(i){return {lit:2}}' "$BASE/v1/modules?verb=demo/../demo:pol&kind=function&lang=text/javascript")
+    --data-binary 'function invoke(i){return {lit:2}}' "$BASE/act/modules?verb=demo/../demo:pol&kind=function&lang=text/javascript")
   [ "$RC" = "400" ] && ok "the host refuses a deploy at 'demo/../demo:pol' (400)" || bad "a dot-segment deploy must be 400, got $RC"
   req GET "$BASE/.well-known/restact"
   printf '%s' "$BODY" | jq -e '[.verbs[].route] | (index("a%2Fb:pol") != null) and (index("a/b:pol") != null)' >/dev/null 2>&1 \
@@ -992,7 +1002,7 @@ run_verb_admin_gates_round() {
   say "M9 task 3 — gates: rollback_verb follows ALLOW_DEPLOY, set_verb_policy/props follow ALLOW_VERB_ADMIN"
   start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary 'function invoke(i){return {v:1}}' \
-    "$BASE/v1/modules?verb=demo:gate&kind=function&lang=text/javascript")
+    "$BASE/act/modules?verb=demo:gate&kind=function&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:gate failed (RC=$RC)"
   local PBEFORE
   PBEFORE=$(npolicy_of demo:gate)
@@ -1048,7 +1058,7 @@ run_source_bound_round() {
   PAD=$(printf 'x%.0s' $(seq 1 200))
   SRC="function invoke(i){ /* $PAD */ return {big:true}; }"
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$SRC" \
-    "$BASE/v1/modules?verb=demo:big&kind=function&lang=text/javascript")
+    "$BASE/act/modules?verb=demo:big&kind=function&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:big failed (RC=$RC)"
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_MAX_SOURCE_BYTES=64
@@ -1127,7 +1137,7 @@ wait_until() {
 }
 
 # the numeric/string property <name> of object <obj> on the host ("" when absent)
-prop() { curl -gs "$BASE/v1/$1" | jq -r --arg k "$2" '.[$k] // .properties[$k] // empty' 2>/dev/null; }
+prop() { curl -gs "$BASE/act/$1" | jq -r --arg k "$2" '.[$k] // .properties[$k] // empty' 2>/dev/null; }
 ticks() { local t; t=$(prop demo ticks); echo "${t:-0}"; }
 ticked() { [ "$(ticks)" -ge 1 ] 2>/dev/null; }
 reacted() { [ "$(prop demo reacted)" = "yes" ]; }
@@ -1170,8 +1180,8 @@ run_schedule_round() {
     bad "list_registrations does not list $SCHED_ID: $BODY"
   fi
   # the host agrees (black-box cross-check, independent of the bridge)
-  curl -gs "$BASE/v1/schedules" | jq -e --arg id "$SCHED_ID" '[.schedules[].id] | index($id) != null' >/dev/null 2>&1 \
-    && ok "the host's own GET /v1/schedules lists it too" || bad "the host does not list $SCHED_ID"
+  curl -gs "$BASE/act/schedules" | jq -e --arg id "$SCHED_ID" '[.schedules[].id] | index($id) != null' >/dev/null 2>&1 \
+    && ok "the host's own GET /act/schedules lists it too" || bad "the host does not list $SCHED_ID"
 
   if wait_until 20 ticked; then
     ok "the schedule fired: demo.ticks reached $(ticks)"
@@ -1201,7 +1211,7 @@ run_schedule_round() {
     && ok "deleting it again is the host's 404 as a tool error" || bad "second delete should be a 404 tool error: $BODY"
 
   # unsafe ids never reach the host
-  for id in '../v1/schedules' 'sch-1/../../x' 'sch-1?all=1' '' '..'; do
+  for id in '../act/schedules' 'sch-1/../../x' 'sch-1?all=1' '' '..'; do
     m9r_call delete_registration "$(jq -nc --arg id "$id" '{id:$id,kind:"schedule"}')"
     refused_as params 'is not a plain id' && ok "delete_registration refuses id '$id'" || bad "delete_registration accepted id '$id': $BODY"
   done
@@ -1209,7 +1219,7 @@ run_schedule_round() {
   refused_as params "intervalSeconds' must be a positive" && ok "create_schedule refuses intervalSeconds 0" || bad "intervalSeconds 0 accepted: $BODY"
   m9r_call create_schedule '{"target":"demo:tick/policy","intervalSeconds":5}'
   refused_as params 'verb facet' && ok "create_schedule refuses a facet target" || bad "facet target accepted: $BODY"
-  [ "$(curl -gs "$BASE/v1/schedules" | jq '.schedules | length')" = "0" ] \
+  [ "$(curl -gs "$BASE/act/schedules" | jq '.schedules | length')" = "0" ] \
     && ok "none of the refused calls registered anything" || bad "a refused create_schedule registered something"
 
   mcp_stop
@@ -1253,7 +1263,7 @@ run_subscription_round() {
 
   m9r_call delete_registration "$(jq -nc --arg id "$SUB_ID" '{id:$id,kind:"subscription"}')"
   m9r_tool_ok && ok "delete_registration removes the subscription (collection named by kind)" || bad "delete failed: $BODY"
-  [ "$(curl -gs "$BASE/v1/subscriptions" | jq '.subscriptions | length')" = "0" ] \
+  [ "$(curl -gs "$BASE/act/subscriptions" | jq '.subscriptions | length')" = "0" ] \
     && ok "the host lists no subscriptions afterwards" || bad "the subscription is still on the host"
 
   mcp_stop
@@ -1268,7 +1278,7 @@ run_operation_round() {
   is_2xx && ok "seed demo:slow" || bad "seed demo:slow ($RC): $BODY"
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
-  LOC=$(curl -gs -D - -o /dev/null -X POST -H 'Prefer: respond-async' --data-binary 'x' "$BASE/v1/demo:slow" \
+  LOC=$(curl -gs -D - -o /dev/null -X POST -H 'Prefer: respond-async' --data-binary 'x' "$BASE/act/demo:slow" \
     | tr -d '\r' | sed -n 's/^[Ll]ocation: *//p')
   OP_ID="${LOC##*/}"
   if [ -n "$OP_ID" ]; then
@@ -1292,7 +1302,7 @@ run_operation_round() {
   m9r_call get_operation '{"id":"op-0-doesnotexist"}'
   printf '%s' "$BODY" | jq -e '.result.isError == true and .result.structuredContent.status == 404' >/dev/null 2>&1 \
     && ok "an unknown operation is the host's 404 as a tool error" || bad "unknown op should be a 404 tool error: $BODY"
-  for id in '../v1/schedules' 'a/b' 'op-1?x=1' '' '..'; do
+  for id in '../act/schedules' 'a/b' 'op-1?x=1' '' '..'; do
     m9r_call get_operation "$(jq -nc --arg id "$id" '{id:$id}')"
     refused_as params 'is not a plain id' && ok "get_operation refuses id '$id'" || bad "get_operation accepted id '$id': $BODY"
   done
@@ -1359,5 +1369,5 @@ m9r_run_gating_round
 
 force_stop_host
 MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round"
-MCP_EXPECT_ROWS=159
+MCP_EXPECT_ROWS=160
 summary

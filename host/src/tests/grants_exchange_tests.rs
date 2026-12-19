@@ -8,8 +8,8 @@
 //! the ORDINARY router where a test pins that something stays dark.
 //!
 //! **Seams this file pins** (the implementer follows them, never the reverse):
-//! - The exchange is `POST /v1/tokens/exchange`, form-encoded, on `live_routes`;
-//!   redeem is `POST /v1/tokens/grants/redeem`, JSON, on `live_routes`.
+//! - The exchange is `POST /act/tokens/exchange`, form-encoded, on `live_routes`;
+//!   redeem is `POST /act/tokens/grants/redeem`, JSON, on `live_routes`.
 //! - The request's *source* is the `axum::extract::ConnectInfo<SocketAddr>`
 //!   request extension (tests insert it; `serve()` must start the server with
 //!   connect info). Absent, every request shares one `unknown` source.
@@ -48,8 +48,8 @@ const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const SUBJECT_TYPE: &str = "urn:restact:params:oauth:token-type:grant";
 pub(crate) const SECRET_TYPE: &str = "urn:restact:params:oauth:token-type:grant-secret";
 pub(crate) const ACCESS_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
-const EXCHANGE: &str = "/v1/tokens/exchange";
-const REDEEM: &str = "/v1/tokens/grants/redeem";
+const EXCHANGE: &str = "/act/tokens/exchange";
+const REDEEM: &str = "/act/tokens/grants/redeem";
 
 // ---- helpers --------------------------------------------------------------
 
@@ -166,9 +166,9 @@ fn aud_has(claims: &Value, want: &str) -> bool {
 /// Alice's object and a real path-scoped sub-token over it.
 async fn sub_token_of(st: &Arc<AppState>, owner_tok: &str) -> String {
     let obj = uniq("ws");
-    let put = call(st, "PUT", &format!("/v1/{obj}"), Some(owner_tok), Some(json!({"name": "x"}))).await;
+    let put = call(st, "PUT", &format!("/act/{obj}"), Some(owner_tok), Some(json!({"name": "x"}))).await;
     assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
-    let m = call(st, "POST", "/v1/tokens/sub", Some(owner_tok), Some(json!({"prefix": obj}))).await;
+    let m = call(st, "POST", "/act/tokens/sub", Some(owner_tok), Some(json!({"prefix": obj}))).await;
     assert_eq!(m.status, StatusCode::OK, "{}", m.text);
     m.json["token"].as_str().expect("sub-token").to_string()
 }
@@ -666,7 +666,7 @@ async fn deleg_exchange_mismatch_steps4_and_5_are_indistinguishable() {
         let live = create(&st, &token(&alice), &bob, json!({})).await["id"].as_str().unwrap().to_string();
         let revoked = create(&st, &token(&alice), &bob, json!({})).await["id"].as_str().unwrap().to_string();
         assert_eq!(
-            call(&st, "DELETE", &format!("/v1/tokens/grants/{revoked}"), Some(&token(&alice)), None).await.status,
+            call(&st, "DELETE", &format!("/act/tokens/grants/{revoked}"), Some(&token(&alice)), None).await.status,
             StatusCode::NO_CONTENT
         );
         let mut expired = rec(&alice, &bob);
@@ -996,12 +996,12 @@ async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
         let bt = token(&bob);
         let obj = uniq("ws");
         assert_eq!(
-            call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status,
+            call(&st, "PUT", &format!("/act/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status,
             StatusCode::CREATED
         );
         let mint = |tok: String| {
             let (st, obj) = (st.clone(), obj.clone());
-            async move { call(&st, "POST", "/v1/tokens/sub", Some(&tok), Some(json!({"prefix": obj}))).await }
+            async move { call(&st, "POST", "/act/tokens/sub", Some(&tok), Some(json!({"prefix": obj}))).await }
         };
         let mine = create(&st, &bt, &carol, json!({})).await["id"].as_str().unwrap().to_string();
         let ag = create(&st, &token(&alice), &bob, json!({})).await["id"].as_str().unwrap().to_string();
@@ -1009,7 +1009,7 @@ async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
         // Named, not exchanged: bob is free.
         create(&st, &bt, &carol, json!({})).await;
         status(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "a"}))).await,
+            call(&st, "PATCH", &format!("/act/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "a"}))).await,
             StatusCode::OK,
         );
         let m = mint(bt.clone()).await;
@@ -1020,40 +1020,40 @@ async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
         let r = status(mint(bt.clone()).await, StatusCode::FORBIDDEN);
         assert_eq!(code(&r), "delegation-bound", "[{n}] sub-token mint: {}", r.text);
         let r = status(
-            call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
+            call(&st, "POST", "/act/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
             StatusCode::FORBIDDEN,
         );
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
         let r = status(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "b"}))).await,
+            call(&st, "PATCH", &format!("/act/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "b"}))).await,
             StatusCode::FORBIDDEN,
         );
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
-        status(call(&st, "GET", "/v1/tokens/grants", Some(&bt), None).await, StatusCode::OK);
+        status(call(&st, "GET", "/act/tokens/grants", Some(&bt), None).await, StatusCode::OK);
         // The stranger mints normally (on its own object).
         let sobj = uniq("ws");
         let st_tok = token(&stranger);
-        call(&st, "PUT", &format!("/v1/{sobj}"), Some(&st_tok), Some(json!({"name": "x"}))).await;
+        call(&st, "PUT", &format!("/act/{sobj}"), Some(&st_tok), Some(json!({"name": "x"}))).await;
         assert_eq!(
-            call(&st, "POST", "/v1/tokens/sub", Some(&st_tok), Some(json!({"prefix": sobj}))).await.status,
+            call(&st, "POST", "/act/tokens/sub", Some(&st_tok), Some(json!({"prefix": sobj}))).await.status,
             StatusCode::OK,
             "[{n}]"
         );
         // Revoking his own is still allowed ...
         assert_eq!(
-            call(&st, "DELETE", &format!("/v1/tokens/grants/{mine}"), Some(&bt), None).await.status,
+            call(&st, "DELETE", &format!("/act/tokens/grants/{mine}"), Some(&bt), None).await.status,
             StatusCode::NO_CONTENT,
             "[{n}]"
         );
 
         // ... and once alice revokes, bob is free again.
         assert_eq!(
-            call(&st, "DELETE", &format!("/v1/tokens/grants/{ag}"), Some(&token(&alice)), None).await.status,
+            call(&st, "DELETE", &format!("/act/tokens/grants/{ag}"), Some(&token(&alice)), None).await.status,
             StatusCode::NO_CONTENT
         );
         assert_eq!(mint(bt.clone()).await.status, StatusCode::OK, "[{n}] after the grant ends");
         status(
-            call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
+            call(&st, "POST", "/act/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
             StatusCode::CREATED,
         );
     }
@@ -1072,10 +1072,10 @@ async fn d7_sub_token_mint_applies_the_one_predicate() {
         let bt = token(&bob);
         let obj = uniq("ws");
         assert_eq!(
-            call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status,
+            call(&st, "PUT", &format!("/act/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status,
             StatusCode::CREATED
         );
-        let mint = || call(&st, "POST", "/v1/tokens/sub", Some(&bt), Some(json!({"prefix": obj})));
+        let mint = || call(&st, "POST", "/act/tokens/sub", Some(&bt), Some(json!({"prefix": obj})));
 
         let mut used_only = rec(&uniq("alice"), &bob);
         used_only.last_used_at = Some(now_unix());
@@ -1103,7 +1103,7 @@ async fn d7_sub_token_mint_applies_the_one_predicate() {
 /// DELEG-NO-REDELEGATION / DELEG-SUBTOKEN-NOT-A-PATH-IN at the token endpoints:
 /// a delegated token or a sub-token as the exchange's `actor_token`, and on
 /// redeem, is `403` `delegation-bound`. (A delegated token on the grants API and
-/// on `POST /v1/tokens/sub` is `401` when recognition is off: D12.)
+/// on `POST /act/tokens/sub` is `401` when recognition is off: D12.)
 async fn deleg_no_redelegation_at_the_token_endpoints() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1176,7 +1176,7 @@ async fn client_grant(st: &Arc<AppState>, owner_tok: &str, extra: Value) -> (Val
             b.insert(k.clone(), v.clone());
         }
     }
-    let r = status(call(st, "POST", "/v1/tokens/grants", Some(owner_tok), Some(body)).await, StatusCode::CREATED);
+    let r = status(call(st, "POST", "/act/tokens/grants", Some(owner_tok), Some(body)).await, StatusCode::CREATED);
     (r.json, verifier)
 }
 
@@ -1238,7 +1238,7 @@ async fn deleg_client_create_returns_a_client_id_and_a_code() {
         let (c1, c2) = (g1["code"].as_str().expect("code"), g2["code"].as_str().expect("code"));
         assert!(c1.len() >= 22 && c1 != c2, "[{n}] a one-time code of >= 128 random bits");
         assert!(g1.get("secret").is_none() && g1.get("grant_secret").is_none(), "[{n}] no secret before redeem: {g1}");
-        let list = status(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        let list = status(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert!(!list.text.contains(c1), "[{n}] the code is shown once, at creation: {}", list.text);
         assert!(list.text.contains(aid), "[{n}] the list names the client by its host-assigned id");
     }
@@ -1266,7 +1266,10 @@ async fn deleg_client_create_refusals() {
     let good = json!({"label": "L", "code_challenge": ch, "code_challenge_method": "S256"});
     // Positive control: the well-formed request IS accepted (otherwise every
     // refusal below would pass for the wrong reason).
-    status(call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"client": good}))).await, StatusCode::CREATED);
+    status(
+        call(&st, "POST", "/act/tokens/grants", Some(&at), Some(json!({"client": good}))).await,
+        StatusCode::CREATED,
+    );
     let mut cases: Vec<(&str, Value)> = vec![
         ("actor and client", json!({"actor": uniq("bob"), "client": good})),
         ("plain method", json!({"client": {"label": "L", "code_challenge": ch, "code_challenge_method": "plain"}})),
@@ -1281,10 +1284,10 @@ async fn deleg_client_create_refusals() {
     ];
     cases.push(("prefixes", json!({"client": good, "prefixes": []})));
     for (label, body) in cases {
-        let r = status(call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(body)).await, StatusCode::BAD_REQUEST);
+        let r = status(call(&st, "POST", "/act/tokens/grants", Some(&at), Some(body)).await, StatusCode::BAD_REQUEST);
         assert_eq!(code(&r), "invalid-input", "{label}: {}", r.text);
     }
-    let list = call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await;
+    let list = call(&st, "GET", "/act/tokens/grants", Some(&at), None).await;
     assert_eq!(list.json["grants"].as_array().map(Vec::len), Some(1), "only the control was created: {}", list.text);
 }
 
@@ -1339,7 +1342,7 @@ async fn deleg_client_redeem_failure_consumes_the_code() {
         // A revoked grant.
         let (g2, v2) = client_grant(&st, &at, json!({})).await;
         assert_eq!(
-            call(&st, "DELETE", &format!("/v1/tokens/grants/{}", g2["id"].as_str().unwrap()), Some(&at), None)
+            call(&st, "DELETE", &format!("/act/tokens/grants/{}", g2["id"].as_str().unwrap()), Some(&at), None)
                 .await
                 .status,
             StatusCode::NO_CONTENT
@@ -1427,7 +1430,7 @@ async fn deleg_client_exchange_rotates_the_secret_every_time() {
 
         // The secret is only the exchange's actor_token: no bearer elsewhere.
         for t in [&s2, &s0] {
-            let r = call(&st, "GET", "/v1/tokens/grants", Some(t), None).await;
+            let r = call(&st, "GET", "/act/tokens/grants", Some(t), None).await;
             assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
         }
     }

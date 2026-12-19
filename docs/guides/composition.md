@@ -16,7 +16,7 @@ This guide builds a small chain, then shows how the budget, the caller's identit
    ```sh
    curl -gX POST -H 'Content-Type: text/javascript' \
      --data-binary 'function invoke(i){ return i.toUpperCase(); }' \
-     'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
+     'localhost:8080/act/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
    ```
 
 2. Deploy the caller. It calls `compose(verb, input)`, and `calls=` declares the edge.
@@ -24,13 +24,13 @@ This guide builds a small chain, then shows how the budget, the caller's identit
    ```sh
    curl -gX POST -H 'Content-Type: text/javascript' \
      --data-binary 'function invoke(i){ return compose("util:shout", "hello " + i); }' \
-     'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
+     'localhost:8080/act/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
    ```
 
 3. Call the outer verb.
 
    ```sh
-   curl -g 'localhost:8080/v1/util:greetLoud?input=ada'
+   curl -g 'localhost:8080/act/util:greetLoud?input=ada'
    ```
 
    ```text
@@ -47,8 +47,8 @@ def invoke(input):
 
 ```sh
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary @loud.py \
-  'localhost:8080/v1/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout&produces=text/plain'
-curl -gX POST --data-binary ada localhost:8080/v1/py:loud       # HELLO ADA!
+  'localhost:8080/act/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout&produces=text/plain'
+curl -gX POST --data-binary ada localhost:8080/act/py:loud       # HELLO ADA!
 ```
 
 In a Rust verb built with the SDK's `compose` feature, the call is `restact_sdk::compose("util:shout", &input)?`; see [Write verbs in Rust](rust.md#compose-another-verb).
@@ -60,8 +60,8 @@ The call graph is part of the deployment. A verb that calls something it did not
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return compose("util:shout", i); }' \
-  'localhost:8080/v1/modules?verb=util:sneaky&kind=function&lang=text/javascript&produces=text/plain'
-curl -g 'localhost:8080/v1/util:sneaky?input=ada'
+  'localhost:8080/act/modules?verb=util:sneaky&kind=function&lang=text/javascript&produces=text/plain'
+curl -g 'localhost:8080/act/util:sneaky?input=ada'
 ```
 
 ```json
@@ -73,10 +73,10 @@ Functions and actions follow different rules. A function has no side effects, so
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return "side effect"; }' \
-  'localhost:8080/v1/modules?verb=eff:act&kind=action&lang=text/javascript&produces=text/plain'
+  'localhost:8080/act/modules?verb=eff:act&kind=action&lang=text/javascript&produces=text/plain'
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return compose("eff:act", ""); }' \
-  'localhost:8080/v1/modules?verb=eff:fn&kind=function&lang=text/javascript&calls=eff:act&produces=text/plain'
+  'localhost:8080/act/modules?verb=eff:fn&kind=function&lang=text/javascript&calls=eff:act&produces=text/plain'
 ```
 
 ```json
@@ -96,13 +96,13 @@ This pair makes the point. `bud:burn` loops `input` times, and `bud:tree` calls 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ let s=0; for(let k=0;k<Number(i);k++){ s+=k } return s; }' \
-  'localhost:8080/v1/modules?verb=bud:burn&kind=function&lang=text/javascript'
+  'localhost:8080/act/modules?verb=bud:burn&kind=function&lang=text/javascript'
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ let t=0; for(let k=0;k<4;k++){ t += Number(compose("bud:burn", i)); } return t; }' \
-  'localhost:8080/v1/modules?verb=bud:tree&kind=function&lang=text/javascript&calls=bud:burn'
+  'localhost:8080/act/modules?verb=bud:tree&kind=function&lang=text/javascript&calls=bud:burn'
 
-curl -g 'localhost:8080/v1/bud:burn?input=20000'      # 199990000
-curl -g 'localhost:8080/v1/bud:tree?input=20000'      # 429
+curl -g 'localhost:8080/act/bud:burn?input=20000'      # 199990000
+curl -g 'localhost:8080/act/bud:tree?input=20000'      # 429
 ```
 
 ```json
@@ -113,12 +113,12 @@ One `burn` call at 20000 fits in the budget. Four of them in one tree do not. Th
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "x"; }' \
-  'localhost:8080/v1/modules?verb=fan:leaf&kind=function&lang=text/javascript&produces=text/plain'
+  'localhost:8080/act/modules?verb=fan:leaf&kind=function&lang=text/javascript&produces=text/plain'
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ for(let k=0;k<Number(i);k++){ compose("fan:leaf",""); } return i; }' \
-  'localhost:8080/v1/modules?verb=fan:many&kind=function&lang=text/javascript&calls=fan:leaf&produces=text/plain'
-curl -g 'localhost:8080/v1/fan:many?input=16'      # 16
-curl -g 'localhost:8080/v1/fan:many?input=17'
+  'localhost:8080/act/modules?verb=fan:many&kind=function&lang=text/javascript&calls=fan:leaf&produces=text/plain'
+curl -g 'localhost:8080/act/fan:many?input=16'      # 16
+curl -g 'localhost:8080/act/fan:many?input=17'
 ```
 
 ```json
@@ -137,7 +137,7 @@ When a helper uses [lent authority](../concepts/identity-and-authority.md#lent-a
 
 If a call fails under lent authority, the error doesn't identify the helper.
 Check `ownedByCaller` in discovery and `deployedBy` and `deployedVia` in
-`GET /v1/<route>/history`. A value of `false` for `ownedByCaller` on a verb
+`GET /act/<route>/history`. A value of `false` for `ownedByCaller` on a verb
 you own is a clue. Other owners’ verbs also show `false`, and these records
 can miss a transfer back to the writer or an agent saving unchanged code.
 
@@ -152,15 +152,15 @@ The example below keeps the original caller throughout. Authenticated hosts
 use strict binding by default, so create the parents first.
 
 ```sh
-curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' localhost:8080/v1/vault
-curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' localhost:8080/v1/api
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' localhost:8080/act/vault
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' localhost:8080/act/api
 ```
 
 Then store an object only its owner can read:
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  --data '{"body":"launch codes","$policy":{"read":["owner"]}}' localhost:8080/v1/vault/1
+  --data '{"body":"launch codes","$policy":{"read":["owner"]}}' localhost:8080/act/vault/1
 ```
 
 Deploy a reader and two layers above it. `exec=public` lets any caller run them. Save the three functions below as `vault-read.js`, `via-read.js` and `outer.js`:
@@ -184,7 +184,7 @@ Deploy them as Alice:
 ```sh
 deploy() { curl -gs -o /dev/null -w "%{http_code}\n" -X POST -H "Authorization: Bearer $ALICE" \
   -H 'Content-Type: text/javascript' --data-binary @"$1" \
-  "localhost:8080/v1/modules?verb=$2&kind=function&lang=text/javascript&exec=public$3"; }
+  "localhost:8080/act/modules?verb=$2&kind=function&lang=text/javascript&exec=public$3"; }
 deploy vault-read.js vault:read
 deploy via-read.js api:viaRead '&calls=vault:read'
 deploy outer.js api:outer '&calls=api:viaRead'
@@ -193,9 +193,9 @@ deploy outer.js api:outer '&calls=api:viaRead'
 Call `api:outer` as the owner, as another user, and with no credentials:
 
 ```sh
-curl -g -H "Authorization: Bearer $ALICE" localhost:8080/v1/api:outer
-curl -g -H "Authorization: Bearer $BOB"   localhost:8080/v1/api:outer
-curl -g                                    localhost:8080/v1/api:outer
+curl -g -H "Authorization: Bearer $ALICE" localhost:8080/act/api:outer
+curl -g -H "Authorization: Bearer $BOB"   localhost:8080/act/api:outer
+curl -g                                    localhost:8080/act/api:outer
 ```
 
 ```json
@@ -227,8 +227,8 @@ function invoke(i) { return compose("calc:div", i); }
 ```
 
 ```sh
-curl -g -G --data-urlencode 'input=[1,0]' localhost:8080/v1/calc:safe
-curl -gi -G --data-urlencode 'input=[1,0]' localhost:8080/v1/calc:strict
+curl -g -G --data-urlencode 'input=[1,0]' localhost:8080/act/calc:safe
+curl -gi -G --data-urlencode 'input=[1,0]' localhost:8080/act/calc:strict
 ```
 
 ```text

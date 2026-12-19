@@ -10,8 +10,8 @@
 //! billed to the registrant (ADR-0014).
 //!
 //! Resource shape: owner-scoped top-level collections (the `operations`
-//! precedent) — `POST/GET /v1/schedules`, `GET/DELETE /v1/schedules/{id}`, and
-//! the same under `/v1/subscriptions`. Records persist in the store's
+//! precedent) — `POST/GET /act/schedules`, `GET/DELETE /act/schedules/{id}`, and
+//! the same under `/act/subscriptions`. Records persist in the store's
 //! `registrations.json` and reload at startup, so a restart resumes firing
 //! without bursting missed intervals (at most ONE catch-up firing per schedule).
 
@@ -518,7 +518,7 @@ fn cap_reached_problem(cap: usize, noun: &str) -> Response {
     resp
 }
 
-/// POST /v1/schedules | /v1/subscriptions — register (ADR-0045). M3: a mutation,
+/// POST /act/schedules | /act/subscriptions — register (ADR-0045). M3: a mutation,
 /// so anonymous is refused once any auth is configured.
 async fn create_registration(
     state: Arc<AppState>,
@@ -789,7 +789,7 @@ async fn create_registration(
         // Tell peer nodes to reload their live registry (ADR-0050); no-op single-node, so the
         // schedule/subscription is known cluster-wide and can fail over.
         st.coordinator.notify_registration_change();
-        crate::access_log("POST", &format!("/v1/{noun_s}"), &r.owner, StatusCode::CREATED);
+        crate::access_log("POST", &format!("/act/{noun_s}"), &r.owner, StatusCode::CREATED);
         Ok(true)
     })
     .await
@@ -810,11 +810,11 @@ async fn create_registration(
             return crate::management::store_error_problem("persist a schedule/subscription", &e.to_string(), noun)
         }
     }
-    (StatusCode::CREATED, [(header::LOCATION, format!("/v1/{noun}/{}", rec.id))], axum::Json(record_json(&rec)))
+    (StatusCode::CREATED, [(header::LOCATION, format!("/act/{noun}/{}", rec.id))], axum::Json(record_json(&rec)))
         .into_response()
 }
 
-/// GET /v1/schedules | /v1/subscriptions — the CALLER's own registrations
+/// GET /act/schedules | /act/subscriptions — the CALLER's own registrations
 /// (owner-scoped, like async operations; no cross-tenant enumeration).
 async fn list_registrations(state: Arc<AppState>, kind: &'static str, headers: HeaderMap) -> Response {
     let noun = if kind == "schedule" { "schedules" } else { "subscriptions" };
@@ -857,7 +857,7 @@ async fn list_registrations(state: Arc<AppState>, kind: &'static str, headers: H
     axum::Json(serde_json::json!({ noun: items })).into_response()
 }
 
-/// GET/HEAD/DELETE /v1/{schedules|subscriptions}/{id} — owner-scoped; anyone else
+/// GET/HEAD/DELETE /act/{schedules|subscriptions}/{id} — owner-scoped; anyone else
 /// (and a missing id) gets 404 (absent-indistinguishable, no enumeration oracle).
 async fn registration_item(
     state: Arc<AppState>,
@@ -927,7 +927,7 @@ async fn registration_item(
             // database call on PostgreSQL. The audit line is inside it, so a dropped request still
             // logs the delete once.
             let (st, rid, label, path) =
-                (state.clone(), rec.id.clone(), principal.label().to_string(), format!("/v1/{noun}/{id}"));
+                (state.clone(), rec.id.clone(), principal.label().to_string(), format!("/act/{noun}/{id}"));
             let done = crate::invoke::run_store_blocking(move || -> std::io::Result<()> {
                 let _slot = write_slot;
                 {

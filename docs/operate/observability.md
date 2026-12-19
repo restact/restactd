@@ -29,7 +29,7 @@ Read the boot summary after every deployment: it states the store, the authentic
 With `RESTACT_ACCESS_LOG_INVOCATIONS=1` also set, an invocation line looks like this in text mode, and the same fields appear under `fields` in JSON mode. It carries the method, path, subject and status, and no error code:
 
 ```text
-access method=GET path=/v1/demo:run subject=alice status=405
+access method=GET path=/act/demo:run subject=alice status=405
 ```
 
 The access log is the complete per-route record. Metric route labels fold into an overflow series when a host has very many distinct routes, and the access line does not.

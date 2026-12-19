@@ -62,22 +62,22 @@ start_host() {
 # deploy the three hooks on widget/{id} (all actions).
 deploy_hooks() {
   local p="$1"
-  code "[$p] deploy widget/{id}:onCreate" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow&$WALL"
-  code "[$p] deploy widget/{id}:onChange" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onChange&kind=action&object=allow&$WALL"
-  code "[$p] deploy widget/{id}:onDelete" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
+  code "[$p] deploy widget/{id}:onCreate" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow&$WALL"
+  code "[$p] deploy widget/{id}:onChange" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onChange&kind=action&object=allow&$WALL"
+  code "[$p] deploy widget/{id}:onDelete" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
 }
 
 # firing_checks <label> — onCreate/onChange/onDelete observable via the hooklog.
 firing_checks() {
   local p="$1"
   deploy_hooks "$p"
-  code "[$p] first PUT widget/1 -> 201"   201 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/1"
-  body "[$p] onCreate fired"              "onCreate" -X GET "$B/v1/hooklog"
-  body "[$p] onCreate carries path"       "widget/1" -X GET "$B/v1/hooklog"
-  code "[$p] re-PUT widget/1 -> 204"      204 -X PUT -H "$JA" -d '{"color":"blue"}' "$B/v1/widget/1"
-  body "[$p] onChange fired on re-PUT"    "onChange" -X GET "$B/v1/hooklog"
-  code "[$p] DELETE widget/1 -> 204"      204 -X DELETE "$B/v1/widget/1"
-  body "[$p] onDelete fired on delete"    "onDelete" -X GET "$B/v1/hooklog"
+  code "[$p] first PUT widget/1 -> 201"   201 -X PUT -H "$JA" -d '{"color":"red"}' "$B/act/widget/1"
+  body "[$p] onCreate fired"              "onCreate" -X GET "$B/act/hooklog"
+  body "[$p] onCreate carries path"       "widget/1" -X GET "$B/act/hooklog"
+  code "[$p] re-PUT widget/1 -> 204"      204 -X PUT -H "$JA" -d '{"color":"blue"}' "$B/act/widget/1"
+  body "[$p] onChange fired on re-PUT"    "onChange" -X GET "$B/act/hooklog"
+  code "[$p] DELETE widget/1 -> 204"      204 -X DELETE "$B/act/widget/1"
+  body "[$p] onDelete fired on delete"    "onDelete" -X GET "$B/act/hooklog"
 }
 
 # binary_checks <label> — a binary write is an object write (ADR-0157, restactd#1099): the data-plane PUT and a verb's
@@ -85,42 +85,42 @@ firing_checks() {
 # the LAST event, so each step is checked straight after its write against the previous step's different event.
 # Needs firing_checks' hooks (deployed) on the same host.
 binary_checks() {
-  local p="$1" HL="$B/v1/hooklog" before n
-  code "[$p] deploy widget/{id}:probe (obj-probe)" 201 -X POST --data-binary @"$PROBE" "$B/v1/modules?verb=widget/%7Bid%7D:probe&kind=action&exec=public&object=allow&$WALL"
-  code "[$p] binary PUT widget/bin -> 201" 201 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-one' "$B/v1/widget/bin"
+  local p="$1" HL="$B/act/hooklog" before n
+  code "[$p] deploy widget/{id}:probe (obj-probe)" 201 -X POST --data-binary @"$PROBE" "$B/act/modules?verb=widget/%7Bid%7D:probe&kind=action&exec=public&object=allow&$WALL"
+  code "[$p] binary PUT widget/bin -> 201" 201 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-one' "$B/act/widget/bin"
   body "[$p] a binary create fires onCreate" '\"event\":\"onCreate\"' "$HL"
   body "[$p] ... for the object" 'widget/bin' "$HL"
   nbody "[$p] the hook input has no \$blob member" '$blob' "$HL"
-  code "[$p] binary re-PUT (different bytes) -> 204" 204 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-two' "$B/v1/widget/bin"
+  code "[$p] binary re-PUT (different bytes) -> 204" 204 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-two' "$B/act/widget/bin"
   body "[$p] a binary overwrite fires onChange" '\"event\":\"onChange\"' "$HL"
   body "[$p] ... for the object" 'widget/bin' "$HL"
   # An identical overwrite still fires: the previous write was a different object's onCreate, so only a firing changes the log.
-  code "[$p] binary PUT widget/same -> 201" 201 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-same' "$B/v1/widget/same"
+  code "[$p] binary PUT widget/same -> 201" 201 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-same' "$B/act/widget/same"
   body "[$p] control: widget/same's create is the log's last event" 'widget/same' "$HL"
-  code "[$p] identical binary re-PUT widget/same -> 204" 204 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-same' "$B/v1/widget/same"
+  code "[$p] identical binary re-PUT widget/same -> 204" 204 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-same' "$B/act/widget/same"
   body "[$p] an identical overwrite fires onChange" '\"event\":\"onChange\",\"object\":\"widget/same' "$HL"
-  code "[$p] DELETE widget/bin -> 204" 204 -X DELETE "$B/v1/widget/bin"
+  code "[$p] DELETE widget/bin -> 204" 204 -X DELETE "$B/act/widget/bin"
   body "[$p] pins: deleting a binary object fires onDelete" '\"event\":\"onDelete\",\"object\":\"widget/bin' "$HL"
-  code "[$p] binary re-create widget/bin -> 201" 201 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-three' "$B/v1/widget/bin"
+  code "[$p] binary re-create widget/bin -> 201" 201 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-three' "$B/act/widget/bin"
   body "[$p] a binary re-creation fires onCreate again" '\"event\":\"onCreate\",\"object\":\"widget/bin' "$HL"
 
   # A write refused before it commits fires nothing: the log's last event does not move.
   before="$(curl -gs "$HL")"
-  code "[$p] a body with no Content-Type is refused (415)" 415 -X PUT -H 'Content-Type:' --data-binary 'PNGDATA-x' "$B/v1/widget/bin"
-  code "[$p] a null \$blob member is refused (400)" 400 -X PUT -H "$JA" -d '{"$blob":null}' "$B/v1/widget/bin"
+  code "[$p] a body with no Content-Type is refused (415)" 415 -X PUT -H 'Content-Type:' --data-binary 'PNGDATA-x' "$B/act/widget/bin"
+  code "[$p] a null \$blob member is refused (400)" 400 -X PUT -H "$JA" -d '{"$blob":null}' "$B/act/widget/bin"
   [ "$(curl -gs "$HL")" = "$before" ] && ok "[$p] refused writes fired no hook" || bad "[$p] a refused write moved the hooklog"
 
   # A verb frame doing set + set-bytes on its bound object: one reaction (the stream has exactly one onChange).
-  code "[$p] PUT widget/vb (JSON) -> 201" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/widget/vb"
-  body "[$p] the verb frame" 'ok' -X POST --data-binary $'multi\nset k v\nsetbytes image/png via-verb' "$B/v1/widget/vb:probe"
+  code "[$p] PUT widget/vb (JSON) -> 201" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/widget/vb"
+  body "[$p] the verb frame" 'ok' -X POST --data-binary $'multi\nset k v\nsetbytes image/png via-verb' "$B/act/widget/vb:probe"
   body "[$p] a verb's set + set-bytes fires the onChange hook" '\"event\":\"onChange\",\"object\":\"widget/vb' "$HL"
-  n="$(curl -gsN -m 2 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/widget/vb" 2>/dev/null | grep -c '^event: onChange')"
+  n="$(curl -gsN -m 2 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/widget/vb" 2>/dev/null | grep -c '^event: onChange')"
   [ "$n" = 1 ] && ok "[$p] the frame's whole write set published exactly one onChange" || bad "[$p] the frame published $n onChange events (wanted 1)"
 
   # set-bytes-at on another object.
-  code "[$p] PUT widget/vf (JSON) -> 201" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/widget/vf"
+  code "[$p] PUT widget/vf (JSON) -> 201" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/widget/vf"
   body "[$p] control: widget/vf's create is the log's last event" 'widget/vf' "$HL"
-  body "[$p] the verb's set-bytes-at" 'ok' -X POST --data-binary 'setbytesat widget/vf image/png via-verb-at' "$B/v1/widget/vb:probe"
+  body "[$p] the verb's set-bytes-at" 'ok' -X POST --data-binary 'setbytesat widget/vf image/png via-verb-at' "$B/act/widget/vb:probe"
   body "[$p] a verb's set-bytes-at fires the onChange hook" '\"event\":\"onChange\",\"object\":\"widget/vf' "$HL"
 }
 
@@ -136,14 +136,14 @@ firing_checks "in-proc"
 binary_checks "in-proc"
 
 # Deploy-time kind gate: a hook deployed as a function is refused.
-code "[gate] onChange as function -> 400" 400 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget:onChange&kind=function&$WALL"
-body "[gate] error says must be an action" "must be an action" -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget:onChange&kind=function&$WALL"
+code "[gate] onChange as function -> 400" 400 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget:onChange&kind=function&$WALL"
+body "[gate] error says must be an action" "must be an action" -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget:onChange&kind=function&$WALL"
 
 # Best-effort: a hook whose object capability is withheld errors, but the PUT is
 # kept (the hook's set-at to its log object is forbidden, so no log is written).
-code "[besteffort] deploy flaky/{id}:onCreate (object=deny)" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=flaky/%7Bid%7D:onCreate&kind=action&object=deny&$WALL"
-code "[besteffort] PUT flaky/1 still -> 201" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/flaky/1"
-body "[besteffort] mutation kept"            '"k"' -X GET "$B/v1/flaky/1"
+code "[besteffort] deploy flaky/{id}:onCreate (object=deny)" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=flaky/%7Bid%7D:onCreate&kind=action&object=deny&$WALL"
+code "[besteffort] PUT flaky/1 still -> 201" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/flaky/1"
+body "[besteffort] mutation kept"            '"k"' -X GET "$B/act/flaky/1"
 
 # Discovery advertises the feature, the service flag, and the hook verb's role.
 body "[disc] feature lifecycle-hooks"  '"lifecycle-hooks"' -X GET "$B/.well-known/restact"
@@ -152,12 +152,12 @@ body "[disc] hook verb role"           '"role":"lifecycle-hook"' -X GET "$B/.wel
 
 say "RESTACT_LIFECYCLE_HOOKS=off makes a deployed hook inert + omits the feature"
 start_host RESTACT_LIFECYCLE_HOOKS=off || exit 1
-code "[off] deploy widget/{id}:onCreate -> 201" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow&$WALL"
-code "[off] PUT widget/1 -> 201"                201 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/1"
-code "[off] hook inert: GET hooklog -> 404"     404 -X GET "$B/v1/hooklog"
+code "[off] deploy widget/{id}:onCreate -> 201" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow&$WALL"
+code "[off] PUT widget/1 -> 201"                201 -X PUT -H "$JA" -d '{"color":"red"}' "$B/act/widget/1"
+code "[off] hook inert: GET hooklog -> 404"     404 -X GET "$B/act/hooklog"
 # off disables AUTO-firing, NOT direct invocation: the hook is still a plain action.
-code "[off] direct POST widget/1:onCreate -> 200" 200 -X POST --data-binary 'onCreate' "$B/v1/widget/1:onCreate"
-body "[off] direct invocation wrote the log"      "onCreate" -X GET "$B/v1/hooklog"
+code "[off] direct POST widget/1:onCreate -> 200" 200 -X POST --data-binary 'onCreate' "$B/act/widget/1:onCreate"
+body "[off] direct invocation wrote the log"      "onCreate" -X GET "$B/act/hooklog"
 nbody "[off] feature omitted"  "lifecycle-hooks" -X GET "$B/.well-known/restact"
 body  "[off] service flag false" '"lifecycleHooks":false' -X GET "$B/.well-known/restact"
 
@@ -166,14 +166,14 @@ say "onDelete after a coupled-mode cascade: an {id} hook survives + fires (ADR-0
 # A hook bound to the {id} pattern (not the exact path) survives the cascade and
 # still fires onDelete; an exactly-bound hook would have been removed first.
 start_host RESTACT_OBJECT_BINDING=strict || exit 1
-code "[cascade] create gear"                      201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/gear"
-code "[cascade] create gear/5"                    201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/gear/5"
-code "[cascade] deploy gear/{id}:onDelete" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=gear/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
-code "[cascade] deploy gear/5:probe exact" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=gear/5:probe&kind=action&$WALL"
-code "[cascade] GET gear/5 -> 200"              200 -X GET "$B/v1/gear/5"
-code "[cascade] DELETE gear/5 -> 204"             204 -X DELETE "$B/v1/gear/5"
-code "[cascade] gear/5:probe cascade-deleted"     404 -X GET "$B/v1/gear/5:probe/code"
-body "[cascade] {id} onDelete still fired"        "onDelete" -X GET "$B/v1/hooklog"
+code "[cascade] create gear"                      201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/gear"
+code "[cascade] create gear/5"                    201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/gear/5"
+code "[cascade] deploy gear/{id}:onDelete" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=gear/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
+code "[cascade] deploy gear/5:probe exact" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=gear/5:probe&kind=action&$WALL"
+code "[cascade] GET gear/5 -> 200"              200 -X GET "$B/act/gear/5"
+code "[cascade] DELETE gear/5 -> 204"             204 -X DELETE "$B/act/gear/5"
+code "[cascade] gear/5:probe cascade-deleted"     404 -X GET "$B/act/gear/5:probe/code"
+body "[cascade] {id} onDelete still fired"        "onDelete" -X GET "$B/act/hooklog"
 
 say "Parity: firing matrix under process isolation (ADR-0019)"
 start_host RESTACT_ISOLATION=process || exit 1
@@ -202,34 +202,34 @@ gate_checks() {
   A="Authorization: Bearer $(mint alice)"; B="Authorization: Bearer $(mint bob)"
   local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
   for h in onCreate onChange onDelete; do
-    code "[$p] bob deploys widget/{id}:$h" 201 -X POST -H "$B" --data-binary @"$HOOK" "${B_URL}/v1/modules?verb=widget/%7Bid%7D:$h&kind=action&object=allow&$WALL"
+    code "[$p] bob deploys widget/{id}:$h" 201 -X POST -H "$B" --data-binary @"$HOOK" "${B_URL}/act/modules?verb=widget/%7Bid%7D:$h&kind=action&object=allow&$WALL"
   done
   # The hooklog keeps only the LAST event, so each step checks it straight after the write: a
   # readable object's step must land in it (control), an unreadable one's must not.
-  local HL="${B_URL}/v1/hooklog" mark=0
+  local HL="${B_URL}/act/hooklog" mark=0
   if [ "$via" = verb ]; then
-    code "[$p] alice deploys the writer verb" 201 -X POST -H "$A" --data-binary @"$PROBE" "${B_URL}/v1/modules?verb=poke:probe&kind=action&exec=public&object=allow&$WALL"
-    code "[$p] alice creates widget/open" 201 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/v1/widget/open"
-    code "[$p] alice creates widget/closed (owner-only read)" 201 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
-    code "[$p] verb set-at widget/open -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/open color blue' "${B_URL}/v1/poke:probe"
+    code "[$p] alice deploys the writer verb" 201 -X POST -H "$A" --data-binary @"$PROBE" "${B_URL}/act/modules?verb=poke:probe&kind=action&exec=public&object=allow&$WALL"
+    code "[$p] alice creates widget/open" 201 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/act/widget/open"
+    code "[$p] alice creates widget/closed (owner-only read)" 201 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/act/widget/closed"
+    code "[$p] verb set-at widget/open -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/open color blue' "${B_URL}/act/poke:probe"
     body "[$p] control: the verb's write to the open object reached bob's hooklog" '"event\":\"onChange\",\"object\":\"widget/open' -H "$B" "$HL"
     # In the verb leg only the capability write (made inside the worker) may satisfy the stderr
     # checks below: the parent's own data-plane PUT of widget/closed above also logs a skip.
     mark=$(wc -l < "$LOG")
-    code "[$p] verb set-at widget/closed -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/closed color blue' "${B_URL}/v1/poke:probe"
+    code "[$p] verb set-at widget/closed -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/closed color blue' "${B_URL}/act/poke:probe"
     nbody "[$p] the verb's write to the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
   else
-    code "[$p] alice creates widget/open" 201 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/v1/widget/open"
+    code "[$p] alice creates widget/open" 201 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/act/widget/open"
     body "[$p] control: onCreate of the open object reached bob's hooklog" "widget/open" -H "$B" "$HL"
-    code "[$p] alice re-PUTs widget/open" 204 -X PUT -H "$A" -H "$JA" -d '{"color":"blue"}' "${B_URL}/v1/widget/open"
+    code "[$p] alice re-PUTs widget/open" 204 -X PUT -H "$A" -H "$JA" -d '{"color":"blue"}' "${B_URL}/act/widget/open"
     body "[$p] control: onChange of the open object reached bob's hooklog" '"onChange' -H "$B" "$HL"
-    code "[$p] alice creates widget/closed (owner-only read)" 201 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
+    code "[$p] alice creates widget/closed (owner-only read)" 201 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/act/widget/closed"
     nbody "[$p] onCreate of the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
-    code "[$p] alice re-PUTs widget/closed" 204 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"blue\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
+    code "[$p] alice re-PUTs widget/closed" 204 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"blue\",\"\$policy\":$pol}" "${B_URL}/act/widget/closed"
     nbody "[$p] onChange of the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
-    code "[$p] alice deletes widget/closed" 204 -X DELETE -H "$A" "${B_URL}/v1/widget/closed"
+    code "[$p] alice deletes widget/closed" 204 -X DELETE -H "$A" "${B_URL}/act/widget/closed"
     nbody "[$p] onDelete of the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
-    code "[$p] alice deletes widget/open" 204 -X DELETE -H "$A" "${B_URL}/v1/widget/open"
+    code "[$p] alice deletes widget/open" 204 -X DELETE -H "$A" "${B_URL}/act/widget/open"
     body "[$p] control: onDelete of the open object reached bob's hooklog" "onDelete" -H "$B" "$HL"
   fi
   # The host's stderr carries the operator line for the skip, and never the object's path.
@@ -245,13 +245,13 @@ sse_replay_checks() {
   local p="$1" A M out
   A="Authorization: Bearer $(mint alice)"; M="Authorization: Bearer $(mint mallory)"
   local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
-  code "[$p] alice creates rooms983/r1 (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/r1"
-  code "[$p] alice re-PUTs rooms983/r1" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v2\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/r1"
-  code "[$p] alice deletes rooms983/r1" 204 -X DELETE -H "$A" "${B_URL}/v1/rooms983/r1"
-  code "[$p] mallory re-creates rooms983/r1" 201 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "${B_URL}/v1/rooms983/r1"
+  code "[$p] alice creates rooms983/r1 (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/act/rooms983/r1"
+  code "[$p] alice re-PUTs rooms983/r1" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v2\",\"\$policy\":$pol}" "${B_URL}/act/rooms983/r1"
+  code "[$p] alice deletes rooms983/r1" 204 -X DELETE -H "$A" "${B_URL}/act/rooms983/r1"
+  code "[$p] mallory re-creates rooms983/r1" 201 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "${B_URL}/act/rooms983/r1"
   for cur in none 0; do
-    if [ "$cur" = none ]; then out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' "${B_URL}/v1/rooms983/r1" 2>/dev/null || true)"
-    else out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "${B_URL}/v1/rooms983/r1" 2>/dev/null || true)"; fi
+    if [ "$cur" = none ]; then out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' "${B_URL}/act/rooms983/r1" 2>/dev/null || true)"
+    else out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "${B_URL}/act/rooms983/r1" 2>/dev/null || true)"; fi
     case "$out" in *"event: onCreate"*) ok "[$p] control ($cur): mallory's replay shows her own onCreate";; *) bad "[$p] control ($cur): no onCreate on the stream (got: $out)";; esac
     case "$out" in *alice*) bad "[$p] ($cur): alice's subject crossed the deletion (got: $out)";; *) ok "[$p] ($cur): nothing of alice's reached mallory's replay";; esac
     case "$out" in *"event: onDelete"*) bad "[$p] ($cur): alice's onDelete reached mallory's replay";; *) ok "[$p] ($cur): no onDelete in mallory's replay";; esac
@@ -259,13 +259,13 @@ sse_replay_checks() {
   done
   # Binary re-create: the non-JSON PUT publishes mallory's own onCreate, and alice's onDelete boundary separates
   # the two objects. The stream must open (200) and carry nothing of alice and no onDelete.
-  code "[$p] alice creates rooms983/b (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
-  code "[$p] alice re-PUTs rooms983/b" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v2\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
-  code "[$p] alice deletes rooms983/b" 204 -X DELETE -H "$A" "${B_URL}/v1/rooms983/b"
-  code "[$p] mallory re-creates rooms983/b with a binary body" 201 -X PUT -H "$M" -H 'Content-Type: application/octet-stream' --data-binary 'xyz' "${B_URL}/v1/rooms983/b"
+  code "[$p] alice creates rooms983/b (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/act/rooms983/b"
+  code "[$p] alice re-PUTs rooms983/b" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v2\",\"\$policy\":$pol}" "${B_URL}/act/rooms983/b"
+  code "[$p] alice deletes rooms983/b" 204 -X DELETE -H "$A" "${B_URL}/act/rooms983/b"
+  code "[$p] mallory re-creates rooms983/b with a binary body" 201 -X PUT -H "$M" -H 'Content-Type: application/octet-stream' --data-binary 'xyz' "${B_URL}/act/rooms983/b"
   local sf hc
   sf="$(mktemp "${TMPDIR:-/tmp}/sse983.XXXXXX")"
-  hc="$(curl -gsN -m 3 -o "$sf" -w '%{http_code}' -H "$M" -H 'Accept: text/event-stream' "${B_URL}/v1/rooms983/b" 2>/dev/null || true)"
+  hc="$(curl -gsN -m 3 -o "$sf" -w '%{http_code}' -H "$M" -H 'Accept: text/event-stream' "${B_URL}/act/rooms983/b" 2>/dev/null || true)"
   out="$(cat "$sf")"; rm -f "$sf"
   case "$out" in *"event: onCreate"*) ok "[$p] binary re-create: mallory's own onCreate opens her replay";; *) bad "[$p] binary re-create: no onCreate for the new incarnation (got: $out)";; esac
   [ "$hc" = 200 ] && ok "[$p] binary re-create: mallory's stream opens (200)" || bad "[$p] binary re-create: stream answered '$hc' (want 200)"
@@ -304,13 +304,13 @@ kill_switch_floor_checks() {
   A="Authorization: Bearer $(mint alice)"; M="Authorization: Bearer $(mint mallory)"
   local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_DURABLE_EVENTS=1 "$@" || return 1
-  code "[$p] alice creates rooms1020/x (events on)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "$B/v1/rooms1020/x"
+  code "[$p] alice creates rooms1020/x (events on)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "$B/act/rooms1020/x"
   restart_keep RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_DURABLE_EVENTS=1 RESTACT_DISABLE_EVENTS=1 "$@" || return 1
-  code "[$p] alice deletes rooms1020/x (events disabled)" 204 -X DELETE -H "$A" "$B/v1/rooms1020/x"
-  code "[$p] mallory re-creates rooms1020/x (events disabled)" 201 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "$B/v1/rooms1020/x"
+  code "[$p] alice deletes rooms1020/x (events disabled)" 204 -X DELETE -H "$A" "$B/act/rooms1020/x"
+  code "[$p] mallory re-creates rooms1020/x (events disabled)" 201 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "$B/act/rooms1020/x"
   restart_keep RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_DURABLE_EVENTS=1 "$@" || return 1
-  code "[$p] mallory updates rooms1020/x (events on)" 204 -X PUT -H "$M" -H "$JA" -d '{"k":"mine2"}' "$B/v1/rooms1020/x"
-  out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/rooms1020/x" 2>/dev/null || true)"
+  code "[$p] mallory updates rooms1020/x (events on)" 204 -X PUT -H "$M" -H "$JA" -d '{"k":"mine2"}' "$B/act/rooms1020/x"
+  out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/rooms1020/x" 2>/dev/null || true)"
   case "$out" in *"event: onChange"*) ok "[$p] control: mallory's replay shows her own onChange";; *) bad "[$p] control: no onChange on the stream (got: $out)";; esac
   case "$out" in *alice*) bad "[$p] alice's subject crossed a delete made under the kill switch (got: $out)";; *) ok "[$p] nothing of alice's reached mallory's replay";; esac
   case "$out" in *"event: onDelete"*) bad "[$p] alice's onDelete reached mallory's replay";; *) ok "[$p] no onDelete in mallory's replay";; esac
@@ -329,12 +329,12 @@ gap_floor_checks() {
   A="Authorization: Bearer $(mint alice)"; M="Authorization: Bearer $(mint mallory)"
   local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_EVENT_RING_MAX_BYTES=2048 "$@" || return 1
-  code "[$p] alice creates rooms1020/g" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "$B/v1/rooms1020/g"
-  for i in 1 2 3; do code "[$p] alice re-PUTs rooms1020/g ($i)" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v$i\",\"\$policy\":$pol}" "$B/v1/rooms1020/g"; done
-  code "[$p] alice deletes rooms1020/g" 204 -X DELETE -H "$A" "$B/v1/rooms1020/g"
-  code "[$p] mallory re-creates rooms1020/g with a binary body" 201 -X PUT -H "$M" -H 'Content-Type: application/octet-stream' --data-binary 'xyz' "$B/v1/rooms1020/g"
-  for i in $(seq 1 "$n"); do curl -gs -o /dev/null -X PUT -H "$M" -H "$JA" -d "{\"k\":\"m$i\"}" "$B/v1/rooms1020/g"; done
-  out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 1' "$B/v1/rooms1020/g" 2>/dev/null || true)"
+  code "[$p] alice creates rooms1020/g" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "$B/act/rooms1020/g"
+  for i in 1 2 3; do code "[$p] alice re-PUTs rooms1020/g ($i)" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v$i\",\"\$policy\":$pol}" "$B/act/rooms1020/g"; done
+  code "[$p] alice deletes rooms1020/g" 204 -X DELETE -H "$A" "$B/act/rooms1020/g"
+  code "[$p] mallory re-creates rooms1020/g with a binary body" 201 -X PUT -H "$M" -H 'Content-Type: application/octet-stream' --data-binary 'xyz' "$B/act/rooms1020/g"
+  for i in $(seq 1 "$n"); do curl -gs -o /dev/null -X PUT -H "$M" -H "$JA" -d "{\"k\":\"m$i\"}" "$B/act/rooms1020/g"; done
+  out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 1' "$B/act/rooms1020/g" 2>/dev/null || true)"
   kept="$(printf '%s\n' "$out" | grep -c '^event: onChange' || true)"
   missed="$(printf '%s\n' "$out" | sed -n 's/.*"missed":\([0-9][0-9]*\).*/\1/p' | head -1)"
   [ "${kept:-0}" -gt 0 ] && [ "${kept:-0}" -lt "$n" ] && ok "[$p] control: the ring kept $kept of mallory's $n writes, so it evicted" || bad "[$p] control: ring kept '$kept' of $n (got: $out)"
@@ -359,28 +359,28 @@ republish_floor_checks() {
   local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
   local src='function invoke(i){ publish("rooms1020/h","worker-note","{\"m\":\"ALICE-VERB-EVENT\"}"); obj.setAt("ctl1020/started","v","1"); var e=Date.now()+40000; while(obj.getAt("ctl1020/go","v")!=="1" && Date.now()<e){} return obj.getAt("ctl1020/go","v")==="1" ? "released" : "timeout"; }'
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit "$@" || return 1
-  code "[$p] alice creates rooms1020/h (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "$B/v1/rooms1020/h"
-  code "[$p] alice creates the control objects" 201 -X PUT -H "$A" -H "$JA" -d '{"v":"0"}' "$B/v1/ctl1020/started"
-  code "[$p] alice creates ctl1020/go" 201 -X PUT -H "$A" -H "$JA" -d '{"v":"0"}' "$B/v1/ctl1020/go"
+  code "[$p] alice creates rooms1020/h (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "$B/act/rooms1020/h"
+  code "[$p] alice creates the control objects" 201 -X PUT -H "$A" -H "$JA" -d '{"v":"0"}' "$B/act/ctl1020/started"
+  code "[$p] alice creates ctl1020/go" 201 -X PUT -H "$A" -H "$JA" -d '{"v":"0"}' "$B/act/ctl1020/go"
   code "[$p] alice deploys the waiting verb" 201 -X POST -H "$A" -H 'Content-Type: text/javascript' --data-binary "$src" \
-    "$B/v1/modules?verb=rooms1020/%7Bid%7D:hold&kind=action&lang=text/javascript&exec=public&object=allow&wall_ms=60000&fuel=100000000000"
+    "$B/act/modules?verb=rooms1020/%7Bid%7D:hold&event=allow&kind=action&lang=text/javascript&exec=public&object=allow&wall_ms=60000&fuel=100000000000"
   done_="$(mktemp "${TMPDIR:-/tmp}/rf1020.XXXXXX")"; live="$(mktemp "${TMPDIR:-/tmp}/rf1020l.XXXXXX")"
-  curl -gs -m 55 -H "$A" -X POST -d x "$B/v1/rooms1020/h:hold" >"$done_" 2>/dev/null &
+  curl -gs -m 55 -H "$A" -X POST -d x "$B/act/rooms1020/h:hold" >"$done_" 2>/dev/null &
   pid=$!
   for _ in $(seq 1 200); do
-    started="$(curl -gs -H "$A" "$B/v1/ctl1020/started")"
+    started="$(curl -gs -H "$A" "$B/act/ctl1020/started")"
     case "$started" in *'"1"'*) break;; esac; sleep 0.1
   done
   case "$started" in *'"1"'*) ok "[$p] control: the verb is running (it published, then wrote ctl1020/started)";; *) bad "[$p] the verb never started (got: $started)";; esac
-  code "[$p] alice deletes rooms1020/h while the verb runs" 204 -X DELETE -H "$A" "$B/v1/rooms1020/h"
-  code "[$p] mallory re-creates rooms1020/h" 201 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "$B/v1/rooms1020/h"
-  curl -gsN -m 30 -H "$M" -H 'Accept: text/event-stream' "$B/v1/rooms1020/h" >"$live" 2>/dev/null &
+  code "[$p] alice deletes rooms1020/h while the verb runs" 204 -X DELETE -H "$A" "$B/act/rooms1020/h"
+  code "[$p] mallory re-creates rooms1020/h" 201 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "$B/act/rooms1020/h"
+  curl -gsN -m 30 -H "$M" -H 'Accept: text/event-stream' "$B/act/rooms1020/h" >"$live" 2>/dev/null &
   local lpid=$!
   sleep 1
-  code "[$p] alice releases the verb" 204 -X PUT -H "$A" -H "$JA" -d '{"v":"1"}' "$B/v1/ctl1020/go"
+  code "[$p] alice releases the verb" 204 -X PUT -H "$A" -H "$JA" -d '{"v":"1"}' "$B/act/ctl1020/go"
   wait "$pid" 2>/dev/null
   case "$(cat "$done_")" in *released*) ok "[$p] control: the verb saw the release and returned";; *) bad "[$p] the verb did not return released (got: $(cat "$done_"))";; esac
-  code "[$p] mallory writes her own object" 204 -X PUT -H "$M" -H "$JA" -d '{"k":"mine2"}' "$B/v1/rooms1020/h"
+  code "[$p] mallory writes her own object" 204 -X PUT -H "$M" -H "$JA" -d '{"k":"mine2"}' "$B/act/rooms1020/h"
   # Frames reach one stream in publish order and a verb's events are published before its response, so her
   # own onChange means any verb frame is already in the file; the poll gives up after 10 s.
   for _ in $(seq 1 100); do grep -q '^event: onChange' "$live" && break; sleep 0.1; done
@@ -388,7 +388,7 @@ republish_floor_checks() {
   out="$(cat "$live")"
   case "$out" in *"event: onChange"*) ok "[$p] control: mallory's live stream shows her own onChange";; *) bad "[$p] control: no onChange on mallory's live stream (got: $out)";; esac
   case "$out" in *ALICE-VERB-EVENT*|*worker-note*) bad "[$p] the verb's pre-delete event reached mallory's live stream (got: $out)";; *) ok "[$p] nothing of the verb's reached mallory's live stream";; esac
-  out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/rooms1020/h" 2>/dev/null || true)"
+  out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/rooms1020/h" 2>/dev/null || true)"
   case "$out" in *"event: onChange"*) ok "[$p] control: mallory's replay shows her own onChange";; *) bad "[$p] control: no onChange in the replay (got: $out)";; esac
   case "$out" in *ALICE-VERB-EVENT*|*worker-note*) bad "[$p] the verb's pre-delete event reached mallory's replay (got: $out)";; *) ok "[$p] nothing of the verb's in mallory's replay";; esac
   rm -f "$done_" "$live"

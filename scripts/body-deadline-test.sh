@@ -4,7 +4,7 @@
 # Request-body transfer deadline (restact#215 part a).
 #
 # The outer request timeout (RESTACT_REQUEST_TIMEOUT_MS) deliberately EXEMPTS the SSE-subscribe
-# shape (a bare-object `GET /v1/<obj>` with `Accept: text/event-stream`), but `handle_v1` still
+# shape (a bare-object `GET /act/<obj>` with `Accept: text/event-stream`), but `handle_act` still
 # buffers the request body for that shape. A client that declares a large Content-Length and
 # trickles bytes therefore holds a global concurrency permit (RESTACT_MAX_INFLIGHT) for as long
 # as it likes; enough of them stall the host. This suite starts its own host with a short timeout
@@ -105,7 +105,7 @@ def hdr(path, accept, body):
 socks, t_send, cont, cut, buf = [], [], {}, {}, {}
 for i in range(n):
     s = socket.create_connection(("127.0.0.1", port)); t_send.append(time.monotonic())
-    s.sendall(hdr("/v1/bd-obj", "text/event-stream", True)); socks.append(s); buf[s] = b""
+    s.sendall(hdr("/act/bd-obj", "text/event-stream", True)); socks.append(s); buf[s] = b""
 t0 = min(t_send); h = None; t_h = None; t_hsend = None; status = {}
 last_trickle = time.monotonic()
 while time.monotonic() - t0 < 30:
@@ -154,19 +154,19 @@ matrix() {
   local label="$1"; shift
   say "[$label] trickled body is cut at the deadline (RESTACT_REQUEST_TIMEOUT_MS=$TMO_MS)"
   start_host "$@" || return
-  out="$(probe GET /v1/bd-obj 'text/event-stream' trickle 14)"
+  out="$(probe GET /act/bd-obj 'text/event-stream' trickle 14)"
   assert_cut "SSE-subscribe-shaped GET with a trickled body" "$out" 408
   case "$out" in *close=1) ok "the SSE-shaped 408 announces Connection: close" ;; *) bad "the SSE-shaped 408 lacks Connection: close: $out" ;; esac
-  out="$(probe POST /v1/bd-obj:act '*/*' trickle 14)"
+  out="$(probe POST /act/bd-obj:act '*/*' trickle 14)"
   assert_cut "ordinary POST action with a trickled body" "$out" 408
   case "$out" in *close=1) ok "the ordinary 408 announces Connection: close" ;; *) bad "the ordinary 408 lacks Connection: close: $out" ;; esac
 
   say "[$label] a verb that outlives the outer request deadline answers 504, not 408"
   # The verb's own wall (8 s) and fuel are far beyond the 2 s request deadline, so only the outer
   # deadline can end the call; the deploy asserts the intercept is real rather than a vacuous 504.
-  dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bd:spin&kind=action&fuel=100000000000000&wall_ms=8000")"
+  dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bd:spin&kind=action&fuel=100000000000000&wall_ms=8000")"
   [ "$dc" = 201 ] && ok "deploy the long-running verb (HTTP $dc)" || bad "deploy the long-running verb — wanted 201, got $dc"
-  hdrs="$(curl -gsi -m 7 -X POST --data-binary 'loop' "$B/v1/bd:spin")"
+  hdrs="$(curl -gsi -m 7 -X POST --data-binary 'loop' "$B/act/bd:spin")"
   case "$(printf '%s' "$hdrs" | head -1)" in
     *" 504"*) ok "outer deadline -> 504" ;;
     *) bad "outer deadline — wanted 504, got: $(printf '%s' "$hdrs" | head -1)" ;;
@@ -177,8 +177,8 @@ matrix() {
 
   say "[$label] a bodyless SSE subscribe is still exempt from the deadline"
   # The stream needs an existing object (a missing one answers 404, which would make this control vacuous).
-  curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/v1/bd-obj"
-  out="$(probe GET /v1/bd-obj 'text/event-stream' none 5)"
+  curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/act/bd-obj"
+  out="$(probe GET /act/bd-obj 'text/event-stream' none 5)"
   case "$out" in
     OPEN*"HTTP/1.1 200"*) ok "bodyless SSE subscribe outlives ${TMO_MS}ms ($out)" ;;
     *) bad "bodyless SSE subscribe should stay open past the deadline with a 200 stream — got: $out" ;;
@@ -186,7 +186,7 @@ matrix() {
 
   say "[$label] trickling SSE-shaped requests hold global permits only until the deadline"
   start_host RESTACT_MAX_INFLIGHT=2 "$@" || return
-  curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/v1/bd-obj"
+  curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/act/bd-obj"
   # Deterministic: each trickler sends Expect: 100-continue and is inside the handler (holding a
   # permit) once it has seen "100 Continue"; only then is /healthz sent. It must be answered
   # (permits returned) and must not be answered before the deadline could have cut a trickler.

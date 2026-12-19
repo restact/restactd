@@ -52,12 +52,12 @@ TTA=$(form_enc "urn:ietf:params:oauth:token-type:access_token")
 # delegate <subject-jwt> <actor-sub> <actor-jwt> [grant-json-extra]: sets DTOK (empty on failure).
 delegate() {
   local extra="${4:-}" gid out
-  req POST "$BASE/v1/tokens/grants" "{\"actor\":\"$2\"$extra}" "$1"
+  req POST "$BASE/act/tokens/grants" "{\"actor\":\"$2\"$extra}" "$1"
   gid=$(printf '%s' "$BODY" | jq -r '.id // empty')
   GRANT_ID="$gid"
   DTOK=""
   [ -n "$gid" ] || return 1
-  out=$(curl -gs -X POST "$BASE/v1/tokens/exchange" -H 'content-type: application/x-www-form-urlencoded' \
+  out=$(curl -gs -X POST "$BASE/act/tokens/exchange" -H 'content-type: application/x-www-form-urlencoded' \
     --data "grant_type=$GT&subject_token=$gid&subject_token_type=$TTG&actor_token=$3&actor_token_type=$TTA")
   DTOK=$(printf '%s' "$out" | jq -r '.access_token // empty')
   [ -n "$DTOK" ]
@@ -116,7 +116,7 @@ run_listing_gate_round() {
     && ok "an unsafe path is refused and nothing was sent" \
     || bad "unsafe path accepted or sent: $BODY / $(head -c 300 "$STUB_LOG")"
   m10_call get_provenance '{"path":"rooms/lobby"}'
-  grep -q "GET /v1/rooms/lobby?meta=provenance" "$STUB_LOG" \
+  grep -q "GET /act/rooms/lobby?meta=provenance" "$STUB_LOG" \
     && ok "positive control: a safe path does reach the host" \
     || bad "safe path never reached the stub: $(head -c 300 "$STUB_LOG")"
   mcp_stop
@@ -177,9 +177,9 @@ run_provenance_round() {
   say "M10 — a provenance read, a stranger's refusal"
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
   # alice creates a private room object, bob is granted write on it; carol is a stranger
-  req PUT "$BASE/v1/rooms/lobby" '{"topic":"hello","$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"]}}' "$ALICE"
+  req PUT "$BASE/act/rooms/lobby" '{"topic":"hello","$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"]}}' "$ALICE"
   is_2xx && ok "seed rooms/lobby as alice" || bad "seed rooms/lobby ($RC): $BODY"
-  req PUT "$BASE/v1/rooms/lobby" '{"topic":"edited"}' "$BOB"
+  req PUT "$BASE/act/rooms/lobby" '{"topic":"edited"}' "$BOB"
   is_2xx && ok "bob (granted write) edits it" || bad "bob's write ($RC): $BODY"
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB"
@@ -194,7 +194,7 @@ run_provenance_round() {
     bad "get_provenance result wrong: $BODY"
   fi
   # the host agrees (black-box cross-check, independent of the bridge)
-  curl -gs -H "authorization: Bearer $BOB" "$BASE/v1/rooms/lobby?meta=provenance" \
+  curl -gs -H "authorization: Bearer $BOB" "$BASE/act/rooms/lobby?meta=provenance" \
     | jq -e '.created.subject == "alice" and .updated.subject == "bob"' >/dev/null 2>&1 \
     && ok "the host's own ?meta=provenance agrees" || bad "the host's provenance facet disagrees"
   mcp_stop
@@ -222,7 +222,7 @@ run_access_round() {
   say "M10 — get_access: the caller's own access, and a stranger's refusal"
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
   # alice owns the object, bob may read it (not write), carol is a stranger
-  req PUT "$BASE/v1/rooms/ledger" '{"topic":"books","$policy":{"read":["owner","sub:bob"],"write":["owner"]}}' "$ALICE"
+  req PUT "$BASE/act/rooms/ledger" '{"topic":"books","$policy":{"read":["owner","sub:bob"],"write":["owner"]}}' "$ALICE"
   is_2xx && ok "seed rooms/ledger as alice (bob reads, only the owner writes)" || bad "seed rooms/ledger ($RC): $BODY"
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE"
@@ -272,23 +272,23 @@ run_write_scope_round() {
   local AGENT PW SCOPE_VAR="RESTACT_MCP_WRITE_SCOPE" PFX='"agent/notes"' pol W_RC R_RC S_RC v out rc held OP
   AGENT=$(mint_sub agent)
   held=$(mktemp "${TMPDIR:-/tmp}/m10-write-scope-held.XXXXXX")
-  marker() { curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/vault" | jq -r '.marker // "absent"'; }
-  reset_marker() { req PUT "$BASE/v1/vault" '{"marker":"none"}' "$ALICE"; }
+  marker() { curl -gs -H "authorization: Bearer $ALICE" "$BASE/act/vault" | jq -r '.marker // "absent"'; }
+  reset_marker() { req PUT "$BASE/act/vault" '{"marker":"none"}' "$ALICE"; }
   share_with_agent() { # <owner-token> <route>: add the agent to the execute list, leaving the rest of the policy
-    pol=$(curl -gs -H "authorization: Bearer $1" "$BASE/v1/$2/policy" | jq -c '.execute=["owner","sub:agent"]')
-    req PUT "$BASE/v1/$2/policy" "$pol" "$1"
+    pol=$(curl -gs -H "authorization: Bearer $1" "$BASE/act/$2/policy" | jq -c '.execute=["owner","sub:agent"]')
+    req PUT "$BASE/act/$2/policy" "$pol" "$1"
   }
   m10_status_is() { printf '%s' "$BODY" | jq -e --argjson s "$1" '.result.structuredContent.status == $s' >/dev/null 2>&1; }
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; rm -f "$held"; return 0; }
   req GET "$BASE/.well-known/restact" "" "$AGENT"
   printf '%s' "$BODY" | jq -e '.service.features | index("invocation-write-scope") != null' >/dev/null 2>&1 \
     && ok "the reference host advertises invocation-write-scope" || bad "the host lacks invocation-write-scope; every row below is meaningless"
-  req PUT "$BASE/v1/vault" '{"marker":"none"}' "$ALICE"; is_2xx || bad "seed vault ($RC): $BODY"
-  req PUT "$BASE/v1/hub" '{"x":1}' "$BOB"; is_2xx || bad "seed hub ($RC): $BODY"
+  req PUT "$BASE/act/vault" '{"marker":"none"}' "$ALICE"; is_2xx || bad "seed vault ($RC): $BODY"
+  req PUT "$BASE/act/hub" '{"x":1}' "$BOB"; is_2xx || bad "seed hub ($RC): $BODY"
   # Under the default pairwise identity alice cannot name the agent in code; her own probe tells her the keyed name.
   deploy_js "vault:whoami" "function&exec=public" "" "$ALICE" 'function invoke(i){ return caller.subject(); }'
   is_2xx || bad "deploy vault:whoami ($RC): $BODY"
-  PW=$(curl -gs -H "authorization: Bearer $AGENT" "$BASE/v1/vault:whoami" | tr -d '"\r\n')
+  PW=$(curl -gs -H "authorization: Bearer $AGENT" "$BASE/act/vault:whoami" | tr -d '"\r\n')
   deploy_js "vault:write" "action&runs_as=owner&invoker=1&object=allow" "" "$ALICE" \
     "function invoke(i){ if (caller.invoker() !== \"$PW\") { throw new Error(\"invoker is not the agent\"); } obj.set(\"marker\", \"written\"); return \"ok\"; }"
   W_RC="$RC"
@@ -308,7 +308,7 @@ run_write_scope_round() {
 
   # Control against the host alone: its refusal of the composed entry is live today, so the rows below test the bridge.
   S_RC=$(curl -gs -o "$held" -w '%{http_code}' -X POST -H "authorization: Bearer $AGENT" -H 'content-type: application/json' \
-    -H "Restact-Write-Scope: $PFX" -d '{}' "$BASE/v1/hub:relay")
+    -H "Restact-Write-Scope: $PFX" -d '{}' "$BASE/act/hub:relay")
   [ "$S_RC" = 403 ] && grep -q 'another owner' "$held" \
     && ok "control: the host itself refuses the relay under a scope (403, another owner's authority)" \
     || bad "control: the host did not refuse a scoped relay: $S_RC $(head -c 300 "$held")"
@@ -324,7 +324,7 @@ run_write_scope_round() {
   reset_marker
 
   # The agent's own async-capable action, for the unsafe-route and poll rows below.
-  req PUT "$BASE/v1/agent" '{"x":1}' "$AGENT"; is_2xx || bad "seed agent ($RC): $BODY"
+  req PUT "$BASE/act/agent" '{"x":1}' "$AGENT"; is_2xx || bad "seed agent ($RC): $BODY"
   deploy_js "agent:slow" "action" "" "$AGENT" 'function invoke(i){ return "done"; }'
   is_2xx || bad "deploy agent:slow ($RC): $BODY"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$AGENT" RESTACT_MCP_FOREIGN_ACTIONS=allow \
@@ -346,7 +346,7 @@ run_write_scope_round() {
   else
     bad "outside-prefix write not refused by the host: $(m10_tool_text)"
   fi
-  req GET "$BASE/v1/agent/other/n2" "" "$AGENT"
+  req GET "$BASE/act/agent/other/n2" "" "$AGENT"
   [ "$RC" = 404 ] && ok "...and nothing was created outside the prefix" || bad "agent/other/n2 exists or is unreadable ($RC): $BODY"
   # A schedule fires later as the caller, outside the scope: the bridge refuses the create itself.
   m10_call create_schedule '{"target":"agent:slow","intervalSeconds":3600}'
@@ -355,7 +355,7 @@ run_write_scope_round() {
   else
     bad "the schedule create was not refused by the bridge: $(m10_tool_text)"
   fi
-  req GET "$BASE/v1/schedules" "" "$AGENT"
+  req GET "$BASE/act/schedules" "" "$AGENT"
   if is_2xx && ! printf '%s' "$BODY" | grep -q 'agent:slow'; then ok "...and the host holds no such schedule"
   else bad "the host lists a schedule for agent:slow ($RC): $BODY"; fi
   # A safe read on a route the host takes no scope on is still served, without the header.
@@ -364,7 +364,7 @@ run_write_scope_round() {
   # An async call keeps the scope it started under (the bridge has no way to start one): start it with the scope on
   # the wire, poll it through the bridge.
   S_RC=$(curl -gs -o "$held" -w '%{http_code}' -X POST -H "authorization: Bearer $AGENT" -H 'content-type: application/json' \
-    -H 'Prefer: respond-async' -H "Restact-Write-Scope: $PFX" -d '{}' "$BASE/v1/agent:slow")
+    -H 'Prefer: respond-async' -H "Restact-Write-Scope: $PFX" -d '{}' "$BASE/act/agent:slow")
   OP=$(jq -r '.name // empty' "$held" 2>/dev/null | sed 's|^operations/||')
   [ "$S_RC" = 202 ] && [ -n "$OP" ] && ok "a respond-async start inside the scope is accepted (202)" \
     || bad "async start under a scope: $S_RC $(head -c 300 "$held")"
@@ -399,7 +399,7 @@ run_write_scope_round() {
   refused_as tool "$SCOPE_VAR" && printf '%s' "$BODY" | grep -q 'invocation-write-scope' \
     && ok "a host without invocation-write-scope: the call is refused, naming $SCOPE_VAR and the feature" \
     || bad "the unadvertising host was served: $BODY"
-  if grep -q 'GET /.well-known/restact' "$STUB_LOG" && ! grep -q 'GET /v1' "$STUB_LOG"; then
+  if grep -q 'GET /.well-known/restact' "$STUB_LOG" && ! grep -q 'GET /act' "$STUB_LOG"; then
     ok "...and the host saw discovery and nothing else"
   else
     bad "the stub saw something beyond discovery, or no discovery at all: $(head -c 300 "$STUB_LOG")"
@@ -408,7 +408,7 @@ run_write_scope_round() {
   : >"$STUB_LOG"
   mcp_start RESTACT_MCP_HOST_URL="http://127.0.0.1:$M10_STUB_PORT" RESTACT_MCP_BEARER="$AGENT"
   m10_call get_object '{"path":"rooms/lobby"}'
-  grep -q 'GET /v1/rooms/lobby' "$STUB_LOG" \
+  grep -q 'GET /act/rooms/lobby' "$STUB_LOG" \
     && ok "control: without the variable the same host receives the read" || bad "control: the read never reached the stub: $(head -c 300 "$STUB_LOG")"
   mcp_stop
   m10_stop_stub
@@ -419,11 +419,11 @@ run_write_scope_round() {
 run_delegation_round() {
   say "M10 — boundVia in get_verb, deployedVia in verb_history, and the delegation-bound wording"
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
-  req PUT "$BASE/v1/vault/note" '{"s":"v"}' "$ALICE"
+  req PUT "$BASE/act/vault/note" '{"s":"v"}' "$ALICE"
   is_2xx || bad "seed vault/note ($RC): $BODY"
   # This host signs tokens: strict object binding by default (restact#282), so alice creates the
   # deploy target's object first (the delegated deploy below acts as alice).
-  req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$ALICE"
+  req PUT "$BASE/act/demo" '{"s":"anchor"}' "$ALICE"
   is_2xx || bad "create demo object as alice ($RC): $BODY"
   if ! delegate "$ALICE" bob "$BOB" ',"read_only":false'; then
     bad "could not create a write grant and exchange it (RC=$RC): $BODY"
@@ -437,7 +437,7 @@ run_delegation_round() {
   is_2xx && ok "a delegated redeploy succeeds" || bad "delegated redeploy ($RC): $BODY"
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE"
-  HOSTDV=$(curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/demo:stamped/history" | jq -c '[.history[].deployedVia]')
+  HOSTDV=$(curl -gs -H "authorization: Bearer $ALICE" "$BASE/act/demo:stamped/history" | jq -c '[.history[].deployedVia]')
   m10_call verb_history '{"object":"demo","verb":"stamped"}'
   if [ "$HOSTDV" != "[]" ] && printf '%s' "$HOSTDV" | grep -q bob && m10_tool_ok \
      && printf '%s' "$BODY" | jq -e --argjson want "$HOSTDV" '[.result.structuredContent.history[].deployedVia] == $want' >/dev/null 2>&1; then
@@ -446,7 +446,7 @@ run_delegation_round() {
     bad "verb_history deployedVia missing or different (host says $HOSTDV): $BODY"
   fi
   m10_call get_verb '{"object":"demo","verb":"stamped"}'
-  HOSTBV=$(curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/demo:stamped/meta" | jq -r '.verb.boundVia // empty')
+  HOSTBV=$(curl -gs -H "authorization: Bearer $ALICE" "$BASE/act/demo:stamped/meta" | jq -r '.verb.boundVia // empty')
   if [ -n "$HOSTBV" ] && m10_tool_ok \
      && printf '%s' "$BODY" | jq -e --arg b "$HOSTBV" '.result.structuredContent.verb.boundVia == $b' >/dev/null 2>&1; then
     ok "get_verb carries boundVia ($HOSTBV) exactly as the host's :meta does"
@@ -508,7 +508,7 @@ run_delegation_round() {
   m10_call invoke_verb '{"route":"demo:stamped"}'
   m10_tool_ok && ok "control: demo:stamped runs while its grant is live" || bad "control invoke failed before revocation: $(m10_tool_text)"
   mcp_stop
-  req DELETE "$BASE/v1/tokens/grants/$WRITE_GRANT" "" "$ALICE"
+  req DELETE "$BASE/act/tokens/grants/$WRITE_GRANT" "" "$ALICE"
   [ "$RC" = 204 ] && ok "alice revokes the grant that stamped demo:stamped" || bad "revoke grant ($RC): $BODY"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE" RESTACT_MCP_FOREIGN_ACTIONS=allow
   m10_call invoke_verb '{"route":"demo:stamped"}'
@@ -583,7 +583,7 @@ class H(http.server.BaseHTTPRequestHandler):
             f.write(self.path + "\t" + (self.headers.get("Authorization") or "-") + "\n")
         if self.path.startswith("/.well-known/restact"):
             body = disc
-        elif self.path == "/v1" or self.path.startswith("/v1?"):
+        elif self.path == "/act" or self.path.startswith("/act?"):
             body = b"{\"objects\":[]}"
         else:
             body = b"{\"ok\":true}"
@@ -723,13 +723,13 @@ tool_named() { printf '%s' "$BODY" | jq -r --arg re "$1" '[.result.tools[].name 
 tool_desc() { printf '%s' "$BODY" | jq -r --arg n "$1" '[.result.tools[] | select(.name == $n) | .description][0] // empty'; }
 
 # put_obj <path> <bearer> makes a fresh object {"v":0}; hit <path> says whether an action wrote .hit into it.
-put_obj() { req PUT "$BASE/v1/$1" '{"v":0}' "$2"; }
-hit() { req GET "$BASE/v1/$1" "" "${2:-$BOB}"; printf '%s' "$BODY" | jq -e '.hit == 1' >/dev/null 2>&1; }
+put_obj() { req PUT "$BASE/act/$1" '{"v":0}' "$2"; }
+hit() { req GET "$BASE/act/$1" "" "${2:-$BOB}"; printf '%s' "$BODY" | jq -e '.hit == 1' >/dev/null 2>&1; }
 
 # deploy <bearer> <route-query> <source> deploys JavaScript with the given query string.
 deploy() {
   curl -gs -o /dev/null -X POST -H 'content-type: text/javascript' -H "authorization: Bearer $1" --data-binary "$3" \
-    "$BASE/v1/modules?verb=$2&lang=text/javascript&wall_ms=30000"
+    "$BASE/act/modules?verb=$2&lang=text/javascript&wall_ms=30000"
 }
 
 POKE='function invoke(i){ var a = typeof i === "string" ? JSON.parse(i) : i; obj.setAt(a.path, "hit", 1); return "wrote"; }'
@@ -903,7 +903,7 @@ mcp_stop
 
 say "M16 - an inherited ancestor verb reached by the OPTIONS probe counts as foreign"
 put_obj alice/sub "$ALICE"
-HDRS=$(curl -gs -D - -o /dev/null -X OPTIONS -H "authorization: Bearer $BOB" "$BASE/v1/alice/sub:poke" | tr -d '\r')
+HDRS=$(curl -gs -D - -o /dev/null -X OPTIONS -H "authorization: Bearer $BOB" "$BASE/act/alice/sub:poke" | tr -d '\r')
 if printf '%s' "$HDRS" | grep -qi '^allow:.*POST'; then
   for mode in refuse read-only allow; do
     put_obj "bob/inh_$mode" "$BOB"
@@ -926,9 +926,9 @@ if [ "$HAS_DELEG" = 1 ]; then
   GT=$(jq -rn --arg v "urn:ietf:params:oauth:grant-type:token-exchange" '$v|@uri')
   TTG=$(jq -rn --arg v "urn:restact:params:oauth:token-type:grant" '$v|@uri')
   TTA=$(jq -rn --arg v "urn:ietf:params:oauth:token-type:access_token" '$v|@uri')
-  req POST "$BASE/v1/tokens/grants" '{"actor":"bob"}' "$ALICE"
+  req POST "$BASE/act/tokens/grants" '{"actor":"bob"}' "$ALICE"
   GID=$(printf '%s' "$BODY" | jq -r '.id // empty')
-  DTOK=$(curl -gs -X POST "$BASE/v1/tokens/exchange" -H 'content-type: application/x-www-form-urlencoded' \
+  DTOK=$(curl -gs -X POST "$BASE/act/tokens/exchange" -H 'content-type: application/x-www-form-urlencoded' \
     --data "grant_type=$GT&subject_token=$GID&subject_token_type=$TTG&actor_token=$BOB&actor_token_type=$TTA" | jq -r '.access_token // empty')
   if [ -n "$DTOK" ]; then
     for mode in refuse read-only allow; do
@@ -1032,12 +1032,12 @@ if [ "$up" = 1 ]; then
     m16_h_session || { bad "[listen] session for $tok failed ($RC)"; continue; }
     : >"$SCOPE_LOG"
     m16_h_rpc tools/call '{"name":"invoke_verb","arguments":{"host":"a","route":"stub:go"}}'
-    grep -q "^POST /v1/stub:go" "$SCOPE_LOG" && ok "[listen] the call as $tok reached the stub (the intercept fired)" || bad "[listen] no POST for $tok: $(cat "$SCOPE_LOG")"
+    grep -q "^POST /act/stub:go" "$SCOPE_LOG" && ok "[listen] the call as $tok reached the stub (the intercept fired)" || bad "[listen] no POST for $tok: $(cat "$SCOPE_LOG")"
     if [ "$tok" = client-tok-m16 ]; then
-      grep -q "^POST /v1/stub:go scope=-$" "$SCOPE_LOG" && ok "[listen] the caller's own action (marker true for its token) is unscoped" \
+      grep -q "^POST /act/stub:go scope=-$" "$SCOPE_LOG" && ok "[listen] the caller's own action (marker true for its token) is unscoped" \
         || bad "[listen] the caller's own action was scoped or not sent: $(cat "$SCOPE_LOG")"
     else
-      grep -q "^POST /v1/stub:go scope=none$" "$SCOPE_LOG" && ok "[listen] another caller's action is scoped none, decided on that caller's own discovery" \
+      grep -q "^POST /act/stub:go scope=none$" "$SCOPE_LOG" && ok "[listen] another caller's action is scoped none, decided on that caller's own discovery" \
         || bad "[listen] another caller's action was not scoped: $(cat "$SCOPE_LOG")"
     fi
   done
@@ -1073,7 +1073,7 @@ if gated "the scoped call, a stale list, a shadowed route, a runs_as=owner actio
   mcp_stop
   # An accessor reached by put_object is scoped: it cannot write outside its target. An earlier
   # case left .hit on bob/acc and a PUT merges, so the object is deleted before it is made afresh.
-  req DELETE "$BASE/v1/bob/acc" "" "$BOB"; put_obj bob/acc "$BOB"
+  req DELETE "$BASE/act/bob/acc" "" "$BOB"; put_obj bob/acc "$BOB"
   start_bob read-only
   m16_call put_object '{"path":"alice","value":{"x":1}}'
   hit bob/acc && bad "[scope] an accessor wrote bob's object under Restact-Write-Scope: none" || ok "[scope] the accessor's write outside its target is blocked"
@@ -1128,7 +1128,7 @@ m17_whoami_subject() {
 }
 deploy_pub() { # <route> <kind> <source>
   curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' -H "authorization: Bearer $ALICE" \
-    --data-binary "$3" "$BASE/v1/modules?verb=$1&kind=$2&lang=text/javascript&wall_ms=30000&exec=public"
+    --data-binary "$3" "$BASE/act/modules?verb=$1&kind=$2&lang=text/javascript&wall_ms=30000&exec=public"
 }
 
 say "M17 - restact mcp on a grant context"
@@ -1292,13 +1292,13 @@ start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_JWT_SECRET="$SECRET" RESTACT
 # only thing that differs between the rows.
 out=$(curl -gs -w $'\n%{http_code}' -X POST -H 'content-type: text/javascript' -H "authorization: Bearer $ROOT_JWT" \
   --data-binary 'function invoke() { return { subject: caller.isAnonymous() ? "anonymous" : caller.subject() }; }' \
-  "$BASE/v1/modules?verb=ctx:whoami&kind=function&lang=text/javascript&wall_ms=30000&exec=public")
+  "$BASE/act/modules?verb=ctx:whoami&kind=function&lang=text/javascript&wall_ms=30000&exec=public")
 RC="${out##*$'\n'}"; BODY="${out%$'\n'*}"
 if [ "$RC" = 201 ]; then ok "seed ctx:whoami (201)"; else bad "seed ctx:whoami ($RC): $BODY"; fi
 
 # The host answers alice's token with "alice", bob's with "bob", no token with "anonymous".
-req GET "$BASE/v1/ctx:whoami" "" "$ALICE"; [ "$(printf '%s' "$BODY" | jq -r .subject 2>/dev/null)" = alice ] && ok "host: alice's token is subject alice" || bad "host whoami (alice): $RC $BODY"
-req GET "$BASE/v1/ctx:whoami" "" "";        [ "$(printf '%s' "$BODY" | jq -r .subject 2>/dev/null)" = anonymous ] && ok "host: no token is subject anonymous" || bad "host whoami (anon): $RC $BODY"
+req GET "$BASE/act/ctx:whoami" "" "$ALICE"; [ "$(printf '%s' "$BODY" | jq -r .subject 2>/dev/null)" = alice ] && ok "host: alice's token is subject alice" || bad "host whoami (alice): $RC $BODY"
+req GET "$BASE/act/ctx:whoami" "" "";        [ "$(printf '%s' "$BODY" | jq -r .subject 2>/dev/null)" = anonymous ] && ok "host: no token is subject anonymous" || bad "host whoami (anon): $RC $BODY"
 
 # Contexts: alice -> the host with alice's token; dead -> nothing listens, with bob's token.
 STDIN_DATA="$ALICE"$'\n' cli context add alice --url "$BASE" --token-stdin --use

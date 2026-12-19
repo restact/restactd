@@ -37,9 +37,9 @@ A grant context (`restact grant create`) holds a rotating grant secret in a per-
 The mapping: MCP `tools/list` ← the host's discovery document (`cli/src/host.rs` `discover`,
 `cli/src/discovery.rs`, encoded into tool names by `cli/src/mcp/tools.rs`); the bridge builds the catalog per request from the calling
 credential's own discovery, never shared across callers; `tools/call` ←
-`GET /v1/<obj>:<fn>` / `POST /v1/<obj>:<action>` (`bridge.rs` `call_tool`); `resources/*` ← the
+`GET /act/<obj>:<fn>` / `POST /act/<obj>:<action>` (`bridge.rs` `call_tool`); `resources/*` ← the
 object data plane (`resources.rs`); `deploy_verb`/`delete_verb` ← `PUT`/`DELETE
-/v1/<obj>:<verb>/code` (`forge.rs`). Every tool that puts a route or object path into a URL goes
+/act/<obj>:<verb>/code` (`forge.rs`). Every tool that puts a route or object path into a URL goes
 through the one safe route builder: the rules in `cli/src/route.rs`, the MCP error wrappers in
 `cli/src/mcp/route.rs`.
 
