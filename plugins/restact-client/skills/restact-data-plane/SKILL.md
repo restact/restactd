@@ -1,6 +1,6 @@
 ---
 name: restact-data-plane
-description: 'Read and write object data on a REST:ACT (restact) server — the noun side. Use for PUT/GET/DELETE /v1/<obj>, storing JSON properties or binary blobs, setting object $policy and $owner, listing objects with GET /v1 pageSize/pageToken/filter, ETag conditional requests, or subscribing to live object events over SSE (Accept: text/event-stream).'
+description: 'Read and write object data on a REST:ACT (restact) server — the noun side. Use for PUT/GET/DELETE /act/<obj>, storing JSON properties or binary blobs, setting object $policy and $owner, listing objects with GET /act pageSize/pageToken/filter, ETag conditional requests, or subscribing to live object events over SSE (Accept: text/event-stream).'
 ---
 
 # REST:ACT object data (the noun)
@@ -8,7 +8,7 @@ description: 'Read and write object data on a REST:ACT (restact) server — the 
 > **Prefer the bundled MCP tools when available.** This plugin ships the
 > `restact` MCP server (the `restact mcp` bridge, launched via `.mcp.json`) — its
 > `resources/list`/`resources/read` (or the built-in `list_objects`/
-> `get_object` tools) map onto `GET /v1`/`GET /v1/<obj>` directly, and the
+> `get_object` tools) map onto `GET /act`/`GET /act/<obj>` directly, and the
 > built-in `put_object`/`delete_object` tools cover `PUT`/`DELETE` too (unless
 > the operator disabled them via `RESTACT_MCP_ALLOW_DATA_WRITES=0`), so reading
 > AND writing object data through `mcp__restact__*` needs no curl at all. The
@@ -16,12 +16,16 @@ description: 'Read and write object data on a REST:ACT (restact) server — the 
 > environments, or a bridge with data writes disabled. The object tools refuse
 > a path with `?`, `#` or `:` (a verb facet or `?meta=policy`); use
 > `get_policy` for an object's policy, `get_provenance` for who last changed it
-> and when (needs `object-provenance`), and `get_verb`/`invoke_verb` for verbs.
+> and when (needs `object-provenance`), `get_access` for the caller's own
+> `read`/`write`/`delete`/`manage` on an object (needs `object-access-read`), and
+> `get_verb`/`invoke_verb` for verbs.
 > `RESTACT_MCP_FOREIGN_ACTIONS` (default `read-only`) also scopes them, with a token (under `read-only` or `refuse`): on a host
 > with `invocation-write-scope` each write is limited to its own path and the
 > paths under it, so an accessor verb dispatched by it writes only there; on
 > a host without it the write is refused when a listed accessor is another
-> principal's. `allow` turns this off.
+> principal's. `allow` turns this off. `RESTACT_MCP_WRITE_SCOPE` (`none` or up to 16 path prefixes) bounds every write
+> of every call (beside `RESTACT_MCP_FOREIGN_ACTIONS` the narrower scope wins); the deploy and registration tools are refused under it, and a host without
+> `invocation-write-scope` is refused.
 > Binary values: `put_blob`/`get_blob` (only when `RESTACT_MCP_FILE_ROOT` is set; see
 > `references/objects.md`).
 
@@ -51,7 +55,7 @@ restact ls objects                                         # list readable objec
 restact rm docs/page --yes                                 # delete (policy-gated)
 ```
 
-The raw requests are `PUT`, `GET`, `GET /v1` and `DELETE` on `$BASE/v1/docs/page`
+The raw requests are `PUT`, `GET`, `GET /act` and `DELETE` on `$BASE/act/docs/page`
 (`curl -g`, with `-H "Authorization: Bearer $TOKEN"` on servers with auth).
 Anonymous writes are `401` once auth is configured.
 
@@ -59,7 +63,7 @@ Anonymous writes are `401` once auth is configured.
 
 - **PUT merges, values are typed.** `{"count": 3}` stores and returns a number
   (I-JSON: finite, whole numbers within ±(2^53−1)); `"3"` stays a string.
-- **A `null` member removes a property; `""` does not.** U+0000 is `400` in a path (`%00`), `?prefix=` or a written value; in `filter=` or a verb query it matches nothing (an empty page).
+- **A `null` member removes a property; `""` does not.** U+0000 is `400` in a path (`%00`), `?prefix=` or a written value; in `filter=` it matches nothing (an empty page). A verb query refuses it in its `prefix` with `invalid-input`; a NUL in its predicate gives an empty page, and one in its order-by orders as absent.
 - **First-writer-owns.** Whoever writes an object first becomes `$owner`;
   create your objects under your own identity before deploying verbs onto them
   (mandatory under `objectBinding: strict`).
@@ -86,7 +90,7 @@ Server-capped size (`413`); HTML/SVG downloads instead of rendering
 
 ## Listing & queries
 
-`GET /v1` lists the caller's readable objects (path-ordered, keyset-paginated);
+`GET /act` lists the caller's readable objects (path-ordered, keyset-paginated);
 `?filter=kind=note&read_mask=title` refines (feature `object-query`);
 `?prefix=library/book/` narrows to a path prefix ending in `/` (feature
 `object-listing-prefix`; repeat it on every page). An empty
@@ -97,7 +101,7 @@ list may just mean *your token* can't read anything. Details + SSE:
 
 ```sh
 restact events tail rooms/lobby          # reconnects with Last-Event-ID
-curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"   # raw
+curl -N -gsS -H 'Accept: text/event-stream' "$BASE/act/rooms/lobby"   # raw
 ```
 
 Monotonic event ids; resume with `Last-Event-ID`; browser clients must be

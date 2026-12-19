@@ -97,17 +97,17 @@ impl Fx {
     }
 
     async fn get(&self, who: &str, path: &str) -> Resp {
-        self.call("GET", &format!("/v1/{path}"), who, None, "", &[]).await
+        self.call("GET", &format!("/act/{path}"), who, None, "", &[]).await
     }
     async fn meta(&self, who: &str, path: &str, raw: bool) -> Resp {
         let q = if raw { "?meta=policy&raw=1" } else { "?meta=policy" };
-        self.call("GET", &format!("/v1/{path}{q}"), who, None, "", &[]).await
+        self.call("GET", &format!("/act/{path}{q}"), who, None, "", &[]).await
     }
     async fn put(&self, who: &str, path: &str, body: &str, hdrs: &[(&str, &str)]) -> Resp {
-        self.call("PUT", &format!("/v1/{path}"), who, Some("application/json"), body, hdrs).await
+        self.call("PUT", &format!("/act/{path}"), who, Some("application/json"), body, hdrs).await
     }
     async fn delete(&self, who: &str, path: &str, hdrs: &[(&str, &str)]) -> Resp {
-        self.call("DELETE", &format!("/v1/{path}"), who, None, "", hdrs).await
+        self.call("DELETE", &format!("/act/{path}"), who, None, "", hdrs).await
     }
     async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body, &[]).await;
@@ -371,11 +371,12 @@ async fn wnr_a_write_only_grantee_of_a_marked_object_writes_members_but_not_poli
     }
 }
 
-/// A marked anchor that is itself governed needs both owners: the outer anchor's (alice) and its
-/// own (bob, who created it). Neither alone may set its `$policy`, so neither reads it back; an
-/// object owned by alice under her own anchor, marked, is hers to set and to read.
-async fn wnr_a_nested_marked_anchor_needs_both_owners_to_set_and_to_read_back() {
+/// A nested marked anchor's `$policy` is managed by the anchor above it alone: the outer owner
+/// (alice) sets and reads it back, effective and `raw=1`; its own owner (bob, who created it) and a
+/// third party do neither. An object alice owns under her own anchor, marked, stays hers to set and read.
+async fn wnr_a_nested_marked_anchor_is_managed_by_the_anchor_above_it() {
     const MARKED: &str = r#"{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}"#;
+    const MARKED_OWNER_WRITES: &str = r#"{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}"#;
     for b in backends() {
         let n = b.name;
         let fx = Fx::on(b.store.clone(), true);
@@ -390,12 +391,27 @@ async fn wnr_a_nested_marked_anchor_needs_both_owners_to_set_and_to_read_back() 
             "[{n}] setup: the anchor's owner marks the child: {}",
             mark.body
         );
-        for (who, label) in [(&fx.alice, "the outer owner"), (&fx.bob, "the nested owner")] {
-            let set = fx.put(who, &bobs, &format!(r#"{{"$policy":{GRAB}}}"#), &[]).await;
-            assert_eq!(set.status, StatusCode::FORBIDDEN, "[{n}] {label} alone may not set it: {}", set.body);
-            let read = fx.meta(who, &bobs, false).await;
-            assert_eq!(read.status, StatusCode::NOT_FOUND, "[{n}] {label} alone may not read it: {}", read.body);
+        for raw in [false, true] {
+            let read = fx.meta(&fx.alice, &bobs, raw).await;
+            assert_eq!(read.status, StatusCode::OK, "[{n}] raw={raw}: the outer owner reads it back: {}", read.body);
         }
+        let set = fx.put(&fx.alice, &bobs, &format!(r#"{{"$policy":{MARKED_OWNER_WRITES}}}"#), &[]).await;
+        assert_eq!(set.status, StatusCode::NO_CONTENT, "[{n}] the outer owner sets it: {}", set.body);
+        let before = fx.stored(&bobs);
+        for (who, label) in [(&fx.bob, "the nested owner"), (&fx.carol, "a third party")] {
+            let set = fx.put(who, &bobs, &format!(r#"{{"$policy":{GRAB}}}"#), &[]).await;
+            assert_eq!(set.status, StatusCode::FORBIDDEN, "[{n}] {label} may not set it: {}", set.body);
+            for raw in [false, true] {
+                let read = fx.meta(who, &bobs, raw).await;
+                assert_eq!(
+                    read.status,
+                    StatusCode::NOT_FOUND,
+                    "[{n}] raw={raw}: {label} may not read it back: {}",
+                    read.body
+                );
+            }
+        }
+        assert_eq!(fx.stored(&bobs), before, "[{n}] the refused writes stored nothing");
         let hers = format!("{outer}/hers");
         fx.must_put(&fx.alice, &hers, &format!(r#"{{"k":"v","$policy":{MARKED}}}"#)).await;
         let set = fx.put(&fx.alice, &hers, &format!(r#"{{"$policy":{MARKED}}}"#), &[]).await;
@@ -418,7 +434,7 @@ async fn wnr_an_anonymous_caller_never_reads_a_policy_back_when_auth_is_on() {
         attrs.insert("$owner".to_string(), json!("anonymous"));
         fx.st.store.put_attrs(&o, &attrs).expect("seed");
         let req =
-            Request::builder().method("GET").uri(format!("/v1/{o}?meta=policy")).body(Body::empty()).expect("request");
+            Request::builder().method("GET").uri(format!("/act/{o}?meta=policy")).body(Body::empty()).expect("request");
         let resp = crate::grants::test_router(&fx.st).oneshot(req).await.expect("response");
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "[{n}] anonymous");
         let own = fx.p("alice-owned");
@@ -645,7 +661,7 @@ fn wnr_write_only_grantee_anonymous_and_meta_policy_cases() {
         unpaused;
         wnr_a_write_only_grantee_of_an_ungoverned_object_writes_members,
         wnr_a_write_only_grantee_of_a_marked_object_writes_members_but_not_policy,
-        wnr_a_nested_marked_anchor_needs_both_owners_to_set_and_to_read_back,
+        wnr_a_nested_marked_anchor_is_managed_by_the_anchor_above_it,
         wnr_an_anonymous_caller_never_reads_a_policy_back_when_auth_is_on,
         wnr_meta_policy_answers_only_the_owner,
         wnr_put_semantics_around_policy_are_unchanged,

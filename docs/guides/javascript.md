@@ -38,7 +38,7 @@ A verb is a function or an action. A function has no side effects, is called wit
 
    ```sh
    curl -gX POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
-     'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript&produces=text/plain'
+     'localhost:8080/act/modules?verb=greet:hello&kind=function&lang=text/javascript&produces=text/plain'
    ```
 
    `produces=text/plain` declares that the response is text. A script verb answers `application/json` unless it declares another type, so a verb that returns text sets `produces=text/plain`.
@@ -48,19 +48,19 @@ A verb is a function or an action. A function has no side effects, is called wit
 3. Call it.
 
    ```sh
-   curl -g 'localhost:8080/v1/greet:hello?input=Ada'
+   curl -g 'localhost:8080/act/greet:hello?input=Ada'
    ```
 
    ```text
    Hello, Ada!
    ```
 
-   A request body works too: `curl -g -X GET --data-binary 'Grace' localhost:8080/v1/greet:hello`.
+   A request body works too: `curl -g -X GET --data-binary 'Grace' localhost:8080/act/greet:hello`.
 
 4. Try the wrong method. The host enforces the function/action split.
 
    ```sh
-   curl -gX POST localhost:8080/v1/greet:hello
+   curl -gX POST localhost:8080/act/greet:hello
    ```
 
    ```json
@@ -85,19 +85,19 @@ function invoke(input) {
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
-  'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript'
-curl -g 'localhost:8080/v1/greet:hello?input=Ada'
+  'localhost:8080/act/modules?verb=greet:hello&kind=function&lang=text/javascript'
+curl -g 'localhost:8080/act/greet:hello?input=Ada'
 ```
 
 ```json
 {"greeting":"Hello, Ada!","length":3}
 ```
 
-`GET /v1/greet:hello/code` with `Accept: text/javascript` returns the stored source. A script that does not parse is refused at upload with `422` and `restact_code: invalid-source`, and the stored version stays as it was:
+`GET /act/greet:hello/code` with `Accept: text/javascript` returns the stored source. A script that does not parse is refused at upload with `422` and `restact_code: invalid-source`, and the stored version stays as it was:
 
 ```sh
 curl -gX PUT -H 'Content-Type: text/javascript' --data-binary 'function invoke( {' \
-  localhost:8080/v1/greet:hello/code
+  localhost:8080/act/greet:hello/code
 ```
 
 ```json
@@ -120,10 +120,10 @@ function invoke(input) {
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/modules?verb=pages/%7Bid%7D:view&kind=action&lang=text/javascript'
-curl -gX POST localhost:8080/v1/pages/home:view
-curl -gX POST localhost:8080/v1/pages/home:view
-curl localhost:8080/v1/pages/home
+  'localhost:8080/act/modules?verb=pages/%7Bid%7D:view&kind=action&lang=text/javascript'
+curl -gX POST localhost:8080/act/pages/home:view
+curl -gX POST localhost:8080/act/pages/home:view
+curl localhost:8080/act/pages/home
 ```
 
 ```json
@@ -158,7 +158,7 @@ The `obj` object has these methods:
 | `obj.setSubject(name)`, `obj.setSubjectAt(path, name)` | Store the caller's real subject in a property (a `set` of it, same checks; refused for an anonymous caller, and for a caller without the `identity:disclose` scope on a pairwise host). Returns nothing. Feature `object-set-subject`. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |
 | `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
-| `obj.query(options)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix gives an empty page). See [Store and query object data](object-data.md). |
+| `obj.query(options)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`). See [Store and query object data](object-data.md). |
 
 A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes, sent with the type the deployment declares in `produces` (set `application/octet-stream` or the real type, since a script verb otherwise declares `application/json`):
 
@@ -189,7 +189,7 @@ function invoke(input) {
 On a host with no authentication configured, every caller is anonymous and the answer is `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`. Absent values are `undefined`, so `JSON.stringify` leaves them out. With a bearer token for `alice` that carries `roles: ["editor"]`:
 
 ```sh
-curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
+curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/act/util:whoami
 ```
 
 ```json
@@ -205,13 +205,13 @@ curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return i.toUpperCase(); }' \
-  'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
+  'localhost:8080/act/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
 
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return compose("util:shout", "hello " + i); }' \
-  'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
+  'localhost:8080/act/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
 
-curl -g 'localhost:8080/v1/util:greetLoud?input=ada'
+curl -g 'localhost:8080/act/util:greetLoud?input=ada'
 ```
 
 ```text
@@ -274,9 +274,50 @@ function invoke(input) {
 
 | Available | Not available |
 |---|---|
-| Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `atob`/`btoa`, `encodeURIComponent` | `fetch`, `XMLHttpRequest`, sockets, a filesystem, `URL`, `URLSearchParams`, `crypto`, `Headers`, `Request`, `Response`, `Blob`, `AbortController` |
-| `log` and `console.log`, `info`, `debug`, `warn` and `error` (below), `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb has the event grant), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | `setTimeout`, `setInterval`, `require`, ES `import`, `TextEncoder`, `TextDecoder`, `structuredClone` |
+| Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `Uint8Array.fromBase64`, `toBase64`, `fromHex` and `toHex`, iterator helpers, `atob`/`btoa`, `encodeURIComponent`, `performance.now`, `DOMException` | `fetch`, `XMLHttpRequest`, `WebSocket`, sockets, a filesystem, `Request`, `Response`, `FormData`, `Worker`, `WebAssembly` |
+| `TextEncoder`, `TextDecoder`, `crypto`, `structuredClone`, `URL`, `URLSearchParams`, `self`, `navigator.userAgent` and `reportError`, with the limits [below](#web-platform-globals) | `setTimeout`, `setInterval`, `setImmediate`, `require`, ES `import`, `Buffer`, `process`, `Intl`, `Temporal`, streams, `localStorage`, `indexedDB`; the rest are [listed below](#left-out-on-purpose) with a reason each |
+| `log` and `console.log`, `info`, `debug`, `warn` and `error` (below), `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb is deployed with `event=allow`), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | Other `console` methods (`table`, `group`, `time`, `assert`, `trace` and the rest) |
 | Promises: an `async` entry point, `.then`, `await` and `queueMicrotask` | Waiting on anything outside the call: a promise that never settles ends the call `422` `script-error` |
+
+### Web platform globals
+
+These are plain computation inside the call. None of them reaches the host, the network or storage, and none needs a grant. Detect them the way you would in a browser, with `typeof URL === "function"`: an older runner lacks them and a missing name is a `ReferenceError`, answered `422` `script-error`. A verb runs on the runner it was deployed with, so a verb deployed before an upgrade sees the new names only after you deploy it again.
+
+| Global | What it does, and where it differs from a browser |
+|---|---|
+| `TextEncoder` | `encode` and `encodeInto`, UTF-8 only. A lone surrogate becomes U+FFFD. |
+| `TextDecoder` | UTF-8 only: the label `utf-8` and the other WHATWG labels for UTF-8, any other label throws `RangeError`. `fatal`, `ignoreBOM` and `stream` work. Accepts any `ArrayBuffer` or view, so it reads what `obj.getBytes()` returns. |
+| `crypto` | `getRandomValues(view)` for integer views up to 65,536 bytes (a longer one throws `QuotaExceededError`) and `randomUUID()`, from the host's secure random source, not from `Math.random`. There is no `crypto.subtle`: a library that hashes or signs through it fails, so bundle a pure-JavaScript implementation or call a verb. |
+| `structuredClone(value)` | Plain objects, arrays, `Map`, `Set`, `Date`, `RegExp`, errors, wrapper primitives, `ArrayBuffer`, typed arrays and `DataView`, with cycles and shared references kept. A function, symbol, `Proxy`, `Promise`, `WeakMap` or `SharedArrayBuffer` throws `DataCloneError`. A non-empty `transfer` list throws too: nothing in one call has another realm to transfer to. |
+| `URL`, `URLSearchParams` | The WHATWG interfaces, including `URL.canParse` and `URL.parse`. A URL input may be at most 16 KiB of UTF-8 (16,384 bytes, a lone surrogate counting three): a longer one throws `TypeError` ("The URL is too long"), whether it is the constructor's input or base, an `href` or any other setter's value (the URL is left as it was). So does a `searchParams` change that would make the URL's query longer than that, or a change or setter that could take the URL past 53,248 bytes. `URL.canParse` answers `false` and `URL.parse` `null` for such an input, and a malformed one throws `TypeError` ("Invalid URL"). An `href` can be longer than the input limit, because percent-encoding makes a character up to nine bytes, and `new URL` then refuses it. A parse costs about 150 fuel a character (2.4M for 16,384 ASCII characters) and up to about 450 for characters that percent-encode to six bytes (3.7M for 8,192 of them), or 660 for nine (3.6M for 5,461 of them); the dearest input a search found, a 16 KiB user name of control characters, costs 7.1M. A host name with non-ASCII characters throws `TypeError`; write it in its `xn--` form. A special-scheme (`http`, `https`, `ws`, `wss`, `ftp`, `file`) host longer than 255 characters once percent-escapes are decoded, or with an `xn--` label longer than 63, throws the same `TypeError` ("The URL is too long"), as a `host` or `hostname` setter does. A `blob:` URL's `origin` is `"null"` when its inner URL is over these limits, and when it is not an `http`, `https` or `file` URL. There is no `createObjectURL`. |
+| `self` | The global object, as in a worker. Libraries use it to find the global. |
+| `navigator.userAgent` | The string `"restactd"`. Libraries read it to detect the runtime. |
+| `reportError(e)` | Writes `e` as `console.error` does. It dispatches no event. |
+
+`crypto.getRandomValues`, `crypto.randomUUID`, `Date.now` and `Math.random` give a different answer on each call, so a function that uses one is not deterministic between calls.
+
+### Left out on purpose
+
+Each of these either needs an event loop or an I/O source a call does not have, or has no use inside one synchronous call. Where a library needs one, bundle a pure-JavaScript equivalent.
+
+| Name | Why it is not there |
+|---|---|
+| `fetch`, `Request`, `Response`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `BroadcastChannel`, `Worker` | Network I/O and concurrency are capabilities the host grants. Outbound calls are mediated by the host ([egress](egress.md)); another verb is reached with `compose`. |
+| `setTimeout`, `setInterval`, `setImmediate` | There is no event loop, and the host's deadline owns wall-clock time. |
+| `EventTarget`, `Event`, `CustomEvent` | A single synchronous call has no event source. A library that extends `EventTarget` can bundle `event-target-shim`. |
+| `AbortController`, `AbortSignal` | They cancel I/O or timers, and nothing in a call can be cancelled from outside. |
+| `Headers` | It exists to carry fetch headers. An HTTP verb reads and sets headers through `request` and `response`. |
+| `Blob`, `File`, `FormData` | They have no consumer without fetch or streams. `Uint8Array` and `TextEncoder` cover byte work, and multipart parsing belongs to an HTTP verb. |
+| `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoderStream`, `TextDecoderStream`, `CompressionStream`, `DecompressionStream` | Streams need an event loop and backpressure. A native inflater is a decompression-bomb surface; bundle `fflate` if you need one. |
+| `MessageChannel`, `MessagePort`, `MessageEvent`, `ErrorEvent`, `onerror`, `onunhandledrejection` | There is no other realm to message and no global event. An unhandled rejection ends the call `422`. |
+| `performance.mark`, `performance.measure`, `PerformanceObserver` | A timeline nothing reads. `performance.now()` works. |
+| `console.table`, `group`, `time`, `assert`, `trace`, `dir`, `count` | They format for an interactive console. Use `log` and the five level methods. |
+| `crypto.subtle`, `CryptoKey`, `SubtleCrypto` | Left out by decision; see [`crypto`](#web-platform-globals) above. |
+| `URLPattern` | A large pattern compiler, and routing is the host's job. |
+| `WebAssembly` | The runner holds no second execution engine. Deploy the wasm as its own verb and `compose` it. |
+| `Intl`, `Temporal` | Locale and time-zone data run to megabytes. Format with `toISOString` or a bundled formatter. |
+| `Buffer`, `process`, `global`, `require` | Node APIs. `process.env` would expose the host's environment, and defining `process` or `global` flips libraries into their Node paths. Use `Uint8Array`, `TextEncoder`, `atob`, `globalThis` and `self`. There is no module loader; `restact deploy --lib` concatenates shared source ahead of a verb. |
+| `localStorage`, `sessionStorage`, `indexedDB`, `caches` | Storage is the `obj` capability. |
 
 `log(...)` and the `console` methods write one line to the host log: `log`, `console.log` and `console.info` at info level, and `console.debug`, `console.warn` and `console.error` at their own levels. Each takes any number of values, joined with a space. A string is written as itself, an `Error` as its name, message and stack, a function as `[Function: name]`, a symbol as `Symbol(description)`, any other object or array as its JSON, and anything else as `String(value)`. Formatting can run the verb's own code (a `toJSON`, a getter), so a value it cannot format, such as an object with a cycle or a BigInt inside it, a `toJSON` that throws, or a string argument with a lone surrogate, throws at the call, and nothing is written. The runner passes on at most the first 64 KiB of a line. The host drops a whole line longer than `RESTACT_GUEST_LOG_MAX_BYTES` (4096 bytes by default, counting its `[guest <route> log <level>]` prefix and after control characters are escaped, so each newline of a stack costs 4 bytes) and limits how many lines a tenant writes; a dropped line is counted, not written.
 
@@ -295,7 +336,7 @@ Source is parsed on every invocation, out of the run fuel, so keep hot scripts s
 
 The runner installs `obj`, `caller`, `log`, `compose`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. A release carries it too: `share/restactd/types/js/restact.d.ts` in the `restactd` archives (and at `/usr/local/share/restactd/types/js/` in the images), `share/restact/types/js/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
 
-The file declares what the runner exposes through the host. It does not declare `atob`, `btoa` or `performance`, which the QuickJS engine provides (see the table above). If a verb uses one, add your own declaration. `queueMicrotask` exists in the engine too and its callbacks run inside the call.
+The file declares what the runner exposes through the host. [`sdk/js/restact-web.d.ts`](../../sdk/js/restact-web.d.ts) declares the web globals above, plus `atob`, `btoa`, `performance` and `DOMException`, and is added the same way. `queueMicrotask` exists in the engine too and its callbacks run inside the call.
 
 ## Next steps
 

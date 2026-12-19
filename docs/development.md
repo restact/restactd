@@ -413,7 +413,7 @@ inherit the variable.
 
 | You want to… | Start in… |
 |---|---|
-| Add or change a route | `host/src/server/router.rs` (the axum router) and `host/src/server/dispatch.rs` (`handle_v1` dispatch). |
+| Add or change a route | `host/src/server/router.rs` (the axum router) and `host/src/server/dispatch.rs` (`handle_act` dispatch). |
 | Change how verbs resolve/bind | `host/src/registry.rs`. |
 | Add a capability or execution behavior | `host/src/wasm_exec.rs` (and a new gated WIT world in `wit/`). |
 | Add an executor backend | implement the `Executor` trait in `host/src/executors.rs`. |
@@ -441,5 +441,5 @@ inherit the variable.
 ## Where things live
 
 - Concepts and the why: [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md)
-- The normative wire format: the core [`draft-byrd-restact-protocol-00.md`](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md), its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft, listed in the [specification repository's README](https://github.com/restact/restact#specification-documents)
+- The [core protocol](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md) and the extensions in the [specification index](https://github.com/restact/restact#specification-documents) define the wire format.
 - Deferred work: [GitHub issues](https://github.com/restact/restactd/issues)

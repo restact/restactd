@@ -195,7 +195,8 @@ impl Host {
     }
 
     async fn invoke(&self, route: &str, deadline: Option<Duration>) -> Reply {
-        call(&self.st, "alice", "POST", &format!("/v1/{route}"), "application/octet-stream", Vec::new(), deadline).await
+        call(&self.st, "alice", "POST", &format!("/act/{route}"), "application/octet-stream", Vec::new(), deadline)
+            .await
     }
 
     /// One `/mcp` `tools/call` of `invoke_verb`, with the request deadline the timeout layer would set.
@@ -227,7 +228,7 @@ impl Host {
         tokio::spawn(async move {
             let t = Instant::now();
             let r =
-                call(&st, "alice", "POST", &format!("/v1/{route}"), "application/octet-stream", Vec::new(), deadline)
+                call(&st, "alice", "POST", &format!("/act/{route}"), "application/octet-stream", Vec::new(), deadline)
                     .await;
             (r, t.elapsed())
         })
@@ -743,7 +744,7 @@ async fn a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadlin
     // A padded component compiles slowly in a debug child, so the CPU and memory limits are not the refusal under test.
     let h = restart_with(Seed { store, home: tempfile::tempdir().unwrap() }, false, 60, 1024);
     h.flag("gate.1", "");
-    let uri = format!("/v1/{object}/o1");
+    let uri = format!("/act/{object}/o1");
     let t = Instant::now();
     let put = call(
         &h.st,
@@ -928,7 +929,7 @@ async fn an_http_functions_lazy_compile_ends_at_the_request_deadline() {
     assert!(crate::invoke::is_http_route(&h.st, &a), "the verb is served through the HTTP path");
     h.flag("gate.1", "");
     let t = Instant::now();
-    let uri = format!("/v1/{a}");
+    let uri = format!("/act/{a}");
     let get =
         call(&h.st, "alice", "GET", &uri, "application/octet-stream", Vec::new(), Some(Duration::from_millis(1500)));
     let r = tokio::time::timeout(Duration::from_secs(6), get).await;
@@ -988,14 +989,14 @@ async fn a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_
         Default::default(),
     );
     let put =
-        call(&pre, "alice", "PUT", &format!("/v1/{obj}"), "application/json", br#"{"k":"0"}"#.to_vec(), None).await;
+        call(&pre, "alice", "PUT", &format!("/act/{obj}"), "application/json", br#"{"k":"0"}"#.to_vec(), None).await;
     assert_eq!(put.status, StatusCode::CREATED, "seed {obj}: {}", put.text);
     let seed = seed_http(store, &[(&accessor, wat_unique(54), VerbKind::Action)]);
     let h = restart_http(seed);
     assert!(crate::invoke::is_http_route(&h.st, &accessor), "the accessor is served through the HTTP path");
     h.flag("gate.1", "");
     let t = Instant::now();
-    let uri = format!("/v1/{obj}");
+    let uri = format!("/act/{obj}");
     let put = call(
         &h.st,
         "alice",

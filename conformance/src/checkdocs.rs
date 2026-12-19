@@ -214,6 +214,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/OWNER-FIXED-OBJ" Core "Ownership is fixed";
     "AUTHZ/OWNER-FIXED-VERB" Core "Ownership is fixed";
     "AUTHZ/OWNER-GIVER-CODE" Core "Ownership is fixed";
+    "AUTHZ/POLICY-NESTED-ANCHOR" Objects "Prefix-inherited object policy";
     "AUTHZ/POLICY-OWNER-ONLY" Core "Authorization policy";
     "AUTHZ/POLICY-READBACK-OWNER" Core "Authorization policy";
     "AUTHZ/PY-COMPOSE-CALLER" Core "Execution identity";
@@ -450,7 +451,17 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-STRIPE" HttpVerbs "Scheme rules";
     "OPT/JS-OBJECT-DENY" Core "Capability Model";
+    "OPT/GRANT-FLAGS" Core "Verb declaration (deployment profile)";
     "OPT/LIM-03" Core "Resource Limits";
+    "OPT/OBJACCESS-01" Core "Native representation";
+    "OPT/OBJACCESS-02" Core "Native representation";
+    "OPT/OBJACCESS-03" Core "Native representation";
+    "OPT/OBJACCESS-04" Core "Native representation";
+    "OPT/OBJACCESS-05" Core "Native representation";
+    "OPT/OBJACCESS-06" Core "Native representation";
+    "OPT/OBJACCESS-INHERIT-01" Core "Native representation";
+    "OPT/OBJACCESS-SCOPE-01" Core "Native representation";
+    "OPT/OBJACCESS-GRANT-01" Core "Native representation";
     "OPT/OBJBIND-01" Objects "Object Binding";
     "OPT/OBJBIND-CASCADE" Objects "Object Binding";
     "OPT/OBJBIND-GATE" Objects "Object Binding";

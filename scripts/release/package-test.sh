@@ -18,8 +18,9 @@
 #       restact-<T>.txt, restact-conformance-<T>.txt, restactd-runners.txt. The product's file is packed byte-equal as
 #       THIRD-PARTY-LICENSES.txt (0644) at the top level beside LICENSE; the flag is required, and a missing or empty
 #       per-product file fails closed with nothing left in --out.
-#   --docs DIR also holds sdk/js/restact.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi (the repository root in a
-#       release): restactd and restactd-full carry them at share/restactd/types/{js/restact.d.ts,python/restact.pyi,python/__builtins__.pyi},
+#   --docs DIR also holds sdk/js/restact.d.ts, sdk/js/restact-web.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi (the
+#       repository root in a release): restactd and restactd-full carry them at
+#       share/restactd/types/{js/restact.d.ts,js/restact-web.d.ts,python/restact.pyi,python/__builtins__.pyi},
 #       restact at share/restact/types/... (same tails), all 0644 and byte-equal; restact-conformance and restactd-runners carry none.
 #       A missing or empty stub fails a product that ships them, naming the file, with nothing left in --out.
 #   Must run on macOS: do not rely on GNU tar flags or sha256sum (pack e.g. with python3 tarfile); this test inspects CONTENTS only.
@@ -45,7 +46,7 @@ printf 'cli\n' >"$in/restact"; printf 'conf\n' >"$in/restact-conformance"
 printf 'js\n' >"$in/runners/js_runner.wasm"; printf 'py\n' >"$in/runners/py_runner.wasm"; printf 'sums\n' >"$in/runners/SHA256SUMS"
 for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do printf '%s\n' "$f" >"$in/fix/$f"; done
 mkdir -p "$in/docs/sdk/js" "$in/docs/sdk/python"
-printf 'declare const obj: unknown;\n' >"$in/docs/sdk/js/restact.d.ts"; printf 'obj: object\n' >"$in/docs/sdk/python/restact.pyi"; printf 'from restact import obj\n' >"$in/docs/sdk/python/__builtins__.pyi"
+printf 'declare const obj: unknown;\n' >"$in/docs/sdk/js/restact.d.ts"; printf 'declare function atob(s: string): string;\n' >"$in/docs/sdk/js/restact-web.d.ts"; printf 'obj: object\n' >"$in/docs/sdk/python/restact.pyi"; printf 'from restact import obj\n' >"$in/docs/sdk/python/__builtins__.pyi"
 printf 'readme\n' >"$in/docs/README.md"; printf 'log\n' >"$in/docs/CHANGELOG.md"; printf 'lic\n' >"$in/docs/LICENSE"
 # The WebAssembly runner pair: sums written from inside the directory, bare names, C-locale byte order.
 mkwasm() { # DIR: a valid wasm-runner directory
@@ -113,7 +114,7 @@ PY
     restact)
       has "bin/$p" && ok "$p: bin/$p" || bad "$p: bin/$p missing"
       sh_files="$(printf '%s\n' "$L" | awk -v n="$name/share/" '$8=="f" && index($1, n)==1 {print substr($1, length(n) + 1)}' | tr '\n' ' ')"
-      [ "$sh_files" = "restact/types/js/restact.d.ts restact/types/python/__builtins__.pyi restact/types/python/restact.pyi " ] && ok "$p: the only files under share/ are the three stubs under share/restact/types/" || bad "$p: files under share/ are not exactly the three stubs: $sh_files" ;;
+      [ "$sh_files" = "restact/types/js/restact-web.d.ts restact/types/js/restact.d.ts restact/types/python/__builtins__.pyi restact/types/python/restact.pyi " ] && ok "$p: the only files under share/ are the four stubs under share/restact/types/" || bad "$p: files under share/ are not exactly the four stubs: $sh_files" ;;
     restact-conformance)
       has bin/restact-conformance && ok "$p: bin/restact-conformance" || bad "$p: binary missing"
       for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do has "share/restact-conformance/fixtures/$f" && ok "$p: fixtures/$f" || bad "$p: fixtures/$f missing"; done
@@ -142,13 +143,13 @@ PY
   # Editor stubs: the server flavours and the client carry them under their own share dir; the others none.
   case "$p" in restactd|restactd-full) sd=share/restactd/types ;; restact) sd=share/restact/types ;; *) sd="" ;; esac
   if [ -n "$sd" ]; then
-    for sf in js/restact.d.ts python/restact.pyi python/__builtins__.pyi; do
+    for sf in js/restact.d.ts js/restact-web.d.ts python/restact.pyi python/__builtins__.pyi; do
       has "$sd/$sf" && ok "$p: $sd/$sf" || bad "$p: $sd/$sf missing"
       chk "$p: $sd/$sf is the --docs sdk file, byte for byte" cmp "$in/docs/sdk/${sf%%/*}/${sf#*/}" "$tmp/xn-$p/$name/$sd/$sf"
       printf '%s\n' "$L" | awk -v n="$name/$sd/$sf" '$1==n && $2=="0o644"{f=1} END{exit !f}' && ok "$p: $sd/$sf is mode 0644" || bad "$p: $sd/$sf is not mode 0644 (or missing)"
     done
     nst="$(grep -c "/$sd/" <<<"$NAMES" || true)"
-    [ "$nst" = 5 ] && ok "$p: three stubs in two directories under $sd" || bad "$p: $nst entries under $sd, want 5 (js/, python/ and three files)"
+    [ "$nst" = 6 ] && ok "$p: four stubs in two directories under $sd" || bad "$p: $nst entries under $sd, want 6 (js/, python/ and four files)"
   else
     grep -qE '/types/|restact\.d\.ts|\.pyi' <<<"$NAMES" && bad "$p: carries editor stubs" || ok "$p: carries no editor stubs"
   fi
@@ -299,7 +300,7 @@ nn "restactd-runners without a LICENSE" restactd-runners "$in/notices" --runners
 unset NN_RE
 # Editor stubs: a missing or empty stub refuses a product that ships it, naming the file; the products that do not ship
 # them never read them.
-STUBF="sdk/js/restact.d.ts sdk/python/restact.pyi sdk/python/__builtins__.pyi"
+STUBF="sdk/js/restact.d.ts sdk/js/restact-web.d.ts sdk/python/restact.pyi sdk/python/__builtins__.pyi"
 for sf in $STUBF; do
   for how in missing empty; do
     rm -rf "$tmp/docs-st"; cp -R "$in/docs" "$tmp/docs-st"

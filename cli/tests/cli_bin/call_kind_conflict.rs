@@ -90,7 +90,7 @@ async fn an_explicit_flag_still_resolves_a_kind_conflict() {
     let url = h.url.clone();
     let (code, _o, err) = tokio::task::spawn_blocking(move || call(&url, &["--post"])).await.unwrap();
     assert_eq!(code, Some(0), "stderr: {err}");
-    assert_eq!(data_requests(&h), vec!["POST /v1/demo:shout".to_string()]);
+    assert_eq!(data_requests(&h), vec!["POST /act/demo:shout".to_string()]);
 }
 
 #[tokio::test]
@@ -99,5 +99,5 @@ async fn exact_routes_that_agree_on_kind_still_resolve() {
     let url = h.url.clone();
     let (code, _o, err) = tokio::task::spawn_blocking(move || call(&url, &[])).await.unwrap();
     assert_eq!(code, Some(0), "stderr: {err}");
-    assert_eq!(data_requests(&h), vec!["POST /v1/demo:shout".to_string()]);
+    assert_eq!(data_requests(&h), vec!["POST /act/demo:shout".to_string()]);
 }

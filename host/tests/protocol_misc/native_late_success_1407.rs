@@ -39,7 +39,7 @@ fn start(isolation: bool, atomic: bool) -> HostProc {
         ("late/m", r#"{"title":"old"}"#),
         ("latef/1", r#"{"title":"old","gone":"here"}"#),
     ] {
-        assert_eq!(h.put(&format!("/v1/{p}"), body), 201, "seed {p}");
+        assert_eq!(h.put(&format!("/act/{p}"), body), 201, "seed {p}");
     }
     h
 }
@@ -59,12 +59,12 @@ fn send(host: &HostProc, method: &str, path: &str, body: &str) -> (u16, String, 
 }
 
 fn act(host: &HostProc, input: Value) -> (u16, String) {
-    let (s, c, _) = send(host, "POST", "/v1/late/1:act", &input.to_string());
+    let (s, c, _) = send(host, "POST", "/act/late/1:act", &input.to_string());
     (s, c)
 }
 
 fn prop(host: &HostProc, path: &str, key: &str) -> Option<String> {
-    let (s, _, v) = send(host, "GET", &format!("/v1/{path}"), "");
+    let (s, _, v) = send(host, "GET", &format!("/act/{path}"), "");
     assert_eq!(s, 200, "GET {path}");
     v.get(key).and_then(|x| x.as_str()).map(str::to_string)
 }
@@ -100,7 +100,7 @@ struct Sse {
 impl Sse {
     fn open(host: &HostProc, topic: &str) -> Sse {
         let r = http()
-            .get(&format!("{}/v1/{topic}", host.base))
+            .get(&format!("{}/act/{topic}", host.base))
             .header("Accept", "text/event-stream")
             .call()
             .unwrap_or_else(|e| panic!("subscribe {topic}: {e}"));
@@ -160,7 +160,7 @@ fn late_bound_set(isolation: bool, atomic: bool) {
     let h = start(isolation, atomic);
     assert_eq!(act(&h, in_time("set")).0, 200, "{t}: control");
     assert_eq!(prop(&h, "late/1", "title").as_deref(), Some("v"), "{t}: the in-time write must land");
-    reset(&h, "/v1/late/1", r#"{"title":"old"}"#, &t);
+    reset(&h, "/act/late/1", r#"{"title":"old"}"#, &t);
     assert_timeout(act(&h, late("set")), &t);
     assert_eq!(prop(&h, "late/1", "title").as_deref(), Some("old"), "{t}: a late success committed its buffered write");
 }
@@ -171,7 +171,7 @@ fn late_set_at(isolation: bool, atomic: bool) {
     let h = start(isolation, atomic);
     assert_eq!(act(&h, in_time("set_at")).0, 200, "{t}: control");
     assert_eq!(prop(&h, "latef/1", "title").as_deref(), Some("v"), "{t}: the in-time write must land");
-    reset(&h, "/v1/latef/1", r#"{"title":"old","gone":"here"}"#, &t);
+    reset(&h, "/act/latef/1", r#"{"title":"old","gone":"here"}"#, &t);
     assert_timeout(act(&h, late("set_at")), &t);
     assert_eq!(prop(&h, "latef/1", "title").as_deref(), Some("old"), "{t}: a write started after the wall landed");
 }
@@ -200,7 +200,7 @@ fn late_publish(isolation: bool, atomic: bool) {
     assert_eq!(sse.until("ping", "ping"), 1, "{t}: the in-time publish must reach the stream");
     assert_timeout(act(&h, late("publish")), &t);
     // A later write is the barrier: any event the late call published precedes its onChange.
-    reset(&h, "/v1/latef/1", r#"{"title":"barrier","gone":"here"}"#, &t);
+    reset(&h, "/act/latef/1", r#"{"title":"barrier","gone":"here"}"#, &t);
     assert_eq!(sse.until("onChange", "ping"), 1, "{t}: a publish started after the wall reached the bus");
 }
 matrix!(late_publish_is_504_and_emits_no_event, late_publish);
@@ -211,7 +211,7 @@ fn late_compose_swallowed(isolation: bool, atomic: bool) {
     assert_eq!(act(&h, in_time("compose")).0, 200, "{t}: control");
     assert_eq!(prop(&h, "late/m", "marker").as_deref(), Some("child"), "{t}: the in-time child must run");
     // A PUT merges, so a null member is what clears the control's marker.
-    reset(&h, "/v1/late/m", r#"{"title":"old","marker":null}"#, &t);
+    reset(&h, "/act/late/m", r#"{"title":"old","marker":null}"#, &t);
     let mut input = late("compose");
     input["swallow"] = json!(true);
     assert_timeout(act(&h, input), &t);

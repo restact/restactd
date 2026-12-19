@@ -1,5 +1,5 @@
 {
-  "$comment": "Script-visible surface of the guest-imported WIT interfaces, as the JS (examples/js-runner) and Python (examples/py-runner) runners expose it. Checked by scripts/check-verb-types.py against sdk/js/restact.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi. A null side needs an exempt entry: an open issue number, or by_design with the reason. A row's value_params and value_return name the parameters and the return the runners carry as a typed property value (feature typed-values), and value_fields names the query-row members that do; both stubs must type those with the tier's value_types alias, never string. Positions absent from these lists (a query predicate value, a cursor, compose and publish text, verb input) are strings.",
+  "$comment": "Script-visible surface of the guest-imported WIT interfaces, as the JS (examples/js-runner) and Python (examples/py-runner) runners expose it. Checked by scripts/check-verb-types.py against sdk/js/restact.d.ts, sdk/js/restact-web.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi. A null side needs an exempt entry: an open issue number, or by_design with the reason. A row's value_params and value_return name the parameters and the return the runners carry as a typed property value (feature typed-values), and value_fields names the query-row members that do; both stubs must type those with the tier's value_types alias, never string. Positions absent from these lists (a query predicate value, a cursor, compose and publish text, verb input) are strings. The web list names the web-platform globals the JS runner provides (sdk/js/restact-web.d.ts): those examples/js-runner/src/web/mod.rs registers, self, and the engine's own (the engine list); each must be in the runner's PINNED_GLOBALS.",
   "version": 1,
   "functions": {
     "host.log": {
@@ -173,5 +173,24 @@
       "console.warn"
     ],
     "py": []
+  },
+  "web": {
+    "js": [
+      "DOMException",
+      "TextDecoder",
+      "TextEncoder",
+      "URL",
+      "URLSearchParams",
+      "atob",
+      "btoa",
+      "crypto",
+      "navigator",
+      "performance",
+      "queueMicrotask",
+      "reportError",
+      "self",
+      "structuredClone"
+    ],
+    "engine": ["DOMException", "atob", "btoa", "performance", "queueMicrotask"]
   }
 }

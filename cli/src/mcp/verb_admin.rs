@@ -178,8 +178,10 @@ pub(crate) async fn call(
     host: &HostClient,
     bearer: Option<&str>,
     options: RequestOptions,
+    report: &restact::host::EchoReport,
 ) -> Result<CallToolResult, McpError> {
-    let call = host.with_bearer(bearer).with_options(options);
+    let call = crate::mcp::write_scope::apply_class(host.with_bearer(bearer).with_options(options), name)
+        .with_echo_report(report);
     match name {
         crate::mcp::admin_tools::GET_VERB => {
             let args: VerbArgs = deserialize_args(arguments, name)?;
@@ -363,6 +365,30 @@ pub(crate) async fn call(
                 ));
             }
             match call.read_object(&format!("{}?meta=provenance", args.path)).await {
+                Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
+                Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
+                Err(err) => tools::host_failure(err),
+            }
+        }
+        crate::mcp::admin_tools::GET_ACCESS => {
+            let args: PathArgs = deserialize_args(arguments, name)?;
+            crate::mcp::forge::require_non_empty("path", &args.path)?;
+            crate::mcp::route::data_path("path", &args.path)?;
+            let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
+                Ok(doc) => doc,
+                Err(timed_out) => return Ok(timed_out),
+            };
+            if !doc.service.has_feature(restact::host::OBJECT_ACCESS_READ) {
+                return Ok(tool_error(
+                    "get_access unavailable",
+                    &format!(
+                        "get_access needs the host's `{}` feature, which this host \
+                         does not advertise; nothing was sent",
+                        restact::host::OBJECT_ACCESS_READ
+                    ),
+                ));
+            }
+            match call.read_object(&format!("{}?meta=access", args.path)).await {
                 Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),

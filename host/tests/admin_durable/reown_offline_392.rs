@@ -280,12 +280,12 @@ impl Host {
         (resp.status().as_u16(), resp.body_mut().read_to_string().unwrap_or_default())
     }
     fn put(&self, tok: Option<&str>, path: &str) -> u16 {
-        self.call(tok, "PUT", &format!("/v1/{path}"), "application/json", br#"{"k":"v"}"#).0
+        self.call(tok, "PUT", &format!("/act/{path}"), "application/json", br#"{"k":"v"}"#).0
     }
     /// Deploy a JS verb; `{`/`}` in the route are percent-encoded here.
     fn deploy(&self, tok: Option<&str>, verb: &str, src: &str, extra: &str) -> u16 {
         let v = verb.replace('{', "%7B").replace('}', "%7D");
-        let q = format!("/v1/modules?verb={v}&kind=action&object=allow&lang=text/javascript&wall_ms=30000{extra}");
+        let q = format!("/act/modules?verb={v}&kind=action&object=allow&lang=text/javascript&wall_ms=30000{extra}");
         self.call(tok, "POST", &q, "text/javascript", src.as_bytes()).0
     }
     fn json(&self, tok: &str, path: &str) -> serde_json::Value {
@@ -643,7 +643,7 @@ fn d1_value_refusals_exit_2_with_the_routes_reason_and_before_the_store_is_opene
         ("to anonymous", "bob", "anonymous", "ws/acme", "'to' must not be 'anonymous'"),
         ("to client:", "bob", "client:svc", "ws/acme", "'to' must not begin 'client:' (reserved for client actors)"),
         ("leading slash", "bob", "alice", "/ws/acme", PATH_MSG),
-        ("v1 prefix", "bob", "alice", "v1/ws", PATH_MSG),
+        ("act prefix", "bob", "alice", "act/ws", PATH_MSG),
         ("verb segment", "bob", "alice", "ws/acme:v", PATH_MSG),
         ("reserved topic", "bob", "alice", "ws/@topic", PATH_MSG),
         ("dot-dot", "bob", "alice", "ws/../x", PATH_MSG),
@@ -844,13 +844,13 @@ fn d1_no_executor_no_verb_runs_and_no_hook_fires() {
     let h = boot(d.path(), &auth_env(INPROC, &[]));
     let carol = mint("carol");
     std::thread::sleep(Duration::from_millis(500));
-    let hits = h.json(&carol, "/v1/carol/hits");
+    let hits = h.json(&carol, "/act/carol/hits");
     assert!(!hits.to_string().contains("fired_"), "a hook fired during the move: {hits}");
     // Control: a create under the same pattern does fire the hook (a bounded wait).
     assert_eq!(h.put(Some(&carol), "ws/acme/deep/zz") / 100, 2, "carol creates under the hook");
     let end = Instant::now() + Duration::from_secs(30);
     loop {
-        let hits = h.json(&carol, "/v1/carol/hits");
+        let hits = h.json(&carol, "/act/carol/hits");
         if hits.to_string().contains("fired_ws_acme_deep_zz") {
             break;
         }
@@ -869,11 +869,11 @@ fn d1_no_executor_no_verb_runs_and_no_hook_fires() {
 fn assert_moved_state(h: &Host, subject: &str, history: &BTreeMap<String, serde_json::Value>) {
     let (alice, bob, carol) = (mint("alice"), mint("bob"), mint("carol"));
     let owner = |tok: &str, p: &str| -> String {
-        let v = h.json(tok, &format!("/v1/{p}?meta=policy"));
+        let v = h.json(tok, &format!("/act/{p}?meta=policy"));
         v["owner"].as_str().unwrap_or("anonymous").to_string()
     };
     let verb_owner = |tok: &str, route: &str| -> String {
-        let v = h.json(tok, &format!("/v1/{}/policy", enc(route)));
+        let v = h.json(tok, &format!("/act/{}/policy", enc(route)));
         v["owner"].as_str().unwrap_or("<none>").to_string()
     };
     for p in ["ws/acme", "ws/acme/x", "ws/acme/deep/y", "ws/acme/secrets/k"] {
@@ -887,24 +887,24 @@ fn assert_moved_state(h: &Host, subject: &str, history: &BTreeMap<String, serde_
     assert_eq!(verb_owner(&bob, "ws/acme0:v"), "bob", "a sibling's verb stays");
     assert_eq!(verb_owner(&carol, "ws/acme:cv"), "carol", "another owner's verb stays");
     // Elevation is cleared (ADR-0111 D4): no runsAs, no invoker grant.
-    let m = h.json(&alice, &format!("/v1/{}/meta", enc("ws/acme:elev")));
+    let m = h.json(&alice, &format!("/act/{}/meta", enc("ws/acme:elev")));
     assert!(m["verb"].get("runsAs").is_none(), "runs_as is cleared: {m}");
     assert!(m["verb"].get("invoker").is_none(), "the invoker grant is cleared: {m}");
     // A lifecycle hook is paused; a plain verb is not.
     for hook in ["ws/acme/{id}:onCreate", "ws/acme/x:onCreate"] {
-        let m = h.json(&alice, &format!("/v1/{}/meta", enc(hook)));
+        let m = h.json(&alice, &format!("/act/{}/meta", enc(hook)));
         assert_eq!(m["verb"]["paused"], serde_json::json!(true), "{hook} is paused: {m}");
     }
-    let m = h.json(&alice, &format!("/v1/{}/meta", enc("ws/acme:v")));
+    let m = h.json(&alice, &format!("/act/{}/meta", enc("ws/acme:v")));
     assert!(m["verb"].get("paused").is_none(), "a plain verb is not paused: {m}");
     // Deployer and history are kept.
     for (route, before) in history {
-        let after = h.json(&alice, &format!("/v1/{}/history", enc(route)));
+        let after = h.json(&alice, &format!("/act/{}/history", enc(route)));
         assert_eq!(after["deployedBy"], before["deployedBy"], "{route}: deployedBy is kept");
         assert_eq!(after["history"], before["history"], "{route}: history is kept");
     }
     // Provenance: a moved object's `updated.subject` names the actor and carries no `actor`.
-    let p = h.json(&alice, "/v1/ws/acme/x?meta=provenance");
+    let p = h.json(&alice, "/act/ws/acme/x?meta=provenance");
     assert_eq!(p["updated"]["subject"], serde_json::json!(subject), "updated.subject: {p}");
     assert!(p["updated"].get("actor").is_none(), "no actor on a reown stamp: {p}");
     assert_eq!(p["created"]["subject"], serde_json::json!("bob"), "created is untouched: {p}");
@@ -921,7 +921,7 @@ fn capture_history(h: &Host) -> BTreeMap<String, serde_json::Value> {
     let bob = mint("bob");
     ["ws/acme:v", "ws/acme:elev"]
         .iter()
-        .map(|r| (r.to_string(), h.json(&bob, &format!("/v1/{}/history", enc(r)))))
+        .map(|r| (r.to_string(), h.json(&bob, &format!("/act/{}/history", enc(r)))))
         .collect()
 }
 
@@ -935,7 +935,7 @@ fn seeded_hooks_record_a_hit_when_they_fire() {
     assert_eq!(h.put(Some(&carol), "ws/acme/deep/zz") / 100, 2);
     let end = Instant::now() + Duration::from_secs(30);
     loop {
-        let hits = h.json(&carol, "/v1/carol/hits");
+        let hits = h.json(&carol, "/act/carol/hits");
         if hits.to_string().contains("fired_ws_acme_deep_zz") {
             break;
         }
@@ -1091,7 +1091,7 @@ fn d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint() {
         o.dump()
     );
     assert_eq!(h.get(None, "/healthz").0, 200, "the server keeps answering /healthz");
-    let (c, _) = h.get(Some(&mint("bob")), "/v1/ws/acme?meta=policy");
+    let (c, _) = h.get(Some(&mint("bob")), "/act/ws/acme?meta=policy");
     assert_eq!(c, 200);
     h.stop();
 
@@ -1753,9 +1753,9 @@ fn d5_a_full_pair_skips_and_counts_the_slot() {
         if !dry {
             assert!(o.stderr.contains("1 secret slots skipped"), "{}", o.dump());
             let h = boot(d.path(), &auth_env(INPROC, &[]));
-            let v = h.json(&mint("bob"), "/v1/ws/acme/secrets/k?meta=policy");
+            let v = h.json(&mint("bob"), "/act/ws/acme/secrets/k?meta=policy");
             assert_eq!(v["owner"], "bob", "the slot stays with from: {v}");
-            let v = h.json(&mint("alice"), "/v1/ws/acme/x?meta=policy");
+            let v = h.json(&mint("alice"), "/act/ws/acme/x?meta=policy");
             assert_eq!(v["owner"], "alice", "control: the other objects moved: {v}");
         }
     }
@@ -2063,7 +2063,7 @@ fn pg_the_move_and_parity_with_the_http_route() {
             Outcome::Booted(h) => h,
             Outcome::Exited { code, stderr } => panic!("{tag} host exited ({code:?}):\n{stderr}"),
         };
-        let p = h.json(&mint("alice"), "/v1/ws/acme/x?meta=provenance");
+        let p = h.json(&mint("alice"), "/act/ws/acme/x?meta=provenance");
         assert_eq!(p["updated"]["subject"], "restactd:reown", "{tag} {p}");
         assert!(p["updated"].get("actor").is_none(), "{tag} {p}");
         h.stop();
@@ -2146,7 +2146,7 @@ fn pg_a_live_node_converges() {
         Outcome::Exited { code, stderr } => panic!("node exited ({code:?}):\n{stderr}"),
     };
     let (alice, bob, carol) = (mint("alice"), mint("bob"), mint("carol"));
-    let hook = format!("/v1/{}/meta", enc("ws/acme/{id}:onCreate"));
+    let hook = format!("/act/{}/meta", enc("ws/acme/{id}:onCreate"));
     let m = node.json(&bob, &hook);
     assert!(m["verb"].get("paused").is_none(), "control: the hook is live before the move: {m}");
     let o = pg::go_pg(&db, "bob", "alice", "ws/acme", &["--subtree", "--yes"]);

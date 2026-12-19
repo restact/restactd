@@ -168,7 +168,7 @@ impl Fx {
     }
 
     pub(crate) async fn put(&self, who: &str, path: &str, body: &str) -> Resp {
-        self.call("PUT", &format!("/v1/{path}"), who, Some("application/json"), body.as_bytes()).await
+        self.call("PUT", &format!("/act/{path}"), who, Some("application/json"), body.as_bytes()).await
     }
 
     pub(crate) async fn must_put(&self, who: &str, path: &str, body: &str) {
@@ -186,13 +186,13 @@ impl Fx {
     /// refused `409`, so this is the only way a stored descendant keeps its history past its anchor.
     async fn delete_past_the_walk(&self, raced: &FaultStore, who: &str, path: &str) {
         raced.empty_queries(true);
-        let r = self.call("DELETE", &format!("/v1/{path}"), who, None, b"").await;
+        let r = self.call("DELETE", &format!("/act/{path}"), who, None, b"").await;
         raced.empty_queries(false);
         assert!(r.status.is_success(), "setup DELETE {path}: {} {}", r.status, r.text());
     }
 
     async fn delete(&self, who: &str, path: &str) {
-        let r = self.call("DELETE", &format!("/v1/{path}"), who, None, b"").await;
+        let r = self.call("DELETE", &format!("/act/{path}"), who, None, b"").await;
         assert!(r.status.is_success(), "setup DELETE {path}: {} {}", r.status, r.text());
     }
 
@@ -226,7 +226,7 @@ impl Fx {
     }
 
     async fn try_delete(&self, who: &str, path: &str) -> Resp {
-        self.call("DELETE", &format!("/v1/{path}"), who, None, b"").await
+        self.call("DELETE", &format!("/act/{path}"), who, None, b"").await
     }
 
     pub(crate) fn mark(&self, path: &str) -> Option<(String, u64)> {
@@ -240,8 +240,8 @@ impl Fx {
     pub(crate) async fn sse(&self, who: &str, topic: &str, cur: Cur, until: &str) -> Stream {
         use tokio_stream::StreamExt;
         let uri = match cur {
-            Cur::After(n) => format!("/v1/{topic}?after={n}"),
-            _ => format!("/v1/{topic}"),
+            Cur::After(n) => format!("/act/{topic}?after={n}"),
+            _ => format!("/act/{topic}"),
         };
         let mut b = Request::builder()
             .method("GET")
@@ -381,10 +381,10 @@ async fn the_mark_is_invisible_unwritable_and_outside_the_etag() {
         let value = fx.stored(&o)[FLOOR].as_str().unwrap().to_string();
 
         let uris = [
-            format!("/v1/{o}"),
-            format!("/v1/{o}?meta=policy"),
-            format!("/v1/{o}?meta=provenance"),
-            format!("/v1?prefix={}/", fx.root),
+            format!("/act/{o}"),
+            format!("/act/{o}?meta=policy"),
+            format!("/act/{o}?meta=provenance"),
+            format!("/act?prefix={}/", fx.root),
         ];
         for u in &uris {
             let r = fx.get(&fx.alice, u).await;
@@ -398,12 +398,12 @@ async fn the_mark_is_invisible_unwritable_and_outside_the_etag() {
         assert_eq!(fx.mark(&o).map(|m| m.1), Some(seq), "[{n}] and writes nothing");
 
         let tag = |r: &Resp| r.headers.get(header::ETAG).expect("etag").to_str().unwrap().to_string();
-        let t0 = tag(&fx.get(&fx.alice, &format!("/v1/{o}")).await);
+        let t0 = tag(&fx.get(&fx.alice, &format!("/act/{o}")).await);
         let mut attrs = fx.stored(&o);
         attrs.insert(FLOOR.to_string(), json!(format!("planted:{}", seq + 1000)));
         fx.st.store.put_attrs(&o, &attrs).expect("plant");
         assert_eq!(
-            tag(&fx.get(&fx.alice, &format!("/v1/{o}")).await),
+            tag(&fx.get(&fx.alice, &format!("/act/{o}")).await),
             t0,
             "[{n}] ADR-0158 D3: the mark is outside the ETag basis"
         );
@@ -1168,7 +1168,7 @@ async fn a_tombstone_that_cannot_be_written_refuses_the_delete_with_503() {
         assert!(r.text().contains("unavailable"), "[{n}] {}", r.text());
         assert_eq!(fx.stored(&a), before, "[{n}] nothing was deleted");
         assert_eq!(
-            fx.get(&fx.alice, &format!("/v1/{a}")).await.status,
+            fx.get(&fx.alice, &format!("/act/{a}")).await.status,
             StatusCode::OK,
             "[{n}] the anchor is still readable"
         );
@@ -1297,7 +1297,7 @@ async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
         let key = format!("@replay-floor/{a}");
         for method in ["GET", "PUT", "PATCH", "DELETE"] {
             let ct = (method != "GET" && method != "DELETE").then_some("application/json");
-            let r = fx.call(method, &format!("/v1/{key}"), &fx.alice, ct, br#"{"k":"v"}"#).await;
+            let r = fx.call(method, &format!("/act/{key}"), &fx.alice, ct, br#"{"k":"v"}"#).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {method} on the reserved key: {}", r.text());
             assert!(
                 !r.text().contains("$replay-floor") && !r.text().contains(&mark.0),
@@ -1309,10 +1309,10 @@ async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
         let s = fx.sse(&fx.alice, &key, Cur::Fresh, "").await;
         assert_ne!(s.status, StatusCode::OK, "[{n}] an event subscription on the reserved key: {}", s.text);
         for uri in [
-            "/v1".to_string(),
-            "/v1?prefix=@replay-floor/".to_string(),
-            format!("/v1?prefix={}/", fx.root),
-            "/v1?prefix=%40replay".to_string(),
+            "/act".to_string(),
+            "/act?prefix=@replay-floor/".to_string(),
+            format!("/act?prefix={}/", fx.root),
+            "/act?prefix=%40replay".to_string(),
         ] {
             let r = fx.get(&fx.alice, &uri).await;
             assert!(
@@ -1321,7 +1321,7 @@ async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
                 r.text()
             );
         }
-        let listed = fx.get(&fx.alice, &format!("/v1?prefix={}/", fx.root)).await;
+        let listed = fx.get(&fx.alice, &format!("/act?prefix={}/", fx.root)).await;
         assert!(
             listed.text().contains(&x),
             "[{n}] control: the listing shows the surviving descendant: {}",

@@ -302,7 +302,7 @@ impl Fx {
         ctype: Option<&str>,
         body: Vec<u8>,
     ) -> Resp {
-        let mut b = Request::builder().method(method).uri(format!("/v1/{path}"));
+        let mut b = Request::builder().method(method).uri(format!("/act/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }

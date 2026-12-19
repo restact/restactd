@@ -39,7 +39,7 @@ pub(crate) async fn serve(
     if governed_creation_refused() {
         return Err(BootError::refused("RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"));
     }
-    // A custom route under `/v1` would shadow the object plane: refuse to start.
+    // A custom route under `/act` would shadow the object plane: refuse to start.
     if let Err(e) = builder.check_routes() {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
@@ -89,6 +89,14 @@ pub(crate) async fn serve(
     if cors_origins.lists_null() {
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_CORS_ALLOW_ORIGIN lists \"null\"; the opaque origin is never treated as listed by the cross-origin check");
     }
+    // restactd#1863: the origin of an MCP resource uri; a malformed value refuses boot.
+    let public_origin = match origin_guard::parse_public_origin(std::env::var_os("RESTACT_PUBLIC_ORIGIN").as_deref()) {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
     // restactd#862: the route length bound; a bad value refuses boot before the store opens.
     let max_route_bytes =
         match crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref()) {
@@ -813,6 +821,7 @@ pub(crate) async fn serve(
     let claim_capacity = shared.claim_capacity();
     let state = Arc::new(AppState {
         max_route_bytes,
+        public_origin,
         host_allowlist,
         cors_origins: cors_origins.clone(),
         // ADR-0109 D12: the boot's resolved liveness (switch not off AND able to
@@ -1039,7 +1048,7 @@ pub(crate) async fn serve(
             move |req: axum::extract::Request, next: axum::middleware::Next| async move {
                 // restact#215(a): a HARD deadline on the whole request-body transfer, on
                 // EVERY route including the SSE-subscribe shape that is exempt from the
-                // timeout below (`handle_v1` still buffers its body, so a trickled body
+                // timeout below (`handle_act` still buffers its body, so a trickled body
                 // would otherwise hold a global concurrency permit indefinitely).
                 // A cut body is flagged so the response is the 408 `timeout` problem, not axum's
                 // 400 text/plain extractor rejection.
@@ -1079,7 +1088,7 @@ pub(crate) async fn serve(
                                 StatusCode::GATEWAY_TIMEOUT,
                                 "timeout",
                                 "request exceeded the deadline".into(),
-                                "/v1",
+                                "/act",
                             )
                         }
                     }
@@ -1094,7 +1103,7 @@ pub(crate) async fn serve(
                         StatusCode::REQUEST_TIMEOUT,
                         "timeout",
                         "request body exceeded the deadline".into(),
-                        "/v1",
+                        "/act",
                     );
                     for (k, v) in resp.headers() {
                         if k.as_str().starts_with("access-control-") || k == axum::http::header::VARY {

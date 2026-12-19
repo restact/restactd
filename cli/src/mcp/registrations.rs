@@ -131,7 +131,7 @@ pub(crate) async fn call(
     host: &HostClient,
     bearer: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
-    let call = host.with_bearer(bearer);
+    let call = crate::mcp::write_scope::apply_class(host.with_bearer(bearer), name);
     match name {
         crate::mcp::admin_tools::CREATE_SCHEDULE => {
             let args: CreateScheduleArgs = deserialize_args(arguments, name)?;
@@ -149,7 +149,7 @@ pub(crate) async fn call(
                 return Ok(missing_feature(name, "`schedules` feature"));
             }
             let body = json!({"target": target, "intervalSeconds": interval});
-            finish(call.registry_request(reqwest::Method::POST, "/v1/schedules", Some(&body)).await, |b| {
+            finish(call.registry_request(reqwest::Method::POST, "/act/schedules", Some(&body)).await, |b| {
                 created("schedule", b)
             })
         }
@@ -187,7 +187,7 @@ pub(crate) async fn call(
                 ));
             }
             finish(
-                call.registry_request(reqwest::Method::POST, "/v1/subscriptions", Some(&Value::Object(body))).await,
+                call.registry_request(reqwest::Method::POST, "/act/subscriptions", Some(&Value::Object(body))).await,
                 |b| created("subscription", b),
             )
         }
@@ -201,7 +201,7 @@ pub(crate) async fn call(
                 if !doc.service.has_feature(token) {
                     continue;
                 }
-                match call.registry_request(reqwest::Method::GET, &format!("/v1/{key}"), None).await {
+                match call.registry_request(reqwest::Method::GET, &format!("/act/{key}"), None).await {
                     Ok(Invocation::Ok { body, .. }) => {
                         // The host wraps the list under its own key; tolerate a bare array.
                         let list = body.get(key).cloned().unwrap_or(body);
@@ -243,7 +243,7 @@ pub(crate) async fn call(
             }
             let id = args.id;
             finish(
-                call.registry_request(reqwest::Method::DELETE, &format!("/v1/{collection}/{id}"), None).await,
+                call.registry_request(reqwest::Method::DELETE, &format!("/act/{collection}/{id}"), None).await,
                 |_| {
                     let mut result =
                         CallToolResult::success(vec![ContentBlock::text(format!("Deleted {collection} {id}."))]);

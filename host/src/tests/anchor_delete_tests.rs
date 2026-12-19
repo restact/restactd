@@ -61,7 +61,7 @@ impl Fx {
     }
 
     async fn call(&self, method: &str, path: &str, who: Option<&str>, if_match: Option<&str>, body: &str) -> Resp {
-        let mut b = Request::builder().method(method).uri(format!("/v1/{path}"));
+        let mut b = Request::builder().method(method).uri(format!("/act/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }

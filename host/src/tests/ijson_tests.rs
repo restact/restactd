@@ -73,7 +73,7 @@ fn sites(tag: &str) -> Vec<Site> {
         Site {
             name: "data-plane PUT",
             method: "PUT",
-            uri: format!("/v1/ij{tag}/doc"),
+            uri: format!("/act/ij{tag}/doc"),
             ctype: json,
             top: r#"{"v":"1","v":"2"}"#.into(),
             nested: None,
@@ -81,7 +81,7 @@ fn sites(tag: &str) -> Vec<Site> {
         Site {
             name: "data-plane PUT ($policy member)",
             method: "PUT",
-            uri: format!("/v1/ij{tag}/pol"),
+            uri: format!("/act/ij{tag}/pol"),
             ctype: json,
             top: r#"{"v":"1","$policy":{"read":["owner"]},"$policy":{"read":["public"]}}"#.into(),
             nested: Some(r#"{"v":"1","$policy":{"read":["owner"],"read":["public"]}}"#.into()),
@@ -89,7 +89,7 @@ fn sites(tag: &str) -> Vec<Site> {
         Site {
             name: "verb policy PUT",
             method: "PUT",
-            uri: format!("/v1/ij{tag}/1:v/policy"),
+            uri: format!("/act/ij{tag}/1:v/policy"),
             ctype: json,
             top: r#"{"execute":"owner","execute":"public"}"#.into(),
             nested: None,
@@ -97,7 +97,7 @@ fn sites(tag: &str) -> Vec<Site> {
         Site {
             name: "verb props PUT",
             method: "PUT",
-            uri: format!("/v1/ij{tag}/1:v/props"),
+            uri: format!("/act/ij{tag}/1:v/props"),
             ctype: json,
             top: r#"{"dataProperties":[{"name":"p"}],"dataProperties":[{"name":"q"}]}"#.into(),
             nested: Some(r#"{"dataProperties":[{"name":"p","name":"q"}]}"#.into()),
@@ -105,7 +105,7 @@ fn sites(tag: &str) -> Vec<Site> {
         Site {
             name: "verb rollback POST",
             method: "POST",
-            uri: format!("/v1/ij{tag}/1:v/rollback"),
+            uri: format!("/act/ij{tag}/1:v/rollback"),
             ctype: json,
             top: r#"{"sha256":"aa","sha256":"bb"}"#.into(),
             nested: None,
@@ -113,7 +113,7 @@ fn sites(tag: &str) -> Vec<Site> {
         Site {
             name: "sub-token mint",
             method: "POST",
-            uri: "/v1/tokens/sub".into(),
+            uri: "/act/tokens/sub".into(),
             ctype: json,
             top: format!(r#"{{"prefix":"ij{tag}","prefix":"other"}}"#),
             nested: Some(format!(r#"{{"prefix":"ij{tag}","extra":{{"x":1,"x":2}}}}"#)),
@@ -121,7 +121,7 @@ fn sites(tag: &str) -> Vec<Site> {
         Site {
             name: "grant create",
             method: "POST",
-            uri: "/v1/tokens/grants".into(),
+            uri: "/act/tokens/grants".into(),
             ctype: json,
             top: r#"{"actor":"bob","actor":"carol"}"#.into(),
             nested: Some(r#"{"actor":"bob","extra":{"x":1,"x":2}}"#.into()),
@@ -129,7 +129,7 @@ fn sites(tag: &str) -> Vec<Site> {
         Site {
             name: "grant patch",
             method: "PATCH",
-            uri: "/v1/tokens/grants/no-such-grant".into(),
+            uri: "/act/tokens/grants/no-such-grant".into(),
             ctype: json,
             top: r#"{"label":"a","label":"b"}"#.into(),
             nested: Some(r#"{"label":"a","extra":{"x":1,"x":2}}"#.into()),
@@ -137,7 +137,7 @@ fn sites(tag: &str) -> Vec<Site> {
         Site {
             name: "grant redeem",
             method: "POST",
-            uri: "/v1/tokens/grants/redeem".into(),
+            uri: "/act/tokens/grants/redeem".into(),
             ctype: json,
             top: r#"{"code":"c","code":"d","code_verifier":"v"}"#.into(),
             nested: Some(r#"{"code":"c","code_verifier":"v","extra":{"x":1,"x":2}}"#.into()),
@@ -145,7 +145,7 @@ fn sites(tag: &str) -> Vec<Site> {
         Site {
             name: "schedule registration",
             method: "POST",
-            uri: "/v1/schedules".into(),
+            uri: "/act/schedules".into(),
             ctype: json,
             top: format!(r#"{{"target":"ij{tag}:a","target":"ij{tag}:b","intervalSeconds":10}}"#),
             nested: Some(format!(r#"{{"target":"ij{tag}:a","intervalSeconds":10,"extra":{{"x":1,"x":2}}}}"#)),
@@ -153,7 +153,7 @@ fn sites(tag: &str) -> Vec<Site> {
         Site {
             name: "subscription registration",
             method: "POST",
-            uri: "/v1/subscriptions".into(),
+            uri: "/act/subscriptions".into(),
             ctype: json,
             top: format!(r#"{{"target":"ij{tag}:a","target":"ij{tag}:b","topic":"t"}}"#),
             nested: Some(format!(r#"{{"target":"ij{tag}:a","topic":"t","extra":{{"x":1,"x":2}}}}"#)),
@@ -251,7 +251,7 @@ async fn ijson_disabled_registration_surface_answers_501_before_the_repeat_check
         let r = raw(
             &st,
             "POST",
-            "/v1/subscriptions",
+            "/act/subscriptions",
             Some(&alice),
             "application/json",
             r#"{"target":"x:a","target":"x:b","topic":"t"}"#,

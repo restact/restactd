@@ -151,7 +151,7 @@ struct Fx {
 }
 
 async fn put_open(w: &W, tok: &str, name: &str, body: Value) {
-    let r = w.req("PUT", &format!("/v1/{name}"), Some(tok), Some(body)).await;
+    let r = w.req("PUT", &format!("/act/{name}"), Some(tok), Some(body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "setup {name}: {}", r.text);
 }
 
@@ -159,7 +159,7 @@ async fn deploy_script(w: &W, tok: &str, route: &str, lang: &str, exec: &str, ex
     let r = w
         .raw(
             "POST",
-            &format!("/v1/modules?verb={route}&kind=action&exec={exec}&lang={lang}&wall_ms=30000&{extra}"),
+            &format!("/act/modules?verb={route}&kind=action&exec={exec}&lang={lang}&wall_ms=30000&{extra}"),
             tok,
             lang,
             src.as_bytes().to_vec(),
@@ -172,7 +172,7 @@ async fn deploy_wasm(w: &W, tok: &str, route: &str, extra: &str, bytes: &[u8]) {
     let r = w
         .raw(
             "POST",
-            &format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&{extra}"),
+            &format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms=30000&{extra}"),
             tok,
             "application/wasm",
             bytes.to_vec(),
@@ -280,7 +280,7 @@ async fn setup(w: &W, c: &Cause, m: &Mods) -> Fx {
         let r = w
             .req(
                 "PUT",
-                &format!("/v1/{bound}:js/props"),
+                &format!("/act/{bound}:js/props"),
                 Some(&fx.at),
                 Some(json!({"dataProperties": [{"name": "locked", "acl": {"read": ["public"], "write": ["owner"]}}]})),
             )
@@ -341,7 +341,7 @@ async fn run_table(w: &W, n: &str, m: &Mods, governed: bool) {
                 }
                 let at = format!("[{n}/{}/{tier:?}/{}]", c.name, op.name());
                 cells += 1;
-                let r = w.raw("POST", &format!("/v1/{route}"), &fx.zt, "text/plain", body.clone().into_bytes()).await;
+                let r = w.raw("POST", &format!("/act/{route}"), &fx.zt, "text/plain", body.clone().into_bytes()).await;
                 assert_eq!(r.status, StatusCode::OK, "{at} the verb caught the refusal and answered: {}", r.text);
                 // Control: the call was refused, with the cause's code.
                 assert!(r.text.contains("ERR:"), "{at} the stranger's call must be refused, got {:?}", r.text);
@@ -353,7 +353,7 @@ async fn run_table(w: &W, n: &str, m: &Mods, governed: bool) {
                 );
                 if c.owner_ok {
                     let ok =
-                        w.raw("POST", &format!("/v1/{route}"), &fx.at, "text/plain", body.clone().into_bytes()).await;
+                        w.raw("POST", &format!("/act/{route}"), &fx.at, "text/plain", body.clone().into_bytes()).await;
                     // Not forbidden: a compare-and-set against a key an earlier owner call wrote may still mismatch.
                     assert!(
                         ok.status == StatusCode::OK && !ok.text.contains("forbidden"),

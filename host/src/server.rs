@@ -1,4 +1,4 @@
-//! The HTTP server: serve loop, router, middleware, /v1 dispatch, access log.
+//! The HTTP server: serve loop, router, middleware, /act dispatch, access log.
 
 pub(crate) mod access_log;
 pub(crate) mod dispatch;

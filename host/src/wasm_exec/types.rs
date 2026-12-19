@@ -71,6 +71,25 @@ pub(crate) fn declares_llm(imports: &[String]) -> bool {
     imports.iter().any(|i| i.starts_with("rest-act:plugin/llm"))
 }
 
+/// The gated capabilities an import set declares, by grant flag (ADR-0205).
+pub(crate) fn declared_caps(imports: &[String]) -> crate::registry::HeldGrants {
+    crate::registry::HeldGrants {
+        compose: declares_compose(imports),
+        data: declares_data(imports),
+        event: declares_event(imports),
+        llm: declares_llm(imports),
+    }
+}
+
+/// The capabilities `rec` holds a grant decision for; a record written before the list existed holds one for each
+/// capability its code imports.
+pub(crate) fn held_grants(rec: &crate::store::DeploymentRecord) -> crate::registry::HeldGrants {
+    match &rec.grants_held {
+        Some(names) => crate::registry::HeldGrants::from_names(names),
+        None => declared_caps(&rec.imports),
+    }
+}
+
 /// Is this one import the HTTP `request` or `response` interface?
 pub(crate) fn is_http_import(import: &str) -> bool {
     import.starts_with("rest-act:plugin/request") || import.starts_with("rest-act:plugin/response")

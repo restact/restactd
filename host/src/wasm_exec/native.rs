@@ -345,8 +345,8 @@ impl NativeCtx {
     /// an uploaded `timeline:list` composes). Returns each readable object + an opaque,
     /// SEALED continuation token when more remain (ADR-0071 amendment); pass it back as
     /// `cursor` unchanged. A cursor this host did not issue for this exact query and caller
-    /// is `InvocationError { code: "invalid-input" }`. A non-empty `prefix` must end in `/`, as the
-    /// object-listing prefix; any other prefix returns an empty page with no cursor and reads nothing.
+    /// is `InvocationError { code: "invalid-input" }`. So is a prefix the object listing refuses (a non-empty
+    /// one without the trailing `/`, or one that cannot begin an object path); it reads nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn query(
         &self,
@@ -602,13 +602,15 @@ impl WasmtimeExecutor {
                 data: spec.granted_data,
                 event: spec.granted_event,
                 llm: spec.granted_llm,
+                held: Default::default(),
+                settled: true,
             },
             source_media_type: super::NATIVE_SOURCE_MEDIA_TYPE.to_string(),
             source_sha256: None,
             produces: spec.produces,
             // ADR-0102: native (host-registered) verbs carry no description —
             // the ADR's declared-at-deploy surface is `?description=` on
-            // `POST /v1/modules`, which a native verb never goes through.
+            // `POST /act/modules`, which a native verb never goes through.
             description: None,
             requires: Vec::new(),
             schemas: Default::default(),
@@ -627,7 +629,7 @@ impl WasmtimeExecutor {
 /// The guest-visible form of a query's page-token fault.
 fn page_token_ie(e: crate::PageTokenError) -> InvocationError {
     match e {
-        crate::PageTokenError::Refused => ie("invalid-input", e.to_string()),
+        crate::PageTokenError::Refused | crate::PageTokenError::PrefixRefused(_) => ie("invalid-input", e.to_string()),
         // Native queries carry no deadline, so this is unreachable; treated as unavailable.
         crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => {
             ie("unavailable", e.to_string())
@@ -648,6 +650,7 @@ mod tests {
         assert_eq!(page_token_ie(StoreUnavailable).code, "unavailable");
         assert_eq!(page_token_ie(SealFailed).code, "internal");
         assert_eq!(page_token_ie(ScanBound).code, "unsupported-feature");
+        assert_eq!(page_token_ie(PrefixRefused("x")).code, "invalid-input");
     }
 
     #[test]

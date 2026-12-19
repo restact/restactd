@@ -266,10 +266,10 @@ mod cors_tests {
                 cap,
             )
             .expect("CORS on");
-            let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+            let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
             let req = Request::builder()
                 .method("GET")
-                .uri("/v1")
+                .uri("/act")
                 .header(header::ORIGIN, "null")
                 .header(header::AUTHORIZATION, format!("Bearer {over_cap}"))
                 .body(Body::empty())
@@ -312,13 +312,13 @@ mod cors_tests {
         val = Some("http://localhost:8090".to_string());
         let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None)
             .expect("set env var → CORS on");
-        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let resp = rt.block_on(async {
             app.oneshot(
                 Request::builder()
                     .method("OPTIONS")
-                    .uri("/v1")
+                    .uri("/act")
                     .header(header::ORIGIN, "http://localhost:8090")
                     .header("access-control-request-method", "POST")
                     .body(Body::empty())
@@ -345,12 +345,12 @@ mod cors_tests {
         val = Some("*".to_string());
         let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None)
             .expect("`*` → CORS on");
-        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
         let resp = rt.block_on(async {
             app.oneshot(
                 Request::builder()
                     .method("OPTIONS")
-                    .uri("/v1")
+                    .uri("/act")
                     .header(header::ORIGIN, "http://anywhere.example")
                     .header("access-control-request-method", "POST")
                     .body(Body::empty())
@@ -382,7 +382,7 @@ mod cors_tests {
             None,
         )
         .expect("set env var → CORS on");
-        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
 
         // 5a. Preflight declaring an Authorization header + a GET follow-up,
         // from Origin: null.
@@ -391,7 +391,7 @@ mod cors_tests {
                 .oneshot(
                     Request::builder()
                         .method("OPTIONS")
-                        .uri("/v1")
+                        .uri("/act")
                         .header(header::ORIGIN, "null")
                         .header("access-control-request-method", "GET")
                         .header("access-control-request-headers", "authorization")
@@ -415,7 +415,7 @@ mod cors_tests {
                 .oneshot(
                     Request::builder()
                         .method("OPTIONS")
-                        .uri("/v1")
+                        .uri("/act")
                         .header(header::ORIGIN, "null")
                         .header("access-control-request-method", "PUT")
                         .header("access-control-request-headers", "authorization")
@@ -441,7 +441,7 @@ mod cors_tests {
                 .oneshot(
                     Request::builder()
                         .method("GET")
-                        .uri("/v1")
+                        .uri("/act")
                         .header(header::ORIGIN, "null")
                         .header(header::AUTHORIZATION, format!("Bearer {sub_token}"))
                         .body(Body::empty())
@@ -470,7 +470,7 @@ mod cors_tests {
                 .oneshot(
                     Request::builder()
                         .method("GET")
-                        .uri("/v1")
+                        .uri("/act")
                         .header(header::ORIGIN, "null")
                         .header(header::AUTHORIZATION, format!("Bearer {bogus_signed}"))
                         .body(Body::empty())
@@ -494,7 +494,7 @@ mod cors_tests {
                 .oneshot(
                     Request::builder()
                         .method("GET")
-                        .uri("/v1")
+                        .uri("/act")
                         .header(header::ORIGIN, "null")
                         .header(header::AUTHORIZATION, format!("Bearer {ordinary}"))
                         .body(Body::empty())
@@ -515,7 +515,7 @@ mod cors_tests {
                 .oneshot(
                     Request::builder()
                         .method("PUT")
-                        .uri("/v1")
+                        .uri("/act")
                         .header(header::ORIGIN, "null")
                         .header(header::AUTHORIZATION, format!("Bearer {sub_token}"))
                         .body(Body::empty())
@@ -535,7 +535,7 @@ mod cors_tests {
                 .oneshot(
                     Request::builder()
                         .method("GET")
-                        .uri("/v1")
+                        .uri("/act")
                         .header(header::ORIGIN, "null")
                         .body(Body::empty())
                         .unwrap(),
@@ -555,13 +555,13 @@ mod cors_tests {
         let layer2 =
             cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), trusted, None)
                 .expect("set env var → CORS on");
-        let app2 = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer2);
+        let app2 = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer2);
         let resp = rt.block_on(async {
             app2.clone()
                 .oneshot(
                     Request::builder()
                         .method("GET")
-                        .uri("/v1")
+                        .uri("/act")
                         .header(header::ORIGIN, "null")
                         .header(header::AUTHORIZATION, format!("Bearer {sub_token}"))
                         .header("x-forwarded-user", "ambient-admin")
@@ -581,7 +581,7 @@ mod cors_tests {
             app2.oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/v1")
+                    .uri("/act")
                     .header(header::ORIGIN, "null")
                     .header(header::AUTHORIZATION, format!("Bearer {sub_token}"))
                     .body(Body::empty())
@@ -604,13 +604,13 @@ mod cors_tests {
             None,
         )
         .expect("CORS on");
-        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let resp = rt.block_on(async {
             app.oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/v1")
+                    .uri("/act")
                     .header(header::ORIGIN, "http://localhost:8090")
                     .body(Body::empty())
                     .unwrap(),

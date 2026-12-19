@@ -386,11 +386,11 @@ fn wasm() -> Vec<u8> {
 }
 
 async fn deploy(st: &Arc<AppState>, tok: &str, query: &str) -> R {
-    send(st, "POST", &format!("/v1/modules?{query}"), tok, "application/wasm", wasm()).await
+    send(st, "POST", &format!("/act/modules?{query}"), tok, "application/wasm", wasm()).await
 }
 
 async fn has_meta(st: &Arc<AppState>, tok: &str, route: &str) -> bool {
-    let r = send(st, "GET", &format!("/v1/{route}/meta"), tok, "application/json", Vec::new()).await;
+    let r = send(st, "GET", &format!("/act/{route}/meta"), tok, "application/json", Vec::new()).await;
     r.status == StatusCode::OK
 }
 
@@ -755,7 +755,7 @@ async fn replacing_the_code_keeps_the_declaration() {
         let before = record(&st, &route).expect("record");
         assert!(before.http.is_some(), "[{}] setup declared it", be.name);
 
-        let r = send(&st, "PUT", &format!("/v1/{route}/code"), &tok, "application/wasm", other_code()).await;
+        let r = send(&st, "PUT", &format!("/act/{route}/code"), &tok, "application/wasm", other_code()).await;
         assert!(r.status.is_success(), "[{}] replace: {} {}", be.name, r.status, r.text);
         let after = record(&st, &route).expect("record");
         assert_ne!(after.sha256, before.sha256, "[{}] the code was replaced", be.name);
@@ -771,14 +771,14 @@ async fn a_rollback_keeps_the_declaration() {
     let r = deploy(&st, &tok, &q).await;
     assert_eq!(r.status, StatusCode::CREATED, "setup: {}", r.text);
     let first = record(&st, &route).expect("record");
-    let r = send(&st, "PUT", &format!("/v1/{route}/code"), &tok, "application/wasm", other_code()).await;
+    let r = send(&st, "PUT", &format!("/act/{route}/code"), &tok, "application/wasm", other_code()).await;
     assert!(r.status.is_success(), "replace: {}", r.text);
 
-    let hist = send(&st, "GET", &format!("/v1/{route}/history"), &tok, "application/json", Vec::new()).await;
+    let hist = send(&st, "GET", &format!("/act/{route}/history"), &tok, "application/json", Vec::new()).await;
     let sha = hist.json["history"][0]["sha256"].as_str().unwrap_or_default().to_string();
     assert_eq!(sha, first.sha256, "the history holds the first code: {}", hist.text);
     let body = serde_json::json!({ "sha256": sha }).to_string();
-    let r = send(&st, "POST", &format!("/v1/{route}/rollback"), &tok, "application/json", body.into_bytes()).await;
+    let r = send(&st, "POST", &format!("/act/{route}/rollback"), &tok, "application/json", body.into_bytes()).await;
     assert!(r.status.is_success(), "rollback: {} {}", r.status, r.text);
     let after = record(&st, &route).expect("record");
     assert_eq!(after.sha256, first.sha256, "rolled back");
@@ -1125,10 +1125,11 @@ async fn an_accessor_set_verb_may_not_redirect() {
 // ---- a policy write keeps the declaration -----------------------------------------------------
 
 async fn rewrite_policy(st: &Arc<AppState>, tok: &str, route: &str) {
-    let got = send(st, "GET", &format!("/v1/{route}/policy"), tok, "application/json", Vec::new()).await;
+    let got = send(st, "GET", &format!("/act/{route}/policy"), tok, "application/json", Vec::new()).await;
     assert_eq!(got.status, StatusCode::OK, "{}", got.text);
-    let r = send(st, "PUT", &format!("/v1/{route}/policy"), tok, "application/json", got.json.to_string().into_bytes())
-        .await;
+    let r =
+        send(st, "PUT", &format!("/act/{route}/policy"), tok, "application/json", got.json.to_string().into_bytes())
+            .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "policy write: {}", r.text);
 }
 
@@ -1168,7 +1169,7 @@ async fn a_policy_write_keeps_the_declaration_of_a_script_verb() {
         let r = send(
             &st,
             "POST",
-            &format!("/v1/modules?{q}"),
+            &format!("/act/modules?{q}"),
             &tok,
             "text/javascript",
             b"function invoke(i){ return 'A'; }".to_vec(),
@@ -1226,7 +1227,7 @@ async fn a_code_replacement_that_imports_response_without_http_is_refused() {
         let before = record(&st, &route).expect("record");
         assert!(before.http.is_none(), "[{}] setup is a plain record", be.name);
 
-        let r = send(&st, "PUT", &format!("/v1/{route}/code"), &tok, "application/wasm", importing_response()).await;
+        let r = send(&st, "PUT", &format!("/act/{route}/code"), &tok, "application/wasm", importing_response()).await;
         assert_refused_naming_http(&r, &format!("[{}] PUT :code", be.name));
         let after = record(&st, &route).expect("record");
         assert_eq!(after.sha256, before.sha256, "[{}] the refused replacement changed nothing", be.name);
@@ -1235,7 +1236,7 @@ async fn a_code_replacement_that_imports_response_without_http_is_refused() {
         let r = send(
             &st,
             "POST",
-            &format!("/v1/modules?verb={ctl}&kind=function&http=true"),
+            &format!("/act/modules?verb={ctl}&kind=function&http=true"),
             &tok,
             "application/wasm",
             importing_response(),
@@ -1260,7 +1261,7 @@ async fn a_rollback_to_http_code_under_a_plain_record_is_refused() {
         let r = send(
             &st,
             "POST",
-            &format!("/v1/modules?verb={route}&kind=function&http=true"),
+            &format!("/act/modules?verb={route}&kind=function&http=true"),
             &tok,
             "application/wasm",
             importing_response(),
@@ -1276,7 +1277,7 @@ async fn a_rollback_to_http_code_under_a_plain_record_is_refused() {
         assert!(v2.http.is_none(), "[{}] v2 is a plain record", be.name);
         assert_ne!(v2.sha256, v1.sha256, "[{}] v2 is other code", be.name);
 
-        let hist = send(&st, "GET", &format!("/v1/{route}/history"), &tok, "application/json", Vec::new()).await;
+        let hist = send(&st, "GET", &format!("/act/{route}/history"), &tok, "application/json", Vec::new()).await;
         assert!(
             hist.text.contains(&v1.sha256),
             "[{}] the history holds v1, so the rollback below is a real attempt: {}",
@@ -1284,7 +1285,7 @@ async fn a_rollback_to_http_code_under_a_plain_record_is_refused() {
             hist.text
         );
         let body = serde_json::json!({ "sha256": v1.sha256 }).to_string();
-        let r = send(&st, "POST", &format!("/v1/{route}/rollback"), &tok, "application/json", body.into_bytes()).await;
+        let r = send(&st, "POST", &format!("/act/{route}/rollback"), &tok, "application/json", body.into_bytes()).await;
         assert_refused_naming_http(&r, &format!("[{}] rollback", be.name));
         let after = record(&st, &route).expect("record");
         assert_eq!(after.sha256, v2.sha256, "[{}] the record is still v2", be.name);

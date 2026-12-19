@@ -180,7 +180,7 @@ fn run(process: bool) {
     for o in [&tgt, &act, &mark, &st] {
         let (s, b) = call(
             "PUT",
-            &format!("/v1/{o}"),
+            &format!("/act/{o}"),
             &jh(&at),
             r#"{"seed":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
         );
@@ -189,7 +189,7 @@ fn run(process: bool) {
     // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
     let (s, b) = call(
         "POST",
-        &format!("/v1/modules?verb={act}:run&lang=text/javascript&wall_ms=30000&kind=action&exec=public"),
+        &format!("/act/modules?verb={act}:run&lang=text/javascript&wall_ms=30000&kind=action&exec=public"),
         &js(&at),
         &writer(&tgt),
     );
@@ -198,22 +198,22 @@ fn run(process: bool) {
     // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
     let (s, b) = call(
         "POST",
-        &format!("/v1/modules?verb={tgt}:onChange&lang=text/javascript&wall_ms=30000&kind=action"),
+        &format!("/act/modules?verb={tgt}:onChange&lang=text/javascript&wall_ms=30000&kind=action"),
         &js(&at),
         &hook,
     );
     assert!(s == 200 || s == 201, "deploy hook: {s} {b}");
     let prov = |obj: &str| -> serde_json::Value {
-        let (s, b) = call("GET", &format!("/v1/{obj}?meta=provenance"), &jh(&at), "");
+        let (s, b) = call("GET", &format!("/act/{obj}?meta=provenance"), &jh(&at), "");
         assert_eq!(s, 200, "[{tag}] GET ?meta=provenance on {obj}: {b}");
         let v: serde_json::Value = serde_json::from_str(&b).unwrap();
         assert!(!b.contains("grant"), "[{tag}] the facet names a grant: {b}");
         v
     };
-    let ev_of = || -> String { call("GET", &format!("/v1/{mark}"), &jh(&at), "").1 };
+    let ev_of = || -> String { call("GET", &format!("/act/{mark}"), &jh(&at), "").1 };
 
     // 2. control: alice's own call.
-    let (s, b) = call("POST", &format!("/v1/{act}:run"), &jh(&at), "{}");
+    let (s, b) = call("POST", &format!("/act/{act}:run"), &jh(&at), "{}");
     assert_eq!(s, 200, "[{tag}] control call: {b}");
     let ev = ev_of();
     assert!(
@@ -225,17 +225,17 @@ fn run(process: bool) {
     assert!(p["updated"].get("actor").is_none(), "[{tag}] control: no actor: {p}");
 
     // 3. delegated call.
-    let (s, g) = call("POST", "/v1/tokens/grants", &jh(&at), &format!(r#"{{"actor":"{bob}","read_only":false}}"#));
+    let (s, g) = call("POST", "/act/tokens/grants", &jh(&at), &format!(r#"{{"actor":"{bob}","read_only":false}}"#));
     assert_eq!(s, 201, "grant: {g}");
     let gid = json_get(&g, "id");
     let form = format!(
         "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={gid}&subject_token_type=urn%3Arestact%3Aparams%3Aoauth%3Atoken-type%3Agrant&actor_token={bt}&actor_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
     );
     let (s, x) =
-        host.req("POST", "/v1/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
+        host.req("POST", "/act/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
     assert_eq!(s, 200, "exchange: {x}");
     let dt = json_get(&x, "access_token");
-    let (s, b) = call("POST", &format!("/v1/{act}:run"), &jh(&dt), "{}");
+    let (s, b) = call("POST", &format!("/act/{act}:run"), &jh(&dt), "{}");
     assert_eq!(s, 200, "[{tag}] delegated call: {b}");
     let p = prov(&tgt);
     assert_eq!(p["updated"]["subject"], alice.as_str(), "[{tag}] {p}");
@@ -248,12 +248,12 @@ fn run(process: bool) {
     // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
     let (s, b) = call(
         "POST",
-        &format!("/v1/modules?verb={st}:run&lang=text/javascript&wall_ms=30000&kind=action&runs_as=owner&exec=public"),
+        &format!("/act/modules?verb={st}:run&lang=text/javascript&wall_ms=30000&kind=action&runs_as=owner&exec=public"),
         &js(&dt),
         &writer(&tgt),
     );
     assert!(s == 200 || s == 201, "[{tag}] delegated elevated deploy: {s} {b}");
-    let (s, b) = call("POST", &format!("/v1/{st}:run"), &jh(&bt), "{}");
+    let (s, b) = call("POST", &format!("/act/{st}:run"), &jh(&bt), "{}");
     assert_eq!(s, 200, "[{tag}] bob's own invoke of the stamped verb: {b}");
     let p = prov(&tgt);
     assert_eq!(p["updated"]["subject"], alice.as_str(), "[{tag}] the stamped frame runs as its owner: {p}");

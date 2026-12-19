@@ -3,7 +3,7 @@
 A script verb is ONE file defining a single entry point. It is stored as source
 and *interpreted* server-side (QuickJS for `text/javascript`, monty for
 `text/x-python`) inside the same sandbox, limits, and capability gates as any
-wasm verb. No build step, no imports.
+wasm verb. Upload the source as one file, without a build step or module imports.
 
 ```js
 // JavaScript: function invoke(input)
@@ -35,7 +35,7 @@ function handle(input) {
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);          // the new resource is a child object
   const lang = request.header("accept-language");        // null when the request has none
-  return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" },
+  return { status: 201, headers: { location: "/act/demo/notes/" + n, "content-type": "text/plain" },
            body: lang === null ? "created" : "created (" + lang + ")" };
 }
 // A signed webhook receiver is the same shape plus verify=<scheme> and verify_secret=<ref> (references/verifiers.md):
@@ -96,9 +96,13 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 
 ## Capability globals
 
-Authority is still gated per-verb (declared calls, ACLs, grants, policy) and
-evaluated as the **runs-as-caller** principal — a script can never exceed the
-invoker's rights.
+The shared runner imports the host interfaces. Check each script's discovery
+entry for its effective grants. A script still needs a declared call target
+for composition and permission under the relevant policies and property ACLs.
+
+By default the script acts as its caller. With `runs_as=owner`, the host checks
+the caller's execute permission first, then uses the verb owner's subject
+without roles, scopes, groups or claims.
 
 | JavaScript | Python | Bridges to | Notes |
 |---|---|---|---|
@@ -107,13 +111,13 @@ invoker's rights.
 | `obj.get(name)` | `obj.get(name)` | `object.get` | `undefined`/`None` = absent OR read-denied |
 | `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises at the call on ACL denial (`forbidden`), a set `final` property, or a refused creation (anchor write policy, governed-creation gate, secrets-mount or connector path); an existing object the caller may not read gives what an absent one would: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case) |
-| `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write, gated as the caller |
+| `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write using the script's effective permissions |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path` |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
 | `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale (always, uncompared, for a caller who may write but not read the property: bound retries) |
 | `obj.path()` | `obj.path()` | `object.path` | concrete path of the bound object, `null`/`None` when unbound |
-| `obj.query({prefix, orderBy, descending, predicate, limit, cursor})` | `obj.query(prefix=, order_by=, descending=, predicate=, limit=, cursor=)` | `object.query` | one ACL-filtered page: `objects[]` of `{path, properties, orderValue}` (Python: `.path`, `.properties`, `.order_value`) and `cursor` (null/`None` when done; pass it back as-is); `prefix` is empty or ends in `/`, any other gives an empty page; feature `verb-object-query`; an `orderBy` property whose read access depends on the row needs the whole prefix, so past 10,000 rows it fails `unsupported-feature` (narrow the prefix) |
-| `llm.complete(req)` | `llm.complete(req)` | `llm.complete` | one dict; needs the `llm` grant, not in a `function`; `maxOutputTokens` (JS) is `max_output_tokens` (Python) |
+| `obj.query({prefix, orderBy, descending, predicate, limit, cursor})` | `obj.query(prefix=, order_by=, descending=, predicate=, limit=, cursor=)` | `object.query` | one ACL-filtered page: `objects[]` of `{path, properties, orderValue}` (Python: `.path`, `.properties`, `.order_value`) and `cursor` (null/`None` when done; pass it back as-is); `prefix` is empty or ends in `/` and could begin an object path, any other fails the call with `invalid-input`; feature `verb-object-query`; an `orderBy` property whose read access depends on the row needs the whole prefix, so past 10,000 rows it fails `unsupported-feature` (narrow the prefix) |
+| `llm.complete(req)` | `llm.complete(req)` | `llm.complete` | one dict; needs the `llm` grant (deploy with `llm=allow`), not in a `function`; `maxOutputTokens` (JS) is `max_output_tokens` (Python) |
 | `obj.shape()` / `obj.shapeAt(p)` | `obj.shape()` / `obj.shape_at(p)` | `object.shape` | `{properties, children, verbs}`; examines at most the first 10,000 children in path order, readable or not; use query to see all |
 | `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous; by default an opaque PAIRWISE id (stable per user per verb owner, ADR-0173), not the login name |
 | `caller.subjectKind()` | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` (feature `identity-subject-kind`); an older runner lacks it |
@@ -124,6 +128,10 @@ invoker's rights.
 | `caller.claim(name)` | `caller.claim(name)` | `identity.claim` | scalar claim or `null`/`None`; `null` unless the operator lists the name (`RESTACT_IDENTITY_CLAIMS`) or discloses |
 | `caller.invoker()` | `caller.invoker()` | `identity.invoker` | feature `identity-invoker`: the original caller under `runs_as=owner`; `null`/`None` unless the verb was deployed with `?invoker=1` |
 | `caller.actor()` | `caller.actor()` | `identity.actor` | feature `identity-actor` (ambient): the string `delegated` under a delegated token's bounds (the real actor id on a disclosing host), else `null` |
+
+**Web platform subset (JavaScript only).** Pure computation, no grant, no host import: `TextEncoder`/`TextDecoder` (UTF-8 only; other labels throw `RangeError`), `crypto.getRandomValues` and `crypto.randomUUID` (host secure random; **no `crypto.subtle`**), `structuredClone` (no `transfer`, no `SharedArrayBuffer`; functions, symbols and proxies throw `DataCloneError`), `URL` and `URLSearchParams` (non-ASCII host names throw `TypeError`, use `xn--`; very long input is refused), `self`, `navigator.userAgent` (`"restactd"`) and `reportError`. Feature-detect with `typeof X === "function"`: a verb deployed before the runner gained a name keeps its old runner until you redeploy it, and a missing name is a `ReferenceError` (`422`). Random draws and clocks make a function's answer vary between calls.
+
+**Not available:** `fetch`, `Request`/`Response`/`Headers`, `XMLHttpRequest`, `WebSocket`, `Worker`, `setTimeout`/`setInterval`/`setImmediate` (no event loop), `EventTarget`/`Event`, `AbortController`, `Blob`/`File`/`FormData`, streams, `Intl`, `Temporal`, `Buffer`, `process`, `WebAssembly`, `localStorage`/`indexedDB`, `performance.mark`/`measure`, and the `console` methods beyond `log`/`info`/`debug`/`warn`/`error`. Use `Uint8Array`, `TextEncoder`, `atob` and `globalThis` where a library wants `Buffer` or `global`. Reasons: the JavaScript guide, "What the runner provides" (docs/guides/javascript.md).
 
 ## No module system → concatenate
 

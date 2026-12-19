@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use super::{run, run_with_tick_cap, LogLevel, LOG_LINE_MAX_BYTES};
 
 /// The lines a thread logged, each with its level.
-type Lines = Vec<(&'static str, String)>;
+pub(crate) type Lines = Vec<(&'static str, String)>;
 
 thread_local! {
     static LINES: RefCell<Lines> = const { RefCell::new(Vec::new()) };
@@ -24,7 +24,7 @@ pub(crate) fn log(level: LogLevel, message: &str) {
     LINES.with(|l| l.borrow_mut().push((level, message.to_string())));
 }
 
-fn take() -> Lines {
+pub(crate) fn take() -> Lines {
     LINES.with(|l| std::mem::take(&mut *l.borrow_mut()))
 }
 

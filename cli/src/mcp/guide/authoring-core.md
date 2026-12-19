@@ -112,7 +112,7 @@ function handle(input) {
   const n = Number(obj.get("count") || 0) + 1;      // numbers each note
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);       // the new resource is a child object
-  return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };
+  return { status: 201, headers: { location: "/act/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };
 }
 ```
 
@@ -165,7 +165,7 @@ called, not before.
 
 ## Reading a deployed verb's source back
 
-`GET {host}/v1/<object>:<verb>/code` (with an `Accept` header naming the source
+`GET {host}/act/<object>:<verb>/code` (with an `Accept` header naming the source
 language, e.g. `text/javascript`) returns the verb's stored source. Useful for seeing
 worked examples already deployed on a host you're pointed at, or for confirming what
 you actually deployed.

@@ -1,7 +1,8 @@
 //! restactd#937: a U+0000 in a READ-side parameter answers the same on every store (ADR-0140, the
 //! maintainer ruling of 2026-11-05: PostgreSQL answers it with an empty page, like Mem and Fs).
 //! No stored path, key or value holds U+0000, so such a parameter matches nothing: an empty page
-//! for the query surfaces and "unknown grant" for a token-exchange `subject_token`.
+//! for the query surfaces (a query PREFIX with U+0000 is refused as invalid-input, like any prefix the
+//! listing refuses) and "unknown grant" for a token-exchange `subject_token`.
 //!
 //! Every name starts `nul_937_` (the CI postgres step filters on it). Each cell loops
 //! [`backends`] (Mem, Fs and, under `--features postgres` with `RESTACT_DATABASE_URL`, PostgreSQL).
@@ -39,7 +40,7 @@ fn principal(sub: &str) -> Principal {
 }
 
 async fn put(st: &Arc<AppState>, tok: &str, path: &str, body: Value) {
-    let r = call(st, "PUT", &format!("/v1/{path}"), Some(tok), Some(body)).await;
+    let r = call(st, "PUT", &format!("/act/{path}"), Some(tok), Some(body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "seed {path}: {}", r.text);
 }
 
@@ -50,7 +51,7 @@ fn paths(j: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-// ---- GET /v1?filter= ------------------------------------------------------------------------
+// ---- GET /act?filter= ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
@@ -63,7 +64,7 @@ async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
         put(&st, &alice, &format!("{t}/a"), json!({"color": "red", "$policy": pol})).await;
 
         // Control: a clean filter on the same store finds the object.
-        let ok = call(&st, "GET", &format!("/v1?prefix={t}/&filter=color%3Dred"), Some(&alice), None).await;
+        let ok = call(&st, "GET", &format!("/act?prefix={t}/&filter=color%3Dred"), Some(&alice), None).await;
         assert_eq!(ok.status, StatusCode::OK, "[{n}] control: {}", ok.text);
         assert_eq!(paths(&ok.json), vec![format!("{t}/a")], "[{n}] control finds the object: {}", ok.text);
 
@@ -74,7 +75,7 @@ async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
             ("key and value", "co%00lor=re%00d"),
             ("value only, empty rest", "color=%00"),
         ] {
-            let r = call(&st, "GET", &format!("/v1?prefix={t}/&filter={f}"), Some(&alice), None).await;
+            let r = call(&st, "GET", &format!("/act?prefix={t}/&filter={f}"), Some(&alice), None).await;
             assert_eq!(
                 r.status,
                 StatusCode::OK,
@@ -86,7 +87,7 @@ async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
             assert!(r.json.get("nextPageToken").is_none(), "[{n}] filter {what}: no continuation: {}", r.text);
         }
         // Without a prefix too (the whole-store listing path).
-        let r = call(&st, "GET", "/v1?filter=co%00lor%3Dred", Some(&alice), None).await;
+        let r = call(&st, "GET", "/act?filter=co%00lor%3Dred", Some(&alice), None).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] filter key, no prefix: {}", r.text);
         assert!(paths(&r.json).is_empty(), "[{n}] filter key, no prefix: {}", r.text);
     }
@@ -114,7 +115,7 @@ fn query_handler() -> NativeHandler {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() {
+async fn nul_937_native_query_with_u0000_answers_the_same_on_every_store() {
     for b in backends() {
         let n = b.name;
         let store: Arc<dyn Store> = b.store.clone();
@@ -154,10 +155,15 @@ async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() 
             ("predicate key", format!("q {pre} - asc co\0lor red")),
             ("predicate value", format!("q {pre} - asc color re\0d")),
             ("order-by and predicate value", format!("q {pre} ra\0nk asc color re\0d")),
-            ("prefix", format!("q {root}\0/ - asc - -")),
         ] {
             assert_eq!(run(line), empty, "[{n}] native query {what}: an empty page, as Mem and Fs answer");
         }
+        // A prefix with U+0000 is outside the listing grammar: refused with the rule text on every store.
+        let refused = run(format!("q {root}\0/ - asc - -"));
+        assert!(
+            refused.starts_with("ERR:invalid-input:prefix cannot begin any object path"),
+            "[{n}] native query prefix: refused as invalid-input, got {refused}"
+        );
         // An order-by key no object holds only orders (it does not filter): Mem and Fs answer the
         // same page as for any other absent key, and so must PostgreSQL.
         let absent = run(format!("q {pre} rankx asc - -"));
@@ -193,7 +199,7 @@ async fn exchange(st: &Arc<AppState>, subject_token: &str, actor_tok: &str, n: u
         .finish();
     let mut req = Request::builder()
         .method("POST")
-        .uri("/v1/tokens/exchange")
+        .uri("/act/tokens/exchange")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(body))
         .expect("request");

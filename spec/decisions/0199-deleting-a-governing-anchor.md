@@ -35,7 +35,7 @@ tombstone so the descendants' earlier events do not replay to their new readers.
 On a host with `RESTACT_POLICY_INHERITANCE` on, for an object whose stored `$policy` parses and is marked `inherit`:
 
 - **D1. Authority.** The delete needs `may_set_policy` for that object beside the effective `delete` list: the
-  object's own owner, and the owner of the nearest marked anchor above it when there is one. A caller without it
+  owner of the nearest marked anchor above it when there is one, else the object's own owner (ADR-0200). A caller without it
   gets `403`, or `404` when they may not read the object, as for a caller the `delete` list refuses. The answer is
   the same whether or not anything lies below, so it says nothing about descendants.
 - **D2. Refusal.** The delete is refused `409` (`governing-anchor`), removing nothing, while a stored object below
@@ -55,7 +55,7 @@ On a host with `RESTACT_POLICY_INHERITANCE` on, for an object whose stored `$pol
   `$policy` without the marker (or removes it with `"$policy": null`). An unmarked object is deleted under the
   `delete` list alone. Un-marking moves the same descendants to the default; it is a `$policy` write, already the
   owner's act, and this ADR does not change it.
-- **D6. Where it is enforced.** In `object_delete_locked`, the one body behind `DELETE /v1/<obj>` and the secrets
+- **D6. Where it is enforced.** In `object_delete_locked`, the one body behind `DELETE /act/<obj>` and the secrets
   mount delete, in-process and through the isolation parent. No verb capability deletes an object today. A
   `delete` accessor that serves the `DELETE` is a verb and cannot delete the object either. A verb-side delete
   (restact/restact#308) must call the same body. Operator clean-reset and offline restore replace the whole store

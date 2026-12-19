@@ -9,7 +9,7 @@ t=""
 
 mkfix() {
   t="$base/$1"; rm -rf "$t"
-  mkdir -p "$t/wit" "$t/sdk/js" "$t/sdk/python" "$t/examples/js-runner/src" "$t/examples/py-runner/src"
+  mkdir -p "$t/wit" "$t/sdk/js" "$t/sdk/python" "$t/examples/js-runner/src/web" "$t/examples/py-runner/src"
   cat > "$t/wit/world.wit" <<'W'
 package fx:plugin@0.1.0;
 interface types { record e { code: string } }
@@ -46,7 +46,8 @@ W
  "value_types": {"js": "RestactValue", "py": "PropertyValue"},
  "value_fields": [{"js": "RestactQueryRow.properties", "py": "QueryRow.properties"},
                   {"js": "RestactQueryRow.orderValue", "py": "QueryRow.order_value"}],
- "extras": {"js": ["console.log"], "py": []}}
+ "extras": {"js": ["console.log"], "py": []},
+ "web": {"js": ["URL", "atob", "self"], "engine": ["atob"]}}
 J
   cat > "$t/sdk/js/restact.d.ts" <<'D'
 // Property values are typed JSON values; verb input is a string.
@@ -72,6 +73,15 @@ declare namespace caller {
 }
 declare function invoke(input: string): string;
 declare function handle(input: string): object | undefined;
+D
+  cat > "$t/sdk/js/restact-web.d.ts" <<'D'
+/** The WHATWG URL class. */
+declare class URL {
+  constructor(url: string, base?: string);
+  href: string;
+}
+declare const self: typeof globalThis;
+declare function atob(data: string): string;
 D
   cat > "$t/sdk/python/restact.pyi" <<'P'
 """Property values are typed JSON values; verb input is a string."""
@@ -114,6 +124,27 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     Ok(())
 }
 fn other() { obj.set("notThisOne", f); }
+#[cfg(test)]
+mod tests {
+    const PINNED_GLOBALS: &[&str] = &[
+        "URL",
+        "atob",
+        "caller",
+        "console",
+        "log",
+        "obj",
+        "self",
+    ];
+}
+R
+  cat > "$t/examples/js-runner/src/web/mod.rs" <<'R'
+static GLOBALS: [Lazy; 1] = [
+    Lazy { name: c"URL", init: url::url },
+];
+pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
+    global.prop("self", Property::from(global.clone()).writable().configurable())?;
+    Ok(())
+}
 R
   cat > "$t/examples/py-runner/src/lib.rs" <<'R'
 const EXTERNALS: &[&str] = &["log"];
@@ -437,5 +468,60 @@ cant "a bindings.json without a version"
 mkfix no-table; rm "$t/sdk/bindings.json"
 rc=0; python3 -I "$g" "$t" >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || { echo "selftest: a missing bindings.json must exit 2 (got $rc)" >&2; exit 1; }
+
+# web globals (restactd#2198): the d.ts, the pinned list, the lazy registry and the engine list agree
+mkfix web-ok; ok "a consistent web list"
+mkfix web-nodecl; edit "$t/sdk/js/restact-web.d.ts" "declare class URL {
+  constructor(url: string, base?: string);
+  href: string;
+}" ""
+bad "a web global with no declaration" "restact-web.d.ts does not declare URL"
+mkfix web-extra; edit "$t/sdk/js/restact-web.d.ts" "declare function atob" "declare function fetch(u: string): string;
+declare function atob"
+bad "a declaration the web list lacks" "restact-web.d.ts declares fetch, which sdk/bindings.json does not list under web"
+mkfix web-nested; edit "$t/sdk/js/restact-web.d.ts" "  href: string;" "  href: string;
+  toJSON(): string;"
+ok "members of a web class are not names"
+mkfix web-unpinned; edit "$t/examples/js-runner/src/lib.rs" '        "URL",
+' ''
+bad "a web global the runner's pinned list lacks" "web global URL is not in PINNED_GLOBALS"
+mkfix web-unpinned-engine; edit "$t/examples/js-runner/src/lib.rs" '        "atob",
+' ''
+bad "an engine web global the pinned list lacks" "web global atob is not in PINNED_GLOBALS"
+mkfix web-lazy-unlisted; edit "$t/examples/js-runner/src/web/mod.rs" 'Lazy { name: c"URL", init: url::url },' 'Lazy { name: c"URL", init: url::url },
+    Lazy { name: c"TextEncoder", init: text::encoder },'
+bad "a lazy global the web list lacks" "web/mod.rs registers TextEncoder, which sdk/bindings.json does not list under web"
+mkfix web-lazy-gone; edit "$t/examples/js-runner/src/web/mod.rs" 'Lazy { name: c"URL", init: url::url },' ''
+bad "a web global nothing registers" "web list names URL, which web/mod.rs does not register and the engine list does not name"
+mkfix web-engine-lazy; edit "$t/sdk/bindings.json" '"engine": ["atob"]' '"engine": ["atob", "URL"]'
+bad "an engine name that web/mod.rs registers too" "web engine list names URL, which web/mod.rs registers"
+mkfix web-engine-unlisted; edit "$t/sdk/bindings.json" '"engine": ["atob"]' '"engine": ["atob", "performance"]'
+bad "an engine name the web list lacks" "web engine list names performance, which the web list does not"
+mkfix web-noself; edit "$t/examples/js-runner/src/web/mod.rs" 'global.prop("self"' 'global.prop("selves"'
+bad "a self the install does not define" "web/mod.rs does not install self"
+mkfix web-self-unlisted; edit "$t/sdk/bindings.json" '"URL", "atob", "self"' '"URL", "atob"'
+bad "a self the web list lacks" "web/mod.rs installs self, which sdk/bindings.json does not list under web"
+mkfix web-nofile; rm "$t/sdk/js/restact-web.d.ts"
+bad "a missing web d.ts" "sdk/js/restact-web.d.ts is missing"
+mkfix web-nomod; rm "$t/examples/js-runner/src/web/mod.rs"
+bad "a missing web/mod.rs" "examples/js-runner/src/web/mod.rs is missing"
+mkfix web-global-form; edit "$t/sdk/js/restact-web.d.ts" "declare function atob" "declare global { var sneaky: number }
+declare function atob"
+bad "declare global in the web d.ts" "restact-web.d.ts: `declare global`"
+mkfix web-overlap; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare function atob(data: string): string;
+declare function invoke"
+bad "a web name declared in restact.d.ts too" "restact.d.ts declares atob"
+mkfix web-overlap-web; edit "$t/sdk/js/restact-web.d.ts" "declare function atob" "declare function log(m: string): void;
+declare function atob"
+bad "a restact.d.ts name declared in the web d.ts" "restact-web.d.ts declares log, which sdk/bindings.json does not list under web"
+mkfix web-nokey; python3 -I - "$t/sdk/bindings.json" <<'E'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p)); del d["web"]
+open(p, "w").write(json.dumps(d))
+E
+cant "a bindings.json without the web key"
+mkfix web-nopin; edit "$t/examples/js-runner/src/lib.rs" "PINNED_GLOBALS" "RENAMED_GLOBALS"
+cant "a JS runner without PINNED_GLOBALS"
 
 echo "check-verb-types-test: ok"

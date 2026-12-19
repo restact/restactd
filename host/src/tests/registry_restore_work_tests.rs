@@ -50,6 +50,7 @@ fn record(route: &str, sha: &str) -> DeploymentRecord {
         granted_data: false,
         granted_event: false,
         granted_llm: false,
+        grants_held: None,
         http: None,
         produces: None,
         description: None,

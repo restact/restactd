@@ -1,5 +1,5 @@
 //! restactd#808 (task 04): `restact deploy --input-schema FILE --output-schema FILE` sends each file's
-//! JSON compactly as the `input_schema` / `output_schema` query parameter of `POST /v1/modules`,
+//! JSON compactly as the `input_schema` / `output_schema` query parameter of `POST /act/modules`,
 //! and refuses (exit 3) before sending when discovery lacks `verb-schemas`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -94,7 +94,7 @@ async fn input_schema_is_sent_compact_in_the_modules_query() {
     let up = uploads(&h);
     assert_eq!(up.len(), 1, "{up:?}");
     assert_eq!(up[0].method, "POST");
-    assert!(up[0].path.starts_with("/v1/modules"), "{}", up[0].path);
+    assert!(up[0].path.starts_with("/act/modules"), "{}", up[0].path);
     assert_eq!(param(&up[0], "input_schema"), Some(compact(PRETTY_IN)));
     assert_eq!(param(&up[0], "output_schema"), None);
 }

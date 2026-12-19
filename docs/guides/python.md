@@ -35,7 +35,7 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
 
    ```sh
    curl -gX POST -H 'Content-Type: text/x-python' --data-binary @hello.py \
-     'localhost:8080/v1/modules?verb=py:hello&kind=function&lang=text/x-python'
+     'localhost:8080/act/modules?verb=py:hello&kind=function&lang=text/x-python'
    ```
 
    The `201` body lists the imports the verb ended up with and its content hash.
@@ -43,7 +43,7 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
 3. Call it.
 
    ```sh
-   curl -g 'localhost:8080/v1/py:hello?input=Ada'
+   curl -g 'localhost:8080/act/py:hello?input=Ada'
    ```
 
    ```json
@@ -52,13 +52,13 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
 
 What just happened: the return value is turned into a response body. A `str` passes through unchanged, so a verb that returns text deploys with `produces=text/plain` (a script verb answers `application/json` unless it declares another type). `bytes` pass through as bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). `None` is an empty body, and a `dict`, `list`, number or `bool` is serialized as JSON. A tuple serializes as `{"$tuple":[...]}`, so return a list when a client will read it.
 
-Replace a verb's source with `PUT /v1/py:hello/code` and the same `Content-Type`; the response is `204`. `GET` on the same path with `Accept: text/x-python` returns the stored source.
+Replace a verb's source with `PUT /act/py:hello/code` and the same `Content-Type`; the response is `204`. `GET` on the same path with `Accept: text/x-python` returns the stored source.
 
 A script that does not parse is refused at upload. Unsupported syntax is caught there too, with the interpreter's own message:
 
 ```sh
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i):
-    yield i' 'localhost:8080/v1/modules?verb=py:bad&kind=function&lang=text/x-python'
+    yield i' 'localhost:8080/act/modules?verb=py:bad&kind=function&lang=text/x-python'
 ```
 
 ```json
@@ -79,16 +79,18 @@ These work:
 - `str`, `int` (arbitrary size), `float`, `bool`, `list`, `dict`, `set`, `tuple`, `bytes`, and builtins such as `len`, `sorted`, `sum`, `range`, `isinstance` and `type`.
 - `async def` helpers driven from a plain `invoke` with `asyncio.run(...)`, such as `return asyncio.run(double(21))`.
 - `match` statements and dataclass `field`.
-- `import json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime` (values, not the clock), `random` (after `random.seed(n)`), `hashlib` (digests; not `file_digest` or `scrypt`), `csv`, `bisect`, `tomllib`, `decimal` and the string functions of `os.path`.
+- `import json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime`, `time` (the clock, not `sleep`), `random`, `hashlib` (digests; not `file_digest` or `scrypt`), `csv`, `bisect`, `tomllib`, `decimal` and the string functions of `os.path`.
 
 These do not work, and fail at upload (`422`), fail when the line runs, or return an unusable value:
 
 - Generators (`yield`) and other unsupported statements (`del`, class inheritance, `async for`/`async with`): refused at upload.
-- The clock and sleep (`time.time()`, `time.sleep()`, `datetime.datetime.now()`, `datetime.date.today()`), `random` without an explicit `random.seed(...)`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, path resolution (`os.path.realpath`), and environment reads fail with `unsupported operation (os/filesystem)`. A verb has no clock or entropy of its own.
+- `time.sleep()`, `os.urandom()`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, path resolution (`os.path.realpath`), and environment reads fail with `unsupported operation (os/filesystem)`.
 - `socket`, `subprocess` and other modules not listed above raise `ModuleNotFoundError`, which a script can catch with `except ImportError`.
 - `async def invoke` and `async def handle`: the host calls the entry point directly, so it must be a plain `def`. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines from a plain `invoke` with `asyncio.run(...)`.
 
 `print()` does not reach the response; use `log()`.
+
+`time.time()`, `datetime.datetime.now()` and `datetime.date.today()` read the host's wall clock, to the millisecond, the same clock a JavaScript verb's `Date.now()` reads. The local zone is UTC, so a naive `now()` is UTC time. `time.monotonic()` follows the same wall clock, so it steps if the host's clock does. `time.process_time()` is always `0.0`. `random` without `random.seed(...)` starts from fresh host entropy on each call, as `Math.random` does; it is not a cryptographic generator. A function that reads the clock or `random` gives a different answer on each call, which defeats caching and makes its answer depend on more than its input. Read the clock in an action, or pass the time in as input, so that a function depends only on its input and object data.
 
 `eval(source)` and `exec(source, namespace)` run inside the same sandbox, with the script's own names and the same limits, and add no reach the script does not already have. Never pass caller input to them. The code would run with the verb's authority, including `runs_as=owner`, so a caller who controls the string controls what the verb does.
 
@@ -108,10 +110,10 @@ def invoke(input):
 
 ```sh
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary @visit.py \
-  'localhost:8080/v1/modules?verb=guests/%7Bid%7D:visit&kind=action&lang=text/x-python'
-curl -gX POST localhost:8080/v1/guests/g1:visit
-curl -gX POST localhost:8080/v1/guests/g1:visit
-curl localhost:8080/v1/guests/g1
+  'localhost:8080/act/modules?verb=guests/%7Bid%7D:visit&kind=action&lang=text/x-python'
+curl -gX POST localhost:8080/act/guests/g1:visit
+curl -gX POST localhost:8080/act/guests/g1:visit
+curl localhost:8080/act/guests/g1
 ```
 
 ```json
@@ -144,7 +146,7 @@ For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out 
 | `obj.get_bytes()`, `obj.get_bytes_at(path)` | The binary value of the bound or another object as `(content_type, data)`, or `None` when there is none. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`, or `None` for an unbound verb. |
 | `obj.set_at_if(path, name, value, expected=None)` | Write only if the current value equals `expected` (`None` means absent). Raises an error carrying `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
-| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix gives an empty page). See below. |
+| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`). See below. |
 
 `get_bytes` returns a `BinaryValue` named tuple, so `content_type, data = obj.get_bytes()` unpacks. A value over 6 MiB (a quarter of the script heap) raises `RuntimeError` with the code `memory-limit`; read it from a [Rust verb](rust.md). Return `bytes` to send them back unchanged.
 
@@ -167,7 +169,7 @@ The host clamps `limit` to a per-call maximum. See [Store and query object data]
 
 ## Ask a model
 
-`llm.complete(request)` makes one text completion through a connector. The verb needs the `llm` grant and cannot be a `function`. The request is one dict:
+`llm.complete(request)` makes one text completion through a connector. The verb needs the `llm` grant (deploy it with `llm=allow`) and cannot be a `function`. The request is one dict:
 
 ```python
 def invoke(input):
@@ -214,8 +216,8 @@ def invoke(input):
 
 ```sh
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary @loud.py \
-  'localhost:8080/v1/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout&produces=text/plain'
-curl -gX POST --data-binary ada localhost:8080/v1/py:loud
+  'localhost:8080/act/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout&produces=text/plain'
+curl -gX POST --data-binary ada localhost:8080/act/py:loud
 ```
 
 ```text

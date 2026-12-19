@@ -110,7 +110,7 @@ fn holds_nul(v: &Value) -> bool {
 }
 
 fn put_json(path: &str) -> String {
-    format!("/v1/{path}")
+    format!("/act/{path}")
 }
 
 // ---- 1. unit: the value rule (C1) ----------------------------------------------------------
@@ -290,16 +290,16 @@ async fn nul_863_url_path_with_percent_00_is_400_on_every_method() {
         let alice = token(&uniq("alice"));
         let t = tag();
         let uris = [
-            format!("/v1/{t}/a%00b"),
-            format!("/v1/{t}%00/x"),
-            format!("/v1/{t}/x:v"),
-            format!("/v1/{t}%00/1:v/policy"), // #862's shadow-create route
-            format!("/v1/{t}%00/1:v/props"),
-            format!("/v1/{t}/a%00b:v/code"),
-            "/v1/schedules/a%00b".to_string(),
-            "/v1/subscriptions/a%00b".to_string(),
+            format!("/act/{t}/a%00b"),
+            format!("/act/{t}%00/x"),
+            format!("/act/{t}/x:v"),
+            format!("/act/{t}%00/1:v/policy"), // #862's shadow-create route
+            format!("/act/{t}%00/1:v/props"),
+            format!("/act/{t}/a%00b:v/code"),
+            "/act/schedules/a%00b".to_string(),
+            "/act/subscriptions/a%00b".to_string(),
             "/operations/a%00b".to_string(),
-            "/v1/tokens/grants/a%00b".to_string(),
+            "/act/tokens/grants/a%00b".to_string(),
         ];
         for uri in uris.iter().filter(|u| u.contains("%00")) {
             for method in ["GET", "PUT", "DELETE", "OPTIONS", "POST", "PATCH"] {
@@ -321,9 +321,9 @@ async fn nul_863_url_path_with_percent_00_is_400_on_every_method() {
             refused(&r, &format!("[{n}] anonymous GET {uri}"));
         }
         // Controls: the query is NOT checked (verb input travels in `?input=`), and a path without %00 is untouched.
-        let r = rq(&st, "GET", &format!("/v1/{t}/none?x=%00"), Some(&alice), None, &[], vec![]).await;
+        let r = rq(&st, "GET", &format!("/act/{t}/none?x=%00"), Some(&alice), None, &[], vec![]).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] control: %00 in the QUERY is not refused: {}", r.text());
-        let r = rq(&st, "GET", &format!("/v1/{t}/none"), Some(&alice), None, &[], vec![]).await;
+        let r = rq(&st, "GET", &format!("/act/{t}/none"), Some(&alice), None, &[], vec![]).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] control: {}", r.text());
     }
 }
@@ -346,7 +346,7 @@ async fn nul_863_deploy_refuses_u0000_in_upload_parameters() {
         ];
         for (what, q) in &cases {
             let r =
-                rq(&st, "POST", &format!("/v1/modules?{q}"), Some(&alice), Some("text/javascript"), &[], src.clone())
+                rq(&st, "POST", &format!("/act/modules?{q}"), Some(&alice), Some("text/javascript"), &[], src.clone())
                     .await;
             refused(&r, &format!("[{n}] deploy {what}"));
         }
@@ -357,7 +357,7 @@ async fn nul_863_deploy_refuses_u0000_in_upload_parameters() {
         let r = rq(
             &st,
             "POST",
-            &format!("/v1/modules?{base}&description=ok"),
+            &format!("/act/modules?{base}&description=ok"),
             Some(&alice),
             Some("text/javascript"),
             &[],
@@ -374,7 +374,7 @@ async fn nul_863_deploy_refuses_u0000_in_upload_parameters() {
         let r = rq(
             &st,
             "POST",
-            &format!("/v1/modules?{base}&description=a%00b"),
+            &format!("/act/modules?{base}&description=a%00b"),
             None,
             Some("text/javascript"),
             &[],
@@ -404,7 +404,7 @@ async fn nul_863_verb_policy_and_props_bodies_refuse_u0000() {
             let r = rq(
                 &st,
                 "PUT",
-                &format!("/v1/{t}/1:v/{leaf}"),
+                &format!("/act/{t}/1:v/{leaf}"),
                 Some(&alice),
                 Some("application/json"),
                 &[],
@@ -416,7 +416,7 @@ async fn nul_863_verb_policy_and_props_bodies_refuse_u0000() {
         let r = rq(
             &st,
             "POST",
-            &format!("/v1/{t}/1:v/rollback"),
+            &format!("/act/{t}/1:v/rollback"),
             Some(&alice),
             Some("application/json"),
             &[],
@@ -443,26 +443,26 @@ async fn nul_863_registrations_refuse_u0000() {
             ("subscription target", json!({"target": format!("{t}\u{0}/1:act"), "topic": "t"})),
         ];
         for (what, body) in subs {
-            let r = call(&st, "POST", "/v1/subscriptions", Some(&alice), Some(body)).await;
+            let r = call(&st, "POST", "/act/subscriptions", Some(&alice), Some(body)).await;
             refused_g(&r, &format!("[{n}] {what}"));
         }
         let r = call(
             &st,
             "POST",
-            "/v1/schedules",
+            "/act/schedules",
             Some(&alice),
             Some(json!({"target": format!("{t}\u{0}/1:act"), "intervalSeconds": 10})),
         )
         .await;
         refused_g(&r, &format!("[{n}] schedule target"));
         // Nothing was recorded.
-        let sl = call(&st, "GET", "/v1/schedules", Some(&alice), None).await;
+        let sl = call(&st, "GET", "/act/schedules", Some(&alice), None).await;
         assert!(
             !sl.text.contains("\\u0000") && !sl.text.contains(&t),
             "[{n}] a refused schedule is not listed: {}",
             sl.text
         );
-        let l = call(&st, "GET", "/v1/subscriptions", Some(&alice), None).await;
+        let l = call(&st, "GET", "/act/subscriptions", Some(&alice), None).await;
         assert!(
             !l.text.contains("\\u0000") && !l.text.contains(&t),
             "[{n}] a refused registration is not listed: {}",
@@ -481,9 +481,9 @@ async fn nul_863_grant_create_refuses_u0000_in_label_actor_and_snapshot() {
         let at = token(&alice);
 
         let r =
-            call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"actor": bob, "label": "a\u{0}b"}))).await;
+            call(&st, "POST", "/act/tokens/grants", Some(&at), Some(json!({"actor": bob, "label": "a\u{0}b"}))).await;
         refused_g(&r, &format!("[{n}] label"));
-        let r = call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"actor": format!("{bob}\u{0}")}))).await;
+        let r = call(&st, "POST", "/act/tokens/grants", Some(&at), Some(json!({"actor": format!("{bob}\u{0}")}))).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] actor: {}", r.text);
 
         // The credential snapshot (C8): the issuer controls these, a caller cannot forge them.
@@ -496,21 +496,22 @@ async fn nul_863_grant_create_refuses_u0000_in_label_actor_and_snapshot() {
         ];
         for (what, extra) in snapshots {
             let tok = token_with(&alice, extra);
-            let r = call(&st, "POST", "/v1/tokens/grants", Some(&tok), Some(json!({"actor": bob}))).await;
+            let r = call(&st, "POST", "/act/tokens/grants", Some(&tok), Some(json!({"actor": bob}))).await;
             refused_g(&r, &format!("[{n}] snapshot {what} on create"));
         }
-        let list = call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await;
+        let list = call(&st, "GET", "/act/tokens/grants", Some(&at), None).await;
         assert_eq!(list.status, StatusCode::OK, "[{n}] {}", list.text);
         assert_eq!(list.json["grants"].as_array().map(Vec::len), Some(0), "[{n}] no grant was stored: {}", list.text);
 
         // Control: a clean credential creates; renewal (PATCH) with a NUL credential is refused and changes nothing.
         let clean = token_with(&alice, json!({"roles": ["user"]}));
-        let r = call(&st, "POST", "/v1/tokens/grants", Some(&clean), Some(json!({"actor": bob}))).await;
+        let r = call(&st, "POST", "/act/tokens/grants", Some(&clean), Some(json!({"actor": bob}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] control create: {}", r.text);
         let id = r.json["id"].as_str().expect("grant id").to_string();
         let dirty = token_with(&alice, json!({"roles": ["user", "a\u{0}"]}));
-        let r = call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&dirty), Some(json!({"label": "renewed"})))
-            .await;
+        let r =
+            call(&st, "PATCH", &format!("/act/tokens/grants/{id}"), Some(&dirty), Some(json!({"label": "renewed"})))
+                .await;
         refused_g(&r, &format!("[{n}] snapshot on renew"));
         let s = stored(&b.store, &id).expect("the grant is still stored");
         assert_eq!(s.snapshot.roles, vec!["user"], "[{n}] a refused renewal keeps the old snapshot");
@@ -770,7 +771,7 @@ async fn nul_863_async_operation_error_settles_with_u0000_replaced() {
         let mut f = Fx::new(b.store.clone(), false);
         with_pg_shared(&mut f.st, n, &mut spare);
         f.seed("o1").await;
-        let route = format!("/v1/{}:run", f.path("o1"));
+        let route = format!("/act/{}:run", f.path("o1"));
         let r = rq(
             &f.st,
             "POST",
@@ -865,12 +866,12 @@ async fn nul_863_control_verb_input_with_u0000_reaches_the_verb() {
         f.seed("o1").await;
         let o = f.path("o1");
         // A function with `?input=%00` (the query is verb input, never refused) and an action whose body holds the escape.
-        let r = rq(&f.st, "GET", &format!("/v1/{o}:frun?input=%00"), Some(&f.alice), None, &[], vec![]).await;
+        let r = rq(&f.st, "GET", &format!("/act/{o}:frun?input=%00"), Some(&f.alice), None, &[], vec![]).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] function ?input=%00: {}", r.text());
         let r = rq(
             &f.st,
             "POST",
-            &format!("/v1/{o}:run"),
+            &format!("/act/{o}:run"),
             Some(&f.alice),
             Some("application/json"),
             &[],

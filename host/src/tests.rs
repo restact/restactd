@@ -66,6 +66,9 @@ pub(crate) mod live_window_tests;
 /// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
 #[cfg(test)]
 pub(crate) mod loaded_reload_tests;
+/// A caller's own access to an object: `GET /act/<obj>?meta=access` (feature `object-access-read`).
+#[cfg(test)]
+pub(crate) mod object_access_read_tests;
 #[cfg(test)]
 pub(crate) mod object_read_shares_tests;
 #[cfg(test)]
@@ -289,6 +292,8 @@ pub(crate) mod object_count_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
+#[cfg(test)]
+pub(crate) mod route_query_prefix_tests;
 // restact#1017: a data-plane PUT that creates answers 201, a replace 204.
 #[cfg(test)]
 pub(crate) mod put_create_tests;
@@ -321,7 +326,7 @@ pub(crate) mod verb_policy_bound_tests;
 /// restactd#988: the per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`), over every creation entry.
 #[cfg(test)]
 pub(crate) mod verb_quota_tests;
-// restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
+// restact#419 / #199: custom-route credential refusal and the /act shadowing refusal.
 #[cfg(test)]
 pub(crate) mod custom_route_credential_tests;
 // #1092: the split core's host rules (Read-Set gating, delegated aud refusal, on[A-Z] hook
@@ -350,6 +355,10 @@ pub(crate) mod call_edge_kind_tests;
 // Declared grants survive a code-only replacement, a policy write and a rollback.
 #[cfg(test)]
 pub(crate) mod declared_grants_1947_tests;
+
+// An omitted grant flag: what it grants, what a replacement keeps, what the deploy answer says (ADR-0205).
+#[cfg(test)]
+mod explicit_allow_2252_tests;
 
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]

@@ -1,9 +1,9 @@
-//! The object-listing endpoint (`GET /v1`, ADR-0028) and its query refinement
+//! The object-listing endpoint (`GET /act`, ADR-0028) and its query refinement
 //! (AIP-160 `filter=` + AIP-161 `read_mask=`, ADR-0038).
 //!
 //! Enumerates the client-addressable objects that have stored data, filtered to
 //! those the caller may read — so a listing never reveals a path that
-//! `GET /v1/<obj>` would not. The object data plane (the noun itself) lives in
+//! `GET /act/<obj>` would not. The object data plane (the noun itself) lives in
 //! `data_plane.rs`; this is just the collection view over it.
 //!
 //! `filter=<key>=<value>` keeps only objects whose **readable** property `<key>`
@@ -11,7 +11,7 @@
 //! filter is no information-leak oracle). `read_mask=<a>,<b>` projects each
 //! object's selected **readable** values into a `values` map. Both reuse the same
 //! `object_get` per-property read ACL the data plane enforces, so projection can
-//! never surface a value `GET /v1/<obj>` would withhold (ADR-0038).
+//! never surface a value `GET /act/<obj>` would withhold (ADR-0038).
 //!
 //! `prefix=<P>` (feature `object-listing-prefix`, ADR-0028 amendment) narrows the
 //! listing to paths that begin with P. P is empty or ends in `/`; anything else, or a P
@@ -49,7 +49,7 @@ impl EqFilter {
 
 /// Why `prefix` is outside the listing grammar, or `None` when it is empty or ends in '/' and could
 /// begin some addressable object path. The text never carries the value (attacker-controlled).
-/// `GET /v1` refuses with it and a verb's `query` answers an empty page, so the two planes agree.
+/// `GET /act` and a verb's `query` both refuse with it, so the two planes agree.
 pub(crate) fn prefix_refusal(prefix: &str) -> Option<&'static str> {
     if prefix.is_empty() {
         return None;
@@ -63,7 +63,7 @@ pub(crate) fn prefix_refusal(prefix: &str) -> Option<&'static str> {
     None
 }
 
-/// `GET /v1` — list the objects that have stored data and are readable by
+/// `GET /act` — list the objects that have stored data and are readable by
 /// `principal`, paginated (AIP-158). Response:
 /// `{ "objects": [ { "path": <str>, "properties": <n>, "values"?: {…} }, … ], "nextPageToken"?: <str> }`,
 /// sorted by path (`object_paths` is sorted). An optional `prefix` (a string that is empty or
@@ -72,7 +72,7 @@ pub(crate) fn prefix_refusal(prefix: &str) -> Option<&'static str> {
 ///
 /// An object is included only when `object_get` returns a **non-empty** readable
 /// map for this caller — the same per-property read ACL the data plane enforces —
-/// so the listing is a subset of what `GET /v1/<obj>` would reveal (ADR-0028 /
+/// so the listing is a subset of what `GET /act/<obj>` would reveal (ADR-0028 /
 /// review: listing ⊆ readable). With `filter` (ADR-0038) an object is included
 /// only when its readable value for the filter key equals the filter value; with
 /// `read_mask` each entry carries a `values` map projecting the requested keys
@@ -118,7 +118,7 @@ pub(crate) fn list_objects_op(
     let mask: Option<Vec<String>> =
         read_mask.map(|m| m.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(String::from).collect());
 
-    // `GET /v1` orders by PATH (`order_by = None`). The ordered/prefix/filtered work is the
+    // `GET /act` orders by PATH (`order_by = None`). The ordered/prefix/filtered work is the
     // shared `query_objects` primitive (ADR-0028 listing ⊆ readable preserved there). An empty
     // `pageToken` is the first page (AIP-158).
     let token = page_token.filter(|t| !t.is_empty());

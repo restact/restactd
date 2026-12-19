@@ -247,7 +247,7 @@ pub fn as_refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
     v.iter().map(|(k, val)| (k.as_str(), val.as_str())).collect()
 }
 
-/// POST a JS verb to `/v1/modules` as `bearer` with `extra` query pairs after the fixed
+/// POST a JS verb to `/act/modules` as `bearer` with `extra` query pairs after the fixed
 /// `verb`/`kind`/`lang` ones, and assert the deploy succeeded. `what` names the deploy in
 /// the failure message. Returns the status.
 fn deploy_js_query(
@@ -260,7 +260,7 @@ fn deploy_js_query(
     src: &str,
 ) -> u16 {
     let mut req = http()
-        .post(&format!("{base}/v1/modules"))
+        .post(&format!("{base}/act/modules"))
         .header("Authorization", &format!("Bearer {bearer}"))
         .header("Content-Type", "text/javascript")
         .query("verb", route)
@@ -284,6 +284,12 @@ fn deploy_js_query(
 // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
 pub fn deploy_js(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -> u16 {
     deploy_js_query(base, bearer, route, kind, kind, &[("wall_ms", "30000")], src)
+}
+
+/// [`deploy_js`] for a verb that calls a model: `llm` is granted only when the deployment names it.
+#[allow(dead_code)]
+pub fn deploy_js_llm(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -> u16 {
+    deploy_js_query(base, bearer, route, kind, kind, &[("wall_ms", "30000"), ("llm", "allow")], src)
 }
 
 /// Like [`deploy_js`], but with an explicit `wall_ms` grant. An uploader who

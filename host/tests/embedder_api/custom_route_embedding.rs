@@ -24,8 +24,20 @@ fn builder() -> HostBuilder {
             .with_header("x-embed-probe", "yes"))
     });
     let fail: RouteHandler = Arc::new(|_ctx: RouteContext| Err(RouteError::new(418, "short and stout")));
+    // Forwards the client's `?prefix=` to the listing plane and maps a refusal to 400, as an embedder would.
+    let list: RouteHandler = Arc::new(|ctx: RouteContext| {
+        let prefix = ctx.query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).unwrap_or("").to_string();
+        match ctx.exec.query_objects(&prefix, None, false, None, 10, None, ctx.caller()) {
+            Ok((rows, _)) => {
+                Ok(RouteResponse::ok("text/plain; charset=utf-8", format!("rows={}", rows.len()).into_bytes()))
+            }
+            Err(restactd::PageTokenError::PrefixRefused(why)) => Err(RouteError::new(400, why)),
+            Err(e) => Err(RouteError::new(500, e.to_string())),
+        }
+    });
     HostBuilder::new()
         .compile_child_exe(env!("CARGO_BIN_EXE_restactd"))
+        .register_route("GET", "/embed/list", list)
         .register_route("GET", "/embed/ok", ok)
         .register_route("GET", "/embed/fail", fail)
 }
@@ -94,6 +106,9 @@ fn registered_routes_serve_a_response_with_header_and_an_rfc9457_error() {
     let (s, head, body) = get(port, "/embed/ok");
     let (fs, fhead, fbody) = get(port, "/embed/fail");
     let (ms, _, _) = get(port, "/embed/missing");
+    let (ls, _, lbody) = get(port, "/embed/list?prefix=");
+    let (bs, bhead, bbody) = get(port, "/embed/list?prefix=zq7marker");
+    let (ds, dhead, dbody) = get(port, "/embed/list?prefix=zq7marker/../x/");
 
     let _ = child.kill();
     let _ = child.wait();
@@ -108,6 +123,16 @@ fn registered_routes_serve_a_response_with_header_and_an_rfc9457_error() {
     assert_eq!(fs, 418, "RouteError status: {fhead}\n{fbody}");
     assert!(fhead.contains("application/problem+json"), "RouteError is RFC 9457: {fhead}");
     assert!(fbody.contains("short and stout"), "problem carries the detail: {fbody}");
+
+    assert_eq!((ls, lbody.as_str()), (200, "rows=0"), "control: the empty prefix lists");
+    for (st, head, body) in [(bs, &bhead, &bbody), (ds, &dhead, &dbody)] {
+        assert_eq!(st, 400, "a forwarded malformed prefix is refused: {head}\n{body}");
+        assert!(
+            body.contains("prefix must be empty or end in '/'") || body.contains("cannot begin any object path"),
+            "the listing's text: {body}"
+        );
+        assert!(!body.contains("zq7marker"), "the refusal never echoes the prefix: {body}");
+    }
 
     assert_ne!(ms, 200, "an unregistered path under the same prefix is not served by a route");
 }

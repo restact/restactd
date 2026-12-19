@@ -101,7 +101,7 @@ async fn deploy(st: &Arc<AppState>, tok: &str, kind: &str, query: &str, src: &st
     let route = format!("{}:run", uniq(who).replace('-', ""));
     let wall = if query.contains("wall_ms=") { "" } else { "&wall_ms=30000" };
     let q = format!("verb={route}&kind={kind}&lang=text/javascript{query}{wall}");
-    let r = send(st, "POST", &format!("/v1/modules?{q}"), tok, "text/javascript", src.as_bytes().to_vec(), &[]).await;
+    let r = send(st, "POST", &format!("/act/modules?{q}"), tok, "text/javascript", src.as_bytes().to_vec(), &[]).await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy {q}: {}", r.text);
     route
 }
@@ -115,11 +115,11 @@ async fn http_function(st: &Arc<AppState>, tok: &str, query: &str, src: &str) ->
 }
 
 async fn post(st: &Arc<AppState>, tok: &str, route: &str, extra: &[(&str, &str)]) -> Out {
-    send(st, "POST", &format!("/v1/{route}"), tok, "application/json", b"{}".to_vec(), extra).await
+    send(st, "POST", &format!("/act/{route}"), tok, "application/json", b"{}".to_vec(), extra).await
 }
 
 async fn get(st: &Arc<AppState>, tok: &str, route: &str, extra: &[(&str, &str)]) -> Out {
-    send(st, "GET", &format!("/v1/{route}"), tok, "application/json", Vec::new(), extra).await
+    send(st, "GET", &format!("/act/{route}"), tok, "application/json", Vec::new(), extra).await
 }
 
 /// A call of `request` or `response` in a verb that is not an HTTP verb ends the invocation as `500 trap`.
@@ -574,7 +574,7 @@ cell!(a_lifecycle_hook_fired_by_an_http_verb_reads_none, |st, tok, be| {
     // A hook fired by a write inside a verb runs within what is left of that root verb's wall, so the root gets the long limit too.
     let wq = format!("{q}&wall_ms=30000");
     let hq = format!("verb={root}/%7Bid%7D:onCreate&kind=action&lang=text/javascript&http=true{wq}");
-    let r = send(&st, "POST", &format!("/v1/modules?{hq}"), &tok, "text/javascript", hook.into_bytes(), &[]).await;
+    let r = send(&st, "POST", &format!("/act/modules?{hq}"), &tok, "text/javascript", hook.into_bytes(), &[]).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the hook: {}", r.text);
     let src = format!(
         "function handle(i){{ obj.setAt('{root}/w1', 'k', 'v'); return {{body: 'self=' + request.header('x-a')}}; }}"
@@ -583,7 +583,7 @@ cell!(a_lifecycle_hook_fired_by_an_http_verb_reads_none, |st, tok, be| {
     let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
     assert!(o.text.contains("self=alpha"), "[{be}] control: the verb itself reads the value: {}", o.text);
-    let l = send(&st, "GET", &format!("/v1/{log}"), &tok, "application/json", Vec::new(), &[]).await;
+    let l = send(&st, "GET", &format!("/act/{log}"), &tok, "application/json", Vec::new(), &[]).await;
     assert_eq!(l.status, StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired): {}", l.text);
     assert!(
         l.text.contains("null") && !l.text.contains("alpha") && !l.text.contains("ERR"),
@@ -649,7 +649,7 @@ async fn a_caught_callee_trap_keeps_the_callers_writes() {
                 let r = send(
                     &st,
                     "POST",
-                    &format!("/v1/modules?{q}"),
+                    &format!("/act/modules?{q}"),
                     &tok,
                     "text/javascript",
                     kid_src.as_bytes().to_vec(),
@@ -665,7 +665,7 @@ async fn a_caught_callee_trap_keeps_the_callers_writes() {
                 let r = send(
                     &st,
                     "POST",
-                    &format!("/v1/modules?{q}"),
+                    &format!("/act/modules?{q}"),
                     &tok,
                     "text/javascript",
                     caller_src.into_bytes(),
@@ -707,7 +707,7 @@ cell!(a_swallowed_stack_overflow_runs_no_write, |st, tok, be| {
     let o = post(&st, &tok, &route, &[]).await;
     assert_eq!(o.status, StatusCode::INSUFFICIENT_STORAGE, "[{be}] {}", o.text);
     assert!(o.text.contains("memory-limit"), "[{be}] {}", o.text);
-    let l = send(&st, "GET", &format!("/v1/{root}/fin"), &tok, "application/json", Vec::new(), &[]).await;
+    let l = send(&st, "GET", &format!("/act/{root}/fin"), &tok, "application/json", Vec::new(), &[]).await;
     assert_eq!(
         l.status,
         StatusCode::NOT_FOUND,
@@ -723,7 +723,7 @@ cell!(a_source_nested_deeper_than_the_parser_can_follow_is_422_invalid_source, |
     let r = send(
         &st,
         "POST",
-        &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript"),
+        &format!("/act/modules?verb={route}&kind=function&lang=text/javascript"),
         &tok,
         "text/javascript",
         src.into_bytes(),

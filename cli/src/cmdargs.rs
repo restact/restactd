@@ -50,7 +50,7 @@ fn encode_path(s: &str) -> String {
     out
 }
 
-/// `/v1/<object>:<verb>` for a verb route, the braces of a `{id}` segment percent-encoded once.
+/// `/act/<object>:<verb>` for a verb route, the braces of a `{id}` segment percent-encoded once.
 /// A route that [`check_route`] refuses, or one with no `:verb`, is an error.
 pub fn route_url_path(route: &str) -> Result<String, String> {
     check_route(route)?;
@@ -58,10 +58,10 @@ pub fn route_url_path(route: &str) -> Result<String, String> {
         .rsplit_once(':')
         .ok_or_else(|| format!("the route '{route}' has no ':verb'; a route is `<object path>:<verb>`"))?;
     let object = drop_empty_segments(object);
-    Ok(format!("/v1/{}", encode_path(&format!("{object}:{verb}"))))
+    Ok(format!("/act/{}", encode_path(&format!("{object}:{verb}"))))
 }
 
-/// `/v1/<path>` for a data-plane path. A verb property is allowed (`docs:summarize/policy`);
+/// `/act/<path>` for a data-plane path. A verb property is allowed (`docs:summarize/policy`);
 /// dot segments, `?`, `#`, `%`, `\`, control characters and a second `:` are refused.
 pub fn data_url_path(path: &str) -> Result<String, String> {
     match path.find(':') {
@@ -71,7 +71,7 @@ pub fn data_url_path(path: &str) -> Result<String, String> {
             if p.is_empty() {
                 return Err("the path is empty; name an object".to_string());
             }
-            Ok(format!("/v1/{}", encode_path(&p)))
+            Ok(format!("/act/{}", encode_path(&p)))
         }
         Some(i) => {
             let (object, rest) = (&path[..i], &path[i + 1..]);
@@ -89,7 +89,7 @@ pub fn data_url_path(path: &str) -> Result<String, String> {
                     out.push_str(&p);
                 }
             }
-            Ok(format!("/v1/{}", encode_path(&out)))
+            Ok(format!("/act/{}", encode_path(&out)))
         }
     }
 }
@@ -253,7 +253,7 @@ pub const MAX_WRITE_SCOPE_MEMBERS: usize = 16;
 /// The most bytes of an object path a host addresses.
 const MAX_SCOPE_PATH_BYTES: usize = 1024;
 
-/// One write-scope member: an object path as written after `/v1/`, in the plain form every other PATH
+/// One write-scope member: an object path as written after `/act/`, in the plain form every other PATH
 /// argument takes, with concrete segments and no verb. It is percent-encoded like `put`'s path, so the
 /// header holds printable ASCII and the host's one decode yields the path the user named. A trailing `/`
 /// is refused, not dropped: the host refuses it, and dropping it would widen the scope to the object itself.
@@ -281,6 +281,125 @@ pub fn write_scope_member(raw: &str) -> Result<String, String> {
     Ok(encode_path(raw))
 }
 
+/// A `Restact-Write-Scope` value as written on the wire, checked with the rules the host applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireScope {
+    /// The Token `none`.
+    None,
+    /// One to 16 object paths. `members` are the decoded paths; `canonical` is the value to send.
+    Prefixes { members: Vec<String>, canonical: String },
+}
+
+/// RFC 3986 `pchar` or `/`: what a path after `/act/` may be spelled with.
+fn is_wire_path_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@/".contains(&c)
+}
+
+/// One percent-decoding of `raw`; `None` for an escape that is not two hex digits, or for invalid UTF-8.
+pub fn percent_decode(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = b.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parse a write scope the way the host reads the field: the Token `none`, or an RFC 9651 List of 1
+/// to 16 Strings without parameters, each a concrete object path (the same rules as
+/// [`write_scope_member`], applied to the member once percent-decoded). The error never repeats the value.
+pub fn parse_write_scope_wire(value: &str) -> Result<WireScope, String> {
+    const SHAPE: &str = "is not a list of 1 to 16 object paths or the token none";
+    let b = value.as_bytes();
+    let skip_ows = |mut i: usize| {
+        while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+            i += 1;
+        }
+        i
+    };
+    let mut i = 0;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i == b.len() {
+        return Err(SHAPE.to_string());
+    }
+    if b[i] != b'"' {
+        return if value[i..].trim_end_matches([' ', '\t']) == "none" {
+            Ok(WireScope::None)
+        } else {
+            Err(SHAPE.to_string())
+        };
+    }
+    let mut raw: Vec<&str> = Vec::new();
+    loop {
+        // A String is printable ASCII; the escapes RFC 9651 defines never spell a path byte, so a backslash is refused.
+        let start = i + 1;
+        let mut j = start;
+        while j < b.len() && b[j] != b'"' {
+            if !(0x20..=0x7e).contains(&b[j]) || b[j] == b'\\' {
+                return Err(SHAPE.to_string());
+            }
+            j += 1;
+        }
+        if j == b.len() {
+            return Err(SHAPE.to_string());
+        }
+        if raw.len() == MAX_WRITE_SCOPE_MEMBERS {
+            return Err(format!("names more than {MAX_WRITE_SCOPE_MEMBERS} paths"));
+        }
+        raw.push(&value[start..j]);
+        i = skip_ows(j + 1);
+        if i == b.len() {
+            break;
+        }
+        if b[i] != b',' {
+            return Err(SHAPE.to_string());
+        }
+        i = skip_ows(i + 1);
+        if i == b.len() || b[i] != b'"' {
+            return Err(SHAPE.to_string());
+        }
+    }
+    let mut members = Vec::with_capacity(raw.len());
+    for m in &raw {
+        let decoded = m
+            .bytes()
+            .all(is_wire_path_byte)
+            .then(|| percent_decode(m))
+            .flatten()
+            .ok_or_else(|| "has a member that is not an object path a client can address".to_string())?;
+        write_scope_member(&decoded)
+            .map_err(|_| "has a member that is not an object path a client can address".to_string())?;
+        members.push(decoded);
+    }
+    let canonical = raw.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ");
+    Ok(WireScope::Prefixes { members, canonical })
+}
+
+/// Whether the host's echo of the write scope confirms the `sent` value. Both are compared as parsed scopes, so
+/// spacing does not matter and paths are compared exactly; a value that is no scope is compared as text.
+pub fn write_scope_echo_confirms(sent: &str, echo: Option<&str>) -> bool {
+    let Some(echo) = echo else { return false };
+    match (parse_write_scope_wire(sent), parse_write_scope_wire(echo)) {
+        (Ok(WireScope::None), Ok(WireScope::None)) => true,
+        (Ok(WireScope::Prefixes { members: a, .. }), Ok(WireScope::Prefixes { members: b, .. })) => a == b,
+        (Ok(_), Ok(_)) => false,
+        _ => sent.trim() == echo.trim(),
+    }
+}
+
 /// The `Restact-Write-Scope` value: an RFC 9651 List of Strings, or the Token `none`. `None` when no
 /// scope was asked for.
 pub fn write_scope_value(paths: &[String], none: bool) -> Result<Option<String>, String> {
@@ -303,4 +422,29 @@ pub fn write_scope_value(paths: &[String], none: bool) -> Result<Option<String>,
     let members =
         paths.iter().map(|p| write_scope_member(p).map(|m| format!("\"{m}\""))).collect::<Result<Vec<_>, _>>()?;
     Ok(Some(members.join(", ")))
+}
+
+#[cfg(test)]
+mod write_scope_echo_tests {
+    use super::write_scope_echo_confirms as confirms;
+
+    #[test]
+    fn a_percent_escape_is_two_hex_digits() {
+        use super::percent_decode;
+        assert_eq!(percent_decode("a%2Fb%2e").as_deref(), Some("a/b."));
+        for bad in ["%+e", "%-1", "% 1", "%zz", "%4", "%", "%ff"] {
+            assert_eq!(percent_decode(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_echo_confirms_only_the_same_scope() {
+        assert!(confirms("none", Some(" none ")));
+        assert!(confirms("\"a/b\", \"c\"", Some("\"a/b\",\"c\"")));
+        assert!(!confirms("\"a/b\"", Some("\"A/b\"")), "paths are case-sensitive");
+        assert!(!confirms("\"a/b\"", Some("\"a/b\", \"c\"")));
+        assert!(!confirms("none", Some("\"a\"")));
+        assert!(!confirms("none", Some("None")));
+        assert!(!confirms("\"a/b\"", None));
+    }
 }

@@ -210,9 +210,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // write, so it advertises this beside `object-data-access`, never alone.
         "object-data-read",
         "object-listing",
-        // Object-collection query: `filter=`/`read_mask=` on `GET /v1` (ADR-0038).
+        // Object-collection query: `filter=`/`read_mask=` on `GET /act` (ADR-0038).
         "object-query",
-        // `prefix=` on `GET /v1` (ADR-0028 amendment, restact#456). Its own token because
+        // `prefix=` on `GET /act` (ADR-0028 amendment, restact#456). Its own token because
         // `object-query` hosts ignore `prefix`.
         "object-listing-prefix",
         // Verb-tier object query (ADR-0071): the `object.query` capability method (and
@@ -241,7 +241,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "object-remove",
         // `set-subject` / `set-subject-at` (ADR-0173 D7): a component importing them cannot LINK on an older host.
         "object-set-subject",
-        // Data-plane property removal: a `null` member in a `PUT /v1/<obj>` body removes
+        // Data-plane property removal: a `null` member in a `PUT /act/<obj>` body removes
         // that property (the JSON merge-patch meaning of null), under exactly the
         // authority that sets it. Unconditional, like the other data-plane rules.
         "put-null-removes",
@@ -252,7 +252,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "verb-schemas",
         // Each discovery entry carries `ownedByCaller` (ADR-0191). Always on: it carries no authority.
         "verb-owned-by-caller",
-        // Binary/blob object values (ADR-0053): a non-JSON `PUT /v1/<obj>` stores the
+        // Binary/blob object values (ADR-0053): a non-JSON `PUT /act/<obj>` stores the
         // body as a content-addressed blob (`$blob` reference); a `GET` serves the
         // bytes with the stored Content-Type. Unconditional — Content-Type-driven.
         "binary-values",
@@ -267,7 +267,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "object-binary-write",
         // Object-level authorization policy + opt-in value inheritance (ADR-0031);
         // all ship unconditionally. `object-policy-read` adds the manage-gated
-        // `$policy` read-back channel (`GET /v1/<obj>?meta=policy`).
+        // `$policy` read-back channel (`GET /act/<obj>?meta=policy`).
         "object-policy",
         "object-policy-read",
         "property-inheritance",
@@ -331,13 +331,13 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // version; the per-verb `write`/`manage` policy still gates access.
         "verb-history",
         // ADR-0108 D5/D13: verbs are born owner-only, `exec` is strict, an owner
-        // replacement keeps the policy; and the reference `POST /v1/modules`
+        // replacement keeps the policy; and the reference `POST /act/modules`
         // profile exists. Unconditional.
         "verb-private-default",
         "verb-reference-deployment",
         // ADR-0108 D8-D12: per-facet policy/props validators, `If-Match` on
         // every verb-management write, `If-None-Match: *` create-only on
-        // `POST /v1/modules`. Unconditional.
+        // `POST /act/modules`. Unconditional.
         "verb-conditional-requests",
         // `Restact-Write-Scope` request field (ADR-0187): a caller bounds every write its call tree makes as it.
         // Unconditional, with no off-switch.
@@ -512,11 +512,14 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         features.push("delegated-client-actors");
         features.push("identity-actor");
     }
-    // The provenance facet (ADR-0109 D10): `GET /v1/<obj>?meta=provenance` is
+    // The provenance facet (ADR-0109 D10): `GET /act/<obj>?meta=provenance` is
     // served by every host of this build and needs no delegation, signing key or
     // switch ("usable without delegation", D12) -- so the token is advertised
     // unconditionally, exactly like the other always-on data-plane tokens.
     features.push("object-provenance");
+    // The caller's own access (`GET /act/<obj>?meta=access`) discloses nothing a probe would not and needs
+    // no switch, so it is advertised unconditionally like the provenance facet.
+    features.push("object-access-read");
     // Remote MCP facet (ADR-0093 D5): advertised ONLY when the facet is
     // actually mounted — `state.mcp_enabled` is the SAME `RESTACT_MCP` source
     // `build_router`'s mount decision (`mcp_facet::mount`) reads, so this
@@ -697,7 +700,7 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
     // ARE its per-verb manifest. A source-language verb instead shares the runner
     // (which imports the superset), so advertise its EFFECTIVE (granted) caps —
     // otherwise every JS verb would over-report plugin-object-compose (ADR-0024).
-    let (interfaces, has_compose, has_object) = if vi.source_media_type != "application/wasm" {
+    let (interfaces, has_compose, has_object, has_event) = if vi.source_media_type != "application/wasm" {
         let mut ifaces = vec!["rest-act:plugin/host".to_string()];
         if vi.granted_compose {
             ifaces.push("rest-act:plugin/compose".to_string());
@@ -718,17 +721,30 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
         // `identity` is ambient (ADR-0027): every script can read its caller, so
         // it is always part of a source-language verb's effective manifest.
         ifaces.push("rest-act:plugin/identity".to_string());
-        (ifaces, vi.granted_compose, vi.granted_data)
+        (ifaces, vi.granted_compose, vi.granted_data, vi.granted_event)
     } else {
-        let ifaces: Vec<String> = vi
+        let declared: Vec<String> = vi
             .imports
             .iter()
             .filter(|i| i.starts_with("rest-act:plugin/"))
             .map(|i| i.split('@').next().unwrap_or(i).to_string())
             .collect();
-        let hc = ifaces.iter().any(|i| i == "rest-act:plugin/compose");
-        let ho = ifaces.iter().any(|i| i == "rest-act:plugin/object");
-        (ifaces, hc, ho)
+        // The world is the one the component targets, so it follows the declared imports.
+        let targets = |name: &str| declared.iter().any(|i| i == name);
+        let (hc, ho, he) =
+            (targets("rest-act:plugin/compose"), targets("rest-act:plugin/object"), targets("rest-act:plugin/event"));
+        let ifaces: Vec<String> = declared
+            .into_iter()
+            // What the verb imports less what its record withholds (ADR-0205).
+            .filter(|i| match i.as_str() {
+                "rest-act:plugin/compose" => vi.granted_compose,
+                "rest-act:plugin/object" => vi.granted_data,
+                "rest-act:plugin/event" => vi.granted_event,
+                "rest-act:plugin/llm" => vi.granted_llm,
+                _ => true,
+            })
+            .collect();
+        (ifaces, hc, ho, he)
     };
     // `identity` is ambient, not part of the gated world taxonomy — like `host`
     // it does not appear in the object/compose world names. It only distinguishes
@@ -738,7 +754,6 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
     // MIN-11: the `event` worlds were never reported. A verb granted `event` targets
     // a `…-event` world; in the taxonomy (and the x-restact schema enum) the event
     // worlds include object (`plugin-object-event` / `plugin-object-compose-event`).
-    let has_event = interfaces.iter().any(|i| i == "rest-act:plugin/event");
     let world = if has_event {
         if has_compose {
             "plugin-object-compose-event"
@@ -1061,7 +1076,7 @@ mod tests {
         let state = fresh_state();
         let req = Request::builder()
             .method("POST")
-            .uri("/v1/modules?verb=t9:probe&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
+            .uri("/act/modules?verb=t9:probe&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(crate::tests::link_at_deploy_tests::verb_component("")))
             .unwrap();

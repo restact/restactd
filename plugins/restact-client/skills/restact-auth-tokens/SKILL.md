@@ -17,7 +17,9 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
 > `mcp__restact__get_policy` (an object's policy, `raw: true` for the stored
 > one; needs the host's `object-policy-read` feature) and
 > `mcp__restact__get_provenance` (who last changed an object and when, with the
-> delegated `actor` when a session acted on someone's behalf); `set_verb_policy`
+> delegated `actor` when a session acted on someone's behalf) and
+> `mcp__restact__get_access` (what the caller itself may do with an object; needs
+> `object-access-read`); `set_verb_policy`
 > changes a verb's policy (never its owner).
 
 > **Iron rule: discover first.** Fetch `GET <base>/.well-known/restact` and gate
@@ -94,16 +96,16 @@ mode a server runs.
    proxy header. Re-mint; verify you're talking to the right server.
 3. **`403` with your token** → authenticated but denied by policy: you're not
    the `owner`, or lack the role/group/scope the matcher demands. Inspect
-   `GET /v1/<obj>:<verb>/policy` (shows the owner), or
-   `GET /v1/<obj>?meta=policy` for object data. Fix by using the owning
+   `GET /act/<obj>:<verb>/policy` (shows the owner), or
+   `GET /act/<obj>?meta=policy` for object data. Fix by using the owning
    identity, or having the owner widen the policy.
 4. `403` with `restact_code: disallowed-import` or `not-declared` (an undeclared call)
    is not an auth problem — see the `restact-publish-verbs` skill.
 
 ## Setting policies
 
-Verb: `PUT /v1/<obj>:<verb>/policy` with `{"execute":["role:editor"]}` → `204`.
-Object data: `PUT /v1/<obj>` with `{"$policy":{"write":["owner","group:x"]}}`.
+Verb: `PUT /act/<obj>:<verb>/policy` with `{"execute":["role:editor"]}` → `204`.
+Object data: `PUT /act/<obj>` with `{"$policy":{"write":["owner","group:x"]}}`.
 Full semantics, defaults, `prop:` matchers, and `runs_as=owner` implications:
 `references/policy-matchers.md`.
 

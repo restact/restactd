@@ -76,7 +76,7 @@ use restact_sdk::http;
 http::request::method()                  -> String                   // the method of the request that started this frame
 http::request::header("accept-language") -> Result<Option<String>, Error>   // only names declared in `request_headers`; undeclared = invalid-input
 http::response::set_status(201)?;                                    // checked now and again at return; outside the verb's table = 500 invalid-verb-response
-http::response::set_header("Location", "/v1/notes/7")?;             // Content-Disposition, Cache-Control, Content-Language, Location only
+http::response::set_header("Location", "/act/notes/7")?;             // Content-Disposition, Cache-Control, Content-Language, Location only
 http::response::set_content_type("text/plain")?;                    // must be the verb's `produces` or one of its `http_produces`
 // then return the body as usual: Ok(b"created".to_vec())
 ```
@@ -85,28 +85,32 @@ Deploy with `http=true&produces=text/plain` (plus `request_headers`, `http_produ
 `http=true`. Working crate: `examples/http-sdk`. The status table and header rules are in
 `restact-http-basics/references/http-cheatsheet.md`.
 
-`object` feature — bound-object data (`this`) and other objects:
+The `object` feature exposes the bound object (`this`) and other objects. The host
+checks access as the caller by default. With `runs_as=owner`, the host checks
+the caller's execute permission, then uses the verb owner's subject alone.
+
 ```rust
 use restact_sdk::object;
 object::get("title")               -> Option<PropertyValue>        // None if absent OR read-denied
 object::set("views", PropertyValue::Json("42".into())) -> Result<(), Error>       // side effect; action-only; `forbidden`, or `not-found` for an object the caller can't read
 object::get_at("docs/intro", "n")  -> Option<PropertyValue>        // another object, ACL-gated
-object::set_at("docs/intro", "n", PropertyValue::Text("1".into())) -> Result<(), Error>   // cross-object write, gated as caller
+object::set_at("docs/intro", "n", PropertyValue::Text("1".into())) -> Result<(), Error>   // cross-object write, subject to the object policy and property ACL
 // PropertyValue = Text(String) | Json(String): a JSON string vs any other JSON value as text (typed-values); feature `json` adds TryFrom<serde_json::Value> both ways
 object::remove("views")            -> Result<(), Error>       // remove a property of this; authorized as `set`; unset = Ok; `property-final` if set final
-object::remove_at("docs/intro", "n") -> Result<(), Error>     // remove from another object, gated as caller; `not-found` if no object at the path
+object::remove_at("docs/intro", "n") -> Result<(), Error>     // remove from another object, subject to the object policy and property ACL; `not-found` if no object at the path
 object::shape()                    -> ObjectShape             // { properties, children, verbs }; examines at most the first 10,000 children in path order (readable or not), use query to see all; past the wall-clock limit the invocation ends with `timeout`
 object::shape_at("docs/intro")     -> ObjectShape
 object::path()                     -> Option<String>          // the CONCRETE path of this (never the route pattern); None if unbound or no object grant
 object::set_at_if(p, n, v, Some("old")) -> Result<(), Error> // per-property compare-and-swap; expected None = iff absent; `precondition-failed` on mismatch (always, uncompared, for a caller who may write but not read the property: bound retries)
-object::query(prefix, Some("ord"), false, None, 200, cursor) -> QueryPage // ACL-filtered, ordered page of objects under a prefix (empty or ending in `/`, else an empty page): (prefix, order_by, descending, predicate Option<(name, value)>, limit, cursor Option<&QueryCursor>); the host clamps `limit`; thread page.cursor back in unchanged; past the wall-clock limit the invocation ends with `timeout`
+object::query(prefix, Some("ord"), false, None, 200, cursor) -> QueryPage // ACL-filtered, ordered page of objects under a prefix (empty, or ending in `/` and able to begin an object path, else `invalid-input`): (prefix, order_by, descending, predicate Option<(name, value)>, limit, cursor Option<&QueryCursor>); the host clamps `limit`; thread page.cursor back in unchanged; past the wall-clock limit the invocation ends with `timeout`
 object::get_bytes()                -> Option<(String, Vec<u8>)>   // (content_type, bytes) of this' $blob
 object::get_bytes_at("users/a/avatar") -> Option<(String, Vec<u8>)>
 object::set_bytes("image/png", &data)  -> Result<(), Error>  // write this' binary value (compiled verbs only; script tiers read, never write); needs host feature `object-binary-write`; capped by the blob limit and quota
 object::set_bytes_at("users/a/avatar", "image/png", &data) -> Result<(), Error>
 ```
 
-`object` feature — the run-as-caller identity (ambient; reveals no new authority):
+The `object` feature also exposes the identity the verb runs as.
+
 ```rust
 use restact_sdk::caller;
 caller::subject()      -> Option<String>   // None when anonymous
@@ -116,8 +120,12 @@ caller::scopes()       -> Vec<String>
 caller::groups()       -> Vec<String>
 caller::claim("dept")  -> Option<String>   // None unless the operator lists the name
 caller::subject_kind() -> caller::SubjectForm  // Real | Pairwise (subject() is pairwise by default, ADR-0173)
-object::set_subject(name) / set_subject_at(path, name)  // store the REAL subject (feature object-set-subject); needs scope identity:disclose on the caller's token
+object::set_subject(name) / set_subject_at(path, name)  // store the real subject (feature object-set-subject)
 ```
+
+On a pairwise host, storing the real subject requires `identity:disclose` on a
+non-delegated credential unless the verb is on its owner's own call chain.
+Anonymous callers have no subject to store.
 
 `caller::invoker()` / `caller::actor()` are not wrapped; call them raw as
 `restact_sdk::bindings::rest_act::plugin::identity::{invoker, actor}`.

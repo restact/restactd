@@ -13,7 +13,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         conformance = softwareSystem "Conformance suite" "Black-box client that checks a host against the discovery document." "External"
 
         restactd = softwareSystem "restactd" "The reference server for REST:ACT. Clients upload small WebAssembly programs, called verbs, and call them at a URL." "Focus" {
-            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 51.0.1" "Focus" {
+            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 51.0.2" "Focus" {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
                     body_budget = component "body_budget" "A per-node byte budget for buffered request bodies." "Rust module" "Component"
@@ -29,7 +29,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     invoke = component "invoke" "Verb invocation, idempotency, and asynchronous operations." "Rust module" "Component"
                     lib = component "lib" "REST:ACT reference host, as a library." "Rust module" "Component"
                     management = component "management" "The management plane: verb upload + verb-property CRUD." "Rust module" "Component"
-                    object_list = component "object_list" "The object-listing endpoint (GET /v1) and its query refinement." "Rust module" "Component"
+                    object_list = component "object_list" "The object-listing endpoint (GET /act) and its query refinement." "Rust module" "Component"
                     principal_inflight = component "principal_inflight" "A per-principal cap on concurrent wasm invocations." "Rust module" "Component"
                     read_limiter = component "read_limiter" "A bound on concurrent blocking store reads." "Rust module" "Component"
                     registrations = component "registrations" "Schedules + topic subscriptions as registered resources." "Rust module" "Component"
@@ -84,7 +84,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     datadir_lock = component "datadir_lock" "One server per data directory." "Rust module" "Component"
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
                     demo = component "demo" "Example and demo content wired at startup." "Rust module" "Component"
-                    grants = component "grants" "Delegation grants API: /v1/tokens/grants." "Rust module" "Component"
+                    grants = component "grants" "Delegation grants API: /act/tokens/grants." "Rust module" "Component"
                     guest_log = component "guest_log" "The guest-log limiter: bounds and escapes what verbs write to the log." "Rust module" "Component"
                     http_verb = component "http_verb" "HTTP-shaped verbs and webhook verification: the switches, the request-header ceiling and the deployment declaration." "Rust module" "Component"
                     install_layout = component "install_layout" "Install layout and script-runner lookup." "Rust module" "Component"
@@ -103,13 +103,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     secrets = component "secrets" "The seam for external secrets backends, and the mediation in front of them." "Rust module" "Component"
                     secrets_openbao = component "secrets_openbao" "The OpenBao adapter for the secrets backend." "Rust module" "Component"
                     seed = component "seed" "Startup seeding from operator directories." "Rust module" "Component"
-                    server = component "server" "The HTTP server: serve loop, router, middleware, /v1 dispatch, access log." "Rust module" "Component"
+                    server = component "server" "The HTTP server: serve loop, router, middleware, /act dispatch, access log." "Rust module" "Component"
                     strict_json = component "strict_json" "Strict parsing of JSON request bodies: a body that repeats a member name in any object, at any depth, is refused." "Rust module" "Component"
                     sub_tokens = component "sub_tokens" "Path-scoped sub-tokens: minting and the deny-only enforcement gate." "Rust module" "Component"
                     sync = component "sync" "Poison-free lock helpers." "Rust module" "Component"
                     telemetry = component "telemetry" "The tracing foundation and the OTLP exporter." "Rust module" "Component"
                     wasi_limits = component "wasi_limits" "The guest-driven allocation caps (WASI random, live handles, poll lists, stream writes) and the table-element cap, as…" "Rust module" "Component"
-                    write_rules = component "write_rules" "The checks a write shares across its doors: POST /v1/modules, the data-plane PUT and startup seeding…" "Rust module" "Component"
+                    write_rules = component "write_rules" "The checks a write shares across its doors: POST /act/modules, the data-plane PUT and startup seeding…" "Rust module" "Component"
                 }
             }
             verbs = container "Verbs" "Uploaded verb components, each confined to the capabilities it was granted." "wasip2 components"
@@ -163,6 +163,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 tools = component "tools" "Builds the MCP tool catalog from the discovery documents of one or more hosts." "Rust module" "Component"
                 transport = component "transport" "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set." "Rust module" "Component"
                 verb_admin = component "verb_admin" "The verb administration tools." "Rust module" "Component"
+                write_scope = component "write_scope" "The write scope the bridge puts on its host requests." "Rust module" "Component"
             }
         }
 
@@ -475,6 +476,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_worker_lib = restactd.host.worker -> restactd.host.lib "uses" "" "Minor"
         r_write_rules_lib = restactd.host.write_rules -> restactd.host.lib "uses" "" "Minor"
         r_write_rules_policy = restactd.host.write_rules -> restactd.host.policy "uses" "" "Minor"
+        r_write_rules_registry = restactd.host.write_rules -> restactd.host.registry "uses" "" "Minor"
         r_write_scope_lib = restactd.host.write_scope -> restactd.host.lib "uses" "" "Minor"
         cli.core.client -> cli.core.exit "uses"
         cli.core.client -> cli.core.output "uses"
@@ -530,6 +532,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         mcp.bridge.bridge -> mcp.bridge.problem "uses"
         mcp.bridge.bridge -> mcp.bridge.resources "uses"
         mcp.bridge.bridge -> mcp.bridge.tools "uses"
+        mcp.bridge.bridge -> mcp.bridge.write_scope "uses"
         mcp.bridge.foreign -> mcp.bridge.tools "uses"
         mcp.bridge.forge -> mcp.bridge.problem "uses"
         mcp.bridge.forge -> mcp.bridge.tools "uses"
@@ -551,6 +554,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         mcp.bridge.verb_admin -> mcp.bridge.forge "uses"
         mcp.bridge.verb_admin -> mcp.bridge.problem "uses"
         mcp.bridge.verb_admin -> mcp.bridge.tools "uses"
+        mcp.bridge.write_scope -> mcp.bridge.admin_tools "uses"
+        mcp.bridge.write_scope -> mcp.bridge.foreign "uses"
+        mcp.bridge.write_scope -> mcp.bridge.tools "uses"
 
         deploymentEnvironment "Docker" {
             deploymentNode "restactd image" "Container built from the Dockerfile." "Docker" {

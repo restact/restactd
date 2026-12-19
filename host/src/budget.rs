@@ -3222,7 +3222,7 @@ mod tests {
 
     /// a1: an embedder's data-plane `If-Match` `PUT` — `object_put` with the
     /// current representation's ETag, the same primitive an HTTP
-    /// `PUT /v1/ws/b/state` with an `If-Match` header drives.
+    /// `PUT /act/ws/b/state` with an `If-Match` header drives.
     fn if_match_write(exec: &WasmtimeExecutor, p: &Principal, delta: u128) -> Result<(), InvokeError> {
         // ADR-0148 D6: the attributes and the tag from ONE snapshot.
         let (attrs, etag) =

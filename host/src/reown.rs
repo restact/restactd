@@ -44,7 +44,7 @@ pub(crate) fn check_pair(from: &str, to: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Is `p` a data-plane object path (ADR-0111 D3)? Not: a leading `/`, a `v1` prefix, a `:` (a
+/// Is `p` a data-plane object path (ADR-0111 D3)? Not: a leading `/`, an `act` prefix, a `:` (a
 /// verb segment), an `@` reserved topic, a `.` or `..` or an empty segment, or anything at or under the
 /// reserved delegation paths.
 pub(crate) fn is_object_path(p: &str) -> bool {
@@ -55,7 +55,7 @@ pub(crate) fn is_object_path(p: &str) -> bool {
         return false;
     }
     let mut segs = p.split('/').peekable();
-    if segs.peek() == Some(&"v1") {
+    if segs.peek() == Some(&"act") {
         return false;
     }
     segs.all(|s| !s.is_empty() && s != ".." && s != "." && !s.starts_with('@'))
@@ -309,7 +309,7 @@ pub(crate) fn run(
         let outcome = if req.dry_run {
             ReownVerbOutcome::for_record(&rec)
         } else {
-            // The same per-verb critical section as `POST /v1/modules` and every verb-management
+            // The same per-verb critical section as `POST /act/modules` and every verb-management
             // write (ADR-0108 D11): the coupled anchor object's lock first (as deploy does), then the verb key (#1169).
             let anchor = crate::registry::concrete_ancestor(&rec.route).filter(|_| env.lock_anchors);
             let moved = crate::management::verb_section(

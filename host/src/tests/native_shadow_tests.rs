@@ -133,7 +133,7 @@ fn rig() -> Rig {
 }
 
 fn upload_path(route: &str) -> String {
-    format!("/v1/modules?verb={}&kind=action&exec=public&wall_ms=30000", enc(route))
+    format!("/act/modules?verb={}&kind=action&exec=public&wall_ms=30000", enc(route))
 }
 
 async fn upload(rig: &Rig, who: &str, route: &str, bytes: Vec<u8>) -> R {
@@ -142,8 +142,8 @@ async fn upload(rig: &Rig, who: &str, route: &str, bytes: Vec<u8>) -> R {
 
 /// Invoke a concrete "obj/path:verb" as alice and return the body, which says which definition answered.
 async fn who_answers(rig: &Rig, concrete: &str) -> String {
-    let r =
-        call(&rig.st, "POST", &format!("/v1/{concrete}"), Some(&token("alice")), None, b"one two three".to_vec()).await;
+    let r = call(&rig.st, "POST", &format!("/act/{concrete}"), Some(&token("alice")), None, b"one two three".to_vec())
+        .await;
     assert_eq!(r.status, StatusCode::OK, "invoke {concrete}: {}", r.text);
     r.text
 }
@@ -182,23 +182,23 @@ async fn native_shadow_a_write_at_a_native_key_is_refused_whatever_the_opt_in() 
             for ctype in [None, Some("text/plain"), Some("application/wasm")] {
                 let cases = [
                     (
-                        "POST /v1/modules",
+                        "POST /act/modules",
                         call(&rg.st, "POST", &upload_path(key), Some(&who), ctype, b"junk".to_vec()).await,
                     ),
                     (
                         "PUT :verb/code",
-                        call(&rg.st, "PUT", &format!("/v1/{e}/code"), Some(&who), ctype, b"junk".to_vec()).await,
+                        call(&rg.st, "PUT", &format!("/act/{e}/code"), Some(&who), ctype, b"junk".to_vec()).await,
                     ),
                     (
                         "DELETE :verb/code",
-                        call(&rg.st, "DELETE", &format!("/v1/{e}/code"), Some(&who), ctype, Vec::new()).await,
+                        call(&rg.st, "DELETE", &format!("/act/{e}/code"), Some(&who), ctype, Vec::new()).await,
                     ),
                     (
                         "PUT :verb/policy",
                         call(
                             &rg.st,
                             "PUT",
-                            &format!("/v1/{e}/policy"),
+                            &format!("/act/{e}/policy"),
                             Some(&who),
                             ctype,
                             br#"{"execute":["public"]}"#.to_vec(),
@@ -210,7 +210,7 @@ async fn native_shadow_a_write_at_a_native_key_is_refused_whatever_the_opt_in() 
                         call(
                             &rg.st,
                             "PUT",
-                            &format!("/v1/{e}/props"),
+                            &format!("/act/{e}/props"),
                             Some(&who),
                             ctype,
                             br#"{"dataProperties":[]}"#.to_vec(),
@@ -222,7 +222,7 @@ async fn native_shadow_a_write_at_a_native_key_is_refused_whatever_the_opt_in() 
                         call(
                             &rg.st,
                             "POST",
-                            &format!("/v1/{e}/rollback"),
+                            &format!("/act/{e}/rollback"),
                             Some(&who),
                             ctype,
                             br#"{"sha256":"x"}"#.to_vec(),
@@ -251,7 +251,7 @@ async fn native_shadow_anonymous_write_at_a_native_key_is_401_not_403() {
     let rg = rig();
     let r = call(&rg.st, "POST", &upload_path(DENY), None, Some("application/wasm"), b"junk".to_vec()).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "anonymous POST: {}", r.text);
-    let r = call(&rg.st, "DELETE", &format!("/v1/{}/code", enc(DENY)), None, None, Vec::new()).await;
+    let r = call(&rg.st, "DELETE", &format!("/act/{}/code", enc(DENY)), None, None, Vec::new()).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "anonymous DELETE: {}", r.text);
 }
 
@@ -279,16 +279,16 @@ async fn native_shadow_a_more_specific_definition_under_a_deny_native_is_refused
         // Junk body and wrong media type: the refusal comes before both and reads only the route and the registry.
         for ctype in [None, Some("text/plain")] {
             let post = call(&rg.st, "POST", &upload_path(route), Some(&token("alice")), ctype, b"junk".to_vec()).await;
-            assert_forbidden(&post, NATIVE_SHADOW, &format!("{what} ({route} over {native}) POST /v1/modules"));
+            assert_forbidden(&post, NATIVE_SHADOW, &format!("{what} ({route} over {native}) POST /act/modules"));
             let put =
-                call(&rg.st, "PUT", &format!("/v1/{e}/code"), Some(&token("alice")), ctype, b"junk".to_vec()).await;
+                call(&rg.st, "PUT", &format!("/act/{e}/code"), Some(&token("alice")), ctype, b"junk".to_vec()).await;
             assert_forbidden(&put, NATIVE_SHADOW, &format!("{what} ({route} over {native}) PUT :verb/code"));
             // A rollback defines code at the route, and a policy write at a route with no definition of its own
             // creates one; both would shadow.
             let roll = call(
                 &rg.st,
                 "POST",
-                &format!("/v1/{e}/rollback"),
+                &format!("/act/{e}/rollback"),
                 Some(&token("alice")),
                 ctype,
                 br#"{"sha256":"x"}"#.to_vec(),
@@ -298,7 +298,7 @@ async fn native_shadow_a_more_specific_definition_under_a_deny_native_is_refused
             let pol = call(
                 &rg.st,
                 "PUT",
-                &format!("/v1/{e}/policy"),
+                &format!("/act/{e}/policy"),
                 Some(&token("alice")),
                 ctype,
                 br#"{"execute":["public"]}"#.to_vec(),
@@ -328,14 +328,14 @@ async fn native_shadow_the_refusal_does_not_depend_on_who_asks() {
 async fn native_shadow_a_removal_at_a_shadowing_route_is_not_refused_as_shadowing() {
     let rg = rig();
     let r =
-        call(&rg.st, "DELETE", &format!("/v1/{}/code", enc("feed/7:tally")), Some(&token("alice")), None, Vec::new())
+        call(&rg.st, "DELETE", &format!("/act/{}/code", enc("feed/7:tally")), Some(&token("alice")), None, Vec::new())
             .await;
     assert_ne!(r.json["detail"], NATIVE_SHADOW, "a removal was refused as a shadowing: {}", r.text);
     assert_ne!(r.json["detail"], NATIVE_KEY, "a removal was refused as a native-key write: {}", r.text);
     let r = call(
         &rg.st,
         "PUT",
-        &format!("/v1/{}/props", enc("feed/7:tally")),
+        &format!("/act/{}/props", enc("feed/7:tally")),
         Some(&token("alice")),
         Some("application/json"),
         br#"{"dataProperties":[]}"#.to_vec(),
@@ -397,7 +397,7 @@ async fn native_shadow_an_allow_native_admits_a_more_specific_definition_and_it_
         let stranger = upload(&rg, &token("bob"), route, w.clone()).await;
         assert!(!stranger.status.is_success(), "{route}: a stranger replaced it: {}", stranger.text);
         let del =
-            call(&rg.st, "DELETE", &format!("/v1/{}/code", enc(route)), Some(&token("alice")), None, Vec::new()).await;
+            call(&rg.st, "DELETE", &format!("/act/{}/code", enc(route)), Some(&token("alice")), None, Vec::new()).await;
         assert!(del.status.is_success(), "{route}: delete: {} {}", del.status, del.text);
         assert_eq!(who_answers(&rg, wins_on).await, NATIVE_BODY, "{route}: the native is back after the removal");
     }
@@ -437,7 +437,7 @@ async fn native_shadow_a_stored_shadowing_definition_keeps_winning_can_be_remove
         let put = call(
             &rg.st,
             "PUT",
-            &format!("/v1/{}/code", enc(route)),
+            &format!("/act/{}/code", enc(route)),
             Some(&token("alice")),
             Some("application/wasm"),
             w.clone(),
@@ -453,7 +453,7 @@ async fn native_shadow_a_stored_shadowing_definition_keeps_winning_can_be_remove
         let pol = call(
             &rg.st,
             "PUT",
-            &format!("/v1/{}/policy", enc(route)),
+            &format!("/act/{}/policy", enc(route)),
             Some(&token("alice")),
             Some("application/json"),
             br#"{"execute":["public"]}"#.to_vec(),
@@ -466,7 +466,7 @@ async fn native_shadow_a_stored_shadowing_definition_keeps_winning_can_be_remove
             pol.text
         );
         let del =
-            call(&rg.st, "DELETE", &format!("/v1/{}/code", enc(route)), Some(&token("alice")), None, Vec::new()).await;
+            call(&rg.st, "DELETE", &format!("/act/{}/code", enc(route)), Some(&token("alice")), None, Vec::new()).await;
         assert!(del.status.is_success(), "{route}: its owner removes it: {} {}", del.status, del.text);
         assert_eq!(who_answers(&rg, &concrete).await, NATIVE_BODY, "{route}: the native answers once it is gone");
         let again = upload(&rg, &token("alice"), route, w.clone()).await;
@@ -480,7 +480,7 @@ async fn native_shadow_an_allow_native_admits_a_policy_write_at_a_more_specific_
     let r = call(
         &rg.st,
         "PUT",
-        &format!("/v1/{}/policy", enc("open/7:tally")),
+        &format!("/act/{}/policy", enc("open/7:tally")),
         Some(&token("alice")),
         Some("application/json"),
         br#"{"execute":["public"]}"#.to_vec(),
@@ -508,11 +508,11 @@ async fn native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_wri
     let e = enc(DENY);
     let cases = [
         ("POST", upload_path(DENY), Some("application/wasm"), w.clone()),
-        ("PUT", format!("/v1/{e}/code"), Some("application/wasm"), w.clone()),
-        ("DELETE", format!("/v1/{e}/code"), None, Vec::new()),
-        ("PUT", format!("/v1/{e}/policy"), Some("application/json"), br#"{"execute":["public"]}"#.to_vec()),
-        ("PUT", format!("/v1/{e}/props"), Some("application/json"), br#"{"dataProperties":[]}"#.to_vec()),
-        ("POST", format!("/v1/{e}/rollback"), Some("application/json"), br#"{"sha256":"x"}"#.to_vec()),
+        ("PUT", format!("/act/{e}/code"), Some("application/wasm"), w.clone()),
+        ("DELETE", format!("/act/{e}/code"), None, Vec::new()),
+        ("PUT", format!("/act/{e}/policy"), Some("application/json"), br#"{"execute":["public"]}"#.to_vec()),
+        ("PUT", format!("/act/{e}/props"), Some("application/json"), br#"{"dataProperties":[]}"#.to_vec()),
+        ("POST", format!("/act/{e}/rollback"), Some("application/json"), br#"{"sha256":"x"}"#.to_vec()),
     ];
     for (m, p, c, b) in cases {
         let r = call(&rg.st, m, &p, Some(&token("alice")), c, b).await;
@@ -526,21 +526,21 @@ async fn native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_wri
     let sha = rg.mem.deployments().expect("deployments").into_iter().next().expect("the record").sha256;
     for who in ["host", "alice"] {
         for prop in ["history", "meta", "policy", "props", "code"] {
-            let r = call(&rg.st, "GET", &format!("/v1/{e}/{prop}"), Some(&token(who)), None, Vec::new()).await;
+            let r = call(&rg.st, "GET", &format!("/act/{e}/{prop}"), Some(&token(who)), None, Vec::new()).await;
             assert!(!r.text.contains("alice"), "{who} GET :verb/{prop} names the record's owner: {}", r.text);
             assert!(!r.text.contains(&sha), "{who} GET :verb/{prop} carries the record's sha: {}", r.text);
         }
     }
     // Each read answers as the native does: the history is write-gated (the record's owner is refused, the
     // native's owner finds none), a native has no stored code, and it declares no properties.
-    let r = call(&rg.st, "GET", &format!("/v1/{e}/history"), Some(&token("alice")), None, Vec::new()).await;
+    let r = call(&rg.st, "GET", &format!("/act/{e}/history"), Some(&token("alice")), None, Vec::new()).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "alice GET :verb/history: {}", r.text);
-    let r = call(&rg.st, "GET", &format!("/v1/{e}/history"), Some(&token("host")), None, Vec::new()).await;
+    let r = call(&rg.st, "GET", &format!("/act/{e}/history"), Some(&token("host")), None, Vec::new()).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "a native has no history: {}", r.text);
     for who in ["host", "alice"] {
-        let r = call(&rg.st, "GET", &format!("/v1/{e}/code"), Some(&token(who)), None, Vec::new()).await;
+        let r = call(&rg.st, "GET", &format!("/act/{e}/code"), Some(&token(who)), None, Vec::new()).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{who}: a native has no stored code: {}", r.text);
-        let r = call(&rg.st, "GET", &format!("/v1/{e}/props"), Some(&token(who)), None, Vec::new()).await;
+        let r = call(&rg.st, "GET", &format!("/act/{e}/props"), Some(&token(who)), None, Vec::new()).await;
         assert_eq!(r.status, StatusCode::OK, "{who} GET :verb/props: {}", r.text);
         assert_eq!(
             r.json["dataProperties"],
@@ -569,14 +569,14 @@ async fn native_shadow_a_dormant_records_property_declaration_still_conflicts() 
     let put = call(
         &first.st,
         "PUT",
-        &format!("/v1/{}/props", enc(DENY)),
+        &format!("/act/{}/props", enc(DENY)),
         Some(&token("alice")),
         Some("application/json"),
         decl.clone(),
     )
     .await;
     assert!(put.status.is_success(), "declare: {} {}", put.status, put.text);
-    let sibling = format!("/v1/{}/props", enc("feed/{id}:other"));
+    let sibling = format!("/act/{}/props", enc("feed/{id}:other"));
     let before = call(&first.st, "PUT", &sibling, Some(&token("alice")), Some("application/json"), decl.clone()).await;
     assert!(
         !before.status.is_success(),
@@ -621,7 +621,7 @@ async fn native_shadow_the_property_plane_refusal_takes_no_slot_or_permit() {
     let ctl = call(
         &rg.st,
         "PUT",
-        &format!("/v1/{}/policy", enc("elsewhere/1:x")),
+        &format!("/act/{}/policy", enc("elsewhere/1:x")),
         Some(&token("alice")),
         Some("application/json"),
         br#"{"execute":["public"]}"#.to_vec(),
@@ -632,9 +632,9 @@ async fn native_shadow_the_property_plane_refusal_takes_no_slot_or_permit() {
     for (route, detail) in [(DENY, NATIVE_KEY), ("feed/7:tally", NATIVE_SHADOW)] {
         let e = enc(route);
         let cases = [
-            ("PUT", format!("/v1/{e}/code"), "application/wasm", b"junk".to_vec()),
-            ("PUT", format!("/v1/{e}/policy"), "application/json", br#"{"execute":["public"]}"#.to_vec()),
-            ("POST", format!("/v1/{e}/rollback"), "application/json", br#"{"sha256":"x"}"#.to_vec()),
+            ("PUT", format!("/act/{e}/code"), "application/wasm", b"junk".to_vec()),
+            ("PUT", format!("/act/{e}/policy"), "application/json", br#"{"execute":["public"]}"#.to_vec()),
+            ("POST", format!("/act/{e}/rollback"), "application/json", br#"{"sha256":"x"}"#.to_vec()),
         ];
         for (m, p, c, b) in cases {
             let r = call(&rg.st, m, &p, Some(&token("alice")), Some(c), b).await;
@@ -651,9 +651,9 @@ async fn native_shadow_the_refusal_precedes_the_body_checks() {
     let nul = br#"{"execute":["a\u0000"]}"#.to_vec();
     for body in [dup, nul] {
         for (m, p) in [
-            ("PUT", format!("/v1/{e}/policy")),
-            ("PUT", format!("/v1/{e}/props")),
-            ("POST", format!("/v1/{e}/rollback")),
+            ("PUT", format!("/act/{e}/policy")),
+            ("PUT", format!("/act/{e}/props")),
+            ("POST", format!("/act/{e}/rollback")),
         ] {
             let r = call(&rg.st, m, &p, Some(&token("alice")), Some("application/json"), body.clone()).await;
             assert_forbidden(&r, NATIVE_KEY, &format!("{m} {p} with a malformed body"));
@@ -684,15 +684,21 @@ async fn native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal() 
     );
     let delegated = x.json["access_token"].as_str().expect("access_token").to_string();
 
-    let r =
-        call(&rg.st, "PUT", &format!("/v1/{}/code", enc(DENY)), Some(&sub), Some("application/wasm"), b"junk".to_vec())
-            .await;
+    let r = call(
+        &rg.st,
+        "PUT",
+        &format!("/act/{}/code", enc(DENY)),
+        Some(&sub),
+        Some("application/wasm"),
+        b"junk".to_vec(),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "sub-token PUT code: {}", r.text);
     assert!(r.text.contains("path-scoped sub-token"), "the sub-token's own refusal, not the native's: {}", r.text);
     let r = call(
         &rg.st,
         "PUT",
-        &format!("/v1/{}/code", enc(DENY)),
+        &format!("/act/{}/code", enc(DENY)),
         Some(&delegated),
         Some("application/wasm"),
         b"junk".to_vec(),

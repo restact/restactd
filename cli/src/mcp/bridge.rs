@@ -159,6 +159,8 @@ pub struct BridgeServer {
     max_source_bytes: usize,
     // `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190): every constructor names it, so no path runs ungated by omission.
     foreign_actions: crate::mcp::foreign::ForeignActions,
+    // `RESTACT_MCP_WRITE_SCOPE` (ADR-0187): also the default scope of every host client, set in one place.
+    write_scope: Option<crate::mcp::write_scope::WriteScope>,
     // Where each request's bearer comes from; `Static` outside a grant context.
     bearer_source: crate::mcp::bearer::BearerSource,
     // On a grant context the bearer-free shared OpenAPI resolve (probe and lazy retry) never runs:
@@ -198,9 +200,19 @@ impl BridgeServer {
             listeners: std::sync::Arc::default(),
             max_source_bytes: crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
             foreign_actions,
+            write_scope: None,
             bearer_source: crate::mcp::bearer::BearerSource::Static,
             skip_shared_openapi: false,
         }
+    }
+
+    /// Bound every host request that can carry a write scope by `scope` (`RESTACT_MCP_WRITE_SCOPE`).
+    pub fn with_write_scope(mut self, scope: Option<crate::mcp::write_scope::WriteScope>) -> BridgeServer {
+        if let Some(scope) = &scope {
+            self.hosts = self.hosts.into_iter().map(|h| h.with_default_write_scope(scope.header_value())).collect();
+        }
+        self.write_scope = scope;
+        self
     }
 
     /// Take every request's bearer from `source` (a grant context on stdio).
@@ -309,7 +321,7 @@ impl BridgeServer {
             if_match: read("if_match")?,
             if_none_match: match read("if_none_match")? {
                 None => None,
-                // ADR-0108 D10: `*` is the only precondition POST /v1/modules accepts. Any
+                // ADR-0108 D10: `*` is the only precondition POST /act/modules accepts. Any
                 // other value would be a host 400 at best, so it is refused before sending.
                 Some(value) if value == "*" => Some(value),
                 Some(other) => {
@@ -446,6 +458,10 @@ impl BridgeServer {
     ) -> Result<CallToolResponse, McpError> {
         let name = params.name.as_ref();
 
+        if let Some(refused) = self.write_scope_gate(name, params.arguments.as_ref(), bearer).await? {
+            return Ok(refused.into());
+        }
+
         // Reserved names, checked before the discovered-verb catalog lookup below (see
         // `tools::RESERVED_NAMES` and `call_builtin_tool_impl`'s doc comment).
         if name == tools::DEPLOY_VERB_TOOL_NAME || name == tools::DELETE_VERB_TOOL_NAME {
@@ -496,6 +512,42 @@ impl BridgeServer {
                 Err(err)
             }
         }
+    }
+
+    /// Under `RESTACT_MCP_WRITE_SCOPE`: refuse a call to a host that cannot apply the scope, and a tool whose
+    /// request the host cannot bound, before anything but discovery is sent.
+    async fn write_scope_gate(
+        &self,
+        name: &str,
+        arguments: Option<&rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<Option<CallToolResult>, McpError> {
+        use crate::mcp::write_scope::{self, Class};
+        if self.write_scope.is_none() {
+            return Ok(None);
+        }
+        let class = write_scope::tool_class(name);
+        if class == Class::Local {
+            return Ok(None);
+        }
+        let targets = if write_scope::class_of(name).is_some() {
+            let requested = arguments.and_then(|args| args.get("host")).and_then(serde_json::Value::as_str);
+            vec![self.resolve_host(requested)?]
+        } else {
+            self.hosts_for_tool_name(name)
+        };
+        for idx in targets {
+            let Some(host) = self.hosts.get(idx) else { continue };
+            let doc = match Self::discover_for_tool(host, bearer).await? {
+                Ok(doc) => doc,
+                Err(timed_out) => return Ok(Some(timed_out)),
+            };
+            if !doc.service.has_feature(crate::mcp::foreign::WRITE_SCOPE_FEATURE) {
+                let host_name = self.host_names.get(idx).map_or("", String::as_str);
+                return Ok(Some(write_scope::missing_feature(name, host_name)));
+            }
+        }
+        Ok((class == Class::Refuse).then(|| write_scope::cannot_bound(name)))
     }
 
     /// Re-fetch discovery from every host and rebuild the catalog. The host is
@@ -772,7 +824,14 @@ impl BridgeServer {
                 return Ok(ListResourcesResult::with_all_items(leading_resources));
             }
 
-            return match host.with_bearer(bearer).list_objects(self.page_size, cursor.as_deref()).await {
+            if self.write_scope.is_some() && !doc.service.has_feature(crate::mcp::foreign::WRITE_SCOPE_FEATURE) {
+                return Err(McpError::invalid_params(
+                    crate::mcp::write_scope::missing_feature_text("resources/list", &self.host_names[0]),
+                    None,
+                ));
+            }
+            let call = crate::mcp::write_scope::apply_resource_class(host.with_bearer(bearer), "resources/list");
+            return match call.list_objects(self.page_size, cursor.as_deref()).await {
                 Ok(Invocation::Ok { body, .. }) => {
                     let response: resources::ObjectListResponse = serde_json::from_value(body).map_err(|err| {
                         McpError::internal_error(format!("malformed object listing response: {err}"), None)
@@ -808,7 +867,12 @@ impl BridgeServer {
             if !doc.service.has_feature("object-listing") {
                 continue;
             }
-            match host.with_bearer(bearer).list_objects(None, None).await {
+            // A host that cannot apply the scope is not listed, and nothing is sent to it.
+            if self.write_scope.is_some() && !doc.service.has_feature(crate::mcp::foreign::WRITE_SCOPE_FEATURE) {
+                continue;
+            }
+            let call = crate::mcp::write_scope::apply_resource_class(host.with_bearer(bearer), "resources/list");
+            match call.list_objects(None, None).await {
                 Ok(Invocation::Ok { body, .. }) => {
                     let response: resources::ObjectListResponse = serde_json::from_value(body).map_err(|err| {
                         McpError::internal_error(
@@ -862,7 +926,7 @@ impl BridgeServer {
             }
             let host_base = host.base_url();
             templates.push(
-                ResourceTemplate::new(format!("{host_base}/v1/{{+path}}"), "restact-object")
+                ResourceTemplate::new(format!("{host_base}/act/{{+path}}"), "restact-object")
                     .with_description(format!(
                         "A REST:ACT object's data on host '{}' — the same URI shape \
                          `resources/list` returns real entries for; `{{+path}}` is the \
@@ -924,8 +988,15 @@ impl BridgeServer {
             .ok_or_else(|| McpError::invalid_params(format!("not a REST:ACT object resource URI: {uri}"), None))?;
         // `parse_uri` only ever returns indices into `self.hosts`.
         let host = &self.hosts[host_idx];
+        resources::check_resource_path(&path_and_query).map_err(|why| McpError::invalid_params(why, None))?;
 
         let doc = Self::discover_or_error(host, bearer).await?;
+        if self.write_scope.is_some() && !doc.service.has_feature(crate::mcp::foreign::WRITE_SCOPE_FEATURE) {
+            return Err(McpError::invalid_params(
+                crate::mcp::write_scope::missing_feature_text("resources/read", &self.host_names[host_idx]),
+                None,
+            ));
+        }
         if !doc.service.has_feature("data-plane") {
             // Unlike listing, a read cannot degrade to anything useful without the
             // `data-plane` feature — there is no meaningful "empty" answer for one
@@ -939,13 +1010,30 @@ impl BridgeServer {
             ));
         }
 
-        match host.with_bearer(bearer).with_max_body(self.max_blob_bytes).read_object(&path_and_query).await {
+        let report = restact::host::EchoReport::default();
+        let mut call = host.with_bearer(bearer).with_max_body(self.max_blob_bytes).with_echo_report(&report);
+        if crate::mcp::write_scope::resource_read_class(host.base_url(), &path_and_query)
+            == crate::mcp::write_scope::Class::Plain
+        {
+            call = call.with_plain_read();
+        }
+        match call.read_object(&path_and_query).await {
             Ok(Invocation::Ok { bytes, content_type, .. }) => {
-                Ok(resources::body_to_read_result(uri, &bytes, content_type.as_deref()))
+                let mut result = resources::body_to_read_result(uri, &bytes, content_type.as_deref());
+                if let Some(sent) = report.unconfirmed() {
+                    result.contents.push(
+                        rmcp::model::ResourceContents::text(
+                            crate::mcp::write_scope::unconfirmed_text(&sent),
+                            format!("{uri}#write-scope-warning"),
+                        )
+                        .with_mime_type("text/plain"),
+                    );
+                }
+                Ok(result)
             }
             // `Problem::summary()` (not just `detail`) so the message always names the
             // HTTP status/`restact_code`: the reference host's 404 detail ("no object
-            // data at /v1/...") never says "404" or "not-found" itself, and a client
+            // data at /act/...") never says "404" or "not-found" itself, and a client
             // (and the M1 rounds of `m0-core.sh`) should be able to see WHY the read failed
             // from the message alone.
             Ok(Invocation::Problem(problem)) if problem.status == Some(404) => {
@@ -1037,6 +1125,19 @@ impl BridgeServer {
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
+        let report = restact::host::EchoReport::default();
+        let mut result = self.data_tool(name, arguments, bearer, &report).await?;
+        crate::mcp::write_scope::add_echo_warning(&mut result, &report);
+        Ok(result)
+    }
+
+    async fn data_tool(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+        report: &restact::host::EchoReport,
+    ) -> Result<CallToolResult, McpError> {
         let is_write = name == tools::PUT_OBJECT_TOOL_NAME || name == tools::DELETE_OBJECT_TOOL_NAME;
         if is_write && !self.allow_data_writes {
             return Err(McpError::invalid_params(
@@ -1055,7 +1156,8 @@ impl BridgeServer {
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
-        let call = host.with_bearer(bearer).with_options(options);
+        let call = crate::mcp::write_scope::apply_class(host.with_bearer(bearer).with_options(options), name)
+            .with_echo_report(report);
 
         if name == tools::LIST_OBJECTS_TOOL_NAME {
             let args = tools::parse_list_objects_args(arguments)?;
@@ -1129,7 +1231,13 @@ impl BridgeServer {
                 true,
             ) {
                 Decision::Run => Ok(call),
-                Decision::Scoped(scope) => Ok(call.with_write_scope(scope)),
+                Decision::Scoped(own) => {
+                    let scope = match &self.write_scope {
+                        Some(configured) => configured.narrow_object_write(own, path),
+                        None => own,
+                    };
+                    Ok(call.with_write_scope(scope))
+                }
                 Decision::Refuse(why) => Err(crate::mcp::foreign::refusal(why)),
             },
         )
@@ -1144,6 +1252,19 @@ impl BridgeServer {
         name: &str,
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        let report = restact::host::EchoReport::default();
+        let mut result = self.admin_tool(name, arguments, bearer, &report).await?;
+        crate::mcp::write_scope::add_echo_warning(&mut result, &report);
+        Ok(result)
+    }
+
+    async fn admin_tool(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+        report: &restact::host::EchoReport,
     ) -> Result<CallToolResult, McpError> {
         if let Some(reason) = admin_tools::refusal(name, &self.gates()) {
             return Err(McpError::invalid_params(reason, None));
@@ -1164,7 +1285,7 @@ impl BridgeServer {
             });
         }
         if name == admin_tools::PUT_BLOB || name == admin_tools::GET_BLOB {
-            return crate::mcp::blobs::call(self, name, arguments, host, bearer).await;
+            return crate::mcp::blobs::call(self, name, arguments, host, bearer, report).await;
         }
         if matches!(name, admin_tools::CREATE_SCHEDULE | admin_tools::CREATE_SUBSCRIPTION)
             && self.foreign_actions != crate::mcp::foreign::ForeignActions::Allow
@@ -1202,7 +1323,7 @@ impl BridgeServer {
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
-        crate::mcp::verb_admin::call(self, name, arguments, host, bearer, options).await
+        crate::mcp::verb_admin::call(self, name, arguments, host, bearer, options, report).await
     }
 
     /// Dispatch for the M8 static generic invoker (`invoke_verb`), called by
@@ -1309,15 +1430,16 @@ impl BridgeServer {
             VerbKind::Function => RequestOptions::default(),
         };
         let mut call = host.with_bearer(bearer).with_options(options).with_max_body(self.max_blob_bytes);
-        let mut scoped = false;
+        let mut foreign_none = false;
         match self.foreign_decision(&catalog, host_idx, &args.route, kind, bearer) {
             crate::mcp::foreign::Decision::Run => {}
             crate::mcp::foreign::Decision::Refuse(why) => return Ok(crate::mcp::foreign::refusal(why)),
             crate::mcp::foreign::Decision::Scoped(scope) => {
                 call = call.with_write_scope(scope);
-                scoped = true;
+                foreign_none = self.write_scope.is_none();
             }
         }
+        let sent_scope = call.write_scope().map(str::to_owned);
         match call.invoke(&args.route, kind, input.as_ref()).await {
             // Identical success/problem shaping to a discovered verb's own tool
             // (`call_tool`'s dynamic path) — same `body_result`, same
@@ -1325,7 +1447,9 @@ impl BridgeServer {
             // surfaces sees the same result shapes, except that a tool with a declared
             // object outputSchema also turns a non-object body into a tool error.
             Ok(invocation) => {
-                let note = scoped.then(|| crate::mcp::foreign::scope_note(&invocation)).flatten();
+                let note = sent_scope
+                    .as_deref()
+                    .and_then(|sent| crate::mcp::foreign::scope_note(&invocation, sent, foreign_none));
                 let mut result = match http {
                     Some(verb) => tools::http_verb_result(verb, &args.route, host.base_url(), invocation),
                     None => match invocation {
@@ -1482,21 +1606,24 @@ impl BridgeServer {
             arguments.map(serde_json::Value::Object)
         };
         let mut call = host.with_bearer(bearer).with_max_body(self.max_blob_bytes);
-        let mut scoped = false;
+        let mut foreign_none = false;
         match self.foreign_decision(catalog, entry.host, &route, entry.kind, bearer) {
             crate::mcp::foreign::Decision::Run => {}
             crate::mcp::foreign::Decision::Refuse(why) => return Ok(crate::mcp::foreign::refusal(why)),
             crate::mcp::foreign::Decision::Scoped(scope) => {
                 call = call.with_write_scope(scope);
-                scoped = true;
+                foreign_none = self.write_scope.is_none();
             }
         }
+        let sent_scope = call.write_scope().map(str::to_owned);
         match call.invoke(&route, entry.kind, input.as_ref()).await {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
             // success shape by media type (see `tools::body_result`),
             // except a declared object outputSchema, which makes a non-object body an error.
             Ok(invocation) => {
-                let note = scoped.then(|| crate::mcp::foreign::scope_note(&invocation)).flatten();
+                let note = sent_scope
+                    .as_deref()
+                    .and_then(|sent| crate::mcp::foreign::scope_note(&invocation, sent, foreign_none));
                 let mut result = match (http, invocation) {
                     (Some(verb), invocation) => tools::http_verb_result(verb, &route, host.base_url(), invocation),
                     (None, Invocation::Ok { bytes, content_type, .. }) if entry.declared_output_schema => {
@@ -1701,7 +1828,7 @@ impl ServerHandler for BridgeServer {
 
     /// M5: one `restact-object` resource template (RFC 6570) per host advertising
     /// `data-plane` — see `list_resource_templates_impl`. Every object already has a
-    /// concrete, discoverable URI via `list_resources`/`GET /v1` (unchanged since M1),
+    /// concrete, discoverable URI via `list_resources`/`GET /act` (unchanged since M1),
     /// so this template doesn't replace that; it's an affordance for an agent that
     /// wants to construct/recognize an object URI for a path it already knows, without
     /// first calling `resources/list`.
@@ -1878,7 +2005,7 @@ mod tests {
     /// list (M5: `list_resources_impl` prepends `restact-mcp:guide/authoring` on the
     /// first page even when host object listing degrades to nothing — see its doc
     /// comment) — not a fully empty one, though still no host objects. Since
-    /// `mock_once` only ever answers one connection, this also proves no `GET /v1`
+    /// `mock_once` only ever answers one connection, this also proves no `GET /act`
     /// call was attempted: a second HTTP call would find nothing listening.
     async fn object_listing_not_advertised_returns_guide_only_without_a_data_plane_call() {
         let (url, _handle) = mock_once(200, "content-type: application/json\r\n", DISCOVERY_NO_FEATURES).await;
@@ -1895,14 +2022,14 @@ mod tests {
     async fn read_resource_without_data_plane_feature_names_it_in_the_error() {
         let (url, _handle) = mock_once(200, "content-type: application/json\r\n", DISCOVERY_NO_FEATURES).await;
         let host = HostClient::new(&url, None).unwrap();
-        let uri = format!("{url}/v1/docs/architecture");
+        let uri = format!("{url}/act/docs/architecture");
         let server = single_host_server(host, true, None);
 
         let err = server.read_resource_impl(&uri, None).await.unwrap_err();
         assert!(err.message.contains("data-plane"), "message was: {}", err.message);
     }
 
-    /// `nextPageToken` from a `GET /v1` response becomes MCP `next_cursor` verbatim;
+    /// `nextPageToken` from a `GET /act` response becomes MCP `next_cursor` verbatim;
     /// feeding that cursor back into a second `list_resources` call sends it back as
     /// `pageToken` on the wire, alongside the configured `pageSize`.
     async fn cursor_round_trips_and_page_size_is_forwarded() {
@@ -1935,14 +2062,14 @@ mod tests {
         assert_eq!(second.next_cursor, None);
 
         let captured = handle.await.unwrap();
-        // captured[1] is the first call's `GET /v1` (no cursor yet, pageSize=5).
-        assert_eq!(captured[1].path, "/v1?pageSize=5");
-        // captured[3] is the second call's `GET /v1` (cursor now sent as pageToken).
+        // captured[1] is the first call's `GET /act` (no cursor yet, pageSize=5).
+        assert_eq!(captured[1].path, "/act?pageSize=5");
+        // captured[3] is the second call's `GET /act` (cursor now sent as pageToken).
         assert!(captured[3].path.contains("pageToken=abc123"));
         assert!(captured[3].path.contains("pageSize=5"));
     }
 
-    /// A host 404 problem on `GET /v1/<path>` becomes `resource_not_found`, carrying
+    /// A host 404 problem on `GET /act/<path>` becomes `resource_not_found`, carrying
     /// the problem's detail.
     async fn read_resource_404_problem_becomes_resource_not_found() {
         let problem_body: &'static [u8] = br#"{"status":404,"detail":"no such object"}"#;
@@ -1953,7 +2080,7 @@ mod tests {
         .await;
 
         let host = HostClient::new(&url, None).unwrap();
-        let uri = format!("{url}/v1/docs/missing");
+        let uri = format!("{url}/act/docs/missing");
         let server = single_host_server(host, true, None);
 
         let err = server.read_resource_impl(&uri, None).await.unwrap_err();
@@ -1961,7 +2088,7 @@ mod tests {
         assert!(err.message.contains("no such object"), "message was: {}", err.message);
     }
 
-    /// A non-404 problem (403) on `GET /v1` becomes an `McpError` whose message names
+    /// A non-404 problem (403) on `GET /act` becomes an `McpError` whose message names
     /// the status, restact_code, and detail — via `Problem::summary`, not raw `{:?}`
     /// Debug formatting of the `Option` fields (which would render as e.g.
     /// `status=Some(403)` and fail every assertion below).
@@ -1985,7 +2112,7 @@ mod tests {
     }
 
     /// Same as above but for `read_resource`'s non-404 problem branch (`GET
-    /// /v1/<path>`).
+    /// /act/<path>`).
     async fn read_resource_403_problem_message_names_status_code_and_detail() {
         let problem_body: &'static [u8] =
             br#"{"status":403,"restact_code":"forbidden","detail":"caller lacks read scope"}"#;
@@ -1996,7 +2123,7 @@ mod tests {
         .await;
 
         let host = HostClient::new(&url, None).unwrap();
-        let uri = format!("{url}/v1/docs/secret");
+        let uri = format!("{url}/act/docs/secret");
         let server = single_host_server(host, true, None);
 
         let err = server.read_resource_impl(&uri, None).await.unwrap_err();
@@ -2094,7 +2221,7 @@ mod tests {
         assert_ne!(result.is_error, Some(true));
         let captured = handle.await.unwrap();
         assert_eq!(captured.method, "PUT");
-        assert_eq!(captured.path, "/v1/library/book/1");
+        assert_eq!(captured.path, "/act/library/book/1");
     }
 
     async fn get_object_dispatches_through_the_server() {
@@ -2113,7 +2240,7 @@ mod tests {
         assert_ne!(result.is_error, Some(true));
         let captured = handle.await.unwrap();
         assert_eq!(captured.method, "GET");
-        assert_eq!(captured.path, "/v1/library/book/1");
+        assert_eq!(captured.path, "/act/library/book/1");
     }
 
     async fn delete_object_dispatches_through_the_server_when_allow_data_writes_true() {
@@ -2131,7 +2258,7 @@ mod tests {
         assert_ne!(result.is_error, Some(true));
         let captured = handle.await.unwrap();
         assert_eq!(captured.method, "DELETE");
-        assert_eq!(captured.path, "/v1/library/book/1");
+        assert_eq!(captured.path, "/act/library/book/1");
     }
 
     // NOTE: `call_tool` itself (not just `call_builtin_data_tool_impl`) dispatches
@@ -2256,8 +2383,8 @@ mod tests {
         .await;
         let host_a = HostClient::new(&url_a, None).unwrap();
         let host_b = HostClient::new(&url_b, None).unwrap();
-        let uri_a = format!("{url_a}/v1/docs/a");
-        let uri_b = format!("{url_b}/v1/docs/b");
+        let uri_a = format!("{url_a}/act/docs/a");
+        let uri_b = format!("{url_b}/act/docs/b");
         let server = multi_host_server(host_a, host_b);
 
         let result_a = server.read_resource_impl(&uri_a, None).await.unwrap();
@@ -2346,7 +2473,7 @@ mod tests {
     // --- M5: restact-mcp:guide/authoring resource (list + read) -------------------------
 
     async fn list_resources_single_host_first_page_includes_the_guide_with_the_pinned_shape() {
-        // object-listing is advertised, so a real (empty) GET /v1 follows discovery.
+        // object-listing is advertised, so a real (empty) GET /act follows discovery.
         let (url, handle) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".to_string(), DISCOVERY_OBJECT_LISTING),
             (200, "content-type: application/json\r\n".to_string(), br#"{"objects":[]}"#),
@@ -2588,7 +2715,7 @@ mod tests {
         let templates = server.list_resource_templates_impl(None).await;
         assert_eq!(templates.len(), 1);
         assert_eq!(templates[0].name, "restact-object");
-        assert_eq!(templates[0].uri_template, format!("{url}/v1/{{+path}}"));
+        assert_eq!(templates[0].uri_template, format!("{url}/act/{{+path}}"));
         assert_eq!(templates[0].mime_type.as_deref(), Some("application/json"));
     }
 
@@ -2610,7 +2737,7 @@ mod tests {
 
         let templates = server.list_resource_templates_impl(None).await;
         assert_eq!(templates.len(), 1);
-        assert_eq!(templates[0].uri_template, format!("{url_a}/v1/{{+path}}"));
+        assert_eq!(templates[0].uri_template, format!("{url_a}/act/{{+path}}"));
     }
 
     async fn list_resource_templates_skips_a_host_whose_discovery_fails() {
@@ -2790,7 +2917,7 @@ mod tests {
 
         let captured = handle.await.unwrap();
         assert_eq!(captured[1].method, "GET");
-        assert_eq!(captured[1].path, "/v1/demo:shout");
+        assert_eq!(captured[1].path, "/act/demo:shout");
         let sent: serde_json::Value = serde_json::from_slice(&captured[1].body).unwrap();
         assert_eq!(sent, serde_json::json!({"name": "forge"}));
     }
@@ -2844,7 +2971,7 @@ mod tests {
 
         let captured = handle.await.unwrap();
         assert_eq!(captured[1].method, "POST");
-        assert_eq!(captured[1].path, "/v1/demo:save");
+        assert_eq!(captured[1].path, "/act/demo:save");
     }
 
     const DISCOVERY_WS_ROWCREATE_TEMPLATE: &[u8] = br#"{"service": {}, "verbs": [{"route": "ws/{id}:rowCreate", "verb": {"name": "rowCreate", "kind": "action"}}]}"#;
@@ -2879,7 +3006,7 @@ mod tests {
 
         let captured = handle.await.unwrap();
         assert_eq!(captured[1].method, "POST");
-        assert_eq!(captured[1].path, "/v1/ws/m11fixture:rowCreate");
+        assert_eq!(captured[1].path, "/act/ws/m11fixture:rowCreate");
         let sent: serde_json::Value = serde_json::from_slice(&captured[1].body).unwrap();
         assert_eq!(sent, serde_json::json!({"table": "t1"}));
     }
@@ -2951,7 +3078,7 @@ mod tests {
 
         let captured = handle.await.unwrap();
         assert_eq!(captured.len(), 2);
-        assert_eq!(captured[1].path, "/v1/demo:shout");
+        assert_eq!(captured[1].path, "/act/demo:shout");
     }
 
     /// Discovery is per caller: the catalog one caller's `tools/list` builds is never
@@ -2991,7 +3118,7 @@ mod tests {
         assert!(err.message.contains("no verb is deployed"), "{}", err.message);
         let captured = handle.await.unwrap();
         assert_eq!(captured[1].method, "OPTIONS");
-        assert_eq!(captured[1].path, "/v1/demo:missing");
+        assert_eq!(captured[1].path, "/act/demo:missing");
         assert_eq!(captured[1].header("authorization"), None, "the probe carries no credential");
     }
 
@@ -3021,7 +3148,7 @@ mod tests {
         assert_eq!(captured[1].method, "OPTIONS");
         assert_eq!(captured[1].header("authorization"), None);
         assert_eq!(captured[2].method, "POST");
-        assert_eq!(captured[2].path, "/v1/demo:private");
+        assert_eq!(captured[2].path, "/act/demo:private");
         assert_eq!(captured[2].header("authorization"), Some("Bearer bob"));
     }
 
@@ -3122,7 +3249,7 @@ mod tests {
         assert_ne!(result.is_error, Some(true));
 
         let captured_b = handle_b.await.unwrap();
-        assert_eq!(captured_b[1].path, "/v1/demo:shout");
+        assert_eq!(captured_b[1].path, "/act/demo:shout");
         // `tools/list` still fails when a host is down: a partial catalog that looks
         // complete is worse than a visible failure (DESIGN.md, multi-host discovery).
         assert!(server.refresh_catalog(None).await.is_err());
@@ -3131,7 +3258,7 @@ mod tests {
     // --- The host's OpenAPI document is per caller (ADR-0139) ------------------------------
 
     const GREETING_OPENAPI: &str = r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{
-        "/v1/demo:greet":{"get":{"x-restact-verb":{"name":"greet","kind":"function"},"responses":{"200":{"description":"ok","content":{
+        "/act/demo:greet":{"get":{"x-restact-verb":{"name":"greet","kind":"function"},"responses":{"200":{"description":"ok","content":{
             "application/json":{"schema":{"type":"object","properties":{"greeting":{"type":"string"}},
                                           "required":["greeting"]}}}}}}}}}"#;
 
@@ -3367,7 +3494,7 @@ mod tests {
 
         let captured = handle.await.unwrap();
         assert_eq!(captured.method, "POST");
-        assert_eq!(captured.path, "/v1/demo:save");
+        assert_eq!(captured.path, "/act/demo:save");
         let sent: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
         assert_eq!(sent, serde_json::json!({"note": "hi"}));
     }
@@ -3399,7 +3526,7 @@ mod tests {
 
         let captured = handle.await.unwrap();
         assert_eq!(captured.method, "POST");
-        assert_eq!(captured.path, "/v1/ws/m11fixture:rowCreate");
+        assert_eq!(captured.path, "/act/ws/m11fixture:rowCreate");
         let sent: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
         assert_eq!(sent, serde_json::json!({"table": "t1"}));
     }
@@ -3425,7 +3552,7 @@ mod tests {
         assert_ne!(result.is_error, Some(true));
 
         let captured = handle.await.unwrap();
-        assert_eq!(captured.path, "/v1/ws/acme/tables/t2:cellSet");
+        assert_eq!(captured.path, "/act/ws/acme/tables/t2:cellSet");
     }
 
     /// A templated route's dynamic tool called with NO `__path` at all refuses with a
@@ -3582,7 +3709,7 @@ mod tests {
             .await
             .unwrap();
         let captured = handle.await.unwrap();
-        assert_eq!(captured.path, "/v1/ws/acme:echo");
+        assert_eq!(captured.path, "/act/ws/acme:echo");
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&captured.body).unwrap(), serde_json::json!("hi"));
 
         let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
@@ -3661,7 +3788,7 @@ mod tests {
         assert_ne!(result.is_error, Some(true));
 
         let captured = handle.await.unwrap();
-        assert_eq!(captured.path, "/v1/ws/m11fixture:rowCreate");
+        assert_eq!(captured.path, "/act/ws/m11fixture:rowCreate");
     }
 
     // --- M9 fix round 1: if_match scope, call-time refusal arms, option wiring --------
@@ -3708,7 +3835,7 @@ mod tests {
         assert!(error_text(&result).contains("does not enforce"));
     }
 
-    /// A new route deploys through `POST /v1/modules`, which ignores If-Match: refused
+    /// A new route deploys through `POST /act/modules`, which ignores If-Match: refused
     /// after the (header-free) discovery and the route probe, with no write sent.
     async fn deploy_verb_on_a_new_route_with_if_match_is_refused() {
         let (url, handle) = mock_sequence(vec![
@@ -3902,7 +4029,7 @@ mod tests {
         });
         let host = HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
         let server = single_host_server(host, true, None);
-        let err = server.read_resource_impl(&format!("{url}/v1/docs/a"), None).await.unwrap_err();
+        let err = server.read_resource_impl(&format!("{url}/act/docs/a"), None).await.unwrap_err();
         assert!(err.message.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"), "{}", err.message);
         hold.abort();
     }
@@ -3914,7 +4041,7 @@ mod tests {
         restact::testing::mock_router(|req| {
             if req.method == "GET" && req.path.starts_with("/.well-known") {
                 restact::testing::json_reply(200, &serde_json::json!({"service": {"features": []}, "verbs": []}))
-            } else if req.method == "POST" && req.path.starts_with("/v1/modules") {
+            } else if req.method == "POST" && req.path.starts_with("/act/modules") {
                 restact::testing::json_reply(201, &serde_json::json!({}))
             } else {
                 restact::testing::problem_reply(404, "unexpected")
@@ -3925,7 +4052,7 @@ mod tests {
 
     fn deploy_query(host: &restact::testing::MockHost) -> std::collections::BTreeMap<String, String> {
         let posts: Vec<_> =
-            host.requests().into_iter().filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules")).collect();
+            host.requests().into_iter().filter(|r| r.method == "POST" && r.path.starts_with("/act/modules")).collect();
         assert_eq!(posts.len(), 1, "exactly one module POST");
         reqwest::Url::parse(&format!("http://h{}", posts[0].path))
             .unwrap()
@@ -3970,7 +4097,7 @@ mod tests {
     }
 
     /// With the flag open the arguments are no longer "declared but not implemented": they
-    /// reach `POST /v1/modules`.
+    /// reach `POST /act/modules`.
     async fn deploy_verb_admin_arguments_reach_the_host_when_the_flag_is_open() {
         let mock = deploy_host().await;
         let host = HostClient::new(&mock.url, None).unwrap();
@@ -4039,8 +4166,9 @@ mod tests {
         let server = single_host_server(host, true, None).with_opt_in(true, false, false);
         let mut args = deploy_args_json(None).unwrap();
         args.insert("runs_as".into(), serde_json::json!("owner"));
-        // Structural D12: only an ACTION is granted `llm`.
+        // Structural D12: only an ACTION deployed with `llm: "allow"` is granted `llm`.
         args.insert("kind".into(), serde_json::json!("action"));
+        args.insert("llm".into(), serde_json::json!("allow"));
         args.insert("source".into(), serde_json::json!("function invoke(i){ return llm.complete({}); }"));
         let (result, changed) =
             restact::testing::bounded(server.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None))
@@ -4337,8 +4465,8 @@ mod m9_verb_admin_tests {
                     w.verbs.iter().map(|(r, v)| json!({"route": r, "verb": v.descriptor})).collect();
                 return json_reply(200, &json!({"service": {"features": w.features}, "verbs": verbs}));
             }
-            let Some(rest) = path.strip_prefix("/v1/") else {
-                return problem_reply(404, "outside /v1");
+            let Some(rest) = path.strip_prefix("/act/") else {
+                return problem_reply(404, "outside /act");
             };
             if let Some((route, facet)) = split_facet(rest) {
                 if !w.verbs.contains_key(route) {
@@ -4428,7 +4556,7 @@ mod m9_verb_admin_tests {
                     json_reply(200, &json!({"service": {"features": ALL_FEATURES}, "verbs": listed}))
                 }
                 ("PUT" | "DELETE", _) => (204, String::new(), Vec::new()),
-                ("POST", "/v1/modules") => json_reply(201, &json!({})),
+                ("POST", "/act/modules") => json_reply(201, &json!({})),
                 _ => json_reply(200, &json!({})),
             }
         })
@@ -4510,13 +4638,13 @@ mod m9_verb_admin_tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    /// True when `req` addresses exactly `/v1/<route>[/<facet>]`: the path (before any `?`),
+    /// True when `req` addresses exactly `/act/<route>[/<facet>]`: the path (before any `?`),
     /// percent-decoded ONCE, is the literal route. A raw interpolation of a route holding
     /// `%2F`, `\`, `?`, `#` or dot segments fails this (the URL layer turns them into a
     /// different path); a correct encoding or a refusal passes.
     fn addresses_literally(req: &restact::testing::CapturedRequest, route: &str) -> bool {
         let path = pct_decode(req.path.split('?').next().unwrap_or(""));
-        let base = format!("/v1/{route}");
+        let base = format!("/act/{route}");
         path == base || path.strip_prefix(&base).is_some_and(|rest| split_facet(&format!("x{rest}")).is_some())
     }
 
@@ -4539,9 +4667,9 @@ mod m9_verb_admin_tests {
         assert_eq!(body["verb"]["name"], json!("shout"), "{body}");
         assert_eq!(body["route"], json!(ROUTE), "{body}");
         assert!(body.get("source").is_none(), "no source unless asked: {body}");
-        assert!(request_to(&host, "GET", "/v1/demo:shout/meta").is_some(), "{:?}", sent(&host));
+        assert!(request_to(&host, "GET", "/act/demo:shout/meta").is_some(), "{:?}", sent(&host));
         assert!(
-            request_to(&host, "GET", "/v1/demo:shout/code").is_none(),
+            request_to(&host, "GET", "/act/demo:shout/code").is_none(),
             "code must not be fetched without source:true: {:?}",
             sent(&host)
         );
@@ -4568,7 +4696,7 @@ mod m9_verb_admin_tests {
         let want = world.lock().unwrap().verbs[ROUTE].policy.clone();
         assert_eq!(body["policy"], want, "owner, read, execute, write: {body}");
         assert_eq!(body["verb"]["name"], json!("shout"));
-        assert!(request_to(&host, "GET", "/v1/demo:shout/policy").is_some(), "{:?}", sent(&host));
+        assert!(request_to(&host, "GET", "/act/demo:shout/policy").is_some(), "{:?}", sent(&host));
         assert_eq!(result.content.len(), 1, "still one compact text block");
     }
 
@@ -4627,7 +4755,7 @@ mod m9_verb_admin_tests {
         .await
         .unwrap();
         assert_ne!(result.is_error, Some(true));
-        assert!(request_to(&host, "GET", "/v1/demo:shout/code").is_none());
+        assert!(request_to(&host, "GET", "/act/demo:shout/code").is_none());
     }
 
     async fn get_verb_with_source_returns_the_source_text_verbatim() {
@@ -4774,7 +4902,7 @@ mod m9_verb_admin_tests {
         .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         assert!(text(&result).contains(ROUTE), "names the route: {}", text(&result));
-        let post = request_to(&host, "POST", "/v1/demo:shout/rollback")
+        let post = request_to(&host, "POST", "/act/demo:shout/rollback")
             .unwrap_or_else(|| panic!("no rollback POST: {:?}", sent(&host)));
         let body: Value = serde_json::from_slice(&post.body).unwrap_or(Value::Null);
         assert_eq!(body, json!({"sha256": "sha-v1", "sourceSha256": "src-v1", "sourceMediaType": "text/javascript"}));
@@ -4793,7 +4921,7 @@ mod m9_verb_admin_tests {
         ))
         .await
         .unwrap();
-        let post = request_to(&host, "POST", "/v1/demo:shout/rollback")
+        let post = request_to(&host, "POST", "/act/demo:shout/rollback")
             .unwrap_or_else(|| panic!("no rollback POST: {:?}", sent(&host)));
         let body: Value = serde_json::from_slice(&post.body).unwrap_or(Value::Null);
         assert_eq!(body, json!({"sha256": "sha-v1"}));
@@ -4847,7 +4975,7 @@ mod m9_verb_admin_tests {
         .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         assert!(text(&result).contains(ROUTE), "{}", text(&result));
-        let put = request_to(&host, "PUT", "/v1/demo:shout/policy")
+        let put = request_to(&host, "PUT", "/act/demo:shout/policy")
             .unwrap_or_else(|| panic!("no policy PUT: {:?}", sent(&host)));
         let body: Value = serde_json::from_slice(&put.body).unwrap_or(Value::Null);
         assert_eq!(
@@ -4936,7 +5064,7 @@ mod m9_verb_admin_tests {
         .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         assert!(text(&result).contains(ROUTE), "{}", text(&result));
-        let put = request_to(&host, "PUT", "/v1/demo:shout/props")
+        let put = request_to(&host, "PUT", "/act/demo:shout/props")
             .unwrap_or_else(|| panic!("no props PUT: {:?}", sent(&host)));
         let body: Value = serde_json::from_slice(&put.body).unwrap_or(Value::Null);
         assert_eq!(
@@ -4982,7 +5110,7 @@ mod m9_verb_admin_tests {
         let req = host
             .requests()
             .into_iter()
-            .find(|r| r.method == "GET" && r.path.starts_with("/v1/ws/a/b?"))
+            .find(|r| r.method == "GET" && r.path.starts_with("/act/ws/a/b?"))
             .unwrap_or_else(|| panic!("no policy GET: {:?}", sent(&host)));
         assert!(req.path.contains("meta=policy"), "{}", req.path);
         assert!(!req.path.contains("raw"), "raw only when asked: {}", req.path);
@@ -5003,7 +5131,7 @@ mod m9_verb_admin_tests {
             let req = host
                 .requests()
                 .into_iter()
-                .find(|r| r.path.starts_with("/v1/ws/a/b?"))
+                .find(|r| r.path.starts_with("/act/ws/a/b?"))
                 .unwrap_or_else(|| panic!("raw={raw}: {:?}", sent(&host)));
             let pairs: Vec<&str> = req.path.split_once('?').map(|(_, q)| q.split('&').collect()).unwrap_or_default();
             assert!(pairs.contains(&"meta=policy"), "{pairs:?}");
@@ -5051,7 +5179,7 @@ mod m9_verb_admin_tests {
                     .collect();
                 assert!(!writes.is_empty(), "{tool} {alias}: nothing sent");
                 assert!(
-                    writes.iter().all(|w| w.contains("/v1/demo:shout/")),
+                    writes.iter().all(|w| w.contains("/act/demo:shout/")),
                     "{tool} {alias}: every request addresses the discovery route, got {writes:?}"
                 );
             }
@@ -5073,7 +5201,7 @@ mod m9_verb_admin_tests {
         .await
         .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
-        assert!(request_to(&host, "PUT", "/v1/things/{id}:inc/policy").is_some(), "{:?}", sent(&host));
+        assert!(request_to(&host, "PUT", "/act/things/{id}:inc/policy").is_some(), "{:?}", sent(&host));
     }
 
     /// A route discovery does not list is an error, and nothing but the discovery fetch is
@@ -5114,8 +5242,8 @@ mod m9_verb_admin_tests {
     async fn admin_tools_reach_an_unlisted_route_the_host_says_is_deployed() {
         let host = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
             ("GET", p) if p == DISCOVERY => json_reply(200, &json!({"service": {}, "verbs": []})),
-            ("OPTIONS", "/v1/demo:shout") => (200, "allow: GET, OPTIONS\r\n".to_string(), Vec::new()),
-            ("GET", "/v1/demo:shout/meta") => problem_reply(403, "read denied"),
+            ("OPTIONS", "/act/demo:shout") => (200, "allow: GET, OPTIONS\r\n".to_string(), Vec::new()),
+            ("GET", "/act/demo:shout/meta") => problem_reply(403, "read denied"),
             _ => problem_reply(404, "no"),
         })
         .await;
@@ -5129,7 +5257,7 @@ mod m9_verb_admin_tests {
         .unwrap();
         assert_eq!(result.is_error, Some(true));
         let seen = sent(&host);
-        assert!(seen.iter().any(|r| r == "GET /v1/demo:shout/meta"), "{seen:?}");
+        assert!(seen.iter().any(|r| r == "GET /act/demo:shout/meta"), "{seen:?}");
     }
 
     /// A concrete route a visible template covers keeps the "address it by its template"
@@ -5391,7 +5519,7 @@ mod m9_verb_admin_tests {
                 .unwrap_err();
         assert!(err.message.contains("RESTACT_MCP_ALLOW_DEPLOY"), "{}", err.message);
         assert!(
-            request_to(&host, "POST", "/v1/demo:shout/rollback").is_none(),
+            request_to(&host, "POST", "/act/demo:shout/rollback").is_none(),
             "the refused rollback sent nothing: {:?}",
             sent(&host)
         );
@@ -5453,7 +5581,7 @@ mod m9_verb_admin_tests {
     ];
 
     /// Paths a data tool must refuse: a `?`/`#`, or ANY `:` (raw or percent-encoded), because
-    /// the host splits a `/v1/` path on its LAST `:` and everything after it is a verb
+    /// the host splits a `/act/` path on its LAST `:` and everything after it is a verb
     /// facet (`host/src/lib.rs`: `path.rsplit_once(':')`; a `:` in the object part is a 501),
     /// so no object id can contain one.
     const FACET_PATHS: [&str; 17] = [
@@ -5545,7 +5673,7 @@ mod m9_verb_admin_tests {
             .await
             .unwrap();
             assert_ne!(r.is_error, Some(true), "{path}: {}", text(&r));
-            assert!(request_to(&host, "GET", &format!("/v1/{path}")).is_some(), "{path}: {:?}", sent(&host));
+            assert!(request_to(&host, "GET", &format!("/act/{path}")).is_some(), "{path}: {:?}", sent(&host));
 
             let r = bounded(srv.call_builtin_data_tool_impl(
                 tools::PUT_OBJECT_TOOL_NAME,
@@ -5555,7 +5683,7 @@ mod m9_verb_admin_tests {
             .await
             .unwrap();
             assert_ne!(r.is_error, Some(true), "{path}: {}", text(&r));
-            assert!(request_to(&host, "PUT", &format!("/v1/{path}")).is_some(), "{path}: {:?}", sent(&host));
+            assert!(request_to(&host, "PUT", &format!("/act/{path}")).is_some(), "{path}: {:?}", sent(&host));
 
             let r = bounded(srv.call_builtin_data_tool_impl(
                 tools::DELETE_OBJECT_TOOL_NAME,
@@ -5565,7 +5693,7 @@ mod m9_verb_admin_tests {
             .await
             .unwrap();
             assert_ne!(r.is_error, Some(true), "{path}: {}", text(&r));
-            assert!(request_to(&host, "DELETE", &format!("/v1/{path}")).is_some(), "{path}: {:?}", sent(&host));
+            assert!(request_to(&host, "DELETE", &format!("/act/{path}")).is_some(), "{path}: {:?}", sent(&host));
         }
     }
 
@@ -5602,7 +5730,7 @@ mod m9_verb_admin_tests {
         let srv = server(&host.url, true, true);
         let r = bounded(srv.call_invoke_verb_impl(args(json!({"route": ROUTE})), None)).await.unwrap();
         assert_ne!(r.is_error, Some(true), "{}", text(&r));
-        assert!(request_to(&host, "GET", "/v1/demo:shout").is_some(), "{:?}", sent(&host));
+        assert!(request_to(&host, "GET", "/act/demo:shout").is_some(), "{:?}", sent(&host));
     }
     // =====================================================================================
     // get_verb's policy fields and the other behaviours pinned below
@@ -5662,7 +5790,7 @@ mod m9_verb_admin_tests {
         }
     }
 
-    /// Discovery advertises `features`; `GET /v1` answers with `paths` as the page.
+    /// Discovery advertises `features`; `GET /act` answers with `paths` as the page.
     async fn listing_host(features: &'static [&'static str], paths: &'static [&'static str]) -> MockHost {
         mock_router(move |req| {
             let path = req.path.split('?').next().unwrap_or("");
@@ -5670,7 +5798,7 @@ mod m9_verb_admin_tests {
                 ("GET", p) if p == DISCOVERY => {
                     json_reply(200, &json!({"service": {"features": features}, "verbs": []}))
                 }
-                ("GET", "/v1") => {
+                ("GET", "/act") => {
                     let objects: Vec<Value> = paths.iter().map(|p| json!({"path": p, "properties": 1})).collect();
                     json_reply(200, &json!({"objects": objects}))
                 }
@@ -5693,9 +5821,9 @@ mod m9_verb_admin_tests {
         let reqs: Vec<_> = host
             .requests()
             .into_iter()
-            .filter(|r| r.method == "GET" && r.path.split('?').next() == Some("/v1"))
+            .filter(|r| r.method == "GET" && r.path.split('?').next() == Some("/act"))
             .collect();
-        assert_eq!(reqs.len(), 1, "exactly one GET /v1: {:?}", sent(host));
+        assert_eq!(reqs.len(), 1, "exactly one GET /act: {:?}", sent(host));
         reqs.into_iter().next().unwrap()
     }
 
@@ -6139,19 +6267,19 @@ mod m9_blob_tests {
         host.requests().into_iter().filter(|r| !(r.method == "GET" && r.path == DISCOVERY)).collect()
     }
 
-    /// A host advertising `features`: stores PUTs to `/v1/art/*` (201), serves
-    /// `/v1/art/logo` (PNGISH), `/v1/art/big` (70000 bytes) and 404s the rest.
+    /// A host advertising `features`: stores PUTs to `/act/art/*` (201), serves
+    /// `/act/art/logo` (PNGISH), `/act/art/big` (70000 bytes) and 404s the rest.
     async fn host_with(features: &'static [&'static str]) -> MockHost {
         mock_router(move |req| {
             if req.method == "GET" && req.path == DISCOVERY {
                 return json_reply(200, &json!({"service": {"features": features}, "verbs": []}));
             }
             match (req.method.as_str(), req.path.as_str()) {
-                ("PUT", p) if p.starts_with("/v1/art/") => (201, String::new(), Vec::new()),
-                ("GET", "/v1/art/logo") => {
+                ("PUT", p) if p.starts_with("/act/art/") => (201, String::new(), Vec::new()),
+                ("GET", "/act/art/logo") => {
                     (200, "content-type: image/png\r\netag: \"e1\"\r\n".to_string(), PNGISH.to_vec())
                 }
-                ("GET", "/v1/art/big") => {
+                ("GET", "/act/art/big") => {
                     (200, "content-type: application/octet-stream\r\netag: \"e2\"\r\n".to_string(), vec![7u8; 70_000])
                 }
                 _ => problem_reply(404, "no such object"),
@@ -6195,7 +6323,7 @@ mod m9_blob_tests {
         let sent = data_requests(&host);
         assert_eq!(sent.len(), 1, "one PUT: {:?}", sent.iter().map(|r| &r.path).collect::<Vec<_>>());
         assert_eq!(sent[0].method, "PUT");
-        assert_eq!(sent[0].path, "/v1/art/logo");
+        assert_eq!(sent[0].path, "/act/art/logo");
         assert_eq!(sent[0].header("content-type"), Some("image/png"));
         assert_eq!(sent[0].body, PNGISH.to_vec());
     }
@@ -6285,7 +6413,7 @@ mod m9_blob_tests {
                     &json!({"service": {"features": ["data-plane", "binary-values"]}, "verbs": []}),
                 );
             }
-            if req.path == "/v1/art/ok" {
+            if req.path == "/act/art/ok" {
                 return (201, String::new(), Vec::new());
             }
             problem_reply(413, "blob exceeds RESTACT_MAX_BLOB_BYTES")
@@ -6639,11 +6767,11 @@ mod m9_blob_tests {
 // must succeed), so it cannot pass against a stub that answers every call with an error.
 //
 // Pinned interface (the implementer follows this; change it only with the report's author):
-//   create_schedule     {target, intervalSeconds}        -> POST /v1/schedules {"target","intervalSeconds"}
-//   create_subscription {topic, target, event?}          -> POST /v1/subscriptions {"topic","target"[,"event"]}
-//   list_registrations  {}                               -> GET /v1/schedules and/or /v1/subscriptions, one per
+//   create_schedule     {target, intervalSeconds}        -> POST /act/schedules {"target","intervalSeconds"}
+//   create_subscription {topic, target, event?}          -> POST /act/subscriptions {"topic","target"[,"event"]}
+//   list_registrations  {}                               -> GET /act/schedules and/or /act/subscriptions, one per
 //                                                           ADVERTISED kind; structuredContent {schedules?, subscriptions?}
-//   delete_registration {id, kind}                       -> DELETE /v1/{schedules|subscriptions}/<id>; the collection
+//   delete_registration {id, kind}                       -> DELETE /act/{schedules|subscriptions}/<id>; the collection
 //                                                           is `kind` ("schedule"|"subscription"), REQUIRED (never
 //                                                           inferred from the id); absent/other -> refused, nothing sent
 //   get_operation       {id}                             -> GET /operations/<id>; structuredContent is the host's body
@@ -6709,23 +6837,23 @@ mod m9_registration_tests {
                 );
             }
             match (req.method.as_str(), req.path.as_str()) {
-                ("POST", "/v1/schedules") => json_reply(
+                ("POST", "/act/schedules") => json_reply(
                     201,
                     &json!({"id": "sch-1-abc", "kind": "schedule", "target": "npc:tick", "intervalSeconds": 60}),
                 ),
-                ("POST", "/v1/subscriptions") => json_reply(
+                ("POST", "/act/subscriptions") => json_reply(
                     201,
                     &json!({"id": "sub-2-def", "kind": "subscription", "topic": "rooms/lobby", "target": "npc:react"}),
                 ),
-                ("GET", "/v1/schedules") => json_reply(
+                ("GET", "/act/schedules") => json_reply(
                     200,
                     &json!({"schedules": [{"id": "sch-1-abc", "kind": "schedule", "target": "npc:tick", "intervalSeconds": 60}]}),
                 ),
-                ("GET", "/v1/subscriptions") => json_reply(
+                ("GET", "/act/subscriptions") => json_reply(
                     200,
                     &json!({"subscriptions": [{"id": "sub-2-def", "kind": "subscription", "topic": "rooms/lobby", "target": "npc:react"}]}),
                 ),
-                ("DELETE", p) if p.starts_with("/v1/schedules/") || p.starts_with("/v1/subscriptions/") => {
+                ("DELETE", p) if p.starts_with("/act/schedules/") || p.starts_with("/act/subscriptions/") => {
                     (204, String::new(), Vec::new())
                 }
                 ("GET", "/operations/op-9-xyz") => json_reply(
@@ -6772,7 +6900,7 @@ mod m9_registration_tests {
         let sent = data_requests(&host);
         assert_eq!(sent.len(), 1, "exactly one request after discovery: {:?}", sent.len());
         assert_eq!(sent[0].method, "POST");
-        assert_eq!(sent[0].path, "/v1/schedules");
+        assert_eq!(sent[0].path, "/act/schedules");
         assert_eq!(body_of(&sent[0]), json!({"target": "npc:tick", "intervalSeconds": 60}));
         assert!(
             sent[0].header("content-type").is_some_and(|c| c.starts_with("application/json")),
@@ -6848,7 +6976,7 @@ mod m9_registration_tests {
         assert!(succeeded(&without), "a reserved host topic is allowed: {without:?}");
         let sent = data_requests(&host);
         assert_eq!(sent.len(), 2);
-        assert!(sent.iter().all(|r| r.method == "POST" && r.path == "/v1/subscriptions"));
+        assert!(sent.iter().all(|r| r.method == "POST" && r.path == "/act/subscriptions"));
         assert_eq!(body_of(&sent[0]), json!({"topic": "rooms/lobby", "target": "npc:react", "event": "change"}));
         // an absent event is OMITTED, never sent as null or ""
         assert_eq!(body_of(&sent[1]), json!({"topic": "@host/checkpoint", "target": "npc:react"}));
@@ -6890,7 +7018,7 @@ mod m9_registration_tests {
         let sent = data_requests(&host);
         let mut paths: Vec<_> = sent.iter().map(|r| (r.method.as_str(), r.path.as_str())).collect();
         paths.sort();
-        assert_eq!(paths, vec![("GET", "/v1/schedules"), ("GET", "/v1/subscriptions")]);
+        assert_eq!(paths, vec![("GET", "/act/schedules"), ("GET", "/act/subscriptions")]);
         let v = sc(&r.unwrap());
         assert_eq!(v["schedules"][0]["id"], json!("sch-1-abc"), "{v}");
         assert_eq!(v["subscriptions"][0]["id"], json!("sub-2-def"), "{v}");
@@ -6902,7 +7030,7 @@ mod m9_registration_tests {
         assert!(succeeded(&r), "{r:?}");
         let sent = data_requests(&sched_only);
         assert_eq!(sent.len(), 1, "only schedules asked for");
-        assert_eq!(sent[0].path, "/v1/schedules");
+        assert_eq!(sent[0].path, "/act/schedules");
         assert!(sc(&r.unwrap()).get("subscriptions").is_none());
 
         let sub_only = host_with(&["verb-subscriptions"]).await;
@@ -6910,7 +7038,7 @@ mod m9_registration_tests {
         assert!(succeeded(&r), "{r:?}");
         let sent = data_requests(&sub_only);
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].path, "/v1/subscriptions");
+        assert_eq!(sent[0].path, "/act/subscriptions");
 
         // neither advertised: refused, nothing but discovery sent
         let neither = host_with(&["data-plane"]).await;
@@ -6927,8 +7055,8 @@ mod m9_registration_tests {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
         for (args, want) in [
-            (json!({"id": "x-1-abc", "kind": "schedule"}), "/v1/schedules/x-1-abc"),
-            (json!({"id": "x-2-abc", "kind": "subscription"}), "/v1/subscriptions/x-2-abc"),
+            (json!({"id": "x-1-abc", "kind": "schedule"}), "/act/schedules/x-1-abc"),
+            (json!({"id": "x-2-abc", "kind": "subscription"}), "/act/subscriptions/x-2-abc"),
         ] {
             let before = data_requests(&host).len();
             let r = call(&srv, "delete_registration", args.clone()).await;
@@ -7021,7 +7149,7 @@ mod m9_registration_tests {
         let control = call(&srv, "get_operation", json!({"id": "op-9-xyz"})).await;
         assert!(succeeded(&control), "control: {control:?}");
         let before = data_requests(&host).len();
-        for id in ["", ".", "..", "a/b", "../v1/schedules", "op-9-xyz?x=1", "op-9#x", "%2e%2e", "op 9"] {
+        for id in ["", ".", "..", "a/b", "../act/schedules", "op-9-xyz?x=1", "op-9#x", "%2e%2e", "op 9"] {
             let r = call(&srv, "get_operation", json!({"id": id})).await;
             assert!(refused(&r), "id {id:?} must be refused: {r:?}");
         }
@@ -7166,7 +7294,7 @@ mod verb_conditional_tests {
     const TOKEN: &str = "verb-conditional-requests";
 
     /// A host with one verb. `If-Match: "stale"` answers 412 on every management write;
-    /// `If-None-Match: *` on `POST /v1/modules` answers 412 (the route exists).
+    /// `If-None-Match: *` on `POST /act/modules` answers 412 (the route exists).
     async fn host_with(features: &'static [&'static str]) -> MockHost {
         mock_router(move |req| {
             let path = req.path.split('?').next().unwrap_or("").to_string();
@@ -7185,7 +7313,7 @@ mod verb_conditional_tests {
             if req.header("if-match") == Some("\"stale\"") {
                 return problem_reply(412, "precondition failed");
             }
-            if req.method == "POST" && path == "/v1/modules" {
+            if req.method == "POST" && path == "/act/modules" {
                 if req.header("if-none-match") == Some("*") && path_exists(&req.path) {
                     return problem_reply(412, "exists");
                 }
@@ -7230,24 +7358,29 @@ mod verb_conditional_tests {
     /// (tool name, arguments without if_match, the write it makes).
     fn cases() -> Vec<(&'static str, Value, &'static str, &'static str)> {
         vec![
-            (tools::DELETE_VERB_TOOL_NAME, json!({"object": "demo", "verb": "shout"}), "DELETE", "/v1/demo:shout/code"),
+            (
+                tools::DELETE_VERB_TOOL_NAME,
+                json!({"object": "demo", "verb": "shout"}),
+                "DELETE",
+                "/act/demo:shout/code",
+            ),
             (
                 admin_tools::ROLLBACK_VERB,
                 json!({"object": "demo", "verb": "shout", "sha256": "sha-v1"}),
                 "POST",
-                "/v1/demo:shout/rollback",
+                "/act/demo:shout/rollback",
             ),
             (
                 admin_tools::SET_VERB_POLICY,
                 json!({"object": "demo", "verb": "shout", "policy": {"execute": ["owner"]}}),
                 "PUT",
-                "/v1/demo:shout/policy",
+                "/act/demo:shout/policy",
             ),
             (
                 admin_tools::SET_VERB_PROPS,
                 json!({"object": "demo", "verb": "shout", "dataProperties": []}),
                 "PUT",
-                "/v1/demo:shout/props",
+                "/act/demo:shout/props",
             ),
         ]
     }
@@ -7416,7 +7549,7 @@ mod verb_conditional_tests {
     }
 
     /// The PR A refusal stays: `if_match` on a NEW route or an options redeploy (both ride
-    /// `POST /v1/modules`, which answers 400 on If-Match under the token, D10).
+    /// `POST /act/modules`, which answers 400 on If-Match under the token, D10).
     async fn if_match_on_a_create_is_still_refused_even_with_the_token() {
         let host = host_with(&["conditional-requests", TOKEN]).await;
         let srv = server(&host.url);
@@ -7452,12 +7585,12 @@ mod verb_conditional_tests {
                         {"route": ROUTE, "verb": {"name": "shout", "kind": "function",
                                                   "sourceMediaType": "text/javascript"}}]}),
                 ),
-                ("GET", "/v1/demo:shout/meta") => with(None, json!({"verb": {"name": "shout"}})),
-                ("GET", "/v1/demo:shout/policy") => {
+                ("GET", "/act/demo:shout/meta") => with(None, json!({"verb": {"name": "shout"}})),
+                ("GET", "/act/demo:shout/policy") => {
                     with(Some("\"pol-1\""), json!({"owner": "o", "execute": ["owner"]}))
                 }
-                ("GET", "/v1/demo:shout/props") => with(props_etag, json!({"dataProperties": []})),
-                ("GET", "/v1/demo:shout/code") => (
+                ("GET", "/act/demo:shout/props") => with(props_etag, json!({"dataProperties": []})),
+                ("GET", "/act/demo:shout/code") => (
                     200,
                     "content-type: text/javascript\r\netag: \"code-1\"\r\n".to_string(),
                     b"function invoke(i){return 1}".to_vec(),
@@ -7596,7 +7729,7 @@ mod m10_provenance_tests {
         (status, "content-type: application/problem+json\r\n".to_string(), body.to_string().into_bytes())
     }
 
-    const PROV: &str = "/v1/rooms/lobby";
+    const PROV: &str = "/act/rooms/lobby";
 
     /// A host advertising `object-provenance` whose `rooms/lobby` provenance is `prov`
     /// (the shape `{created, updated}` of `{subject, actor?, at}`), whose `rooms/secret`
@@ -7617,7 +7750,7 @@ mod m10_provenance_tests {
                                     "at": "2026-10-02T00:00:00Z"}
                     }),
                 ),
-                ("GET", "/v1/rooms/secret") => problem(403, None, "may not read this object"),
+                ("GET", "/act/rooms/secret") => problem(403, None, "may not read this object"),
                 ("PUT" | "DELETE", _) => problem(403, Some("delegation-bound"), "this token's grant is read-only"),
                 _ => problem(404, None, "no such object in the mock"),
             }
@@ -7640,7 +7773,7 @@ mod m10_provenance_tests {
             .iter()
             .find(|r| r.method == "GET" && r.path.starts_with(PROV))
             .unwrap_or_else(|| panic!("no provenance request: {:?}", host.requests().len()));
-        assert_eq!(r.path, "/v1/rooms/lobby?meta=provenance");
+        assert_eq!(r.path, "/act/rooms/lobby?meta=provenance");
     }
 
     async fn get_provenance_is_refused_at_call_time_without_the_token_and_sends_nothing() {
@@ -7799,14 +7932,14 @@ mod m10_provenance_tests {
                             "verbs": [{"route": "demo:shout",
                                        "verb": {"name": "shout", "kind": "function"}}]}),
                 ),
-                ("GET", "/v1/demo:shout/meta") => json_reply(
+                ("GET", "/act/demo:shout/meta") => json_reply(
                     200,
                     &json!({"route": "demo:shout",
                             "verb": {"name": "shout", "kind": "function",
                                      "runsAs": "owner", "boundVia": "bob"}}),
                 ),
-                ("GET", "/v1/demo:shout/policy") => json_reply(200, &json!({"owner": "sub:wiz"})),
-                ("GET", "/v1/demo:shout/history") => json_reply(
+                ("GET", "/act/demo:shout/policy") => json_reply(200, &json!({"owner": "sub:wiz"})),
+                ("GET", "/act/demo:shout/history") => json_reply(
                     200,
                     &json!({"route": "demo:shout", "history": [
                         {"sha256": "sha-v1", "supersededAtUnix": 200, "deployedVia": "bob"},
@@ -8144,7 +8277,7 @@ mod success_body_cap_tests {
             .await
             .expect("get_object did not return: the body was read past the cap"),
         );
-        let resource = match tokio::time::timeout(PROMPT, srv.read_resource_impl(&format!("{url}/v1/art/thing"), None))
+        let resource = match tokio::time::timeout(PROMPT, srv.read_resource_impl(&format!("{url}/act/art/thing"), None))
             .await
             .expect("resources/read did not return: the body was read past the cap")
         {
@@ -8188,7 +8321,7 @@ mod success_body_cap_tests {
             assert_refused_naming_the_knob(name, &r);
             assert!(!r.as_ref().unwrap_err().contains(&encoded[..64]), "{name}: the refusal must not carry the body");
         }
-        let hit_object = host.requests().iter().any(|q| q.path == "/v1/art/thing");
+        let hit_object = host.requests().iter().any(|q| q.path == "/act/art/thing");
         assert!(hit_object, "the object was requested, so the cap was exercised");
     }
 
@@ -8350,24 +8483,24 @@ mod http_verb_result_tests {
     // ---- redirects: #1157 ----
 
     async fn a_granted_303_is_a_success_whose_structured_content_is_the_envelope() {
-        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /act/notes/1\r\n", b"")).await;
         let r = call_tool(&h, "demo:go").await;
         assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
-        assert_eq!(sc(&r), json!({"status": 303, "location": "/v1/notes/1"}), "no contentType member, no body");
-        assert_leads_with(&r, "the verb answered 303; Location: /v1/notes/1");
+        assert_eq!(sc(&r), json!({"status": 303, "location": "/act/notes/1"}), "no contentType member, no body");
+        assert_leads_with(&r, "the verb answered 303; Location: /act/notes/1");
         assert!(!texts(&r)[0].contains("cross-origin"), "{:?}", texts(&r));
         assert!(
-            h.requests().iter().any(|q| q.method == "POST" && q.path == "/v1/demo:go"),
+            h.requests().iter().any(|q| q.method == "POST" && q.path == "/act/demo:go"),
             "the 303 came from the verb route"
         );
     }
 
     async fn a_granted_302_from_a_function_is_the_same_envelope() {
-        let h = host("function", "same-origin", &PRODUCES, None, reply(302, "location: /v1/notes/2\r\n", b"")).await;
+        let h = host("function", "same-origin", &PRODUCES, None, reply(302, "location: /act/notes/2\r\n", b"")).await;
         let r = call_tool(&h, "demo:go").await;
         assert_ne!(r.is_error, Some(true));
-        assert_eq!(sc(&r), json!({"status": 302, "location": "/v1/notes/2"}));
-        assert_leads_with(&r, "the verb answered 302; Location: /v1/notes/2");
+        assert_eq!(sc(&r), json!({"status": 302, "location": "/act/notes/2"}));
+        assert_leads_with(&r, "the verb answered 302; Location: /act/notes/2");
     }
 
     async fn a_cross_origin_location_is_marked_not_followed_in_the_text_and_kept_whole_in_the_envelope() {
@@ -8389,13 +8522,13 @@ mod http_verb_result_tests {
             "none",
             &PRODUCES,
             Some(json!({"type": "object"})),
-            reply(201, "location: /v1/notes/3\r\n", b""),
+            reply(201, "location: /act/notes/3\r\n", b""),
         )
         .await;
         let r = call_tool(&h, "demo:go").await;
         assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
-        assert_eq!(sc(&r), json!({"status": 201, "location": "/v1/notes/3"}));
-        assert_leads_with(&r, "the verb answered 201; Location: /v1/notes/3");
+        assert_eq!(sc(&r), json!({"status": 201, "location": "/act/notes/3"}));
+        assert_leads_with(&r, "the verb answered 201; Location: /act/notes/3");
     }
 
     async fn a_204_and_a_bodiless_202_are_a_status_only_success() {
@@ -8473,18 +8606,18 @@ mod http_verb_result_tests {
             "none",
             &PRODUCES,
             declared,
-            reply(201, "location: /v1/orders/42\r\ncontent-type: text/plain\r\n", b"created"),
+            reply(201, "location: /act/orders/42\r\ncontent-type: text/plain\r\n", b"created"),
         )
         .await;
         let r = call_tool(&h, "demo:go").await;
         assert_eq!(r.is_error, Some(true), "{:?}", texts(&r));
-        assert_eq!(sc(&r), json!({"status": 201, "location": "/v1/orders/42"}));
-        assert_leads_with(&r, "the verb answered 201; Location: /v1/orders/42");
+        assert_eq!(sc(&r), json!({"status": 201, "location": "/act/orders/42"}));
+        assert_leads_with(&r, "the verb answered 201; Location: /act/orders/42");
         let all = texts(&r).join("\n");
         assert!(all.contains("outputSchema") && all.contains("created"), "{all}");
         let m = meta(&r);
         assert_eq!(m["status"], 201, "{m}");
-        assert_eq!(m["location"], "/v1/orders/42", "{m}");
+        assert_eq!(m["location"], "/act/orders/42", "{m}");
     }
 
     /// ADR-0137 D8's rule holds for `body`: a declared object output turns a non-object body into
@@ -8607,10 +8740,10 @@ mod http_verb_result_tests {
     // ---- _meta and the plain verb ----
 
     async fn the_response_facts_also_ride_in_meta_for_apps() {
-        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /act/notes/1\r\n", b"")).await;
         let m = meta(&call_tool(&h, "demo:go").await);
         assert_eq!(m["status"], 303, "{m}");
-        assert_eq!(m["location"], "/v1/notes/1", "{m}");
+        assert_eq!(m["location"], "/act/notes/1", "{m}");
 
         let h =
             host("function", "none", &PRODUCES, None, reply(200, "content-type: text/plain; charset=utf-8\r\n", b"hi"))
@@ -8642,7 +8775,7 @@ mod http_verb_result_tests {
     }
 
     async fn invoke_verb_renders_an_http_verb_the_same_way() {
-        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /act/notes/1\r\n", b"")).await;
         let srv = server(&h.url);
         let args = match json!({"route": "demo:go"}) {
             Value::Object(m) => Some(m),
@@ -8650,7 +8783,7 @@ mod http_verb_result_tests {
         };
         let r = bounded(srv.call_invoke_verb_impl(args, None)).await.expect("a result");
         assert_ne!(r.is_error, Some(true));
-        assert_eq!(sc(&r), json!({"status": 303, "location": "/v1/notes/1"}));
+        assert_eq!(sc(&r), json!({"status": 303, "location": "/act/notes/1"}));
     }
 
     #[tokio::test]
@@ -8731,10 +8864,10 @@ mod webhook_verb_tests {
             let path = req.path.split('?').next().unwrap_or("");
             match (req.method.as_str(), path) {
                 ("GET", "/.well-known/restact") => json_reply(200, &doc),
-                ("GET", "/v1/demo:hook/meta") => {
+                ("GET", "/act/demo:hook/meta") => {
                     json_reply(200, &json!({"route": "demo:hook", "verb": hook_descriptor()}))
                 }
-                ("GET", "/v1/demo:hook/policy") => {
+                ("GET", "/act/demo:hook/policy") => {
                     json_reply(200, &json!({"owner": "alice", "read": "public", "execute": "public", "write": "owner"}))
                 }
                 _ => (
@@ -8769,7 +8902,7 @@ mod webhook_verb_tests {
         };
         assert!(refused.contains(SIGNED_ONLY), "{refused}");
         assert!(
-            !h.requests().iter().any(|q| q.path.split('?').next() == Some("/v1/demo:hook")),
+            !h.requests().iter().any(|q| q.path.split('?').next() == Some("/act/demo:hook")),
             "the verb route was never called: {:?}",
             h.requests().iter().map(|q| format!("{} {}", q.method, q.path)).collect::<Vec<_>>()
         );
@@ -9809,5 +9942,210 @@ mod foreign_action_tests {
         a_foreign_runs_as_owner_action_is_refused_under_read_only_and_nothing_is_sent().await;
         invoke_verb_appends_the_missing_echo_warning_too().await;
         a_403_under_the_scope_carries_the_note().await;
+    }
+}
+
+/// `get_access`: the caller's own access to an object (`?meta=access`, feature
+/// `object-access-read`), a read tool whose refusals are `get_provenance`'s.
+#[cfg(test)]
+mod get_access_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, MockHost};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+        .with_opt_in(true, false, false)
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" ")
+    }
+
+    fn problem(status: u16, detail: &str) -> restact::testing::Reply {
+        let body = json!({"status": status, "detail": detail});
+        (status, "content-type: application/problem+json\r\n".to_string(), body.to_string().into_bytes())
+    }
+
+    /// Answers `?meta=access` and `?meta=provenance` identically per path, so a test compares the two
+    /// tools' renderings of the same host answer.
+    async fn host(features: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| {
+            let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+            if req.method == "GET" && path == DISCOVERY {
+                return json_reply(200, &json!({"service": {"features": features}, "verbs": []}));
+            }
+            if req.method != "GET" || (query != "meta=access" && query != "meta=provenance") {
+                return problem(404, "no such route in the mock");
+            }
+            match (path, query) {
+                ("/act/rooms/lobby", "meta=access") => json_reply(
+                    200,
+                    &json!({"read": true, "write": false, "delete": false, "manage": false, "future": "tolerated"}),
+                ),
+                ("/act/rooms/lobby", _) => json_reply(200, &json!({})),
+                ("/act/rooms/secret", _) => problem(403, "path-scoped credential may not read this"),
+                ("/act/rooms/down", _) => problem(503, "store unavailable"),
+                _ => problem(404, "no such object in the mock"),
+            }
+        })
+        .await
+    }
+
+    const BOTH: &[&str] = &["data-plane", "object-provenance", "object-access-read"];
+
+    async fn call(srv: &BridgeServer, tool: &str, path: &str) -> Result<CallToolResult, rmcp::ErrorData> {
+        bounded(srv.call_admin_tool_impl(tool, args(json!({"path": path})), None)).await
+    }
+
+    fn refused(result: &Result<CallToolResult, rmcp::ErrorData>) -> bool {
+        match result {
+            Err(_) => true,
+            Ok(r) => r.is_error == Some(true),
+        }
+    }
+
+    #[tokio::test]
+    async fn get_access_reads_the_facet_and_passes_the_booleans_through() {
+        let h = host(BOTH).await;
+        let result = call(&server(&h.url), "get_access", "rooms/lobby").await.unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let body = result.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(body["read"], json!(true), "{body}");
+        for k in ["write", "delete", "manage"] {
+            assert_eq!(body[k], json!(false), "{k}: {body}");
+        }
+        assert_eq!(body["future"], json!("tolerated"), "unknown members pass through: {body}");
+        let sent = h.requests();
+        let r =
+            sent.iter().find(|r| r.path.starts_with("/act/rooms/lobby")).expect("no access request reached the host");
+        assert_eq!((r.method.as_str(), r.path.as_str()), ("GET", "/act/rooms/lobby?meta=access"));
+    }
+
+    #[tokio::test]
+    async fn get_access_encodes_the_path_exactly_as_get_provenance_does() {
+        let h = host(BOTH).await;
+        let srv = server(&h.url);
+        let path = "rooms/a b/caf\u{e9}";
+        let _ = call(&srv, "get_provenance", path).await;
+        let _ = call(&srv, "get_access", path).await;
+        let sent: Vec<String> = h.requests().iter().map(|r| r.path.clone()).filter(|p| p.contains("meta=")).collect();
+        let prov = sent.iter().find(|p| p.ends_with("?meta=provenance")).expect("positive control: provenance request");
+        let acc = sent.iter().find(|p| p.ends_with("?meta=access")).expect("no access request sent");
+        assert_eq!(acc.trim_end_matches("?meta=access"), prov.trim_end_matches("?meta=provenance"), "{sent:?}");
+        assert!(!acc.contains(' '), "the path must be encoded: {acc}");
+    }
+
+    #[tokio::test]
+    async fn get_access_refuses_unsafe_paths_like_get_provenance_and_sends_nothing() {
+        // positive control: a safe path works, so the refusals below are the route builder's
+        let h = host(BOTH).await;
+        assert!(!refused(&call(&server(&h.url), "get_access", "rooms/lobby").await));
+        for path in ["rooms/../lobby", "rooms/lobby?meta=policy", "rooms/%2e%2e/x", "", " rooms/lobby"] {
+            let h = host(BOTH).await;
+            let srv = server(&h.url);
+            let a = call(&srv, "get_access", path).await;
+            let p = call(&srv, "get_provenance", path).await;
+            assert!(refused(&a), "{path:?} must be refused: {a:?}");
+            assert_eq!(refused(&a), refused(&p), "{path:?}");
+            let said = |r: &Result<CallToolResult, rmcp::ErrorData>| match r {
+                Err(e) => e.message.to_string(),
+                Ok(r) => text(r),
+            };
+            assert_eq!(said(&a), said(&p), "{path:?}: same refusal as get_provenance");
+            assert!(
+                h.requests().iter().all(|r| !r.path.contains("meta=access")),
+                "{path:?}: nothing may reach the host"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_access_is_refused_at_call_time_without_the_token_and_sends_nothing() {
+        let h = host(&["data-plane", "object-provenance"]).await;
+        let result = call(&server(&h.url), "get_access", "rooms/lobby").await;
+        assert!(refused(&result), "unadvertised facet must be refused: {result:?}");
+        let said = match &result {
+            Err(e) => e.message.to_string(),
+            Ok(r) => text(r),
+        };
+        assert!(said.contains("object-access-read"), "the refusal must name the missing token: {said}");
+        assert!(h.requests().iter().all(|r| !r.path.contains("meta=access")));
+    }
+
+    #[tokio::test]
+    async fn get_access_in_multi_host_mode_is_gated_per_host() {
+        let with = host(BOTH).await;
+        let without = host(&["data-plane", "object-provenance"]).await;
+        let srv = BridgeServer::new(
+            vec![HostClient::new(&with.url, None).unwrap(), HostClient::new(&without.url, None).unwrap()],
+            vec!["alpha".to_string(), "beta".to_string()],
+            true,
+            true,
+            true,
+            None,
+            vec![None, None],
+            vec![true, true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+        .with_opt_in(true, false, false);
+        let tools = bounded(srv.refresh_catalog(None)).await.unwrap().tools;
+        assert!(tools.iter().any(|t| t.name == "get_access"), "listed when one host advertises the token");
+
+        let to = |host: &str| args(json!({"path": "rooms/lobby", "host": host}));
+        let b = bounded(srv.call_admin_tool_impl("get_access", to("beta"), None)).await;
+        assert!(refused(&b), "{b:?}");
+        let said = match &b {
+            Err(e) => e.message.to_string(),
+            Ok(r) => text(r),
+        };
+        assert!(said.contains("object-access-read"), "{said}");
+        assert!(
+            without.requests().iter().all(|r| !r.path.contains("meta=access")),
+            "host beta must get no access request"
+        );
+
+        let a = bounded(srv.call_admin_tool_impl("get_access", to("alpha"), None)).await.unwrap();
+        assert_ne!(a.is_error, Some(true), "{}", text(&a));
+        assert!(with.requests().iter().any(|r| r.path == "/act/rooms/lobby?meta=access"));
+    }
+
+    #[tokio::test]
+    async fn get_access_maps_404_403_503_exactly_as_get_provenance_does() {
+        for path in ["rooms/missing", "rooms/secret", "rooms/down"] {
+            let h = host(BOTH).await;
+            let srv = server(&h.url);
+            let p = call(&srv, "get_provenance", path).await.unwrap();
+            assert_eq!(p.is_error, Some(true), "positive control {path}: {}", text(&p));
+            let a = call(&srv, "get_access", path).await.unwrap();
+            assert_eq!(a.is_error, Some(true), "{path}: {}", text(&a));
+            assert_eq!(text(&a), text(&p), "{path}");
+            assert_eq!(a.structured_content, p.structured_content, "{path}");
+            assert!(
+                h.requests().iter().any(|r| r.path == format!("/act/{path}?meta=access")),
+                "{path}: the access request must have been sent"
+            );
+        }
     }
 }

@@ -187,12 +187,12 @@ async fn rxs_hs256_keeps_only_the_control_rule() {
             assert_probe_served(&st, Some(&token(s)), &[], s, &format!("[{n}] hs256 {s:?}")).await;
         }
         assert_probe_refused(&st, Some(&token("al\u{0}ice")), &[], &format!("[{n}] hs256 NUL")).await;
-        let r = stock(&st, "GET", "/v1/tokens/grants", Some(&token("al\u{0}ice")), &[], None).await;
+        let r = stock(&st, "GET", "/act/tokens/grants", Some(&token("al\u{0}ice")), &[], None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
         let mut bad_sig = token("alice");
         let last = bad_sig.pop().unwrap();
         bad_sig.push(if last == 'A' { 'E' } else { 'A' });
-        let forged = stock(&st, "GET", "/v1/tokens/grants", Some(&bad_sig), &[], None).await;
+        let forged = stock(&st, "GET", "/act/tokens/grants", Some(&bad_sig), &[], None).await;
         assert_eq!(r.text, forged.text, "[{n}] the control-character refusal differs from a forged token");
     }
 }
@@ -209,9 +209,9 @@ async fn rxs_hs256_served_beside_oidc_and_as_sub_token() {
             &json!({"sub": "agent:ws:slug", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "rxs/", "exp": now + 600}),
             crate::tests::grants_tests::SECRET,
         );
-        let made = stock(&st, "PUT", "/v1/rxs/x", Some(&token("agent:ws:slug")), &[], Some(json!({"k": "v"}))).await;
+        let made = stock(&st, "PUT", "/act/rxs/x", Some(&token("agent:ws:slug")), &[], Some(json!({"k": "v"}))).await;
         assert_eq!(made.status, StatusCode::CREATED, "[{n}] hs256 create: {}", made.text);
-        let r = stock(&st, "GET", "/v1/rxs/x", Some(&sub), &[], None).await;
+        let r = stock(&st, "GET", "/act/rxs/x", Some(&sub), &[], None).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] sub-token read: {}", r.text);
     }
 }
@@ -266,14 +266,14 @@ async fn rxs_refusal_bodies_are_byte_identical_and_name_nothing() {
         let mut damaged = key.token("alice@example.com");
         let last = damaged.pop().unwrap();
         damaged.push(if last == 'A' { 'E' } else { 'A' });
-        let base = stock(&st, "GET", "/v1/tokens/grants", Some(&damaged), &[], None).await;
+        let base = stock(&st, "GET", "/act/tokens/grants", Some(&damaged), &[], None).await;
         for s in ["agent:ws:slug", "repo:o/r:x", "alice smith", "al\u{200B}ice"] {
-            let r = stock(&st, "GET", "/v1/tokens/grants", Some(&key.token(s)), &[], None).await;
+            let r = stock(&st, "GET", "/act/tokens/grants", Some(&key.token(s)), &[], None).await;
             assert_eq!(r.text, base.text, "[{n}] {s:?}");
             assert!(r.text.contains(OIDC_BODY));
         }
         for v in ["agent:ws:slug", "repo:o/r:x", "alice smith"] {
-            let r = stock(&st, "GET", "/v1/tokens/grants", None, &[(HDR, v)], None).await;
+            let r = stock(&st, "GET", "/act/tokens/grants", None, &[(HDR, v)], None).await;
             assert_eq!(r.status, StatusCode::UNAUTHORIZED);
             assert!(r.text.contains("the credential is not accepted"), "[{n}] {}", r.text);
             for leak in ["reserved", "prefix", "colon", "whitespace", "agent"] {
@@ -290,10 +290,10 @@ async fn rxs_refused_write_creates_nothing() {
         let st = build(b.store.clone(), cfg(Some(&key), "agent:", "colon"));
         let obj = uniq("rxs");
         let put =
-            stock(&st, "PUT", &format!("/v1/{obj}"), Some(&key.token("agent:ws:slug")), &[], Some(json!({"k": "v"})))
+            stock(&st, "PUT", &format!("/act/{obj}"), Some(&key.token("agent:ws:slug")), &[], Some(json!({"k": "v"})))
                 .await;
         assert_eq!(put.status, StatusCode::UNAUTHORIZED, "[{n}] {}", put.text);
-        let get = stock(&st, "GET", &format!("/v1/{obj}"), Some(&token("alice")), &[], None).await;
+        let get = stock(&st, "GET", &format!("/act/{obj}"), Some(&token("alice")), &[], None).await;
         assert_eq!(get.status, StatusCode::NOT_FOUND, "[{n}] {}", get.text);
     }
 }
@@ -392,7 +392,7 @@ async fn rxs_exchange_actor_token_reserved_prefix() {
         }
         let alice = token(&uniq("alice"));
         let actor = "agent:ws:slug";
-        let g = call(&st, "POST", "/v1/tokens/grants", Some(&alice), Some(json!({"actor": actor, "read_only": true})))
+        let g = call(&st, "POST", "/act/tokens/grants", Some(&alice), Some(json!({"actor": actor, "read_only": true})))
             .await;
         assert_eq!(g.status, StatusCode::CREATED, "[{n}] {}", g.text);
         let gid = g.json["id"].as_str().expect("id").to_string();
@@ -429,13 +429,13 @@ async fn rxs_refusal_log_names_class_not_subject() {
     let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     let b = backends().into_iter().next().unwrap();
     let st = build(b.store.clone(), cfg(Some(&key), "agent:", ""));
-    let _ = stock(&st, "GET", "/v1/tokens/grants", Some(&key.token("agent:ws:slug")), &[], None).await;
+    let _ = stock(&st, "GET", "/act/tokens/grants", Some(&key.token("agent:ws:slug")), &[], None).await;
     let w = auth_warns(&layer);
     assert_eq!(w.len(), 1, "{w:?}");
     assert!(w[0].contains("oidc") && w[0].contains("reserved-prefix"), "{w:?}");
     assert!(!w[0].contains("agent:") && !w[0].contains("slug"), "{w:?}");
 
-    let _ = stock(&st, "GET", "/v1/tokens/grants", Some(&key.token("repo:o/r:x")), &[], None).await;
+    let _ = stock(&st, "GET", "/act/tokens/grants", Some(&key.token("repo:o/r:x")), &[], None).await;
     let w = auth_warns(&layer);
     let last = w.last().unwrap();
     assert!(
@@ -443,7 +443,7 @@ async fn rxs_refusal_log_names_class_not_subject() {
         "{w:?}"
     );
 
-    let _ = stock(&st, "GET", "/v1/tokens/grants", Some(&key.token("al\u{200B}ice")), &[], None).await;
+    let _ = stock(&st, "GET", "/act/tokens/grants", Some(&key.token("al\u{200B}ice")), &[], None).await;
     let w = auth_warns(&layer);
     let last = w.last().unwrap();
     assert!(last.contains("format-character") && !last.contains("RESTACT_EXTERNAL_SUBJECT_ALLOW"), "{w:?}");

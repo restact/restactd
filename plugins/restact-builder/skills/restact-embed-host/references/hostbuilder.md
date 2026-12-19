@@ -7,8 +7,9 @@ Verified against `docs/building-applications.md` and `host/src/lib.rs`, `host/sr
 
 ## Crate + entry points
 
-`restactd` is a library crate as well as the stock binary. Depend on it by `path` or a
-rev-pinned `git` dep (it is **not** published to crates.io).
+The `restactd` crate provides both the library and the stock binary. Point a
+`path` dependency at the checkout’s `host/` directory or pin a Git dependency
+to a commit.
 
 ```rust
 restactd::run(builder: HostBuilder) -> Result<(), restactd::BootError>   // embed: your builder
@@ -42,7 +43,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
 - `register_route` `method` is one of `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`;
   an unparseable or unsupported method (e.g. `CONNECT`/`TRACE`) is **warned to stderr and
   skipped**, never silently downgraded. `path` is an axum route pattern
-  (`/.well-known/webfinger`, `/users/{id}`). A `path` at or under `/v1` would
+  (`/.well-known/webfinger`, `/users/{id}`). A `path` at or under `/act` would
   shadow an object, so the host refuses to start and names it. A request carrying a credential that
   fails verification gets `401` before the handler runs.
 - `compile_child_exe(path)`: uploaded Wasm is compiled in a child that is your binary re-executed (default: the running
@@ -95,7 +96,7 @@ return `unavailable` (503).
 | `get_at(path, name) -> Result<Option<String>, InvocationError>` / `set_at(path, name, value)` | another object's data (ACL-/policy-gated as the caller); `Ok(None)` for absent or unreadable, `unavailable` on a store fault. `get_value_at` is the typed form |
 | `remove(name)` / `remove_at(path, name)` | remove a property of `this` / another object (authorized as the matching write) |
 | `get_bytes(path) -> Result<Option<(String, Vec<u8>)>, InvocationError>` | read a binary object value `(content_type, bytes)`; `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
-| `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<&str>) -> Result<(Vec<QueryObject>, Option<String>), InvocationError>` | ordered, prefix-scoped, ACL-filtered collection query; the prefix is empty or ends in `/`, any other gives an empty page; ordering by a property whose read access depends on the row examines the whole prefix and fails `unsupported-feature` past 10,000 rows |
+| `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<&str>) -> Result<(Vec<QueryObject>, Option<String>), InvocationError>` | ordered, prefix-scoped, ACL-filtered collection query; the prefix is empty or ends in `/` and could begin an object path, any other fails with `invalid-input`; ordering by a property whose read access depends on the row examines the whole prefix and fails `unsupported-feature` past 10,000 rows |
 | `compose(verb, input: Vec<u8>) -> Result<Vec<u8>, _>` | invoke another verb under the shared budget |
 | `publish(topic, name, data) -> Result<(), _>` | emit an event (needs `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large` |
 | `subject() -> Result<Option<String>, _>` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | run-as-caller identity as an uploaded verb of the same owner reads it: pairwise over the native verb's own owner by default, real when the operator discloses; `claim` passes only operator-listed names, `actor` reads `delegated` under a delegation, `invoker` is none unless `invoker_grant`; a host with no identity key fails the invocation with `internal` and refuses the frame's later writes, publishes and composes, and `block_on` returns `None` (ADR-0173 D9) |
@@ -109,7 +110,7 @@ return `unavailable` (503).
 means "call again from here" even when fewer than `limit` rows came back (the query caps the
 candidates it scans per call); only `next == None` means the collection is exhausted.
 
-**Default-vs-override:** no upload can write a native's own `(object, verb)` key: `POST /v1/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` there are `403`, whatever the native's policy. A record stored at a native's own key before the native was registered is dormant: never resolved, listed or served, and live again if the host stops registering the native. An upload at a more specific pattern (deeper, or the same depth with a literal where the native has `{id}`, same verb name) outranks the native on the paths it matches, but is refused `403` unless the native is registered with `.shadow(Shadow::Allow)`. Un-deploy an admitted upload and the native re-appears. A stored definition at a more specific route that already wins when the host starts keeps winning and can be removed, not replaced. List the verb names an application relies on before registering a native verb under one with the default.
+**Default-vs-override:** no upload can write a native's own `(object, verb)` key: `POST /act/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` there are `403`, whatever the native's policy. A record stored at a native's own key before the native was registered is dormant: never resolved, listed or served, and live again if the host stops registering the native. An upload at a more specific pattern (deeper, or the same depth with a literal where the native has `{id}`, same verb name) outranks the native on the paths it matches, but is refused `403` unless the native is registered with `.shadow(Shadow::Allow)`. Un-deploy an admitted upload and the native re-appears. A stored definition at a more specific route that already wins when the host starts keeps winning and can be removed, not replaced. List the verb names an application relies on before registering a native verb under one with the default.
 
 ## Custom routes
 
@@ -129,7 +130,7 @@ RouteError::new(status: u16, detail: impl Into<String>)         // -> applicatio
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /
 `object_put_blob` / `query_objects` / `invoke` / `resolve_kind`, **each taking an explicit
 `&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
-public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError`. A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` counts one call. Its stored bytes are charged by the store to the row's `$owner`, not to the passed principal, against the storage cap as on the data plane (ADR-0152), with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
+public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError` (a prefix that is not empty and does not end in `/`, or that no object path can begin with, is `PrefixRefused` with the listing's text, before any read; a route that forwards a client prefix maps it, usually to `400`). A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` counts one call. Its stored bytes are charged by the store to the row's `$owner`, not to the passed principal, against the storage cap as on the data plane (ADR-0152), with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
 
 A `(path, method)` collision with a built-in route panics at startup. The host serves no website
 (ADR-0194), so `GET /` and every path outside the protocol's prefixes are free for an embedder; an

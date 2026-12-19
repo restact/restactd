@@ -106,14 +106,14 @@ fn assert_honest(what: &str, status: &str, first: &str, second: Option<String>) 
 
 #[tokio::test]
 async fn put_to_a_405_schedule_item_leaves_the_connection_reusable_or_announces_close() {
-    let (first, second) = answer_then_reuse("PUT", "/v1/schedules/abc", br#"{"intervalSeconds":10}"#).await;
-    assert_honest("PUT /v1/schedules/{id}", "HTTP/1.1 405", &first, second);
+    let (first, second) = answer_then_reuse("PUT", "/act/schedules/abc", br#"{"intervalSeconds":10}"#).await;
+    assert_honest("PUT /act/schedules/{id}", "HTTP/1.1 405", &first, second);
 }
 
 #[tokio::test]
 async fn patch_to_a_405_subscription_item_leaves_the_connection_reusable_or_announces_close() {
-    let (first, second) = answer_then_reuse("PATCH", "/v1/subscriptions/abc", br#"{"event":"onChange"}"#).await;
-    assert_honest("PATCH /v1/subscriptions/{id}", "HTTP/1.1 405", &first, second);
+    let (first, second) = answer_then_reuse("PATCH", "/act/subscriptions/abc", br#"{"event":"onChange"}"#).await;
+    assert_honest("PATCH /act/subscriptions/{id}", "HTTP/1.1 405", &first, second);
 }
 
 #[tokio::test]
@@ -133,7 +133,7 @@ async fn post_to_an_unrouted_path_leaves_the_connection_reusable_or_announces_cl
 async fn a_declared_but_unsent_large_body_is_answered_at_once_and_the_connection_is_not_held_open() {
     let (addr, stop) = host().await;
     let mut s = TcpStream::connect(addr).await.unwrap();
-    s.write_all(b"PUT /v1/schedules/abc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1073741824\r\n\r\n")
+    s.write_all(b"PUT /act/schedules/abc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1073741824\r\n\r\n")
         .await
         .unwrap();
     let first = read_response(&mut s).await;
@@ -152,7 +152,7 @@ async fn an_accepted_put_whose_body_was_read_keeps_the_connection_and_does_not_a
     let mut s = TcpStream::connect(addr).await.unwrap();
     let body = br#"{"a":1}"#;
     let head = format!(
-        "PUT /v1/ctl HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "PUT /act/ctl HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     s.write_all(head.as_bytes()).await.unwrap();
@@ -180,7 +180,7 @@ async fn answer_with(addr: SocketAddr, head: &str, after_head: &[u8]) -> (TcpStr
 #[tokio::test]
 async fn a_forged_host_with_a_body_is_refused_and_announces_close() {
     let (addr, stop) = host().await;
-    let head = "POST /v1/ctl:act HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n";
+    let head = "POST /act/ctl:act HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n";
     let (_s, first) = answer_with(addr, head, br#"{"a":1}"#).await;
     assert!(first.starts_with("HTTP/1.1 403"), "{first}");
     assert!(announces_close(&first), "{first}");
@@ -192,7 +192,7 @@ async fn a_forged_host_with_a_body_is_refused_and_announces_close() {
 async fn a_chunked_put_whose_body_was_read_keeps_the_connection() {
     let (addr, stop) = host().await;
     let mut s = TcpStream::connect(addr).await.unwrap();
-    s.write_all(b"PUT /v1/ctl HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n")
+    s.write_all(b"PUT /act/ctl HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n")
         .await
         .unwrap();
     let first = read_response(&mut s).await;
@@ -208,7 +208,7 @@ async fn a_chunked_put_whose_body_was_read_keeps_the_connection() {
 #[tokio::test]
 async fn a_405_to_an_expect_continue_request_announces_close() {
     let (addr, stop) = host().await;
-    let head = "PUT /v1/schedules/abc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 7\r\n\r\n";
+    let head = "PUT /act/schedules/abc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 7\r\n\r\n";
     let (_s, first) = answer_with(addr, head, b"").await;
     assert!(first.starts_with("HTTP/1.1 405"), "{first}");
     assert!(announces_close(&first), "{first}");

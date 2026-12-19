@@ -37,7 +37,7 @@
 //!   `telemetry::init` (`lib.rs:927`) BEFORE branching to either.
 //!   `WasmtimeExecutor::new` is `#[cfg(test)]`. `reload_route`/`reload_all`
 //!   run only from the postgres deployment listener spawned inside `serve`.
-//! - `data.rs`'s `query_objects_capped` is reached from `GET /v1`'s
+//! - `data.rs`'s `query_objects_capped` is reached from `GET /act`'s
 //!   `list_objects_op`, the verb-tier `object.query` capability,
 //!   `NativeCtx::query`, and `RouteExecutor::query_objects` -- every one of
 //!   them only during a request/invocation. `RouteExecutor` is constructed
@@ -75,12 +75,12 @@
 //! | `lifecycle.rs:96` `"warning: pooling allocator unavailable ({e}); using on-demand"` | WARN | `TARGET_WASM` | NO | `{e}` is `wasmtime::Engine::new`'s own error text over the host's pool config, whose only variable input is the OPERATOR's `RESTACT_MAX_VERB_MEMORY_MB` (live: `maximum memory size of 0x5f5e10000000 bytes exceeds the configured memory reservation of 0x100000000 bytes`) -- host. | Degraded (falls back to on-demand), not a failure. **Worker-reachable** (every worker builds its own engine). |
 //! | `lifecycle.rs:205` `"warning: could not read deployments from store: {e}"` | WARN | `TARGET_WASM` | NO | `{e}` is `Store::deployments()`'s error: `FsStore`/`MemStore` read an in-memory manifest and never fail; only the PG backend can. **Corrected 2026-09-24 (ADR-0100 D10, m-1):** this row previously said "(`sqlx` text)" as if that were the only shape -- FALSE. `pg/store.rs::deployments()` also surfaces a `serde_json` error over each row's stored JSON; a `Category::Data` mismatch Displayed the offending DEPLOYER-chosen scalar (`route`, `owner`, a policy subject, an `allowed_calls`/`imports` entry) verbatim -- a live leak on this HOST target. Fixed by `pg/store.rs::map_deployment_row_err` (the F-2/`secrets.rs::read_map` S-1 shape): a `Category::Data` error is now a fixed, position-FREE message (n-4, the review: it names no line/column -- `from_value` parses an already-decoded `Value`, which carries none -- unlike the JWKS/OpenBao "position-only" siblings; corrected from a prior "position-only" mischaracterization); `sqlx` text and `Category::Syntax`/`Eof` text are unchanged (neither ever quoted input). -- host (now, in every case). | Lost work: the verb index starts empty. Worker-reachable. |
 //! | `lifecycle.rs:212` `"restored {loaded} verb(s) from {}"` (arg `self.store.label()`) | INFO | `TARGET_WASM` | NO | `{loaded}` a count; `label()` a `&'static str` (`"filesystem (durable)"`, …) -- host. | A success notice ("everything else"). **Worker-reachable -- fires on EVERY worker spawn once a verb exists** (the rule-6 pin below). |
-//! | `lifecycle.rs:230` `"warning: registry reload of '{route}' failed to read store: {e}"` | WARN | `TARGET_GUEST_WASM` | NO | `{route}` is a PEER's `pg_notify` payload = the route a DEPLOYER chose on `POST /v1/modules` -> caller-chosen (rule 8); `{e}` `sqlx` text. | Lost work (the route stays stale). postgres listener only. |
+//! | `lifecycle.rs:230` `"warning: registry reload of '{route}' failed to read store: {e}"` | WARN | `TARGET_GUEST_WASM` | NO | `{route}` is a PEER's `pg_notify` payload = the route a DEPLOYER chose on `POST /act/modules` -> caller-chosen (rule 8); `{e}` `sqlx` text. | Lost work (the route stays stale). postgres listener only. |
 //! | `lifecycle.rs:256` `"warning: registry reconcile failed to read store: {e}"` | WARN | `TARGET_WASM` | NO | **Corrected 2026-09-24 (ADR-0100 D10, m-1):** this row previously said "`{e}` `sqlx` text only" -- FALSE, same defect as `:205` above: `pg/store.rs::deployment()` also surfaces a `serde_json` `Category::Data` error that Displayed a deployer-chosen record scalar verbatim. Fixed by the same `pg/store.rs::map_deployment_row_err` mapping. `{e}` is now always `sqlx` text, or a fixed, position-FREE message (n-4: it names no line/column) for `Category::Data`, or `Category::Syntax`/`Eof` text (never quoted) -- host. | Lost work. postgres listener only. |
 //! | `lifecycle.rs:283` `"warning: skip '{}': {e:?}"` (arg `route_esc`, was `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen (rule 8; F-1 fixed 2026-09-24, ADR-0100 D10 -- `index_one` now escapes it once, `route_esc`, shared by all three rows here); `{e:?}` is `index_record`'s `DeployError` Debug -- the fixed retired-core-module text, or `compile_code`'s wasmtime/`DisallowedImport(name)` text (a component author's own import name, the review m-6). | Lost work (verb not indexed). Worker-reachable. |
 //! | `lifecycle.rs:288` `"warning: blob {} missing for '{}'"` (args `rec.sha256, route_esc`, was `rec.sha256, rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.sha256` host-computed hex; `rec.route` deployer-chosen (rule 8), escaped. | Lost work. Worker-reachable. |
 //! | `lifecycle.rs:292` `"warning: blob read failed for '{}': {e}"` (arg `route_esc`, was `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen, escaped; `{e}` is `FsStore::get_blob`'s `io::Error` -- the content-address message (two host-computed hexes) or a filesystem error naming the blob's own path. | Lost work. Worker-reachable. |
-//! | `data.rs:839` `"{} store_error plane={} err={e}"` (arg `crate::telemetry::facade::LOG_QUERY`) | ERROR | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: the line now logs `plane=listing|query` and never the prefix; the rest of this cell is the earlier analysis.) `{prefix:?}` was GUEST-chosen on the verb tier (`obj.query({prefix})`, live-probed with a sentinel below) and `""` on `GET /v1`; Debug-escaped, so no raw newline. `{e}` is the store's query error: `FsStore::get_attrs`'s `serde_json` error over a corrupt per-object state file (finding F-2: a `Category::Data` error quotes stored object content), or `sqlx` text. **n-2 (the review: recorded choice** -- `{:?}` closes the newline-forging vector (`Debug` for `&str` backslash-escapes a raw `\n`) but leaves a literal space unescaped, unlike `escape_field`'s stricter guarantee. Accepted here: `prefix` is this line's LAST field before `err={e}`, itself a free-form tail rather than another `key=value` a space-splitter must read positionally, so an embedded space in `prefix` cannot shadow a field to its right the way it would in the `access_log`/guest-route lines `escape_field` protects. | The store read FAILED (fail-closed short page); `error` by rule 2, matching cluster 2's `claim_failed fail_closed=true` precedent. **Level is a judgment -- flagged for ruling** (WARN is defensible as "lost work"). Worker-reachable. |
+//! | `data.rs:839` `"{} store_error plane={} err={e}"` (arg `crate::telemetry::facade::LOG_QUERY`) | ERROR | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: the line now logs `plane=listing|query` and never the prefix; the rest of this cell is the earlier analysis.) `{prefix:?}` was GUEST-chosen on the verb tier (`obj.query({prefix})`, live-probed with a sentinel below) and `""` on `GET /act`; Debug-escaped, so no raw newline. `{e}` is the store's query error: `FsStore::get_attrs`'s `serde_json` error over a corrupt per-object state file (finding F-2: a `Category::Data` error quotes stored object content), or `sqlx` text. **n-2 (the review: recorded choice** -- `{:?}` closes the newline-forging vector (`Debug` for `&str` backslash-escapes a raw `\n`) but leaves a literal space unescaped, unlike `escape_field`'s stricter guarantee. Accepted here: `prefix` is this line's LAST field before `err={e}`, itself a free-form tail rather than another `key=value` a space-splitter must read positionally, so an embedded space in `prefix` cannot shadow a field to its right the way it would in the `access_log`/guest-route lines `escape_field` protects. | The store read FAILED (fail-closed short page); `error` by rule 2, matching cluster 2's `claim_failed fail_closed=true` precedent. **Level is a judgment -- flagged for ruling** (WARN is defensible as "lost work"). Worker-reachable. |
 //! | `data.rs:918` `"{} scan_cap_hit plane={} reason={reason} scanned={scanned} returned={}"` (args `crate::telemetry::facade::LOG_QUERY, out.len()`) | WARN | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: `plane=listing|query`, no prefix.) `{prefix:?}` was guest-chosen (verb tier, live-probed) or `""`; the rest host counts. **n-2: same recorded Debug-quote choice as `:839` above** -- the `scanned=`/`returned=` fields that follow are host-computed numbers, not guest content a leading space in `prefix` could impersonate. | Degraded (a short page); **flagged for ruling** (INFO is defensible). Worker-reachable. |
 //! | `native.rs:221` `"restact: NativeCtx::block_on called from an async context; refusing (would panic)"` | ERROR | `TARGET_WASM` | NO | Fully static. | The requested operation did not happen (refused) -- `error` by rule 2; **flagged** (WARN defensible: it degrades to `None` instead of panicking). Worker-reachable (native verbs run in the worker). |
 //! | `quota.rs:186` `"warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"` | WARN | `TARGET_BOOT` | NO | `{raw}` the OPERATOR's env value; `MAX_WINDOW_SECS` a const -- host. | Degraded (window off). Parent-only (`serve`). **`\`-continued in source today; the pin's fragment is the FLATTENED literal (the c6/c7a convention) -- the implementer flattens it; the byte pin proves the runtime bytes do not move.** |
@@ -116,7 +116,7 @@
 //!
 //! **F-1 -- a deployer can put a raw newline in a route, and FOUR
 //! lifecycle lines echo the route unescaped.** Live: `POST
-//! /v1/modules?verb=c7b%0Afatal%20x:go` answers `201`. `:230`/`:283`/`:288`/`:292`
+//! /act/modules?verb=c7b%0Afatal%20x:go` answers `201`. `:230`/`:283`/`:288`/`:292`
 //! print `'{route}'` verbatim, so in TEXT mode a blob fault (or a registry
 //! reload, `:230`) on that verb prints a second, deployer-authored line
 //! (`fatal x:go'`). The guest target keeps it off any exporter and JSON mode
@@ -153,7 +153,7 @@
 //! `:283` (a hand-edited record pointing at a non-component blob with no
 //! source binding -- the retired core-module refusal), `:288` (the blob file
 //! deleted), `:292` (the blob file's bytes replaced), `data.rs:839` (a
-//! pre-seeded state file that is not JSON; both `GET /v1` and a JS verb's
+//! pre-seeded state file that is not JSON; both `GET /act` and a JS verb's
 //! `obj.query`), `data.rs:918` (a pre-seeded `objects.json` of 10,001 paths
 //! with no state files, so every row is examined and none is readable;
 //! both tiers), `quota.rs:186`/`:193` and `policy.rs:302` (env only).
@@ -390,7 +390,7 @@ impl HostProc {
     }
 
     fn deploy_js(&self, route: &str, src: &str) -> u16 {
-        let url = format!("{}/v1/modules", self.base);
+        let url = format!("{}/act/modules", self.base);
         let req = http()
             .post(&url)
             .header("Content-Type", "text/javascript")
@@ -402,7 +402,7 @@ impl HostProc {
     }
 
     fn post_route_body(&self, route: &str) -> (u16, String) {
-        body_of(http().post(&format!("{}/v1/{route}", self.base)).send(""))
+        body_of(http().post(&format!("{}/act/{route}", self.base)).send(""))
     }
 
     fn get_body(&self, path_and_query: &str) -> (u16, String) {
@@ -789,17 +789,17 @@ fn query_verb_src(prefix: &str) -> String {
     format!(r#"function invoke(i){{ const p = obj.query({{prefix: "{prefix}"}}); return "n=" + p.objects.length; }}"#)
 }
 
-fn b6c7b_query_store_error_on_get_v1_listing_byte_identical() {
+fn b6c7b_query_store_error_on_get_act_listing_byte_identical() {
     let dir = store_error_store();
     let host = HostProc::start_at(dir.path(), &[]);
-    assert_eq!(host.get_body("/v1").0, 503, "a store error fails the listing, not a short page");
+    assert_eq!(host.get_body("/act").0, 503, "a store error fails the listing, not a short page");
     assert_line_count(&host.wait_for_line(STORE_ERROR_LISTING), STORE_ERROR_LISTING, 1);
 }
 
 fn b6c7b_json_format_query_store_error_is_an_error_event_on_restact_guest_wasm() {
     let dir = store_error_store();
     let host = HostProc::start_at(dir.path(), &[("RESTACT_LOG_FORMAT", "json")]);
-    assert_eq!(host.get_body("/v1").0, 503);
+    assert_eq!(host.get_body("/act").0, 503);
     let stderr = host.stderr_when(|s| has_json_message(s, STORE_ERROR_LISTING));
     assert_json_line(&stderr, STORE_ERROR_LISTING, "restact.guest.wasm", "ERROR");
 }
@@ -848,10 +848,10 @@ fn scan_cap_store() -> tempfile::TempDir {
     seeded_store(&paths, &[])
 }
 
-fn b6c7b_query_scan_cap_hit_on_get_v1_listing_byte_identical() {
+fn b6c7b_query_scan_cap_hit_on_get_act_listing_byte_identical() {
     let dir = scan_cap_store();
     let host = HostProc::start_at(dir.path(), &[]);
-    let (status, body) = host.get_body("/v1");
+    let (status, body) = host.get_body("/act");
     assert_eq!(status, 200);
     assert!(body.contains("nextPageToken"), "presence control: a capped page carries a continuation: {body}");
     assert_line_count(&host.wait_for_line(SCAN_CAP_LISTING), SCAN_CAP_LISTING, 1);
@@ -860,7 +860,7 @@ fn b6c7b_query_scan_cap_hit_on_get_v1_listing_byte_identical() {
 fn b6c7b_json_format_query_scan_cap_hit_is_a_warn_event_on_restact_guest_wasm() {
     let dir = scan_cap_store();
     let host = HostProc::start_at(dir.path(), &[("RESTACT_LOG_FORMAT", "json")]);
-    assert_eq!(host.get_body("/v1").0, 200);
+    assert_eq!(host.get_body("/act").0, 200);
     let stderr = host.stderr_when(|s| has_json_message(s, SCAN_CAP_LISTING));
     assert_json_line(&stderr, SCAN_CAP_LISTING, "restact.guest.wasm", "WARN");
 }
@@ -1024,7 +1024,7 @@ fn b6c7b_restact_guest_wasm_off_silences_the_query_store_error_line() {
         let dir = store_error_store();
         let e: Vec<(&str, &str)> = log.map(|l| ("RESTACT_LOG", l)).into_iter().collect();
         let host = HostProc::start_at(dir.path(), &e);
-        assert_eq!(host.get_body("/v1").0, 503, "the failing listing is the presence of the payload");
+        assert_eq!(host.get_body("/act").0, 503, "the failing listing is the presence of the payload");
         let stderr = if expect >= 1 { host.wait_for_line(STORE_ERROR_LISTING) } else { host.stderr_text() };
         assert_line_count(&stderr, STORE_ERROR_LISTING, expect);
     }
@@ -1235,7 +1235,7 @@ fn adr0100_b6_c7b_final_sites_batch_04() {
 #[test]
 fn adr0100_b6_c7b_final_sites_batch_05() {
     batch!(
-        b6c7b_query_store_error_on_get_v1_listing_byte_identical,
+        b6c7b_query_store_error_on_get_act_listing_byte_identical,
         b6c7b_json_format_query_store_error_is_an_error_event_on_restact_guest_wasm,
         b6c7b_query_store_error_on_the_verb_tier_logs_the_plane_not_the_prefix,
         b6c7b_json_format_query_store_error_never_carries_the_guest_prefix,
@@ -1245,7 +1245,7 @@ fn adr0100_b6_c7b_final_sites_batch_05() {
 #[test]
 fn adr0100_b6_c7b_final_sites_batch_06() {
     batch!(
-        b6c7b_query_scan_cap_hit_on_get_v1_listing_byte_identical,
+        b6c7b_query_scan_cap_hit_on_get_act_listing_byte_identical,
         b6c7b_json_format_query_scan_cap_hit_is_a_warn_event_on_restact_guest_wasm,
         b6c7b_query_scan_cap_hit_on_the_verb_tier_logs_the_plane_not_the_prefix,
         b6c7b_json_format_query_scan_cap_hit_never_carries_the_guest_prefix,

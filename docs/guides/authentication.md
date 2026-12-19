@@ -16,7 +16,7 @@ restactd resolves the caller in a fixed order and uses the first source that ide
 3. An HS256 bearer token signed with a shared secret, if `RESTACT_JWT_SECRET` is configured.
 4. Anonymous.
 
-A bearer token or identity header that fails verification is refused before any handler runs, on `/v1` and on custom routes alike: `401`, or `403` for a delegated token on a custom route. It is never served as anonymous. A token whose `aud` names `restact-delegated` is refused `401` ("delegated tokens are not accepted by this server") on every credential carrier when delegation is not live, and an OIDC token naming that audience is refused `401` always, because delegated tokens are HS256-only on this host.
+A bearer token or identity header that fails verification is refused before any handler runs, on `/act` and on custom routes alike: `401`, or `403` for a delegated token on a custom route. It is never served as anonymous. A token whose `aud` names `restact-delegated` is refused `401` ("delegated tokens are not accepted by this server") on every credential carrier when delegation is not live, and an OIDC token naming that audience is refused `401` always, because delegated tokens are HS256-only on this host.
 
 | Mode | Use it for |
 |---|---|
@@ -46,7 +46,7 @@ object binding: strict
 Once any authentication is configured two things change. Anonymous callers can still read, but any write (deploy, data `PUT`, `PATCH` or `DELETE`) answers `401`. And `RESTACT_OBJECT_BINDING` now defaults to `strict`: deploying a verb onto an object that does not exist answers `409`, so create the object first, and deploying onto an existing object requires owning it and being allowed to write it (`403` otherwise). [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) has the full rules.
 
 ```sh
-curl -i -X PUT -H 'Content-Type: application/json' -d '{}' http://localhost:8080/v1/x
+curl -i -X PUT -H 'Content-Type: application/json' -d '{}' http://localhost:8080/act/x
 ```
 
 ```text
@@ -101,15 +101,15 @@ Create the object it lives on, then deploy the verb as Alice:
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{}' \
-  http://localhost:8080/v1/me
+  http://localhost:8080/act/me
 
 curl -gX POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary @whoami.js \
-  'http://localhost:8080/v1/modules?verb=me:whoami&kind=function&lang=text/javascript'
+  'http://localhost:8080/act/modules?verb=me:whoami&kind=function&lang=text/javascript'
 ```
 
 ```sh
-curl -H "Authorization: Bearer $ALICE" 'http://localhost:8080/v1/me:whoami'
+curl -H "Authorization: Bearer $ALICE" 'http://localhost:8080/act/me:whoami'
 ```
 
 ```json
@@ -121,7 +121,7 @@ curl -H "Authorization: Bearer $ALICE" 'http://localhost:8080/v1/me:whoami'
 A new verb is private to its owner. Bob, Carol and anonymous callers are refused:
 
 ```sh
-curl -i -H "Authorization: Bearer $BOB" 'http://localhost:8080/v1/me:whoami'
+curl -i -H "Authorization: Bearer $BOB" 'http://localhost:8080/act/me:whoami'
 ```
 
 ```json
@@ -135,13 +135,13 @@ Share the verb with anyone who has the `viewer` role. Policies are lists of matc
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
   -d '{"execute":["owner","role:viewer"]}' \
-  'http://localhost:8080/v1/me:whoami/policy'
+  'http://localhost:8080/act/me:whoami/policy'
 ```
 
 Bob has the `viewer` role in his token, so his request now succeeds and reports his own identity. The `subject` values are illustrative: they differ on every server (see the next section).
 
 ```sh
-curl -H "Authorization: Bearer $BOB" 'http://localhost:8080/v1/me:whoami'
+curl -H "Authorization: Bearer $BOB" 'http://localhost:8080/act/me:whoami'
 ```
 
 ```json
@@ -155,10 +155,10 @@ Objects carry the same kind of policy. Alice creates a note only she can read:
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
   -d '{"title":"private","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' \
-  http://localhost:8080/v1/notes/a1
+  http://localhost:8080/act/notes/a1
 ```
 
-When Bob reads `/v1/notes/a1` he gets `404`, the same answer as for an object that does not exist.
+When Bob reads `/act/notes/a1` he gets `404`, the same answer as for an object that does not exist.
 
 ## What a verb sees of the caller
 
@@ -187,7 +187,7 @@ A caller can check a verb's `interfaces` in discovery before using it. The `obje
 
 ## What just happened
 
-Every verb runs as the caller who invoked it. The host checks the verb's `execute` policy against the caller, and the verb can then read or write only what that caller could. `caller` is read-only and grants nothing the caller does not already hold. [Identity and authority](../concepts/identity-and-authority.md) explains the model.
+The host checks the caller’s permission to execute the verb. By default the verb also reads and writes as that caller. With `runs_as=owner`, it switches to the owner’s subject after the execute check. The read-only `caller` interface describes the identity in use. See [Identity and authority](../concepts/identity-and-authority.md).
 
 ## Verify tokens from an identity provider
 
@@ -259,12 +259,12 @@ Any authenticated caller can mint one, with their own token or one from `restact
 The prefix has to be an object that exists, so create it first if it does not:
 
 ```sh
-curl -s -X PUT http://localhost:8080/v1/notes/shared \
+curl -s -X PUT http://localhost:8080/act/notes/shared \
   -H "Authorization: Bearer $ALICE" \
   -H 'Content-Type: application/json' \
   -d '{"title": "shared notes"}'
 
-curl -s -X POST http://localhost:8080/v1/tokens/sub \
+curl -s -X POST http://localhost:8080/act/tokens/sub \
   -H "Authorization: Bearer $ALICE" \
   -H 'Content-Type: application/json' \
   -d '{"prefix": "notes/shared", "ttl_seconds": 600}'
@@ -285,8 +285,8 @@ The token does one thing: a `GET` or `HEAD` of the stored value of an object und
 
 ```sh
 SUB=eyJ…   # the "token" value from the mint response
-curl -s -H "Authorization: Bearer $SUB" http://localhost:8080/v1/notes/shared/todo   # 200 if that object exists
-curl -s -H "Authorization: Bearer $SUB" http://localhost:8080/v1/notes/private/diary # 403
+curl -s -H "Authorization: Bearer $SUB" http://localhost:8080/act/notes/shared/todo   # 200 if that object exists
+curl -s -H "Authorization: Bearer $SUB" http://localhost:8080/act/notes/private/diary # 403
 ```
 
 A page running in a sandboxed frame sends `Origin: null`. When `RESTACT_CORS_ALLOW_ORIGIN` is set, the host accepts that origin for a valid sub-token on a plain `GET` or `HEAD`, so such a page can read the object; with CORS off, browsers block the read. The route is listed in the [HTTP API reference](../http-api.md#schedules-subscriptions-and-tokens). To show a verb's HTML in such a frame, see [Show a verb's HTML in your app](browser-apps.md#show-a-verbs-html-in-your-app).
@@ -306,7 +306,7 @@ cargo run -p restactd
 
 ```sh
 curl -H 'X-Forwarded-User: alice' -H 'X-Forwarded-Roles: viewer' \
-     -H 'X-Forwarded-Groups: eng,oncall' 'http://localhost:8080/v1/me:whoami'
+     -H 'X-Forwarded-Groups: eng,oncall' 'http://localhost:8080/act/me:whoami'
 ```
 
 ```json
@@ -368,7 +368,7 @@ How you cut off a signed-in user depends on the token:
 |---|---|
 | OIDC token | Revoke the session at the provider and keep token lifetimes short. restactd checks `exp` and the signature, not the provider's session, so a token already issued works until it expires. |
 | HS256 token | Rotate `RESTACT_JWT_SECRET`. That invalidates every token signed with the old secret, sub-tokens and delegated tokens included, for every user. There is no per-token revocation, but unless `RESTACT_JWT_MAX_TTL_SECS` is `off`, a token never outlives it (seven days by default). |
-| Delegated token | The user who made the grant ends it with `DELETE /v1/tokens/grants/{id}`, which answers `204`. restactd looks the grant up on every request, so tokens exchanged from it stop working at once. See the [HTTP API reference](../http-api.md#schedules-subscriptions-and-tokens). |
+| Delegated token | The user who made the grant ends it with `DELETE /act/tokens/grants/{id}`, which answers `204`. restactd looks the grant up on every request, so tokens exchanged from it stop working at once. See the [HTTP API reference](../http-api.md#schedules-subscriptions-and-tokens). |
 | Path-scoped sub-token | There is no revoke call. It lasts at most 15 minutes, and rotating `RESTACT_JWT_SECRET` also ends it. |
 | Trusted header | The proxy's session ends the access; restactd keeps nothing. |
 

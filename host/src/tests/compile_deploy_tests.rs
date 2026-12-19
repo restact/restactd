@@ -31,8 +31,9 @@
 //!   after an ok frame is read and before the hand-off starts; `DuringHandoff` inside the hand-off (the cache write)
 //!   once it has started; `InClosure` inside the deploy's blocking closure after the charge is armed.
 //!   `WasmtimeExecutor::set_compile_stage_gate(&mut self, GateStage, Arc<StageGate>)`.
-//! - `WasmtimeExecutor::set_compile_panic_after_spawn(&mut self, Arc<AtomicBool>)`: the deploy's `DriveOptions`
-//!   panic after the spawn while the flag is set.
+//! - `WasmtimeExecutor::set_compile_panic_after_spawn(&mut self, Arc<AtomicBool>, StartCheck)`: while the flag is set
+//!   the deploy's `DriveOptions` panic once `StartCheck` (`Fn(child pid) -> bool`) says the child has started, or
+//!   after a bound with a message naming the unmet condition.
 //! - `WasmtimeExecutor::set_compile_spawn_errno(&mut self, i32)`: the deploy's driver reports that errno (11, EAGAIN)
 //!   as the spawn's failure instead of spawning.
 //! - `WasmtimeExecutor::compile_scheduler() -> Arc<Scheduler>` is not needed: the test builds the `Scheduler` and
@@ -347,6 +348,25 @@ fn sleeper_exe(dir: &Path) -> PathBuf {
     exe
 }
 
+/// Whether the child `pid` has written its `PIDS` line and the `COUNT` line after it, whichever deploy it served.
+fn spawn_counted(dir: &Path, pid: u32) -> bool {
+    pids(dir).iter().position(|p| *p == pid).is_some_and(|i| read_lines(&dir.join("COUNT")) > i)
+}
+
+/// `sleeper_exe` that is slow to reach its first write, as a child on a busy runner is; the earlier-child probe runs
+/// before the delay, so a slot released before the reap is seen.
+fn slow_start_sleeper_exe(dir: &Path) -> PathBuf {
+    let exe = dir.join("slow-sleeper.sh");
+    let d = dir.display();
+    script(
+        &exe,
+        &format!(
+            "#!/bin/sh\nfor p in $(cat {d}/PIDS 2>/dev/null); do kill -0 $p 2>/dev/null && echo alive >> {d}/ALIVE; done\nsleep 0.5\necho $$ >> {d}/PIDS\necho s >> {d}/COUNT\nexec sleep 30\n"
+        ),
+    );
+    exe
+}
+
 /// The real child behind a spawn counter.
 fn counting_exe(dir: &Path) -> PathBuf {
     let real = crate::tests::delegation_stamp_tests::host_binary().expect("the restactd binary builds");
@@ -443,7 +463,8 @@ fn exec_for(dir: &Path, o: &RigOpts, count_limit: Option<usize>) -> WasmtimeExec
         exec.set_compile_stage_gate(*stage, gate.clone());
     }
     if let Some(f) = &o.panic_after_spawn {
-        exec.set_compile_panic_after_spawn(f.clone());
+        let d = dir.to_path_buf();
+        exec.set_compile_panic_after_spawn(f.clone(), Arc::new(move |pid| spawn_counted(&d, pid)));
     }
     if let Some(e) = o.spawn_errno {
         exec.set_compile_spawn_errno(e);
@@ -505,7 +526,7 @@ pub(crate) async fn deploy_at(
 ) -> Reply {
     let mut req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?verb={verb}&wall_ms=30000"))
+        .uri(format!("/act/modules?verb={verb}&wall_ms=30000"))
         .header(header::CONTENT_TYPE, "application/wasm")
         .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
         .body(Body::from(bytes.to_vec()))
@@ -591,10 +612,10 @@ async fn t1b_u18_the_slot_is_not_reused_before_the_reap() {
     let (s1, s2) = (r.st.clone(), r.st.clone());
     let first =
         tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(3), Some(Duration::from_secs(30))).await.status });
-    until("the first child spawned", CHILD_WAIT, || !pids(r.dir.path()).is_empty()).await;
+    until("the first child counted", CHILD_WAIT, || read_lines(&r.dir.path().join("COUNT")) == 1).await;
     let second =
         tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(4), Some(Duration::from_secs(30))).await.status });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until("the second deploy is queued", CHILD_WAIT, || r.sched.waiting() == 1).await;
     assert_eq!(
         read_lines(&r.dir.path().join("COUNT")),
         1,
@@ -614,9 +635,9 @@ async fn t1b_u12_a_waiting_deploy_holds_no_wasm_permit() {
     let (s1, s2) = (r.st.clone(), r.st.clone());
     let a =
         tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(5), Some(Duration::from_secs(30))).await.status });
-    until("the slot is held", Duration::from_secs(5), || !pids(r.dir.path()).is_empty()).await;
+    until("the first child is counted", CHILD_WAIT, || read_lines(&r.dir.path().join("COUNT")) == 1).await;
     let b = tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(6), Some(Duration::from_secs(30))).await.status });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until("the second deploy is queued", CHILD_WAIT, || r.sched.waiting() == 1).await;
     assert_eq!(
         read_lines(&r.dir.path().join("COUNT")),
         1,
@@ -707,8 +728,8 @@ async fn t1b_u16_free_refusals_spawn_no_child_and_are_not_charged() {
     let r = rig(RigOpts { fuel_cap: Some(50_000_000), ..RigOpts::default() });
     // A malformed precondition, and a malformed verb name (a cheap static check).
     for (uri, extra) in [
-        ("/v1/modules?verb=t1b:pre&wall_ms=30000", Some(("if-match", "\"x\""))),
-        ("/v1/modules?verb=NOT%20A%20VERB&wall_ms=30000", None),
+        ("/act/modules?verb=t1b:pre&wall_ms=30000", Some(("if-match", "\"x\""))),
+        ("/act/modules?verb=NOT%20A%20VERB&wall_ms=30000", None),
     ] {
         let mut b = Request::builder()
             .method("POST")
@@ -833,7 +854,7 @@ async fn t1b_u18_a_drop_between_the_grant_and_the_spawn_spawns_nothing_and_the_s
     let s2 = r.st.clone();
     let second =
         tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(71), Some(Duration::from_secs(30))).await.status });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until("the second deploy is queued", CHILD_WAIT, || r.sched.waiting() == 1).await;
     assert_eq!(
         (r.sched.running(), r.sched.waiting()),
         (1, 1),
@@ -922,19 +943,31 @@ async fn t1b_u18_a_drop_during_the_hand_off_finishes_it_holds_the_slot_and_charg
 }
 
 async fn t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_charges_once() {
+    driver_panic_after_the_spawn(sleeper_exe, 74).await;
+}
+
+/// A child slow to start is still counted before the injected panic kills it.
+async fn t1b_u18_a_driver_panic_after_a_slow_starting_child_still_counts_the_spawn() {
+    driver_panic_after_the_spawn(slow_start_sleeper_exe, 86).await;
+}
+
+async fn driver_panic_after_the_spawn(exe: fn(&Path) -> PathBuf, seed: usize) {
     let (gate, flag) = (StageGate::new(), Arc::new(AtomicBool::new(true)));
     gate.hold();
     let r = rig(RigOpts {
+        exe,
         fuel_cap: Some(100_000_000),
         gates: vec![(GateStage::AfterGrant, gate.clone())],
         panic_after_spawn: Some(flag),
         ..RigOpts::default()
     });
     let (s1, s2) = (r.st.clone(), r.st.clone());
-    let first = tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(74), Some(Duration::from_secs(30))).await });
-    until("the first deploy holds the slot", Duration::from_secs(5), || gate.entered() == 1).await;
-    let second = tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(75), Some(Duration::from_secs(30))).await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let first =
+        tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(seed), Some(Duration::from_secs(30))).await });
+    until("the first deploy holds the slot", CHILD_WAIT, || gate.entered() == 1).await;
+    let second =
+        tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(seed + 1), Some(Duration::from_secs(30))).await });
+    until("the second deploy is queued", CHILD_WAIT, || r.sched.waiting() == 1).await;
     gate.release();
     let first = first.await.unwrap();
     assert!(
@@ -943,7 +976,12 @@ async fn t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_
         first.status,
         first.text
     );
-    until("the second child spawned", Duration::from_secs(5), || read_lines(&r.dir.path().join("COUNT")) == 2).await;
+    let first_pid = pids(r.dir.path()).first().copied();
+    assert!(
+        first_pid.is_some_and(|p| spawn_counted(r.dir.path(), p)),
+        "the first child was killed before it was counted"
+    );
+    until("the second child spawned", CHILD_WAIT, || read_lines(&r.dir.path().join("COUNT")) == 2).await;
     assert_eq!(
         read_lines(&r.dir.path().join("ALIVE")),
         0,
@@ -986,6 +1024,7 @@ async fn t1b_u18_drop_driver_spawn_writers_cases() {
     crate::tests::test_support::run_async_cases!(
         t1b_u18_a_drop_during_the_hand_off_finishes_it_holds_the_slot_and_charges_once,
         t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_charges_once,
+        t1b_u18_a_driver_panic_after_a_slow_starting_child_still_counts_the_spawn,
         t1b_u16_a_spawn_that_fails_with_eagain_is_503_free_and_returns_the_slot,
         t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charged,
     );
@@ -1054,7 +1093,7 @@ fn js_rig(o: RigOpts) -> Option<Rig> {
 async fn deploy_js(st: &Arc<AppState>, who: &str, verb: &str) -> Reply {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"))
+        .uri(format!("/act/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
         .body(Body::from("export default () => 1"))
@@ -1295,7 +1334,7 @@ async fn verb_with_history(r: &Rig, verb: &str, a: usize, b: usize) {
         &r.st,
         "alice",
         "PUT",
-        &format!("/v1/{verb}/code"),
+        &format!("/act/{verb}/code"),
         "application/wasm",
         wat_unique(b),
         Some(Duration::from_secs(60)),
@@ -1316,7 +1355,7 @@ async fn write(
 ) -> Reply {
     match w {
         Write::Code => {
-            call(st, who, "PUT", &format!("/v1/{verb}/code"), "application/wasm", wat_unique(fresh), deadline).await
+            call(st, who, "PUT", &format!("/act/{verb}/code"), "application/wasm", wat_unique(fresh), deadline).await
         }
         Write::Rollback => {
             let sha = crate::store::sha256_hex(&wat_unique(a));
@@ -1324,7 +1363,7 @@ async fn write(
                 st,
                 who,
                 "POST",
-                &format!("/v1/{verb}/rollback"),
+                &format!("/act/{verb}/rollback"),
                 "application/json",
                 format!(r#"{{"sha256":"{sha}"}}"#).into_bytes(),
                 deadline,
@@ -1336,7 +1375,7 @@ async fn write(
                 st,
                 who,
                 "PUT",
-                &format!("/v1/{verb}/policy"),
+                &format!("/act/{verb}/policy"),
                 "application/json",
                 POLICY_BODY.as_bytes().to_vec(),
                 deadline,
@@ -1816,7 +1855,7 @@ async fn t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after
             &st,
             "alice",
             "PUT",
-            &format!("/v1/{v}/code"),
+            &format!("/act/{v}/code"),
             "application/wasm",
             tables(100),
             Some(Duration::from_secs(60)),
@@ -1879,7 +1918,7 @@ async fn t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_an
         &r.st,
         "alice",
         "POST",
-        &format!("/v1/{mine}/rollback"),
+        &format!("/act/{mine}/rollback"),
         "application/json",
         format!(r#"{{"sha256":"{foreign}"}}"#).into_bytes(),
         Some(Duration::from_secs(30)),
@@ -2033,11 +2072,11 @@ async fn t1c_u19_a_reset_with_no_slot_in_one_backstop_is_503_and_changes_nothing
     let d = deploy_at(&r.st, "alice", &verb, &wat_unique(320), Some(Duration::from_secs(60))).await;
     assert_eq!(d.status, StatusCode::CREATED, "{}", d.text);
     let put =
-        call(&r.st, "alice", "PUT", &format!("/v1/{obj}"), "application/json", br#"{"k":"v"}"#.to_vec(), None).await;
+        call(&r.st, "alice", "PUT", &format!("/act/{obj}"), "application/json", br#"{"k":"v"}"#.to_vec(), None).await;
     assert!(put.status.is_success(), "{} {}", put.status, put.text);
     let bytes = b"\x00\x01not json\xff".to_vec();
     let put =
-        call(&r.st, "alice", "PUT", &format!("/v1/{blob}"), "application/octet-stream", bytes.clone(), None).await;
+        call(&r.st, "alice", "PUT", &format!("/act/{blob}"), "application/octet-stream", bytes.clone(), None).await;
     assert!(put.status.is_success(), "{} {}", put.status, put.text);
     let wiped = Arc::new(AtomicBool::new(false));
     {
@@ -2063,14 +2102,14 @@ async fn t1c_u19_a_reset_with_no_slot_in_one_backstop_is_503_and_changes_nothing
     assert!(!wiped.load(Ordering::SeqCst), "no wipe call was made");
     assert_eq!(spawns(&r), base, "nothing was spawned");
     assert!(r.st.exec.verb_info(&verb).is_some(), "the verb is still there");
-    let got = call(&r.st, "alice", "GET", &format!("/v1/{obj}"), "application/json", Vec::new(), None).await;
+    let got = call(&r.st, "alice", "GET", &format!("/act/{obj}"), "application/json", Vec::new(), None).await;
     assert!(
         got.status.is_success() && got.text.contains("\"v\""),
         "the object is still there: {} {}",
         got.status,
         got.text
     );
-    let got = call(&r.st, "alice", "GET", &format!("/v1/{blob}"), "application/json", Vec::new(), None).await;
+    let got = call(&r.st, "alice", "GET", &format!("/act/{blob}"), "application/json", Vec::new(), None).await;
     assert!(got.status.is_success() && got.text.as_bytes() != b"", "the blob is still there: {}", got.status);
     assert_eq!(r.st.wasm_limiter.available_permits(), 256, "the quiesce permits were released");
     drop(held);

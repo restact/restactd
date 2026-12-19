@@ -1,48 +1,99 @@
-# Reference host
+# restactd
 
-`restactd` — the Rust reference server (axum + Wasmtime). It implements the REST:ACT protocol:
-a **management plane** (upload, the `:verb/{code,policy,meta,props}` sub-resources, discovery), an
-**invocation plane** (run a verb as `GET` function / `POST` action, under hard limits, with
-composition and runs-as-caller), and the bare-object **data plane** (`GET`/`PUT /v1/<obj>` — the
-noun). Verbs can read and write that object data through the gated `object` capability
-([ADR-0023]).
+**restactd** is the main reference implementation of [REST:ACT](https://github.com/restact/restact).
+Run it as a standalone Rust server or [embed it in a Rust application](https://github.com/restact/restactd/blob/main/docs/building-applications.md)
+to add native verbs and custom HTTP routes.
+
+People and their agents can attach small programs called **verbs** to objects
+while the server runs. A book club can add a filter to its library and give
+everyone with access a link to the titles that fit a page limit.
+
+| Request | What it does |
+|---|---|
+| `GET /act/library` | Reads the library’s data. |
+| `GET /act/library:shortlist?input=300` | Calls a function that returns titles with 300 pages or fewer. |
+| `POST /act/library:pick` | Calls an action that records the club’s choice. |
+
+The [quickstart](https://github.com/restact/restactd/blob/main/docs/start/quickstart.md)
+creates the library, uploads both verbs and changes the filter at the same URL.
 
 ## Run
 
+From the root of a [repository checkout](https://github.com/restact/restactd),
+start the server with the pinned Rust toolchain.
+
 ```sh
-cargo run -p restactd          # serves the API on http://127.0.0.1:8080
-curl localhost:8080/healthz
+cargo run -p restactd
 ```
 
-Configuration is by environment variable (all optional):
+With an installed binary, run `restactd`. In a second terminal, check the
+server and see which languages and features it offers.
 
-| Var | Effect |
+```sh
+curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8080/.well-known/restact
+```
+
+By default the server listens on loopback, keeps data in memory and treats
+everyone as the same anonymous caller. Anyone who can reach a fresh server
+can change the code and data. Keep this setup local.
+
+## Choose a language
+
+The host runs uploaded WebAssembly components in Wasmtime. JavaScript
+and Python source run inside separate interpreter components. The book
+club example needs the JavaScript runner.
+
+- **GitHub release archives** for the server include both runners. Keep
+  `share/restactd/runners/` alongside the archive’s `bin/` directory.
+- **From a checkout**, follow the [build instructions](https://github.com/restact/restactd/blob/main/docs/start/install.md#build-from-source).
+  Build the runners you want with `make build-js-runner` or `make build-py-runner`
+  and start the host from the repository root.
+- **Cargo installs** provide the server binary alone. To enable scripting,
+  point `RESTACT_JS_RUNNER_WASM` or `RESTACT_PY_RUNNER_WASM` at a trusted
+  runner from the [matching release](https://github.com/restact/restactd/releases)
+  or your own build.
+
+Check `service.acceptedSourceLanguages` in the discovery response before
+uploading a verb. See the [HTTP API](https://github.com/restact/restactd/blob/main/docs/http-api.md)
+for deployment, invocation and object data.
+
+## Configure a shared host
+
+restactd assumes uploads may be malicious. The sandbox restricts what a
+verb can reach and limits compute, time and memory. By default a verb uses
+its caller’s permissions. A function cannot write. An action can change
+data within its permissions.
+
+| Task | Settings |
 |---|---|
-| `RESTACT_DATA_DIR` | Durable filesystem store (content-addressed blobs + `deployments.json` + per-object `state/`, all under `<data-dir>/store/`). Absent → in-memory, ephemeral. |
-| `RESTACT_JWT_SECRET` | Enable HS256 bearer auth. Absent → anonymous-only. |
-| `RESTACT_TRUSTED_IDENTITY_HEADER` (+ `_ROLES_HEADER` / `_SCOPES_HEADER`) | Trust a perimeter proxy's forwarded-identity header as the principal, consulted **before** the bearer path ([ADR-0026], Phase 1 — no signature). **Only safe when restact is reachable *only* via that proxy and it strips client-supplied copies.** Absent → off. |
-| `RESTACT_ISOLATION=process` | Run each invocation in an isolated worker subprocess ([ADR-0019]); requires `RESTACT_DATA_DIR`. |
-| `RESTACT_SEED_DIRS` | `:`-separated directories, each with a `restact-seed.json` manifest of verbs and objects written at boot and on reset as the anonymous owner. Unset seeds nothing. See [`docs/seeding.md`](../docs/seeding.md). |
-| `RESTACT_JS_RUNNER_WASM` | The shared QuickJS runner component for the `text/javascript` tier ([ADR-0024]). Default the built `examples/js-runner` path; absent → no JavaScript tier (discovery omits it; `PUT text/javascript` → 415). |
-| `RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS` | Per-tenant quota caps. |
+| Authenticate users | Configure [OpenID Connect, an HS256 secret or a trusted proxy](https://github.com/restact/restactd/blob/main/docs/guides/authentication.md). A trusted identity header is unsigned. Only the proxy may reach the host, and it must strip all client-supplied identity headers the host trusts. |
+| Keep data across restarts | Set `RESTACT_DATA_DIR` for one server per directory. For several servers, enable the `postgres` Cargo feature and set `RESTACT_DATABASE_URL` to a shared PostgreSQL database. |
+| Isolate untrusted tenants | `RESTACT_ISOLATION=process` starts a separate worker per invocation. It needs a durable store and, by default, Linux with Landlock and seccomp support. Workers still have access to the store and its credentials. |
+| Limit resource use | `RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS` and `RESTACT_QUOTA_WINDOW_SECS` set per-tenant limits over a window. |
+| Load initial data | Set `RESTACT_SEED_DIRS` to directories containing [seed manifests](https://github.com/restact/restactd/blob/main/docs/seeding.md). By default the server seeds nothing. |
+
+restactd is pre-1.0 and hasn’t had an independent security audit. Review the
+[security model](https://github.com/restact/restactd/blob/main/docs/architecture/security-model.md),
+[known limits](https://github.com/restact/restactd/blob/main/docs/project/limits.md),
+[production checklist](https://github.com/restact/restactd/blob/main/docs/operate/production.md)
+and [configuration reference](https://github.com/restact/restactd/blob/main/docs/configuration.md)
+before accepting other people’s uploads.
 
 ## Source map (`src/`)
 
 | Module | Responsibility |
 |---|---|
-| `main.rs` | HTTP layer: routing/dispatch (`handle_v1`), discovery, the verb-property management plane, async operations, RFC 9457 error mapping, static-site + in-repo doc serving, runner registration and startup seeding. |
-| `wasm_exec.rs` | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Fuel/epoch/memory limits, composition, the gated `object` data capability (`get`/`set`/`get-at`, deadlock-safe), and data-property enforcement (`prop_read`/`prop_write_check`). The **JavaScript tier** ([ADR-0024]) registers a shared QuickJS runner: a `text/javascript` verb's stored source is framed with the request input and *interpreted* under the same limits/capabilities (no per-upload compilation). |
-| `registry.rs` | Verb resolution — keyed on `(object-path-pattern, verb)` with an ancestor walk; `Binding` Entity/Collection/Unbound. A `DeployedVerb` carries the component `hash` (for a `text/javascript` verb, the shared runner + a `source_sha256` for the stored script, [ADR-0024]), `imports`, `allowed_calls`, `PropertyDef` declarations + capability grants; `resolve_property` (declaration + owner + def-path) backs the data plane and `get-at`. |
-| `store.rs` | The `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (under `<data-dir>/store/`: blobs, deployment records, per-object attribute state incl. `@shared/` keys). |
-| `policy.rs` | Authorization: the MOO `public`/`owner` verb policy + canonical subject matchers (`role:`/`scope:`/`claim:`…) for per-property ACLs. |
-| `auth.rs` | HS256 bearer-JWT verification → `Principal`. |
-| `quota.rs` | Per-tenant quotas (fuel + invocation count). |
-| `executors.rs` | The `Executor` trait seam (lets a process/microVM/cloud backend replace the in-process one without touching the HTTP layer). |
-| `process_exec.rs` | The process-isolation `Executor` backend ([ADR-0019]): a worker subprocess over a small wire protocol. |
+| `main.rs`, `cli.rs`, `lib.rs` | Command line, `HostBuilder` and the `run` and `run_default` entry points. |
+| `boot.rs`, `bootstrap.rs`, `seed.rs` | Configuration checks, storage setup, runner registration and initial content. |
+| `server/`, `edge_auth.rs`, `auth.rs`, `oidc.rs` | HTTP routing, request limits and caller authentication. |
+| `discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs` | Discovery, verb deployment and calls, and object reads and writes. |
+| `registry.rs`, `policy.rs`, `quota.rs` | Route resolution, access checks and per-tenant quotas. |
+| `executors.rs`, `wasm_exec.rs`, `wasm_exec/` | The executor interface, Wasmtime sandbox, capabilities and composition. |
+| `process_exec.rs`, `worker.rs`, `confine.rs` | Worker processes and operating system restrictions. |
+| `store.rs`, `pg/` | Storage interface and the memory, filesystem and PostgreSQL implementations. |
 
-The host is the stable target the [conformance suite](https://github.com/restact/restactd/tree/main/conformance) asserts against, and the
-design decisions behind it are recorded in [`spec/decisions/`](https://github.com/restact/restactd/tree/main/spec/decisions) (indexed in its README). For the full developer workflow see [`CLAUDE.md`](https://github.com/restact/restactd/blob/main/CLAUDE.md).
-
-[ADR-0019]: https://github.com/restact/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md
-[ADR-0024]: https://github.com/restact/restactd/blob/main/spec/decisions/0024-js-scripting-embed-interpret.md
-[ADR-0026]: https://github.com/restact/restactd/blob/main/spec/decisions/0026-frontend-agnostic-identity-seam.md
+Explore the [architecture](https://github.com/restact/restactd/blob/main/docs/architecture.md),
+[design decisions](https://github.com/restact/restactd/tree/main/spec/decisions),
+[conformance suite](https://github.com/restact/restactd/tree/main/conformance)
+and [development workflow](https://github.com/restact/restactd/blob/main/docs/development.md).

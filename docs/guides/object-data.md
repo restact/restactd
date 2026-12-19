@@ -1,6 +1,6 @@
 # Store and query object data
 
-Every path under `/v1` can hold data: a flat set of named properties, each holding a JSON value. You read and write it with plain HTTP, list it with a paginated collection endpoint, and let verbs act on it through the `object` capability.
+Every path under `/act` can hold data: a flat set of named properties, each holding a JSON value. You read and write it with plain HTTP, list it with a paginated collection endpoint, and let verbs act on it through the `object` capability.
 
 This guide covers the HTTP side first, then the verb side: reads and writes, queries, the object's own path, and atomic invocations.
 
@@ -15,7 +15,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 
    ```sh
    curl -X PUT -H 'Content-Type: application/json' \
-     --data '{"title":"Hello","kind":"note"}' localhost:8080/v1/notes/n1
+     --data '{"title":"Hello","kind":"note"}' localhost:8080/act/notes/n1
    ```
 
    The response is `201 Created`; a later `PUT` that replaces the object answers `204`. Creating the object needs no earlier step.
@@ -23,7 +23,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 2. Read it.
 
    ```sh
-   curl -i localhost:8080/v1/notes/n1
+   curl -i localhost:8080/act/notes/n1
    ```
 
    ```http
@@ -37,8 +37,8 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 3. Add a property. Because `PUT` merges, a second write that names only `extra` keeps `title` and `kind`.
 
    ```sh
-   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":"1"}' localhost:8080/v1/notes/n1
-   curl localhost:8080/v1/notes/n1
+   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":"1"}' localhost:8080/act/notes/n1
+   curl localhost:8080/act/notes/n1
    ```
 
    ```json
@@ -48,8 +48,8 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 4. Remove a property. A `null` member removes that property and leaves the others alone.
 
    ```sh
-   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":null}' localhost:8080/v1/notes/n1
-   curl localhost:8080/v1/notes/n1
+   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":null}' localhost:8080/act/notes/n1
+   curl localhost:8080/act/notes/n1
    ```
 
    ```json
@@ -61,8 +61,8 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 5. Delete the object.
 
    ```sh
-   curl -X DELETE localhost:8080/v1/notes/n1       # 204
-   curl -i localhost:8080/v1/notes/n1              # 404
+   curl -X DELETE localhost:8080/act/notes/n1       # 204
+   curl -i localhost:8080/act/notes/n1              # 404
    ```
 
 `GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties and 1 MiB of data; going past either is `413`. A JSON document holds at most 1,048,576 values and 65,536 non-empty objects; a body over either is `400 invalid-input`. A string, property name or path holding U+0000 is `400 invalid-input` on every store. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
@@ -72,16 +72,16 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 Reads carry an `ETag`. Use it for caching and for safe updates.
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' --data '{"title":"One"}' localhost:8080/v1/notes/n2
-ETAG=$(curl -si localhost:8080/v1/notes/n2 | grep -i '^etag' | cut -d' ' -f2 | tr -d '\r')
+curl -X PUT -H 'Content-Type: application/json' --data '{"title":"One"}' localhost:8080/act/notes/n2
+ETAG=$(curl -si localhost:8080/act/notes/n2 | grep -i '^etag' | cut -d' ' -f2 | tr -d '\r')
 
-curl -si -H "If-None-Match: $ETAG" localhost:8080/v1/notes/n2 | head -1        # HTTP/1.1 304 Not Modified
+curl -si -H "If-None-Match: $ETAG" localhost:8080/act/notes/n2 | head -1        # HTTP/1.1 304 Not Modified
 curl -si -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' \
-  --data '{"title":"X"}' localhost:8080/v1/notes/n2 | head -1                   # HTTP/1.1 412 Precondition Failed
+  --data '{"title":"X"}' localhost:8080/act/notes/n2 | head -1                   # HTTP/1.1 412 Precondition Failed
 curl -si -X PUT -H 'Content-Type: application/json' -H "If-Match: $ETAG" \
-  --data '{"title":"Updated"}' localhost:8080/v1/notes/n2 | head -1             # HTTP/1.1 204 No Content
+  --data '{"title":"Updated"}' localhost:8080/act/notes/n2 | head -1             # HTTP/1.1 204 No Content
 curl -si -X PUT -H 'Content-Type: application/json' -H "If-Match: $ETAG" \
-  --data '{"title":"Again"}' localhost:8080/v1/notes/n2 | head -1               # HTTP/1.1 412 Precondition Failed
+  --data '{"title":"Again"}' localhost:8080/act/notes/n2 | head -1               # HTTP/1.1 412 Precondition Failed
 ```
 
 The last request fails because the successful write changed the tag. `DELETE` honours `If-Match` as well. A client that loses a race gets `412`, rereads and retries.
@@ -91,8 +91,8 @@ The last request fails because the successful write changed the tag. `DELETE` ho
 A `PUT` with a `Content-Type` that is not JSON stores the body as a binary value. A `GET` serves the same bytes back with the stored type.
 
 ```sh
-curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png localhost:8080/v1/users/alice/avatar
-curl -i localhost:8080/v1/users/alice/avatar
+curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png localhost:8080/act/users/alice/avatar
+curl -i localhost:8080/act/users/alice/avatar
 ```
 
 ```http
@@ -117,15 +117,15 @@ A property declared with `inherit` takes its value from the nearest ancestor obj
 
 ## List objects and page through them
 
-`GET /v1` lists the objects with stored data that the caller may read, ordered by path in byte order. Seed five notes, then list the first two that are notes:
+`GET /act` lists the objects with stored data that the caller may read, ordered by path in byte order. Seed five notes, then list the first two that are notes:
 
 ```sh
 for i in 1 2 3 4 5; do
   curl -s -X PUT -H 'Content-Type: application/json' \
     --data "{\"title\":\"T$i\",\"kind\":\"$([ $i -le 3 ] && echo note || echo todo)\"}" \
-    localhost:8080/v1/lib/n$i
+    localhost:8080/act/lib/n$i
 done
-curl 'localhost:8080/v1?pageSize=2&filter=kind=note&read_mask=title,kind'
+curl 'localhost:8080/act?pageSize=2&filter=kind=note&read_mask=title,kind'
 ```
 
 ```json
@@ -139,7 +139,7 @@ curl 'localhost:8080/v1?pageSize=2&filter=kind=note&read_mask=title,kind'
 - `prefix=lib/` keeps only objects whose path begins with `lib/`. It must be empty or end in `/`, and it never lists `lib` itself. A prefix that does not end in `/`, or that no path can start with (a leading `/`, `a//`, a segment starting with `@`, a NUL), answers `400 invalid-input`. Encode a literal `+` as `%2B`. Pass the same `prefix` with every `pageToken`: the token is bound to it. Send `prefix` only when discovery lists `object-listing-prefix`; an older host may ignore it.
 
 ```sh
-curl 'localhost:8080/v1?pageSize=2&filter=kind=note&pageToken=<nextPageToken>'
+curl 'localhost:8080/act?pageSize=2&filter=kind=note&pageToken=<nextPageToken>'
 ```
 
 ```json
@@ -150,7 +150,7 @@ To list one subtree over HTTP, add `prefix=` (feature `object-listing-prefix`). 
 
 ### Accessor verbs and privacy
 
-A `get` or `list` accessor changes what `GET /v1/<object>` returns; it does not make the object private. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /v1` listing, event subscriptions and `?meta=` still read under the object's own `$policy` and property ACLs, and an object with no `$policy` is readable by everyone. To keep notes private, set a `$policy` on the parent (or on an anchor above it) first, then deploy the accessor:
+A `get` or `list` accessor changes what `GET /act/<object>` returns; it does not make the object private. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /act` listing, event subscriptions and `?meta=` still read under the object's own `$policy` and property ACLs, and an object with no `$policy` is readable by everyone. To keep notes private, set a `$policy` on the parent (or on an anchor above it) first, then deploy the accessor:
 
 ```sh
 echo '{"$policy":{"read":"owner","write":"owner"}}' | restact put notes --content-type application/json
@@ -195,7 +195,7 @@ It returns `null` (`None` in Rust) when the verb is not bound to an object, as w
 
 ### Query a subtree
 
-`obj.query` returns one page of objects under a path prefix, each with its readable properties. The prefix is empty or ends in `/`, as it does for the listing; any other prefix returns an empty page. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
+`obj.query` returns one page of objects under a path prefix, each with its readable properties. The prefix is empty or ends in `/`, as it does for the listing; any other prefix, or one no object path can begin with, fails the call with `invalid-input`, as the listing answers `400`. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
 
 Here is a verb that lists a project's open tasks, highest priority first. Seed some tasks:
 
@@ -203,7 +203,7 @@ Here is a verb that lists a project's open tasks, highest priority first. Seed s
 for i in 1 2 3 4 5 6 7; do
   curl -s -X PUT -H 'Content-Type: application/json' \
     --data "{\"title\":\"Task $i\",\"priority\":\"0$((i%3+1))\",\"status\":\"$([ $((i%2)) = 0 ] && echo done || echo open)\"}" \
-    localhost:8080/v1/proj/p1/tasks/t$i
+    localhost:8080/act/proj/p1/tasks/t$i
 done
 ```
 
@@ -228,8 +228,8 @@ function invoke(input) {
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @top.js \
-  'localhost:8080/v1/modules?verb=proj/%7Bid%7D:openTasks&kind=function&lang=text/javascript'
-curl -g 'localhost:8080/v1/proj/p1:openTasks'
+  'localhost:8080/act/modules?verb=proj/%7Bid%7D:openTasks&kind=function&lang=text/javascript'
+curl -g 'localhost:8080/act/proj/p1:openTasks'
 ```
 
 ```json
@@ -239,9 +239,9 @@ curl -g 'localhost:8080/v1/proj/p1:openTasks'
 Pass `next` back unchanged as `cursor`; it is opaque and chosen by the server, so never build or edit one. A `null` `next` means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
 
 ```sh
-NEXT=$(curl -sg 'localhost:8080/v1/proj/p1:openTasks' | jq -c .next)
+NEXT=$(curl -sg 'localhost:8080/act/proj/p1:openTasks' | jq -c .next)
 curl -g -G --data-urlencode "input={\"limit\":2,\"cursor\":$NEXT}" \
-  'localhost:8080/v1/proj/p1:openTasks'
+  'localhost:8080/act/proj/p1:openTasks'
 ```
 
 ```json
@@ -252,7 +252,7 @@ The options, all optional:
 
 | Option | Meaning |
 |---|---|
-| `prefix` | Only objects under this path prefix. It is empty or ends in `/`, as the `GET /v1` listing prefix does; any other prefix returns a page with no rows and no cursor, and reads nothing. Default: the whole store. |
+| `prefix` | Only objects under this path prefix. It is empty or ends in `/`, as the `GET /act` listing prefix does; any other prefix, or one no object path can begin with, fails the call with `invalid-input` before anything is read. A verb without the `object` grant still gets an empty page. Default: the whole store. |
 | `orderBy` | A property name to sort by. Default: path order. A row the caller may read the property on sorts on its stored value (not an inherited one); a row where the caller may not read it sorts as if the property were absent, and reports `orderValue` `text("")`, so a hidden value never shows in the order or the cursor. Rows that tie, hidden ones included, sort by path, and `descending` reverses the whole order, the path tie-break included. A declaration by any verb counts. If the order needs every row examined (the property's read access depends on the object, as `owner` and `prop:` do) and the prefix holds more rows than one call may examine, the call fails `501` `unsupported-feature`; narrow the prefix, for instance one prefix per owner (`tasks/<owner>/`), since the count is of every row under the prefix before any filter. |
 | `descending` | `true` to reverse the order. |
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |
@@ -295,13 +295,13 @@ function invoke(input) {
 ```
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' --data '{"balance":100}' localhost:8080/v1/acct/a
-curl -X PUT -H 'Content-Type: application/json' --data '{"balance":50}'  localhost:8080/v1/acct/b
+curl -X PUT -H 'Content-Type: application/json' --data '{"balance":100}' localhost:8080/act/acct/a
+curl -X PUT -H 'Content-Type: application/json' --data '{"balance":50}'  localhost:8080/act/acct/b
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @transfer.js \
-  'localhost:8080/v1/modules?verb=bank:transfer&kind=action&lang=text/javascript'
-curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":30}' localhost:8080/v1/bank:transfer
-curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":500}' localhost:8080/v1/bank:transfer
-curl localhost:8080/v1/acct/a
+  'localhost:8080/act/modules?verb=bank:transfer&kind=action&lang=text/javascript'
+curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":30}' localhost:8080/act/bank:transfer
+curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":500}' localhost:8080/act/bank:transfer
+curl localhost:8080/act/acct/a
 ```
 
 With `atomic-invocation`:

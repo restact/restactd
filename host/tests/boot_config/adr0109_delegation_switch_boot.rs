@@ -161,7 +161,7 @@ fn serve_wires_the_switch_into_discovery_and_the_routes() {
         let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
         let port = wait_for_bound_port(&mut child, &stdout, &stderr, Duration::from_secs(30));
         let (ds, disc) = http(port, "GET", "/.well-known/restact", "");
-        let (gs, _) = http(port, "POST", "/v1/tokens/grants", "{}");
+        let (gs, _) = http(port, "POST", "/act/tokens/grants", "{}");
         let _ = child.kill();
         let _ = child.wait();
         let _ = r1.join();

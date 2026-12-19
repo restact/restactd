@@ -102,12 +102,12 @@ impl Fx {
         if !calls.is_empty() {
             q.push_str(&format!("&calls={calls}"));
         }
-        let r = self.req("POST", &format!("/v1/modules?{q}"), &[], "text/javascript", &body).await;
+        let r = self.req("POST", &format!("/act/modules?{q}"), &[], "text/javascript", &body).await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {route}: {}", r.text);
     }
 
     async fn hit(&self, label: &str) -> bool {
-        self.req("GET", &format!("/v1/mk{}/hits", self.tag), &[], "application/json", "").await.text.contains(label)
+        self.req("GET", &format!("/act/mk{}/hits", self.tag), &[], "application/json", "").await.text.contains(label)
     }
 
     fn route(&self, name: &str) -> String {
@@ -137,11 +137,11 @@ async fn rq_keyed_post_is_refused_and_the_key_is_not_spent() {
         fx.deploy(&route, "keyed", true, "").await;
         let key = [("idempotency-key", "rq-key-1")];
         fx.go(false);
-        let r = fx.req("POST", &format!("/v1/{route}"), &key, "application/json", "{}").await;
+        let r = fx.req("POST", &format!("/act/{route}"), &key, "application/json", "{}").await;
         assert!(refused(&r), "{} {}", r.status, r.text);
         assert!(!fx.hit("keyed").await, "the verb must not run");
         fx.go(true);
-        let r = fx.req("POST", &format!("/v1/{route}"), &key, "application/json", "{}").await;
+        let r = fx.req("POST", &format!("/act/{route}"), &key, "application/json", "{}").await;
         assert_eq!(r.status, StatusCode::OK, "control: the same key runs once advertised: {}", r.text);
         assert!(fx.hit("keyed").await, "control");
     });
@@ -153,7 +153,8 @@ async fn rq_async_start_settles_with_the_refusal() {
         let route = fx.route("a");
         fx.deploy(&route, "async", true, "").await;
         fx.go(false);
-        let r = fx.req("POST", &format!("/v1/{route}"), &[("prefer", "respond-async")], "application/json", "{}").await;
+        let r =
+            fx.req("POST", &format!("/act/{route}"), &[("prefer", "respond-async")], "application/json", "{}").await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
         let id =
             r.json["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix").to_string();
@@ -179,14 +180,14 @@ async fn rq_composed_call_is_refused() {
         fx.deploy(&inner, "composed", true, "").await;
         fx.deploy(&outer, "outer", false, &inner).await;
         fx.go(true);
-        let ok = fx.req("POST", &format!("/v1/{outer}"), &[], "application/json", "{}").await;
+        let ok = fx.req("POST", &format!("/act/{outer}"), &[], "application/json", "{}").await;
         assert_eq!(ok.status, StatusCode::OK, "control: {}", ok.text);
         assert!(fx.hit("composed").await, "control");
         let marker = fx.tag.clone();
         fx.deploy(&format!("{marker}x:run"), "composed2", true, "").await;
         fx.deploy(&format!("{marker}y:run"), "outer2", false, &format!("{marker}x:run")).await;
         fx.go(false);
-        let r = fx.req("POST", &format!("/v1/{marker}y:run"), &[], "application/json", "{}").await;
+        let r = fx.req("POST", &format!("/act/{marker}y:run"), &[], "application/json", "{}").await;
         assert!(refused(&r), "the outer verb propagates the host's refusal: {} {}", r.status, r.text);
         assert!(!fx.hit("composed2").await, "the composed verb must not run");
     });
@@ -198,14 +199,14 @@ async fn rq_lifecycle_hook_is_not_fired() {
         let hook = format!("{}h/{{id}}:onCreate", fx.tag);
         fx.deploy(&hook, "hook", true, "").await;
         fx.go(true);
-        let c = fx.req("PUT", &format!("/v1/{}h/o1", fx.tag), &[], "application/json", r#"{"k":"v"}"#).await;
+        let c = fx.req("PUT", &format!("/act/{}h/o1", fx.tag), &[], "application/json", r#"{"k":"v"}"#).await;
         assert_eq!(c.status, StatusCode::CREATED, "{}", c.text);
         assert!(fx.hit("hook").await, "control: the hook fires while the token is advertised");
         // A different marker label, so the second create is not satisfied by the first.
         let hook2 = format!("{}g/{{id}}:onCreate", fx.tag);
         fx.deploy(&hook2, "hook2", true, "").await;
         fx.go(false);
-        let c = fx.req("PUT", &format!("/v1/{}g/o1", fx.tag), &[], "application/json", r#"{"k":"v"}"#).await;
+        let c = fx.req("PUT", &format!("/act/{}g/o1", fx.tag), &[], "application/json", r#"{"k":"v"}"#).await;
         assert_eq!(c.status, StatusCode::CREATED, "{}", c.text);
         assert!(!fx.hit("hook2").await, "the hook must not run");
     });
@@ -220,7 +221,7 @@ async fn rq_schedule_firing_is_refused() {
         let c = fx
             .req(
                 "POST",
-                "/v1/schedules",
+                "/act/schedules",
                 &[],
                 "application/json",
                 &json!({"target": route, "intervalSeconds": 10}).to_string(),
@@ -231,7 +232,7 @@ async fn rq_schedule_firing_is_refused() {
         let t0 = crate::store::now_unix();
         assert_eq!(crate::registrations::fire_due_schedules(&fx.on, t0 + 10).await, 1);
         fx.on.regs.firings_idle().await;
-        let s = fx.req("GET", &format!("/v1/schedules/{id}"), &[], "application/json", "").await;
+        let s = fx.req("GET", &format!("/act/schedules/{id}"), &[], "application/json", "").await;
         assert_eq!(s.json["lastOutcome"], "error", "{}", s.text);
         assert!(!fx.hit("sched").await, "the verb must not run");
         fx.go(true);

@@ -26,7 +26,7 @@ A verb that declares `produces=text/html` is a different case: its output is att
 
 `obj.query` reads one page of objects under a path prefix. It pushes one filter and the order down to the store and returns one page per call, so it is not a general query language:
 
-- The prefix is empty or ends in `/`. `notes` returns an empty page, `notes/` returns the objects under it.
+- The prefix is empty or ends in `/`. `notes/` returns the objects under it, and `notes` fails the call with `invalid-input`, as `GET /act?prefix=notes` does.
 - `predicate` is one `{key, value}` equality test, and `value` is a string. The string `"5"` matches both the stored string `"5"` and the stored number `5`. Passing a number as `value` throws.
 - Values order by type first (strings, then numbers, booleans, arrays and objects), and a string orders as a string, so zero-pad numbers you store as text.
 - A property cannot hold `null`: a verb that sets one gets `invalid-input`. Use `obj.remove` to clear a property.
@@ -38,26 +38,26 @@ The options, paging and cost are in [Query a subtree](../guides/object-data.md#q
 
 In a framework a route called `get` is an ordinary route. Here the names `get`, `list`, `create`, `update`, `set` and `delete` are accessors: a verb with one of them, deployed on an object, runs in place of the matching plain request for that object's data (a `GET`, a `PUT` and so on). This lets an object present a computed representation while clients keep using plain `GET` and `PUT`. Pick another name for a verb that should stay a verb.
 
-An accessor is also not an access boundary. Its `execute` policy covers the one method it serves, while a verb's `query` and `get-at`, the `GET /v1` listing, event subscriptions and `?meta=` keep reading under the object's own `$policy`. To keep data private, set `$policy` on the object or on an anchor above it; a deploy of a `get` or `list` accessor, or a `PUT …/policy` on one, can warn with a `Restact-Warning` header when its `execute` is narrower than the read it fronts, but only when the caller manages what the check reads, so silence is not a guarantee. See [Accessor verbs and privacy](../guides/object-data.md#accessor-verbs-and-privacy) and [Accessor verbs](../concepts/verbs-and-objects.md#accessor-verbs).
+An accessor is also not an access boundary. Its `execute` policy covers the one method it serves, while a verb's `query` and `get-at`, the `GET /act` listing, event subscriptions and `?meta=` keep reading under the object's own `$policy`. To keep data private, set `$policy` on the object or on an anchor above it; a deploy of a `get` or `list` accessor, or a `PUT …/policy` on one, can warn with a `Restact-Warning` header when its `execute` is narrower than the read it fronts, but only when the caller manages what the check reads, so silence is not a guarantee. See [Accessor verbs and privacy](../guides/object-data.md#accessor-verbs-and-privacy) and [Accessor verbs](../concepts/verbs-and-objects.md#accessor-verbs).
 
 ## A redeploy replaces the whole declaration
 
-Deploying a route that already exists with `POST /v1/modules` re-declares the verb from the options you send, because a deploy is a full declaration and not a patch. An option you leave out goes back to its default. That covers `produces`, both schemas, `description`, `requires`, `calls`, `fuel`, `mem_mb` and `wall_ms`, `runs_as`, `invoker`, the `object`, `compose`, `event` and `llm` grants (a `deny` you do not repeat is lifted) and the `http=true` declaration with its header lists. Send every option each time.
+Deploying a route that already exists with `POST /act/modules` re-declares the verb from the options you send, because a deploy is a full declaration and not a patch. An option you leave out goes back to its default. That covers `produces`, both schemas, `description`, `requires`, `calls`, `fuel`, `mem_mb` and `wall_ms`, `runs_as`, `invoker`, the `object`, `compose`, `event` and `llm` grants (a `deny` you do not repeat is lifted) and the `http=true` declaration with its header lists. Send every option each time.
 
 The exception is `verify` and `verify_secret`: a redeploy that omits them keeps the webhook signature gate, and keeps the verb's declared `http` settings when the redeploy states none. Send `verify=none` to remove the gate.
 
 Some state is not part of the declaration and survives a redeploy by its owner: the whole policy (`read`, `write`, `execute` and the owner) and the verb's data-property declarations. An `exec=` you send replaces `execute` and nothing else.
 
-To replace only the code, use `PUT /v1/<route>/code`, which keeps the declaration. See [Deploy a verb](../http-api.md#deploy-a-verb).
+To replace only the code, use `PUT /act/<route>/code`, which keeps the declaration. See [Deploy a verb](../http-api.md#deploy-a-verb).
 
 ## What the script runners do not have
 
 The JavaScript and Python tiers are small interpreters inside the sandbox, not Node, Deno or CPython. A verb has no network and no ambient authority, so what a framework gives you for free is missing:
 
-- JavaScript has no `fetch`, `XMLHttpRequest`, `setTimeout`, `setInterval`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `AbortController`, `crypto`, `Headers`, `Request`, `Response` or `Blob`, and no `require` or ES `import`. `Date` and `Math.random` work, and so do `atob`, `btoa`, `console` and `queueMicrotask`.
-- Python has no clock and no entropy of its own. `time.time()`, `time.sleep()`, `datetime.datetime.now()` and `random` without an explicit `random.seed(...)` end the call with `unsupported operation (os/filesystem)`, and so do `open()` and environment reads.
+- JavaScript has no `fetch`, `XMLHttpRequest`, `setTimeout`, `setInterval`, `AbortController`, `EventTarget`, `Headers`, `Request`, `Response`, `Blob`, `Buffer`, `process` or `Intl`, and no `require` or ES `import`. `Date` and `Math.random` work, and so do `atob`, `btoa`, `console`, `queueMicrotask` and a pure-computation part of the web platform: `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone` and `crypto.getRandomValues` and `randomUUID` (no `crypto.subtle`). [Write verbs in JavaScript](../guides/javascript.md#what-the-runner-provides-and-what-it-does-not) lists each with its limits.
+- Python reads the host's clock and entropy as JavaScript does: `time.time()`, `datetime.datetime.now()` and an unseeded `random` work. `time.sleep()`, `os.urandom()`, `open()` and environment reads end the call with `unsupported operation (os/filesystem)`.
 
-Pass the time in as input, or call from a [schedule](../guides/schedules.md) that does. A verb reaches the outside world only through the host-mediated paths in [Outbound calls and secrets](../guides/egress.md). The lists and the rest of the limits are in [what the runner provides](../guides/javascript.md#what-the-runner-provides-and-what-it-does-not) and [what the Python subset supports](../guides/python.md#what-the-python-subset-supports).
+A function that reads the clock or random answers differently on each call, so pass the time in as input when the answer should depend only on it, or call from a [schedule](../guides/schedules.md) that does. A verb reaches the outside world only through the host-mediated paths in [Outbound calls and secrets](../guides/egress.md). The lists and the rest of the limits are in [what the runner provides](../guides/javascript.md#what-the-runner-provides-and-what-it-does-not) and [what the Python subset supports](../guides/python.md#what-the-python-subset-supports).
 
 ## HTML from a verb
 

@@ -7,31 +7,31 @@ feature-gated: confirm the relevant token in `service.features` (see
 Every path here is relative to the base URL you were given, which may carry a path
 prefix. Append it as text; resolve `Location` and `service.openapi` against the request URL.
 
-All API routes live under `/v1`. Always pass `curl -g` (globoff) when a route
+All API routes live under `/act`. Always pass `curl -g` (globoff) when a route
 contains literal `{id}` braces, or percent-encode them (`%7Bid%7D`).
 
 ## Addressing (the whole grammar)
 
 ```
-/v1/<obj>                     the object's DATA (the "noun")
-/v1/<obj>:<verb>              the verb (bare form = invoke)
-/v1/<obj>:<verb>/<property>   a property of the verb (code, policy, meta, props)
+/act/<obj>                     the object's DATA (the "noun")
+/act/<obj>:<verb>              the verb (bare form = invoke)
+/act/<obj>:<verb>/<property>   a property of the verb (code, policy, meta, props)
 ```
 
 Verb bindings: **entity** (`docs/{id}:wordCount` matches `docs/42:wordCount`),
-**collection** (`docs:bulkImport`), **unbound** (`/v1/:bulkImport`). Invocation
+**collection** (`docs:bulkImport`), **unbound** (`/act/:bulkImport`). Invocation
 resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 `docs`, then the root, and runs the first match — bound to the original target.
-`/v1/docs/:wordCount` is the same route as `/v1/docs:wordCount` (rewritten first, everywhere a route is named).
+`/act/docs/:wordCount` is the same route as `/act/docs:wordCount` (rewritten first, everywhere a route is named).
 
 ## Invocation plane
 
 | What | Request | Notes |
 |---|---|---|
-| Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=`; both at once is `400 invalid-input` |
-| Run an action | `POST /v1/<obj>:<action>` | side-effecting. Input = request body |
+| Run a function | `GET /act/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=`; both at once is `400 invalid-input` |
+| Run an action | `POST /act/<obj>:<action>` | side-effecting. Input = request body |
 | Wrong method | → `405` with an `Allow` header | functions are GET-only, actions POST-only |
-| Bound the writes | `Restact-Write-Scope: "ws/1", "ws/2/notes"` (RFC 9651 List of 1-16 Strings, each an object path after `/v1/`, held by segment: `ws/1` holds `ws/1/a`, not `ws/10`) or the Token `none`; feature `invocation-write-scope`. A write anywhere in the call tree outside it, or entering another owner's `runs_as=owner` verb, or a connector the caller does not own → `403 forbidden`; a bad field, or the field on any other route → `400`. Echoed on the response; replays carry the original's. `restact call --write-scope P` / `--write-scope-none` |
+| Bound the writes | `Restact-Write-Scope: "ws/1", "ws/2/notes"` (RFC 9651 List of 1-16 Strings, each an object path after `/act/`, held by segment: `ws/1` holds `ws/1/a`, not `ws/10`) or the Token `none`; feature `invocation-write-scope`. A write anywhere in the call tree outside it, or entering another owner's `runs_as=owner` verb, or a connector the caller does not own → `403 forbidden`; a bad field, or the field on any other route → `400`. Echoed on the response; replays carry the original's. `restact call --write-scope P` / `--write-scope-none` |
 | Long-running | → `202` + `Location: /operations/{id}` | see async below. An HTTP verb's own `202` is not this operation |
 
 Output `Content-Type` is the verb's declared `produces` (default
@@ -75,25 +75,27 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 
 | What | Request | Notes |
 |---|---|---|
-| Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges typed properties (any JSON value), a top-level `null` member removes one; per-property write ACL + `final` honored |
-| Read object data | `GET /v1/<obj>` | properties the caller may read; no stored data → `404` |
-| Delete object | `DELETE /v1/<obj>` | under `strict` binding cascades to anchored verbs |
-| Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over); sits beside the object's JSON properties, neither `PUT` touches the other; a compiled verb writes one with `set-bytes` (`object-binary-write`) |
-| List objects | `GET /v1?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
-| List under a prefix | `GET /v1?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
-| Query refinement | `GET /v1?filter=kind=note&read_mask=title,kind` | feature `object-query` |
-| Read effective policy | `GET /v1/<obj>?meta=policy[&raw=1]` | answered only to whoever may set `$policy` (its owner); else `404` |
-| SSE event stream | `GET /v1/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
+| Write object data | `PUT /act/<obj>` with `Content-Type: application/json` | merges typed properties (any JSON value), a top-level `null` member removes one; per-property write ACL + `final` honored |
+| Read object data | `GET /act/<obj>` | properties the caller may read; no stored data → `404` |
+| Delete object | `DELETE /act/<obj>` | under `strict` binding cascades to anchored verbs |
+| Binary value | `PUT /act/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over); sits beside the object's JSON properties, neither `PUT` touches the other; a compiled verb writes one with `set-bytes` (`object-binary-write`) |
+| List objects | `GET /act?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
+| List under a prefix | `GET /act?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
+| Query refinement | `GET /act?filter=kind=note&read_mask=title,kind` | feature `object-query` |
+| Read effective policy | `GET /act/<obj>?meta=policy[&raw=1]` | answered only to whoever may set `$policy` (its owner); else `404` |
+| Read your own access | `GET /act/<obj>?meta=access` | feature `object-access-read`; `{read,write,delete,manage}` booleans for the caller; advisory, `no-store`, no `ETag`; a non-reader gets the `404` a `GET` gives |
+| SSE event stream | `GET /act/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
 
 Rules that bite:
-- **First-writer-owns**: the first writer becomes `$owner`; undeclared
-  properties are then owner-writable, public-readable.
+- The first writer becomes `$owner`. By default anyone can read and only
+  the owner can write or delete. Undeclared properties follow the effective
+  object policy. Set `$policy.read` to keep data private.
 - Client-writable `$` fields: **only** `$policy` (`{read,write,delete}`
   matcher lists) and `$owner` (fixed: only a restatement of the current owner is accepted, else `403`).
   Any other `$`/`@` field → `400`.
 - A JSON request body that repeats a member name at any depth → `400 invalid-input`, after authentication and before any authorization or lookup (anonymous mutation on an auth-configured host is `401` first). Verb input is not checked. A member (or property) named `$serde_json::private::RawValue` is `400 invalid-input` in every JSON body the host parses, `/mcp` included.
 - A data-plane write body must carry a media type: a non-empty `PUT` with no, a blank or a malformed `Content-Type` (or more than one) → `415`, except on a path an `:update` accessor serves, which gets the body unparsed. A body-inspecting proxy in front must read bodies the same way (decoded JSON escapes, repeated names refused); see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
-- `POST`/`DELETE` on a plain data object with no accessor verb → `405`.
+- Without an accessor, `POST` and `PATCH` return `405`. A successful `DELETE` returns `204`.
 - Per-object caps: ~1024 properties / 1 MiB (`413` beyond); a JSON document over ~1M values or ~65k non-empty objects is `400`.
 
 ## Management plane (feature `code-management`)
@@ -101,10 +103,10 @@ Rules that bite:
 Deploy a new verb:
 
 ```
-POST /v1/modules?verb=<route>[&kind=function|action][&calls=a,b][&produces=<mime>]
+POST /act/modules?verb=<route>[&kind=function|action][&calls=a,b][&produces=<mime>]
      [&description=<text>][&input_schema=<json>][&output_schema=<json>][&lang=<mime>][&fuel=N][&mem_mb=N][&wall_ms=N][&runs_as=caller|owner]
      [&exec=public|owner]
-     [&object=deny][&compose=deny][&event=deny][&llm=deny]
+     [&object=deny][&compose=deny][&event=allow][&llm=allow]   # event/llm/webhook: withheld unless allow
      [&http=true][&request_headers=a,b][&http_produces=<mime>,…][&redirects=none|same-origin|listed-origins]
 Content-Type: application/wasm | text/javascript | text/x-python
 <bytes / source>                                          → 201 Created
@@ -120,12 +122,16 @@ Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
 |---|---|---|---|
 | `…:<verb>/code` | effective code (`Accept` negotiates source vs wasm) | replace (`Content-Type` = language) → `204` | remove → `204` |
 | `…:<verb>/policy` | current policy | `{owner?, read, execute, write}` matchers (omitted actions keep their value) → `204`; bad matcher → `400` | — |
-| `…:<verb>/meta` | owner, kind, limits, caps, call graph, description, inputSchema, outputSchema (each if declared) | — | — |
+| `…:<verb>/meta` | kind, limits, caps, call graph, description, inputSchema, outputSchema (each if declared) | — | — |
 | `…:<verb>/props` | declared data-property profile | declare properties → `204` | — |
 
 Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
-`role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>`. Defaults:
-`read`/`execute` = `public`, `write` = `owner`.
+`role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` and, with `readers-matchers`,
+`readers:<path>`. With `verb-private-default`, a new verb defaults to `owner` for
+`read`, `execute` and `write`. Without it, `read` and `execute` default to `public`.
+Read the owner from `…:<verb>/policy`. Use `exec=public` to share execution.
+By default the verb acts as the caller. With `runs_as=owner`, the host checks
+the caller's execute permission first and then runs the verb as its owner.
 
 ## Async operations, idempotency, conditional requests
 
@@ -141,10 +147,10 @@ Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
 
 | What | Request |
 |---|---|
-| Create schedule | `POST /v1/schedules` |
-| List / read / delete | `GET /v1/schedules`, `GET`/`DELETE /v1/schedules/{id}` |
-| Create subscription | `POST /v1/subscriptions` |
-| List / read / delete | `GET /v1/subscriptions`, `GET`/`DELETE /v1/subscriptions/{id}` |
+| Create schedule | `POST /act/schedules` |
+| List / read / delete | `GET /act/schedules`, `GET`/`DELETE /act/schedules/{id}` |
+| Create subscription | `POST /act/subscriptions` |
+| List / read / delete | `GET /act/subscriptions`, `GET`/`DELETE /act/subscriptions/{id}` |
 
 Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501`.
 
@@ -154,8 +160,8 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 |---|---|
 | Service manifest | `GET /.well-known/restact` |
 | Generated OpenAPI 3.1 description | `GET /openapi.json` (`service.openapi`, feature `openapi-document`, always served; merges an operator base doc when `RESTACT_OPENAPI_SPEC` is set, ADR-0055 — may then document the data plane too; a verb with declared schemas has them once under `components.schemas`) |
-| Allowed methods for a verb (`204` + `Allow`) | `OPTIONS /v1/<obj>:<verb>` |
-| Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
+| Allowed methods for a verb (`204` + `Allow`) | `OPTIONS /act/<obj>:<verb>` |
+| Allow set for a property | `OPTIONS /act/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
 | Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; `503` (`Retry-After`) when running invocations do not drain in 10 s or the host is busy compiling, nothing was changed, so run it again (always `503` when `RESTACT_MAX_WASM_INFLIGHT` is `0` or above `4294967295`); on PostgreSQL stop the other nodes and have no management writes in flight) |
 | Operator ownership recovery | `POST /admin/reown` (feature `admin-reown`; `404` unless `RESTACT_ADMIN_REOWN=sub:<id>` is set). Ownership is otherwise fixed; this is the only way an owner changes |

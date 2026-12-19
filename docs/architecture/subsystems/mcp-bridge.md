@@ -14,6 +14,7 @@ sources:
   - path: cli/src/mcp/strict_json.rs
   - path: cli/src/mcp/forge.rs
   - path: cli/src/mcp/foreign.rs
+  - path: cli/src/mcp/write_scope.rs
   - path: cli/CLAUDE.md
   - path: cli/docs/mcp/SPEC-GAPS.md
 ---
@@ -36,9 +37,9 @@ A grant context (`restact grant create`) holds a rotating grant secret in a per-
 The mapping: MCP `tools/list` ← the host's discovery document (`cli/src/host.rs` `discover`,
 `cli/src/discovery.rs`, encoded into tool names by `cli/src/mcp/tools.rs`); the bridge builds the catalog per request from the calling
 credential's own discovery, never shared across callers; `tools/call` ←
-`GET /v1/<obj>:<fn>` / `POST /v1/<obj>:<action>` (`bridge.rs` `call_tool`); `resources/*` ← the
+`GET /act/<obj>:<fn>` / `POST /act/<obj>:<action>` (`bridge.rs` `call_tool`); `resources/*` ← the
 object data plane (`resources.rs`); `deploy_verb`/`delete_verb` ← `PUT`/`DELETE
-/v1/<obj>:<verb>/code` (`forge.rs`). Every tool that puts a route or object path into a URL goes
+/act/<obj>:<verb>/code` (`forge.rs`). Every tool that puts a route or object path into a URL goes
 through the one safe route builder: the rules in `cli/src/route.rs`, the MCP error wrappers in
 `cli/src/mcp/route.rs`.
 
@@ -48,6 +49,8 @@ It parses JSON with `strict_json.rs`, which refuses a repeated member name, so a
 `structuredContent` never disagree.
 
 `cli/src/mcp/foreign.rs` is the gate on another principal's stateful actions (`RESTACT_MCP_FOREIGN_ACTIONS`, ADR-0190, D34). Every call re-reads the addressed host's discovery with the call's own bearer and classifies the concrete route as the host would match it (`resolve_route_entry`): only an entry the host marks `ownedByCaller` that does not compose is the caller's, and anything uncertain is foreign. A foreign action is refused or sent with `Restact-Write-Scope: none`; `put_object`/`delete_object` are scoped to their own path, and a foreign registration target is refused. `tools/list` only advises.
+
+`cli/src/mcp/write_scope.rs` holds `RESTACT_MCP_WRITE_SCOPE` (ADR-0203, ADR-0187): one table puts each tool, and each resource read by the shape of its route, in a class. `Send` requests carry the scope, `Plain` ones are safe reads on a route the host takes no scope on and go without it, and `Refuse` ones are requests the host cannot bound, refused with nothing sent. A host without `invocation-write-scope` is refused before anything but discovery goes out, and a result whose host echo does not confirm the scope carries a warning. Two guards keep a mistake from reaching the wire: a unit test fails for a built-in tool with no class, and the client core refuses a request that neither carries the scope nor is marked a plain read.
 
 A verb whose discovery entry carries `httpVerb` is rendered as a `{status, location?, body?}` result envelope with its own error provenance, not by this classifier alone (D32 in `cli/docs/mcp/DESIGN.md`); one gated by `httpVerb.verify` is no tool and has no recipe (D33).
 

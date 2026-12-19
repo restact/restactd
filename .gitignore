@@ -45,7 +45,7 @@ node_modules/
 .claude/handoffs/
 .claude/settings.local.json
 .claude/worktrees/
-scripts/rebrand/__pycache__/
+__pycache__/
 
 # docs-site (Astro Starlight): dependencies, build output and the content copied in from docs/ by
 # docs-site/scripts/sync-content.mjs. Only the landing page and the 404 page are committed.

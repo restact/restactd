@@ -53,7 +53,7 @@ const AUTH: &str = "restact.auth.decisions";
 /// still resolves its principal — anonymously — before answering 404).
 fn anonymous_traffic(host: &HostProc) {
     for i in 0..10 {
-        let path = format!("/v1/c9anon/o{i}");
+        let path = format!("/act/c9anon/o{i}");
         let st = call(host, "GET", &path, None, None, "");
         assert!(st == 200 || st == 404, "anonymous GET {path}: {st}");
     }
@@ -78,7 +78,7 @@ fn c9_pin5_anonymous_requests_increment_no_auth_decision() {
     ]);
     anonymous_traffic(&b);
     for i in 0..2 {
-        let path = format!("/v1/c9auth/o{i}");
+        let path = format!("/act/c9auth/o{i}");
         let st = call(&b, "PUT", &path, Some("c9-user"), Some("application/json"), r#"{"k":"v"}"#);
         assert!((200..300).contains(&st), "credentialed PUT {path}: {st}");
     }
@@ -134,7 +134,7 @@ fn c9_pin6_guest_log_dropped_carries_reason_only() {
     // invocation — past the burst of 50 (`rate`).
     let flood = r#"function invoke(i){ log("x".repeat(5000)); for (let n = 0; n < 300; n++) { log("c9 flood " + n); } return "ok"; }"#;
     assert_eq!(deploy_js(&host, None, "c9log/{id}:flood", "action", flood), 201, "deploy flood verb");
-    let (st, body) = call_body(&host, "POST", "/v1/c9log/w1:flood", None);
+    let (st, body) = call_body(&host, "POST", "/act/c9log/w1:flood", None);
     assert_eq!(st, 200, "invoke flood verb: {body}");
     // Control: the D6 drop marker (route-named, on stderr).
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -208,7 +208,7 @@ fn c9_pinb1_lifecycle_route_is_the_registered_pattern_never_caller_text() {
     // (2) A 404 property op on a route nothing was ever deployed at.
     const SENTINEL_404: &str = "c9b1sentinel404m3vwk:touch";
     let user = Some("c9-b1-user");
-    let put_404 = call(&host, "PUT", &format!("/v1/{SENTINEL_404}/code"), user, Some("text/javascript"), V1);
+    let put_404 = call(&host, "PUT", &format!("/act/{SENTINEL_404}/code"), user, Some("text/javascript"), V1);
     assert_eq!(put_404, 404, "PUT :code on an undeployed route must 404");
 
     // (3) A real deploy, then a `PUT :code` on a CONCRETE instance — the
@@ -216,7 +216,7 @@ fn c9_pinb1_lifecycle_route_is_the_registered_pattern_never_caller_text() {
     const ROUTE: &str = "c9b1/{id}:touch";
     let owner = Some("c9-b1-owner");
     assert_eq!(deploy_js(&host, owner, ROUTE, "action", V1), 201, "deploy fixture verb");
-    let concrete = call(&host, "PUT", "/v1/c9b1/w123concrete:touch/code", owner, Some("text/javascript"), V2);
+    let concrete = call(&host, "PUT", "/act/c9b1/w123concrete:touch/code", owner, Some("text/javascript"), V2);
     assert!((200..300).contains(&concrete), "PUT :code on a concrete instance: {concrete}");
 
     // (4) ~20 more distinct refused uploads (each a DIFFERENT route
@@ -288,16 +288,16 @@ fn c9_pinb3_data_plane_policy_decisions_are_counted_in_the_facade() {
     // Owner creates the object (the FIRST write — no `$owner` yet, so the
     // object-level policy gate in `check_object_write` is skipped and mints
     // no point at all; see the doc comment above).
-    let create = call(&host, "PUT", "/v1/c9b3/obj", owner, Some("application/json"), r#"{"k":"v"}"#);
+    let create = call(&host, "PUT", "/act/c9b3/obj", owner, Some("application/json"), r#"{"k":"v"}"#);
     assert!((200..300).contains(&create), "owner create: {create}");
 
     // The owner's OWN follow-up write — now `$owner` is set, so this DOES
     // reach the object-level gate, and is allowed.
-    let update = call(&host, "PUT", "/v1/c9b3/obj", owner, Some("application/json"), r#"{"k":"v2"}"#);
+    let update = call(&host, "PUT", "/act/c9b3/obj", owner, Some("application/json"), r#"{"k":"v2"}"#);
     assert!((200..300).contains(&update), "owner update: {update}");
 
     // A different subject, with no grant, is refused.
-    let denied = call(&host, "PUT", "/v1/c9b3/obj", intruder, Some("application/json"), r#"{"k":"v3"}"#);
+    let denied = call(&host, "PUT", "/act/c9b3/obj", intruder, Some("application/json"), r#"{"k":"v3"}"#);
     assert_eq!(denied, 403, "non-owner write must be refused: {denied}");
 
     let (_, points) = stop_and_collect(&mut host, &stub);
@@ -336,7 +336,7 @@ fn c9_pin7_lifecycle_counts_each_op_under_the_route_pattern() {
     ]);
     let who = Some("c9-owner");
     const ROUTE: &str = "c9life/{id}:touch";
-    let base = format!("/v1/{ROUTE}");
+    let base = format!("/act/{ROUTE}");
 
     assert_eq!(deploy_js(&host, who, ROUTE, "action", V1), 201, "upload v1");
     assert_eq!(deploy_js(&host, who, ROUTE, "action", V2), 201, "upload v2 (history for rollback)");

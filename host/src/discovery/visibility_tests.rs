@@ -290,7 +290,7 @@ impl World {
         r.extend(read);
         let body = json!({"k": "v", "$policy": {"read": r, "write": ["owner"], "delete": ["owner"]}});
         let (s, _, b) =
-            self.call("PUT", &format!("/v1/{path}"), Some(&tok(who)), &[], body.to_string().as_bytes()).await;
+            self.call("PUT", &format!("/act/{path}"), Some(&tok(who)), &[], body.to_string().as_bytes()).await;
         assert!(
             matches!(s, StatusCode::CREATED | StatusCode::NO_CONTENT),
             "{}: PUT {path}: {s} {}",
@@ -382,7 +382,7 @@ async fn a_sub_token_lists_no_verbs_but_keeps_the_service_object() {
     for process in backends() {
         let w = world(process, Cfg::default());
         w.put_obj("alice", "vis-ws/1", &[]).await;
-        let (s, _, b) = w.call("POST", "/v1/tokens/sub", Some(&tok("alice")), &[], br#"{"prefix":"vis-ws/1"}"#).await;
+        let (s, _, b) = w.call("POST", "/act/tokens/sub", Some(&tok("alice")), &[], br#"{"prefix":"vis-ws/1"}"#).await;
         assert_eq!(s, StatusCode::OK, "{}: mint: {}", w.backend, String::from_utf8_lossy(&b));
         let sub = serde_json::from_slice::<Value>(&b).unwrap()["token"].as_str().expect("token").to_string();
         let (s, _, v) = w.disc(Some(&sub)).await;
@@ -444,11 +444,11 @@ async fn openapi_paths_match_the_callers_discovery_routes() {
             let t = who.as_deref();
             let (s, _, doc) = w.openapi(t, None).await;
             assert_eq!(s, StatusCode::OK, "{}", w.backend);
-            let documented: BTreeSet<String> = paths(&doc).into_iter().filter(|p| p.starts_with("/v1/vis:")).collect();
-            let listed: BTreeSet<String> = w.core(t).await.into_iter().map(|r| format!("/v1/{r}")).collect();
+            let documented: BTreeSet<String> = paths(&doc).into_iter().filter(|p| p.starts_with("/act/vis:")).collect();
+            let listed: BTreeSet<String> = w.core(t).await.into_iter().map(|r| format!("/act/{r}")).collect();
             assert_eq!(documented, listed, "{}: openapi paths vs discovery for {:?}", w.backend, t.map(|_| "a token"));
             // Discovery itself must be filtered, so the equality above is not vacuous.
-            let private = documented.contains("/v1/vis:private");
+            let private = documented.contains("/act/vis:private");
             assert_eq!(
                 private,
                 who.is_some() && t == Some(tok("alice").as_str()),
@@ -588,7 +588,7 @@ fn base_doc() -> Value {
     json!({
         "openapi": "3.1.0",
         "info": {"title": "Operator base", "version": "1"},
-        "paths": {"/v1/vis:private": {"post": {"operationId": "operatorPrivate", "summary": "documented by the operator",
+        "paths": {"/act/vis:private": {"post": {"operationId": "operatorPrivate", "summary": "documented by the operator",
             "responses": {"200": {"description": "ok"}}}}},
     })
 }
@@ -599,18 +599,21 @@ async fn base_merge_treats_a_hidden_verb_as_not_deployed() {
     for process in backends() {
         let w = world(process, Cfg { base: Some(base_doc()), ..Default::default() });
         let b = w.backend;
-        let authored = base_doc()["paths"]["/v1/vis:private"].clone();
+        let authored = base_doc()["paths"]["/act/vis:private"].clone();
         let (_, _, anon) = w.openapi(None, None).await;
-        assert_eq!(anon["paths"]["/v1/vis:private"], authored, "{b}: anonymous sees the path as the operator wrote it");
+        assert_eq!(
+            anon["paths"]["/act/vis:private"], authored,
+            "{b}: anonymous sees the path as the operator wrote it"
+        );
         assert!(
             !anon.to_string().contains("hiddenSchemaField"),
             "{b}: a hidden verb's schema is not in components for anonymous: {anon}"
         );
         let (_, _, bob) = w.openapi(Some(&tok("bob")), None).await;
-        assert_eq!(bob["paths"]["/v1/vis:private"], authored, "{b}: bob too");
+        assert_eq!(bob["paths"]["/act/vis:private"], authored, "{b}: bob too");
         assert!(!bob.to_string().contains("hiddenSchemaField"), "{b}: nor for bob");
         let (_, _, alice) = w.openapi(Some(&tok("alice")), None).await;
-        let op = &alice["paths"]["/v1/vis:private"]["post"];
+        let op = &alice["paths"]["/act/vis:private"]["post"];
         assert_eq!(op["operationId"], "operatorPrivate", "{b}: the operator's operation object is kept");
         assert!(op.get("x-restact-verb").is_some(), "{b}: alice gets the live x-restact-verb: {op}");
         assert!(
@@ -705,16 +708,16 @@ async fn invoking_a_hidden_verb_is_refused_never_answered_as_absent() {
     for process in backends() {
         let w = world(process, Cfg::default());
         let b = w.backend;
-        let (s, _, body) = w.call("POST", "/v1/vis:private", Some(&tok("bob")), &[], b"{}").await;
+        let (s, _, body) = w.call("POST", "/act/vis:private", Some(&tok("bob")), &[], b"{}").await;
         let text = String::from_utf8_lossy(&body);
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}: bob: {text}");
         assert!(!text.contains("verb-not-deployed"), "{b}: {text}");
-        let (s, _, body) = w.call("POST", "/v1/vis:private", None, &[], b"{}").await;
+        let (s, _, body) = w.call("POST", "/act/vis:private", None, &[], b"{}").await;
         let text = String::from_utf8_lossy(&body);
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}: anonymous: {text}");
         assert!(!text.contains("verb-not-deployed"), "{b}: {text}");
         // Control: a route nothing is deployed at is still the absent-verb answer.
-        let (s, _, body) = w.call("POST", "/v1/vis:nothing", Some(&tok("alice")), &[], b"{}").await;
+        let (s, _, body) = w.call("POST", "/act/vis:nothing", Some(&tok("alice")), &[], b"{}").await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{b}: {}", String::from_utf8_lossy(&body));
         assert!(
             String::from_utf8_lossy(&body).contains("verb-not-deployed"),
@@ -728,7 +731,7 @@ async fn invoking_a_hidden_verb_is_refused_never_answered_as_absent() {
 /// registered in the isolation worker, so this cell is in-process.)
 async fn a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence() {
     let w = world(false, Cfg::default());
-    let (s, _, body) = w.call("POST", "/v1/vis-c:run", Some(&tok("bob")), &[], b"").await;
+    let (s, _, body) = w.call("POST", "/act/vis-c:run", Some(&tok("bob")), &[], b"").await;
     let text = String::from_utf8_lossy(&body).to_string();
     assert_eq!(s, StatusCode::OK, "the composer itself is public: {text}");
     assert!(
@@ -736,7 +739,7 @@ async fn a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence() {
         "bob's composed call to alice's private verb is refused as forbidden: {text}"
     );
     assert!(!text.contains("verb-not-deployed"), "never reported as absent: {text}");
-    let (s, _, body) = w.call("POST", "/v1/vis-c:run", Some(&tok("alice")), &[], b"").await;
+    let (s, _, body) = w.call("POST", "/act/vis-c:run", Some(&tok("alice")), &[], b"").await;
     assert_eq!(s, StatusCode::OK);
     assert!(
         !String::from_utf8_lossy(&body).starts_with("ERR:"),
@@ -773,7 +776,7 @@ async fn a_shadowed_native_and_its_upload_list_as_one_entry() {
         );
         // The isolation worker here registers no native, so only the in-process cell can see the native answer.
         if !process {
-            let (s, _, body) = w.call("POST", "/v1/vis-s:run", Some(&tok("bob")), &[], b"{}").await;
+            let (s, _, body) = w.call("POST", "/act/vis-s:run", Some(&tok("bob")), &[], b"{}").await;
             assert_eq!(s, StatusCode::OK, "{b}: the native answers bob: {}", String::from_utf8_lossy(&body));
             assert_eq!(&body[..], b"native", "{b}: the dormant upload does not answer");
         }
@@ -885,7 +888,7 @@ async fn an_operator_who_is_not_the_owner_does_not_list_an_owner_only_verb() {
         let w = world(process, Cfg { operator: true, ..Default::default() });
         let b = w.backend;
         let op = tok("op");
-        let (s, _, _) = w.call("GET", "/v1/vis:private/meta", Some(&op), &[], b"").await;
+        let (s, _, _) = w.call("GET", "/act/vis:private/meta", Some(&op), &[], b"").await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}: precondition: the operator cannot read the verb's meta");
         let listed = w.core(Some(&op)).await;
         assert!(
@@ -1178,7 +1181,7 @@ async fn meta_openapi_and_object_representations_never_carry_the_marker() {
         w.put_obj("alice", "vis-ws/1", &["public"]).await;
         for who in [None, Some(tok("alice")), Some(tok("bob"))] {
             let t = who.as_deref();
-            let (s, _, body) = w.call("GET", "/v1/vis:public/meta", t, &[], b"").await;
+            let (s, _, body) = w.call("GET", "/act/vis:public/meta", t, &[], b"").await;
             assert_eq!(s, StatusCode::OK, "{b}: meta: {}", String::from_utf8_lossy(&body));
             assert!(!String::from_utf8_lossy(&body).contains("ownedByCaller"), "{b}: meta carries the marker");
 
@@ -1188,7 +1191,7 @@ async fn meta_openapi_and_object_representations_never_carry_the_marker() {
             assert!(text.contains("x-restact-verb"), "{b}: precondition: the document carries verb descriptors");
             assert!(!text.contains("ownedByCaller"), "{b}: /openapi.json carries the marker");
 
-            let (s, _, body) = w.call("GET", "/v1/vis-ws/1", t, &[], b"").await;
+            let (s, _, body) = w.call("GET", "/act/vis-ws/1", t, &[], b"").await;
             assert_eq!(s, StatusCode::OK, "{b}: object GET: {}", String::from_utf8_lossy(&body));
             assert!(
                 !String::from_utf8_lossy(&body).contains("ownedByCaller"),
@@ -1418,30 +1421,30 @@ impl World {
         r.1
     }
 
-    /// `POST /v1/modules`: a deployment by `who`, which sets every declaration it makes.
+    /// `POST /act/modules`: a deployment by `who`, which sets every declaration it makes.
     async fn deploy_as(&self, who: &str, route: &str, extra: &str, wasm: Vec<u8>) {
         // A non-owner redeploy may not restate policy, so only the owner sends the `exec` shorthand.
         let exec = if who == "bob" { "" } else { "&exec=public" };
-        let uri = format!("/v1/modules?verb={route}&kind=action{exec}&wall_ms=30000{extra}");
+        let uri = format!("/act/modules?verb={route}&kind=action{exec}&wall_ms=30000{extra}");
         let r = self.send("POST", &uri, who, "application/wasm", wasm).await;
         self.must(&format!("{who} deploys {route}{extra}"), r).await;
     }
 
     async fn put_code_as(&self, who: &str, route: &str, wasm: Vec<u8>) {
-        let r = self.send("PUT", &format!("/v1/{route}/code"), who, "application/wasm", wasm).await;
+        let r = self.send("PUT", &format!("/act/{route}/code"), who, "application/wasm", wasm).await;
         self.must(&format!("{who} PUT {route}/code"), r).await;
     }
 
     async fn put_props_as(&self, who: &str, route: &str) {
         let body = json!({"dataProperties": [{"name": "p"}]}).to_string().into_bytes();
-        let r = self.send("PUT", &format!("/v1/{route}/props"), who, "application/json", body).await;
+        let r = self.send("PUT", &format!("/act/{route}/props"), who, "application/json", body).await;
         self.must(&format!("{who} PUT {route}/props"), r).await;
     }
 
     /// Alice opens `write` to bob and nothing else.
     async fn grant_bob_write(&self, route: &str) {
         let body = json!({"write": ["owner", "sub:bob"]}).to_string().into_bytes();
-        let r = self.send("PUT", &format!("/v1/{route}/policy"), "alice", "application/json", body).await;
+        let r = self.send("PUT", &format!("/act/{route}/policy"), "alice", "application/json", body).await;
         self.must(&format!("alice grants bob write on {route}"), r).await;
     }
 
@@ -1450,7 +1453,7 @@ impl World {
         let h = self
             .must(
                 "history",
-                self.send("GET", &format!("/v1/{route}/history"), "alice", "application/json", Vec::new()).await,
+                self.send("GET", &format!("/act/{route}/history"), "alice", "application/json", Vec::new()).await,
             )
             .await;
         let v: Value = serde_json::from_str(&h).expect("history json");
@@ -1467,7 +1470,7 @@ impl World {
 
     async fn rollback_as(&self, who: &str, route: &str, sha: &str) {
         let body = json!({"sha256": sha}).to_string().into_bytes();
-        let r = self.send("POST", &format!("/v1/{route}/rollback"), who, "application/json", body).await;
+        let r = self.send("POST", &format!("/act/{route}/rollback"), who, "application/json", body).await;
         self.must(&format!("{who} rolls {route} back"), r).await;
     }
 
@@ -1514,7 +1517,7 @@ async fn code_replaced_by_a_grantee(w: &World, tag: &str) {
     w.put_code_as("bob", &r, wasm_n(5)).await;
     w.expect_bit("alice", &r, false, "after bob replaced the code once more").await;
     w.deploy_as("alice", &r, "", wasm_n(5)).await;
-    w.expect_bit("alice", &r, true, "after she redeployed bob's identical bytes through POST /v1/modules").await;
+    w.expect_bit("alice", &r, true, "after she redeployed bob's identical bytes through POST /act/modules").await;
     // A code-only replacement by the owner also takes the code back; the declarations were always hers.
     w.put_code_as("bob", &r, wasm_n(3)).await;
     w.expect_bit("alice", &r, false, "after bob replaced the code again").await;
@@ -1591,7 +1594,7 @@ async fn policy_writes_do_not_count(w: &World, tag: &str) {
     let body = json!({"execute": ["public"], "write": ["owner", "sub:bob", "sub:dave"]}).to_string().into_bytes();
     w.must(
         "alice rewrites the policy",
-        w.send("PUT", &format!("/v1/{r}/policy"), "alice", "application/json", body).await,
+        w.send("PUT", &format!("/act/{r}/policy"), "alice", "application/json", body).await,
     )
     .await;
     w.expect_bit("alice", &r, true, "after she rewrote the policy").await;
@@ -1600,7 +1603,7 @@ async fn policy_writes_do_not_count(w: &World, tag: &str) {
     let body = json!({"execute": ["public"], "write": ["owner", "sub:bob"]}).to_string().into_bytes();
     w.must(
         "alice narrows the policy",
-        w.send("PUT", &format!("/v1/{r}/policy"), "alice", "application/json", body).await,
+        w.send("PUT", &format!("/act/{r}/policy"), "alice", "application/json", body).await,
     )
     .await;
     w.expect_bit("alice", &r, false, "a policy write by the owner does not undo bob's code").await;
@@ -1780,9 +1783,9 @@ async fn a_failed_record_read_is_never_a_creating_write() {
         let (status, body) = match kind {
             "policy" => {
                 let b = json!({"execute": ["public"], "write": ["owner", "sub:bob"]}).to_string().into_bytes();
-                w.send("PUT", &format!("/v1/{route}/policy"), "alice", "application/json", b).await
+                w.send("PUT", &format!("/act/{route}/policy"), "alice", "application/json", b).await
             }
-            _ => w.send("PUT", &format!("/v1/{route}/code"), "alice", "application/wasm", wasm_n(2)).await,
+            _ => w.send("PUT", &format!("/act/{route}/code"), "alice", "application/wasm", wasm_n(2)).await,
         };
         assert_eq!(
             status,
@@ -1812,7 +1815,7 @@ async fn a_delegated_write_is_the_grants_subjects() {
         let w = world(process, Cfg::default());
         let r = w.alices_verb(&crate::tests::grants_tests::uniq("vo"), "deleg").await;
         let redeploy = |bearer: String, exec: &'static str, n: usize| {
-            let uri = format!("/v1/modules?verb={r}&kind=action{exec}&wall_ms=30000");
+            let uri = format!("/act/modules?verb={r}&kind=action{exec}&wall_ms=30000");
             let w = &w;
             async move { w.send_bearer("POST", &uri, &bearer, "application/wasm", wasm_n(n)).await }
         };
@@ -1855,25 +1858,25 @@ async fn a_script_verbs_writers_follow_the_same_rule() {
     let w = world_on(store, "mem-js", None);
     crate::bootstrap::bootstrap_js_runner(&w.st, &runner);
     let route = format!("{}:act", crate::tests::grants_tests::uniq("vojs"));
-    let deploy = format!("/v1/modules?verb={route}&kind=action&exec=public&lang=text/javascript&wall_ms=30000");
+    let deploy = format!("/act/modules?verb={route}&kind=action&exec=public&lang=text/javascript&wall_ms=30000");
     w.must("alice deploys the script", w.send("POST", &deploy, "alice", "text/javascript", JS_A.into()).await).await;
     w.grant_bob_write(&route).await;
     w.expect_bit("alice", &route, true, "after she deployed the script and opened write to bob").await;
     w.must(
         "bob replaces the script",
-        w.send("PUT", &format!("/v1/{route}/code"), "bob", "text/javascript", JS_B.into()).await,
+        w.send("PUT", &format!("/act/{route}/code"), "bob", "text/javascript", JS_B.into()).await,
     )
     .await;
     w.expect_bit("alice", &route, false, "after bob replaced the script").await;
     let policy = json!({"execute": ["public"], "write": ["owner", "sub:bob"]}).to_string().into_bytes();
     w.must(
         "alice rewrites the policy",
-        w.send("PUT", &format!("/v1/{route}/policy"), "alice", "application/json", policy.clone()).await,
+        w.send("PUT", &format!("/act/{route}/policy"), "alice", "application/json", policy.clone()).await,
     )
     .await;
     w.expect_bit("alice", &route, false, "after alice's policy write: it is not a code write").await;
     faulty.fail_deployment_read(&crate::registry::canonical_route(&route));
-    let (status, body) = w.send("PUT", &format!("/v1/{route}/policy"), "alice", "application/json", policy).await;
+    let (status, body) = w.send("PUT", &format!("/act/{route}/policy"), "alice", "application/json", policy).await;
     assert_eq!(
         status,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1883,7 +1886,7 @@ async fn a_script_verbs_writers_follow_the_same_rule() {
     w.expect_bit("alice", &route, false, "after the refused write").await;
     w.must(
         "alice puts the script back",
-        w.send("PUT", &format!("/v1/{route}/code"), "alice", "text/javascript", JS_A.into()).await,
+        w.send("PUT", &format!("/act/{route}/code"), "alice", "text/javascript", JS_A.into()).await,
     )
     .await;
     w.expect_bit("alice", &route, true, "after her own code write").await;

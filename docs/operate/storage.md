@@ -168,7 +168,7 @@ A verb that exceeds its own limit fails with `429` (fuel), `504` (wall clock) or
 
 ### Query cost
 
-A verb's `object.query`, the native `query` capability and the `GET /v1` listing page through a path prefix. The listing is always in path order; the other two can order by a property.
+A verb's `object.query`, the native `query` capability and the `GET /act` listing page through a path prefix. The listing is always in path order; the other two can order by a property.
 
 - **Path order** (no `orderBy`): on the filesystem and memory stores a page after the first starts at its cursor in the sorted path index, so it reads about two pages of objects (at least 65) when most of them are readable. A page where few are readable examines up to 10,000 rows, and the first page of a descending query reads the whole prefix.
 - **Property order** (`orderBy` set): no store keeps an index over property values. The filesystem and memory stores read every object under the prefix once per page and hold about 10,000 rows in memory, not the whole prefix. They do not read the prefix again when access control or the predicate leaves the page short. PostgreSQL scans and sorts the matching prefix in SQL on each call, and a page that filtering leaves short can take several calls, one per batch (64 rows, or twice the page size when larger). A property whose read access depends on the row (an `owner` or `prop:` ACL) is the exception on every store: each row is placed by what the caller may read on it, so PostgreSQL reads the prefix in path order, 256 rows per query, and keeps only the page's window in memory, as the other stores do. Either way the cost of walking a collection grows with the prefix size times the pages walked.
@@ -204,7 +204,7 @@ A filesystem host rebuilds the tally at every start.
 
 ## Backup and restore
 
-A filesystem store is backed up by taking a snapshot: a directory that is itself a valid store root. PostgreSQL is backed up with the database's own tools. Both are covered below, along with what a snapshot leaves out and why you should only restore snapshots you trust.
+For a filesystem store, take a checkpoint and back up [the identity key](#the-identity-key) separately. Use `restactd restore` to install a trusted snapshot into a stopped host’s data directory. For PostgreSQL, use the database’s own backup tools.
 
 ### Filesystem store: take a snapshot
 
@@ -242,15 +242,18 @@ You can also call the endpoint yourself, for example from a cron job on another 
 
 #### Interval checkpoints and retention
 
-A host can snapshot itself on a timer, with or without the HTTP endpoint:
+A filesystem host can take hourly snapshots even when the HTTP endpoint is off. This example keeps the newest 24 snapshots. Use the directory for your deployment and leave `RESTACT_DATABASE_URL` unset. Apply these settings when starting the host. Only one server can use the directory at a time.
 
 ```sh
+RESTACT_DATA_DIR=/var/lib/restact \
 RESTACT_CHECKPOINT_INTERVAL_SECS=3600 \
 RESTACT_CHECKPOINT_KEEP=24 \
   cargo run -p restactd --release
 ```
 
-`RESTACT_CHECKPOINT_INTERVAL_SECS` has a minimum of 30 seconds. `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8, `0` keeps all). The command applies the same retention when it writes into the checkpoint directory, but not when you use `--out`.
+Without a data directory or database, the host writes a diagnostic `memstore.json` dump. You cannot restore an in-memory dump. PostgreSQL does not support these checkpoints.
+
+A positive `RESTACT_CHECKPOINT_INTERVAL_SECS` has a minimum of 30 seconds. Zero or an invalid value disables the timer. `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8, `0` keeps all). The command applies the same retention when it writes into the checkpoint directory, but not when you use `--out`.
 
 Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `RESTACT_CHECKPOINT_DIR` to put them elsewhere. A stopping host finishes a checkpoint that is already copying, with no cap; see [Containers and Kubernetes](#containers-and-kubernetes) for the grace period. A live snapshot is a crash-stop image of a running store, the same state the host would recover to after a crash. That directory is on the same disk as the store by default, so copy snapshots off the machine on a schedule. Two hosts must not share one `RESTACT_CHECKPOINT_DIR`: each sweeps the directory's `.partial-*` entries when it boots, and each prunes the other's snapshots.
 
@@ -268,20 +271,22 @@ A damaged `objects.json` is never read as an empty index. The host refuses to st
 
 Stop the host first. `restactd restore` refuses to run while a server or another restactd command holds the data directory (exit 6).
 
+Set `RESTACT_DATA_DIR` to the destination. Keep the deployment’s matching `identity.key` there. On a new volume, put the separately backed-up key at `<data-dir>/identity.key` before restoring. The snapshot contains the key ID and identity mode. A mismatch can prevent startup. See [The identity key](#the-identity-key).
+
+The next boot generates a fresh `store/page-token.key`. Discard old page tokens and query cursors and restart those listings from the first page.
+
 ```sh
 restactd restore --from /var/lib/restact/snapshots/checkpoint-1792512000-0
 # /var/lib/restact/pre-restore-1792512100
 ```
 
-The command copies the snapshot into a staging directory inside the data directory and verifies it. It checks that every file parses, that every blob matches its hash, and that every blob a deployment or object refers to is present. Only then does it move the current store aside into `pre-restore-<unix-time>` and move the snapshot's files into place. The printed path is that `pre-restore-<unix-time>` directory, which is itself a complete store, so `restactd restore --from` that path undoes the restore. The command never deletes it; remove it when you no longer need it. A snapshot that fails verification leaves the data directory untouched (exit 1).
+The command copies the snapshot into a staging directory inside the data directory and verifies it. It checks that every file parses, that every blob matches its hash, and that every blob a deployment or object refers to is present. Only then does it move the current store aside into `pre-restore-<unix-time>` and move the snapshot's files into place. The printed path is the `pre-restore-<unix-time>` directory. Pass it to `restactd restore --from` to recover the previous store. The command never deletes it; remove it when you no longer need it. A snapshot that fails verification leaves the data directory untouched (exit 1).
 
 If a restore is cut off partway, the data directory holds `RESTORE-IN-PROGRESS.json` and the host refuses to start. Run `restactd restore --from` with the same snapshot again: it rolls back the interrupted run and restores afresh.
 
 `restore` creates a missing data directory, so it also restores onto a fresh volume. It refuses (exit 2) a directory that holds files that are not part of a store, so a wrong `RESTACT_DATA_DIR` is not overwritten. `--from` may not be the data directory or lie inside its `store/` directory. The same exit codes as `checkpoint` apply, minus 4 and 5.
 
-To restore by hand, stop the host and either set `RESTACT_DATA_DIR` to the snapshot directory, or empty the data directory's store files and copy the snapshot's over them. Keep the old files until the restored host answers. Because a snapshot is a valid store root, the first option works as it stands, but the host then writes into the snapshot, so copy it first if you want to keep it.
-
-Test a restore before you need it. Restore a snapshot into a scratch directory, start a host against it on another port, and check that `GET /v1` and a verb you care about answer.
+Keep the snapshot intact. Let `restactd restore` verify the files and move the old store aside. Test recovery in a separate data directory with the matching identity key and mode. Start the restored host on a free loopback port and check that `GET /act` and a verb you care about answer.
 
 ### Containers and Kubernetes
 

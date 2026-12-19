@@ -1,52 +1,79 @@
 # The model in one page
 
-restactd serves objects over HTTP. Each object has data and verbs: small programs you upload that run in a sandbox on the server. You read and write the data with ordinary `GET` and `PUT`, and you run a verb by naming it after the object with a colon.
+Take the book club’s [quickstart](../start/quickstart.md) URL apart.
+In `GET /act/library:shortlist?input=300`, **library** names the object,
+**shortlist** names a program attached to it and **300** is the input for
+this call. REST:ACT calls the program a **verb**.
 
-## An example
+## One object, two verbs
 
-This verb counts how many times an object has been viewed. It is JavaScript, so there is nothing to compile.
+The club creates the library with `PUT /act/library`. Its `books` property
+holds an array of titles and page counts. A plain `GET /act/library` reads
+the data back.
 
-```js
-function invoke(input) {
-  const n = Number(obj.get("views") ?? "0") + 1;   // read this object's "views" property
-  obj.set("views", String(n));                      // write it back
-  return `views: ${n}`;
-}
-```
+The club adds two verbs with [`POST /act/modules`](../http-api.md#deploy-a-verb).
+Each has a different job.
 
-Upload it as an action bound to any object under `profiles/`, then call it. A script verb answers `application/json` unless it declares another type, and this one returns text, so it sets `produces=text/plain`:
+| | `library:shortlist` | `library:pick` |
+|---|---|---|
+| Kind | Function | Action |
+| Call | `GET /act/library:shortlist?input=300` | `POST /act/library:pick` |
+| Input | The page limit in the URL | The title in the request body |
+| Effect | Reads `books` and returns the titles that fit | Saves the title in `lastPick` |
 
-```sh
-curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript&produces=text/plain'
+The server enforces that distinction. A function can’t write data, publish an
+event or call an action. Its response can be cached and revalidated. An action
+can make changes if it has permission. Using the wrong method for either verb
+returns `405`.
 
-curl -X POST localhost:8080/v1/profiles/ada:view      # views: 1
-curl -X POST localhost:8080/v1/profiles/ada:view      # views: 2
-curl localhost:8080/v1/profiles/ada                   # the object's data, now holding "views"
-```
+Both verbs return JSON. JavaScript and Python verbs declare `application/json`
+by default. For a verb that returns plain text, set `produces=text/plain` when
+you deploy it.
 
-The verb is deployed once, at the pattern `profiles/{id}:view`. It runs against whichever object you name, here `profiles/ada`, and `obj` is that object's data. A different `profiles/<name>` gets its own counter. The JavaScript tier needs the shared runner component; see [Language tiers](language-tiers.md).
+## Change the rule, keep the link
 
-## The pieces
+At first the filter returns `["Dune Messiah","Foundation"]`. Choosing
+*Foundation* changes the library’s data. The filter still returns both books
+because all it checks is the page count.
 
-An object is addressed by a path. A path has three forms:
+The verb’s code has its own URL. The author sends the revised filter to
+`PUT /act/library:shortlist/code`. Now it reads `lastPick` as well as `books`,
+so the very same `GET` returns `["Dune Messiah"]`. When the club picks
+something else, *Foundation* becomes eligible again.
 
-```text
-/v1/<obj>                     the object's data
-/v1/<obj>:<verb>              run a verb on the object
-/v1/<obj>:<verb>/<property>   a property of the verb: code, policy, meta, props, history, rollback
-```
+The verb also has a [policy, metadata and version history](../http-api.md#verb-properties).
+To use the same rule across several libraries, bind one verb to a
+[route pattern](verbs-and-objects.md) such as `clubs/{id}:shortlist`.
+Each call works on the concrete object named in the URL.
 
-A verb is either a function or an action. A function has no side effects and runs on `GET`, so responses can be cached. An action may change state and runs on `POST`. The host enforces the method: `POST` to a function or `GET` to an action returns `405`. See [Verbs, objects and routes](verbs-and-objects.md).
+## Whose permissions count?
 
-A verb runs inside a WebAssembly sandbox with no authority except what it declares. It cannot open files or sockets. It can write a log line, and, if it imports them, read and write object data or call other verbs. See [Capabilities and budgets](capabilities-and-budgets.md).
+On a server with authentication, a new verb is private to its deployer by
+default. The owner can let other people run it by changing its `execute`
+policy. The server still checks access to the data on each call.
 
-By default a verb runs as the caller. Whatever the caller could not do through the HTTP API directly, the verb cannot do either; a verb deployed with `runs_as=owner` runs with its owner's authority instead. The caller also pays: every invocation draws on a fuel, time and memory budget, and a tree of verbs calling verbs shares one. See [Identity and authority](identity-and-authority.md).
+By default, the verb acts as the **caller**. A member allowed to read the
+library and run both verbs can get a shortlist. To save a pick, they also
+need permission to write `lastPick`. A verb explicitly deployed with
+`runs_as=owner` uses its owner’s identity without the owner’s roles or
+scopes. The caller still needs permission to run it. See [Identity and authority](identity-and-authority.md).
 
-A client learns what a server supports from the discovery document at `/.well-known/restact` instead of assuming. Optional features are advertised there, and a request for an optional behaviour the server lacks returns `501`. A component that imports an interface the server does not offer is refused at upload with `403 disallowed-import`. See [Discovery and optional features](discovery.md).
+## What can the program do?
 
-## Where to go next
+A **capability** gives the verb a way to ask the server to do something.
+For example, the object capability supplies `obj.get("books")` in JavaScript.
+The server checks access when the verb asks. Uploaded code has no direct
+access to the server’s files or network sockets.
 
-- To run a verb of your own: [Quickstart](../start/quickstart.md).
-- To see how a request is handled: [Request lifecycle](../architecture/request-lifecycle.md).
-- To judge the security properties: [Security model](../architecture/security-model.md).
+If one verb [calls another](../guides/composition.md), the calls share a
+compute budget and a deadline. Each verb has its own memory limit.
+[Capabilities and budgets](capabilities-and-budgets.md) explains what happens
+when a call runs out.
+
+## How does a client find a verb?
+
+`GET /.well-known/restact` lists the verbs visible to the caller. Check
+`service.features` for optional features and `service.acceptedSourceLanguages`
+before uploading code. [Discovery](discovery.md) also explains how to get
+the live OpenAPI description. To follow a call through the server, see the
+[request lifecycle](../architecture/request-lifecycle.md).

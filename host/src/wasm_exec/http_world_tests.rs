@@ -93,7 +93,7 @@ async fn http_upload_of_a_component_importing_response_is_403_disallowed_import(
         let bytes = verb_component(&format!(r#"(import "rest-act:plugin/{iface}@0.1.0" (instance))"#));
         let r = Request::builder()
             .method("POST")
-            .uri(format!("/v1/modules?verb=http/{iface}:probe&kind=action"))
+            .uri(format!("/act/modules?verb=http/{iface}:probe&kind=action"))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(bytes))
             .unwrap();

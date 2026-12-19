@@ -284,6 +284,13 @@ impl Executor for RecordExec {
     ) -> Result<bool, InvokeError> {
         self.inner.object_put_blob_origin(p, who, ct, bytes, pre, origin)
     }
+    fn object_access(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> Result<Option<crate::executors::ObjectAccess>, InvokeError> {
+        self.inner.object_access(p, who)
+    }
     fn object_provenance(
         &self,
         p: &str,
@@ -445,12 +452,12 @@ fn rig() -> (Arc<crate::app_state::AppState>, Arc<RecordExec>, String) {
     (st, exec, object)
 }
 
-/// An HTTP accessor reached by `PUT /v1/<obj>` gets an accessor entry whose request context holds none of
+/// An HTTP accessor reached by `PUT /act/<obj>` gets an accessor entry whose request context holds none of
 /// the request's header fields, even though the request carried a declared one.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_http_accessor_is_dispatched_with_an_accessor_entry_and_none_of_the_headers() {
     let (st, exec, object) = rig();
-    send(&st, "PUT", &format!("/v1/{object}")).await;
+    send(&st, "PUT", &format!("/act/{object}")).await;
     let seen = exec.seen.lock().unwrap();
     let s = seen.iter().find(|s| s.route.ends_with(":update")).unwrap_or_else(|| {
         panic!("the accessor was not dispatched: {:?}", seen.iter().map(|s| &s.route).collect::<Vec<_>>())
@@ -465,19 +472,19 @@ async fn an_http_accessor_is_dispatched_with_an_accessor_entry_and_none_of_the_h
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verb_route_request_is_a_route_entry_carrying_its_headers() {
     let (st, exec, object) = rig();
-    send(&st, "POST", &format!("/v1/{object}:probe")).await;
+    send(&st, "POST", &format!("/act/{object}:probe")).await;
     let seen = exec.seen.lock().unwrap();
     let s = seen.iter().find(|s| s.route.ends_with(":probe")).expect("the verb was dispatched");
     assert_eq!(s.kind, EntryKind::Route);
     assert_eq!(s.ctx_header.as_deref(), Some("push"));
 }
 
-/// The GET accessor site: a `:get` function serving `GET /v1/<obj>` is also an accessor entry with none
+/// The GET accessor site: a `:get` function serving `GET /act/<obj>` is also an accessor entry with none
 /// of the request's header fields.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_http_get_accessor_is_dispatched_with_an_accessor_entry_and_none_of_the_headers() {
     let (st, exec, object) = rig();
-    send(&st, "GET", &format!("/v1/{object}")).await;
+    send(&st, "GET", &format!("/act/{object}")).await;
     let seen = exec.seen.lock().unwrap();
     let s = seen.iter().find(|s| s.route.ends_with(":get")).unwrap_or_else(|| {
         panic!("the accessor was not dispatched: {:?}", seen.iter().map(|s| &s.route).collect::<Vec<_>>())

@@ -907,7 +907,7 @@ impl<S: SecretStore> GrantSession<S> {
         })?;
 
         let client = http_client(&rec.url)?;
-        let url = format!("{}/v1/tokens/exchange", trim_url(&rec.url));
+        let url = format!("{}/act/tokens/exchange", trim_url(&rec.url));
         let body = form_body(&[
             ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
             ("subject_token", &rec.grant_id),
@@ -1069,7 +1069,7 @@ pub async fn create_and_redeem(
     let a = send(
         &client,
         reqwest::Method::POST,
-        &format!("{base}/v1/tokens/grants"),
+        &format!("{base}/act/tokens/grants"),
         Some(bearer),
         Some(("application/json", create.to_string().into_bytes())),
     )
@@ -1145,7 +1145,7 @@ async fn redeem(
     let a = send(
         client,
         reqwest::Method::POST,
-        &format!("{base}/v1/tokens/grants/redeem"),
+        &format!("{base}/act/tokens/grants/redeem"),
         None,
         Some(("application/json", body.to_string().into_bytes())),
     )
@@ -1172,7 +1172,7 @@ pub enum Revoked {
     AlreadyGone,
 }
 
-/// `DELETE /v1/tokens/grants/{id}` with the user's bearer: 204 is `Deleted`, 404 `AlreadyGone`.
+/// `DELETE /act/tokens/grants/{id}` with the user's bearer: 204 is `Deleted`, 404 `AlreadyGone`.
 pub async fn revoke(url: &str, bearer: &str, grant_id: &str, allow_plaintext: bool) -> Result<Revoked, GrantError> {
     check_url(url, allow_plaintext)?;
     if !valid_grant_id(grant_id) {
@@ -1182,7 +1182,7 @@ pub async fn revoke(url: &str, bearer: &str, grant_id: &str, allow_plaintext: bo
     let a = send(
         &http_client(base)?,
         reqwest::Method::DELETE,
-        &format!("{base}/v1/tokens/grants/{grant_id}"),
+        &format!("{base}/act/tokens/grants/{grant_id}"),
         Some(bearer),
         None,
     )

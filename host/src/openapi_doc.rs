@@ -270,7 +270,7 @@ fn disambiguate_path_params(object_path: &str) -> (String, Vec<String>) {
     (segs.join("/"), names)
 }
 
-/// The OpenAPI `paths` object: one `/v1/<route>` entry per deployed verb, keyed
+/// The OpenAPI `paths` object: one `/act/<route>` entry per deployed verb, keyed
 /// on the verb's route (unique across the registry — disambiguated further
 /// here for any `{id}` duplicates within one route, see
 /// `disambiguate_path_params`), with a single method chosen by the verb's
@@ -287,7 +287,7 @@ fn openapi_paths(
         let descriptor = crate::discovery::verb_descriptor_redacted(&vi);
         let (object_path, verb) = crate::wasm_exec::split_route(&vi.route);
         let (disambiguated_path, param_names) = disambiguate_path_params(object_path);
-        let path_key = format!("/v1/{disambiguated_path}:{verb}");
+        let path_key = format!("/act/{disambiguated_path}:{verb}");
         let mut op = verb_operation(method, &vi.route, vi.kind, descriptor.clone(), &param_names);
         comps.extend(apply_schemas(&mut op, &path_key, method, vi.kind, &descriptor));
         paths.insert(path_key, serde_json::json!({ method: op }));
@@ -608,7 +608,7 @@ mod tests {
                 "openapi": "3.1.0",
                 "info": {},
                 "paths": {
-                    "/v1/api:wc": {
+                    "/act/api:wc": {
                         "get": {
                             "operationId": "operatorsWordCount",
                             "x-restact-verb": { "stale": true },
@@ -619,13 +619,13 @@ mod tests {
             });
             let mut generated = serde_json::Map::new();
             generated.insert(
-                "/v1/api:wc".to_string(),
+                "/act/api:wc".to_string(),
                 serde_json::json!({
                     "get": { "x-restact-verb": { "kind": "function" }, "operationId": "generated" }
                 }),
             );
             let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
-            let op = &merged["paths"]["/v1/api:wc"]["get"];
+            let op = &merged["paths"]["/act/api:wc"]["get"];
             // The operator's own fields survive…
             assert_eq!(op["operationId"], "operatorsWordCount");
             assert_eq!(op["responses"]["200"]["description"], "operator's own");
@@ -639,23 +639,23 @@ mod tests {
                 "openapi": "3.1.0",
                 "info": {},
                 "paths": {
-                    "/v1/library/book/{id}": {
+                    "/act/library/book/{id}": {
                         "get": { "operationId": "readBook" }
                     }
                 }
             });
             let mut generated = serde_json::Map::new();
             generated.insert(
-                "/v1/library/book/{id}".to_string(),
+                "/act/library/book/{id}".to_string(),
                 serde_json::json!({ "post": { "x-restact-verb": { "kind": "action" } } }),
             );
             let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
             assert_eq!(
-                merged["paths"]["/v1/library/book/{id}"]["get"]["operationId"], "readBook",
+                merged["paths"]["/act/library/book/{id}"]["get"]["operationId"], "readBook",
                 "the operator's existing method is untouched"
             );
             assert_eq!(
-                merged["paths"]["/v1/library/book/{id}"]["post"]["x-restact-verb"]["kind"], "action",
+                merged["paths"]["/act/library/book/{id}"]["post"]["x-restact-verb"]["kind"], "action",
                 "the generated method is inserted beside it"
             );
         }
@@ -665,11 +665,11 @@ mod tests {
             let base = serde_json::json!({ "openapi": "3.1.0", "info": {}, "paths": {} });
             let mut generated = serde_json::Map::new();
             generated.insert(
-                "/v1/api:run".to_string(),
+                "/act/api:run".to_string(),
                 serde_json::json!({ "post": { "x-restact-verb": { "kind": "action" } } }),
             );
             let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
-            assert_eq!(merged["paths"]["/v1/api:run"]["post"]["x-restact-verb"]["kind"], "action");
+            assert_eq!(merged["paths"]["/act/api:run"]["post"]["x-restact-verb"]["kind"], "action");
         }
 
         // Leaves undeployed documented routes untouched.
@@ -681,7 +681,7 @@ mod tests {
                 "openapi": "3.1.0",
                 "info": {},
                 "paths": {
-                    "/v1/library/author/{id}": {
+                    "/act/library/author/{id}": {
                         "get": { "operationId": "readAuthor" },
                         "delete": {
                             "operationId": "deleteAuthor",
@@ -691,8 +691,8 @@ mod tests {
                 }
             });
             let merged = merge_openapi_base(&base, serde_json::json!({}), &serde_json::Map::new());
-            assert_eq!(merged["paths"]["/v1/library/author/{id}"]["get"]["operationId"], "readAuthor");
-            assert_eq!(merged["paths"]["/v1/library/author/{id}"]["delete"]["x-restact-verb"]["name"], "delete");
+            assert_eq!(merged["paths"]["/act/library/author/{id}"]["get"]["operationId"], "readAuthor");
+            assert_eq!(merged["paths"]["/act/library/author/{id}"]["delete"]["x-restact-verb"]["name"], "delete");
         }
 
         // Panic-free over a non-object base.
@@ -701,9 +701,9 @@ mod tests {
             // only — the merge itself must never panic).
             let base = serde_json::json!("not an object");
             let mut generated = serde_json::Map::new();
-            generated.insert("/v1/api:run".to_string(), serde_json::json!({ "post": {} }));
+            generated.insert("/act/api:run".to_string(), serde_json::json!({ "post": {} }));
             let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
-            assert!(merged["paths"]["/v1/api:run"]["post"].is_object());
+            assert!(merged["paths"]["/act/api:run"]["post"].is_object());
         }
     }
 

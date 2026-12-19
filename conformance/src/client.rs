@@ -54,14 +54,14 @@ fn unbrace(s: &str) -> String {
 /// refusals clear it, because the absent object is what they measure.
 pub static ANCHOR_DEPLOYS: AtomicBool = AtomicBool::new(false);
 
-/// The object a deploy request anchors to, from `POST /v1/modules?verb=<route>` or `PUT /v1/<route>/code`; `None` for any
+/// The object a deploy request anchors to, from `POST /act/modules?verb=<route>` or `PUT /act/<route>/code`; `None` for any
 /// other request, an unbound route, or one that starts with a wildcard (a coupled server refuses that one outright).
 fn deploy_anchor(method: &str, path: &str) -> Option<String> {
     let route = if method.eq_ignore_ascii_case("POST") {
-        let query = path.strip_prefix("/v1/modules?")?;
+        let query = path.strip_prefix("/act/modules?")?;
         unbrace(query.split('&').find_map(|kv| kv.strip_prefix("verb="))?)
     } else if method.eq_ignore_ascii_case("PUT") {
-        unbrace(path.strip_prefix("/v1/")?.strip_suffix("/code")?)
+        unbrace(path.strip_prefix("/act/")?.strip_suffix("/code")?)
     } else {
         return None;
     };
@@ -78,7 +78,7 @@ pub fn anchor_path(route: &str) -> Option<String> {
 }
 
 pub fn is_setup_route(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/v1/") else { return false };
+    let Some(rest) = path.strip_prefix("/act/") else { return false };
     if rest.starts_with("conf/") {
         return true;
     }
@@ -421,7 +421,7 @@ impl Client {
         self.send(method, &target, headers, body)
     }
 
-    /// Send a request. `path` is either a path (`/v1/x`) or an absolute URL; follow a reference
+    /// Send a request. `path` is either a path (`/act/x`) or an absolute URL; follow a reference
     /// the server returned with `send_ref`, not this.
     pub fn send(
         &self,
@@ -462,7 +462,7 @@ impl Client {
                 // so stored data is never overwritten, even by a server whose read lags its write.
                 let auth: Vec<(&str, &str)> =
                     headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).copied().collect();
-                let path = format!("/v1/{obj}");
+                let path = format!("/act/{obj}");
                 match self.send_any("GET", &path, &auth, None) {
                     Ok(g) if g.status == 404 => {
                         let mut put = auth;
@@ -648,7 +648,7 @@ pub(crate) mod tests {
     #[test]
     fn deploy_anchoring_and_setup_route_matching() {
         let _g = FLAGS.lock().unwrap_or_else(|e| e.into_inner());
-        let deploy = "/v1/modules?verb=conf/%7Bid%7D:item&kind=function";
+        let deploy = "/act/modules?verb=conf/%7Bid%7D:item&kind=function";
         ANCHOR_DEPLOYS.store(false, Ordering::Relaxed);
         let (addr, seen) = recorder(404);
         Client::new(format!("http://{addr}"), None).send("POST", deploy, &[], Some(b"x")).expect("send");
@@ -658,26 +658,26 @@ pub(crate) mod tests {
         Client::new(format!("http://{addr}"), None).send("POST", deploy, &[], Some(b"x")).expect("send");
         assert_eq!(
             *seen.lock().expect("lock"),
-            vec!["GET /v1/conf".to_string(), "PUT /v1/conf".to_string(), format!("POST {deploy}")]
+            vec!["GET /act/conf".to_string(), "PUT /act/conf".to_string(), format!("POST {deploy}")]
         );
         let (addr, seen) = recorder(200);
         Client::new(format!("http://{addr}"), None).send("POST", deploy, &[], Some(b"x")).expect("send");
-        assert_eq!(*seen.lock().expect("lock"), vec!["GET /v1/conf".to_string(), format!("POST {deploy}")]);
+        assert_eq!(*seen.lock().expect("lock"), vec!["GET /act/conf".to_string(), format!("POST {deploy}")]);
         ANCHOR_DEPLOYS.store(false, Ordering::Relaxed);
 
         let anchor_cases: &[(&str, &str, Option<&str>)] = &[
-            ("POST", "/v1/modules?verb=conf:run&calls=conf:other", Some("conf")),
-            ("POST", "/v1/modules?kind=action&verb=conf/%7Bid%7D:item", Some("conf")),
-            ("POST", "/v1/modules?verb=conf/1/%7Bid%7D:crossa", Some("conf/1")),
-            ("POST", "/v1/modules?verb=conf/%7Bid%7D/p:crossa", Some("conf")),
-            ("PUT", "/v1/confdesc:v/code", Some("confdesc")),
-            ("PUT", "/v1/confhk/%7Bid%7D:onChange/code", Some("confhk")),
-            ("POST", "/v1/modules?verb=:rootping", None),
-            ("POST", "/v1/modules?verb=%7Bid%7D:objlead", None),
-            ("PUT", "/v1/:confrootr/code", None),
-            ("GET", "/v1/modules?verb=conf:run", None),
-            ("PUT", "/v1/conf/policy", None),
-            ("POST", "/v1/conf:run", None),
+            ("POST", "/act/modules?verb=conf:run&calls=conf:other", Some("conf")),
+            ("POST", "/act/modules?kind=action&verb=conf/%7Bid%7D:item", Some("conf")),
+            ("POST", "/act/modules?verb=conf/1/%7Bid%7D:crossa", Some("conf/1")),
+            ("POST", "/act/modules?verb=conf/%7Bid%7D/p:crossa", Some("conf")),
+            ("PUT", "/act/confdesc:v/code", Some("confdesc")),
+            ("PUT", "/act/confhk/%7Bid%7D:onChange/code", Some("confhk")),
+            ("POST", "/act/modules?verb=:rootping", None),
+            ("POST", "/act/modules?verb=%7Bid%7D:objlead", None),
+            ("PUT", "/act/:confrootr/code", None),
+            ("GET", "/act/modules?verb=conf:run", None),
+            ("PUT", "/act/conf/policy", None),
+            ("POST", "/act/conf:run", None),
         ];
         for (method, path, want) in anchor_cases {
             assert_eq!(deploy_anchor(method, path).as_deref(), *want, "{method} {path}");
@@ -685,39 +685,39 @@ pub(crate) mod tests {
 
         for r in SETUP_ROUTES {
             for suffix in ["", "/policy", "/meta", "?x=1"] {
-                assert!(is_setup_route(&format!("/v1/{r}{suffix}")), "{r}{suffix} must be a setup route");
+                assert!(is_setup_route(&format!("/act/{r}{suffix}")), "{r}{suffix} must be a setup route");
             }
         }
-        assert!(is_setup_route("/v1/conf/%7Bid%7D:item"));
+        assert!(is_setup_route("/act/conf/%7Bid%7D:item"));
         for r in ["conf:keep", "conf:c10", "conf:runner", "conf:born"] {
-            assert!(!is_setup_route(&format!("/v1/{r}")), "{r} is not deployed by setup");
-            assert!(!is_setup_route(&format!("/v1/{r}/policy")), "{r}/policy is not deployed by setup");
+            assert!(!is_setup_route(&format!("/act/{r}")), "{r} is not deployed by setup");
+            assert!(!is_setup_route(&format!("/act/{r}/policy")), "{r}/policy is not deployed by setup");
         }
     }
 
     #[test]
     fn join_base_resolve_ref_and_location_id() {
         for (base, path, want) in [
-            ("http://h/restact", "/v1/a", "http://h/restact/v1/a"),
-            ("http://h", "/v1/a", "http://h/v1/a"),
+            ("http://h/restact", "/act/a", "http://h/restact/act/a"),
+            ("http://h", "/act/a", "http://h/act/a"),
             ("http://h/restact", "/.well-known/restact", "http://h/restact/.well-known/restact"),
-            ("http://h/restact/", "/v1/a", "http://h/restact/v1/a"),
-            ("http://h/", "/v1/a", "http://h/v1/a"),
+            ("http://h/restact/", "/act/a", "http://h/restact/act/a"),
+            ("http://h/", "/act/a", "http://h/act/a"),
         ] {
             assert_eq!(join_base(base, path), want, "join_base({base:?}, {path:?})");
         }
 
         for (req, reference, want) in [
-            ("http://h/restact/v1/a:act", "/restact/operations/1", "http://h/restact/operations/1"),
-            ("http://h/v1/a:act", "/operations/1", "http://h/operations/1"),
-            ("http://h/restact/v1/a", "http://other/x/y", "http://other/x/y"),
-            ("http://h/restact/v1/a:act", "op/1", "http://h/restact/v1/op/1"),
-            ("http://h/restact/v1/a:act?x=1", "../operations/1", "http://h/restact/operations/1"),
-            ("http://h/restact/v1/a:act?x=1", "./g", "http://h/restact/v1/g"),
-            ("http://h/restact/v1/a:act?x=1", "?y", "http://h/restact/v1/a:act?y"),
-            ("http://h/restact/v1/a:act?x=1", "", "http://h/restact/v1/a:act?x=1"),
-            ("http://h/restact/v1/a:act?x=1", "/restact/./g", "http://h/restact/g"),
-            ("http://h/restact/v1/a:act?x=1", "g/../h", "http://h/restact/v1/h"),
+            ("http://h/restact/act/a:act", "/restact/operations/1", "http://h/restact/operations/1"),
+            ("http://h/act/a:act", "/operations/1", "http://h/operations/1"),
+            ("http://h/restact/act/a", "http://other/x/y", "http://other/x/y"),
+            ("http://h/restact/act/a:act", "op/1", "http://h/restact/act/op/1"),
+            ("http://h/restact/act/a:act?x=1", "../operations/1", "http://h/restact/operations/1"),
+            ("http://h/restact/act/a:act?x=1", "./g", "http://h/restact/act/g"),
+            ("http://h/restact/act/a:act?x=1", "?y", "http://h/restact/act/a:act?y"),
+            ("http://h/restact/act/a:act?x=1", "", "http://h/restact/act/a:act?x=1"),
+            ("http://h/restact/act/a:act?x=1", "/restact/./g", "http://h/restact/g"),
+            ("http://h/restact/act/a:act?x=1", "g/../h", "http://h/restact/act/h"),
         ] {
             assert_eq!(resolve_ref(req, reference), want, "resolve_ref({req:?}, {reference:?})");
         }
@@ -786,7 +786,7 @@ pub(crate) mod tests {
             }
         }
 
-        let req = "http://h/restact/v1/conf:run";
+        let req = "http://h/restact/act/conf:run";
         for (reference, want) in [
             ("/restact/operations/7/", Some("7")),
             ("/restact/operations/7?x=1#f", Some("7")),
@@ -832,20 +832,20 @@ pub(crate) mod tests {
     fn prefixed_base_trailing_slash_and_async_location_follow() {
         let (addr, seen) = stub("/restact/operations/1");
         let c = Client::new(format!("http://{addr}/restact/"), None);
-        let r = c.send("GET", "/v1/a", &[], None).expect("send");
+        let r = c.send("GET", "/act/a", &[], None).expect("send");
         assert_eq!(r.status, 200);
-        assert_eq!(*seen.lock().expect("lock"), vec!["/restact/v1/a".to_string()]);
+        assert_eq!(*seen.lock().expect("lock"), vec!["/restact/act/a".to_string()]);
 
         let (addr, seen) = stub("/restact/operations/1");
         let c = Client::new(format!("http://{addr}/restact"), None);
-        let r = c.send("POST", "/v1/a:act", &[], Some(b"{}")).expect("send");
+        let r = c.send("POST", "/act/a:act", &[], Some(b"{}")).expect("send");
         assert_eq!(r.status, 202);
         let loc = r.location.expect("the stub sent a Location");
-        let r2 = c.send_ref("GET", &loc, "/v1/a:act", &[], None).expect("follow");
+        let r2 = c.send_ref("GET", &loc, "/act/a:act", &[], None).expect("follow");
         assert_eq!(r2.status, 200);
         assert_eq!(
             *seen.lock().expect("lock"),
-            vec!["/restact/v1/a:act".to_string(), "/restact/operations/1".to_string()]
+            vec!["/restact/act/a:act".to_string(), "/restact/operations/1".to_string()]
         );
     }
 
@@ -879,7 +879,7 @@ pub(crate) mod tests {
             .send_ref(
                 "GET",
                 &format!("{other_origin}/x"),
-                "/v1/a",
+                "/act/a",
                 &[("Authorization", "Bearer alice"), ("x-keep", "1")],
                 None,
             )
@@ -894,7 +894,7 @@ pub(crate) mod tests {
         let (origin, heads) = recording_server();
         let c = Client::new(format!("{origin}/restact"), Some("secret-token".into()));
         for reference in ["/restact", "/restact/operations/7", "../operations/7"] {
-            let r = c.send_ref("GET", reference, "/v1/a:act", &[], None).expect("send");
+            let r = c.send_ref("GET", reference, "/act/a:act", &[], None).expect("send");
             assert_eq!(r.status, 200);
         }
         {
@@ -921,7 +921,7 @@ pub(crate) mod tests {
         for reference in outside_cases {
             let before = heads.lock().expect("lock").len();
             let r = c
-                .send_ref("GET", reference, "/v1/a:act", &[("Authorization", "Bearer alice"), ("x-keep", "1")], None)
+                .send_ref("GET", reference, "/act/a:act", &[("Authorization", "Bearer alice"), ("x-keep", "1")], None)
                 .expect("send");
             assert_eq!(r.status, 200);
             let seen = heads.lock().expect("lock");
@@ -937,7 +937,7 @@ pub(crate) mod tests {
         // With no base prefix, same-origin reference keeps credentials.
         let before = heads.lock().expect("lock").len();
         let root = Client::new(origin, Some("secret-token".into()));
-        root.send_ref("GET", "/anything/at/all", "/v1/a:act", &[], None).expect("send");
+        root.send_ref("GET", "/anything/at/all", "/act/a:act", &[], None).expect("send");
         let seen = heads.lock().expect("lock");
         assert_eq!(seen.len(), before + 1);
         assert!(seen[before].contains("authorization: bearer secret-token"), "{}", seen[before]);
@@ -979,7 +979,7 @@ pub(crate) mod tests {
         for round in 0..5 {
             let c = Client::new(base_len.clone(), None);
             let r = c
-                .send("POST", "/v1/modules", &[("content-type", "application/octet-stream")], Some(&body))
+                .send("POST", "/act/modules", &[("content-type", "application/octet-stream")], Some(&body))
                 .unwrap_or_else(|e| panic!("content-length round {round}: the 413 on the wire went unread: {e}"));
             assert_eq!(r.status, 413, "round {round}");
             assert!(r.body.contains("too-large") && r.body.ends_with('}'), "round {round}: {}", r.body);
@@ -990,7 +990,7 @@ pub(crate) mod tests {
         for round in 0..5 {
             let c = Client::new(base_close.clone(), None);
             let r =
-                c.send("POST", "/v1/modules", &[], Some(&body)).unwrap_or_else(|e| panic!("close round {round}: {e}"));
+                c.send("POST", "/act/modules", &[], Some(&body)).unwrap_or_else(|e| panic!("close round {round}: {e}"));
             assert_eq!(r.status, 413, "round {round}");
             assert_eq!(r.body, "{\"restact_code\":\"too-large\"}", "round {round}");
         }
@@ -999,7 +999,7 @@ pub(crate) mod tests {
         let base_empty = early_responder("");
         let start = std::time::Instant::now();
         let c = Client::new(base_empty, None);
-        let e = match c.send("POST", "/v1/modules", &[], Some(&body)) {
+        let e = match c.send("POST", "/act/modules", &[], Some(&body)) {
             Ok(r) => panic!("no response was sent, got {}", r.status),
             Err(e) => e,
         };

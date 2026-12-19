@@ -4,8 +4,8 @@ A verb is itself an object; its facets are properties operated on with plain
 HTTP. Discover what exists and which methods each accepts — never guess:
 
 ```sh
-curl -is -X OPTIONS "$BASE/v1/docs:summarize"        # 204 + Allow: the verb's method and OPTIONS
-curl -is -X OPTIONS "$BASE/v1/docs:summarize/code"   # the Allow set for a property
+curl -is -X OPTIONS "$BASE/act/docs:summarize"        # 204 + Allow: the verb's method and OPTIONS
+curl -is -X OPTIONS "$BASE/act/docs:summarize/code"   # the Allow set for a property
 ```
 
 ## `…/code` — the verb's code
@@ -31,9 +31,9 @@ nothing changes. Without the feature only `PUT …/code` honours `If-Match` and
 the others ignore it, so never rely on it there. Preconditions are checked after
 authorization: no right → `401`/`403`, never `412`.
 
-An HTTP verb's declaration (`http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret`) survives `PUT …/code` and `POST …/rollback`; change it with a `POST /v1/modules` redeploy that states it. If the operator later narrows the request-header ceiling below a stored declaration, the verb answers `501` until redeployed, naming the field unless the host now denies it.
+An HTTP verb's declaration (`http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret`) survives `PUT …/code` and `POST …/rollback`; change it with a `POST /act/modules` redeploy that states it. If the operator later narrows the request-header ceiling below a stored declaration, the verb answers `501` until redeployed, naming the field unless the host now denies it.
 
-**Prototype overrides:** `PUT /v1/docs/42:noise/code` defines `noise` *on that
+**Prototype overrides:** `PUT /act/docs/42:noise/code` defines `noise` *on that
 entity* — an override; `GET` returns the *effective* code, resolving up the
 inheritance chain.
 
@@ -44,27 +44,37 @@ echo '{"execute":["role:editor","role:admin"]}' |
   restact put docs:summarize/policy --content-type application/json   # → 204
 ```
 
-`{owner?, read, execute, write}`; each action a matcher or OR-list
+`PUT` accepts a JSON object with only `owner`, `read`, `execute` and `write`.
+Omitted actions keep their current values. Omit `owner` or repeat its exact
+value. A different owner string returns `403`. For each action, send a matcher
+string or a nonempty OR-list of up to **64 matchers**, each at most **512 bytes**
 (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:k=v`, and
-`readers:<path>` with feature `readers-matchers`). A new verb is born
-owner-only for every action on a host advertising `verb-private-default`
-(older hosts: read/execute `public`, write `owner`). An omitted action keeps its
-current value. `GET` returns an `ETag`† and `PUT` accepts `If-Match`†. Bad
-matcher → `400` (fail-closed). See the `restact-auth-tokens` skill for matcher
+`readers:<path>` with feature `readers-matchers`). An unknown key, a non-string
+owner, an invalid action value or matcher, or either limit exceeded returns
+`400 invalid-input` without changing the policy.
+
+With `verb-private-default`, a new verb starts owner-only for every action
+unless you request `exec=public` to open execution. Older hosts default to
+public reads and execution and owner-only writes. `GET` returns an `ETag`†
+and `PUT` accepts `If-Match`†. See the `restact-auth-tokens` skill for matcher
 semantics.
 
-For a `get` or `list` accessor, the `201` of `POST /v1/modules` and the `204` of
+For a `get` or `list` accessor, the `201` of `POST /act/modules` and the `204` of
 `PUT …/policy` can carry `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`
 when `execute` is narrower than the object read it fronts. An accessor's policy
 does not guard the object's other read paths; set the object's `$policy`.
 `restact` prints a `warning:` line and the bridge adds a `Warning:` block. Ignore
 unknown members.
 
-A `POST /v1/modules` of a verb named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor
+A `POST /act/modules` of a verb named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor
 dispatch on, adds a `warnings` entry (the name is an accessor, the method and path it serves, the object's
-`$policy` is the boundary) and the member `accessor-name;verb=<name>`. A `POST` of a JS source over
-163,840 bytes or a Python source over 65,536 with no `fuel` adds an entry naming `?fuel=`. `PUT …/code`
-(`204`) carries none of these.
+`$policy` is the boundary) and the member `accessor-name;verb=<name>`.
+
+Without `fuel`, a `POST` also warns above 163,840 bytes of JavaScript or 65,536 bytes of Python
+at the default 200 million fuel. A lower `RESTACT_MAX_VERB_FUEL` ceiling lowers both thresholds
+proportionally. The warning suggests increasing `?fuel=`. When the default already equals the
+ceiling, reduce the source size or ask the operator to raise the ceiling. `PUT …/code` (`204`)
+carries none of these warnings.
 
 ## `…/meta` — read-only descriptor
 
@@ -83,12 +93,12 @@ plane and in-verb `obj.get`/`obj.set`.
 
 ## Idempotent redeploys
 
-`POST /v1/modules` on a route you own **replaces** the verb — safe to re-run in
+`POST /act/modules` on a route you own **replaces** the verb — safe to re-run in
 seed scripts. With `verb-private-default` the re-run keeps the policy you set
 (`exec` overrides `execute` only); add `If-None-Match: *` (feature
 `verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. Under `strict` object binding,
-deleting the *object* (`DELETE /v1/<obj>`) cascades to every verb anchored at it.
+deleting the *object* (`DELETE /act/<obj>`) cascades to every verb anchored at it.
 
-**Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /v1/modules` redeploy on a
+**Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /act/modules` redeploy on a
 lifecycle hook (`onCreate`, `onChange`, `onDelete`) are owner-only for every caller: a non-owner
 gets `403` whatever the verb's `policy` grants, and the hook's code is left unchanged.

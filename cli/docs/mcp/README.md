@@ -64,7 +64,7 @@ by every user and process on the machine, loopback included.
 
 **One tool per verb.** Each verb the server lists for the caller becomes a tool. The server lists a
 verb only to a caller who may read or invoke it, so two callers can see different tools. A function is called
-with `GET /v1/<object>:<verb>` and an action with `POST`. A tool's input and output schemas come
+with `GET /act/<object>:<verb>` and an action with `POST`. A tool's input and output schemas come
 from the schemas the verb declared at deploy, then from the server's OpenAPI document when it
 describes the route, and otherwise accept any object. Functions are marked read-only, since the
 server refuses any write a function attempts. A problem response from the server comes back as a
@@ -92,7 +92,7 @@ otherwise:
 | Tool | What it does | Needs |
 |---|---|---|
 | `invoke_verb` | Calls any verb by its route, including one deployed after the client listed its tools. | |
-| `list_objects`, `get_object` | List and read object data (`GET /v1`, `GET /v1/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
+| `list_objects`, `get_object` | List and read object data (`GET /act`, `GET /act/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
 | `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
 | `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. A deploy whose request target would pass 65,534 bytes (the host address counts) is refused before it is sent, as a tool error that names the largest field, usually `input_schema` or `output_schema`. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
 | `get_verb`, `verb_history` | A verb's descriptor, policy and, with `source: true`, its source; its deploy history. | |
@@ -100,6 +100,7 @@ otherwise:
 | `set_verb_policy`, `set_verb_props` | Change a verb's policy or properties. | `RESTACT_MCP_ALLOW_VERB_ADMIN` (off by default) |
 | `get_policy` | An object's policy; its response has no ETag. To edit a policy without a race: `get_object` and keep `_meta.etag`, `get_policy`, then `put_object` the new `$policy` with `if_match` set to that tag, and on a `412` start again (ADR-0148). Always listed; the bridge refuses it, sending nothing, when the server does not advertise `object-policy-read`. | |
 | `get_provenance` | Who created and last changed an object, and when. | `object-provenance` |
+| `get_access` | The caller's own `read`, `write`, `delete` and `manage` decisions for an object (`?meta=access`); advisory. | `object-access-read` |
 | `put_blob`, `get_blob` | Upload a file as an object's binary value, or save one to a file. | `RESTACT_MCP_FILE_ROOT`, and `binary-values`; `put_blob` and `get_blob`'s `overwrite` also need `RESTACT_MCP_ALLOW_DATA_WRITES` |
 | `create_schedule`, `create_subscription`, `delete_registration` | Run a verb on a schedule or on an event, and remove either. | `RESTACT_MCP_ALLOW_REGISTRATIONS` (off by default), and `schedules` or `verb-subscriptions` |
 | `list_registrations`, `get_operation` | List schedules and subscriptions; read an async operation. | `schedules` or `verb-subscriptions`; `get_operation` needs `async-operations` |
@@ -127,19 +128,20 @@ The bridge reads only `RESTACT_MCP_*` variables, plus the `restact` client's own
 exits 2 with nothing on stdout and a message that names the variable and never repeats a
 credential.
 
-The five switches (`RESTACT_MCP_ALLOW_PLAINTEXT`, `RESTACT_MCP_ALLOW_DEPLOY`,
-`RESTACT_MCP_ALLOW_DATA_WRITES`, `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS`)
-take `1`, `true`, `on` or `yes` to turn on and `0`, `false`, `off` or `no` to turn off, in any case.
-Unset keeps the default; an empty value is an error.
+The boolean switches `RESTACT_MCP_ALLOW_PLAINTEXT`, `RESTACT_MCP_ALLOW_DEPLOY`,
+`RESTACT_MCP_ALLOW_DATA_WRITES`, `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS`,
+`RESTACT_MCP_ALLOW_SHARED_LISTENER` and `RESTACT_MCP_SHARED_BEARER` accept `1`, `true`, `on` or
+`yes` to turn on and `0`, `false`, `off` or `no` to turn off, case-insensitively.
+Unset keeps the default. An empty value is an error. `RESTACT_MCP_ALLOW_NONLOOPBACK`
+accepts only `1` or `true` (any case) or must be left unset.
 
 ### Server
 
-- `RESTACT_MCP_HOST_URL`: the server to bridge; a base URL, which may carry a path prefix. When neither this nor `RESTACT_MCP_HOSTS` is set,
-  the URL comes from the selected `restact` context (`--context`, `--url`), and so does the token
-  unless `RESTACT_MCP_BEARER` is set. The context's token goes only to that context's own URL. A
-  grant context is the exception (see Authentication): over stdio it supplies a token the bridge
-  exchanges for itself. With
-  no server chosen at all, the bridge uses `http://127.0.0.1:8080` and sends it no token.
+- `RESTACT_MCP_HOST_URL` selects one server by base URL, which may carry a path prefix.
+  This setting and `RESTACT_MCP_HOSTS` bypass CLI credentials and conflict with `--context`
+  and `--url`. Without either bridge setting, the bridge uses the
+  [CLI's server selection](../../../docs/cli.md#choosing-the-server).
+  With no server chosen, stdio uses `http://127.0.0.1:8080` anonymously.
 - `RESTACT_MCP_HOSTS`: several servers at once, as `alpha=http://a:8080,beta=http://b:8080`. It
   replaces `RESTACT_MCP_HOST_URL`. Each name matches `^[a-zA-Z0-9_-]{1,32}$`, may not contain `--` or end in `-` (tool names are
   `<name>--<tool>`), and a duplicate or malformed entry exits 2. With any named entry, even one, every verb tool is named
@@ -157,28 +159,29 @@ Unset keeps the default; an empty value is an error.
 
 ### Authentication
 
-- `RESTACT_MCP_BEARER`: the token sent to the server. Unset means anonymous, and the server's own
-  settings decide what an anonymous caller may do. Set on a grant context (below), it exits 2. Under `RESTACT_MCP_LISTEN` it is the identity of
-  every local client that sends no token of its own, so it needs `RESTACT_MCP_ALLOW_SHARED_LISTENER`.
+- `RESTACT_MCP_BEARER` supplies a token for the selected server. Over stdio with a CLI-selected
+  server, the bridge otherwise uses `RESTACT_TOKEN`, then the selected context's stored token,
+  then anonymous access. Grant contexts have separate rules below. On an HTTP listener this
+  fallback token requires `RESTACT_MCP_ALLOW_SHARED_LISTENER`.
 - `RESTACT_MCP_BEARER_<NAME>`: the token for one `RESTACT_MCP_HOSTS` entry, with the name
   uppercased (`RESTACT_MCP_BEARER_ALPHA` for `alpha`).
 - `RESTACT_MCP_SHARED_BEARER`: with two or more `RESTACT_MCP_HOSTS`, set `1` to let
   `RESTACT_MCP_BEARER` also serve every host that has no `RESTACT_MCP_BEARER_<NAME>`. Without it, that
   combination refuses to start, over stdio and under `RESTACT_MCP_LISTEN` alike, and the error names
-  each host lacking its own token. It takes `1`/`true`/`on`/`yes` or the false forms. A listener
-  needs it together with `RESTACT_MCP_ALLOW_SHARED_LISTENER`; neither implies the other.
+  each host lacking its own token. A listener sharing a token across hosts needs both
+  `RESTACT_MCP_SHARED_BEARER` and `RESTACT_MCP_ALLOW_SHARED_LISTENER`.
 - Over HTTP (`RESTACT_MCP_LISTEN`), a request's own `Authorization: Bearer` header wins for a call
   that addresses one host. With several hosts, calls that fan out to all of them (`tools/list`,
-  `resources/list`, `resources/templates/list`, the guide) never carry it; each host gets its own
-  `RESTACT_MCP_BEARER_<NAME>` or none. The listing therefore shows what those per-host tokens see,
-  not the client's own view. The bridge cannot tell which host issued a client's token, so a call
-  addressed to host B sends the header to B.
-  A listed tool can therefore be unknown to the client's own token at call time; such a client calls
+  `resources/list`, `resources/templates/list`, the guide) use each host's configured bearer
+  (per-host, shared or none). The bridge cannot tell which host issued a client's token,
+  so a call addressed to host B sends the header to B.
+  A listed tool can be unknown to the client's own token at call time. Such a client calls
   the route through `invoke_verb` instead.
 
 A grant context (`restact grant create AGENT`, then `restact --context AGENT mcp`) is a stdio-only
-credential. The bridge exchanges the grant for its own 15-minute token the first time a call needs
-one and again shortly before it ends. Concurrent calls share one exchange, and the token stays in
+credential. The bridge exchanges the grant for a token the first time a call needs one and again
+shortly before the token expires. Each token lasts up to 15 minutes and cannot outlive the grant.
+Concurrent calls share one exchange, and the token stays in
 memory. `RESTACT_MCP_BEARER` or `RESTACT_TOKEN` set beside a grant context exits 2, so a leftover
 variable cannot replace the grant. Once the grant has expired or been revoked, every tool call is a
 tool error that names `restact grant create AGENT`, and the bridge stays up. On macOS, where the grant
@@ -188,22 +191,20 @@ internal error on `tools/list` and `resources/*`; the bridge stays up there too.
 used. `RESTACT_MCP_HOSTS` and `RESTACT_MCP_HOST_URL` read no contexts, so no grant applies. See
 [Tokens](../../../docs/cli.md#tokens).
 
-The bridge picks the first that applies: the request's header (HTTP only), then
-`RESTACT_MCP_BEARER_<NAME>`, then `RESTACT_MCP_BEARER` (with several hosts, only under `RESTACT_MCP_SHARED_BEARER=1`), then (over stdio, with one server taken
-from the context) `RESTACT_TOKEN`, the context's stored token or the grant's own exchanged token, then anonymous. A session id is never a
-credential: a request that arrives without its own header gets the configured token, not the token
-of an earlier request in the same session.
+A session ID never acts as a credential. A request without its own bearer uses the configured
+fallback, even if an earlier request in the same session supplied a token.
 
 At startup the bridge writes one line per host on stderr, `restact mcp: host '<name>' token source:
 own`, `shared` or `none (anonymous)`. It never prints a token.
 
 Neither `RESTACT_MCP_BEARER` nor `RESTACT_TOKEN` is sent to the default `http://127.0.0.1:8080`
 when no server was chosen. The bridge runs anonymously and prints one line on stderr naming the
-variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
+variable it held back. Set `RESTACT_URL` to select the server explicitly with CLI credentials.
+For `RESTACT_MCP_HOST_URL`, supply a bridge token.
 
 ### Transport
 
-- `RESTACT_MCP_LISTEN`: unset serves stdio. Set to a `host:port`, such as `127.0.0.1:8080`, to serve
+- `RESTACT_MCP_LISTEN`: unset serves stdio. Set to a `host:port`, such as `127.0.0.1:8787`, to serve
   MCP's Streamable HTTP transport at `http://<host:port>/mcp`.
   - A non-loopback address would make a configured `RESTACT_MCP_BEARER` the identity of anyone who
     can reach the port, so the bridge refuses to start unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is `1`
@@ -244,6 +245,11 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
   where the host does not advertise `invocation-write-scope`. `refuse` refuses it. Ownership comes from the host's
   `ownedByCaller` marker (`verb-owned-by-caller`); a host that sends none makes every stateful action foreign, so set `allow` for
   such a host. Functions, inert actions and anonymous calls are never gated.
+- `RESTACT_MCP_WRITE_SCOPE`: unset by default. Either `none` or a list of 1 to 16 object paths in the wire form of the
+  `Restact-Write-Scope` field, for example `"agent/notes", "agent/logs"`; an empty value, a malformed list or an invalid path exits 2.
+  When set, the bridge bounds every host request that can carry the field (see "Write scope" below) and refuses every tool call to a host
+  that does not advertise `invocation-write-scope`. It composes with `RESTACT_MCP_FOREIGN_ACTIONS`: a call that one would send
+  with `none` still goes with `none`, and one it would refuse is still refused. The scope is the same for every host of a multi-host bridge.
 - A tool that a setting hides is refused if a client calls it anyway.
 - `RESTACT_MCP_FILE_ROOT`: a directory. Together with `RESTACT_MCP_LISTEN` it needs
   `RESTACT_MCP_ALLOW_SHARED_LISTENER`, because every local process that reaches the listener can use
@@ -259,6 +265,34 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
 - `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest verb source `get_verb` returns. Default 262144. A
   larger source is an error, never truncated.
 - `RESTACT_MCP_REQUEST_TIMEOUT_SECS`: the timeout for each request to the server. Default 30.
+
+### Write scope
+
+`RESTACT_MCP_WRITE_SCOPE` bounds what the model can write through the bridge, whoever owns the verb it calls. The host takes
+`Restact-Write-Scope` only on the object and invocation routes, so each tool is in one class:
+
+| Class | Tools | With the variable set |
+|---|---|---|
+| Send | `invoke_verb` and every discovered verb tool, `put_object`, `delete_object`, `get_object`, `get_provenance`, `get_access`, `get_policy`, `put_blob`, `get_blob` | the request carries the scope |
+| Plain | `list_objects`, `get_verb`, `verb_history`, `list_registrations`, `get_operation` | a safe read on a route that takes no scope: sent without it |
+| Refuse | `deploy_verb`, `delete_verb`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, `create_schedule`, `create_subscription`, `delete_registration` | refused by the bridge, nothing sent |
+| Local | `host_features` | reads discovery only |
+
+The host refuses the field on a route it has no rule for rather than accept a bound it cannot apply, so a `Refuse` request
+would change state outside the scope; the bridge refuses it instead of sending it unbounded. A schedule or subscription fires later with no
+request scope, and a deploy can register lifecycle hooks, which run under their registrant (ADR-0187 D11). A call that starts a
+respond-async operation keeps the scope it started under, so polling it needs none (ADR-0187 D7). A resource read is classed by the route the host will see after the URL is normalised and decoded: only a plain
+`<object>:<verb>/<property>` goes without the scope, `resources/list` (`GET /act`) goes without it, and every other read (an object, `?meta`,
+`<object>:<verb>`, anything with a percent escape) carries it. Under the variable, a verb-property read whose path needs a percent escape is
+therefore sent with the scope and the host answers 400. `resources/read` refuses, with or without the variable, a uri whose path holds a dot
+segment, a backslash, a control character or a bad escape, with nothing sent; an object whose name holds such a character is listed but not
+readable as a resource, and the object tools apply their own path rules. Every tool call and every resource read to a host without
+`invocation-write-scope` is refused before anything but discovery is sent; `resources/list` is refused on a single host, and in multi-host
+mode it leaves that host's resources out and sends it nothing.
+The host's own refusals (a write outside the scope, entry into another owner's `runs_as=owner` verb) reach the client as the host sent
+them. A successful answer to a request that sent a scope carries a warning when the host's `Restact-Write-Scope` echo does not match what
+was sent (paths compared exactly): on an invocation, a data tool, a blob tool, a `?meta` read and a resource read (as an added text
+content). The write has already committed by then; the discovery check is the defence.
 
 ### OpenAPI document
 
@@ -295,7 +329,7 @@ URL.
 A request that carries the bearer follows no redirect, so a verb that answers `3xx` cannot send
 the token or a request body elsewhere. `invoke_verb` and the tool of a plain verb report a `302` or
 `303` as a success whose `structuredContent` is `{status, location, contentType}`, with one
-`HTTP <status>` line and, for a same-origin `/v1/` target, the `get_object` path to read it with.
+`HTTP <status>` line and, for a same-origin `/act/` target, the `get_object` path to read it with.
 An HTTP verb's tool reports a `302` from a function or a `303` from an action its `redirects`
 grants as the result envelope described under "What the agent gets". A `301`, `307` or `308`, or a redirect not granted, is a tool
 error naming the status and `Location`. Only requests that

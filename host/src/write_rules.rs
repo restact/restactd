@@ -1,4 +1,4 @@
-//! The checks a write shares across its doors (ADR-0193 D15): `POST /v1/modules`, the data-plane
+//! The checks a write shares across its doors (ADR-0193 D15): `POST /act/modules`, the data-plane
 //! `PUT` and startup seeding all refuse the same input for the same reason, so one rule has one body.
 //!
 //! What stays in each handler is what only that door has: the caller's authority, M3, raw-query decoding,
@@ -8,6 +8,7 @@
 use crate::*;
 
 use crate::policy::Subject;
+use crate::registry::DeclaredGrants;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A refused write: the answer a handler gives, and the text a seed plan reports.
@@ -60,12 +61,32 @@ pub(crate) struct WriteRules {
     pub(crate) binding: ObjectBinding,
 }
 
-/// The effective capability grants a deploy declares.
+/// The grant flags a deploy stated; `None` is an omitted flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Grants {
-    pub(crate) compose: bool,
-    pub(crate) data: bool,
-    pub(crate) event: bool,
-    pub(crate) llm: bool,
+    pub(crate) compose: Option<bool>,
+    pub(crate) data: Option<bool>,
+    pub(crate) event: Option<bool>,
+    pub(crate) llm: Option<bool>,
+}
+
+impl Grants {
+    /// The grants to record (ADR-0205). A stated flag decides. An omitted one keeps what `prior` holds for a
+    /// capability some deployment declared; otherwise `compose` and `object` are granted and the others, which
+    /// spend money, send data out or reach subscribers, are withheld.
+    pub(crate) fn resolve(&self, prior: Option<DeclaredGrants>) -> DeclaredGrants {
+        let kept = |held: fn(&DeclaredGrants) -> (bool, bool)| {
+            prior.as_ref().map(held).and_then(|(is_held, value)| is_held.then_some(value))
+        };
+        DeclaredGrants {
+            compose: self.compose.or(kept(|p| (p.held.compose, p.compose))).unwrap_or(true),
+            data: self.data.or(kept(|p| (p.held.data, p.data))).unwrap_or(true),
+            event: self.event.or(kept(|p| (p.held.event, p.event))).unwrap_or(false),
+            llm: self.llm.or(kept(|p| (p.held.llm, p.llm))).unwrap_or(false),
+            held: Default::default(),
+            settled: true,
+        }
+    }
 }
 
 /// The members of an object write, split into values to set and names to remove.
@@ -472,32 +493,41 @@ impl WriteRules {
             .clamped_to(&self.ceiling))
     }
 
+    /// Whether this host implements the `llm` capability (it offers `llm-connector`).
+    pub(crate) fn llm_offered(&self) -> bool {
+        self.llm_connector
+    }
+
     /// Each grant parameter is exactly `allow` or `deny`: a typo must not grant a capability the deployer meant to
-    /// withhold. A script verb is granted `llm` only on a host that offers `llm-connector`; the rule lives here, where
-    /// the grant is declared, so a later policy or code write keeps whatever was stored.
+    /// withhold. `deny` is accepted for all five; `webhook=allow` is refused, since this host has no `webhook`
+    /// capability and the deployer must learn the verb cannot work here (ADR-0205).
     pub(crate) fn grants(
         &self,
         compose: Option<&str>,
         object: Option<&str>,
         event: Option<&str>,
         llm: Option<&str>,
-        lang: Option<&str>,
+        webhook: Option<&str>,
         verb: &str,
     ) -> Result<Grants, Refusal> {
-        for (name, value) in [("compose", compose), ("object", object), ("event", event), ("llm", llm)] {
+        let flags = [("compose", compose), ("object", object), ("event", event), ("llm", llm), ("webhook", webhook)];
+        for (name, value) in flags {
             if let Some(other) = value.filter(|v| !matches!(*v, "allow" | "deny")) {
                 let shown: String = other.chars().flat_map(char::escape_default).take(64).collect();
                 return Err(Refusal::invalid(format!("{name} must be 'allow' or 'deny' (got '{shown}')"), verb));
             }
         }
-        Ok(Grants {
-            compose: compose != Some("deny"),
-            data: object != Some("deny"),
-            event: event != Some("deny"),
-            llm: llm != Some("deny")
-                && (lang.unwrap_or("application/wasm") == "application/wasm" || self.llm_connector),
-        })
+        if webhook == Some("allow") {
+            return Err(Refusal::invalid(unimplemented_grant_detail("webhook"), verb));
+        }
+        let stated = |v: Option<&str>| v.map(|v| v == "allow");
+        Ok(Grants { compose: stated(compose), data: stated(object), event: stated(event), llm: stated(llm) })
     }
+}
+
+/// The detail of the `400` for `<name>=allow` on a host that does not implement the capability.
+pub(crate) fn unimplemented_grant_detail(name: &str) -> String {
+    format!("{name}=allow: this server does not implement the {name} capability, so the verb cannot hold it here; send {name}=deny or omit the parameter")
 }
 
 #[cfg(test)]

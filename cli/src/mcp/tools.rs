@@ -108,7 +108,7 @@ struct NameEntry<'a> {
 }
 
 /// The reserved built-in names a discovered route may never take bare.
-fn reserved_names() -> std::collections::HashSet<String> {
+pub(crate) fn reserved_names() -> std::collections::HashSet<String> {
     RESERVED_NAMES.iter().chain(crate::mcp::admin_tools::ALL.iter()).map(|s| s.to_string()).collect()
 }
 
@@ -202,7 +202,7 @@ pub(crate) const DEPLOY_VERB_TOOL_NAME: &str = "deploy_verb";
 pub(crate) const DELETE_VERB_TOOL_NAME: &str = "delete_verb";
 
 /// The bridge's four data-plane built-in tool names (M7) — bridging the object data
-/// plane's `GET`/`PUT`/`DELETE /v1/<path>` and its `GET /v1` collection listing. Reads
+/// plane's `GET`/`PUT`/`DELETE /act/<path>` and its `GET /act` collection listing. Reads
 /// (`list_objects`/`get_object`) are always in the catalog; the two writes
 /// (`put_object`/`delete_object`) are gated by `RESTACT_MCP_ALLOW_DATA_WRITES`, mirroring
 /// `DEPLOY_VERB_TOOL_NAME`/`DELETE_VERB_TOOL_NAME`'s own `RESTACT_MCP_ALLOW_DEPLOY` gate —
@@ -1014,20 +1014,28 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             "object_data",
             "object data (reading and writing objects); the host's own `object=deny` parameter, renamed here because `object` is the route's object",
         ),
-        ("event", "event publishing"),
-        ("llm", "the llm connector capability"),
     ] {
-        let extra = if key == "llm" {
-            " A verb deployed before the server offered llm-connector has no llm, and this tool cannot grant it; redeploy it with POST /v1/modules."
-        } else {
-            ""
-        };
         properties.insert(
             key.to_string(),
             serde_json::json!({
                 "type": "string",
                 "enum": ["deny"],
-                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares; a grant is never offered here. A redeploy of an existing verb keeps its existing withholds, so this can only add one.{extra}")
+                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares. A redeploy of an existing verb keeps its existing withholds, so this can only add one.")
+            }),
+        );
+    }
+    // The host grants these only when the deployment names them.
+    for (key, what) in [
+        ("event", "event publishing"),
+        ("llm", "the llm connector capability, which spends the connector owner's budget"),
+        ("webhook", "webhook delivery"),
+    ] {
+        properties.insert(
+            key.to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["allow", "deny"],
+                "description": format!("\"allow\" grants {what} to the verb; \"deny\" withholds it. Omitted on a new verb, it is withheld, and the result's warnings name each capability the source declares that was withheld this way. Omitted on a redeploy, the verb keeps what it has. The host refuses \"allow\" (400) for a capability it does not implement.")
             }),
         );
     }
@@ -1100,7 +1108,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
         "if_match".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "An ETag, sent as If-Match on a plain code redeploy (PUT :code) of an existing route only: the redeploy is refused with 412 unless the verb's code still has this ETag. A new route and a redeploy that names any option go through POST /v1/modules, which refuses If-Match, so the call is refused there and nothing is written (a conditional write that ran unconditionally would be worse than none). Pass the verb's current code ETag: `etags.code` from get_verb. Needs the host's `conditional-requests` or `verb-conditional-requests` feature."
+            "description": "An ETag, sent as If-Match on a plain code redeploy (PUT :code) of an existing route only: the redeploy is refused with 412 unless the verb's code still has this ETag. A new route and a redeploy that names any option go through POST /act/modules, which refuses If-Match, so the call is refused there and nothing is written (a conditional write that ran unconditionally would be worse than none). Pass the verb's current code ETag: `etags.code` from get_verb. Needs the host's `conditional-requests` or `verb-conditional-requests` feature."
         }),
     );
     if verb_conditional {
@@ -1109,7 +1117,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             serde_json::json!({
                 "type": "string",
                 "enum": ["*"],
-                "description": "Set to \"*\" to make this a create-only deploy (If-None-Match: * on POST /v1/modules): the host creates the verb or refuses with 412 and changes nothing if the route already exists, however the existing verb is spelled or whoever owns it. Without it a deploy to an existing route replaces it. Cannot be combined with if_match. Needs the host's `verb-conditional-requests` feature; a host without it gets a tool error, never a silently unconditional create."
+                "description": "Set to \"*\" to make this a create-only deploy (If-None-Match: * on POST /act/modules): the host creates the verb or refuses with 412 and changes nothing if the route already exists, however the existing verb is spelled or whoever owns it. Without it a deploy to an existing route replaces it. Cannot be combined with if_match. Needs the host's `verb-conditional-requests` feature; a host without it gets a tool error, never a silently unconditional create."
             }),
         );
     }
@@ -1122,7 +1130,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             serde_json::json!({
                 "type": "string",
                 "enum": ["owner", "caller"],
-                "description": "Who the verb runs as: its owner, or the caller (the default). Hazard of owner: an owner-run verb that is granted llm (every action is, unless you pass llm: \"deny\") makes its execute policy the spend policy of every connector it names; the result warns whenever the verb runs as its owner and is granted llm, whatever its source says."
+                "description": "Who the verb runs as: its owner, or the caller (the default). Hazard of owner: an owner-run verb that is granted llm (an action deployed with llm: \"allow\") makes its execute policy the spend policy of every connector it names; the result warns whenever the verb runs as its owner and is granted llm, whatever its source says."
             }),
         );
         properties.insert(
@@ -1149,7 +1157,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
         DEPLOY_VERB_TOOL_NAME,
         format!(
             "Writes source code to the REST:ACT host as the caller (PUT to redeploy an \
-             existing route, POST /v1/modules to create a new one), creating or \
+             existing route, POST /act/modules to create a new one), creating or \
              replacing a verb. On success the newly deployed verb becomes callable as \
              its own MCP tool once a notifications/tools/list_changed notification \
              arrives — call tools/list again to pick it up.\n\n\
@@ -1162,8 +1170,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
              `redirects`) the verb is an HTTP handler, not a JSON function. Its tool result is \
              {{status, location?, body?}}: read what the verb returned at structuredContent.body, \
              and a status of 400 or more the verb set is a tool error with the same shape. \
-             `runs_as` takes owner or caller (with verb admin enabled); the llm option stays \
-             \"deny\" only. An options redeploy keeps the declaration unless you name it; \
+             `runs_as` takes owner or caller (with verb admin enabled). An options redeploy keeps the declaration unless you name it; \
              `http: false` drops it.\n\n\
              Webhook section: `verify` (a scheme) and `verify_secret` (the secret reference) make \
              the verb reachable only by a signed delivery, so it is no tool and the deploy gives \
@@ -1350,7 +1357,7 @@ fn list_objects_tool(multi_host: bool, host_names: &[&str]) -> Tool {
     Tool::new(
         LIST_OBJECTS_TOOL_NAME,
         format!(
-            "Lists the REST:ACT objects the caller may read (GET /v1: ACL-filtered, \
+            "Lists the REST:ACT objects the caller may read (GET /act: ACL-filtered, \
              ordered by path, paginated) — the object data plane's collection view. Each \
              object's own field structure is documented in the server's OpenAPI document, \
              when the operator has supplied one — read the MCP resource {SPEC_URI_BASE} \
@@ -1370,7 +1377,7 @@ fn get_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         "path".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /v1 prefix)."
+            "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /act prefix)."
         }),
     );
     if multi_host {
@@ -1380,7 +1387,7 @@ fn get_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
     Tool::new(
         GET_OBJECT_TOOL_NAME,
         format!(
-            "Reads one REST:ACT object's stored data (GET /v1/<path>) — the properties \
+            "Reads one REST:ACT object's stored data (GET /act/<path>) — the properties \
              the caller may read. The object's field schema, when documented, is in the \
              server's OpenAPI document — read the MCP resource {SPEC_URI_BASE} first if \
              you don't already know this object's shape. 404 if the object has no stored \
@@ -1401,7 +1408,7 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         "path".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /v1 prefix). Creates the object if it doesn't exist yet."
+            "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /act prefix). Creates the object if it doesn't exist yet."
         }),
     );
     properties.insert(
@@ -1419,7 +1426,7 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
     Tool::new(
         PUT_OBJECT_TOOL_NAME,
         format!(
-            "Writes an object's data to the REST:ACT host (PUT /v1/<path>). This is an \
+            "Writes an object's data to the REST:ACT host (PUT /act/<path>). This is an \
              upsert-MERGE, not a replace: `value`'s string-valued fields are merged into \
              the object's existing stored properties, honoring each property's write ACL \
              and any `final` declaration — properties already stored but absent from \
@@ -1442,7 +1449,7 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         "path".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /v1 prefix)."
+            "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /act prefix)."
         }),
     );
     properties.insert("if_match".to_string(), if_match_property("the write"));
@@ -1454,7 +1461,7 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         DELETE_OBJECT_TOOL_NAME,
         format!(
             "Permanently deletes an object's stored data from the REST:ACT host (DELETE \
-             /v1/<path>) — on a host running a coupled object-binding mode this can also \
+             /act/<path>) — on a host running a coupled object-binding mode this can also \
              cascade to the object's bound verbs and shared state (host-side decision). \
              This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
              first if you're unsure whether this object's data is meant to be deleted."
@@ -1626,7 +1633,7 @@ pub(crate) fn body_result(bytes: &[u8], content_type: Option<&str>, uri: &str) -
 
 /// A verb's 302 or 303 is its answer, not a failure: a success carrying the status and `Location`
 /// (`structuredContent` is their one placement), with a `get_object` hint for a same-origin
-/// `/v1/` target. Any other problem, including the other 3xx, is `None`.
+/// `/act/` target. Any other problem, including the other 3xx, is `None`.
 pub(crate) fn redirect_success(problem: &restact::problem::Problem, base_url: &str) -> Option<CallToolResult> {
     let status = problem.status.filter(|s| matches!(s, 302 | 303))?;
     let location = problem.location.as_deref()?;
@@ -1802,7 +1809,7 @@ fn is_cross_origin(location: &str, base_url: &str) -> bool {
         || target.port_or_known_default() != base.port_or_known_default()
 }
 
-/// The object path a `Location` names, when it is on the host's own origin under `{base path}/v1/`
+/// The object path a `Location` names, when it is on the host's own origin under `{base path}/act/`
 /// and `get_object` would accept it; else `None`, so no hint is better than a refused one.
 fn same_origin_object_path(location: &str, base_url: &str) -> Option<String> {
     let base = reqwest::Url::parse(base_url).ok()?;
@@ -1817,7 +1824,7 @@ fn same_origin_object_path(location: &str, base_url: &str) -> Option<String> {
     {
         return None;
     }
-    let prefix = format!("{}/v1/", base.path().trim_end_matches('/'));
+    let prefix = format!("{}/act/", base.path().trim_end_matches('/'));
     let rest = target.path().strip_prefix(&prefix).filter(|r| !r.is_empty())?;
     restact::route::check_data_path("path", rest, "").ok()?;
     Some(rest.to_string())
@@ -1856,7 +1863,7 @@ pub(crate) fn split_prefix(prefix: &str) -> (&str, &str) {
     }
 }
 
-/// `list_objects`'s host-call logic: `GET /v1` (pageSize/pageToken forwarded). With
+/// `list_objects`'s host-call logic: `GET /act` (pageSize/pageToken forwarded). With
 /// `server_prefix` (the host advertises `object-listing-prefix`) the head of `prefix`
 /// goes to the host as `prefix` and only a remaining tail is matched bridge-side; without
 /// it the whole prefix is matched bridge-side over the returned page. The rows are the
@@ -1896,7 +1903,7 @@ pub async fn list_objects_impl(
     }
 }
 
-/// Narrow a `GET /v1` response body's `objects` array to entries whose `path` starts
+/// Narrow a `GET /act` response body's `objects` array to entries whose `path` starts
 /// with `prefix`, in place. Used for the whole prefix on a host without
 /// `object-listing-prefix`, and for the tail check (against the whole prefix, which the
 /// head already satisfies) on one with it. This NARROWS, never widens, what the host
@@ -1910,7 +1917,7 @@ fn filter_objects_by_prefix(body: &mut Value, prefix: &str) {
     objects.retain(|entry| entry.get("path").and_then(Value::as_str).is_some_and(|path| path.starts_with(prefix)));
 }
 
-/// `get_object`'s host-call logic: one `GET /v1/<path>` call, shaped the same way as
+/// `get_object`'s host-call logic: one `GET /act/<path>` call, shaped the same way as
 /// `list_objects_impl` — see its doc comment for the error posture.
 pub async fn get_object_impl(host: &HostCall<'_>, args: ObjectPathArgs) -> Result<CallToolResult, McpError> {
     let invocation = match host.read_object(&args.path).await {
@@ -1934,7 +1941,7 @@ pub async fn get_object_impl(host: &HostCall<'_>, args: ObjectPathArgs) -> Resul
     }
 }
 
-/// `put_object`'s host-call logic: one `PUT /v1/<path>` call with `value` as the JSON
+/// `put_object`'s host-call logic: one `PUT /act/<path>` call with `value` as the JSON
 /// body. The host's success response is always an empty 2xx (201 on create, 204 on replace; no representation to shape
 /// back — see `HostClient::put_object`'s doc comment), so success names the path instead.
 pub async fn put_object_impl(host: &HostCall<'_>, args: PutObjectArgs) -> Result<CallToolResult, McpError> {
@@ -1955,7 +1962,7 @@ fn put_object_success_result(path: &str) -> CallToolResult {
     result
 }
 
-/// `delete_object`'s host-call logic: one `DELETE /v1/<path>` call — see
+/// `delete_object`'s host-call logic: one `DELETE /act/<path>` call — see
 /// `put_object_impl`'s doc comment for why success just names the path.
 pub async fn delete_object_impl(host: &HostCall<'_>, args: ObjectPathArgs) -> Result<CallToolResult, McpError> {
     let invocation = match host.delete_object(&args.path).await {
@@ -2175,7 +2182,7 @@ mod tests {
     fn schema_index_with_docs_summarize() -> SchemaIndex {
         let doc = json!({
             "paths": {
-                "/v1/docs:summarize": {
+                "/act/docs:summarize": {
                     "get": {
                         "x-restact-verb": {"kind": "function"},
                         "requestBody": {"content": {"application/json": {"schema": {
@@ -2335,21 +2342,21 @@ mod tests {
         assert!(check_list_options(None, None, &[]).is_ok());
 
         for (base, location, want) in [
-            ("http://h", "/v1/a/b", Some("a/b")),
-            ("http://h/api", "/api/v1/x", Some("x")),
-            ("http://h/api", "/v1/x", None),
-            ("http://h/api/", "/api/v1/x", Some("x")),
+            ("http://h", "/act/a/b", Some("a/b")),
+            ("http://h/api", "/api/act/x", Some("x")),
+            ("http://h/api", "/act/x", None),
+            ("http://h/api/", "/api/act/x", Some("x")),
             ("http://h/api", "/api/operations/1", None),
-            ("http://h/api", "http://h/api/v1/x", Some("x")),
-            ("http://h", "/v1/../admin", None),
-            ("http://h", "/v1/reports:latest", None),
-            ("http://h", "/v1/a%2Fb?x=1", None),
-            ("http://h", "https://h/v1/x", None),
-            ("http://h", "http://other/v1/x", None),
-            ("http://h", "http://u:p@h/v1/x", None),
-            ("http://h", "http://h:81/v1/x", None),
-            ("http://h", "http://h/v1/", None),
-            ("http://h", "http://h/v1/x", Some("x")),
+            ("http://h/api", "http://h/api/act/x", Some("x")),
+            ("http://h", "/act/../admin", None),
+            ("http://h", "/act/reports:latest", None),
+            ("http://h", "/act/a%2Fb?x=1", None),
+            ("http://h", "https://h/act/x", None),
+            ("http://h", "http://other/act/x", None),
+            ("http://h", "http://u:p@h/act/x", None),
+            ("http://h", "http://h:81/act/x", None),
+            ("http://h", "http://h/act/", None),
+            ("http://h", "http://h/act/x", Some("x")),
         ] {
             assert_eq!(same_origin_object_path(location, base).as_deref(), want, "{base} {location}");
         }
@@ -2848,7 +2855,7 @@ mod tests {
         .await
         .unwrap();
         let cap = h.await.unwrap();
-        assert_eq!((cap.method.as_str(), cap.path.as_str()), ("GET", "/v1/library/book/1"));
+        assert_eq!((cap.method.as_str(), cap.path.as_str()), ("GET", "/act/library/book/1"));
         assert_eq!(res.structured_content, Some(json!({"title": "Dune"})));
 
         let (url, _h) = mock_once(
@@ -2878,7 +2885,7 @@ mod tests {
             .await
             .unwrap();
             let cap = h.await.unwrap();
-            assert_eq!((cap.method.as_str(), cap.path.as_str()), ("PUT", format!("/v1/{path}").as_str()));
+            assert_eq!((cap.method.as_str(), cap.path.as_str()), ("PUT", format!("/act/{path}").as_str()));
             assert_eq!(serde_json::from_slice::<Value>(&cap.body).unwrap(), json!({"title": title}));
             assert_ne!(res.is_error, Some(true));
             assert_eq!(res.structured_content, Some(json!({"path": path})));
@@ -2909,7 +2916,7 @@ mod tests {
         .await
         .unwrap();
         let cap = h.await.unwrap();
-        assert_eq!((cap.method.as_str(), cap.path.as_str()), ("DELETE", "/v1/library/book/1"));
+        assert_eq!((cap.method.as_str(), cap.path.as_str()), ("DELETE", "/act/library/book/1"));
         assert_ne!(res.is_error, Some(true));
         assert_eq!(res.structured_content, Some(json!({"path": "library/book/1"})));
 
@@ -2982,7 +2989,7 @@ mod tests {
 
         // OpenAPI enrichment merges required __path alongside verb's own fields.
         let oa = SchemaIndex::build(&json!({
-            "paths": {"/v1/ws/{id}:rowCreate": {"post": {
+            "paths": {"/act/ws/{id}:rowCreate": {"post": {
                 "x-restact-verb": {"kind": "action"},
                 "requestBody": {"content": {"application/json": {"schema": {
                     "type": "object", "properties": {"table": {"type": "string"}}, "required": ["table"]
@@ -3234,8 +3241,11 @@ mod tests {
             assert_eq!(props[key]["type"], "integer", "{key}");
             assert!(props[key].get("minimum").is_some(), "{key}");
         }
-        for key in ["compose", "object_data", "event", "llm"] {
+        for key in ["compose", "object_data"] {
             assert_eq!(props[key]["enum"], json!(["deny"]), "{key}");
+        }
+        for key in ["event", "llm", "webhook"] {
+            assert_eq!(props[key]["enum"], json!(["allow", "deny"]), "{key}");
         }
         assert_eq!(props["requires"]["type"], "array");
         assert_eq!(props["requires"]["items"]["type"], "string");
@@ -3401,6 +3411,29 @@ mod tests {
     }
 
     #[test]
+    fn get_access_is_listed_only_with_the_token_and_takes_one_path() {
+        for gates in [all_closed(), all_open()] {
+            assert!(names_for(&["data-plane", "object-access-read"], &gates).iter().any(|n| n == "get_access"));
+            for absent in [vec!["data-plane"], vec!["data-plane", "object-provenance", "object-policy-read"], vec![]] {
+                assert!(!names_for(&absent, &gates).iter().any(|n| n == "get_access"), "{absent:?}");
+            }
+        }
+        let doc = doc_with_features(&["data-plane", "object-access-read"]);
+        let single = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_closed());
+        let t = find_tool(&single, "get_access");
+        assert_eq!(t.input_schema.get("additionalProperties"), Some(&Value::Bool(false)));
+        let props = t.input_schema["properties"].as_object().unwrap();
+        assert_eq!(props.keys().map(String::as_str).collect::<Vec<_>>(), vec!["path"]);
+        assert_eq!((&props["path"]["type"], &t.input_schema["required"]), (&json!("string"), &json!(["path"])));
+        let ann = t.annotations.as_ref().unwrap();
+        assert_eq!((ann.read_only_hint, ann.idempotent_hint), (Some(true), Some(true)));
+        assert!(t.description.as_deref().unwrap().contains("meta=access"), "{:?}", t.description);
+
+        let multi = build_catalog_with_gates(&[hd(0, "alpha", &doc), hd(1, "beta", &doc)], true, &all_closed());
+        assert!(find_tool(&multi, "get_access").input_schema["properties"].as_object().unwrap().contains_key("host"));
+    }
+
+    #[test]
     fn get_provenance_and_delegation_stamp_descriptions() {
         for gates in [all_closed(), all_open()] {
             assert!(names_for(&["data-plane", "object-provenance"], &gates).iter().any(|n| n == "get_provenance"));
@@ -3442,7 +3475,7 @@ mod tests {
         }
     }
 
-    const URI: &str = "http://127.0.0.1:8080/v1/art/x";
+    const URI: &str = "http://127.0.0.1:8080/act/art/x";
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\xff\xfe";
 
     fn b64(bytes: &[u8]) -> String {
@@ -3837,7 +3870,6 @@ mod tests {
         for want in ["HTTP", "http", "redirects", "structuredContent.body"] {
             assert!(dd.contains(want), "{want}");
         }
-        assert!(dd.contains("llm") && dd.contains("deny"));
 
         let no_admin = build_catalog_with_gates(
             &[hd(0, "default", &doc)],

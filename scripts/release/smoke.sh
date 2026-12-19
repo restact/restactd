@@ -151,7 +151,7 @@ stop_host() {
 code() { curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$@"; }
 deploy() { # lang ctype verb source
   curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST -H "Content-Type: $2" --data-binary "$4" \
-    "$BASE/v1/modules?verb=$3&kind=function&lang=$1&wall_ms=30000"
+    "$BASE/act/modules?verb=$3&kind=function&lang=$1&wall_ms=30000"
 }
 dump_log() { echo "---- host log ($1) ----"; tail -40 "$1"; echo "----"; }
 
@@ -165,9 +165,9 @@ if wait_ready; then
   is "$(code "$BASE/healthz")" 200; chk $? "/healthz is 200"
   is "$(code "$BASE/readyz")" 200; chk $? "/readyz is 200"
   is "$(deploy text/javascript text/javascript smk:js 'function invoke(i){return "js:"+i;}')" 201; chk $? "deploy a JavaScript verb -> 201"
-  curl -s --max-time 60 "$BASE/v1/smk:js?input=hey" | grep -q 'js:hey'; chk $? "invoke the JavaScript verb"
+  curl -s --max-time 60 "$BASE/act/smk:js?input=hey" | grep -q 'js:hey'; chk $? "invoke the JavaScript verb"
   is "$(deploy text/x-python text/x-python smk:py 'def invoke(i): return "py:"+i')" 201; chk $? "deploy a Python verb -> 201"
-  curl -s --max-time 60 "$BASE/v1/smk:py?input=hey" | grep -q 'py:hey'; chk $? "invoke the Python verb"
+  curl -s --max-time 60 "$BASE/act/smk:py?input=hey" | grep -q 'py:hey'; chk $? "invoke the Python verb"
 else
   bad "installed host did not become ready"; dump_log "$curlog"
 fi
@@ -379,7 +379,7 @@ JS
     is "$(as "$BOB" restact call library:summary)" "$bobs"; chk $? "restact call library:summary as bob sees the two public books"
     is "$(client_run restact call library:summary 2>&1)" "$bobs"; chk $? "restact call library:summary with no token is bob's answer"
     out="$(as "$BOB" restact get library/book/2)"; rcode=$?
-    is "$rcode:$out" "1:restact: not-found (HTTP 404): no object data at /v1/library/book/2"; chk $? "restact get library/book/2 as bob is not-found, exit 1 (got $rcode: $out)"
+    is "$rcode:$out" "1:restact: not-found (HTTP 404): no object data at /act/library/book/2"; chk $? "restact get library/book/2 as bob is not-found, exit 1 (got $rcode: $out)"
     out="$(as "$BOB" restact ls objects --prefix library/book/)"
     is "$out" "$(printf 'library/book/1  4\nlibrary/book/9  4')"; chk $? "restact ls objects --prefix library/book/ as bob lists only books 1 and 9"
     out="$(printf '%s\n' '{"$policy":{"read":["role:staff"]}}' | as "$BOB" restact put library/book/1 --content-type application/json)"; rcode=$?

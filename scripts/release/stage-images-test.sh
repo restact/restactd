@@ -9,7 +9,7 @@
 #     (the image Dockerfile copies it), and a tarball without it is refused before any docker call;
 #   - each tarball's share/restactd/types tree is staged beside bin/ in dist/<flavour>/linux-<arch>/share/restactd/types/,
 #     byte for byte (the image Dockerfile copies it to /usr/local/share/restactd/types/), and a tarball without the
-#     three stubs, or with one of them empty, is refused before any docker call, naming the file; the staged tree is
+#     four stubs, or with one of them empty, is refused before any docker call, naming the file; the staged tree is
 #     0755 directories and 0644 files whatever modes the tarball held.
 set -u
 export LC_ALL=C
@@ -76,6 +76,7 @@ setup() { # setup DIR : a scratch repo with every tarball
     if [ -z "${NO_TYPES:-}" ]; then
       mkdir -p "$TMP/mk/$n/share/restactd/types/js" "$TMP/mk/$n/share/restactd/types/python"
       printf 'dts for %s\n' "$n" > "$TMP/mk/$n/share/restactd/types/js/restact.d.ts"
+      printf 'web dts for %s\n' "$n" > "$TMP/mk/$n/share/restactd/types/js/restact-web.d.ts"
       printf 'pyi for %s\n' "$n" > "$TMP/mk/$n/share/restactd/types/python/restact.pyi"
       printf 'builtins for %s\n' "$n" > "$TMP/mk/$n/share/restactd/types/python/__builtins__.pyi"
       [ -z "${DROP_STUB:-}" ] || rm "$TMP/mk/$n/share/restactd/types/$DROP_STUB"
@@ -120,7 +121,7 @@ ty_ok=1
 for fl in slim full; do
   for pa in amd64:x86_64 arm64:aarch64; do
     n="restactd-v$V-${pa#*:}-unknown-linux-gnu"; [ "$fl" = full ] && n="restactd-full-v$V-${pa#*:}-unknown-linux-gnu"
-    for st in js/restact.d.ts python/restact.pyi python/__builtins__.pyi; do
+    for st in js/restact.d.ts js/restact-web.d.ts python/restact.pyi python/__builtins__.pyi; do
       f="$A/dist/$fl/linux-${pa%%:*}/share/restactd/types/$st"
       [ "$(cat "$f" 2>/dev/null)" = "$(cat "$TMP/mk/$n/share/restactd/types/$st" 2>/dev/null)" ] && [ -s "$f" ] || { ty_ok=0; bad "$st staged for $fl/linux-${pa%%:*} from its own tarball" "$f"; }
     done
@@ -133,7 +134,7 @@ if [ "$RC" -ne 0 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -q 'stage-image
 [ ! -s "$TMP/log" ] && ok "a tarball without the editor stubs is refused before any docker call" || bad "a tarball without the editor stubs is refused before any docker call" "$(head -3 "$TMP/log")"
 sn=0
 # One stub short, or one empty: refused naming that stub, before any docker call.
-for stub in js/restact.d.ts python/restact.pyi python/__builtins__.pyi; do
+for stub in js/restact.d.ts js/restact-web.d.ts python/restact.pyi python/__builtins__.pyi; do
   for how in missing empty; do
     desc="a tarball with $how $stub"
     Ns="$TMP/stub-$((++sn))"
@@ -151,7 +152,7 @@ md_ok=1
 for fl in slim full; do for ga in amd64 arm64; do
   td="$Nm/dist/$fl/linux-$ga/share/restactd/types"
   for dd in "$td" "$td/js" "$td/python"; do [ "$(stat -c %a "$dd" 2>/dev/null)" = 755 ] || { md_ok=0; bad "$dd is mode 0755" "$(stat -c %a "$dd" 2>&1)"; }; done
-  for ff in "$td/js/restact.d.ts" "$td/python/restact.pyi" "$td/python/__builtins__.pyi"; do [ "$(stat -c %a "$ff" 2>/dev/null)" = 644 ] || { md_ok=0; bad "$ff is mode 0644" "$(stat -c %a "$ff" 2>&1)"; }; done
+  for ff in "$td/js/restact.d.ts" "$td/js/restact-web.d.ts" "$td/python/restact.pyi" "$td/python/__builtins__.pyi"; do [ "$(stat -c %a "$ff" 2>/dev/null)" = 644 ] || { md_ok=0; bad "$ff is mode 0644" "$(stat -c %a "$ff" 2>&1)"; }; done
 done; done
 [ "$md_ok" = 1 ] && ok "the staged types tree is 0755 directories and 0644 files for every flavour and arch"
 # Tarball extraction runs before docker; a tarball lacking the file is refused naming it, and nothing is built.

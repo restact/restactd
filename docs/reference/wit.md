@@ -59,13 +59,13 @@ See [Compose verbs](../guides/composition.md).
 
 ### object
 
-Gated. Reads and writes the data properties of the object the verb is bound to, and of other objects by path. Every call is checked against the caller's access, so a verb never reads or writes what its caller could not.
+Gated. Reads and writes the data properties of the object the verb is bound to, and of other objects by path. The host checks each operation against the principal the verb runs as. By default that is the caller. With `runs_as=owner` it is the verb’s owner. A helper can also inherit [lent authority](../concepts/identity-and-authority.md#lent-authority).
 
 | Function | Meaning | Feature |
 |---|---|---|
 | `get(name)` | Read a property of the bound object. `none` when absent or not readable. | `object-data-read` |
 | `set(name, value)` | Write a property of the bound object. Buffered and merged only if the invocation succeeds. | `object-data-access` |
-| `get-at(path, name)` | Read a property of another object. | `object-data-read` |
+| `get-at(path, name)` | Read a property of another object. On the bound object's own path (`path()`), a name this invocation wrote or removed reads from its buffer and any other name is read fresh from the store, except that an inherited member of an object this call is still creating reads as `get` does, so a `set-at-if` on it cannot match until the object is stored. | `object-data-read` |
 | `set-at(path, name, value)` | Write a property of another object. Allowed only if the caller could write it through the data plane. | `object-data-access` |
 | `remove(name)` | Remove a property of the bound object, under the authority `set` needs. Removing an unset property succeeds; `not-found` when the bound object holds no data. Buffered and applied only if the invocation succeeds. | `object-remove` |
 | `remove-at(path, name)` | Remove a property of another object. Allowed only if the caller could remove it through the data plane. `not-found` when no object is stored at `path`. | `object-remove` |
@@ -73,7 +73,7 @@ Gated. Reads and writes the data properties of the object the verb is bound to, 
 | `shape()` / `shape-at(path)` | List readable property names, readable child paths and invokable verb names. Examines at most the first 10,000 children in path order, readable or not; page with `query` for all. | `object-data-access` |
 | `get-bytes()` / `get-bytes-at(path)` | Read a stored binary value as a content type and bytes. | `object-binary` |
 | `set-bytes(content-type, data)` / `set-bytes-at(path, content-type, data)` | Write a binary value, authorized as a binary `PUT` by the caller. A JSON media type is `invalid-input`; over the size cap is `object-too-large`. | `object-binary-write` |
-| `query(prefix, order-by, descending, predicate, limit, cursor)` | One ordered, access-filtered, cursor-paginated page of objects under a path prefix that is empty or ends in `/`; any other prefix gives an empty page. The host caps `limit`. | `verb-object-query` |
+| `query(prefix, order-by, descending, predicate, limit, cursor)` | One ordered, access-filtered, cursor-paginated page of objects under a path prefix that is empty or ends in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the invocation with `invalid-input`. The host caps `limit`. | `verb-object-query` |
 | `path()` | The concrete path of the object the verb was invoked on, not the route pattern it is deployed at. `none` for an unbound verb, or when the object grant is withheld. | `object-self-path` |
 | `set-subject(name)` / `set-subject-at(path, name)` | Write the frame's runs-as principal's **real** subject as the text value of a property, as `set` / `set-at` would, and return nothing. An anonymous caller is `forbidden`: "the anonymous caller has no subject to write". On a host with pairwise subjects a caller whose credential lacks the `identity:disclose` scope is `forbidden` too, unless the frame is on a chain rooted in its verb's owner (a `runs_as=owner` frame, a hook, a caller using their own verb, and the owner's own verbs composed below those). A delegated credential's scope never counts, so a delegated caller is refused except where the owner's chain applies, as when it runs its grantor's own verb or a `runs_as=owner` verb. See [Store and query object data](../guides/object-data.md#record-the-caller). | `object-set-subject` |
 
@@ -83,15 +83,15 @@ A property value is a `property-value` variant (feature `typed-values`): `text(s
 
 ### identity
 
-Ambient except for `invoker`. A verb already runs as its caller, so reading the caller grants no new authority.
+Ambient except for `invoker`. This interface reports the effective principal. Reading it grants no new authority.
 
 | Function | Meaning | Feature |
 |---|---|---|
-| `subject()` | The caller's subject, or `none` when anonymous. Pairwise (an opaque per-owner identifier) unless the host discloses; see `subject-kind`. | `caller-identity` |
+| `subject()` | The effective principal’s subject, or `none` when anonymous. Pairwise (an opaque per-owner identifier) unless the host discloses; see `subject-kind`. | `caller-identity` |
 | `is-anonymous()` | True when there is no subject. | `caller-identity` |
-| `roles()` | The caller's roles. | `caller-identity` |
-| `scopes()` | The caller's scopes. | `caller-identity` |
-| `groups()` | The caller's group memberships. | `caller-groups` |
+| `roles()` | The effective principal’s roles. | `caller-identity` |
+| `scopes()` | The effective principal’s scopes. | `caller-identity` |
+| `groups()` | The effective principal’s group memberships. | `caller-groups` |
 | `claim(name)` | One scalar token claim, stringified, or `none`. `none` unless the host discloses or the operator lists the name. | `caller-identity` |
 | `invoker()` | The subject on whose behalf an authority-switched invocation tree runs. `none` unless the verb was deployed with `?invoker=1`. | `identity-invoker` |
 | `actor()` | The string `delegated` when a delegation bounds this frame, or `none`; a disclosing host returns the actor's id instead. Never reveals the delegating subject. | `identity-actor` |
@@ -131,4 +131,4 @@ New capabilities, before and after the freeze, arrive as additions in the same p
 
 A component that imports a newer method cannot link on a host that predates it. For that reason each such method has its own [feature token](features.md) in discovery, and a client checks for the token before deploying a verb that needs the method. The host checks linking at deploy: an upload that imports something the host does not provide is refused with `403` `disallowed-import` naming the import, and a component that links but lacks the world's `invoke` export is refused with `400` `invalid-component` naming the export. Nothing is stored for a refused upload.
 
-Choose the smallest world that covers what your verb does. The deploy step rejects a component that imports something outside the host's allow-list or that the host does not provide, and `llm` when `llm-connector` is not enabled. A grant withheld from a verb, such as `?object=deny`, is not checked at deploy; it is enforced at call time.
+Choose the smallest world that covers what your verb does. The deploy step rejects a component that imports something outside the host's allow-list or that the host does not provide, and `llm` when `llm-connector` is not enabled. A grant withheld from a verb, by `?object=deny` or by leaving out `?event=allow`, is not checked at deploy; it is enforced at call time, and the deploy response's `warnings` names a capability withheld because its flag was omitted.

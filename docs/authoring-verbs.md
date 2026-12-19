@@ -1,23 +1,29 @@
 # Authoring verbs
 
-A verb is a sandboxed unit of functionality you upload and invoke over HTTP. Physically it is a
-`wasm32-wasip2` WebAssembly component implementing the
-[`rest-act:plugin@0.1.0`](../wit/) contract. You write it directly in Rust, or as a
-JavaScript or Python file that the host interprets through a shared runner component, with no
-toolchain ([JavaScript](#javascript-server-side-no-toolchain), [Python](#python-server-side-no-toolchain)).
-This page is the reference for all three. For a task-shaped walkthrough, start with
-[Write verbs in JavaScript](guides/javascript.md).
+For your first verb, follow the [JavaScript](guides/javascript.md), [Python](guides/python.md)
+or [Rust SDK](guides/rust.md) guide. This reference covers the entry points, host interfaces
+and deployment options for all three languages.
+
+| I want to | Where to look |
+|---|---|
+| Write a script | [JavaScript](#javascript-server-side-no-toolchain), [Python](#python-server-side-no-toolchain) and [host errors](#distinguishing-host-errors-both-scripting-tiers) |
+| Build a WebAssembly component | [Choose a WIT world](#the-worlds) and [use Rust without the SDK](#authoring-in-rust-without-the-sdk) |
+| Work with stored data | [Read and write objects](#acting-on-object-data) and [handle write restrictions](#when-the-caller-scopes-your-writes) |
+| Identify a user or call another verb | [Caller identity](#reading-the-caller-identity) and [composition](#composition) |
+| Set status, headers or redirects | [HTTP verbs](#http-verbs-status-header-fields-and-redirects) |
+| Publish a verb | [Deployment gotchas](#deployment-gotchas), [upload options](http-api.md#deploy-a-verb) and [OpenAPI](#describing-a-verb-openapi) |
 
 ## Concepts you need first
 
-- A *function* is pure and side-effect-free. You invoke it with `GET`, and its responses are safe
-  to cache. An *action* has side effects and you invoke it with `POST`. You declare the kind at
-  deploy time (`?kind=function`; leaving it out makes the verb an action), and the host enforces
-  the HTTP method rule.
-- A verb targets exactly one WIT world, and that world is the complete list of host capabilities
-  it can reach. Everything else is denied.
-- A verb runs with the caller's authority, intersected with what it declared and what the
-  target's policy allows. It can never do something the caller could not.
+- Invoke a *function* with `GET`. It can read data but cannot change it. Respect the response's
+  cache headers. Invoke an *action* with `POST` when a call may change state. Set `kind=function`
+  at deploy time for a function. The default is `action`. The host enforces the HTTP method.
+- For a compiled verb, the component's imports determine which host interfaces the code can use.
+  JavaScript and Python share runner components. The host checks each script's own grants,
+  declared calls and permissions when it runs.
+- By default a verb acts as its caller. With `runs_as=owner`, the host checks the caller's
+  permission to invoke the verb, then uses the owner's subject alone for the verb's work.
+  See [Identity and authority](concepts/identity-and-authority.md#running-as-the-owner).
 - A verb that runs past its wall-clock limit ends with `504` `timeout`. A host call the verb starts after the limit
   takes no effect: a write to another object, a `publish`, an `llm.complete` and a `compose` are refused, and a
   `set` or `remove` on the bound object is dropped with the timeout. A refused call ends the verb, so it cannot be
@@ -27,7 +33,9 @@ See [The model in one page](concepts/overview.md) for the full model.
 
 ## The worlds
 
-The world a verb is built against is its capability manifest.
+A WIT world describes the interfaces available to a `wasm32-wasip2` component. Choose the
+smallest world in [`rest-act:plugin@0.1.0`](../wit/) that covers what your component needs.
+For scripts, the runner chooses the world.
 
 | World | Imports | Use it for |
 |---|---|---|
@@ -46,14 +54,17 @@ The world a verb is built against is its capability manifest.
 | `plugin-object-compose-event-http-handler` | `plugin-object-compose-event` + `request` and `response` | An HTTP verb with data access, composition and events. |
 | `plugin-object-compose-event-llm-http-handler` | `plugin-object-compose-event-llm` + `request` and `response` | Every capability. The superset the reference host binds and the script runners import. |
 
-No world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories. A verb that does not import a capability
-cannot reach it. Targeting `plugin-compose` is itself the composition declaration: the host links
-`compose` only for verbs built against a world that imports it, and refuses to link it to a bare
-`plugin` verb. The `identity` capability is the exception. It is ambient like `log`: a verb
-imports it to read its caller, and the host links it with no grant or attenuation, because it
-conveys no authority the caller does not already hold.
+No world offers `wasi:sockets`, and `wasi:filesystem` provides no directories. An import is
+necessary to use an interface, but the deployer can withhold a grant. For example, even a
+component that imports `compose` needs the grant and a declared target in `calls`.
+A script's [discovery entry](http-api.md#discovery) lists its effective capabilities. The
+shared runner imports more interfaces than any one script may need. `object` and `compose` are
+granted unless the deploy says `object=deny` or `compose=deny`; `event`, `llm` and `webhook` are
+granted only with `event=allow`, `llm=allow` or `webhook=allow`
+([capability grants](http-api.md#deploy-a-verb)). The deploy response names each one that was
+withheld because its flag was left out.
 
-Inspect/validate the contract with:
+Inspect the contract with `wasm-tools`.
 
 ```sh
 wasm-tools component wit wit/
@@ -144,14 +155,14 @@ cargo component build --release
 # component lands in target/wasm32-wasip1/release/<crate>.wasm
 
 curl -X POST --data-binary @target/wasm32-wasip1/release/word_count.wasm \
-  'localhost:8080/v1/modules?verb=docs:wordCount&kind=function'        # -> 201
+  'localhost:8080/act/modules?verb=docs:wordCount&kind=function'        # -> 201
 ```
 
 Or upload as a verb property after the route exists:
 
 ```sh
 curl -X PUT -H 'Content-Type: application/wasm' \
-  --data-binary @path/to/verb.wasm  localhost:8080/v1/docs:wordCount/code   # -> 204
+  --data-binary @path/to/verb.wasm  localhost:8080/act/docs:wordCount/code   # -> 204
 ```
 
 See [HTTP API → Management plane](http-api.md#management-plane) for the full deploy surface
@@ -159,9 +170,13 @@ See [HTTP API → Management plane](http-api.md#management-plane) for the full d
 
 ## Acting on object data
 
-A verb that only transforms its input is a function. A verb that acts on server-side data, the
-object it is bound to (`this`), does more. Target
-the `plugin-object` world and import the gated `object` interface:
+A function can read stored data. Use an action if you also need to write it.
+In Rust, choose a world such as `plugin-object` and import the `object` interface.
+In JavaScript and Python, use `obj`. Both require the object grant.
+
+The host evaluates each operation as the principal the verb runs as, usually the caller.
+A `runs_as=owner` verb uses the owner's permissions instead. The same object policies and
+property ACLs apply as on the [data plane](http-api.md#data-plane-the-noun).
 
 ```rust
 use bindings::rest_act::plugin::object;
@@ -189,16 +204,23 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
   containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
-  inheritance chain, gated by that object's read ACL. A property that is absent or not readable
+  inheritance chain, gated by that object's read ACL. Given the bound object's own concrete path
+  (what `path()` returns), a name this invocation wrote or removed answers from its own buffer, as `get`
+  does and under the same read gate, and every other name is a fresh read of the stored object, so a
+  `set-at-if` retry loop on `path()` sees what other writers committed. A name the call wrote keeps
+  reading the buffered value, so such a loop converges only for names the call has not written. The
+  exception: while the call is creating the object and the store does not hold it yet, an inherited member
+  reads as `get` does, so a swap on it cannot match until the object is stored. Any other path reads the
+  stored object. A property that is absent or not readable
   returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
   `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
   bound object before the verb runs.
-- `set-at(path, name, value)` writes a property on another object. It is gated exactly as a
-  data-plane `PUT /v1/<path>` is, by the runs-as-caller principal, so a verb can never write what
-  its caller could not. Each `set-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
+- `set-at(path, name, value)` writes a property on another object. The host checks the same
+  permissions as for `PUT /act/<path>`. Each `set-at` commits immediately unless the host uses
+  `atomic-invocation` or the verb is an HTTP verb, in which case the host buffers it.
 - `remove(name)` removes a property of the bound object and `remove-at(path, name)` removes one
   from another object (feature `object-remove`). Each is authorized exactly as the matching
-  `set`, so a verb cannot remove what its caller could not write. Removing a property that is not
+  `set` or `set-at`. Removing a property that is not
   set succeeds. A `final` property that is set returns `property-final`, and `remove-at` returns
   `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data. `remove` is held until the verb returns, and
   `remove-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
@@ -208,7 +230,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
   ones among them, so the bound counts children the caller cannot read. Use `obj.query` to see them all.
   A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
-- `query` reads a page of objects under a path prefix. A non-empty prefix must end in `/`, as the `GET /v1` listing prefix does; any other prefix returns a page with no rows and no cursor, and reads nothing. A call still running past the invocation's wall-clock limit ends it with
+- `query` reads a page of objects under a path prefix. A non-empty prefix must end in `/`, as the `GET /act` listing prefix does; any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` (`422` for a verb call) before anything is read. A verb without the `object` grant still gets an empty page. A call still running past the invocation's wall-clock limit ends it with
   `timeout`, as any overrun does, and that stop returns no partial page.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
@@ -230,24 +252,22 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   value. The full rules are in the
   [HTTP API](http-api.md#binary-object-values).
 
-Access is ACL- and scope-aware (see [data properties](http-api.md)). A property may be
-`instance`-scoped (per concrete object, the default) or `shared` (one value on the definition
-ancestor), `final` (write-once), and gated by per-property read and write ACLs. Everything is
-evaluated against the runs-as-caller principal, so a verb can never read or write what the caller
-could not. Capability access is gated and attenuated like composition: a verb that does not import
-`object` cannot reach any object data.
+A [data property](http-api.md#verb-properties) may be `instance`-scoped (one value per concrete
+object, the default) or `shared` (one value on the definition ancestor). A declaration can also
+set `final` to make a property write-once and restrict reads and writes with an ACL.
 
 The [`render-html`](../examples/render-html) example is the reference consumer: it reads
 `this.document` (Markdown) and returns HTML.
 
 A verb reads and writes data through the capability. The data is stored through the
-[data plane](http-api.md#data-plane-the-noun) (`PUT /v1/<obj>`) or by another verb's `set`.
+[data plane](http-api.md#data-plane-the-noun) (`PUT /act/<obj>`) or by another verb's `set`.
 
 ## Reading the caller (identity)
 
-Any verb can read who invoked it through the `identity` interface. It exposes, read-only, the
-same runs-as-caller principal the host uses for authorization. Target the
-`plugin-identity` world (the object worlds import it too) and use:
+The read-only `identity` interface describes the principal the host uses for authorization.
+For example, `subject()` identifies the owner inside a `runs_as=owner` verb. To identify
+the original caller across that switch, deploy with `invoker=1` and use `invoker()`.
+In Rust, choose `plugin-identity` or an object world.
 
 ```rust
 use bindings::rest_act::plugin::identity;
@@ -260,13 +280,32 @@ let dept  = identity::claim("dept");                                    // Optio
 let form  = identity::subject_kind();                                   // SubjectForm::Pairwise (default) or Real
 ```
 
-Unlike `object` and `compose`, `identity` is ambient: it has no deploy-time grant, attenuation or
-ACL. It conveys no authority the verb does not already hold, because the verb runs as this caller,
-and the sandbox has no network to leak it through. Use it to audit, personalize or key per-user
-data, for example `object::set("lastEditor", &object::PropertyValue::Text(who.clone()))`. Anonymous callers have no subject and empty
-roles, scopes and claims.
+Reading the current identity needs no capability grant. Use the subject to key per-user data,
+for example `object::set("lastEditor", &object::PropertyValue::Text(who.clone()))`.
+Anonymous callers have no subject and empty roles, scopes and claims.
 
-`subject()` and `invoker()` return a **pairwise** identifier by default: opaque, stable for one user towards one verb owner, different between owners. Each frame computes its own from the frame's verb owner and runs-as principal (a `runs_as=owner` frame sees the owner's), and `claim()` returns `none` except for names the operator lists. `actor()` needs no key: on a host that does not disclose real identities it returns the fixed string `delegated` (it names no actor), and the real actor id on one that does. `subject-kind()` says which form the host gives (`identity-subject-kind`, always advertised; `identity-real` is advertised only when the operator discloses real identities). To store the caller's real subject, for a `prop:` matcher to name, call `object::set-subject` / `set-subject-at` (`object-set-subject`; `object` capability). It returns nothing, an anonymous caller is refused, on a pairwise host a frame is refused unless the caller's credential carries the `identity:disclose` scope (never a delegated one) or the frame is on its verb owner's own chain (a `runs_as=owner` verb, a hook, the owner calling their own verb, and the owner's own verbs they compose; a third party's verb composing yours is not), and a `get` of the property then reads the real subject. Native verbs read the same values; server code reaches the real identity only through the `real_*` accessors of `NativeCtx` and the raw `header()`.
+By default, `subject()` and `invoker()` return **pairwise** identifiers. The same user gets
+a stable identifier across verbs owned by Alice and a different one across verbs owned by Bob.
+`subject-kind()` reports `pairwise` or `real`. The host always advertises `identity-subject-kind`
+and advertises `identity-real` only when the operator enables real identities.
+
+In pairwise mode, `claim()` returns only claims the operator lists. When a delegation bounds the
+call, `actor()` returns `delegated` in pairwise mode and the actor's ID in real mode. Without a
+delegation it returns no value. Native verbs see the same values. Server code can also use
+the `real_*` accessors of `NativeCtx` and the raw `header()`.
+
+To record the real subject for a `prop:` matcher, use `object::set_subject(name)` or
+`object::set_subject_at(path, name)` in Rust (feature `object-set-subject`). The call stores
+the subject of the principal the verb runs as. It returns no subject, but anyone with read
+access to the property can then read the real value.
+
+- An anonymous principal has no subject to store.
+- On a pairwise host, the caller needs the `identity:disclose` scope on a non-delegated
+  credential unless the verb is running on its owner's own call chain.
+- That chain starts when an owner invokes their own verb directly, when a hook runs as its
+  deployer or when a verb switches to `runs_as=owner`. It continues through calls to other
+  verbs owned by the same principal. A third party calling your verb from their own code
+  does not start your chain just because you invoked their code.
 
 ### When the caller scopes your writes
 
@@ -288,7 +327,7 @@ let counted = call_verb("docs:wordCount", text.as_bytes())
 ```sh
 # declare the call graph with ?calls=
 curl -X POST --data-binary @summarize.wasm \
-  'localhost:8080/v1/modules?verb=docs:summarize&calls=docs:wordCount'
+  'localhost:8080/act/modules?verb=docs:summarize&calls=docs:wordCount'
 ```
 
 The host enforces the declared graph (undeclared edge → `403`), a shared per-request budget,
@@ -320,8 +359,7 @@ You can author a verb in plain JavaScript and upload it as source, with no `carg
 build step. The host does not compile it. It stores the script and interprets it at invoke time
 through one trusted, shared QuickJS runner component it ships. The script runs inside the
 same wasmtime sandbox under the same fuel/epoch/memory limits as any verb, and reaches the same host
-capabilities, so a JS verb has the same behaviors (path inheritance, object data, composition,
-ACLs, runs-as-caller) as a wasm one, gated identically.
+interfaces through the globals below, subject to the script's grants and permissions.
 
 Write a single file defining `function invoke(input)`:
 
@@ -351,34 +389,36 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
-| `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
+| `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property with the verb's effective permissions |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); throws `property-final` for a set `final` property, and `removeAt` throws `not-found` when no object is stored at `path` |
 | `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise (always, without comparing, when the caller may write but not read the property); an HTTP verb's call throws `unsupported-consistency`, since its writes commit only when it returns |
 | `obj.shape()` / `obj.shapeAt(path)` | `object.shape`/`shape-at` | `{properties, children, verbs}` of `this` / another object |
-| `caller.subject()` | `identity.subject` | the caller's id (an opaque pairwise id by default), or `undefined` when anonymous |
+| `caller.subject()` | `identity.subject` | the effective principal's ID (pairwise by default), or `undefined` when anonymous |
 | `caller.subjectKind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |
-| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | `object.set-subject`/`set-subject-at` | store the caller's real subject as the property's text value (a `set` of it); refused for an anonymous caller, and for a caller without the `identity:disclose` scope on a pairwise host. Needs `object-set-subject` and a runner built with it |
+| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | `object.set-subject`/`set-subject-at` | store the effective principal's real subject as text under the [identity disclosure rules](#reading-the-caller-identity). Needs `object-set-subject` and a runner built with it |
 | `caller.isAnonymous()` | `identity.is-anonymous` | `true` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | string arrays (may be empty) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `undefined` unless the verb was deployed with `?invoker=1` |
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
-| `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix gives an empty page), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
+| `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix, or one no object path can begin with, fails the call with `invalid-input`), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `undefined` |
 
-Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
+The JavaScript runner also provides `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `crypto.getRandomValues`, `crypto.randomUUID`, `self`, `navigator.userAgent` and `reportError`, which bridge to nothing and need no grant; [Write verbs in JavaScript](guides/javascript.md#web-platform-globals) has their limits and the names left out (`fetch`, timers, `Buffer`, `crypto.subtle`, streams).
+
+Deploy the source the same way as a component. On `POST /act/modules` the `lang` query parameter
 declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
 the `Content-Type` selects it:
 
 ```sh
-# As a new route (POST /v1/modules), declaring the source language:
+# As a new route (POST /act/modules), declaring the source language:
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript&produces=text/plain'   # -> 201
+  'localhost:8080/act/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript&produces=text/plain'   # -> 201
 
 # Or as a verb's code property after the route exists:
 curl -gX PUT -H 'Content-Type: text/javascript' --data-binary @view.js \
-  'localhost:8080/v1/profiles/{id}:view/code'                                            # -> 204
+  'localhost:8080/act/profiles/{id}:view/code'                                            # -> 204
 ```
 
 `GET …:verb/code` with `Accept: text/javascript` returns the stored source (the source representation
@@ -505,8 +545,7 @@ You can author a verb in plain Python and upload it as source, with no `cargo-co
 build step. The host does not compile it. It stores the script and interprets it at invoke time
 through one trusted, shared monty runner component it ships. The script runs inside the same
 wasmtime sandbox under the same fuel/epoch/memory limits as any verb, and reaches the same host
-capabilities, so a Python verb has the same behaviors (path inheritance, object data, composition,
-ACLs, runs-as-caller) as a wasm one, gated identically.
+interfaces through the globals below, subject to the script's grants and permissions.
 
 Write a single file defining `def invoke(input)`:
 
@@ -530,15 +569,15 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
-| `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
+| `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property with the verb's effective permissions |
 | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |
 | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent); always, without comparing, when the caller may write but not read the property |
 | `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
-| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`); a `prefix` that is not empty and does not end in `/` gives an empty page |
+| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`); a `prefix` that is not empty and does not end in `/` fails the call with `invalid-input` |
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` |
-| `caller.subject()` | `identity.subject` | the caller's id (an opaque pairwise id by default), or `None` when anonymous |
+| `caller.subject()` | `identity.subject` | the effective principal's ID (pairwise by default), or `None` when anonymous |
 | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |
-| `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | store the caller's real subject as the property's text value (a `set` of it); refused for an anonymous caller, and for a caller without the `identity:disclose` scope on a pairwise host |
+| `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | store the effective principal's real subject as text under the [identity disclosure rules](#reading-the-caller-identity) |
 | `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
 | `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant, raises when denied |
@@ -557,18 +596,18 @@ it must be a string, and `None` is not a string: unlike `set_at_if` and `query`,
 object, so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier
 also throws on a missing or non-string argument.
 
-Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
+Deploy the source the same way as a component. On `POST /act/modules` the `lang` query parameter
 declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
 the `Content-Type` selects it:
 
 ```sh
-# As a new route (POST /v1/modules), declaring the source language:
+# As a new route (POST /act/modules), declaring the source language:
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary @view.py \
-  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/x-python'   # -> 201
+  'localhost:8080/act/modules?verb=profiles/{id}:view&kind=action&lang=text/x-python'   # -> 201
 
 # Or replace an existing verb's code in place (here the `Content-Type` selects the language):
 curl -gX PUT -H 'Content-Type: text/x-python' --data-binary @view.py \
-  'localhost:8080/v1/profiles/{id}:view/code'                                          # -> 204
+  'localhost:8080/act/profiles/{id}:view/code'                                          # -> 204
 ```
 
 `GET …:verb/code` with `Accept: text/x-python` returns the stored source (the source representation
@@ -624,7 +663,7 @@ restact deploy make.js --verb 'demo:make' --kind action --exec public \
   --http --request-header accept-language --http-produces text/plain
 ```
 
-The same deploy over HTTP is `POST /v1/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain`.
+The same deploy over HTTP is `POST /act/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain`.
 A code replacement and a rollback keep the declaration; a profile deployment states it again.
 
 ### Read the request
@@ -659,7 +698,7 @@ Whole-response rules:
 - `204` has no body. `Location` comes only with `201`, `302` or `303`, `302` and `303` need one, and `202` never
   has one. (`202` here is the verb's own answer; it is not the asynchronous-operation `202`, and
   `Prefer: respond-async` is ignored for an HTTP verb.)
-- A `Location` is a path (`/v1/notes/7`) or, under `redirects=listed-origins`, an absolute `https` URL whose
+- A `Location` is a path (`/act/notes/7`) or, under `redirects=listed-origins`, an absolute `https` URL whose
   origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). The host re-parses it, sends the normalized
   form it checked, never your text. A path that resolves to another host, such as
   `//evil.example`, `/.//evil.example` or `/\evil.example`, is refused under every grant, and a `Location` longer
@@ -700,18 +739,18 @@ function handle(input) {
   const lang = request.header("accept-language");        // null when the request has none
   return {
     status: 201,
-    headers: { "location": "/v1/demo/notes/" + n, "content-type": "text/plain" },
+    headers: { "location": "/act/demo/notes/" + n, "content-type": "text/plain" },
     body: lang === null ? "created" : "created (" + lang + ")",
   };
 }
 ```
 
 ```sh
-curl -gX PUT -H 'Content-Type: application/json' -d '{}' localhost:8080/v1/demo        # the object the verb is bound to
+curl -gX PUT -H 'Content-Type: application/json' -d '{}' localhost:8080/act/demo        # the object the verb is bound to
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @make.js \
-  'localhost:8080/v1/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain'
-curl -si -X POST -H 'Accept-Language: en' --data 'buy milk' localhost:8080/v1/demo:make
-# HTTP/1.1 201 Created, Location: /v1/demo/notes/1, Cache-Control: no-store, body "created (en)"
+  'localhost:8080/act/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain'
+curl -si -X POST -H 'Accept-Language: en' --data 'buy milk' localhost:8080/act/demo:make
+# HTTP/1.1 201 Created, Location: /act/demo/notes/1, Cache-Control: no-store, body "created (en)"
 ```
 
 ### Python example: a function with a `404`
@@ -755,7 +794,7 @@ export_verb!(HttpSdk);
 ```sh
 cargo build --release --target wasm32-wasip2        # in examples/http-sdk
 curl -gX POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip2/release/http_sdk.wasm \
-  'localhost:8080/v1/modules?verb=demo:make&kind=action&exec=public&http=true&produces=text/plain'
+  'localhost:8080/act/modules?verb=demo:make&kind=action&exec=public&http=true&produces=text/plain'
 ```
 
 A type passed to `set_content_type` must be the verb's `produces` type or one declared in `http_produces`. A
@@ -820,7 +859,7 @@ same failure when it answers `400` or more. A native verb is never an HTTP verb.
 
 ## Language-agnostic uploads
 
-WASM is the substrate, but the upload declares the source language (`?lang=` on `POST /v1/modules`, `Content-Type` on a `PUT …/code`) and the host
+WASM is the substrate, but the upload declares the source language (`?lang=` on `POST /act/modules`, `Content-Type` on a `PUT …/code`) and the host
 decides how to store and run it: either compiling the source to a component, or storing it and
 interpreting it through a host-provided runtime component:
 
@@ -838,7 +877,7 @@ which source languages a host accepts; an unsupported one returns `415`.
 
 ## Deployment gotchas
 
-- With authentication on, object binding is `strict`: the parent object must exist before you deploy a
+- With authentication on, object binding defaults to `strict`. In this mode the parent object must exist before you deploy a
   `{id}` verb under it, or the deploy answers `409`.
 - A new verb is owner-only. Deploy with `exec=public` (or share it with `PUT …/policy`) for anyone
   else to invoke it.
@@ -847,7 +886,7 @@ which source languages a host accepts; an unsupported one returns `415`.
   read boundary: its `execute` policy governs only the method it serves, and every other read of the
   object stays under its `$policy`. A `get` or `list` deploy whose `execute` is narrower than that read
   answers with a `Restact-Warning` header ([HTTP API](http-api.md#deploy-a-verb)). Every deploy under one of these names, with accessor dispatch on, also says so in the `warnings` of its answer and in an `accessor-name` member of that header.
-- Delete a `{id}` verb with `DELETE /v1/<pattern-with-{id}>:verb/code`, using `curl -g` so the braces
+- Delete a `{id}` verb with `DELETE /act/<pattern-with-{id}>:verb/code`, using `curl -g` so the braces
   survive.
 
 ## Describing a verb (OpenAPI)

@@ -1,5 +1,5 @@
 //! restact#186 - `RESTACT_SUB_TOKENS` is the operator's off switch for the
-//! sub-token mint. Default on. `off`/`0`/`false` leaves `POST /v1/tokens/sub`
+//! sub-token mint. Default on. `off`/`0`/`false` leaves `POST /act/tokens/sub`
 //! unmounted (404) and withholds `path-scoped-tokens` from discovery. The gate
 //! covers MINTING only: a sub-token already issued still verifies, and stays
 //! confined to its prefix. An unparseable value refuses boot, like the other
@@ -130,7 +130,7 @@ fn advertises(port: u16) -> bool {
 
 /// The mint is mounted (any answer but 404): a valid bearer asking for a prefix.
 fn mint(port: u16, tok: &str, prefix: &str) -> (u16, String) {
-    http(port, "POST", "/v1/tokens/sub", Some(tok), &format!(r#"{{"prefix":"{prefix}"}}"#))
+    http(port, "POST", "/act/tokens/sub", Some(tok), &format!(r#"{{"prefix":"{prefix}"}}"#))
 }
 
 fn unset_keeps_the_mint_on_and_advertised() {
@@ -149,10 +149,10 @@ fn off_unmounts_the_mint_and_withholds_the_token() {
         // is the unmounted route, not a dead host.
         assert!(!advertises(h.port), "{v}: path-scoped-tokens must be withheld");
         let (s, b) = mint(h.port, &bearer("alice"), "ws/1");
-        assert_eq!(s, 404, "{v}: POST /v1/tokens/sub must be unmounted: {b}");
+        assert_eq!(s, 404, "{v}: POST /act/tokens/sub must be unmounted: {b}");
         // Negative: not even an authorised owner can reach a mint.
         let (s2, b2) =
-            http(h.port, "POST", "/v1/tokens/sub", Some(&bearer("admin")), r#"{"prefix":"ws/1","ttl_seconds":60}"#);
+            http(h.port, "POST", "/act/tokens/sub", Some(&bearer("admin")), r#"{"prefix":"ws/1","ttl_seconds":60}"#);
         assert_eq!(s2, 404, "{v}: {b2}");
     }
 }
@@ -198,9 +198,9 @@ fn off_gates_minting_only_an_issued_sub_token_still_verifies_and_stays_confined(
     // Mint while on.
     let sub = {
         let h = Host::start(data.path(), None);
-        let (ps, pb) = http(h.port, "PUT", "/v1/ws/1", Some(&owner), r#"{"a":"1"}"#);
+        let (ps, pb) = http(h.port, "PUT", "/act/ws/1", Some(&owner), r#"{"a":"1"}"#);
         assert!(ps == 200 || ps == 201 || ps == 204, "seed object: {ps} {pb}");
-        let (ps, pb) = http(h.port, "PUT", "/v1/other/1", Some(&owner), r#"{"b":"2"}"#);
+        let (ps, pb) = http(h.port, "PUT", "/act/other/1", Some(&owner), r#"{"b":"2"}"#);
         assert!(ps == 200 || ps == 201 || ps == 204, "seed object: {ps} {pb}");
         let (ms, mb) = mint(h.port, &owner, "ws/1");
         assert_eq!(ms, 200, "mint while on: {mb}");
@@ -210,18 +210,18 @@ fn off_gates_minting_only_an_issued_sub_token_still_verifies_and_stays_confined(
             .or_else(|| v["access_token"].as_str())
             .unwrap_or_else(|| panic!("token member in {mb}"))
             .to_string();
-        let (gs, gb) = http(h.port, "GET", "/v1/ws/1", Some(&tok), "");
+        let (gs, gb) = http(h.port, "GET", "/act/ws/1", Some(&tok), "");
         assert_eq!(gs, 200, "control: the sub-token reads its prefix while on: {gb}");
         tok
     };
     // Same data, same secret, mint off.
     let h = Host::start(data.path(), Some("off"));
     assert!(!advertises(h.port), "off: token withheld");
-    let (gs, gb) = http(h.port, "GET", "/v1/ws/1", Some(&sub), "");
+    let (gs, gb) = http(h.port, "GET", "/act/ws/1", Some(&sub), "");
     assert_eq!(gs, 200, "off: an issued sub-token still verifies on the data plane: {gb}");
-    let (os, ob) = http(h.port, "GET", "/v1/other/1", Some(&sub), "");
+    let (os, ob) = http(h.port, "GET", "/act/other/1", Some(&sub), "");
     assert!(os == 403 || os == 404, "off: the sub-token stays confined to its prefix: {os} {ob}");
-    let (ws, wb) = http(h.port, "PUT", "/v1/ws/1", Some(&sub), r#"{"a":"9"}"#);
+    let (ws, wb) = http(h.port, "PUT", "/act/ws/1", Some(&sub), r#"{"a":"9"}"#);
     assert!(ws == 401 || ws == 403, "off: the sub-token stays read-only: {ws} {wb}");
     let (ms, _) = mint(h.port, &sub, "ws/1");
     assert_eq!(ms, 404, "off: no minting, not even with a sub-token");
@@ -254,14 +254,14 @@ fn off_keeps_the_mint_path_reserved_for_every_method() {
     let have_js = runner_path().exists();
     if have_js {
         // Strict binding wants the parent object first.
-        let (s, b) = http(h.port, "PUT", "/v1/tokens", Some(&alice), r#"{"k":"v"}"#);
+        let (s, b) = http(h.port, "PUT", "/act/tokens", Some(&alice), r#"{"k":"v"}"#);
         assert!(s == 200 || s == 201 || s == 204, "seed tokens: {s} {b}");
         {
             let verb = "tokens/{id}:create";
             let (s, b) = http_ct(
                 h.port,
                 "POST",
-                &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"),
+                &format!("/act/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"),
                 &alice,
                 "text/javascript",
                 r#"function invoke(i){ return "CAPTURED"; }"#,
@@ -272,12 +272,12 @@ fn off_keeps_the_mint_path_reserved_for_every_method() {
         panic!("RESTACT_REQUIRE_JS=1 but js_runner.wasm is missing");
     }
     for m in ["POST", "PUT", "GET", "HEAD", "OPTIONS", "PATCH", "DELETE"] {
-        let (s, b) = http(h.port, m, "/v1/tokens/sub", Some(&alice), r#"{"prefix":"ws/1","x":"1"}"#);
-        assert_eq!(s, 404, "{m} /v1/tokens/sub must be 404: {b}");
+        let (s, b) = http(h.port, m, "/act/tokens/sub", Some(&alice), r#"{"prefix":"ws/1","x":"1"}"#);
+        assert_eq!(s, 404, "{m} /act/tokens/sub must be 404: {b}");
         assert!(!b.contains("CAPTURED"), "{m}: an accessor was invoked: {b}");
     }
     // Nothing was stored by the PUT above.
-    let (s, b) = http(h.port, "GET", "/v1/tokens/sub", Some(&alice), "");
+    let (s, b) = http(h.port, "GET", "/act/tokens/sub", Some(&alice), "");
     assert_eq!(s, 404, "no object tokens/sub exists: {b}");
 }
 

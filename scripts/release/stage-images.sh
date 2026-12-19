@@ -67,7 +67,7 @@ for pair in slim:restactd full:restactd-full; do
       && [ -s "$dest/THIRD-PARTY-LICENSES.txt" ] || die "$tarball carries no THIRD-PARTY-LICENSES.txt"
     rm -rf "$dest/share/restactd/types"
     tar -xzf "$tarball" -C "$dest" --strip-components=1 "${product}-v${VERSION}-${triple}/share/restactd/types" 2>/dev/null || die "$tarball carries no share/restactd/types"
-    for stub in js/restact.d.ts python/restact.pyi python/__builtins__.pyi; do
+    for stub in js/restact.d.ts js/restact-web.d.ts python/restact.pyi python/__builtins__.pyi; do
       [ -s "$dest/share/restactd/types/$stub" ] || die "$tarball carries no share/restactd/types/$stub"
     done
   done

@@ -438,7 +438,7 @@ impl Fx {
         let q = format!("verb={}/{{id}}:{verb}&kind={kind}&exec=public&wall_ms=30000{extra}", self.root);
         let req = Request::builder()
             .method("POST")
-            .uri(format!("/v1/modules?{q}"))
+            .uri(format!("/act/modules?{q}"))
             .header(header::AUTHORIZATION, format!("Bearer {}", self.alice))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(wasm.to_vec()))
@@ -459,7 +459,7 @@ impl Fx {
         let q = format!("verb=:{verb}&kind=action&exec=public&wall_ms=30000&object=allow");
         let req = Request::builder()
             .method("POST")
-            .uri(format!("/v1/modules?{q}"))
+            .uri(format!("/act/modules?{q}"))
             .header(header::AUTHORIZATION, format!("Bearer {}", self.alice))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(wasm.to_vec()))
@@ -478,7 +478,7 @@ impl Fx {
     }
 
     async fn http(&self, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: Vec<u8>) -> Resp {
-        let mut b = Request::builder().method(method).uri(format!("/v1/{path}"));
+        let mut b = Request::builder().method(method).uri(format!("/act/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }

@@ -14,7 +14,7 @@
 # With --release (the release image, release/image.Dockerfile) it also asserts: no /app, site, docs, spec or
 # examples tree; /usr/local/share/restactd/runners holds exactly js_runner.wasm, py_runner.wasm and SHA256SUMS;
 # the binary and the runners are root-owned and not writable by group or other; the OCI source, version and
-# revision labels exist (the revision is a full commit hash); /usr/local/share/restactd/types holds the three editor
+# revision labels exist (the revision is a full commit hash); /usr/local/share/restactd/types holds the four editor
 # type files, root-owned, not group- or other-writable, in directories the runtime user can enter.
 # Exit 0 when every assertion holds, 1 when any fails, 2 on a usage or docker error.
 set -u
@@ -123,8 +123,8 @@ if [ "$REL" = 1 ]; then
       *) bad "release: /$f must be root-owned (0/*) and not group/other-writable: $line" ;;
     esac
   done
-  # The editor type files: all three present, root-owned and not writable by the runtime user.
-  for f in $tdir/js/restact.d.ts $tdir/python/restact.pyi $tdir/python/__builtins__.pyi; do
+  # The editor type files: all four present, root-owned and not writable by the runtime user.
+  for f in $tdir/js/restact.d.ts $tdir/js/restact-web.d.ts $tdir/python/restact.pyi $tdir/python/__builtins__.pyi; do
     line="$(awk -v f="$f" '$6==f {print $1, $2}' "$tmp/list.txt" | head -1)"
     case "$line" in
       "") bad "release: /$f is missing" ;;

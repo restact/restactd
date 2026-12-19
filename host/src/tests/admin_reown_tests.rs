@@ -179,14 +179,14 @@ impl Fx {
     }
 
     async fn put_obj(&self, who: &str, path: &str) -> StatusCode {
-        raw(&self.st, "PUT", &format!("/v1/{path}"), Some(self.tok(who)), Some("application/json"), r#"{"k":"v"}"#)
+        raw(&self.st, "PUT", &format!("/act/{path}"), Some(self.tok(who)), Some("application/json"), r#"{"k":"v"}"#)
             .await
             .status
     }
 
     async fn deploy(&self, who: &str, route: &str, src: &str, extra: &str) -> Resp {
         let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000{extra}");
-        raw(&self.st, "POST", &format!("/v1/modules?{q}"), Some(self.tok(who)), Some("text/javascript"), src).await
+        raw(&self.st, "POST", &format!("/act/modules?{q}"), Some(self.tok(who)), Some("text/javascript"), src).await
     }
 
     async fn deploy_ok(&self, who: &str, route: &str, src: &str, extra: &str) {
@@ -238,13 +238,13 @@ impl Fx {
     }
 
     async fn meta(&self, who: &str, route: &str) -> Value {
-        let r = raw(&self.st, "GET", &format!("/v1/{}/meta", enc(route)), Some(self.tok(who)), None, "").await;
+        let r = raw(&self.st, "GET", &format!("/act/{}/meta", enc(route)), Some(self.tok(who)), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "meta {route} as {who}: {}", r.text);
         r.json
     }
 
     async fn policy(&self, who: &str, route: &str) -> Value {
-        let r = raw(&self.st, "GET", &format!("/v1/{}/policy", enc(route)), Some(self.tok(who)), None, "").await;
+        let r = raw(&self.st, "GET", &format!("/act/{}/policy", enc(route)), Some(self.tok(who)), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "policy {route} as {who}: {}", r.text);
         r.json
     }
@@ -275,7 +275,7 @@ impl Fx {
     /// the subject it reads, which is `pw(owner, who)`, so the owner is part of the answer.
     async fn fired(&self, owner: &str, who: &str, label: &str, object: &str) -> bool {
         let name = sanitize(&self.pw(owner, who));
-        let r = raw(&self.st, "GET", &format!("/v1/mk{}s{name}/hits", self.tag), Some(self.tok(who)), None, "").await;
+        let r = raw(&self.st, "GET", &format!("/act/mk{}s{name}/hits", self.tag), Some(self.tok(who)), None, "").await;
         r.text.contains(&format!("\"{label}_{}\"", sanitize(object)))
     }
 
@@ -300,7 +300,7 @@ impl Fx {
     }
 
     async fn invoke(&self, who: &str, route: &str) -> Resp {
-        raw(&self.st, "POST", &format!("/v1/{}", enc(route)), Some(self.tok(who)), None, "").await
+        raw(&self.st, "POST", &format!("/act/{}", enc(route)), Some(self.tok(who)), None, "").await
     }
 }
 
@@ -445,10 +445,10 @@ async fn reown_sub_token_is_403() {
     for b in backends() {
         let st = gate_state(b.store.clone(), true);
         // Even the operator's own path-scoped sub-token (ADR-0092 D4) is refused on admin routes.
-        let mk = raw(&st, "PUT", "/v1/ws/1", Some(&token("op")), Some("application/json"), r#"{"k":"v"}"#).await;
+        let mk = raw(&st, "PUT", "/act/ws/1", Some(&token("op")), Some("application/json"), r#"{"k":"v"}"#).await;
         assert_eq!(mk.status, StatusCode::CREATED, "[{}] the operator owns ws/1: {}", b.name, mk.text);
         let mint =
-            raw(&st, "POST", "/v1/tokens/sub", Some(&token("op")), Some("application/json"), r#"{"prefix":"ws/1"}"#)
+            raw(&st, "POST", "/act/tokens/sub", Some(&token("op")), Some("application/json"), r#"{"prefix":"ws/1"}"#)
                 .await;
         assert_eq!(mint.status, StatusCode::OK, "[{}] mint the sub-token: {}", b.name, mint.text);
         let sub = mint.json["token"].as_str().expect("token").to_string();
@@ -578,8 +578,8 @@ async fn reown_body_refusals_are_400_and_change_nothing() {
         ];
         for p in [
             "/ws",
-            "/v1/ws",
-            "v1/ws",
+            "/act/ws",
+            "act/ws",
             "ws:v",
             "ws/acme:v",
             "@x",
@@ -630,7 +630,7 @@ async fn reown_from_anonymous_is_allowed() {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = b.store.clone();
         let anon = Arc::new(st);
-        let r = raw(&anon, "PUT", &format!("/v1/{path}"), None, Some("application/json"), r#"{"k":"v"}"#).await;
+        let r = raw(&anon, "PUT", &format!("/act/{path}"), None, Some("application/json"), r#"{"k":"v"}"#).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] anonymous create: {}", b.name, r.text);
 
         // The same store, now behind an auth-on host.
@@ -639,7 +639,7 @@ async fn reown_from_anonymous_is_allowed() {
         let r = raw(&st, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body.to_string()).await;
         assert_eq!(r.status, StatusCode::OK, "[{}] {}", b.name, r.text);
         assert_eq!(r.json["objects"], json!(1), "[{}] {}", b.name, r.text);
-        let got = raw(&st, "GET", &format!("/v1/{path}?meta=policy"), Some(&token("alice")), None, "").await;
+        let got = raw(&st, "GET", &format!("/act/{path}?meta=policy"), Some(&token("alice")), None, "").await;
         assert_eq!(got.json["owner"], json!("alice"), "[{}] the anonymous object is now alice's: {}", b.name, got.text);
     }
 }
@@ -739,10 +739,10 @@ async fn reown_never_selects_native_verbs() {
         st.store = b.store.clone();
         let st = with_reown_policy(Arc::new(st), &["sub:op"]);
         let put =
-            raw(&st, "PUT", &format!("/v1/{acme}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#)
+            raw(&st, "PUT", &format!("/act/{acme}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#)
                 .await;
         assert_eq!(put.status, StatusCode::CREATED, "[{n}] {}", put.text);
-        let before = raw(&st, "GET", &format!("/v1/{route}/policy"), Some(&token("bob")), None, "").await;
+        let before = raw(&st, "GET", &format!("/act/{route}/policy"), Some(&token("bob")), None, "").await;
         assert_eq!(before.json["owner"], json!("bob"), "[{n}] precondition: the native is bob's: {}", before.text);
 
         let body = json!({"from": "bob", "to": "alice", "path": acme, "subtree": true});
@@ -754,7 +754,7 @@ async fn reown_never_selects_native_verbs() {
             "[{n}] a native verb is not a stored deployment, so never reported: {}",
             r.text
         );
-        let after = raw(&st, "GET", &format!("/v1/{route}/policy"), Some(&token("bob")), None, "").await;
+        let after = raw(&st, "GET", &format!("/act/{route}/policy"), Some(&token("bob")), None, "").await;
         assert_eq!(after.json["owner"], json!("bob"), "[{n}] and its policy is unchanged: {}", after.text);
         assert_eq!(after.json, before.json, "[{n}] byte for byte");
     }
@@ -788,7 +788,7 @@ async fn reown_skips_and_counts_secret_slots() {
     let st = with_reown_policy(st, &["sub:op"]);
 
     let put =
-        raw(&st, "PUT", &format!("/v1/{ws}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
+        raw(&st, "PUT", &format!("/act/{ws}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
     assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
     // Bob's value-less slot under the mount, written as the store holds it.
     let attrs: crate::store::Attrs =
@@ -893,7 +893,8 @@ async fn reown_keeps_actions_deployed_by_and_history() {
         let hist = |who: &'static str| {
             let fx = &fx;
             async move {
-                let r = raw(&fx.st, "GET", &format!("/v1/{}/history", enc(&fx.v())), Some(fx.tok(who)), None, "").await;
+                let r =
+                    raw(&fx.st, "GET", &format!("/act/{}/history", enc(&fx.v())), Some(fx.tok(who)), None, "").await;
                 assert_eq!(r.status, StatusCode::OK, "history as {who}: {}", r.text);
                 r.json
             }
@@ -953,7 +954,7 @@ async fn reown_new_owner_resumes_the_hook_and_it_runs_as_new_owner() {
         let put = raw(
             &fx.st,
             "PUT",
-            &format!("/v1/{}/code", enc(&fx.hook())),
+            &format!("/act/{}/code", enc(&fx.hook())),
             Some(&fx.alice),
             Some("text/javascript"),
             &marker(&fx.tag, "h", 1),
@@ -978,7 +979,7 @@ async fn reown_code_put_keeps_runs_as_off_until_reregistration() {
         let put = raw(
             &fx.st,
             "PUT",
-            &format!("/v1/{}/code", enc(&fx.elev())),
+            &format!("/act/{}/code", enc(&fx.elev())),
             Some(&fx.alice),
             Some("text/javascript"),
             INVOKER_JS,
@@ -1008,7 +1009,7 @@ async fn reown_policy_resave_does_not_resume() {
         fx.seed().await;
         fx.op_ok(&fx.acme, true).await;
         assert_eq!(fx.meta("alice", &fx.hook()).await["verb"]["paused"], json!(true), "precondition: paused");
-        let url = format!("/v1/{}/policy", enc(&fx.hook()));
+        let url = format!("/act/{}/policy", enc(&fx.hook()));
         let g = raw(&fx.st, "GET", &url, Some(&fx.alice), None, "").await;
         assert_eq!(g.status, StatusCode::OK, "{}", g.text);
         let p = raw(&fx.st, "PUT", &url, Some(&fx.alice), Some("application/json"), &g.text).await;
@@ -1022,13 +1023,13 @@ async fn reown_old_owner_loses_manage() {
     each_backend!(fx, {
         fx.seed().await;
         // Control: bob manages his own verb.
-        let url = format!("/v1/{}/policy", enc(&fx.v()));
+        let url = format!("/act/{}/policy", enc(&fx.v()));
         let g = raw(&fx.st, "GET", &url, Some(&fx.bob), None, "").await;
         assert_eq!(g.status, StatusCode::OK, "control: {}", g.text);
         fx.op_ok(&fx.acme, false).await;
         let p = raw(&fx.st, "PUT", &url, Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
         assert_eq!(p.status, StatusCode::FORBIDDEN, "bob's policy PUT: {}", p.text);
-        let d = raw(&fx.st, "DELETE", &format!("/v1/{}/code", enc(&fx.v())), Some(&fx.bob), None, "").await;
+        let d = raw(&fx.st, "DELETE", &format!("/act/{}/code", enc(&fx.v())), Some(&fx.bob), None, "").await;
         assert_eq!(d.status, StatusCode::FORBIDDEN, "bob's code DELETE: {}", d.text);
         // Nothing happened to the verb.
         assert_eq!(fx.verb_owner("alice", &fx.v()).await, "alice");
@@ -1479,7 +1480,7 @@ async fn reown_and_policy_put_serialize_on_the_verb() {
         let n = b.name;
         let fx = Arc::new(Fx::on(b.store.clone(), &runner, None));
         fx.seed().await;
-        let url = format!("/v1/{}/policy", enc(&fx.v()));
+        let url = format!("/act/{}/policy", enc(&fx.v()));
         let mut writers = Vec::new();
         for i in 0..8 {
             let fx = fx.clone();
@@ -2165,6 +2166,13 @@ impl Executor for ConflictExec {
     ) -> Result<bool, InvokeError> {
         self.inner.object_put_blob_origin(p, who, ct, bytes, pre, origin)
     }
+    fn object_access(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> Result<Option<crate::executors::ObjectAccess>, InvokeError> {
+        self.inner.object_access(p, who)
+    }
     fn object_provenance(
         &self,
         p: &str,
@@ -2301,7 +2309,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
             let put = raw(
                 &fx.st,
                 "PUT",
-                &format!("/v1/{}/policy", enc(&elev)),
+                &format!("/act/{}/policy", enc(&elev)),
                 Some(&fx.bob),
                 Some("application/json"),
                 r#"{"execute":["public"]}"#,
@@ -2322,7 +2330,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
         let put = raw(
             &fx.st,
             "PUT",
-            &format!("/v1/{}/policy", enc(&elev)),
+            &format!("/act/{}/policy", enc(&elev)),
             Some(&fx.bob),
             Some("application/json"),
             r#"{"execute":["public"]}"#,
@@ -2467,7 +2475,7 @@ async fn policy_put_set_policy_conflict_is_409() {
     let st = state_with(exec.clone(), store, None);
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
-    let url = format!("/v1/{}/policy", enc(&fx.v()));
+    let url = format!("/act/{}/policy", enc(&fx.v()));
     let body = r#"{"execute":["public"]}"#;
     let ok = raw(&fx.st, "PUT", &url, Some(&fx.bob), Some("application/json"), body).await;
     assert_eq!(ok.status, StatusCode::NO_CONTENT, "control: the PUT works while no conflict is injected: {}", ok.text);
@@ -2657,7 +2665,7 @@ async fn assert_failed_write_recovers(fx: &Fx, store: &Arc<dyn Store>, coord: &R
     let put = raw(
         &fx.st,
         "PUT",
-        &format!("/v1/{}/policy", enc(&elev)),
+        &format!("/act/{}/policy", enc(&elev)),
         Some(&fx.bob),
         Some("application/json"),
         r#"{"execute":["public"]}"#,
@@ -2786,7 +2794,7 @@ async fn reown_index_failure_after_the_write_reloads_and_notifies() {
     let put = raw(
         &fx.st,
         "PUT",
-        &format!("/v1/{}/policy", enc(&elev)),
+        &format!("/act/{}/policy", enc(&elev)),
         Some(&fx.bob),
         Some("application/json"),
         r#"{"execute":["public"]}"#,
@@ -2965,7 +2973,7 @@ async fn adr0148_c5_an_owner_reassignment_moves_the_tag() {
         let st = with_reown_policy(state_on(b.store.clone()), &["sub:op"]);
         let (alice, bob, carol, op) = (token("alice"), token("bob"), token("carol"), token("op"));
         let path = format!("ws{}/c5", new_tag());
-        let r = raw(&st, "PUT", &format!("/v1/{path}"), Some(&alice), Some("application/json"), r#"{"k":"v"}"#).await;
+        let r = raw(&st, "PUT", &format!("/act/{path}"), Some(&alice), Some("application/json"), r#"{"k":"v"}"#).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         let tag_of = |who: String| {
             let (st, path) = (st.clone(), path.clone());
@@ -2973,7 +2981,7 @@ async fn adr0148_c5_an_owner_reassignment_moves_the_tag() {
                 let resp = crate::tests::grants_tests::send(
                     crate::grants::test_router(&st),
                     "GET",
-                    &format!("/v1/{path}"),
+                    &format!("/act/{path}"),
                     Some(&who),
                     None,
                 )
@@ -2993,7 +3001,7 @@ async fn adr0148_c5_an_owner_reassignment_moves_the_tag() {
             async move {
                 let rb = Request::builder()
                     .method("PUT")
-                    .uri(format!("/v1/{path}"))
+                    .uri(format!("/act/{path}"))
                     .header(header::AUTHORIZATION, format!("Bearer {carol}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::IF_MATCH, tag);

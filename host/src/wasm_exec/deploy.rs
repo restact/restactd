@@ -768,6 +768,8 @@ impl WasmtimeExecutor {
                 ));
             }
         };
+        // The record holds a grant decision for each capability some deployment's code declared (ADR-0205).
+        let held = prior_rec.as_ref().map(held_grants).unwrap_or_default().union(declared_caps(&imports));
         let prior_props: Vec<PropertyDefRecord> = prior_rec
             .as_ref()
             .map(|r| {
@@ -806,6 +808,7 @@ impl WasmtimeExecutor {
             granted_data: grant_data,
             granted_event: grant_event,
             granted_llm: grant_llm,
+            grants_held: Some(held.names()),
             http: http.clone(),
             produces: produces.clone(),
             description: description.clone(),
@@ -878,6 +881,8 @@ impl WasmtimeExecutor {
                     data: grant_data,
                     event: grant_event,
                     llm: grant_llm,
+                    held,
+                    settled: true,
                 },
                 source_media_type: source_media_type.to_string(),
                 source_sha256: None,
@@ -955,6 +960,7 @@ impl WasmtimeExecutor {
             http: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: false },
+            own: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,
             data: None,
             request: None,
@@ -1165,6 +1171,8 @@ impl WasmtimeExecutor {
                 ));
             }
         };
+        // The record holds a grant decision for each capability some deployment's code declared (ADR-0205).
+        let held = prior_rec.as_ref().map(held_grants).unwrap_or_default().union(declared_caps(&runtime.imports));
         let prior_props: Vec<PropertyDefRecord> = prior_rec
             .as_ref()
             .map(|r| {
@@ -1204,6 +1212,7 @@ impl WasmtimeExecutor {
             granted_data: grant_data,
             granted_event: grant_event,
             granted_llm: grant_llm,
+            grants_held: Some(held.names()),
             http: http.clone(),
             produces: produces.clone(),
             description: description.clone(),
@@ -1263,6 +1272,8 @@ impl WasmtimeExecutor {
                     data: grant_data,
                     event: grant_event,
                     llm: grant_llm,
+                    held,
+                    settled: true,
                 },
                 source_media_type: source_media_type.clone(),
                 produces,

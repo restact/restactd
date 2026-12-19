@@ -85,13 +85,13 @@ fn other_wasm() -> Vec<u8> {
 }
 
 async fn deploy(st: &Arc<AppState>, tok: &str, query: &str) -> R {
-    send(st, "POST", &format!("/v1/modules?{query}"), tok, "application/wasm", wasm()).await
+    send(st, "POST", &format!("/act/modules?{query}"), tok, "application/wasm", wasm()).await
 }
 
 async fn deploy_js(st: &Arc<AppState>, tok: &str, route: &str, kind: &str, calls: &str, src: &str) -> R {
     let calls = if calls.is_empty() { String::new() } else { format!("&calls={calls}") };
     let q = format!("verb={route}&kind={kind}&lang=text/javascript&exec=public&wall_ms=30000{calls}");
-    send(st, "POST", &format!("/v1/modules?{q}"), tok, "text/javascript", src.as_bytes().to_vec()).await
+    send(st, "POST", &format!("/act/modules?{q}"), tok, "text/javascript", src.as_bytes().to_vec()).await
 }
 
 fn record(st: &Arc<AppState>, route: &str) -> DeploymentRecord {
@@ -355,7 +355,7 @@ async fn a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_t
             let r = send(
                 &st,
                 "PUT",
-                &format!("/v1/{a}/policy"),
+                &format!("/act/{a}/policy"),
                 &tok,
                 "application/json",
                 br#"{"execute":["public"]}"#.to_vec(),
@@ -371,7 +371,7 @@ async fn a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_t
             let r = send(
                 &st,
                 "PUT",
-                &format!("/v1/{a}/props"),
+                &format!("/act/{a}/props"),
                 &tok,
                 "application/json",
                 br#"{"dataProperties":[{"name":"ok"}]}"#.to_vec(),
@@ -386,12 +386,12 @@ async fn a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_t
             );
 
             // A code write records the edge again against the target as it is now.
-            let r = send(&st, "PUT", &format!("/v1/{a}/code"), &tok, "application/wasm", other_wasm()).await;
+            let r = send(&st, "PUT", &format!("/act/{a}/code"), &tok, "application/wasm", other_wasm()).await;
             assert!(r.status.is_success(), "[{}] code: {} {}", be.name, r.status, r.text);
             let now = if after == "action" { strs(&[&t]) } else { Vec::new() };
             assert_eq!(action_calls(&st, &a), now, "[{}] a code write records again ({before} -> {after})", be.name);
 
-            // So does a redeploy through POST /v1/modules.
+            // So does a redeploy through POST /act/modules.
             flip(&st, &tok, &t, before).await;
             let r = deploy(&st, &tok, &format!("verb={a}&kind=action&calls={t}")).await;
             assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
@@ -410,7 +410,7 @@ async fn a_rollback_records_the_kinds_again() {
         let r = deploy(&st, &tok, &format!("verb={a}&kind=action&calls={t}")).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
         let first = record(&st, &a).sha256;
-        let r = send(&st, "PUT", &format!("/v1/{a}/code"), &tok, "application/wasm", other_wasm()).await;
+        let r = send(&st, "PUT", &format!("/act/{a}/code"), &tok, "application/wasm", other_wasm()).await;
         assert!(r.status.is_success(), "[{}] replace: {}", be.name, r.text);
         flip(&st, &tok, &t, "action").await;
         assert!(
@@ -421,7 +421,7 @@ async fn a_rollback_records_the_kinds_again() {
         let r = send(
             &st,
             "POST",
-            &format!("/v1/{a}/rollback"),
+            &format!("/act/{a}/rollback"),
             &tok,
             "application/json",
             json!({ "sha256": first }).to_string().into_bytes(),
@@ -629,13 +629,13 @@ struct Rig {
 
 impl Rig {
     async fn post(&self, route: &str) -> R {
-        send(&self.st, "POST", &format!("/v1/{route}"), &self.tok, "application/json", b"{}".to_vec()).await
+        send(&self.st, "POST", &format!("/act/{route}"), &self.tok, "application/json", b"{}".to_vec()).await
     }
 
     /// The target's bound object holds the marker only if the action target ran.
     async fn target_wrote(&self) -> bool {
         let obj = self.t.split(':').next().unwrap_or("");
-        let r = send(&self.st, "GET", &format!("/v1/{obj}"), &self.tok, "application/json", Vec::new()).await;
+        let r = send(&self.st, "GET", &format!("/act/{obj}"), &self.tok, "application/json", Vec::new()).await;
         r.text.contains("marker-yes")
     }
 
@@ -709,7 +709,7 @@ async fn a_code_write_to_the_caller_records_the_edge_again_and_a_policy_write_do
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{}/policy", rig.a),
+            &format!("/act/{}/policy", rig.a),
             &rig.tok,
             "application/json",
             br#"{"execute":["public"]}"#.to_vec(),
@@ -720,7 +720,7 @@ async fn a_code_write_to_the_caller_records_the_edge_again_and_a_policy_write_do
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{}/code", rig.a),
+            &format!("/act/{}/code", rig.a),
             &rig.tok,
             "text/javascript",
             caller_src(&rig.t).into_bytes(),
@@ -748,7 +748,7 @@ async fn a_rollback_of_the_caller_records_the_edge_again() {
         let r = send(
             &rig.st,
             "PUT",
-            &format!("/v1/{}/code", rig.a),
+            &format!("/act/{}/code", rig.a),
             &rig.tok,
             "text/javascript",
             format!("{} // v2", caller_src(&rig.t)).into_bytes(),
@@ -757,7 +757,7 @@ async fn a_rollback_of_the_caller_records_the_edge_again() {
         assert!(r.status.is_success(), "[{}] v2: {}", be.name, r.text);
         rig.flip_to_action().await;
         rig.assert_stale_refused("after the flip").await;
-        let r = send(&rig.st, "POST", &format!("/v1/{}/rollback", rig.a), &rig.tok, "application/json", json!({ "sha256": first.sha256, "sourceSha256": first.source_sha256, "sourceMediaType": first.source_media_type }).to_string().into_bytes()).await;
+        let r = send(&rig.st, "POST", &format!("/act/{}/rollback", rig.a), &rig.tok, "application/json", json!({ "sha256": first.sha256, "sourceSha256": first.source_sha256, "sourceMediaType": first.source_media_type }).to_string().into_bytes()).await;
         assert!(r.status.is_success(), "[{}] rollback: {} {}", be.name, r.status, r.text);
         rig.assert_runs("t-act-ran", "after the rollback").await;
     }
@@ -882,7 +882,7 @@ async fn an_accessors_composed_call_over_a_stale_edge_is_refused_and_bare_path_d
         let r = deploy_js(&st, &tok, &format!("{plain}:set"), "action", "", r#"function invoke(i){ return "plain"; }"#)
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] setup plain accessor: {}", be.name, r.text);
-        let put = |o: &str| format!("/v1/{o}");
+        let put = |o: &str| format!("/act/{o}");
         let r = send(&st, "PATCH", &put(&obj), &tok, "application/json", b"{}".to_vec()).await;
         assert!(
             r.status.is_success() && r.text.contains("t-fn-ran"),
@@ -956,7 +956,7 @@ async fn a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothin
         let tok = token("alice");
         let ns = ns();
         for (i, entry) in
-            ["https://other.example/v1/a:b", "http://other.example/a:b", "ftp://h/a:b"].into_iter().enumerate()
+            ["https://other.example/act/a:b", "http://other.example/a:b", "ftp://h/a:b"].into_iter().enumerate()
         {
             let route = format!("{ns}u{i}:a");
             let before = st.store.deployments().expect("deployments").len();
@@ -994,7 +994,7 @@ async fn a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put() 
         let tok = token("alice");
         let n = ns();
         for (method, body) in [("GET", Vec::new()), ("PUT", b"{\"k\":\"v\"}".to_vec())] {
-            let r = send(&st, method, &format!("/v1/{n}%FF"), &tok, "application/json", body).await;
+            let r = send(&st, method, &format!("/act/{n}%FF"), &tok, "application/json", body).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] {method}: {}", be.name, r.text);
             assert_eq!(
                 r.json["restact_code"], "invalid-input",
@@ -1037,7 +1037,7 @@ async fn a_scheme_qualified_compose_target_is_refused_and_runs_nothing() {
         let a = format!("{ns}a:run");
         let r = deploy_js(&st, &tok, &a, "action", "*:go", &caller_src(&t)).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] setup A: {}", be.name, r.text);
-        let r = send(&st, "POST", &format!("/v1/{a}"), &tok, "application/json", b"{}".to_vec()).await;
+        let r = send(&st, "POST", &format!("/act/{a}"), &tok, "application/json", b"{}".to_vec()).await;
         assert!(
             r.status.is_success() && r.text.contains("t-fn-ran"),
             "[{}] control: the pattern admits a real target: {} {}",
@@ -1050,7 +1050,7 @@ async fn a_scheme_qualified_compose_target_is_refused_and_runs_nothing() {
                 let b = format!("{ns}b:run");
                 let r = deploy_js(&st, &tok, &b, "action", "*:go", &caller_src(&target)).await;
                 assert_eq!(r.status, StatusCode::CREATED, "[{}] setup B: {}", be.name, r.text);
-                let r = send(&st, "POST", &format!("/v1/{b}"), &tok, "application/json", b"{}".to_vec()).await;
+                let r = send(&st, "POST", &format!("/act/{b}"), &tok, "application/json", b"{}".to_vec()).await;
                 assert!(
                     !r.status.is_success(),
                     "[{}] compose({target}) was admitted: {} {}",
@@ -1075,18 +1075,18 @@ async fn a_non_utf8_route_qualified_cases() {
 
 /// `get-at`, `set-at`, `shape-at` and `query` treat a path that begins with a scheme exactly as they
 /// treat `a//b`, the other path outside the grammar: a read finds nothing, a write is refused, a query
-/// prefix reads no row.
+/// prefix fails the call as `invalid-input` (a trap, so it takes its own invocation).
 async fn a_scheme_qualified_object_path_is_refused_by_the_object_capability() {
     let Some(js) = runner() else { return };
     let src = format!(
         r#"function invoke(i){{
+            var inp = typeof i === "string" ? JSON.parse(i) : i;
+            if (inp && inp.q !== undefined) {{ return JSON.stringify(obj.query({{prefix: inp.q}}).objects.length); }}
             var out = {{}};
             var forms = {};
             forms.forEach(function(p){{
                 var t = function(f){{ try {{ return JSON.stringify(f()) || "none"; }} catch(e) {{ return "refused"; }} }};
                 out[p] = [t(function(){{ return obj.getAt(p, "k"); }}), t(function(){{ return obj.setAt(p, "k", "v"); }}), t(function(){{ return obj.shapeAt(p); }})];
-                var page = obj.query({{prefix: p + "/"}});
-                out[p + "/"] = [page.objects.length, page.cursor === null];
             }});
             return JSON.stringify(out);
         }}"#,
@@ -1098,14 +1098,24 @@ async fn a_scheme_qualified_object_path_is_refused_by_the_object_capability() {
         let probe = format!("{}p:probe", ns());
         let r = deploy_js(&st, &tok, &probe, "action", "", &src).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
-        let r = send(&st, "POST", &format!("/v1/{probe}"), &tok, "application/json", b"{}".to_vec()).await;
+        let r = send(&st, "POST", &format!("/act/{probe}"), &tok, "application/json", b"{}".to_vec()).await;
         assert!(r.status.is_success(), "[{}] {} {}", be.name, r.status, r.text);
         let got: Value = serde_json::from_str(r.json.as_str().unwrap_or(&r.text))
             .unwrap_or_else(|_| panic!("[{}] probe answer: {}", be.name, r.text));
         assert_eq!(got["a//b"][1], "refused", "[{}] control: a write outside the grammar is refused: {got}", be.name);
         for form in SCHEME_FORMS {
             assert_eq!(got[form], got["a//b"], "[{}] {form} differs from the out-of-grammar control: {got}", be.name);
-            assert_eq!(got[format!("{form}/")], json!([0, true]), "[{}] query prefix {form}/: {got}", be.name);
+            let q = serde_json::to_vec(&json!({ "q": format!("{form}/") })).expect("body");
+            let r = send(&st, "POST", &format!("/act/{probe}"), &tok, "application/json", q).await;
+            assert_eq!(
+                r.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "[{}] query prefix {form}/: {} {}",
+                be.name,
+                r.status,
+                r.text
+            );
+            assert_eq!(r.json["restact_code"], "invalid-input", "[{}] query prefix {form}/: {}", be.name, r.text);
         }
     }
 }
@@ -1126,7 +1136,7 @@ async fn a_scheme_qualified_readers_matcher_is_400_invalid_input() {
         assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
         for form in SCHEME_FORMS {
             let body = json!({"execute": [format!("readers:{form}")]}).to_string().into_bytes();
-            let r = send(&st, "PUT", &format!("/v1/{route}/policy"), &tok, "application/json", body).await;
+            let r = send(&st, "PUT", &format!("/act/{route}/policy"), &tok, "application/json", body).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] readers:{form}: {}", be.name, r.text);
             assert_eq!(r.json["restact_code"], "invalid-input", "[{}] readers:{form}: {}", be.name, r.text);
         }
