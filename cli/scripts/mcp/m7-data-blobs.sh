@@ -357,7 +357,7 @@ run_etag_round() {
   # The host's own ETag and body, via curl.
   local hdrs host_etag host_body
   hdrs=$(mktemp "${TMPDIR:-/tmp}/m7-data-tools.XXXXXX")
-  host_body=$(curl -s -D "$hdrs" "$BASE/v1/etag/doc")
+  host_body=$(curl -s -D "$hdrs" "$BASE/act/etag/doc")
   host_etag=$(tr -d '\r' <"$hdrs" | awk 'tolower($1)=="etag:" {sub(/^[^:]*: */,""); print; exit}')
   rm -f "$hdrs"
   if [ -n "$host_etag" ]; then
@@ -580,8 +580,8 @@ HOST_CAP=1048576
 
 call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
 tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
-# the host's status for GET /v1/<path>, never following anything
-status_of() { curl -gs -o /dev/null -w '%{http_code}' "$BASE/v1/$1"; }
+# the host's status for GET /act/<path>, never following anything
+status_of() { curl -gs -o /dev/null -w '%{http_code}' "$BASE/act/$1"; }
 
 # A PNG-shaped file: the real 8-byte signature, then bytes that are not valid UTF-8.
 make_png() { { printf '\x89PNG\r\n\x1a\n\x00\xff\xfe'; head -c "$2" /dev/urandom; } >"$1"; }
@@ -608,7 +608,7 @@ run_roundtrip_round() {
   call put_blob '{"path":"art/logo","file":"logo.png","content_type":"image/png"}'
   tool_ok && ok "put_blob uploads logo.png" || bad "put_blob failed: $BODY"
 
-  curl -gs -D "$FILE_ROOT/h.txt" -o "$FILE_ROOT/served.png" "$BASE/v1/art/logo"
+  curl -gs -D "$FILE_ROOT/h.txt" -o "$FILE_ROOT/served.png" "$BASE/act/art/logo"
   if cmp -s "$FILE_ROOT/logo.png" "$FILE_ROOT/served.png"; then
     ok "the host serves the exact bytes that were uploaded"
   else
@@ -720,7 +720,7 @@ run_cap_round() {
     bad "an under-cap get_object must return inline: $BODY"
   fi
   head -c 1500 /dev/urandom >"$FILE_ROOT/mid.bin"
-  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/octet-stream' --data-binary @"$FILE_ROOT/mid.bin" "$BASE/v1/art/mid")" = "201" ] \
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/octet-stream' --data-binary @"$FILE_ROOT/mid.bin" "$BASE/act/art/mid")" = "201" ] \
     || bad "seeding art/mid (1500 bytes) failed"
   call get_object '{"path":"art/mid"}'
   if refused_as tool 'RESTACT_MCP_MAX_BLOB_BYTES' && printf '%s' "$BODY" | jq -e '[.. | strings] | join(" ") | test("RESTACT_MCP_MAX_BLOB_BYTES")' >/dev/null 2>&1; then
@@ -832,7 +832,7 @@ run_overwrite_gate_round() {
   start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   # seed the blob straight on the host: put_blob is not listed with data writes off
   printf '\x89PNG\r\n\x1a\n\x00\xff\xfe' >"$FILE_ROOT/seed.png"
-  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/seed.png" "$BASE/v1/art/seed")" = "201" ] \
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/seed.png" "$BASE/act/art/seed")" = "201" ] \
     && ok "seeded art/seed on the host" || bad "could not seed art/seed on the host"
   mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 
@@ -903,7 +903,7 @@ run_binary_read_round() {
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   make_png "$FILE_ROOT/pic.png" 3000
-  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/pic.png" "$BASE/v1/art/pic")" = "201" ] \
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/pic.png" "$BASE/act/art/pic")" = "201" ] \
     && ok "seeded art/pic on the host" || bad "could not seed art/pic on the host"
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
@@ -916,7 +916,7 @@ run_binary_read_round() {
     bad "get_object did not return the exact PNG as an image block: $(printf '%s' "$BODY" | head -c 400)"
   fi
 
-  mcp_req resources/read "$(jq -nc --arg u "$BASE/v1/art/pic" '{uri:$u}')"
+  mcp_req resources/read "$(jq -nc --arg u "$BASE/act/art/pic" '{uri:$u}')"
   printf '%s' "$BODY" | jq -r '.result.contents[0].blob // empty' | base64 -d >"$FILE_ROOT/via-res.png"
   if printf '%s' "$BODY" | jq -e '(.result.contents | length) == 1 and (.result.contents[0] | has("blob")) and .result.contents[0].mimeType == "image/png"' >/dev/null 2>&1 \
     && cmp -s "$FILE_ROOT/via-res.png" "$FILE_ROOT/pic.png"; then

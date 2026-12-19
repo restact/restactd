@@ -1,6 +1,6 @@
 ---
 name: restact-data-plane
-description: 'Read and write object data on a REST:ACT (restact) server — the noun side. Use for PUT/GET/DELETE /v1/<obj>, storing JSON properties or binary blobs, setting object $policy and $owner, listing objects with GET /v1 pageSize/pageToken/filter, ETag conditional requests, or subscribing to live object events over SSE (Accept: text/event-stream).'
+description: 'Read and write object data on a REST:ACT (restact) server — the noun side. Use for PUT/GET/DELETE /act/<obj>, storing JSON properties or binary blobs, setting object $policy and $owner, listing objects with GET /act pageSize/pageToken/filter, ETag conditional requests, or subscribing to live object events over SSE (Accept: text/event-stream).'
 ---
 
 # REST:ACT object data (the noun)
@@ -8,7 +8,7 @@ description: 'Read and write object data on a REST:ACT (restact) server — the 
 > **Prefer the bundled MCP tools when available.** This plugin ships the
 > `restact` MCP server (the `restact mcp` bridge, launched via `.mcp.json`) — its
 > `resources/list`/`resources/read` (or the built-in `list_objects`/
-> `get_object` tools) map onto `GET /v1`/`GET /v1/<obj>` directly, and the
+> `get_object` tools) map onto `GET /act`/`GET /act/<obj>` directly, and the
 > built-in `put_object`/`delete_object` tools cover `PUT`/`DELETE` too (unless
 > the operator disabled them via `RESTACT_MCP_ALLOW_DATA_WRITES=0`), so reading
 > AND writing object data through `mcp__restact__*` needs no curl at all. The
@@ -55,7 +55,7 @@ restact ls objects                                         # list readable objec
 restact rm docs/page --yes                                 # delete (policy-gated)
 ```
 
-The raw requests are `PUT`, `GET`, `GET /v1` and `DELETE` on `$BASE/v1/docs/page`
+The raw requests are `PUT`, `GET`, `GET /act` and `DELETE` on `$BASE/act/docs/page`
 (`curl -g`, with `-H "Authorization: Bearer $TOKEN"` on servers with auth).
 Anonymous writes are `401` once auth is configured.
 
@@ -90,7 +90,7 @@ Server-capped size (`413`); HTML/SVG downloads instead of rendering
 
 ## Listing & queries
 
-`GET /v1` lists the caller's readable objects (path-ordered, keyset-paginated);
+`GET /act` lists the caller's readable objects (path-ordered, keyset-paginated);
 `?filter=kind=note&read_mask=title` refines (feature `object-query`);
 `?prefix=library/book/` narrows to a path prefix ending in `/` (feature
 `object-listing-prefix`; repeat it on every page). An empty
@@ -101,7 +101,7 @@ list may just mean *your token* can't read anything. Details + SSE:
 
 ```sh
 restact events tail rooms/lobby          # reconnects with Last-Event-ID
-curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"   # raw
+curl -N -gsS -H 'Accept: text/event-stream' "$BASE/act/rooms/lobby"   # raw
 ```
 
 Monotonic event ids; resume with `Last-Event-ID`; browser clients must be

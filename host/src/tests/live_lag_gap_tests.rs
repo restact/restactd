@@ -59,7 +59,7 @@ async fn a_subscriber_narrowed_out_learns_no_count_of_the_events_it_could_not_re
         let fx = fixture(b.store.clone());
         let o = fx.p("lag1");
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob"])).await;
-        let mut bob = Live::open(&fx, &fx.bob, &format!("/v1/{o}")).await;
+        let mut bob = Live::open(&fx, &fx.bob, &format!("/act/{o}")).await;
         fx.must_put(&fx.alice, &o, &obj(&["owner"])).await;
         flood(&fx, &o, "SECRET-lag1");
         bob.start();
@@ -78,7 +78,7 @@ async fn a_subtree_subscriber_learns_no_count_of_descendant_events_it_cannot_rea
         let (a, s) = (fx.p("lag2"), fx.p("lag2/secret"));
         fx.must_put(&fx.alice, &a, &obj(&["owner", "sub:bob"])).await;
         fx.must_put(&fx.alice, &s, &obj(&["owner"])).await;
-        let mut bob = Live::open(&fx, &fx.bob, &format!("/v1/{a}?scope=subtree")).await;
+        let mut bob = Live::open(&fx, &fx.bob, &format!("/act/{a}?scope=subtree")).await;
         flood(&fx, &s, "SECRET-lag2");
         bob.start();
         bob.quiet().await;
@@ -101,8 +101,8 @@ async fn a_trim_gap_carries_no_count_on_either_stream() {
         let fx = fixture(b.store.clone());
         let o = fx.p("lag3");
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob"])).await;
-        let mut exact = Live::open(&fx, &fx.bob, &format!("/v1/{o}")).await;
-        let mut subtree = Live::open(&fx, &fx.bob, &format!("/v1/{o}?scope=subtree")).await;
+        let mut exact = Live::open(&fx, &fx.bob, &format!("/act/{o}")).await;
+        let mut subtree = Live::open(&fx, &fx.bob, &format!("/act/{o}?scope=subtree")).await;
         fx.st.event_bus.signal_gap(0);
         exact.start();
         subtree.start();

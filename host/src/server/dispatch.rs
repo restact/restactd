@@ -1,17 +1,17 @@
-//! The /v1 dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
+//! The /act dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
 
 use crate::*;
 
-/// `GET /v1`: list the caller's readable objects (the noun collection; ADR-0028),
+/// `GET /act`: list the caller's readable objects (the noun collection; ADR-0028),
 /// paginated via `?pageSize`/`?pageToken` (AIP-158) and optionally refined with
 /// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0038 — and
 /// `?prefix=<P/>` (empty or ending in `/`; feature `object-listing-prefix`, ADR-0028).
-/// Mirrors the data-plane arm of `handle_v1` — authenticate, then run the listing
+/// Mirrors the data-plane arm of `handle_act` — authenticate, then run the listing
 /// (which does synchronous FsStore I/O) off the async runtime thread.
 ///
 /// ADR-0100 B3: a standalone route (not nested under
-/// `handle_v1`), so — now that `http.server` is router-wide — it mints its
-/// OWN `restact.auth` span here, matching `handle_v1`'s pattern.
+/// `handle_act`), so — now that `http.server` is router-wide — it mints its
+/// OWN `restact.auth` span here, matching `handle_act`'s pattern.
 pub(crate) async fn list_objects_handler(
     state: State<Arc<AppState>>,
     params: Query<HashMap<String, String>>,
@@ -32,11 +32,11 @@ async fn list_objects_handler_inner(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    // ADR-0100 C.8 (D8 (iii)): `GET /v1`'s own deciding resolution.
+    // ADR-0100 C.8 (D8 (iii)): `GET /act`'s own deciding resolution.
     telemetry::decide_graft(headers.get("traceparent").and_then(|v| v.to_str().ok()), !principal.is_anonymous());
     // ADR-0092 D4/D5: the unscoped collection listing has no per-object prefix
     // to confine a sub-token to — refused outright (see `sub_tokens`'s module doc).
-    if let Some(resp) = sub_tokens::deny_unscoped(&principal, "/v1") {
+    if let Some(resp) = sub_tokens::deny_unscoped(&principal, "/act") {
         return resp;
     }
     let page_size = params.get("pageSize").and_then(|s| s.parse::<usize>().ok());
@@ -51,7 +51,7 @@ async fn list_objects_handler_inner(
     let permit = match state.acquire_read(&principal, "").await {
         Ok(p) => p,
         Err(resp) => {
-            access_log("GET", "/v1", &who, resp.status());
+            access_log("GET", "/act", &who, resp.status());
             return resp;
         }
     };
@@ -76,11 +76,11 @@ async fn list_objects_handler_inner(
             "",
         )
     });
-    access_log("GET", "/v1", &who, resp.status());
+    access_log("GET", "/act", &who, resp.status());
     resp
 }
 
-/// Thin `HEAD` wrapper (L11): `/v1/{*path}` registers `HEAD` alongside the
+/// Thin `HEAD` wrapper (L11): `/act/{*path}` registers `HEAD` alongside the
 /// other methods so a plain in-scope GET-equivalent read is reachable by
 /// HEAD too (including for a sub-token, whose confinement gate treats GET and
 /// HEAD identically — see `sub_tokens::enforce_object_scope`). HEAD is
@@ -91,7 +91,7 @@ async fn list_objects_handler_inner(
 /// §9.3.2: "identical to GET except no response content"). A non-HEAD
 /// request passes straight through unchanged.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_v1(
+pub(crate) async fn handle_act(
     method: Method,
     state: State<Arc<AppState>>,
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
@@ -123,7 +123,7 @@ pub(crate) async fn handle_v1(
     // from here on their response echoes it (a 401, 403 or 404 included).
     let write_scope = write_scope.map(|e| e.0);
     if let Some(ws) = &write_scope {
-        if v1_shape(&path) == V1Shape::Property {
+        if act_shape(&path) == ActShape::Property {
             return crate::write_scope::refuse_route();
         }
         ws.applied();
@@ -138,7 +138,7 @@ pub(crate) async fn handle_v1(
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
     let resp =
-        handle_v1_inner(eff_method, is_head, state, path, params, headers, deadline.map(|d| d.0), write_scope, body)
+        handle_act_inner(eff_method, is_head, state, path, params, headers, deadline.map(|d| d.0), write_scope, body)
             .instrument(auth_span)
             .await;
     if is_head {
@@ -156,10 +156,10 @@ pub(crate) async fn handle_v1(
     }
 }
 
-/// How `/v1/{*path}` reads a decoded tail; the one classification `handle_v1` (the write-scope check) and
-/// [`handle_v1_inner`] (its branch) both follow.
+/// How `/act/{*path}` reads a decoded tail; the one classification `handle_act` (the write-scope check) and
+/// [`handle_act_inner`] (its branch) both follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum V1Shape {
+pub(crate) enum ActShape {
     /// A bare object path: the data plane (read, write, subscribe, accessor dispatch).
     Data,
     /// `<obj>:<verb>`: an invocation.
@@ -168,12 +168,12 @@ pub(crate) enum V1Shape {
     Property,
 }
 
-pub(crate) fn v1_shape(decoded: &str) -> V1Shape {
+pub(crate) fn act_shape(decoded: &str) -> ActShape {
     let path = crate::registry::join_verb_alias(decoded);
     match path.rsplit_once(':') {
-        None => V1Shape::Data,
-        Some((obj, rest)) if obj.contains(':') || rest.contains('/') => V1Shape::Property,
-        Some(_) => V1Shape::Invoke,
+        None => ActShape::Data,
+        Some((obj, rest)) if obj.contains(':') || rest.contains('/') => ActShape::Property,
+        Some(_) => ActShape::Invoke,
     }
 }
 
@@ -191,11 +191,11 @@ fn access_bound_admits_change(
         && write_scope.is_none_or(|ws| crate::write_scope::admits_write(ws, path))
 }
 
-/// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
+/// Dispatcher for `/act/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
 #[allow(clippy::too_many_arguments)]
-async fn handle_v1_inner(
+async fn handle_act_inner(
     method: Method,
     is_head: bool,
     State(state): State<Arc<AppState>>,
@@ -226,8 +226,8 @@ async fn handle_v1_inner(
             "",
         );
     }
-    let (obj, rest) = match (v1_shape(&path), path.rsplit_once(':')) {
-        (V1Shape::Invoke | V1Shape::Property, Some(x)) => x,
+    let (obj, rest) = match (act_shape(&path), path.rsplit_once(':')) {
+        (ActShape::Invoke | ActShape::Property, Some(x)) => x,
         _ => {
             // No `:verb` → the bare object path is the data plane (the noun;
             // ADR-0023). With accessor dispatch (ADR-0031) a CRUD request may be
@@ -297,7 +297,7 @@ async fn handle_v1_inner(
                 write_scope.as_deref().filter(|_| matches!(method, Method::PUT | Method::PATCH | Method::DELETE))
             {
                 if let Some(resp) = crate::write_scope::refuse_own_write(ws, &path) {
-                    access_log(method.as_str(), &format!("/v1/{path}"), principal.label(), resp.status());
+                    access_log(method.as_str(), &format!("/act/{path}"), principal.label(), resp.status());
                     return resp;
                 }
             }
@@ -326,11 +326,11 @@ async fn handle_v1_inner(
                     is_head,
                 )
                 .await;
-                access_log("GET-SSE", &format!("/v1/{path}"), principal.label(), resp.status());
+                access_log("GET-SSE", &format!("/act/{path}"), principal.label(), resp.status());
                 return resp;
             }
             let who = principal.label().to_string();
-            // Object metadata channel (ADR-0031): `GET /v1/<obj>?meta=<facet>` reads
+            // Object metadata channel (ADR-0031): `GET /act/<obj>?meta=<facet>` reads
             // object-level info kept OUT of the representation (today `?meta=policy`,
             // the manage-gated `$policy` read-back). Checked before accessor dispatch
             // so a deployed `:get` accessor can't shadow it, and so it never collides
@@ -349,7 +349,7 @@ async fn handle_v1_inner(
                     let permit = match state.acquire_read(&principal, &path).await {
                         Ok(p) => p,
                         Err(resp) => {
-                            access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                            access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                             return resp;
                         }
                     };
@@ -378,7 +378,7 @@ async fn handle_v1_inner(
                             Err(preconditions::ReadPrecondition::Failed) => problem(
                                 StatusCode::PRECONDITION_FAILED,
                                 "precondition-failed",
-                                format!("If-Match did not match ?meta={facet} of /v1/{path}"),
+                                format!("If-Match did not match ?meta={facet} of /act/{path}"),
                                 &path,
                             ),
                             Err(preconditions::ReadPrecondition::NotModified) => {
@@ -388,7 +388,7 @@ async fn handle_v1_inner(
                     } else {
                         resp
                     };
-                    access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                    access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                     return resp;
                 }
             }
@@ -428,8 +428,8 @@ async fn handle_v1_inner(
                         // refuse it before the accessor runs. No store is read, so every
                         // backend and both executors agree.
                         if kind == VerbKind::Action && Preconditions::any_header(&headers) {
-                            let resp = precondition_refused(&format!("/v1/{path}"), &route);
-                            access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                            let resp = precondition_refused(&format!("/act/{path}"), &route);
+                            access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                             return resp;
                         }
                         let resp = match kind {
@@ -437,7 +437,7 @@ async fn handle_v1_inner(
                                 // Mirror the verb GET input rule: the body, or `?input=`, never both.
                                 if params.contains_key("input") && !body.is_empty() {
                                     let resp = both_inputs_refused(&route);
-                                    access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                                    access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                                     return resp;
                                 }
                                 let input = match params.get("input") {
@@ -480,7 +480,7 @@ async fn handle_v1_inner(
                                 let idem = match invoke::idempotency_key(&headers, &route) {
                                     Ok(k) => k,
                                     Err(resp) => {
-                                        access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                                        access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                                         return *resp;
                                     }
                                 };
@@ -515,7 +515,7 @@ async fn handle_v1_inner(
                             }
                         };
                         let resp = accessor_undeployed_to_not_found(resp, &route);
-                        access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                        access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                         // Returning HERE (an accessor served the CRUD request) means the
                         // data-plane mutation path (`data_plane_op` below, which fires
                         // `publish_write_event`/`fire_write_hook`/`on_object_delete`) is bypassed, so the HTTP
@@ -555,7 +555,7 @@ async fn handle_v1_inner(
                     "the request carries more than one Content-Type; send exactly one".into(),
                     &path,
                 );
-                access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                 return resp;
             }
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
@@ -564,7 +564,7 @@ async fn handle_v1_inner(
             let slot = match state.principal_inflight.try_acquire(&state, &principal, &path) {
                 Ok(s) => s,
                 Err(r) => {
-                    access_log(method.as_str(), &format!("/v1/{path}"), &who, r.status());
+                    access_log(method.as_str(), &format!("/act/{path}"), &who, r.status());
                     return r;
                 }
             };
@@ -587,7 +587,7 @@ async fn handle_v1_inner(
                     &path,
                 )
             });
-            access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+            access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
             return resp;
         }
     };
@@ -705,7 +705,7 @@ async fn handle_v1_inner(
             // restact#491 / ADR-0123: the three writes that re-validate a source verb hold an
             // in-flight wasm permit like an invocation. It is taken HERE, before the blocking
             // task takes the per-verb lock, so the order (permit, then lock) matches
-            // `POST /v1/modules`; a bounded wait, then 503 + Retry-After.
+            // `POST /act/modules`; a bounded wait, then 503 + Retry-After.
             let validates = matches!(
                 (prop.as_str(), &method),
                 ("code", &Method::PUT) | ("policy", &Method::PUT) | ("rollback", &Method::POST)
@@ -836,7 +836,7 @@ async fn handle_v1_inner(
                 // checked against a stored tag, so a precondition on it can't be
                 // honoured: refuse it rather than run the action unconditionally.
                 if Preconditions::any_header(&headers) && state.exec.resolve_kind(&route) == Some(VerbKind::Action) {
-                    return precondition_refused(&format!("/v1/{route}"), &route);
+                    return precondition_refused(&format!("/act/{route}"), &route);
                 }
                 // The cap is a validity check on the header, so it holds in async mode too.
                 // A verify-gated route ignores the header (draft, "Idempotency-Key"), so a malformed one is no refusal.

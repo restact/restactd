@@ -296,7 +296,7 @@ impl Fx {
     }
 
     async fn call(&self, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: &str) -> Resp {
-        let mut b = Request::builder().method(method).uri(format!("/v1/{path}"));
+        let mut b = Request::builder().method(method).uri(format!("/act/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
@@ -1740,7 +1740,7 @@ impl Fx {
         let q = format!("verb={}/{pattern}:{verb}&kind={kind}&exec=public&object=allow&wall_ms=30000", self.root);
         let req = Request::builder()
             .method("POST")
-            .uri(format!("/v1/modules?{q}"))
+            .uri(format!("/act/modules?{q}"))
             .header(header::AUTHORIZATION, format!("Bearer {}", self.alice))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(wasm.to_vec()))

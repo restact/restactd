@@ -60,7 +60,7 @@ pub(crate) const ALL: [&str; 16] = [
 /// `conditional-requests`; the verb plane has `verb-conditional-requests` (ADR-0108 D12) on
 /// `DELETE :code`, `POST :rollback`, `PUT :policy` and `PUT :props`. `deploy_verb`'s plain
 /// redeploy is `PUT :code`, which has always enforced it, so either token qualifies; a NEW
-/// route or an options redeploy goes through `POST /v1/modules`, which refuses `If-Match`
+/// route or an options redeploy goes through `POST /act/modules`, which refuses `If-Match`
 /// (D10), so `deploy_impl` refuses it there. Every other built-in refuses the option rather
 /// than send it unenforced.
 pub(crate) fn if_match_tokens(name: &str) -> Option<&'static [&'static str]> {
@@ -102,7 +102,7 @@ fn given(arguments: Option<&JsonObject>, key: &str) -> bool {
 
 /// `Some(tool error)` when `arguments` carry `if_match` and `name` has no route that
 /// enforces it, or carry `if_none_match` and `name` is not `deploy_verb` (create-only is
-/// `POST /v1/modules`'s alone). Checked at call time by every built-in dispatcher.
+/// `POST /act/modules`'s alone). Checked at call time by every built-in dispatcher.
 pub(crate) fn if_match_refusal(name: &str, arguments: Option<&JsonObject>) -> Option<CallToolResult> {
     if given(arguments, "if_match") && if_match_tokens(name).is_none() {
         return Some(if_match_unenforced(&format!("'{name}'")));
@@ -219,7 +219,7 @@ pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool,
         ),
         read_tool(
             GET_POLICY,
-            "Reads an object's access policy (GET /v1/<path>?meta=policy); needs the host's `object-policy-read` feature. Use this, not get_object, for an object's policy.",
+            "Reads an object's access policy (GET /act/<path>?meta=policy); needs the host's `object-policy-read` feature. Use this, not get_object, for an object's policy.",
             props(&[
                 ("path", string("The object's path.")),
                 (
@@ -245,7 +245,7 @@ pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool,
         out.push(
             read_tool(
                 LIST_REGISTRATIONS,
-                "Lists the host's schedules and event subscriptions (GET /v1/schedules, GET /v1/subscriptions), one list per kind the host advertises: `{schedules?, subscriptions?}`. Each entry carries its id, which delete_registration takes with its kind.",
+                "Lists the host's schedules and event subscriptions (GET /act/schedules, GET /act/subscriptions), one list per kind the host advertises: `{schedules?, subscriptions?}`. Each entry carries its id, which delete_registration takes with its kind.",
                 props(&[]),
                 &[],
                 multi_host,
@@ -256,7 +256,7 @@ pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool,
     if any_host(restact::host::OBJECT_PROVENANCE) {
         out.push(read_tool(
             GET_PROVENANCE,
-            "Reads who last changed an object and when (GET /v1/<path>?meta=provenance): `{created, updated}`, each `{subject, at}`, and either may carry `actor` when a delegated session wrote it on someone's behalf (subject is the person, actor the session that acted). There is no grant id. Read-gated like get_object: a caller who may not read the object gets the same refusal. Needs the host's `object-provenance` feature.",
+            "Reads who last changed an object and when (GET /act/<path>?meta=provenance): `{created, updated}`, each `{subject, at}`, and either may carry `actor` when a delegated session wrote it on someone's behalf (subject is the person, actor the session that acted). There is no grant id. Read-gated like get_object: a caller who may not read the object gets the same refusal. Needs the host's `object-provenance` feature.",
             props(&[("path", string("The object's path."))]),
             &["path"],
             multi_host,
@@ -266,7 +266,7 @@ pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool,
     if any_host(restact::host::OBJECT_ACCESS_READ) {
         out.push(read_tool(
             GET_ACCESS,
-            "Reads the caller's own access to an object (GET /v1/<path>?meta=access): `{read, write, delete, manage}`, each a boolean. `read` is always true for an object you can see; `write`, `delete` and `manage` say whether the host would let this caller change the object, delete it, or change its policy. They are false for an anonymous caller on a host with authentication and under a read-only delegated grant. The answer is advisory: an accessor verb, a precondition or a quota can still refuse a call it allows. A caller who may not read the object gets the same refusal as get_object. Needs the host's `object-access-read` feature.",
+            "Reads the caller's own access to an object (GET /act/<path>?meta=access): `{read, write, delete, manage}`, each a boolean. `read` is always true for an object you can see; `write`, `delete` and `manage` say whether the host would let this caller change the object, delete it, or change its policy. They are false for an anonymous caller on a host with authentication and under a read-only delegated grant. The answer is advisory: an accessor verb, a precondition or a quota can still refuse a call it allows. A caller who may not read the object gets the same refusal as get_object. Needs the host's `object-access-read` feature.",
             props(&[("path", string("The object's path."))]),
             &["path"],
             multi_host,
@@ -396,7 +396,7 @@ pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool,
         if any_host("schedules") {
             out.push(write_tool(
                 CREATE_SCHEDULE,
-                "Creates a schedule (POST /v1/schedules): the host invokes the `target` action route every `intervalSeconds` seconds (the host enforces its own minimum). Returns the schedule with its id.",
+                "Creates a schedule (POST /act/schedules): the host invokes the `target` action route every `intervalSeconds` seconds (the host enforces its own minimum). Returns the schedule with its id.",
                 props(&[
                     ("target", string("The action route to run, like \"npc:tick\" (<object>:<verb>).")),
                     (
@@ -412,7 +412,7 @@ pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool,
         if any_host("verb-subscriptions") {
             out.push(write_tool(
                 CREATE_SUBSCRIPTION,
-                "Creates a subscription (POST /v1/subscriptions): when `topic` changes the host invokes the `target` action route. Returns the subscription with its id.",
+                "Creates a subscription (POST /act/subscriptions): when `topic` changes the host invokes the `target` action route. Returns the subscription with its id.",
                 props(&[
                     ("topic", string("An object path, or a reserved host topic like \"@host/checkpoint\".")),
                     ("target", string("The action route to run, like \"npc:react\" (<object>:<verb>).")),
@@ -426,7 +426,7 @@ pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool,
         if any_host("schedules") || any_host("verb-subscriptions") {
             out.push(write_tool(
                 DELETE_REGISTRATION,
-                "Deletes a schedule or a subscription (DELETE /v1/schedules/<id> or /v1/subscriptions/<id>). `kind` is REQUIRED (\"schedule\" or \"subscription\"): the collection is never guessed from the id. list_registrations shows which collection holds each id.",
+                "Deletes a schedule or a subscription (DELETE /act/schedules/<id> or /act/subscriptions/<id>). `kind` is REQUIRED (\"schedule\" or \"subscription\"): the collection is never guessed from the id. list_registrations shows which collection holds each id.",
                 props(&[
                     ("id", string("The registration id.")),
                     (
@@ -444,7 +444,7 @@ pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool,
         if gates.allow_data_writes {
             out.push(write_tool(
                 PUT_BLOB,
-                "Uploads a file under RESTACT_MCP_FILE_ROOT as an object's binary value (PUT /v1/<path> with the raw bytes). The file path is relative to the root and may not climb out of it or follow a symlink out; files over RESTACT_MCP_MAX_BLOB_BYTES are refused before anything is sent.",
+                "Uploads a file under RESTACT_MCP_FILE_ROOT as an object's binary value (PUT /act/<path> with the raw bytes). The file path is relative to the root and may not climb out of it or follow a symlink out; files over RESTACT_MCP_MAX_BLOB_BYTES are refused before anything is sent.",
                 props(&[
                     ("path", string("The object's path.")),
                     ("file", string("A file path under RESTACT_MCP_FILE_ROOT.")),

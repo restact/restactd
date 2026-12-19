@@ -149,20 +149,20 @@ async fn a_hook_runs_the_definition_its_authority_was_resolved_from() {
         let far = format!("{root}:onChange");
         let q = format!("verb={far}&kind=action&object=allow&lang=text/javascript&wall_ms=30000");
         let (code, text) =
-            raw(&st, "POST", &format!("/v1/modules?{q}"), &bob, Some("text/javascript"), &marker(&tag, "orig")).await;
+            raw(&st, "POST", &format!("/act/modules?{q}"), &bob, Some("text/javascript"), &marker(&tag, "orig")).await;
         assert_eq!(code, StatusCode::CREATED, "deploy {far}: {text}");
 
         let (o1, o2) = (format!("{root}/b/1"), format!("{root}/b/2"));
         for o in [&o1, &o2] {
             let (code, text) =
-                raw(&st, "PUT", &format!("/v1/{o}"), &alice, Some("application/json"), r#"{"k":"v"}"#).await;
+                raw(&st, "PUT", &format!("/act/{o}"), &alice, Some("application/json"), r#"{"k":"v"}"#).await;
             assert_eq!(code, StatusCode::CREATED, "{text}");
         }
         // Each definition records on an object of its own, so the writer's ownership of it cannot matter.
         let hits = || async {
             let mut all = String::new();
             for label in ["orig", "swap"] {
-                all.push_str(&raw(&st, "GET", &format!("/v1/mk{tag}{label}/hits"), &bob, None, "").await.1);
+                all.push_str(&raw(&st, "GET", &format!("/act/mk{tag}{label}/hits"), &bob, None, "").await.1);
             }
             all
         };
@@ -248,7 +248,7 @@ async fn an_invocation_runs_the_definition_its_kind_was_checked_against() {
                 let mut all = String::new();
                 for label in ["orig", "swap"] {
                     all.push_str(
-                        &raw(&st, "GET", &format!("/v1/mk{tag}{label}/hits"), &token("alice"), None, "").await.1,
+                        &raw(&st, "GET", &format!("/act/mk{tag}{label}/hits"), &token("alice"), None, "").await.1,
                     );
                 }
                 all

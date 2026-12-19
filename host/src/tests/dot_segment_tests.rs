@@ -1,6 +1,6 @@
 //! restact#750: an object path with a `.` or `..` segment, literal or percent-encoded, is refused
 //! `400 invalid-input` wherever an object path is accepted: the data plane (GET/PUT/PATCH/DELETE/
-//! OPTIONS), `:verb` invocation, the `GET /v1?prefix=` listing prefix, the verb tier
+//! OPTIONS), `:verb` invocation, the `GET /act?prefix=` listing prefix, the verb tier
 //! (`set-at`/`set-at-if`/`get-at`/`shape-at`/`get-bytes-at`/`query`), the native `NativeCtx`
 //! equivalents, and the admin re-own path grammar. Names that merely CONTAIN dots (`a.b`, `...`,
 //! `.hidden`, `x..y`) stay valid; every refusal below has a control with such a name.
@@ -69,7 +69,7 @@ fn the_other_object_path_validators_agree() {
 
 // ---- the router ------------------------------------------------------------------------------
 
-/// URI tails (after `/v1/`) with a dot segment, as a client may send them. `{t}` is the test tag.
+/// URI tails (after `/act/`) with a dot segment, as a client may send them. `{t}` is the test tag.
 const BAD_TAILS: [&str; 14] = [
     "{t}/../x",
     "{t}/./x",
@@ -119,7 +119,7 @@ async fn a_dot_segment_on_the_data_plane_is_refused_for_every_method() {
         let tok = token("alice");
         for tail in tails(&t) {
             let path = decoded(&tail);
-            let uri = format!("/v1/{tail}");
+            let uri = format!("/act/{tail}");
             // GET / DELETE act on a pre-existing object at the literal path, so a pass-through shows.
             seed(&st, &path);
             for (method, ctype, body) in [
@@ -150,7 +150,7 @@ async fn dotted_names_on_the_data_plane_stay_valid() {
         let t = tag();
         let tok = token("alice");
         for name in ["a.b", "...", ".hidden", "x..y", "x..", "..x"] {
-            let uri = format!("/v1/{t}/{name}");
+            let uri = format!("/act/{t}/{name}");
             let r = raw(&st, "PUT", &uri, Some(&tok), Some("application/json"), r#"{"k":"v"}"#).await;
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] control PUT {name}: {}", r.text);
             let r = raw(&st, "GET", &uri, Some(&tok), None, "").await;
@@ -179,14 +179,14 @@ async fn a_dot_segment_in_the_listing_prefix_is_refused() {
             "%2e%2e/".to_string(),
             format!("{t}/x/../"),
         ] {
-            let r = raw(&st, "GET", &format!("/v1?prefix={prefix}"), Some(&tok), None, "").await;
+            let r = raw(&st, "GET", &format!("/act?prefix={prefix}"), Some(&tok), None, "").await;
             assert_refused(n, &format!("prefix={prefix}"), &r, &t);
         }
         // Controls: dotted names and the plain prefix list.
         for prefix in
             [format!("{t}/"), format!("{t}/a.b/"), format!("{t}/.../"), format!("{t}/.hidden/"), format!("{t}/x..y/")]
         {
-            let r = raw(&st, "GET", &format!("/v1?prefix={prefix}"), Some(&tok), None, "").await;
+            let r = raw(&st, "GET", &format!("/act?prefix={prefix}"), Some(&tok), None, "").await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] control prefix={prefix}: {}", r.text);
         }
     }
@@ -198,7 +198,7 @@ async fn deploy_go(st: &Arc<AppState>, t: &str) {
     let r = raw(
         st,
         "POST",
-        &format!("/v1/modules?{q}"),
+        &format!("/act/modules?{q}"),
         Some(&token("alice")),
         Some("text/javascript"),
         r#"function invoke(i){ return "ok"; }"#,
@@ -217,12 +217,12 @@ async fn a_dot_segment_on_an_invoke_route_is_refused() {
         deploy_go(&st, &t).await;
         // Control: an ordinary id and dotted ids run the verb, so the refusals are the rule.
         for id in ["1", "a.b", "...", ".hidden", "x..y"] {
-            let r = raw(&st, "POST", &format!("/v1/{t}/{id}:go"), Some(&tok), None, "").await;
+            let r = raw(&st, "POST", &format!("/act/{t}/{id}:go"), Some(&tok), None, "").await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] control {id}: {}", r.text);
             assert_eq!(r.text, "ok", "[{n}] control {id}");
         }
         for tail in tails(&t) {
-            let r = raw(&st, "POST", &format!("/v1/{tail}:go"), Some(&tok), None, "").await;
+            let r = raw(&st, "POST", &format!("/act/{tail}:go"), Some(&tok), None, "").await;
             assert_refused(n, &format!("POST {tail}:go"), &r, &t);
         }
     }
@@ -246,14 +246,14 @@ const PROBE: &str = r#"function invoke(i){
 async fn probe_state(runner: &str, store: Arc<dyn Store>, t: &str) -> Arc<AppState> {
     let st = state(store, Cfg::INHERIT, Some(runner));
     let q = format!("verb={t}/{{id}}:probe&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000");
-    let r = raw(&st, "POST", &format!("/v1/modules?{q}"), Some(&token("alice")), Some("text/javascript"), PROBE).await;
+    let r = raw(&st, "POST", &format!("/act/modules?{q}"), Some(&token("alice")), Some("text/javascript"), PROBE).await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy probe: {}", r.text);
     st
 }
 
 async fn call_probe(st: &Arc<AppState>, t: &str, op: &str, p: &str) -> crate::tests::anchored_definitions_tests::R {
     let body = json!({"op": op, "p": p}).to_string();
-    raw(st, "POST", &format!("/v1/{t}/1:probe"), Some(&token("alice")), Some("application/json"), &body).await
+    raw(st, "POST", &format!("/act/{t}/1:probe"), Some(&token("alice")), Some("application/json"), &body).await
 }
 
 /// Verb-tier write/query paths with a LITERAL dot segment get the SAME refusal the verb tier
@@ -319,7 +319,7 @@ async fn a_percent_encoded_dot_name_in_a_verb_path_is_an_ordinary_name() {
         assert_eq!(r.status, StatusCode::OK, "[{n}] verb write: {}", r.text);
         let r = call_probe(&st, &t, "get", &name).await;
         assert_eq!(r.text, "\"v\"", "[{n}] verb read-back: {}", r.text);
-        let r = raw(&st, "GET", &format!("/v1/{t}/%252e%252e/x"), Some(&token("alice")), None, "").await;
+        let r = raw(&st, "GET", &format!("/act/{t}/%252e%252e/x"), Some(&token("alice")), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] data-plane GET of the same object: {}", r.text);
         assert_eq!(r.json["k"], "v", "[{n}] {}", r.text);
     }
@@ -388,7 +388,7 @@ type Rsp = crate::tests::anchored_definitions_tests::R;
 
 async fn deploy_js(st: &Arc<AppState>, route: &str, src: &str, extra: &str) -> Rsp {
     let q = format!("verb={route}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000{extra}");
-    raw(st, "POST", &format!("/v1/modules?{q}"), Some(&token("alice")), Some("text/javascript"), src).await
+    raw(st, "POST", &format!("/act/modules?{q}"), Some(&token("alice")), Some("text/javascript"), src).await
 }
 
 fn assert_400(n: &str, what: &str, r: &Rsp) {
@@ -435,7 +435,7 @@ async fn the_management_plane_refuses_a_dot_segment_verb_route() {
             for prop in ["code", "props", "policy", "meta"] {
                 for method in ["GET", "PUT", "DELETE", "OPTIONS"] {
                     let r =
-                        raw(&st, method, &format!("/v1/{obj}:go/{prop}"), Some(&tok), Some("application/json"), "{}")
+                        raw(&st, method, &format!("/act/{obj}:go/{prop}"), Some(&tok), Some("application/json"), "{}")
                             .await;
                     assert_400(n, &format!("{method} {obj}:go/{prop}"), &r);
                 }
@@ -462,7 +462,7 @@ async fn compose_refuses_dot_and_at_segment_targets_like_an_unresolved_one() {
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy caller: {}", r.text);
         let go = |target: String| {
             let st = st.clone();
-            let url = format!("/v1/{t}c/1:go");
+            let url = format!("/act/{t}c/1:go");
             async move { raw(&st, "POST", &url, Some(&token("alice")), Some("text/plain"), &target).await }
         };
         // Control: an ordinary target runs, so the refusals are the rule.
@@ -558,19 +558,19 @@ async fn schedule_and_subscription_targets_with_a_dot_segment_are_refused() {
         };
         // Controls: a plain target registers (the harness supports both resources).
         let ok_target = format!("{t}/1/2:put");
-        let r = post("/v1/schedules", json!({"target": ok_target, "intervalSeconds": 60})).await;
+        let r = post("/act/schedules", json!({"target": ok_target, "intervalSeconds": 60})).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] control schedule: {}", r.text);
-        let r = post("/v1/subscriptions", json!({"target": ok_target, "topic": format!("{t}/topic")})).await;
+        let r = post("/act/subscriptions", json!({"target": ok_target, "topic": format!("{t}/topic")})).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] control subscription: {}", r.text);
         for target in [format!("{t}/../y:put"), format!("{t}/./y:put"), format!("{t}/1/..:put")] {
-            let r = post("/v1/schedules", json!({"target": target, "intervalSeconds": 60})).await;
+            let r = post("/act/schedules", json!({"target": target, "intervalSeconds": 60})).await;
             assert_400(n, &format!("schedule {target}"), &r);
             assert!(
                 r.text.contains("not addressable") && !r.text.contains(&t),
                 "[{n}] schedule {target}: the addressability refusal, no echo: {}",
                 r.text
             );
-            let r = post("/v1/subscriptions", json!({"target": target, "topic": format!("{t}/topic")})).await;
+            let r = post("/act/subscriptions", json!({"target": target, "topic": format!("{t}/topic")})).await;
             assert_400(n, &format!("subscription {target}"), &r);
             assert!(
                 r.text.contains("not addressable") && !r.text.contains(&t),
@@ -578,7 +578,7 @@ async fn schedule_and_subscription_targets_with_a_dot_segment_are_refused() {
                 r.text
             );
         }
-        for list in ["/v1/schedules", "/v1/subscriptions"] {
+        for list in ["/act/schedules", "/act/subscriptions"] {
             let r = raw(&st, "GET", list, Some(&tok), None, "").await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] {list}: {}", r.text);
             assert!(
@@ -603,17 +603,17 @@ async fn an_at_segment_on_the_binding_path_is_refused() {
         let r = deploy_js(&st, &format!("{t}ping:go"), r#"function invoke(i){ return "pong"; }"#, "").await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy root verb: {}", r.text);
         // Controls: a normal path and an object-less root verb still work.
-        let r = raw(&st, "POST", &format!("/v1/{t}/1:put"), Some(&tok), None, "").await;
+        let r = raw(&st, "POST", &format!("/act/{t}/1:put"), Some(&tok), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] control normal path: {}", r.text);
         assert!(exists(&st, &format!("{t}/1")), "[{n}] control stored");
-        let r = raw(&st, "POST", &format!("/v1/{t}ping:go"), Some(&tok), None, "").await;
+        let r = raw(&st, "POST", &format!("/act/{t}ping:go"), Some(&tok), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] control root verb: {}", r.text);
         assert_eq!(r.text, "pong");
         // The refusals.
-        let r = raw(&st, "POST", &format!("/v1/{t}/@x:put"), Some(&tok), None, "").await;
+        let r = raw(&st, "POST", &format!("/act/{t}/@x:put"), Some(&tok), None, "").await;
         assert_400(n, "POST <t>/@x:put", &r);
         assert!(!exists(&st, &format!("{t}/@x")), "[{n}] nothing stored at <t>/@x");
-        let r = raw(&st, "POST", &format!("/v1/@shared/{t}/%7Bid%7D:put"), Some(&tok), None, "").await;
+        let r = raw(&st, "POST", &format!("/act/@shared/{t}/%7Bid%7D:put"), Some(&tok), None, "").await;
         assert_400(n, "POST @shared/<t>/{id}:put", &r);
         for route in ["@shared:put".to_string(), format!("@shared/{t}/{{id}}:put"), format!("{t}/@x:put")] {
             let r = deploy_js(&st, &route, SET_K, "").await;
@@ -631,20 +631,20 @@ async fn a_dot_segment_is_refused_before_authentication() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
         // Control: auth is on, so a plain anonymous write is a 401 and a bad token is a 401.
-        let r = raw(&st, "PUT", &format!("/v1/{t}/ok"), None, Some("application/json"), r#"{"k":"v"}"#).await;
+        let r = raw(&st, "PUT", &format!("/act/{t}/ok"), None, Some("application/json"), r#"{"k":"v"}"#).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] control anonymous: {}", r.text);
-        let r = raw(&st, "PUT", &format!("/v1/{t}/ok"), Some("not.a.token"), Some("application/json"), r#"{"k":"v"}"#)
+        let r = raw(&st, "PUT", &format!("/act/{t}/ok"), Some("not.a.token"), Some("application/json"), r#"{"k":"v"}"#)
             .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] control bad token: {}", r.text);
         for tok in [None, Some("not.a.token")] {
             for tail in [format!("{t}/../x"), format!("{t}/%2e%2e/x"), format!("{t}/./x")] {
                 for method in ["GET", "PUT", "PATCH", "DELETE", "OPTIONS"] {
                     let r =
-                        raw(&st, method, &format!("/v1/{tail}"), tok, Some("application/json"), r#"{"k":"v"}"#).await;
+                        raw(&st, method, &format!("/act/{tail}"), tok, Some("application/json"), r#"{"k":"v"}"#).await;
                     assert_400(n, &format!("{method} {tail} tok={tok:?}"), &r);
                 }
                 for suffix in [":go", ":go/code"] {
-                    let r = raw(&st, "POST", &format!("/v1/{tail}{suffix}"), tok, None, "").await;
+                    let r = raw(&st, "POST", &format!("/act/{tail}{suffix}"), tok, None, "").await;
                     assert_400(n, &format!("POST {tail}{suffix} tok={tok:?}"), &r);
                 }
             }
@@ -659,7 +659,7 @@ async fn the_listing_prefix_refusal_names_the_dot_segment_rule() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
         for prefix in [format!("{t}/../"), format!("{t}/./"), format!("{t}/%2e%2e/")] {
-            let r = raw(&st, "GET", &format!("/v1?prefix={prefix}"), Some(&token("alice")), None, "").await;
+            let r = raw(&st, "GET", &format!("/act?prefix={prefix}"), Some(&token("alice")), None, "").await;
             assert_400(n, &format!("prefix={prefix}"), &r);
             let detail = r.json["detail"].as_str().unwrap_or_default();
             assert!(detail.contains("'.' or '..'"), "[{n}] prefix={prefix}: the detail names the rule: {detail}");

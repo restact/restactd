@@ -35,7 +35,7 @@ function handle(input) {
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);          // the new resource is a child object
   const lang = request.header("accept-language");        // null when the request has none
-  return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" },
+  return { status: 201, headers: { location: "/act/demo/notes/" + n, "content-type": "text/plain" },
            body: lang === null ? "created" : "created (" + lang + ")" };
 }
 // A signed webhook receiver is the same shape plus verify=<scheme> and verify_secret=<ref> (references/verifiers.md):

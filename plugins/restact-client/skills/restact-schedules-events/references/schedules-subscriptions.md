@@ -5,13 +5,13 @@ server fires it — on a timer (schedule) or on an event (subscription). The
 target runs under **your** (the registrant's) authority and quota, through the
 normal invoke path, exactly as if you had POSTed it.
 
-## Schedules — `POST /v1/schedules`
+## Schedules — `POST /act/schedules`
 
 ```sh
 curl -gsS -X POST -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" \
   --data-binary '{"target":"npc:tick","intervalSeconds":60}' \
-  "$BASE/v1/schedules"
+  "$BASE/act/schedules"
 # → 201 {"id":"…","target":"npc:tick","intervalSeconds":60,…}
 ```
 
@@ -29,13 +29,13 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
 - Firing survives restarts (no burst catch-up). Fires once cluster-wide on
   multi-node servers.
 
-## Subscriptions — `POST /v1/subscriptions`
+## Subscriptions — `POST /act/subscriptions`
 
 ```sh
 curl -gsS -X POST -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" \
   --data-binary '{"topic":"rooms/lobby","target":"npc:react","event":"onChange"}' \
-  "$BASE/v1/subscriptions"
+  "$BASE/act/subscriptions"
 ```
 
 - `topic` (required): an object path (the same streams SSE taps), or a
@@ -61,8 +61,8 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
 
 ## Last firing outcome (both kinds)
 
-A record shows how its last firing went; read it with `GET /v1/schedules/$ID` or
-`GET /v1/subscriptions/$ID`. The members are host-written and read-only; a create body that names one is `400`.
+A record shows how its last firing went; read it with `GET /act/schedules/$ID` or
+`GET /act/subscriptions/$ID`. The members are host-written and read-only; a create body that names one is `400`.
 
 - `lastOutcome`: `ok` | `error` | `skipped`; absent before the first recorded firing.
 - `lastError`: `{code, at}` of the last `error` or `skipped` (`at` = the firing's start, unix
@@ -78,10 +78,10 @@ A record shows how its last firing went; read it with `GET /v1/schedules/$ID` or
 ## Managing registrations (both kinds)
 
 ```sh
-curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/v1/schedules"        # list MINE
-curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/v1/schedules/$ID"    # read
-curl -gsS -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/v1/schedules/$ID"
-# same shapes under /v1/subscriptions
+curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/act/schedules"        # list MINE
+curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/act/schedules/$ID"    # read
+curl -gsS -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/act/schedules/$ID"
+# same shapes under /act/subscriptions
 ```
 
 Owner-scoped: you list/read/delete only your own (with auth configured an anonymous caller owns none: empty list, `404` on an id). Registration with the

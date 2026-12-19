@@ -294,7 +294,7 @@ pub enum NativeConflict {
 /// The kind of write whose conflict with a native verb is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeWrite {
-    /// Defines or replaces code: `POST /v1/modules`, `PUT :verb/code`, `POST :verb/rollback`.
+    /// Defines or replaces code: `POST /act/modules`, `PUT :verb/code`, `POST :verb/rollback`.
     Define,
     /// `PUT :verb/policy`: also creates a definition at a route with no exact upload of its own (instance-path creation).
     Policy,

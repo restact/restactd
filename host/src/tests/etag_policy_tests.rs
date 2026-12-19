@@ -97,14 +97,14 @@ impl Fx {
     }
 
     async fn get(&self, who: &str, path: &str) -> Resp {
-        self.call("GET", &format!("/v1/{path}"), who, None, b"", &[]).await
+        self.call("GET", &format!("/act/{path}"), who, None, b"", &[]).await
     }
     async fn get_meta_policy_raw(&self, who: &str, path: &str) -> Resp {
-        self.call("GET", &format!("/v1/{path}?meta=policy&raw=1"), who, None, b"", &[]).await
+        self.call("GET", &format!("/act/{path}?meta=policy&raw=1"), who, None, b"", &[]).await
     }
     async fn put(&self, who: &str, path: &str, body: &str, if_match: Option<&str>) -> Resp {
         let h: Vec<(&str, &str)> = if_match.map(|t| ("if-match", t)).into_iter().collect();
-        self.call("PUT", &format!("/v1/{path}"), who, Some("application/json"), body.as_bytes(), &h).await
+        self.call("PUT", &format!("/act/{path}"), who, Some("application/json"), body.as_bytes(), &h).await
     }
     async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body, None).await;
@@ -117,11 +117,11 @@ impl Fx {
     }
     async fn put_bin(&self, who: &str, path: &str, ctype: &str, bytes: &[u8], if_match: Option<&str>) -> Resp {
         let h: Vec<(&str, &str)> = if_match.map(|t| ("if-match", t)).into_iter().collect();
-        self.call("PUT", &format!("/v1/{path}"), who, Some(ctype), bytes, &h).await
+        self.call("PUT", &format!("/act/{path}"), who, Some(ctype), bytes, &h).await
     }
     async fn delete(&self, who: &str, path: &str, if_match: Option<&str>) -> Resp {
         let h: Vec<(&str, &str)> = if_match.map(|t| ("if-match", t)).into_iter().collect();
-        self.call("DELETE", &format!("/v1/{path}"), who, None, b"", &h).await
+        self.call("DELETE", &format!("/act/{path}"), who, None, b"", &h).await
     }
     async fn tag(&self, who: &str, path: &str) -> String {
         let r = self.get(who, path).await;
@@ -257,7 +257,7 @@ async fn adr0148_c6_a_reader_sees_the_tag_change_and_nothing_else() {
         let g1 = fx.get(&fx.bob, &o).await;
         assert_eq!(g1.body, g0.body, "[{n}] bob's body does not change");
         assert_ne!(g1.etag(), g0.etag(), "[{n}] ADR-0148 D9: bob's tag changes");
-        let m = fx.call("GET", &format!("/v1/{o}?meta=policy"), &fx.bob, None, b"", &[]).await;
+        let m = fx.call("GET", &format!("/act/{o}?meta=policy"), &fx.bob, None, b"", &[]).await;
         assert_eq!(m.status, StatusCode::NOT_FOUND, "[{n}] bob's ?meta=policy is still not found: {}", m.text());
     }
 }
@@ -409,7 +409,7 @@ async fn adr0148_c9a_a_binary_tag_is_not_the_content_hash() {
         assert_eq!(g.body, PNG, "[{n}] control: the bytes");
         let tag = g.etag();
         assert_ne!(tag, quoted_sha(PNG), "[{n}] ADR-0148 D5: the binary tag is no longer the content hash");
-        let c = fx.call("GET", &format!("/v1/{o}"), &fx.alice, None, b"", &[("if-none-match", &tag)]).await;
+        let c = fx.call("GET", &format!("/act/{o}"), &fx.alice, None, b"", &[("if-none-match", &tag)]).await;
         assert_eq!(c.status, StatusCode::NOT_MODIFIED, "[{n}]");
         assert_eq!(c.etag(), tag, "[{n}] the 304 repeats the tag");
     }
@@ -517,7 +517,7 @@ async fn adr0148_c10_the_tag_get_serves_is_the_tag_writes_compare() {
             let r = fx
                 .call(
                     "PUT",
-                    &format!("/v1/{o}"),
+                    &format!("/act/{o}"),
                     &fx.alice,
                     Some("application/json"),
                     br#"{"a":"x"}"#,

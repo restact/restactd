@@ -25,7 +25,7 @@ enum Fault {
     NotDiscovery,
     /// The `Location` of an async 202 is `/operations/1`: it leaves the base.
     LocationOutsideBase,
-    /// `../../operations/1` from `<base>/v1/conf:run` climbs out of the base once resolved.
+    /// `../../operations/1` from `<base>/act/conf:run` climbs out of the base once resolved.
     LocationClimbsOut,
     OpenapiOutsideBase,
     LinksOutsideBase,
@@ -47,7 +47,7 @@ enum Fault {
     CspFencedFrameOpen,
     /// A strict policy that also spells out `script-src 'none'`.
     CspScriptNone,
-    /// `operations/1`, resolved against `<base>/v1/conf:run`, is under the base: not a fault.
+    /// `operations/1`, resolved against `<base>/act/conf:run`, is under the base: not a fault.
     RelativeLocation,
 }
 
@@ -86,9 +86,9 @@ fn stub_for(prefix: &'static str, fault: Fault, log: Arc<Mutex<Vec<String>>>) ->
             }
             ("GET", "/openapi.json") => Reply::json(
                 200,
-                json!({"openapi": "3.1.0", "info": {"x-restact": {}}, "paths": {"/v1/widgets/w1:greet": {}}}),
+                json!({"openapi": "3.1.0", "info": {"x-restact": {}}, "paths": {"/act/widgets/w1:greet": {}}}),
             ),
-            ("POST", "/v1/conf:run") => {
+            ("POST", "/act/conf:run") => {
                 let loc = match fault {
                     Fault::LocationOutsideBase => "/operations/1".to_string(),
                     Fault::LocationClimbsOut => "../../operations/1".to_string(),
@@ -98,10 +98,10 @@ fn stub_for(prefix: &'static str, fault: Fault, log: Arc<Mutex<Vec<String>>>) ->
                 };
                 Reply::located(202, &loc, json!({"name": "operations/1", "done": false}))
             }
-            ("GET" | "DELETE", "/operations/1" | "/v1/operations/1") => {
+            ("GET" | "DELETE", "/operations/1" | "/act/operations/1") => {
                 Reply::json(200, json!({"name": "operations/1", "done": true, "output": "polled"}))
             }
-            ("GET", "/v1/conf:wc") => {
+            ("GET", "/act/conf:wc") => {
                 let r = Reply::json(200, json!(3)).with_header("x-content-type-options", "nosniff");
                 match fault {
                     Fault::NoCsp => r,
@@ -125,17 +125,20 @@ fn stub_for(prefix: &'static str, fault: Fault, log: Arc<Mutex<Vec<String>>>) ->
                 }
             }
             // An object read: `$links` and `$verbs` are URI references.
-            ("GET", p) if p.starts_with("/v1/") && !p.contains(':') => {
-                let links =
-                    if fault == Fault::LinksOutsideBase { "/v1/widgets/w1".to_string() } else { at("/v1/widgets/w1") };
-                let verbs = if fault == Fault::VerbsOutsideBase {
-                    "/v1/widgets/w1:greet/meta".to_string()
+            ("GET", p) if p.starts_with("/act/") && !p.contains(':') => {
+                let links = if fault == Fault::LinksOutsideBase {
+                    "/act/widgets/w1".to_string()
                 } else {
-                    at("/v1/widgets/w1:greet/meta")
+                    at("/act/widgets/w1")
+                };
+                let verbs = if fault == Fault::VerbsOutsideBase {
+                    "/act/widgets/w1:greet/meta".to_string()
+                } else {
+                    at("/act/widgets/w1:greet/meta")
                 };
                 Reply::json(200, json!({"$name": "widgets/w1", "$links": {"self": links}, "$verbs": {"greet": verbs}}))
             }
-            ("PUT", p) if p.starts_with("/v1/") && !p.contains(':') => Reply::empty(204),
+            ("PUT", p) if p.starts_with("/act/") && !p.contains(':') => Reply::empty(204),
             _ => Reply::json(404, json!({"title": "not found"})),
         }
     })
@@ -166,7 +169,7 @@ fn assert_reached(rep: &stub::Report, seen: &[String]) {
         rep.dump()
     );
     assert!(
-        seen.iter().any(|t| t == "GET /restact/v1/conf:wc?input=a%20b"),
+        seen.iter().any(|t| t == "GET /restact/act/conf:wc?input=a%20b"),
         "no verb call reached the stub, so the CSP check cannot have run: {seen:?}"
     );
 }
@@ -238,7 +241,7 @@ fn base_01_02_03_fault_matrix_and_post_setup_discovery() {
     let srv = serve(move |req: &Req| {
         let Some(path) = req.path().strip_prefix("/restact") else { return Reply::json(404, json!({})) };
         match (req.method.as_str(), path) {
-            ("POST", "/v1/modules") => {
+            ("POST", "/act/modules") => {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 Reply::empty(201)
             }

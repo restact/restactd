@@ -38,7 +38,7 @@ verb description/kind/route/produces into the tool description (`src/tools.rs`).
 workaround (see (c) below) with an operator-supplied OpenAPI document, which is enrichment, not a
 fix — it's still per-deployment operator config, not something the host or discovery document
 itself knows. **M5 extension:** the *deploy* side of this gap is just as real as the *discovery*
-side — `POST /v1/modules`'s `UploadParams` (`host/src/management.rs`) has no
+side — `POST /act/modules`'s `UploadParams` (`host/src/management.rs`) has no
 `description`/`inputSchema` fields at all, so even an agent that authors a verb with perfect
 knowledge of its own input shape has no channel to hand that shape to the host at deploy time for
 a later `tools/list` to pick up. restact-mcp's `deploy_verb` can't paper over this itself: the bridge
@@ -47,7 +47,7 @@ nowhere to remember an author-supplied schema between one agent's `deploy_verb` 
 `tools/list` — recorded here, not worked around, because there is no interim short of the host
 gaining the field.
 
-**`description` half — SHIPPED (ADR-0102).** `POST /v1/modules` now accepts an optional
+**`description` half — SHIPPED (ADR-0102).** `POST /act/modules` now accepts an optional
 `description` query parameter (UTF-8, ≤ 1024 bytes; refused, never truncated, over the bound),
 carried unredacted in `:meta`, discovery, `/openapi.json`'s `x-restact-verb`, and this facet's
 `list_verbs` — no schema change (`$defs.verb.description` was already declared) and no feature
@@ -138,7 +138,7 @@ added by hand, not derived from anything the spec itself declares.
 ## (e) No host-side deploy-time entry-point validation — OPEN
 
 **Wanted:** a script missing the required `invoke(input)` entry point to fail at **deploy** time
-(`POST /v1/modules` / `PUT .../code`), the same way syntactically broken source already does
+(`POST /act/modules` / `PUT .../code`), the same way syntactically broken source already does
 (`422 invalid-source`) — so an agent finds out its verb is unusable before it's live in the
 catalog, not on the first real call against it.
 
@@ -165,7 +165,7 @@ discard — without the deploy/call/delete round trip `deploy_verb` → `tools/c
 currently requires for a single "just try this" invocation. Useful for an agent iterating on a
 verb body before committing to a real route.
 
-**Recommended:** a host-level ephemeral evaluation endpoint (e.g. `POST /v1/eval` taking source +
+**Recommended:** a host-level ephemeral evaluation endpoint (e.g. `POST /act/eval` taking source +
 kind + input, running once under the same capability/metering envelope a deployed verb would get,
 with no route ever created) — a host-side feature request, since only the host can run code at all.
 
@@ -188,7 +188,7 @@ question, exactly the overhead a one-shot eval endpoint would collapse to a sing
 host only ENFORCES the reservation (rejecting a user deploy under one of those names); it never
 actually implements a generic `:get`/`:list` (etc.) built-in that answers for an arbitrary object.
 An agent that wants "give me everything at this object, uniformly" has no verb to call for it —
-it either brute-forces the data plane (`GET /v1/<path>` one object at a time) or forges its own
+it either brute-forces the data plane (`GET /act/<path>` one object at a time) or forges its own
 introspection verb, which is exactly the overhead reserving the names was supposed to make
 unnecessary.
 
@@ -250,9 +250,9 @@ the string-coercion trap explicitly too. Both are documentation fixes on restact
 the fence — nothing here changes the bridge's code, since the bridge itself never reads
 shape/shapeAt results (only forged verb source, running host-side, ever does).
 
-## (j) `GET /v1` has no server-side path-prefix filter — SHIPPED (restact ADR-0028)
+## (j) `GET /act` has no server-side path-prefix filter — SHIPPED (restact ADR-0028)
 
-`GET /v1` had no `prefix=`, so `list_objects` narrowed bridge-side and a small `pageSize` could return empty pages
+`GET /act` had no `prefix=`, so `list_objects` narrowed bridge-side and a small `pageSize` could return empty pages
 while matches remained. The host now takes `prefix` (feature `object-listing-prefix`; ADR-0028 amendment, L10): on a
 host advertising it the bridge sends the prefix through its last `/` and matches only the remainder bridge-side; on
 any other host, or a prefix with no `/`, it keeps the fully bridge-side filter.
@@ -260,7 +260,7 @@ any other host, or a prefix with no `/`, it keeps the fully bridge-side filter.
 ## (k) Verb-management routes ignore `If-Match`, and no token says so — SHIPPED (restact ADR-0108)
 
 **Wanted:** M9's `if_match` option (DESIGN.md D22) on the management writes an agent makes: `DELETE
-:verb/code`, `POST /v1/modules`, `PUT :verb/policy`, `PUT :verb/props`, `POST :verb/rollback`. A lost-update guard on a
+:verb/code`, `POST /act/modules`, `PUT :verb/policy`, `PUT :verb/props`, `POST :verb/rollback`. A lost-update guard on a
 verb delete or policy change is the same need as on a data-plane write.
 
 **Found:** the reference host honoured `If-Match` only on the data plane and on `PUT :verb/code`; the other routes
@@ -269,14 +269,14 @@ learn which management routes were conditional.
 
 **Shipped:** ADR-0108 D8-D12 gives each verb facet its own validator, honours `If-Match` on `DELETE :code`,
 `POST :rollback` (against the current head), `PUT :policy` and `PUT :props`, makes `If-None-Match: *` on
-`POST /v1/modules` create-only, and advertises all of it as `verb-conditional-requests`. A host that does not
+`POST /act/modules` create-only, and advertises all of it as `verb-conditional-requests`. A host that does not
 advertise the token ignores those headers.
 
 **Bridge:** `delete_verb`, `rollback_verb`, `set_verb_policy` and `set_verb_props` offer `if_match`, and
 `deploy_verb` offers `if_none_match: "*"` (create-only), each in the tool schema only when a host advertises
 `verb-conditional-requests` and refused at call time, naming the token, against a host that does not (never sent,
 never silently unconditional). `if_match` on a `deploy_verb` that creates a route or redeploys with options stays
-refused: `POST /v1/modules` answers 400 to it (D10), and a conditional replacement is a source-only redeploy
+refused: `POST /act/modules` answers 400 to it (D10), and a conditional replacement is a source-only redeploy
 (`PUT :code`). `put_object`/`delete_object` keep needing `conditional-requests`.
 
 **Closed with it: a replacement was born public.** An options redeploy of an existing route is offered when the host

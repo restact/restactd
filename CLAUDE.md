@@ -11,18 +11,18 @@ agent files write it as `restact/<file>`.
 ## What this is
 
 **REST:ACT** — a protocol (and Rust reference implementation) that extends REST so clients invoke
-sandboxed WebAssembly **verbs** over HTTP: `GET /v1/obj:fn` (function, safe/cacheable) and
-`POST /v1/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
+sandboxed WebAssembly **verbs** over HTTP: `GET /act/obj:fn` (function, safe/cacheable) and
+`POST /act/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
 compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023,
 extended by ADR-0033 with `set-at`/`shape`/`shape-at`, ADR-0061 with `set-at-if`, ADR-0071 with
 `query`, ADR-0080 with `path`, and ADR-0127 with `remove`/`remove-at`, feature `object-remove`) —
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`/`set-at`/`shape`, ACL- and
 scope-aware) and **read a whole ACL-filtered, cursor-paginated PAGE of objects under a path prefix**
-(`query`, feature `verb-object-query` — the same `Executor::query_objects` primitive `GET /v1` uses,
+(`query`, feature `verb-object-query` — the same `Executor::query_objects` primitive `GET /act` uses,
 with a host-clamped per-call page cap) and **learn the CONCRETE path of the object they are bound
 to** (`path`, feature `object-self-path` — the invoked object, never the deployed `{id}` route
 pattern, so a verb can address itself without a stored self-reference; ADR-0080); that data is also
-a plain noun (`GET`/`PUT /v1/<obj>`). They can also **read their
+a plain noun (`GET`/`PUT /act/<obj>`). They can also **read their
 runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`subject-kind`/`is-anonymous`/
 `roles`/`scopes`/`groups`/`claim` — ungated, like `log`; `groups` is feature `caller-groups`). The subject a verb
 reads is **pairwise** by default (ADR-0173: a keyed HMAC over the verb owner and the caller, never the real
@@ -114,7 +114,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/native-test.sh        # native (host-implemented) verbs over HTTP (RESTACT_DEMO_NATIVE=1): discovery, GET dispatch, native query + accessor dispatch, native ACTION writes (incl. isolation worker→shared-store persistence), Accept negotiation, + run-as-caller scoping under HS256 auth (alice vs bob), both backends (ADR-0052/0053)
 ./scripts/binary-test.sh        # binary/blob object values: a non-JSON PUT stores a content-addressed blob ($blob ref), GET serves bytes + Content-Type + ETag, conditional 304 + overwrite + RESTACT_MAX_BLOB_BYTES cap (413), both backends (ADR-0053); also the events leg: a binary write (data plane or verb `set-bytes`) publishes onCreate/onChange, in-process, atomic-invocation and process isolation (ADR-0157)
 ./scripts/lifecycle-test.sh     # lifecycle hooks (onCreate/onChange/onDelete) fire on data-plane PUT/DELETE under registrant authority; deploy gate + best-effort + RESTACT_LIFECYCLE_HOOKS=off, both backends (ADR-0035 + ADR-0039)
-./scripts/schedule-test.sh      # schedules + topic subscriptions as registered resources (/v1/schedules, /v1/subscriptions): live timer firing, burst-free restart resume, subscription delivery off the event-bus tap, kill switch, M3 + owner scoping, both backends (ADR-0045)
+./scripts/schedule-test.sh      # schedules + topic subscriptions as registered resources (/act/schedules, /act/subscriptions): live timer firing, burst-free restart resume, subscription delivery off the event-bus tap, kill switch, M3 + owner scoping, both backends (ADR-0045)
 ./scripts/query-test.sh         # verb-tier object query (obj.query, feature verb-object-query): order/predicate pushdown, keyset pagination, the host-clamped per-call limit cap, ACL parity with get-at under HS256 auth, both backends (ADR-0071)
 ./scripts/pairwise-identity-test.sh # pairwise caller identity (ADR-0173): a verb's subject() is the same keyed name for every verb of one owner and differs across owners, claim() withheld, set-subject* writes the real subject for prop: matchers, the boot refusal and `restactd identity-key create`, DISCLOSE_REAL, in-process and under isolation, both backends
 ./scripts/replay-floor-test.sh # event replay stops at an authorization change (ADR-0158): a policy narrow-and-restore, a change to a property a `prop:` read matcher names (data plane, verb commits, isolation `pending`), an ancestor policy created/changed/removed or deleted (tombstone), online and offline reown, durable restart; a cursor resume gets one gap without missed, a fresh subscribe none, both backends

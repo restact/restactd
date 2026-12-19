@@ -79,8 +79,8 @@ async fn the_discovery_document_omits_exempt_limits_for_a_native_only() {
 async fn the_meta_descriptor_omits_exempt_limits_for_a_native_only() {
     let st = state();
     let cap = |v: Value| v["verb"]["capabilities"].clone();
-    let native = get_json(&st, "/v1/nlim:native/meta").await;
-    let upload = get_json(&st, "/v1/nlim:upload/meta").await;
+    let native = get_json(&st, "/act/nlim:native/meta").await;
+    let upload = get_json(&st, "/act/nlim:upload/meta").await;
     check("meta", &cap(native), &cap(upload));
 }
 

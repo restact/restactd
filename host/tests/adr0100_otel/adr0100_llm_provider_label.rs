@@ -72,7 +72,7 @@ fn upstream(reply: String) -> u16 {
 fn put_json(base: &str, tok: &str, path: &str, body: &serde_json::Value) {
     let r = send(
         "PUT",
-        &format!("{base}/v1/{path}"),
+        &format!("{base}/act/{path}"),
         &[("Authorization", &format!("Bearer {tok}")), ("Content-Type", "application/json")],
         Some(&body.to_string()),
     );
@@ -169,10 +169,10 @@ fn llm_metrics_carry_the_registered_provider_and_never_the_model() {
         "deploy the refused-call verb"
     );
     let auth = format!("Bearer {tok}");
-    let ok = send("POST", &format!("{base}/v1/llm222/a:ask"), &[("Authorization", &auth)], Some(""));
+    let ok = send("POST", &format!("{base}/act/llm222/a:ask"), &[("Authorization", &auth)], Some(""));
     assert_eq!(ok.status, 200, "harness: the llm verb must complete against the stub; body: {}", ok.body);
     assert!(ok.body.contains("hello"), "harness: the reply must come from the stub; body: {}", ok.body);
-    let refused = send("POST", &format!("{base}/v1/llm222/a:absent"), &[("Authorization", &auth)], Some(""));
+    let refused = send("POST", &format!("{base}/act/llm222/a:absent"), &[("Authorization", &auth)], Some(""));
     assert!(refused.body.contains("refused"), "harness: the absent connector must be refused; body: {}", refused.body);
 
     let (reqs, points) = stop_and_collect(&mut host, &stub);

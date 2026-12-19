@@ -129,7 +129,7 @@ fn http(port: u16, method: &str, path: &str, host: &str, headers: &[(&str, &str)
 
 fn put_blob(port: u16, path: &str) {
     let (s, b) =
-        http(port, "PUT", &format!("/v1/{path}"), "127.0.0.1", &[("Content-Type", "application/octet-stream")], &BLOB);
+        http(port, "PUT", &format!("/act/{path}"), "127.0.0.1", &[("Content-Type", "application/octet-stream")], &BLOB);
     assert!(s == 200 || s == 201, "blob PUT {path}: {s} {b}");
 }
 
@@ -228,10 +228,10 @@ fn the_resource_uri_names_the_public_origin_not_the_host() {
     put_blob(port, "files/raw");
     put_blob(port, "files/q3%20report%232.bin");
     let host = format!("127.0.0.1:{port}");
-    assert_eq!(resource_uri(port, &host, &[], "files/raw"), format!("{PUBLIC}/v1/files/raw"));
+    assert_eq!(resource_uri(port, &host, &[], "files/raw"), format!("{PUBLIC}/act/files/raw"));
     assert_eq!(
         resource_uri(port, &host, &[], "files/q3 report#2.bin"),
-        format!("{PUBLIC}/v1/files/q3%20report%232.bin"),
+        format!("{PUBLIC}/act/files/q3%20report%232.bin"),
         "the path encoding is unchanged"
     );
 }
@@ -240,7 +240,7 @@ fn a_non_default_port_is_written_through() {
     let (_p, port) = serving(&env_of(Some("https://api.example.com:8443"), &[]), "set");
     put_blob(port, "files/raw");
     let host = format!("127.0.0.1:{port}");
-    assert_eq!(resource_uri(port, &host, &[], "files/raw"), "https://api.example.com:8443/v1/files/raw");
+    assert_eq!(resource_uri(port, &host, &[], "files/raw"), "https://api.example.com:8443/act/files/raw");
 }
 
 /// Unset keeps today's form: `http://` and the request's Host.
@@ -248,9 +248,9 @@ fn unset_keeps_http_and_the_request_host() {
     let (_p, port) = serving(&env_of(None, &[]), "unset");
     put_blob(port, "files/raw");
     let host = format!("127.0.0.1:{port}");
-    assert_eq!(resource_uri(port, &host, &[], "files/raw"), format!("http://{host}/v1/files/raw"));
+    assert_eq!(resource_uri(port, &host, &[], "files/raw"), format!("http://{host}/act/files/raw"));
     let alt = format!("localhost:{port}");
-    assert_eq!(resource_uri(port, &alt, &[], "files/raw"), format!("http://{alt}/v1/files/raw"));
+    assert_eq!(resource_uri(port, &alt, &[], "files/raw"), format!("http://{alt}/act/files/raw"));
 }
 
 /// The value is configuration only: no request field names the origin, set or unset.
@@ -265,7 +265,7 @@ fn no_request_field_steers_the_origin() {
     put_blob(port, "files/raw");
     let host = format!("127.0.0.1:{port}");
     for f in fields {
-        assert_eq!(resource_uri(port, &host, &[*f], "files/raw"), format!("{PUBLIC}/v1/files/raw"), "set, {}", f.0);
+        assert_eq!(resource_uri(port, &host, &[*f], "files/raw"), format!("{PUBLIC}/act/files/raw"), "set, {}", f.0);
     }
     let (_q, port) = serving(&env_of(None, &[]), "unset");
     put_blob(port, "files/raw");
@@ -273,7 +273,7 @@ fn no_request_field_steers_the_origin() {
     for f in fields {
         assert_eq!(
             resource_uri(port, &host, &[*f], "files/raw"),
-            format!("http://{host}/v1/files/raw"),
+            format!("http://{host}/act/files/raw"),
             "unset, {}",
             f.0
         );
@@ -284,12 +284,12 @@ fn no_request_field_steers_the_origin() {
 /// naming it is still refused, on the data plane and on /mcp, while the loopback Host answers.
 fn the_public_origin_does_not_widen_the_host_allowlist() {
     let (_p, port) = serving(&env_of(Some(PUBLIC), &[]), "set");
-    assert_eq!(http(port, "GET", "/v1", "127.0.0.1", &[], b"").0, 200, "the control: a loopback Host is admitted");
-    let (s, b) = http(port, "GET", "/v1", "api.example.com", &[], b"");
+    assert_eq!(http(port, "GET", "/act", "127.0.0.1", &[], b"").0, 200, "the control: a loopback Host is admitted");
+    let (s, b) = http(port, "GET", "/act", "api.example.com", &[], b"");
     assert_eq!(s, 403, "Host: api.example.com must stay refused: {b}");
     let (s, b) = mcp(port, "api.example.com", &[], &TOOLS_CALL.replace("PATH", "files/raw"));
     assert_eq!(s, 403, "/mcp with Host: api.example.com must stay refused: {b}");
-    let (s, _) = http(port, "GET", "/v1", "api.example.com:443", &[], b"");
+    let (s, _) = http(port, "GET", "/act", "api.example.com:443", &[], b"");
     assert_eq!(s, 403, "the port form of the public name is refused too");
 }
 
@@ -302,7 +302,7 @@ fn the_public_origin_is_not_a_same_origin_name() {
     assert_eq!(mcp(port, &host, &[], init).0, 200, "the control: no Origin is admitted");
     let (s, b) = mcp(port, &host, &[("Origin", PUBLIC)], init);
     assert_eq!(s, 403, "POST /mcp with Origin {PUBLIC} must be refused cross-origin: {b}");
-    let (s, b) = http(port, "PUT", "/v1/x/y", &host, &[("Origin", PUBLIC), ("Content-Type", "text/plain")], b"v");
+    let (s, b) = http(port, "PUT", "/act/x/y", &host, &[("Origin", PUBLIC), ("Content-Type", "text/plain")], b"v");
     assert_eq!(s, 403, "an unsafe data-plane write from {PUBLIC} must be refused: {b}");
     let (s, _) = mcp(port, &host, &[("Origin", "https://evil.example")], init);
     assert_eq!(s, 403, "an unrelated origin is refused");

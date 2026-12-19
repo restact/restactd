@@ -177,7 +177,7 @@ fn serve_one(mut stream: TcpStream, log: &Arc<Mutex<Vec<Seen>>>, cfg: &Cfg) {
                                "restact_code": if *status == 403 { "forbidden" } else { "invalid-input" }});
                 (*status, "application/problem+json", p.to_string(), echo)
             }
-            None if method == "GET" && (path == "/v1" || path.starts_with("/v1?")) => {
+            None if method == "GET" && (path == "/act" || path.starts_with("/act?")) => {
                 (200, "application/json", r#"{"objects":[{"path":"listed/obj","properties":1}]}"#.to_string(), echo)
             }
             None => (200, "application/json", r#"{"ok":true}"#.to_string(), echo),
@@ -396,7 +396,7 @@ const ADMIN_ENV: &[(&str, &str)] = &[
 ];
 
 /// How the bridge treats a tool's host request under a configured scope, by what the host's classifier
-/// (write_scope.rs, Route::V1 vs Route::Other) does with the field on that route and method.
+/// (write_scope.rs, Route::Act vs Route::Other) does with the field on that route and method.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Class {
     /// The host takes the field there (object, invocation and blob routes): sent.
@@ -439,7 +439,7 @@ const BUILTIN_CLASSES: &[(&str, Class)] = &[
 
 fn class_of_tool(tool: &str) -> Class {
     if tool.contains("__") {
-        return Class::Send; // a discovered verb: GET or POST /v1/<obj>:<verb>
+        return Class::Send; // a discovered verb: GET or POST /act/<obj>:<verb>
     }
     BUILTIN_CLASSES
         .iter()
@@ -982,7 +982,7 @@ fn the_hosts_refusal_under_the_scope_reaches_the_client_unchanged() {
             features: FEATURES.iter().map(|s| (*s).to_string()).collect(),
             verbs: plain_verbs(),
             echo: Echo::Same,
-            problems: vec![("/v1/".into(), 403, detail.into())],
+            problems: vec![("/act/".into(), 403, detail.into())],
         });
         let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow"), (VAR, ONE)]));
         for (tool, args) in [
@@ -1145,7 +1145,7 @@ fn a_resource_read_carries_the_scope_by_the_shape_of_its_route() {
         ("demo:act/policy", false),
     ] {
         let mark = stub.mark();
-        let r = read_resource(&mut s, &format!("{}/v1/{path}", stub.url));
+        let r = read_resource(&mut s, &format!("{}/act/{path}", stub.url));
         let calls = stub.calls_since(mark);
         if calls.len() != 1 || r.get("error").is_some() {
             wrong.push(format!("{path}: want one served request, got {calls:?} / {r}"));
@@ -1172,7 +1172,7 @@ fn a_resource_read_on_a_host_without_the_feature_is_refused_and_sends_nothing() 
     let stub = Stub::start(&without, plain_verbs());
     let mut s = Session::start(&env_with(&stub, &[(VAR, ONE)]));
     for path in ["agent/notes/a", "demo:fn", "demo:act/code"] {
-        let r = read_resource(&mut s, &format!("{}/v1/{path}", stub.url));
+        let r = read_resource(&mut s, &format!("{}/act/{path}", stub.url));
         let text = r.to_string();
         assert!(r.get("error").is_some() && text.contains(VAR) && text.contains(FEATURE), "{path}: {text}");
     }
@@ -1235,7 +1235,7 @@ fn a_blob_result_and_a_resource_read_carry_the_echo_warning_too() {
         let text = said(&s.call(tool, args));
         assert!(text.contains(WARNING), "{tool}: {text}");
     }
-    let r = read_resource(&mut s, &format!("{}/v1/agent/notes/a", stub.url));
+    let r = read_resource(&mut s, &format!("{}/act/agent/notes/a", stub.url));
     assert!(r.to_string().contains(WARNING), "{r}");
 }
 
@@ -1277,7 +1277,7 @@ fn an_adversarial_resource_uri_is_refused_or_sent_with_the_scope() {
         "agent/notes/a%09b",
     ] {
         let mark = stub.mark();
-        let r = read_resource(&mut s, &format!("{}/v1/{path}", stub.url));
+        let r = read_resource(&mut s, &format!("{}/act/{path}", stub.url));
         let calls = stub.calls_since(mark);
         let refused = r.get("error").is_some();
         let ok = if refused {
@@ -1293,7 +1293,7 @@ fn an_adversarial_resource_uri_is_refused_or_sent_with_the_scope() {
     let plain = Stub::start(FEATURES, plain_verbs());
     let mut p = Session::start(&env_with(&plain, &[]));
     for path in ["a:b/../c:d", "a:b/%2e%2e/c", "a:b/..\\c:d", "a:b/%2E%2E/c:d"] {
-        let r = read_resource(&mut p, &format!("{}/v1/{path}", plain.url));
+        let r = read_resource(&mut p, &format!("{}/act/{path}", plain.url));
         if r.get("error").is_none() || !plain.calls().is_empty() {
             wrong.push(format!("{path}: without the variable it must be refused too: {r} {:?}", plain.calls()));
         }
@@ -1320,7 +1320,7 @@ fn a_host_refusal_carries_no_echo_warning() {
         features: FEATURES.iter().map(|s| (*s).to_string()).collect(),
         verbs: plain_verbs(),
         echo: Echo::Missing,
-        problems: vec![("/v1/".into(), 403, "outside this request's write scope".into())],
+        problems: vec![("/act/".into(), 403, "outside this request's write scope".into())],
     });
     let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow"), (VAR, ONE)]));
     for (tool, args) in [
@@ -1354,7 +1354,7 @@ fn in_multi_host_mode_resources_list_leaves_out_a_host_without_the_feature() {
         (VAR, ONE),
     ]);
     let text = s.rpc("resources/list", json!({})).to_string();
-    assert!(text.contains(&format!("{}/v1/listed/obj", a.url)), "{text}");
+    assert!(text.contains(&format!("{}/act/listed/obj", a.url)), "{text}");
     assert!(!text.contains(&b.url), "host b is left out: {text}");
     assert!(b.calls().is_empty(), "host b received nothing beyond discovery: {:?}", b.calls());
     assert_eq!(a.calls().len(), 1);

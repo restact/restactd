@@ -2,8 +2,8 @@
 //!
 //! The record renders three host-written, read-only members (`lastOutcome` ok|error|skipped,
 //! `lastError {code, at}`, `consecutiveFailures`) and, for a schedule only, a computed
-//! `nextFireAt`. These tests read them off `GET /v1/schedules/{id}` and
-//! `GET /v1/subscriptions/{id}`, the contract, and drive firings through `fire_due_schedules`
+//! `nextFireAt`. These tests read them off `GET /act/schedules/{id}` and
+//! `GET /act/subscriptions/{id}`, the contract, and drive firings through `fire_due_schedules`
 //! and `deliver_event` with native-verb (and one wasm trap) targets and `firings_idle()`.
 //!
 //! The one internal seam they name is `registrations::record_outcome` (see `record_outcome`
@@ -249,7 +249,7 @@ fn noun(kind: &str) -> &'static str {
 }
 
 async fn get_json(st: &Arc<AppState>, kind: &str, id: &str) -> Value {
-    let (s, b) = http(st, Method::GET, &format!("/v1/{}/{id}", noun(kind)), None).await;
+    let (s, b) = http(st, Method::GET, &format!("/act/{}/{id}", noun(kind)), None).await;
     assert_eq!(s, StatusCode::OK, "GET {id}: {}", String::from_utf8_lossy(&b));
     serde_json::from_slice(&b).expect("json")
 }
@@ -352,7 +352,7 @@ async fn a_guests_own_code_is_stored_as_application_error_and_its_text_is_stored
             ("the rendered JSON", json_text(&v)),
             (
                 "the list",
-                String::from_utf8(http(&fx.st, Method::GET, &format!("/v1/{}", noun(kind)), None).await.1).unwrap(),
+                String::from_utf8(http(&fx.st, Method::GET, &format!("/act/{}", noun(kind)), None).await.1).unwrap(),
             ),
         ] {
             assert!(
@@ -471,10 +471,10 @@ async fn create_ignores_or_refuses_the_host_written_members_and_patch_is_not_a_r
         } else {
             body["topic"] = json!("@host/outc-post");
         }
-        let (s, b) = http(&fx.st, Method::POST, &format!("/v1/{}", noun(kind)), Some(&body.to_string())).await;
+        let (s, b) = http(&fx.st, Method::POST, &format!("/act/{}", noun(kind)), Some(&body.to_string())).await;
         let text = String::from_utf8_lossy(&b).into_owned();
         if s.is_client_error() {
-            let (_, list) = http(&fx.st, Method::GET, &format!("/v1/{}", noun(kind)), None).await;
+            let (_, list) = http(&fx.st, Method::GET, &format!("/act/{}", noun(kind)), None).await;
             assert!(!String::from_utf8_lossy(&list).contains("\"id\""), "{kind}: refused but created: {text}");
             continue;
         }
@@ -501,7 +501,7 @@ async fn create_ignores_or_refuses_the_host_written_members_and_patch_is_not_a_r
         let before = fx.get(kind, &id).await;
         let patch =
             json!({ "lastOutcome": "error", "lastError": { "code": "trap", "at": 1 }, "consecutiveFailures": 99 });
-        let (ps, _) = http(&fx.st, Method::PATCH, &format!("/v1/{}/{id}", noun(kind)), Some(&patch.to_string())).await;
+        let (ps, _) = http(&fx.st, Method::PATCH, &format!("/act/{}/{id}", noun(kind)), Some(&patch.to_string())).await;
         assert!(ps.is_client_error(), "{kind}: PATCH answered {ps}");
         assert_eq!(before, fx.get(kind, &id).await, "{kind}: PATCH changed the record");
     }
@@ -627,7 +627,7 @@ async fn next_fire_at_is_last_fired_plus_the_interval_for_a_schedule_only() {
     assert_eq!(v["nextFireAt"], 5010, "{v}");
     fx.sweep_at(5010).await;
     assert_eq!(fx.get("schedule", &sch).await["nextFireAt"], 5020);
-    let (_, list) = http(&fx.st, Method::GET, "/v1/schedules", None).await;
+    let (_, list) = http(&fx.st, Method::GET, "/act/schedules", None).await;
     let list: Value = serde_json::from_slice(&list).unwrap();
     assert_eq!(list["schedules"][0]["nextFireAt"], 5020, "the list renders the same member: {list}");
 }

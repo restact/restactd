@@ -11,7 +11,7 @@ use crate::*;
 ///   native-verb path can be exercised end-to-end (and under process isolation, since
 ///   the worker re-runs this and `RESTACT_DEMO_NATIVE` is on its environment allowlist).
 /// - `sys:query`, a function over the ordered `query` primitive (order, predicate, limit, cursor).
-/// - `notes/{id}:get`, a native accessor (a bare `GET /v1/notes/<id>` dispatches to it).
+/// - `notes/{id}:get`, a native accessor (a bare `GET /act/notes/<id>` dispatches to it).
 /// - `ctr/{id}:bump`, an action that increments a counter on its bound object.
 /// - `late/{id}:act` and `late/{id}:mark`, actions that sleep and then perform one effect under a
 ///   500 ms wall, so a black-box test can drive a native handler past its limit.
@@ -46,7 +46,7 @@ pub(crate) fn configure_host() -> HostBuilder {
         // A native QUERY verb `sys:query` exposing the FULL ordered/predicate/keyset
         // surface of the Collections query primitive (ADR-0053): order by a property,
         // descending, an equality predicate, a bounded limit, and a keyset cursor.
-        // `GET /v1` only drives the prefix+path-ordered path, so this is how the
+        // `GET /act` only drives the prefix+path-ordered path, so this is how the
         // cross-backend SQL override (PgStore::query's `ORDER BY attrs->>$k`, the
         // `attrs->>$k=$v` predicate, and the `(order,path) > (cursor)` keyset) gets
         // exercised end-to-end over HTTP — run AS the caller, ACL-filtered.
@@ -100,7 +100,7 @@ pub(crate) fn configure_host() -> HostBuilder {
         b = b.register_native_verb("sys:query", qspec, q);
 
         // A native ACCESSOR `notes/{id}:get`: exercises accessor dispatch (a bare
-        // `GET /v1/notes/<id>` resolves to it), the bound-object `object_path()`, and
+        // `GET /act/notes/<id>` resolves to it), the bound-object `object_path()`, and
         // the per-invocation Content-Type FALLBACK — it does NOT call
         // `set_content_type`, so the deploy-time `produces` applies.
         let acc: wasm_exec::NativeHandler = Arc::new(|ctx: &mut wasm_exec::NativeCtx| {
@@ -186,7 +186,7 @@ pub(crate) fn configure_host() -> HostBuilder {
         b = b.register_native_verb("late/{id}:mark", mspec, mark);
 
         // A demo CUSTOM ROUTE `GET /.well-known/demo-webfinger` (ADR-0052 Phase 2),
-        // modeling a federation surface (WebFinger) an embedder mounts beside `/v1`.
+        // modeling a federation surface (WebFinger) an embedder mounts beside `/act`.
         // Echoes the `?resource=` query + a request header and reports the public
         // object count via the Executor — proving the route sees the request AND can
         // reach the host's data plane.

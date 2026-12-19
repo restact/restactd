@@ -132,12 +132,12 @@ impl Fx {
     }
 
     async fn put(&self, who: &str, path: &str, body: &str) -> StatusCode {
-        raw(&self.st, "PUT", &format!("/v1/{path}"), who, Some("application/json"), body).await.0
+        raw(&self.st, "PUT", &format!("/act/{path}"), who, Some("application/json"), body).await.0
     }
 
     async fn deploy(&self, who: &str, route: &str, src: &str, props: Option<&str>) {
         let q = format!("verb={route}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000");
-        let (s, b) = raw(&self.st, "POST", &format!("/v1/modules?{q}"), who, Some("text/javascript"), src).await;
+        let (s, b) = raw(&self.st, "POST", &format!("/act/modules?{q}"), who, Some("text/javascript"), src).await;
         assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
         if let Some(p) = props {
             assert_eq!(self.put(who, &format!("{route}/props"), p).await, StatusCode::NO_CONTENT, "props {route}");
@@ -226,13 +226,13 @@ impl Fx {
     }
 
     async fn status_of(&self, path: &str) -> StatusCode {
-        raw(&self.st, "GET", &format!("/v1/{path}"), &self.alice, None, "").await.0
+        raw(&self.st, "GET", &format!("/act/{path}"), &self.alice, None, "").await.0
     }
 
     async fn seen(&self, path: &str) -> Seen {
-        let (s, body) = raw(&self.st, "GET", &format!("/v1/{path}"), &self.alice, None, "").await;
+        let (s, body) = raw(&self.st, "GET", &format!("/act/{path}"), &self.alice, None, "").await;
         assert_eq!(s, StatusCode::OK, "GET {path}: {body}");
-        let (s, p) = raw(&self.st, "GET", &format!("/v1/{path}?meta=provenance"), &self.alice, None, "").await;
+        let (s, p) = raw(&self.st, "GET", &format!("/act/{path}?meta=provenance"), &self.alice, None, "").await;
         assert_eq!(s, StatusCode::OK, "provenance {path}: {p}");
         let (replay, _rx) = self.exec.event_bus().subscribe(path, 0);
         let events = replay
@@ -240,7 +240,7 @@ impl Fx {
             .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
             .filter(|p| matches!(p["event"].as_str(), Some("onChange" | "onCreate")))
             .count();
-        let (_, h) = raw(&self.st, "GET", &format!("/v1/{}", self.hits()), &self.alice, None, "").await;
+        let (_, h) = raw(&self.st, "GET", &format!("/act/{}", self.hits()), &self.alice, None, "").await;
         let key = format!("h_{}", path.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
         let hook_runs = serde_json::from_str::<Value>(&h)
             .ok()
@@ -257,7 +257,7 @@ impl Fx {
         Fut: std::future::Future<Output = ()>,
     {
         let park = self.fault.park_next_get_attrs(&self.gate());
-        let (st, bob, uri) = (self.st.clone(), self.bob.clone(), format!("/v1/{path}:{verb}"));
+        let (st, bob, uri) = (self.st.clone(), self.bob.clone(), format!("/act/{path}:{verb}"));
         let call = tokio::spawn(async move { raw(&st, "POST", &uri, &bob, None, "").await });
         let p = park.clone();
         let reached =
@@ -396,7 +396,7 @@ async fn creating_commit(fx: &Fx, verb: &str, name: &str, body: &str) -> (Status
     let path = format!("{}/{name}", fx.root);
     assert_eq!(fx.put(&fx.alice, &path, body).await, StatusCode::CREATED);
     let park = fx.fault.park_next_get_attrs(&fx.gate());
-    let (st, bob, uri) = (fx.st.clone(), fx.bob.clone(), format!("/v1/{path}:{verb}"));
+    let (st, bob, uri) = (fx.st.clone(), fx.bob.clone(), format!("/act/{path}:{verb}"));
     let call = tokio::spawn(async move { raw(&st, "POST", &uri, &bob, None, "").await });
     let p = park.clone();
     assert!(
@@ -404,7 +404,7 @@ async fn creating_commit(fx: &Fx, verb: &str, name: &str, body: &str) -> (Status
         "the verb never reached its gate read: the hold did not fire, so the case is vacuous"
     );
     assert_eq!(
-        raw(&fx.st, "DELETE", &format!("/v1/{path}"), &fx.alice, None, "").await.0,
+        raw(&fx.st, "DELETE", &format!("/act/{path}"), &fx.alice, None, "").await.0,
         StatusCode::NO_CONTENT,
         "delete mid-run"
     );
@@ -541,7 +541,7 @@ impl Fx {
         arm: impl FnOnce(&FaultStore),
     ) -> (Seen, Seen, StatusCode, String) {
         let park = self.fault.park_next_get_attrs(&self.gate());
-        let (st, bob, uri) = (self.st.clone(), self.bob.clone(), format!("/v1/{path}:{verb}"));
+        let (st, bob, uri) = (self.st.clone(), self.bob.clone(), format!("/act/{path}:{verb}"));
         let call = tokio::spawn(async move { raw(&st, "POST", &uri, &bob, None, "").await });
         let p = park.clone();
         let reached =
@@ -819,7 +819,7 @@ async fn r947_shared_scope_lock_failure_at_commit_answers_unavailable() {
     fx.deploy_fault_verbs().await;
     let obj = fx.seed("bnd", "sub:bob").await;
     armed.store(2, std::sync::atomic::Ordering::SeqCst);
-    let (status, body) = raw(&fx.st, "POST", &format!("/v1/{obj}:shr"), &fx.bob, None, "").await;
+    let (status, body) = raw(&fx.st, "POST", &format!("/act/{obj}:shr"), &fx.bob, None, "").await;
     armed.store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "a shared-scope lock failure must answer 503: {body}");
     let shared_key = format!("@shared/{}/{{id}}", fx.root);

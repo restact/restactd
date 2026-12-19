@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 const DISCOVERY: &str = include_str!("../fixtures/discovery-real.json");
 
 /// A minimal stub host: discovery at `/.well-known/restact`, an empty object listing under
-/// `/v1`, 404 for anything else. Returns its base URL.
+/// `/act`, 404 for anything else. Returns its base URL.
 fn stub_host() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -40,7 +40,7 @@ fn stub_host() -> String {
                 let path = request_line.split_whitespace().nth(1).unwrap_or("/");
                 let (status, body) = if path.starts_with("/.well-known/restact") {
                     ("200 OK", DISCOVERY.to_string())
-                } else if path.starts_with("/v1") {
+                } else if path.starts_with("/act") {
                     ("200 OK", r#"{"objects":[]}"#.to_string())
                 } else {
                     ("404 Not Found", "{}".to_string())

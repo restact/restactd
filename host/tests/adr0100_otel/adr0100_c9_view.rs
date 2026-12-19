@@ -125,7 +125,7 @@ fn c9_pin2_viewed_instruments_keep_exactly_their_allowed_keys() {
     const EXTRAS: &[(&str, &str)] = &[
         ("enduser.id", "c9-subject-sentinel"),
         ("model", "SENTINEL-MODEL"),
-        ("url.path", "/v1/c9ws/c9pathsentinel/x"),
+        ("url.path", "/act/c9ws/c9pathsentinel/x"),
         ("restact.c9.extra", "x"),
     ];
     let probe = MetricsProbe::new();

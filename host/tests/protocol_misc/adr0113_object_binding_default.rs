@@ -199,7 +199,7 @@ fn the_implicit_warning_is_not_repeated_by_worker_processes() {
     let mut mac = <Hmac<Sha256>>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     let token = format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()));
-    let dep = ureq::post(&format!("{}/v1/modules", host.base))
+    let dep = ureq::post(&format!("{}/act/modules", host.base))
         .header("Authorization", &format!("Bearer {token}"))
         .header("Content-Type", "text/javascript")
         .query("verb", "wk:echo")
@@ -210,7 +210,7 @@ fn the_implicit_warning_is_not_repeated_by_worker_processes() {
         .send(r#"function invoke(i){ return "hi"; }"#);
     assert_eq!(c7a_host::status_of(dep), 201);
     for _ in 0..2 {
-        let r = ureq::post(&format!("{}/v1/wk:echo", host.base))
+        let r = ureq::post(&format!("{}/act/wk:echo", host.base))
             .header("Authorization", &format!("Bearer {token}"))
             .send("x");
         assert_eq!(c7a_host::status_of(r), 200);

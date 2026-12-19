@@ -226,7 +226,7 @@ impl HostProc {
     }
 
     fn put_json(&self, path: &str, token: &str, body: &serde_json::Value) -> u16 {
-        let url = format!("{}/v1/{path}", self.base);
+        let url = format!("{}/act/{path}", self.base);
         let r = http()
             .put(&url)
             .header("Authorization", &format!("Bearer {token}"))

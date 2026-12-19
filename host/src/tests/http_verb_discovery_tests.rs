@@ -402,7 +402,8 @@ async fn call(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: &str, 
 async fn operation(st: &Arc<AppState>, verb: &str, query: &str) -> Value {
     let tok = token("alice");
     let wasm = crate::tests::link_at_deploy_tests::verb_component("");
-    let (s, body) = call(st, "POST", &format!("/v1/modules?verb={verb}&{query}"), &tok, "application/wasm", wasm).await;
+    let (s, body) =
+        call(st, "POST", &format!("/act/modules?verb={verb}&{query}"), &tok, "application/wasm", wasm).await;
     assert_eq!(s, StatusCode::CREATED, "deploy {verb}: {body}");
     let (s, doc) = call(st, "GET", "/openapi.json", &tok, "application/json", Vec::new()).await;
     assert_eq!(s, StatusCode::OK, "{doc}");

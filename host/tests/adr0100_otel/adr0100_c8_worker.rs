@@ -130,14 +130,14 @@ fn c8_pin9_worker_traceparent_is_graft_aware_and_no_exporter_var_reaches_the_chi
     let grafted = Tp::new(9, 1);
     let r = send(
         "POST",
-        &format!("{}/v1/c8pinnine/w:log", host.base),
+        &format!("{}/act/c8pinnine/w:log", host.base),
         &[("Authorization", &format!("Bearer {tok}")), ("traceparent", &grafted.header())],
         Some("grafted"),
     );
     assert_eq!(r.status, 200, "harness: the process-isolated verb must run (grafted request); body: {}", r.body);
     let r = send(
         "POST",
-        &format!("{}/v1/c8pinnine/w:log", host.base),
+        &format!("{}/act/c8pinnine/w:log", host.base),
         &[("Authorization", &format!("Bearer {tok}"))],
         Some("plain"),
     );

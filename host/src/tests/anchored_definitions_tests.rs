@@ -3,7 +3,7 @@
 //! A definition's anchor is `registry::concrete_ancestor(route)`: the object a pattern
 //! definition such as `x/{id}:verb` or `x/{id}/sub/{id}:verb` hangs from. Two rules:
 //!
-//! * a coupled `DELETE /v1/x` removes every definition anchored at `x`, not only the verbs
+//! * a coupled `DELETE /act/x` removes every definition anchored at `x`, not only the verbs
 //!   bound exactly to it, under the same fail-closed precheck as before (if any one of them is
 //!   not the caller's to remove, nothing is deleted);
 //! * a plain reown of `x` (no `subtree`) moves the stored definitions anchored at `x`.
@@ -224,7 +224,7 @@ impl Node {
     }
 
     pub(crate) async fn put_obj(&self, who: &str, path: &str) -> StatusCode {
-        raw(&self.st, "PUT", &format!("/v1/{path}"), Some(self.tok(who)), Some("application/json"), r#"{"k":"v"}"#)
+        raw(&self.st, "PUT", &format!("/act/{path}"), Some(self.tok(who)), Some("application/json"), r#"{"k":"v"}"#)
             .await
             .status
     }
@@ -240,7 +240,7 @@ impl Node {
     pub(crate) async fn deploy_kind(&self, who: &str, route: &str, label: &str, kind: &str, extra: &str) -> R {
         let src = format!(r#"function invoke(i){{ return "ran:{label}"; }}"#);
         let q = format!("verb={route}&kind={kind}&lang=text/javascript&wall_ms=30000&exec=public{extra}");
-        raw(&self.st, "POST", &format!("/v1/modules?{q}"), Some(self.tok(who)), Some("text/javascript"), &src).await
+        raw(&self.st, "POST", &format!("/act/modules?{q}"), Some(self.tok(who)), Some("text/javascript"), &src).await
     }
 
     pub(crate) async fn deploy_ok(&self, who: &str, route: &str, label: &str) {
@@ -249,12 +249,12 @@ impl Node {
     }
 
     pub(crate) async fn delete_obj(&self, who: &str, path: &str) -> R {
-        raw(&self.st, "DELETE", &format!("/v1/{path}"), Some(self.tok(who)), None, "").await
+        raw(&self.st, "DELETE", &format!("/act/{path}"), Some(self.tok(who)), None, "").await
     }
 
     /// POST the verb at a CONCRETE route.
     pub(crate) async fn invoke(&self, who: &str, route: &str) -> R {
-        raw(&self.st, "POST", &format!("/v1/{route}"), Some(self.tok(who)), None, "").await
+        raw(&self.st, "POST", &format!("/act/{route}"), Some(self.tok(who)), None, "").await
     }
 
     /// Is a definition registered at exactly this canonical route, on THIS node?
@@ -262,7 +262,7 @@ impl Node {
         // `/code` is readable by the definition's owner; the status distinguishes absent (404).
         let owner = self.st.store.deployment(route).ok().flatten().map(|r| r.owner);
         let who = owner.as_deref().unwrap_or("bob");
-        let r = raw(&self.st, "GET", &format!("/v1/{}/code", enc(route)), Some(self.tok(who)), None, "").await;
+        let r = raw(&self.st, "GET", &format!("/act/{}/code", enc(route)), Some(self.tok(who)), None, "").await;
         r.status != StatusCode::NOT_FOUND
     }
 
@@ -425,7 +425,7 @@ async fn coupled_delete_refuses_everything_when_one_anchored_definition_is_not_t
         let d = n.delete_obj("bob", &n.p("zz")).await;
         assert_eq!(d.status, StatusCode::FORBIDDEN, "fail-closed: {}", d.text);
         assert_eq!(n.stored(), before, "nothing was removed, not even bob's own definitions");
-        let get = raw(&n.st, "GET", &format!("/v1/{}", n.p("zz")), Some(n.tok("bob")), None, "").await;
+        let get = raw(&n.st, "GET", &format!("/act/{}", n.p("zz")), Some(n.tok("bob")), None, "").await;
         assert_eq!(get.status, StatusCode::OK, "the object survived the refusal: {}", get.text);
         for r in ["zz:own", "zz/{id}:x", "zz/{id}:onCreate"] {
             assert!(n.defined(&n.p(r)).await, "{} survived the refusal", n.p(r));
@@ -480,7 +480,7 @@ async fn recreating_a_deleted_anchor_inherits_no_definitions() {
         assert_eq!(n.delete_obj("bob", &format!("{zz}/0")).await.status, StatusCode::NO_CONTENT);
         assert_eq!(n.delete_obj("bob", &zz).await.status, StatusCode::NO_CONTENT);
         // 4. it is gone.
-        let g = raw(&n.st, "GET", &format!("/v1/{zz}"), Some(n.tok("bob")), None, "").await;
+        let g = raw(&n.st, "GET", &format!("/act/{zz}"), Some(n.tok("bob")), None, "").await;
         assert_eq!(g.status, StatusCode::NOT_FOUND, "{}", g.text);
         // 5. carol creates the name again (the new owner).
         n.mk("carol", &zz).await;
@@ -493,8 +493,8 @@ async fn recreating_a_deleted_anchor_inherits_no_definitions() {
         let deep = n.invoke("alice", &format!("{zz}/1/sub/2:y")).await;
         assert_eq!(deep.status, StatusCode::NOT_FOUND, "{}", deep.text);
         // 8. carol, the new owner, has nothing of bob's to clean up: it is not there to delete.
-        let rm =
-            raw(&n.st, "DELETE", &format!("/v1/{}/code", enc(&n.p("zz/{id}:x"))), Some(n.tok("carol")), None, "").await;
+        let rm = raw(&n.st, "DELETE", &format!("/act/{}/code", enc(&n.p("zz/{id}:x"))), Some(n.tok("carol")), None, "")
+            .await;
         assert_eq!(rm.status, StatusCode::NOT_FOUND, "{}", rm.text);
         // 9. the same holds on a node rebuilt from the store, and the store holds no trace.
         let peer = n.rebuilt();
@@ -564,7 +564,7 @@ async fn plain_reown_moves_the_definitions_anchored_at_the_path() {
         let put = raw(
             &peer.st,
             "PUT",
-            &format!("/v1/{}/policy", enc(&peer.p("zz/{id}:x"))),
+            &format!("/act/{}/policy", enc(&peer.p("zz/{id}:x"))),
             Some(peer.tok("bob")),
             Some("application/json"),
             r#"{"execute":["public"]}"#,
@@ -591,7 +591,7 @@ async fn a_native_default_does_not_block_its_objects_coupled_delete() {
         assert!(n.st.exec.verb_registration_at(&route).is_some(), "control: the native is registered");
         let d = n.delete_obj("alice", &obj).await;
         assert_eq!(d.status, StatusCode::NO_CONTENT, "the native does not block the owner's delete: {}", d.text);
-        let get = raw(&n.st, "GET", &format!("/v1/{obj}"), Some(n.tok("alice")), None, "").await;
+        let get = raw(&n.st, "GET", &format!("/act/{obj}"), Some(n.tok("alice")), None, "").await;
         assert_eq!(get.status, StatusCode::NOT_FOUND, "the object is gone: {}", get.text);
         assert!(n.st.exec.verb_registration_at(&route).is_some(), "the native default survives the delete");
     }
@@ -645,8 +645,8 @@ async fn a_deploy_racing_the_coupled_delete_never_leaves_an_orphan_definition() 
             tokio::time::sleep(std::time::Duration::from_micros(150 * (round % 12))).await;
             let del = n.delete_obj("alice", &obj).await.status;
             let dep = dep.await.expect("deploy task");
-            let object =
-                raw(&n.st, "GET", &format!("/v1/{obj}"), Some(n.tok("alice")), None, "").await.status == StatusCode::OK;
+            let object = raw(&n.st, "GET", &format!("/act/{obj}"), Some(n.tok("alice")), None, "").await.status
+                == StatusCode::OK;
             let stored = n.stored().contains(&n.p(&format!("race{round}/{{id}}:x")));
             let registered = n.defined(&n.p(&format!("race{round}/{{id}}:x"))).await;
             assert_eq!(

@@ -104,7 +104,7 @@ port = int(sys.argv[2])
 
 def options(args):
     # path=P, hdr=Name: value (repeatable), close=FILE (hold only)
-    o = {"path": "/v1/bb-none:act", "hdr": "", "close": None}
+    o = {"path": "/act/bb-none:act", "hdr": "", "close": None}
     for a in args:
         if a.startswith("path="): o["path"] = a[5:]
         elif a.startswith("hdr="): o["hdr"] += a[4:] + "\r\n"
@@ -301,45 +301,45 @@ matrix() {
   local label="$1"; shift
   start_host "$@" || return
   say "[$label] a stalled 9 MB body fills the budget; more body bytes are refused 503 (floor $FLOOR)"
-  curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/v1/bb-obj"
-  curl -s -o /dev/null -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'blob-bytes' "$B/v1/bb-blob"
+  curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/act/bb-obj"
+  curl -s -o /dev/null -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'blob-bytes' "$B/act/bb-blob"
   hold_start 10000000 "$BODY" $((TMO_MS/1000 + 12)) || return
-  out="$(py post /v1/bb-none:act "$BODY" '' early)"
+  out="$(py post /act/bb-none:act "$BODY" '' early)"
   [ "$(status_of "$out")" = 503 ] && ok "C1 a complete 9 MB POST with the budget held is 503" || bad "C1 wanted 503, got: $out"
   has "$out" '"restact_code": *"unavailable"' && ok "C1 restact_code unavailable" || bad "C1 lacks restact_code unavailable: $out"
   has "$out" '^RETRY-AFTER 1$' && ok "C1 Retry-After: 1" || bad "C1 lacks Retry-After: 1: $out"
 
-  out="$(py post /v1/bb-none:act "$BODY" '' expect)"
+  out="$(py post /act/bb-none:act "$BODY" '' expect)"
   [ "$(status_of "$out")" = 503 ] && ok "C2 Expect: 100-continue is refused 503" || bad "C2 wanted 503, got: $out"
   has "$out" '^CONTINUE no$' && ok "C2 no 100 Continue was sent (the upload never started)" || bad "C2 the host invited the body: $out"
 
   say "[$label] a chunked body with no Content-Length is refused part-way"
-  out="$(py chunked /v1/bb-none:act "$BODY")"
+  out="$(py chunked /act/bb-none:act "$BODY")"
   [ "$(status_of "$out")" = 503 ] && ok "C11 a chunked 9 MB POST is refused 503 part-way" || bad "C11 wanted 503, got: $out"
   has "$out" '"restact_code": *"unavailable"' && has "$out" '^RETRY-AFTER 1$' && ok "C11 unavailable with Retry-After: 1" || bad "C11 lacks unavailable or Retry-After: $out"
   # 3 MB fits in the 3.58 MB left only once the chunked request has returned what it charged
-  out="$(py post /v1/bb-none:act 3000000 '')"
+  out="$(py post /act/bb-none:act 3000000 '')"
   [ "$(status_of "$out")" = 404 ] && ok "C11 the refused request returned its charge: a 3 MB POST is admitted (404)" || bad "C11 wanted 404, got: $out"
 
   [ -z "$(curl -s -o /dev/null -w '%{http_code}' "$B/healthz" | grep -v 200)" ] && ok "C3 /healthz is served" || bad "C3 /healthz not served"
-  out="$(py sse /v1/bb-obj)"
+  out="$(py sse /act/bb-obj)"
   has "$out" '^STATUS HTTP/1.1 200' && has "$out" '^OPEN$' && ok "C3 a bodiless SSE subscribe is served and stays open" || bad "C3 SSE subscribe: $out"
-  [ "$(curl -s "$B/v1/bb-blob")" = "blob-bytes" ] && ok "C3 a blob GET returns its bytes" || bad "C3 blob GET"
+  [ "$(curl -s "$B/act/bb-blob")" = "blob-bytes" ] && ok "C3 a blob GET returns its bytes" || bad "C3 blob GET"
 
   say "[$label] once the holder is cut the budget is free again"
   wait "$HOLDER" 2>/dev/null; HOLDER=
   has "$(cat "$WORK/holder.out")" '^STATUS HTTP/1.1 408' && ok "the stalled holder was cut with 408" || bad "the holder was not cut with 408: $(cat "$WORK/holder.out")"
-  out="$(py post /v1/bb-none:act "$BODY" '')"
+  out="$(py post /act/bb-none:act "$BODY" '')"
   [ "$(status_of "$out")" = 404 ] && ok "C4 the same POST is admitted (404 verb-not-deployed)" || bad "C4 wanted 404, got: $out"
 
   say "[$label] an async operation's input stays charged until it ends"
-  dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bb:spin&kind=action&fuel=100000000000000&wall_ms=5000")"
+  dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bb:spin&kind=action&fuel=100000000000000&wall_ms=5000")"
   [ "$dc" = 201 ] && ok "deploy the spinner (HTTP $dc)" || bad "deploy the spinner — wanted 201, got $dc"
-  out="$(py post /v1/bb:spin "$BODY" 'loop ' async)"
+  out="$(py post /act/bb:spin "$BODY" 'loop ' async)"
   [ "$(status_of "$out")" = 202 ] && ok "C5 respond-async answers 202" || bad "C5 wanted 202, got: $out"
   opid="$(printf '%s\n' "$out" | sed -n 's/.*"name": *"operations\/\([^"]*\)".*/\1/p' | head -1)"
   [ -n "$opid" ] || bad "C5 no operation id in: $out"
-  out="$(py post /v1/bb-none:act "$BODY" '' early)"
+  out="$(py post /act/bb-none:act "$BODY" '' early)"
   [ "$(status_of "$out")" = 503 ] && ok "C5 a 9 MB POST while the operation holds its input is 503" || bad "C5 wanted 503, got: $out"
   done_=
   for _ in $(seq 1 200); do
@@ -347,7 +347,7 @@ matrix() {
     sleep 0.2
   done
   [ -n "$done_" ] && ok "C5 the operation finished" || bad "C5 the operation never finished"
-  out="$(py post /v1/bb-none:act "$BODY" '')"
+  out="$(py post /act/bb-none:act "$BODY" '')"
   [ "$(status_of "$out")" = 404 ] && ok "C5 the input's charge is returned: the POST is admitted (404)" || bad "C5 wanted 404 after the operation, got: $out"
 }
 
@@ -360,7 +360,7 @@ anon_matrix() {
   anon_host "$@" || return
   hold_n 1 10000000 "$BODY" $((TMO_MS/1000 + 12)) || return
   sleep 1
-  out="$(py post /v1/bb-none:act "$BODY" '' expect)"
+  out="$(py post /act/bb-none:act "$BODY" '' expect)"
   [ "$(status_of "$out")" = 429 ] && ok "S1 a second anonymous 9 MB POST is 429" || bad "S1 wanted 429, got: $out"
   has "$out" '"restact_code": *"quota"' && ok "S1 restact_code quota" || bad "S1 lacks restact_code quota: $out"
   has "$out" '^RETRY-AFTER 1$' && ok "S1 Retry-After: 1" || bad "S1 lacks Retry-After: 1: $out"
@@ -368,13 +368,13 @@ anon_matrix() {
   # alice's POST runs while the second anonymous holder is still in flight, so a missing share shows as a 503 here
   hold_n 2 10000000 "$BODY" 5 || return
   sleep 1
-  out="$(py post /v1/bb-none:act "$BODY" '' "$(AUTH "$alice")")"
+  out="$(py post /act/bb-none:act "$BODY" '' "$(AUTH "$alice")")"
   [ "$(status_of "$out")" = 404 ] && ok "S1 alice's 9 MB POST is admitted (404 verb-not-deployed)" || bad "S1 wanted 404 for alice, got: $out"
   has "$(cat "$WORK/h2.out")" '^STATUS HTTP/1.1 429' && ok "S1 a second anonymous holder is refused, not held" || bad "S1 the second holder was not refused: $(cat "$WORK/h2.out")"
   stop_holders; sleep 0.5
   hold_n 1 10000000 "$BODY" $((TMO_MS/1000 + 12)) || return
   sleep 1
-  out="$(py post /v1/bb-none:act "$BODY" '' expect 'hdr=Authorization: Bearer junk.junk.junk')"
+  out="$(py post /act/bb-none:act "$BODY" '' expect 'hdr=Authorization: Bearer junk.junk.junk')"
   [ "$(status_of "$out")" = 429 ] && ok "S2 a junk bearer is classed anonymous: 429" || bad "S2 wanted 429, got: $out"
   has "$out" '^CONTINUE no$' && ok "S2 refused before any 100 Continue" || bad "S2 the host invited the body: $out"
   stop_holders
@@ -411,7 +411,7 @@ anon_matrix() {
         has "$h" '^STATUS HTTP/1.1 429' && has "$h" '"restact_code": *"quota"' && has "$h" '^RETRY-AFTER 1$' \
           && ok "S5 anonymous request $i is 429 quota at once" || bad "S5 request $i wanted 429 quota with Retry-After: 1, got: $h"
       done
-      out="$(curl -s -o /dev/null -m 2 -w '%{http_code}' -X POST -H "Authorization: Bearer $alice" -H 'Content-Type: text/plain' -d x "$B/v1/bb-none:act")"
+      out="$(curl -s -o /dev/null -m 2 -w '%{http_code}' -X POST -H "Authorization: Bearer $alice" -H 'Content-Type: text/plain' -d x "$B/act/bb-none:act")"
       [ "$out" = 404 ] && ok "S5 alice's POST is answered within 2 s (404)" || bad "S5 alice wanted 404 within 2 s, got $out"
       out="$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$B/healthz")"
       [ "$out" = 200 ] && ok "S5 /healthz is answered within 2 s (200)" || bad "S5 /healthz wanted 200 within 2 s, got $out"
@@ -423,11 +423,11 @@ anon_matrix() {
 
   say "[$label] S8: body-incomplete lines name the authenticated subject and the path without its query"
   anon_host RESTACT_ACCESS_LOG=1 "$@" || return
-  out="$(py post /v1/bb-none:act 1024 '' "$(AUTH "$alice")")"
+  out="$(py post /act/bb-none:act 1024 '' "$(AUTH "$alice")")"
   [ "$(status_of "$out")" = 404 ] && ok "S8 alice's completed 1 KB POST is 404" || bad "S8 wanted 404, got: $out"
-  for i in 1 2; do hold_n "$i" 10000000 "$BODY" $((TMO_MS/1000 + 12)) "$(AUTH "$bob")" 'path=/v1/bb-none:act?input=marker' || return; done
+  for i in 1 2; do hold_n "$i" 10000000 "$BODY" $((TMO_MS/1000 + 12)) "$(AUTH "$bob")" 'path=/act/bb-none:act?input=marker' || return; done
   sleep 1
-  out="$(py post /v1/bb-none:act "$BODY" '' "$(AUTH "$alice")" early)"
+  out="$(py post /act/bb-none:act "$BODY" '' "$(AUTH "$alice")" early)"
   [ "$(status_of "$out")" = 503 ] && ok "S8 alice's 9 MB POST beside bob's holders is 503 (the intercept fired)" || bad "S8 wanted 503, got: $out"
   rm -f "$WORK/close3"
   hold_n 3 2000000 1000000 $((TMO_MS/1000 + 12)) "close=$WORK/close3" || return
@@ -528,12 +528,12 @@ say "[inproc] RESTACT_MAX_INFLIGHT=0 RESTACT_REQUEST_TIMEOUT_MS=0: the budget st
 start_host RESTACT_MAX_INFLIGHT=0 RESTACT_REQUEST_TIMEOUT_MS=0 && {
   grep -E 'RESTACT_MAX_INFLIGHT_BODY_BYTES' "$LOG" | grep -q 'RESTACT_REQUEST_TIMEOUT_MS' && ok "C6 the boot log warns about a body deadline of 0" || bad "C6 no boot warning naming both variables"
   hold_start 10000000 "$BODY" 60 && {
-    out="$(py post /v1/bb-none:act "$BODY" '' early)"
+    out="$(py post /act/bb-none:act "$BODY" '' early)"
     [ "$(status_of "$out")" = 503 ] && ok "C6 a 9 MB POST is 503 with no request cap and no deadline" || bad "C6 wanted 503, got: $out"
     stop_holder
     got=
     for _ in $(seq 1 25); do
-      out="$(py post /v1/bb-none:act "$BODY" '')"
+      out="$(py post /act/bb-none:act "$BODY" '')"
       [ "$(status_of "$out")" = 404 ] && { got=1; break; }
       sleep 0.2
     done
@@ -546,7 +546,7 @@ for v in off 0; do
   start_host RESTACT_MAX_INFLIGHT_BODY_BYTES="$v" && {
     [ "$v" = off ] && { grep -qi 'request-body budget: off' "$LOG" && ok "C7 the boot log says the budget is off" || bad "C7 no 'request-body budget: off' line"; }
     hold_start 10000000 "$BODY" 20 && {
-      out="$(py post /v1/bb-none:act "$BODY" '')"
+      out="$(py post /act/bb-none:act "$BODY" '')"
       [ "$(status_of "$out")" = 404 ] && ok "C7/C8 =$v: a 9 MB POST beside a stalled 9 MB body is admitted (404)" || bad "C7/C8 =$v wanted 404, got: $out"
       stop_holder
     }

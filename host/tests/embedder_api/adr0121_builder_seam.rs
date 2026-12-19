@@ -85,8 +85,8 @@ fn a_builder_reserved_prefix_is_enforced_by_the_booted_host() {
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));
     warm.warmed(&text(&out));
-    let refused = put(port, "/v1/seam/a", "agent:ws:slug");
-    let served = put(port, "/v1/seam/b", "repo:x");
+    let refused = put(port, "/act/seam/a", "agent:ws:slug");
+    let served = put(port, "/act/seam/b", "repo:x");
     let _ = child.kill();
     let _ = child.wait();
     drained::finish(&mut err_reader, &err, "stderr");

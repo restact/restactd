@@ -419,7 +419,7 @@ impl Fx {
         let (s, b) = raw(
             &self.st,
             "POST",
-            &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
+            &format!("/act/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
             &self.tok,
             Some("text/javascript"),
             src,
@@ -432,7 +432,7 @@ impl Fx {
         raw(
             &self.st,
             "POST",
-            "/v1/schedules",
+            "/act/schedules",
             &self.tok,
             Some("application/json"),
             &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#),
@@ -547,12 +547,12 @@ async fn a_subscription_outcome_write_does_not_park_the_runtime() {
         let (root, topic) = (format!("sub{n}"), format!("bellsub{n}/1"));
         f.deploy_tick(&root).await;
         let (s, b) =
-            raw(&f.st, "PUT", &format!("/v1/{topic}"), &f.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+            raw(&f.st, "PUT", &format!("/act/{topic}"), &f.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
         assert!(s.is_success(), "[{leg}] PUT {topic}: {b}");
         let (s, b) = raw(
             &f.st,
             "POST",
-            "/v1/subscriptions",
+            "/act/subscriptions",
             &f.tok,
             Some("application/json"),
             &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#),
@@ -595,7 +595,7 @@ async fn a_registration_create_does_not_park_the_runtime() {
             raw(
                 &fx_st,
                 "POST",
-                "/v1/schedules",
+                "/act/schedules",
                 &tok,
                 Some("application/json"),
                 &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#),
@@ -618,7 +618,7 @@ async fn a_registration_delete_does_not_park_the_runtime() {
         let f = fx(leg, &runner, 32);
         let id = f.schedule(&format!("del{}", uniq())).await;
         f.gate.arm(0, 1);
-        let (st, tok, uri) = (f.st.clone(), f.tok.clone(), format!("/v1/schedules/{id}"));
+        let (st, tok, uri) = (f.st.clone(), f.tok.clone(), format!("/act/schedules/{id}"));
         let (s, b) =
             held(&f.gate, &format!("[{leg}] delete"), async move { raw(&st, "DELETE", &uri, &tok, None, "").await })
                 .await;
@@ -647,7 +647,7 @@ async fn concurrent_creates_at_the_cap_cannot_exceed_it() {
                 raw(
                     &st,
                     "POST",
-                    "/v1/schedules",
+                    "/act/schedules",
                     &tok,
                     Some("application/json"),
                     &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#),
@@ -714,7 +714,7 @@ async fn creates_over_the_cap_never_wait_on_the_registry_writer() {
                     raw(
                         &st,
                         "POST",
-                        "/v1/schedules",
+                        "/act/schedules",
                         &tok,
                         Some("application/json"),
                         &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#),
@@ -731,7 +731,7 @@ async fn creates_over_the_cap_never_wait_on_the_registry_writer() {
                 .unwrap();
             assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "[{leg}] a create over the cap is refused");
         }
-        let (s, b) = tokio::time::timeout(bound, raw(&f.st, "GET", "/v1/schedules", &token("bob"), None, ""))
+        let (s, b) = tokio::time::timeout(bound, raw(&f.st, "GET", "/act/schedules", &token("bob"), None, ""))
             .await
             .unwrap_or_else(|_| panic!("[{leg}] another tenant's read did not answer"));
         assert_eq!(s, StatusCode::OK, "[{leg}] {b}");

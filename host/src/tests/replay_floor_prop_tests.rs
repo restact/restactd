@@ -338,7 +338,7 @@ async fn deploy_ops(deploy: &Fx, root: &str) {
             op.verb
         );
         let r = deploy
-            .call("POST", &format!("/v1/modules?{q}"), &deploy.alice, Some("text/javascript"), op.src.as_bytes())
+            .call("POST", &format!("/act/modules?{q}"), &deploy.alice, Some("text/javascript"), op.src.as_bytes())
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {}: {}", op.verb, r.text());
     }
@@ -348,7 +348,7 @@ async fn deploy_ops(deploy: &Fx, root: &str) {
 async fn run(fx: &Fx, who: &str, op: &Op, o: &str, inv: &str, k: &str, v: &str, exp: &str) -> StatusCode {
     let on = if op.bound { o } else { inv };
     let body = (op.body)(o, k, v, exp);
-    fx.call("POST", &format!("/v1/{on}:{}", op.verb), who, Some("application/json"), body.as_bytes()).await.status
+    fx.call("POST", &format!("/act/{on}:{}", op.verb), who, Some("application/json"), body.as_bytes()).await.status
 }
 
 /// Every verb-tier write path (bound `set`/`remove`, foreign `set-at`/`set-at-if`/`remove-at`) that changes
@@ -558,7 +558,7 @@ async fn a_pending_mark_withholds_every_retained_event() {
 
         // ADR-0158: the mark withholds live delivery too. An event published under `pending` is held back with
         // a gap; once a real change replaces the mark, later events arrive.
-        let live = crate::tests::live_floor_tests::Live::open_reading(&fx, &fx.alice, &format!("/v1/{o}")).await;
+        let live = crate::tests::live_floor_tests::Live::open_reading(&fx, &fx.alice, &format!("/act/{o}")).await;
         fx.publish(&o, "LIVE-under-pending");
         live.quiet().await;
         fx.must_put(&fx.alice, &o, &json!({"team": "bob", "note": "n0", "$policy": {"read": ["owner", "prop:team", "sub:zed"], "write": ["owner"], "delete": ["owner"]}}).to_string()).await;

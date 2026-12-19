@@ -81,7 +81,7 @@ fn both(d: &Dir, h: &GrantHost) {
 }
 
 fn grants_requests(h: &GrantHost) -> usize {
-    h.requests().iter().filter(|r| r.path.starts_with("/v1/tokens/grants")).count()
+    h.requests().iter().filter(|r| r.path.starts_with("/act/tokens/grants")).count()
 }
 
 const HOSTILE_ID: &str = "g;touch-pwned";
@@ -164,7 +164,7 @@ async fn grant_create_happy_paths_report_force_and_stdin() {
             &["--context", "main", "grant", "create", "agent", "--token-stdin"],
         );
         assert_eq!(o.code, 0, "stdin: {}", o.all());
-        let c = &h.to("POST", "/v1/tokens/grants")[0];
+        let c = &h.to("POST", "/act/tokens/grants")[0];
         assert_eq!(c.header("authorization"), Some(format!("Bearer {USER_TOKEN}").as_str()), "stdin auth");
         assert!(!d.0.join("credentials.toml").exists(), "stdin no creds");
         assert!(!o.all().contains(USER_TOKEN), "stdin no leak");
@@ -180,7 +180,7 @@ async fn grant_create_happy_paths_report_force_and_stdin() {
         assert_eq!(o.code, 0, "dash create: {}", o.all());
         let o = restact(&d, &[], None, &["--context", "main", "grant", "rm", "--yes", "--", "-dash-1"]);
         assert_eq!(o.code, 0, "dash rm: {}", o.all());
-        assert_eq!(h.to("DELETE", "/v1/tokens/grants/-dash-1").len(), 1, "dash delete");
+        assert_eq!(h.to("DELETE", "/act/tokens/grants/-dash-1").len(), 1, "dash delete");
         assert!(!d.grant_file("agent").exists(), "dash removed");
     }
 }
@@ -225,7 +225,7 @@ async fn grant_create_failure_revoke_and_hostile_id_paths() {
         user_setup(&d, &h.url(), true);
         let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
         assert_ne!(o.code, 0, "redeemfail: {}", o.all());
-        assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{id}")).len(), 1, "redeemfail revoke");
+        assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{id}")).len(), 1, "redeemfail revoke");
         assert!(!d.grant_file("agent").exists(), "redeemfail no grant file");
         assert!(!std::fs::read_to_string(d.config()).unwrap().contains("agent"), "redeemfail no config");
     }
@@ -240,7 +240,7 @@ async fn grant_create_failure_revoke_and_hostile_id_paths() {
         let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
         assert_ne!(o.code, 0, "omit {field}: {}", o.all());
         assert_eq!(
-            h.to("DELETE", &format!("/v1/tokens/grants/{id}")).len(),
+            h.to("DELETE", &format!("/act/tokens/grants/{id}")).len(),
             1,
             "omit {field}: the grant must be revoked"
         );
@@ -278,7 +278,7 @@ async fn grant_create_failure_revoke_and_hostile_id_paths() {
         assert_eq!(o.code, 5, "badcreateid: {}", o.all());
         assert!(o.err.contains("unusable grant id"), "badcreateid: {}", o.err);
         assert!(!o.all().contains("touch-pwned") && !o.all().contains("grant rm"), "badcreateid: {}", o.all());
-        assert!(h.to("POST", "/v1/tokens/grants/redeem").is_empty(), "a grant with no usable id is not redeemed");
+        assert!(h.to("POST", "/act/tokens/grants/redeem").is_empty(), "a grant with no usable id is not redeemed");
         assert!(!d.grant_file("agent").exists(), "badcreateid no grant file");
         assert_eq!(std::fs::read_to_string(d.config()).unwrap(), before, "badcreateid config unchanged");
     }
@@ -298,7 +298,7 @@ async fn grant_create_failure_revoke_and_hostile_id_paths() {
         assert_eq!(o.code, 5, "badredeemid {delete_status}: {}", o.all());
         assert!(o.err.contains("unusable grant id"), "badredeemid {delete_status}: {}", o.err);
         assert!(!o.all().contains("touch-pwned"), "badredeemid {delete_status}: {}", o.all());
-        assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{id}")).len(), 1, "badredeemid {delete_status}");
+        assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{id}")).len(), 1, "badredeemid {delete_status}");
         assert!(!d.grant_file("agent").exists(), "badredeemid {delete_status}");
         assert_eq!(std::fs::read_to_string(d.config()).unwrap(), before, "badredeemid {delete_status}");
     }
@@ -318,7 +318,7 @@ async fn grant_create_save_and_config_failure_rollbacks() {
         let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
         std::fs::set_permissions(d.grants(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_ne!(o.code, 0, "savefail {delete_status}: {}", o.all());
-        assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{id}")).len(), 1, "savefail {delete_status}");
+        assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{id}")).len(), 1, "savefail {delete_status}");
         if delete_status != 204 {
             assert!(o.err.contains(&format!("restact grant rm -- {id}")), "savefail {delete_status}: {}", o.err);
         }
@@ -365,7 +365,7 @@ async fn grant_create_save_and_config_failure_rollbacks() {
         let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent", "--force"]);
         drop(guard);
         assert_eq!(o.code, 2, "cfgfail: {}", o.all());
-        assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{id}")).len(), 1, "the new grant is revoked");
+        assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{id}")).len(), 1, "the new grant is revoked");
         let after = std::fs::read_to_string(d.grant_file("agent")).unwrap();
         assert!(!after.contains("secret-of-the-new-grant"), "the new secret was kept: {after}");
         assert_eq!(GrantRecord::parse(&after).unwrap(), before_rec, "cfgfail record restored");
@@ -455,7 +455,7 @@ async fn grant_context_execution_retry_and_ended() {
         let ex = h.exchange_requests();
         assert_eq!(ex.len(), 1, "use exchange count");
         assert_eq!(ex[0].header("authorization"), None, "use exchange no auth");
-        let gets = h.to("GET", "/v1/x");
+        let gets = h.to("GET", "/act/x");
         assert_eq!(gets.len(), 1, "use get count");
         assert_eq!(gets[0].header("authorization"), Some("Bearer access-token-1-do-not-leak"), "use bearer");
         let saved = std::fs::read_to_string(d.grant_file("agent")).unwrap();
@@ -480,7 +480,7 @@ async fn grant_context_execution_retry_and_ended() {
         let o = restact(&d, &[], None, &["--context", "agent", "get", "x"]);
         assert_eq!(o.code, 0, "reexchange: {}", o.all());
         assert_eq!(h.exchange_requests().len(), 2, "reexchange count");
-        let gets = h.to("GET", "/v1/x");
+        let gets = h.to("GET", "/act/x");
         assert_eq!(gets.len(), 2, "reexchange gets");
         assert_eq!(gets[1].header("authorization"), Some("Bearer access-token-2-do-not-leak"), "reexchange bearer");
     }
@@ -494,7 +494,7 @@ async fn grant_context_execution_retry_and_ended() {
         let o = restact(&d, &[], None, &["--context", "agent", "get", "x"]);
         assert_eq!(o.code, 4, "twice: {}", o.all());
         assert_eq!(h.exchange_requests().len(), 2, "twice exchange count");
-        assert_eq!(h.to("GET", "/v1/x").len(), 2, "twice get count");
+        assert_eq!(h.to("GET", "/act/x").len(), 2, "twice get count");
     }
 
     // 4. Ended grant records `ended = true` and fails locally on subsequent calls without hitting host.
@@ -644,7 +644,7 @@ async fn grant_rm_set_ls_and_damaged_record() {
         both(&d, &h);
         let o = restact(&d, &[], None, &["--context", "main", "grant", "rm", "agent", "--yes"]);
         assert_eq!(o.code, 0, "grm: {}", o.all());
-        assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{id}")).len(), 1, "grm delete");
+        assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{id}")).len(), 1, "grm delete");
         assert!(!d.grant_file("agent").exists(), "grm file gone");
         assert!(!std::fs::read_to_string(d.config()).unwrap().contains("[contexts.agent]"), "grm config gone");
         let o = restact(&d, &[], None, &["--context", "agent", "get", "x"]);
@@ -675,7 +675,7 @@ async fn grant_rm_set_ls_and_damaged_record() {
         let o = restact(&d, &[], None, &["--context", "main", "grant", "rm", "agent"]);
         assert_eq!(o.code, 2, "grmyes: {}", o.all());
         assert!(o.err.contains("--yes"), "grmyes: {}", o.err);
-        assert!(h.to("DELETE", &format!("/v1/tokens/grants/{id}")).is_empty(), "grmyes no delete");
+        assert!(h.to("DELETE", &format!("/act/tokens/grants/{id}")).is_empty(), "grmyes no delete");
         assert!(d.grant_file("agent").exists(), "grmyes file kept");
     }
 
@@ -692,7 +692,7 @@ async fn grant_rm_set_ls_and_damaged_record() {
             &["--context", "main", "grant", "set", "agent", "--write", "--ttl", "2h", "--label", "renamed"],
         );
         assert_eq!(o.code, 0, "set: {}", o.all());
-        let p = &h.to("PATCH", &format!("/v1/tokens/grants/{id}"))[0];
+        let p = &h.to("PATCH", &format!("/act/tokens/grants/{id}"))[0];
         assert_eq!(p.header("authorization"), Some(format!("Bearer {USER_TOKEN}").as_str()), "set auth");
         let body: serde_json::Value = serde_json::from_slice(&p.body).unwrap();
         assert_eq!(body["read_only"], false, "set read_only");
@@ -703,7 +703,7 @@ async fn grant_rm_set_ls_and_damaged_record() {
         let o = restact(&d, &[], None, &["--context", "main", "grant", "set", id.as_str(), "--read-only"]);
         assert_eq!(o.code, 0, "an id works as well as a context name: {}", o.all());
         let body: serde_json::Value =
-            serde_json::from_slice(&h.to("PATCH", &format!("/v1/tokens/grants/{id}"))[1].body).unwrap();
+            serde_json::from_slice(&h.to("PATCH", &format!("/act/tokens/grants/{id}"))[1].body).unwrap();
         assert_eq!(body["read_only"], true, "set by id read_only");
     }
 
@@ -730,7 +730,7 @@ async fn grant_rm_set_ls_and_damaged_record() {
             assert!(o.out.contains(want), "ls lacks {want}: {}", o.out);
         }
         assert_eq!(
-            h.to("GET", "/v1/tokens/grants")[0].header("authorization"),
+            h.to("GET", "/act/tokens/grants")[0].header("authorization"),
             Some(format!("Bearer {USER_TOKEN}").as_str()),
             "ls auth"
         );

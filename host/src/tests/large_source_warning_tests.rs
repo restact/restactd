@@ -151,7 +151,7 @@ impl World {
         query: &str,
         sub: Option<&str>,
     ) -> Resp {
-        let uri = format!("/v1/modules?verb={route}&kind={kind}&lang={media}&{WALL}&{query}");
+        let uri = format!("/act/modules?verb={route}&kind={kind}&lang={media}&{WALL}&{query}");
         self.send("POST", &uri, media, src.as_bytes().to_vec(), sub).await
     }
 
@@ -297,7 +297,7 @@ fn padded_component(total: usize) -> Vec<u8> {
 async fn a_large_wasm_deploy_is_quiet() {
     in_process(async |w, _t, ctx| {
         let wasm = padded_component(PYTHON.limit.max(JAVASCRIPT.limit) + 40_000);
-        let uri = format!("/v1/modules?verb=bigwasm&kind=function&{WALL}");
+        let uri = format!("/act/modules?verb=bigwasm&kind=function&{WALL}");
         let r = w.send("POST", &uri, "application/wasm", wasm, None).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{ctx}] {}", r.text());
         assert!(r.warnings().is_empty(), "[{ctx}] a wasm deploy carries no source-size warning: {}", r.text());
@@ -320,7 +320,7 @@ async fn replacing_the_code_in_place_with_a_large_source_carries_no_warning() {
     in_process(async |w, t, ctx| {
         let first = w.deploy("vs:swap", "function", t.media, &t.source(200), "", None).await;
         assert_quiet(&first, ctx);
-        let put = w.send("PUT", "/v1/vs:swap/code", t.media, t.source(t.limit + 1).into_bytes(), None).await;
+        let put = w.send("PUT", "/act/vs:swap/code", t.media, t.source(t.limit + 1).into_bytes(), None).await;
         assert_eq!(put.status, StatusCode::NO_CONTENT, "[{ctx}] {}", put.text());
         assert!(put.body.is_empty(), "[{ctx}] a 204 has no body: {}", put.text());
         assert!(put.header_members().is_empty(), "[{ctx}] no Restact-Warning member: {:?}", put.headers);
@@ -333,12 +333,18 @@ async fn replacing_an_accessor_verbs_code_or_policy_carries_no_name_warning() {
     in_process(async |w, t, ctx| {
         let first = w.deploy("notes/{id}:get", "function", t.media, &t.source(200), "exec=public", None).await;
         assert_eq!(first.status, StatusCode::CREATED, "[{ctx}] {}", first.text());
-        let uri = "/v1/notes/%7Bid%7D:get/code";
+        let uri = "/act/notes/%7Bid%7D:get/code";
         let put = w.send("PUT", uri, t.media, t.source(t.limit + 1).into_bytes(), None).await;
         assert_eq!(put.status, StatusCode::NO_CONTENT, "[{ctx}] {}", put.text());
         assert!(put.header_members().is_empty(), "[{ctx}] PUT code: no member: {:?}", put.headers);
         let pol = w
-            .send("PUT", "/v1/notes/%7Bid%7D:get/policy", "application/json", br#"{"execute":"public"}"#.to_vec(), None)
+            .send(
+                "PUT",
+                "/act/notes/%7Bid%7D:get/policy",
+                "application/json",
+                br#"{"execute":"public"}"#.to_vec(),
+                None,
+            )
             .await;
         assert!(pol.status.is_success(), "[{ctx}] {}", pol.text());
         assert!(

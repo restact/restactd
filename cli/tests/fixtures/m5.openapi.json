@@ -40,7 +40,7 @@
   },
   "openapi": "3.1.0",
   "paths": {
-    "/v1/docs/{id}": {
+    "/act/docs/{id}": {
       "get": {
         "operationId": "getDoc",
         "responses": {
@@ -57,7 +57,7 @@
         }
       }
     },
-    "/v1/docs/{id}:bulkTag": {
+    "/act/docs/{id}:bulkTag": {
       "post": {
         "operationId": "bulkTag",
         "requestBody": {
@@ -91,7 +91,7 @@
         }
       }
     },
-    "/v1/docs/{id}:legacyImport": {
+    "/act/docs/{id}:legacyImport": {
       "post": {
         "operationId": "legacyImport",
         "requestBody": {
@@ -127,7 +127,7 @@
         }
       }
     },
-    "/v1/docs/{id}:mismatched": {
+    "/act/docs/{id}:mismatched": {
       "get": {
         "operationId": "mismatched",
         "responses": {
@@ -148,7 +148,7 @@
         }
       }
     },
-    "/v1/docs/{id}:refNonObject": {
+    "/act/docs/{id}:refNonObject": {
       "post": {
         "operationId": "refNonObject",
         "requestBody": {
@@ -179,7 +179,7 @@
         }
       }
     },
-    "/v1/docs/{id}:refObject": {
+    "/act/docs/{id}:refObject": {
       "post": {
         "operationId": "refObject",
         "requestBody": {
@@ -210,7 +210,7 @@
         }
       }
     },
-    "/v1/docs/{id}:summarize": {
+    "/act/docs/{id}:summarize": {
       "post": {
         "operationId": "summarize",
         "requestBody": {
@@ -264,7 +264,7 @@
         }
       }
     },
-    "/v1/docs/{id}:wordCount": {
+    "/act/docs/{id}:wordCount": {
       "get": {
         "operationId": "wordCount",
         "requestBody": {

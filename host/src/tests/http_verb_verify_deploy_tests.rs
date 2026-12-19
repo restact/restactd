@@ -155,7 +155,7 @@ fn importing(iface: &str) -> Vec<u8> {
 }
 
 async fn deploy_code(st: &Arc<AppState>, who: &str, query: &str, code: Vec<u8>) -> R {
-    send(st, "POST", &format!("/v1/modules?{query}"), Some(&token(who)), "application/wasm", code).await
+    send(st, "POST", &format!("/act/modules?{query}"), Some(&token(who)), "application/wasm", code).await
 }
 
 async fn deploy(st: &Arc<AppState>, who: &str, query: &str) -> R {
@@ -204,7 +204,7 @@ async fn put_ref(st: &Arc<AppState>, who: Option<&str>, value: &str, verifiers: 
         body["verifiers"] = Value::String(v.to_string());
     }
     let tok = who.map(token);
-    let r = send(st, "PUT", &format!("/v1/{path}"), tok.as_deref(), "application/json", body.to_string().into_bytes())
+    let r = send(st, "PUT", &format!("/act/{path}"), tok.as_deref(), "application/json", body.to_string().into_bytes())
         .await;
     assert!(r.status.is_success(), "setup: the reference is written: {} {}", r.status, r.text);
     path
@@ -247,7 +247,7 @@ fn assert_secret_refusal(r: &R, code: &str, ctx: &str) {
 
 async fn grant_write(st: &Arc<AppState>, owner: &str, route: &str, to: &str) {
     let got =
-        send(st, "GET", &format!("/v1/{route}/policy"), Some(&token(owner)), "application/json", Vec::new()).await;
+        send(st, "GET", &format!("/act/{route}/policy"), Some(&token(owner)), "application/json", Vec::new()).await;
     assert_eq!(got.status, StatusCode::OK, "{}", got.text);
     let mut p = got.json.clone();
     if let Some(w) = p["write"].as_str() {
@@ -257,7 +257,7 @@ async fn grant_write(st: &Arc<AppState>, owner: &str, route: &str, to: &str) {
     let r = send(
         st,
         "PUT",
-        &format!("/v1/{route}/policy"),
+        &format!("/act/{route}/policy"),
         Some(&token(owner)),
         "application/json",
         p.to_string().into_bytes(),
@@ -408,7 +408,7 @@ async fn an_anonymous_owner_may_not_verify() {
     let ok = send(
         &st,
         "POST",
-        &format!("/v1/modules?verb={}&kind=action&http=true", route("anonctl")),
+        &format!("/act/modules?verb={}&kind=action&http=true", route("anonctl")),
         None,
         "application/wasm",
         code_a(),
@@ -417,7 +417,7 @@ async fn an_anonymous_owner_may_not_verify() {
     assert_eq!(ok.status, StatusCode::CREATED, "control: {}", ok.text);
     let reference = put_ref(&st, None, GOOD_VALUE, Some(&format!("[{}]", entry(&r, "anonymous")))).await;
     let resp =
-        send(&st, "POST", &format!("/v1/modules?{}", gated_q(&r, &reference, "")), None, "application/wasm", code_a())
+        send(&st, "POST", &format!("/act/modules?{}", gated_q(&r, &reference, "")), None, "application/wasm", code_a())
             .await;
     assert_invalid(&resp, "an anonymous owner");
     assert!(resp.detail().contains("anonymous"), "names the rule: {}", resp.text);
@@ -430,14 +430,14 @@ async fn a_policy_write_that_drops_public_execute_is_refused() {
         let r = route("pol");
         gated_ok(&st, "alice", &r, "").await;
         let tok = token("alice");
-        let got = send(&st, "GET", &format!("/v1/{r}/policy"), Some(&tok), "application/json", Vec::new()).await;
+        let got = send(&st, "GET", &format!("/act/{r}/policy"), Some(&tok), "application/json", Vec::new()).await;
         assert_eq!(got.status, StatusCode::OK, "{}", got.text);
 
         // The control: a write that keeps public execute is accepted.
         let same = send(
             &st,
             "PUT",
-            &format!("/v1/{r}/policy"),
+            &format!("/act/{r}/policy"),
             Some(&tok),
             "application/json",
             got.json.to_string().into_bytes(),
@@ -450,7 +450,7 @@ async fn a_policy_write_that_drops_public_execute_is_refused() {
         let resp = send(
             &st,
             "PUT",
-            &format!("/v1/{r}/policy"),
+            &format!("/act/{r}/policy"),
             Some(&tok),
             "application/json",
             tight.to_string().into_bytes(),
@@ -458,7 +458,7 @@ async fn a_policy_write_that_drops_public_execute_is_refused() {
         .await;
         assert_invalid(&resp, &format!("[{}] a policy that drops public execute", be.name));
         assert!(resp.detail().contains("exec=public"), "[{}] {}", be.name, resp.text);
-        let after = send(&st, "GET", &format!("/v1/{r}/policy"), Some(&tok), "application/json", Vec::new()).await;
+        let after = send(&st, "GET", &format!("/act/{r}/policy"), Some(&tok), "application/json", Vec::new()).await;
         assert_eq!(after.json["execute"], got.json["execute"], "[{}] the stored policy is unchanged", be.name);
         assert!(verify_of(&st, &r).is_some(), "[{}] still gated", be.name);
     }
@@ -671,7 +671,7 @@ async fn only_the_owner_sets_keeps_or_clears_verify() {
         assert_eq!(p.status, StatusCode::CREATED, "{}", p.text);
         grant_write(&st, "alice", &plain_route, "bob").await;
         let control =
-            send(&st, "PUT", &format!("/v1/{plain_route}/code"), Some(&token("bob")), "application/wasm", code_b())
+            send(&st, "PUT", &format!("/act/{plain_route}/code"), Some(&token("bob")), "application/wasm", code_b())
                 .await;
         assert!(
             control.status.is_success(),
@@ -682,7 +682,7 @@ async fn only_the_owner_sets_keeps_or_clears_verify() {
         );
 
         let bob_code =
-            send(&st, "PUT", &format!("/v1/{gated_route}/code"), Some(&token("bob")), "application/wasm", code_b())
+            send(&st, "PUT", &format!("/act/{gated_route}/code"), Some(&token("bob")), "application/wasm", code_b())
                 .await;
         assert_eq!(bob_code.status, StatusCode::FORBIDDEN, "[{}] a non-owner replace: {}", be.name, bob_code.text);
         assert_eq!(bob_code.code(), "forbidden", "[{}]", be.name);
@@ -713,7 +713,7 @@ async fn only_the_owner_sets_keeps_or_clears_verify() {
         );
         // The owner keeps it.
         let own =
-            send(&st, "PUT", &format!("/v1/{gated_route}/code"), Some(&token("alice")), "application/wasm", code_b())
+            send(&st, "PUT", &format!("/act/{gated_route}/code"), Some(&token("alice")), "application/wasm", code_b())
                 .await;
         assert!(own.status.is_success(), "[{}] the owner replaces: {}", be.name, own.text);
     }
@@ -728,7 +728,7 @@ async fn a_code_replacement_keeps_verify_and_who_accepted_it() {
         gated_ok(&st, "alice", &r, "").await;
         let before = verify_of(&st, &r).expect("gated");
         let resp =
-            send(&st, "PUT", &format!("/v1/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
+            send(&st, "PUT", &format!("/act/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
         assert!(resp.status.is_success(), "[{}] {}", be.name, resp.text);
         assert_eq!(verify_of(&st, &r), Some(before), "[{}] PUT :code keeps verify", be.name);
         let req = requires_of(&st, &r);
@@ -786,7 +786,7 @@ async fn a_kept_gate_is_checked_against_the_reference_again() {
         let unbound = send(
             &st,
             "PUT",
-            &format!("/v1/{reference}"),
+            &format!("/act/{reference}"),
             Some(&token("alice")),
             "application/json",
             json!({ "value": GOOD_VALUE, "verifiers": "[]" }).to_string().into_bytes(),
@@ -809,10 +809,11 @@ async fn a_rollback_keeps_verify() {
         gated_ok(&st, "alice", &r, "").await;
         let first = record_json(&st, &r).expect("record");
         let before = verify_of(&st, &r).expect("gated");
-        let rep = send(&st, "PUT", &format!("/v1/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
+        let rep =
+            send(&st, "PUT", &format!("/act/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
         assert!(rep.status.is_success(), "[{}] {}", be.name, rep.text);
         let hist =
-            send(&st, "GET", &format!("/v1/{r}/history"), Some(&token("alice")), "application/json", Vec::new()).await;
+            send(&st, "GET", &format!("/act/{r}/history"), Some(&token("alice")), "application/json", Vec::new()).await;
         let sha = hist.json["history"][0]["sha256"].as_str().unwrap_or_default().to_string();
         assert_eq!(
             sha,
@@ -822,7 +823,8 @@ async fn a_rollback_keeps_verify() {
             hist.text
         );
         let body = json!({ "sha256": sha }).to_string().into_bytes();
-        let rb = send(&st, "POST", &format!("/v1/{r}/rollback"), Some(&token("alice")), "application/json", body).await;
+        let rb =
+            send(&st, "POST", &format!("/act/{r}/rollback"), Some(&token("alice")), "application/json", body).await;
         assert!(rb.status.is_success(), "[{}] {} {}", be.name, rb.status, rb.text);
         assert_eq!(record_json(&st, &r).expect("record")["sha256"], first["sha256"], "[{}] rolled back", be.name);
         assert_eq!(verify_of(&st, &r), Some(before), "[{}] a rollback keeps verify", be.name);
@@ -999,13 +1001,13 @@ async fn a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_is_re
         let before = record_json(&st, &r).expect("record");
 
         let put =
-            send(&st, "PUT", &format!("/v1/{r}/code"), Some(&token("alice")), "application/wasm", llm_code()).await;
+            send(&st, "PUT", &format!("/act/{r}/code"), Some(&token("alice")), "application/wasm", llm_code()).await;
         assert_invalid(&put, &format!("[{}] code that adds llm to a verify-gated verb", be.name));
         assert!(put.detail().contains(LLM_DETAIL), "[{}] the detail: {}", be.name, put.text);
         assert_eq!(record_json(&st, &r).expect("record"), before, "[{}] unchanged on refusal", be.name);
         assert!(!st.exec.verb_info(&r).expect("deployed").granted_llm, "[{}] still no llm", be.name);
 
-        let ok = send(&st, "PUT", &format!("/v1/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
+        let ok = send(&st, "PUT", &format!("/act/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
         assert!(
             ok.status.is_success(),
             "[{}] a replacement without the import is fine: {} {}",
@@ -1134,7 +1136,7 @@ async fn a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_t
         // A restart with HTTP verbs on and webhook verification off.
         let off = host(be.store.clone(), false);
         let resp =
-            send(&off, "POST", &format!("/v1/{r}"), Some(&token("alice")), "application/json", b"{}".to_vec()).await;
+            send(&off, "POST", &format!("/act/{r}"), Some(&token("alice")), "application/json", b"{}".to_vec()).await;
         assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED, "[{}] {}", be.name, resp.text);
         assert_eq!(resp.code(), "unsupported-feature", "[{}] {}", be.name, resp.text);
         assert!(resp.detail().contains("webhook-verification"), "[{}] names the token: {}", be.name, resp.text);
@@ -1210,9 +1212,15 @@ async fn a_code_replacement_with_a_verify_parameter_does_not_blame_the_switch() 
         let st = host(be.store.clone(), true);
         let r = route("putcode");
         gated_ok(&st, "alice", &r, "").await;
-        let resp =
-            send(&st, "PUT", &format!("/v1/{r}/code?verify=none"), Some(&token("alice")), "application/wasm", code_b())
-                .await;
+        let resp = send(
+            &st,
+            "PUT",
+            &format!("/act/{r}/code?verify=none"),
+            Some(&token("alice")),
+            "application/wasm",
+            code_b(),
+        )
+        .await;
         assert_invalid(&resp, &format!("[{}] PUT :code takes no parameters", be.name));
         assert!(resp.detail().contains("takes no parameters"), "[{}] {}", be.name, resp.text);
         assert!(!resp.detail().contains("does not advertise"), "[{}] the switch is on: {}", be.name, resp.text);

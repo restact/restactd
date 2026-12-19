@@ -146,7 +146,7 @@ async fn sp285_a_delegated_operator_cannot_deploy_at_root_scope() {
         let c = js(
             &st,
             "POST",
-            "/v1/modules?verb=:list&lang=text/javascript&kind=function&exec=public",
+            "/act/modules?verb=:list&lang=text/javascript&kind=function&exec=public",
             &token("ops"),
             SRC_A,
         )
@@ -155,7 +155,7 @@ async fn sp285_a_delegated_operator_cannot_deploy_at_root_scope() {
         // Control: the delegated token IS live and does act as ops (a data write succeeds).
         let dt = ops_delegated_write_token(&st).await;
         let obj = uniq("ws");
-        let w = jsn(&st, "PUT", &format!("/v1/{obj}"), &dt, r#"{"k":"v"}"#).await;
+        let w = jsn(&st, "PUT", &format!("/act/{obj}"), &dt, r#"{"k":"v"}"#).await;
         assert_eq!(w.status, StatusCode::CREATED, "[{n}] control: the write grant writes data: {}", w.text);
 
         for (verb, kind) in [
@@ -167,7 +167,7 @@ async fn sp285_a_delegated_operator_cannot_deploy_at_root_scope() {
             let r = js(
                 &st,
                 "POST",
-                &format!("/v1/modules?verb={verb}&lang=text/javascript&kind={kind}&exec=public"),
+                &format!("/act/modules?verb={verb}&lang=text/javascript&kind={kind}&exec=public"),
                 &dt,
                 SRC_EVIL,
             )
@@ -197,12 +197,12 @@ async fn sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at
         let n = b.name;
         let st = op_state(b.store.clone());
         let ops = token("ops");
-        let c =
-            js(&st, "POST", "/v1/modules?verb=:list&lang=text/javascript&kind=function&exec=public", &ops, SRC_A).await;
+        let c = js(&st, "POST", "/act/modules?verb=:list&lang=text/javascript&kind=function&exec=public", &ops, SRC_A)
+            .await;
         assert_eq!(c.status, StatusCode::CREATED, "[{n}] setup v1: {}", c.text);
-        let c = js(&st, "PUT", "/v1/:list/code", &ops, SRC_B).await;
+        let c = js(&st, "PUT", "/act/:list/code", &ops, SRC_B).await;
         assert!(c.status.is_success(), "[{n}] control: operator PUT :code: {} {}", c.status, c.text);
-        let h = call(&st, "GET", "/v1/:list/history", Some(&ops), None).await;
+        let h = call(&st, "GET", "/act/:list/history", Some(&ops), None).await;
         let entry = h.json["history"][0].clone();
         assert!(entry["sha256"].is_string(), "[{n}] setup: the superseded version is in the history: {}", h.text);
         let mut rb = json!({"sha256": entry["sha256"]});
@@ -215,14 +215,14 @@ async fn sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at
         let before_props = format!("{:?}", st.exec.verb_props(":list"));
 
         let dt = ops_delegated_write_token(&st).await;
-        let r = js(&st, "PUT", "/v1/:list/code", &dt, SRC_EVIL).await;
+        let r = js(&st, "PUT", "/act/:list/code", &dt, SRC_EVIL).await;
         refused(&r, &format!("[{n}] delegated PUT :list/code"));
-        let r = jsn(&st, "POST", "/v1/:list/rollback", &dt, &rb.to_string()).await;
+        let r = jsn(&st, "POST", "/act/:list/rollback", &dt, &rb.to_string()).await;
         refused(&r, &format!("[{n}] delegated POST :list/rollback"));
         let r = jsn(
             &st,
             "PUT",
-            "/v1/:list/props",
+            "/act/:list/props",
             &dt,
             r#"{"dataProperties":[{"name":"p","acl":{"read":["public"],"write":["public"]}}]}"#,
         )
@@ -240,12 +240,12 @@ async fn sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at
         );
 
         // The operator's own bearer is unaffected.
-        let r = jsn(&st, "POST", "/v1/:list/rollback", &ops, &rb.to_string()).await;
+        let r = jsn(&st, "POST", "/act/:list/rollback", &ops, &rb.to_string()).await;
         assert!(r.status.is_success(), "[{n}] control: operator rollback: {} {}", r.status, r.text);
         let r = jsn(
             &st,
             "PUT",
-            "/v1/:list/props",
+            "/act/:list/props",
             &ops,
             r#"{"dataProperties":[{"name":"p","acl":{"read":["public"],"write":["public"]}}]}"#,
         )
@@ -301,7 +301,7 @@ async fn sp285_a_delegated_operator_cannot_delete_a_root_verb() {
             assert!(st.exec.verb_policy(route).is_some(), "[{n}] the plant is registered");
         }
         let dt = ops_delegated_write_token(&st).await;
-        let r = call(&st, "DELETE", "/v1/:set/code", Some(&dt), None).await;
+        let r = call(&st, "DELETE", "/act/:set/code", Some(&dt), None).await;
         assert!(
             matches!(r.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
             "[{n}] delegated root DELETE: want a refusal, got {}: {}",
@@ -310,7 +310,7 @@ async fn sp285_a_delegated_operator_cannot_delete_a_root_verb() {
         );
         assert!(st.exec.verb_policy(":set").is_some(), "[{n}] the delegated DELETE removed a root verb");
         // Control: the operator's own bearer removes the other one.
-        let r = call(&st, "DELETE", "/v1/:create/code", Some(&token("ops")), None).await;
+        let r = call(&st, "DELETE", "/act/:create/code", Some(&token("ops")), None).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: operator root DELETE: {}", r.text);
         assert!(st.exec.verb_policy(":create").is_none(), "[{n}] control: the operator's DELETE removed it");
     }
@@ -425,7 +425,7 @@ pub(crate) async fn stock(
     rq(crate::build_router(st.clone(), Vec::new()), method, uri, tok, hs, ct, &body).await
 }
 
-/// `true` when the grants API is mounted (delegation live): the `GET /v1/tokens/grants`
+/// `true` when the grants API is mounted (delegation live): the `GET /act/tokens/grants`
 /// probe only exists then.
 pub(crate) fn grants_mounted(st: &Arc<AppState>) -> bool {
     st.delegation_enabled && st.jwt_secret.is_some()
@@ -436,12 +436,12 @@ pub(crate) fn grants_mounted(st: &Arc<AppState>) -> bool {
 pub(crate) async fn assert_probe_refused(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str, &str)], what: &str) {
     let obj = uniq("probe");
     if grants_mounted(st) {
-        let g = stock(st, "GET", "/v1/tokens/grants", tok, hs, None).await;
-        assert_eq!(g.status, StatusCode::UNAUTHORIZED, "{what}: GET /v1/tokens/grants: {}", g.text);
+        let g = stock(st, "GET", "/act/tokens/grants", tok, hs, None).await;
+        assert_eq!(g.status, StatusCode::UNAUTHORIZED, "{what}: GET /act/tokens/grants: {}", g.text);
     }
-    let p = stock(st, "PUT", &format!("/v1/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
+    let p = stock(st, "PUT", &format!("/act/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
     assert_eq!(p.status, StatusCode::UNAUTHORIZED, "{what}: PUT: {}", p.text);
-    let f = stock(st, "GET", &format!("/v1/{obj}?meta=provenance"), tok, hs, None).await;
+    let f = stock(st, "GET", &format!("/act/{obj}?meta=provenance"), tok, hs, None).await;
     assert_eq!(f.status, StatusCode::UNAUTHORIZED, "{what}: GET ?meta=provenance: {}", f.text);
 }
 
@@ -455,12 +455,12 @@ pub(crate) async fn assert_probe_served(
 ) {
     let obj = uniq("probe");
     if grants_mounted(st) {
-        let g = stock(st, "GET", "/v1/tokens/grants", tok, hs, None).await;
-        assert_eq!(g.status, StatusCode::OK, "{what}: GET /v1/tokens/grants: {}", g.text);
+        let g = stock(st, "GET", "/act/tokens/grants", tok, hs, None).await;
+        assert_eq!(g.status, StatusCode::OK, "{what}: GET /act/tokens/grants: {}", g.text);
     }
-    let p = stock(st, "PUT", &format!("/v1/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
+    let p = stock(st, "PUT", &format!("/act/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
     assert_eq!(p.status, StatusCode::CREATED, "{what}: PUT: {}", p.text);
-    let f = stock(st, "GET", &format!("/v1/{obj}?meta=provenance"), tok, hs, None).await;
+    let f = stock(st, "GET", &format!("/act/{obj}?meta=provenance"), tok, hs, None).await;
     assert_eq!(f.status, StatusCode::OK, "{what}: provenance: {}", f.text);
     assert_eq!(f.json["created"]["subject"], json!(subject), "{what}: {}", f.text);
 }
@@ -481,9 +481,9 @@ async fn sp276_hs256_anonymous_subject_is_refused_and_is_no_oracle() {
             &json!({"sub": "alice", "exp": now + 600}),
             b"not-the-host-secret-0123456789abcdef",
         );
-        let ordinary = stock(&st, "GET", "/v1/tokens/grants", Some(&forged), &[], None).await;
+        let ordinary = stock(&st, "GET", "/act/tokens/grants", Some(&forged), &[], None).await;
         assert_eq!(ordinary.status, StatusCode::UNAUTHORIZED, "[{n}] control: {}", ordinary.text);
-        let r = stock(&st, "GET", "/v1/tokens/grants", Some(&token("anonymous")), &[], None).await;
+        let r = stock(&st, "GET", "/act/tokens/grants", Some(&token("anonymous")), &[], None).await;
         assert_eq!(r.text, ordinary.text, "[{n}] the refusal differs from the forged-signature 401");
         assert_eq!(r.json["restact_code"], json!("unauthorized"), "[{n}] {}", r.text);
         let low = r.text.to_lowercase();
@@ -543,9 +543,9 @@ async fn sp276_sub_token_with_anonymous_subject_is_refused() {
                 SECRET,
             )
         };
-        let ok = stock(&st, "GET", "/v1/sp276/x", Some(&mk("alice")), &[], None).await;
+        let ok = stock(&st, "GET", "/act/sp276/x", Some(&mk("alice")), &[], None).await;
         assert_ne!(ok.status, StatusCode::UNAUTHORIZED, "[{n}] control: {}", ok.text);
-        let r = stock(&st, "GET", "/v1/sp276/x", Some(&mk("anonymous")), &[], None).await;
+        let r = stock(&st, "GET", "/act/sp276/x", Some(&mk("anonymous")), &[], None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
     }
 }
@@ -559,7 +559,7 @@ async fn sp276_trusted_header_anonymous_subject_is_refused() {
         for v in ["anonymous", "  anonymous  "] {
             assert_probe_refused(&st, None, &[("X-Forwarded-User", v)], &format!("[{n}] header {v:?}")).await;
         }
-        let r = stock(&st, "GET", "/v1/tokens/grants", None, &[("X-Forwarded-User", "anonymous")], None).await;
+        let r = stock(&st, "GET", "/act/tokens/grants", None, &[("X-Forwarded-User", "anonymous")], None).await;
         assert!(
             !r.text.to_lowercase().contains("bearer"),
             "[{n}] the trusted-header refusal mentions a bearer: {}",
@@ -585,9 +585,9 @@ async fn sp276_oidc_anonymous_subject_is_refused() {
         let mut damaged = alice.clone();
         let last = damaged.pop().unwrap();
         damaged.push(if last == 'A' { 'B' } else { 'A' });
-        let ordinary = stock(&st, "GET", "/v1/tokens/grants", Some(&damaged), &[], None).await;
+        let ordinary = stock(&st, "GET", "/act/tokens/grants", Some(&damaged), &[], None).await;
         assert_eq!(ordinary.status, StatusCode::UNAUTHORIZED, "[{n}] oidc control: {}", ordinary.text);
-        let r = stock(&st, "GET", "/v1/tokens/grants", Some(&anon), &[], None).await;
+        let r = stock(&st, "GET", "/act/tokens/grants", Some(&anon), &[], None).await;
         assert_eq!(r.text, ordinary.text, "[{n}] oidc refusal body differs from the invalid-token 401");
     }
 }
@@ -642,7 +642,7 @@ async fn sp276_exchange_actor_token_with_anonymous_subject_is_refused() {
         let g = call(
             &st,
             "POST",
-            "/v1/tokens/grants",
+            "/act/tokens/grants",
             Some(&alice),
             Some(json!({"actor": "anonymous", "read_only": true})),
         )
@@ -678,13 +678,13 @@ async fn sp276_delegated_token_with_anonymous_grant_subject_is_refused() {
         let mut m = std::collections::BTreeMap::new();
         m.insert("k".to_string(), serde_json::Value::from("legacy".to_string()));
         st.store.put_attrs(&obj, &m).expect("seed ownerless");
-        let put = stock(&st, "PUT", &format!("/v1/{obj}"), Some(&tok), &[], Some(json!({"k": "taken"}))).await;
+        let put = stock(&st, "PUT", &format!("/act/{obj}"), Some(&tok), &[], Some(json!({"k": "taken"}))).await;
         assert_eq!(put.status, StatusCode::UNAUTHORIZED, "[{n}] {}", put.text);
         assert_eq!(st.store.get_attrs(&obj).expect("attrs"), m, "[{n}] the ownerless object changed");
 
         // Same body as an invalid delegation: the grant removed.
         b.store.delete_grant(&g.id).expect("delete grant");
-        let gone = stock(&st, "PUT", &format!("/v1/{obj}"), Some(&tok), &[], Some(json!({"k": "taken"}))).await;
+        let gone = stock(&st, "PUT", &format!("/act/{obj}"), Some(&tok), &[], Some(json!({"k": "taken"}))).await;
         assert_eq!(gone.status, StatusCode::UNAUTHORIZED, "[{n}]");
         assert_eq!(put.text, gone.text, "[{n}] refusal differs from an invalid delegation");
     }
@@ -729,7 +729,7 @@ async fn sp276_the_client_prefix_reservation_is_unchanged() {
         let p = stock(
             &off,
             "PUT",
-            &format!("/v1/{}", uniq("probe")),
+            &format!("/act/{}", uniq("probe")),
             Some(&token("client:abc123")),
             &[],
             Some(json!({"k": "v"})),
@@ -814,7 +814,7 @@ async fn sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot() {
         assert_eq!(owner_of(&st, &legacy), None, "[{n}] the fixture is ownerless");
 
         let r =
-            call(&st, "PUT", &format!("/v1/{owned}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
+            call(&st, "PUT", &format!("/act/{owned}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
         assert_eq!(
             r.status,
             StatusCode::NO_CONTENT,
@@ -824,7 +824,7 @@ async fn sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot() {
         assert_eq!(owner_of(&st, &owned).as_deref(), Some("alice"), "[{n}] control: the owner is unchanged");
 
         let r =
-            call(&st, "PUT", &format!("/v1/{legacy}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
+            call(&st, "PUT", &format!("/act/{legacy}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
         assert!(!r.status.is_server_error(), "[{n}] {}: {}", r.status, r.text);
         assert_eq!(
             owner_of(&st, &legacy),
@@ -855,7 +855,7 @@ async fn sp275_a_policy_less_ownerless_slot_is_not_claimed_either() {
         let legacy = format!("ws/{ws}/secrets/bare");
         seed(&st, &legacy, None, None);
         let r =
-            call(&st, "PUT", &format!("/v1/{legacy}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
+            call(&st, "PUT", &format!("/act/{legacy}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] {}", r.text);
         assert!(r.text.contains("delete and recreate"), "[{n}] the refusal names the fix: {}", r.text);
         assert_eq!(
@@ -874,7 +874,7 @@ async fn sp275_a_fresh_slot_is_still_born_owned() {
         let st = secrets_state(b.store.clone());
         let fresh = format!("ws/{}/secrets/fresh", uniq("w"));
         let r =
-            call(&st, "PUT", &format!("/v1/{fresh}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
+            call(&st, "PUT", &format!("/act/{fresh}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         assert_eq!(owner_of(&st, &fresh).as_deref(), Some("carol"), "[{n}] a fresh slot records its creator");
     }

@@ -101,7 +101,7 @@ fn c10_pin1_restact_log_warn_does_not_narrow_export() {
 fn c10_pin2_restact_log_debug_does_not_widen_export() {
     let stub = OtlpStub::start();
     let mut host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), ("RESTACT_LOG", "debug")]);
-    let url = format!("{}/v1/@host/checkpoint", host.base);
+    let url = format!("{}/act/@host/checkpoint", host.base);
     let resp = ureq::get(&url).header("Accept", "text/event-stream").call();
     assert!(resp.is_ok(), "SSE subscribe request failed: {resp:?}");
     drop(resp);
@@ -173,7 +173,7 @@ fn guest_log_excluded_under(label: &str, restact_log: &str) {
         ("RESTACT_LOG", restact_log),
     ]);
     assert_eq!(host.deploy_js(&route, "action", LOG_PASSTHROUGH), 201, "deploy the guest-log verb");
-    assert_eq!(host.post(&format!("/v1/{route}"), &sentinel), 200, "guest log call");
+    assert_eq!(host.post(&format!("/act/{route}"), &sentinel), 200, "guest log call");
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while !host.stderr_text().lines().any(|l| l.contains(&sentinel)) && Instant::now() < deadline {

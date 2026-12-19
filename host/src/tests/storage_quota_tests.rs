@@ -110,7 +110,7 @@ struct R {
 async fn req(st: &Arc<AppState>, method: &str, path: &str, who: &str, ctype: Option<&str>, body: Vec<u8>) -> R {
     let mut b = Request::builder()
         .method(method)
-        .uri(format!("/v1/{path}"))
+        .uri(format!("/act/{path}"))
         .header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
     if let Some(c) = ctype {
         b = b.header(header::CONTENT_TYPE, c);

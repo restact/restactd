@@ -1,5 +1,5 @@
 //! A custom route's `RouteExecutor::query_objects` reaches the listing plane, so it refuses a prefix
-//! outside the listing grammar exactly as `GET /v1?prefix=` and a verb's `query` do: the listing's own
+//! outside the listing grammar exactly as `GET /act?prefix=` and a verb's `query` do: the listing's own
 //! text (never the prefix), and before any store read, so the refusal is not a timing probe of what
 //! lives under a path the caller cannot name (ADR-0028 L2, ADR-0071).
 //!

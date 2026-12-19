@@ -30,7 +30,7 @@ const BUCKET: usize = 64;
 /// Which consumer a token belongs to; a token is valid on one plane only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TokenPlane {
-    /// `GET /v1`, the MCP facet, `Executor::query_objects`.
+    /// `GET /act`, the MCP facet, `Executor::query_objects`.
     Listing,
     /// `object.query`, `NativeCtx::query`.
     Query,

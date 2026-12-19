@@ -67,7 +67,7 @@ async fn a_json_put_answers_201_on_create_and_204_on_replace() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let uri = format!("/v1/{t}/doc");
+        let uri = format!("/act/{t}/doc");
         let (s, body) = put(&st, "alice", &uri, "application/json", r#"{"v":"1"}"#, &[]).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] first PUT creates: {body}");
         let (s, body) = put(&st, "alice", &uri, "application/json", r#"{"v":"2"}"#, &[]).await;
@@ -88,11 +88,11 @@ async fn each_new_path_is_its_own_create() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
         for p in ["parent", "parent/child", "sibling"] {
-            let (s, body) = put(&st, "alice", &format!("/v1/{t}/{p}"), "application/json", r#"{"k":"v"}"#, &[]).await;
+            let (s, body) = put(&st, "alice", &format!("/act/{t}/{p}"), "application/json", r#"{"k":"v"}"#, &[]).await;
             assert_eq!(s, StatusCode::CREATED, "[{n}] {p}: {body}");
         }
         let (s, body) =
-            put(&st, "alice", &format!("/v1/{t}/parent/child"), "application/json", r#"{"k":"w"}"#, &[]).await;
+            put(&st, "alice", &format!("/act/{t}/parent/child"), "application/json", r#"{"k":"w"}"#, &[]).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] child replace: {body}");
     }
 }
@@ -104,7 +104,7 @@ async fn a_create_only_put_answers_201_and_its_refusal_is_412() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let uri = format!("/v1/{t}/once");
+        let uri = format!("/act/{t}/once");
         let inm: &[(&str, &str)] = &[("if-none-match", "*")];
         let (s, body) = put(&st, "alice", &uri, "application/json", r#"{"v":"1"}"#, inm).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] create-only on an absent object: {body}");
@@ -120,7 +120,7 @@ async fn a_binary_put_answers_201_on_create_and_204_on_replace() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let uri = format!("/v1/{t}/blob");
+        let uri = format!("/act/{t}/blob");
         let (s, body) = put(&st, "alice", &uri, "application/octet-stream", "abc", &[]).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] first binary PUT creates: {body}");
         let (s, body) = put(&st, "alice", &uri, "application/octet-stream", "abcd", &[]).await;
@@ -138,7 +138,7 @@ async fn switching_between_json_and_blob_on_an_existing_object_is_a_replace() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let uri = format!("/v1/{t}/morph");
+        let uri = format!("/act/{t}/morph");
         assert_eq!(
             put(&st, "alice", &uri, "application/json", r#"{"k":"v"}"#, &[]).await.0,
             StatusCode::CREATED,
@@ -151,7 +151,7 @@ async fn switching_between_json_and_blob_on_an_existing_object_is_a_replace() {
     }
 }
 
-/// A secrets-mount slot (`/v1/ws/<t>/secrets/<name>`): a value-carrying and a
+/// A secrets-mount slot (`/act/ws/<t>/secrets/<name>`): a value-carrying and a
 /// metadata-only create are `201`, the rewrite is `204`.
 #[tokio::test]
 async fn a_secrets_mount_put_answers_201_on_create_and_204_on_replace() {
@@ -159,14 +159,14 @@ async fn a_secrets_mount_put_answers_201_on_create_and_204_on_replace() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let with_value = format!("/v1/ws/{t}/secrets/key");
+        let with_value = format!("/act/ws/{t}/secrets/key");
         let (s, body) = put(&st, "alice", &with_value, "application/json", r#"{"value":"s3cret"}"#, &[]).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] first slot PUT creates: {body}");
         assert!(!body.contains("s3cret"), "[{n}] the value is never echoed");
         let (s, body) = put(&st, "alice", &with_value, "application/json", r#"{"value":"rotated"}"#, &[]).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] rotating the slot replaces: {body}");
 
-        let meta = format!("/v1/ws/{t}/secrets/meta-only");
+        let meta = format!("/act/ws/{t}/secrets/meta-only");
         let (s, body) = put(&st, "alice", &meta, "application/json", "{}", &[]).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] a metadata-only slot create: {body}");
         let (s, body) = put(&st, "alice", &meta, "application/json", "{}", &[]).await;
@@ -182,7 +182,7 @@ async fn a_refused_put_is_never_201() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let uri = format!("/v1/{t}/mine");
+        let uri = format!("/act/{t}/mine");
         assert_eq!(
             put(&st, "alice", &uri, "application/json", r#"{"k":"v"}"#, &[]).await.0,
             StatusCode::CREATED,
@@ -195,9 +195,10 @@ async fn a_refused_put_is_never_201() {
             stored.contains(r#""k":"v""#) && !stored.contains("theft"),
             "[{n}] alice's value is unchanged: {stored}"
         );
-        let (s, body) = put(&st, "alice", &format!("/v1/{t}/bad"), "application/json", r#""not an object""#, &[]).await;
+        let (s, body) =
+            put(&st, "alice", &format!("/act/{t}/bad"), "application/json", r#""not an object""#, &[]).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
-        let (s, _) = put(&st, "alice", &format!("/v1/{t}/bad"), "application/json", r#"{"k":"v"}"#, &[]).await;
+        let (s, _) = put(&st, "alice", &format!("/act/{t}/bad"), "application/json", r#"{"k":"v"}"#, &[]).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] the refused write left the path absent, so this PUT creates");
     }
 }
@@ -210,10 +211,10 @@ async fn a_put_to_the_ancestor_of_an_existing_object() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let child = format!("/v1/{t}/parent/child");
+        let child = format!("/act/{t}/parent/child");
         let (s, body) = put(&st, "alice", &child, "application/json", r#"{"k":"v"}"#, &[]).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] the child create: {body}");
-        let parent = format!("/v1/{t}/parent");
+        let parent = format!("/act/{t}/parent");
         let (s, body) = put(&st, "alice", &parent, "application/json", r#"{"p":"1"}"#, &[]).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] the ancestor held no data of its own: {body}");
         let (s, body) = put(&st, "alice", &parent, "application/json", r#"{"p":"2"}"#, &[]).await;

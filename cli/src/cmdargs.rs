@@ -50,7 +50,7 @@ fn encode_path(s: &str) -> String {
     out
 }
 
-/// `/v1/<object>:<verb>` for a verb route, the braces of a `{id}` segment percent-encoded once.
+/// `/act/<object>:<verb>` for a verb route, the braces of a `{id}` segment percent-encoded once.
 /// A route that [`check_route`] refuses, or one with no `:verb`, is an error.
 pub fn route_url_path(route: &str) -> Result<String, String> {
     check_route(route)?;
@@ -58,10 +58,10 @@ pub fn route_url_path(route: &str) -> Result<String, String> {
         .rsplit_once(':')
         .ok_or_else(|| format!("the route '{route}' has no ':verb'; a route is `<object path>:<verb>`"))?;
     let object = drop_empty_segments(object);
-    Ok(format!("/v1/{}", encode_path(&format!("{object}:{verb}"))))
+    Ok(format!("/act/{}", encode_path(&format!("{object}:{verb}"))))
 }
 
-/// `/v1/<path>` for a data-plane path. A verb property is allowed (`docs:summarize/policy`);
+/// `/act/<path>` for a data-plane path. A verb property is allowed (`docs:summarize/policy`);
 /// dot segments, `?`, `#`, `%`, `\`, control characters and a second `:` are refused.
 pub fn data_url_path(path: &str) -> Result<String, String> {
     match path.find(':') {
@@ -71,7 +71,7 @@ pub fn data_url_path(path: &str) -> Result<String, String> {
             if p.is_empty() {
                 return Err("the path is empty; name an object".to_string());
             }
-            Ok(format!("/v1/{}", encode_path(&p)))
+            Ok(format!("/act/{}", encode_path(&p)))
         }
         Some(i) => {
             let (object, rest) = (&path[..i], &path[i + 1..]);
@@ -89,7 +89,7 @@ pub fn data_url_path(path: &str) -> Result<String, String> {
                     out.push_str(&p);
                 }
             }
-            Ok(format!("/v1/{}", encode_path(&out)))
+            Ok(format!("/act/{}", encode_path(&out)))
         }
     }
 }
@@ -253,7 +253,7 @@ pub const MAX_WRITE_SCOPE_MEMBERS: usize = 16;
 /// The most bytes of an object path a host addresses.
 const MAX_SCOPE_PATH_BYTES: usize = 1024;
 
-/// One write-scope member: an object path as written after `/v1/`, in the plain form every other PATH
+/// One write-scope member: an object path as written after `/act/`, in the plain form every other PATH
 /// argument takes, with concrete segments and no verb. It is percent-encoded like `put`'s path, so the
 /// header holds printable ASCII and the host's one decode yields the path the user named. A trailing `/`
 /// is refused, not dropped: the host refuses it, and dropping it would widen the scope to the object itself.
@@ -290,7 +290,7 @@ pub enum WireScope {
     Prefixes { members: Vec<String>, canonical: String },
 }
 
-/// RFC 3986 `pchar` or `/`: what a path after `/v1/` may be spelled with.
+/// RFC 3986 `pchar` or `/`: what a path after `/act/` may be spelled with.
 fn is_wire_path_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@/".contains(&c)
 }

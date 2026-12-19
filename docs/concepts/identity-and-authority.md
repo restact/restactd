@@ -124,7 +124,7 @@ Set `$policy.read` to restrict reads, even if the verb that uses the data is pri
 properties follow the effective object policy. Property ACLs can narrow access further, and
 `final` makes a property write-once. See [the data plane](../http-api.md#data-plane-the-noun).
 
-A caller can ask what it may do with an object before trying: `GET /v1/<object>?meta=access` answers its own `read`, `write`, `delete` and `manage` decisions, and says nothing about anyone else (see the [HTTP API](../http-api.md)).
+A caller can ask what it may do with an object before trying: `GET /act/<object>?meta=access` answers its own `read`, `write`, `delete` and `manage` decisions, and says nothing about anyone else (see the [HTTP API](../http-api.md)).
 
 ## Who owns a new object
 
@@ -141,7 +141,7 @@ A dedicated permission to create beneath an object, granted by the object's owne
 
 ## Anonymous callers
 
-Once any authentication is configured (a JWT secret, OIDC, or a trusted identity header), anonymous callers can read public data and invoke public actions. Deploys, verb management writes, and data-plane `PUT`, `PATCH` and `DELETE` answer `401` for them, and `GET /v1/<object>?meta=policy` answers `404`, since an anonymous caller owns nothing to set. A verb's execute policy still decides whether an anonymous caller may invoke it.
+Once any authentication is configured (a JWT secret, OIDC, or a trusted identity header), anonymous callers can read public data and invoke public actions. Deploys, verb management writes, and data-plane `PUT`, `PATCH` and `DELETE` answer `401` for them, and `GET /act/<object>?meta=policy` answers `404`, since an anonymous caller owns nothing to set. A verb's execute policy still decides whether an anonymous caller may invoke it.
 
 With no authentication configured, the deployment is open on purpose: every caller is anonymous and therefore the owner of anything anonymous created. Do not expose such a host beyond loopback.
 
@@ -152,7 +152,7 @@ or replacing its code requires **both ownership of the object and permission to 
 For a route such as `books/{id}:review`, the host checks the object at `books`.
 Implicit binding skips these object checks.
 
-Replacing code with `POST /v1/modules` at an existing route or `PUT …/code` also requires
+Replacing code with `POST /act/modules` at an existing route or `PUT …/code` also requires
 the verb's `write` permission. Only the verb owner can replace a `runs_as=owner` verb.
 Rolling back to a version in that route's own history skips the object ownership and
 write checks. The verb's access rules still apply, and strict binding still requires the

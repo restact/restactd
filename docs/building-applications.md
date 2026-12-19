@@ -26,7 +26,7 @@ with that user's authority, so every read is checked against what the user may r
 > If everything your platform does can be expressed as uploaded
 > verbs over object data, you don't need to. Run the stock `restactd` binary and deploy verbs to it.
 > Embed when the platform itself needs to do something untrusted code can't be given directly:
-> talk to another server (federation, outbound HTTP), serve a non-`/v1` URL (WebFinger, an
+> talk to another server (federation, outbound HTTP), serve a non-`/act` URL (WebFinger, an
 > ActivityPub actor document), or expose a privileged primitive (a cross-user indexed query) as a
 > verb users may compose but not bypass.
 
@@ -90,7 +90,7 @@ A builder collected before serving. Three chainable methods:
 ```rust
 HostBuilder::new()
     .register_native_verb(route, spec, handler)   // a host-implemented verb
-    .register_route(method, path, handler)        // a custom non-/v1 HTTP route
+    .register_route(method, path, handler)        // a custom non-/act HTTP route
     .reserve_subject_prefix("agent:")             // keep a subject namespace for your own HS256 principals
 ```
 
@@ -210,7 +210,7 @@ identical capability cores so native and wasm behavior match:
 | `object_path()` | the bound object's path (for accessor verbs) |
 
 Native verbs are defaults registered by the embedder, and an upload can never write one's own route: a
-`POST /v1/modules`, `PUT :verb/code`, `DELETE :verb/code`, `PUT :verb/policy`, `PUT :verb/props` or `POST :verb/rollback`
+`POST /act/modules`, `PUT :verb/code`, `DELETE :verb/code`, `PUT :verb/policy`, `PUT :verb/props` or `POST :verb/rollback`
 at the native's exact `(object, verb)` key is `403`, whatever the native's policy. Precedence compares the route patterns first, so
 an upload at a more specific pattern (a deeper one, or one of the same depth with a literal where the native has
 `{id}`) outranks the native on the paths it matches, and a native at a more specific pattern outranks an upload
@@ -238,7 +238,7 @@ Who may upload a more specific route follows the usual deploy rules: under `stri
 
 ### Custom routes
 
-Native verbs live under `/v1`. To serve URLs the protocol doesn't define (a WebFinger endpoint, an
+Native verbs live under `/act`. To serve URLs the protocol doesn't define (a WebFinger endpoint, an
 ActivityPub actor document or inbox, an OAuth callback), register a plain HTTP route:
 
 ```rust
@@ -270,7 +270,7 @@ maps to an `application/problem+json` response with the status you chose and the
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
 `invoke`/`resolve_kind`, each taking an explicit `&Principal`). It deliberately does not expose the
 control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can't reach them by
-construction. `query_objects` takes the `GET /v1` listing prefix grammar: any other prefix returns
+construction. `query_objects` takes the `GET /act` listing prefix grammar: any other prefix returns
 `PageTokenError::PrefixRefused` before anything is read, with the listing's text and never the prefix, and the
 route maps it to its own status. `invoke`, `object_put` and `object_put_blob` can run guest code (a verb, or a lifecycle
 hook), so each takes the request's in-flight slot and a global permit first. A request over its
@@ -287,12 +287,12 @@ second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SEC
 storage cap do not expire, so send no `Retry-After` for them; a windowed cap resets in the number of
 seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one ASCII media type with
 `invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
-presents a bearer or identity header which fails verification gets the same `401` as `/v1` and never
+presents a bearer or identity header which fails verification gets the same `401` as `/act` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns
 `Authorization: Bearer` on custom routes, including on a host with no auth configured (any bearer
 gets `401`), so a route cannot accept its own bearer scheme; other schemes (`Signature`, `Basic`)
 reach the handler. Federation routes then verify their own HTTP signatures and choose the principal;
-a public WebFinger uses `Principal::anonymous`. A `register_route` path at or under `/v1` would
+a public WebFinger uses `Principal::anonymous`. A `register_route` path at or under `/act` would
 shadow an object, so the host refuses to start and names the path. [`RouteResponse`](../host/src/custom_routes.rs)
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
@@ -309,7 +309,7 @@ predicate-filtered, cursor-paginated query. A native verb reaches it via `ctx.qu
 the foundation of any collection: a timeline, an outbox, a search result, a leaderboard. Uploaded
 verbs reach the same primitive through the `object` capability's `query` (feature
 `verb-object-query`), which returns an ACL-filtered, cursor-paginated page under a host-clamped
-per-call cap. The separate `object-query` token gates only the `GET /v1?filter=/read_mask=` listing
+per-call cap. The separate `object-query` token gates only the `GET /act?filter=/read_mask=` listing
 refinement.
 
 ```rust
@@ -327,14 +327,14 @@ let (rows, next) = ctx.query(
 // issue for this query and caller is InvocationError { code: "invalid-input" }.
 ```
 
-The prefix is empty or ends in `/`, as the `GET /v1` listing prefix does. Any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` before anything is read, from a native verb's `ctx.query` and from an uploaded verb's `object.query` alike. A verb without the `object` grant still gets an empty page.
+The prefix is empty or ends in `/`, as the `GET /act` listing prefix does. Any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` before anything is read, from a native verb's `ctx.query` and from an uploaded verb's `object.query` alike. A verb without the `object` grant still gets an empty page.
 
 ACL filtering happens above the store (`Executor::query_objects`): the listing is always ⊆ what
 the caller could read, with honest keyset pagination (it over-fetches so a page is never silently
 truncated by ACL drops). On the PostgreSQL backend this is a real SQL query with a
 `(order, path)` keyset, not a scan, except for an ordering by a property whose read access depends on the object, which every store places row by row. Uploaded verbs can call `object.query` directly, or compose a
 native query verb you expose (e.g. `feed:candidates`) when the platform should control exactly what is
-queryable. The same primitive backs `GET /v1` object listing
+queryable. The same primitive backs `GET /act` object listing
 (`order_by`-by-path, `filter=`, `pageToken`).
 
 > [!TIP]
@@ -353,7 +353,7 @@ An object can hold a binary value beside its properties (an avatar, a header ima
 content-addressed blob with a tiny `$blob` reference in the attribute map, not base64 in JSON
 (features `binary-values` + `object-binary`):
 
-- Data plane: `PUT /v1/users/alice/avatar` with `Content-Type: image/png` stores the bytes; a
+- Data plane: `PUT /act/users/alice/avatar` with `Content-Type: image/png` stores the bytes; a
   `GET` serves them back with that content type + an opaque `ETag` (not the content hash). The object's representation
   is the bytes. Internally the dedup'd blob store holds them and the object keeps a tiny
   `$blob` reference, so the per-object size cap bounds the reference, not the media.

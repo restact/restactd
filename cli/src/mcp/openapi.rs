@@ -120,7 +120,7 @@ impl SchemaIndex {
     /// real name/binding/capabilities; the schema index only cares about route+kind+
     /// requestBody/responses). A path with neither method, or with an operation
     /// lacking the marker entirely (the object data-plane's own `GET/PUT/DELETE
-    /// /v1/<obj>`, say), contributes nothing — see the `m5.openapi.yaml` fixture's
+    /// /act/<obj>`, say), contributes nothing — see the `m5.openapi.yaml` fixture's
     /// "doc-only route".
     // `pub(crate)`, not `pub` or private: `load` is the only production entry point
     // (a document always arrives via a file/URL), but `tools.rs`'s unit tests build a
@@ -182,14 +182,14 @@ impl SchemaIndex {
 }
 
 /// An OpenAPI path key -> the discovery-document route it corresponds to: strip a
-/// leading `/v1/` (the normal case — every bound verb lives under `/v1/...`), else
-/// strip a leading `/` (covers an unbound verb like `/:bulkImport`, which has no `/v1`
+/// leading `/act/` (the normal case — every bound verb lives under `/act/...`), else
+/// strip a leading `/` (covers an unbound verb like `/:bulkImport`, which has no `/act`
 /// segment at all). Discovery routes and OpenAPI paths share the `{id}` template
 /// syntax verbatim (verified against a real host's discovery document, e.g.
 /// `counters/{id}:increment` in `cli/tests/fixtures/discovery-real.json`), so this is an
 /// exact string match, never a template-aware comparison.
 fn route_key(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("/v1/") {
+    if let Some(rest) = path.strip_prefix("/act/") {
         rest.to_string()
     } else if let Some(rest) = path.strip_prefix('/') {
         rest.to_string()
@@ -786,10 +786,10 @@ mod tests {
     fn schema_index_fixture_matching_extraction_and_local_refs() {
         let index = fixture_index();
 
-        // Indexed routes & /v1/ prefix stripped.
+        // Indexed routes & /act/ prefix stripped.
         assert!(index.lookup("docs/{id}:wordCount", VerbKind::Function).is_some());
         assert!(index.lookup("docs/{id}:summarize", VerbKind::Action).is_some());
-        assert!(index.lookup("/v1/docs/{id}:wordCount", VerbKind::Function).is_none());
+        assert!(index.lookup("/act/docs/{id}:wordCount", VerbKind::Function).is_none());
 
         // Doc-only route and method/kind mismatch are not indexed.
         assert!(index.lookup("docs/{id}", VerbKind::Function).is_none());
@@ -831,7 +831,7 @@ mod tests {
 
         // Input prefers application/json over application/restact+json.
         let pref = serde_json::json!({
-            "paths": {"/v1/x:y": {"post": {
+            "paths": {"/act/x:y": {"post": {
                 "x-restact-verb": {"kind": "action"},
                 "requestBody": {"content": {
                     "application/restact+json": {"schema": {"type": "object", "properties": {"from": {"const": "restact"}}}},
@@ -845,7 +845,7 @@ mod tests {
 
         // Absent requestBody leaves input None while keeping output.
         let no_body = serde_json::json!({
-            "paths": {"/v1/x:y": {"get": {
+            "paths": {"/act/x:y": {"get": {
                 "x-restact-verb": {},
                 "responses": {"200": {"content": {"application/json": {"schema": {"type": "object"}}}}}
             }}}
@@ -856,7 +856,7 @@ mod tests {
 
         // Transitive nested refs.
         let nested = serde_json::json!({
-            "paths": {"/v1/x:y": {"post": {
+            "paths": {"/act/x:y": {"post": {
                 "x-restact-verb": {"kind": "action"},
                 "requestBody": {"content": {"application/json": {"schema": {
                     "type": "object", "properties": {"a": {"$ref": "#/components/schemas/A"}}
@@ -875,7 +875,7 @@ mod tests {
 
         // Cyclic refs bundle without looping.
         let cyclic = serde_json::json!({
-            "paths": {"/v1/x:y": {"post": {
+            "paths": {"/act/x:y": {"post": {
                 "x-restact-verb": {"kind": "action"},
                 "requestBody": {"content": {"application/json": {"schema": {
                     "type": "object", "properties": {"root": {"$ref": "#/components/schemas/TreeNode"}}
@@ -899,7 +899,7 @@ mod tests {
             (
                 "non-local ref",
                 serde_json::json!({
-                    "paths": {"/v1/x:y": {"post": {
+                    "paths": {"/act/x:y": {"post": {
                         "x-restact-verb": {"kind": "action"},
                         "requestBody": {"content": {"application/json": {"schema": {
                             "type": "object", "properties": {"a": {"$ref": "https://example.com/external.json#/Thing"}}
@@ -911,7 +911,7 @@ mod tests {
             (
                 "unresolvable local ref",
                 serde_json::json!({
-                    "paths": {"/v1/x:y": {"post": {
+                    "paths": {"/act/x:y": {"post": {
                         "x-restact-verb": {"kind": "action"},
                         "requestBody": {"content": {"application/json": {"schema": {
                             "type": "object", "properties": {"a": {"$ref": "#/components/schemas/Missing"}}

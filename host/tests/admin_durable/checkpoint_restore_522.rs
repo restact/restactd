@@ -223,11 +223,11 @@ impl Host {
         self.call("PUT", path, "application/octet-stream", body).0
     }
     fn deploy_js(&self, verb: &str, src: &str) -> u16 {
-        let q = format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000");
+        let q = format!("/act/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000");
         self.call("POST", &q, "text/javascript", src.as_bytes()).0
     }
     fn deploy_wasm(&self, verb: &str, wasm: &[u8]) -> u16 {
-        let q = format!("/v1/modules?verb={verb}&kind=function&wall_ms=30000");
+        let q = format!("/act/modules?verb={verb}&kind=function&wall_ms=30000");
         self.call("POST", &q, "application/wasm", wasm).0
     }
     /// SIGTERM, then wait for the PROCESS to be gone (the lock is released at exit, not when the
@@ -389,19 +389,19 @@ fn seed(f: &Fixtures, dir: &Path, value: &str, rich: bool, env: &[(&str, &str)])
     if rich {
         // Strict object binding under auth: the object a verb binds to must exist first.
         for o in ["tally", "ctr/1", "heartbeat"] {
-            assert_eq!(h.put_json(&format!("/v1/{o}"), r#"{"o":"1"}"#) / 100, 2, "create {o}");
+            assert_eq!(h.put_json(&format!("/act/{o}"), r#"{"o":"1"}"#) / 100, 2, "create {o}");
         }
     }
     assert_eq!(h.deploy_wasm("tally:wordCount", &f.wasm), 201, "deploy the Wasm verb");
     assert_eq!(h.deploy_js("ctr/1:bump", JS_BUMP), 201, "deploy the JS verb");
-    assert_eq!(h.put_json("/v1/things/a", &format!("{{\"v\":\"{value}\"}}")) / 100, 2, "json put");
-    assert_eq!(h.put_binary("/v1/blobs/b", format!("binary-{value}").as_bytes()) / 100, 2, "binary put");
+    assert_eq!(h.put_json("/act/things/a", &format!("{{\"v\":\"{value}\"}}")) / 100, 2, "json put");
+    assert_eq!(h.put_binary("/act/blobs/b", format!("binary-{value}").as_bytes()) / 100, 2, "binary put");
     let mut ids = BTreeMap::new();
     if rich {
         assert_eq!(h.deploy_js("heartbeat:tick", JS_TICK), 201, "deploy the schedule target");
         let (c, b) = h.call(
             "POST",
-            "/v1/schedules",
+            "/act/schedules",
             "application/json",
             br#"{"target":"heartbeat:tick","intervalSeconds":3600}"#,
         );
@@ -410,7 +410,7 @@ fn seed(f: &Fixtures, dir: &Path, value: &str, rich: bool, env: &[(&str, &str)])
             "schedule",
             serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string(),
         );
-        let (c, b) = h.call("POST", "/v1/tokens/grants", "application/json", br#"{"actor":"bob"}"#);
+        let (c, b) = h.call("POST", "/act/tokens/grants", "application/json", br#"{"actor":"bob"}"#);
         assert_eq!(c, 201, "create a grant: {b}");
         ids.insert("grant", serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string());
     }
@@ -468,8 +468,8 @@ fn offline_round_trip(env: &[(&str, &str)]) {
     {
         let tok = mint("alice");
         let h = boot_as(d.path(), &with_jwt(env), Some(tok));
-        assert_eq!(h.put_json("/v1/things/a", r#"{"v":"new"}"#) / 100, 2);
-        assert_eq!(h.put_json("/v1/extra/1", r#"{"o":"1"}"#) / 100, 2);
+        assert_eq!(h.put_json("/act/things/a", r#"{"v":"new"}"#) / 100, 2);
+        assert_eq!(h.put_json("/act/extra/1", r#"{"o":"1"}"#) / 100, 2);
         assert_eq!(h.deploy_js("extra/1:hello", JS_TICK), 201);
         h.stop();
         changed_page_key = std::fs::read(d.path().join(PAGE_KEY)).ok();
@@ -508,22 +508,22 @@ fn offline_round_trip(env: &[(&str, &str)]) {
     {
         let tok = mint("alice");
         let h = boot_as(d.path(), &with_jwt(env), Some(tok));
-        let (c, b) = h.call("GET", "/v1/tally:wordCount", "text/plain", b"the quick brown fox jumps");
+        let (c, b) = h.call("GET", "/act/tally:wordCount", "text/plain", b"the quick brown fox jumps");
         assert_eq!((c, b.as_str()), (200, "5"), "the Wasm verb invokes after restore");
-        let (c, b) = h.call("POST", "/v1/ctr/1:bump", "text/plain", b"x");
+        let (c, b) = h.call("POST", "/act/ctr/1:bump", "text/plain", b"x");
         assert_eq!((c, b.as_str()), (200, "1"), "the JS verb invokes after restore");
-        let (c, b) = h.get("/v1/things/a");
+        let (c, b) = h.get("/act/things/a");
         assert!(c == 200 && b.contains("old") && !b.contains("new"), "the object has its old value: {c} {b}");
         assert_eq!(
-            h.call("POST", "/v1/extra/1:hello", "text/plain", b"x").0,
+            h.call("POST", "/act/extra/1:hello", "text/plain", b"x").0,
             404,
             "the verb deployed after the snapshot is gone"
         );
-        let (c, b) = h.get("/v1/blobs/b");
+        let (c, b) = h.get("/act/blobs/b");
         assert!(c == 200 && b == "binary-old", "the binary object is back: {c} {b}");
-        let (c, b) = h.get("/v1/schedules");
+        let (c, b) = h.get("/act/schedules");
         assert!(c == 200 && b.contains(&ids["schedule"]), "the schedule is back: {b}");
-        let (c, b) = h.get("/v1/tokens/grants");
+        let (c, b) = h.get("/act/tokens/grants");
         assert!(c == 200 && b.contains(&ids["grant"]), "the grant is back: {b}");
         assert!(d.path().join(PAGE_KEY).is_file(), "a store/page-token.key exists after boot");
         if let Some(prev) = &changed_page_key {
@@ -551,9 +551,9 @@ fn offline_round_trip(env: &[(&str, &str)]) {
     }
     let tok = mint("alice");
     let h = boot_as(d.path(), &with_jwt(env), Some(tok));
-    let (c, b) = h.get("/v1/things/a");
+    let (c, b) = h.get("/act/things/a");
     assert!(c == 200 && b.contains("new"), "undo brought the changed object back: {b}");
-    assert_eq!(h.call("POST", "/v1/extra/1:hello", "text/plain", b"x").0, 200, "and the extra verb");
+    assert_eq!(h.call("POST", "/act/extra/1:hello", "text/plain", b"x").0, 200, "and the extra verb");
 }
 
 fn case9_offline_round_trip_in_process() {
@@ -570,7 +570,7 @@ fn case9_offline_round_trip_process_isolation() {
 /// `event:` line that names `checkpoint-finished`.
 fn watch_checkpoint_events(h: &Host, token: &str) -> mpsc::Receiver<String> {
     let resp = agent(Duration::from_secs(120))
-        .get(&format!("{}/v1/@host/checkpoint", h.base))
+        .get(&format!("{}/act/@host/checkpoint", h.base))
         .header("Accept", "text/event-stream")
         .header("Authorization", &format!("Bearer {token}"))
         .call()
@@ -596,7 +596,7 @@ fn live_checkpoint(env: &[(&str, &str)]) {
         .copied()
         .collect();
     let h = boot_as(d.path(), &cfg, Some(mint("alice")));
-    assert_eq!(h.put_json("/v1/things/a", r#"{"v":"live"}"#) / 100, 2);
+    assert_eq!(h.put_json("/act/things/a", r#"{"v":"live"}"#) / 100, 2);
     let bind = h.bind();
     let cli_env = |extra: &[(&'static str, &'static str)]| -> Vec<(&'static str, String)> {
         let mut v = vec![("RESTACT_BIND", bind.clone())];
@@ -844,7 +844,7 @@ fn case13_usage_refusals_exit_2() {
     let work = private_tempdir::private_tempdir();
     // A minimal real store: an open host, one object, stopped.
     let h = boot(d.path(), INPROC);
-    assert_eq!(h.put_json("/v1/things/a", r#"{"v":"1"}"#) / 100, 2);
+    assert_eq!(h.put_json("/act/things/a", r#"{"v":"1"}"#) / 100, 2);
     h.stop();
 
     // Controls: both commands succeed with valid arguments.
@@ -959,7 +959,7 @@ fn case14_interrupted_restore_rolls_back_and_finishes() {
     }
     // And the host serves S's content.
     let h = boot(dp, INPROC);
-    let (c, b) = h.get("/v1/things/a");
+    let (c, b) = h.get("/act/things/a");
     assert!(c == 200 && b.contains('B') && !b.contains('A'), "S's object: {c} {b}");
     drop(work);
 }
@@ -1077,8 +1077,8 @@ fn base_store() -> &'static Path {
         std::fs::create_dir_all(&p).unwrap();
         std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let h = boot(&p, INPROC);
-        assert_eq!(h.put_json("/v1/things/a", r#"{"v":"base"}"#) / 100, 2);
-        assert_eq!(h.put_binary("/v1/blobs/b", b"binary-base") / 100, 2);
+        assert_eq!(h.put_json("/act/things/a", r#"{"v":"base"}"#) / 100, 2);
+        assert_eq!(h.put_binary("/act/blobs/b", b"binary-base") / 100, 2);
         h.stop();
         let _ = std::fs::remove_dir_all(p.join("locks"));
         let _ = std::fs::remove_dir_all(p.join("store/locks"));
@@ -1794,7 +1794,7 @@ fn i3_restore_creates_a_missing_data_directory() {
     // The key is not in the snapshot; the operator puts the deployment's key on the new volume (ADR-0173 D3).
     std::fs::copy(base_store().join("identity.key"), dp.join("identity.key")).unwrap();
     let h = boot(&dp, INPROC);
-    let (c, b) = h.get("/v1/things/a");
+    let (c, b) = h.get("/act/things/a");
     assert!(c == 200 && b.contains("base"), "the restored data is served: {c} {b}");
 }
 

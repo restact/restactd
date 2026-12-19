@@ -170,31 +170,31 @@ AH=(-H "Authorization: Bearer $VALID")
 BOBH=(-H "Authorization: Bearer $VALID_BOB")
 
 say "Valid OIDC token establishes the principal (subject/roles/scopes)"
-code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public&$WALL"
-A1="$(call "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"; A2="$(call "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
-B1="$(call "${BOBH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/act/modules?verb=who:me&exec=public&$WALL"
+A1="$(call "${AH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"; A2="$(call "${AH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"
+B1="$(call "${BOBH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"
 is_pw "alice sees a pairwise subject" "$A1"
 is_pw "bob sees a pairwise subject" "$B1"
 [ "$A1" = "$A2" ] && ok "alice's two calls read the same identifier" || bad "alice's identifier changed: '$A1' vs '$A2'"
 [ "$A1" != "$B1" ] && ok "alice and bob read different identifiers" || bad "alice and bob read the same identifier '$A1'"
-body "alice is not anonymous"   "false"  "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
-body "alice sees her roles"     "editor" "${AH[@]}" -X POST --data-binary 'roles'  "$B/v1/who:me"
-body "alice sees her scopes"    "write"  "${AH[@]}" -X POST --data-binary 'scopes' "$B/v1/who:me"
-body "alice's claims are withheld by default" "<none>" "${AH[@]}" -X POST --data-binary 'claim dept' "$B/v1/who:me"
-body "anonymous sees 'anonymous'" "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
+body "alice is not anonymous"   "false"  "${AH[@]}" -X POST --data-binary 'anon'   "$B/act/who:me"
+body "alice sees her roles"     "editor" "${AH[@]}" -X POST --data-binary 'roles'  "$B/act/who:me"
+body "alice sees her scopes"    "write"  "${AH[@]}" -X POST --data-binary 'scopes' "$B/act/who:me"
+body "alice's claims are withheld by default" "<none>" "${AH[@]}" -X POST --data-binary 'claim dept' "$B/act/who:me"
+body "anonymous sees 'anonymous'" "anonymous" -X POST --data-binary 'whoami' "$B/act/who:me"
 
 say "MOO ownership: the verified subject owns its uploads"
-code "upload secret:op owner=alice"   201 "${AH[@]}"   -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=secret:op&exec=owner&$WALL"
-code "alice (owner) -> 200"           200 "${AH[@]}"   -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "bob (verified, not owner) -> 403" 403 "${BOBH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "anonymous (no token) -> 401"    401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "upload secret:op owner=alice"   201 "${AH[@]}"   -X POST --data-binary @"$DEMO" "$B/act/modules?verb=secret:op&exec=owner&$WALL"
+code "alice (owner) -> 200"           200 "${AH[@]}"   -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "bob (verified, not owner) -> 403" 403 "${BOBH[@]}" -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "anonymous (no token) -> 401"    401 -X POST --data-binary 'echo hi' "$B/act/secret:op"
 
 say "Invalid tokens all fail closed (401), never anonymous"
-code "expired token -> 401"      401 -H "Authorization: Bearer $EXPIRED"    -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "wrong-audience -> 401"     401 -H "Authorization: Bearer $WRONGAUD"   -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "bad-signature -> 401"      401 -H "Authorization: Bearer $BADSIG"     -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "unknown-kid -> 401"        401 -H "Authorization: Bearer $UNKNOWNKID" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "garbage bearer -> 401"     401 -H "Authorization: Bearer not.a.jwt"   -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "expired token -> 401"      401 -H "Authorization: Bearer $EXPIRED"    -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "wrong-audience -> 401"     401 -H "Authorization: Bearer $WRONGAUD"   -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "bad-signature -> 401"      401 -H "Authorization: Bearer $BADSIG"     -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "unknown-kid -> 401"        401 -H "Authorization: Bearer $UNKNOWNKID" -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "garbage bearer -> 401"     401 -H "Authorization: Bearer not.a.jwt"   -X POST --data-binary 'echo hi' "$B/act/secret:op"
 
 say "Reserved external subjects (restact#325): OIDC, prefix agent:"
 stop_host
@@ -204,31 +204,31 @@ RESTACT_DATA_DIR="$DATA" ./target/debug/restactd identity-key mode real >>"$LOG"
 start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" || { echo "host did not restart; see $LOG"; exit 2; }
 for t in AGENT COLON SPACE ZWSP; do
   tok="${!t}"
-  code "$t who:me -> 401"  401 -H "Authorization: Bearer $tok" -X POST --data-binary 'whoami' "$B/v1/who:me"
-  code "$t PUT -> 401"     401 -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -X PUT --data-binary '{"k":"v"}' "$B/v1/rxs/$t"
+  code "$t who:me -> 401"  401 -H "Authorization: Bearer $tok" -X POST --data-binary 'whoami' "$B/act/who:me"
+  code "$t PUT -> 401"     401 -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -X PUT --data-binary '{"k":"v"}' "$B/act/rxs/$t"
 done
-body "VALID still works beside the reservation" "alice@corp.example" "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
+body "VALID still works beside the reservation" "alice@corp.example" "${AH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me"
 # One refusal body for every rule: the same as a damaged-signature token.
-want="$(curl -gs -H "Authorization: Bearer $BADSIG" -X POST --data-binary whoami "$B/v1/who:me")"
+want="$(curl -gs -H "Authorization: Bearer $BADSIG" -X POST --data-binary whoami "$B/act/who:me")"
 for t in AGENT COLON SPACE ZWSP; do
-  tok="${!t}"; got="$(curl -gs -H "Authorization: Bearer $tok" -X POST --data-binary whoami "$B/v1/who:me")"
+  tok="${!t}"; got="$(curl -gs -H "Authorization: Bearer $tok" -X POST --data-binary whoami "$B/act/who:me")"
   [ "$got" = "$want" ] && ok "$t refusal body equals the invalid-token body" || bad "$t refusal body differs: $got"
 done
 
 say "RESTACT_EXTERNAL_SUBJECT_ALLOW=colon admits only the colon rule"
 stop_host
 start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_EXTERNAL_SUBJECT_ALLOW=colon || { echo "host did not restart; see $LOG"; exit 2; }
-body "COLON who:me returns the workload subject" "repo:o/r:ref:refs/heads/main" -H "Authorization: Bearer $COLON" -X POST --data-binary 'whoami' "$B/v1/who:me"
+body "COLON who:me returns the workload subject" "repo:o/r:ref:refs/heads/main" -H "Authorization: Bearer $COLON" -X POST --data-binary 'whoami' "$B/act/who:me"
 for t in AGENT SPACE ZWSP; do
   tok="${!t}"
-  code "$t still refused under allow=colon" 401 -H "Authorization: Bearer $tok" -X POST --data-binary 'whoami' "$B/v1/who:me"
+  code "$t still refused under allow=colon" 401 -H "Authorization: Bearer $tok" -X POST --data-binary 'whoami' "$B/act/who:me"
 done
 
 say "HS256 beside OIDC: the reserved namespace is served on the same header"
 stop_host
 start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_JWT_SECRET="$HS_SECRET" || { echo "host did not restart; see $LOG"; exit 2; }
-body "HS256 agent:ws:slug is served" "agent:ws:slug" -H "Authorization: Bearer $HS_AGENT" -X POST --data-binary 'whoami' "$B/v1/who:me"
-code "OIDC AGENT is still refused" 401 -H "Authorization: Bearer $AGENT" -X POST --data-binary 'whoami' "$B/v1/who:me"
+body "HS256 agent:ws:slug is served" "agent:ws:slug" -H "Authorization: Bearer $HS_AGENT" -X POST --data-binary 'whoami' "$B/act/who:me"
+code "OIDC AGENT is still refused" 401 -H "Authorization: Bearer $AGENT" -X POST --data-binary 'whoami' "$B/act/who:me"
 
 echo
 say "Results: $PASS passed, $FAIL failed"

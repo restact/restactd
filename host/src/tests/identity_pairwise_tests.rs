@@ -207,7 +207,7 @@ async fn core_root_frame(w: &W, n: &str) {
     assert_ne!(vd["s"], v["s"], "[{n}] two callers see two names");
 
     // Anonymous: no subject, no invoker, the kind unchanged.
-    let r = w.req("POST", &format!("/v1/{a1}"), None, Some(json!({}))).await;
+    let r = w.req("POST", &format!("/act/{a1}"), None, Some(json!({}))).await;
     is_ok(&r, "anonymous");
     let va = j(&r.text);
     assert!(va["s"].is_null() && va["i"].is_null(), "[{n}] anonymous has no subject: {va}");
@@ -271,7 +271,7 @@ async fn core_hook(w: &W, n: &str) {
     w.obj(&at, &mark).await;
     let src = probe_mark(&mark);
     w.must_deploy(&at, &format!("{c}/{{id}}:onCreate"), "kind=action", &src).await;
-    let r = w.req("PUT", &format!("/v1/{c}/x"), Some(&ct), Some(json!({"v": "1"}))).await;
+    let r = w.req("PUT", &format!("/act/{c}/x"), Some(&ct), Some(json!({"v": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
     let seen = j(&w.text(&at, &mark, "seen").await);
     let st = w.store.as_ref();
@@ -298,14 +298,14 @@ async fn core_schedule(w: &W, n: &str) {
     assert_ne!(seen["s"].as_str(), Some(pw(st, &alice, &alice).as_str()), "[{n}] not the verb owner as caller");
 }
 
-/// D4 accessor dispatch: `GET /v1/<obj>` runs the accessor's `:get` as a root frame of the accessor's owner.
+/// D4 accessor dispatch: `GET /act/<obj>` runs the accessor's `:get` as a root frame of the accessor's owner.
 async fn core_accessor(w: &W, n: &str) {
     let (alice, carol) = (uniq("alice"), uniq("carol"));
     let (at, ct) = (tok(&alice), tok(&carol));
     let c = uniq("idac");
     w.must_deploy(&at, &format!("{c}/%7Bid%7D:get"), "kind=function&exec=public", PROBE).await;
     w.obj(&ct, &format!("{c}/1")).await;
-    let r = w.req("GET", &format!("/v1/{c}/1"), Some(&ct), None).await;
+    let r = w.req("GET", &format!("/act/{c}/1"), Some(&ct), None).await;
     is_ok(&r, "accessor get");
     let v = j(&r.text);
     assert_eq!(
@@ -352,7 +352,7 @@ async fn core_actor(w: &W, n: &str) {
     let own = probe(w, &bt, &route).await;
     assert_eq!(own["s"].as_str(), Some(pw(st, &dave, &bob).as_str()), "[{n}] control: bob's own call: {own}");
     assert!(own["a"].is_null(), "[{n}] a non-delegated frame has no actor: {own}");
-    let anon = j(&w.req("POST", &format!("/v1/{route}"), None, Some(json!({}))).await.text);
+    let anon = j(&w.req("POST", &format!("/act/{route}"), None, Some(json!({}))).await.text);
     assert!(anon["a"].is_null(), "[{n}] an anonymous frame has no actor: {anon}");
 }
 
@@ -414,7 +414,7 @@ async fn core_actor_hook(w: &W, n: &str) {
     w.must_deploy(&at, &format!("{c}/{{id}}:onCreate"), "kind=action", &src).await;
     let (_g, dt) = w.grant(&at, &bob, false).await;
     // Control first: a hook fired by a non-delegated write has none, so the value recorded next is the delegated write's.
-    let r = w.req("PUT", &format!("/v1/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
+    let r = w.req("PUT", &format!("/act/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
     let own = j(&w.text(&at, &mark, "seen").await);
     assert_eq!(
@@ -423,7 +423,7 @@ async fn core_actor_hook(w: &W, n: &str) {
         "[{n}] control: the hook ran: {own}"
     );
     assert!(own["a"].is_null(), "[{n}] a hook of a non-delegated write has no actor: {own}");
-    let r = w.req("PUT", &format!("/v1/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
+    let r = w.req("PUT", &format!("/act/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
     let seen = j(&w.text(&at, &mark, "seen").await);
     assert_actor_delegated(w, &seen, &[&alice, &bob], &bob, n, "hook reached by delegated work");
@@ -471,7 +471,7 @@ async fn core_disclose(w: &W, n: &str) {
     assert_eq!(v["k"], "real", "[{n}] disclosing: subject-kind is real: {v}");
     assert_eq!(v["email"], "carol@example.com", "[{n}] disclosing returns every claim: {v}");
     assert_eq!(v["dept"], "eng", "[{n}] {v}");
-    let r = w.req("POST", &format!("/v1/{route}"), None, Some(json!({}))).await;
+    let r = w.req("POST", &format!("/act/{route}"), None, Some(json!({}))).await;
     let va = j(&r.text);
     assert!(va["s"].is_null(), "[{n}] anonymous still has none: {va}");
     assert_eq!(va["k"], "real", "[{n}] the kind does not depend on the caller: {va}");
@@ -527,7 +527,7 @@ async fn core_owner_pin(w: &W, n: &str) {
     let put = w
         .req(
             "PUT",
-            &format!("/v1/{target}"),
+            &format!("/act/{target}"),
             Some(&ot),
             Some(json!({"seed": "1", "$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}})),
         )
@@ -571,7 +571,7 @@ async fn deploy_wasm(w: &W, tok: &str, bytes: &[u8]) -> String {
     let r = w
         .raw(
             "POST",
-            &format!("/v1/modules?verb={o}:run&kind=action&exec=public&wall_ms=30000"),
+            &format!("/act/modules?verb={o}:run&kind=action&exec=public&wall_ms=30000"),
             tok,
             "application/wasm",
             bytes.to_vec(),
@@ -595,7 +595,7 @@ async fn deploy_py(w: &W, tok: &str) -> String {
     let r = w
         .raw(
             "POST",
-            &format!("/v1/modules?verb={o}:run&kind=action&lang=text/x-python&exec=public&wall_ms=30000"),
+            &format!("/act/modules?verb={o}:run&kind=action&lang=text/x-python&exec=public&wall_ms=30000"),
             tok,
             "text/x-python",
             PY_SRC.as_bytes().to_vec(),
@@ -606,7 +606,7 @@ async fn deploy_py(w: &W, tok: &str) -> String {
 }
 
 async fn ask(w: &W, tok: &str, route: &str, cmd: &str) -> String {
-    let r = w.raw("POST", &format!("/v1/{route}"), tok, "text/plain", cmd.as_bytes().to_vec()).await;
+    let r = w.raw("POST", &format!("/act/{route}"), tok, "text/plain", cmd.as_bytes().to_vec()).await;
     is_ok(&r, &format!("{route} {cmd}"));
     r.text
 }
@@ -615,7 +615,7 @@ async fn ask(w: &W, tok: &str, route: &str, cmd: &str) -> String {
 async fn ask_anon(w: &W, route: &str, cmd: &str) -> String {
     let rq = Request::builder()
         .method("POST")
-        .uri(format!("/v1/{route}"))
+        .uri(format!("/act/{route}"))
         .header(header::CONTENT_TYPE, "text/plain")
         .body(Body::from(cmd.to_string()))
         .expect("request");
@@ -1015,7 +1015,7 @@ async fn idpw_a_worker_request_without_identity_fields_fails_closed() {
     // The stored key is what the process world's executor created: pw() finding it proves it is on disk.
     let _ = pw(w.store.as_ref(), &alice, &carol);
     let patch = w._dir.as_ref().expect("process world data dir").path().join("patching-out/patch.json");
-    let uri = format!("/v1/{route}");
+    let uri = format!("/act/{route}");
     let set = |patch_json: Value| std::fs::write(&patch, patch_json.to_string()).expect("write the request patch");
 
     set(json!({"identity_disclose_real": true}));
@@ -1195,7 +1195,7 @@ fn native_world_log(store: Arc<dyn Store>, m: Mode) -> Option<(W, FxLog, Arc<cra
 }
 
 async fn nget(w: &W, tok: Option<&str>, route: &str) -> crate::tests::grants_tests::Resp {
-    w.req("GET", &format!("/v1/{route}"), tok, None).await
+    w.req("GET", &format!("/act/{route}"), tok, None).await
 }
 
 async fn nprobe(w: &W, tok: &str, route: &str) -> Value {
@@ -1312,7 +1312,7 @@ async fn idpw_native_output_does_not_launder_into_a_python_composer() {
         w.obj(&bt, &o).await;
         let route = format!("{o}:run");
         let src = "def invoke(i):\n    return compose('natanon:who', '')\n";
-        let r = w.src("POST", &format!("/v1/modules?verb={route}&lang=text/x-python&wall_ms=30000&kind=action&exec=public&calls=natanon:who"), &bt, src).await;
+        let r = w.src("POST", &format!("/act/modules?verb={route}&lang=text/x-python&wall_ms=30000&kind=action&exec=public&calls=natanon:who"), &bt, src).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] deploy python composer: {}", b.name, r.text);
         let r = w.hit(&marker, &route).await;
         is_ok(&r, &route);
@@ -1548,7 +1548,7 @@ async fn idpw_native_keyless_refuses_later_effects() {
             let r = w
                 .req(
                     "POST",
-                    &format!("/v1/natfx/{bound}:run"),
+                    &format!("/act/natfx/{bound}:run"),
                     Some(&ct),
                     Some(json!({"foreign": foreign, "topic": topic})),
                 )

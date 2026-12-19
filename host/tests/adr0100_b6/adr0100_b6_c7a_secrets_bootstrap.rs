@@ -378,14 +378,14 @@ impl HostProc {
     }
 
     fn put(&self, path: &str, body: &str) -> u16 {
-        match http().put(&format!("{}/v1/{path}", self.base)).header("Content-Type", "application/json").send(body) {
+        match http().put(&format!("{}/act/{path}", self.base)).header("Content-Type", "application/json").send(body) {
             Ok(resp) => resp.status().as_u16(),
             Err(e) => panic!("PUT request failed to even get a status: {e}"),
         }
     }
 
     fn delete(&self, path: &str) -> u16 {
-        match http().delete(&format!("{}/v1/{path}", self.base)).call() {
+        match http().delete(&format!("{}/act/{path}", self.base)).call() {
             Ok(resp) => resp.status().as_u16(),
             Err(e) => panic!("DELETE request failed to even get a status: {e}"),
         }
@@ -394,7 +394,7 @@ impl HostProc {
     /// Like `put`, but also returns the response BODY -- needed for S-1's HTTP
     /// twin, which reads a `problem+json` `detail` off a 503.
     fn put_full(&self, path: &str, body: &str) -> (u16, String) {
-        match http().put(&format!("{}/v1/{path}", self.base)).header("Content-Type", "application/json").send(body) {
+        match http().put(&format!("{}/act/{path}", self.base)).header("Content-Type", "application/json").send(body) {
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 (status, resp.into_body().read_to_string().unwrap_or_default())
@@ -408,7 +408,7 @@ impl HostProc {
     /// caller-chosen, non-`anonymous` subject.
     fn put_with_header(&self, path: &str, body: &str, header: &str, value: &str) -> u16 {
         match http()
-            .put(&format!("{}/v1/{path}", self.base))
+            .put(&format!("{}/act/{path}", self.base))
             .header("Content-Type", "application/json")
             .header(header, value)
             .send(body)
@@ -2075,7 +2075,7 @@ fn b6c7a_a_valid_component_entry_seeds_without_a_warning() {
     host.settle();
     let stderr = host.stderr_text();
     assert!(!stderr.lines().any(|l| l.starts_with("warning: seed:")), "a valid component seeds silently:\n{stderr}");
-    let status = http().post(&format!("{}/v1/demo:run", host.base)).send("").map(|r| r.status().as_u16()).unwrap_or(0);
+    let status = http().post(&format!("{}/act/demo:run", host.base)).send("").map(|r| r.status().as_u16()).unwrap_or(0);
     assert_ne!(status, 404, "control: the seeded verb is deployed, so the call is not a 404");
 }
 

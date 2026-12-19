@@ -76,7 +76,7 @@
   },
   "openapi": "3.1.0",
   "paths": {
-    "/v1/demo:greet": {
+    "/act/demo:greet": {
       "get": {
         "operationId": "demoGreet",
         "requestBody": {

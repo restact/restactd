@@ -19,9 +19,9 @@ permission can upload the verb while the server is running.
 
 | Request | What the club gets |
 |---|---|
-| `GET /v1/library` | The library’s data, including its `books` array. |
-| `GET /v1/library:shortlist?input=300` | The titles of books with 300 pages or fewer. |
-| `POST /v1/library:pick` | A way to record the club’s choice. |
+| `GET /act/library` | The library’s data, including its `books` array. |
+| `GET /act/library:shortlist?input=300` | The titles of books with 300 pages or fewer. |
+| `POST /act/library:pick` | A way to record the club’s choice. |
 
 The club picks *Foundation* and decides to leave its last pick off the next
 shortlist. A member [updates the filter](quickstart.md#change-the-rule-at-the-same-url)

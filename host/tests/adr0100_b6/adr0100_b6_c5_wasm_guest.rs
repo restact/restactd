@@ -299,7 +299,7 @@ impl HostProc {
     }
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
-        let url = format!("{}/v1/modules", self.base);
+        let url = format!("{}/act/modules", self.base);
         let req = http()
             .post(&url)
             .header("Content-Type", "text/javascript")
@@ -312,7 +312,7 @@ impl HostProc {
     }
 
     fn post_route(&self, route: &str, body: &str) -> u16 {
-        let url = format!("{}/v1/{route}", self.base);
+        let url = format!("{}/act/{route}", self.base);
         status_of(http().post(&url).send(body))
     }
 
@@ -323,7 +323,7 @@ impl HostProc {
     /// invocation actually reached `HostState::log`, not merely that the
     /// HTTP layer answered.
     fn post_routebody(&self, route: &str, body: &str) -> (u16, String) {
-        let url = format!("{}/v1/{route}", self.base);
+        let url = format!("{}/act/{route}", self.base);
         match http().post(&url).send(body) {
             Ok(resp) => {
                 let status = resp.status().as_u16();
@@ -527,7 +527,7 @@ fn b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_lo
     // `HostProc::deploy_js` has no extra-query-param hook, so this one
     // deploy is inlined rather than adding a fourth harness parameter for
     // a single call site.
-    let modules_url = format!("{}/v1/modules", host.base);
+    let modules_url = format!("{}/act/modules", host.base);
     let status = status_of(
         http()
             .post(&modules_url)
@@ -1050,7 +1050,7 @@ impl PipedHostProc {
     }
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
-        let url = format!("{}/v1/modules", self.base);
+        let url = format!("{}/act/modules", self.base);
         let req = http()
             .post(&url)
             .header("Content-Type", "text/javascript")
@@ -1063,7 +1063,7 @@ impl PipedHostProc {
     }
 
     fn post_routebody(&self, route: &str, body: &str) -> (u16, String) {
-        let url = format!("{}/v1/{route}", self.base);
+        let url = format!("{}/act/{route}", self.base);
         match http().post(&url).send(body) {
             Ok(resp) => {
                 let status = resp.status().as_u16();

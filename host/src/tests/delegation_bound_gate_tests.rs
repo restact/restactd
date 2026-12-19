@@ -60,7 +60,7 @@ async fn world(w: &W) -> (String, String, String, String, String, String, String
     .await;
     // Stamp the function under bob's delegation, then kill the grant: a dead stamp.
     let (g, dt) = w.grant(&at, &bob, false).await;
-    let r = w.src("PUT", &format!("/v1/{f}:who/code"), &dt, WHO).await;
+    let r = w.src("PUT", &format!("/act/{f}:who/code"), &dt, WHO).await;
     assert!(r.status.is_success(), "delegated code replacement: {}", r.text);
     w.kill(&at, &g).await;
     (at, f, hop, rew, forge, fhop, inj)
@@ -69,7 +69,7 @@ async fn world(w: &W) -> (String, String, String, String, String, String, String
 async fn gate(w: &W) {
     let (at, f, hop, rew, forge, fhop, inj) = world(w).await;
     // Control: the function itself refuses directly (the host's own answer).
-    let direct = w.req("GET", &format!("/v1/{f}:who"), None, None).await;
+    let direct = w.req("GET", &format!("/act/{f}:who"), None, None).await;
     bound(&direct, "control: direct hit of the dead stamp");
     let host_detail = serde_json::from_str::<Value>(&direct.text).unwrap()["detail"].as_str().unwrap().to_string();
 

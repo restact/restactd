@@ -3,7 +3,7 @@
 use crate::*;
 
 /// Is this request the SSE subscribe path (M2.1)? Only a `GET` on a BARE object
-/// path (`/v1/<obj>`, no `:verb`) with `Accept: text/event-stream` is content-
+/// path (`/act/<obj>`, no `:verb`) with `Accept: text/event-stream` is content-
 /// negotiated into a long-lived event stream (`sse_subscribe`, checked before any
 /// accessor dispatch), and only that is exempt from the request timeout. A colon
 /// (raw `:` or percent-encoded `%3a`) in the path means a verb invocation, which is
@@ -22,7 +22,7 @@ pub(crate) fn is_sse_subscribe(req: &axum::extract::Request) -> bool {
     if !accepts_stream {
         return false;
     }
-    match req.uri().path().strip_prefix("/v1/") {
+    match req.uri().path().strip_prefix("/act/") {
         Some(rest) => !rest.contains(':') && !rest.to_ascii_lowercase().contains("%3a"),
         None => false,
     }
@@ -211,7 +211,7 @@ mod event_to_sse_frame_tests {
 /// Subscribe to a topic's events as an SSE stream (ADR-0039): replay the retained
 /// events past `after`, then live-tail. Read-ACL gated like the data-plane GET —
 /// a topic whose object the caller can't read 404s (indistinguishable from
-/// absent), so a stream can never reveal what `GET /v1/<obj>` would withhold.
+/// absent), so a stream can never reveal what `GET /act/<obj>` would withhold.
 /// A long-lived stream is bounded by `RESTACT_SSE_MAX_SECS` (`take_until`, M5) — NOT
 /// the request timeout, which exempts the subscribe path (M2.1). When the stream
 /// ends (the cap, or a dropped connection), a browser `EventSource` reconnects with
@@ -300,7 +300,7 @@ pub(crate) async fn sse_subscribe(
         return problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            format!("an event subscription to /v1/{topic} does not accept If-Match or If-None-Match"),
+            format!("an event subscription to /act/{topic} does not accept If-Match or If-None-Match"),
             topic,
         );
     }
@@ -676,7 +676,7 @@ mod sse_exemption_tests {
         b.body(Body::empty()).unwrap()
     }
 
-    /// M2.1: only a bare-object GET (`/v1/<obj>`, no `:verb`) with the event-stream
+    /// M2.1: only a bare-object GET (`/act/<obj>`, no `:verb`) with the event-stream
     /// Accept is the SSE subscribe — and only that is exempt from the request
     /// timeout. A verb invocation (a colon, raw or encoded), a non-GET method, the
     /// collection endpoint, or a missing Accept all stay bounded.
@@ -684,16 +684,16 @@ mod sse_exemption_tests {
     fn sse_exemption_is_scoped_to_the_subscribe_path() {
         let sse = Some("text/event-stream");
         // The genuine subscribe → exempt.
-        assert!(is_sse_subscribe(&req("GET", "/v1/room/42", sse)));
-        assert!(is_sse_subscribe(&req("GET", "/v1/topic", sse)));
+        assert!(is_sse_subscribe(&req("GET", "/act/room/42", sse)));
+        assert!(is_sse_subscribe(&req("GET", "/act/topic", sse)));
         // A verb invocation must NOT be exempt, even with a spoofed Accept.
-        assert!(!is_sse_subscribe(&req("GET", "/v1/topic:run", sse)));
-        assert!(!is_sse_subscribe(&req("GET", "/v1/topic%3arun", sse))); // encoded colon
-        assert!(!is_sse_subscribe(&req("GET", "/v1/topic%3Arun", sse)));
+        assert!(!is_sse_subscribe(&req("GET", "/act/topic:run", sse)));
+        assert!(!is_sse_subscribe(&req("GET", "/act/topic%3arun", sse))); // encoded colon
+        assert!(!is_sse_subscribe(&req("GET", "/act/topic%3Arun", sse)));
         // Not a GET, no Accept, or the collection endpoint → not exempt.
-        assert!(!is_sse_subscribe(&req("POST", "/v1/topic", sse)));
-        assert!(!is_sse_subscribe(&req("GET", "/v1/topic", None)));
-        assert!(!is_sse_subscribe(&req("GET", "/v1", sse)));
+        assert!(!is_sse_subscribe(&req("POST", "/act/topic", sse)));
+        assert!(!is_sse_subscribe(&req("GET", "/act/topic", None)));
+        assert!(!is_sse_subscribe(&req("GET", "/act", sse)));
         assert!(!is_sse_subscribe(&req("GET", "/.well-known/restact", sse)));
     }
 }

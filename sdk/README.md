@@ -47,7 +47,7 @@ bindings::export!(Component with_types_in bindings);
 ```
 
 Build: `cargo component build --release`, then upload via the management plane
-(`PUT /v1/<obj>:<verb>/code`, `Content-Type: application/wasm`).
+(`PUT /act/<obj>:<verb>/code`, `Content-Type: application/wasm`).
 
 ## The `restact-sdk` crate ([`rust/`](rust), ADR-0036)
 
@@ -80,7 +80,7 @@ it — no `cargo-component`):
 
 ```sh
 cargo build --release --target wasm32-wasip2
-# -> target/wasm32-wasip2/release/<crate>.wasm ; upload via PUT /v1/<obj>:<verb>/code
+# -> target/wasm32-wasip2/release/<crate>.wasm ; upload via PUT /act/<obj>:<verb>/code
 ```
 
 **World selection is by Cargo feature**, so a verb imports exactly the capabilities it declares

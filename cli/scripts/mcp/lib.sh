@@ -93,10 +93,10 @@ req() {
 is_2xx() { case "$RC" in 2??) return 0;; *) return 1;; esac; }
 
 # deploy_js <route> <kind> <calls-csv|""> <bearer|""> <js-source> -> sets RC/BODY.
-# POST /v1/modules?verb=<route>&kind=<kind>&lang=text/javascript[&calls=<calls>]
+# POST /act/modules?verb=<route>&kind=<kind>&lang=text/javascript[&calls=<calls>]
 deploy_js() {
   local route="$1" kind="$2" calls="$3" bearer="$4" src="$5"
-  local url="$BASE/v1/modules?verb=$route&kind=$kind&lang=text/javascript&wall_ms=30000"
+  local url="$BASE/act/modules?verb=$route&kind=$kind&lang=text/javascript&wall_ms=30000"
   [ -n "$calls" ] && url="$url&calls=$calls"
   # -g (globoff) is required: without it curl treats {}/[] in the URL as its own glob syntax
   # and silently strips them, corrupting entity-bound routes like `docs/{id}:wordCount`.

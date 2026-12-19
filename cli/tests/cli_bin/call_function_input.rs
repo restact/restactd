@@ -80,7 +80,7 @@ async fn input_on_a_function_is_the_encoded_input_query_with_no_body() {
     let sent = data_requests(&h);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].method, "GET");
-    assert_eq!(sent[0].path, "/v1/demo:shout?input=a%20b%26c%3Dd");
+    assert_eq!(sent[0].path, "/act/demo:shout?input=a%20b%26c%3Dd");
     assert!(sent[0].body.is_empty(), "the input is in the query, so the body is empty: {:?}", sent[0].body);
 }
 
@@ -96,7 +96,7 @@ async fn input_file_on_a_function_is_the_get_body_with_the_files_content_type() 
     let sent = data_requests(&h);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].method, "GET");
-    assert_eq!(sent[0].path, "/v1/demo:shout", "a body input sends no ?input=");
+    assert_eq!(sent[0].path, "/act/demo:shout", "a body input sends no ?input=");
     assert_eq!(sent[0].body, br#"{"n":1}"#);
     assert_eq!(sent[0].header("content-type"), Some("application/json"));
 }
@@ -111,7 +111,7 @@ async fn stdin_on_a_function_is_the_get_body_typed_from_its_content() {
         let sent = data_requests(&h);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].method, "GET");
-        assert_eq!(sent[0].path, "/v1/demo:shout");
+        assert_eq!(sent[0].path, "/act/demo:shout");
         assert_eq!(sent[0].body, bytes);
         assert_eq!(sent[0].header("content-type"), Some(ct));
     }
@@ -175,7 +175,7 @@ async fn an_action_still_posts_its_input_as_the_body() {
     let sent = data_requests(&h);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].method, "POST");
-    assert_eq!(sent[0].path, "/v1/demo:shout", "an action's input is never a query parameter");
+    assert_eq!(sent[0].path, "/act/demo:shout", "an action's input is never a query parameter");
     assert_eq!(sent[0].body, br#"{"t":1}"#);
     assert_eq!(sent[0].header("content-type"), Some("application/json"));
 }
@@ -189,7 +189,7 @@ async fn an_input_query_alone_on_a_function_still_works() {
     let sent = data_requests(&h);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].method, "GET");
-    assert_eq!(sent[0].path, "/v1/demo:shout?input=x");
+    assert_eq!(sent[0].path, "/act/demo:shout?input=x");
     assert!(sent[0].body.is_empty());
 }
 

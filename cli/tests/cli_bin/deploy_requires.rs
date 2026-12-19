@@ -55,10 +55,10 @@ fn run(work: &Work, url: &str, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// The decoded query pairs of the one `POST /v1/modules` the run sent.
+/// The decoded query pairs of the one `POST /act/modules` the run sent.
 fn deploy_query(h: &MockHost) -> Vec<(String, String)> {
     let posts: Vec<_> =
-        h.requests().into_iter().filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules")).collect();
+        h.requests().into_iter().filter(|r| r.method == "POST" && r.path.starts_with("/act/modules")).collect();
     assert_eq!(posts.len(), 1, "one deploy POST expected: {posts:?}");
     let q = posts[0].path.split_once('?').map_or("", |(_, q)| q);
     q.split('&')
