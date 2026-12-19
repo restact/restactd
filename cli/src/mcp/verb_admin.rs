@@ -398,8 +398,8 @@ pub(crate) async fn call(
     }
 }
 
-/// `get_verb`: the descriptor (`GET :meta`), the verb's policy (`GET :policy`, which `:meta`
-/// does not carry) and, only on request, the source (`GET :code`) as TEXT within the byte
+/// `get_verb`: the entry (`GET :meta`), the verb's policy (`GET :policy`) and data properties
+/// (`GET :props`), neither of which `:meta` carries, and, only on request, the source (`GET :code`) as TEXT within the byte
 /// bound. A policy the caller may not read (401/403) leaves the rest of the answer intact
 /// and says so; any other policy failure is a tool error.
 async fn get_verb(
@@ -462,18 +462,33 @@ async fn get_verb(
         Err(err) => return tools::host_failure(err),
     }
 
-    if want_etags {
-        // Props has no other reader in the bridge; the UI makes this same GET.
-        if let Ok(Invocation::Ok { etag, .. }) = call.verb_get(route, "props").await {
-            put_etag("props", etag);
-        }
-        if !want_source {
-            // The code ETag rides on the source read, which is bounded and discarded here.
-            if let Ok(CodeReply::Text { etag, .. } | CodeReply::TooLarge { etag }) =
-                call.verb_get_code(route, max_source_bytes).await
-            {
-                put_etag("code", etag);
+    // `meta` carries no data-property default/acl and no other tool reads them, so the body
+    // is returned here; the same GET supplies the `if_match` validator.
+    match call.verb_get(route, "props").await {
+        Ok(Invocation::Ok { body, etag, .. }) => {
+            out.insert("props".to_string(), body);
+            if want_etags {
+                put_etag("props", etag);
             }
+        }
+        Ok(Invocation::Problem(problem)) => {
+            out.insert(
+                "propsUnreadable".to_string(),
+                json!(format!(
+                    "the verb's data properties were not readable (HTTP {})",
+                    problem.status.unwrap_or_default()
+                )),
+            );
+        }
+        Err(err) => return tools::host_failure(err),
+    }
+
+    if want_etags && !want_source {
+        // The code ETag rides on the source read, which is bounded and discarded here.
+        if let Ok(CodeReply::Text { etag, .. } | CodeReply::TooLarge { etag }) =
+            call.verb_get_code(route, max_source_bytes).await
+        {
+            put_etag("code", etag);
         }
     }
 

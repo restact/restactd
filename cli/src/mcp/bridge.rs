@@ -7623,16 +7623,12 @@ mod verb_conditional_tests {
         assert_eq!(sc["etags"]["policy"], json!("\"pol-1\""), "{sc}");
     }
 
-    /// No token: no `etags` key and no extra request (props is never read).
-    async fn get_verb_without_the_token_has_no_etags_and_reads_no_props() {
+    /// No token: no `etags` key (the props body is still returned).
+    async fn get_verb_without_the_token_has_no_etags() {
         let host = etag_host(&["conditional-requests"], Some("\"props-1\"")).await;
         let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
         assert!(sc.get("etags").is_none(), "{sc}");
-        assert!(
-            !host.requests().iter().any(|r| r.path.contains("/props")),
-            "{:?}",
-            host.requests().iter().map(|r| r.path.clone()).collect::<Vec<_>>()
-        );
+        assert!(sc.get("props").is_some(), "{sc}");
         assert!(!host.requests().iter().any(|r| r.path.ends_with("/code")), "source is not read unless asked");
     }
 
@@ -7674,7 +7670,7 @@ mod verb_conditional_tests {
     async fn get_verb_etags_under_token_and_source() {
         get_verb_returns_the_facet_etags_under_the_token().await;
         get_verb_omits_a_facet_whose_get_returned_no_etag().await;
-        get_verb_without_the_token_has_no_etags_and_reads_no_props().await;
+        get_verb_without_the_token_has_no_etags().await;
         get_verb_with_source_true_returns_etags_code().await;
     }
 }
@@ -7935,9 +7931,12 @@ mod m10_provenance_tests {
                 ("GET", "/act/demo:shout/meta") => json_reply(
                     200,
                     &json!({"route": "demo:shout",
-                            "verb": {"name": "shout", "kind": "function",
-                                     "runsAs": "owner", "boundVia": "bob"}}),
+                            "verb": {"name": "shout", "kind": "function", "runsAs": "owner"},
+                            "owner": "sub:wiz", "boundVia": "bob"}),
                 ),
+                ("GET", "/act/demo:shout/props") => {
+                    json_reply(200, &json!({"dataProperties": [{"name": "greeting", "default": "hi"}]}))
+                }
                 ("GET", "/act/demo:shout/policy") => json_reply(200, &json!({"owner": "sub:wiz"})),
                 ("GET", "/act/demo:shout/history") => json_reply(
                     200,
@@ -7963,7 +7962,44 @@ mod m10_provenance_tests {
         .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         let body = result.structured_content.clone().unwrap_or(Value::Null);
-        assert_eq!(body["verb"]["boundVia"], json!("bob"), "{body}");
+        assert_eq!(body["boundVia"], json!("bob"), "{body}");
+        assert!(body["verb"].get("boundVia").is_none(), "{body}");
+    }
+
+    async fn get_verb_carries_props_and_reports_an_unreadable_one() {
+        let host = stamped_host().await;
+        let srv = server(&host.url);
+        async fn call(srv: &BridgeServer) -> Result<CallToolResult, McpError> {
+            bounded(srv.call_admin_tool_impl(
+                admin_tools::GET_VERB,
+                args(json!({"object": "demo", "verb": "shout"})),
+                None,
+            ))
+            .await
+        }
+        let body = call(&srv).await.unwrap().structured_content.unwrap_or(Value::Null);
+        assert_eq!(body["props"]["dataProperties"][0]["name"], json!("greeting"), "{body}");
+        assert!(body.get("propsUnreadable").is_none(), "{body}");
+
+        let denied = mock_router(|req| {
+            let (path, _) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+            match (req.method.as_str(), path) {
+                ("GET", p) if p == DISCOVERY => json_reply(
+                    200,
+                    &json!({"service": {"features": ["object-policy-read"]},
+                            "verbs": [{"route": "demo:shout",
+                                       "verb": {"name": "shout", "kind": "function"}}]}),
+                ),
+                ("GET", "/act/demo:shout/meta") => json_reply(200, &json!({"route": "demo:shout"})),
+                ("GET", "/act/demo:shout/policy") => json_reply(200, &json!({"owner": "sub:wiz"})),
+                ("GET", "/act/demo:shout/props") => problem(403, None, "no"),
+                _ => problem(404, None, "nope"),
+            }
+        })
+        .await;
+        let body = call(&server(&denied.url)).await.unwrap().structured_content.unwrap_or(Value::Null);
+        assert!(body.get("props").is_none(), "{body}");
+        assert!(body["propsUnreadable"].as_str().is_some_and(|s| s.contains("403")), "{body}");
     }
 
     async fn verb_history_passes_deployed_via_through_per_entry() {
@@ -8000,6 +8036,7 @@ mod m10_provenance_tests {
     #[tokio::test]
     async fn delegation_stamps_pass_through_verbatim() {
         get_verb_passes_bound_via_through_verbatim().await;
+        get_verb_carries_props_and_reports_an_unreadable_one().await;
         verb_history_passes_deployed_via_through_per_entry().await;
     }
 }

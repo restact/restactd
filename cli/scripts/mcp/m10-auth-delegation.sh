@@ -446,9 +446,9 @@ run_delegation_round() {
     bad "verb_history deployedVia missing or different (host says $HOSTDV): $BODY"
   fi
   m10_call get_verb '{"object":"demo","verb":"stamped"}'
-  HOSTBV=$(curl -gs -H "authorization: Bearer $ALICE" "$BASE/act/demo:stamped/meta" | jq -r '.verb.boundVia // empty')
+  HOSTBV=$(curl -gs -H "authorization: Bearer $ALICE" "$BASE/act/demo:stamped/meta" | jq -r '.boundVia // empty')
   if [ -n "$HOSTBV" ] && m10_tool_ok \
-     && printf '%s' "$BODY" | jq -e --arg b "$HOSTBV" '.result.structuredContent.verb.boundVia == $b' >/dev/null 2>&1; then
+     && printf '%s' "$BODY" | jq -e --arg b "$HOSTBV" '.result.structuredContent.boundVia == $b' >/dev/null 2>&1; then
     ok "get_verb carries boundVia ($HOSTBV) exactly as the host's :meta does"
   else
     bad "get_verb boundVia missing or different (host says '$HOSTBV'): $BODY"
