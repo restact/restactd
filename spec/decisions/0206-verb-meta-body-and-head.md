@@ -119,4 +119,4 @@ facet and `/openapi.json` already use the discovery descriptor and do not change
 
 restact/restact#301, restact/restact#326 (core "Verb properties (the program itself)": "The `meta` body", "Who
 sees it", "`HEAD`"; Delegation draft "The `boundVia` member" and "A paused hook"); restact-js#699;
-ADR-0109, ADR-0111, ADR-0139, ADR-0191, ADR-0205; design `.superpowers/sdd/2229-verb-meta/design.md`.
+ADR-0109, ADR-0111, ADR-0139, ADR-0191, ADR-0205.
