@@ -2369,3 +2369,216 @@ fn od_bound_delete_commit_lock_refusal_answers_unavailable() {
 fn od_bound_delete_commit_lock_timeout_answers_unavailable() {
     bound_delete_commit_refusal_answers_unavailable(2);
 }
+
+
+// ---------------------------------------------------------------------------------------------
+// Review findings on remove-bytes: stale snapshots, one announce switch, hidden objects at a cap, put-back, reserved paths
+// ---------------------------------------------------------------------------------------------
+
+/// Deploy the probe as {root}/{id}:wrun (calling *:wrun2) and {root}/{id}:wrun2.
+fn deploy_probe_pair(fx: &Fx, wasm: &[u8]) {
+    deploy_probe_calling(fx, &format!("{}/{{id}}:wrun", fx.root), wasm, &["*:wrun2"]);
+    deploy_probe_calling(fx, &format!("{}/{{id}}:wrun2", fx.root), wasm, &[]);
+}
+
+/// A bound frame whose snapshot saw no blob still removes one a child of the tree committed meanwhile, and so does
+/// a foreign remove-bytes-at: the no-op is decided from the stored row, never from the frame's snapshot.
+async fn orb_remove_bytes_sees_a_blob_committed_after_the_snapshot() {
+    let Some(wasm) = have_probe() else { return };
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let cfg = if atomic { Cfg::implicit().atomic() } else { Cfg::implicit() };
+            let fx = Fx::new(b.store.clone(), cfg).await;
+            deploy_probe_pair(&fx, &wasm);
+            let (p, q) = (fx.p("i1-p"), fx.p("i1-q"));
+            fx.seed(&p, json!({"a":"1"})).await;
+            fx.seed(&q, json!({"a":"1"})).await;
+            let (t1, t2) = (format!("late-{}", uniq("i1a")), format!("late-{}", uniq("i1b")));
+            let out = fx.run(
+                "alice",
+                "wrun",
+                &p,
+                &format!("call {p}:wrun2 setb text/plain {t1}\nrmb\ngetb"),
+            );
+            assert_eq!(out, ["ok", "ok", "<none>"], "[{n}] bound: the removal reaches the child's blob: {out:?}");
+            assert!(!fx.has_blob_keys(&p), "[{n}] bound: no blob reference remains");
+            assert!(!fx.blob_present(&crate::store::sha256_hex(t1.as_bytes())), "[{n}] bound: the blob is released");
+            let out = fx.run(
+                "alice",
+                "wrun",
+                &fx.home(),
+                &format!("getbat {q}\ncall {q}:wrun2 setb text/plain {t2}\nrmbat {q}\ngetbat {q}"),
+            );
+            assert_eq!(out[0], "<none>", "[{n}] control: the snapshot saw no blob: {out:?}");
+            assert_eq!((out[2].as_str(), out[3].as_str()), ("ok", "<none>"), "[{n}] foreign: {out:?}");
+            assert!(!fx.has_blob_keys(&q), "[{n}] foreign: no blob reference remains");
+            assert!(!fx.blob_present(&crate::store::sha256_hex(t2.as_bytes())), "[{n}] foreign: the blob is released");
+        }
+    }
+}
+
+/// An effective remove-bytes announces one onChange whichever path commits it (bound, conditional foreign, atomic
+/// foreign); a no-op on an object with no blob announces nothing on any of them.
+async fn orb_remove_bytes_announce_is_one_switch() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let (bound, cond, plain) = (fx.p("i2-bound"), fx.p("i2-cond"), fx.p("i2-plain"));
+        fx.seed_blob(&bound, "png-bytes").await;
+        fx.seed_blob(&cond, "png-bytes").await;
+        fx.seed(&plain, json!({"a":"1"})).await;
+        let before = (fx.count(&bound, "onChange"), fx.count(&cond, "onChange"), fx.count(&plain, "onChange"));
+        assert_eq!(fx.run("alice", "run", &bound, "rmb"), ["ok"], "[{n}]");
+        assert_eq!(fx.run("alice", "run", &fx.home(), &format!("rmbat {cond}")), ["ok"], "[{n}]");
+        assert_eq!(fx.count(&bound, "onChange"), before.0 + 1, "[{n}] bound: one onChange");
+        assert_eq!(fx.count(&cond, "onChange"), before.1 + 1, "[{n}] conditional: one onChange");
+        assert_eq!(fx.run("alice", "run", &plain, "rmb"), ["ok"], "[{n}]");
+        assert_eq!(fx.run("alice", "run", &fx.home(), &format!("rmbat {plain}")), ["ok"], "[{n}]");
+        assert_eq!(fx.count(&plain, "onChange"), before.2, "[{n}] a no-op announces nothing, bound or conditional");
+    }
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic()).await;
+        let (blob, plain) = (fx.p("i2-ablob"), fx.p("i2-aplain"));
+        fx.seed_blob(&blob, "png-bytes").await;
+        fx.seed(&plain, json!({"a":"1"})).await;
+        let before = (fx.count(&blob, "onChange"), fx.count(&plain, "onChange"));
+        assert_eq!(fx.run("alice", "run", &fx.home(), &format!("rmbat {blob}\nrmbat {plain}")), ["ok", "ok"], "[{n}]");
+        assert_eq!(fx.count(&blob, "onChange"), before.0 + 1, "[{n}] atomic: one onChange");
+        assert_eq!(fx.count(&plain, "onChange"), before.1, "[{n}] atomic: a no-op announces nothing");
+    }
+}
+
+/// Run rmbat of a hidden object and of an absent path as who (at a cap, a caller that may neither read nor write
+/// the hidden one) under each commit level: both answer not-found, alike.
+async fn hidden_vs_absent_rmbat(fx: &Fx, n: &str, who: &str, hidden: &str, free: &str) {
+    let out = fx.run(who, "run", &fx.home(), &format!("rmbat {hidden}\nrmbat {free}"));
+    assert_eq!(code(&out[0]), "not-found", "[{n}] {out:?}");
+    assert_eq!(norm(&out[0], hidden), norm(&out[1], free), "[{n}] a hidden object answers as an absent path: {out:?}");
+    assert!(fx.has_blob_keys(hidden), "[{n}] the bytes stay");
+}
+
+/// At the per-owner object-count cap the answer for a hidden object is still the absent-path answer.
+async fn orb_rmbat_hidden_object_at_object_cap_is_not_found() {
+    for atomic in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores: Vec<(&str, Arc<dyn Store>)> = vec![
+            ("mem", Arc::new(crate::store::MemStore::with_caps(Some(3), None))),
+            ("fs", Arc::new(crate::store::FsStore::open_with_caps(dir.path(), Some(3), None).expect("FsStore"))),
+        ];
+        for (name, store) in stores {
+            let n = format!("{name} atomic={atomic}");
+            let cfg = if atomic { Cfg::implicit().atomic() } else { Cfg::implicit() };
+            let fx = Fx::new(store, cfg).await;
+            let who = unique_owner("i3c");
+            let tok = token(&who);
+            let (hidden, free) = (fx.p("i3c-hidden"), fx.p("i3c-free"));
+            fx.seed_blob(&hidden, "png-bytes").await;
+            fx.repolicy(&hidden, OWNER_ONLY);
+            for i in 0..3 {
+                fx.must_put(&tok, &fx.p(&format!("i3c-own{i}")), r#"{"a":"1"}"#).await;
+            }
+            let over = fx.put(&tok, &fx.p("i3c-over"), r#"{"a":"1"}"#).await;
+            assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] control: the caller is at its count cap: {}", over.body);
+            hidden_vs_absent_rmbat(&fx, &n, &who, &hidden, &free).await;
+        }
+    }
+}
+
+/// The same at the per-owner storage cap.
+async fn orb_rmbat_hidden_object_at_storage_cap_is_not_found() {
+    for atomic in [false, true] {
+        for b in crate::tests::storage_quota_tests::backends(100) {
+            let n = format!("{} atomic={atomic}", b.name);
+            let cfg = if atomic { Cfg::implicit().atomic() } else { Cfg::implicit() };
+            let fx = Fx::new(b.store.clone(), cfg).await;
+            let who = unique_owner("i3s");
+            let tok = token(&who);
+            let (hidden, free, own) = (fx.p("i3s-hidden"), fx.p("i3s-free"), fx.p("i3s-own"));
+            fx.seed_blob(&hidden, "png-bytes").await;
+            fx.repolicy(&hidden, OWNER_ONLY);
+            let r = fx.call("PUT", &own, Some(&tok), Some("image/png"), &"x".repeat(100)).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] setup: the caller holds 100 bytes: {}", r.body);
+            let over = fx.call("PUT", &fx.p("i3s-over"), Some(&tok), Some("image/png"), "y").await;
+            assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] control: at the storage cap: {}", over.body);
+            hidden_vs_absent_rmbat(&fx, &n, &who, &hidden, &free).await;
+        }
+    }
+}
+
+/// Bytes a tree committed stay pinned for it after a remove-bytes (ADR-0152 D3), as after a delete, so a later write
+/// of the tree does not fit under a 100-byte cap: bound removal by a child, and a foreign one by the parent.
+async fn orb_remove_bytes_of_committed_blob_stays_pinned() {
+    let Some(wasm) = have_probe() else { return };
+    for b in crate::tests::storage_quota_tests::backends(100) {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        deploy_probe_pair(&fx, &wasm);
+        let owner = unique_owner("i4p");
+        let (home, p, third, q) = (fx.p("i4p-home"), fx.p("i4p-p"), fx.p("i4p-third"), fx.p("i4p-q"));
+        for path in [&home, &p, &third, &q] {
+            fx.seed_raw(path, &owner, json!({"a":"1"}), OPEN);
+        }
+        let (first, second, third_text) = (blob70('a'), blob70('b'), blob70('c'));
+        let out = fx.run(
+            &owner,
+            "wrun",
+            &home,
+            &format!("call {p}:wrun2 setb text/plain {first}\ncall {p}:wrun2 rmb\nsetbat {third} text/plain {second}"),
+        );
+        assert_eq!((out[0].as_str(), out[1].as_str()), ("ok", "ok"), "[{n}] control: {out:?}");
+        assert!(!fx.has_blob_keys(&p), "[{n}] control: the removal took effect");
+        assert_eq!(code(&out[2]), "quota", "[{n}] bound: the committed bytes stay pinned: 70 + 70 > 100: {out:?}");
+        let out = fx.run(
+            &owner,
+            "wrun",
+            &home,
+            &format!("call {q}:wrun2 setb text/plain {second}\nrmbat {q}\nsetbat {third} text/plain {third_text}"),
+        );
+        assert_eq!((out[0].as_str(), out[1].as_str()), ("ok", "ok"), "[{n}] control: {out:?}");
+        assert!(!fx.has_blob_keys(&q), "[{n}] control: the foreign removal took effect");
+        assert_eq!(code(&out[2]), "quota", "[{n}] foreign: the committed bytes stay pinned: {out:?}");
+    }
+}
+
+/// remove-bytes and remove-bytes-at answer on a reserved delegation path and on a secrets-mount path as set-bytes
+/// and set-bytes-at do there, whether or not an object is stored, and change nothing.
+async fn orb_remove_bytes_on_reserved_paths_answers_as_set_bytes() {
+    let Some(wasm) = have_probe() else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit().mount()).await;
+        fx.deploy_probe(&wasm);
+        let (g_held, g_free) = (format!("tokens/grants/{}", fx.root), format!("tokens/grants/{}f", fx.root));
+        fx.seed_raw(&g_held, "alice", json!({"a":"1"}), OPEN);
+        let (m_held, m_free) = ("ws/w1/secrets/held".to_string(), "ws/w1/secrets/free".to_string());
+        fx.seed_raw(&m_held, "alice", json!({"k":"v"}), OPEN);
+        for path in [&g_held, &g_free, &m_held, &m_free] {
+            let out = fx.run(
+                "alice",
+                "wrun",
+                &fx.home(),
+                &format!("setbat {path} text/plain x\nrmbat {path}"),
+            );
+            assert!(out[0].starts_with("ERR:"), "[{n}] control: set-bytes-at is refused at {path}: {out:?}");
+            assert_eq!(out[1], out[0], "[{n}] rmbat answers {path} as setbat does: {out:?}");
+        }
+        assert!(!fx.has_blob_keys(&g_held) && !fx.has_blob_keys(&m_held), "[{n}] nothing changed");
+        assert!(!fx.exists(&g_free) && !fx.exists(&m_free), "[{n}] nothing was created");
+        assert_eq!(fx.purges.load(std::sync::atomic::Ordering::SeqCst), 0, "[{n}] no backend value was purged");
+    }
+}
+
+#[test]
+fn orb_review_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        orb_remove_bytes_sees_a_blob_committed_after_the_snapshot,
+        orb_remove_bytes_announce_is_one_switch,
+        orb_rmbat_hidden_object_at_object_cap_is_not_found,
+        orb_rmbat_hidden_object_at_storage_cap_is_not_found,
+        orb_remove_bytes_of_committed_blob_stays_pinned,
+        orb_remove_bytes_on_reserved_paths_answers_as_set_bytes,
+    );
+}
