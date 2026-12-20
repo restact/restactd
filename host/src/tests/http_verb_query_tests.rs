@@ -64,7 +64,11 @@ fn record(st: &Arc<AppState>, route: &str) -> Option<DeploymentRecord> {
 }
 
 fn names(v: &Value) -> Vec<String> {
-    v.as_array().unwrap_or_else(|| panic!("expected an array, got {v}")).iter().map(|s| s.as_str().expect("string").to_string()).collect()
+    v.as_array()
+        .unwrap_or_else(|| panic!("expected an array, got {v}"))
+        .iter()
+        .map(|s| s.as_str().expect("string").to_string())
+        .collect()
 }
 
 fn warnings(r: &R) -> String {
@@ -93,7 +97,8 @@ async fn request_only_names_are_refused_before_resolution_on_every_host() {
             }
         }
         // E1 tells the client where a credential goes.
-        let r = call(&st, "GET", &format!("/act/{}:nosuch?access_token=x", uniq("q1")), "application/json", Vec::new()).await;
+        let r = call(&st, "GET", &format!("/act/{}:nosuch?access_token=x", uniq("q1")), "application/json", Vec::new())
+            .await;
         assert!(r.text.contains("Authorization header"), "[{label}] {}", r.text);
         assert!(r.text.contains("never in the URL"), "[{label}] {}", r.text);
     }
@@ -126,7 +131,10 @@ async fn a_declaration_is_stored_deduped_in_order_with_the_star_apart() {
         let r = deploy(&st, &format!("verb={route}&kind=function&{q}")).await;
         assert_eq!(r.status, StatusCode::CREATED, "{q}: {}", r.text);
         let j = serde_json::to_value(record(&st, &route).expect("record").http.expect("http")).expect("json");
-        assert!(j.get("request_query").is_none() && j.get("request_query_any").is_none(), "{q}: a record that declares none serialises as before: {j}");
+        assert!(
+            j.get("request_query").is_none() && j.get("request_query_any").is_none(),
+            "{q}: a record that declares none serialises as before: {j}"
+        );
     }
 }
 
@@ -137,15 +145,20 @@ async fn each_invalid_declaration_is_refused_with_its_own_detail() {
     assert_eq!(ok.status, StatusCode::CREATED, "control: {}", ok.text);
     let seventeen = (1..=17).map(|i| format!("p{i}")).collect::<Vec<_>>().join(",");
     let sixteen_and_star = format!("{},*", (1..=16).map(|i| format!("p{i}")).collect::<Vec<_>>().join(","));
-    let ok = deploy(&st, &format!("verb={}:sixteen&kind=function&http=true&request_query={sixteen_and_star}", uniq("q4"))).await;
+    let ok =
+        deploy(&st, &format!("verb={}:sixteen&kind=function&http=true&request_query={sixteen_and_star}", uniq("q4")))
+            .await;
     assert_eq!(ok.status, StatusCode::CREATED, "16 names and the star deploy: {}", ok.text);
     let cases: Vec<(String, &str, String)> = vec![
         ("kind=function&request_query=tag".into(), "request_query", "without http=true".into()),
-        ("kind=function&http=true&request_query=tag&http_produces=text/csv&verify=sig".into(), "request_query", "verify".into()),
         (format!("kind=function&http=true&request_query={seventeen}"), "request_query", "more than 16".into()),
         ("kind=function&http=true&request_query=a,,b".into(), "request_query", "1 to 64 unreserved".into()),
         ("kind=function&http=true&request_query=a%20b".into(), "request_query", "1 to 64 unreserved".into()),
-        (format!("kind=function&http=true&request_query={}", "k".repeat(65)), "request_query", "1 to 64 unreserved".into()),
+        (
+            format!("kind=function&http=true&request_query={}", "k".repeat(65)),
+            "request_query",
+            "1 to 64 unreserved".into(),
+        ),
         ("kind=function&http=true&request_query=input".into(), "request_query", "cannot be declared".into()),
         ("kind=function&http=true&request_query=access_token".into(), "request_query", "cannot be declared".into()),
         ("kind=function&http=true&request_query=_x".into(), "request_query", "cannot be declared".into()),
@@ -197,6 +210,27 @@ async fn an_html_function_without_the_star_gets_the_advisory() {
     assert!(!warnings(&r).contains("request_query"), "a non-html function never gets it: {}", r.text);
 }
 
+/// A signature covers the body and not the query, so a verify-gated verb declares no query parameter. This is the
+/// record-level check, so it also holds when verify joins a verb that already declares one.
+#[test]
+fn a_verify_gated_record_may_not_declare_query_parameters() {
+    let verify = crate::http_verb::VerifyDecl {
+        scheme: "github".into(),
+        secret: "ws/1/secrets/s".into(),
+        accepted_by: "alice".into(),
+    };
+    let mut h = HttpDecl { verify: Some(verify), ..Default::default() };
+    let check = |h: &HttpDecl| {
+        crate::http_verb::check_record("a:b", true, Some(h), &[], &[crate::policy::Subject::Public], "alice", false)
+    };
+    check(&h).expect("control: a verify-gated verb that declares none is valid");
+    for (names, any) in [(vec!["tag".to_string()], false), (Vec::new(), true)] {
+        (h.request_query, h.request_query_any) = (names, any);
+        let e = check(&h).expect_err("a declared query parameter is refused");
+        assert!(e.contains("request_query") && e.contains("verify-gated"), "{e}");
+    }
+}
+
 // ---- the token ----------------------------------------------------------------------------------
 
 fn features(st: &Arc<AppState>) -> Vec<String> {
@@ -219,7 +253,11 @@ async fn with_the_switch_off_the_parameter_is_unknown_but_the_core_refusal_holds
     let r = deploy(&st, &format!("verb={}:off&kind=function&request_query=tag", uniq("q7"))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
     let d = r.json["detail"].as_str().unwrap_or("");
-    assert!(d.contains("request_query") && d.contains("verb-http-query"), "the unknown-parameter sentence names the token: {}", r.text);
+    assert!(
+        d.contains("request_query") && d.contains("verb-http-query"),
+        "the unknown-parameter sentence names the token: {}",
+        r.text
+    );
 }
 
 // ---- discovery and OpenAPI (wait on the schema approval) -----------------------------------------
@@ -227,9 +265,9 @@ async fn with_the_switch_off_the_parameter_is_unknown_but_the_core_refusal_holds
 fn find_route<'a>(v: &'a Value, route: &str) -> Option<&'a Value> {
     match v {
         Value::Object(m) => {
-            if m.get("route").and_then(Value::as_str) == Some(route) || m.get("name").and_then(Value::as_str) == Some(route) {
-                if m.contains_key("httpVerb") {
-                    return Some(v);
+            if m.get("route").and_then(Value::as_str) == Some(route) {
+                if let Some(verb) = m.get("verb").filter(|d| d.get("httpVerb").is_some()) {
+                    return Some(verb);
                 }
             }
             m.values().find_map(|c| find_route(c, route))
@@ -242,7 +280,10 @@ fn find_route<'a>(v: &'a Value, route: &str) -> Option<&'a Value> {
 async fn discovery_lists_the_declared_names_then_the_star() {
     let st = on();
     let (a, b) = (format!("{}:dq", uniq("q8")), format!("{}:dn", uniq("q8")));
-    assert_eq!(deploy(&st, &format!("verb={a}&kind=function&http=true&request_query=tag,n,*")).await.status, StatusCode::CREATED);
+    assert_eq!(
+        deploy(&st, &format!("verb={a}&kind=function&http=true&request_query=tag,n,*")).await.status,
+        StatusCode::CREATED
+    );
     assert_eq!(deploy(&st, &format!("verb={b}&kind=function&http=true")).await.status, StatusCode::CREATED);
     let d = call(&st, "GET", "/.well-known/restact", "application/json", Vec::new()).await;
     let da = find_route(&d.json, &a).unwrap_or_else(|| panic!("no descriptor for {a}: {}", d.text));
@@ -257,7 +298,12 @@ async fn discovery_lists_the_declared_names_then_the_star() {
 async fn openapi_lists_a_query_parameter_per_declared_name_and_none_for_the_star() {
     let st = on();
     let route = format!("{}:oq", uniq("q9"));
-    assert_eq!(deploy(&st, &format!("verb={route}&kind=function&http=true&request_query=tag,n,*")).await.status, StatusCode::CREATED);
+    assert_eq!(
+        deploy(&st, &format!("verb={route}&kind=function&http=true&request_query=tag,n,*&input_schema=%7B%22type%22%3A%22object%22%7D"))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
     let doc = call(&st, "GET", "/openapi.json", "application/json", Vec::new()).await;
     let ops: Vec<&Value> = doc.json["paths"]
         .as_object()
@@ -268,7 +314,11 @@ async fn openapi_lists_a_query_parameter_per_declared_name_and_none_for_the_star
         .collect();
     assert_eq!(ops.len(), 1, "{}", doc.json["paths"]);
     let params = ops[0]["parameters"].as_array().expect("parameters");
-    let q: Vec<&str> = params.iter().filter(|p| p["name"] != "input" && p["in"] == "query").map(|p| p["name"].as_str().expect("n")).collect();
+    let q: Vec<&str> = params
+        .iter()
+        .filter(|p| p["name"] != "input" && p["in"] == "query")
+        .map(|p| p["name"].as_str().expect("n"))
+        .collect();
     assert_eq!(q, ["tag", "n"], "no parameter for '*': {params:?}");
     for p in params.iter().filter(|p| p["in"] == "query" && p["name"] != "input") {
         assert_eq!(p["required"], false, "{p}");

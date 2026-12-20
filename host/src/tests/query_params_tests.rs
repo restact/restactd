@@ -68,13 +68,21 @@ fn the_request_only_refusal_names_the_first_offender_in_request_order() {
     // The parameter is bounded: a megabyte name does not echo back.
     let big = format!("_{}=1", "k".repeat(1_000_000));
     let e = r(&big).expect("refused");
-    assert!(e.parameter.chars().count() <= 64 && e.detail.len() < 600, "bounded: {} / {}", e.parameter.len(), e.detail.len());
+    assert!(
+        e.parameter.chars().count() <= 64 && e.detail.len() < 600,
+        "bounded: {} / {}",
+        e.parameter.len(),
+        e.detail.len()
+    );
 }
 
 #[test]
 fn a_function_takes_input_and_an_action_does_not() {
     let q = ParsedQuery::parse("input=hi");
-    assert!(admit(VerbKind::Function, None, &q).expect("a function reads input").is_empty(), "input is read elsewhere, never a declared pair");
+    assert!(
+        admit(VerbKind::Function, None, &q).expect("a function reads input").is_empty(),
+        "input is read elsewhere, never a declared pair"
+    );
     let e = refusal(admit(VerbKind::Action, None, &q));
     assert_eq!(e.parameter, "input");
     assert!(e.detail.contains("'input' is refused on an action"), "{}", e.detail);
@@ -111,7 +119,10 @@ fn declared_names_are_kept_in_request_order_with_repeats() {
     // Names are case-sensitive.
     assert_eq!(refusal(admit(VerbKind::Action, Some(&d), &ParsedQuery::parse("Tag=a"))).parameter, "Tag");
     // A declared name with no value is the empty string.
-    assert_eq!(admit(VerbKind::Action, Some(&d), &ParsedQuery::parse("tag")).expect("ok"), [("tag".into(), String::new())]);
+    assert_eq!(
+        admit(VerbKind::Action, Some(&d), &ParsedQuery::parse("tag")).expect("ok"),
+        [("tag".into(), String::new())]
+    );
     // An empty name is never declared.
     assert_eq!(refusal(admit(VerbKind::Action, Some(&d), &ParsedQuery::parse("=x"))).parameter, "");
 }
@@ -119,7 +130,8 @@ fn declared_names_are_kept_in_request_order_with_repeats() {
 #[test]
 fn star_drops_what_is_undeclared_and_never_what_is_reserved() {
     let d = decl(&["tag"], true);
-    let got = admit(VerbKind::Function, Some(&d), &ParsedQuery::parse("zz=1&tag=a&input=i&yy=%FF")).expect("star accepts");
+    let got =
+        admit(VerbKind::Function, Some(&d), &ParsedQuery::parse("zz=1&tag=a&input=i&yy=%FF")).expect("star accepts");
     assert_eq!(got, [("tag".into(), "a".into())], "undeclared names are dropped, even with a non-UTF-8 value");
     // The refusals of the core hold under '*'.
     for raw in ["_x=1", "access_token=a", "%5Fx=1"] {
@@ -141,7 +153,9 @@ fn a_declared_value_must_be_utf_8() {
     assert!(e.detail.contains("not UTF-8"), "{}", e.detail);
     // A non-UTF-8 name is undeclared, not a decoding failure of a declared one.
     let plain = decl(&["tag"], false);
-    assert!(refusal(admit(VerbKind::Function, Some(&plain), &ParsedQuery::parse("%FF=1"))).detail.contains("not declared"));
+    assert!(refusal(admit(VerbKind::Function, Some(&plain), &ParsedQuery::parse("%FF=1")))
+        .detail
+        .contains("not declared"));
 }
 
 #[test]

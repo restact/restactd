@@ -40,6 +40,8 @@ fn names(v: &Value) -> Vec<String> {
 
 fn decl(headers: &[&str], produces: &[&str], redirects: Redirects) -> HttpDecl {
     HttpDecl {
+        request_query: Vec::new(),
+        request_query_any: false,
         request_headers: headers.iter().map(|s| s.to_string()).collect(),
         produces: produces.iter().map(|s| s.to_string()).collect(),
         redirects,

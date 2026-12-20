@@ -401,6 +401,8 @@ fn plant(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind) {
             description: None,
             requires: Vec::new(),
             http: Some(HttpDecl {
+                request_query: Vec::new(),
+                request_query_any: false,
                 request_headers: vec!["x-github-event".to_string()],
                 produces: Vec::new(),
                 redirects: Redirects::None,

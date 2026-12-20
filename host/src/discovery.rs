@@ -589,6 +589,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // every gate reads, so a stored HTTP verb is refused and hidden when it is off.
     if state.http_verbs.is_some() {
         features.push(crate::http_verb::TOKEN_HANDLERS);
+        // Declared query parameters ride the same switch: one field decides both (restactd#2206).
+        features.push(crate::http_verb::TOKEN_QUERY);
     }
     // Webhook verification (ADR-0161 D17): on exactly when the verifier is wired, the field the entry gate reads.
     if state.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) {
@@ -885,6 +887,7 @@ pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
         }
         desc["httpVerb"] = serde_json::json!({
             "requestHeaders": h.request_headers,
+            "requestQuery": h.request_query.iter().map(String::as_str).chain(h.request_query_any.then_some("*")).collect::<Vec<_>>(),
             "produces": produces,
             "redirects": h.redirects.as_str(),
         });
