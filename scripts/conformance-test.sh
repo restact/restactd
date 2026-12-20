@@ -23,7 +23,7 @@ DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
 HTTP=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm  # the HTTP-verb fixture (verb-http-handler)
-HTTP_QUERY=examples/http-probe-gated/target/wasm32-wasip1/release/http_probe_gated.wasm  # the HTTP-verb fixture that also reads query parameters (verb-http-query)
+HTTP_QUERY=examples/http-probe-query/target/wasm32-wasip1/release/http_probe_query.wasm  # the HTTP-verb fixture that also reads query parameters (verb-http-query)
 OBJPROBE=examples/obj-probe-wscope-sdk/target/wasm32-wasip2/release/obj_probe_wscope_sdk.wasm  # the write-scope checks' stranger's action (invocation-write-scope)
 OBJPROBE_EVENT=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm  # the publish check's probe (imports event)
 BYTES=examples/bytes-sdk/target/wasm32-wasip2/release/bytes_sdk.wasm
@@ -96,7 +96,7 @@ build_guest component demo || { echo "demo build failed"; exit 2; }
 build_guest component word-count || { echo "word-count build failed"; exit 2; }
 build_guest component netizen --target wasm32-wasip2 || { echo "netizen build failed"; exit 2; }
 build_guest component http-probe || { echo "http-probe build failed"; exit 2; }
-build_guest component http-probe-gated || { echo "http-probe-gated build failed"; exit 2; }
+build_guest component http-probe-query || { echo "http-probe-query build failed"; exit 2; }
 build_guest sdk obj-probe-wscope-sdk || { echo "obj-probe-wscope-sdk build failed"; exit 2; }
 build_guest sdk obj-probe-sdk || { echo "obj-probe-sdk build failed"; exit 2; }
 build_guest sdk bytes-sdk || { echo "bytes-sdk build failed"; exit 2; }

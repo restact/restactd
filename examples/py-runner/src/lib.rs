@@ -1075,10 +1075,12 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
             Ok(v) => ret(opt_string_to_obj(v)),
             Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
         }),
-        "query_all" if on(REQUEST_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| match request::query_all(&n) {
-            Ok(v) => ret(string_list(v)),
-            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-        }),
+        "query_all" if on(REQUEST_INSTANCE) => {
+            with_strs(function_name, args, ["name"], |[n]| match request::query_all(&n) {
+                Ok(v) => ret(string_list(v)),
+                Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+            })
+        }
         "set_status" if on(RESPONSE_INSTANCE) => set_status_call(args),
         "set_header" if on(RESPONSE_INSTANCE) => {
             with_strs(function_name, args, ["name", "value"], |[n, v]| unit_result(response::set_header(&n, &v)))

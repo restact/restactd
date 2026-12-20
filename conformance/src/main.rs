@@ -16,7 +16,7 @@
 //! deploying fixtures (assume they exist), and fixture component paths
 //! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_HTTP` / `RESTACT_FIX_HTTP_QUERY` / `RESTACT_FIX_OBJPROBE` / `RESTACT_FIX_OBJPROBE_EVENT` /
 //! `RESTACT_FIX_BYTES` / `RESTACT_FIX_COUNTER`; unset, each falls back to `<exe dir>/../share/restact-conformance/fixtures/` (`demo.wasm`,
-//! `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `http_probe_gated.wasm`, `obj_probe_wscope_sdk.wasm`, `obj_probe_sdk.wasm`, `bytes_sdk.wasm`, `counter.js`).
+//! `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `http_probe_query.wasm`, `obj_probe_wscope_sdk.wasm`, `obj_probe_sdk.wasm`, `bytes_sdk.wasm`, `counter.js`).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -463,7 +463,7 @@ fn fix_path(var: &str) -> Option<std::path::PathBuf> {
         "RESTACT_FIX_NET" => "netizen.wasm",
         "RESTACT_FIX_COUNTER" => "counter.js",
         "RESTACT_FIX_HTTP" => "http_probe.wasm",
-        "RESTACT_FIX_HTTP_QUERY" => "http_probe_gated.wasm",
+        "RESTACT_FIX_HTTP_QUERY" => "http_probe_query.wasm",
         "RESTACT_FIX_OBJPROBE" => "obj_probe_wscope_sdk.wasm",
         "RESTACT_FIX_OBJPROBE_EVENT" => "obj_probe_sdk.wasm",
         "RESTACT_FIX_BYTES" => "bytes_sdk.wasm",
@@ -5842,7 +5842,7 @@ fn httpv_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Res
     )
 }
 
-/// `httpv_upload` of the fixture that also imports the query reads (`RESTACT_FIX_HTTP_QUERY`).
+/// `httpv_upload` of the fixture that also imports `request.query` and `query-all` (`RESTACT_FIX_HTTP_QUERY`); only a check that reads a parameter needs it.
 fn httpq_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Resp, String> {
     let wasm = fixture("RESTACT_FIX_HTTP_QUERY")?;
     c.send(
@@ -7287,8 +7287,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             Ok(())
         });
         r.run("OPT/HTTPV-QUERY-REFUSE", tok, |c| {
-            httpq_deploy(c, "httpv-qx:fn", "function", "&request_query=tag")?;
-            httpq_deploy(c, "httpv-qx:act", "action", "&request_query=tag")?;
+            httpv_deploy(c, "httpv-qx:fn", "function", "&request_query=tag")?;
+            httpv_deploy(c, "httpv-qx:act", "action", "&request_query=tag")?;
             let ops = serde_json::json!([{"op": "body", "value": "httpv-q-ran-marker"}]);
             let refused = |r: &Resp, name: &str, what: &str| -> Result<(), String> {
                 vnd_problem(r, 400, "invalid-input").map_err(|e| format!("{what}: {e}"))?;
@@ -7359,7 +7359,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
                 .map_err(|e| format!("a parameter named * without the star declared: {e}"))
         });
         r.run("OPT/HTTPV-QUERY-DEPLOY", tok, |c| {
-            httpq_deploy(c, "httpv-qd:ok", "action", "&request_query=tag")?;
+            httpv_deploy(c, "httpv-qd:ok", "action", "&request_query=tag")?;
             let seventeen = (1..=17).map(|i| format!("p{i}")).collect::<Vec<_>>().join(",");
             let vectors: Vec<(String, &str)> = vec![
                 ("&http=true&request_query=input".into(), "request_query"),
@@ -7371,7 +7371,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
                 ("&request_query=tag".into(), "request_query"),
             ];
             for (q, name) in vectors {
-                let r = httpq_upload(c, "httpv-qd:bad", "action", &q)?;
+                let r = httpv_upload(c, "httpv-qd:bad", "action", &q)?;
                 vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{q}: {e}"))?;
                 detail_names(&r, name).map_err(|e| format!("{q}: {e}"))?;
             }
@@ -7397,7 +7397,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             r.absent("OPT/HTTPV-QUERY-FRAMES", "composition");
         }
         r.run("OPT/HTTPV-QUERY-DISCOVERY", tok, |c| {
-            httpq_deploy(c, "httpv-qdisc:fn", "function", "&request_query=tag,n,*")?;
+            httpv_deploy(c, "httpv-qdisc:fn", "function", "&request_query=tag,n,*")?;
             let d = c.send("GET", "/.well-known/restact", &[], None)?;
             let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
             let found = v["verbs"]

@@ -232,7 +232,8 @@ pub mod http {
         pub fn query(name: &str) -> Result<Option<String>, Error> {
             raw::query(name)
         }
-        /// Every value of a declared query parameter, in the order sent; empty when the request lacks it.
+        /// Every value of a declared query parameter, in the order sent; empty when the request lacks it. An
+        /// undeclared name is `invalid-input`.
         pub fn query_all(name: &str) -> Result<Vec<String>, Error> {
             raw::query_all(name)
         }

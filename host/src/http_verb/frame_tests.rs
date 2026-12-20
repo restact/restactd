@@ -379,5 +379,5 @@ fn a_frame_no_request_started_sees_no_value() {
 fn a_long_undeclared_name_is_cut_in_the_detail() {
     let name = "é".repeat(100);
     let e = query_frame(&[], &[], Spelling::Component).call_query(&name).unwrap_err();
-    assert!(e.len() < 300, "{}", e.len());
+    assert!(e.contains(&"é".repeat(32)) && !e.contains(&"é".repeat(33)), "{e}");
 }

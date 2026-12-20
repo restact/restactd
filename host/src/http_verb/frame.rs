@@ -467,8 +467,8 @@ impl HttpFrame {
     }
 
     /// The values the request sent for the declared query parameter `name`, in request order.
-    fn query_values(&self, name: &str) -> Vec<&str> {
-        self.query.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect()
+    fn query_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.query.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
     /// `request.header`: a declared name reads the pair the root frame was handed, or none (every other
@@ -489,7 +489,7 @@ impl HttpFrame {
     /// `request.query` (`query-all` with `all`): the values of a declared parameter this frame was handed,
     /// none when it saw no request or the request lacks the name. A name the verb did not declare, and every
     /// name for a verb that is not an HTTP verb, is an error and never a request value (ADR-0161 D6).
-    fn query_read(&self, name: &str, all: bool) -> Result<Vec<&str>, String> {
+    fn query_read<'a>(&'a self, name: &'a str, all: bool) -> Result<impl Iterator<Item = &'a str>, String> {
         let call = self.spelling.call(if all { HttpCall::RequestQueryAll } else { HttpCall::RequestQuery });
         let shown = shown_name(name);
         match &self.rules {
@@ -502,11 +502,11 @@ impl HttpFrame {
     }
 
     pub(crate) fn call_query(&self, name: &str) -> Result<Option<String>, String> {
-        self.query_read(name, false).map(|v| v.first().map(|s| (*s).to_string()))
+        self.query_read(name, false).map(|mut v| v.next().map(str::to_string))
     }
 
     pub(crate) fn call_query_all(&self, name: &str) -> Result<Vec<String>, String> {
-        self.query_read(name, true).map(|v| v.into_iter().map(str::to_string).collect())
+        self.query_read(name, true).map(|v| v.map(str::to_string).collect())
     }
 
     /// Keep the first refusal; a later one never replaces it.

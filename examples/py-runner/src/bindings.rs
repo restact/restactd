@@ -332,8 +332,9 @@ pub mod rest_act {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// The first value of a query parameter that the verb declared
-            /// in `request_query`, or none when the request lacks it. An
-            /// undeclared name is an error (`invalid-input`).
+            /// in `request_query`; none when the request does not carry
+            /// it. An undeclared name is an error (`invalid-input`) that
+            /// names `request_query`. Feature `verb-http-query`.
             pub fn query(name: &str) -> Result<Option<_rt::String>, InvocationError> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -433,9 +434,10 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Every value of a declared query parameter, in the order sent;
-            /// empty when the request lacks it. An undeclared name is an
-            /// error (`invalid-input`).
+            /// Every value of a declared query parameter, in the order
+            /// sent; an empty list when the request does not carry it.
+            /// An undeclared name is an error, as for `query`. Feature
+            /// `verb-http-query`.
             pub fn query_all(
                 name: &str,
             ) -> Result<_rt::Vec<_rt::String>, InvocationError> {

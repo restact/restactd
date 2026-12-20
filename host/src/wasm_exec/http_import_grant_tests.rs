@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::http_probe::{gated_probe_bytes, probe_bytes};
+use super::http_probe::{gated_probe_bytes, probe_bytes, query_probe_bytes};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -121,19 +121,34 @@ fn the_conformance_probe_imports_no_gated_op() {
 }
 
 /// The second fixture carries every op that needs a token of its own, so a host test that exercises
-/// `publish`, `set-at-if`, `remove`, `set-bytes-at` or `request.query` deploys it.
+/// `publish`, `set-at-if`, `remove` or `set-bytes-at` deploys it.
 #[test]
 fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
     let got = plugin_imports(&gated_probe_bytes());
     let all = want(&[
         ("types", &[]),
-        ("request", &["method", "header", "query", "query-all"]),
+        ("request", &["method", "header"]),
         ("response", &["set-status", "set-header", "set-content-type"]),
         ("event", &["publish"]),
         ("object", &["set", "set-at", "set-at-if", "remove", "remove-at", "set-bytes-at"]),
         ("compose", &["invoke"]),
     ]);
     assert_eq!(got, all, "examples/http-probe-gated lost or gained an import");
+}
+
+/// The query conformance fixture adds `request.query` and `query-all` (`verb-http-query`) to the base probe and imports
+/// nothing behind any other token, so a server that advertises `verb-http-query` alone accepts it.
+#[test]
+fn the_query_probe_imports_only_the_query_reads_beyond_the_base_probe() {
+    let got = plugin_imports(&query_probe_bytes());
+    let allowed = want(&[
+        ("types", &[]),
+        ("request", &["method", "header", "query", "query-all"]),
+        ("response", &["set-status", "set-header", "set-content-type"]),
+        ("object", &["set", "set-at"]),
+        ("compose", &["invoke"]),
+    ]);
+    assert_eq!(got, allowed, "examples/http-probe-query lost or gained an import");
 }
 
 /// The write-scope conformance fixture: `object` only, no `event`, no gated object function.
