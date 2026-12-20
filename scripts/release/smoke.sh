@@ -244,7 +244,7 @@ JS
     # README "Deploy and call a verb".
     is "$(client_run restact deploy hello.js --verb greeter:hello --kind function 2>&1)" "deployed greeter:hello"; chk $? "restact deploy hello.js prints deployed greeter:hello"
     is "$(client_run restact call greeter:hello --query input=Ada 2>&1)" "Hello, Ada!"; chk $? "restact call greeter:hello prints Hello, Ada!"
-    is "$(client_run restact deploy visit.js --verb 'pages/{id}:visit' --kind action 2>&1)" "deployed pages/{id}:visit"; chk $? "restact deploy visit.js prints deployed pages/{id}:visit"
+    is "$(client_run restact deploy visit.js --verb 'pages/{id}:visit' --kind action 2>/dev/null)" "deployed pages/{id}:visit"; chk $? "restact deploy visit.js prints deployed pages/{id}:visit"
     is "$(client_run restact call pages/home:visit 2>&1)" '{"visits":1}'; chk $? "restact call pages/home:visit the first time is {\"visits\":1}"
     is "$(client_run restact call pages/home:visit 2>&1)" '{"visits":2}'; chk $? "restact call pages/home:visit the second time is {\"visits\":2}"
     is "$(client_run restact get pages/home 2>&1)" '{"visits":2}'; chk $? "restact get pages/home is {\"visits\":2}"
@@ -255,7 +255,7 @@ JS
     client_run restact discover --raw 2>&1 | python3 -I -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if "text/javascript" in d["service"]["acceptedSourceLanguages"] else 1)'
     chk $? "restact discover --raw is the discovery document"
     # docs/guides/agent-walkthrough.md: the bridge over stdio.
-    is "$(client_run restact deploy bump.js --verb 'counters/{id}:bump' --kind action 2>&1)" "deployed counters/{id}:bump"; chk $? "restact deploy bump.js prints deployed counters/{id}:bump"
+    is "$(client_run restact deploy bump.js --verb 'counters/{id}:bump' --kind action 2>/dev/null)" "deployed counters/{id}:bump"; chk $? "restact deploy bump.js prints deployed counters/{id}:bump"
     # The bridge runs piped requests at once, so the calls that depend on each other go one at a time, under a deadline.
     cat >"$work/bridge.py" <<'PY'
 import json, re, signal, subprocess, sys

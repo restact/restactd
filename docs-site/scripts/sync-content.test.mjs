@@ -136,7 +136,9 @@ function setup(manifest) {
 }
 const run = (root, out, ...extra) =>
   spawnSync(process.execPath, [SYNC, '--root', root, '--manifest', path.join(root, 'manifest.json'), '--out', out,
-    '--c4-dir', path.join(root, 'c4'), '--repo-url', REPO, '--base', '/restactd', ...extra], { encoding: 'utf8' });
+    '--c4-dir', path.join(root, 'c4'), '--repo-url', REPO, '--base', '/restactd', ...extra],
+    // A release build exports DOCS_REF; these cells assert the default ref.
+    { encoding: 'utf8', env: { ...process.env, DOCS_REF: '' } });
 
 test('CLI: writes pages with frontmatter, converted body, wipes stale output, keeps index.mdx and 404.md', () => {
   const { root, out } = setup();
