@@ -1427,7 +1427,7 @@ cli call hooks:recv --query anything=1 --input z
 rc_is "a star verb takes any other name" 0
 eq "...and it was sent" 1 "$(rlast POST /act/hooks:recv q:anything)"
 unsent "none of the refused calls sent a function call" GET /act/hooks:feed "$n0"
-[ "$(rcount POST /act/hooks:recv)" = "$((n1 + 2))" ] && ok "none of the refused calls sent an action call" || bad "a refused --query call reached the host: $(rcount POST /act/hooks:recv) POSTs, wanted $((n1 + 2))"
+[ "$(rcount POST /act/hooks:recv)" = "$((n1 + 1))" ] && ok "none of the refused calls sent an action call" || bad "a refused --query call reached the host: $(rcount POST /act/hooks:recv) POSTs, wanted $((n1 + 1))"
 fdisc full
 cli call docs:summarize --accept text/plain
 eq "--accept" text/plain "$(rlast GET /act/docs:summarize h:accept)"
