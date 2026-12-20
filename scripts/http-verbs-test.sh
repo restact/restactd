@@ -591,6 +591,7 @@ query_order_matrix() { # query_order_matrix <label> <iso>: HS256, two principals
   A="$(mint alice)"; Bo="$(mint bob)"
   odep() { curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ran"; }' "$B/act/modules?verb=$1&kind=$2&lang=text/javascript&wall_ms=30000$3"; }
   oc() { curl -gs -w '\n%{http_code}' -X "$2" -H "Authorization: Bearer $1" "${@:4}" "$B$3"; }
+  ohdep() { curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Content-Type: text/javascript' --data-binary "$4" "$B/act/modules?verb=$1&kind=$2&lang=text/javascript&http=true&wall_ms=30000$3"; }
   r="$(odep pv:fn function '')"; expect "[$p] deploy alice's private function" 201 '' '' "$r"
   r="$(oc "$A" GET /act/pv:fn)"; expect "[$p] control: alice runs it" 200 'ran' '' "$r"
   a="$(oc "$Bo" GET /act/pv:fn)"; b="$(oc "$Bo" GET '/act/pv:fn?zz=1')"
@@ -610,11 +611,38 @@ query_order_matrix() { # query_order_matrix <label> <iso>: HS256, two principals
   seen="$(oc "$A" GET /operations)"
   b="$(oc "$A" POST '/act/kq:act?zz=1' -H 'Prefer: respond-async' -d x)"; expect "[$p] respond-async with an undeclared parameter is a synchronous 400" 400 "'zz'" '' "$b"
   r="$(oc "$A" GET /operations)"; [ "$r" = "$seen" ] && ok "[$p] ... and created no operation" || bad "[$p] the refused async start changed the operation list: '$seen' vs '$r'"
+
+  # The same answers for an HTTP verb: private HTTP function and action, a public HTTP action, a bare-path accessor.
+  r="$(ohdep ph:fn function '' 'function handle(i){ return {body: "hf"}; } function invoke(i){ return "hf"; }')"; expect "[$p] deploy alice's private HTTP function" 201 '' '' "$r"
+  r="$(ohdep ph:act action '' 'function handle(i){ return {body: "ha"}; }')"; expect "[$p] deploy alice's private HTTP action" 201 '' '' "$r"
+  r="$(oc "$A" GET /act/ph:fn)"; expect "[$p] control: alice runs the HTTP function" 200 'hf' '' "$r"
+  a="$(oc "$Bo" GET /act/ph:fn)"; b="$(oc "$Bo" GET '/act/ph:fn?zz=1')"
+  case "$(status_of "$a")" in 400|2??) bad "[$p] control: bob must be refused by the HTTP function, got $a";; *) ok "[$p] control: bob is refused by the HTTP function ($(status_of "$a"))";; esac
+  [ "$a" = "$b" ] && ok "[$p] an HTTP function: execute-denied answer is the same with an undeclared parameter" || bad "[$p] HTTP function execute-denied answers differ: '$a' vs '$b'"
+  a="$(oc "$Bo" POST /act/ph:act -d x)"; b="$(oc "$Bo" POST '/act/ph:act?zz=1' -d x)"
+  case "$(status_of "$a")" in 400|2??) bad "[$p] control: bob must be refused by the HTTP action, got $a";; *) ok "[$p] control: bob is refused by the HTTP action ($(status_of "$a"))";; esac
+  [ "$a" = "$b" ] && ok "[$p] an HTTP action: execute-denied answer is the same with an undeclared parameter" || bad "[$p] HTTP action execute-denied answers differ: '$a' vs '$b'"
+
+  r="$(ohdep kq:hact action '&exec=public' 'function handle(i){ return {body: "kh"}; }')"; expect "[$p] deploy a public HTTP action" 201 '' '' "$r"
+  a="$(oc "$A" POST /act/kq:hact -H 'Idempotency-Key: h1' -d x)"; expect "[$p] a keyed HTTP call runs" 200 'kh' '' "$a"
+  b="$(oc "$A" POST '/act/kq:hact?zz=1' -H 'Idempotency-Key: h1' -d x)"; expect "[$p] the HTTP key's replay with an added parameter is 400, not the stored answer" 400 "'zz'" 'kh' "$b"
+  b="$(oc "$A" POST /act/kq:hact -H 'Idempotency-Key: h1' -d x)"; expect "[$p] control: the same HTTP key without the parameter is the replay" 200 'kh' '' "$b"
+
+  # A bare path dispatched to an HTTP accessor refuses no undeclared name (that rule belongs to the object data plane),
+  # so a keyed write gets the answer the unkeyed one does.
+  r="$(ohdep 'qacc/%7Bid%7D:update' action '&exec=public' 'function handle(i){ return {body: "acc"}; }')"; expect "[$p] deploy an HTTP accessor that declares nothing" 201 '' '' "$r"
+  a="$(oc "$A" PUT '/act/qacc/1?zz=1' -H 'Content-Type: application/json' -d '{"k":"v"}')"; expect "[$p] control: an unkeyed accessor write with an undeclared name runs" 200 'acc' '' "$a"
+  b="$(oc "$A" PUT '/act/qacc/1?zz=1' -H 'Content-Type: application/json' -H 'Idempotency-Key: a1' -d '{"k":"v"}')"
+  [ "$a" = "$b" ] && ok "[$p] a keyed accessor write with an undeclared name gets the unkeyed answer" || bad "[$p] keyed and unkeyed accessor writes differ: '$a' vs '$b'"
+  a="$(oc "$A" PUT '/act/qacc/1?input=x' -H 'Content-Type: application/json' -d '{"k":"v"}')"
+  b="$(oc "$A" PUT '/act/qacc/1?input=x' -H 'Content-Type: application/json' -H 'Idempotency-Key: a2' -d '{"k":"v"}')"
+  [ "$a" = "$b" ] && ok "[$p] ... and with ?input=x" || bad "[$p] keyed and unkeyed accessor writes with input differ: '$a' vs '$b'"
   stop_host
 
   fresh_data
   start_host_edge ${iso:+RESTACT_ISOLATION=process} RESTACT_QUOTA_CALLS=6 || return 1
   r="$(odep qq:act action '&exec=public')"; expect "[$p] deploy under a calls quota of 6" 201 '' '' "$r"
+  r="$(ohdep qq:hact action '&exec=public' 'function handle(i){ return {body: "qh"}; }')"; expect "[$p] ... and an HTTP action" 201 '' '' "$r"
   seen=0
   for i in $(seq 1 14); do
     r="$(oc "$A" POST /act/qq:act -d x)"
@@ -622,6 +650,21 @@ query_order_matrix() { # query_order_matrix <label> <iso>: HS256, two principals
   done
   [ "$seen" = 1 ] && ok "[$p] control: the quota is exhausted (429 after $i calls)" || bad "[$p] control: the quota never tripped"
   r="$(oc "$A" POST '/act/qq:act?zz=1' -d x)"; expect "[$p] an exhausted per-tenant quota is 429, not 400" 429 '' '' "$r"
+  r="$(oc "$A" POST '/act/qq:hact?zz=1' -d x)"; expect "[$p] ... for an HTTP action too" 429 '' '' "$r"
+  stop_host
+}
+
+query_held() { # query_held <label> [KEY=VAL...]: a deployed HTTP verb the host no longer serves
+  local p="$1" r; shift
+  say "[$p] declared query parameters: a held verb"
+  fresh_data
+  start_host_idhdr "$@" || return 1
+  r="$(qdep hv:act action '&request_query=tag' 'function handle(i){ return {body: "ran"}; }')"; expect "[$p] deploy an HTTP action declaring tag" 201 '' '' "$r"
+  r="$(call POST '/act/hv:act?tag=a' -d '{}')"; expect "[$p] control: it runs while handlers are on" 200 'ran' '' "$r"
+  start_host_idhdr RESTACT_VERB_HTTP_HANDLERS=0 "$@" || return 1
+  r="$(call POST /act/hv:act -d '{}')"; expect "[$p] held: 501 without a parameter" 501 'verb-http' 'ran' "$r"
+  r="$(call POST '/act/hv:act?zz=1' -d '{}')"; expect "[$p] held: 501 with an added parameter, not 400" 501 'verb-http' 'ran' "$r"
+  r="$(call POST '/act/hv:act?tag=a' -d '{}')"; expect "[$p] held: 501 with a declared parameter" 501 'verb-http' 'ran' "$r"
   stop_host
 }
 
@@ -704,6 +747,8 @@ if [ "$have_js" = 1 ]; then
   query_matrix q-iso RESTACT_ISOLATION=process
   query_off q-off-inproc
   query_off q-off-iso RESTACT_ISOLATION=process
+  query_held q-held-inproc
+  query_held q-held-iso RESTACT_ISOLATION=process
   if command -v openssl >/dev/null 2>&1; then
     query_order_matrix q-order-inproc ""
     query_order_matrix q-order-iso 1

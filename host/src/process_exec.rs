@@ -258,7 +258,8 @@ impl HttpRun {
         required: Option<VerbKind>,
         principal: &Principal,
     ) -> Result<Self, InvokeError> {
-        let pinned = deployment_pin(exec, route)?; // `ExecutorReaders` is the ReadersResolver, so a `readers:` matcher resolves here as in the run's own gate.
+        let pinned = deployment_pin(exec, route)?;
+        // `ExecutorReaders` is the ReadersResolver, so a `readers:` matcher resolves here as in the run's own gate.
         let exec_readers = crate::executors::ExecutorReaders(exec);
         let readers = crate::request::RequestScopedReaders(&exec_readers);
         let may_execute = pinned.as_ref().is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &readers));

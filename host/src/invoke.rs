@@ -251,10 +251,11 @@ pub(crate) async fn invoke_op(
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
         let account = CostAccount::principal(principal.label());
-        if let Some(e) = st.exec.query_refusal(&route2, required, &principal, &account, &query) {
-            return Err(e);
-        }
         crate::request::with_request(reqctx2, || {
+            // Inside the request scope, so the check and the run's execute gate share one `readers:` lookup (ADR-0108 D7).
+            if let Some(e) = st.exec.query_refusal(&route2, required, &principal, &account, &query) {
+                return Err(e);
+            }
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
                     crate::write_scope::with_invoke_write_scope(write_scope, || {
@@ -491,8 +492,8 @@ struct QueryCheck {
 
 impl QueryCheck {
     /// `None` for a query with nothing to admit, so the common call carries no check.
-    fn of(kind: VerbKind, query: &ParsedQuery) -> Option<Self> {
-        (!query.is_trivial_for(kind)).then(|| Self { kind, query: Arc::new(query.clone()) })
+    fn of(kind: VerbKind, query: &Arc<ParsedQuery>) -> Option<Self> {
+        (!query.is_trivial_for(kind)).then(|| Self { kind, query: query.clone() })
     }
 }
 
@@ -1203,7 +1204,8 @@ pub(crate) async fn invoke_http_action(
             &principal,
             &key,
             true,
-            entry.raw_query().and_then(|q| QueryCheck::of(VerbKind::Action, q)),
+            // An accessor entry's undeclared names are the object data plane's to refuse, so a keyed write is not checked here.
+            entry.raw_query().filter(|_| !entry.is_accessor()).and_then(|q| QueryCheck::of(VerbKind::Action, q)),
         )
         .await
         {

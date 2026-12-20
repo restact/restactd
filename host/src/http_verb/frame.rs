@@ -94,8 +94,8 @@ impl HttpEntry {
 
     /// The request's decoded query while the entry still holds it: what a gate that answers without running the
     /// verb admits against the record.
-    pub(crate) fn raw_query(&self) -> Option<&crate::query_params::ParsedQuery> {
-        self.raw_query.as_deref()
+    pub(crate) fn raw_query(&self) -> Option<&std::sync::Arc<crate::query_params::ParsedQuery>> {
+        self.raw_query.as_ref()
     }
 
     /// The declared query pairs a root frame reads, to ship to a worker.
@@ -353,7 +353,8 @@ impl HttpFrame {
     /// The root frame: the entry's request.
     pub(crate) fn root(entry: &HttpEntry) -> Self {
         let headers = if entry.kind == EntryKind::Route { entry.fields.clone() } else { Vec::new() };
-        let query = if entry.kind == EntryKind::Facet { Vec::new() } else { entry.query.clone() };
+        let query =
+            if matches!(entry.kind, EntryKind::Route | EntryKind::Accessor) { entry.query.clone() } else { Vec::new() };
         Self { root: true, method: entry.method.clone(), headers, query, ..Self::blank() }
     }
 

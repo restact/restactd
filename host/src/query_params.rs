@@ -21,9 +21,16 @@ pub(crate) struct QueryParam {
 }
 
 /// A raw query, decoded once; repeats keep request order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ParsedQuery {
     params: Vec<QueryParam>,
+}
+
+// A bare path does not refuse `access_token` until the data plane's own rule lands, so a value may be a credential.
+impl std::fmt::Debug for ParsedQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ParsedQuery({} params)", self.params.len())
+    }
 }
 
 /// Why a call's query is refused: a `400 invalid-input` whose problem names `parameter` as its source.

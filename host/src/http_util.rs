@@ -391,15 +391,17 @@ pub(crate) fn query_param_problem(verb: &str, r: &crate::query_params::QueryRefu
 fn problem_with_parameter(status: StatusCode, code: &str, detail: String, verb: &str, parameter: &str) -> Response {
     let mut body = problem_value(status, code, detail, verb);
     body["errors"] = serde_json::json!([{ "source": { "parameter": parameter } }]);
-    let mut resp = problem(status, code, String::new(), verb);
-    *resp.body_mut() = Body::from(serde_json::to_vec(&body).unwrap_or_default());
-    resp
+    problem_response(status, &body)
 }
 
 /// RFC 9457 Problem Details response with a `restact_code`.
 pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Response {
-    let body = problem_value(status, code, detail, verb);
-    let mut resp = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
+    problem_response(status, &problem_value(status, code, detail, verb))
+}
+
+/// The Problem Details response for `body`, with the headers its status carries.
+fn problem_response(status: StatusCode, body: &serde_json::Value) -> Response {
+    let mut resp = Response::new(Body::from(serde_json::to_vec(body).unwrap_or_default()));
     *resp.status_mut() = status;
     resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
     // MOD-E2: a `401` MUST carry a `WWW-Authenticate` challenge (RFC 9110 §11 / RFC

@@ -798,7 +798,7 @@ impl WasmtimeExecutor {
 
     /// The refusal of `q` for a `required` call of the verb `route` resolves to, or `None` when the call is to
     /// go on and get its ordinary answer: no definition, a caller its execute policy does not admit, a kind that
-    /// differs, or an `account` over its quota. So a caller who may not run the verb gets the answer it would get
+    /// differs, a verb the server holds (it requires a feature no longer advertised), or an `account` over its quota. So a caller who may not run the verb gets the answer it would get
     /// without the parameter (restactd#2206). It reads the policy, so call it off the reactor.
     pub fn query_refusal(
         &self,
@@ -815,7 +815,9 @@ impl WasmtimeExecutor {
         let resolved = resolve_route_def(&self.ctx.registry, object_path, verb).ok()?;
         let dv = &resolved.0;
         let readers = crate::request::RequestScopedReaders(&self.ctx);
-        if dv.kind != required
+        // A held verb (one needing a feature this host no longer advertises) is answered 501 at the run.
+        if self.ctx.unadvertised_required(&dv.requires).is_some()
+            || dv.kind != required
             || !dv.policy.allows(Action::Execute, principal, &readers)
             || self.ctx.quotas.exceeded_account(account).is_some()
         {

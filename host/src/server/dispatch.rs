@@ -437,8 +437,8 @@ async fn handle_act_inner(
                     });
                     if let Some(route) = resolved {
                         // An HTTP accessor reads the parameters it declared; no undeclared name is refused on a bare
-                        // path, and a non-HTTP accessor is handed no query.
-                        let query = Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
+                        // path, and a non-HTTP accessor is handed no query, so only the HTTP branches parse it.
+                        let query = || Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
                         // A write an accessor serves can't honour a precondition (the
                         // accessor, not the host, decides what is stored), and a request
                         // that carries one must not be run as if it were unconditional:
@@ -468,7 +468,7 @@ async fn handle_act_inner(
                                         &state,
                                         &route,
                                         crate::http_verb::frame::HttpEntry::accessor(method.as_str())
-                                            .with_query(query.clone()),
+                                            .with_query(query()),
                                         principal,
                                         input,
                                         pre,
@@ -508,7 +508,7 @@ async fn handle_act_inner(
                                         &state,
                                         &route,
                                         crate::http_verb::frame::HttpEntry::accessor(method.as_str())
-                                            .with_query(query.clone()),
+                                            .with_query(query()),
                                         principal,
                                         idem,
                                         body,
