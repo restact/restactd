@@ -489,8 +489,7 @@ pub(crate) struct ExecCtx {
     /// from authentication. `Strict` until set, so an unset executor can only refuse more.
     object_binding: crate::policy::ObjectBinding,
     /// This host provides `object.delete`/`object.delete-at` (feature `object-delete`). The upload gate reads it, so a
-    /// host that lacks the feature refuses a component importing them; it is the one switch an advertisement of the
-    /// feature would read.
+    /// host that lacks the feature refuses a component importing them.
     object_delete_supported: bool,
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`); `None` is no cap. Enforced on the
     /// HTTP management plane only, in the parent process.
@@ -3455,7 +3454,7 @@ impl HostState {
         self.write_refusal()?;
         refuse_unstorable(None, &name, &[&value])?;
         self.bound_scope_refusal(&name)?;
-        if self.path_closed(&self.bound_write_target(&name)) {
+        if self.bound_member_closed(&name) {
             return Err(write_after_delete_refusal());
         }
         // Decide first (immutable view of the buffer + the shared enforcement core),
@@ -3760,6 +3759,7 @@ impl HostState {
         data::write_stateless_refusal(&ctx.registry, &target, &crate::store::Attrs::new())
             .map_err(invoke_error_to_ie)?;
         let sha = crate::store::sha256_hex(&data);
+        let len = data.len() as u64;
         if bound {
             self.stage_bound_blob(&target, ct, data, sha)?;
         } else if self.atomic() {
@@ -3785,6 +3785,13 @@ impl HostState {
             )
             .map_err(object_write_error_to_ie)?;
             cs.superseded_by_conditional(&target);
+            // Read back, as a staged blob's landing is: a commit can drop its write and still answer Ok.
+            if ctx.store.storage_cap().is_some() {
+                let landed = ctx.store.get_attrs(&target).ok().filter(|a| a.str_of("$blob") == Some(sha.as_str()));
+                if let Some(owner) = landed.and_then(|a| data::blob_row_owner(&a, &self.principal)) {
+                    cs.note_conditional_blob(&target, owner, len);
+                }
+            }
         }
         Ok(())
     }
@@ -4235,8 +4242,9 @@ impl HostState {
 // Each refusal rule is one small function here, shared by every call site.
 
 /// A write to a path this frame deleted is a conflict, and the path stays closed for the rest of the frame. A
-/// bound delete closes only the bound object's own path: a `shared` member of the verb lives on its definition
-/// object (`bound_write_target`), so it stays readable and writable after the delete.
+/// bound delete closes the bound object's own members, decided by property scope (`bound_member_closed`): a
+/// `shared` member lives on the verb's definition object, which a literal route makes the bound object itself,
+/// so it stays readable and writable after the delete.
 fn write_after_delete_refusal() -> InvocationError {
     ie("conflict", "the object was deleted earlier in this invocation".into())
 }
@@ -4278,16 +4286,26 @@ fn commit_bound_delete(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std
     if d.pending_create {
         return Ok(());
     }
-    match ctx.object_delete_as(&d.object_path, principal, ctx.verb_delete_mode(), None) {
+    let entered = std::cell::Cell::new(false);
+    match ctx.object_delete_as_tracked(&d.object_path, principal, ctx.verb_delete_mode(), None, &entered) {
         Err(InvokeError::NotFound) => Err(commit_time_not_found()),
-        // The delete body returns no trap of its own, so one here is the coordinator failing to take the object's
-        // lock: a store failure at commit, as for every other commit.
-        Err(e @ InvokeError::Trap(_)) => Err(lock_failure(&e)),
+        // A lock the coordinator could not take never ran the body: a store failure at commit, as for every other
+        // commit. An error from the body stays what it is.
+        Err(e) if !entered.get() => Err(lock_failure(&e)),
         other => other,
     }
 }
 
 impl HostState {
+    /// A write of `name` on the bound object is closed when the bound object's path is deleted and `name` is not a
+    /// `shared` member. Decided by the property's scope, not by the path it lands on: a `shared` member lives on the
+    /// definition object, which is the bound object itself for a literal route.
+    fn bound_member_closed(&self, name: &str) -> bool {
+        let Some(d) = self.data.as_ref() else { return false };
+        d.closed_paths.contains(&d.object_path)
+            && !matches!(self.ctx.registry.resolve_property(&d.object_path, name), Some((p, _, _)) if p.scope == PropScope::Shared)
+    }
+
     /// This frame deleted `path`, the bound object or another.
     fn path_closed(&self, path: &str) -> bool {
         self.data.as_ref().is_some_and(|d| d.closed_paths.contains(path))
@@ -4322,8 +4340,8 @@ impl HostState {
         let Some(path) = self.data.as_ref().map(|d| d.object_path.clone()) else {
             return Err(ie("forbidden", "object-data state unavailable".into()));
         };
-        self.delete_path_refusal(&path)?;
         self.scope_refusal(&path)?;
+        self.delete_path_refusal(&path)?;
         {
             let Some(d) = self.data.as_ref() else {
                 return Err(ie("forbidden", "object-data state unavailable".into()));
@@ -4343,7 +4361,7 @@ impl HostState {
             }
         }
         if let Some(d) = self.data.as_mut() {
-            // A blob staged by `set-bytes` goes with the object: the residency ledger drops its hold now.
+            // A blob staged by `set-bytes` goes with the object: its hold is dropped, its bytes stay pinned for the tree.
             self.call_stack.release_hold(&mut d.blob_holds, &path);
             d.deleted = true;
             d.closed_paths.insert(path);
@@ -4366,13 +4384,14 @@ impl HostState {
         if self.data.as_ref().is_some_and(|d| d.object_path == path) {
             return self.delete_value();
         }
-        self.delete_path_refusal(&path)?;
         self.scope_refusal(&path)?;
+        self.delete_path_refusal(&path)?;
         if self.path_closed(&path) {
             return Err(removal_after_delete_refusal());
         }
         let mode = self.ctx.verb_delete_mode();
         self.ctx.object_delete_as(&path, &self.principal, mode, None).map_err(object_write_error_to_ie)?;
+        self.call_stack.committed_blob_removed(&path);
         if let Some(d) = self.data.as_mut() {
             // A deleted holder no longer gives the bound object its inherited values: resolve them afresh.
             let gone: Vec<String> =
@@ -4500,7 +4519,7 @@ impl rest_act::plugin::object::Host for HostState {
         }
         // Before the stateful step 4 below, so a target outside the scope answers alike whether or not it exists.
         self.bound_scope_refusal(&name)?;
-        if self.path_closed(&self.bound_write_target(&name)) {
+        if self.bound_member_closed(&name) {
             return Err(removal_after_delete_refusal());
         }
         let decision = {
@@ -6576,6 +6595,10 @@ fn invoke_core_resolved(
                     // A failed frame landed nothing, so there is nothing to read back.
                     let landed =
                         if r.is_ok() && !discarded { landed_blobs(ctx, &d.blob_holds) } else { HashSet::new() };
+                    // The bound delete removed a blob the tree may have committed: it stays pinned.
+                    if r.is_ok() && !discarded && d.deleted && !d.pending_create {
+                        call_stack.committed_blob_removed(&d.object_path);
+                    }
                     call_stack.end_frame(&d.blob_holds, &landed);
                 }
                 // An HTTP frame's events go out after its commit, and only a successful one (ADR-0161 D10).
@@ -7959,6 +7982,8 @@ struct InflightBytes {
     credit: HashMap<String, u64>,
     paths: HashMap<String, (String, u64, u32)>,
     committed: HashMap<String, (String, u64)>,
+    /// The blob a conditional `set-bytes-at` committed at its call, by path: read only by a delete of the path.
+    conditional: HashMap<String, (String, u64)>,
 }
 
 /// The held paths whose write actually landed: the row read back after the commit names the frame's blob.
@@ -8048,15 +8073,39 @@ impl CallStack {
     }
 
     /// A conditional `set-bytes-at` replaced `path`'s blob. If the tree had committed that blob it stays
-    /// pinned but is no longer the path's committed one, so it goes back into `through`; the write's own
-    /// blob is not recorded (it is freed when replaced). The commit also took the pre-tree blob out of
-    /// `held`, so a frame still staging the path loses its credit for it (released once: the frame's
-    /// later landing and release find a zero base).
+    /// pinned but is no longer the path's committed one, so it goes back into `through`; the write's own blob is
+    /// not recorded (it is freed when replaced). The commit also took the pre-tree blob out of `held`, so a frame
+    /// still staging the path loses its credit for it (released once: the frame's later landing and release find
+    /// a zero base).
     fn superseded_by_conditional(&self, path: &str) {
         let mut l = self.inflight.lock_safe();
         if let Some((o, old)) = l.committed.remove(path) {
             *l.through.entry(o).or_insert(0) += old;
         }
+        Self::release_credit(&mut l, path);
+    }
+
+    /// A delete or `remove-bytes` removed `path`'s blob: whatever blob the tree committed there, at a frame's landing or at a call,
+    /// stays pinned (ADR-0152 D3) and goes back into `through`.
+    fn committed_blob_removed(&self, path: &str) {
+        let mut l = self.inflight.lock_safe();
+        if let Some((o, n)) = l.conditional.remove(path) {
+            *l.through.entry(o).or_insert(0) += n;
+        }
+        if let Some((o, old)) = l.committed.remove(path) {
+            *l.through.entry(o).or_insert(0) += old;
+        }
+        Self::release_credit(&mut l, path);
+    }
+
+    /// A conditional `set-bytes-at` committed `len` bytes at `path` at the call. The write checks read nothing from
+    /// this, so the rise rule is unchanged; only a later delete of the path puts the bytes back.
+    fn note_conditional_blob(&self, path: &str, owner: String, len: u64) {
+        self.inflight.lock_safe().conditional.insert(path.to_string(), (owner, len));
+    }
+
+    /// The pre-tree blob at `path` left `held`: a frame still staging it loses its credit for it.
+    fn release_credit(l: &mut InflightBytes, path: &str) {
         if let Some(h) = l.paths.get_mut(path) {
             let (booked, base) = (h.0.clone(), std::mem::take(&mut h.1));
             if let Some(c) = l.credit.get_mut(&booked) {
@@ -8065,14 +8114,14 @@ impl CallStack {
         }
     }
 
-    /// A frame drops its own hold on `path` before it ends: the blob it staged there will not land, so the bytes
-    /// leave `through` and the path's credit is released with its last hold.
+    /// A frame drops its own hold on `path` before it ends: the blob it staged there will not land. Its bytes stay in
+    /// `through` until the tree ends (ADR-0152 D3), as for a frame that does not land; only the path's credit is
+    /// released with its last hold.
     fn release_hold(&self, holds: &mut HashMap<String, (String, u64, String)>, path: &str) {
-        let Some((owner, len, _)) = holds.remove(path) else { return };
-        let mut l = self.inflight.lock_safe();
-        if let Some(t) = l.through.get_mut(&owner) {
-            *t = t.saturating_sub(len);
+        if holds.remove(path).is_none() {
+            return;
         }
+        let mut l = self.inflight.lock_safe();
         let Some(h) = l.paths.get_mut(path) else { return };
         h.2 = h.2.saturating_sub(1);
         if h.2 == 0 {

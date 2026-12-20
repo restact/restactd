@@ -999,7 +999,12 @@ async fn od_bound_delete_at_literal_route_leaves_shared_member_writable() {
         let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
         let o = fx.p("lib/x");
         fx.seed(&o, json!({"a":"1"})).await;
-        let out = fx.run("alice", "run", &o, "set cnt 1\ndel\nget cnt\nset cnt 2\nget cnt\nrm cnt\nset cnt 3\nset a 9\nrm a\nget a");
+        let out = fx.run(
+            "alice",
+            "run",
+            &o,
+            "set cnt 1\ndel\nget cnt\nset cnt 2\nget cnt\nrm cnt\nset cnt 3\nset a 9\nrm a\nget a",
+        );
         assert_eq!(
             &out[..7],
             ["ok", "ok", "1", "ok", "2", "ok", "ok"],
@@ -2017,12 +2022,8 @@ async fn orb_delete_keeps_staged_bytes_pinned() {
         fx.seed_raw(&o, &owner, json!({"a":"1"}), OPEN);
         fx.seed_raw(&other, &owner, json!({"a":"1"}), OPEN);
         let (first, second) = (blob70('a'), blob70('b'));
-        let out = fx.run(
-            &owner,
-            "wrun",
-            &o,
-            &format!("setb text/plain {first}\ndel\nsetbat {other} text/plain {second}"),
-        );
+        let out =
+            fx.run(&owner, "wrun", &o, &format!("setb text/plain {first}\ndel\nsetbat {other} text/plain {second}"));
         assert_eq!(out[1], "ok", "[{n}] {out:?}");
         assert_eq!(code(&out[2]), "quota", "[{n}] the discarded 70 bytes stay pinned: 70 + 70 > 100: {out:?}");
         assert!(!fx.blob_present(&crate::store::sha256_hex(second.as_bytes())), "[{n}] the second blob never landed");
@@ -2050,9 +2051,7 @@ async fn orb_delete_at_of_committed_blob_stays_pinned() {
             &owner,
             "wrun",
             &home,
-            &format!(
-                "call {home}:wrun2 setbat {p} text/plain {first}\ndelat {p}\nsetbat {third} text/plain {second}"
-            ),
+            &format!("call {home}:wrun2 setbat {p} text/plain {first}\ndelat {p}\nsetbat {third} text/plain {second}"),
         );
         assert_eq!(out[0], "ok", "[{n}] control: the child's write landed: {out:?}");
         assert!(fx.has_blob_keys(&p) || !fx.exists(&p), "[{n}] control: {out:?}");
@@ -2257,11 +2256,7 @@ impl crate::coordinator::Coordinator for RefusingCoordinator {
     fn stripe_of(&self, key: &str) -> usize {
         self.0.stripe_of(key)
     }
-    fn with_locks(
-        &self,
-        keys: &[&str],
-        body: &mut dyn FnMut() -> Result<(), InvokeError>,
-    ) -> Result<(), InvokeError> {
+    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         if !self.1.load(std::sync::atomic::Ordering::SeqCst) {
             return self.0.with_locks(keys, body);
         }
@@ -2299,7 +2294,8 @@ fn od_bound_delete_commit_lock_refusal_answers_unavailable() {
     )
     .expect("executor");
     exec.set_object_binding(ObjectBinding::Implicit);
-    let root = format!("od9{}", uniq("m9").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase());
+    let root =
+        format!("od9{}", uniq("m9").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase());
     let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
     spec.granted_data = true;
     spec.data_properties = vec![PropertyDef {
@@ -2323,9 +2319,11 @@ fn od_bound_delete_commit_lock_refusal_answers_unavailable() {
     armed.store(false, std::sync::atomic::Ordering::SeqCst);
     match r {
         Err(InvokeError::Unavailable(_)) => {}
-        other => panic!("a lock the coordinator refuses at the delete's commit must answer unavailable (503): {other:?}"),
+        other => {
+            panic!("a lock the coordinator refuses at the delete's commit must answer unavailable (503): {other:?}")
+        }
     }
     assert!(store.get_attrs(&o).map(|a| !a.is_empty()).unwrap_or(false), "the object stays");
     let shared = store.get_attrs(&format!("@shared/{root}/{{id}}")).unwrap_or_default();
-    assert!(shared.get("cnt").is_none(), "the shared write did not commit: {shared:?}");
+    assert!(!shared.contains_key("cnt"), "the shared write did not commit: {shared:?}");
 }

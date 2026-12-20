@@ -991,14 +991,34 @@ impl ExecCtx {
         mode: CascadeMode,
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
+        self.object_delete_as_tracked(object_path, principal, mode, pre, &std::cell::Cell::new(false))
+    }
+
+    /// [`Self::object_delete_as`], recording in `entered` whether the locked body ran, so a caller can tell a lock the
+    /// coordinator could not take from an error the body returned.
+    pub(crate) fn object_delete_as_tracked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        mode: CascadeMode,
+        pre: Option<&crate::Preconditions>,
+        entered: &std::cell::Cell<bool>,
+    ) -> std::result::Result<(), InvokeError> {
         refuse_over_cap(object_path)?;
         // Reserved internal keys are not client-addressable objects (a
         // `DELETE /act/@shared/<def>` would forge component-private state, review C1).
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
         }
-        let pre_delete_read =
-            self.object_delete_locked(object_path, principal, mode, pre, &mut |_| Ok(()), &mut |_| Ok(()))?;
+        let pre_delete_read = self.object_delete_locked_tracked(
+            object_path,
+            principal,
+            mode,
+            pre,
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            entered,
+        )?;
         // The onDelete bus event was already recorded inside the lock (restact#983). The lock is
         // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
         // the lock; a non-reentrant std mutex). Then fire it under registrant authority
@@ -1128,6 +1148,29 @@ impl ExecCtx {
         pre_check: &mut DeletePreStep<'_>,
         pre_step: &mut DeletePreStep<'_>,
     ) -> std::result::Result<Arc<crate::policy::PreDeleteRead>, InvokeError> {
+        self.object_delete_locked_tracked(
+            object_path,
+            principal,
+            mode,
+            pre,
+            pre_check,
+            pre_step,
+            &std::cell::Cell::new(false),
+        )
+    }
+
+    /// [`Self::object_delete_locked`], setting `entered` once the coordinator has the lock and the body runs.
+    #[allow(clippy::too_many_arguments)] // the shared body plus its one probe
+    pub(crate) fn object_delete_locked_tracked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        mode: CascadeMode,
+        pre: Option<&crate::Preconditions>,
+        pre_check: &mut DeletePreStep<'_>,
+        pre_step: &mut DeletePreStep<'_>,
+        entered: &std::cell::Cell<bool>,
+    ) -> std::result::Result<Arc<crate::policy::PreDeleteRead>, InvokeError> {
         // The existence/policy gate + cascade + delete all run under the object's
         // write lock (ADR-0050: per-process today, a cross-node `pg_advisory_lock` on
         // the PostgreSQL backend), so the decision can't race a concurrent
@@ -1139,6 +1182,7 @@ impl ExecCtx {
         // `onDelete` hook's registrant check decides on it after the lock is released (ADR-0159 D4).
         let mut carried_read: Option<Arc<crate::policy::PreDeleteRead>> = None;
         self.coordinator.with_locks(&[object_path], &mut || {
+            entered.set(true);
             // restact#205: a store error is a fault (503), never an empty "absent".
             let attrs = self.store.get_attrs(object_path).map_err(|_| {
                 InvokeError::Unavailable("the object store could not be read".to_string())
