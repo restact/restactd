@@ -145,9 +145,8 @@ One operation: a single, bounded, non-streaming completion, `complete(completion
 result<completion, invocation-error>`, defined in `wit/llm.wit`. The request names the connector by
 path and carries `system`, `messages` (role `user` or `assistant`, string `content`), an optional
 `model` (must be in the connector's `models.allowed` if present), `max-output-tokens` (clamped to the
-host ceiling, never raised past it) and `temperature`. The result carries the assistant `text`, `dropped-content` (true when the host left a non-text block of the
-provider's response out of `text`; not a refusal), a
-protocol-normalized `stop-reason` (`end` | `max-tokens` | `stop-sequence` | `other`), the `model` the
+host ceiling, never raised past it) and `temperature`. The result carries the assistant `text`, `dropped-content` (true when the host left a
+non-text block of the provider's response out of `text`; not a refusal), a protocol-normalized `stop-reason` (`end` | `max-tokens` | `stop-sequence` | `other`), the `model` the
 counterparty reports having used, and `usage` (token counts, an optional vendor-estimated
 `estimated-usd-micros`, and the `meter-tier` that produced it). Every refusal is a structured
 `invocation-error` with a stable code (D8), never a trap, so a verb can degrade.
@@ -566,10 +565,16 @@ contended, in place of `budget-internal-error`. An `llm.complete` that runs afte
 `501 unsupported-feature`, in place of `mediated-egress-unavailable`. `typed-call-unavailable-under-isolation`
 answers `501`.
 
-**Amendment (2026-12-20): `completion` reports dropped content.** The `completion` record gains `dropped-content: bool` after `text` (restact/restact#298, Connectors draft §Model Completion). The host sets it when a non-text block of the provider's response, or a text block whose text is not a string, was left out of `text`. It is not a refusal; `stop-reason` normalization and metering are unchanged and no feature token is added. A breaking WIT edit before the freeze: verbs that import `llm` are rebuilt. D3's runner bindings carry `droppedContent` (JavaScript) and `dropped_content` (Python).
-
 **Amendment (2026-12-04): a record holds the declared grants.**
 A deployment record stores what the deployment declared, and the effective grant is that AND the code's imports (and, for `llm`, a kind other than `function`), so a code-only write or a rollback can raise an effective grant up to the declaration, including a wasm verb's `llm`, and a verify-gated verb whose new code adds an `llm` import is refused `400`.
+
+**Amendment (2026-12-20): `completion` reports dropped content.**
+The `completion` record gains `dropped-content: bool` after `text` (restact/restact#298, Connectors
+draft §Model Completion). The host sets it when it left content of the provider's response out of
+`text`: a non-text block, a text block whose text is not a string, or a `content` member that is not a
+list. It is not a refusal; `stop-reason` normalization and metering are unchanged and no feature token
+is added. A breaking WIT edit before the freeze: compiled verbs that import `llm` are rebuilt. D3's
+runner bindings carry `droppedContent` (JavaScript) and `dropped_content` (Python).
 
 ## What is NOT asked
 

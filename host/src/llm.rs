@@ -1255,7 +1255,9 @@ fn parse_anthropic_response(
     let is_text = |b: &Value| {
         b.get("type").and_then(Value::as_str) == Some("text") && b.get("text").is_some_and(Value::is_string)
     };
-    let dropped_content = v.get("content").and_then(Value::as_array).is_some_and(|blocks| !blocks.iter().all(is_text));
+    // A `content` that is present but not a list was not kept either.
+    let dropped_content =
+        v.get("content").is_some_and(|c| !c.as_array().is_some_and(|blocks| blocks.iter().all(is_text)));
     let text = v
         .get("content")
         .and_then(Value::as_array)
@@ -2724,6 +2726,23 @@ mod tests {
                 assert!(out.dropped_content, "{content}");
             }
         }
+        fn a_content_member_that_is_not_a_list_reports_dropped_content() {
+            for content in [r#""a""#, r#"{"type":"text","text":"a"}"#] {
+                let body = format!(
+                    r#"{{"content":{content},"model":"m","stop_reason":"end_turn","usage":{{"input_tokens":1,"output_tokens":1}}}}"#
+                );
+                let resp = MediatedResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: body.into_bytes(),
+                    truncated: false,
+                    metering: Default::default(),
+                };
+                let out = parse_anthropic_response(resp, None).expect("parses");
+                assert_eq!(out.text, "", "{content}");
+                assert!(out.dropped_content, "{content}");
+            }
+        }
         fn empty_content_array_does_not_report_dropped_content() {
             let body =
                 br#"{"content":[],"model":"m","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#;
@@ -2769,6 +2788,7 @@ mod tests {
             text_only_response_does_not_report_dropped_content,
             response_of_only_non_text_blocks_has_empty_text_and_dropped_content,
             thinking_and_malformed_text_blocks_report_dropped_content,
+            a_content_member_that_is_not_a_list_reports_dropped_content,
             empty_content_array_does_not_report_dropped_content,
             cache_read_tokens_absent_defaults_to_zero,
             unrecognized_stop_reason_maps_to_other,
