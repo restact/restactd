@@ -1,4 +1,4 @@
-//! Deleting a governing anchor (restact/restact#314, restactd#2241, ADR-0199).
+//! Deleting a governing anchor (ADR-0199, restactd#2241).
 //!
 //! An object whose stored `$policy` carries `inherit: true` supplies the whole effective policy
 //! of every descendant that stores none and has no nearer anchor. Deleting it would move those
@@ -14,9 +14,9 @@ use crate::telemetry::facade::TARGET_ANCESTRY;
 /// The `restact_code` of the refusal.
 pub(crate) const ANCHOR_CODE: &str = "governing-anchor";
 
-/// How many descendants one check visits before it fails closed: the bound of the object query scan
-/// and of the ancestor-creation probe.
-pub(crate) const GOVERNED_DESCENDANT_BOUND: usize = 10_000;
+/// How many descendants one check visits before it fails closed: the ancestor-creation probe's bound,
+/// which equals the object query scan's.
+pub(crate) const GOVERNED_DESCENDANT_BOUND: usize = crate::store::FOREIGN_DESCENDANT_BOUND;
 
 /// Rows per store round trip.
 const PAGE: usize = 500;
@@ -67,6 +67,21 @@ impl ExecCtx {
     /// inheritance is on and the object is a governing anchor.
     pub(crate) fn deletes_governing_anchor(&self, attrs: &crate::store::Attrs) -> bool {
         self.policy_inheritance && stores_governing_anchor(attrs)
+    }
+
+    /// Whether `principal` has the authority a delete of this object needs beyond its `delete` list: always,
+    /// unless it is a governing anchor, which also needs the authority to write its `$policy` (ADR-0199).
+    /// The one decision `DELETE` enforces and `?meta=access` reports.
+    pub(crate) fn anchor_delete_authority(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !self.deletes_governing_anchor(attrs) {
+            return Ok(true);
+        }
+        self.may_set_policy(object_path, attrs, principal)
     }
 
     /// Refuse the delete of governing anchor `anchor` while it governs a stored object, or the walk

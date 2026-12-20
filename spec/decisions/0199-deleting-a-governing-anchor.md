@@ -88,6 +88,7 @@ moving a floor "takes owner authority over its `$policy`, or delete authority ov
 
 The change tightens existing behavior without a token (restact/restact CONTRIBUTING, "A wire change"). In this
 repository the only deletes of an anchor that still governed a stored descendant were the ADR-0158 D4 tests
-(`host/src/tests/replay_floor_tests.rs`, `scripts/replay-floor-test.sh`), which now create the descendant after
-the anchor is deleted. No example, script, CLI command, bridge tool or conformance check deleted one, and none
+(`host/src/tests/replay_floor_tests.rs`, `scripts/replay-floor-test.sh`). The Rust tests model the creation race
+with a `FaultStore` hook that makes the descendant query empty for the one delete. The shell suite publishes below
+the anchor on a path that holds no stored object, deletes the anchor, then stores the object. No example, script, CLI command, bridge tool or conformance check deleted one, and none
 deleted an anchor as a non-owner on its `delete` list.

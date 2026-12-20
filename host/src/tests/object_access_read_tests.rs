@@ -186,7 +186,7 @@ fn pol(read: &[&str], write: &[&str], delete: &[&str]) -> String {
     json!({"read": read, "write": write, "delete": delete}).to_string()
 }
 
-const CASES: [&str; 15] = [
+const CASES: [&str; 16] = [
     "default",
     "owner-only",
     "public-read",
@@ -202,6 +202,7 @@ const CASES: [&str; 15] = [
     "ownerless-anchor-owner-cannot-write",
     "ownerless-public-row-under-private-anchor",
     "nested-anchors-different-owners",
+    "anchor-delete-grantee",
 ];
 
 /// Under `RESTACT_GOVERNED_CREATION`, with no anchor: an ownerless row, and an owned one that anchors itself.
@@ -311,6 +312,12 @@ async fn seed(fx: &Fx, case: &str) -> String {
             let obj = format!("{anchor}/obj");
             ownerless_with_policy(fx, &obj, &pol(&["public"], &["owner"], &["owner"]));
             return obj;
+        }
+        "anchor-delete-grantee" => {
+            // edith is on the anchor's `delete` list but may not write its `$policy`, which deleting an anchor also
+            // needs (ADR-0199); the probe is the anchor itself.
+            let p = pol(&["public"], &["owner"], &["owner", "sub:edith"]);
+            fx.must_put(&obj, &format!(r#"{{"k":"v","$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await
         }
         "ownerless-ungoverned" => ownerless(fx, &obj),
         "self-anchored" => fx.must_put(&obj, &with(pol(&["public"], &["owner"], &["owner"]))).await,

@@ -3,8 +3,6 @@
 //! A `DELETE` of an object whose stored `$policy` is marked `inherit` needs the authority a
 //! `$policy` write needs there, beside the `delete` list, and is refused `409`
 //! (`governing-anchor`), removing nothing, while a stored descendant takes its policy from it.
-//! Written before the implementation: against a host without the rule the non-owner's delete and
-//! the owner's delete over a governed descendant both answer `204`.
 //!
 //! Every behaviour test loops [`backends`] (Mem, Fs and, under `--features postgres` with
 //! `RESTACT_DATABASE_URL`, PostgreSQL).
@@ -16,6 +14,7 @@ use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
+use crate::policy::ObjectBinding;
 use crate::store::Store;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
@@ -44,10 +43,17 @@ struct Resp {
 
 impl Fx {
     fn new(store: Arc<dyn Store>, inherit: bool) -> Fx {
+        Fx::bound(store, inherit, ObjectBinding::Implicit)
+    }
+
+    fn bound(store: Arc<dyn Store>, inherit: bool, binding: ObjectBinding) -> Fx {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_policy_inheritance(inherit);
+        // The onDelete boundary is observed on the bus, so it must be published.
+        exec.set_events_enabled(true);
         let exec = Arc::new(exec);
-        let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
+        let st =
+            crate::tests::http_tests::mk_state_bound(exec.clone(), Some(SECRET.to_vec()), Default::default(), binding);
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store;
         st.policy_inheritance = inherit;
@@ -100,6 +106,36 @@ impl Fx {
     async fn status(&self, who: Option<&str>, path: &str) -> StatusCode {
         self.call("GET", path, who, None, "").await.status
     }
+    /// Deploy a JavaScript action at the concrete route `route`.
+    async fn deploy(&self, who: &str, route: &str) -> Resp {
+        let b = Request::builder()
+            .method("POST")
+            .uri(format!("/act/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000&exec=public"))
+            .header(header::AUTHORIZATION, format!("Bearer {who}"))
+            .header(header::CONTENT_TYPE, "text/javascript");
+        let resp = crate::grants::test_router(&self.st)
+            .oneshot(b.body(Body::from(r#"function invoke(i){ return "ran"; }"#)).expect("request"))
+            .await
+            .expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        Resp { status, body: String::from_utf8_lossy(&bytes).to_string() }
+    }
+    /// Status, content type and body, for comparing two refusals whole.
+    async fn call_full(&self, method: &str, path: &str, who: &str) -> (StatusCode, Option<String>, String) {
+        let b = Request::builder()
+            .method(method)
+            .uri(format!("/act/{path}"))
+            .header(header::AUTHORIZATION, format!("Bearer {who}"));
+        let resp = crate::grants::test_router(&self.st)
+            .oneshot(b.body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let status = resp.status();
+        let ctype = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        (status, ctype, String::from_utf8_lossy(&bytes).to_string())
+    }
     fn exists(&self, path: &str) -> bool {
         self.st.store.get_attrs(path).is_ok_and(|m| !m.is_empty())
     }
@@ -120,6 +156,7 @@ async fn ad_a_non_owner_on_the_delete_list_cannot_delete_an_anchor() {
         let fx = Fx::new(b.store.clone(), true);
         // With a governed descendant, and with none: the answer is the same, so it says nothing
         // about what lies below.
+        let mut bodies = Vec::new();
         for (name, with_child) in [("full", true), ("bare", false)] {
             let a = fx.anchor(name, ANCHOR_BOB_DELETES).await;
             let kid = format!("{a}/kid");
@@ -133,7 +170,9 @@ async fn ad_a_non_owner_on_the_delete_list_cannot_delete_an_anchor() {
             if with_child {
                 assert_eq!(fx.status(None, &kid).await, StatusCode::NOT_FOUND, "[{n}] the descendant stays private");
             }
+            bodies.push(r.body.replace(&a, "<P>"));
         }
+        assert_eq!(bodies[0], bodies[1], "[{n}] the 403 differs with a descendant below");
         // Control: the same list on an unmarked object does admit bob.
         let plain = fx.p("plain");
         fx.must_put(
@@ -307,5 +346,238 @@ fn ad_order_exits_and_bound_cases() {
         ad_unmarking_or_a_descendant_policy_lifts_the_refusal,
         ad_without_policy_inheritance_the_delete_list_alone_decides,
         ad_the_check_fails_closed_at_its_bound,
+    );
+}
+
+/// ws (alice, marked) admits bob to create below it.
+const OUTER_ADMITS_BOB: &str =
+    r#"{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+/// The nested anchor ws/agent, owned by bob: bob and alice may read and delete it; carol may delete
+/// but not read.
+const NESTED: &str =
+    r#"{"inherit":true,"read":["owner","sub:alice"],"write":["owner"],"delete":["owner","sub:alice","sub:carol"]}"#;
+
+/// A nested anchor's delete needs the authority its `$policy` write needs there (ADR-0200): the
+/// owner of the anchor above alone, not its own owner, though both are on its `delete` list.
+async fn ad_a_nested_anchor_is_deleted_by_the_owner_of_the_anchor_above() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), true);
+        let carol = token("carol");
+        for (name, with_child) in [("full", true), ("bare", false)] {
+            let ws = fx.anchor(name, OUTER_ADMITS_BOB).await;
+            let agent = format!("{ws}/agent");
+            fx.must_put(&fx.bob, &agent, r#"{"k":"v"}"#).await;
+            fx.must_put(&fx.alice, &agent, &format!(r#"{{"k":"v","$policy":{NESTED}}}"#)).await;
+            let kid = format!("{agent}/kid");
+            if with_child {
+                fx.must_put(&fx.bob, &kid, r#"{"secret":"s"}"#).await;
+            }
+            // Its own owner, who reads it and is on its delete list: the same 403 either way.
+            let r = fx.delete(&fx.bob, &agent).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}/{name}] its own owner: {}", r.body);
+            assert!(!r.body.contains("kid"), "[{n}/{name}] {}", r.body);
+            assert!(fx.exists(&agent), "[{n}/{name}] the nested anchor stands");
+            // A third party on the delete list who may not read it: answered as absent.
+            let there = fx.call("DELETE", &agent, Some(&carol), None, "").await;
+            let absent = fx.call("DELETE", &fx.p("nothing-here"), Some(&carol), None, "").await;
+            assert_eq!(there.status, StatusCode::NOT_FOUND, "[{n}/{name}] a non-reader: {}", there.body);
+            assert_eq!(
+                there.body.replace(&agent, "<P>"),
+                absent.body.replace(&fx.p("nothing-here"), "<P>"),
+                "[{n}/{name}] the two answers differ"
+            );
+            assert!(fx.exists(&agent), "[{n}/{name}] the nested anchor stands");
+            // The outer owner: refused only while the nested anchor governs a descendant.
+            let r = fx.delete(&fx.alice, &agent).await;
+            if with_child {
+                assert_anchor_refusal(n, &r, "kid");
+                assert!(fx.exists(&agent) && fx.exists(&kid), "[{n}/{name}] nothing was removed");
+            } else {
+                assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}/{name}] the outer owner: {}", r.body);
+                assert!(!fx.exists(&agent), "[{n}/{name}] the nested anchor is gone");
+            }
+        }
+    }
+}
+
+#[test]
+fn ad_nested_anchor_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        ad_a_nested_anchor_is_deleted_by_the_owner_of_the_anchor_above,
+    );
+}
+
+/// The authority a strict-binding (cascading) delete needs over the anchor's bound verbs comes
+/// before the anchor rule, and a refused delete removes no verb.
+async fn ad_a_cascading_delete_checks_verb_authority_first_and_removes_nothing_when_refused() {
+    let Some(runner) = crate::tests::anchored_definitions_tests::have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::bound(b.store.clone(), true, ObjectBinding::Strict);
+        crate::bootstrap::bootstrap_js_runner(&fx.st, &runner);
+        let deployed = |route: &str| fx.st.store.deployment(route).expect("deployment read").is_some();
+
+        // bob binds a verb to his own object, which then passes to alice as a marked anchor (as an
+        // operator's reown leaves it): strict binding lets no one bind a verb to another's object.
+        let a = fx.p("foreign");
+        fx.must_put(&fx.bob, &a, r#"{"k":"v"}"#).await;
+        let bobs = format!("{a}:bobs");
+        let d = fx.deploy(&fx.bob, &bobs).await;
+        assert_eq!(d.status, StatusCode::CREATED, "[{n}] setup: bob binds a verb: {}", d.body);
+        let mut attrs = fx.st.store.get_attrs(&a).expect("read the object");
+        attrs.insert("$owner".to_string(), serde_json::Value::from("alice"));
+        attrs.insert("$policy".to_string(), serde_json::Value::from(ANCHOR));
+        fx.st.store.put_attrs(&a, &attrs).expect("hand the object to alice");
+        let kid = format!("{a}/kid");
+        fx.must_put(&fx.alice, &kid, r#"{"k":"v"}"#).await;
+        assert_eq!(fx.status(None, &kid).await, StatusCode::NOT_FOUND, "[{n}] setup: the anchor governs kid");
+        let r = fx.delete(&fx.alice, &a).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] another's bound verb refuses first: {}", r.body);
+        assert!(!r.body.contains("governing-anchor"), "[{n}] {}", r.body);
+        assert!(fx.exists(&a) && fx.exists(&kid) && deployed(&bobs), "[{n}] nothing was removed");
+
+        // Only her own verb is bound: the anchor rule decides, and the verb survives the refusal.
+        let a = fx.anchor("own", ANCHOR).await;
+        let kid = format!("{a}/kid");
+        fx.must_put(&fx.alice, &kid, r#"{"k":"v"}"#).await;
+        let mine = format!("{a}:mine");
+        let d = fx.deploy(&fx.alice, &mine).await;
+        assert_eq!(d.status, StatusCode::CREATED, "[{n}] setup: alice binds a verb: {}", d.body);
+        let r = fx.delete(&fx.alice, &a).await;
+        assert_anchor_refusal(n, &r, "kid");
+        assert!(fx.exists(&a) && fx.exists(&kid), "[{n}] the objects stand");
+        assert!(deployed(&mine), "[{n}] the refused delete removed the bound verb");
+        let invoked = fx.call("POST", &mine, Some(&fx.alice), None, "").await;
+        assert_eq!(invoked.status, StatusCode::OK, "[{n}] the verb still dispatches: {}", invoked.body);
+
+        // With nothing governed the delete cascades.
+        assert_eq!(fx.delete(&fx.alice, &kid).await.status, StatusCode::NO_CONTENT, "[{n}] delete the descendant");
+        let ok = fx.delete(&fx.alice, &a).await;
+        assert_eq!(ok.status, StatusCode::NO_CONTENT, "[{n}] {}", ok.body);
+        assert!(!fx.exists(&a), "[{n}] the anchor is gone");
+        assert!(!deployed(&mine), "[{n}] and its bound verb with it");
+    }
+}
+
+#[test]
+fn ad_strict_binding_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        ad_a_cascading_delete_checks_verb_authority_first_and_removes_nothing_when_refused,
+    );
+}
+
+/// A store fault or a passed deadline in the walk fails the delete closed: the fault's own answer,
+/// never a removal.
+async fn ad_the_walk_fails_closed_on_a_store_fault_or_deadline() {
+    for b in backends() {
+        let n = b.name;
+        let fault = crate::tests::fault_store_tests::FaultStore::new(b.store.clone());
+        let fx = Fx::new(fault.clone(), true);
+        for (case, want, code) in [
+            ("fault", StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            ("deadline", StatusCode::GATEWAY_TIMEOUT, "timeout"),
+        ] {
+            // Self-governed only: a walk that silently read nothing would admit the delete.
+            let a = fx.anchor(case, ANCHOR).await;
+            fx.must_put(&fx.alice, &format!("{a}/own"), &format!(r#"{{"k":"v","$policy":{OWNER_ONLY}}}"#)).await;
+            let before = fault.injected();
+            match case {
+                "fault" => fault.fail_query(),
+                _ => fault.time_out_queries(),
+            }
+            let r = fx.delete(&fx.alice, &a).await;
+            fault.heal();
+            assert!(fault.injected() > before, "[{n}/{case}] the walk never reached the store");
+            assert_eq!(r.status, want, "[{n}/{case}] {}", r.body);
+            assert!(r.body.contains(code), "[{n}/{case}] the code: {}", r.body);
+            assert!(fx.exists(&a), "[{n}/{case}] the anchor stands");
+            let ok = fx.delete(&fx.alice, &a).await;
+            assert_eq!(ok.status, StatusCode::NO_CONTENT, "[{n}/{case}] control, healed: {}", ok.body);
+        }
+    }
+}
+
+/// The walk pages through the store: a nearer anchor at the end of one page still covers its child
+/// at the start of the next, and a governed row past the boundary is still found.
+async fn ad_the_walk_carries_nearer_anchors_across_pages() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), true);
+        let a = fx.anchor("paged", ANCHOR).await;
+        // 499 self-governed rows, then the nearer anchor `q` closes the first 500-row page.
+        let own = serde_json::Value::from(OWNER_ONLY);
+        for i in 0..499 {
+            let mut m = crate::store::Attrs::new();
+            m.insert("k".to_string(), serde_json::Value::from("v"));
+            m.insert("$policy".to_string(), own.clone());
+            fx.st.store.put_attrs(&format!("{a}/p{i:03}"), &m).expect("seed a self-governed row");
+        }
+        let q = format!("{a}/q");
+        fx.must_put(&fx.alice, &q, &format!(r#"{{"k":"v","$policy":{ANCHOR}}}"#)).await;
+        fx.must_put(&fx.alice, &format!("{q}/kid"), r#"{"k":"v"}"#).await;
+        let r_row = format!("{a}/r");
+        fx.must_put(&fx.alice, &r_row, r#"{"k":"v"}"#).await;
+        let r = fx.delete(&fx.alice, &a).await;
+        assert_anchor_refusal(n, &r, "/r");
+        assert_eq!(fx.delete(&fx.alice, &r_row).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        let ok = fx.delete(&fx.alice, &a).await;
+        assert_eq!(ok.status, StatusCode::NO_CONTENT, "[{n}] only q's child is left, which q governs: {}", ok.body);
+    }
+}
+
+/// A delete refused at the bound answers exactly as one refused over a governed descendant: status,
+/// content type and body. Mem only: the bound is ten thousand rows, and the store does not decide it.
+async fn ad_the_bound_refusal_is_the_governed_refusal() {
+    let fx = Fx::new(Arc::new(crate::store::MemStore::new()), true);
+    let bound = fx.anchor("bound", ANCHOR).await;
+    let own = serde_json::Value::from(OWNER_ONLY);
+    // One past the host's bound (10 000 rows visited); a larger bound would admit this delete and fail below.
+    for i in 0..=10_000 {
+        let mut m = crate::store::Attrs::new();
+        m.insert("k".to_string(), serde_json::Value::from("v"));
+        m.insert("$policy".to_string(), own.clone());
+        fx.st.store.put_attrs(&format!("{bound}/o{i:05}"), &m).expect("seed a self-governed row");
+    }
+    let found = fx.anchor("found", ANCHOR).await;
+    fx.must_put(&fx.alice, &format!("{found}/kid"), r#"{"k":"v"}"#).await;
+    let at_bound = fx.call_full("DELETE", &bound, &fx.alice).await;
+    let governed = fx.call_full("DELETE", &found, &fx.alice).await;
+    assert_eq!(at_bound.0, StatusCode::CONFLICT, "the bound refuses: {}", at_bound.2);
+    assert_eq!((at_bound.0, &at_bound.1), (governed.0, &governed.1), "status and content type");
+    assert_eq!(at_bound.2.replace(&bound, "<P>"), governed.2.replace(&found, "<P>"), "the bodies differ");
+}
+
+/// A refused delete publishes no onDelete; the allowed one that follows does.
+async fn ad_a_refused_delete_publishes_no_on_delete() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), true);
+        let on_delete = |topic: &str| {
+            let (events, _live) = fx.exec.event_bus().subscribe(topic, 0);
+            events.iter().filter(|e| e.name == "onDelete").count()
+        };
+        let a = fx.anchor("ev", ANCHOR_BOB_DELETES).await;
+        let kid = format!("{a}/kid");
+        fx.must_put(&fx.alice, &kid, r#"{"k":"v"}"#).await;
+        assert_eq!(fx.delete(&fx.bob, &a).await.status, StatusCode::FORBIDDEN, "[{n}] the authority refusal");
+        assert_anchor_refusal(n, &fx.delete(&fx.alice, &a).await, "kid");
+        assert_eq!(on_delete(&a), 0, "[{n}] a refused delete published an onDelete");
+        assert_eq!(fx.delete(&fx.alice, &kid).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert_eq!(fx.delete(&fx.alice, &a).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert_eq!(on_delete(&a), 1, "[{n}] control: the allowed delete publishes one");
+    }
+}
+
+#[test]
+fn ad_walk_fault_paging_bound_and_event_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        ad_the_walk_fails_closed_on_a_store_fault_or_deadline,
+        ad_the_walk_carries_nearer_anchors_across_pages,
+        ad_the_bound_refusal_is_the_governed_refusal,
+        ad_a_refused_delete_publishes_no_on_delete,
     );
 }

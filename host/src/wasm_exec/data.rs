@@ -661,12 +661,12 @@ impl WasmtimeExecutor {
                 }
                 return Err(InvokeError::Forbidden(format!("may not delete object '{object_path}'")));
             }
-            // restact#314: deleting a governing anchor changes the effective policy of what it governs,
+            // ADR-0199: deleting a governing anchor changes the effective policy of what it governs,
             // as a `$policy` write does, so it needs that authority beside the `delete` list, whether
             // or not anything lies below (the answer must not say). Decided with the delete authority,
             // before any stored state is compared.
             let anchor = self.ctx.deletes_governing_anchor(&attrs);
-            if anchor && !self.ctx.may_set_policy(object_path, &attrs, principal)? {
+            if !self.ctx.anchor_delete_authority(object_path, &attrs, principal)? {
                 if !can_read {
                     return Err(InvokeError::NotFound);
                 }
@@ -726,7 +726,7 @@ impl WasmtimeExecutor {
                     self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
                 }
                 pre_check(&attrs)?;
-                // restact#314: the last refusal, so only a caller every other check admits learns of it.
+                // ADR-0199: the last refusal, so only a caller every other check admits learns of it.
                 if anchor {
                     self.ctx.refuse_delete_of_governing_anchor(object_path, principal)?;
                 }
@@ -781,7 +781,7 @@ impl WasmtimeExecutor {
             if !cascade {
                 // (the cascade branch above already ran it, after its own gates)
                 pre_check(&attrs)?;
-                // restact#314: the last refusal, so only a caller every other check admits learns of it.
+                // ADR-0199: the last refusal, so only a caller every other check admits learns of it.
                 if anchor {
                     self.ctx.refuse_delete_of_governing_anchor(object_path, principal)?;
                 }
@@ -3018,7 +3018,9 @@ impl ExecCtx {
         // A `$policy` write meets the same gate, carrying its own policy, before `may_set_policy`.
         let manage =
             self.creation_admits(path, &attrs, principal, true)? && self.may_set_policy(path, &attrs, principal)?;
-        Ok(Some(crate::executors::ObjectAccess { read: true, write, delete: eff.allows_delete(principal), manage }))
+        // The 409 for stored descendants is no authority decision, so the facet leaves it out.
+        let delete = eff.allows_delete(principal) && self.anchor_delete_authority(path, &attrs, principal)?;
+        Ok(Some(crate::executors::ObjectAccess { read: true, write, delete, manage }))
     }
 
     /// Whether [`check_creation_gate`](Self::check_creation_gate) admits a write of `path`: an authorization refusal
