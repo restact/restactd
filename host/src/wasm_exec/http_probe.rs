@@ -10,7 +10,7 @@ pub(crate) fn probe_bytes() -> Vec<u8> {
 }
 
 /// The probe that also sends the ops `verb-http-handler` does not imply (`publish`, `set-bytes-at`, `set-at-if`,
-/// `remove`, `remove-at`, `request.query`): the host tests that need them install it, the conformance fixture never does.
+/// `remove`, `remove-at`): the host tests that need them install it, the conformance fixture never does.
 const GATED_PROBE_REL: &str = "../examples/http-probe-gated/target/wasm32-wasip1/release/http_probe_gated.wasm";
 
 pub(crate) fn gated_probe_bytes() -> Vec<u8> {

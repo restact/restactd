@@ -1,5 +1,5 @@
 //! `http-probe-query`: `http-probe` plus `request.query` and `request.query-all`, the one token (`verb-http-query`) the
-//! `OPT/HTTPV-QUERY-*` conformance checks need and no other. It imports nothing behind another token, so a server that
+//! `OPT/HTTPV-QUERY-READ`, `-STAR` and `-FRAMES` conformance checks need and no other. It imports nothing behind another token, so a server that
 //! advertises `verb-http-query` accepts it. The ops are listed in `../http-probe/src/ops.rs`, built here with the
 //! `query` feature.
 #[rustfmt::skip]
