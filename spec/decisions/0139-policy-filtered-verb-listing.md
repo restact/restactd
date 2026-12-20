@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0139 — Discovery lists only the verbs a caller may read or invoke (restactd#834)
 
+Amended by [ADR-0206](0206-verb-meta-body-and-head.md): `meta` is no longer a fuller descriptor than discovery's: its `verb` equals the entry's, and a data property's `default` and `acl` are read at `…:verb/props` (amended 2026-12-19).
+
 **Status.** Proposed 2026-11-02; accepted 2026-11-03, with the reversal of ADR-0138 P4 (D8), the Standard text with its two registry rows, and the WIT comment. **Origin.** restactd#834; the spec side is restact/restact#47.
 ADR-0108 made verbs private by default and left listing open ("Filtering discovery by policy is not
 decided here"). **Feature token:** none (D9).
@@ -41,7 +43,7 @@ its copies (ADR-0116). The x-restact schema is unchanged.
 - **What a caller learns.** For every verb: route, kind, binding, capabilities, call graph,
   `runsAs`, `invoker`, `produces`, description, schemas and data-property names. Since ADR-0108 most
   verbs on an authenticated host are owner-only, yet all are listed to anonymous callers. Elsewhere
-  `…/meta` (the full descriptor) is gated by `read`, invocation by `execute`, policy writes by owner.
+  `…/meta` (then the full descriptor, now the entry's plus named members, ADR-0206) is gated by `read`, invocation by `execute`, policy writes by owner.
 - **A route can be confirmed by name today.** `OPTIONS` takes no principal (a CORS preflight carries
   no credential). An invocation is refused `401`/`403` rather than answered `404 verb-not-deployed`.
   A `meta` read is refused rather than `404`. The deploy-time function-purity check names a deployed

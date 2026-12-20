@@ -74,6 +74,7 @@ fn wasm_verb(imports: &[&str], http: Option<HttpDecl>) -> VerbInfo {
         invoker_grant: false,
         elevated: None,
         policy: crate::policy::Policy::owner_only("alice"),
+        paused: false,
     }
 }
 
@@ -92,9 +93,7 @@ fn http() -> Option<HttpDecl> {
 }
 
 fn world_and_interfaces(vi: &VerbInfo) -> (String, Vec<String>) {
-    let both = [crate::discovery::verb_descriptor_json(vi), crate::discovery::verb_descriptor_redacted(vi)];
-    let first = &both[0]["capabilities"];
-    assert_eq!(first["world"], both[1]["capabilities"]["world"], "full and redacted renderings agree");
+    let first = &crate::discovery::verb_descriptor_json(vi)["capabilities"];
     let ifaces = names(&first["interfaces"]);
     let mut once = ifaces.clone();
     once.sort();
@@ -206,19 +205,18 @@ fn the_descriptor_carries_the_declaration_with_the_produces_type_first() {
         Some(decl(&["x-b", "x-a"], &["text/csv", "text/html", "application/xml"], Redirects::SameOrigin)),
     );
     vi.produces = Some("text/html".to_string());
-    for d in [crate::discovery::verb_descriptor_json(&vi), crate::discovery::verb_descriptor_redacted(&vi)] {
-        let h = &d["httpVerb"];
-        let mut headers = names(&h["requestHeaders"]);
-        headers.sort();
-        assert_eq!(headers, ["x-a", "x-b"], "{d}");
-        assert_eq!(
-            names(&h["produces"]),
-            ["text/html", "text/csv", "application/xml"],
-            "the produces type first, once: {d}"
-        );
-        assert_eq!(h["redirects"], "same-origin", "{d}");
-        assert!(h.get("verify").is_none(), "an unverified verb has no verify member: {d}");
-    }
+    let d = crate::discovery::verb_descriptor_json(&vi);
+    let h = &d["httpVerb"];
+    let mut headers = names(&h["requestHeaders"]);
+    headers.sort();
+    assert_eq!(headers, ["x-a", "x-b"], "{d}");
+    assert_eq!(
+        names(&h["produces"]),
+        ["text/html", "text/csv", "application/xml"],
+        "the produces type first, once: {d}"
+    );
+    assert_eq!(h["redirects"], "same-origin", "{d}");
+    assert!(h.get("verify").is_none(), "an unverified verb has no verify member: {d}");
     // Control: a verb that is not an HTTP verb has no member at all.
     let plain = crate::discovery::verb_descriptor_json(&script_verb(&[], None));
     assert!(plain.get("httpVerb").is_none(), "{plain}");
@@ -233,15 +231,11 @@ fn a_verify_gated_descriptor_names_the_scheme_and_nothing_else_of_the_gate() {
         accepted_by: "alice".to_string(),
     });
     let vi = script_verb(&[], Some(d));
-    for (which, desc) in [
-        ("full", crate::discovery::verb_descriptor_json(&vi)),
-        ("redacted", crate::discovery::verb_descriptor_redacted(&vi)),
-    ] {
-        assert_eq!(desc["httpVerb"]["verify"], json!({"scheme": "github"}), "[{which}] {desc}");
-        let text = desc.to_string();
-        for leak in ["t23w-hook-key", "secrets/", "accepted_by", "acceptedBy", "alice"] {
-            assert!(!text.contains(leak), "[{which}] the descriptor must not carry `{leak}`: {desc}");
-        }
+    let desc = crate::discovery::verb_descriptor_json(&vi);
+    assert_eq!(desc["httpVerb"]["verify"], json!({"scheme": "github"}), "{desc}");
+    let text = desc.to_string();
+    for leak in ["t23w-hook-key", "secrets/", "accepted_by", "acceptedBy", "alice"] {
+        assert!(!text.contains(leak), "the descriptor must not carry `{leak}`: {desc}");
     }
 }
 
@@ -271,37 +265,35 @@ fn an_http_verb_descriptor_satisfies_the_x_restact_schema() {
         script_verb(&[], http()),
     ];
     for vi in &verbs {
-        for d in [crate::discovery::verb_descriptor_json(vi), crate::discovery::verb_descriptor_redacted(vi)] {
-            for k in d.as_object().expect("object").keys() {
-                assert!(verb_props.contains_key(k), "$defs.verb does not declare `{k}`: {d}");
-            }
-            let h = d["httpVerb"].as_object().unwrap_or_else(|| panic!("an http verb carries httpVerb: {d}"));
-            for k in h.keys() {
-                assert!(hv_props.contains_key(k), "$defs.httpVerb does not declare `{k}`: {d}");
-            }
-            for req in names(&hv["required"]) {
-                assert!(h.contains_key(&req), "httpVerb lacks required `{req}`: {d}");
-            }
-            let redirects = names(&hv_props["redirects"]["enum"]);
-            assert!(redirects.contains(&h["redirects"].as_str().unwrap_or("").to_string()), "{d}");
-            let headers = names(&h["requestHeaders"]);
-            assert!(headers.len() <= 16, "{d}");
-            for n in &headers {
-                assert!(
-                    !n.is_empty()
-                        && n.chars()
-                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "!#$%&'*+.^_`|~-".contains(c)),
-                    "header name `{n}` breaks the schema pattern: {d}"
-                );
-            }
-            let produces = names(&h["produces"]);
-            let mut dedup = produces.clone();
-            dedup.sort();
-            dedup.dedup();
-            assert_eq!(dedup.len(), produces.len(), "produces items are unique: {d}");
-            let world = d["capabilities"]["world"].as_str().expect("world");
-            assert!(worlds.contains(&world.to_string()), "world `{world}` is not in the schema's enum: {d}");
+        let d = crate::discovery::verb_descriptor_json(vi);
+        for k in d.as_object().expect("object").keys() {
+            assert!(verb_props.contains_key(k), "$defs.verb does not declare `{k}`: {d}");
         }
+        let h = d["httpVerb"].as_object().unwrap_or_else(|| panic!("an http verb carries httpVerb: {d}"));
+        for k in h.keys() {
+            assert!(hv_props.contains_key(k), "$defs.httpVerb does not declare `{k}`: {d}");
+        }
+        for req in names(&hv["required"]) {
+            assert!(h.contains_key(&req), "httpVerb lacks required `{req}`: {d}");
+        }
+        let redirects = names(&hv_props["redirects"]["enum"]);
+        assert!(redirects.contains(&h["redirects"].as_str().unwrap_or("").to_string()), "{d}");
+        let headers = names(&h["requestHeaders"]);
+        assert!(headers.len() <= 16, "{d}");
+        for n in &headers {
+            assert!(
+                !n.is_empty()
+                    && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "!#$%&'*+.^_`|~-".contains(c)),
+                "header name `{n}` breaks the schema pattern: {d}"
+            );
+        }
+        let produces = names(&h["produces"]);
+        let mut dedup = produces.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(dedup.len(), produces.len(), "produces items are unique: {d}");
+        let world = d["capabilities"]["world"].as_str().expect("world");
+        assert!(worlds.contains(&world.to_string()), "world `{world}` is not in the schema's enum: {d}");
     }
     let tokens = names(&schema["$defs"]["featureToken"]["enum"]);
     assert!(tokens.contains(&"verb-http-handler".to_string()));

@@ -349,6 +349,11 @@ impl Client {
         self
     }
 
+    /// Whether requests carry a bearer token (a reader distinct from the anonymous caller).
+    pub fn has_credential(&self) -> bool {
+        self.token.is_some()
+    }
+
     /// A clone of this client with NO bearer token — for asserting the anonymous
     /// case. The default conformance client may be authenticated (M3: a host with
     /// auth configured refuses anonymous mutations, so the fixture-deploying client

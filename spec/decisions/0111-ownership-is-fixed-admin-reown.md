@@ -9,6 +9,9 @@ summary: >-
 # ADR-0111 — Ownership is fixed; an operator-only `admin-reown` recovers it
 
 The per-verb section of D3 and Consequence 7 spans PostgreSQL nodes and takes the anchor lock per verb: [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
+
+Amended by [ADR-0206](0206-verb-meta-body-and-head.md): D4's `paused` is a top-level member of `meta`, beside `boundVia`, not inside `verb` (amended 2026-12-19).
+
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): the object owner write records a replay mark.
 
 Driven by [restact#254](https://github.com/restact/restactd/issues/254). Feature token `admin-reown`
@@ -313,8 +316,8 @@ it carries no `actor`.
 - **Everything else is unaffected.** A direct invocation of the hook verb runs as its caller; a
   schedule or subscription that targets it runs as its registrant; a composition call runs in the
   calling frame. Only the run under the owner's authority is withheld.
-- **Visibility.** While paused, `GET …:verb/meta` carries `"paused": true` inside `verb`, beside
-  ADR-0109's `boundVia`. It is a meta-only member, absent when false and not in discovery.
+- **Visibility.** While paused, `GET …:verb/meta` carries `"paused": true` at the top level, beside
+  ADR-0109's `boundVia` (ADR-0206). It is a meta-only member, absent when false and not in discovery.
 - **Resuming.** `paused` is cleared, in the same record write, by an **owner code act**:
   `PUT …:verb/code`, `POST …:verb/rollback`, or a re-registration through `POST /v1/modules`. For a
   hook, all three are already owner-only for every caller (ADR-0109 D6 c). Redeploying

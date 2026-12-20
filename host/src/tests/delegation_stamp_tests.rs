@@ -4,7 +4,7 @@
 //! **How the tests observe anything.** Only over HTTP and the two sweep seams
 //! (`registrations::fire_due_schedules`, `deliver_event`), never through a
 //! stored field: the stamp and the registration's grant id are the implementer's
-//! to name. The visible traces are the ones the ADR names: `meta.verb.boundVia`
+//! to name. The visible traces are the ones the ADR names: `meta.boundVia`
 //! (the actor id, never the grant id), `403` `delegation-bound`, and the side
 //! effects of JavaScript verbs (a counter, a hook marker).
 //!
@@ -225,9 +225,11 @@ impl W {
         r
     }
 
-    /// `meta.verb.boundVia`, the stamp's visible trace (D6 c).
+    /// `meta.boundVia`, the stamp's visible trace (D6 c).
     async fn bound_via(&self, tok: &str, route: &str) -> Option<String> {
-        self.meta(tok, route).await.json["verb"]["boundVia"].as_str().map(String::from)
+        let json = self.meta(tok, route).await.json;
+        assert!(json["verb"].get("boundVia").is_none(), "boundVia is a meta member, never inside verb: {json}");
+        json["boundVia"].as_str().map(String::from)
     }
 
     /// A numeric attribute `k` on the object `name`, read as `tok` (0 when absent).
@@ -1009,7 +1011,8 @@ async fn rollback_restamp(w: &W) {
     assert_eq!(r.status, StatusCode::NO_CONTENT, "alice's rollback to version 2: {}", r.text);
     let meta = w.meta(&at, &format!("{rr}:act")).await;
     assert_eq!(meta.json["verb"]["runsAs"], json!("owner"), "rollback keeps runs_as=owner: {}", meta.text);
-    assert_eq!(meta.json["verb"]["boundVia"], json!(bob), "the rollback re-stamped: {}", meta.text);
+    assert_eq!(meta.json["boundVia"], json!(bob), "the rollback re-stamped: {}", meta.text);
+    assert!(meta.json["verb"].get("boundVia").is_none(), "boundVia is not in verb: {}", meta.text);
     bound(&w.hit(&bt, &format!("{rr}:act")).await, "bob after the re-stamping rollback");
     for (what, text) in [
         ("meta", meta.text.clone()),
@@ -1462,7 +1465,7 @@ async fn deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it() {
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
         // Precondition: the reown paused the hook, so a create under it does not fire it.
         let meta = w.meta(&ct, &route).await;
-        assert_eq!(meta.json["verb"]["paused"], json!(true), "[{n}] precondition: paused: {}", meta.text);
+        assert_eq!(meta.json["paused"], json!(true), "[{n}] precondition: paused: {}", meta.text);
         let put = |obj: String| {
             let (w, ct) = (&w, ct.clone());
             async move { w.req("PUT", &format!("/act/{obj}"), Some(&ct), Some(json!({"k": "1"}))).await }
@@ -1474,11 +1477,7 @@ async fn deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it() {
         let (g, dt) = w.grant(&ct, &bob, false).await;
         w.must_deploy(&dt, &route, "kind=action", &hook_src(&hm)).await;
         let meta = w.meta(&ct, &route).await;
-        assert!(
-            meta.json["verb"].get("paused").is_none(),
-            "[{n}] the delegated code act resumed the hook: {}",
-            meta.text
-        );
+        assert!(meta.json.get("paused").is_none(), "[{n}] the delegated code act resumed the hook: {}", meta.text);
         assert_eq!(
             w.bound_via(&ct, &route).await.as_deref(),
             Some(bob.as_str()),

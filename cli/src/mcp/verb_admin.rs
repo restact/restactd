@@ -114,14 +114,15 @@ async fn resolve_route_conditional(
     bearer: Option<&str>,
     object: &str,
     verb: &str,
-) -> Result<Result<(String, bool), CallToolResult>, McpError> {
+) -> Result<Result<(String, bool, bool), CallToolResult>, McpError> {
     let route = crate::mcp::route::verb_route(object, verb)?;
     let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
         Ok(doc) => doc,
         Err(timed_out) => return Ok(Err(timed_out)),
     };
     let conditional = doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
-    resolve_in(host, bearer, &doc, &route).await.map(|r| Ok((r, conditional)))
+    let props = conditional || doc.service.has_feature(DATA_PROPERTIES);
+    resolve_in(host, bearer, &doc, &route).await.map(|r| Ok((r, conditional, props)))
 }
 
 /// The route discovery names for `route`, else the builder's own route when an
@@ -185,11 +186,12 @@ pub(crate) async fn call(
     match name {
         crate::mcp::admin_tools::GET_VERB => {
             let args: VerbArgs = deserialize_args(arguments, name)?;
-            let (route, etags) = match resolve_route_conditional(host, bearer, &args.object, &args.verb).await? {
-                Ok(found) => found,
-                Err(result) => return Ok(result),
-            };
-            get_verb(&call, &route, etags, args.source == Some(true), server.max_source_bytes()).await
+            let (route, etags, read_props) =
+                match resolve_route_conditional(host, bearer, &args.object, &args.verb).await? {
+                    Ok(found) => found,
+                    Err(result) => return Ok(result),
+                };
+            get_verb(&call, &route, etags, read_props, args.source == Some(true), server.max_source_bytes()).await
         }
         crate::mcp::admin_tools::VERB_HISTORY => {
             let args: VerbArgs = deserialize_args(arguments, name)?;
@@ -398,14 +400,27 @@ pub(crate) async fn call(
     }
 }
 
-/// `get_verb`: the descriptor (`GET :meta`), the verb's policy (`GET :policy`, which `:meta`
-/// does not carry) and, only on request, the source (`GET :code`) as TEXT within the byte
+const DATA_PROPERTIES: &str = "data-properties";
+
+fn status_text(status: Option<u16>) -> String {
+    status.map_or_else(|| "no status".to_string(), |s| format!("HTTP {s}"))
+}
+
+/// A `meta` member the host sent under this name wins; the facet read lands under `<name>Facet`.
+fn insert_facet(out: &mut serde_json::Map<String, Value>, name: &str, body: Value) {
+    let key = if out.contains_key(name) { format!("{name}Facet") } else { name.to_string() };
+    out.insert(key, body);
+}
+
+/// `get_verb`: the entry (`GET :meta`), the verb's policy (`GET :policy`) and data properties
+/// (`GET :props`), neither of which `:meta` carries, and, only on request, the source (`GET :code`) as TEXT within the byte
 /// bound. A policy the caller may not read (401/403) leaves the rest of the answer intact
 /// and says so; any other policy failure is a tool error.
 async fn get_verb(
     call: &restact::host::HostCall<'_>,
     route: &str,
     want_etags: bool,
+    read_props: bool,
     want_source: bool,
     max_source_bytes: usize,
 ) -> Result<CallToolResult, McpError> {
@@ -444,7 +459,7 @@ async fn get_verb(
 
     match call.verb_get(route, "policy").await {
         Ok(Invocation::Ok { body, etag, .. }) => {
-            out.insert("policy".to_string(), body);
+            insert_facet(&mut out, "policy", body);
             if want_etags {
                 put_etag("policy", etag);
             }
@@ -452,28 +467,40 @@ async fn get_verb(
         Ok(Invocation::Problem(problem)) if matches!(problem.status, Some(401 | 403)) => {
             out.insert(
                 "policyUnreadable".to_string(),
-                json!(format!(
-                    "the verb's policy was not readable by this caller (HTTP {})",
-                    problem.status.unwrap_or_default()
-                )),
+                json!(format!("the verb's policy was not readable by this caller ({})", status_text(problem.status))),
             );
         }
         Ok(Invocation::Problem(problem)) => return Ok(problem_result(problem)),
         Err(err) => return tools::host_failure(err),
     }
 
-    if want_etags {
-        // Props has no other reader in the bridge; the UI makes this same GET.
-        if let Ok(Invocation::Ok { etag, .. }) = call.verb_get(route, "props").await {
-            put_etag("props", etag);
-        }
-        if !want_source {
-            // The code ETag rides on the source read, which is bounded and discarded here.
-            if let Ok(CodeReply::Text { etag, .. } | CodeReply::TooLarge { etag }) =
-                call.verb_get_code(route, max_source_bytes).await
-            {
-                put_etag("code", etag);
+    // `meta` carries no data-property default/acl and no other tool reads them, so the body
+    // is returned here; the same GET supplies the `if_match` validator.
+    // Read only where the host offers data properties (or the validator is wanted); else the feature is absent.
+    if read_props {
+        match call.verb_get(route, "props").await {
+            Ok(Invocation::Ok { body, etag, .. }) => {
+                insert_facet(&mut out, "props", body);
+                if want_etags {
+                    put_etag("props", etag);
+                }
             }
+            Ok(Invocation::Problem(problem)) => {
+                out.insert(
+                    "propsUnreadable".to_string(),
+                    json!(format!("the verb's data properties were not readable ({})", status_text(problem.status))),
+                );
+            }
+            Err(err) => return tools::host_failure(err),
+        }
+    }
+
+    if want_etags && !want_source {
+        // The code ETag rides on the source read, which is bounded and discarded here.
+        if let Ok(CodeReply::Text { etag, .. } | CodeReply::TooLarge { etag }) =
+            call.verb_get_code(route, max_source_bytes).await
+        {
+            put_etag("code", etag);
         }
     }
 

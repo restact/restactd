@@ -96,12 +96,6 @@ impl WasmtimeExecutor {
         self.ctx.advertised.lock_safe().clone()
     }
 
-    /// ADR-0111 D4: whether the resolved verb is paused (false when it does not exist).
-    pub fn verb_paused(&self, route: &str) -> bool {
-        let (op, v) = split_route(route);
-        self.ctx.registry.resolve(op, v).is_some_and(|dv| dv.paused)
-    }
-
     /// The options a replacement of `dv`'s code is deployed with: everything the registration
     /// carries is preserved, and only the code (and the stamp) change.
     fn replace_options(

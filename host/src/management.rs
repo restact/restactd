@@ -7,7 +7,7 @@
 
 use super::*;
 
-use crate::discovery::verb_descriptor_json;
+use crate::discovery::verb_meta_json;
 use crate::policy::{render_subjects, Subject};
 use crate::registry::{NativeConflict, NativeWrite};
 use crate::write_rules::{
@@ -2004,7 +2004,7 @@ pub(crate) fn native_property_refusal(
 }
 
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
-/// policy (GET/PUT), meta (GET). Each access is governed by the verb's policy.
+/// policy (GET/PUT), meta (GET); `HEAD` rides each `GET`. Each access is governed by the verb's policy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn property_op(
     state: &Arc<AppState>,
@@ -2822,19 +2822,8 @@ fn property_op_locked(
                 return r;
             }
             match state.exec.verb_info(route) {
-                Some(info) => {
-                    let mut verb = verb_descriptor_json(&info);
-                    // ADR-0109 D6 c: the stamp's visible trace -- the ACTOR only,
-                    // never the grant id (D10's rule); omitted when unstamped.
-                    if let Some(st) = &info.elevated {
-                        verb["boundVia"] = serde_json::Value::String(st.actor.clone());
-                    }
-                    // ADR-0111 D4: meta-only, present only while paused.
-                    if state.exec.verb_paused(route) {
-                        verb["paused"] = serde_json::Value::Bool(true);
-                    }
-                    json_response(StatusCode::OK, serde_json::json!({ "route": info.route, "verb": verb }))
-                }
+                // One body for every reader allowed to read it (ADR-0206).
+                Some(info) => json_response(StatusCode::OK, verb_meta_json(&info)),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -3126,15 +3115,16 @@ pub(crate) fn options_for(state: &Arc<AppState>, route: &str, property: Option<&
 /// The methods a verb-property path supports; `None` for an unknown property.
 fn verb_property_methods(property: &str) -> Option<Vec<&'static str>> {
     Some(match property {
-        "code" => vec!["GET", "PUT", "DELETE", "OPTIONS"],
-        "policy" => vec!["GET", "PUT", "OPTIONS"],
-        "meta" => vec!["GET", "OPTIONS"],
+        // `HEAD` rides each `GET` (dispatch maps it before the handler), so it is listed wherever `GET` is (ADR-0206).
+        "code" => vec!["GET", "HEAD", "PUT", "DELETE", "OPTIONS"],
+        "policy" => vec!["GET", "HEAD", "PUT", "OPTIONS"],
+        "meta" => vec!["GET", "HEAD", "OPTIONS"],
         // MOD-E4: `props` (declared data properties) is a GET/PUT property like the
         // others; OPTIONS must discover it rather than 404 while PUT/GET succeed.
-        "props" => vec!["GET", "PUT", "OPTIONS"],
+        "props" => vec!["GET", "HEAD", "PUT", "OPTIONS"],
         // ADR-0089: `history` is read-only; `rollback` is POST-only (an action,
         // not a representation with GET/PUT/DELETE verbs).
-        "history" => vec!["GET", "OPTIONS"],
+        "history" => vec!["GET", "HEAD", "OPTIONS"],
         "rollback" => vec!["POST", "OPTIONS"],
         _ => return None,
     })
@@ -3438,7 +3428,7 @@ fn parse_rollback_body(body: &[u8]) -> Result<RollbackTarget, String> {
 /// triple + `owner` + `deployedBy` + both timestamp stamps + the entries
 /// array. Every `Option` field is honest-absent — the KEY is omitted, never
 /// present as `null` (the house convention this plane already follows, e.g.
-/// `verb_descriptor_json_inner`'s `if let Some(produces) = … { desc["produces"]
+/// `verb_descriptor_json`'s `if let Some(produces) = … { desc["produces"]
 /// = … }` — `serde_json::json!` on a bare `Option<T>` would instead render
 /// `null`, which is why the optional fields below are inserted conditionally
 /// rather than passed straight into the `json!` literal).

@@ -4370,11 +4370,17 @@ async fn coupled_binding_ownership_cases() {
         assert!(!disc.contains("SECRET-XYZ"), "M16: the default value must be redacted: {disc}");
         assert!(!disc.contains("sub:alice"), "M16: the ACL tokens must be redacted: {disc}");
 
-        // The read-gated `:meta` channel keeps full detail for an authorized reader.
+        // `meta` carries the discovery descriptor, so it redacts too; the same-gated `props`
+        // read is where an authorized reader sees the full declarations.
         let (s, meta) = get(&st, "/act/conf:probe/meta").await;
         assert_eq!(s, StatusCode::OK, "{meta}");
-        assert!(meta.contains("SECRET-XYZ"), "meta keeps the default: {meta}");
-        assert!(meta.contains("sub:alice"), "meta keeps the acl: {meta}");
+        assert!(meta.contains("apikey"), "meta still names the property: {meta}");
+        assert!(!meta.contains("SECRET-XYZ"), "meta must not carry the default: {meta}");
+        assert!(!meta.contains("sub:alice"), "meta must not carry the acl: {meta}");
+        let (s, full) = get(&st, "/act/conf:probe/props").await;
+        assert_eq!(s, StatusCode::OK, "{full}");
+        assert!(full.contains("SECRET-XYZ"), "props keeps the default: {full}");
+        assert!(full.contains("sub:alice"), "props keeps the acl: {full}");
     }
     /// The events kill-switch is complete: with `RESTACT_DISABLE_EVENTS` set, a
     /// `GET` with `Accept: text/event-stream` is NOT served as an SSE stream — it falls

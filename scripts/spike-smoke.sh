@@ -486,6 +486,23 @@ check_code "conditional GET (If-None-Match *) -> 304" 304 -X GET -H 'If-None-Mat
 check_body "GET :verb/meta kind=function" "function" -X GET "$B/act/mgmt:op/meta"
 check_body "GET :verb/policy execute=public" "\"execute\":\"public\"" -X GET "$B/act/mgmt:op/policy"
 check_header "OPTIONS :verb/code Allow PUT" "PUT" -X OPTIONS "$B/act/mgmt:op/code"
+# ADR-0206: meta's route/verb are the discovery entry's, grants is a list, and every GET property serves HEAD.
+if command -v python3 >/dev/null 2>&1; then
+  _META="$(curl -gs "$B/act/mgmt:op/meta")"; _DISC="$(curl -gs "$B/.well-known/restact")"
+  if _META="$_META" _DISC="$_DISC" python3 -c "
+import os,json
+m=json.loads(os.environ['_META']); d=json.loads(os.environ['_DISC'])
+e=[x for x in d['verbs'] if x['route']=='mgmt:op'][0]
+assert m['route']==e['route'] and m['verb']==e['verb'] and 'ownedByCaller' not in m
+assert isinstance(m['grants'],list) and m['owner'] and 'maxDurationSeconds' in m['limits']
+" 2>/dev/null; then ok "meta route and verb equal the discovery entry; grants, owner and limits are members"; else bad "meta must equal the discovery entry's route/verb and carry grants/owner/limits (got: $_META)"; fi
+else ok "meta equals the discovery entry (skipped: no python3)"; fi
+check_header "OPTIONS :verb/meta Allow names HEAD" "HEAD" -X OPTIONS "$B/act/mgmt:op/meta"
+check_header "OPTIONS :verb/code Allow names HEAD" "HEAD" -X OPTIONS "$B/act/mgmt:op/code"
+check_code "HEAD :verb/meta -> 200" 200 -I "$B/act/mgmt:op/meta"
+_HLEN="$(curl -gsI "$B/act/mgmt:op/meta" | awk 'tolower($1)=="content-length:"{gsub(/\r/,"",$2); print $2}')"
+_GLEN="$(curl -gs "$B/act/mgmt:op/meta" | wc -c | tr -d ' ')"
+if [ -n "$_HLEN" ] && [ "$_HLEN" = "$_GLEN" ]; then ok "HEAD :verb/meta Content-Length equals the GET body ($_HLEN)"; else bad "HEAD :verb/meta Content-Length '$_HLEN' != GET body length '$_GLEN'"; fi
 check_code "PUT code wrong type -> 415"  415 -X PUT -H 'Content-Type: text/plain' --data-binary 'x' "$B/act/mgmt:op/code"
 check_code "PUT code (anon owner) -> 204" 204 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/mgmt:op/code"
 # Policy parsing fails CLOSED: a valid visibility token applies, but an
@@ -1508,8 +1525,9 @@ else
       --data-binary 'function invoke(i){ return "ok"; }' \
       "$DB/act/modules?verb=dgspike:act&kind=action&runs_as=owner&exec=public&lang=text/javascript&$WALL"
     META="$(curl -gs -H "Authorization: Bearer $DA" "$DB/act/dgspike:act/meta")"
-    if [ "$(printf '%s' "$META" | d_json "d['verb'].get('boundVia')")" = bob ] && ! printf '%s' "$META" | grep -qF "$GID"; then
-      ok "stamp: meta shows boundVia = bob and never a grant id"
+    if [ "$(printf '%s' "$META" | d_json "d.get('boundVia')")" = bob ] \
+      && [ "$(printf '%s' "$META" | d_json "'boundVia' in d['verb']")" = False ] && ! printf '%s' "$META" | grep -qF "$GID"; then
+      ok "stamp: meta shows boundVia = bob at its top level (not in verb) and never a grant id"
     else
       bad "stamp: meta must show boundVia = bob and no grant id (got: $META)"
     fi

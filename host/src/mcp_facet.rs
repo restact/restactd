@@ -40,7 +40,7 @@
 //! `object_list::list_objects_op`, `data_plane::data_plane_op` — so authorization,
 //! quota metering, and error shapes can never drift from the HTTP plane's own
 //! (D6.1/D6.4). `list_verbs` reads `discovery::visible_descriptors` +
-//! `discovery::verb_descriptor_redacted`, the SAME data `GET /.well-known/restact`
+//! `discovery::verb_descriptor_json`, the SAME data `GET /.well-known/restact`
 //! serves the same caller (D4's "derived from discovery, never per-connection").
 //! Deliberately absent, per D4/D7: `put_object`/`delete_object`, `deploy_verb`/
 //! `delete_verb`, resources, prompts, sampling, elicitation, tasks, and
