@@ -8,6 +8,7 @@ mod config_owner;
 mod grant_keychain;
 mod grant_store;
 mod http_provenance;
+mod http_request_query;
 mod no_install_default_in_library;
 mod pool_idle_static;
 mod prefixed_base;

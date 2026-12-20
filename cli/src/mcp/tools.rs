@@ -3905,4 +3905,68 @@ mod tests {
                 && wd.contains("verify_secret")
         );
     }
+    fn query_doc(features: &[&str], declared: Option<&[&str]>) -> DiscoveryDoc {
+        let mut http = json!({"requestHeaders": [], "produces": ["application/json"], "redirects": "none"});
+        if let Some(d) = declared {
+            http["requestQuery"] = json!(d);
+        }
+        serde_json::from_value(json!({"service": {"features": features}, "verbs": [
+            {"route": "demo:go", "verb": {"name": "go", "kind": "action", "httpVerb": http}},
+            {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}},
+        ]}))
+        .unwrap()
+    }
+
+    fn query_arg(doc: &DiscoveryDoc, tool: &str) -> Option<Value> {
+        let cat = build_catalog(&[hd(0, "default", doc)], false, true, true);
+        tool_input(find_tool(&cat, tool)).get("properties").and_then(|p| p.get("__query")).cloned()
+    }
+
+    #[test]
+    fn declared_query_names_become_a_reserved_query_argument() {
+        let on = ["verb-http-handler", "verb-http-query"];
+        let one_or_many = json!({"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]});
+        let q = query_arg(&query_doc(&on, Some(&["a", "b"])), "demo__go").expect("a __query argument");
+        assert_eq!(q["type"], "object", "{q}");
+        assert_eq!(q["additionalProperties"], json!(false), "only the declared names: {q}");
+        let names: Vec<&str> = q["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(names, ["a", "b"], "{q}");
+        assert_eq!(q["properties"]["a"], one_or_many, "{q}");
+        assert_eq!(q["properties"]["b"], one_or_many, "{q}");
+        let cat = build_catalog(&[hd(0, "default", &query_doc(&on, Some(&["a", "b"])))], false, true, true);
+        let required = tool_input(find_tool(&cat, "demo__go")).get("required").cloned().unwrap_or(json!([]));
+        assert!(!required.as_array().unwrap().contains(&json!("__query")), "never required: {required}");
+
+        // A star adds no property: the verb cannot read a name it does not list.
+        let q = query_arg(&query_doc(&on, Some(&["a", "*"])), "demo__go").expect("a __query argument");
+        let names: Vec<&str> = q["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(names, ["a"], "{q}");
+
+        // Absent: no declaration, a plain verb, and a host without the token (the descriptor member is ignored).
+        assert!(query_arg(&query_doc(&on, None), "demo__go").is_none());
+        assert!(query_arg(&query_doc(&on, Some(&[])), "demo__go").is_none());
+        assert!(query_arg(&query_doc(&on, Some(&["a"])), "demo__plain").is_none());
+        assert!(query_arg(&query_doc(&["verb-http-handler"], Some(&["a"])), "demo__go").is_none());
+    }
+
+    #[test]
+    fn invoke_verb_and_deploy_verb_offer_the_query_names_when_the_host_has_the_token() {
+        let on = ["verb-http-handler", "verb-http-query"];
+        let doc = query_doc(&on, Some(&["a"]));
+        let cat = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_open());
+        let ip = &tool_input(find_tool(&cat, "invoke_verb"))["properties"];
+        assert_eq!(ip["query"]["type"], "object", "invoke_verb takes a query object: {ip}");
+        let dp = &tool_input(find_tool(&cat, "deploy_verb"))["properties"];
+        assert_eq!(
+            (&dp["request_query"]["type"], &dp["request_query"]["items"]["type"]),
+            (&json!("array"), &json!("string")),
+            "deploy_verb declares query names: {dp}"
+        );
+
+        let no_token = query_doc(&["verb-http-handler"], None);
+        let cat = build_catalog_with_gates(&[hd(0, "default", &no_token)], false, &all_open());
+        let dp = &tool_input(find_tool(&cat, "deploy_verb"))["properties"];
+        assert!(dp.get("request_query").is_none(), "not offered without verb-http-query: {dp}");
+        assert!(dp.get("request_headers").is_some(), "the other HTTP options are unaffected");
+    }
 }

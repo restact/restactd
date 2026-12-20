@@ -1798,6 +1798,85 @@ mod m9_deploy_tests {
         q.iter().filter(|(k, _)| HTTP_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
+    fn query_world(d: Option<Value>, token: bool) -> World {
+        let mut w = match d {
+            Some(d) => World::with(d).born_private(),
+            None => World::absent().born_private(),
+        };
+        w.features.push("verb-http-handler");
+        if token {
+            w.features.push("verb-http-query");
+        }
+        w
+    }
+
+    fn query_descriptor(names: &[&str]) -> Value {
+        let mut d = http_descriptor();
+        d["httpVerb"]["requestQuery"] = json!(names);
+        d
+    }
+
+    fn request_query_of(host: &MockHost) -> Option<String> {
+        query(&one_post(host)).get("request_query").cloned()
+    }
+
+    #[tokio::test]
+    async fn request_query_is_declared_gated_and_carried_over_a_redeploy() {
+        // A new HTTP verb declares its names, one comma list.
+        let h = host_for(query_world(None, true)).await;
+        let (res, changed) = deploy(&h, json!({"kind": "action", "http": true, "request_query": ["a", "*"]})).await;
+        assert!(res.is_error != Some(true) && changed, "{}", all_text(&res));
+        assert_eq!(request_query_of(&h).as_deref(), Some("a,*"));
+
+        // It needs http, and a host with the token; both refuse before anything is sent.
+        let h = host_for(query_world(None, true)).await;
+        let (res, changed) = deploy(&h, json!({"kind": "action", "request_query": ["a"]})).await;
+        assert!(
+            res.is_error == Some(true) && !changed && all_text(&res).contains("request_query"),
+            "{}",
+            all_text(&res)
+        );
+        assert!(module_posts(&h).is_empty(), "nothing was sent");
+
+        let h = host_for(query_world(None, false)).await;
+        let (res, changed) = deploy(&h, json!({"kind": "action", "http": true, "request_query": ["a"]})).await;
+        let t = all_text(&res);
+        assert!(res.is_error == Some(true) && !changed && t.contains("verb-http-query"), "{t}");
+        assert!(module_posts(&h).is_empty(), "nothing was sent");
+
+        // An options redeploy keeps the stored names; a given list replaces them; an empty one clears them.
+        let h = host_for(query_world(Some(query_descriptor(&["a", "b"])), true)).await;
+        deploy(&h, json!({"kind": "action", "description": "Louder."})).await;
+        assert_eq!(request_query_of(&h).as_deref(), Some("a,b"), "carried forward");
+
+        let h = host_for(query_world(Some(query_descriptor(&["a", "b"])), true)).await;
+        deploy(&h, json!({"kind": "action", "request_query": ["c"]})).await;
+        assert_eq!(request_query_of(&h).as_deref(), Some("c"));
+
+        let h = host_for(query_world(Some(query_descriptor(&["a", "b"])), true)).await;
+        deploy(&h, json!({"kind": "action", "request_query": []})).await;
+        assert_eq!(request_query_of(&h), None, "an empty list clears the declaration");
+
+        let h = host_for(query_world(Some(query_descriptor(&["a", "b"])), true)).await;
+        deploy(&h, json!({"kind": "action", "http": false})).await;
+        assert_eq!(request_query_of(&h), None, "http=false drops the declaration with the rest");
+
+        // A host that lacks the token never gets a carried-forward declaration it would refuse.
+        let h = host_for(query_world(Some(query_descriptor(&["a", "b"])), false)).await;
+        let (res, _) = deploy(&h, json!({"kind": "action", "description": "Louder."})).await;
+        assert!(res.is_error != Some(true), "{}", all_text(&res));
+        assert_eq!(request_query_of(&h), None);
+    }
+
+    #[test]
+    fn request_query_arguments_parse_as_a_list_of_strings() {
+        assert!(parse(json!({"http": true, "request_query": ["a", "*"]})).is_ok());
+        for bad in [json!({"request_query": "a"}), json!({"request_query": [1]})] {
+            let err = parse(bad.clone()).unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad}");
+        }
+    }
+
     fn verify_query(q: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         q.iter().filter(|(k, _)| k.starts_with("verify")).map(|(k, v)| (k.clone(), v.clone())).collect()
     }
