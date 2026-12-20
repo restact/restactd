@@ -1010,17 +1010,20 @@ fn a_relative_location_that_could_leave_the_origin_or_read_as_another_host_is_re
     }
 }
 
-/// The bound is on the verb's value (2048 bytes) and, as for every Location, on what is sent.
+/// The 2048 bytes bound the verb's value, as for form 1, not the resolved result.
 #[test]
-fn a_relative_location_is_at_most_2048_bytes_and_so_is_the_value_that_is_sent() {
+fn a_relative_location_is_at_most_2048_bytes_and_the_resolved_value_is_not_bounded_by_it() {
     let at_cap = format!("../{}", "a".repeat(2045));
     assert_eq!(at_cap.len(), 2048);
     let got = resolved(&at_cap, SameOrigin, ORDERS_PLACE);
     assert_eq!(got, format!("/{}", "a".repeat(2045)));
     refused(check_location_at(&format!("{at_cap}a"), SameOrigin, &[PARTNER], ORDERS_PLACE));
-    // A value within the bound whose resolution is longer than the bound is refused: the sent value is checked.
-    let long_but_ok_as_text = "a".repeat(2048);
-    refused(check_location_at(&long_but_ok_as_text, SameOrigin, &[PARTNER], ORDERS_PLACE));
+    // A value within the bound whose resolution is longer than the bound is accepted.
+    let long_when_resolved = "a".repeat(2048);
+    let got = resolved(&long_when_resolved, SameOrigin, ORDERS_PLACE);
+    assert_eq!(got, format!("/act/{long_when_resolved}"));
+    assert!(got.len() > 2048);
+    refused(check_location_at(&"a".repeat(2049), SameOrigin, &[PARTNER], ORDERS_PLACE));
 }
 
 /// Forms 1 and 2 are unchanged by the base: an absolute path replaces the base's path, an absolute

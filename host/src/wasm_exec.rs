@@ -160,6 +160,7 @@ wasmtime::component::bindgen!({
         // A source-language verb deployed without `http=true` ends the invocation on any call of these.
         "rest-act:plugin/request.method": trappable,
         "rest-act:plugin/request.header": trappable,
+        "rest-act:plugin/request.api-root": trappable,
         "rest-act:plugin/response.set-status": trappable,
         "rest-act:plugin/response.set-header": trappable,
         "rest-act:plugin/response.set-content-type": trappable,
@@ -4774,6 +4775,10 @@ impl rest_act::plugin::request::Host for HostState {
         self.script_http_guard(crate::http_verb::frame::HttpCall::RequestHeader)?;
         Ok(self.http_frame().call_header(&name).map_err(|d| ie("invalid-input", d)))
     }
+    fn api_root(&mut self) -> wasmtime::Result<String> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::ApiRoot)?;
+        Ok(self.http_frame().api_root().to_string())
+    }
 }
 
 impl HostState {
@@ -5970,6 +5975,7 @@ fn invoke_core_resolved(
         Some(e) if is_root => crate::http_verb::frame::HttpFrame::root(e),
         _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind),
     }
+    .with_route(&format!("/act/{route}"))
     .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, &route_pattern, h)))
     .with_spelling(spelling_for(&dv));
 

@@ -40,6 +40,10 @@ pub(crate) const ENV_REDIRECT_ORIGINS: &str = "RESTACT_VERB_HTTP_REDIRECT_ORIGIN
 
 /// The feature token `RESTACT_VERB_HTTP_HANDLERS` offers.
 pub(crate) const TOKEN_HANDLERS: &str = "verb-http-handler";
+/// Advertised with `verb-http-handler`: a verb's `Location` may be a relative reference.
+pub(crate) const TOKEN_RELATIVE_LOCATION: &str = "verb-relative-location";
+/// Advertised with `verb-http-handler`: `request.api-root` answers the API root's path.
+pub(crate) const TOKEN_API_ROOT: &str = "request-api-root";
 /// The feature token `RESTACT_WEBHOOK_VERIFICATION` offers.
 pub(crate) const TOKEN_WEBHOOK: &str = "webhook-verification";
 

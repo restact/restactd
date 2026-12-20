@@ -308,8 +308,9 @@ fn loc_rules(kind: VerbKind, grant: RedirectGrant) -> FrameRules {
 
 /// Sets 'status' and a Location on a root frame carrying 'target', returns what the edge would send.
 fn sent_location(target: &str, grant: RedirectGrant, status: u16, value: &str) -> Result<Option<String>, String> {
-    let mut f =
-        HttpFrame::root(&entry("POST").with_target(target)).with_rules(Some(loc_rules(VerbKind::Action, grant)));
+    // A 302 is a function's redirect and a 303 an action's (`check_status`).
+    let kind = if status == 302 { VerbKind::Function } else { VerbKind::Action };
+    let mut f = HttpFrame::root(&entry("POST").with_target(target)).with_rules(Some(loc_rules(kind, grant)));
     f.call_set_status(status)?;
     f.call_set_header("Location", value)?;
     f.assemble(0);

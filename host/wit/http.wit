@@ -18,6 +18,11 @@ interface request {
     /// the request does not carry it. An undeclared name is an
     /// error (`invalid-input`) that names `request_headers`.
     header: func(name: string) -> result<option<string>, invocation-error>;
+
+    /// The path of the API root as a client reaches it: the path
+    /// prefix of the server's base URL, then `/act`. For example
+    /// `/restact/act`. Feature `request-api-root`.
+    api-root: func() -> string;
 }
 
 interface response {

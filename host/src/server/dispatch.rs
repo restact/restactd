@@ -97,6 +97,7 @@ pub(crate) async fn handle_act(
     state: State<Arc<AppState>>,
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
     params: Query<HashMap<String, String>>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     headers: HeaderMap,
     deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
     write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
@@ -138,10 +139,20 @@ pub(crate) async fn handle_act(
     // spans a downstream branch goes on to create — see `authenticate_request`'s
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
-    let resp =
-        handle_act_inner(eff_method, is_head, state, path, params, headers, deadline.map(|d| d.0), write_scope, body)
-            .instrument(auth_span)
-            .await;
+    let resp = handle_act_inner(
+        eff_method,
+        is_head,
+        state,
+        path,
+        params,
+        uri,
+        headers,
+        deadline.map(|d| d.0),
+        write_scope,
+        body,
+    )
+    .instrument(auth_span)
+    .await;
     if is_head {
         use http_body::Body as _;
         let (mut parts, body) = resp.into_parts();
@@ -202,6 +213,7 @@ async fn handle_act_inner(
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
     Query(params): Query<HashMap<String, String>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     deadline: Option<crate::compile_cache::sched::RequestDeadline>,
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
@@ -804,7 +816,7 @@ async fn handle_act_inner(
                     invoke::invoke_http_function(
                         &state,
                         &route,
-                        invoke::route_entry(&state, "GET", &headers),
+                        invoke::route_entry(&state, "GET", &uri, &headers),
                         principal,
                         input,
                         pre,
@@ -856,7 +868,7 @@ async fn handle_act_inner(
                     let resp = invoke::invoke_http_action(
                         &state,
                         &route,
-                        invoke::route_entry(&state, "POST", &headers),
+                        invoke::route_entry(&state, "POST", &uri, &headers),
                         principal,
                         idem,
                         body,

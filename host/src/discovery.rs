@@ -589,6 +589,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // every gate reads, so a stored HTTP verb is refused and hidden when it is off.
     if state.http_verbs.is_some() {
         features.push(crate::http_verb::TOKEN_HANDLERS);
+        // Both are served by the same switch: the frame resolves a relative `Location` and answers `api-root`.
+        features.push(crate::http_verb::TOKEN_RELATIVE_LOCATION);
+        features.push(crate::http_verb::TOKEN_API_ROOT);
     }
     // Webhook verification (ADR-0161 D17): on exactly when the verifier is wired, the field the entry gate reads.
     if state.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) {

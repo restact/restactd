@@ -155,6 +155,9 @@ pub struct WireHttpEntry {
     /// The operator's listed redirect origins, which the worker's frame checks a `Location` against.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirect_origins: Vec<String>,
+    /// The request's path and query for a route entry, which a relative `Location` resolves against in the worker.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
     /// The header field pairs the parent extracted for a route entry (ADR-0161 D12, D13). The worker
     /// does not filter them again: the pin guarantees it runs the record the parent resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -291,6 +294,7 @@ impl HttpRun {
                 pin: pinned.map(|p| p.digest),
                 redirect_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
                 fields: entry.fields().to_vec(),
+                target: entry.target().to_string(),
             },
             rules,
             produces,
@@ -322,7 +326,9 @@ impl HttpRun {
             listed_origins: &listed,
             declared_types: &declared,
         };
-        match crate::http_verb::response::check_response(&r, &resp) {
+        // The worker sends the value it resolved, so the parent re-checks it as a path.
+        match crate::http_verb::response::check_response_with(&r, &resp, crate::http_verb::response::LocationBase::Sent)
+        {
             Ok(sent) => Ok(WireHttp { status: h.status, headers: sent, content_type: h.content_type.clone() }),
             Err(e) => Err(e.detail),
         }
