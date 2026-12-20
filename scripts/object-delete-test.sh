@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080 (restactd#2234 sessions: 9231).
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Verb-side object delete and binary-value removal (restactd#2234): object.delete / delete-at (feature
@@ -8,7 +8,7 @@
 # Legs (each boots its own HS256 host, with policy inheritance on):
 #   in-process, implicit binding, conditional | in-process, strict binding, conditional |
 #   in-process, implicit binding, atomic-invocation | RESTACT_ISOLATION=process, implicit | process, strict |
-#   PostgreSQL (when RESTACT_DATABASE_URL is set).
+#   PostgreSQL (when RESTACT_DATABASE_URL, an admin URL, is set; each leg gets a fresh database).
 # Sections per leg: discovery; delete-at and bound delete (success, 404, 403); trap-after-delete per
 # consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; governing
 # anchor; one onDelete event and one onDelete hook run; remove-bytes (content type flips, no-op ETag).
@@ -23,6 +23,9 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000
 JA='Content-Type: application/json'
+# RESTACT_DATABASE_URL (an admin URL on a PostgreSQL server) turns on the PostgreSQL leg. It is taken out of the
+# environment so every other host start stays on its data directory.
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0; PG_URL=; unset RESTACT_DATABASE_URL
 PASS=0; FAIL=0; SKIPPED=0; HOST=; DATA=; run_dir_init object-delete; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 RM_PROBE=examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm
@@ -41,7 +44,23 @@ etag_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($1)=="et
 ctype_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($1)=="content-type:"{print $2}'; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
+pg_sql() { # one SQL statement against the admin database
+  if command -v psql >/dev/null 2>&1; then
+    psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  else
+    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  fi
+}
+# pg_fresh_db: drop the previous leg's database, create an empty one, and set PG_URL to it.
+pg_fresh_db() {
+  local base="${PG_ADMIN_URL%%\?*}" q=''
+  [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  PG_N=$((PG_N+1)); PG_DB="odpg$$_$PG_N"
+  pg_sql "CREATE DATABASE $PG_DB" >/dev/null || return 1
+  PG_URL="${base%/*}/$PG_DB$q"
+}
+cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -63,7 +82,12 @@ start_host() {
 mint() { RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd token mint --sub "$1"; }
 
 say "Build host"
-cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+if [ -n "$PG_ADMIN_URL" ]; then
+  command -v psql >/dev/null 2>&1 || command -v docker >/dev/null 2>&1 || { echo "RESTACT_DATABASE_URL is set but neither psql nor docker is available"; exit 2; }
+  cargo build -p restactd --features postgres >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+else
+  cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+fi
 HAVE_JS=0; [ -f "$JS_RUNNER" ] && HAVE_JS=1
 if [ "$HAVE_JS" = 0 ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then echo "FAIL: JS runner missing ($JS_RUNNER) and RESTACT_REQUIRE_JS=1" >&2; exit 2; fi
 [ -f "$RM_PROBE" ] || { echo "FAIL: obj-remove-probe is not built ($RM_PROBE): run scripts/build-examples.sh" >&2; exit 2; }
@@ -138,9 +162,10 @@ delete_matrix() {
     has "[$p] strict: a caller without delete authority never sees object-binding" "ERR:forbidden" "$(probe "$B2" "$p/home" "delat $p/sx")"
     line="$(probe "$A" "$p/home" "delat $p/sx")"
     has "[$p] strict: delat of an object with a bound verb is object-binding" "ERR:object-binding" "$line"
-    hasnt "[$p] strict: the detail names no verb" ":v" "$line"
+    hasnt "[$p] strict: the detail names no verb" "sx:v" "$line"
     code "[$p] strict: the object remains" 200 "${AH[@]}" "$B/act/$p/sx"
     code "[$p] strict: the verb remains" 200 "${AH[@]}" "$B/act/$p/sx:v/code"
+    code "[$p] create $p/notes (the strict deploy gate wants the root)" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/$p/notes"
     code "[$p] deploy $p/notes/{id}:archive" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
       "$B/act/modules?verb=$p/notes/%7Bid%7D:archive&kind=action&exec=public&object=allow&$WALL"
     put "$A" "$p/notes/42" '{"a":"1",'"$OPEN"'}' >/dev/null
@@ -168,7 +193,7 @@ delete_matrix() {
   sleep 1
   probe "$A" "$p/home" "delat $p/ev" >/dev/null
   wait "$sse" 2>/dev/null
-  eq "[$p] a subscriber sees exactly one onDelete" "1" "$(grep -c 'onDelete' "$RUN_DIR/sse-$p.txt")"
+  eq "[$p] a subscriber sees exactly one onDelete" "1" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p.txt")"
 
   if [ "$HAVE_JS" = 1 ]; then
     say "[$p] onDelete hook fires once"
@@ -198,6 +223,7 @@ delete_matrix() {
   put "$A" "$p/hid-bin" '{"a":"1",'"$OWNONLY"'}' >/dev/null
   hid="$(probe "$B2" "$p/home" "rmbat $p/hid-bin")"
   abs="$(probe "$B2" "$p/home" "rmbat $p/free-bin")"
+  has "[$p] rmbat of a free path is not-found" "ERR:not-found" "$abs"
   eq "[$p] rmbat answers a non-reader as it does a free path" "${abs//$p\/free-bin/<P>}" "${hid//$p\/hid-bin/<P>}"
 }
 
@@ -214,8 +240,10 @@ run_leg "inproc-strict"    conditional        strict
 run_leg "inproc-atomic"    atomic-invocation  implicit
 run_leg "iso-implicit"     conditional        implicit RESTACT_ISOLATION=process
 run_leg "iso-strict"       conditional        strict   RESTACT_ISOLATION=process
-if [ -n "${RESTACT_DATABASE_URL:-}" ]; then
-  run_leg "pg-implicit" conditional implicit RESTACT_DATABASE_URL="$RESTACT_DATABASE_URL"
+if [ -n "$PG_ADMIN_URL" ]; then
+  pg_fresh_db || { echo "create database failed"; exit 2; }
+  # The server may offer no TLS: the loopback opt-out is the host's own switch for that.
+  run_leg "pg-implicit" conditional implicit RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL"
 else
   skip "PostgreSQL leg: RESTACT_DATABASE_URL is not set"
 fi

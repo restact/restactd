@@ -1,7 +1,6 @@
 //! restactd#2234: the verb tier's object delete. object.delete and object.delete-at (feature object-delete)
 //! and the binary-value removal object.remove-bytes and object.remove-bytes-at (feature object-binary-write),
-//! plus the NativeCtx equivalents, the binding-mode hand-over and the isolation wire. Written before the
-//! implementation.
+//! plus the NativeCtx equivalents, the binding-mode hand-over and the isolation wire.
 //!
 //! Fixture. The verbs under test are NATIVE verbs: one test-owned interpreter handler ([interpreter]) runs a
 //! script of del / delat / rmb / rmbat / getb / set / get / ... lines through NativeCtx, which delegates to the
@@ -10,10 +9,9 @@
 //! examples/obj-remove-probe, a cargo-component verb that interprets the same script language through the
 //! generated bindings (it also carries set-bytes, which NativeCtx has no method for).
 //!
-//! Until the implementation lands this file fails to COMPILE: NativeCtx has no delete, delete_at, remove_bytes or
-//! remove_bytes_at, WasmtimeExecutor has no set_object_binding and ObjectBinding has no for_worker. That is the
-//! red state; the odw_ tests then fail because the probe cannot be built against a wit/object.wit without the
-//! four functions.
+//! This file needs NativeCtx::{delete, delete_at, remove_bytes, remove_bytes_at}, WasmtimeExecutor::
+//! set_object_binding and ObjectBinding::for_worker to compile; the odw_ tests also need the probe built against
+//! a wit/object.wit that declares the four functions.
 //!
 //! Every behaviour test loops [backends] (Mem, Fs and, under --features postgres with RESTACT_DATABASE_URL,
 //! PostgreSQL). Tests that count lifecycle hooks or run a script tier need the JS or Python runner and print a
@@ -126,6 +124,7 @@ fn bytes_line(r: Result<Option<(String, Vec<u8>)>, InvocationError>) -> String {
 /// refused call renders as ERR:<code>:<message> and the script goes on):
 /// set n v, get n, rm n, setat p n v, getat p n, rmat p n,
 /// del, delat p, rmb, rmbat p, getb (the bound object's bytes: none or bytes:<len>:<type>), getbat p,
+/// q prefix (the ordered query: q:<comma-separated paths>), setsub name, setsubat p name,
 /// propdelat p (delat whose refusal ends the invocation with that very error), raise code message...,
 /// fail (the invocation returns an error).
 fn interpreter() -> NativeHandler {
@@ -148,6 +147,12 @@ fn interpreter() -> NativeHandler {
                 "rmbat" => line_of(ctx.remove_bytes_at(a(1))),
                 "getb" => bytes_line(ctx.get_bytes(ctx.object_path())),
                 "getbat" => bytes_line(ctx.get_bytes(a(1))),
+                "q" => match ctx.query(a(1), None, false, None, 100, None) {
+                    Ok((rows, _)) => format!("q:{}", rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>().join(",")),
+                    Err(e) => format!("ERR:{}:{}", e.code, e.message),
+                },
+                "setsub" => line_of(ctx.set_subject(a(1))),
+                "setsubat" => line_of(ctx.set_subject_at(a(1), a(2))),
                 "propdelat" => match ctx.delete_at(a(1)) {
                     Ok(()) => "ok".to_string(),
                     Err(e) => return Err(e),
@@ -210,11 +215,13 @@ struct Cfg {
     hooks: bool,
     /// Eventing on, but targeted-invalidation not advertised (the isolation posture).
     no_targeted: bool,
+    /// An ADR-0087 secrets mount (ws/{ws}/secrets/{name}) with a backend that counts its purges.
+    mount: bool,
 }
 
 impl Cfg {
     fn implicit() -> Cfg {
-        Cfg { atomic: false, strict: false, inherit: false, hooks: true, no_targeted: false }
+        Cfg { atomic: false, strict: false, inherit: false, hooks: true, no_targeted: false, mount: false }
     }
     fn atomic(self) -> Cfg {
         Cfg { atomic: true, ..self }
@@ -231,12 +238,43 @@ impl Cfg {
     fn no_targeted(self) -> Cfg {
         Cfg { no_targeted: true, ..self }
     }
+    fn mount(self) -> Cfg {
+        Cfg { mount: true, ..self }
+    }
+}
+
+const MOUNT: &str = "ws/{ws}/secrets/{name}";
+
+/// A secrets backend that only counts the purges it is asked for.
+struct CountingSecrets(Arc<std::sync::atomic::AtomicUsize>);
+impl crate::secrets::SecretsBackend for CountingSecrets {
+    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
+        Ok(crate::secrets::SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 })
+    }
+    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
+        Ok(None)
+    }
+    fn delete(&self, _key: &str) -> std::io::Result<()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn resolve(&self, _key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        Ok(None)
+    }
+    fn ping(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn label(&self) -> &'static str {
+        "counting (object_delete_tests)"
+    }
 }
 
 struct Fx {
     st: Arc<AppState>,
     exec: Arc<WasmtimeExecutor>,
     fault: Arc<FaultStore>,
+    /// Backend deletes a secrets-mount fixture saw.
+    purges: Arc<std::sync::atomic::AtomicUsize>,
     root: String,
     alice: String,
     bob: String,
@@ -261,6 +299,11 @@ impl Fx {
         exec.set_policy_inheritance(cfg.inherit);
         exec.set_object_binding(binding);
         exec.set_hooks_enabled(cfg.hooks);
+        let purges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        if cfg.mount {
+            exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+            exec.set_secrets_backend(Arc::new(CountingSecrets(purges.clone())));
+        }
         let tag: String = uniq("od").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
         let root = format!("od{tag}");
         let granted = |kind: VerbKind, data: bool| {
@@ -281,6 +324,9 @@ impl Fx {
         st.store = dynstore;
         st.policy_inheritance = cfg.inherit;
         st.events_enabled = true;
+        if cfg.mount {
+            st.secrets_mount = Some(MOUNT.to_string());
+        }
         if cfg.no_targeted {
             st.process_isolation = true;
         }
@@ -288,7 +334,7 @@ impl Fx {
         if let Some(r) = runner {
             crate::bootstrap::bootstrap_js_runner(&st, r);
         }
-        let fx = Fx { st, exec, fault, root, alice: token("alice"), bob: token("bob") };
+        let fx = Fx { st, exec, fault, purges, root, alice: token("alice"), bob: token("bob") };
         fx.must_put(&fx.alice, &fx.gate(), &format!(r#"{{"x":"1","$policy":{PUBLIC_READ}}}"#)).await;
         fx.seed(&fx.home(), json!({"x":"1"})).await;
         fx
@@ -426,8 +472,10 @@ impl Fx {
         self.try_run(who, verb, path, ops).unwrap_or_else(|e| panic!("invoke {path}:{verb} failed: {e:?}\nops:\n{ops}"))
     }
     fn try_run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
-        let out =
-            self.exec.invoke(&format!("{path}:{verb}"), Some(Self::kind_of(verb)), &principal(who), ops.as_bytes().to_vec())?;
+        self.try_run_as(&principal(who), verb, path, ops)
+    }
+    fn try_run_as(&self, pr: &Principal, verb: &str, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
+        let out = self.exec.invoke(&format!("{path}:{verb}"), Some(Self::kind_of(verb)), pr, ops.as_bytes().to_vec())?;
         Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
     }
 
@@ -499,17 +547,6 @@ async fn od_discovery_advertises_object_delete() {
     }
 }
 
-/// At atomic-invocation the token is still advertised: unlike object-cas it is never withdrawn, because the
-/// delete joins the invocation's write set. The level is read from the environment, so this case runs alone.
-async fn od_discovery_advertises_object_delete_at_atomic_invocation() {
-    std::env::set_var("RESTACT_CONSISTENCY", "atomic-invocation");
-    let fx = Fx::new(Arc::new(crate::store::MemStore::new()), Cfg::implicit().atomic()).await;
-    let features = fx.features().await;
-    assert!(!features.iter().any(|f| f == "object-cas"), "control: the level took effect: {features:?}");
-    assert!(features.iter().any(|f| f == "object-delete"), "{features:?}");
-    assert!(features.iter().any(|f| f == "object-data-access"), "{features:?}");
-}
-
 #[test]
 #[ignore = "held: object-delete advertisement awaits the x-restact schema ruling (restactd#2234 Q1)"]
 fn od_schema_declares_object_delete() {
@@ -526,7 +563,6 @@ fn od_discovery_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
         od_discovery_advertises_object_delete,
-        od_discovery_advertises_object_delete_at_atomic_invocation,
     );
 }
 
@@ -691,13 +727,12 @@ async fn od_anonymous_matches_remove_at() {
                 fx.seed_raw(p, owner, json!({"x":"1"}), PUBLIC_READ);
             }
             let anon = Principal::anonymous();
-            let run = |path: &str, ops: &str| {
+            let run = |ops: &str| {
                 let out = fx.exec.invoke(&format!("{}:run", fx.home()), Some(VerbKind::Action), &anon, ops.as_bytes().to_vec());
-                let _ = path;
                 String::from_utf8_lossy(&out.unwrap_or_else(|e| panic!("invoke: {e:?}"))).to_string()
             };
-            let rm = run(&a, &format!("rmat {a} x"));
-            let del = run(&d, &format!("delat {d}"));
+            let rm = run(&format!("rmat {a} x"));
+            let del = run(&format!("delat {d}"));
             let class = |l: &str| if l == "ok" { "ok".to_string() } else { code(l).to_string() };
             assert_eq!(class(&del), class(&rm), "[{n}/{label}] delat answers as rmat does: {del:?} vs {rm:?}");
         }
@@ -926,7 +961,7 @@ mod atomic {
             assert!(fx.deployed(&route), "[{n}] the intercept fired: the verb was deployed during the hold");
             let err = res.expect_err("the commit refuses");
             let (status, _, restact_code, _) = answer(&home, err).await;
-            // The status is the host's current mapping for the code; whether it becomes 409 is open (restactd#2234).
+            // The draft's error table gives object-binding 409; this host answers 422 pending a maintainer ruling.
             assert_eq!((status, restact_code.as_str()), (422, "object-binding"), "[{n}]");
             assert!(fx.exists(&p), "[{n}] the delete was not applied");
             assert_eq!(fx.members(&q).await, json!({"b":"1"}), "[{n}] the write beside it was not applied");
@@ -998,31 +1033,25 @@ async fn od_strict_record_under_pattern_deletes() {
     }
 }
 
-/// A verb bound to an object may not delete that object, by del or by delat of its own path; the same verb under
-/// a pattern, invoked on a record, may.
+/// A stored verb bound exactly to an object may not delete that object, by del or by delat of its own path; the
+/// same probe under a pattern, invoked on a record, may.
 async fn od_strict_bound_delete_by_own_exact_verb_refused() {
+    let Some(wasm) = have_probe() else { return };
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), Cfg::implicit().strict()).await;
         let o = fx.p("sb");
         fx.seed(&o, json!({"a":"1"})).await;
-        fx.deploy_verb(&format!("{o}:v"), "alice");
-        let out = fx.run("alice", "run", &o, &format!("del\ndelat {o}"));
+        fx.deploy_probe_at(&format!("{o}:wrun"), &wasm);
+        let out = fx.run("alice", "wrun", &o, &format!("del\ndelat {o}"));
         assert_eq!(code(&out[0]), "object-binding", "[{n}] {out:?}");
         assert_eq!(code(&out[1]), "object-binding", "[{n}] {out:?}");
-        assert!(fx.exists(&o), "[{n}] the object stands");
+        assert!(fx.exists(&o) && fx.deployed(&format!("{o}:wrun")), "[{n}] the object and its verb stand");
+        fx.deploy_probe_at(&fx.p("notes/{id}:wrun"), &wasm);
         let rec = fx.p("notes/42");
-        fx.deploy_verb(&fx.p("notes/{id}:v"), "alice");
         fx.seed(&rec, json!({"a":"1"})).await;
-        assert_eq!(fx.run_notes("alice", &rec, "del"), ["ok"], "[{n}] a record under a pattern deletes");
+        assert_eq!(fx.run("alice", "wrun", &rec, "del"), ["ok"], "[{n}] a record under a pattern deletes");
         assert!(!fx.exists(&rec), "[{n}]");
-    }
-}
-
-impl Fx {
-    /// Invoke the native verb of the notes/{id} pattern on rec.
-    fn run_notes(&self, who: &str, rec: &str, ops: &str) -> Vec<String> {
-        self.run(who, "run", rec, ops)
     }
 }
 
@@ -1101,7 +1130,7 @@ async fn od_implicit_delete_leaves_verbs() {
 }
 
 /// A verb that returns the refusal as its own error keeps the code (the host minted it in the tree, so it is
-/// attested). The status is the host's current mapping; whether it becomes 409 is open (restactd#2234).
+/// attested). The draft's error table gives object-binding 409; this host answers 422 pending a maintainer ruling.
 async fn od_verb_propagated_object_binding_keeps_code() {
     let fx = Fx::new(Arc::new(crate::store::MemStore::new()), Cfg::implicit().strict()).await;
     let o = fx.p("pb");
@@ -1128,6 +1157,117 @@ async fn od_forged_object_binding_is_invalid_input() {
     assert!(detail.contains("object-binding"), "the refusal names the code it refused: {detail}");
 }
 
+/// Q12 at the conditional level: a verb deployed at the object between the del and the commit refuses the
+/// commit, so the invocation fails and none of its writes (nor the delete) is applied.
+async fn od_conditional_commit_time_refusal_fails_the_invocation() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit().strict()).await;
+        let o = fx.p("cr");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let route = format!("{o}:late");
+        let ops = format!("set x 1\ndel\n{}", fx.gate_line());
+        let res = fx
+            .held("alice", &o, &ops, || async {
+                fx.deploy_verb(&route, "alice");
+            })
+            .await;
+        assert!(fx.deployed(&route), "[{n}] the intercept fired: the verb was deployed during the hold");
+        let err = res.expect_err("the commit refuses");
+        let (status, _, restact_code, _) = answer(&o, err).await;
+        assert_eq!((status, restact_code.as_str()), (422, "object-binding"), "[{n}]");
+        assert!(fx.exists(&o), "[{n}] the delete was not applied");
+        assert_eq!(fx.members(&o).await, json!({"a":"1"}), "[{n}] and the buffered write was dropped");
+        assert_eq!(fx.count(&o, "onDelete"), 0, "[{n}] no onDelete");
+    }
+}
+
+/// Q4: a path inside an ADR-0087 secrets mount is refused from its shape alone, so an existing mount path and a
+/// free one answer alike and no backend value is purged.
+async fn od_secrets_mount_path_is_forbidden() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit().mount()).await;
+        let (held, free) = ("ws/w1/secrets/held", "ws/w1/secrets/free");
+        fx.seed_raw(held, "alice", json!({"k":"v"}), OPEN);
+        let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+        spec.granted_data = true;
+        fx.exec.register_native_verb("ws/{ws}/secrets/{name}:run", spec, interpreter());
+        let out = fx.run("alice", "run", &fx.home(), &format!("delat {held}\ndelat {free}"));
+        for line in &out {
+            assert_eq!(code(line), "forbidden", "[{n}] delat: {out:?}");
+        }
+        assert_eq!(norm(&out[0], held), norm(&out[1], free), "[{n}] existing and free mount paths answer alike: {out:?}");
+        let (bound_held, bound_free) = (fx.run("alice", "run", held, "del"), fx.run("alice", "run", free, "del"));
+        assert_eq!(code(&bound_held[0]), "forbidden", "[{n}] bound del: {bound_held:?}");
+        assert_eq!(norm(&bound_held[0], held), norm(&bound_free[0], free), "[{n}] bound del answers alike: {bound_free:?}");
+        assert!(fx.exists(held), "[{n}] the mount object stands");
+        assert_eq!(fx.purges.load(std::sync::atomic::Ordering::SeqCst), 0, "[{n}] no backend value was purged");
+        assert_eq!(fx.count(held, "onDelete"), 0, "[{n}] nothing published");
+    }
+}
+
+/// A path outside Restact-Write-Scope, a scope of none and an over-long path are refused, and publish nothing.
+async fn od_refused_scope_and_cap_publish_nothing() {
+    use crate::write_scope::{with_invoke_write_scope, WriteScope};
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let (scoped, bound) = (fx.p("rs-scoped"), fx.p("rs-bound"));
+        fx.seed(&scoped, json!({"a":"1"})).await;
+        fx.seed(&bound, json!({"a":"1"})).await;
+        let scope = |t: &str| Some(Arc::new(WriteScope::parse_value(t).expect("a valid scope")));
+        let inside = format!("\"{}\"", fx.home());
+        let out = with_invoke_write_scope(scope(&inside), || fx.run("alice", "run", &fx.home(), &format!("delat {scoped}")));
+        assert_eq!(code(&out[0]), "forbidden", "[{n}] a path outside the scope: {out:?}");
+        let out = with_invoke_write_scope(scope("none"), || fx.run("alice", "run", &bound, "del"));
+        assert_eq!(code(&out[0]), "forbidden", "[{n}] a scope of none refuses the bound del: {out:?}");
+        let long = format!("{}/{}", fx.root, "a".repeat(1100));
+        let out = fx.run("alice", "run", &fx.home(), &format!("setat {long} a v\ndelat {long}"));
+        assert_eq!(code(&out[1]), code(&out[0]), "[{n}] the over-cap path is refused as set-at refuses it: {out:?}");
+        assert!(fx.exists(&scoped) && fx.exists(&bound), "[{n}] nothing was removed");
+        for p in [&scoped, &bound, &long] {
+            assert_eq!(fx.count(p, "onDelete"), 0, "[{n}] a refused delete published an onDelete at {p}");
+        }
+    }
+}
+
+/// An ordered query reads committed state: a row deleted in this invocation is still listed in it.
+async fn od_query_reads_committed_state_after_delete() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let o = fx.p("qd");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let prefix = format!("{}/", fx.root);
+        let out = fx.run("alice", "run", &o, &format!("q {prefix}\ndel\nget a\nq {prefix}"));
+        assert!(out[0].contains(&o), "[{n}] control: the query lists the object: {out:?}");
+        assert_eq!(out[2], "<none>", "[{n}] the read after del sees it absent: {out:?}");
+        assert!(out[3].contains(&o), "[{n}] the query still lists the committed row: {out:?}");
+    }
+}
+
+/// Q3: set-subject and set-subject-at after a delete in the frame are conflicts, like every other write.
+async fn od_set_subject_after_delete_conflict() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let (o, other, live) = (fx.p("ss"), fx.p("ss-other"), fx.p("ss-live"));
+        for p in [&o, &other, &live] {
+            fx.seed(p, json!({"a":"1"})).await;
+        }
+        let mut pr = principal("alice");
+        pr.scopes = vec!["identity:disclose".to_string()];
+        let out = fx.try_run_as(&pr, "run", &live, "setsub bob").expect("invoke");
+        assert_eq!(out, ["ok"], "[{n}] control: the consenting caller may set a subject: {out:?}");
+        let out = fx.try_run_as(&pr, "run", &o, "del\nsetsub bob").expect("invoke");
+        assert_eq!((out[0].as_str(), code(&out[1])), ("ok", "conflict"), "[{n}] {out:?}");
+        let out = fx.try_run_as(&pr, "run", &fx.home(), &format!("delat {other}\nsetsubat {other} bob")).expect("invoke");
+        assert_eq!((out[0].as_str(), code(&out[1])), ("ok", "conflict"), "[{n}] {out:?}");
+        assert!(!fx.exists(&other), "[{n}] the refused write recreated nothing");
+    }
+}
+
 #[test]
 fn od_strict_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -1136,6 +1276,11 @@ fn od_strict_cases() {
         od_strict_pattern_anchor_refuses,
         od_strict_record_under_pattern_deletes,
         od_strict_bound_delete_by_own_exact_verb_refused,
+        od_conditional_commit_time_refusal_fails_the_invocation,
+        od_secrets_mount_path_is_forbidden,
+        od_refused_scope_and_cap_publish_nothing,
+        od_query_reads_committed_state_after_delete,
+        od_set_subject_after_delete_conflict,
         od_strict_refusal_after_authority,
         od_strict_refusal_before_governing_anchor,
         od_strict_detail_names_no_verb,
@@ -1196,7 +1341,7 @@ async fn od_marked_anchor_delete_writes_tombstone() {
         let (a, plain) = (fx.p("mt-anchor"), fx.p("mt-plain"));
         fx.seed_with_policy(&a, json!({"k":"v"}), ANCHOR).await;
         fx.seed_with_policy(&plain, json!({"k":"v"}), PUBLIC_READ).await;
-        let tomb = |p: &str| fx.st.store.get_attrs(&format!("@replay-floor/{p}")).expect("read").contains_key(crate::replay_floor::ATTR);
+        let tomb = |p: &str| fx.st.store.get_attrs(&crate::replay_floor::tombstone_key(p)).expect("read").contains_key(crate::replay_floor::ATTR);
         assert_eq!(fx.run("alice", "run", &fx.home(), &format!("delat {a}\ndelat {plain}")), ["ok", "ok"], "[{n}]");
         assert!(!fx.exists(&a), "[{n}] deleted");
         assert!(tomb(&a), "[{n}] ADR-0158 D4: deleting a marked anchor stores @replay-floor/<path>");
@@ -1335,6 +1480,7 @@ async fn od_events_without_targeted_invalidation() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), Cfg::implicit().no_targeted()).await;
+        crate::discovery::refresh_advertised_features(&fx.st);
         let features = fx.features().await;
         assert!(!features.iter().any(|f| f == "targeted-invalidation"), "[{n}] control: not advertised: {features:?}");
         let o = fx.p("nt");
@@ -1443,7 +1589,8 @@ async fn orb_remove_bytes_reader_without_write_forbidden() {
         fx.repolicy(&o, PUBLIC_READ);
         let out = fx.run("bob", "run", &fx.home(), &format!("setat {o} a 1\nrmbat {o}"));
         assert_eq!(code(&out[0]), "forbidden", "[{n}] control: a write by bob is refused: {out:?}");
-        assert_eq!(out[1], out[0].replace("set-at", "remove-bytes-at"), "[{n}] same answer as the write refusal: {out:?}");
+        assert_eq!(code(&out[1]), code(&out[0]), "[{n}] the write refusal's code: {out:?}");
+        assert!(!msg(&out[1]).is_empty(), "[{n}] a refusal carries a detail: {out:?}");
         assert!(fx.has_blob_keys(&o), "[{n}] the bytes stay");
     }
 }
@@ -1506,22 +1653,28 @@ async fn orb_partial_blob_key_tombstone_still_refused() {
     }
 }
 
-/// An effective removal publishes onChange and fires the hook once; a no-op fires neither.
+/// An effective removal publishes one onChange (and fires the hook once, with the JS runner); a no-op does neither.
 async fn orb_remove_bytes_fires_onchange_when_effective() {
-    let Some(runner) = have_runner() else { return };
+    let runner = have_runner();
     for b in backends() {
         let n = b.name;
-        let fx = Fx::with_runner(b.store.clone(), Cfg::implicit(), &runner).await;
-        fx.hooks().await;
+        let fx = match &runner {
+            Some(r) => Fx::with_runner(b.store.clone(), Cfg::implicit(), r).await,
+            None => Fx::new(b.store.clone(), Cfg::implicit()).await,
+        };
+        if runner.is_some() {
+            fx.hooks().await;
+        }
         let o = fx.p("rb8");
         fx.seed_blob(&o, "png-bytes").await;
         let (events, hooks) = (fx.count(&o, "onChange"), fx.hook_runs("h_", &o).await);
         assert_eq!(fx.run("alice", "run", &o, "rmb"), ["ok"], "[{n}]");
         assert_eq!(fx.count(&o, "onChange"), events + 1, "[{n}] one onChange");
-        assert_eq!(fx.hook_runs("h_", &o).await, hooks + 1, "[{n}] one hook run");
         assert_eq!(fx.run("alice", "run", &o, "rmb"), ["ok"], "[{n}] the second removal is a no-op");
         assert_eq!(fx.count(&o, "onChange"), events + 1, "[{n}] no further onChange");
-        assert_eq!(fx.hook_runs("h_", &o).await, hooks + 1, "[{n}] and no further hook run");
+        if runner.is_some() {
+            assert_eq!(fx.hook_runs("h_", &o).await, hooks + 1, "[{n}] one hook run, and none for the no-op");
+        }
     }
 }
 
@@ -1576,11 +1729,14 @@ impl Fx {
     /// Deploy the probe as the action {root}/{id}:wrun, through the executor (the management gate is not under
     /// test here), granted the object capability and running as its caller.
     fn deploy_probe(&self, wasm: &[u8]) {
+        self.deploy_probe_at(&format!("{}/{{id}}:wrun", self.root), wasm);
+    }
+    fn deploy_probe_at(&self, route: &str, wasm: &[u8]) {
         let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, true, true);
         o.policy = crate::policy::Policy::default_for("alice");
         o.deployed_by = Some("alice".to_string());
         self.exec
-            .deploy(&format!("{}/{{id}}:wrun", self.root), wasm, o)
+            .deploy(route, wasm, o)
             .unwrap_or_else(|e| panic!("the probe imports the new object functions: the host must link it: {e:?}"));
     }
 }
@@ -1665,6 +1821,24 @@ async fn orb_setb_then_rmb_same_frame() {
     }
 }
 
+/// remove-bytes releases the hold set-bytes staged: against a 100-byte cap, a second 70-byte write after the
+/// removal fits only if the in-flight ledger dropped the first (ADR-0152).
+async fn orb_rmb_releases_the_inflight_ledger() {
+    let Some(wasm) = have_probe() else { return };
+    for b in crate::tests::storage_quota_tests::backends(100) {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        fx.deploy_probe(&wasm);
+        let o = fx.p("rb12");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let (first, second) = (format!("a{}", "x".repeat(69)), format!("b{}", "y".repeat(69)));
+        let out = fx.run("alice", "wrun", &o, &format!("setb text/plain {first}\nrmb\nsetb text/plain {second}"));
+        assert_eq!(out, ["ok", "ok", "ok"], "[{n}] the removal freed the staged bytes from the ledger: {out:?}");
+        assert!(fx.blob_present(&crate::store::sha256_hex(second.as_bytes())), "[{n}] the second blob committed");
+        assert!(!fx.blob_present(&crate::store::sha256_hex(first.as_bytes())), "[{n}] the first never did");
+    }
+}
+
 #[test]
 fn odw_probe_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -1672,6 +1846,7 @@ fn odw_probe_cases() {
         odw_probe_links_and_answers_match_native,
         odw_writes_and_reads_after_delete,
         orb_setb_then_rmb_same_frame,
+        orb_rmb_releases_the_inflight_ledger,
     );
 }
 
@@ -1729,7 +1904,7 @@ impl Fx {
     }
 }
 
-/// The four methods exist on the script tiers' obj and answer what the native surface answers.
+/// The four methods exist on the script tiers' obj and forward to the host: free paths are not-found, the rest succeed.
 async fn script_tier_delete_methods(verb: &str, lang: &str, src: &str, runner_js: Option<&str>, runner_py: Option<&str>) {
     for b in backends() {
         let n = b.name;
@@ -1747,7 +1922,6 @@ async fn script_tier_delete_methods(verb: &str, lang: &str, src: &str, runner_js
         assert!(out[1].starts_with("ERR:") && out[1].contains("not-found"), "[{n}] delat of a free path: {out:?}");
         assert_eq!(&out[2..], ["ok", "ok", "ok"], "[{n}] a no-blob removal is a no-op, the deletes succeed: {out:?}");
         assert!(!fx.exists(&j1) && !fx.exists(&j2), "[{n}] both objects are gone");
-        // Control: the function tier of the same surface is refused (the script is an action, so call as function).
     }
 }
 

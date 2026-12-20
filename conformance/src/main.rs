@@ -4041,7 +4041,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Verb-side delete (feature object-delete): a bound obj.delete and a cross-object obj.deleteAt, authored in the JS
     // tier. A bound delete is held until the verb returns, so a verb that deletes and then throws leaves the object.
     // The catching source reports a host refusal as "caught:<code>"; the plain one lets it surface as the HTTP answer.
-    let del_catch: &'static [u8] = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ var w=i.split(" "); try { if (w[0]==="del") { obj.delete(); return "ok"; } if (w[0]!=="delfail") { obj.deleteAt(w[1]); return "ok"; } obj.delete(); } catch(e) { return "caught:" + hostCode(e); } throw new Error("after delete"); }"#;
+    let del_catch: &'static [u8] = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ var w=i.split(" "); try { if (w[0]==="del") { obj.delete(); return "ok"; } if (w[0]==="delget") { obj.delete(); return String(obj.get("a")); } if (w[0]==="atget") { obj.deleteAt(w[1]); return String(obj.getAt(w[1],"a")); } if (w[0]!=="delfail") { obj.deleteAt(w[1]); return "ok"; } obj.delete(); } catch(e) { return "caught:" + hostCode(e); } throw new Error("after delete"); }"#;
     let del_plain: &'static [u8] = br#"function invoke(i){ var w=i.split(" "); if (w[0]==="del") { obj.delete(); return "ok"; } obj.deleteAt(w[1]); return "ok"; }"#;
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJDELETE-01", "object-delete") {
         r.run("OPT/OBJDELETE-01", Optional("object-delete"), |c| {
@@ -4070,20 +4070,41 @@ fn checks(r: &mut Runner, disc: &Resp) {
             status(&c.send("GET", "/act/confdel/other", &[], None)?, 404)
                 .map_err(|e| format!("obj.deleteAt(path) must remove that object: {e}"))?;
             status(&c.send("GET", "/act/confdel/1", &[], None)?, 200)
-                .map_err(|e| format!("obj.deleteAt of another object must leave the bound one: {e}"))
+                .map_err(|e| format!("obj.deleteAt of another object must leave the bound one: {e}"))?;
+            // The deleting invocation reads the deleted object back as absent.
+            stored(&c.send("PUT", "/act/confdel/readback", j, Some(br#"{"a":"1"}"#))?)?;
+            let back = c.send("POST", "/act/confdel/1:del", &[], Some(b"atget confdel/readback"))?;
+            status(&back, 200)?;
+            if back.body.trim().trim_matches('"') != "null" {
+                return Err(format!("obj.getAt after obj.deleteAt must be null in the same invocation, got {}", truncate(&back.body)));
+            }
+            status(&c.send("GET", "/act/confdel/readback", &[], None)?, 404)
+                .map_err(|e| format!("the deleted object must be gone for the data plane too: {e}"))
         });
-        // A caller that may read an object but not delete it is refused as the data plane refuses it, and nothing goes.
+        // A bound delete reads back as absent in the same invocation, and the data plane agrees once it returns.
         r.run("OPT/OBJDELETE-READ", Optional("object-delete"), |c| {
             dp_deploy(c, "confdelread/%7Bid%7D:del", del_catch)?;
+            stored(&c.send("PUT", "/act/confdelread/1", &[("content-type", "application/json")], Some(br#"{"a":"1"}"#))?)?;
+            let got = c.send("POST", "/act/confdelread/1:del", &[], Some(b"delget"))?;
+            status(&got, 200)?;
+            if got.body.trim().trim_matches('"') != "null" {
+                return Err(format!("obj.get after obj.delete() must be null in the same invocation, got {}", truncate(&got.body)));
+            }
+            status(&c.send("GET", "/act/confdelread/1", &[], None)?, 404)
+                .map_err(|e| format!("the bound delete must remove the object: {e}"))
+        });
+        // A caller that may read an object but not delete it is refused as the data plane refuses it, and nothing goes.
+        r.run("OPT/OBJDELETE-AUTHORITY", Optional("object-delete"), |c| {
+            dp_deploy(c, "confdelauth/%7Bid%7D:del", del_catch)?;
             let j = &[("content-type", "application/json")];
             let pol = br#"{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["role:conf-nobody"]}}"#;
-            stored(&c.send("PUT", "/act/confdelread/locked", j, Some(pol))?)?;
-            stored(&c.send("PUT", "/act/confdelread/host", j, Some(br#"{"h":"1"}"#))?)?;
-            let direct = c.send("DELETE", "/act/confdelread/locked", &[], None)?;
+            stored(&c.send("PUT", "/act/confdelauth/locked", j, Some(pol))?)?;
+            stored(&c.send("PUT", "/act/confdelauth/host", j, Some(br#"{"h":"1"}"#))?)?;
+            let direct = c.send("DELETE", "/act/confdelauth/locked", &[], None)?;
             status(&direct, 403).map_err(|e| format!("control, the data plane must refuse this delete: {e}"))?;
-            let got = c.send("POST", "/act/confdelread/host:del", &[], Some(b"at confdelread/locked"))?;
+            let got = c.send("POST", "/act/confdelauth/host:del", &[], Some(b"at confdelauth/locked"))?;
             status(&got, 200).and_then(|_| contains(&got.body, "caught:forbidden"))?;
-            status(&c.send("GET", "/act/confdelread/locked", &[], None)?, 200)
+            status(&c.send("GET", "/act/confdelauth/locked", &[], None)?, 200)
                 .map_err(|e| format!("a refused obj.deleteAt must leave the object: {e}"))
         });
         // An absent object is not-found, and so is a second delete of one that went.
@@ -4148,6 +4169,23 @@ fn checks(r: &mut Runner, disc: &Resp) {
         } else {
             for id in ["OPT/OBJDELETE-STRICT", "OPT/OBJDELETE-PATTERN"] {
                 r.skip(id, "objectBinding is not strict");
+            }
+        }
+    } else {
+        // js_gate recorded OPT/OBJDELETE-01 only; the rest of the group is absent or skipped for the same reason.
+        let off = skips_for_token(r.profile, "object-delete", &r.features);
+        for id in [
+            "OPT/OBJDELETE-READ",
+            "OPT/OBJDELETE-AUTHORITY",
+            "OPT/OBJDELETE-NOTFOUND",
+            "OPT/OBJDELETE-FUNCTION",
+            "OPT/OBJDELETE-STRICT",
+            "OPT/OBJDELETE-PATTERN",
+        ] {
+            if off {
+                r.absent(id, "object-delete");
+            } else {
+                r.skip(id, "needs a JavaScript source tier to author the probe verb");
             }
         }
     }

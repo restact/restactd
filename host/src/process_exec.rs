@@ -6165,10 +6165,10 @@ mod tests {
         );
     }
 
-    // ---- restactd#2234: a worker's verb-side delete reaches the parent's bus as a real onDelete ----
+    // ---- a worker's verb-side delete reaches the parent's bus as a real onDelete ----
     //
-    // Assumed wire: a captured event is the array [topic, name, data, by_verb, read_set] where read_set is the
-    // PreDeleteRead::encode() string of an onDelete (absent or null for every other event).
+    // A captured event on the wire is the array [topic, name, data, by_verb, read_set]; read_set is the
+    // PreDeleteRead::encode() string of an onDelete and absent or null for every other event.
 
     #[cfg(unix)]
     #[test]

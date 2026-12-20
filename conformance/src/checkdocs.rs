@@ -474,6 +474,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJBIND-LEADING-WILDCARD" Objects "Object Binding";
     "OPT/OBJBIND-TOKEN" Objects "Object Binding";
     "OPT/OBJDELETE-01" Objects "Object Data Access";
+    "OPT/OBJDELETE-AUTHORITY" Objects "Object Data Access";
     "OPT/OBJDELETE-FUNCTION" Objects "Object Data Access";
     "OPT/OBJDELETE-NOTFOUND" Objects "Object Data Access";
     "OPT/OBJDELETE-PATTERN" Objects "Object Data Access";
