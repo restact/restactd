@@ -114,6 +114,16 @@ impl Executor for WasmtimeExecutor {
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
         WasmtimeExecutor::resolve_defining_route(self, route)
     }
+    fn query_refusal(
+        &self,
+        route: &str,
+        required: VerbKind,
+        principal: &Principal,
+        account: &crate::http_verb::webhook::account::CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<InvokeError> {
+        WasmtimeExecutor::query_refusal(self, route, required, principal, account, q)
+    }
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         WasmtimeExecutor::verb_policy(self, route)
     }

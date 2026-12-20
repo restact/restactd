@@ -961,6 +961,7 @@ impl RestactMcpServer {
                 deleg.as_ref().map(|d| d.actor.clone()),
                 write_scope,
                 deadline,
+                Arc::default(),
             )
             .await
         } else {
@@ -974,6 +975,7 @@ impl RestactMcpServer {
                 deleg.as_ref().map(|d| d.actor.clone()),
                 write_scope,
                 deadline,
+                Arc::default(),
             )
             .await
         };

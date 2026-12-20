@@ -5144,6 +5144,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // must be exhaustive.
         InvokeError::Remote { code, detail, .. } => ie(&code, detail),
         InvokeError::BadRequest(m) => ie("invalid-input", m),
+        InvokeError::BadParameter { detail, .. } => ie("invalid-input", detail),
         InvokeError::Trap(m) => ie("trap", m),
         // A store fault or unresolvable governing policy (restact#205) reaches a
         // guest through the synchronous `set-at` and `require_resolved` in
@@ -7436,13 +7437,13 @@ impl WasmtimeExecutor {
         // refusal never tells another caller what a verb declares (ADR-0161 D12). The raw map goes no further.
         let extracted;
         let entry = match (entry, dv.http.as_ref()) {
-            (Some(e), Some(decl)) if may_execute => match e.extracted(decl) {
+            (Some(e), Some(decl)) if may_execute => match e.extracted(decl, dv.kind) {
                 Ok(x) => {
                     extracted = x;
                     Some(&extracted)
                 }
                 Err(r) => {
-                    let result = Err(InvokeError::from(r));
+                    let result = Err(r);
                     record_outcome(&result);
                     return result;
                 }

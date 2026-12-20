@@ -176,3 +176,13 @@ fn the_pre_dispatch_names_are_the_four_the_server_answers_first() {
     got.sort_unstable();
     assert_eq!(got, ["after", "meta", "raw", "scope"]);
 }
+
+#[test]
+fn the_fast_path_never_waves_through_input_on_an_action() {
+    let only_input = ParsedQuery::parse("input=x");
+    assert!(only_input.is_trivial_for(VerbKind::Function));
+    assert!(!only_input.is_trivial_for(VerbKind::Action), "an action refuses ?input=");
+    assert!(ParsedQuery::parse("").is_trivial_for(VerbKind::Action));
+    assert!(ParsedQuery::parse("").is_trivial_for(VerbKind::Function));
+    assert!(!ParsedQuery::parse("input=x&a=1").is_trivial_for(VerbKind::Function));
+}

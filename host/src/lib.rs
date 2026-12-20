@@ -127,8 +127,6 @@ mod openapi_doc;
 mod pg;
 mod policy;
 mod process_exec;
-// Consumers: the verb-call entry points and the executors (restactd#2206).
-#[allow(dead_code)]
 mod query_params;
 mod quota;
 mod registrations;

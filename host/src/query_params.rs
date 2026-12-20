@@ -81,13 +81,18 @@ impl ParsedQuery {
         Self { params }
     }
 
+    #[cfg(test)]
     pub(crate) fn params(&self) -> &[QueryParam] {
         &self.params
     }
 
-    /// No parameter, or `input` alone: nothing for a refusal to look at.
-    pub(crate) fn is_trivial(&self) -> bool {
-        self.params.iter().all(|p| p.name == "input")
+    /// Nothing for an admission to look at: a function's `input` is read elsewhere, but on an action even
+    /// `input` alone is refused, so only an empty query is trivial there.
+    pub(crate) fn is_trivial_for(&self, kind: VerbKind) -> bool {
+        match kind {
+            VerbKind::Function => self.params.iter().all(|p| p.name == "input"),
+            VerbKind::Action => self.params.is_empty(),
+        }
     }
 }
 
@@ -122,6 +127,22 @@ fn request_only(name: &str) -> Option<QueryRefusal> {
 /// no resolution, so a caller learns nothing of a verb from it.
 pub(crate) fn request_only_refusal(q: &ParsedQuery) -> Option<QueryRefusal> {
     q.params.iter().find_map(|p| request_only(&p.name))
+}
+
+/// The declared pairs an accessor dispatched from a bare path reads, in request order, repeats kept. An undeclared
+/// name is not refused here: the object data plane's own rule decides that.
+pub(crate) fn select(decl: &HttpDecl, q: &ParsedQuery) -> Result<Vec<(String, String)>, QueryRefusal> {
+    let mut out = Vec::new();
+    for p in q.params.iter().filter(|p| decl.request_query.contains(&p.name)) {
+        let Ok(v) = String::from_utf8(p.value.clone()) else {
+            return Err(refusal(
+                &p.name,
+                format!("query parameter '{}' has a value that is not UTF-8", shown(&p.name)),
+            ));
+        };
+        out.push((p.name.clone(), v));
+    }
+    Ok(out)
 }
 
 /// Admit `q` for a verb of `kind` with declaration `decl` (`None` for a verb that is not an HTTP verb).

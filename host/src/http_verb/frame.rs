@@ -52,6 +52,11 @@ pub(crate) struct HttpEntry {
     kind: EntryKind,
     request: Option<RouteRequest>,
     fields: Vec<(String, String)>,
+    /// The request's decoded query, held by a route or accessor entry until `extracted` selects the declared
+    /// pairs; the copy that travels no further holds none.
+    raw_query: Option<std::sync::Arc<crate::query_params::ParsedQuery>>,
+    /// The declared query pairs the root frame reads, in request order. Never the raw query (restactd#2206).
+    query: Vec<(String, String)>,
     /// Set by the parent after a delivery passed every verify step (ADR-0161 D18); consumed at the root.
     verified: bool,
 }
@@ -64,8 +69,38 @@ impl HttpEntry {
             kind: EntryKind::Route,
             request: None,
             fields: Vec::new(),
+            raw_query: None,
+            query: Vec::new(),
             verified: false,
         }
+    }
+
+    /// The request's decoded query, for `extracted` to admit (a route entry) or select from (an accessor).
+    /// Any other entry sees no query, whatever the caller passes.
+    pub(crate) fn with_query(mut self, q: std::sync::Arc<crate::query_params::ParsedQuery>) -> Self {
+        if matches!(self.kind, EntryKind::Route | EntryKind::Accessor) {
+            self.raw_query = Some(q);
+        }
+        self
+    }
+
+    /// The declared pairs a worker's entry carries from the wire.
+    pub(crate) fn with_declared_query(mut self, pairs: &[(String, String)]) -> Self {
+        if matches!(self.kind, EntryKind::Route | EntryKind::Accessor) {
+            self.query = pairs.to_vec();
+        }
+        self
+    }
+
+    /// The request's decoded query while the entry still holds it: what a gate that answers without running the
+    /// verb admits against the record.
+    pub(crate) fn raw_query(&self) -> Option<&crate::query_params::ParsedQuery> {
+        self.raw_query.as_deref()
+    }
+
+    /// The declared query pairs a root frame reads, to ship to a worker.
+    pub(crate) fn query(&self) -> &[(String, String)] {
+        &self.query
     }
 
     /// A route entry carrying the request's raw header map for `extracted`.
@@ -120,21 +155,41 @@ impl HttpEntry {
         &self.fields
     }
 
-    /// A copy with the declared header fields selected from the raw request (ADR-0161 D12). Only a route
-    /// entry that carries a request extracts; the copy never holds the raw map, so it travels no further.
-    pub(crate) fn extracted(&self, decl: &super::HttpDecl) -> Result<Self, super::request::Refusal> {
+    /// A copy with the declared header fields selected from the raw request (ADR-0161 D12) and the query
+    /// admitted against the record: a route entry refuses an undeclared name, an accessor entry only selects
+    /// what it declared. `kind` is the record's. The copy never holds the raw map or the raw query, so
+    /// neither travels further.
+    pub(crate) fn extracted(&self, decl: &super::HttpDecl, kind: VerbKind) -> Result<Self, InvokeError> {
         let fields = match (self.kind, &self.request) {
             (EntryKind::Route, Some(r)) => super::request::extract(decl, &r.ceiling, &r.deny, &r.raw)?,
             _ => self.fields.clone(),
         };
-        Ok(Self {
+        let bad = |r: crate::query_params::QueryRefusal| InvokeError::BadParameter {
+            parameter: r.parameter,
+            detail: r.detail,
+        };
+        let query = match (self.kind, &self.raw_query) {
+            (EntryKind::Route, Some(q)) => crate::query_params::admit(kind, Some(decl), q).map_err(bad)?,
+            (EntryKind::Accessor, Some(q)) => crate::query_params::select(decl, q).map_err(bad)?,
+            _ => self.query.clone(),
+        };
+        Ok(Self { fields, query, ..self.unextracted() })
+    }
+
+    /// A copy that selected nothing: the entry for a caller the verb's execute policy does not admit, or a refused
+    /// extraction, so the raw request and query go no further.
+    pub(crate) fn unextracted(&self) -> Self {
+        let selects = matches!((self.kind, &self.request), (EntryKind::Route, Some(_)));
+        Self {
             method: self.method.clone(),
             cost_account: self.cost_account.clone(),
             kind: self.kind,
             request: None,
-            fields,
+            fields: if selects { Vec::new() } else { self.fields.clone() },
+            raw_query: None,
+            query: if self.raw_query.is_some() { Vec::new() } else { self.query.clone() },
             verified: self.verified,
-        })
+        }
     }
 
     /// The request context the run's tree-wide collector holds: a route entry keeps the request's
@@ -277,6 +332,8 @@ pub(crate) struct HttpFrame {
     root: bool,
     method: String,
     headers: Vec<(String, String)>,
+    /// The declared query pairs of the request; only a route or accessor root holds any.
+    query: Vec<(String, String)>,
     refusal: Option<String>,
     content_type: Option<String>,
     /// `None` for a verb deployed without `http=true`: its setters are refused.
@@ -296,7 +353,8 @@ impl HttpFrame {
     /// The root frame: the entry's request.
     pub(crate) fn root(entry: &HttpEntry) -> Self {
         let headers = if entry.kind == EntryKind::Route { entry.fields.clone() } else { Vec::new() };
-        Self { root: true, method: entry.method.clone(), headers, ..Self::blank() }
+        let query = if entry.kind == EntryKind::Facet { Vec::new() } else { entry.query.clone() };
+        Self { root: true, method: entry.method.clone(), headers, query, ..Self::blank() }
     }
 
     /// Any other frame: the kind's method.
@@ -310,6 +368,7 @@ impl HttpFrame {
             root: false,
             method: String::new(),
             headers: Vec::new(),
+            query: Vec::new(),
             refusal: None,
             content_type: None,
             rules: None,
@@ -385,6 +444,12 @@ impl HttpFrame {
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         let name = name.to_ascii_lowercase();
         self.headers.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str())
+    }
+
+    /// The values the request sent for the declared query parameter `name`, in request order.
+    #[allow(dead_code)] // the `request` interface's query calls read it
+    pub(crate) fn query_values(&self, name: &str) -> Vec<&str> {
+        self.query.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect()
     }
 
     /// `request.header`: a declared name reads the pair the root frame was handed, or none (every other
