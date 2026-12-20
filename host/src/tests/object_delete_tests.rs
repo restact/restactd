@@ -1157,7 +1157,7 @@ async fn od_forged_object_binding_is_invalid_input() {
     assert!(detail.contains("object-binding"), "the refusal names the code it refused: {detail}");
 }
 
-/// Q12 at the conditional level: a verb deployed at the object between the del and the commit refuses the
+/// A verb deployed at the object between the del and the commit refuses the
 /// commit, so the invocation fails and none of its writes (nor the delete) is applied.
 async fn od_conditional_commit_time_refusal_fails_the_invocation() {
     for b in backends() {
@@ -1182,7 +1182,7 @@ async fn od_conditional_commit_time_refusal_fails_the_invocation() {
     }
 }
 
-/// Q4: a path inside an ADR-0087 secrets mount is refused from its shape alone, so an existing mount path and a
+/// A path inside an ADR-0087 secrets mount is refused from its shape alone, so an existing mount path and a
 /// free one answer alike and no backend value is purged.
 async fn od_secrets_mount_path_is_forbidden() {
     for b in backends() {
@@ -1247,7 +1247,7 @@ async fn od_query_reads_committed_state_after_delete() {
     }
 }
 
-/// Q3: set-subject and set-subject-at after a delete in the frame are conflicts, like every other write.
+/// set-subject and set-subject-at after a delete in the frame are conflicts, like every other write.
 async fn od_set_subject_after_delete_conflict() {
     for b in backends() {
         let n = b.name;
@@ -1830,9 +1830,11 @@ async fn orb_rmb_releases_the_inflight_ledger() {
         let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
         fx.deploy_probe(&wasm);
         let o = fx.p("rb12");
-        fx.seed(&o, json!({"a":"1"})).await;
+        // The per-owner stored-byte tally is shared across tests on PostgreSQL, so the owner is unique to this run.
+        let owner = format!("alice{}", uniq("rb12").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase());
+        fx.seed_raw(&o, &owner, json!({"a":"1"}), OPEN);
         let (first, second) = (format!("a{}", "x".repeat(69)), format!("b{}", "y".repeat(69)));
-        let out = fx.run("alice", "wrun", &o, &format!("setb text/plain {first}\nrmb\nsetb text/plain {second}"));
+        let out = fx.run(&owner, "wrun", &o, &format!("setb text/plain {first}\nrmb\nsetb text/plain {second}"));
         assert_eq!(out, ["ok", "ok", "ok"], "[{n}] the removal freed the staged bytes from the ledger: {out:?}");
         assert!(fx.blob_present(&crate::store::sha256_hex(second.as_bytes())), "[{n}] the second blob committed");
         assert!(!fx.blob_present(&crate::store::sha256_hex(first.as_bytes())), "[{n}] the first never did");

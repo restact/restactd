@@ -4041,7 +4041,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Verb-side delete (feature object-delete): a bound obj.delete and a cross-object obj.deleteAt, authored in the JS
     // tier. A bound delete is held until the verb returns, so a verb that deletes and then throws leaves the object.
     // The catching source reports a host refusal as "caught:<code>"; the plain one lets it surface as the HTTP answer.
-    let del_catch: &'static [u8] = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ var w=i.split(" "); try { if (w[0]==="del") { obj.delete(); return "ok"; } if (w[0]==="delget") { obj.delete(); return String(obj.get("a")); } if (w[0]==="atget") { obj.deleteAt(w[1]); return String(obj.getAt(w[1],"a")); } if (w[0]!=="delfail") { obj.deleteAt(w[1]); return "ok"; } obj.delete(); } catch(e) { return "caught:" + hostCode(e); } throw new Error("after delete"); }"#;
+    let del_catch: &'static [u8] = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ var w=i.split(" "); try { if (w[0]==="del") { obj.delete(); return "ok"; } if (w[0]==="delget") { obj.delete(); return obj.get("a") === undefined ? "absent" : "present"; } if (w[0]==="atget") { obj.deleteAt(w[1]); return obj.getAt(w[1],"a") === undefined ? "absent" : "present"; } if (w[0]!=="delfail") { obj.deleteAt(w[1]); return "ok"; } obj.delete(); } catch(e) { return "caught:" + hostCode(e); } throw new Error("after delete"); }"#;
     let del_plain: &'static [u8] = br#"function invoke(i){ var w=i.split(" "); if (w[0]==="del") { obj.delete(); return "ok"; } obj.deleteAt(w[1]); return "ok"; }"#;
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJDELETE-01", "object-delete") {
         r.run("OPT/OBJDELETE-01", Optional("object-delete"), |c| {
@@ -4075,8 +4075,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
             stored(&c.send("PUT", "/act/confdel/readback", j, Some(br#"{"a":"1"}"#))?)?;
             let back = c.send("POST", "/act/confdel/1:del", &[], Some(b"atget confdel/readback"))?;
             status(&back, 200)?;
-            if back.body.trim().trim_matches('"') != "null" {
-                return Err(format!("obj.getAt after obj.deleteAt must be null in the same invocation, got {}", truncate(&back.body)));
+            if back.body.trim().trim_matches('"') != "absent" {
+                return Err(format!("obj.getAt after obj.deleteAt must read absent in the same invocation, got {}", truncate(&back.body)));
             }
             status(&c.send("GET", "/act/confdel/readback", &[], None)?, 404)
                 .map_err(|e| format!("the deleted object must be gone for the data plane too: {e}"))
@@ -4087,8 +4087,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
             stored(&c.send("PUT", "/act/confdelread/1", &[("content-type", "application/json")], Some(br#"{"a":"1"}"#))?)?;
             let got = c.send("POST", "/act/confdelread/1:del", &[], Some(b"delget"))?;
             status(&got, 200)?;
-            if got.body.trim().trim_matches('"') != "null" {
-                return Err(format!("obj.get after obj.delete() must be null in the same invocation, got {}", truncate(&got.body)));
+            if got.body.trim().trim_matches('"') != "absent" {
+                return Err(format!("obj.get after obj.delete() must read absent in the same invocation, got {}", truncate(&got.body)));
             }
             status(&c.send("GET", "/act/confdelread/1", &[], None)?, 404)
                 .map_err(|e| format!("the bound delete must remove the object: {e}"))

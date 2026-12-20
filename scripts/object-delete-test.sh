@@ -26,6 +26,9 @@ JA='Content-Type: application/json'
 # RESTACT_DATABASE_URL (an admin URL on a PostgreSQL server) turns on the PostgreSQL leg. It is taken out of the
 # environment so every other host start stays on its data directory.
 PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0; PG_URL=; unset RESTACT_DATABASE_URL
+if [ -z "$PG_ADMIN_URL" ] && [ -n "${RESTACT_TEST_REQUIRE_PG:-}" ]; then
+  echo "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"; exit 2
+fi
 PASS=0; FAIL=0; SKIPPED=0; HOST=; DATA=; run_dir_init object-delete; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 RM_PROBE=examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm
