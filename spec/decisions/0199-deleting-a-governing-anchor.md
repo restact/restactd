@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [62, 158, 201]
 summary: >-
   With policy inheritance on, DELETE of an object whose stored $policy is marked inherit needs the authority a
@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0199 — Deleting a governing anchor (restactd#2241)
 
-**Status.** Proposed 2026-12-15 · **Date:** 2026-12-15 · **Feature token:** none; the rule is part of
+**Status.** Accepted 2026-12-19 by Nathan Byrd · **Date:** 2026-12-15 · **Feature token:** none; the rule is part of
 `object-policy-inheritance` · **Driven by:** restact/restact#314, restactd#2241 · **Amends:** ADR-0062, ADR-0158, ADR-0201 ·
 **Relates to:** ADR-0030, ADR-0085, ADR-0118, ADR-0143, ADR-0159. Adds the error code `governing-anchor` (`409`) to
 the Objects draft; no `wit/` change.
