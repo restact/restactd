@@ -774,9 +774,15 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
             .filter(|(k, _)| !k.is_empty())
             .ok_or_else(|| CliError::usage(format!("--query takes K=V, got {}", sanitize_line(kv))))?;
         // The credential and the protocol's own names never travel as a verb's parameter.
-        if k == "access_token" || k.starts_with('_') {
+        if k == "access_token" {
+            return Err(CliError::usage(
+                "--query cannot carry access_token: it is the credential's name and is reserved by the protocol; \
+                 the token goes in --token or the context, never a parameter; nothing was sent",
+            ));
+        }
+        if k.starts_with('_') {
             return Err(CliError::usage(format!(
-                "--query cannot carry {}: it is reserved by the protocol; nothing was sent",
+                "--query cannot carry {}: names that start with '_' are reserved by the protocol; nothing was sent",
                 sanitize_line(k)
             )));
         }
@@ -865,6 +871,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 route: v.route.clone(),
                 kind: v.verb.kind,
                 wrapped_input: false,
+                own_query: false,
                 declared_output_schema: false,
             })
             .collect();

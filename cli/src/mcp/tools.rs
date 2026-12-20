@@ -712,16 +712,18 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
             }
             input_schema = merge_path_param_into_schema(&input_schema, route);
         }
+        let declares_query = !wrapped_input
+            && input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.contains_key(QUERY_ARG_NAME));
+        let mut offers_query = false;
         if let Some(http) = &verb.http_verb {
             description.push_str(HTTP_RESULT_NOTE);
             if query_hosts.contains(&host) {
                 if let Some(schema) = query_argument_schema(&http.request_query) {
-                    if !wrapped_input
-                        && input_schema
-                            .get("properties")
-                            .and_then(Value::as_object)
-                            .is_some_and(|p| p.contains_key(QUERY_ARG_NAME))
-                    {
+                    offers_query = true;
+                    if declares_query {
                         eprintln!(
                             "restact mcp: route '{}''s input schema already declares a '{QUERY_ARG_NAME}' property; \
                              the bridge's query argument shadows it and a value sent there never reaches the verb",
@@ -771,9 +773,20 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
             tool.output_schema = Some(Arc::new(http_envelope_schema(verb.output_schema.as_ref())));
         }
         let declared_output_schema = declared_output;
+        // `__query` is the bridge's only where the tool offers it; otherwise the verb's own property is its input.
+        let own_query = declares_query && !offers_query;
+        if own_query {
+            eprintln!(
+                "restact mcp: route '{}''s input schema declares a '{QUERY_ARG_NAME}' property and the bridge offers \
+                 no query argument on it, so the value goes to the verb in the body",
+                restact::output::sanitize_line(route)
+            );
+        }
         tools.push(tool);
-        by_name
-            .insert(name, CatalogEntry { host, route: route.to_string(), kind, wrapped_input, declared_output_schema });
+        by_name.insert(
+            name,
+            CatalogEntry { host, route: route.to_string(), kind, wrapped_input, own_query, declared_output_schema },
+        );
     }
 
     // `host_names` is every configured host, in declaration order (`docs` always has one

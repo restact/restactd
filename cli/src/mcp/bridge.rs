@@ -1591,7 +1591,9 @@ impl BridgeServer {
         // An HTTP verb's declared query parameters ride in the URL under the reserved `__query` argument.
         let mut arguments = arguments;
         // Taken out and checked for every verb: a plain verb has no declared names, so any name is refused.
-        let query = match arguments.as_mut().and_then(|a| a.remove(tools::QUERY_ARG_NAME)) {
+        // Left in the body when the verb's own schema declares it and the tool offers no query argument.
+        let query = match arguments.as_mut().filter(|_| !entry.own_query).and_then(|a| a.remove(tools::QUERY_ARG_NAME))
+        {
             Some(raw) => tools::query_pairs(http, &raw)?,
             None => Vec::new(),
         };
@@ -2964,6 +2966,7 @@ mod tests {
             route: "demo:shout".to_string(),
             kind: VerbKind::Function,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let result = server.call_dynamic_verb_impl(&entry, None, None).await.unwrap();
@@ -3497,6 +3500,7 @@ mod tests {
             route: "demo:save".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let result = server
@@ -3525,6 +3529,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let result = server
@@ -3556,6 +3561,7 @@ mod tests {
             route: "ws/{id}/tables/{id}:cellSet".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let result = server
@@ -3581,6 +3587,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let err = server
@@ -3602,6 +3609,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let err = server
@@ -3621,6 +3629,7 @@ mod tests {
             route: route.to_string(),
             kind: VerbKind::Function,
             wrapped_input: true,
+            own_query: false,
             declared_output_schema: false,
         }
     }
@@ -3751,6 +3760,7 @@ mod tests {
             route: "demo:save".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         server.call_dynamic_verb_impl(&entry, dynamic_args(&[("input", serde_json::json!("x"))]), None).await.unwrap();
@@ -3792,6 +3802,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let result = server
@@ -6070,6 +6081,7 @@ mod m9_verb_admin_tests {
                 route: "things/{id}:inc".to_string(),
                 kind: VerbKind::Action,
                 wrapped_input: false,
+                own_query: false,
                 declared_output_schema: false,
             };
             let result = bounded(srv.call_dynamic_verb_impl(&entry, args(json!({"__path": path})), None)).await;
@@ -6089,6 +6101,7 @@ mod m9_verb_admin_tests {
                 route: route.to_string(),
                 kind: VerbKind::Function,
                 wrapped_input: false,
+                own_query: false,
                 declared_output_schema: false,
             };
             let result = bounded(srv.call_dynamic_verb_impl(&entry, None, None)).await;
@@ -10321,7 +10334,9 @@ mod http_query_tests {
             "service": {"features": ["verb-http-handler", "verb-http-query"]},
             "verbs": [entry("demo:go", &["a", "b"]), entry("demo:star", &["a", "*"]), entry("demo:none", &[]),
                 entry("demo:only", &["*"]),
-                {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}}]
+                {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}},
+                {"route": "demo:own", "verb": {"name": "own", "kind": "action", "inputSchema": {"type": "object",
+                    "properties": {"__query": {"type": "string"}, "who": {"type": "string"}}}}}]
         });
         mock_router(move |req| {
             if req.method == "GET" && req.path.split('?').next() == Some("/.well-known/restact") {
@@ -10409,6 +10424,18 @@ mod http_query_tests {
             assert!(refused(&r), "{tool} {q}: {r:?}");
             assert!(verb_calls(&h).is_empty(), "{tool} {q}: the host must not be called: {:?}", verb_calls(&h));
         }
+    }
+
+    #[tokio::test]
+    async fn a_plain_verbs_own_query_input_reaches_the_verb_in_the_body() {
+        let h = host().await;
+        let r = discovered(&h, "demo__own", json!({"who": "z", "__query": "mine"})).await;
+        assert!(!refused(&r), "{r:?}");
+        let sent = verb_calls(&h);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(!sent[0].path.contains('?'), "nothing rides in the URL: {}", sent[0].path);
+        let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body, json!({"who": "z", "__query": "mine"}));
     }
 
     #[tokio::test]
