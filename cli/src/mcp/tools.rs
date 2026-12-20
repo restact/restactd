@@ -1319,7 +1319,7 @@ fn deploy_verb_tool(
              either way the verb receives it decoded as a UTF-8 string. Its return \
              value becomes the response body: a string passes through verbatim, an \
              object/array is JSON-stringified, and null/undefined is an empty body.\n\n\
-             HTTP section: with `http: true` (plus `request_headers`, `http_produces` and \
+             HTTP section: with `http: true` (plus `request_headers`, `request_query`, `http_produces` and \
              `redirects`) the verb is an HTTP handler, not a JSON function. Its tool result is \
              {{status, location?, body?}}: read what the verb returned at structuredContent.body, \
              and a status of 400 or more the verb set is a tool error with the same shape. \

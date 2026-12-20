@@ -3,6 +3,7 @@ slug: executor-backends
 name: 'Executor and store backends: in-process vs process isolation; Mem/Fs/Postgres'
 sources:
   - path: host/src/executors.rs
+  - path: host/src/query_params.rs
   - path: host/src/process_exec.rs
   - path: host/src/lib.rs
   - path: host/src/worker.rs
@@ -37,7 +38,7 @@ sources:
 # Executor and store backends
 
 `host/src/executors.rs` defines the `Executor` trait — the seam between the HTTP planes and
-execution. Two implementations exist, and **every observable behavior must hold on both**:
+execution. Two implementations exist, and **every observable behavior must hold on both**. `Executor::query_refusal` (ADR-0207) keeps the undeclared-query refusal in step: the in-process executor answers it from its registry and quota ledger, and `ProcessExecutor` delegates to its parent-side `inner`, so no worker round trip is made and both backends answer alike:
 
 - **In-process** — `WasmtimeExecutor` (see `restact-execution-engine`).
 - **Process isolation** (`RESTACT_ISOLATION=process`, ADR-0019) — `host/src/process_exec.rs`.

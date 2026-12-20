@@ -41,7 +41,7 @@ The URL a client is given is a base URL: a scheme, an authority and, for a serve
 | `accessorDispatch`, `lifecycleHooks` | Whether accessor verbs and lifecycle hooks are active. |
 | `acceptedSourceLanguages` | The source media types an upload may name, in `?lang=` on `POST /act/modules`: always `application/wasm`, plus `text/javascript` and `text/x-python` when their runner is loaded. |
 | `defaultCapabilities` | The baseline world and limits for a verb. |
-| `httpVerbs` | With `verb-http-handler`, `requestHeaders` lists the fields an HTTP verb may declare. With `webhook-verification`, `webhookSchemes` lists the supported signature schemes. |
+| `httpVerbs` | With `verb-http-handler`, `requestHeaders` lists the fields an HTTP verb may declare. With `verb-http-query` (always with `verb-http-handler`), an HTTP verb's `httpVerb.requestQuery` lists the query parameters it declared, then `*` when it accepts and drops the rest. With `webhook-verification`, `webhookSchemes` lists the supported signature schemes. |
 | `subTokenTtl` | With `path-scoped-tokens`, the default and maximum lifetime in seconds for a read-only token. |
 | `delegation` | With `delegated-tokens`, `grantTtl` and `tokenTtl` give the default and maximum lifetimes. `revocationLatencySeconds` is zero because restactd checks each request. |
 
@@ -54,7 +54,7 @@ The descriptor identifies the verb by `name`, `kind`, `binding` and `sourceMedia
 - `callGraph` lists the declared calls with the kind recorded when the calling verb was saved. `requiresFeatures` lists any features it requires.
 - `capabilities` gives the world, interfaces, `networkAccess` and limits. For scripts the interfaces reflect the grants made at deployment. Native verbs have a time limit (`maxDurationSeconds`). Uploaded verbs also have `maxComputeUnits` and `maxMemoryBytes`.
 - `runsAs: "owner"` signals a change of authority. The `invoker` flag indicates a grant to read the original caller’s identifier. See [Identity and authority](identity-and-authority.md).
-- When present, `inputSchema`, `outputSchema` and `produces` describe inputs and outputs. An HTTP verb’s `httpVerb` lists its own `requestHeaders`, response types and redirect policy. A verified webhook exposes only `verify.scheme` for verification.
+- When present, `inputSchema`, `outputSchema` and `produces` describe inputs and outputs. An HTTP verb’s `httpVerb` lists its own `requestHeaders`, `requestQuery`, response types and redirect policy. A verified webhook exposes only `verify.scheme` for verification.
 
 Discovery omits each declared data property's default value and access lists.
 

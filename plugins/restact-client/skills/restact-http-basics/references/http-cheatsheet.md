@@ -54,7 +54,8 @@ A verb deployed with `http=true` answers with a status, header fields and conten
   `create/update/set/delete`; never `302`/`303`).
 - **Header fields.** It sets only `Content-Disposition` (rebuilt by the host), `Cache-Control` (a function:
   `no-store`/`must-revalidate` only), `Content-Language`, `Location`; it reads only the request headers it
-  declared in `request_headers`.
+  declared in `request_headers`, and only the query parameters it declared in `request_query` (`verb-http-query`).
+- **Query on any verb call.** A name other than `input` that the verb did not declare is `400` and the verb does not run (it was dropped before); `access_token`, a `_` name and `?input=` on an action are `400` too; an HTTP verb's `*` in `request_query` accepts and drops the rest. The refusal comes after the execute, kind and quota checks.
 - **`Location`.** Only with `201`, `302`, `303` (the last two require it); a path, or an absolute `https` URL
   to an origin the operator listed. Resolve it against the request URL; a client never auto-follows.
 - **Caching.** A function answers `Cache-Control: private, no-cache` and `Vary: Authorization` plus its declared
@@ -67,7 +68,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 - **Over MCP** (`/mcp` facet, `restact mcp` bridge): the tool result is `{status, location?, body?}`; read
   `structuredContent.body`. `400` or more is a tool error whose first item opens "the verb answered NNN".
 - **Signed webhooks** (feature `webhook-verification`). A verb deployed with `verify` takes only deliveries the host verified: bad signature `403 signature-invalid`; the same delivery again `200` with `Restact-Webhook-Replay: 1`; a duplicate while the first runs `409`; an unconfirmable key, binding or owner read `503` + `Retry-After: 1`; a full replay guard `503` with no `Retry-After` (the detail names the variable to raise); a spent webhook account `429`. See `restact-publish-verbs/references/verifiers.md`.
-- **Discovery/OpenAPI.** The descriptor has `httpVerb` (`requestHeaders`, `produces`, `redirects`); `/openapi.json`
+- **Discovery/OpenAPI.** The descriptor has `httpVerb` (`requestHeaders`, `requestQuery`, `produces`, `redirects`); `/openapi.json`
   lists the statuses the kind and grant admit, declared request headers as header parameters, and a `Location`
   header on `302`/`303`.
 
@@ -107,7 +108,7 @@ POST /act/modules?verb=<route>[&kind=function|action][&calls=a,b][&produces=<mim
      [&description=<text>][&input_schema=<json>][&output_schema=<json>][&lang=<mime>][&fuel=N][&mem_mb=N][&wall_ms=N][&runs_as=caller|owner]
      [&exec=public|owner]
      [&object=deny][&compose=deny][&event=allow][&llm=allow]   # event/llm/webhook: withheld unless allow
-     [&http=true][&request_headers=a,b][&http_produces=<mime>,…][&redirects=none|same-origin|listed-origins]
+     [&http=true][&request_headers=a,b][&request_query=a,b|*][&http_produces=<mime>,…][&redirects=none|same-origin|listed-origins]
 Content-Type: application/wasm | text/javascript | text/x-python
 <bytes / source>                                          → 201 Created
 ```

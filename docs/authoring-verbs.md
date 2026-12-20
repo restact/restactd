@@ -650,20 +650,21 @@ component that imports `request` or `response` is refused `403` `disallowed-impo
 
 ### Declare it at deploy
 
-`http=true` turns the feature on for one verb. Three more parameters need it:
+`http=true` turns the feature on for one verb. Four more parameters need it:
 
 | Parameter | Meaning |
 |---|---|
 | `request_headers` | Request header fields the verb reads: a comma list of at most 16 names, matched case-insensitively. Each must be in the host's ceiling, which is `service.httpVerbs.requestHeaders` in discovery; the operator widens it with [`RESTACT_VERB_HTTP_REQUEST_HEADERS`](configuration.md). A name outside it, or one the host never lets a verb read (credentials, proxy assertions, the headers the host reads identity from), is `400` naming `request_headers`. |
+| `request_query` | Query parameters the verb reads (feature `verb-http-query`, offered with `verb-http-handler`): a comma list of at most 16 names, each 1 to 64 of `A-Z a-z 0-9 . _ ~ -`, case-sensitive, never `input`, `access_token` or a name that starts with `_`. `*` as an entry makes the verb accept and drop every parameter it did not declare (it still cannot read them). A verb that declares none, and has no `*`, is refused a call that carries any parameter but `input`. Refused with `verify` (a signature covers the body, not the query), and an accessor may not name `meta`, `raw`, `scope` or `after`. |
 | `http_produces` | Media types the verb may set as its content type, besides its `produces` type: at most 16, each one type. The types only the server writes (`application/problem+json`, `application/problem+xml`, `text/event-stream`) are refused. |
 | `redirects` | `none` (the default), `same-origin` or `listed-origins`. It grants `302` (a function) or `303` (an action), and with `listed-origins` an absolute `https` `Location` to an origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). Accessor verbs take only `none`. |
 
 ```sh
 restact deploy make.js --verb 'demo:make' --kind action --exec public \
-  --http --request-header accept-language --http-produces text/plain
+  --http --request-header accept-language --request-query tag --request-query limit --http-produces text/plain
 ```
 
-The same deploy over HTTP is `POST /act/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain`.
+The same deploy over HTTP is `POST /act/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&request_query=tag,limit&http_produces=text/plain`.
 A code replacement and a rollback keep the declaration; a profile deployment states it again.
 
 ### Read the request
@@ -679,6 +680,20 @@ The request body is the verb's input, as for any verb. Two more reads exist:
   request does not carry it. A name that was not declared is an error (`invalid-input`) that names
   `request_headers`. A field sent twice is `400` before the verb runs, except `accept` and `accept-language`, which
   join; a value with a byte other than visible ASCII, space or tab is `400`. Values are trimmed.
+- `request.query(name)` (JavaScript `request.query(name)`, Python `request.query(name)`, Rust SDK `http::request::query`) is the first
+  value of a query parameter the verb declared in `request_query`, decoded, or none when the request lacks it.
+  `request.queryAll(name)` (Python `query_all`, Rust `query_all`) is every value in the order sent, or an empty list. A
+  repeated parameter is accepted, so a verb that wants exactly one reads `queryAll` and refuses for itself. A name that
+  was not declared is an error (`invalid-input`) that names `request_query`, and so is any `*`-dropped name: `*` lets
+  the call through, it does not let the verb read. A frame that no HTTP request started (a composed call, a hook, a
+  registration) sees no query, so `query` returns none and `queryAll` an empty list for a declared name there.
+  `input` is not a declared name: a function reads it as its input, an action's input is the body.
+
+**What the host refuses before your verb runs.** A call whose query holds a name that is not `input`, not declared and
+not covered by `*` is `400` and the verb does not run, as is `access_token`, a name that starts with `_`, a declared
+parameter whose value is not UTF-8, and `?input=` on an action. A function that produces `text/html` is shared as a
+link, and a shared link often gains a tracking or cache-busting parameter (`?utm_source=…`, `?v=2`): declare `*`, or the
+link is `400`. The deploy answer warns when an HTML function has no `*`. See [HTTP API](http-api.md#query-parameters-on-a-verb-call).
 
 If the host's ceiling is later narrowed below a stored verb's declaration, the verb answers `501` until it is redeployed, naming the field unless the host now denies it.
 
@@ -720,8 +735,8 @@ A JavaScript or Python verb defines `handle(input)` in place of `invoke(input)` 
 
 Any other key (for example `statusCode`) is `500` `invalid-verb-response`. Returning `undefined` (Python `None`) is
 the same as `{}`, so a `handle` that only calls the setters works. A verb deployed without `http=true` never has
-`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header` or a setter ends the call `500` `trap`. The globals are `request.method()`,
-`request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
+`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header`, `request.query`, `request.queryAll` or a setter ends the call `500` `trap`. The globals are `request.method()`,
+`request.header(name)`, `request.query(name)`, `request.queryAll(name)` (Python `query_all`), and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
 `sdk/python/restact.pyi` (in a release, under `share/restactd/types/`). In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines with `asyncio.run(...)` inside a plain `def`.
 
@@ -851,10 +866,10 @@ same failure when it answers `400` or more. A native verb is never an HTTP verb.
   See [the bridge guide](../cli/docs/mcp/README.md).
 - `GET /openapi.json` lists, per operation, the statuses the verb's kind and grant admit (narrowed by an accessor's
   name), the declared request header fields as header parameters (not `Accept`, `Content-Type` or
-  `Authorization`, which OpenAPI ignores), and a `Location` response header on `302` and `303`.
+  `Authorization`, which OpenAPI ignores), the declared query names as query parameters, and a `Location` response header on `302` and `303`.
 - A receiver for a signed webhook adds `verify=<scheme>` and `verify_secret=<reference>`; the host checks the
   signature and the replay guard before the verb runs. See [Receive signed webhooks](guides/webhooks.md).
-- Discovery gives the verb an `httpVerb` member (`requestHeaders`, `produces` with its own type first,
+- Discovery gives the verb an `httpVerb` member (`requestHeaders`, `requestQuery` with `*` last, `produces` with its own type first,
   `redirects`) and lists `request` and `response` in its `interfaces`.
 
 ## Language-agnostic uploads
