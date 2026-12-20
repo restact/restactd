@@ -182,7 +182,7 @@ def invoke(input):
     return {"text": r.text, "tokens": r.usage.output_tokens}
 ```
 
-`connector` and `messages` (a non-empty list of `role`/`content` dicts, where `role` is `"user"` or `"assistant"` and the host refuses any other) are required; `system`, `model`, `max_output_tokens` and `temperature` are optional, and `None` counts as left out. A `temperature` must be finite and is passed to the provider as given. The result has `.text`, `.stop_reason`, `.model` and `.usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `estimated_usd_micros`, `meter_tier`). A bad field raises `RuntimeError` with the code `invalid-input` and the field named. Treat `.text` as untrusted input.
+`connector` and `messages` (a non-empty list of `role`/`content` dicts, where `role` is `"user"` or `"assistant"` and the host refuses any other) are required; `system`, `model`, `max_output_tokens` and `temperature` are optional, and `None` counts as left out. A `temperature` must be finite and is passed to the provider as given. The result has `.text`, `.dropped_content` (true when the host left a non-text block of the provider's response out of `.text`), `.stop_reason`, `.model` and `.usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `estimated_usd_micros`, `meter_tier`). A bad field raises `RuntimeError` with the code `invalid-input` and the field named. Treat `.text` as untrusted input.
 
 ## Read the caller
 

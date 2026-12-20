@@ -145,7 +145,8 @@ One operation: a single, bounded, non-streaming completion, `complete(completion
 result<completion, invocation-error>`, defined in `wit/llm.wit`. The request names the connector by
 path and carries `system`, `messages` (role `user` or `assistant`, string `content`), an optional
 `model` (must be in the connector's `models.allowed` if present), `max-output-tokens` (clamped to the
-host ceiling, never raised past it) and `temperature`. The result carries the assistant `text`, a
+host ceiling, never raised past it) and `temperature`. The result carries the assistant `text`, `dropped-content` (true when the host left a non-text block of the
+provider's response out of `text`; not a refusal), a
 protocol-normalized `stop-reason` (`end` | `max-tokens` | `stop-sequence` | `other`), the `model` the
 counterparty reports having used, and `usage` (token counts, an optional vendor-estimated
 `estimated-usd-micros`, and the `meter-tier` that produced it). Every refusal is a structured
@@ -185,8 +186,8 @@ registers exactly **`anthropic-messages/v1`**; the OpenAI chat-completions shape
 second registration.
 
 **The js-runner binding** is `llm.complete({connector, system, messages, model, maxOutputTokens,
-temperature})` returning `{text, stopReason, model, usage}`; a refusal throws with `.message`
-carrying the stable code prefix, exactly as `obj.setAtIf`'s `precondition-failed` does. The py-runner binds the same call as `llm.complete(request)` over a dict with the snake_case members, returning a frozen result with `.text`, `.stop_reason`, `.model` and `.usage`. The
+temperature})` returning `{text, droppedContent, stopReason, model, usage}`; a refusal throws with `.message`
+carrying the stable code prefix, exactly as `obj.setAtIf`'s `precondition-failed` does. The py-runner binds the same call as `llm.complete(request)` over a dict with the snake_case members, returning a frozen result with `.text`, `.dropped_content`, `.stop_reason`, `.model` and `.usage`. The
 completion `text` is **opaque untrusted data** to the verb and to everything downstream: the host
 never interprets, parses or executes it, and a verb that renders it does so under the same
 presentation-catalog rules as any other string. The host stamps no provenance on a write that
@@ -564,6 +565,8 @@ A budget-plane fault answers `internal` (500), or `unavailable` (503) when the s
 contended, in place of `budget-internal-error`. An `llm.complete` that runs after egress was switched off answers
 `501 unsupported-feature`, in place of `mediated-egress-unavailable`. `typed-call-unavailable-under-isolation`
 answers `501`.
+
+**Amendment (2026-12-20): `completion` reports dropped content.** The `completion` record gains `dropped-content: bool` after `text` (restact/restact#298, Connectors draft §Model Completion). The host sets it when a non-text block of the provider's response, or a text block whose text is not a string, was left out of `text`. It is not a refusal; `stop-reason` normalization and metering are unchanged and no feature token is added. A breaking WIT edit before the freeze: verbs that import `llm` are rebuilt. D3's runner bindings carry `droppedContent` (JavaScript) and `dropped_content` (Python).
 
 **Amendment (2026-12-04): a record holds the declared grants.**
 A deployment record stores what the deployment declared, and the effective grant is that AND the code's imports (and, for `llm`, a kind other than `function`), so a code-only write or a rollback can raise an effective grant up to the declaration, including a wasm verb's `llm`, and a verify-gated verb whose new code adds an `llm` import is refused `400`.
