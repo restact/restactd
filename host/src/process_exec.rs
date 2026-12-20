@@ -6188,8 +6188,8 @@ mod tests {
         /// odi_captured_ondelete_carries_read_set_roundtrip: the capture record of an onDelete keeps its encoded
         /// read set where the worker's reply serializes it.
         fn odi_captured_ondelete_carries_read_set_roundtrip() {
-            let store =
-                Arc::new(FsStore::open(crate::store::fs_store_root(tempfile::tempdir().unwrap().path())).unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let exec = WasmtimeExecutor::new(store).unwrap();
             let bus = exec.event_bus();
             bus.start_capture();
