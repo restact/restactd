@@ -77,9 +77,19 @@ impl HttpEntry {
         self
     }
 
-    /// The request target a worker was handed.
+    /// The path and query a route entry's request arrived with; empty for any other kind.
     pub(crate) fn target(&self) -> &str {
         &self.target
+    }
+
+    /// The path and query a relative `Location` resolves against in the entry's root frame: the request's own for a
+    /// route entry, else the URL a request to `route` would have. The isolation parent resolves with the same value.
+    pub(crate) fn frame_target(&self, route: &str) -> String {
+        if self.kind == EntryKind::Route {
+            self.target.clone()
+        } else {
+            route_target(route)
+        }
     }
 
     /// A route entry carrying the request's raw header map for `extracted`.
@@ -560,7 +570,33 @@ impl HttpFrame {
             ctx.set_content_type(ct.clone());
         }
         ctx.set_http_response(self.status.unwrap_or(200), self.sent_headers.clone());
+        let raw = self.response_headers.iter().find(|(n, _)| n == "location").map(|(_, v)| v.clone());
+        ctx.set_location_text(raw);
     }
+}
+
+/// The path of the URL a request to `route` (decoded, as the registry holds it) would have. An object path may hold
+/// any character but an `@` segment, so `?`, `#`, `%` and `\` are escaped: left raw they would start a query, a
+/// fragment or an escape, and a relative `Location` would resolve against another URL than the client's.
+pub(crate) fn route_target(route: &str) -> String {
+    use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+    const SET: &AsciiSet = &CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'#')
+        .add(b'%')
+        .add(b'<')
+        .add(b'>')
+        .add(b'?')
+        .add(b'`')
+        .add(b'{')
+        .add(b'}')
+        .add(b'\\')
+        .add(b'|')
+        .add(b'[')
+        .add(b']')
+        .add(b'^');
+    format!("/act/{}", utf8_percent_encode(route, SET))
 }
 
 fn strs(v: &[String]) -> Vec<&str> {

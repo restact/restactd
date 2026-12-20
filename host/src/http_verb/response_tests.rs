@@ -1034,7 +1034,7 @@ fn the_other_location_forms_are_unchanged_by_the_request_target() {
     refused(check_location_at("//evil.example/", SameOrigin, &[PARTNER], ORDERS_PLACE));
     refused(check_location_at("https://partner.example/cb", SameOrigin, &[PARTNER], ORDERS_PLACE));
     assert_eq!(resolved("https://partner.example/cb", ListedOrigins, ORDERS_PLACE), "https://partner.example/cb");
-    // The entry point without a request target still refuses a relative value as before.
+    // The entry point without a request target refuses a relative value.
     refused(check_location("orders/17", SameOrigin, &[PARTNER]));
     refused(check_location("evil.example/x", SameOrigin, &[PARTNER]));
 }

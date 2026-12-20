@@ -585,7 +585,7 @@ async fn http_verb_openapi_redirects_and_parameters_cases() {
     );
 }
 
-// ---- relative Location and the API root (ADR-0161 amendments) -------------------------------
+// ---- relative Location and the API root (ADR-0161) -------------------------------
 
 #[test]
 fn both_new_tokens_are_advertised_exactly_when_verb_http_handler_is() {

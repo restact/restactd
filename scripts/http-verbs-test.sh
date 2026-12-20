@@ -512,6 +512,26 @@ relative_location_matrix() { # relative_location_matrix <label> [KEY=VAL...]
   r="$(curl -gs -D - -o /dev/null -X POST -H "$JA" -d '{}' "$B/act/rlfrag:make?q=1" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p')"
   [ "$r" = "/act/rlfrag:make?q=1#f" ] && ok "[$p] a bare fragment keeps the request's query" || bad "[$p] fragment case: got '$r'"
 
+  # A request target may hold what a URL path or query admits but the text rules of form 1 refuse (an encoded
+  # slash in an object path, brackets, a bar or braces in the query): both backends send the same value and
+  # raise no worker-integrity breach.
+  r="$(deploy_src a/b/c:place action '' "function handle(i){ return {status: 201, headers: {Location: 'x'}, body: 'ok'}; }")"
+  expect "[$p] deploy the encoded-path verb" 201 '' '' "$r"
+  r="$(deploy_src a/b/f:place action '' "function handle(i){ return {status: 201, headers: {Location: '#f'}, body: 'ok'}; }")"
+  expect "[$p] deploy the fragment verb at a deep path" 201 '' '' "$r"
+  r="$(deploy_src a/b/q:place action '' "function handle(i){ return {status: 201, headers: {Location: '?z=1'}, body: 'ok'}; }")"
+  expect "[$p] deploy the query-only verb" 201 '' '' "$r"
+  for row in '/act/a%2Fb/c:place => /act/a%2Fb/x' '/act/a/b/f:place?q=[1] => /act/a/b/f:place?q=[1]#f' \
+             '/act/a/b/f:place?q=x|y => /act/a/b/f:place?q=x|y#f' '/act/a/b/f:place?q={1} => /act/a/b/f:place?q={1}#f' \
+             '/act/a/b/q:place?q=[1] => /act/a/b/q:place?z=1'; do
+    v="${row%% => *}"; want="${row#* => }"
+    r="$(curl -gs -D - -o /dev/null -w 'CODE=%{http_code}' -X POST -H "$JA" -d '{}' "$B$v" | tr -d '\r')"
+    case "$r" in *CODE=201) ok "[$p] POST $v answers 201";; *) bad "[$p] POST $v: wanted 201, got '$r'";; esac
+    h="$(printf '%s' "$r" | sed -n 's/^[Ll]ocation: //p')"
+    [ "$h" = "$want" ] && ok "[$p] POST $v sends $want" || bad "[$p] POST $v: wanted '$want', got '$h'"
+  done
+  [ "$(grep -c 'worker-integrity' "$LOG")" = 0 ] && ok "[$p] no worker-integrity breach was logged" || bad "[$p] a worker-integrity breach was logged"
+
   # The refusals: a 500 invalid-verb-response and no Location on the wire.
   n=0
   for v in 'orders:view' '..//evil.example/' '../..//evil.example/' '.\\\\evil.example/' '%2F%2Fevil.example/' 'a%5Cb' 'a b'; do
@@ -546,7 +566,8 @@ relative_location_matrix() { # relative_location_matrix <label> [KEY=VAL...]
     "$B/act/modules?verb=ar:plain&kind=action&lang=text/javascript&exec=public&wall_ms=30000")"
   expect "[$p] deploy the verb without http=true" 201 '' '' "$r"
   r="$(call POST /act/ar:plain -d '{}')"
-  case "$r" in *RAN_OK*) bad "[$p] a verb without http=true read the API root: $r";; *) ok "[$p] a verb without http=true cannot read the API root";; esac
+  expect "[$p] a verb without http=true cannot read the API root" 500 'trap' 'RAN_OK' "$r"
+  case "$r" in *apiRoot*) ok "[$p] the trap names request.apiRoot";; *) bad "[$p] the trap must name request.apiRoot: $r";; esac
   stop_host
 }
 

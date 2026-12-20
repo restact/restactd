@@ -5975,9 +5975,11 @@ fn invoke_core_resolved(
         Some(e) if is_root => crate::http_verb::frame::HttpFrame::root(e),
         _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind),
     }
-    .with_route(&format!("/act/{route}"))
     .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, &route_pattern, h)))
     .with_spelling(spelling_for(&dv));
+    if dv.http.is_some() {
+        http_frame = http_frame.with_route(&crate::http_verb::frame::route_target(route));
+    }
 
     // Function purity (C2, draft §HTTP Method Semantics: "a function MUST NOT
     // invoke an action"): a `function` caller may compose only other functions, so
@@ -7542,6 +7544,7 @@ impl WasmtimeExecutor {
             status,
             headers,
             content_type: ctx.response_content_type(),
+            location: ctx.location_text(),
         });
         (result, fuel, produces, http)
     }

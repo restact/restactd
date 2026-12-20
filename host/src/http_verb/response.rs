@@ -415,17 +415,14 @@ fn check_uri_text(v: &str, host: std::ops::Range<usize>) -> Result<(), Refusal> 
     Ok(())
 }
 
-/// What a `Location` is checked against: nothing (a relative reference is refused), the target of the
-/// request it resolves against (feature `verb-relative-location`), or the value a worker already resolved.
+/// What a `Location` is checked against: nothing (a relative reference is refused), or the target of the
+/// request it resolves against (feature `verb-relative-location`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocationBase<'a> {
     /// No request to resolve against, so form 3 is refused.
     None,
     /// The path and query of the URL a relative reference resolves against.
     Target(&'a str),
-    /// A value the host already resolved and sent; the parent re-checks it as a path, bounded by the header total
-    /// because the 2048-byte bound is on the verb's own text.
-    Sent,
 }
 
 /// The `Location` grammar, forms 1 and 2. The grant decides whether form 2 is open; whether a status
@@ -492,8 +489,7 @@ pub(crate) fn check_location_with(
     listed_origins: &[&str],
     base_for: LocationBase<'_>,
 ) -> Result<String, Refusal> {
-    let cap =
-        if base_for == LocationBase::Sent && value.starts_with('/') { MAX_HEADER_BYTES } else { MAX_LOCATION_BYTES };
+    let cap = MAX_LOCATION_BYTES;
     if value.is_empty() || value.len() > cap {
         return refuse(format!("Location is empty or longer than {MAX_LOCATION_BYTES} bytes"));
     }

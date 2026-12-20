@@ -390,7 +390,7 @@ fn a_synthetic_frame_resolves_against_its_own_route_with_no_query() {
     // The same value against a root frame at /act/orders:place is a leading //.
     let mut root = HttpFrame::root(&entry("POST").with_target("/act/orders:place")).with_rules(rules());
     root.call_set_header("Location", "..//evil.example/").expect_err("a leading // is refused");
-    // Intercept: a synthetic frame that was given no route would not have accepted the first value either way.
+    // The route decides, whatever the frame's kind.
     let mut other = HttpFrame::synthetic(VerbKind::Action).with_route("/act/orders:place").with_rules(rules());
     other.call_set_header("Location", "..//evil.example/").expect_err("the route decides, not the kind");
     // The accessor and facet kinds are synthetic too.
@@ -398,6 +398,61 @@ fn a_synthetic_frame_resolves_against_its_own_route_with_no_query() {
         .with_route("/act/orders:view")
         .with_rules(Some(loc_rules(VerbKind::Function, RedirectGrant::SameOrigin)));
     f.call_set_header("Location", "./orders:view").expect("the dot-slash form is accepted");
+}
+
+#[test]
+fn the_route_a_frame_resolves_against_is_percent_encoded() {
+    use crate::http_verb::frame::route_target;
+    for (route, want) in [
+        ("orders/17:place", "/act/orders/17:place"),
+        ("a?b/c:get", "/act/a%3Fb/c:get"),
+        ("a#b/c:get", "/act/a%23b/c:get"),
+        ("t\\1/orders:place", "/act/t%5C1/orders:place"),
+        ("a%2Fb/c:get", "/act/a%252Fb/c:get"),
+        ("a|b/[c]/{d}/e^f:get", "/act/a%7Cb/%5Bc%5D/%7Bd%7D/e%5Ef:get"),
+        ("caf\u{e9}/x:get", "/act/caf%C3%A9/x:get"),
+    ] {
+        assert_eq!(route_target(route), want, "{route:?}");
+    }
+}
+
+/// An object path holding `?`, `%` or `\` must not change the structure of the base, in an accessor, a facet or a
+/// synthetic frame alike.
+#[test]
+fn a_frame_whose_route_holds_url_syntax_resolves_against_the_encoded_route() {
+    use crate::http_verb::frame::route_target;
+    let rules = || Some(loc_rules(VerbKind::Action, RedirectGrant::None));
+    let route = route_target("a?b/c%2Fd/e\\f:get");
+    let sent = |entry: HttpEntry, value: &str| -> String {
+        let mut f = HttpFrame::root(&entry).with_route(&route).with_rules(rules());
+        f.call_set_status(201).expect("a 201 takes a Location");
+        f.call_set_header("Location", value).expect("accepted");
+        f.assemble(0);
+        assert_eq!(f.refusal(), None);
+        let ctx = RequestContext::new("POST", vec![]);
+        f.finish_root(&ctx);
+        let (_, headers) = ctx.http_response().expect("response");
+        headers.into_iter().find(|(n, _)| n == "location").map(|(_, v)| v).expect("sent")
+    };
+    for entry in [HttpEntry::accessor("GET"), HttpEntry::facet("POST")] {
+        assert_eq!(sent(entry.clone(), "x"), "/act/a%3Fb/c%252Fd/x");
+        assert_eq!(sent(entry.clone(), "#f"), "/act/a%3Fb/c%252Fd/e%5Cf:get#f");
+        assert_eq!(sent(entry, "..//x"), "/act/a%3Fb//x");
+    }
+    // A synthetic frame resolves the same way: one level up leaves /act/a%3Fb/, three leave a leading //.
+    let mut f = HttpFrame::synthetic(VerbKind::Action).with_route(&route).with_rules(rules());
+    f.call_set_header("Location", "..//x").expect("two segments below the object part stay under /act");
+    f.call_set_header("Location", "../../..//x").expect_err("three levels up leave //x");
+}
+
+#[test]
+fn an_entrys_frame_target_is_the_requests_for_a_route_entry_and_the_encoded_route_otherwise() {
+    assert_eq!(
+        entry("POST").with_target("/act/a%2Fb/c:place?q=[1]").frame_target("a/b/c:place"),
+        "/act/a%2Fb/c:place?q=[1]"
+    );
+    assert_eq!(HttpEntry::accessor("GET").frame_target("a?b/c:get"), "/act/a%3Fb/c:get");
+    assert_eq!(HttpEntry::facet("POST").frame_target("a b/c:run"), "/act/a%20b/c:run");
 }
 
 #[test]

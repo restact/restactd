@@ -172,6 +172,10 @@ pub struct WireHttp {
     pub headers: Vec<(String, String)>,
     #[serde(default)]
     pub content_type: Option<String>,
+    /// The verb's own `Location` text. The parent resolves and checks it itself, so the worker's resolved value
+    /// is never what is served (ADR-0161 D11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 /// The detail of a pin mismatch; the parent serves its own copy, never one a worker sends.
@@ -241,6 +245,8 @@ pub(crate) struct HttpRun {
     pub produces: Option<String>,
     /// The `400` or `501` extraction refused with, answered once the quota check has passed.
     refusal: Option<InvokeError>,
+    /// The path and query a relative `Location` resolves against, the one the worker's root frame holds.
+    target: String,
     pub answer: Option<WireHttp>,
 }
 
@@ -296,6 +302,7 @@ impl HttpRun {
                 fields: entry.fields().to_vec(),
                 target: entry.target().to_string(),
             },
+            target: if rules.is_some() { entry.frame_target(route) } else { String::new() },
             rules,
             produces,
             refusal,
@@ -308,7 +315,7 @@ impl HttpRun {
     fn accept(&self, http: Option<&WireHttp>, body_len: usize) -> Result<WireHttp, String> {
         let Some(rules) = &self.rules else {
             // A verb deployed without `http=true` has no response to assemble: the status is the default.
-            return Ok(WireHttp { status: 200, headers: Vec::new(), content_type: None });
+            return Ok(WireHttp { status: 200, headers: Vec::new(), content_type: None, location: None });
         };
         let Some(h) = http else { return Err("the worker returned no response for an HTTP verb".to_string()) };
         let declared: Vec<&str> = rules.declared_types.iter().map(String::as_str).collect();
@@ -326,10 +333,23 @@ impl HttpRun {
             listed_origins: &listed,
             declared_types: &declared,
         };
-        // The worker sends the value it resolved, so the parent re-checks it as a path.
-        match crate::http_verb::response::check_response_with(&r, &resp, crate::http_verb::response::LocationBase::Sent)
-        {
-            Ok(sent) => Ok(WireHttp { status: h.status, headers: sent, content_type: h.content_type.clone() }),
+        // The parent resolves the verb's own `Location` text against its own target and serves its own result, so a
+        // worker's resolved value decides nothing.
+        let mut fields = h.headers.clone();
+        if let Some(text) = &h.location {
+            for (_, v) in fields.iter_mut().filter(|(n, _)| n.eq_ignore_ascii_case("location")) {
+                *v = text.clone();
+            }
+        }
+        let resp = crate::http_verb::response::AssembledResponse { headers: &fields, ..resp };
+        match crate::http_verb::response::check_response_with(
+            &r,
+            &resp,
+            crate::http_verb::response::LocationBase::Target(&self.target),
+        ) {
+            Ok(sent) => {
+                Ok(WireHttp { status: h.status, headers: sent, content_type: h.content_type.clone(), location: None })
+            }
             Err(e) => Err(e.detail),
         }
     }
@@ -2285,7 +2305,12 @@ impl Executor for ProcessExecutor {
         let mut run = HttpRun::new(&self.inner, route, &entry, required, principal)?;
         let body = self.invoke_keyed(route, required, principal, input, &account, Some(&mut run))?;
         // The response is what the parent checked, never what the worker's reply claims.
-        let a = run.answer.take().unwrap_or(WireHttp { status: 200, headers: Vec::new(), content_type: None });
+        let a = run.answer.take().unwrap_or(WireHttp {
+            status: 200,
+            headers: Vec::new(),
+            content_type: None,
+            location: None,
+        });
         Ok(crate::http_verb::frame::HttpOutcome {
             status: a.status,
             headers: a.headers,

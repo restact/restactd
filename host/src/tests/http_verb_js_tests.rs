@@ -784,6 +784,24 @@ cell!(a_relative_location_the_rules_refuse_is_a_500_and_sends_no_location, |st, 
     assert_eq!(o.header("location"), Some("/act/x"), "[{be}] {:?}", o.headers);
 });
 
+// The base of a frame that sees the synthetic request is the URL a request to its route would have, so an object
+// path holding `?` is encoded rather than read as the start of a query.
+cell!(a_composed_frame_resolves_a_relative_location_against_its_percent_encoded_route, |st, tok, be| {
+    let ns = uniq("t12e").replace('-', "");
+    let (kid, enc) = (format!("{ns}?q/c:kid"), format!("{ns}%3Fq/c:kid"));
+    let q = format!("verb={enc}&kind=function&lang=text/javascript&http=true&wall_ms=30000");
+    let src = "function invoke(i){ response.setHeader('Location', '..//x'); return 'ok'; }";
+    let r =
+        send(&st, "POST", &format!("/act/modules?{q}"), &tok, "text/javascript", src.as_bytes().to_vec(), &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy {q}: {}", r.text);
+    let parent_src = format!("function handle(i){{ return {{body: 'c=' + compose('{kid}', '')}}; }}");
+    let parent = http_action(&st, &tok, &format!("&calls={enc}"), &parent_src).await;
+    let o = post(&st, &tok, &parent, &[]).await;
+    // One dot segment up from /act/<ns>%3Fq/ leaves /act//x, which stays under /act; read as a query it would be //x.
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert_eq!(o.text, "c=ok", "[{be}]");
+});
+
 cell!(request_api_root_is_act_in_the_root_frame_and_in_a_composed_frame, |st, tok, be| {
     let route = http_action(&st, &tok, "", "function handle(i){ return {body: 'root=' + request.apiRoot()}; }").await;
     let o = post(&st, &tok, &route, &[]).await;
@@ -795,12 +813,7 @@ cell!(request_api_root_is_act_in_the_root_frame_and_in_a_composed_frame, |st, to
     let parent = http_action(&st, &tok, &format!("&calls={kid}"), &src).await;
     let o = post(&st, &tok, &parent, &[]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
-    assert!(o.text.starts_with("p=/act;c="), "[{be}] {}", o.text);
-    assert!(
-        o.text.contains("/act") && o.text.len() > "p=/act;c=".len() + 3,
-        "[{be}] the composed frame answered /act: {}",
-        o.text
-    );
+    assert_eq!(o.text, "p=/act;c=/act", "[{be}] the composed frame answered /act");
 });
 
 // Negative: a verb that is not an HTTP verb has no request global to read the root from.
