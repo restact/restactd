@@ -1,6 +1,6 @@
 ---
 status: proposed
-amends: [62, 158]
+amends: [62, 158, 201]
 summary: >-
   With policy inheritance on, DELETE of an object whose stored $policy is marked inherit needs the authority a
   $policy write needs there, beside the delete list, and is refused 409 governing-anchor, removing nothing, while a
@@ -9,7 +9,7 @@ summary: >-
 # ADR-0199 — Deleting a governing anchor (restactd#2241)
 
 **Status.** Proposed 2026-12-15 · **Date:** 2026-12-15 · **Feature token:** none; the rule is part of
-`object-policy-inheritance` · **Driven by:** restact/restact#314, restactd#2241 · **Amends:** ADR-0062, ADR-0158 ·
+`object-policy-inheritance` · **Driven by:** restact/restact#314, restactd#2241 · **Amends:** ADR-0062, ADR-0158, ADR-0201 ·
 **Relates to:** ADR-0030, ADR-0085, ADR-0118, ADR-0143, ADR-0159. Adds the error code `governing-anchor` (`409`) to
 the Objects draft; no `wit/` change.
 
@@ -72,13 +72,22 @@ resolves to the default while the log still holds what was published under the a
 moving a floor "takes owner authority over its `$policy`, or delete authority over a marked anchor" now reads
 "owner authority over its `$policy`": D1 makes the two the same.
 
+## Amendment to ADR-0201 D1
+
+ADR-0201 D1 reads the `delete` member of `?meta=access` as the object's `delete` list alone. That is no longer the
+decision `DELETE` makes: for a governing anchor with inheritance on, the caller also needs the authority to write its
+`$policy`. `delete` is now `allows_delete` and that anchor authority (`may_set_policy`, the same check as
+`host/src/wasm_exec/anchor_delete.rs`), which is ADR-0201's own rule that each member is the decision the real gate
+makes. The `409` `governing-anchor` refusal for stored descendants is not an authority decision and stays out of the
+facet: `delete: true` can still meet it.
+
 ## Consequences
 
 - A client that deletes a workspace root by deleting the anchor first now gets `409`. It deletes bottom-up, or
   un-marks the anchor first.
 - An anchor with more than 10,000 stored descendants, none governed, cannot be deleted while marked. Its owner
   un-marks it and deletes it.
-- **Not closed: a creation that races the delete.** The walk runs under the anchor's write lock. A creating write
+- **Not closed: a creation that races the delete** (restactd#2262, https://github.com/restact/restactd/issues/2262). The walk runs under the anchor's write lock. A creating write
   below the anchor takes the new object's lock, not the anchor's, so one that is admitted between the walk and the
   removal lands under a deleted anchor and resolves to the default. The window is one request wide and needs a
   principal the anchor's `write` policy admits. The draft asks for one step as a SHOULD.
@@ -90,5 +99,6 @@ The change tightens existing behavior without a token (restact/restact CONTRIBUT
 repository the only deletes of an anchor that still governed a stored descendant were the ADR-0158 D4 tests
 (`host/src/tests/replay_floor_tests.rs`, `scripts/replay-floor-test.sh`). The Rust tests model the creation race
 with a `FaultStore` hook that makes the descendant query empty for the one delete. The shell suite publishes below
-the anchor on a path that holds no stored object, deletes the anchor, then stores the object. No example, script, CLI command, bridge tool or conformance check deleted one, and none
-deleted an anchor as a non-owner on its `delete` list.
+the anchor on a path that holds no stored object, deletes the anchor, then stores the object. No example, script,
+CLI command, bridge tool or conformance check deleted one, and none deleted an anchor as a non-owner on its `delete`
+list.

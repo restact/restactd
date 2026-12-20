@@ -227,11 +227,11 @@ impl FaultStore {
     pub(crate) fn fail_query(&self) {
         self.fail_query.store(true, Ordering::SeqCst);
     }
-    /// While `on`, `query` answers an empty, complete page: what a scan sees of rows written after it ran.
     /// Arm: `query` returns `Err` of kind `TimedOut`, as a store does when the read's deadline passes.
     pub(crate) fn time_out_queries(&self) {
         self.timeout_query.store(true, Ordering::SeqCst);
     }
+    /// While `on`, `query` answers an empty, complete page: what a scan sees of rows written after it ran.
     pub(crate) fn empty_queries(&self, on: bool) {
         self.empty_query.store(on, Ordering::SeqCst);
     }

@@ -356,8 +356,10 @@ tombstone_cases() {
   say "[$p] (8) re-creating the path without a policy does not remove the tombstone"
   code "[$p] alice re-creates $a with no policy" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$a"
   on_disk "@replay-floor/$a" && ok "[$p] the tombstone is still stored" || bad "[$p] re-creating the path removed the tombstone"
+  pub "$AH" "$x" T4-after >/dev/null
   out="$(sse "$AH" "$x" "$e0" hdr)"
-  lacks "[$p] alice's resume after the re-creation replays nothing from before the deletion" T1-secret "$out"
+  has "[$p] alice's resume after the re-creation gets the live tail" T4-after "$out"
+  lacks "[$p] ...but replays nothing from before the deletion" T1-secret "$out"
 
   say "[$p] (8) an unmarked policy leaves no tombstone and cuts nothing"
   u="$p/tu"; ux="$p/tu/x"
