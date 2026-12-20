@@ -56,7 +56,8 @@ A verb deployed with `http=true` answers with a status, header fields and conten
   `no-store`/`must-revalidate` only), `Content-Language`, `Location`; it reads only the request headers it
   declared in `request_headers`.
 - **`Location`.** Only with `201`, `302`, `303` (the last two require it); a path, or an absolute `https` URL
-  to an origin the operator listed. Resolve it against the request URL; a client never auto-follows.
+  to an origin the operator listed, or with `verb-relative-location` a relative reference (the host sends it
+  resolved to a path). Resolve it against the request URL; a client never auto-follows.
 - **Caching.** A function answers `Cache-Control: private, no-cache` and `Vary: Authorization` plus its declared
   header names; a function's `ETag`/`If-None-Match`/`If-Match` apply to a `200` only. An action answers `no-store`;
   `Prefer: respond-async` is ignored. With an `Idempotency-Key` the whole stored response replays, below `400`

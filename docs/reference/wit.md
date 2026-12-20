@@ -111,7 +111,7 @@ Needs `event-subscriptions`. See [Schedules and subscriptions](../guides/schedul
 
 ### request and response
 
-Gated by `verb-http-handler`. `request` has `method()` and `header(name)`; `response` has `set-status`, `set-header` and `set-content-type`. A script verb that does not declare itself an HTTP verb (`http=true`) ends the call `500` `trap` on any call of either interface, `method()` included; the same holds for every script verb while the host does not advertise the token. A component that imports either interface without `http=true` is refused at upload (`400` `invalid-input`, naming `http`); while the host does not advertise the token, the import is refused as `disallowed-import`.
+Gated by `verb-http-handler`. `request` has `method()`, `header(name)` and `api-root()` (feature `request-api-root`: the API root's path, `/act` here); `response` has `set-status`, `set-header` and `set-content-type`. A script verb that does not declare itself an HTTP verb (`http=true`) ends the call `500` `trap` on any call of either interface, `method()` included; the same holds for every script verb while the host does not advertise the token. A component that imports either interface without `http=true` is refused at upload (`400` `invalid-input`, naming `http`); while the host does not advertise the token, the import is refused as `disallowed-import`.
 
 ### llm
 

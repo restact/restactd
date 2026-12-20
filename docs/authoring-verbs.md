@@ -679,6 +679,11 @@ The request body is the verb's input, as for any verb. Two more reads exist:
   request does not carry it. A name that was not declared is an error (`invalid-input`) that names
   `request_headers`. A field sent twice is `400` before the verb runs, except `accept` and `accept-language`, which
   join; a value with a byte other than visible ASCII, space or tab is `400`. Values are trimmed.
+- `request.apiRoot()` (Python `request.api_root()`, Rust `http::request::api_root()`) is the path of the API root as
+  a client reaches it: the base URL's path prefix, then `/act`. It is `/act` on restactd, whose base URL has no
+  prefix (ADR-0163), and the same in every frame, the synthetic ones included. Use it to build a `Location` or a
+  link that does not hard-code the root. The host offers it when discovery lists `request-api-root`, which it does
+  with `verb-http-handler`.
 
 If the host's ceiling is later narrowed below a stored verb's declaration, the verb answers `501` until it is redeployed, naming the field unless the host now denies it.
 
@@ -698,11 +703,22 @@ Whole-response rules:
 - `204` has no body. `Location` comes only with `201`, `302` or `303`, `302` and `303` need one, and `202` never
   has one. (`202` here is the verb's own answer; it is not the asynchronous-operation `202`, and
   `Prefer: respond-async` is ignored for an HTTP verb.)
-- A `Location` is a path (`/act/notes/7`) or, under `redirects=listed-origins`, an absolute `https` URL whose
-  origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). The host re-parses it, sends the normalized
-  form it checked, never your text. A path that resolves to another host, such as
-  `//evil.example`, `/.//evil.example` or `/\evil.example`, is refused under every grant, and a `Location` longer
-  than 2048 bytes is too. `same-origin` admits only a path.
+- A `Location` is a path (`/act/notes/7`), a relative reference (`orders/17`) or, under `redirects=listed-origins`, an
+  absolute `https` URL whose origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). The
+  host re-parses it, sends the normalized form it checked, never your text. A path that resolves to another host,
+  such as `//evil.example`, `/.//evil.example` or `/\evil.example`, is refused under every grant, and a `Location`
+  longer than 2048 bytes is too. `same-origin` admits only a path or a relative reference.
+- A relative reference (feature `verb-relative-location`, offered with `verb-http-handler`) is not empty, does not
+  start with `/`, and holds no backslash, space, control character or `%2F`/`%5C` (any case). The host resolves it
+  against the URL of the request, as a browser would, and sends the resolved path, query and fragment: from
+  `POST /act/orders:place`, `orders/17` is sent as `/act/orders/17`, `17?x=1#y` as `/act/17?x=1#y` and `../../x` as
+  `/x`. It is refused when the result leaves the origin or begins `//` (`..//evil.example/` from
+  `/act/orders:place`). A reference whose first segment holds `:` reads as a scheme, so it is refused
+  (`invalid-verb-response`, the detail saying to begin it with `./`): write `./orders:view`, not `orders:view`. The
+  2048-byte bound applies to your value, not to what it resolves to.
+- A frame the request did not start (a composed call, a hook, an accessor, the `/mcp` facet) resolves a relative
+  reference against the URL a request to its own route would have: the route with its characters percent-encoded
+  and no query. A `Location` set there is checked and sent as it is in the root frame.
 - A refused setter makes the whole call fail `500` `invalid-verb-response`. Its detail names the rule and the
   field, never the value you gave. The first refusal sticks, even when the script catches it.
 - A status of `400` or more discards what the call buffered: its writes, the hooks they would have fired and its
@@ -720,8 +736,8 @@ A JavaScript or Python verb defines `handle(input)` in place of `invoke(input)` 
 
 Any other key (for example `statusCode`) is `500` `invalid-verb-response`. Returning `undefined` (Python `None`) is
 the same as `{}`, so a `handle` that only calls the setters works. A verb deployed without `http=true` never has
-`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header` or a setter ends the call `500` `trap`. The globals are `request.method()`,
-`request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
+`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header`, `request.apiRoot()` or a setter ends the call `500` `trap`. The globals are `request.method()`,
+`request.header(name)`, `request.apiRoot()` (Python `api_root()`), and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
 `sdk/python/restact.pyi` (in a release, under `share/restactd/types/`). In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines with `asyncio.run(...)` inside a plain `def`.
 
@@ -770,7 +786,7 @@ Deploy it with `lang=text/x-python`, `kind=function` and the same parameters.
 ### Rust: the SDK `http` feature
 
 With `restact-sdk` on the `http` feature, `restact_sdk::http` wraps the calls: `request::method()`,
-`request::header(name)` (`Result<Option<String>, Error>`), `response::set_status(u16)`,
+`request::header(name)` (`Result<Option<String>, Error>`), `request::api_root()` (`String`), `response::set_status(u16)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`. The world is the smallest curated
 HTTP world that holds the rest of your features (`http` alone is `plugin-http-handler`; `http,object` is
 `plugin-object-http-handler`; anything with `compose` or `event` is `plugin-object-compose-event-http-handler`). `examples/http-sdk/` is
@@ -805,7 +821,7 @@ component that imports the setters is refused without `http=true`.
 Without the SDK, build against the smallest of the four `*-http-handler` worlds in [`wit/http.wit`](../wit/http.wit) that holds the capabilities you import (`plugin-http-handler`,
 `plugin-object-http-handler`, `plugin-object-compose-event-http-handler` and `plugin-object-compose-event-llm-http-handler`), with generated
 bindings as in [Authoring in Rust without the SDK](#authoring-in-rust-without-the-sdk). The calls are
-`request::method()` (a `String`), `request::header(name)` and the three setters `response::set_status(status)`,
+`request::method()` (a `String`), `request::header(name)`, `request::api_root()` (a `String`) and the three setters `response::set_status(status)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`, each returning
 `Result<_, InvocationError>`; the body is the `invoke` return. `examples/http-probe/` is a working component. The descriptor reports the HTTP world that extends `plugin`, `plugin-object` or
 `plugin-object-compose-event`; any other world is reported as built.

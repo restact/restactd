@@ -49,7 +49,9 @@ function handle(input) {
 | `headers` | names to strings: `content-type` goes to the content-type setter, others to `setHeader` (only `Content-Disposition`, `Cache-Control` (a function only: `no-store`, `must-revalidate`), `Content-Language`, `Location`; at most 8192 bytes together) |
 | `body` | what `invoke` may return |
 
-Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`.
+Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`, `request.api_root()`.
+JS `request.apiRoot()` / Python `request.api_root()` return the API root's path (feature `request-api-root`): `/act` on restactd, the same in every frame.
+`Location` may also be a relative reference (feature `verb-relative-location`): resolved against the request URL (the route, no query, in a composed/hook/accessor/facet frame) and sent as the resolved path (`orders/17` from `/act/orders:place` is sent `/act/orders/17`); a first segment holding `:` needs `./` (`./orders:view`); a result that leaves the origin or begins `//` is refused; the value is at most 2048 bytes.
 Without `http=true` any call of `request` or `response`, `method()` included, ends the call `500 trap`. A verb that composes such a verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
 Any other key (e.g. `statusCode`), a refused status or header, or an undeclared content type is
 `500 invalid-verb-response` (the detail names the rule, never your value). A function may answer
