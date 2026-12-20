@@ -1788,8 +1788,8 @@ pub mod rest_act {
             /// `DELETE /act/<this>` by the runs-as-caller principal would: the same
             /// authorization, the same `onDelete` event and hook. Actions only (a
             /// `function` gets `forbidden-side-effect`). It never removes a verb: under
-            /// `strict` object binding, a delete a `DELETE` would cascade to a stored
-            /// verb is refused with `object-binding`. Returns `not-found` where no
+            /// `strict` object binding, a delete that a data-plane `DELETE` would cascade to
+            /// a stored verb is refused with `object-binding`. Returns `not-found` where no
             /// object is stored, or the caller may not read it. Like `set`, the host
             /// commits it only if the whole invocation succeeds.
             pub fn delete() -> Result<(), InvocationError> {
@@ -1862,11 +1862,12 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Delete ANOTHER object by path (feature `object-delete`), under the
-            /// cross-object write-policy intersection of `set-at`: permitted only if the
-            /// caller could have made the same `DELETE /act/<path>`, so a verb is never a
-            /// confused deputy. The answers are those of `delete`. Like `set-at`, it
-            /// commits at the call, and a `delete-at` of the verb's OWN bound object is
+            /// Delete ANOTHER object by path (feature `object-delete`), under the same
+            /// cross-object intersection as `set-at`, but against the object's `delete`
+            /// policy: permitted only if the caller could have made the same
+            /// `DELETE /act/<path>`, so a verb is never a confused deputy. The answers are
+            /// those of `delete`. Like `set-at`, it commits at the call (buffered at the
+            /// `atomic-invocation` level), and a `delete-at` of the verb's OWN bound object is
             /// equivalent to `delete`. Rejects the reserved `@` namespace.
             pub fn delete_at(path: &str) -> Result<(), InvocationError> {
                 unsafe {
@@ -2822,7 +2823,8 @@ pub mod rest_act {
             /// Remove the binary representation of ANOTHER object by path (feature
             /// `object-binary-write`), under the cross-object write-policy intersection of
             /// `set-bytes-at`. The answers are those of `remove-bytes`. Like `set-at`, it
-            /// commits at the call, and a `remove-bytes-at` of the verb's OWN bound object
+            /// commits at the call (buffered at the `atomic-invocation` level), and a
+            /// `remove-bytes-at` of the verb's OWN bound object
             /// is equivalent to `remove-bytes`. Rejects the reserved `@` namespace.
             pub fn remove_bytes_at(path: &str) -> Result<(), InvocationError> {
                 unsafe {
