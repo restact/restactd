@@ -10329,11 +10329,18 @@ mod http_query_tests {
             "requestHeaders": [], "produces": ["application/json"], "redirects": "none", "requestQuery": query}}})
     }
 
+    /// An HTTP verb whose own input schema also names `__query`.
+    fn entry_own_query(route: &str, query: &[&str]) -> Value {
+        let mut e = entry(route, query);
+        e["verb"]["inputSchema"] = json!({"type": "object", "properties": {"__query": {"type": "string"}}});
+        e
+    }
+
     async fn host() -> MockHost {
         let doc = json!({
             "service": {"features": ["verb-http-handler", "verb-http-query"]},
             "verbs": [entry("demo:go", &["a", "b"]), entry("demo:star", &["a", "*"]), entry("demo:none", &[]),
-                entry("demo:only", &["*"]),
+                entry("demo:only", &["*"]), entry_own_query("demo:both", &["a"]),
                 {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}},
                 {"route": "demo:own", "verb": {"name": "own", "kind": "action", "inputSchema": {"type": "object",
                     "properties": {"__query": {"type": "string"}, "who": {"type": "string"}}}}}]
@@ -10436,6 +10443,24 @@ mod http_query_tests {
         assert!(!sent[0].path.contains('?'), "nothing rides in the URL: {}", sent[0].path);
         let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
         assert_eq!(body, json!({"who": "z", "__query": "mine"}));
+    }
+
+    #[tokio::test]
+    async fn an_http_verb_naming_query_in_its_own_schema_stays_on_the_checked_path() {
+        for q in [json!({"access_token": "t"}), json!({"_x": "1"})] {
+            let h = host().await;
+            let r = discovered(&h, "demo__both", json!({"__query": q})).await;
+            assert!(refused(&r), "{q}: {r:?}");
+            assert!(verb_calls(&h).is_empty(), "{q}: {:?}", verb_calls(&h));
+        }
+        let h = host().await;
+        let r = discovered(&h, "demo__both", json!({"__query": {"a": "1"}})).await;
+        assert!(!refused(&r), "{r:?}");
+        let sent = verb_calls(&h);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(pairs(&sent[0].path), kv(&[("a", "1")]), "{}", sent[0].path);
+        let body = String::from_utf8_lossy(&sent[0].body).into_owned();
+        assert!(!body.contains("__query"), "the value must not reach the verb's body: {body}");
     }
 
     #[tokio::test]

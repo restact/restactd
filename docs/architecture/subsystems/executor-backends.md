@@ -69,8 +69,6 @@ execution. Two implementations exist, and **every observable behavior must hold 
   tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
   A stream opened when the log head cannot be read is refused `503`.
 
-`Executor::query_refusal` (ADR-0207) keeps the undeclared-query refusal in step: the in-process executor answers it from its registry and quota ledger, and `ProcessExecutor` delegates to its parent-side `inner`, so no worker round trip is made and both backends answer alike.
-
   **A worker that cannot read the store answers instead of exiting.** When its restore cannot list the deployments, or the root route's code cannot be read (a fenced record, or, in a worker, the check at invoke that replaces fencing at restore; see `restact-execution-engine`), `run_worker` replies with a typed error carrying `WireResponse.store_fault` (`ReadError` or `Missing`). The field is internal wire only: only the worker host sets it, never a guest or error text, and a fenced hook or composed child cannot set it. The parent maps it to the same `Busy` or `Unavailable` the in-process executor returns, with its own fixed detail, so both backends answer the same 503 and the raw store error stays on the worker's stderr. A typed reply also releases the webhook replay guard, so the sender's retry is accepted.
 
   **A worker's environment** is built by `worker_command` with `env_clear`, then filled from three places: the
@@ -135,6 +133,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   charge rule bounds what one request's tree keeps loaded. The parent itself retains only the pinned runners and the
   data-plane hook trees (the writer's key), because `set_warm_on_deploy(false)` stops its deploy from loading an
   upload it will not run; every invocation and capability-write hook runs in a worker (ADR-0168, `wasm_exec/pre_cache.rs`).
+
+`Executor::query_refusal` (ADR-0207) keeps the undeclared-query refusal in step: the in-process executor answers it from its registry and quota ledger, and `ProcessExecutor` delegates to its parent-side `inner`, so no worker round trip is made and both backends answer alike.
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the

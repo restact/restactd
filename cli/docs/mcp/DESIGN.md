@@ -1947,8 +1947,8 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
   discovery lists first.
 - **`__query` (ADR-0207).** An HTTP verb's tool on a host advertising `verb-http-query` takes a reserved `__query` object argument, and
   `invoke_verb` a `query` object; both become the call's query pairs, checked against `httpVerb.requestQuery` when discovery lists the
-  route and left to the host for an unlisted one (only `access_token` and `_` names are refused locally). `__query` is checked on every
-  verb tool, so a plain verb's tool refuses it too, except that a verb whose own input schema names `__query` and whose tool offers none
+  route and left to the host for an unlisted one (only `access_token` and `_` names are refused locally). `__query` is checked against the
+  verb's declaration on every verb tool (a plain verb's tool refuses it; a `*`-only verb's takes it), except that a verb whose own input schema names `__query` and whose tool offers none
   keeps it as its own input, in the body, with a listing warning.
 - **Header ceiling.** A tool whose declared request-header names are not all within the host's
   `service.httpVerbs.requestHeaders` is listed with "always 501 on this host" in its description. A host

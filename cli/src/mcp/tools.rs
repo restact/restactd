@@ -773,7 +773,7 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
             tool.output_schema = Some(Arc::new(http_envelope_schema(verb.output_schema.as_ref())));
         }
         let declared_output_schema = declared_output;
-        // `__query` is the bridge's only where the tool offers it; otherwise the verb's own property is its input.
+        // A tool that offers `__query` always takes the checked path; only a tool without it passes the verb's own `__query` input through.
         let own_query = declares_query && !offers_query;
         if own_query {
             eprintln!(

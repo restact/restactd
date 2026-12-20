@@ -213,7 +213,7 @@ pub struct CallArgs {
     /// Read the input from a file (a function takes it as the GET body)
     #[arg(long, value_name = "FILE")]
     pub input_file: Option<String>,
-    /// A query parameter, K=V (repeatable)
+    /// A query parameter, K=V (repeatable); checked against the verb's declared names when discovery lists it
     #[arg(long, value_name = "K=V")]
     pub query: Vec<String>,
     /// Call it with GET
@@ -777,7 +777,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         if k == "access_token" {
             return Err(CliError::usage(
                 "--query cannot carry access_token: it is the credential's name and is reserved by the protocol; \
-                 the token goes in --token or the context, never a parameter; nothing was sent",
+                 the token comes from RESTACT_TOKEN or the selected context, never a parameter; nothing was sent",
             ));
         }
         if k.starts_with('_') {
