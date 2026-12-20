@@ -190,7 +190,7 @@ Boundaries:
     `{"read": true, "write": <bool>, "delete": <bool>, "manage": <bool>}`, so a client can show or hide a control
     without trying the change. Each member is the decision the matching request would meet, made now for the caller
     and credential that ask. `write` is the object's `write` policy (its own, a governing anchor's or the default),
-    the grant a `PUT` of an undeclared member needs; `delete` is its `delete` policy, and for a governing anchor also the authority to write its `$policy` that `DELETE` needs (ADR-0199; a `409` for stored descendants is not part of it); `manage` is whether the caller
+    the grant a `PUT` of an undeclared member needs; `delete` is its `delete` policy, and for a governing anchor also the authority to write its `$policy` that `DELETE` needs (a `409` for stored descendants is not part of it); `manage` is whether the caller
     may set `$policy`, the decision a `$policy` write gets, and holding it also admits `?meta=policy`. A row with no
     `$owner` counts as not yet created, so `write` and `manage` also need the creation rules to admit the write: the
     marked anchor's `write` policy, or, under governed creation with no anchor, a write that carries its own `$policy`
