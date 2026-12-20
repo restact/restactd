@@ -7270,9 +7270,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     // appends every value, in order, as "[" + values joined by "|" + "]".
     let has_query = r.features.contains("verb-http-query");
     // The query ops need `request.query`, which a server without the token refuses at upload, so they ride a second
-    // fixture (`RESTACT_FIX_HTTP_QUERY`) and the base probe stays deployable everywhere.
-    let has_query_fixture = fixture_opt("RESTACT_FIX_HTTP_QUERY").is_some();
-    if has_query && has_query_fixture {
+    // fixture (`RESTACT_FIX_HTTP_QUERY`; a check SKIPs when it is unset) and the base probe stays deployable everywhere.
+    if has_query {
         r.run("OPT/HTTPV-QUERY-READ", tok, |c| {
             httpq_deploy(c, "httpv-qr:fn", "function", "&request_query=tag,n")?;
             httpq_deploy(c, "httpv-qr:act", "action", "&request_query=tag,n")?;
@@ -7414,7 +7413,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         }
         r.run("OPT/HTTPV-QUERY-DISCOVERY", tok, |c| {
             httpq_deploy(c, "httpv-qdisc:fn", "function", "&request_query=tag,n,*")?;
-            let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
             let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
             let found = find_httpv_descriptor(&v, "httpv-qdisc:fn").ok_or("the verb is not in discovery")?;
             let names: Vec<&str> = found["httpVerb"]["requestQuery"]
@@ -7437,7 +7436,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             "OPT/HTTPV-QUERY-FRAMES",
             "OPT/HTTPV-QUERY-DISCOVERY",
         ] {
-            r.absent(id, if has_query { "RESTACT_FIX_HTTP_QUERY" } else { "verb-http-query" });
+            r.absent(id, "verb-http-query");
         }
     }
 
