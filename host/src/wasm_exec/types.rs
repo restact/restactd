@@ -130,6 +130,21 @@ pub fn is_addressable_object_path(path: &str) -> bool {
     path.len() <= MAX_OBJECT_PATH_BYTES && has_addressable_shape(path)
 }
 
+/// A route or object path as it was given, without the one leading '/' a sender may write (the draft's "A
+/// leading / in a name"). Applied where a name enters the host, before any check, comparison or store; a
+/// second '/' stays and the path rules refuse it. Internal callers pass names that never carry one.
+pub fn without_leading_slash(name: &str) -> &str {
+    name.strip_prefix('/').unwrap_or(name)
+}
+
+/// [`without_leading_slash`] for an owned name.
+pub(crate) fn strip_leading_slash(mut name: String) -> String {
+    if name.starts_with('/') {
+        name.remove(0);
+    }
+    name
+}
+
 /// [`is_addressable_object_path`] without the length cap: a listing prefix longer than any
 /// path simply matches nothing, so it is judged on shape alone.
 pub(crate) fn has_addressable_shape(path: &str) -> bool {

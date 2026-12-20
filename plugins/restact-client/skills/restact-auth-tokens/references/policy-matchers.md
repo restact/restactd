@@ -31,7 +31,8 @@ grants); a single matcher may be written as a bare string.
 - `readers:<path>` shares a verb with whoever can see an object, live: sharing
   or unsharing the object changes the verb's audience on the next request with
   no policy write. `<path>` is a concrete object path (no leading `/`, no
-  `{…}`, no `.`/`..`, no verb). An absent or unreadable object admits no one,
+  `{…}`, no `.`/`..`, no verb); one leading `/` is removed before the
+  policy is stored, two are `400`. An absent or unreadable object admits no one,
   so keep `owner` in the list: `{"execute": ["owner", "readers:ws/1"]}`.
   **Careful:** an object with no `$policy` of its own and no governing anchor is
   publicly readable by default, so `readers:` pointing at it admits EVERY

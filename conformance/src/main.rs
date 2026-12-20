@@ -1216,6 +1216,146 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
     }
 }
 
+/// Core "API root", "A leading / in a name": a route or object path a server is given with one leading '/' is the
+/// name without it, a second '/' is refused, and nothing stored or returned carries one. These are the places no
+/// other check reaches; the listing and query prefix, the `readers:` path and the write-scope member are pinned in
+/// their own checks.
+fn leading_slash_checks(r: &mut Runner, has_js: bool) {
+    if gate(r, "OPT/LEADSLASH-VERB", "object-data-access") && js_gate(r, has_js, "OPT/LEADSLASH-VERB", "composition") {
+        r.run("OPT/LEADSLASH-VERB", Level::Optional("composition"), |c| {
+            let ns = format!("conflsv{}", run_uid());
+            let hj = [("content-type", "application/json")];
+            evt_deploy(c, &format!("{ns}/t:ran"), br#"function invoke(i){ return "ran"; }"#)?;
+            let src = br#"function invoke(i){ var a = JSON.parse(i);
+              if (a.op === "set") { obj.setAt(a.p, "k", "one"); return "ok"; }
+              if (a.op === "call") { return compose(a.p, ""); }
+              return JSON.stringify(obj.getAt(a.p, "k")); }"#;
+            evt_deploy(c, &format!("{ns}:io&calls={ns}/t:ran"), src)?;
+            let io = |op: &str, p: String| {
+                let body = serde_json::json!({"op": op, "p": p}).to_string();
+                c.send("POST", &format!("/act/{ns}:io"), &hj, Some(body.as_bytes()))
+            };
+            // A write through '/<path>' lands on '<path>', and both spellings read it.
+            status(&io("set", format!("/{ns}/o"))?, 200)?;
+            let got = c.send("GET", &format!("/act/{ns}/o"), &[], None)?;
+            status(&got, 200).and_then(|_| contains(&got.body, "one"))?;
+            for p in [format!("{ns}/o"), format!("/{ns}/o")] {
+                let got = io("get", p.clone())?;
+                if got.status != 200 || got.body != "\"one\"" {
+                    return Err(format!("get-at '{p}' must read the value: {} {}", got.status, truncate(&got.body)));
+                }
+            }
+            // A second '/' is not an object path: the write is refused and nothing is stored.
+            let got = io("set", format!("//{ns}/p"))?;
+            if got.status == 200 {
+                return Err("set-at with two leading '/' must be refused".into());
+            }
+            status(&c.send("GET", &format!("/act/{ns}/p"), &[], None)?, 404)?;
+            // A composed route is compared with the declared one after the '/' is removed.
+            let got = io("call", format!("/{ns}/t:ran"))?;
+            if got.status != 200 || got.body != "ran" {
+                return Err(format!(
+                    "compose of '/<route>' must run the route: {} {}",
+                    got.status,
+                    truncate(&got.body)
+                ));
+            }
+            if io("call", format!("//{ns}/t:ran"))?.status == 200 {
+                return Err("compose of a route with two leading '/' must be refused".into());
+            }
+            Ok(())
+        });
+    }
+    let verb_subs = r.features.contains("verb-subscriptions");
+    if js_gate(r, has_js, "OPT/LEADSLASH-TOPIC", "event-subscriptions") {
+        r.run("OPT/LEADSLASH-TOPIC", Level::Optional("event-subscriptions"), |c| {
+            let e = evt_setup(c, "conflst")?;
+            let mark = format!("ls-{}", run_uid());
+            let data = format!(r#"{{"m":"{mark}"}}"#);
+            let (m, slashed) = (mark.clone(), format!("/{}", e.topic));
+            let frames = evt_stream(
+                c,
+                &e.topic,
+                &[],
+                move |fs| evt_has_marked(fs, "ping", &m),
+                || {
+                    let twice = evt_publish_via(c, &e.route, &format!("/{slashed}"), "ping", &data)?;
+                    evt_refused(&twice, 422, "invalid-input").map_err(|x| format!("a topic with two '/': {x}"))?;
+                    status(&evt_publish_via(c, &e.route, &slashed, "ping", &data)?, 200)
+                },
+            )?;
+            if !evt_has_marked(&frames, "ping", &mark) {
+                return Err("an event published to '/<topic>' must arrive on '<topic>'".into());
+            }
+            if !verb_subs {
+                return Ok(());
+            }
+            // A subscription stores and returns the topic without the '/'.
+            let hj = [("content-type", "application/json")];
+            evt_deploy(c, "conflst:rec", br#"function invoke(i){ return "ok"; }"#)?;
+            let sub = |topic: &str| {
+                let body = serde_json::json!({"topic": topic, "target": "conflst:rec"}).to_string();
+                c.send("POST", "/act/subscriptions", &hj, Some(body.as_bytes()))
+            };
+            status(&sub(&format!("/{slashed}"))?, 400)?;
+            let reg = sub(&slashed)?;
+            status(&reg, 201)?;
+            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| e.to_string())?;
+            if let Some(id) = v["id"].as_str() {
+                let _ = c.send("DELETE", &format!("/act/subscriptions/{id}"), &[], None);
+            }
+            if v["topic"] != serde_json::json!(e.topic) {
+                return Err(format!("a subscription's topic has no leading '/': {}", truncate(&reg.body)));
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "OPT/LEADSLASH-MCP", "mcp-facet") {
+        r.run("OPT/LEADSLASH-MCP", Level::Optional("mcp-facet"), |c| {
+            let hj = [("content-type", "application/json")];
+            for p in ["conflsm/a/1", "conflsm/a/2"] {
+                stored(&c.send("PUT", &format!("/act/{p}"), &hj, Some(br#"{"k":"v"}"#))?)?;
+            }
+            let tool = |name: &str, args: serde_json::Value| -> Result<serde_json::Value, String> {
+                let req = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}
+                });
+                let h = [("content-type", "application/json"), ("accept", "application/json, text/event-stream")];
+                let got = c.send("POST", "/mcp", &h, Some(req.to_string().as_bytes()))?;
+                status(&got, 200)?;
+                httpv_mcp_result(&got)
+            };
+            let same = |name: &str, key: &str, plain: &str| -> Result<(), String> {
+                let want = tool(name, serde_json::json!({key: plain}))?;
+                if mcp_is_error(&want) {
+                    return Err(format!("control: {name} {key}={plain} must succeed: {want}"));
+                }
+                let got = tool(name, serde_json::json!({key: format!("/{plain}")}))?;
+                if got["structuredContent"] != want["structuredContent"] || mcp_is_error(&got) {
+                    return Err(format!("{name}: {key}=/{plain} must answer as {key}={plain} does: {got}"));
+                }
+                if got.to_string().contains(&format!("\"/{plain}")) {
+                    return Err(format!("{name}: a returned name has no leading '/': {got}"));
+                }
+                let twice = tool(name, serde_json::json!({key: format!("//{plain}")}))?;
+                if !mcp_is_error(&twice) {
+                    return Err(format!("{name}: {key}=//{plain} must be a tool error: {twice}"));
+                }
+                Ok(())
+            };
+            same("get_object", "path", "conflsm/a/1")?;
+            same("list_objects", "prefix", "conflsm/a/")?;
+            if has_js {
+                let path = "/act/modules?verb=conflsm:hi&kind=function&exec=public&lang=text/javascript&wall_ms=30000";
+                let src = br#"function invoke(i){ return JSON.stringify({ok: true}); }"#;
+                status(&c.send("POST", path, &[("content-type", "text/javascript")], Some(src))?, 201)?;
+                same("invoke_verb", "route", "conflsm:hi")?;
+            }
+            Ok(())
+        });
+    }
+}
+
 /// The `service.objectBinding` a discovery document advertises; an absent member means `implicit`, the draft's default.
 fn advertised_binding(discovery: &str) -> String {
     serde_json::from_str::<serde_json::Value>(discovery)
@@ -2232,10 +2372,25 @@ fn checks(r: &mut Runner, disc: &Resp) {
         if paths != ["confpfx/a/1", "confpfx/a/2"] {
             return Err(format!("prefix=confpfx/a/ must list exactly the two confpfx/a/* paths: {paths:?}"));
         }
-        for bad in ["confpfx/a", "/confpfx/", "confpfx//a/", "confpfx/@x/"] {
+        for bad in ["confpfx/a", "//confpfx/", "confpfx//a/", "confpfx/@x/"] {
             let got = c.send("GET", &format!("/act?prefix={bad}"), &[], None)?;
             status(&got, 400)?;
             contains(&got.body, "invalid-input")?;
+        }
+        // One leading '/' is not part of the prefix (core "API root"): the same listing, and '/' alone is the
+        // empty prefix.
+        let objects = |uri: &str| -> Result<serde_json::Value, String> {
+            let got = c.send("GET", uri, &[], None)?;
+            status(&got, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+            Ok(v["objects"].clone())
+        };
+        let (plain, slashed) = (objects("/act?prefix=confpfx/a/")?, objects("/act?prefix=/confpfx/a/")?);
+        if plain != slashed || slashed.to_string().contains("\"/confpfx") {
+            return Err(format!("prefix=/confpfx/a/ must list what prefix=confpfx/a/ lists: {slashed}"));
+        }
+        if objects("/act?prefix=/")? != objects("/act?prefix=")? {
+            return Err("prefix=/ must be the empty prefix".into());
         }
         // Token sub-checks only when the host paginated.
         let first = c.send("GET", "/act?prefix=confpfx/a/&pageSize=1", &[], None)?;
@@ -2245,6 +2400,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let same = c.send("GET", &format!("/act?prefix=confpfx/a/&pageSize=1&pageToken={tok}"), &[], None)?;
             status(&same, 200)?;
             contains(&same.body, "confpfx/a/2")?;
+            // The token is bound to the prefix without its leading '/'.
+            let slashed = c.send("GET", &format!("/act?prefix=/confpfx/a/&pageSize=1&pageToken={tok}"), &[], None)?;
+            status(&slashed, 200)?;
+            contains(&slashed.body, "confpfx/a/2")?;
             let other = c.send("GET", &format!("/act?prefix=confpfx/&pageSize=1&pageToken={tok}"), &[], None)?;
             status(&other, 400)?;
             contains(&other.body, "invalid-input")?;
@@ -2288,7 +2447,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
             if first["cursor"].is_null() {
                 return Err(format!("control: a one-row page of two must carry a cursor: {first}"));
             }
-            for bad in ["confqpfx", "confqpfx/a", "confqpfx/a/1", "/confqpfx/", "confqpfx//a/", "confqpfx/@x/"] {
+            // One leading '/' is not part of the prefix (core "API root").
+            let slashed = page(c, "/confqpfx/a/", 50)?;
+            if slashed["objects"] != ctrl["objects"] {
+                return Err(format!("/confqpfx/a/ must list what confqpfx/a/ lists: {slashed}"));
+            }
+            for bad in ["confqpfx", "confqpfx/a", "confqpfx/a/1", "//confqpfx/", "confqpfx//a/", "confqpfx/@x/"] {
                 for limit in [1, 50] {
                     let input = serde_json::json!({"prefix": bad, "limit": limit}).to_string();
                     let got = c.send("GET", &qin("/act/confqpfxtool:q", &input), &[], None)?;
@@ -3815,6 +3979,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Event integrity: reserved names, the name and payload rules, the `$publisher` stamp on the
     // stream and in subscription deliveries. Most probes are JS source, so they need that tier.
     event_integrity_checks(r, disc.body.contains("text/javascript"));
+    leading_slash_checks(r, disc.body.contains("text/javascript"));
 
     // Python scripting tier (ADR-0025): the same per-verb gates apply, identical
     // to JS. Gated on the finer `text/x-python` signal so they skip on a host with
@@ -8246,10 +8411,24 @@ fn authz_checks(
         }
         // A single matcher is accepted as a bare string.
         policy_written(&c.send("PUT", "/act/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:confws/a"}"#))?)?;
+        // One leading '/' is removed before the policy is stored (core "API root").
+        policy_written(&c.send("PUT", "/act/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:/confws/a"}"#))?)?;
+        let g = c.send("GET", "/act/conf:rdm/policy", &a, None)?;
+        status(&g, 200).and_then(|_| contains(&g.body, "readers:confws/a"))?;
+        if g.body.contains("readers:/") {
+            return Err(format!("a stored readers: path has no leading '/': {}", truncate(&g.body)));
+        }
         // Malformed paths are 400 and never normalized.
-        for tok in
-            ["readers:", "readers:/abs", "readers:a/../b", "readers:./a", "readers:a?x", "readers:a:v", "readers:a/*"]
-        {
+        for tok in [
+            "readers:",
+            "readers:/",
+            "readers://abs",
+            "readers:a/../b",
+            "readers:./a",
+            "readers:a?x",
+            "readers:a:v",
+            "readers:a/*",
+        ] {
             let body = format!(r#"{{"execute":["{tok}"]}}"#);
             let resp = c.send("PUT", "/act/conf:rdm/policy", &hj, Some(body.as_bytes()))?;
             status(&resp, 400).map_err(|e| format!("`{tok}`: {e}"))?;

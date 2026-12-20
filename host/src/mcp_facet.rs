@@ -846,7 +846,8 @@ impl RestactMcpServer {
         write_scope: Option<Arc<crate::write_scope::WriteScope>>,
         deadline: Option<std::time::Instant>,
     ) -> Result<CallToolResult, McpError> {
-        let Some(route) = args.get("route").and_then(Value::as_str).filter(|r| !r.is_empty()) else {
+        let route = args.get("route").and_then(Value::as_str).map(crate::wasm_exec::without_leading_slash);
+        let Some(route) = route.filter(|r| !r.is_empty()) else {
             return Err(McpError::invalid_params("invoke_verb requires a non-empty 'route' string", None));
         };
         // The `a/:x` spelling is the route `a:x`, as on `/act`.
@@ -1026,7 +1027,8 @@ impl RestactMcpServer {
         origin: &str,
         ct: &tokio_util::sync::CancellationToken,
     ) -> CallToolResult {
-        let prefix = args.get("prefix").and_then(Value::as_str).unwrap_or("").to_string();
+        let prefix = args.get("prefix").and_then(Value::as_str).unwrap_or("");
+        let prefix = crate::wasm_exec::without_leading_slash(prefix).to_string();
         let page_size = args.get("pageSize").and_then(Value::as_u64).map(|n| n as usize);
         let page_token = args.get("pageToken").and_then(Value::as_str).map(str::to_string);
         // The host narrows server-side through the last '/'; only the tail after it (if any)
@@ -1082,7 +1084,7 @@ impl RestactMcpServer {
         origin: &str,
         ct: &tokio_util::sync::CancellationToken,
     ) -> CallToolResult {
-        let Some(path) = args.get("path").and_then(Value::as_str) else {
+        let Some(path) = args.get("path").and_then(Value::as_str).map(crate::wasm_exec::without_leading_slash) else {
             return CallToolResult::structured_error(problem_value(
                 StatusCode::BAD_REQUEST,
                 "invalid-input",
@@ -1092,7 +1094,7 @@ impl RestactMcpServer {
         };
         // The same admission as a data-plane GET (ADR-0144): the per-principal slot first, then a wasm
         // permit, with the read on the blocking pool holding both until it ends.
-        let route_uri = format!("{origin}/act/{}", encode_path(path.trim_start_matches('/')));
+        let route_uri = format!("{origin}/act/{}", encode_path(path));
         let slot = match self.state.principal_inflight.try_acquire(&self.state, principal, path) {
             Ok(s) => s,
             Err(resp) => return response_to_tool_result(resp, version, &route_uri).await,
@@ -1429,6 +1431,18 @@ mod tests {
             assert_eq!(body["result"]["isError"], true, "{route}: {body}");
             assert_ne!(body["result"]["structuredContent"]["ok"], true, "{route} ran a verb: {body}");
         }
+
+        // One leading '/' names the same route; a second, or nothing after it, does not run a verb.
+        let (_, body) =
+            mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "/demo:hello"}))).await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert_eq!(body["result"]["structuredContent"]["ok"], true, "{body}");
+        let (_, body) =
+            mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "//demo:hello"}))).await;
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        assert_ne!(body["result"]["structuredContent"]["ok"], true, "'//' ran a verb: {body}");
+        let (_, body) = mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "/"}))).await;
+        assert!(body["error"].is_object(), "a lone '/' is an empty route: {body}");
 
         // Unknown route -> tool error (404).
         let (status, body) =
@@ -2255,6 +2269,14 @@ mod tests {
 
         // Sealed page token: garbage refused invalid-input, issued token paginates.
         let state = facet_listing_state(&["m/1", "m/2", "m/3"]).await;
+        // One leading '/' on a path reads the same object, and the result names it without the '/'.
+        let (_, plain) = mcp_call(&state, None, tools_call_body(1, "get_object", json!({"path": "m/1"}))).await;
+        let (_, slashed) = mcp_call(&state, None, tools_call_body(1, "get_object", json!({"path": "/m/1"}))).await;
+        assert_eq!(plain["result"]["isError"], false, "{plain}");
+        assert_eq!(slashed["result"], plain["result"], "one leading '/' reads the same object");
+        assert!(!slashed.to_string().contains("//m/1"), "no doubled '/' in a returned URI: {slashed}");
+        let (_, body) = mcp_call(&state, None, tools_call_body(1, "get_object", json!({"path": "//m/1"}))).await;
+        assert_eq!(body["result"]["isError"], true, "'//' is not an object path: {body}");
         let (status, body) =
             mcp_call(&state, None, tools_call_body(1, "list_objects", json!({"pageToken": "garbage"}))).await;
         assert_eq!((status, body["result"]["isError"].as_bool()), (StatusCode::OK, Some(true)));
@@ -2308,9 +2330,29 @@ mod tests {
         assert_eq!(facet_paths(&body), ["b/1", "b/10", "b/2", "bc/1"], "{body}");
 
         // Bad prefix head -> tool error naming invalid-input.
-        let (_, body) = mcp_call(&state, None, tools_call_body(5, "list_objects", json!({"prefix": "/b/"}))).await;
+        let (_, body) = mcp_call(&state, None, tools_call_body(5, "list_objects", json!({"prefix": "//b/"}))).await;
         assert_eq!(body["result"]["isError"], true, "{body}");
         assert!(body.to_string().contains("invalid-input"), "{body}");
+
+        // One leading '/' is not part of the prefix: the head, the tail and a page token all read without it.
+        for (given, want) in [("/b/", vec!["b/1", "b/10", "b/2"]), ("/b/1", vec!["b/1", "b/10"]), ("/a", vec!["a/1"])] {
+            let (_, body) = mcp_call(&state, None, tools_call_body(6, "list_objects", json!({"prefix": given}))).await;
+            assert_eq!(body["result"]["isError"], false, "{given}: {body}");
+            assert_eq!(facet_paths(&body), want, "{given}: {body}");
+        }
+        let (_, all) = mcp_call(&state, None, tools_call_body(7, "list_objects", json!({}))).await;
+        let (_, lone) = mcp_call(&state, None, tools_call_body(7, "list_objects", json!({"prefix": "/"}))).await;
+        assert_eq!(facet_paths(&lone), facet_paths(&all), "a lone '/' is the empty prefix: {lone}");
+        let (_, body) =
+            mcp_call(&state, None, tools_call_body(8, "list_objects", json!({"prefix": "b/", "pageSize": 1}))).await;
+        let tok = body["result"]["structuredContent"]["nextPageToken"].as_str().unwrap().to_string();
+        let (_, body) = mcp_call(
+            &state,
+            None,
+            tools_call_body(9, "list_objects", json!({"prefix": "/b/", "pageSize": 1, "pageToken": tok})),
+        )
+        .await;
+        assert_eq!(facet_paths(&body), ["b/10"], "a token for 'b/' continues '/b/': {body}");
     }
 
     // ---- ADR-0117 (D1, D3, D4): Host and Origin checks on /mcp ----------------------------------

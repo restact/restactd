@@ -257,7 +257,7 @@ prefix_grammar_leg() {
       qprefix_refused "[$p] prefix '$pre' (limit $limit): no trailing slash" q:one "{\"prefix\":\"$pre\",\"limit\":$limit}"
     done
   done
-  for pre in '/t/rows/' 't//rows/' 't/./' 't/../' 't/@x/'; do
+  for pre in '//t/rows/' 't//rows/' 't/./' 't/../' 't/@x/'; do
     for limit in 1 50; do
       qprefix_refused "[$p] prefix '$pre' (limit $limit): begins no object path" q:one "{\"prefix\":\"$pre\",\"limit\":$limit}"
     done
@@ -265,7 +265,7 @@ prefix_grammar_leg() {
   # The text is the rule's, never the caller's value.
   qnbody "[$p] the refusal does not echo the prefix" 'zzleakmarker' q:one '{"prefix":"zzleakmarker","limit":5}'
   qprefix_refused "[$p] a marker prefix is refused" q:one '{"prefix":"zzleakmarker","limit":5}'
-  qnbody "[$p] a marker prefix with a slash-less tail is not echoed either" 'zzleakmarker2' q:one '{"prefix":"/zzleakmarker2/","limit":5}'
+  qnbody "[$p] a marker prefix with a slash-less tail is not echoed either" 'zzleakmarker2' q:one '{"prefix":"//zzleakmarker2/","limit":5}'
   # Neither a forged cursor, an order nor a predicate rescues a prefix without the slash.
   qprefix_refused "[$p] prefix 't/rows' with a forged cursor" q:one '{"prefix":"t/rows","limit":5,"cursor":{"orderValue":"garbage","path":"x"}}'
   qprefix_refused "[$p] prefix 't/rows' with order and predicate" q:one \
@@ -337,8 +337,9 @@ sealed_cursor_leg() {
   nbody "[$p] prefix=lp/a/ does not list lp/b/1"       '"path":"lp/b/1"'  "$B/act?prefix=lp/a/"
   code  "[$p] prefix=lp/a (no trailing slash) is refused" 400 "$B/act?prefix=lp/a"
   body  "[$p] and names invalid-input"                 'invalid-input'    "$B/act?prefix=lp/a"
-  code  "[$p] prefix=/lp/ (leading slash) is refused"  400 "$B/act?prefix=/lp/"
-  body  "[$p] and names invalid-input"                 'invalid-input'    "$B/act?prefix=/lp/"
+  body  "[$p] prefix=/lp/a/ (one leading slash) lists lp/a/1" '"path":"lp/a/1"' "$B/act?prefix=/lp/a/"
+  code  "[$p] prefix=//lp/ (two leading slashes) is refused" 400 "$B/act?prefix=//lp/"
+  body  "[$p] and names invalid-input"                 'invalid-input'    "$B/act?prefix=//lp/"
   local ptok
   ptok="$(curl -gs "$B/act?prefix=lp/a/&pageSize=1" | pagetok_of)"
   urlsafe "[$p] a prefixed listing token is url-safe"  "$ptok"

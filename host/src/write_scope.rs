@@ -153,6 +153,9 @@ impl WriteScope {
                 return Err(BAD_VALUE);
             }
         }
+        // The '/' is removed from the member as sent, before it is decoded, so `%2Fx` stays refused. The echo, a
+        // worker and a stored record get the members without it.
+        let raw: Vec<&str> = raw.iter().map(|m| crate::wasm_exec::without_leading_slash(m)).collect();
         let decoded = raw.iter().map(|m| decode_member(m)).collect::<Option<Vec<_>>>().ok_or(BAD_MEMBER)?;
         let text = raw.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ");
         let echo = HeaderValue::from_str(&text).map_err(|_| BAD_VALUE)?;

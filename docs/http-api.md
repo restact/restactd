@@ -45,6 +45,17 @@ A verb's binding determines what `<obj>` looks like:
 Invocation **resolves up the path hierarchy**: `:ping` on `docs/42` searches `docs/42`, then
 `docs`, then the root, and runs the first match — bound to the original target.
 
+**A leading `/` in a name.** A route or an object path written into a message is a name, not a URL, and is written
+with no leading `/`. Given one that begins with `/`, the host reads it as the same name without that `/`, before
+it decides authorization, compares or stores it. It removes one only (`//ws/1` is refused) and never
+writes it back: a policy sent with `readers:/reports/q3` reads back as `readers:reports/q3`, and a
+`Restact-Write-Scope` echo carries no leading `/`. This holds for a path a verb passes to the `object`
+interface or composes, the `route`, `path` and `prefix` arguments of the `/mcp` tools, an event topic in
+`publish` and in a subscription, the path of a `readers:<path>` matcher, a member of `Restact-Write-Scope` and
+the `prefix` of the object listing and of a verb's `query`. A lone `/` is the empty listing prefix, and is
+refused as a `readers:` path and as a write-scope member. A path in a request URL is not such a name:
+`/act//ws/1` is still refused.
+
 ## Verb taxonomy
 
 | | Pure (no side effects) | Side-effecting |
@@ -349,7 +360,7 @@ means the first page. `pageSize` may change between pages.
 string. It is empty or ends in `/`, so `ws/7/` lists everything below `ws/7` at any depth and not
 `ws/7` itself, which you read with `GET /act/ws/7`. The value is form-decoded, so send a literal `+`
 as `%2B`. Two cases answer `400 invalid-input`: a prefix that does not end in `/` (`ws/7`), and one
-no listable path can begin with (a leading `/`, an empty segment such as `a//`, a `.` or `..` segment,
+no listable path can begin with (two leading `/`, an empty segment such as `a//`, a `.` or `..` segment,
 a segment that starts with `@`, or a NUL). The `nextPageToken` is bound to its prefix, so repeat the same `prefix` on every
 page; a different prefix, or none, is the same `400`. Send `prefix` only when discovery advertises
 `object-listing-prefix`: a host without the token may ignore it and return the whole listing. On
@@ -886,7 +897,7 @@ curl -X POST -H 'Restact-Write-Scope: none' localhost:8080/act/ws/1:summarize   
 ```
 
 **Syntax.** The value is an RFC 9651 List of 1 to 16 Strings with no parameters, or the single Token `none`. Each string
-is an object path as written after `/act/`: no leading `/`, concrete segments (no `:`, `*`, `{` or `}`, no empty, `.`,
+is an object path as written after `/act/`: no leading `/` (one sent literally is removed before the member is decoded and is not echoed; `%2F` is not), concrete segments (no `:`, `*`, `{` or `}`, no empty, `.`,
 `..` or `@` segment), no verb, percent-decoded once. A member holds the object it names and everything beneath it, matched
 by segment: `ws/1` holds `ws/1` and `ws/1/a`, not `ws/10`. An empty value, a malformed one, more than 16 members or a
 member that is not an address a client could use is `400 invalid-input` with a fixed detail that names no member, and

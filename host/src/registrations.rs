@@ -646,7 +646,7 @@ async fn create_registration(
         }
         (Some(secs), None, None)
     } else {
-        let topic = match v.get("topic").and_then(|t| t.as_str()) {
+        let topic = match v.get("topic").and_then(|t| t.as_str()).map(crate::wasm_exec::without_leading_slash) {
             // Host lifecycle topics (`@host/…`, ADR-0048) are subscribable but
             // never guest-publishable — consume-only by construction.
             Some(t) if is_addressable_object_path(t) || is_host_topic(t) => t.to_string(),
