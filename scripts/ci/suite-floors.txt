@@ -14,7 +14,7 @@ component-limits-test.sh 78 3
 conformance-test.sh 15 7
 connection-limit-test.sh 83 1
 egress-test.sh 74 1
-http-verbs-test.sh 224 6
+http-verbs-test.sh 257 7
 isolation-test.sh 131 5
 lent-authority-test.sh 266 2
 lifecycle-test.sh 190 6

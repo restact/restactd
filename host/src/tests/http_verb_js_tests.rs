@@ -733,3 +733,79 @@ cell!(a_source_nested_deeper_than_the_parser_can_follow_is_422_invalid_source, |
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", r.text);
     assert!(r.text.contains("invalid-source"), "[{be}] {}", r.text);
 });
+
+// ---- relative Location and request.apiRoot() (features `verb-relative-location`, `request-api-root`) ----
+
+cell!(a_relative_location_is_resolved_against_the_route_and_the_resolved_value_is_sent, |st, tok, be| {
+    for (value, want) in [("orders/17", "/act/orders/17"), ("./orders:view", "/act/orders:view"), ("../../x", "/x")] {
+        let src =
+            format!("function handle(i){{ return {{status: 201, headers: {{Location: '{value}'}}, body: 'ok'}}; }}");
+        let route = http_action(&st, &tok, "", &src).await;
+        let o = post(&st, &tok, &route, &[]).await;
+        assert_eq!(o.status, StatusCode::CREATED, "[{be}] {value}: {}", o.text);
+        assert_eq!(o.header("location"), Some(want), "[{be}] {value}: {:?}", o.headers);
+    }
+    // The query of the request is part of the base: a bare fragment keeps it.
+    let route =
+        http_action(&st, &tok, "", "function handle(i){ return {status: 201, headers: {Location: '#f'}}; }").await;
+    let o = send(&st, "POST", &format!("/act/{route}?q=1"), &tok, "application/json", b"{}".to_vec(), &[]).await;
+    assert_eq!(o.header("location"), Some(format!("/act/{route}?q=1#f").as_str()), "[{be}] {:?}", o.headers);
+});
+
+cell!(a_relative_location_the_rules_refuse_is_a_500_and_sends_no_location, |st, tok, be| {
+    for (what, value) in [
+        ("a colon in the first segment", "orders:view"),
+        ("dot segments that leave //", "..//evil.example/"),
+        ("an encoded slash", "%2F%2Fevil.example/"),
+        ("a space", "a b"),
+    ] {
+        let src = format!("function handle(i){{ return {{status: 201, headers: {{Location: '{value}'}}}}; }}");
+        let route = http_action(&st, &tok, "", &src).await;
+        let o = post(&st, &tok, &route, &[]).await;
+        assert_refused(&o, &format!("[{be}] {what}"));
+        assert!(o.header("location").is_none(), "[{be}] {what}: a refused value was sent: {:?}", o.headers);
+        if value == "orders:view" {
+            assert!(o.text.contains("./"), "[{be}] the detail names the ./ form: {}", o.text);
+        }
+    }
+    // A redirect still needs its grant, relative or not.
+    let route =
+        http_action(&st, &tok, "", "function handle(i){ return {status: 303, headers: {Location: 'x'}}; }").await;
+    assert_refused(&post(&st, &tok, &route, &[]).await, &format!("[{be}] 303 with no grant"));
+    let route = http_action(
+        &st,
+        &tok,
+        "&redirects=same-origin",
+        "function handle(i){ return {status: 303, headers: {Location: 'x'}}; }",
+    )
+    .await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::SEE_OTHER, "[{be}] {}", o.text);
+    assert_eq!(o.header("location"), Some("/act/x"), "[{be}] {:?}", o.headers);
+});
+
+cell!(request_api_root_is_act_in_the_root_frame_and_in_a_composed_frame, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ return {body: 'root=' + request.apiRoot()}; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert_eq!(o.text, "root=/act", "[{be}]");
+    let kid = http_function(&st, &tok, "", "function invoke(i){ return request.apiRoot(); }").await;
+    let src =
+        format!("function handle(i){{ return {{body: 'p=' + request.apiRoot() + ';c=' + compose('{kid}', '')}}; }}");
+    let parent = http_action(&st, &tok, &format!("&calls={kid}"), &src).await;
+    let o = post(&st, &tok, &parent, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert!(o.text.starts_with("p=/act;c="), "[{be}] {}", o.text);
+    assert!(
+        o.text.contains("/act") && o.text.len() > "p=/act;c=".len() + 3,
+        "[{be}] the composed frame answered /act: {}",
+        o.text
+    );
+});
+
+// Negative: a verb that is not an HTTP verb has no request global to read the root from.
+cell!(request_api_root_in_a_non_http_verb_traps, |st, tok, be| {
+    let route =
+        deploy(&st, &tok, "action", "", "function invoke(i){ request.apiRoot(); return 'RAN_OK'; }", "t12r").await;
+    assert_trap(&post(&st, &tok, &route, &[]).await, &format!("[{be}] request.apiRoot() without http=true"));
+});

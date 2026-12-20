@@ -290,3 +290,120 @@ fn an_outcome_carries_status_headers_content_type_and_body() {
     assert_eq!((o.status, o.content_type.as_deref(), o.body.as_slice()), (201, Some("text/plain"), &b"b"[..]));
     assert_eq!(o.headers.len(), 1);
 }
+
+// ---- relative Location and the API root (features `verb-relative-location`, `request-api-root`) ----
+
+use crate::http_verb::response::RedirectGrant;
+
+fn loc_rules(kind: VerbKind, grant: RedirectGrant) -> FrameRules {
+    FrameRules {
+        kind,
+        verb_name: None,
+        grant,
+        listed_origins: Vec::new(),
+        declared_types: Vec::new(),
+        request_headers: Vec::new(),
+    }
+}
+
+/// Sets 'status' and a Location on a root frame carrying 'target', returns what the edge would send.
+fn sent_location(target: &str, grant: RedirectGrant, status: u16, value: &str) -> Result<Option<String>, String> {
+    let mut f =
+        HttpFrame::root(&entry("POST").with_target(target)).with_rules(Some(loc_rules(VerbKind::Action, grant)));
+    f.call_set_status(status)?;
+    f.call_set_header("Location", value)?;
+    f.assemble(0);
+    if let Some(d) = f.refusal() {
+        return Err(d.to_string());
+    }
+    let ctx = RequestContext::new("POST", vec![]);
+    f.finish_root(&ctx);
+    let (_, headers) = ctx.http_response().expect("the root frame wrote its response");
+    Ok(headers.into_iter().find(|(n, _)| n.eq_ignore_ascii_case("location")).map(|(_, v)| v))
+}
+
+#[test]
+fn a_root_frame_sends_the_relative_location_resolved_against_its_own_request_target() {
+    for (target, value, want) in [
+        ("/act/orders:place", "orders/17", "/act/orders/17"),
+        ("/act/orders:place", "17?x=1#y", "/act/17?x=1#y"),
+        ("/act/orders:place", "./orders:view", "/act/orders:view"),
+        // The request's query is the base's: a bare fragment keeps it.
+        ("/act/orders:place?a=1", "#f", "/act/orders:place?a=1#f"),
+    ] {
+        let got = sent_location(target, RedirectGrant::None, 201, value).unwrap_or_else(|e| panic!("{value:?}: {e}"));
+        assert_eq!(got.as_deref(), Some(want), "{value:?} against {target}");
+    }
+}
+
+/// Form 3 is admitted wherever form 1 is: 201 under every grant, 302 and 303 under same-origin or listed-origins.
+#[test]
+fn a_relative_location_is_admitted_for_201_under_every_grant_and_for_a_redirect_only_under_a_redirect_grant() {
+    for grant in [RedirectGrant::None, RedirectGrant::SameOrigin, RedirectGrant::ListedOrigins] {
+        assert_eq!(
+            sent_location("/act/orders:place", grant, 201, "orders/17").unwrap().as_deref(),
+            Some("/act/orders/17"),
+            "201 under {grant:?}"
+        );
+    }
+    for status in [302, 303] {
+        for grant in [RedirectGrant::SameOrigin, RedirectGrant::ListedOrigins] {
+            assert_eq!(
+                sent_location("/act/orders:place", grant, status, "orders/17").unwrap().as_deref(),
+                Some("/act/orders/17"),
+                "{status} under {grant:?}"
+            );
+        }
+        // Negative: with no redirect grant a redirect is refused, relative value or not.
+        assert!(
+            sent_location("/act/orders:place", RedirectGrant::None, status, "orders/17").is_err(),
+            "{status} with no grant"
+        );
+    }
+}
+
+#[test]
+fn a_refused_relative_location_is_sticky_and_names_the_dot_slash_form() {
+    let mut f = HttpFrame::root(&entry("POST").with_target("/act/orders:place"))
+        .with_rules(Some(loc_rules(VerbKind::Action, RedirectGrant::SameOrigin)));
+    f.call_set_status(201).unwrap();
+    let d = f.call_set_header("Location", "orders:view").expect_err("a first segment with a colon is refused");
+    assert!(d.contains("./"), "{d}");
+    assert!(f.refusal().is_some_and(|r| r.contains("./")), "the refusal is sticky");
+    for bad in ["..//evil.example/", "../..//evil.example/", ".\\evil.example/", "%2F%2Fevil.example/", ""] {
+        let mut f = HttpFrame::root(&entry("POST").with_target("/act/orders:place"))
+            .with_rules(Some(loc_rules(VerbKind::Action, RedirectGrant::SameOrigin)));
+        assert!(f.call_set_header("Location", bad).is_err(), "{bad:?} was accepted");
+    }
+}
+
+/// A frame that sees the synthetic request resolves against the URL a request to its own route would have, with no
+/// query. The route here has one more segment than the root's, so the same value reads differently.
+#[test]
+fn a_synthetic_frame_resolves_against_its_own_route_with_no_query() {
+    let rules = || Some(loc_rules(VerbKind::Action, RedirectGrant::None));
+    let mut deep = HttpFrame::synthetic(VerbKind::Action).with_route("/act/deep/orders:place").with_rules(rules());
+    deep.call_set_header("Location", "..//evil.example/")
+        .expect("one dot segment up from /act/deep/ leaves /act//evil.example/, which starts with /act");
+    deep.call_set_header("Location", "../..//evil.example/").expect_err("two up leaves a leading //");
+    // The same value against a root frame at /act/orders:place is a leading //.
+    let mut root = HttpFrame::root(&entry("POST").with_target("/act/orders:place")).with_rules(rules());
+    root.call_set_header("Location", "..//evil.example/").expect_err("a leading // is refused");
+    // Intercept: a synthetic frame that was given no route would not have accepted the first value either way.
+    let mut other = HttpFrame::synthetic(VerbKind::Action).with_route("/act/orders:place").with_rules(rules());
+    other.call_set_header("Location", "..//evil.example/").expect_err("the route decides, not the kind");
+    // The accessor and facet kinds are synthetic too.
+    let mut f = HttpFrame::synthetic(VerbKind::Function)
+        .with_route("/act/orders:view")
+        .with_rules(Some(loc_rules(VerbKind::Function, RedirectGrant::SameOrigin)));
+    f.call_set_header("Location", "./orders:view").expect("the dot-slash form is accepted");
+}
+
+#[test]
+fn api_root_is_act_in_the_root_frame_and_in_a_synthetic_frame() {
+    assert_eq!(HttpFrame::root(&entry("POST")).api_root(), "/act");
+    assert_eq!(HttpFrame::root(&entry("GET").with_target("/act/orders:place?a=1")).api_root(), "/act");
+    assert_eq!(HttpFrame::root(&HttpEntry::accessor("PUT")).api_root(), "/act");
+    assert_eq!(HttpFrame::synthetic(VerbKind::Function).api_root(), "/act");
+    assert_eq!(HttpFrame::synthetic(VerbKind::Action).with_route("/act/deep/x:y").api_root(), "/act");
+}

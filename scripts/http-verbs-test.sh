@@ -483,6 +483,70 @@ edge_matrix() { # edge_matrix <label> <iso> [KEY=VAL...]
   stop_host
 }
 
+# ---- (4) Relative Location and the API root (verb-relative-location, request-api-root) -----------------
+loc_header() { # loc_header <route> [curl args]: the Location header the verb's response carries, empty when none
+  curl -gs -D - -o /dev/null -X POST -H 'Content-Type: application/json' "$@" -d '{}' "$B/act/$1" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p'
+}
+
+relative_location_matrix() { # relative_location_matrix <label> [KEY=VAL...]
+  local p="$1"; shift
+  say "[$p] relative Location (form 3) and request.apiRoot()"
+  start_host "$@" || return 1
+  local r h disc
+  disc="$(curl -gs "$B/.well-known/restact")"
+  case "$disc" in *'"verb-relative-location"'*) ok "[$p] discovery advertises verb-relative-location";; *) bad "[$p] discovery lacks verb-relative-location";; esac
+  case "$disc" in *'"request-api-root"'*) ok "[$p] discovery advertises request-api-root";; *) bad "[$p] discovery lacks request-api-root";; esac
+
+  local v want n=0
+  for row in 'orders/17|/act/orders/17' './orders:view|/act/orders:view' '../../x|/x' 'evil.example/x|/act/evil.example/x'; do
+    v="${row%%|*}"; want="${row#*|}"; n=$((n+1))
+    r="$(deploy_src "rl$n:make" action '' "function handle(i){ return {status: 201, headers: {Location: '$v'}, body: 'ok'}; }")"
+    expect "[$p] deploy the verb sending Location $v" 201 '' '' "$r"
+    h="$(loc_header "rl$n:make")"
+    [ "$h" = "$want" ] && ok "[$p] Location $v is sent resolved as $want" || bad "[$p] Location $v: wanted '$want', got '$h'"
+  done
+  r="$(curl -gs -D - -o /dev/null -X POST -H "$JA" -d '{}' "$B/act/rl1:make?q=1" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p')"
+  [ "$r" = "/act/orders/17" ] && ok "[$p] the request's query does not leak into a path-relative value" || bad "[$p] query case: got '$r'"
+  r="$(deploy_src rlfrag:make action '' "function handle(i){ return {status: 201, headers: {Location: '#f'}}; }")"
+  expect "[$p] deploy the fragment-only verb" 201 '' '' "$r"
+  r="$(curl -gs -D - -o /dev/null -X POST -H "$JA" -d '{}' "$B/act/rlfrag:make?q=1" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p')"
+  [ "$r" = "/act/rlfrag:make?q=1#f" ] && ok "[$p] a bare fragment keeps the request's query" || bad "[$p] fragment case: got '$r'"
+
+  # The refusals: a 500 invalid-verb-response and no Location on the wire.
+  n=0
+  for v in 'orders:view' '..//evil.example/' '../..//evil.example/' '.\\\\evil.example/' '%2F%2Fevil.example/' 'a%5Cb' 'a b'; do
+    n=$((n+1))
+    r="$(deploy_src "rr$n:make" action '' "function handle(i){ return {status: 201, headers: {Location: '$v'}}; }")"
+    expect "[$p] deploy the verb sending the hazard '$v'" 201 '' '' "$r"
+    r="$(call POST "/act/rr$n:make" -d '{}')"
+    expect "[$p] the hazard '$v' is refused" 500 'invalid-verb-response' 'evil.example/' "$r"
+    h="$(loc_header "rr$n:make")"
+    [ -z "$h" ] && ok "[$p] the hazard '$v' sent no Location" || bad "[$p] the hazard '$v' was sent as '$h'"
+    [ "$v" = 'orders:view' ] && case "$r" in *'./'*) ok "[$p] the colon refusal names the ./ form";; *) bad "[$p] the colon refusal must name ./: $r";; esac
+  done
+  r="$(deploy_src rl303:make action '&redirects=none' "function handle(i){ return {status: 303, headers: {Location: 'x'}}; }")"
+  expect "[$p] deploy a 303 with relative Location and no grant" 201 '' '' "$r"
+  r="$(call POST /act/rl303:make -d '{}')"
+  expect "[$p] a relative Location does not stand in for the redirect grant" 500 'invalid-verb-response' '' "$r"
+  r="$(deploy_src rl303s:make action '&redirects=same-origin' "function handle(i){ return {status: 303, headers: {Location: 'x'}}; }")"
+  expect "[$p] deploy the same-origin 303" 201 '' '' "$r"
+  h="$(loc_header rl303s:make)"
+  [ "$h" = "/act/x" ] && ok "[$p] a same-origin 303 sends the resolved value" || bad "[$p] 303: wanted /act/x, got '$h'"
+
+  # request.apiRoot(): /act in the root frame and in a composed child.
+  r="$(deploy_src ar:kid function '' 'function invoke(i){ return request.apiRoot(); }')"
+  expect "[$p] deploy the api-root child" 201 '' '' "$r"
+  r="$(deploy_src ar:root action '&calls=ar:kid' "function handle(i){ return {body: 'p=' + request.apiRoot() + ';c=' + compose('ar:kid', '')}; }")"
+  expect "[$p] deploy the api-root root" 201 '' '' "$r"
+  r="$(call POST /act/ar:root -d '{}')"
+  expect "[$p] the root frame reads /act" 200 'p=/act;c=' '' "$r"
+  case "$(body_of "$r")" in 'p=/act;c='*'/act'*) ok "[$p] the composed frame reads /act";; *) bad "[$p] the composed frame must read /act: $r";; esac
+  r="$(deploy_src ar:plain action '&http=false' 'function invoke(i){ request.apiRoot(); return "RAN_OK"; }')"
+  r="$(call POST /act/ar:plain -d '{}')"
+  case "$r" in *RAN_OK*) bad "[$p] a verb without http=true read the API root: $r";; *) ok "[$p] a verb without http=true cannot read the API root";; esac
+  stop_host
+}
+
 # ---- Run all groups -----------------------------------------------------------------------------
 say "Boot refusal (parent-side, once) and the http-sdk switch-off refusals (both backends)"
 fresh_data
@@ -516,6 +580,10 @@ if [ "$have_js" = 1 ]; then
   request_and_ceiling_matrix in-proc
   say "Request header access & ceiling: process isolation"
   request_and_ceiling_matrix iso RESTACT_ISOLATION=process
+  say "Relative Location and API root: in-process"
+  relative_location_matrix in-proc
+  say "Relative Location and API root: process isolation"
+  relative_location_matrix iso RESTACT_ISOLATION=process
 fi
 
 if command -v openssl >/dev/null 2>&1; then

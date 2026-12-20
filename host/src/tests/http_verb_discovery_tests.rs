@@ -584,3 +584,30 @@ async fn http_verb_openapi_redirects_and_parameters_cases() {
         a_redirect_response_declares_a_location_header,
     );
 }
+
+// ---- relative Location and the API root (ADR-0161 amendments) -------------------------------
+
+#[test]
+fn both_new_tokens_are_advertised_exactly_when_verb_http_handler_is() {
+    let on = state_with(Some(HttpVerbsConfig::for_test(&["x-a"], &[], false)));
+    let svc = crate::discovery::service_config_json(&on);
+    let f = names(&svc["features"]);
+    for tok in ["verb-http-handler", "verb-relative-location", "request-api-root"] {
+        assert!(f.contains(&tok.to_string()), "{tok} is advertised with the switch on: {f:?}");
+    }
+    let off = state_with(None);
+    let f = names(&crate::discovery::service_config_json(&off)["features"]);
+    for tok in ["verb-http-handler", "verb-relative-location", "request-api-root"] {
+        assert!(!f.contains(&tok.to_string()), "{tok} is not advertised with the switch off: {f:?}");
+    }
+}
+
+/// The schema's feature enum is strict; a token the host advertises must be in it. Adding the two
+/// tokens to `$defs/featureToken` needs a maintainer's approval (the x-restact schema is a standard).
+#[test]
+fn the_x_restact_schema_lists_both_new_tokens() {
+    let tokens = names(&schema()["$defs"]["featureToken"]["enum"]);
+    for tok in ["verb-relative-location", "request-api-root"] {
+        assert!(tokens.contains(&tok.to_string()), "{tok} is missing from the featureToken enum");
+    }
+}
