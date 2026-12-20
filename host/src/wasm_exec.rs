@@ -54,6 +54,7 @@ mod types;
 // this parent is the execution *engine*: the bindgen world, `HostState` + its
 // `Host` impls, `ExecCtx`, and `invoke_core`/`run_tree`/`instantiate_and_call`.
 mod ancestry;
+mod anchor_delete;
 mod clocks;
 // Charged-bytes rule for the loaded-component cache (ADR-0168).
 pub(crate) mod component_charge;

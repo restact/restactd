@@ -1,0 +1,184 @@
+//! Deleting a governing anchor (ADR-0199, restactd#2241).
+//!
+//! An object whose stored `$policy` carries `inherit: true` supplies the whole effective policy
+//! of every descendant that stores none and has no nearer anchor. Deleting it would move those
+//! descendants to the next anchor above or to the omitted-policy defaults (`read: [public]`), which
+//! is what a `$policy` write does and only the policy's owner may do. So the delete needs that
+//! authority too (`ExecCtx::may_set_policy`), and is refused, removing nothing, while the anchor
+//! governs any stored object.
+
+use super::*;
+use crate::store::Query;
+use crate::telemetry::facade::TARGET_ANCESTRY;
+
+/// The `restact_code` of the refusal.
+pub(crate) const ANCHOR_CODE: &str = "governing-anchor";
+
+/// How many descendants one check visits before it fails closed: the ancestor-creation probe's bound,
+/// which equals the object query scan's.
+pub(crate) const GOVERNED_DESCENDANT_BOUND: usize = crate::store::FOREIGN_DESCENDANT_BOUND;
+
+/// Rows per store round trip.
+const PAGE: usize = 500;
+
+/// What the walk below an anchor found.
+enum Governed {
+    /// No stored descendant takes its policy from the anchor.
+    None,
+    /// The first one in path order that does.
+    Descendant(String),
+    /// The bound was reached with none governed.
+    Bound,
+}
+
+/// Whether stored attributes are those of a governing anchor: a parseable `$policy` marked
+/// `inherit`. An unparseable one is no anchor for this rule; it governs nothing (the object plane
+/// resolves it to deny-all, restact#205).
+pub(crate) fn stores_governing_anchor(attrs: &crate::store::Attrs) -> bool {
+    attrs.str_of("$policy").is_some_and(crate::store::object_policy_marked_inherit)
+}
+
+/// The one detail text of every refusal; `x` is escaped for a single line. It names no descendant.
+pub(crate) fn anchor_detail(x: &str) -> String {
+    let x = crate::egress::escape_for_audit(x);
+    format!(
+        "cannot delete '{x}': it is a governing anchor, and objects below it might take their policy from \
+         it. This is not retryable: resubmitting the request unchanged will not succeed. Delete those \
+         objects, give each a '$policy' of its own, or remove the 'inherit' marker from this object's \
+         '$policy' first."
+    )
+}
+
+#[cfg(test)]
+impl WasmtimeExecutor {
+    /// The anchor rule's refusal with the bound given, for the test of the bound.
+    pub(crate) fn anchor_delete_refusal_within(
+        &self,
+        anchor: &str,
+        principal: &Principal,
+        bound: usize,
+    ) -> std::result::Result<(), InvokeError> {
+        self.ctx.refuse_delete_of_governing_anchor_within(anchor, principal, bound)
+    }
+}
+
+impl ExecCtx {
+    /// Whether deleting the object with these stored attributes falls under the anchor rule: policy
+    /// inheritance is on and the object is a governing anchor.
+    pub(crate) fn deletes_governing_anchor(&self, attrs: &crate::store::Attrs) -> bool {
+        self.policy_inheritance && stores_governing_anchor(attrs)
+    }
+
+    /// Whether `principal` has the authority a delete of this object needs beyond its `delete` list: always,
+    /// unless it is a governing anchor, which also needs the authority to write its `$policy` (ADR-0199).
+    /// The one decision `DELETE` enforces and `?meta=access` reports.
+    pub(crate) fn anchor_delete_authority(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !self.deletes_governing_anchor(attrs) {
+            return Ok(true);
+        }
+        self.may_set_policy(object_path, attrs, principal)
+    }
+
+    /// Refuse the delete of governing anchor `anchor` while it governs a stored object, or the walk
+    /// reaches its bound. Called under the anchor's write lock, after every other refusal a caller
+    /// can cause and before anything is published or removed.
+    pub(crate) fn refuse_delete_of_governing_anchor(
+        &self,
+        anchor: &str,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        self.refuse_delete_of_governing_anchor_within(anchor, principal, GOVERNED_DESCENDANT_BOUND)
+    }
+
+    /// [`Self::refuse_delete_of_governing_anchor`] with the bound given, so a test can reach it.
+    pub(crate) fn refuse_delete_of_governing_anchor_within(
+        &self,
+        anchor: &str,
+        principal: &Principal,
+        bound: usize,
+    ) -> std::result::Result<(), InvokeError> {
+        let found = self.first_governed_below(anchor, bound)?;
+        let x = crate::egress::escape_field(anchor);
+        let who = crate::egress::escape_field(principal.label());
+        match found {
+            Governed::None => return Ok(()),
+            Governed::Descendant(p) => {
+                let p = crate::egress::escape_field(&p);
+                tracing::warn!(
+                    target: TARGET_ANCESTRY,
+                    "governing-anchor: refused delete of '{x}' by {who}: first governed object '{p}'"
+                );
+            }
+            Governed::Bound => {
+                tracing::warn!(
+                    target: TARGET_ANCESTRY,
+                    "governing-anchor: refused delete of '{x}' by {who}: check limit reached ({bound} objects visited, none governed)"
+                );
+            }
+        }
+        Err(InvokeError::Refused { code: ANCHOR_CODE.into(), detail: anchor_detail(anchor) })
+    }
+
+    /// Walk the stored objects strictly below `anchor` in path order. A row is governed by `anchor`
+    /// when it stores no `$policy` and no marked anchor lies between the two. A parent sorts before
+    /// its children, so every nearer anchor of a row has been seen when the row is reached. A
+    /// descendant whose `$policy` does not parse stores one and is not counted; it is no anchor
+    /// either, so what lies below it still is.
+    fn first_governed_below(&self, anchor: &str, bound: usize) -> std::result::Result<Governed, InvokeError> {
+        let anchor = anchor.trim_matches('/');
+        let deadline = lazy_deadline();
+        let mut nearer: HashSet<String> = HashSet::new();
+        let mut cursor = None;
+        let mut visited = 0usize;
+        loop {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(InvokeError::Timeout);
+            }
+            let q = Query {
+                prefix: format!("{anchor}/"),
+                order_by: None,
+                descending: false,
+                predicate: None,
+                limit: PAGE,
+                cursor,
+                deadline,
+            };
+            let (rows, next) = self.store.query(&q).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    InvokeError::Timeout
+                } else {
+                    super::data::store_fault(anchor, "read", &e)
+                }
+            })?;
+            for row in rows {
+                if visited >= bound {
+                    return Ok(Governed::Bound);
+                }
+                visited += 1;
+                if row.attrs.contains_key("$policy") {
+                    if stores_governing_anchor(&row.attrs) {
+                        nearer.insert(row.path.trim_matches('/').to_string());
+                    }
+                    continue;
+                }
+                let under_nearer = !nearer.is_empty()
+                    && super::data::ancestor_paths(&row.path)
+                        .iter()
+                        .take_while(|a| a.len() > anchor.len())
+                        .any(|a| nearer.contains(a));
+                if !under_nearer {
+                    return Ok(Governed::Descendant(row.path));
+                }
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => return Ok(Governed::None),
+            }
+        }
+    }
+}

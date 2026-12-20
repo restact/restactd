@@ -13,6 +13,8 @@ summary: >-
 ADR-0175, ADR-0187. The specification text is in the core draft beside `object-policy-read`. No `wit/`
 change; the x-restact schema gains the token in its `featureToken` list.
 
+Amended by [ADR-0199](0199-deleting-a-governing-anchor.md): `delete` also needs the authority a governing anchor's `$policy` write needs, the decision `DELETE` makes.
+
 ## Context
 
 `GET /v1/<obj>?meta=policy` answers only whoever may set the policy (ADR-0031, restactd#1320), so a caller who has access through

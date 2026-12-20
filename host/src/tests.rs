@@ -258,6 +258,8 @@ pub(crate) mod transport_guard_tests;
 #[cfg(test)]
 pub(crate) mod ancestry_guard_tests;
 #[cfg(test)]
+pub(crate) mod anchor_delete_tests;
+#[cfg(test)]
 pub(crate) mod ijson_tests;
 #[cfg(test)]
 pub(crate) mod secret_slot_path_tests;

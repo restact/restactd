@@ -321,6 +321,10 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
 
 For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`) first. Property values on the data plane are typed, so `{"a":1}` is stored as a number; a value outside the rules (a number beyond ±(2^53−1) such as `1e21`, nesting past 64 levels, a non-string `$owner`) is refused with `400` `invalid-input`.
 
+### Recovering from `governing-anchor`
+
+A `DELETE` of an object whose `$policy` carries `inherit: true` answers `409` with this code while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects below it. Deleting the anchor would leave those objects on the default policy, which anyone may read. The refusal is not retryable and names no object; the operator log names the first one (`governing-anchor: refused delete of …`). The anchor's owner picks one: delete the objects below it first; give each a `$policy` of its own; or rewrite the anchor's `$policy` without `inherit` and then delete it, which does move those objects to the default policy.
+
 ### Recovering from `ancestor-claim`
 
 ```json

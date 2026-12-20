@@ -13,6 +13,8 @@ Amended by [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a d
 
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): deleting a marked anchor records a replay tombstone, and is refused `503` when it cannot.
 
+Amended by [ADR-0199](0199-deleting-a-governing-anchor.md): deleting a marked anchor needs the authority a `$policy` write needs, and is refused `409` `governing-anchor` while a stored descendant takes its policy from it.
+
 - Feature token: `object-policy-inheritance`
 - Env flag: `RESTACT_POLICY_INHERITANCE=1` (off by default)
 

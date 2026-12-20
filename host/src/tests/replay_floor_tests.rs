@@ -181,6 +181,16 @@ impl Fx {
         );
     }
 
+    /// Delete marked anchor `path` although it still governs a stored object, as a creation that raced the
+    /// delete's walk leaves it (ADR-0199): the walk's query sees nothing below. Otherwise the delete is
+    /// refused `409`, so this is the only way a stored descendant keeps its history past its anchor.
+    async fn delete_past_the_walk(&self, raced: &FaultStore, who: &str, path: &str) {
+        raced.empty_queries(true);
+        let r = self.call("DELETE", &format!("/act/{path}"), who, None, b"").await;
+        raced.empty_queries(false);
+        assert!(r.status.is_success(), "setup DELETE {path}: {} {}", r.status, r.text());
+    }
+
     async fn delete(&self, who: &str, path: &str) {
         let r = self.call("DELETE", &format!("/act/{path}"), who, None, b"").await;
         assert!(r.status.is_success(), "setup DELETE {path}: {} {}", r.status, r.text());
@@ -907,7 +917,8 @@ fn a_store_fault_floor_event_cases() {
 async fn deleting_a_marked_anchor_withholds_the_descendants_earlier_events() {
     for b in backends() {
         let n = b.name;
-        let fx = Fx::on(b.store.clone(), true);
+        let raced = FaultStore::new(b.store.clone());
+        let fx = Fx::on(raced.clone(), true);
         let (a, x) = (fx.p("a"), fx.p("a/x"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
         fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
@@ -918,7 +929,7 @@ async fn deleting_a_marked_anchor_withholds_the_descendants_earlier_events() {
             StatusCode::OK,
             "[{n}] control: carol cannot read under the anchor"
         );
-        fx.delete(&fx.alice, &a).await;
+        fx.delete_past_the_walk(&raced, &fx.alice, &a).await;
         let t = fx
             .tomb(&a)
             .unwrap_or_else(|| panic!("[{n}] ADR-0158 D4: deleting a marked anchor stores @replay-floor/{a}"));
@@ -959,13 +970,14 @@ async fn re_creating_the_anchor_does_not_lift_the_tombstone() {
     for b in backends() {
         for (label, new_a) in &variants {
             let n = format!("{}/{label}", b.name);
-            let fx = Fx::on(b.store.clone(), true);
+            let raced = FaultStore::new(b.store.clone());
+            let fx = Fx::on(raced.clone(), true);
             let (a, x) = (fx.p("a"), fx.p("a/x"));
             fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
             fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
             let e0 = fx.publish(&x, "T0");
             let e1 = fx.publish(&x, "T1-secret");
-            fx.delete(&fx.alice, &a).await;
+            fx.delete_past_the_walk(&raced, &fx.alice, &a).await;
             let mid = fx.publish(&x, "T2-between");
             fx.must_put(&fx.alice, &a, new_a.as_deref().unwrap_or(r#"{"k":"v"}"#)).await;
             if new_a.is_none() {
@@ -1051,7 +1063,8 @@ async fn the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it
 async fn a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it() {
     for b in backends() {
         let n = b.name;
-        let fx = Fx::on(b.store.clone(), true);
+        let raced = FaultStore::new(b.store.clone());
+        let fx = Fx::on(raced.clone(), true);
         let (a, m, mx, other, ox) = (fx.p("a"), fx.p("a/m"), fx.p("a/m/x"), fx.p("other"), fx.p("a/y"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
         fx.must_put(&fx.alice, &m, &policy(&["owner", "sub:bob"], true)).await;
@@ -1064,7 +1077,7 @@ async fn a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it() {
         fx.publish(&ox, "Y1-secret");
         // Control: deleting the anchor ABOVE a nearer marked anchor does not touch what `m` governs.
         // The deletion is `a`'s, so only `a/y` (governed by `a`) is cut.
-        fx.delete(&fx.alice, &a).await;
+        fx.delete_past_the_walk(&raced, &fx.alice, &a).await;
         fx.publish(&mx, "M2");
         let s = fx.sse(&fx.alice, &mx, Cur::Header(m0), "M2").await;
         assert!(
@@ -1091,7 +1104,7 @@ async fn a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it() {
         );
         assert_eq!(s.gaps().len(), 1, "[{n}] one gap: {}", s.text);
         // Deleting the marked intermediate cuts what it governed.
-        fx.delete(&fx.alice, &m).await;
+        fx.delete_past_the_walk(&raced, &fx.alice, &m).await;
         fx.publish(&mx, "M4-after");
         let s = fx.sse(&fx.alice, &mx, Cur::Header(m0), "M4-after").await;
         assert_resume_withholds(n, &s, &["M1-secret", "M2", "M3"], "M4-after", m3);
@@ -1135,9 +1148,8 @@ async fn a_tombstone_that_cannot_be_written_refuses_the_delete_with_503() {
         let n = b.name;
         let faulty = FaultStore::new(b.store.clone());
         let fx = Fx::on(faulty.clone(), true);
-        let (a, x) = (fx.p("a"), fx.p("a/x"));
+        let a = fx.p("a");
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
-        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         let before = fx.stored(&a);
         let injected = faulty.injected();
         faulty.fail_put_attrs(&format!("@replay-floor/{a}"));
@@ -1275,9 +1287,11 @@ async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
         fx.alice = token(&owner);
         let (a, x) = (fx.p("a"), fx.p("a/x"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
-        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         fx.publish(&x, "V0");
         fx.delete(&fx.alice, &a).await;
+        // restactd#2241: an anchor that governs a stored object cannot be deleted, so the descendant is stored only
+        // after it; the events below were published on its path while the anchor governed it.
+        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         let mark =
             fx.tomb(&a).unwrap_or_else(|| panic!("[{n}] precondition: deleting the marked anchor stored a tombstone"));
         let key = format!("@replay-floor/{a}");
@@ -1635,9 +1649,11 @@ async fn a_deleted_anchor_keeps_its_tombstone_while_its_events_are_retained() {
         let coord = crate::coordinator::InProcessCoordinator::new(fx.st.store.clone()).expect("coordinator");
         let (a, x, q) = (fx.p("a"), fx.p("a/x"), fx.p("q"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
-        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         fx.publish(&x, "T0");
         fx.delete(&fx.alice, &a).await;
+        // restactd#2241: an anchor that governs a stored object cannot be deleted, so the descendant is stored only
+        // after it; the events below were published on its path while the anchor governed it.
+        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         fx.must_put(&fx.alice, &q, &policy(&["owner", "sub:bob"], true)).await;
         fx.delete(&fx.alice, &q).await;
         assert!(fx.tomb(&a).is_some() && fx.tomb(&q).is_some(), "[{n}] both deletes left a tombstone");

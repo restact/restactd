@@ -22,8 +22,9 @@
 #       from before a non-durable restart (a new epoch, a counter back at 0) never withholds new events;
 #   (7) durable, then a boot without the log that changes a policy, then durable again: the resumed
 #       log's earlier events are still withheld;
-#   (8) deleting a marked anchor leaves a tombstone (ADR-0158 D4): its descendants' earlier events stop
-#       replaying even though the default policy now lets anyone read them, re-creating the path without
+#   (8) deleting a marked anchor leaves a tombstone (ADR-0158 D4, amended by ADR-0199): events published below it
+#       on a path that held no stored object stop replaying once an object is created there, though the default
+#       policy now lets anyone read it; a governed stored descendant refuses the delete (409); re-creating the path without
 #       a policy does not lift it, an unmarked policy leaves none, the reserved key is unreachable and
 #       unlisted, and it is swept only once no retained event at or under its path remains anywhere a boot
 #       serves from: it survives a restart that retains the events, a boot without the log while the durable
@@ -322,27 +323,43 @@ prop_events_off_cases() {
 }
 
 tombstone_cases() {
-  local p="$1" a x e0 u ux out k
+  local p="$1" a x g e0 u ux out k
   say "[$p] (8) deleting a marked anchor leaves a tombstone"
-  a="$p/ta"; x="$p/ta/x"
+  a="$p/ta"; x="$p/ta/x"; g="$p/ta/g"
   code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
-  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
-  e0="$(pubid "$AH" "$x" T0)"; pub "$AH" "$x" T1-secret >/dev/null
-  code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/act/$a"
+  code "[$p] child $g" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$g"
+  code "[$p] the anchor still governs $g, so its delete is refused (ADR-0199)" 409 -H "$AH" -X DELETE "$B/act/$a"
+  code "[$p] alice deletes the child" 204 -H "$AH" -X DELETE "$B/act/$g"
+  # ADR-0199 amends ADR-0158 D4: the tombstone covers a path below the anchor that holds no stored object at the
+  # deletion and an object created there afterwards. With only the in-memory rings the created object's onCreate
+  # (ADR-0143) cuts that replay too, so these cells pin the outcome; the durable cases below, whose creation the
+  # log never records, are the ones only the tombstone passes. An unstored path has no topic to subscribe to
+  # (404), so the cursor is an event id read on the anchor.
+  e0="$(pubid "$AH" "$a" T-cursor)"; pub "$AH" "$x" T0 >/dev/null; pub "$AH" "$x" T1-secret >/dev/null
+  [ -n "$e0" ] && ok "[$p] the cursor event has an id ($e0)" || bad "[$p] no id for the cursor event"
+  code "[$p] alice deletes the anchor (nothing stored below it)" 204 -H "$AH" -X DELETE "$B/act/$a"
   on_disk "@replay-floor/$a" && ok "[$p] the deletion stored a tombstone" || bad "[$p] no @replay-floor/$a key in the data dir after deleting a marked anchor"
+  code "[$p] alice creates $x below the deleted anchor" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
   pub "$AH" "$x" T3-after >/dev/null
   out="$(sse "$CH" "$x" - hdr)"
   has "[$p] carol (public now) gets the live tail" T3-after "$out"
   lacks "[$p] ...but nothing published before the deletion" T1-secret "$out"
   lacks "[$p] ...nor the older history" T0 "$out"
   [ "$(gaps "$out")" = 0 ] && ok "[$p] ...and no gap" || bad "[$p] a cursorless subscribe got a gap"
-  resume "[$p] bob after the deletion" "$(sse "$BH" "$x" "$e0" hdr)" T3-after T1-secret
-  resume "[$p] bob after the deletion (?after=)" "$(sse "$BH" "$x" "$e0" after)" T3-after T1-secret
+  for k in hdr after; do
+    out="$(sse "$BH" "$x" "$e0" "$k")"
+    has "[$p] bob's resume ($k) gets the live tail" T3-after "$out"
+    lacks "[$p] ...but not the event published under the deleted anchor" T1-secret "$out"
+    gap_has_missed "$out" && bad "[$p] a gap names no count (withheld events must not be counted)" || ok "[$p] ...and no gap carries missed"
+  done
 
-  say "[$p] (8) re-creating the path without a policy does not lift it"
+  say "[$p] (8) re-creating the path without a policy does not remove the tombstone"
   code "[$p] alice re-creates $a with no policy" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$a"
+  on_disk "@replay-floor/$a" && ok "[$p] the tombstone is still stored" || bad "[$p] re-creating the path removed the tombstone"
   pub "$AH" "$x" T4-after >/dev/null
-  resume "[$p] after the re-creation" "$(sse "$AH" "$x" "$e0" hdr)" T4-after T1-secret
+  out="$(sse "$AH" "$x" "$e0" hdr)"
+  has "[$p] alice's resume after the re-creation gets the live tail" T4-after "$out"
+  lacks "[$p] ...but replays nothing from before the deletion" T1-secret "$out"
 
   say "[$p] (8) an unmarked policy leaves no tombstone and cuts nothing"
   u="$p/tu"; ux="$p/tu/x"
@@ -426,21 +443,22 @@ tombstone_durable_cases() {
     "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/xa"; x="$p/xa/x"
   code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
-  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
-  e0="$(pubid "$AH" "$x" X0)"; pub "$AH" "$x" X1-secret >/dev/null
+  # $x holds no stored object until after the deletion (ADR-0199's amendment to ADR-0158 D4); an unstored path
+  # has no topic to subscribe to, so the cursor is read on the anchor.
+  e0="$(pubid "$AH" "$a" X-cursor)"; pub "$AH" "$x" X0 >/dev/null; pub "$AH" "$x" X1-secret >/dev/null
   code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/act/$a"
   on_disk "@replay-floor/$a" && ok "[$p] the tombstone is stored" || bad "[$p] no tombstone after deleting a marked anchor"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
   sleep 1
   on_disk "@replay-floor/$a" && ok "[$p] a restart that retains the events keeps the tombstone (its epoch is current)" || bad "[$p] the boot sweep removed a live tombstone"
-  pub "$AH" "$x" X3-after >/dev/null
-  out="$(sse "$BH" "$x" "$e0" hdr)"
-  resume "[$p] after the durable restart" "$out" X3-after X1-secret
   # A boot that keeps no log never writes the log's epoch, so a later durable boot resumes it: the tombstone
   # of that epoch must survive, or the events it withheld are replayed to a reader the deletion admitted.
   KEEP_DATA=1 start_host $env || return
   sleep 2
   on_disk "@replay-floor/$a" && ok "[$p] a restart without the log keeps the tombstone of the epoch the log records" || bad "[$p] the boot sweep removed a tombstone whose epoch a durable boot resumes"
+  # Created on a boot that keeps no log, so the durable log holds no onCreate (ADR-0143) to cut the earlier
+  # events: on the durable boot below only the tombstone withholds them.
+  code "[$p] (no log) alice creates $x below the deleted anchor" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
   b="$p/xb"
   code "[$p] (no log) anchor $b" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$b"
   code "[$p] (no log) alice deletes it" 204 -H "$AH" -X DELETE "$B/act/$b"
@@ -455,12 +473,16 @@ tombstone_durable_cases() {
   lacks "[$p] ...and nothing the deleted anchor withheld (X1)" X1-secret "$out"
   lacks "[$p] ...nor the earlier X0" X0 "$out"
   resume "[$p] bob's resume on the third boot" "$(sse "$BH" "$x" "$e0" hdr)" X4-after X1-secret
+  resume "[$p] bob's resume on the third boot (?after=)" "$(sse "$BH" "$x" "$e0" after)" X4-after X1-secret
+  code "[$p] alice re-creates $a with no policy" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$a"
+  pub "$AH" "$x" X5-after >/dev/null
+  resume "[$p] re-creating the anchor's path does not lift the tombstone" "$(sse "$AH" "$x" "$e0" hdr)" X5-after X1-secret
 }
 
 # A durable boot whose ring budget is smaller than its log: the sweep counts the log's oldest event, so a
 # later boot with the default budget cannot refill the rings below a removed tombstone.
 tombstone_budget_cases() {
-  local p="$1" env="$2" a x e0 out
+  local p="$1" env="$2" a x out
   say "[$p] (8) a tombstone is kept while the durable log, not only the rings, holds an event it withholds"
   start_host $env RESTACT_DURABLE_EVENTS=1 RESTACT_EVENT_TOTAL_MAX_BYTES=4000 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
@@ -468,14 +490,16 @@ tombstone_budget_cases() {
     "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/ba"; x="$p/ba/x"
   code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
-  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
-  e0="$(pubid "$AH" "$x" B0)"; pub "$AH" "$x" B1-secret >/dev/null
+  # $x holds no stored object until after the deletion (ADR-0199's amendment to ADR-0158 D4).
+  pub "$AH" "$x" B0 >/dev/null; pub "$AH" "$x" B1-secret >/dev/null
   code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/act/$a"
   code "[$p] noise topic" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$p/bnoise"
   for i in $(seq 1 40); do pub "$AH" "$p/bnoise" "n$i" >/dev/null; done
   # A sweepable tombstone that sorts after $a's, made on a boot that keeps no log: once the small-budget boot has
   # swept it, that boot's sweep has passed $a.
   KEEP_DATA=1 start_host $env || return
+  # Created where the log records no onCreate (ADR-0143), so only the tombstone withholds B0 and B1 later.
+  code "[$p] (no log) alice creates $x below the deleted anchor" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
   code "[$p] (no log) anchor $p/bz" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$p/bz"
   code "[$p] (no log) alice deletes it" 204 -H "$AH" -X DELETE "$B/act/$p/bz"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 RESTACT_EVENT_TOTAL_MAX_BYTES=4000 || return
@@ -499,10 +523,12 @@ tombstone_nondurable_cases() {
     "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/na"; x="$p/na/x"
   code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
-  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
-  e0="$(pubid "$AH" "$x" N0)"; pub "$AH" "$x" N1-secret >/dev/null
+  # $x holds no stored object until after the deletion (ADR-0199's amendment to ADR-0158 D4); the cursor is
+  # read on the anchor, since an unstored path has no topic to subscribe to.
+  e0="$(pubid "$AH" "$a" N-cursor)"; pub "$AH" "$x" N0 >/dev/null; pub "$AH" "$x" N1-secret >/dev/null
   KEEP_DATA=1 start_host $env || return
   code "[$p] (no log) alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/act/$a"
+  code "[$p] (no log) alice creates $x below the deleted anchor" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
   on_disk "@replay-floor/$a" && ok "[$p] (no log) the tombstone is stored" || bad "[$p] (no log) no tombstone"
   # A sweepable sibling: once the next boot has removed it, that boot's sweep has run.
   code "[$p] (no log) anchor $p/nz" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$p/nz"

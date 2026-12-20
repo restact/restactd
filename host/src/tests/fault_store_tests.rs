@@ -56,6 +56,8 @@ pub(crate) struct FaultStore {
     fail_nth: Mutex<Option<(String, usize, usize)>>,
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
+    timeout_query: std::sync::atomic::AtomicBool,
+    empty_query: std::sync::atomic::AtomicBool,
     fail_create_registration: std::sync::atomic::AtomicBool,
     fail_list: std::sync::atomic::AtomicBool,
     blob_reads: AtomicUsize,
@@ -108,6 +110,8 @@ impl FaultStore {
             fail_nth: Mutex::new(None),
             injected: AtomicUsize::new(0),
             fail_query: std::sync::atomic::AtomicBool::new(false),
+            timeout_query: std::sync::atomic::AtomicBool::new(false),
+            empty_query: std::sync::atomic::AtomicBool::new(false),
             fail_create_registration: std::sync::atomic::AtomicBool::new(false),
             fail_list: std::sync::atomic::AtomicBool::new(false),
             blob_reads: AtomicUsize::new(0),
@@ -223,6 +227,14 @@ impl FaultStore {
     pub(crate) fn fail_query(&self) {
         self.fail_query.store(true, Ordering::SeqCst);
     }
+    /// Arm: `query` returns `Err` of kind `TimedOut`, as a store does when the read's deadline passes.
+    pub(crate) fn time_out_queries(&self) {
+        self.timeout_query.store(true, Ordering::SeqCst);
+    }
+    /// While `on`, `query` answers an empty, complete page: what a scan sees of rows written after it ran.
+    pub(crate) fn empty_queries(&self, on: bool) {
+        self.empty_query.store(on, Ordering::SeqCst);
+    }
     /// Arm: `put_attrs` / `put_attrs_batch` touching `path` now return `Err` (counted by `injected()`).
     pub(crate) fn fail_put_attrs(&self, path: &str) {
         self.fail_put_attrs.lock().unwrap().insert(path.to_string());
@@ -263,6 +275,7 @@ impl FaultStore {
         self.fail.lock().unwrap().clear();
         *self.fail_nth.lock().unwrap() = None;
         self.fail_query.store(false, Ordering::SeqCst);
+        self.timeout_query.store(false, Ordering::SeqCst);
         self.fail_list.store(false, Ordering::SeqCst);
         self.fail_put_deployment.store(false, Ordering::SeqCst);
         self.fail_routes.store(false, Ordering::SeqCst);
@@ -633,6 +646,13 @@ impl Store for FaultStore {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
             return Err(io::Error::other("injected query failure"));
+        }
+        if self.timeout_query.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "injected query deadline"));
+        }
+        if self.empty_query.load(Ordering::SeqCst) {
+            return Ok((Vec::new(), None));
         }
         self.inner.query(q)
     }

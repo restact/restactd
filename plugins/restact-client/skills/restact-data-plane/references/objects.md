@@ -128,6 +128,8 @@ curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + E
 owner-only). Under `strict` binding (`service.objectBinding`) the delete **cascades to every verb anchored at the object**
 (bound to it, or an `{id}` pattern beneath it); it is all-or-nothing, `403` unless you may manage (own) every one.
 
+Under policy inheritance, deleting a marked anchor (`$policy.inherit: true`) needs the authority that sets its `$policy` (`403`, or `404` if you cannot read it), and is `409` `governing-anchor` while a stored object below it takes its policy from it (not retryable as is). Exits: delete those descendants, give each its own `$policy`, or un-mark the anchor and then delete it.
+
 ## Accessor dispatch (check `service.accessorDispatch`)
 
 When enabled and an accessor verb is deployed on the object (`:get`, `:list`,

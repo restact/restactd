@@ -150,6 +150,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "ACL/PROP-MATCHER" Core "Authorization policy";
     "AUTHZ/ANCESTOR-CLAIM" Objects "Object Binding";
     "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME" Objects "Object Binding";
+    "AUTHZ/ANCHOR-DELETE" Objects "Prefix-inherited object policy";
     "AUTHZ/ANON-401" Core "Authorization and Identity";
     "AUTHZ/ASYNC-OWNER" Core "Asynchronous Operations";
     "AUTHZ/BADTOKEN-401" Core "Authentication";
