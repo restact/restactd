@@ -18,6 +18,16 @@ interface request {
     /// the request does not carry it. An undeclared name is an
     /// error (`invalid-input`) that names `request_headers`.
     header: func(name: string) -> result<option<string>, invocation-error>;
+
+    /// The first value of a query parameter that the verb declared
+    /// in `request_query`, or none when the request lacks it. An
+    /// undeclared name is an error (`invalid-input`).
+    query: func(name: string) -> result<option<string>, invocation-error>;
+
+    /// Every value of a declared query parameter, in the order sent;
+    /// empty when the request lacks it. An undeclared name is an
+    /// error (`invalid-input`).
+    query-all: func(name: string) -> result<list<string>, invocation-error>;
 }
 
 interface response {

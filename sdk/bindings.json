@@ -143,6 +143,14 @@
       "js": "request.header",
       "py": "request.header"
     },
+    "request.query": {
+      "js": "request.query",
+      "py": "request.query"
+    },
+    "request.query-all": {
+      "js": "request.queryAll",
+      "py": "request.query_all"
+    },
     "response.set-status": {
       "js": "response.setStatus",
       "py": "response.set_status"

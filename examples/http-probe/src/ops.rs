@@ -17,7 +17,7 @@
 //!   {"op":"fail","code":..,"message":..}               -> return an invocation-error
 //!
 //! The ops below need a token beyond `verb-http-handler` (events, `object-cas`, `object-remove`,
-//! `object-binary-write`), so they compile only under the `gated` feature and only `http-probe-gated` has them;
+//! `object-binary-write`, `verb-http-query`), so they compile only under the `gated` feature and only `http-probe-gated` has them;
 //! `http-probe`'s component never imports `event` or those `object` functions.
 //!
 //!   {"op":"publish","topic":..,"name":..,"data":<string, default "">} -> event.publish
@@ -25,6 +25,8 @@
 //!   {"op":"remove","name":..}                          -> object.remove
 //!   {"op":"remove-at","path":..,"name":..}             -> object.remove-at
 //!   {"op":"set-bytes-at","path":..,"content_type":..,"data":<string>} -> object.set-bytes-at(path, content_type, data bytes)
+//!   {"op":"query","name":..}                           -> append request.query(name) (nothing when absent), or ERR:<code>:<message>;
+//!   {"op":"query-all","name":..}                       -> append "[" + request.query-all(name) joined by "|" + "]", or ERR:<code>:<message>;
 //!
 //! A setter, write or compose that fails does not stop the script: `ERR:<code>:<message>;` is
 //! appended and the run goes on.
@@ -150,6 +152,17 @@ pub fn run(input: Payload) -> Result<Payload, InvocationError> {
             "header" => match request::header(text(op, "name")?) {
                 Ok(Some(v)) => out.extend_from_slice(v.as_bytes()),
                 Ok(None) => {}
+                Err(e) => note(&mut out, &e.code, &e.message),
+            },
+            #[cfg(feature = "gated")]
+            "query" => match request::query(text(op, "name")?) {
+                Ok(Some(v)) => out.extend_from_slice(v.as_bytes()),
+                Ok(None) => {}
+                Err(e) => note(&mut out, &e.code, &e.message),
+            },
+            #[cfg(feature = "gated")]
+            "query-all" => match request::query_all(text(op, "name")?) {
+                Ok(v) => out.extend_from_slice(format!("[{}]", v.join("|")).as_bytes()),
                 Err(e) => note(&mut out, &e.code, &e.message),
             },
             "trap" => unreachable!("http-probe was asked to trap"),

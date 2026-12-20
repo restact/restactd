@@ -145,7 +145,7 @@ A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`, `R
 variable, and the run continues. `RESTACT_FIX_OBJPROBE` (the write-scope probe, `obj_probe_wscope_sdk.wasm`) serves every
 `OPT/WSCOPE-*` check that drives a Wasm verb except `OPT/WSCOPE-PUBLISH`, which reads `RESTACT_FIX_OBJPROBE_EVENT`
 (`obj_probe_sdk.wasm`, the probe that imports `event`), and `OPT/WSCOPE-SETBYTES` and `-SETBYTESAT`, which read
-`RESTACT_FIX_BYTES` (`bytes_sdk.wasm`); `RESTACT_FIX_HTTP` is `http_probe.wasm`. An empty `verbs[]` in discovery is compliant.
+`RESTACT_FIX_BYTES` (`bytes_sdk.wasm`); `RESTACT_FIX_HTTP` is `http_probe.wasm`. `RESTACT_FIX_HTTP_QUERY` (`http_probe_gated.wasm`, the probe that also imports `request.query` and `query-all`) serves the `OPT/HTTPV-QUERY-*` checks, which SKIP, naming the variable, when it is unset; it is separate so that `http_probe.wasm` stays deployable on a server without `verb-http-query`. An empty `verbs[]` in discovery is compliant.
 `RESTACT_CONFORMANCE_TIMING=1` (or `true`) appends ` [N ms]` to every check line and prints the ten slowest
 checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run
 shows 0 ms. The output is unchanged when the variable is unset or has any other value.

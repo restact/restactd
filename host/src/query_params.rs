@@ -26,7 +26,7 @@ pub(crate) struct ParsedQuery {
     params: Vec<QueryParam>,
 }
 
-// A bare path does not refuse `access_token` until the data plane's own rule lands, so a value may be a credential.
+// A bare path's `access_token` rule is restactd#2255, so a value may be a credential.
 impl std::fmt::Debug for ParsedQuery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ParsedQuery({} params)", self.params.len())

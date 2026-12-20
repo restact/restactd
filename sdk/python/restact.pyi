@@ -260,6 +260,16 @@ class Request:
         `http=true`, any call of `request` or `response`, `method()` included, ends the invocation as a 500 `trap`."""
         ...
 
+    def query(self, name: str) -> Optional[str]:
+        """The first value of a query parameter the verb declared in `request_query`, or None when the
+        request lacks it. An undeclared name raises."""
+        ...
+
+    def query_all(self, name: str) -> list[str]:
+        """Every value of a query parameter the verb declared in `request_query`, in the order sent; an
+        empty list when the request lacks it. An undeclared name raises."""
+        ...
+
 class Response:
     """The verb's own HTTP response. Only a verb deployed with `http=true` may use it (any call otherwise ends the invocation as a 500 `trap`); the host
     refuses a status, header or content type the verb may not answer, and a refusal is final."""

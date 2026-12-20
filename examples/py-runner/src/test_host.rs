@@ -167,6 +167,14 @@ pub mod request {
         rec("request::header", vec![name.to_string()]);
         failure().map_or_else(|| Ok(text()), Err)
     }
+    pub fn query(name: &str) -> Result<Option<String>, InvocationError> {
+        rec("request::query", vec![name.to_string()]);
+        failure().map_or_else(|| Ok(text()), Err)
+    }
+    pub fn query_all(name: &str) -> Result<Vec<String>, InvocationError> {
+        rec("request::query_all", vec![name.to_string()]);
+        failure().map_or_else(|| Ok(text().into_iter().collect()), Err)
+    }
 }
 
 pub mod response {
@@ -317,6 +325,8 @@ mod pins {
     pin!(fn() -> real::identity::SubjectForm; real::identity::subject_kind, dbl::identity::subject_kind);
     pin!(fn() -> String; real::request::method, dbl::request::method);
     pin!(fn(&str) -> Result<Option<String>, E>; real::request::header, dbl::request::header);
+    pin!(fn(&str) -> Result<Option<String>, E>; real::request::query, dbl::request::query);
+    pin!(fn(&str) -> Result<Vec<String>, E>; real::request::query_all, dbl::request::query_all);
     pin!(fn(u16) -> Result<(), E>; real::response::set_status, dbl::response::set_status);
     pin!(fn(&str, &str) -> Result<(), E>; real::response::set_header, dbl::response::set_header);
     pin!(fn(&str) -> Result<(), E>; real::response::set_content_type, dbl::response::set_content_type);

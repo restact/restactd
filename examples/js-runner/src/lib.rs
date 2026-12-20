@@ -26,7 +26,7 @@
 //! `obj.remove(k)`/`obj.removeAt(path, k)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
-//! frame, `request.method()`/`request.header(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
+//! frame, `request.method()`/`request.header(name)`/`request.query(name)`/`request.queryAll(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
 //! `setContentType(v)` (ADR-0161 D6) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
 //! graph) is still
@@ -1154,6 +1154,27 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             match request::header(&name) {
                 Ok(Some(v)) => v.into_js(&ctx),
                 Ok(None) => Ok(Value::new_null(ctx.clone())),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        })?,
+    )?;
+    request_obj.set(
+        "query",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
+            match request::query(&name) {
+                Ok(Some(v)) => v.into_js(&ctx),
+                Ok(None) => Ok(Value::new_null(ctx.clone())),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        })?,
+    )?;
+    request_obj.set(
+        "queryAll",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
+            match request::query_all(&name) {
+                Ok(v) => v.into_js(&ctx),
                 Err(e) => Err(throw(&ctx, &e.code, &e.message)),
             }
         })?,

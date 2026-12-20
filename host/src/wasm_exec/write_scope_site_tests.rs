@@ -342,6 +342,7 @@ fn http_frame() -> crate::http_verb::frame::HttpFrame {
         listed_origins: Vec::new(),
         declared_types: Vec::new(),
         request_headers: Vec::new(),
+        request_query: Vec::new(),
     }))
 }
 

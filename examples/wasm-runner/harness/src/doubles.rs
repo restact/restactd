@@ -64,8 +64,10 @@ pub struct Doubles {
     pub method: String,
     /// The request headers `request.header` answers from, by lowercase name.
     pub request_headers: BTreeMap<String, String>,
-    /// Per `response` function (`set-status`, `set-header`, `set-content-type`) or `request.header`
-    /// (`header`): the error that one function answers, after it is traced.
+    /// The query pairs `request.query` and `request.query-all` answer from, in request order.
+    pub request_query: Vec<(String, String)>,
+    /// Per `response` function (`set-status`, `set-header`, `set-content-type`) or `request` read
+    /// (`header`, `query`, `query-all`): the error that one function answers, after it is traced.
     pub deny_function: BTreeMap<String, Failure>,
 }
 
@@ -99,6 +101,7 @@ impl Default for Doubles {
             deny: None,
             method: "POST".into(),
             request_headers: BTreeMap::new(),
+            request_query: Vec::new(),
             deny_function: BTreeMap::new(),
         }
     }
@@ -400,6 +403,16 @@ impl request::Host for Doubles {
         self.note(format!("request.header({name})"));
         self.denied_function("header")?;
         Ok(self.request_headers.get(&name.to_ascii_lowercase()).cloned())
+    }
+    fn query(&mut self, name: String) -> Result<Option<String>, types::InvocationError> {
+        self.note(format!("request.query({name})"));
+        self.denied_function("query")?;
+        Ok(self.request_query.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone()))
+    }
+    fn query_all(&mut self, name: String) -> Result<Vec<String>, types::InvocationError> {
+        self.note(format!("request.query-all({name})"));
+        self.denied_function("query-all")?;
+        Ok(self.request_query.iter().filter(|(k, _)| *k == name).map(|(_, v)| v.clone()).collect())
     }
 }
 

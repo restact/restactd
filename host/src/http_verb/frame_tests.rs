@@ -147,6 +147,17 @@ fn spellings() -> [(Spelling, [&'static str; 5]); 3] {
 }
 
 #[test]
+fn each_callers_query_spelling_is_the_one_it_wrote() {
+    for (sp, one, all) in [
+        (Spelling::Component, "request.query", "request.query-all"),
+        (Spelling::JavaScript, "request.query", "request.queryAll"),
+        (Spelling::Python, "request.query", "request.query_all"),
+    ] {
+        assert_eq!((sp.call(HttpCall::RequestQuery), sp.call(HttpCall::RequestQueryAll)), (one, all), "{sp:?}");
+    }
+}
+
+#[test]
 fn each_callers_spelling_of_every_call_is_the_one_it_wrote() {
     for (sp, [method, status, header, ctype, req]) in spellings() {
         assert_eq!(sp.call(HttpCall::Method), method, "{sp:?}");
@@ -169,6 +180,7 @@ fn a_setter_refusal_detail_names_the_callers_spelling() {
         listed_origins: Vec::new(),
         declared_types: Vec::new(),
         request_headers: Vec::new(),
+        request_query: Vec::new(),
     };
     for (sp, [_, status, header, ctype, _]) in spellings() {
         let others: Vec<&str> =
@@ -289,4 +301,83 @@ fn an_outcome_carries_status_headers_content_type_and_body() {
     };
     assert_eq!((o.status, o.content_type.as_deref(), o.body.as_slice()), (201, Some("text/plain"), &b"b"[..]));
     assert_eq!(o.headers.len(), 1);
+}
+
+// ---- request.query / request.query-all ----
+
+fn query_frame(declared: &[&str], pairs: &[(&str, &str)], sp: Spelling) -> HttpFrame {
+    use crate::http_verb::response::RedirectGrant;
+    let pairs: Vec<(String, String)> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let e = entry("GET").with_declared_query(&pairs);
+    HttpFrame::root(&e).with_spelling(sp).with_rules(Some(FrameRules {
+        kind: VerbKind::Function,
+        verb_name: None,
+        grant: RedirectGrant::None,
+        listed_origins: Vec::new(),
+        declared_types: Vec::new(),
+        request_headers: Vec::new(),
+        request_query: declared.iter().map(|s| s.to_string()).collect(),
+    }))
+}
+
+#[test]
+fn query_is_the_first_value_and_query_all_every_value_in_order() {
+    let f = query_frame(&["tag", "n"], &[("tag", "a"), ("n", "1"), ("tag", "b")], Spelling::Component);
+    assert_eq!(f.call_query("tag"), Ok(Some("a".to_string())));
+    assert_eq!(f.call_query_all("tag"), Ok(vec!["a".to_string(), "b".to_string()]));
+    assert_eq!(f.call_query_all("n"), Ok(vec!["1".to_string()]));
+}
+
+#[test]
+fn a_declared_name_the_request_lacks_is_none_and_an_empty_list() {
+    let f = query_frame(&["tag"], &[], Spelling::Component);
+    assert_eq!(f.call_query("tag"), Ok(None));
+    assert_eq!(f.call_query_all("tag"), Ok(Vec::new()));
+}
+
+#[test]
+fn an_undeclared_name_is_an_error_naming_request_query_and_never_a_value() {
+    let f = query_frame(&["tag"], &[("tag", "a"), ("zz", "secret")], Spelling::Python);
+    for (call, e) in [
+        ("request.query", f.call_query("zz").unwrap_err()),
+        ("request.query_all", f.call_query_all("zz").map(|_| ()).unwrap_err()),
+    ] {
+        assert!(e.starts_with(&format!("{call}('zz')")) && e.contains("request_query") && !e.contains("secret"), "{e}");
+    }
+    // The match is exact and case-sensitive.
+    assert!(f.call_query("Tag").is_err());
+    assert!(query_frame(&["tag"], &[], Spelling::JavaScript)
+        .call_query_all("x")
+        .unwrap_err()
+        .starts_with("request.queryAll('x')"));
+}
+
+#[test]
+fn a_frame_without_rules_reads_no_query() {
+    let f = HttpFrame::synthetic(VerbKind::Action);
+    let e = f.call_query("tag").unwrap_err();
+    assert!(e.contains("http=true") && e.contains("request_query"), "{e}");
+    assert!(f.call_query_all("tag").is_err());
+}
+
+#[test]
+fn a_frame_no_request_started_sees_no_value() {
+    use crate::http_verb::response::RedirectGrant;
+    let f = HttpFrame::synthetic(VerbKind::Function).with_rules(Some(FrameRules {
+        kind: VerbKind::Function,
+        verb_name: None,
+        grant: RedirectGrant::None,
+        listed_origins: Vec::new(),
+        declared_types: Vec::new(),
+        request_headers: Vec::new(),
+        request_query: vec!["tag".to_string()],
+    }));
+    assert_eq!((f.call_query("tag"), f.call_query_all("tag")), (Ok(None), Ok(Vec::new())));
+}
+
+#[test]
+fn a_long_undeclared_name_is_cut_in_the_detail() {
+    let name = "é".repeat(100);
+    let e = query_frame(&[], &[], Spelling::Component).call_query(&name).unwrap_err();
+    assert!(e.len() < 300, "{}", e.len());
 }

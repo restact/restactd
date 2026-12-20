@@ -634,7 +634,7 @@ query_order_matrix() { # query_order_matrix <label> <iso>: HS256, two principals
   a="$(oc "$A" PUT '/act/qacc/1?zz=1' -H 'Content-Type: application/json' -d '{"k":"v"}')"; expect "[$p] control: an unkeyed accessor write with an undeclared name runs" 200 'acc' '' "$a"
   b="$(oc "$A" PUT '/act/qacc/1?zz=1' -H 'Content-Type: application/json' -H 'Idempotency-Key: a1' -d '{"k":"v"}')"
   [ "$a" = "$b" ] && ok "[$p] a keyed accessor write with an undeclared name gets the unkeyed answer" || bad "[$p] keyed and unkeyed accessor writes differ: '$a' vs '$b'"
-  a="$(oc "$A" PUT '/act/qacc/1?input=x' -H 'Content-Type: application/json' -d '{"k":"v"}')"
+  a="$(oc "$A" PUT '/act/qacc/1?input=x' -H 'Content-Type: application/json' -d '{"k":"v"}')"; expect "[$p] control: an unkeyed accessor write with ?input=x runs" 200 'acc' '' "$a"
   b="$(oc "$A" PUT '/act/qacc/1?input=x' -H 'Content-Type: application/json' -H 'Idempotency-Key: a2' -d '{"k":"v"}')"
   [ "$a" = "$b" ] && ok "[$p] ... and with ?input=x" || bad "[$p] keyed and unkeyed accessor writes with input differ: '$a' vs '$b'"
   stop_host

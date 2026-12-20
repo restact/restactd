@@ -257,6 +257,17 @@ pub(crate) struct FrameRules {
     pub declared_types: Vec<String>,
     /// The request header names the record declares (lowercased).
     pub request_headers: Vec<String>,
+    /// The query parameter names the record declares, exact and case-sensitive.
+    pub request_query: Vec<String>,
+}
+
+/// A guest-supplied name as an error detail shows it: at most 64 bytes, on a char boundary.
+fn shown_name(name: &str) -> &str {
+    let mut end = name.len().min(64);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
 }
 
 impl FrameRules {
@@ -288,6 +299,8 @@ pub(crate) enum HttpCall {
     SetHeader,
     SetContentType,
     RequestHeader,
+    RequestQuery,
+    RequestQueryAll,
 }
 
 impl Spelling {
@@ -305,6 +318,12 @@ impl Spelling {
             (Self::Python, SetContentType) => "response.set_content_type",
             (_, Method) => "request.method",
             (_, RequestHeader) => "request.header",
+            (Self::Component, RequestQuery) => "request.query",
+            (Self::Component, RequestQueryAll) => "request.query-all",
+            (Self::JavaScript, RequestQuery) => "request.query",
+            (Self::JavaScript, RequestQueryAll) => "request.queryAll",
+            (Self::Python, RequestQuery) => "request.query",
+            (Self::Python, RequestQueryAll) => "request.query_all",
         }
     }
 }
@@ -448,8 +467,7 @@ impl HttpFrame {
     }
 
     /// The values the request sent for the declared query parameter `name`, in request order.
-    #[allow(dead_code)] // the `request` interface's query calls read it
-    pub(crate) fn query_values(&self, name: &str) -> Vec<&str> {
+    fn query_values(&self, name: &str) -> Vec<&str> {
         self.query.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect()
     }
 
@@ -458,11 +476,7 @@ impl HttpFrame {
     /// error naming the call and the declaration it needs, never a request value (ADR-0161 D6, D12).
     pub(crate) fn call_header(&self, name: &str) -> Result<Option<String>, String> {
         let call = self.spelling.call(HttpCall::RequestHeader);
-        let mut end = name.len().min(64);
-        while !name.is_char_boundary(end) {
-            end -= 1;
-        }
-        let shown = &name[..end];
+        let shown = shown_name(name);
         match &self.rules {
             None => Err(format!("{call}('{shown}') is available only to a verb deployed with http=true that declares the header in request_headers")),
             Some(r) if !r.request_headers.iter().any(|d| d.eq_ignore_ascii_case(name)) => {
@@ -470,6 +484,29 @@ impl HttpFrame {
             }
             Some(_) => Ok(self.header(name).map(str::to_string)),
         }
+    }
+
+    /// `request.query` (`query-all` with `all`): the values of a declared parameter this frame was handed,
+    /// none when it saw no request or the request lacks the name. A name the verb did not declare, and every
+    /// name for a verb that is not an HTTP verb, is an error and never a request value (ADR-0161 D6).
+    fn query_read(&self, name: &str, all: bool) -> Result<Vec<&str>, String> {
+        let call = self.spelling.call(if all { HttpCall::RequestQueryAll } else { HttpCall::RequestQuery });
+        let shown = shown_name(name);
+        match &self.rules {
+            None => Err(format!("{call}('{shown}') is available only to a verb deployed with http=true that declares the parameter in request_query")),
+            Some(r) if !r.request_query.iter().any(|d| d == name) => {
+                Err(format!("{call}('{shown}') is available only to a verb that declares the parameter in request_query"))
+            }
+            Some(_) => Ok(self.query_values(name)),
+        }
+    }
+
+    pub(crate) fn call_query(&self, name: &str) -> Result<Option<String>, String> {
+        self.query_read(name, false).map(|v| v.first().map(|s| (*s).to_string()))
+    }
+
+    pub(crate) fn call_query_all(&self, name: &str) -> Result<Vec<String>, String> {
+        self.query_read(name, true).map(|v| v.into_iter().map(str::to_string).collect())
     }
 
     /// Keep the first refusal; a later one never replaces it.
