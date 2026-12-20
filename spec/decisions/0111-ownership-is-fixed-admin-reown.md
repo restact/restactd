@@ -9,6 +9,7 @@ summary: >-
 # ADR-0111 — Ownership is fixed; an operator-only `admin-reown` recovers it
 
 The per-verb section of D3 and Consequence 7 spans PostgreSQL nodes and takes the anchor lock per verb: [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
+
 Amended by [ADR-0206](0206-verb-meta-body-and-head.md): D4's `paused` is a top-level member of `meta`, beside `boundVia`, not inside `verb` (amended 2026-12-19).
 
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): the object owner write records a replay mark.

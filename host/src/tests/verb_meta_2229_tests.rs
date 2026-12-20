@@ -419,8 +419,7 @@ async fn paused_is_a_meta_member_and_never_part_of_the_descriptor() {
     }
 }
 
-/// The data-property `default`/`acl` question is a pending maintainer ruling: this is the one test that holds the
-/// expectation (they are absent from `meta` and served at `…/props`); flip it here if the ruling flips.
+/// A data property's `default` and `acl` are served at `…/props`, never in `meta` (ADR-0206 D3).
 #[tokio::test]
 async fn data_property_default_and_acl_are_absent_from_meta_and_present_at_props() {
     for b in backends() {

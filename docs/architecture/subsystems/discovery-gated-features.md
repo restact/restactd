@@ -34,8 +34,8 @@ new `$defs`, checked by `openapi/scripts/validate.py`).
 `conformance/src/main.rs` is the executable definition of "compliant": each check is gated on the
 advertised features (an unadvertised optional feature is skipped, not failed;
 `RESTACT_CONFORMANCE_REQUIRE_FEATURES` names tokens whose skip becomes a failure). `host/src/openapi_doc.rs`
-serves `GET /openapi.json` (ADR-0054) from the same descriptor source discovery redacts from, so it
-never reveals more than discovery shows the same caller. Both list only the verbs the caller may read, invoke or manage, and answer `401` to a bad credential. Downstream, the `restact` client core (`cli/src/discovery.rs`) and the bridge on top of
+serves `GET /openapi.json` (ADR-0054) from the one verb descriptor renderer in `discovery.rs` (it never emits a data property's `default` or `acl`), so it
+never reveals more than discovery shows the same caller. `verb_meta_json`, beside `verb_entry_json`, builds a verb's `meta` body from the same `VerbInfo` (ADR-0206). Both list only the verbs the caller may read, invoke or manage, and answer `401` to a bad credential. Downstream, the `restact` client core (`cli/src/discovery.rs`) and the bridge on top of
 it treat unadvertised features as absent too.
 
 Each entry of the discovery `verbs` array is built by one function, `verb_entry_json`, which both discovery and the `/mcp`

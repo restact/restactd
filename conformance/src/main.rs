@@ -2579,14 +2579,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
             Ok(v)
         };
         check("conf:wc", true)?;
-        // One body: the caller's credential and the anonymous one see the same bytes where both may read.
-        let mine = c.send("GET", "/act/conf:wc/meta", &[], None)?;
-        let anon = c.anonymous().send("GET", "/act/conf:wc/meta", &[], None)?;
-        if mine.status == 200 && anon.status == 200 && mine.body != anon.body {
-            return Err("meta differs between two readers of the same verb".into());
-        }
         if !meta_has_cm {
-            return Ok(None);
+            return Ok(Some("one body for every reader needs code-management to open a verb's read".into()));
         }
         let probe = fixture("RESTACT_FIX_OBJPROBE")?;
         let up = |route: &str, query: &str, bytes: &[u8]| -> Result<(), String> {
@@ -2598,6 +2592,30 @@ fn checks(r: &mut Runner, disc: &Resp) {
         };
         up("confmeta:og", "", &probe)?;
         up("confmeta:od", "&object=deny", &probe)?;
+        // One body for every reader: a verb is born owner-only, so open its read, then the run's credential, a
+        // second credential and the anonymous caller must all be served the same bytes.
+        let json = [("content-type", "application/json")];
+        policy_written(&c.send("PUT", "/act/confmeta:og/policy", &json, Some(br#"{"read":"public"}"#))?)?;
+        let meta_path = "/act/confmeta:og/meta";
+        let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
+        let mut readers = vec![("the run's credential", c.send("GET", meta_path, &[], None)?)];
+        readers.push(("the anonymous caller", c.anonymous().send("GET", meta_path, &[], None)?));
+        if let Some(b) = &bob {
+            let h = format!("Bearer {b}");
+            readers.push(("bob", c.anonymous().send("GET", meta_path, &[("authorization", h.as_str())], None)?));
+        }
+        for (who, r) in &readers {
+            status(r, 200).map_err(|e| format!("{who} reading a public verb's meta: {e}"))?;
+            if r.body != readers[0].1.body {
+                return Err(format!(
+                    "meta must be one body for every reader; {who} was served a different one.\n first: {}\n {who}: {}",
+                    truncate(&readers[0].1.body),
+                    truncate(&r.body)
+                ));
+            }
+        }
+        // With no credential at all every reader is the anonymous caller, so equality proves nothing.
+        let distinct_readers = c.has_credential() || bob.is_some();
         let granted = check("confmeta:og", true)?;
         let denied = check("confmeta:od", true)?;
         let holds_object = |route: &str| -> Result<bool, String> {
@@ -2646,7 +2664,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 }
             }
         }
-        Ok(None)
+        Ok((!distinct_readers)
+            .then(|| "no two distinct readers (no credential): one-body equality not exercised".into()))
     });
 
     // Every verb property that serves GET serves HEAD under the same authorization, and OPTIONS names it.

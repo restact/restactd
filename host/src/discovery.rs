@@ -700,7 +700,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // of the unconditional "none" every other verb still gets; the schema's enum
 // description for that value does not yet say so (the schema text is pending, restact#316; permanent name, narrowed
 // meaning). Derived from the SAME `interfaces` list the caller already
-// assembled (`verb_descriptor_json_inner`'s effective-grant manifest), so
+// assembled (`verb_descriptor_json`'s effective-grant manifest), so
 // this can never disagree with what the descriptor's own `interfaces` array
 // says was granted. A script verb is granted `llm` only at a deploy on a host
 // offering `llm-connector`, so this narrowing follows the stored grant.
@@ -1254,7 +1254,7 @@ mod tests {
     }
 
     /// A synthetic source-language `VerbInfo`, for exercising
-    /// `verb_descriptor_json_inner`'s capability-manifest branch directly
+    /// `verb_descriptor_json`'s capability-manifest branch directly
     /// without a real deploy — mirrors `crate::registry`'s own `dv()` test
     /// fixture, one level up (a discovery-facing view rather than the stored
     /// record).
@@ -1307,22 +1307,16 @@ mod tests {
     fn descriptor_lists_llm_iff_the_stored_grant_on_any_host() {
         let llm = "rest-act:plugin/llm".to_string();
         // The descriptor takes no host state, so one rendering stands for every host.
-        {
-            let host = "any host";
-            {
-                let rendering = "verb_descriptor_json";
-                let (granted_d, ungranted_d) = (
-                    super::verb_descriptor_json(&source_verb_info(true)),
-                    super::verb_descriptor_json(&source_verb_info(false)),
-                );
-                let (ifaces, net) = descriptor_facts(&granted_d);
-                assert!(ifaces.contains(&llm), "{rendering}/{host}: a granted verb lists llm, got {ifaces:?}");
-                assert_eq!(net, "outbound", "{rendering}/{host}");
-                let (ifaces, net) = descriptor_facts(&ungranted_d);
-                assert!(!ifaces.contains(&llm), "{rendering}/{host}: an ungranted verb lists no llm, got {ifaces:?}");
-                assert_eq!(net, "none", "{rendering}/{host}: ungranted");
-            }
-        }
+        let (granted_d, ungranted_d) = (
+            super::verb_descriptor_json(&source_verb_info(true)),
+            super::verb_descriptor_json(&source_verb_info(false)),
+        );
+        let (ifaces, net) = descriptor_facts(&granted_d);
+        assert!(ifaces.contains(&llm), "a granted verb lists llm, got {ifaces:?}");
+        assert_eq!(net, "outbound");
+        let (ifaces, net) = descriptor_facts(&ungranted_d);
+        assert!(!ifaces.contains(&llm), "an ungranted verb lists no llm, got {ifaces:?}");
+        assert_eq!(net, "none", "ungranted");
     }
 
     #[test]
