@@ -183,12 +183,12 @@ impl NativeCtx {
     /// Delete the bound object `this` (`object.delete`).
     pub fn delete(&mut self) -> Result<(), InvocationError> {
         self.effects_open()?;
-        _ObjectHost::delete(&mut self.inner)
+        self.probed(|s| s.delete_value())
     }
     /// Delete ANOTHER object by path (`object.delete-at`), ACL-gated.
     pub fn delete_at(&mut self, path: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
-        _ObjectHost::delete_at(&mut self.inner, path.to_string()).map_err(|e| self.trap_ie(e))?
+        self.probed(|s| s.delete_at_value(super::strip_leading_slash(path.to_string())))
     }
     /// Remove the binary value of the bound object `this` (`object.remove-bytes`).
     pub fn remove_bytes(&mut self) -> Result<(), InvocationError> {
@@ -401,6 +401,10 @@ impl NativeCtx {
     /// the bytes (verb output is already binary). `None` if absent / not binary /
     /// read-denied; a store fault is `unavailable` and a dangling or corrupt blob `internal`.
     pub fn get_bytes(&self, path: &str) -> Result<Option<(String, Vec<u8>)>, InvocationError> {
+        // A path this frame deleted reads as absent.
+        if self.inner.path_closed(path) {
+            return Ok(None);
+        }
         self.inner
             .ctx
             .object_get_blob_checked(path, &self.inner.principal)

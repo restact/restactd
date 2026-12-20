@@ -515,6 +515,7 @@ impl WasmtimeExecutor {
             // (`run_worker`). The constructor reads no environment variable for it.
             ancestry_guard: crate::ancestry_guard::AncestryGuard::Off,
             object_binding: crate::policy::ObjectBinding::Strict,
+            object_delete_supported: true,
             verb_cap: None,
             // ADR-0087 D3: the secrets mount PATTERN, read from the SAME env pair
             // (both-or-neither) in the parent and a RESTACT_ISOLATION=process
