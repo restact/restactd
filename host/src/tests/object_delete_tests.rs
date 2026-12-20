@@ -2030,9 +2030,9 @@ async fn orb_delete_keeps_staged_bytes_pinned() {
     }
 }
 
-/// A blob the tree itself committed stays pinned after the tree deletes its object: delete-at of a path a child
-/// frame wrote bytes to puts the length back into the tree's through.
-async fn orb_delete_at_of_committed_blob_stays_pinned() {
+/// A blob a child bound to P staged stays in the tree's pin after `delete-at` of P: the pin holds only what a
+/// frame staged (ADR-0152 D3), so the freed length is not available to a later write of the tree.
+async fn orb_delete_at_of_staged_blob_stays_pinned() {
     let Some(wasm) = have_probe() else { return };
     for b in crate::tests::storage_quota_tests::backends(100) {
         let n = b.name;
@@ -2051,13 +2051,42 @@ async fn orb_delete_at_of_committed_blob_stays_pinned() {
             &owner,
             "wrun",
             &home,
-            &format!("call {home}:wrun2 setbat {p} text/plain {first}\ndelat {p}\nsetbat {third} text/plain {second}"),
+            &format!("call {p}:wrun2 setb text/plain {first}\ndelat {p}\nsetbat {third} text/plain {second}"),
         );
-        assert_eq!(out[0], "ok", "[{n}] control: the child's write landed: {out:?}");
-        assert!(fx.has_blob_keys(&p) || !fx.exists(&p), "[{n}] control: {out:?}");
+        assert_eq!(out[0], "ok", "[{n}] control: the bound child staged the bytes: {out:?}");
         assert_eq!(out[1], "ok", "[{n}] {out:?}");
-        assert_eq!(code(&out[2]), "quota", "[{n}] the committed blob stays pinned for the tree: {out:?}");
         assert!(!fx.exists(&p), "[{n}] control: the delete took effect");
+        assert_eq!(code(&out[2]), "quota", "[{n}] the staged bytes stay pinned for the tree: {out:?}");
+    }
+}
+
+/// A conditional (foreign, commits-at-call) `set-bytes-at` takes a per-call pin released at return, so its bytes
+/// are not the tree's: deleting the object reclaims them and a later 70-byte write fits (ADR-0152 D3).
+async fn orb_delete_at_of_conditional_blob_reclaims() {
+    let Some(wasm) = have_probe() else { return };
+    for b in crate::tests::storage_quota_tests::backends(100) {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        fx.deploy_probe(&wasm);
+        let owner = unique_owner("c2n");
+        let (p, q) = (fx.p("c2n-p"), fx.p("c2n-q"));
+        for path in [&p, &q] {
+            fx.seed_raw(path, &owner, json!({"a":"1"}), OPEN);
+        }
+        let (first, second) = (blob70('a'), blob70('b'));
+        let out = fx.run(
+            &owner,
+            "wrun",
+            &p,
+            &format!("setbat {p} text/plain {first}\ndelat {p}\nsetbat {q} text/plain {second}"),
+        );
+        assert_eq!((out[0].as_str(), out[1].as_str()), ("ok", "ok"), "[{n}] control: {out:?}");
+        assert!(!fx.exists(&p), "[{n}] control: the delete took effect");
+        assert_eq!(out[2], "ok", "[{n}] the deleted conditional bytes were reclaimed: {out:?}");
+        assert!(
+            !fx.blob_present(&crate::store::sha256_hex(first.as_bytes())),
+            "[{n}] the first blob is gone once the tree ends"
+        );
     }
 }
 
@@ -2098,7 +2127,8 @@ fn odw_probe_cases() {
         orb_setb_then_rmb_same_frame,
         orb_rmb_keeps_staged_bytes_pinned_until_the_tree_ends,
         orb_delete_keeps_staged_bytes_pinned,
-        orb_delete_at_of_committed_blob_stays_pinned,
+        orb_delete_at_of_staged_blob_stays_pinned,
+        orb_delete_at_of_conditional_blob_reclaims,
         orb_bound_delete_of_committed_blob_stays_pinned,
     );
 }
@@ -2247,7 +2277,8 @@ fn od_executor_default_binding_is_strict() {
 // ---------------------------------------------------------------------------------------------
 
 /// A coordinator whose every lock acquisition fails, as a PostgreSQL outage does.
-struct RefusingCoordinator(crate::coordinator::InProcessCoordinator, Arc<std::sync::atomic::AtomicBool>);
+/// The second field is the refusal: 0 none, 1 a `Trap`, 2 a `Timeout`.
+struct RefusingCoordinator(crate::coordinator::InProcessCoordinator, Arc<std::sync::atomic::AtomicU8>);
 
 impl crate::coordinator::Coordinator for RefusingCoordinator {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
@@ -2257,10 +2288,11 @@ impl crate::coordinator::Coordinator for RefusingCoordinator {
         self.0.stripe_of(key)
     }
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
-        if !self.1.load(std::sync::atomic::Ordering::SeqCst) {
-            return self.0.with_locks(keys, body);
+        match self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => self.0.with_locks(keys, body),
+            2 => Err(InvokeError::Timeout),
+            _ => Err(InvokeError::Trap("advisory lock acquire failed: connection refused".into())),
         }
-        Err(InvokeError::Trap("advisory lock acquire failed: connection refused".into()))
     }
     fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.0.claim_schedule(rec, prev)
@@ -2278,10 +2310,9 @@ impl crate::coordinator::Coordinator for RefusingCoordinator {
 
 /// A bound delete whose commit cannot take its lock answers 503 unavailable (not a trap), leaves the object, and
 /// commits no shared write of the frame.
-#[test]
-fn od_bound_delete_commit_lock_refusal_answers_unavailable() {
+fn bound_delete_commit_refusal_answers_unavailable(mode: u8) {
     let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let coord = Arc::new(RefusingCoordinator(
         crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"),
         armed.clone(),
@@ -2314,16 +2345,27 @@ fn od_bound_delete_commit_lock_refusal_answers_unavailable() {
     attrs.insert("$owner".into(), "alice".into());
     attrs.insert("$policy".into(), OPEN.into());
     store.put_attrs(&o, &attrs).expect("seed");
-    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    armed.store(mode, std::sync::atomic::Ordering::SeqCst);
     let r = exec.invoke(&format!("{o}:run"), Some(VerbKind::Action), &principal("alice"), b"set cnt 7\ndel".to_vec());
-    armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    armed.store(0, std::sync::atomic::Ordering::SeqCst);
     match r {
         Err(InvokeError::Unavailable(_)) => {}
         other => {
-            panic!("a lock the coordinator refuses at the delete's commit must answer unavailable (503): {other:?}")
+            panic!("a lock refused (mode {mode}) at the delete's commit must answer unavailable (503): {other:?}")
         }
     }
     assert!(store.get_attrs(&o).map(|a| !a.is_empty()).unwrap_or(false), "the object stays");
     let shared = store.get_attrs(&format!("@shared/{root}/{{id}}")).unwrap_or_default();
     assert!(!shared.contains_key("cnt"), "the shared write did not commit: {shared:?}");
+}
+
+#[test]
+fn od_bound_delete_commit_lock_refusal_answers_unavailable() {
+    bound_delete_commit_refusal_answers_unavailable(1);
+}
+
+/// A coordinator refusal that is not a trap (a lock wait that times out) still answers 503 unavailable.
+#[test]
+fn od_bound_delete_commit_lock_timeout_answers_unavailable() {
+    bound_delete_commit_refusal_answers_unavailable(2);
 }
