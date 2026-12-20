@@ -68,6 +68,11 @@ fn forwarded_host_compose_event_llm_and_identity_functions() {
 
     let r = same("llm conn-a summarise this", "llm.complete(", plain);
     assert!(String::from_utf8_lossy(r.ok()).contains("summarise this"));
+    // The forwarded completion carries dropped-content through the runner's pass-through unchanged, both ways.
+    let r = same("llm conn-d dropped", "llm.complete(", || Doubles { dropped_content: true, ..plain() });
+    assert!(String::from_utf8_lossy(r.ok()).contains("|end|true|"), "dropped-content must reach the guest: {:?}", String::from_utf8_lossy(r.ok()));
+    let r = same("llm conn-d whole", "llm.complete(", plain);
+    assert!(String::from_utf8_lossy(r.ok()).contains("|end|false|"));
     same("llm-bare conn-c bare request", "llm.complete(", plain);
     same("llm conn-b ünï", "llm.complete(", || Doubles { usd_micros: None, ..plain() });
 

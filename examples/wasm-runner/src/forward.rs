@@ -200,6 +200,7 @@ impl llm::Host for ForwardHost {
         };
         let r = o_llm::complete(&req).map(|c| llm::Completion {
             text: c.text,
+            dropped_content: c.dropped_content,
             stop_reason: c.stop_reason,
             model: c.model,
             usage: llm::Usage {

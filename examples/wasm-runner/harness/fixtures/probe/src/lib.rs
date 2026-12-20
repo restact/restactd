@@ -126,9 +126,10 @@ impl Guest for Probe {
                 };
                 let r = llm::complete(&req)?;
                 format!(
-                    "{}|{}|{}|{}/{}/{}/{:?}/{}",
+                    "{}|{}|{}|{}|{}/{}/{}/{:?}/{}",
                     r.text,
                     r.stop_reason,
+                    r.dropped_content,
                     r.model,
                     r.usage.input_tokens,
                     r.usage.output_tokens,

@@ -4988,6 +4988,7 @@ impl HostState {
         ) {
             Ok(resp) => Ok(rest_act::plugin::llm::Completion {
                 text: resp.text,
+                dropped_content: resp.dropped_content,
                 stop_reason: resp.stop_reason,
                 model: resp.model,
                 usage: rest_act::plugin::llm::Usage {
