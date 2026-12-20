@@ -1385,6 +1385,7 @@ impl BridgeServer {
             result.content = vec![rmcp::model::ContentBlock::text(why)];
             return Ok(result);
         }
+        let listed = matches!(found, RouteKind::Kind(_));
         let kind = match found {
             RouteKind::Kind(kind) => kind,
             // Not in this caller's listing. Discovery lists a verb only to a caller who may
@@ -1424,7 +1425,8 @@ impl BridgeServer {
 
         let input = args.input.map(serde_json::Value::Object);
         let query = match args.query.as_ref() {
-            Some(raw) => tools::query_pairs(http, raw)?,
+            Some(raw) if listed => tools::query_pairs(http, raw)?,
+            Some(raw) => tools::query_pairs_unlisted(raw)?,
             None => Vec::new(),
         };
         // `idempotency_key` rides an action only: a function is a GET and has nothing to
@@ -1588,7 +1590,8 @@ impl BridgeServer {
 
         // An HTTP verb's declared query parameters ride in the URL under the reserved `__query` argument.
         let mut arguments = arguments;
-        let query = match http.and(arguments.as_mut().and_then(|a| a.remove(tools::QUERY_ARG_NAME))) {
+        // Taken out and checked for every verb: a plain verb has no declared names, so any name is refused.
+        let query = match arguments.as_mut().and_then(|a| a.remove(tools::QUERY_ARG_NAME)) {
             Some(raw) => tools::query_pairs(http, &raw)?,
             None => Vec::new(),
         };
@@ -10317,11 +10320,16 @@ mod http_query_tests {
         let doc = json!({
             "service": {"features": ["verb-http-handler", "verb-http-query"]},
             "verbs": [entry("demo:go", &["a", "b"]), entry("demo:star", &["a", "*"]), entry("demo:none", &[]),
+                entry("demo:only", &["*"]),
                 {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}}]
         });
         mock_router(move |req| {
             if req.method == "GET" && req.path.split('?').next() == Some("/.well-known/restact") {
                 return json_reply(200, &doc);
+            }
+            // An unlisted route the host still knows: the bridge's unauthenticated probe finds its kind here.
+            if req.method == "OPTIONS" && req.path.starts_with("/act/demo:ghost") {
+                return (204, "allow: POST, OPTIONS\r\n".to_string(), Vec::new());
             }
             (200, "content-type: application/json\r\n".to_string(), br#"{"ok":true}"#.to_vec())
         })
@@ -10336,7 +10344,7 @@ mod http_query_tests {
     }
 
     fn verb_calls(h: &MockHost) -> Vec<CapturedRequest> {
-        h.requests().into_iter().filter(|r| r.path.starts_with("/act/demo:")).collect()
+        h.requests().into_iter().filter(|r| r.path.starts_with("/act/demo:") && r.method != "OPTIONS").collect()
     }
 
     fn pairs(path: &str) -> Vec<(String, String)> {
@@ -10387,7 +10395,9 @@ mod http_query_tests {
             ("demo__go", json!({"zz": "1"})),
             ("demo__go", json!({"a": "1", "zz": "1"})),
             ("demo__none", json!({"a": "1"})),
+            ("demo__plain", json!({"a": "1"})),
             ("demo__go", json!({"access_token": "t"})),
+            ("demo__only", json!({"_x": "1"})),
             ("demo__star", json!({"access_token": "t"})),
             ("demo__star", json!({"_x": "1"})),
             ("demo__go", json!({"input": "x"})),
@@ -10398,6 +10408,31 @@ mod http_query_tests {
             let r = discovered(&h, tool, json!({"__query": q})).await;
             assert!(refused(&r), "{tool} {q}: {r:?}");
             assert!(verb_calls(&h).is_empty(), "{tool} {q}: the host must not be called: {:?}", verb_calls(&h));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_star_only_verb_takes_any_name_but_the_reserved_ones() {
+        let h = host().await;
+        let r = discovered(&h, "demo__only", json!({"__query": {"utm": "1"}})).await;
+        assert!(!refused(&r), "{r:?}");
+        assert_eq!(pairs(&verb_calls(&h)[0].path), kv(&[("utm", "1")]));
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_on_an_unlisted_route_lets_the_host_judge_the_names() {
+        let h = host().await;
+        let r = invoked(&h, json!({"route": "demo:ghost", "query": {"a": "1"}})).await;
+        assert!(!refused(&r), "{r:?}");
+        let sent = verb_calls(&h);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(pairs(&sent[0].path), kv(&[("a", "1")]));
+
+        for q in [json!({"access_token": "t"}), json!({"_x": "1"}), json!({"input": "x"})] {
+            let h = host().await;
+            let r = invoked(&h, json!({"route": "demo:ghost", "query": q})).await;
+            assert!(refused(&r), "{q}: {r:?}");
+            assert!(verb_calls(&h).is_empty(), "{q}: {:?}", verb_calls(&h));
         }
     }
 

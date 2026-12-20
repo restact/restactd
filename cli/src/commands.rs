@@ -523,7 +523,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         if has_http_flags && !doc.service.has_feature("verb-http-handler") {
             return Err(CliError::new(
                 exit::UNSUPPORTED,
-                "this server does not advertise verb-http-handler, so --http, --request-header, --http-produces and --redirects are not available",
+                "this server does not advertise verb-http-handler, so --http, --request-header, --http-produces and --redirects (and --request-query) are not available",
             ));
         }
         if !a.request_query.is_empty() && !doc.service.has_feature("verb-http-query") {

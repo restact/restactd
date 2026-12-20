@@ -1600,7 +1600,7 @@ mod m9_deploy_tests {
 
     const ROUTE: &str = "demo:shout";
     const LLM_SOURCE: &str = "function invoke(i) { return llm.complete({prompt: String(i)}); }";
-    const HTTP_KEYS: [&str; 4] = ["http", "request_headers", "http_produces", "redirects"];
+    const HTTP_KEYS: [&str; 5] = ["http", "request_headers", "http_produces", "redirects", "request_query"];
     const SIGNED_ONLY: &str = "signed deliveries only";
     const SECRET_REF: &str = "ws/1/secrets/hook-key";
 

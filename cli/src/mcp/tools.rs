@@ -300,21 +300,45 @@ pub(crate) fn query_pairs(
     verb: Option<&restact::discovery::VerbDescriptor>,
     raw: &Value,
 ) -> Result<Vec<(String, String)>, McpError> {
+    let declared: &[String] =
+        verb.and_then(|v| v.http_verb.as_ref()).map(|h| h.request_query.as_slice()).unwrap_or(&[]);
+    flatten_query(Some(declared), raw)
+}
+
+/// The same, for a route the caller's discovery does not list: the bridge cannot know what that verb
+/// declares, so only the checks the request alone decides apply and the host answers for the rest.
+pub(crate) fn query_pairs_unlisted(raw: &Value) -> Result<Vec<(String, String)>, McpError> {
+    flatten_query(None, raw)
+}
+
+/// `declared` is `None` when the verb's declaration is unknown.
+fn flatten_query(declared: Option<&[String]>, raw: &Value) -> Result<Vec<(String, String)>, McpError> {
     let Some(obj) = raw.as_object() else {
         return Err(McpError::invalid_params(
             "the query argument must be an object of name to string or list of strings",
             None,
         ));
     };
-    let declared: &[String] =
-        verb.and_then(|v| v.http_verb.as_ref()).map(|h| h.request_query.as_slice()).unwrap_or(&[]);
-    let star = declared.iter().any(|d| d == "*");
+    let star = declared.is_none_or(|d| d.iter().any(|x| x == "*"));
+    let declared = declared.unwrap_or(&[]);
     let mut out = Vec::new();
     for (name, value) in obj {
         let shown = restact::output::sanitize_line(name);
-        if name == "access_token" || name.starts_with('_') || name == "input" {
+        if name == "access_token" {
             return Err(McpError::invalid_params(
-                format!("the query parameter '{shown}' is reserved by the protocol (input goes in the input argument). Nothing was sent."),
+                format!("the query parameter '{shown}' is the credential's name and is reserved by the protocol; the bearer is configured on the bridge, never sent as a parameter. Nothing was sent."),
+                None,
+            ));
+        }
+        if name.starts_with('_') {
+            return Err(McpError::invalid_params(
+                format!("the query parameter '{shown}' is reserved by the protocol: names that start with '_' are never a verb's parameter. Nothing was sent."),
+                None,
+            ));
+        }
+        if name == "input" {
+            return Err(McpError::invalid_params(
+                "the query parameter 'input' is reserved by the protocol; the verb's input goes in the input argument. Nothing was sent.",
                 None,
             ));
         }
@@ -692,6 +716,18 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
             description.push_str(HTTP_RESULT_NOTE);
             if query_hosts.contains(&host) {
                 if let Some(schema) = query_argument_schema(&http.request_query) {
+                    if !wrapped_input
+                        && input_schema
+                            .get("properties")
+                            .and_then(Value::as_object)
+                            .is_some_and(|p| p.contains_key(QUERY_ARG_NAME))
+                    {
+                        eprintln!(
+                            "restact mcp: route '{}''s input schema already declares a '{QUERY_ARG_NAME}' property; \
+                             the bridge's query argument shadows it and a value sent there never reaches the verb",
+                            restact::output::sanitize_line(route)
+                        );
+                    }
                     let mut m = (*input_schema).clone();
                     if let Some(props) = m.entry("properties").or_insert_with(|| serde_json::json!({})).as_object_mut()
                     {
@@ -4050,6 +4086,12 @@ mod tests {
     fn query_arg(doc: &DiscoveryDoc, tool: &str) -> Option<Value> {
         let cat = build_catalog(&[hd(0, "default", doc)], false, true, true);
         tool_input(find_tool(&cat, tool)).get("properties").and_then(|p| p.get("__query")).cloned()
+    }
+
+    #[test]
+    fn a_star_only_verb_gets_no_query_argument() {
+        let on = ["verb-http-handler", "verb-http-query"];
+        assert_eq!(query_arg(&query_doc(&on, Some(&["*"])), "demo__go"), None);
     }
 
     #[test]
