@@ -55,7 +55,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 - **Header fields.** It sets only `Content-Disposition` (rebuilt by the host), `Cache-Control` (a function:
   `no-store`/`must-revalidate` only), `Content-Language`, `Location`; it reads only the request headers it
   declared in `request_headers`, and only the query parameters it declared in `request_query` (`verb-http-query`).
-- **Query on any verb call.** A name other than `input` that the verb did not declare is `400` and the verb does not run (it was dropped before); `access_token`, a `_` name and `?input=` on an action are `400` too; an HTTP verb's `*` in `request_query` accepts and drops the rest. The refusal comes after the execute, kind and quota checks.
+- **Query on any verb call.** A name other than `input` that the verb did not declare is `400` and the verb does not run; `access_token`, a `_` name and `?input=` on an action are `400` too; an HTTP verb's `*` in `request_query` accepts and drops the rest. The refusal comes after the execute, kind and quota checks.
 - **`Location`.** Only with `201`, `302`, `303` (the last two require it); a path, or an absolute `https` URL
   to an origin the operator listed. Resolve it against the request URL; a client never auto-follows.
 - **Caching.** A function answers `Cache-Control: private, no-cache` and `Vary: Authorization` plus its declared

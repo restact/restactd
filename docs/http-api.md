@@ -90,8 +90,8 @@ so larger input goes in the body. See [Request line and header limits](#request-
 #### Query parameters on a verb call
 
 A verb call takes `input` and nothing else unless the verb declared more. Any other name is refused `400`
-`invalid-input` before the verb runs, with `errors[0].source.parameter` naming the first offender in request
-order; before this rule the name was dropped and the verb ran. This is a rule of the core, on every host, with no
+`invalid-input` before the verb runs, with `errors[0].source.parameter` naming the offender (the first of the
+request-only refusals, `access_token` and `_` names, else the first undeclared name in request order). This is a rule of the core, on every host, with no
 feature token and no switch ([ADR-0207](../spec/decisions/0207-declared-query-parameters.md)).
 
 | Name | Answer |

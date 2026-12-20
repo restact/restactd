@@ -85,7 +85,7 @@ no `__query`, and a plain verb's tool never does. `__query` is the bridge's only
 input schema names `__query` and whose tool offers none gets it as its own input, in the body (listed with a warning), and a
 `__query` argument on any other tool is refused.
 `invoke_verb` takes the same object as `query`, checked against discovery when it lists the route. Both refuse locally, with
-nothing sent, `access_token`, a name that starts with `_`, `input` on an action and a name the verb did not declare (unless it
+nothing sent, `access_token`, a name that starts with `_`, `input` and a name the verb did not declare (unless it
 lists `*`); the host refuses them `400` too ([HTTP API](../../../docs/http-api.md#query-parameters-on-a-verb-call)). `deploy_verb`'s
 `request_query` is offered only when the host advertises `verb-http-query` and needs `http`.
 
