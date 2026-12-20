@@ -401,13 +401,14 @@ impl NativeCtx {
     /// the bytes (verb output is already binary). `None` if absent / not binary /
     /// read-denied; a store fault is `unavailable` and a dangling or corrupt blob `internal`.
     pub fn get_bytes(&self, path: &str) -> Result<Option<(String, Vec<u8>)>, InvocationError> {
+        let path = super::strip_leading_slash(path.to_string());
         // A path this frame deleted reads as absent.
-        if self.inner.path_closed(path) {
+        if self.inner.path_closed(&path) {
             return Ok(None);
         }
         self.inner
             .ctx
-            .object_get_blob_checked(path, &self.inner.principal)
+            .object_get_blob_checked(&path, &self.inner.principal)
             .map_err(crate::wasm_exec::invoke_error_to_ie)
     }
 

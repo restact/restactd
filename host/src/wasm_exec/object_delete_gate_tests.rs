@@ -30,7 +30,7 @@ fn a_host_without_object_delete_refuses_a_component_importing_delete_or_delete_a
     let e = executor(false);
     for member in ["delete", "delete-at"] {
         let bad = named(deploy(&e, member));
-        assert!(bad.contains("rest-act:plugin/object") && bad.contains(member), "{member}: {bad}");
+        assert_eq!(bad, format!("rest-act:plugin/object@0.1.0 (function '{member}')"), "{member}: the gate's own form");
     }
 }
 
@@ -49,6 +49,8 @@ fn the_gate_names_only_the_two_functions_and_only_on_a_host_without_the_feature(
         )
         .is_ok());
     // A host with the feature does not run the gate: the refusal that remains is the linker's, on the fixture's type.
+    // The linker names the import in the gate's own form, so this cell cannot tell which of the two refused; the
+    // gate's cells above pin the form and the feature switch.
     let bad = named(deploy(&executor(true), "delete"));
-    assert!(bad.contains("delete"), "{bad}");
+    assert_eq!(bad, "rest-act:plugin/object@0.1.0 (function 'delete')");
 }

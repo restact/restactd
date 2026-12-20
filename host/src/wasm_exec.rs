@@ -488,8 +488,9 @@ pub(crate) struct ExecCtx {
     /// to remove an object a stored verb is bound to. Handed to every isolation worker as resolved, never re-derived
     /// from authentication. `Strict` until set, so an unset executor can only refuse more.
     object_binding: crate::policy::ObjectBinding,
-    /// This host provides `object.delete`/`object.delete-at` (feature `object-delete`). Discovery's token and the
-    /// upload gate both read it, so a host that lacks the feature refuses a component importing them.
+    /// This host provides `object.delete`/`object.delete-at` (feature `object-delete`). The upload gate reads it, so a
+    /// host that lacks the feature refuses a component importing them; it is the one switch an advertisement of the
+    /// feature would read.
     object_delete_supported: bool,
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`); `None` is no cap. Enforced on the
     /// HTTP management plane only, in the parent process.
@@ -617,13 +618,13 @@ impl ExecCtx {
         self.secrets_mount_pattern.as_deref()
     }
 
-    /// Is `object_path` under the configured secrets mount (ADR-0087 D3)? Always
-    /// `false` when no mount is configured.
     /// The mode a verb's own delete runs in (ADR-0199 D6): see [`data::CascadeMode::for_verb_delete`].
     pub(crate) fn verb_delete_mode(&self) -> CascadeMode {
         CascadeMode::for_verb_delete(self.object_binding)
     }
 
+    /// Is `object_path` under the configured secrets mount (ADR-0087 D3)? Always
+    /// `false` when no mount is configured.
     pub(crate) fn is_secret_mount_path(&self, object_path: &str) -> bool {
         self.secrets_mount_pattern.as_deref().is_some_and(|pat| crate::secrets::mount_matches(pat, object_path))
     }
@@ -2039,15 +2040,12 @@ fn persist_object_data_checked(
     if atomic {
         // The call refused a delete in this frame; a flag set anyway is refused rather than dropped.
         if d.deleted {
-            return Err(InvokeError::Refused {
-                code: "unsupported-consistency".into(),
-                detail: "delete is not yet admitted where an invocation's writes commit together".into(),
-            });
+            return Err(InvokeError::Refused { code: ATOMIC_DELETE_CODE.into(), detail: ATOMIC_DELETE_DETAIL.into() });
         }
         return persist_atomic(ctx, d, principal);
     }
-    // A bound delete is decided first and alone (Q12): a refusal fails the invocation and commits none of the
-    // frame's writes, shared state included.
+    // A bound delete is decided first and alone: a refusal fails the invocation and commits none of the frame's
+    // writes, shared state included.
     if d.deleted {
         commit_bound_delete(ctx, d, principal)?;
     }
@@ -2503,13 +2501,16 @@ fn commit_locked(
         body()
     });
     match r {
-        Err(e) if !entered => {
-            // The coordinator's own error names its failure (a timeout, a refused connection); it carries no caller data.
-            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: object-data commit failed: the write locks could not be taken ({})", lock_error_text(&e));
-            Err(commit_store_failure())
-        }
+        Err(e) if !entered => Err(lock_failure(&e)),
         other => other,
     }
+}
+
+/// A commit whose write locks could not be taken: logged, and a store failure to the caller.
+fn lock_failure(e: &InvokeError) -> InvokeError {
+    // The coordinator's own error names its failure (a timeout, a refused connection); it carries no caller data.
+    tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: object-data commit failed: the write locks could not be taken ({})", lock_error_text(e));
+    commit_store_failure()
 }
 
 /// The operator log line of a commit the object-count cap discarded.
@@ -3454,7 +3455,7 @@ impl HostState {
         self.write_refusal()?;
         refuse_unstorable(None, &name, &[&value])?;
         self.bound_scope_refusal(&name)?;
-        if self.bound_deleted() {
+        if self.path_closed(&self.bound_write_target(&name)) {
             return Err(write_after_delete_refusal());
         }
         // Decide first (immutable view of the buffer + the shared enforcement core),
@@ -4229,47 +4230,39 @@ impl HostState {
     }
 }
 
-// object.get / object.set — gated, ACL- and scope-aware data access (ADR-0023).
-// The interface is only linked for verbs whose world imports `object`, and is
-// additionally gated on the EFFECTIVE (attenuated) capability set, mirroring
-// `compose`. Reads/writes operate on the bound object `this`; the authorization
-// (whole-object `$policy`, per-property scope/`final`/ACL resolved REGISTRY-WIDE,
-// using the OBJECT's `$owner`) is the SAME decision core the data plane applies —
-// `ExecCtx::buffered_prop_read`/`buffered_prop_write_check` mirror
-// `read_object`/`write_object_props` (C1) — so the capability can never read or
-// write what the runs-as-caller could not. The VALUES are served from this
 // ---- delete and delete-at (feature `object-delete`, restactd#2234) -----------------------------------------
 //
-// Each decision the design left open is one small function here, so a ruling that goes the other way changes one
-// function and not the call sites.
+// Each refusal rule is one small function here, shared by every call site.
 
-/// Q3: a write to a path this frame deleted is a conflict, and the path stays closed for the rest of the frame.
+/// A write to a path this frame deleted is a conflict, and the path stays closed for the rest of the frame. A
+/// bound delete closes only the bound object's own path: a `shared` member of the verb lives on its definition
+/// object (`bound_write_target`), so it stays readable and writable after the delete.
 fn write_after_delete_refusal() -> InvocationError {
     ie("conflict", "the object was deleted earlier in this invocation".into())
 }
 
-/// Q3: a removal, delete or remove-bytes of a path this frame deleted finds nothing (the draft's removal rule).
+/// A removal, delete or remove-bytes of a path this frame deleted finds nothing (the draft's removal rule).
 fn removal_after_delete_refusal() -> InvocationError {
     ie("not-found", "object not found".into())
 }
 
-/// Q4: no verb deletes an object in a secrets mount, whose delete purges a backend value. Judged from the path
-/// alone, so an existing and a free mount path answer alike.
+/// No verb deletes an object in a secrets mount, whose delete purges a backend value. Judged from the path alone,
+/// so an existing and a free mount path answer alike.
 fn mount_delete_refusal() -> InvocationError {
     ie("forbidden", "an object in the secrets mount is not deleted by a verb".into())
 }
 
-/// ATOMIC-1 interim: a delete in an atomic frame is refused until it can join the atomic write set.
+/// A delete in an atomic frame is refused until it can join the atomic write set. The call and the atomic commit
+/// refuse it with the same code and detail.
+const ATOMIC_DELETE_CODE: &str = "unsupported-consistency";
+const ATOMIC_DELETE_DETAIL: &str = "delete and delete-at are not yet admitted where an invocation's writes commit \
+     together (the atomic-invocation level, or an HTTP verb's call tree)";
+
 fn atomic_delete_refusal() -> InvocationError {
-    ie(
-        "unsupported-consistency",
-        "delete and delete-at are not yet admitted where an invocation's writes commit together (the \
-         atomic-invocation level, or an HTTP verb's call tree)"
-            .to_string(),
-    )
+    ie(ATOMIC_DELETE_CODE, ATOMIC_DELETE_DETAIL.to_string())
 }
 
-/// Q12: a bound delete the commit refuses fails the invocation, and the frame's other bound writes are not committed.
+/// A bound delete the commit refuses fails the invocation, and the frame's other bound writes are not committed.
 /// A target that is gone by then (deleted by another writer, or no longer readable) is a conflict, not a verb `not-found`.
 fn commit_time_not_found() -> InvokeError {
     InvokeError::Refused {
@@ -4279,24 +4272,22 @@ fn commit_time_not_found() -> InvokeError {
 }
 
 /// The bound delete at commit (conditional level): the shared delete body under the object's lock, before any
-/// other write of the frame, so a refusal commits none of them (Q12). A create cancelled in this frame stores
-/// nothing, publishes nothing and fires nothing.
+/// other write of the frame, so a refusal commits none of them. A create cancelled in this frame stores nothing,
+/// publishes nothing and fires nothing.
 fn commit_bound_delete(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     if d.pending_create {
         return Ok(());
     }
     match ctx.object_delete_as(&d.object_path, principal, ctx.verb_delete_mode(), None) {
         Err(InvokeError::NotFound) => Err(commit_time_not_found()),
+        // The delete body returns no trap of its own, so one here is the coordinator failing to take the object's
+        // lock: a store failure at commit, as for every other commit.
+        Err(e @ InvokeError::Trap(_)) => Err(lock_failure(&e)),
         other => other,
     }
 }
 
 impl HostState {
-    /// This frame deleted the bound object.
-    fn bound_deleted(&self) -> bool {
-        self.data.as_ref().is_some_and(|d| d.deleted)
-    }
-
     /// This frame deleted `path`, the bound object or another.
     fn path_closed(&self, path: &str) -> bool {
         self.data.as_ref().is_some_and(|d| d.closed_paths.contains(path))
@@ -4312,7 +4303,11 @@ impl HostState {
         Ok(())
     }
 
-    fn refuse_mount_delete(&self, path: &str) -> std::result::Result<(), InvocationError> {
+    /// The refusals decided from the path alone: a reserved delegation path (the data plane answers it as absent and
+    /// every other verb write refuses it) and a path in a secrets mount.
+    fn delete_path_refusal(&self, path: &str) -> std::result::Result<(), InvocationError> {
+        data::write_stateless_refusal(&self.ctx.registry, path, &crate::store::Attrs::new())
+            .map_err(invoke_error_to_ie)?;
         if self.ctx.is_secret_mount_path(path) {
             return Err(mount_delete_refusal());
         }
@@ -4327,7 +4322,7 @@ impl HostState {
         let Some(path) = self.data.as_ref().map(|d| d.object_path.clone()) else {
             return Err(ie("forbidden", "object-data state unavailable".into()));
         };
-        self.refuse_mount_delete(&path)?;
+        self.delete_path_refusal(&path)?;
         self.scope_refusal(&path)?;
         {
             let Some(d) = self.data.as_ref() else {
@@ -4348,6 +4343,8 @@ impl HostState {
             }
         }
         if let Some(d) = self.data.as_mut() {
+            // A blob staged by `set-bytes` goes with the object: the residency ledger drops its hold now.
+            self.call_stack.release_hold(&mut d.blob_holds, &path);
             d.deleted = true;
             d.closed_paths.insert(path);
             d.instance_attrs.clear();
@@ -4369,7 +4366,7 @@ impl HostState {
         if self.data.as_ref().is_some_and(|d| d.object_path == path) {
             return self.delete_value();
         }
-        self.refuse_mount_delete(&path)?;
+        self.delete_path_refusal(&path)?;
         self.scope_refusal(&path)?;
         if self.path_closed(&path) {
             return Err(removal_after_delete_refusal());
@@ -4390,6 +4387,15 @@ impl HostState {
     }
 }
 
+// object.get / object.set — gated, ACL- and scope-aware data access (ADR-0023).
+// The interface is only linked for verbs whose world imports `object`, and is
+// additionally gated on the EFFECTIVE (attenuated) capability set, mirroring
+// `compose`. Reads/writes operate on the bound object `this`; the authorization
+// (whole-object `$policy`, per-property scope/`final`/ACL resolved REGISTRY-WIDE,
+// using the OBJECT's `$owner`) is the SAME decision core the data plane applies —
+// `ExecCtx::buffered_prop_read`/`buffered_prop_write_check` mirror
+// `read_object`/`write_object_props` (C1) — so the capability can never read or
+// write what the runs-as-caller could not. The VALUES are served from this
 // invocation's buffered snapshot (read-your-writes; merged back on success).
 impl rest_act::plugin::object::Host for HostState {
     fn path(&mut self) -> Option<String> {
@@ -4494,7 +4500,7 @@ impl rest_act::plugin::object::Host for HostState {
         }
         // Before the stateful step 4 below, so a target outside the scope answers alike whether or not it exists.
         self.bound_scope_refusal(&name)?;
-        if self.bound_deleted() {
+        if self.path_closed(&self.bound_write_target(&name)) {
             return Err(removal_after_delete_refusal());
         }
         let decision = {
@@ -8053,6 +8059,25 @@ impl CallStack {
         }
         if let Some(h) = l.paths.get_mut(path) {
             let (booked, base) = (h.0.clone(), std::mem::take(&mut h.1));
+            if let Some(c) = l.credit.get_mut(&booked) {
+                *c = c.saturating_sub(base);
+            }
+        }
+    }
+
+    /// A frame drops its own hold on `path` before it ends: the blob it staged there will not land, so the bytes
+    /// leave `through` and the path's credit is released with its last hold.
+    fn release_hold(&self, holds: &mut HashMap<String, (String, u64, String)>, path: &str) {
+        let Some((owner, len, _)) = holds.remove(path) else { return };
+        let mut l = self.inflight.lock_safe();
+        if let Some(t) = l.through.get_mut(&owner) {
+            *t = t.saturating_sub(len);
+        }
+        let Some(h) = l.paths.get_mut(path) else { return };
+        h.2 = h.2.saturating_sub(1);
+        if h.2 == 0 {
+            let (booked, base) = (h.0.clone(), h.1);
+            l.paths.remove(path);
             if let Some(c) = l.credit.get_mut(&booked) {
                 *c = c.saturating_sub(base);
             }

@@ -33,7 +33,7 @@ use tower::ServiceExt;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
-use crate::policy::ObjectBinding;
+use crate::policy::{ObjectBinding, PropAcl, PropScope, PropertyDef, Subject};
 use crate::store::Store;
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
@@ -315,6 +315,18 @@ impl Fx {
             s.limits.wall_clock_ms = 60_000;
             s
         };
+        // Objects under `{root}/sh/` run a verb that declares a `shared` member, which lives on the definition object.
+        let mut shared = granted(VerbKind::Action, true);
+        shared.data_properties = vec![PropertyDef {
+            name: "cnt".into(),
+            scope: PropScope::Shared,
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: false,
+            acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+        }];
+        exec.register_native_verb(&format!("{root}/sh/{{id}}:run"), shared, interpreter());
         for pattern in [format!("{root}/{{id}}"), format!("{root}/notes/{{id}}")] {
             exec.register_native_verb(&format!("{pattern}:run"), granted(VerbKind::Action, true), interpreter());
             exec.register_native_verb(&format!("{pattern}:frun"), granted(VerbKind::Function, true), interpreter());
@@ -658,6 +670,34 @@ async fn od_delete_at_unaddressable_forbidden() {
     }
 }
 
+/// The reserved delegation paths are refused as set-at refuses them, whether or not an object is stored there, and
+/// nothing is removed.
+async fn od_delete_at_reserved_delegation_path_forbidden() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let mut seen = Vec::new();
+        for (path, stored) in
+            [("tokens/grants/od-g1", true), ("tokens/exchange", true), ("tokens/grants/od-free", false)]
+        {
+            if stored {
+                fx.seed_raw(path, "alice", json!({"a":"1"}), OPEN);
+            }
+            let out = fx.run("alice", "run", &fx.home(), &format!("delat {path}\nsetat {path} a v"));
+            seen.push((path, stored, out, fx.exists(path)));
+            if stored {
+                let _ = fx.st.store.delete_attrs(path);
+            }
+        }
+        for (path, stored, out, exists) in seen {
+            assert_eq!(code(&out[0]), "forbidden", "[{n}] delat {path}: {out:?}");
+            assert!(msg(&out[0]).contains("reserved path"), "[{n}] {path}: {out:?}");
+            assert_eq!(out[0], out[1], "[{n}] delat answers {path} as set-at does: {out:?}");
+            assert_eq!(exists, stored, "[{n}] {path}: nothing was removed and nothing created");
+        }
+    }
+}
+
 /// A function verb has no side effects: all four calls are refused and nothing is buffered.
 async fn od_function_calls_are_forbidden_side_effect() {
     for b in backends() {
@@ -785,6 +825,7 @@ fn od_answers_and_authority_cases() {
         od_delete_at_non_reader_same_answer_as_absent,
         od_delete_at_reader_without_delete_is_forbidden,
         od_delete_at_unaddressable_forbidden,
+        od_delete_at_reserved_delegation_path_forbidden,
         od_function_calls_are_forbidden_side_effect,
         od_without_object_grant_is_forbidden,
         od_write_scope_refuses_before_existence,
@@ -917,6 +958,34 @@ async fn od_write_after_delete_conflict() {
     }
 }
 
+/// A bound delete closes only the deleted path: the verb's `shared` members live on its definition object, so they
+/// stay readable and writable, commit with the frame, and the object's own members are closed.
+async fn od_bound_delete_leaves_shared_members_writable() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let o = fx.p("sh/bound");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let out = fx.run(
+            "alice",
+            "run",
+            &o,
+            "set cnt 1\ndel\nget cnt\nset cnt 2\nget cnt\nrm cnt\nset cnt 3\nset a 9\nrm a\nget a",
+        );
+        assert_eq!(
+            &out[..7],
+            ["ok", "ok", "1", "ok", "2", "ok", "ok"],
+            "[{n}] shared member after the delete: {out:?}"
+        );
+        assert_eq!(code(&out[7]), "conflict", "[{n}] the object's own member is closed: {out:?}");
+        assert_eq!(code(&out[8]), "not-found", "[{n}] {out:?}");
+        assert_eq!(out[9], "<none>", "[{n}] {out:?}");
+        assert!(!fx.exists(&o), "[{n}] the object is gone");
+        let shared = fx.st.store.get_attrs(&format!("@shared/{}/sh/{{id}}", fx.root)).expect("shared state");
+        assert_eq!(shared.get("cnt"), Some(&json!("3")), "[{n}] the shared write committed with the frame: {shared:?}");
+    }
+}
+
 #[test]
 fn od_buffering_and_commit_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -929,6 +998,7 @@ fn od_buffering_and_commit_cases() {
         od_set_then_delete_discards_writes,
         od_second_delete_and_removals_after_delete_not_found,
         od_write_after_delete_conflict,
+        od_bound_delete_leaves_shared_members_writable,
     );
 }
 
