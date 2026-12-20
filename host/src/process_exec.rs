@@ -6165,6 +6165,107 @@ mod tests {
         );
     }
 
+    // ---- restactd#2234: a worker's verb-side delete reaches the parent's bus as a real onDelete ----
+    //
+    // Assumed wire: a captured event is the array [topic, name, data, by_verb, read_set] where read_set is the
+    // PreDeleteRead::encode() string of an onDelete (absent or null for every other event).
+
+    #[cfg(unix)]
+    #[test]
+    fn the_worker_ondelete_cases() {
+        fn the_set(sub: &str) -> crate::policy::PreDeleteRead {
+            crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Sub(sub.to_string())])
+        }
+        fn alice() -> Principal {
+            Principal { subject: Some("alice".into()), ..Default::default() }
+        }
+        fn first_live(rx: &mut crate::events::LiveReceiver) -> Option<crate::events::Event> {
+            rx.try_recv().ok()
+        }
+        /// odi_captured_ondelete_carries_read_set_roundtrip: the capture record of an onDelete keeps its encoded
+        /// read set where the worker's reply serializes it.
+        fn odi_captured_ondelete_carries_read_set_roundtrip() {
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(tempfile::tempdir().unwrap().path())).unwrap());
+            let exec = WasmtimeExecutor::new(store).unwrap();
+            let bus = exec.event_bus();
+            bus.start_capture();
+            let set = Arc::new(the_set("alice"));
+            assert!(bus.publish_delete_checked("wk/od/cap", "onDelete", "{}", set.clone()).is_ok());
+            let drained = bus.drain_captured();
+            assert_eq!(drained.len(), 1, "{drained:?}");
+            let wire = serde_json::to_value(&drained[0]).expect("a captured event serializes");
+            let arr = wire.as_array().expect("an array on the wire");
+            assert_eq!(arr[1], "onDelete");
+            assert_eq!(arr.get(4).and_then(|v| v.as_str()), Some(set.encode()), "the read set rides the capture: {wire}");
+        }
+        /// odi_parent_accepts_unmarked_worker_ondelete: the host's own onDelete is a lifecycle event like onChange,
+        /// and the parent publishes it with the set the worker captured.
+        fn odi_parent_accepts_unmarked_worker_ondelete() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([["wk/od/ok", "onDelete", "{}", false, set.encode()]]));
+            let (pe, _dir) = stub_worker(&reply);
+            let (_, mut rx) = pe.inner.event_bus().subscribe("wk/od/ok", 0);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            assert_eq!(replay_names(&pe, "wk/od/ok"), vec!["onDelete"], "the unmarked onDelete was dropped");
+            let ev = first_live(&mut rx).expect("a live subscriber receives it");
+            let got = ev.pre_delete_read.as_deref().expect("the read set survives the hop");
+            assert!(got.admits(&alice()), "the reader named in the set is admitted");
+            assert!(!got.admits(&Principal { subject: Some("bob".into()), ..Default::default() }), "and only that reader");
+        }
+        /// odi_parent_still_refuses_other_unmarked_events: only onCreate, onChange and onDelete pass unmarked; a verb
+        /// still cannot publish onDelete (reserved) or any other server name.
+        fn odi_parent_still_refuses_other_unmarked_events() {
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/od/say", "say", "{}", false],
+                ["wk/od/gap", "gap", "{}", false],
+                ["wk/od/forged", "onDelete", "{}", true, set.encode()],
+                ["wk/od/ok", "onDelete", "{}", false, set.encode()]
+            ]);
+            let (pe, _dir) = stub_worker(&events_reply(events));
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            for t in ["wk/od/say", "wk/od/gap", "wk/od/forged"] {
+                assert!(replay_names(&pe, t).is_empty(), "{t} was forwarded");
+            }
+            assert_eq!(replay_names(&pe, "wk/od/ok"), vec!["onDelete"], "control: the lifecycle onDelete passes");
+        }
+        /// odi_parent_bad_read_set_fails_closed: a set that does not decode is published as deny_all, never widened.
+        fn odi_parent_bad_read_set_fails_closed() {
+            let events = serde_json::json!([["wk/od/bad", "onDelete", "{}", false, "{not a set"]]);
+            let (pe, _dir) = stub_worker(&events_reply(events));
+            let (_, mut rx) = pe.inner.event_bus().subscribe("wk/od/bad", 0);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let ev = first_live(&mut rx).expect("the event is still published");
+            let got = ev.pre_delete_read.as_deref().expect("with a set");
+            assert!(!got.admits(&alice()) && !got.admits(&Principal::anonymous()), "an undecodable set admits no one");
+        }
+        /// odi_worker_tombstone_reports_pending_and_parent_replaces: a tombstone the worker stored as pending is
+        /// reported in pending_marks and replaced by the parent with a real mark (ADR-0158 D4, D11).
+        fn odi_worker_tombstone_reports_pending_and_parent_replaces() {
+            let reply = serde_json::json!({
+                "ok": true, "output_b64": "", "consumed_fuel": 0, "events": [], "pending_marks": ["wk/tomb"]
+            })
+            .to_string();
+            let (pe, _dir) = stub_worker(&reply);
+            let epoch = pe.inner.event_bus().replay_mark().expect("an in-process bus has a mark").0;
+            let key = crate::replay_floor::tombstone_key("wk/tomb");
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert(crate::replay_floor::ATTR.to_string(), format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into());
+            pe.inner.store().put_attrs(&key, &attrs).unwrap();
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let after = pe.inner.store().get_attrs(&key).unwrap();
+            let mark = after.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).expect("a mark stays");
+            assert!(!crate::replay_floor::is_pending(mark), "the parent replaced the worker's pending tombstone: {mark}");
+        }
+        crate::tests::test_support::run_cases!(
+            odi_captured_ondelete_carries_read_set_roundtrip,
+            odi_parent_accepts_unmarked_worker_ondelete,
+            odi_parent_still_refuses_other_unmarked_events,
+            odi_parent_bad_read_set_fails_closed,
+            odi_worker_tombstone_reports_pending_and_parent_replaces,
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_parent_drops_worker_cases() {

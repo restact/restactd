@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080 (restactd#2234 sessions: 9231).
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
+# Verb-side object delete and binary-value removal (restactd#2234): object.delete / delete-at (feature
+# object-delete) and object.remove-bytes / remove-bytes-at (feature object-binary-write), over HTTP.
+#
+# Legs (each boots its own HS256 host, with policy inheritance on):
+#   in-process, implicit binding, conditional | in-process, strict binding, conditional |
+#   in-process, implicit binding, atomic-invocation | RESTACT_ISOLATION=process, implicit | process, strict |
+#   PostgreSQL (when RESTACT_DATABASE_URL is set).
+# Sections per leg: discovery; delete-at and bound delete (success, 404, 403); trap-after-delete per
+# consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; governing
+# anchor; one onDelete event and one onDelete hook run; remove-bytes (content type flips, no-op ETag).
+# The Wasm cells need examples/obj-remove-probe (scripts/build-examples.sh); the hook cell needs the JS runner.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT" || exit 2
+TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000
+JA='Content-Type: application/json'
+PASS=0; FAIL=0; SKIPPED=0; HOST=; DATA=; run_dir_init object-delete; LOG="$RUN_DIR/host.log"
+JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+RM_PROBE=examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm
+SECRET="object-delete-secret-$$-padding-to-32-bytes"
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+skip() { SKIPPED=$((SKIPPED+1)); printf '  \033[33mSKIP\033[0m %s\n' "$*"; }
+code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d - wanted $w, got $c"; }
+body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d - wanted *$w*, got '$g'";; esac; }
+has() { case "$3" in *"$2"*) ok "$1";; *) bad "$1 - wanted *$2*, got '$3'";; esac; }
+hasnt() { case "$3" in *"$2"*) bad "$1 - '$2' unexpectedly present in '$3'";; *) ok "$1";; esac; }
+eq() { [ "$2" = "$3" ] && ok "$1" || bad "$1 - '$2' vs '$3'"; }
+etag_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'; }
+ctype_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($1)=="content-type:"{print $2}'; }
+
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
+cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
+trap cleanup EXIT
+
+start_host() {
+  stop_host
+  curl -sf "$B/healthz" >/dev/null 2>&1 && { bad "something already answers on $B; refusing to reuse it"; return 1; }
+  [ -n "$DATA" ] && rm -rf "$DATA"
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-odel.XXXXXX")"
+  env RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  test_host_adopt "$HOST" "$RESTACT_TEST_PORT" 2>/dev/null || true
+  for _ in $(seq 1 3000); do
+    curl -sf "$B/healthz" >/dev/null 2>&1 && return 0
+    kill -0 "$HOST" 2>/dev/null || break
+    sleep 0.1
+  done
+  bad "host failed to start (see $LOG)"; stop_host; return 1
+}
+
+mint() { RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd token mint --sub "$1"; }
+
+say "Build host"
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+HAVE_JS=0; [ -f "$JS_RUNNER" ] && HAVE_JS=1
+if [ "$HAVE_JS" = 0 ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then echo "FAIL: JS runner missing ($JS_RUNNER) and RESTACT_REQUIRE_JS=1" >&2; exit 2; fi
+[ -f "$RM_PROBE" ] || { echo "FAIL: obj-remove-probe is not built ($RM_PROBE): run scripts/build-examples.sh" >&2; exit 2; }
+
+# probe TOKEN OBJECT OPS: run the Wasm probe's script on OBJECT as TOKEN's subject (one command per line).
+probe() { curl -gs -X POST -H "Authorization: Bearer $1" -H 'Content-Type: text/plain' --data-binary "$3" "$B/act/$2:wrun"; }
+put() { curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $1" -H "$JA" -d "$3" "$B/act/$2"; }
+OPEN='"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
+PUBREAD='"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}'
+OWNONLY='"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+ANCHOR='"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}'
+NL=$'\n'
+
+delete_matrix() {
+  local p="$1" level="$2" binding="$3" A B2 line abs hid sse e0 e1
+  A="$(mint alice)"; B2="$(mint bob)"
+  local AH=(-H "Authorization: Bearer $A") BH=(-H "Authorization: Bearer $B2")
+  say "[$p] discovery and setup"
+  body "[$p] discovery advertises object-delete" '"object-delete"' "$B/.well-known/restact"
+  body "[$p] discovery advertises object-binary-write" '"object-binary-write"' "$B/.well-known/restact"
+  code "[$p] seed the pattern's root $p" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/$p"
+  code "[$p] deploy the probe as $p/{id}:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+    "$B/act/modules?verb=$p/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"
+  code "[$p] seed $p/home" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/$p/home"
+
+  say "[$p] delete-at and bound delete"
+  put "$A" "$p/t1" '{"a":"1",'"$OPEN"'}' >/dev/null
+  line="$(probe "$A" "$p/home" "delat $p/t1${NL}getat $p/t1 a")"
+  eq "[$p] owner's delat deletes, a later read sees none" "ok${NL}<none>" "$line"
+  code "[$p] the data plane agrees: GET is 404" 404 "${AH[@]}" "$B/act/$p/t1"
+  abs="$(probe "$A" "$p/home" "delat $p/free")"
+  has "[$p] delat of a free path is not-found" "ERR:not-found" "$abs"
+  put "$A" "$p/hidden" '{"a":"1",'"$OWNONLY"'}' >/dev/null
+  hid="$(probe "$B2" "$p/home" "delat $p/hidden")"
+  abs="$(probe "$B2" "$p/home" "delat $p/free")"
+  eq "[$p] a non-reader gets the free-path answer" "${abs//$p\/free/<P>}" "${hid//$p\/hidden/<P>}"
+  code "[$p] ...and the hidden object stands" 200 "${AH[@]}" "$B/act/$p/hidden"
+  put "$A" "$p/readable" '{"a":"1",'"$PUBREAD"'}' >/dev/null
+  has "[$p] a reader without delete authority is forbidden" "ERR:forbidden" "$(probe "$B2" "$p/home" "delat $p/readable")"
+  code "[$p] ...and the object stands" 200 "${AH[@]}" "$B/act/$p/readable"
+  has "[$p] an unaddressable path is forbidden" "ERR:forbidden" "$(probe "$A" "$p/home" "delat @shared/x")"
+  put "$A" "$p/t2" '{"a":"1",'"$OPEN"'}' >/dev/null
+  eq "[$p] a bound del succeeds" "ok" "$(probe "$A" "$p/t2" "del")"
+  code "[$p] ...and GET is 404" 404 "${AH[@]}" "$B/act/$p/t2"
+
+  say "[$p] trap after delete ($level)"
+  put "$A" "$p/t3" '{"a":"1",'"$OPEN"'}' >/dev/null
+  probe "$A" "$p/t3" "del${NL}fail" >/dev/null
+  code "[$p] a trap after a bound del leaves the object" 200 "${AH[@]}" "$B/act/$p/t3"
+  put "$A" "$p/t4" '{"a":"1",'"$OPEN"'}' >/dev/null
+  probe "$A" "$p/home" "delat $p/t4${NL}fail" >/dev/null
+  if [ "$level" = atomic-invocation ]; then
+    code "[$p] atomic: a trap after delat leaves the object" 200 "${AH[@]}" "$B/act/$p/t4"
+  else
+    code "[$p] conditional: delat commits at the call, a later trap keeps it deleted" 404 "${AH[@]}" "$B/act/$p/t4"
+  fi
+  put "$A" "$p/t5" '{"a":"1",'"$OPEN"'}' >/dev/null
+  has "[$p] a write after a bound del is a conflict" "ERR:conflict" "$(probe "$A" "$p/t5" "del${NL}set x 1" | tail -n1)"
+  put "$A" "$p/t6" '{"a":"1",'"$OPEN"'}' >/dev/null
+  has "[$p] a second del is not-found" "ERR:not-found" "$(probe "$A" "$p/t6" "del${NL}del" | tail -n1)"
+
+  say "[$p] strict binding and records under a pattern ($binding)"
+  put "$A" "$p/sx" '{"a":"1",'"$OPEN"'}' >/dev/null
+  code "[$p] deploy $p/sx:v" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+    "$B/act/modules?verb=$p/sx:v&kind=action&exec=public&object=allow&$WALL"
+  if [ "$binding" = strict ]; then
+    has "[$p] strict: a caller without delete authority never sees object-binding" "ERR:forbidden" "$(probe "$B2" "$p/home" "delat $p/sx")"
+    line="$(probe "$A" "$p/home" "delat $p/sx")"
+    has "[$p] strict: delat of an object with a bound verb is object-binding" "ERR:object-binding" "$line"
+    hasnt "[$p] strict: the detail names no verb" ":v" "$line"
+    code "[$p] strict: the object remains" 200 "${AH[@]}" "$B/act/$p/sx"
+    code "[$p] strict: the verb remains" 200 "${AH[@]}" "$B/act/$p/sx:v/code"
+    code "[$p] deploy $p/notes/{id}:archive" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+      "$B/act/modules?verb=$p/notes/%7Bid%7D:archive&kind=action&exec=public&object=allow&$WALL"
+    put "$A" "$p/notes/42" '{"a":"1",'"$OPEN"'}' >/dev/null
+    eq "[$p] strict: a record under a pattern deletes" "ok" "$(probe "$A" "$p/home" "delat $p/notes/42")"
+    code "[$p] strict: and the pattern verb remains" 200 "${AH[@]}" "$B/act/$p/notes/%7Bid%7D:archive/code"
+  else
+    eq "[$p] implicit: delat succeeds with a bound verb" "ok" "$(probe "$A" "$p/home" "delat $p/sx")"
+    code "[$p] implicit: the object is gone" 404 "${AH[@]}" "$B/act/$p/sx"
+  fi
+
+  say "[$p] governing anchor"
+  put "$A" "$p/anc" '{"k":"v",'"$ANCHOR"'}' >/dev/null
+  put "$A" "$p/anc/kid" '{"k":"v"}' >/dev/null
+  has "[$p] a governed descendant refuses delat" "ERR:governing-anchor" "$(probe "$A" "$p/home" "delat $p/anc")"
+  code "[$p] the data plane refuses alike" 409 "${AH[@]}" -X DELETE "$B/act/$p/anc"
+  code "[$p] nothing was removed" 200 "${AH[@]}" "$B/act/$p/anc"
+  put "$A" "$p/anc2" '{"k":"v",'"$ANCHOR"'}' >/dev/null
+  eq "[$p] a marked anchor with nothing below deletes" "ok" "$(probe "$A" "$p/home" "delat $p/anc2")"
+  code "[$p] ...and is gone" 404 "${AH[@]}" "$B/act/$p/anc2"
+
+  say "[$p] one onDelete event"
+  put "$A" "$p/ev" '{"a":"1",'"$OPEN"'}' >/dev/null
+  curl -gsN -H "Authorization: Bearer $A" -H 'Accept: text/event-stream' --max-time 6 "$B/act/$p/ev" >"$RUN_DIR/sse-$p.txt" 2>/dev/null &
+  sse=$!
+  sleep 1
+  probe "$A" "$p/home" "delat $p/ev" >/dev/null
+  wait "$sse" 2>/dev/null
+  eq "[$p] a subscriber sees exactly one onDelete" "1" "$(grep -c 'onDelete' "$RUN_DIR/sse-$p.txt")"
+
+  if [ "$HAVE_JS" = 1 ]; then
+    say "[$p] onDelete hook fires once"
+    put "$A" "$p/hits" '{"n":"0","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' >/dev/null
+    code "[$p] deploy the onDelete hook" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' \
+      --data-binary 'function invoke(i){ var n=Number(obj.getAt("'"$p"'/hits","n")||"0")+1; obj.setAt("'"$p"'/hits","n",String(n)); return "ran"; }' \
+      "$B/act/modules?verb=$p/%7Bid%7D:onDelete&kind=action&lang=text/javascript&exec=public&object=allow&$WALL"
+    put "$A" "$p/hk" '{"a":"1",'"$OPEN"'}' >/dev/null
+    probe "$A" "$p/home" "delat $p/hk" >/dev/null
+    sleep 1
+    body "[$p] the hook ran once" '"n":"1"' "${AH[@]}" "$B/act/$p/hits"
+  else
+    skip "[$p] onDelete hook: JS runner not built (scripts/build-js-runner.sh)"
+  fi
+
+  say "[$p] remove-bytes"
+  code "[$p] binary PUT" 201 "${AH[@]}" -X PUT -H 'Content-Type: image/png' --data-binary 'png-bytes' "$B/act/$p/bin"
+  eq "[$p] served as the stored type" "image/png" "$(ctype_of "${AH[@]}" "$B/act/$p/bin")"
+  eq "[$p] rmb succeeds" "ok" "$(probe "$A" "$p/bin" "rmb")"
+  has "[$p] GET serves JSON again" "application/json" "$(ctype_of "${AH[@]}" "$B/act/$p/bin")"
+  code "[$p] the owner is kept: bob may not write it" 403 "${BH[@]}" -X PUT -H "$JA" -d '{"z":"1"}' "$B/act/$p/bin"
+  put "$A" "$p/nobin" '{"a":"1",'"$OPEN"'}' >/dev/null
+  e0="$(etag_of "${AH[@]}" "$B/act/$p/nobin")"
+  eq "[$p] rmb with no blob succeeds" "ok" "$(probe "$A" "$p/nobin" "rmb")"
+  e1="$(etag_of "${AH[@]}" "$B/act/$p/nobin")"
+  eq "[$p] ...and leaves the ETag" "$e0" "$e1"
+  put "$A" "$p/hid-bin" '{"a":"1",'"$OWNONLY"'}' >/dev/null
+  hid="$(probe "$B2" "$p/home" "rmbat $p/hid-bin")"
+  abs="$(probe "$B2" "$p/home" "rmbat $p/free-bin")"
+  eq "[$p] rmbat answers a non-reader as it does a free path" "${abs//$p\/free-bin/<P>}" "${hid//$p\/hid-bin/<P>}"
+}
+
+run_leg() { # run_leg LABEL LEVEL BINDING ENV...
+  local label="$1" level="$2" binding="$3"; shift 3
+  say "=== leg: $label ==="
+  start_host RESTACT_CONSISTENCY="$level" RESTACT_OBJECT_BINDING="$binding" "$@" || return 1
+  delete_matrix "$label" "$level" "$binding"
+  stop_host
+}
+
+run_leg "inproc-implicit"  conditional        implicit
+run_leg "inproc-strict"    conditional        strict
+run_leg "inproc-atomic"    atomic-invocation  implicit
+run_leg "iso-implicit"     conditional        implicit RESTACT_ISOLATION=process
+run_leg "iso-strict"       conditional        strict   RESTACT_ISOLATION=process
+if [ -n "${RESTACT_DATABASE_URL:-}" ]; then
+  run_leg "pg-implicit" conditional implicit RESTACT_DATABASE_URL="$RESTACT_DATABASE_URL"
+else
+  skip "PostgreSQL leg: RESTACT_DATABASE_URL is not set"
+fi
+
+say "Results: $PASS passed, $FAIL failed, $SKIPPED skipped ($((PASS+FAIL)) cells)"
+[ "$FAIL" -eq 0 ] || exit 1
