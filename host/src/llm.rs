@@ -1221,8 +1221,8 @@ fn build_anthropic_request(model: &str, req: &CompletionRequest, max_output_toke
 
 /// Parse the `anthropic-messages/v1` response (the LLM Providers registry):
 /// `{content[{type:"text", text}], model, stop_reason, usage}`. Text content
-/// blocks only — a non-text block is dropped from `text` silently (the
-/// registry's own wording). A non-2xx status, a truncated body (D6), or a
+/// blocks only; a block left out of `text` sets `dropped_content` (the
+/// registry row). A non-2xx status, a truncated body (D6), or a
 /// non-JSON body all refuse `llm-upstream-error` with a BOUNDED, SCRUBBED
 /// excerpt — never the raw body.
 fn parse_anthropic_response(
@@ -1251,7 +1251,10 @@ fn parse_anthropic_response(
         EgressError::new(LLM_UPSTREAM_ERROR, format!("the provider's response was not valid JSON: {}", excerpt()))
             .with_metering(resp.metering.clone())
     })?;
-    let is_text = |b: &Value| b.get("type").and_then(Value::as_str) == Some("text");
+    // A text block whose `text` is not a string is left out too, so it counts as dropped.
+    let is_text = |b: &Value| {
+        b.get("type").and_then(Value::as_str) == Some("text") && b.get("text").is_some_and(Value::is_string)
+    };
     let dropped_content = v.get("content").and_then(Value::as_array).is_some_and(|blocks| !blocks.iter().all(is_text));
     let text = v
         .get("content")
@@ -2700,6 +2703,27 @@ mod tests {
             assert!(out.dropped_content, "an empty text must be distinguishable from an empty-but-complete one");
             assert_eq!(out.stop_reason, "other", "dropped content does not change stop-reason normalization");
         }
+        fn thinking_and_malformed_text_blocks_report_dropped_content() {
+            for content in [
+                r#"[{"type":"thinking","thinking":"t","signature":"s"},{"type":"text","text":"a"}]"#,
+                r#"[{"type":"text","text":"a"},{"type":"text"}]"#,
+                r#"[{"type":"text","text":"a"},"not an object"]"#,
+            ] {
+                let body = format!(
+                    r#"{{"content":{content},"model":"m","stop_reason":"end_turn","usage":{{"input_tokens":1,"output_tokens":1}}}}"#
+                );
+                let resp = MediatedResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: body.into_bytes(),
+                    truncated: false,
+                    metering: Default::default(),
+                };
+                let out = parse_anthropic_response(resp, None).expect("parses");
+                assert_eq!(out.text, "a", "{content}");
+                assert!(out.dropped_content, "{content}");
+            }
+        }
         fn empty_content_array_does_not_report_dropped_content() {
             let body =
                 br#"{"content":[],"model":"m","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#;
@@ -2744,6 +2768,7 @@ mod tests {
             stop_reason_and_usage_and_text_block_filtering,
             text_only_response_does_not_report_dropped_content,
             response_of_only_non_text_blocks_has_empty_text_and_dropped_content,
+            thinking_and_malformed_text_blocks_report_dropped_content,
             empty_content_array_does_not_report_dropped_content,
             cache_read_tokens_absent_defaults_to_zero,
             unrecognized_stop_reason_maps_to_other,
