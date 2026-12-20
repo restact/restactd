@@ -6337,21 +6337,6 @@ fn httpv_fn_q(c: &Client, route: &str, ops: &serde_json::Value, extra: &str) -> 
     c.send("GET", &format!("/act/{route}?input={}{extra}", form_enc(&ops.to_string())), &[], None)
 }
 
-/// The descriptor object of `route` in a discovery document, found wherever the document lists verbs.
-fn find_httpv_descriptor<'a>(v: &'a serde_json::Value, route: &str) -> Option<&'a serde_json::Value> {
-    match v {
-        serde_json::Value::Object(m) => {
-            let named = ["route", "name", "id"].iter().any(|k| m.get(*k).and_then(|s| s.as_str()) == Some(route));
-            if named && m.contains_key("httpVerb") {
-                return Some(v);
-            }
-            m.values().find_map(|c| find_httpv_descriptor(c, route))
-        }
-        serde_json::Value::Array(a) => a.iter().find_map(|c| find_httpv_descriptor(c, route)),
-        _ => None,
-    }
-}
-
 fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     use Level::Optional;
     let tok = Optional(HTTPV_TOKEN);
@@ -7415,7 +7400,11 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             httpq_deploy(c, "httpv-qdisc:fn", "function", "&request_query=tag,n,*")?;
             let d = c.send("GET", "/.well-known/restact", &[], None)?;
             let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
-            let found = find_httpv_descriptor(&v, "httpv-qdisc:fn").ok_or("the verb is not in discovery")?;
+            let found = v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"].as_str() == Some("httpv-qdisc:fn")))
+                .map(|e| &e["verb"])
+                .ok_or("the verb is not in discovery")?;
             let names: Vec<&str> = found["httpVerb"]["requestQuery"]
                 .as_array()
                 .ok_or_else(|| format!("httpVerb.requestQuery is not a list: {}", found["httpVerb"]))?
