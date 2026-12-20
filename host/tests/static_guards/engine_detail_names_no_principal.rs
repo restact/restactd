@@ -37,6 +37,13 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         "operator warn line (tracing) only, never returned",
     ),
     (
+        "wasm_exec/anchor_delete.rs",
+        "",
+        "let who = crate::egress::escape_field(principal.label());",
+        1,
+        "operator warn line (tracing) only, never returned",
+    ),
+    (
         "wasm_exec/ancestry.rs",
         "",
         "let who = principal.label();",
