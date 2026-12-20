@@ -316,17 +316,22 @@ impl Fx {
             s
         };
         // Objects under `{root}/sh/` run a verb that declares a `shared` member, which lives on the definition object.
-        let mut shared = granted(VerbKind::Action, true);
-        shared.data_properties = vec![PropertyDef {
-            name: "cnt".into(),
-            scope: PropScope::Shared,
-            final_: false,
-            ty: None,
-            default: None,
-            inherit: false,
-            acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
-        }];
-        exec.register_native_verb(&format!("{root}/sh/{{id}}:run"), shared, interpreter());
+        let shared_spec = || {
+            let mut s = granted(VerbKind::Action, true);
+            s.data_properties = vec![PropertyDef {
+                name: "cnt".into(),
+                scope: PropScope::Shared,
+                final_: false,
+                ty: None,
+                default: None,
+                inherit: false,
+                acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+            }];
+            s
+        };
+        exec.register_native_verb(&format!("{root}/sh/{{id}}:run"), shared_spec(), interpreter());
+        // A verb at a literal route has no {id}: its definition object is the object it runs on.
+        exec.register_native_verb(&format!("{root}/lib/x:run"), shared_spec(), interpreter());
         for pattern in [format!("{root}/{{id}}"), format!("{root}/notes/{{id}}")] {
             exec.register_native_verb(&format!("{pattern}:run"), granted(VerbKind::Action, true), interpreter());
             exec.register_native_verb(&format!("{pattern}:frun"), granted(VerbKind::Function, true), interpreter());
@@ -564,9 +569,9 @@ async fn od_discovery_advertises_object_delete() {
 }
 
 #[test]
-#[ignore = "held: object-delete advertisement awaits the x-restact schema ruling (restactd#2234 Q1)"]
+#[ignore = "held: the object-delete token needs a maintainer-approved x-restact featureToken entry (restactd#2234)"]
 fn od_schema_declares_object_delete() {
-    // Gated on restactd#2234 Q1 (a maintainer approving the featureToken enum entry): red until then.
+    // Red until the schema carries the token, which a maintainer must approve.
     let schema: Value =
         serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
     let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
@@ -574,7 +579,7 @@ fn od_schema_declares_object_delete() {
 }
 
 #[test]
-#[ignore = "held: object-delete advertisement awaits the x-restact schema ruling (restactd#2234 Q1)"]
+#[ignore = "held: the object-delete token needs a maintainer-approved x-restact featureToken entry (restactd#2234)"]
 fn od_discovery_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
@@ -677,9 +682,9 @@ async fn od_delete_at_reserved_delegation_path_forbidden() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
         let mut seen = Vec::new();
-        for (path, stored) in
-            [("tokens/grants/od-g1", true), ("tokens/exchange", true), ("tokens/grants/od-free", false)]
-        {
+        // The grants segment is unique to this run: the PostgreSQL store is shared across tests.
+        let (g_stored, g_free) = (format!("tokens/grants/{}", fx.root), format!("tokens/grants/{}f", fx.root));
+        for (path, stored) in [(g_stored.as_str(), true), ("tokens/exchange", true), (g_free.as_str(), false)] {
             if stored {
                 fx.seed_raw(path, "alice", json!({"a":"1"}), OPEN);
             }
@@ -764,7 +769,7 @@ async fn od_write_scope_refuses_before_existence() {
     }
 }
 
-/// Q11: an anonymous runs-as caller gets the answer remove-at gives on the same object state, including an object
+/// An anonymous runs-as caller gets the answer remove-at gives on the same object state, including an object
 /// the anonymous subject owns.
 async fn od_anonymous_matches_remove_at() {
     for b in backends() {
@@ -940,7 +945,7 @@ async fn od_second_delete_and_removals_after_delete_not_found() {
     }
 }
 
-/// Q3: a write after a delete in the same frame is a conflict (the path is closed for the frame).
+/// A write after a delete in the same frame is a conflict (the path is closed for the frame).
 async fn od_write_after_delete_conflict() {
     for b in backends() {
         let n = b.name;
@@ -986,6 +991,29 @@ async fn od_bound_delete_leaves_shared_members_writable() {
     }
 }
 
+/// A verb at a literal route has no {id}: its definition object is the object it runs on. A bound delete closes the
+/// object's own members and leaves the shared member readable and writable, and the shared write commits.
+async fn od_bound_delete_at_literal_route_leaves_shared_member_writable() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let o = fx.p("lib/x");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let out = fx.run("alice", "run", &o, "set cnt 1\ndel\nget cnt\nset cnt 2\nget cnt\nrm cnt\nset cnt 3\nset a 9\nrm a\nget a");
+        assert_eq!(
+            &out[..7],
+            ["ok", "ok", "1", "ok", "2", "ok", "ok"],
+            "[{n}] shared member after the delete: {out:?}"
+        );
+        assert_eq!(code(&out[7]), "conflict", "[{n}] the object's own member is closed: {out:?}");
+        assert_eq!(code(&out[8]), "not-found", "[{n}] {out:?}");
+        assert_eq!(out[9], "<none>", "[{n}] {out:?}");
+        assert!(!fx.exists(&o), "[{n}] the object is gone");
+        let shared = fx.st.store.get_attrs(&format!("@shared/{o}")).expect("shared state");
+        assert_eq!(shared.get("cnt"), Some(&json!("3")), "[{n}] the shared write committed with the frame: {shared:?}");
+    }
+}
+
 #[test]
 fn od_buffering_and_commit_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -999,11 +1027,12 @@ fn od_buffering_and_commit_cases() {
         od_second_delete_and_removals_after_delete_not_found,
         od_write_after_delete_conflict,
         od_bound_delete_leaves_shared_members_writable,
+        od_bound_delete_at_literal_route_leaves_shared_member_writable,
     );
 }
 
 // ---------------------------------------------------------------------------------------------
-// atomic-invocation: the delete joins the write set (ATOMIC-1). Swap this block if the decision is ATOMIC-2.
+// atomic-invocation: a delete joins the write set, so a later failure leaves the object.
 // ---------------------------------------------------------------------------------------------
 
 mod atomic {
@@ -1938,26 +1967,126 @@ async fn orb_setb_then_rmb_same_frame() {
     }
 }
 
-/// remove-bytes releases the hold set-bytes staged: against a 100-byte cap, a second 70-byte write after the
-/// removal fits only if the in-flight ledger dropped the first (ADR-0152).
-async fn orb_rmb_releases_the_inflight_ledger() {
+/// remove-bytes does not free the bytes a frame staged: they stay in the tree's through until it ends (ADR-0152
+/// D3), so against a 100-byte cap a second 70-byte write after the removal is refused.
+async fn orb_rmb_keeps_staged_bytes_pinned_until_the_tree_ends() {
     let Some(wasm) = have_probe() else { return };
     for b in crate::tests::storage_quota_tests::backends(100) {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
         fx.deploy_probe(&wasm);
         let o = fx.p("rb12");
-        // The per-owner stored-byte tally is shared across tests on PostgreSQL, so the owner is unique to this run.
-        let owner = format!(
-            "alice{}",
-            uniq("rb12").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
-        );
+        let owner = unique_owner("rb12");
         fx.seed_raw(&o, &owner, json!({"a":"1"}), OPEN);
-        let (first, second) = (format!("a{}", "x".repeat(69)), format!("b{}", "y".repeat(69)));
+        let (first, second) = (blob70('a'), blob70('b'));
         let out = fx.run(&owner, "wrun", &o, &format!("setb text/plain {first}\nrmb\nsetb text/plain {second}"));
-        assert_eq!(out, ["ok", "ok", "ok"], "[{n}] the removal freed the staged bytes from the ledger: {out:?}");
-        assert!(fx.blob_present(&crate::store::sha256_hex(second.as_bytes())), "[{n}] the second blob committed");
-        assert!(!fx.blob_present(&crate::store::sha256_hex(first.as_bytes())), "[{n}] the first never did");
+        assert_eq!((out[0].as_str(), out[1].as_str()), ("ok", "ok"), "[{n}] {out:?}");
+        assert_eq!(code(&out[2]), "quota", "[{n}] the removed bytes stay pinned: 70 + 70 > 100: {out:?}");
+        assert!(!fx.blob_present(&crate::store::sha256_hex(second.as_bytes())), "[{n}] the second blob never landed");
+    }
+}
+
+/// A fresh owner name: the per-owner stored-byte tally is shared across tests on PostgreSQL.
+fn unique_owner(tag: &str) -> String {
+    format!("alice{}", uniq(tag).chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase())
+}
+
+fn blob70(c: char) -> String {
+    format!("{}{}", c, "z".repeat(69))
+}
+
+/// Deploy the probe at route with a declared call list.
+fn deploy_probe_calling(fx: &Fx, route: &str, wasm: &[u8], calls: &[&str]) {
+    let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, true, true);
+    o.policy = crate::policy::Policy::default_for("alice");
+    o.deployed_by = Some("alice".to_string());
+    o.allowed_calls = calls.iter().map(|c| c.to_string()).collect();
+    fx.exec.deploy(route, wasm, o).unwrap_or_else(|e| panic!("deploy {route}: {e:?}"));
+}
+
+/// Staged bytes stay in the tree's through until it ends (ADR-0152 D3), so a bound delete that discards a staged
+/// blob does not make room for another 70 bytes under a 100-byte cap.
+async fn orb_delete_keeps_staged_bytes_pinned() {
+    let Some(wasm) = have_probe() else { return };
+    for b in crate::tests::storage_quota_tests::backends(100) {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        fx.deploy_probe(&wasm);
+        let owner = unique_owner("c1");
+        let (o, other) = (fx.p("c1-bound"), fx.p("c1-other"));
+        fx.seed_raw(&o, &owner, json!({"a":"1"}), OPEN);
+        fx.seed_raw(&other, &owner, json!({"a":"1"}), OPEN);
+        let (first, second) = (blob70('a'), blob70('b'));
+        let out = fx.run(
+            &owner,
+            "wrun",
+            &o,
+            &format!("setb text/plain {first}\ndel\nsetbat {other} text/plain {second}"),
+        );
+        assert_eq!(out[1], "ok", "[{n}] {out:?}");
+        assert_eq!(code(&out[2]), "quota", "[{n}] the discarded 70 bytes stay pinned: 70 + 70 > 100: {out:?}");
+        assert!(!fx.blob_present(&crate::store::sha256_hex(second.as_bytes())), "[{n}] the second blob never landed");
+    }
+}
+
+/// A blob the tree itself committed stays pinned after the tree deletes its object: delete-at of a path a child
+/// frame wrote bytes to puts the length back into the tree's through.
+async fn orb_delete_at_of_committed_blob_stays_pinned() {
+    let Some(wasm) = have_probe() else { return };
+    for b in crate::tests::storage_quota_tests::backends(100) {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let parent = format!("{}/{{id}}:wrun", fx.root);
+        let child_pat = format!("{}/{{id}}:wrun2", fx.root);
+        deploy_probe_calling(&fx, &parent, &wasm, &["*:wrun2"]);
+        deploy_probe_calling(&fx, &child_pat, &wasm, &[]);
+        let owner = unique_owner("c2");
+        let (home, p, third) = (fx.p("c2-home"), fx.p("c2-p"), fx.p("c2-third"));
+        for path in [&home, &p, &third] {
+            fx.seed_raw(path, &owner, json!({"a":"1"}), OPEN);
+        }
+        let (first, second) = (blob70('a'), blob70('b'));
+        let out = fx.run(
+            &owner,
+            "wrun",
+            &home,
+            &format!(
+                "call {home}:wrun2 setbat {p} text/plain {first}\ndelat {p}\nsetbat {third} text/plain {second}"
+            ),
+        );
+        assert_eq!(out[0], "ok", "[{n}] control: the child's write landed: {out:?}");
+        assert!(fx.has_blob_keys(&p) || !fx.exists(&p), "[{n}] control: {out:?}");
+        assert_eq!(out[1], "ok", "[{n}] {out:?}");
+        assert_eq!(code(&out[2]), "quota", "[{n}] the committed blob stays pinned for the tree: {out:?}");
+        assert!(!fx.exists(&p), "[{n}] control: the delete took effect");
+    }
+}
+
+/// The same with a bound delete: a child bound to P writes the bytes, a second child bound to P deletes it.
+async fn orb_bound_delete_of_committed_blob_stays_pinned() {
+    let Some(wasm) = have_probe() else { return };
+    for b in crate::tests::storage_quota_tests::backends(100) {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let parent = format!("{}/{{id}}:wrun", fx.root);
+        let child_pat = format!("{}/{{id}}:wrun2", fx.root);
+        deploy_probe_calling(&fx, &parent, &wasm, &["*:wrun2"]);
+        deploy_probe_calling(&fx, &child_pat, &wasm, &[]);
+        let owner = unique_owner("c2b");
+        let (home, p, third) = (fx.p("c2b-home"), fx.p("c2b-p"), fx.p("c2b-third"));
+        for path in [&home, &p, &third] {
+            fx.seed_raw(path, &owner, json!({"a":"1"}), OPEN);
+        }
+        let (first, second) = (blob70('a'), blob70('b'));
+        let out = fx.run(
+            &owner,
+            "wrun",
+            &home,
+            &format!("call {p}:wrun2 setb text/plain {first}\ncall {p}:wrun2 del\nsetbat {third} text/plain {second}"),
+        );
+        assert_eq!((out[0].as_str(), out[1].as_str()), ("ok", "ok"), "[{n}] control: {out:?}");
+        assert!(!fx.exists(&p), "[{n}] control: the bound delete took effect");
+        assert_eq!(code(&out[2]), "quota", "[{n}] the committed blob stays pinned for the tree: {out:?}");
     }
 }
 
@@ -1968,7 +2097,10 @@ fn odw_probe_cases() {
         odw_probe_links_and_answers_match_native,
         odw_writes_and_reads_after_delete,
         orb_setb_then_rmb_same_frame,
-        orb_rmb_releases_the_inflight_ledger,
+        orb_rmb_keeps_staged_bytes_pinned_until_the_tree_ends,
+        orb_delete_keeps_staged_bytes_pinned,
+        orb_delete_at_of_committed_blob_stays_pinned,
+        orb_bound_delete_of_committed_blob_stays_pinned,
     );
 }
 
@@ -2109,4 +2241,91 @@ fn od_executor_default_binding_is_strict() {
     let line = String::from_utf8_lossy(&out).to_string();
     assert_eq!(code(&line), "object-binding", "{line}");
     assert!(store.get_attrs("dsb/p").is_ok_and(|a| !a.is_empty()), "the object stands");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A coordinator that cannot take a lock
+// ---------------------------------------------------------------------------------------------
+
+/// A coordinator whose every lock acquisition fails, as a PostgreSQL outage does.
+struct RefusingCoordinator(crate::coordinator::InProcessCoordinator, Arc<std::sync::atomic::AtomicBool>);
+
+impl crate::coordinator::Coordinator for RefusingCoordinator {
+    fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
+        self.0.lock_for(key)
+    }
+    fn stripe_of(&self, key: &str) -> usize {
+        self.0.stripe_of(key)
+    }
+    fn with_locks(
+        &self,
+        keys: &[&str],
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<(), InvokeError> {
+        if !self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            return self.0.with_locks(keys, body);
+        }
+        Err(InvokeError::Trap("advisory lock acquire failed: connection refused".into()))
+    }
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
+        self.0.claim_schedule(rec, prev)
+    }
+    fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool {
+        self.0.claim_subscription_fire(sub_id, ev_seq)
+    }
+    fn notify_registry_change(&self, route: &str) {
+        self.0.notify_registry_change(route)
+    }
+    fn notify_registration_change(&self) {
+        self.0.notify_registration_change()
+    }
+}
+
+/// A bound delete whose commit cannot take its lock answers 503 unavailable (not a trap), leaves the object, and
+/// commits no shared write of the frame.
+#[test]
+fn od_bound_delete_commit_lock_refusal_answers_unavailable() {
+    let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let coord = Arc::new(RefusingCoordinator(
+        crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"),
+        armed.clone(),
+    ));
+    let mut exec = WasmtimeExecutor::with_backends(
+        store.clone(),
+        coord,
+        Arc::new(crate::quota::Quotas::from_env()),
+        crate::wasm_exec::StoreRole::Worker,
+    )
+    .expect("executor");
+    exec.set_object_binding(ObjectBinding::Implicit);
+    let root = format!("od9{}", uniq("m9").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase());
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+    spec.granted_data = true;
+    spec.data_properties = vec![PropertyDef {
+        name: "cnt".into(),
+        scope: PropScope::Shared,
+        final_: false,
+        ty: None,
+        default: None,
+        inherit: false,
+        acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+    }];
+    exec.register_native_verb(&format!("{root}/{{id}}:run"), spec, interpreter());
+    let o = format!("{root}/obj");
+    let mut attrs: crate::store::Attrs = Default::default();
+    attrs.insert("a".into(), "1".into());
+    attrs.insert("$owner".into(), "alice".into());
+    attrs.insert("$policy".into(), OPEN.into());
+    store.put_attrs(&o, &attrs).expect("seed");
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = exec.invoke(&format!("{o}:run"), Some(VerbKind::Action), &principal("alice"), b"set cnt 7\ndel".to_vec());
+    armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    match r {
+        Err(InvokeError::Unavailable(_)) => {}
+        other => panic!("a lock the coordinator refuses at the delete's commit must answer unavailable (503): {other:?}"),
+    }
+    assert!(store.get_attrs(&o).map(|a| !a.is_empty()).unwrap_or(false), "the object stays");
+    let shared = store.get_attrs(&format!("@shared/{root}/{{id}}")).unwrap_or_default();
+    assert!(shared.get("cnt").is_none(), "the shared write did not commit: {shared:?}");
 }
