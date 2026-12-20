@@ -1998,11 +1998,15 @@ fn recheck_write_scope(
 /// comes from a verb's `remove` / `remove-at`, so one naming a `$`- or `@`-prefixed property is
 /// refused with the capability's own error and none of its buffered writes commit.
 fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeError> {
-    let scopes = [(&d.wrote_instance, &d.instance_attrs), (&d.wrote_shared, &d.shared_attrs)]
+    // `remove-bytes` tombstones the binary reference as a unit; one member alone stays refused.
+    let scopes = [(&d.wrote_instance, &d.instance_attrs, true), (&d.wrote_shared, &d.shared_attrs, false)]
         .into_iter()
-        .chain(d.foreign.values().map(|b| (&b.wrote, &b.attrs)));
-    for (written, src) in scopes {
-        if let Some(n) = written.iter().find(|n| is_reserved_property(n) && !src.contains_key(*n)) {
+        .chain(d.foreign.values().map(|b| (&b.wrote, &b.attrs, true)));
+    for (written, src, blob_unit_ok) in scopes {
+        let whole_blob =
+            blob_unit_ok && data::BLOB_REF_KEYS.iter().all(|k| written.contains(*k) && !src.contains_key(*k));
+        let exempt = |n: &String| whole_blob && data::is_blob_ref_key(n);
+        if let Some(n) = written.iter().find(|n| is_reserved_property(n) && !src.contains_key(*n) && !exempt(n)) {
             return Err(InvokeError::Forbidden(format!("'{n}' is in a reserved namespace")));
         }
     }
@@ -2655,7 +2659,12 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 .iter()
                 .filter(|(k, _)| !data::is_blob_ref_key(k))
                 .map(|(k, v)| (k.clone(), v.clone()))
-                .chain(removed.iter().map(|n| ((*n).clone(), serde_json::Value::from(String::new()))))
+                .chain(
+                    removed
+                        .iter()
+                        .filter(|n| !data::is_blob_ref_key(n))
+                        .map(|n| ((*n).clone(), serde_json::Value::from(String::new()))),
+                )
                 .collect();
             if let Some(op) = p.object_path {
                 // ADR-0087 (fix round 1, F1): a buffered write never CREATES a
@@ -4412,6 +4421,138 @@ impl HostState {
     }
 }
 
+// ---- remove-bytes and remove-bytes-at (feature `object-binary-write`, restactd#2234) -------------------------
+
+impl HostState {
+    /// `remove-bytes` (`path` `None`) and `remove-bytes-at`: take the binary value off the bound object or off
+    /// `path`, authorized as the binary `PUT` by the runs-as-caller would be. The bound removal and an atomic
+    /// foreign one are buffered tombstones of the whole reference; at the default level a foreign one commits at the call.
+    fn remove_bytes_value(&mut self, path: Option<String>) -> std::result::Result<(), InvocationError> {
+        self.write_refusal()?;
+        refuse_unstorable(path.as_deref(), "", &[])?;
+        self.refuse_past_wall()?;
+        if let Some(p) = path.as_deref() {
+            if !is_addressable_object_path(p) {
+                return Err(ie("forbidden", "object path is empty or uses the reserved '@' namespace".into()));
+            }
+        }
+        let bound_path = self.data.as_ref().map(|d| d.object_path.clone());
+        // A `remove-bytes-at` of the verb's own bound object is `remove-bytes`.
+        let target = match path {
+            Some(p) if bound_path.as_deref() != Some(p.as_str()) => p,
+            _ => return self.remove_bound_bytes(),
+        };
+        self.scope_refusal(&target)?;
+        if self.path_closed(&target) {
+            return Err(removal_after_delete_refusal());
+        }
+        if self.atomic() {
+            return self.buffer_foreign_blob_removal(&target);
+        }
+        let removed = self.ctx.object_remove_blob(&target, &self.principal).map_err(object_write_error_to_ie)?;
+        if removed {
+            // A blob this tree landed at a frame's commit stays pinned once it is gone (ADR-0152 D3).
+            self.call_stack.committed_blob_removed(&target);
+        }
+        Ok(())
+    }
+
+    /// The bound removal: the three reference members become tombstones in the overlay and commit with the frame's
+    /// other bound writes. A blob this frame staged is dropped from its hold; its bytes stay pinned for the tree.
+    fn remove_bound_bytes(&mut self) -> std::result::Result<(), InvocationError> {
+        let Some(path) = self.data.as_ref().map(|d| d.object_path.clone()) else {
+            return Err(ie("forbidden", "object-data state unavailable".into()));
+        };
+        self.scope_refusal(&path)?;
+        if self.path_closed(&path) {
+            return Err(removal_after_delete_refusal());
+        }
+        let ctx = self.ctx.clone();
+        let Some(d) = self.data.as_mut() else {
+            return Err(ie("forbidden", "object-data state unavailable".into()));
+        };
+        let in_view = !d.stored_instance.is_empty() || leaves_set(&d.wrote_instance, &d.instance_attrs);
+        if !in_view {
+            return Err(object_write_error_to_ie(data::remove_bytes_absent_object()));
+        }
+        // The frame is the creator of a pending object, which has no stored policy to ask.
+        if !d.pending_create {
+            let cs = &self.call_stack;
+            let inflight = |o: &str| cs.inflight_of(o, &path);
+            ctx.remove_blob_gate(&path, &self.principal, &d.stored_instance, &inflight)
+                .map_err(object_write_error_to_ie)?;
+        }
+        if data::remove_bytes_is_noop(&d.instance_attrs) {
+            return Ok(());
+        }
+        self.call_stack.release_hold(&mut d.blob_holds, &path);
+        data::drop_blob_ref(&mut d.instance_attrs);
+        d.wrote_instance.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
+        // A cancelled pending create is not counted: re-run its admission on re-creation (ADR-0127 D5).
+        if d.pending_create && !leaves_set(&d.wrote_instance, &d.instance_attrs) {
+            d.ancestry_checked = None;
+        }
+        Ok(())
+    }
+
+    /// Buffer a FOREIGN `remove-bytes-at` under atomic-invocation: the snapshot and 32-path cap of
+    /// [`Self::buffer_foreign_remove`], the binary write's gate, and tombstones that commit with the write set.
+    fn buffer_foreign_blob_removal(&mut self, path: &str) -> std::result::Result<(), InvocationError> {
+        let ctx = self.ctx.clone();
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        if !d.foreign.contains_key(path) {
+            if d.foreign.len() >= MAX_FOREIGN_PATHS {
+                return Err(ie(
+                    "object-too-large",
+                    format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
+                ));
+            }
+            let attrs = {
+                let lock = ctx.lock_for(path);
+                let _held = lock.lock_safe();
+                match ctx.store.get_attrs(path) {
+                    Ok(m) => m,
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(path, "read", &e))),
+                }
+            };
+            d.foreign.insert(
+                path.to_string(),
+                ForeignBuf {
+                    pending_create: attrs.is_empty(),
+                    ancestry_admitted: false,
+                    stored: attrs.clone(),
+                    attrs,
+                    wrote: HashSet::new(),
+                },
+            );
+        }
+        let Some(buf) = d.foreign.get_mut(path) else {
+            return Err(ie("internal", "foreign write buffer missing".into()));
+        };
+        if buf.stored.is_empty() && !leaves_set(&buf.wrote, &buf.attrs) {
+            return Err(object_write_error_to_ie(data::remove_bytes_absent_object()));
+        }
+        if !buf.pending_create {
+            let cs = &self.call_stack;
+            let inflight = |o: &str| cs.inflight_of(o, path);
+            ctx.remove_blob_gate(path, &self.principal, &buf.stored, &inflight).map_err(object_write_error_to_ie)?;
+        }
+        if data::remove_bytes_is_noop(&buf.attrs) {
+            return Ok(());
+        }
+        self.call_stack.release_hold(&mut d.blob_holds, path);
+        data::drop_blob_ref(&mut buf.attrs);
+        buf.wrote.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
+        if buf.pending_create && !leaves_set(&buf.wrote, &buf.attrs) {
+            buf.ancestry_admitted = false;
+        }
+        Ok(())
+    }
+}
+
 // object.get / object.set — gated, ACL- and scope-aware data access (ADR-0023).
 // The interface is only linked for verbs whose world imports `object`, and is
 // additionally gated on the EFFECTIVE (attenuated) capability set, mirroring
@@ -4760,11 +4901,13 @@ impl rest_act::plugin::object::Host for HostState {
     }
 
     fn remove_bytes(&mut self) -> std::result::Result<(), InvocationError> {
-        Err(ie("internal", "remove-bytes: not implemented".into()))
+        self.remove_bytes_value(None)
     }
 
-    fn remove_bytes_at(&mut self, _path: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
-        Ok(Err(ie("internal", "remove-bytes-at: not implemented".into())))
+    fn remove_bytes_at(&mut self, path: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let path = strip_leading_slash(path);
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        trap_on_probe_timeout(self.remove_bytes_value(Some(path)))
     }
 
     fn query(
@@ -6607,6 +6750,11 @@ fn invoke_core_resolved(
                     if delete_committed.get() {
                         call_stack.committed_blob_removed(&d.object_path);
                     }
+                    if !discarded {
+                        for path in removed_blob_paths(ctx, d) {
+                            call_stack.committed_blob_removed(&path);
+                        }
+                    }
                     call_stack.end_frame(&d.blob_holds, &landed);
                 }
                 // An HTTP frame's events go out after its commit, and only a successful one (ADR-0161 D10).
@@ -7990,6 +8138,25 @@ struct InflightBytes {
     credit: HashMap<String, u64>,
     paths: HashMap<String, (String, u64, u32)>,
     committed: HashMap<String, (String, u64)>,
+}
+
+/// The paths whose stored binary value this frame's `remove-bytes` took away, read back after the commit (a commit can
+/// drop its write and still answer Ok). A blob the tree landed there stays pinned once it is gone (ADR-0152 D3).
+fn removed_blob_paths(ctx: &ExecCtx, d: &ObjData) -> Vec<String> {
+    if ctx.store.storage_cap().is_none() {
+        return Vec::new();
+    }
+    let drops = |wrote: &HashSet<String>, overlay: &crate::store::Attrs, stored: &crate::store::Attrs| {
+        wrote.contains("$blob") && !overlay.contains_key("$blob") && stored.contains_key("$blob")
+    };
+    let bound = drops(&d.wrote_instance, &d.instance_attrs, &d.stored_instance).then_some(&d.object_path);
+    let foreign = d.foreign.iter().filter(|(_, b)| drops(&b.wrote, &b.attrs, &b.stored)).map(|(p, _)| p);
+    bound
+        .into_iter()
+        .chain(foreign)
+        .filter(|p| ctx.store.get_attrs(p).is_ok_and(|a| !a.contains_key("$blob")))
+        .cloned()
+        .collect()
 }
 
 /// The held paths whose write actually landed: the row read back after the commit names the frame's blob.

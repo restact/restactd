@@ -2914,6 +2914,67 @@ impl ExecCtx {
         Ok(created)
     }
 
+    /// The authority `remove-bytes` needs: a binary write's gate. A caller who may not read the object is told
+    /// `not-found` whatever the gate would add for a free path (a creation rule, a count), so an existing object and
+    /// an absent one answer alike.
+    pub(crate) fn remove_blob_gate(
+        &self,
+        path: &str,
+        principal: &Principal,
+        current: &crate::store::Attrs,
+        inflight: InflightOf<'_>,
+    ) -> std::result::Result<(), InvokeError> {
+        match self.blob_write_gate(path, principal, current, None, false, 0, 0, inflight) {
+            Err(e @ (InvokeError::Unavailable(_) | InvokeError::Timeout)) => Err(e),
+            Err(e) if current.is_empty() || self.effective_object_policy(path, current).allows_read(principal) => {
+                Err(e)
+            }
+            Err(_) => Err(remove_bytes_absent_object()),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// `object.remove-bytes-at` at the default consistency level: take the binary value off a FOREIGN object under
+    /// its lock, as `object_put_blob_pending` puts one on. `Ok(false)` is the no-op (nothing stored, nothing
+    /// written). The `onChange` hook fires after the lock is released.
+    pub(crate) fn object_remove_blob(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        refuse_over_cap(path)?;
+        if !is_addressable_object_path(path) {
+            return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
+        }
+        write_stateless_refusal(&self.registry, path, &BTreeMap::new())?;
+        let actor = crate::delegation::request_actor();
+        let mut removed = false;
+        self.coordinator.with_locks(&[path], &mut || {
+            let mut attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+            if attrs.is_empty() {
+                return Err(remove_bytes_absent_object());
+            }
+            self.remove_blob_gate(path, principal, &attrs, &no_inflight)?;
+            if remove_bytes_is_noop(&attrs) {
+                return Ok(());
+            }
+            drop_blob_ref(&mut attrs);
+            crate::provenance::stamp(&mut attrs, principal.subject.as_deref(), actor.as_deref(), false);
+            self.store.put_attrs(path, &attrs).map_err(|e| store_fault(path, "write", &e))?;
+            removed = true;
+            // Recorded inside the lock so a racing delete's boundary cannot precede it (ADR-0156 D2).
+            if remove_bytes_announces(removed) {
+                publish_write_event(self, path, false, principal.subject.as_deref());
+            }
+            Ok(())
+        })?;
+        // After the lock is released: a hook may re-enter the object's lock (ADR-0157).
+        if remove_bytes_announces(removed) {
+            fire_write_hook(self, path, false, principal);
+        }
+        Ok(removed)
+    }
+
     /// Read object `path`'s BINARY representation (the `$blob` reference resolved to `(content_type, bytes)`),
     /// gated by the object-level read policy against `principal`. Its callers are the native
     /// `get_bytes` (ADR-0053) and `RouteExecutor::object_get_blob`; the data-plane binary GET reads
@@ -5638,6 +5699,30 @@ pub(crate) fn insert_blob_ref(attrs: &mut crate::store::Attrs, sha: &str, ct: &s
     attrs.insert("$blob".to_string(), serde_json::Value::from(sha.to_string()));
     attrs.insert("$blob-type".to_string(), serde_json::Value::from(ct.to_string()));
     attrs.insert("$blob-size".to_string(), serde_json::Value::from(len.to_string()));
+}
+
+/// Remove the binary reference of `attrs`, leaving every other member alone.
+pub(crate) fn drop_blob_ref(attrs: &mut crate::store::Attrs) {
+    for k in BLOB_REF_KEYS {
+        attrs.remove(k);
+    }
+}
+
+/// `remove-bytes` of an object that holds no binary value succeeds and writes nothing: no provenance stamp, no ETag
+/// change, no event (the draft: "succeeds and changes nothing").
+pub(crate) fn remove_bytes_is_noop(view: &crate::store::Attrs) -> bool {
+    !view.contains_key("$blob")
+}
+
+/// Whether a removal that took a binary value away is announced as a change (`onChange`, and its hook). The drafts
+/// are silent on events for the bytes functions; a binary write is announced, so its removal is.
+pub(crate) fn remove_bytes_announces(removed: bool) -> bool {
+    removed
+}
+
+/// What `remove-bytes` answers where no object is in view: `not-found`, as a removal of a property does.
+pub(crate) fn remove_bytes_absent_object() -> InvokeError {
+    InvokeError::NotFound
 }
 
 /// The object-size caps (keys and bytes) over the attribute map about to be stored: the
