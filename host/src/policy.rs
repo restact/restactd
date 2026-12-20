@@ -57,10 +57,13 @@ impl ObjectBinding {
     }
     /// Parse the mode a parent resolved and handed a worker: only `implicit` and `strict`, never
     /// re-resolved by authentication posture, so an absent or unknown value is refused.
-    #[allow(dead_code)] // the worker hand-over that calls it is not wired yet
     pub fn for_worker(s: Option<&str>) -> Result<Self, String> {
-        let _ = s;
-        Err("object-binding hand-over is not wired".to_string())
+        match s {
+            Some("implicit") => Ok(ObjectBinding::Implicit),
+            Some("strict") => Ok(ObjectBinding::Strict),
+            Some(_) => Err("worker refused to start: RESTACT_OBJECT_BINDING is not `implicit` or `strict` (the parent hands the resolved mode to every isolation worker)".to_string()),
+            None => Err("worker refused to start: RESTACT_OBJECT_BINDING is not set (the parent hands the resolved mode to every isolation worker)".to_string()),
+        }
     }
     /// The discovery / wire token.
     pub fn as_str(self) -> &'static str {

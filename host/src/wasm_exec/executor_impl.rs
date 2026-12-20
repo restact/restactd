@@ -423,7 +423,7 @@ impl Executor for WasmtimeExecutor {
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
         self.refuse_unknown_registry()?;
-        WasmtimeExecutor::object_delete(self, object_path, principal, cascade, pre)
+        WasmtimeExecutor::object_delete(self, object_path, principal, super::CascadeMode::of_coupled(cascade), pre)
     }
     fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
         WasmtimeExecutor::verb_creation_gate(self, route, owner)

@@ -1022,6 +1022,9 @@ impl ProcessExecutor {
             // The ancestor-creation guard: the worker has neither the signing secret nor the resolved
             // binding mode to derive it.
             .env("RESTACT_ANCESTRY_GUARD", self.inner.ancestry_guard().as_env())
+            // A verb's delete reads the binding mode; `AncestryGuard` cannot carry it (it collapses to `off` on an
+            // unauthenticated strict host), so the resolved mode itself is handed over.
+            .env("RESTACT_OBJECT_BINDING", self.inner.object_binding().as_str())
             // The object and storage caps (ADR-0152 D6) are the parent's resolved values (`off` or a number);
             // a worker without them refuses to start.
             .env("RESTACT_QUOTA_OBJECTS", crate::quota::cap_as_env(self.inner.store().object_cap()))
@@ -2243,7 +2246,7 @@ impl Executor for ProcessExecutor {
         cascade: bool,
         pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(object_path, principal, cascade, pre)
+        self.inner.object_delete(object_path, principal, crate::wasm_exec::CascadeMode::of_coupled(cascade), pre)
     }
     fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
         self.inner.verb_creation_gate(route, owner)
@@ -7082,9 +7085,13 @@ mod tests {
                 );
             }
             // Every hand-over `worker_command` makes explicitly.
-            for k in
-                ["RESTACT_DELEGATION", "RESTACT_ANCESTRY_GUARD", "RESTACT_QUOTA_OBJECTS", "RESTACT_QUOTA_STORAGE_BYTES"]
-            {
+            for k in [
+                "RESTACT_DELEGATION",
+                "RESTACT_ANCESTRY_GUARD",
+                "RESTACT_OBJECT_BINDING",
+                "RESTACT_QUOTA_OBJECTS",
+                "RESTACT_QUOTA_STORAGE_BYTES",
+            ] {
                 assert!(
                     seen.contains_key(k),
                     "{k} is handed to the worker explicitly: {:?}",
@@ -7293,6 +7300,7 @@ mod tests {
         "RESTACT_DATA_DIR",
         "RESTACT_DELEGATION",
         "RESTACT_ANCESTRY_GUARD",
+        "RESTACT_OBJECT_BINDING",
         "RESTACT_QUOTA_OBJECTS",
         "RESTACT_QUOTA_STORAGE_BYTES",
         "RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES",
@@ -7362,7 +7370,6 @@ mod tests {
         "RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS",
         "RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL",
         "RESTACT_MCP",
-        "RESTACT_OBJECT_BINDING",
         "RESTACT_OIDC_AUDIENCE",
         "RESTACT_OIDC_ISSUER",
         "RESTACT_OIDC_JWKS_TTL_SECS",
@@ -7677,7 +7684,6 @@ mod tests {
         ("RESTACT_JWT_SECRET", "a credential; only the parent authenticates, and a worker runs as the caller the request names"),
         ("RESTACT_LOADED_COMPONENTS_MAX_BYTES", "the parent resolves the bound at boot; a worker takes it from its request"),
         ("RESTACT_MAX_VERB_WALL_MS", "the wall limit is enforced by the parent and travels in the request; this read is the boot check"),
-        ("RESTACT_OBJECT_BINDING", "the parent resolves the binding mode; a worker is handed the bound object"),
         ("RESTACT_OIDC_AUDIENCE", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_OIDC_ISSUER", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_OIDC_JWKS_TTL_SECS", "authentication settings; only the parent verifies tokens"),

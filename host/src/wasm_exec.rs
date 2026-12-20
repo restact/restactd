@@ -97,6 +97,7 @@ pub use types::*;
 use data::store_fault;
 pub(crate) use data::store_fault_def_key;
 pub(crate) use data::BlobReadError;
+pub(crate) use data::CascadeMode;
 pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::{check_object_size_stamped, WritePrecondition};
 
@@ -483,6 +484,10 @@ pub(crate) struct ExecCtx {
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
     /// the signing secret nor the resolved binding mode. `Off` by default.
     ancestry_guard: crate::ancestry_guard::AncestryGuard,
+    /// The resolved object-binding mode a verb's delete reads (ADR-0030, ADR-0199 D6): under a coupled mode it refuses
+    /// to remove an object a stored verb is bound to. Handed to every isolation worker as resolved, never re-derived
+    /// from authentication. `Strict` until set, so an unset executor can only refuse more.
+    object_binding: crate::policy::ObjectBinding,
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`); `None` is no cap. Enforced on the
     /// HTTP management plane only, in the parent process.
     verb_cap: Option<u64>,
@@ -6973,10 +6978,13 @@ impl WasmtimeExecutor {
     }
 
     /// Set the object-binding mode a verb delete reads (ADR-0030); `serve()` passes its once-resolved value.
-    #[allow(dead_code)] // `serve()` does not call it until the verb delete body reads the mode
     pub fn set_object_binding(&mut self, binding: crate::policy::ObjectBinding) {
-        // Not yet read: the verb delete body that consumes it is not wired.
-        let _ = binding;
+        self.ctx.object_binding = binding;
+    }
+
+    /// The mode this executor runs with (what a worker is handed).
+    pub(crate) fn object_binding(&self) -> crate::policy::ObjectBinding {
+        self.ctx.object_binding
     }
 
     /// The WASI and table caps this executor runs with (what a worker is handed).

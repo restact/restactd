@@ -514,6 +514,7 @@ impl WasmtimeExecutor {
             // computed value; an isolation worker sets the one its parent handed it
             // (`run_worker`). The constructor reads no environment variable for it.
             ancestry_guard: crate::ancestry_guard::AncestryGuard::Off,
+            object_binding: crate::policy::ObjectBinding::Strict,
             verb_cap: None,
             // ADR-0087 D3: the secrets mount PATTERN, read from the SAME env pair
             // (both-or-neither) in the parent and a RESTACT_ISOLATION=process
