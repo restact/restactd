@@ -98,7 +98,7 @@ async fn discovery_lists_what_the_verb_imports_less_what_its_record_withholds() 
     }
     let interfaces = |route: &str| {
         let vi = state.exec.verb_info(route).expect("registered");
-        crate::discovery::verb_descriptor_redacted(&vi)["capabilities"]["interfaces"].clone()
+        crate::discovery::verb_descriptor_json(&vi)["capabilities"]["interfaces"].clone()
     };
     assert!(!lists(&serde_json::json!({"i": interfaces("ea2252/d:off")}), "i", "event"), "withheld is not listed");
     assert!(lists(&serde_json::json!({"i": interfaces("ea2252/d:on")}), "i", "event"), "granted is listed");

@@ -2017,9 +2017,6 @@ impl Executor for ConflictExec {
     fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> {
         self.inner.advertised_features()
     }
-    fn verb_paused(&self, route: &str) -> bool {
-        self.inner.verb_paused(route)
-    }
     fn replace_code(
         &self,
         route: &str,

@@ -1,9 +1,9 @@
 //! The generated OpenAPI 3.1 document (`GET /openapi.json`), ADR-0054.
 //!
 //! A machine-readable description of the server's LIVE surface: one path entry
-//! per deployed verb, built from the SAME descriptor source and redaction the
-//! unauthenticated discovery document uses ([`crate::discovery::service_config_json`]
-//! and [`crate::discovery::verb_descriptor_redacted`]). Sharing those single
+//! per deployed verb, built from the SAME descriptor source the
+//! discovery document uses ([`crate::discovery::service_config_json`]
+//! and [`crate::discovery::verb_descriptor_json`]). Sharing those single
 //! sources guarantees the OpenAPI document cannot drift from discovery and never
 //! reveals more than the same caller's discovery document does.
 //!
@@ -284,7 +284,7 @@ fn openapi_paths(
     let mut comps = Vec::new();
     for vi in crate::discovery::visible_descriptors(state, principal) {
         let method = method_for_kind(vi.kind);
-        let descriptor = crate::discovery::verb_descriptor_redacted(&vi);
+        let descriptor = crate::discovery::verb_descriptor_json(&vi);
         let (object_path, verb) = crate::wasm_exec::split_route(&vi.route);
         let (disambiguated_path, param_names) = disambiguate_path_params(object_path);
         let path_key = format!("/act/{disambiguated_path}:{verb}");
@@ -521,7 +521,7 @@ mod tests {
 
     #[test]
     fn verb_operation_metadata_and_path_params() {
-        // A synthetic redacted descriptor stands in for `verb_descriptor_redacted`
+        // A synthetic descriptor stands in for `verb_descriptor_json`
         // (which is exercised end-to-end in http_tests with a real component).
         let descriptor = serde_json::json!({ "name": "summarize", "kind": "function" });
         let op = verb_operation("get", "docs/1:summarize", VerbKind::Function, descriptor.clone(), &[]);

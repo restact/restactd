@@ -396,7 +396,7 @@ fn a_record_with_its_blob_deleted_keeps_its_paused_flag_and_http_declaration_in_
         let fault = crate::tests::fault_store_tests::FaultStore::new(store);
         fault.hide_blob(&info.sha256);
         let exec = build(fault, StoreRole::IsolationWorker);
-        assert!(exec.verb_paused("rb:hk"), "{label}: the paused flag survives the restore");
+        assert!(exec.verb_info("rb:hk").is_some_and(|v| v.paused), "{label}: the paused flag survives the restore");
         assert!(
             exec.verb_info("rb:hk").expect("indexed").http.is_some(),
             "{label}: the HTTP declaration survives the restore"

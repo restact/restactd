@@ -2639,7 +2639,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
             if js.status == 201 {
                 let v = check("confmeta:js", false)?;
                 if v.get("sourceMediaType").is_some_and(|s| s != "text/javascript") {
-                    return Err(format!("a JavaScript verb's sourceMediaType is text/javascript: {}", v["sourceMediaType"]));
+                    return Err(format!(
+                        "a JavaScript verb's sourceMediaType is text/javascript: {}",
+                        v["sourceMediaType"]
+                    ));
                 }
             }
         }
@@ -11020,7 +11023,10 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     }
                     let meta = c.anonymous().send("GET", "/act/dgrr:act/meta", &[("authorization", ah)], None)?;
                     let mv = json_of(&meta);
-                    if mv["verb"]["runsAs"] != "owner" || mv["boundVia"] != "bob" || mv["verb"].get("boundVia").is_some() {
+                    if mv["verb"]["runsAs"] != "owner"
+                        || mv["boundVia"] != "bob"
+                        || mv["verb"].get("boundVia").is_some()
+                    {
                         return Err(format!(
                             "the rollback keeps runs_as=owner and re-stamps boundVia = bob: {}",
                             truncate(&meta.body)

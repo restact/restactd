@@ -339,6 +339,8 @@ pub struct VerbInfo {
     pub policy: crate::policy::Policy,
     /// Whether the owner wrote the code and every declaration (ADR-0191 D7); the ownership marker needs it.
     pub owner_authored: bool,
+    /// A lifecycle hook paused by an operator reown (ADR-0111 D4); `meta` shows it, the descriptor never does.
+    pub paused: bool,
 }
 
 /// How a definition write collides with a native verb (ADR-0052 sub-decision 2).
@@ -1173,34 +1175,7 @@ impl Registry {
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
             if let Some(e) = r.best(anc, verb) {
-                let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
-                calls.sort();
-                return Some(VerbInfo {
-                    route: render_route(&e.path, &e.verb),
-                    name: e.verb.clone(),
-                    kind: e.dv.kind,
-                    binding: binding_of(&e.path),
-                    imports: e.dv.imports.clone(),
-                    allowed_calls: calls,
-                    action_calls: sorted_set(&e.dv.action_calls),
-                    limits: e.dv.limits,
-                    source_media_type: e.dv.source_media_type.clone(),
-                    granted_compose: e.dv.granted_compose,
-                    granted_data: e.dv.granted_data,
-                    granted_event: e.dv.granted_event,
-                    granted_llm: e.dv.granted_llm,
-                    http: e.dv.http.clone(),
-                    produces: e.dv.produces.clone(),
-                    description: e.dv.description.clone(),
-                    requires: e.dv.requires.clone(),
-                    schemas: e.dv.schemas.clone(),
-                    data_properties: e.dv.data_properties.clone(),
-                    runs_as_owner: e.dv.runs_as_owner,
-                    invoker_grant: e.dv.invoker_grant,
-                    elevated: e.dv.elevated.clone(),
-                    policy: e.dv.policy.clone(),
-                    owner_authored: e.dv.owner_authored,
-                });
+                return Some(verb_info_of(e));
             }
         }
         None
@@ -1220,41 +1195,42 @@ impl Registry {
     /// the native is the definition that runs, so a stored upload there is left out (ADR-0191 D2).
     pub fn descriptors(&self) -> Vec<VerbInfo> {
         let r = self.inner.read_safe();
-        let mut v: Vec<VerbInfo> = r
-            .iter()
-            .map(|e| {
-                let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
-                calls.sort();
-                VerbInfo {
-                    route: render_route(&e.path, &e.verb),
-                    name: e.verb.clone(),
-                    kind: e.dv.kind,
-                    binding: binding_of(&e.path),
-                    imports: e.dv.imports.clone(),
-                    allowed_calls: calls,
-                    action_calls: sorted_set(&e.dv.action_calls),
-                    limits: e.dv.limits,
-                    source_media_type: e.dv.source_media_type.clone(),
-                    granted_compose: e.dv.granted_compose,
-                    granted_data: e.dv.granted_data,
-                    granted_event: e.dv.granted_event,
-                    granted_llm: e.dv.granted_llm,
-                    http: e.dv.http.clone(),
-                    produces: e.dv.produces.clone(),
-                    description: e.dv.description.clone(),
-                    requires: e.dv.requires.clone(),
-                    schemas: e.dv.schemas.clone(),
-                    data_properties: e.dv.data_properties.clone(),
-                    runs_as_owner: e.dv.runs_as_owner,
-                    invoker_grant: e.dv.invoker_grant,
-                    elevated: e.dv.elevated.clone(),
-                    policy: e.dv.policy.clone(),
-                    owner_authored: e.dv.owner_authored,
-                }
-            })
-            .collect();
+        let mut v: Vec<VerbInfo> = r.iter().map(verb_info_of).collect();
         v.sort_by(|a, b| a.route.cmp(&b.route));
         v
+    }
+}
+
+/// The one snapshot of a registry entry that discovery and `meta` both render from (ADR-0206).
+fn verb_info_of(e: &Entry) -> VerbInfo {
+    let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
+    calls.sort();
+    VerbInfo {
+        route: render_route(&e.path, &e.verb),
+        name: e.verb.clone(),
+        kind: e.dv.kind,
+        binding: binding_of(&e.path),
+        imports: e.dv.imports.clone(),
+        allowed_calls: calls,
+        action_calls: sorted_set(&e.dv.action_calls),
+        limits: e.dv.limits,
+        source_media_type: e.dv.source_media_type.clone(),
+        granted_compose: e.dv.granted_compose,
+        granted_data: e.dv.granted_data,
+        granted_event: e.dv.granted_event,
+        granted_llm: e.dv.granted_llm,
+        http: e.dv.http.clone(),
+        produces: e.dv.produces.clone(),
+        description: e.dv.description.clone(),
+        requires: e.dv.requires.clone(),
+        schemas: e.dv.schemas.clone(),
+        data_properties: e.dv.data_properties.clone(),
+        runs_as_owner: e.dv.runs_as_owner,
+        invoker_grant: e.dv.invoker_grant,
+        elevated: e.dv.elevated.clone(),
+        policy: e.dv.policy.clone(),
+        owner_authored: e.dv.owner_authored,
+        paused: e.dv.paused,
     }
 }
 

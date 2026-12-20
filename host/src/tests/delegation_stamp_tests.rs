@@ -1477,11 +1477,7 @@ async fn deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it() {
         let (g, dt) = w.grant(&ct, &bob, false).await;
         w.must_deploy(&dt, &route, "kind=action", &hook_src(&hm)).await;
         let meta = w.meta(&ct, &route).await;
-        assert!(
-            meta.json.get("paused").is_none(),
-            "[{n}] the delegated code act resumed the hook: {}",
-            meta.text
-        );
+        assert!(meta.json.get("paused").is_none(), "[{n}] the delegated code act resumed the hook: {}", meta.text);
         assert_eq!(
             w.bound_via(&ct, &route).await.as_deref(),
             Some(bob.as_str()),

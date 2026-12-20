@@ -3,7 +3,8 @@
 //! Renders the service config plus every verb's x-restact-verb descriptor
 //! (capabilities, call graph, declared data properties), reflecting *effective*
 //! (granted) capabilities for source-language verbs (ADR-0024).
-//! `verb_descriptor_json` is also reused by the `meta` management-plane property.
+//! `verb_descriptor_json` is the one descriptor renderer: discovery, `/openapi.json`, the `/mcp` facet and
+//! the `meta` property (`verb_meta_json`) all show a verb the same way (ADR-0206).
 
 use super::*;
 
@@ -72,7 +73,48 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
 pub(crate) fn verb_entry_json(vi: &crate::registry::VerbInfo, principal: &Principal) -> serde_json::Value {
     let owned =
         vi.owner_authored && principal.subject.as_deref().is_some_and(|s| s != "anonymous" && s == vi.policy.owner);
-    serde_json::json!({ "route": vi.route, "ownedByCaller": owned, "verb": verb_descriptor_redacted(vi) })
+    serde_json::json!({ "route": vi.route, "ownedByCaller": owned, "verb": verb_descriptor_json(vi) })
+}
+
+/// The `meta` property body (ADR-0206): the entry's `route` and `verb`, the same values discovery gives,
+/// plus members every reader sees alike. Nothing here reads the caller; every member name is a host
+/// constant, so an upload controls only values inside `verb`.
+pub(crate) fn verb_meta_json(vi: &crate::registry::VerbInfo) -> serde_json::Value {
+    let verb = verb_descriptor_json(vi);
+    let held = |n: &str| {
+        let want = format!("rest-act:plugin/{n}");
+        verb["capabilities"]["interfaces"].as_array().is_some_and(|a| a.iter().any(|i| i.as_str() == Some(&want)))
+    };
+    // `grants` is read off the rendered interfaces so it names what the verb HOLDS (declared less
+    // withheld) and cannot disagree with `capabilities.interfaces`.
+    let grants: Vec<&str> = ["compose", "object", "event", "llm"].into_iter().filter(|n| held(n)).collect();
+    let mut limits = serde_json::Map::new();
+    for k in ["maxDurationSeconds", "maxComputeUnits", "maxMemoryBytes"] {
+        if let Some(v) = verb["capabilities"].get(k) {
+            limits.insert(k.to_string(), v.clone());
+        }
+    }
+    let mut meta = serde_json::json!({
+        "route": vi.route,
+        "verb": verb,
+        "grants": grants,
+        "limits": limits,
+        "owner": vi.policy.owner,
+    });
+    // A wasm component and a native have no source to name.
+    if vi.source_media_type != "application/wasm" && vi.source_media_type != crate::wasm_exec::NATIVE_SOURCE_MEDIA_TYPE
+    {
+        meta["sourceMediaType"] = serde_json::Value::String(vi.source_media_type.clone());
+    }
+    // The actor only, never the grant id (ADR-0109 D6 c).
+    if let Some(st) = &vi.elevated {
+        meta["boundVia"] = serde_json::Value::String(st.actor.clone());
+    }
+    // Present only while a lifecycle hook is paused (ADR-0111 D4).
+    if vi.paused {
+        meta["paused"] = serde_json::Value::Bool(true);
+    }
+    meta
 }
 
 /// A memoizing `readers:<path>` resolver: asks the wrapped resolver once per distinct path and
@@ -681,21 +723,10 @@ fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits, native
     caps
 }
 
-/// Render a deployed verb as an x-restact-verb descriptor.
+/// Render a deployed verb as an x-restact-verb descriptor, the one form every surface shows
+/// (ADR-0206). A data property's `default` (which may hold a secret) and its read/write `acl`
+/// tokens (cross-tenant reconnaissance) are never emitted; `GET …/props` serves them under `read`.
 pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
-    verb_descriptor_json_inner(vi, false)
-}
-
-/// Like [`verb_descriptor_json`] but **redacts owner-sensitive fields** (M16): each
-/// declared data property's `default` value (which may hold a secret) and its
-/// read/write `acl` tokens (cross-tenant authorization reconnaissance) are omitted.
-/// Used for the UNAUTHENTICATED discovery document; the read-gated `:meta` channel
-/// uses the full descriptor.
-pub(crate) fn verb_descriptor_redacted(vi: &VerbInfo) -> serde_json::Value {
-    verb_descriptor_json_inner(vi, true)
-}
-
-fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value {
     // Capability manifest. For a hand-written wasm verb the component's imports
     // ARE its per-verb manifest. A source-language verb instead shares the runner
     // (which imports the superset), so advertise its EFFECTIVE (granted) caps —
@@ -863,10 +894,8 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
             desc["httpVerb"]["verify"] = serde_json::json!({ "scheme": v.scheme });
         }
     }
-    // Deployer-authored description (ADR-0102), if declared — emitted in BOTH
-    // the full and the redacted descriptor (never gated on `redact`): unlike a
-    // data-property `default`/`acl`, a description is public documentation of
-    // a route discovery already discloses, not a secret.
+    // Deployer-authored description (ADR-0102), if declared: unlike a data-property
+    // `default`/`acl`, public documentation of a route discovery already discloses.
     if let Some(description) = &vi.description {
         desc["description"] = serde_json::Value::String(description.clone());
     }
@@ -874,8 +903,7 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
     if !vi.requires.is_empty() {
         desc["requiresFeatures"] = serde_json::json!(vi.requires);
     }
-    // Declared schemas (ADR-0137): public documentation like `description`, so
-    // emitted in BOTH the full and the redacted form, never gated on `redact`.
+    // Declared schemas (ADR-0137): public documentation like `description`.
     if let Some(v) = &vi.schemas.input {
         desc["inputSchema"] = (**v).clone();
     }
@@ -890,13 +918,9 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
             .map(|p| {
                 let mut v =
                     serde_json::to_value(store::PropertyDefRecord::from_def(p)).unwrap_or(serde_json::Value::Null);
-                // M16: in the unauthenticated document, strip the property `default`
-                // (may carry a secret) and the read/write `acl` tokens (recon).
-                if redact {
-                    if let Some(obj) = v.as_object_mut() {
-                        obj.remove("default");
-                        obj.remove("acl");
-                    }
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("default");
+                    obj.remove("acl");
                 }
                 v
             })
@@ -1034,6 +1058,7 @@ mod tests {
             },
             elevated: None,
             policy: crate::policy::Policy::owner_only("alice"),
+            paused: false,
         };
         let desc = super::verb_descriptor_json(&vi);
         let keys: Vec<&str> = desc.as_object().expect("descriptor is an object").keys().map(String::as_str).collect();
@@ -1259,6 +1284,7 @@ mod tests {
             invoker_grant: false,
             elevated: None,
             policy: crate::policy::Policy::owner_only("alice"),
+            paused: false,
         }
     }
 
@@ -1283,18 +1309,12 @@ mod tests {
         // The descriptor takes no host state, so one rendering stands for every host.
         {
             let host = "any host";
-            for (rendering, granted_d, ungranted_d) in [
-                (
-                    "verb_descriptor_json",
+            {
+                let rendering = "verb_descriptor_json";
+                let (granted_d, ungranted_d) = (
                     super::verb_descriptor_json(&source_verb_info(true)),
                     super::verb_descriptor_json(&source_verb_info(false)),
-                ),
-                (
-                    "verb_descriptor_redacted",
-                    super::verb_descriptor_redacted(&source_verb_info(true)),
-                    super::verb_descriptor_redacted(&source_verb_info(false)),
-                ),
-            ] {
+                );
                 let (ifaces, net) = descriptor_facts(&granted_d);
                 assert!(ifaces.contains(&llm), "{rendering}/{host}: a granted verb lists llm, got {ifaces:?}");
                 assert_eq!(net, "outbound", "{rendering}/{host}");

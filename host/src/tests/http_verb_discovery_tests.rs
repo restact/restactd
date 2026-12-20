@@ -74,6 +74,7 @@ fn wasm_verb(imports: &[&str], http: Option<HttpDecl>) -> VerbInfo {
         invoker_grant: false,
         elevated: None,
         policy: crate::policy::Policy::owner_only("alice"),
+        paused: false,
     }
 }
 
@@ -92,9 +93,7 @@ fn http() -> Option<HttpDecl> {
 }
 
 fn world_and_interfaces(vi: &VerbInfo) -> (String, Vec<String>) {
-    let both = [crate::discovery::verb_descriptor_json(vi), crate::discovery::verb_descriptor_redacted(vi)];
-    let first = &both[0]["capabilities"];
-    assert_eq!(first["world"], both[1]["capabilities"]["world"], "full and redacted renderings agree");
+    let first = &crate::discovery::verb_descriptor_json(vi)["capabilities"];
     let ifaces = names(&first["interfaces"]);
     let mut once = ifaces.clone();
     once.sort();
@@ -206,7 +205,8 @@ fn the_descriptor_carries_the_declaration_with_the_produces_type_first() {
         Some(decl(&["x-b", "x-a"], &["text/csv", "text/html", "application/xml"], Redirects::SameOrigin)),
     );
     vi.produces = Some("text/html".to_string());
-    for d in [crate::discovery::verb_descriptor_json(&vi), crate::discovery::verb_descriptor_redacted(&vi)] {
+    {
+        let d = crate::discovery::verb_descriptor_json(&vi);
         let h = &d["httpVerb"];
         let mut headers = names(&h["requestHeaders"]);
         headers.sort();
@@ -233,10 +233,8 @@ fn a_verify_gated_descriptor_names_the_scheme_and_nothing_else_of_the_gate() {
         accepted_by: "alice".to_string(),
     });
     let vi = script_verb(&[], Some(d));
-    for (which, desc) in [
-        ("full", crate::discovery::verb_descriptor_json(&vi)),
-        ("redacted", crate::discovery::verb_descriptor_redacted(&vi)),
-    ] {
+    {
+        let (which, desc) = ("descriptor", crate::discovery::verb_descriptor_json(&vi));
         assert_eq!(desc["httpVerb"]["verify"], json!({"scheme": "github"}), "[{which}] {desc}");
         let text = desc.to_string();
         for leak in ["t23w-hook-key", "secrets/", "accepted_by", "acceptedBy", "alice"] {
@@ -271,7 +269,8 @@ fn an_http_verb_descriptor_satisfies_the_x_restact_schema() {
         script_verb(&[], http()),
     ];
     for vi in &verbs {
-        for d in [crate::discovery::verb_descriptor_json(vi), crate::discovery::verb_descriptor_redacted(vi)] {
+        {
+            let d = crate::discovery::verb_descriptor_json(vi);
             for k in d.as_object().expect("object").keys() {
                 assert!(verb_props.contains_key(k), "$defs.verb does not declare `{k}`: {d}");
             }

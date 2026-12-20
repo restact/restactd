@@ -257,9 +257,6 @@ pub(crate) trait Executor: Send + Sync {
     /// The set last given to `set_advertised_features`; none until then, and a verb that requires a
     /// token is refused and hidden against none, so invocation and discovery share one predicate.
     fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>>;
-    /// ADR-0111 D4: whether the verb `route` resolves to is a paused lifecycle hook.
-    /// Meta-only; never in `VerbInfo` or discovery.
-    fn verb_paused(&self, route: &str) -> bool;
 
     /// Replace an existing verb's code, preserving its other metadata.
     /// `deployed_by` (ADR-0089) is the identity performing this replace call.

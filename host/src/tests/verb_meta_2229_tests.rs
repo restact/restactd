@@ -138,7 +138,9 @@ impl Fx {
     }
 
     async fn put_props(&self, route: &str, body: &str) {
-        let r = self.call("PUT", &format!("/act/{}/props", enc(route)), Some(&token("alice")), Some("application/json"), body).await;
+        let r = self
+            .call("PUT", &format!("/act/{}/props", enc(route)), Some(&token("alice")), Some("application/json"), body)
+            .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
     }
 
@@ -146,7 +148,13 @@ impl Fx {
     async fn deploy_js(&self, route: &str, flags: &str) -> Value {
         let q = format!("verb={}&kind=action&lang=text/javascript&wall_ms=30000{flags}", enc(route));
         let r = self
-            .call("POST", &format!("/act/modules?{q}"), Some(&token("alice")), Some("text/javascript"), "function invoke(i){ return 1; }")
+            .call(
+                "POST",
+                &format!("/act/modules?{q}"),
+                Some(&token("alice")),
+                Some("text/javascript"),
+                "function invoke(i){ return 1; }",
+            )
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {route}: {}", r.text());
         r.json()
@@ -216,7 +224,11 @@ async fn meta_route_and_verb_equal_the_discovery_entry() {
             let entry = fx.entry(defined, Some(&alice)).await;
             assert_eq!(meta["route"], entry["route"], "[{}] {read_at}: route", b.name);
             assert_eq!(meta["verb"], entry["verb"], "[{}] {read_at}: verb must equal the discovery entry's", b.name);
-            assert!(meta.get("ownedByCaller").is_none(), "[{}] {read_at}: ownedByCaller stays out of meta: {meta}", b.name);
+            assert!(
+                meta.get("ownedByCaller").is_none(),
+                "[{}] {read_at}: ownedByCaller stays out of meta: {meta}",
+                b.name
+            );
         }
     }
 }
@@ -248,7 +260,8 @@ async fn grants_name_what_the_verb_holds() {
     for b in backends() {
         let fx = Fx::on(b.store.clone());
         let alice = token("alice");
-        let cases: [(&str, Vec<&str>, fn(&mut DeployOptions), &[&str]); 5] = [
+        type Case<'a> = (&'a str, Vec<&'a str>, fn(&mut DeployOptions), &'a [&'a str]);
+        let cases: [Case; 5] = [
             ("vm/g1:a", vec![OBJECT, COMPOSE], |_| {}, &["compose", "object"]),
             ("vm/g2:a", vec![OBJECT, COMPOSE], |o| o.grant_data = false, &["compose"]),
             ("vm/g3:a", vec![], |_| {}, &[]),
@@ -260,7 +273,12 @@ async fn grants_name_what_the_verb_holds() {
             let meta = fx.meta(route, Some(&alice)).await;
             assert_eq!(grants(&meta), want, "[{}] {route}: {meta}", b.name);
             let entry = fx.entry(route, Some(&alice)).await;
-            assert_eq!(grants(&meta), gated(&entry["verb"]), "[{}] {route}: grants agree with discovery's interfaces", b.name);
+            assert_eq!(
+                grants(&meta),
+                gated(&entry["verb"]),
+                "[{}] {route}: grants agree with discovery's interfaces",
+                b.name
+            );
         }
     }
 }
@@ -287,7 +305,12 @@ async fn limits_copy_the_capability_limit_members() {
 
         native(&fx, "vm/l2:nat", 1500);
         let meta = fx.meta("vm/l2:nat", Some(&alice)).await;
-        assert_eq!(meta["limits"], json!({"maxDurationSeconds": 1.5}), "[{}] a native advertises only its wall: {meta}", b.name);
+        assert_eq!(
+            meta["limits"],
+            json!({"maxDurationSeconds": 1.5}),
+            "[{}] a native advertises only its wall: {meta}",
+            b.name
+        );
     }
 }
 
@@ -302,7 +325,12 @@ async fn owner_is_the_policy_owner() {
             let meta = fx.meta(route, Some(&alice)).await;
             let policy = fx.prop("GET", route, "policy", Some(&alice)).await;
             assert_eq!(policy.status, StatusCode::OK, "[{}] {route}: {}", b.name, policy.text());
-            assert_eq!(meta["owner"], policy.json()["owner"], "[{}] {route}: meta owner is the policy owner: {meta}", b.name);
+            assert_eq!(
+                meta["owner"],
+                policy.json()["owner"],
+                "[{}] {route}: meta owner is the policy owner: {meta}",
+                b.name
+            );
             assert!(meta["owner"].is_string(), "[{}] {route}: {meta}", b.name);
         }
         let meta = fx.meta("vm/w1:a", Some(&alice)).await;
@@ -345,11 +373,20 @@ async fn a_javascript_verb_reports_its_source_media_type_and_grants() {
             let held: Vec<String> = ["compose", "object", "event", "llm"]
                 .into_iter()
                 .filter(|n| {
-                    deployed["imports"].as_array().unwrap().iter().any(|i| i.as_str().unwrap().contains(&format!("plugin/{n}")))
+                    deployed["imports"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|i| i.as_str().unwrap().contains(&format!("plugin/{n}")))
                 })
                 .map(String::from)
                 .collect();
-            assert_eq!(grants(&meta), held, "[{}] {route}: grants equal the gated names in the 201 answer's imports", b.name);
+            assert_eq!(
+                grants(&meta),
+                held,
+                "[{}] {route}: grants equal the gated names in the 201 answer's imports",
+                b.name
+            );
             let entry = fx.entry(route, Some(&alice)).await;
             assert_eq!(meta["verb"], entry["verb"], "[{}] {route}", b.name);
         }
@@ -369,8 +406,16 @@ async fn paused_is_a_meta_member_and_never_part_of_the_descriptor() {
         let entry = fx.entry("vm/{id}:onCreate", Some(&alice)).await;
         assert_eq!(paused["verb"], entry["verb"], "[{}] verb equals discovery, which never shows paused", b.name);
         let live = fx.meta("vm/{id}:onChange", Some(&alice)).await;
-        assert!(live.get("paused").is_none() && live["verb"].get("paused").is_none(), "[{}] absent otherwise: {live}", b.name);
-        assert!(live.get("boundVia").is_none() && live["verb"].get("boundVia").is_none(), "[{}] an unstamped verb has none: {live}", b.name);
+        assert!(
+            live.get("paused").is_none() && live["verb"].get("paused").is_none(),
+            "[{}] absent otherwise: {live}",
+            b.name
+        );
+        assert!(
+            live.get("boundVia").is_none() && live["verb"].get("boundVia").is_none(),
+            "[{}] an unstamped verb has none: {live}",
+            b.name
+        );
     }
 }
 
@@ -391,7 +436,12 @@ async fn data_property_default_and_acl_are_absent_from_meta_and_present_at_props
         assert!(!text.contains("sub:alice"), "[{}] meta must not carry the acl: {text}", b.name);
         let props = fx.prop("GET", "vm/p:probe", "props", Some(&alice)).await;
         assert_eq!(props.status, StatusCode::OK);
-        assert!(props.text().contains("SECRET-XYZ") && props.text().contains("sub:alice"), "[{}] props keeps both: {}", b.name, props.text());
+        assert!(
+            props.text().contains("SECRET-XYZ") && props.text().contains("sub:alice"),
+            "[{}] props keeps both: {}",
+            b.name,
+            props.text()
+        );
     }
 }
 
@@ -441,7 +491,13 @@ async fn head_answers_like_get_without_a_body_under_the_same_authorization() {
             for prop in ["code", "policy", "meta", "props", "history"] {
                 let g = fx.prop("GET", route, prop, tok).await;
                 let h = fx.prop("HEAD", route, prop, tok).await;
-                assert_eq!(g.status == StatusCode::OK, ok, "[{}] {route}/{prop}: the intercept: GET is {}", b.name, g.status);
+                assert_eq!(
+                    g.status == StatusCode::OK,
+                    ok,
+                    "[{}] {route}/{prop}: the intercept: GET is {}",
+                    b.name,
+                    g.status
+                );
                 assert_eq!(h.status, g.status, "[{}] {route}/{prop}: HEAD answers GET's status", b.name);
                 assert!(h.body.is_empty(), "[{}] {route}/{prop}: HEAD has no body", b.name);
                 if g.status == StatusCode::OK {
@@ -451,7 +507,12 @@ async fn head_answers_like_get_without_a_body_under_the_same_authorization() {
                         "[{}] {route}/{prop}: Content-Length is the GET body's length",
                         b.name
                     );
-                    assert_eq!(h.headers.get(header::ETAG), g.headers.get(header::ETAG), "[{}] {route}/{prop}: ETag", b.name);
+                    assert_eq!(
+                        h.headers.get(header::ETAG),
+                        g.headers.get(header::ETAG),
+                        "[{}] {route}/{prop}: ETag",
+                        b.name
+                    );
                 }
             }
         }
@@ -476,6 +537,11 @@ async fn meta_survives_a_restart_and_still_equals_the_discovery_entry() {
             let entry = fx.entry(route, Some(&alice)).await;
             assert_eq!(now["verb"], entry["verb"], "[{}] {route}: still the entry's verb", b.name);
         }
-        assert_eq!(fx.meta("vm/{id}:onCreate", Some(&alice)).await["paused"], json!(true), "[{}] paused persists", b.name);
+        assert_eq!(
+            fx.meta("vm/{id}:onCreate", Some(&alice)).await["paused"],
+            json!(true),
+            "[{}] paused persists",
+            b.name
+        );
     }
 }
