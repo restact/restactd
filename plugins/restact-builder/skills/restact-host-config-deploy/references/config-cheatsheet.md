@@ -6,7 +6,7 @@ same set.
 
 HTTP-shaped verbs (`http=true` at deploy: a verb's own status, `Location` and header fields) are offered
 when discovery advertises `verb-http-handler` (on by default); the request-header ceiling is listed there as
-`service.httpVerbs.requestHeaders`. Check discovery rather than assuming the feature.
+`service.httpVerbs.requestHeaders`. `RESTACT_VERB_HTTP_HANDLERS=off` also withdraws `verb-http-query` (declared query parameters), but a verb call with a query name it did not declare is `400` on every host regardless. Check discovery rather than assuming the feature.
 
 ## Core / storage
 
