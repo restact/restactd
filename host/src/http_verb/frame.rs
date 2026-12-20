@@ -579,24 +579,10 @@ impl HttpFrame {
 /// any character but an `@` segment, so `?`, `#`, `%` and `\` are escaped: left raw they would start a query, a
 /// fragment or an escape, and a relative `Location` would resolve against another URL than the client's.
 pub(crate) fn route_target(route: &str) -> String {
-    use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
-    const SET: &AsciiSet = &CONTROLS
-        .add(b' ')
-        .add(b'"')
-        .add(b'#')
-        .add(b'%')
-        .add(b'<')
-        .add(b'>')
-        .add(b'?')
-        .add(b'`')
-        .add(b'{')
-        .add(b'}')
-        .add(b'\\')
-        .add(b'|')
-        .add(b'[')
-        .add(b']')
-        .add(b'^');
-    format!("/act/{}", utf8_percent_encode(route, SET))
+    // The MCP resource-uri set plus what the WHATWG parser reads as a separator or rewrites.
+    const SET: &percent_encoding::AsciiSet =
+        &crate::mcp_facet::PATH_SET.add(b'\\').add(b'|').add(b'[').add(b']').add(b'^');
+    format!("/act/{}", percent_encoding::utf8_percent_encode(route, SET))
 }
 
 fn strs(v: &[String]) -> Vec<&str> {

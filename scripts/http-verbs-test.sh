@@ -530,6 +530,13 @@ relative_location_matrix() { # relative_location_matrix <label> [KEY=VAL...]
     h="$(printf '%s' "$r" | sed -n 's/^[Ll]ocation: //p')"
     [ "$h" = "$want" ] && ok "[$p] POST $v sends $want" || bad "[$p] POST $v: wanted '$want', got '$h'"
   done
+  # An accessor root has no request of its own to resolve against, so the base is its route, percent-encoded.
+  r="$(deploy_src 'q%3Fx/items:create' action '' "function handle(i){ return {status: 201, headers: {Location: 'n1'}, body: 'ok'}; }")"
+  expect "[$p] deploy the :create accessor under an object path holding a '?'" 201 '' '' "$r"
+  r="$(curl -gs -D - -o /dev/null -w 'CODE=%{http_code}' -X POST -H "$JA" -d '{}' "$B/act/q%3Fx/items" | tr -d '\r')"
+  case "$r" in *CODE=201) ok "[$p] POST /act/q%3Fx/items answers 201";; *) bad "[$p] POST /act/q%3Fx/items: wanted 201, got '$r'";; esac
+  h="$(printf '%s' "$r" | sed -n 's/^[Ll]ocation: //p')"
+  [ "$h" = "/act/q%3Fx/n1" ] && ok "[$p] the :create accessor sends /act/q%3Fx/n1" || bad "[$p] the :create accessor: wanted '/act/q%3Fx/n1', got '$h'"
   [ "$(grep -c 'worker-integrity' "$LOG")" = 0 ] && ok "[$p] no worker-integrity breach was logged" || bad "[$p] a worker-integrity breach was logged"
 
   # The refusals: a 500 invalid-verb-response and no Location on the wire.

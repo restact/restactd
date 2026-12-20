@@ -487,11 +487,21 @@ fn success_result(
 /// Percent-encode a route or object path for a resource uri: everything a URL path cannot carry
 /// raw, keeping `/` and `:` (the verb separator).
 fn encode_path(path: &str) -> String {
-    use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
-    const SET: &AsciiSet =
-        &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>').add(b'?').add(b'`').add(b'{').add(b'}');
-    utf8_percent_encode(path, SET).to_string()
+    percent_encoding::utf8_percent_encode(path, PATH_SET).to_string()
 }
+
+/// The characters a URL path cannot carry raw; a relative `Location`'s route target (`http_verb::frame`) adds more.
+pub(crate) const PATH_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
 
 /// `RESTACT_PUBLIC_ORIGIN` when set (a proxy's name for the host, never read from a request field), else
 /// `http://<Host of the /mcp request>`: the origin of the URL a tool's equivalent HTTP request has (ADR-0153 3).

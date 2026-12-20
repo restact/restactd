@@ -489,8 +489,7 @@ pub(crate) fn check_location_with(
     listed_origins: &[&str],
     base_for: LocationBase<'_>,
 ) -> Result<String, Refusal> {
-    let cap = MAX_LOCATION_BYTES;
-    if value.is_empty() || value.len() > cap {
+    if value.is_empty() || value.len() > MAX_LOCATION_BYTES {
         return refuse(format!("Location is empty or longer than {MAX_LOCATION_BYTES} bytes"));
     }
     let absolute = value.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"));
@@ -522,7 +521,7 @@ pub(crate) fn check_location_with(
                         "Location resolves to a network-path reference (its dot segments leave a leading //)",
                     );
                 }
-                serialized_within_limit(out, cap)
+                serialized_within_limit(out, MAX_LOCATION_BYTES)
             }
             _ => refuse("Location does not resolve to the server's origin"),
         };
@@ -544,7 +543,7 @@ pub(crate) fn check_location_with(
     if !listed_origins.iter().any(|o| *o == origin) {
         return refuse("Location names an origin the operator has not listed");
     }
-    serialized_within_limit(u.to_string(), cap)
+    serialized_within_limit(u.to_string(), MAX_LOCATION_BYTES)
 }
 
 fn serialized_within_limit(out: String, cap: usize) -> Result<String, Refusal> {

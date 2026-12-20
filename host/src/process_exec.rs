@@ -2509,6 +2509,71 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
 
+    /// An HTTP run for an action verb with no redirect grant, whose root frame answered a request to `target`.
+    fn http_run(target: &str) -> HttpRun {
+        HttpRun {
+            wire: WireHttpEntry {
+                method: "POST".to_string(),
+                kind: "http".to_string(),
+                mark: None,
+                cost_account: None,
+                pin: None,
+                redirect_origins: Vec::new(),
+                target: target.to_string(),
+                fields: Vec::new(),
+            },
+            rules: Some(crate::http_verb::frame::FrameRules {
+                kind: VerbKind::Action,
+                verb_name: Some("place".to_string()),
+                grant: crate::http_verb::response::RedirectGrant::None,
+                listed_origins: Vec::new(),
+                declared_types: Vec::new(),
+                request_headers: Vec::new(),
+            }),
+            produces: None,
+            refusal: None,
+            target: target.to_string(),
+            answer: None,
+        }
+    }
+
+    fn created(resolved: &str, text: Option<String>) -> WireHttp {
+        WireHttp {
+            status: 201,
+            headers: vec![("location".to_string(), resolved.to_string())],
+            content_type: None,
+            location: text,
+        }
+    }
+
+    #[test]
+    fn the_parent_serves_its_own_resolution_of_a_workers_location_text() {
+        let run = http_run("/act/a/c:place");
+        let served = run.accept(Some(&created("/evil", Some("x".to_string()))), 0).unwrap();
+        assert_eq!(served.headers, vec![("location".to_string(), "/act/a/x".to_string())]);
+        assert_eq!(served.location, None, "the served response never carries the worker's text");
+    }
+
+    #[test]
+    fn a_worker_location_that_resolves_to_a_double_slash_path_is_a_breach() {
+        let run = http_run("/act/c:place");
+        // From /act/c:place, `..//x` resolves to `//x`, a network-path reference the parent must not send.
+        let e = run.accept(Some(&created("/ok", Some("..//x".to_string()))), 0).unwrap_err();
+        assert!(e.contains("//"), "{e}");
+        // A resolved value sent without its text is judged as text, so a forged one is refused too.
+        assert!(run.accept(Some(&created("//evil.example/", None)), 0).is_err());
+    }
+
+    #[test]
+    fn a_worker_location_text_over_the_bound_is_a_breach() {
+        let run = http_run("/act/c:place");
+        let at = format!("a{}", "b".repeat(2047));
+        assert!(run.accept(Some(&created("/ok", Some(at))), 0).is_ok());
+        let over = "b".repeat(2049);
+        let e = run.accept(Some(&created("/ok", Some(over))), 0).unwrap_err();
+        assert!(e.contains("2048"), "{e}");
+    }
+
     #[test]
     fn wire_request_round_trips_cases() {
         fn wire_request_round_trips_full_principal_incl_groups() {
