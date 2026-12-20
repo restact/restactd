@@ -2034,11 +2034,20 @@ fn persist_object_data_checked(
     atomic: bool,
     scope: Option<&crate::write_scope::TreeWriteScope>,
 ) -> std::result::Result<(), InvokeError> {
-    persist_object_data_tracked(ctx, d, principal, atomic, scope, &std::cell::Cell::new(false))
+    persist_object_data_tracked(
+        ctx,
+        d,
+        principal,
+        atomic,
+        scope,
+        &std::cell::Cell::new(false),
+        &std::cell::RefCell::new(Vec::new()),
+    )
 }
 
 /// [`persist_object_data_checked`] that also sets `delete_committed` once the bound delete has committed, so a
-/// caller can account for it when a later step of the same commit fails.
+/// caller can account for it when a later step of the same commit fails, and lists in `blob_removed` the paths where
+/// the commit itself took a stored binary value away (a commit can drop its write and still answer Ok).
 fn persist_object_data_tracked(
     ctx: &ExecCtx,
     d: &ObjData,
@@ -2046,6 +2055,7 @@ fn persist_object_data_tracked(
     atomic: bool,
     scope: Option<&crate::write_scope::TreeWriteScope>,
     delete_committed: &std::cell::Cell<bool>,
+    blob_removed: &std::cell::RefCell<Vec<String>>,
 ) -> std::result::Result<(), InvokeError> {
     // The call-time checks decided every write; this is the backstop for a site that missed one (ADR-0187).
     recheck_write_scope(d, principal, scope)?;
@@ -2058,7 +2068,7 @@ fn persist_object_data_tracked(
         if d.deleted {
             return Err(InvokeError::Refused { code: ATOMIC_DELETE_CODE.into(), detail: ATOMIC_DELETE_DETAIL.into() });
         }
-        return persist_atomic(ctx, d, principal);
+        return persist_atomic(ctx, d, principal, blob_removed);
     }
     // A bound delete is decided first and alone: a refusal fails the invocation and commits none of the frame's
     // writes, shared state included.
@@ -2367,6 +2377,10 @@ fn persist_object_data_tracked(
                     if admitted.is_empty() {
                         return Ok(());
                     }
+                    let announce =
+                        data::change_announces(admitted.iter().all(|(n, v)| v.is_none() && data::is_blob_ref_key(n)));
+                    let took_blob =
+                        fresh.contains_key("$blob") && admitted.iter().any(|(n, v)| n == "$blob" && v.is_none());
                     let read_props = crate::replay_floor::ReadProps::of(&fresh);
                     for (n, v) in admitted {
                         match v {
@@ -2450,8 +2464,13 @@ fn persist_object_data_tracked(
                         );
                         claim = Some(commit_fault("write", &e));
                     } else {
-                        publish_write_event(ctx, &d.object_path, created, principal.subject.as_deref());
-                        instance_change = Some(created);
+                        if took_blob {
+                            blob_removed.borrow_mut().push(d.object_path.clone());
+                        }
+                        if announce {
+                            publish_write_event(ctx, &d.object_path, created, principal.subject.as_deref());
+                            instance_change = Some(created);
+                        }
                     }
                 }
                 Err(e) => {
@@ -2575,7 +2594,21 @@ fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
     InvokeError::Trap("atomic-invocation over size caps".into())
 }
 
-fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
+fn persist_atomic(
+    ctx: &ExecCtx,
+    d: &ObjData,
+    principal: &Principal,
+    blob_removed: &std::cell::RefCell<Vec<String>>,
+) -> std::result::Result<(), InvokeError> {
+    /// One key's candidate row; `effective` is whether it is written, `announce` whether its change is published,
+    /// `blob_removed` whether the write took a stored binary value away.
+    struct Staged {
+        merged: crate::store::Attrs,
+        created: bool,
+        effective: bool,
+        announce: bool,
+        blob_removed: bool,
+    }
     struct Pending<'a> {
         key: String,
         written: &'a HashSet<String>,
@@ -2617,7 +2650,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // sorted order (ADR-0050: per-process today, cross-node `pg_advisory_lock`s on the
     // PostgreSQL backend). `staged` is filled under the locks and read after for the
     // hooks.
-    let mut staged: Vec<(crate::store::Attrs, bool, bool)> = Vec::with_capacity(pending.len());
+    let mut staged: Vec<Staged> = Vec::with_capacity(pending.len());
     let committed = commit_locked(ctx, &keys, &mut || {
         staged.clear();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
@@ -2649,9 +2682,14 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             // is not stored, stamped or hooked, and no gate runs for it.
             let removed: Vec<&String> = p.written.iter().filter(|n| !p.src.contains_key(*n)).collect();
             if incoming.is_empty() && !removed.iter().any(|n| merged.contains_key(*n)) {
-                staged.push((merged, created, false));
+                staged.push(Staged { merged, created, effective: false, announce: false, blob_removed: false });
                 continue;
             }
+            let blob_removed = merged.contains_key("$blob") && removed.iter().any(|n| n.as_str() == "$blob");
+            let announce = data::change_announces(
+                incoming.is_empty()
+                    && removed.iter().filter(|n| merged.contains_key(n.as_str())).all(|n| data::is_blob_ref_key(n)),
+            );
             // Authority sees each removed name as a member being written.
             // The binary reference (#227) is not a property write: its authority is the
             // object-level write grant `check_object_write` applies to a member-less write.
@@ -2803,7 +2841,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     return Err(atomic_over_caps(&p.key, &e));
                 }
             }
-            staged.push((merged, created, true));
+            staged.push(Staged { merged, created, effective: true, announce, blob_removed });
         }
         // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0184): the store
         // puts every row back on any error the call returns, and a cross-node reader never
@@ -2812,8 +2850,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         let batch: Vec<(String, crate::store::Attrs)> = pending
             .iter()
             .zip(&staged)
-            .filter(|(_, (_, _, effective))| *effective)
-            .map(|(p, (merged, _, _))| (p.key.clone(), merged.clone()))
+            .filter(|(_, s)| s.effective)
+            .map(|(p, s)| (p.key.clone(), s.merged.clone()))
             .collect();
         // ADR-0100 D4: `restact.store.op` (`op="put"`) around the buffered
         // `object.set`/`set-at` commit — the atomic-invocation write path
@@ -2870,9 +2908,12 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             return Err(commit_fault("write", &e));
         }
         // The events are recorded under the sorted locks, with the set (ADR-0156).
-        for (p, (_, created, effective)) in pending.iter().zip(&staged) {
-            if let (Some(op), true) = (p.object_path, *effective) {
-                publish_write_event(ctx, op, *created, principal.subject.as_deref());
+        for (p, s) in pending.iter().zip(&staged) {
+            if let (Some(op), true) = (p.object_path, s.effective && s.announce) {
+                publish_write_event(ctx, op, s.created, principal.subject.as_deref());
+            }
+            if let (Some(op), true) = (p.object_path, s.effective && s.blob_removed) {
+                blob_removed.borrow_mut().push(op.to_string());
             }
         }
         Ok(())
@@ -2880,12 +2921,12 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // Phase C — the hooks per changed object, locks released (a hook may write via
     // `object.set`/`set-at` and re-enter the lock). Only when the whole set persisted.
     if committed.is_ok() {
-        for (p, (_, created, effective)) in pending.iter().zip(&staged) {
-            if !*effective {
+        for (p, s) in pending.iter().zip(&staged) {
+            if !(s.effective && s.announce) {
                 continue;
             }
             if let Some(op) = p.object_path {
-                fire_write_hook(ctx, op, *created, principal);
+                fire_write_hook(ctx, op, s.created, principal);
             }
         }
     }
@@ -4426,7 +4467,8 @@ impl HostState {
 impl HostState {
     /// `remove-bytes` (`path` `None`) and `remove-bytes-at`: take the binary value off the bound object or off
     /// `path`, authorized as the binary `PUT` by the runs-as-caller would be. The bound removal and an atomic
-    /// foreign one are buffered tombstones of the whole reference; at the default level a foreign one commits at the call.
+    /// foreign one are buffered tombstones of the whole reference; at the default level a foreign one commits at
+    /// the call.
     fn remove_bytes_value(&mut self, path: Option<String>) -> std::result::Result<(), InvocationError> {
         self.write_refusal()?;
         refuse_unstorable(path.as_deref(), "", &[])?;
@@ -4438,13 +4480,26 @@ impl HostState {
         }
         let bound_path = self.data.as_ref().map(|d| d.object_path.clone());
         // A `remove-bytes-at` of the verb's own bound object is `remove-bytes`.
-        let target = match path {
-            Some(p) if bound_path.as_deref() != Some(p.as_str()) => p,
-            _ => return self.remove_bound_bytes(),
+        let (target, bound) = match (path, bound_path) {
+            (Some(p), b) => {
+                let bound = b.as_deref() == Some(p.as_str());
+                (p, bound)
+            }
+            (None, Some(b)) if !b.is_empty() => (b, true),
+            _ => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
         self.scope_refusal(&target)?;
         if self.path_closed(&target) {
             return Err(removal_after_delete_refusal());
+        }
+        // The refusals `set-bytes` meets before any store access (a secrets-mount path, the reserved delegation
+        // paths), so an absent and a held path answer alike and a removal never probes them.
+        let ctx = self.ctx.clone();
+        ctx.check_blob_input(&target, "", 0).map_err(invoke_error_to_ie)?;
+        data::write_stateless_refusal(&ctx.registry, &target, &crate::store::Attrs::new())
+            .map_err(invoke_error_to_ie)?;
+        if bound {
+            return self.remove_bound_bytes();
         }
         if self.atomic() {
             return self.buffer_foreign_blob_removal(&target);
@@ -4463,10 +4518,6 @@ impl HostState {
         let Some(path) = self.data.as_ref().map(|d| d.object_path.clone()) else {
             return Err(ie("forbidden", "object-data state unavailable".into()));
         };
-        self.scope_refusal(&path)?;
-        if self.path_closed(&path) {
-            return Err(removal_after_delete_refusal());
-        }
         let ctx = self.ctx.clone();
         let Some(d) = self.data.as_mut() else {
             return Err(ie("forbidden", "object-data state unavailable".into()));
@@ -4482,10 +4533,11 @@ impl HostState {
             ctx.remove_blob_gate(&path, &self.principal, &d.stored_instance, &inflight)
                 .map_err(object_write_error_to_ie)?;
         }
-        if data::remove_bytes_is_noop(&d.instance_attrs) {
-            return Ok(());
+        // Marked even when the snapshot shows no blob: the commit decides from the stored row, which a child or a
+        // concurrent writer may have given one since.
+        if d.instance_attrs.contains_key("$blob") {
+            self.call_stack.release_hold(&mut d.blob_holds, &path);
         }
-        self.call_stack.release_hold(&mut d.blob_holds, &path);
         data::drop_blob_ref(&mut d.instance_attrs);
         d.wrote_instance.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
         // A cancelled pending create is not counted: re-run its admission on re-creation (ADR-0127 D5).
@@ -4540,10 +4592,9 @@ impl HostState {
             let inflight = |o: &str| cs.inflight_of(o, path);
             ctx.remove_blob_gate(path, &self.principal, &buf.stored, &inflight).map_err(object_write_error_to_ie)?;
         }
-        if data::remove_bytes_is_noop(&buf.attrs) {
-            return Ok(());
+        if buf.attrs.contains_key("$blob") {
+            self.call_stack.release_hold(&mut d.blob_holds, path);
         }
-        self.call_stack.release_hold(&mut d.blob_holds, path);
         data::drop_blob_ref(&mut buf.attrs);
         buf.wrote.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
         if buf.pending_create && !leaves_set(&buf.wrote, &buf.attrs) {
@@ -6707,6 +6758,7 @@ fn invoke_core_resolved(
             // was last doing. The scope is set and restored here, per frame, so a
             // frame with no actor (or a different one) cannot inherit its caller's.
             let delete_committed = std::cell::Cell::new(false);
+            let blob_removed = std::cell::RefCell::new(Vec::new());
             let (r, store, trap_ran) = crate::delegation::with_request_actor(frame_actor.clone(), || {
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
@@ -6737,6 +6789,7 @@ fn invoke_core_resolved(
                             frame_atomic(ctx, store.data().http.as_ref()),
                             write_scope.as_deref(),
                             &delete_committed,
+                            &blob_removed,
                         ) {
                             r = Err(e);
                         }
@@ -6750,8 +6803,8 @@ fn invoke_core_resolved(
                     if delete_committed.get() {
                         call_stack.committed_blob_removed(&d.object_path);
                     }
-                    if !discarded {
-                        for path in removed_blob_paths(ctx, d) {
+                    if ctx.store.storage_cap().is_some() {
+                        for path in blob_removed.take() {
                             call_stack.committed_blob_removed(&path);
                         }
                     }
@@ -8138,25 +8191,6 @@ struct InflightBytes {
     credit: HashMap<String, u64>,
     paths: HashMap<String, (String, u64, u32)>,
     committed: HashMap<String, (String, u64)>,
-}
-
-/// The paths whose stored binary value this frame's `remove-bytes` took away, read back after the commit (a commit can
-/// drop its write and still answer Ok). A blob the tree landed there stays pinned once it is gone (ADR-0152 D3).
-fn removed_blob_paths(ctx: &ExecCtx, d: &ObjData) -> Vec<String> {
-    if ctx.store.storage_cap().is_none() {
-        return Vec::new();
-    }
-    let drops = |wrote: &HashSet<String>, overlay: &crate::store::Attrs, stored: &crate::store::Attrs| {
-        wrote.contains("$blob") && !overlay.contains_key("$blob") && stored.contains_key("$blob")
-    };
-    let bound = drops(&d.wrote_instance, &d.instance_attrs, &d.stored_instance).then_some(&d.object_path);
-    let foreign = d.foreign.iter().filter(|(_, b)| drops(&b.wrote, &b.attrs, &b.stored)).map(|(p, _)| p);
-    bound
-        .into_iter()
-        .chain(foreign)
-        .filter(|p| ctx.store.get_attrs(p).is_ok_and(|a| !a.contains_key("$blob")))
-        .cloned()
-        .collect()
 }
 
 /// The held paths whose write actually landed: the row read back after the commit names the frame's blob.

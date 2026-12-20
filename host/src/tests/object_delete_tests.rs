@@ -2370,7 +2370,6 @@ fn od_bound_delete_commit_lock_timeout_answers_unavailable() {
     bound_delete_commit_refusal_answers_unavailable(2);
 }
 
-
 // ---------------------------------------------------------------------------------------------
 // Review findings on remove-bytes: stale snapshots, one announce switch, hidden objects at a cap, put-back, reserved paths
 // ---------------------------------------------------------------------------------------------
@@ -2395,12 +2394,7 @@ async fn orb_remove_bytes_sees_a_blob_committed_after_the_snapshot() {
             fx.seed(&p, json!({"a":"1"})).await;
             fx.seed(&q, json!({"a":"1"})).await;
             let (t1, t2) = (format!("late-{}", uniq("i1a")), format!("late-{}", uniq("i1b")));
-            let out = fx.run(
-                "alice",
-                "wrun",
-                &p,
-                &format!("call {p}:wrun2 setb text/plain {t1}\nrmb\ngetb"),
-            );
+            let out = fx.run("alice", "wrun", &p, &format!("call {p}:wrun2 setb text/plain {t1}\nrmb\ngetb"));
             assert_eq!(out, ["ok", "ok", "<none>"], "[{n}] bound: the removal reaches the child's blob: {out:?}");
             assert!(!fx.has_blob_keys(&p), "[{n}] bound: no blob reference remains");
             assert!(!fx.blob_present(&crate::store::sha256_hex(t1.as_bytes())), "[{n}] bound: the blob is released");
@@ -2480,7 +2474,12 @@ async fn orb_rmbat_hidden_object_at_object_cap_is_not_found() {
                 fx.must_put(&tok, &fx.p(&format!("i3c-own{i}")), r#"{"a":"1"}"#).await;
             }
             let over = fx.put(&tok, &fx.p("i3c-over"), r#"{"a":"1"}"#).await;
-            assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] control: the caller is at its count cap: {}", over.body);
+            assert_eq!(
+                over.status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "[{n}] control: the caller is at its count cap: {}",
+                over.body
+            );
             hidden_vs_absent_rmbat(&fx, &n, &who, &hidden, &free).await;
         }
     }
@@ -2555,12 +2554,7 @@ async fn orb_remove_bytes_on_reserved_paths_answers_as_set_bytes() {
         let (m_held, m_free) = ("ws/w1/secrets/held".to_string(), "ws/w1/secrets/free".to_string());
         fx.seed_raw(&m_held, "alice", json!({"k":"v"}), OPEN);
         for path in [&g_held, &g_free, &m_held, &m_free] {
-            let out = fx.run(
-                "alice",
-                "wrun",
-                &fx.home(),
-                &format!("setbat {path} text/plain x\nrmbat {path}"),
-            );
+            let out = fx.run("alice", "wrun", &fx.home(), &format!("setbat {path} text/plain x\nrmbat {path}"));
             assert!(out[0].starts_with("ERR:"), "[{n}] control: set-bytes-at is refused at {path}: {out:?}");
             assert_eq!(out[1], out[0], "[{n}] rmbat answers {path} as setbat does: {out:?}");
         }

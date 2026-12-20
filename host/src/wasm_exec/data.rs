@@ -2924,11 +2924,17 @@ impl ExecCtx {
         current: &crate::store::Attrs,
         inflight: InflightOf<'_>,
     ) -> std::result::Result<(), InvokeError> {
+        let policy = self.effective_object_policy(path, current);
+        if !current.is_empty() {
+            policy.require_resolved()?;
+            // Neither reader nor writer is told `not-found` before the gate does any work a free path would show.
+            if !policy.allows_read(principal) && !policy.allows_write(principal) {
+                return Err(remove_bytes_absent_object());
+            }
+        }
         match self.blob_write_gate(path, principal, current, None, false, 0, 0, inflight) {
             Err(e @ (InvokeError::Unavailable(_) | InvokeError::Timeout)) => Err(e),
-            Err(e) if current.is_empty() || self.effective_object_policy(path, current).allows_read(principal) => {
-                Err(e)
-            }
+            Err(e) if current.is_empty() || policy.allows_read(principal) => Err(e),
             Err(_) => Err(remove_bytes_absent_object()),
             Ok(()) => Ok(()),
         }
@@ -5718,6 +5724,13 @@ pub(crate) fn remove_bytes_is_noop(view: &crate::store::Attrs) -> bool {
 /// are silent on events for the bytes functions; a binary write is announced, so its removal is.
 pub(crate) fn remove_bytes_announces(removed: bool) -> bool {
     removed
+}
+
+/// Whether a committed write whose only effect is taking the whole binary reference away is announced: the one switch
+/// every commit path consults (the default-level foreign removal, the bound commit and the atomic commit). A write
+/// that changes anything else is always announced.
+pub(crate) fn change_announces(only_blob_removal: bool) -> bool {
+    !only_blob_removal || remove_bytes_announces(true)
 }
 
 /// What `remove-bytes` answers where no object is in view: `not-found`, as a removal of a property does.

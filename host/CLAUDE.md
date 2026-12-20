@@ -67,7 +67,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   reclaim what is left afterwards (`reserve_fuel`), bounding a call tree to ~one budget instead of
   ~depth× while its frames return (C3, ADR-0022; a trapped child's stale reading is refunded to the pool, so then the root wall, fan-out and depth bound the tree, and `run_tree` adds the capped forfeit of `CallStack::forfeit` to the quota charge), the gated `object` data
   capability (ADR-0023 +
-  ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, plus `delete`/`delete-at` (feature `object-delete`, restactd#2234: the data plane's own `ExecCtx::object_delete_locked`, so a verb delete meets the same `$policy.delete`, governing-anchor, `onDelete` boundary and hook rules; a bound `delete` is buffered and runs that body at commit, `delete-at` at the call, and the mode `CascadeMode::RefuseIfAnchored` refuses with `object-binding` where the data plane would cascade, so no verb removes a verb), deadlock-safe snapshot+merge; the read/write
+  ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, plus `delete`/`delete-at` (feature `object-delete`, restactd#2234: the data plane's own `ExecCtx::object_delete_locked`, so a verb delete meets the same `$policy.delete`, governing-anchor, `onDelete` boundary and hook rules; a bound `delete` is buffered and runs that body at commit, `delete-at` at the call, and the mode `CascadeMode::RefuseIfAnchored` refuses with `object-binding` where the data plane would cascade, so no verb removes a verb), plus `remove-bytes`/`remove-bytes-at` (feature `object-binary-write`, restactd#2234: take the whole binary reference off, authorized as a binary `PUT` by the caller would be and answering `not-found` to a caller who may neither read nor write; the bound and atomic removals are buffered tombstones whose no-op is decided from the stored row at commit), deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object_checked`/`write_object_props_as`/`object_shape` — shared by the data plane
   and the capability; the write-authorization core is the factored `check_object_write`/
   `check_object_size` in `data.rs`, shared verbatim by the data plane, the buffered capability
@@ -80,7 +80,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `$owner` — identical to `read_object_checked`/`write_object_props_as` — so a verb bound to a foreign object can
   read/write only what the runs-as-caller could. Values still come from the per-invocation buffer
   (read-your-writes, merged on success). **Function purity (C2):** each frame carries its verb
-  `kind`; a `function` may not mutate observable state — `object.set`/`set-at`/`remove`/`remove-at`/`delete`/`delete-at` and `event.publish`
+  `kind`; a `function` may not mutate observable state — `object.set`/`set-at`/`remove`/`remove-at`/`remove-bytes`/`remove-bytes-at`/`delete`/`delete-at` and `event.publish`
   return `403 forbidden-side-effect`, and `compose::invoke` refuses a function→action edge (so a
   `GET` root yields a side-effect-free, cacheable tree). Each edge's kind is recorded at the record write
   (`DeploymentRecord.action_calls`; a deploy, code replacement or rollback records it, policy/props/reown/restore keep it), and a call
