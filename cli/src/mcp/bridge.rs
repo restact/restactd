@@ -7625,7 +7625,7 @@ mod verb_conditional_tests {
 
     /// No token: no `etags` key (the props body is still returned).
     async fn get_verb_without_the_token_has_no_etags() {
-        let host = etag_host(&["conditional-requests"], Some("\"props-1\"")).await;
+        let host = etag_host(&["conditional-requests", "data-properties"], Some("\"props-1\"")).await;
         let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
         assert!(sc.get("etags").is_none(), "{sc}");
         assert!(sc.get("props").is_some(), "{sc}");
@@ -7924,7 +7924,7 @@ mod m10_provenance_tests {
             match (req.method.as_str(), path) {
                 ("GET", p) if p == DISCOVERY => json_reply(
                     200,
-                    &json!({"service": {"features": ["object-policy-read"]},
+                    &json!({"service": {"features": ["object-policy-read", "data-properties"]},
                             "verbs": [{"route": "demo:shout",
                                        "verb": {"name": "shout", "kind": "function"}}]}),
                 ),
@@ -7986,7 +7986,7 @@ mod m10_provenance_tests {
             match (req.method.as_str(), path) {
                 ("GET", p) if p == DISCOVERY => json_reply(
                     200,
-                    &json!({"service": {"features": ["object-policy-read"]},
+                    &json!({"service": {"features": ["object-policy-read", "data-properties"]},
                             "verbs": [{"route": "demo:shout",
                                        "verb": {"name": "shout", "kind": "function"}}]}),
                 ),
@@ -8000,6 +8000,90 @@ mod m10_provenance_tests {
         let body = call(&server(&denied.url)).await.unwrap().structured_content.unwrap_or(Value::Null);
         assert!(body.get("props").is_none(), "{body}");
         assert!(body["propsUnreadable"].as_str().is_some_and(|s| s.contains("403")), "{body}");
+
+        // A problem that carries no status says so, never "HTTP 0".
+        let nostatus = restact_props_problem_without_status().await;
+        assert!(!nostatus.contains("HTTP 0"), "{nostatus}");
+    }
+
+    /// An unparseable error body leaves the problem without a status.
+    async fn restact_props_problem_without_status() -> String {
+        let host = mock_router(|req| {
+            let (path, _) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+            match (req.method.as_str(), path) {
+                ("GET", p) if p == DISCOVERY => json_reply(
+                    200,
+                    &json!({"service": {"features": ["object-policy-read", "data-properties"]},
+                            "verbs": [{"route": "demo:shout",
+                                       "verb": {"name": "shout", "kind": "function"}}]}),
+                ),
+                ("GET", "/act/demo:shout/meta") => json_reply(200, &json!({"route": "demo:shout"})),
+                ("GET", "/act/demo:shout/policy") => json_reply(200, &json!({"owner": "sub:wiz"})),
+                ("GET", "/act/demo:shout/props") => problem(500, None, "boom"),
+                _ => problem(404, None, "nope"),
+            }
+        })
+        .await;
+        let srv = server(&host.url);
+        let r = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        r.structured_content.unwrap_or(Value::Null)["propsUnreadable"].as_str().unwrap_or("").to_string()
+    }
+
+    /// Without `data-properties` the bridge never reads `:props`; with only
+    /// `verb-conditional-requests` it still does, for the validator. A `meta` member named
+    /// `policy` or `props` is never overwritten: the facet read lands under `<name>Facet`.
+    async fn get_verb_reads_props_only_when_offered_and_never_overwrites_meta() {
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mk = |features: &'static [&'static str], hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+            mock_router(move |req| {
+                let (path, _) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+                hits.lock().unwrap().push(path.to_string());
+                match (req.method.as_str(), path) {
+                    ("GET", p) if p == DISCOVERY => json_reply(
+                        200,
+                        &json!({"service": {"features": features},
+                                "verbs": [{"route": "demo:shout",
+                                           "verb": {"name": "shout", "kind": "function"}}]}),
+                    ),
+                    ("GET", "/act/demo:shout/meta") => {
+                        json_reply(200, &json!({"route": "demo:shout", "policy": "from-meta", "props": "from-meta"}))
+                    }
+                    ("GET", "/act/demo:shout/policy") => json_reply(200, &json!({"owner": "sub:wiz"})),
+                    ("GET", "/act/demo:shout/props") => json_reply(200, &json!({"dataProperties": []})),
+                    _ => problem(404, None, "nope"),
+                }
+            })
+        };
+        let call = |url: String| async move {
+            bounded(server(&url).call_admin_tool_impl(
+                admin_tools::GET_VERB,
+                args(json!({"object": "demo", "verb": "shout"})),
+                None,
+            ))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap_or(Value::Null)
+        };
+        let absent = mk(&["object-policy-read"], hits.clone()).await;
+        let body = call(absent.url.clone()).await;
+        assert!(!hits.lock().unwrap().iter().any(|p| p.ends_with("/props")), "props read on a host without it");
+        assert!(body.get("propsUnreadable").is_none(), "{body}");
+        assert_eq!(body["policy"], json!("from-meta"), "{body}");
+        assert_eq!(body["policyFacet"]["owner"], json!("sub:wiz"), "{body}");
+
+        let cond = mk(&["object-policy-read", "verb-conditional-requests"], hits.clone()).await;
+        hits.lock().unwrap().clear();
+        let body = call(cond.url.clone()).await;
+        assert!(hits.lock().unwrap().iter().any(|p| p.ends_with("/props")), "validator read missing");
+        assert_eq!(body["props"], json!("from-meta"), "{body}");
+        assert_eq!(body["propsFacet"]["dataProperties"], json!([]), "{body}");
     }
 
     async fn verb_history_passes_deployed_via_through_per_entry() {
@@ -8037,6 +8121,7 @@ mod m10_provenance_tests {
     async fn delegation_stamps_pass_through_verbatim() {
         get_verb_passes_bound_via_through_verbatim().await;
         get_verb_carries_props_and_reports_an_unreadable_one().await;
+        get_verb_reads_props_only_when_offered_and_never_overwrites_meta().await;
         verb_history_passes_deployed_via_through_per_entry().await;
     }
 }
