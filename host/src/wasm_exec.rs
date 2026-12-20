@@ -2030,6 +2030,19 @@ fn persist_object_data_checked(
     atomic: bool,
     scope: Option<&crate::write_scope::TreeWriteScope>,
 ) -> std::result::Result<(), InvokeError> {
+    persist_object_data_tracked(ctx, d, principal, atomic, scope, &std::cell::Cell::new(false))
+}
+
+/// [`persist_object_data_checked`] that also sets `delete_committed` once the bound delete has committed, so a
+/// caller can account for it when a later step of the same commit fails.
+fn persist_object_data_tracked(
+    ctx: &ExecCtx,
+    d: &ObjData,
+    principal: &Principal,
+    atomic: bool,
+    scope: Option<&crate::write_scope::TreeWriteScope>,
+    delete_committed: &std::cell::Cell<bool>,
+) -> std::result::Result<(), InvokeError> {
     // The call-time checks decided every write; this is the backstop for a site that missed one (ADR-0187).
     recheck_write_scope(d, principal, scope)?;
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
@@ -2047,6 +2060,7 @@ fn persist_object_data_checked(
     // writes, shared state included.
     if d.deleted {
         commit_bound_delete(ctx, d, principal)?;
+        delete_committed.set(!d.pending_create);
     }
     let mut claim: Option<InvokeError> = None;
     // Merge one scope's written keys onto a FRESH reload, under a brief lock.
@@ -3759,7 +3773,6 @@ impl HostState {
         data::write_stateless_refusal(&ctx.registry, &target, &crate::store::Attrs::new())
             .map_err(invoke_error_to_ie)?;
         let sha = crate::store::sha256_hex(&data);
-        let len = data.len() as u64;
         if bound {
             self.stage_bound_blob(&target, ct, data, sha)?;
         } else if self.atomic() {
@@ -3785,13 +3798,6 @@ impl HostState {
             )
             .map_err(object_write_error_to_ie)?;
             cs.superseded_by_conditional(&target);
-            // Read back, as a staged blob's landing is: a commit can drop its write and still answer Ok.
-            if ctx.store.storage_cap().is_some() {
-                let landed = ctx.store.get_attrs(&target).ok().filter(|a| a.str_of("$blob") == Some(sha.as_str()));
-                if let Some(owner) = landed.and_then(|a| data::blob_row_owner(&a, &self.principal)) {
-                    cs.note_conditional_blob(&target, owner, len);
-                }
-            }
         }
         Ok(())
     }
@@ -6557,6 +6563,7 @@ fn invoke_core_resolved(
             // fire -- is scoped to THIS frame's record, never to whatever the thread
             // was last doing. The scope is set and restored here, per frame, so a
             // frame with no actor (or a different one) cannot inherit its caller's.
+            let delete_committed = std::cell::Cell::new(false);
             let (r, store, trap_ran) = crate::delegation::with_request_actor(frame_actor.clone(), || {
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
@@ -6580,12 +6587,13 @@ fn invoke_core_resolved(
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() && !discarded {
                     if let Some(d) = store.data().data.as_ref() {
-                        if let Err(e) = persist_object_data_checked(
+                        if let Err(e) = persist_object_data_tracked(
                             ctx,
                             d,
                             principal,
                             frame_atomic(ctx, store.data().http.as_ref()),
                             write_scope.as_deref(),
+                            &delete_committed,
                         ) {
                             r = Err(e);
                         }
@@ -6595,8 +6603,8 @@ fn invoke_core_resolved(
                     // A failed frame landed nothing, so there is nothing to read back.
                     let landed =
                         if r.is_ok() && !discarded { landed_blobs(ctx, &d.blob_holds) } else { HashSet::new() };
-                    // The bound delete removed a blob the tree may have committed: it stays pinned.
-                    if r.is_ok() && !discarded && d.deleted && !d.pending_create {
+                    // A delete that committed removed a blob the tree may have landed, even when a later merge failed.
+                    if delete_committed.get() {
                         call_stack.committed_blob_removed(&d.object_path);
                     }
                     call_stack.end_frame(&d.blob_holds, &landed);
@@ -7982,8 +7990,6 @@ struct InflightBytes {
     credit: HashMap<String, u64>,
     paths: HashMap<String, (String, u64, u32)>,
     committed: HashMap<String, (String, u64)>,
-    /// The blob a conditional `set-bytes-at` committed at its call, by path: read only by a delete of the path.
-    conditional: HashMap<String, (String, u64)>,
 }
 
 /// The held paths whose write actually landed: the row read back after the commit names the frame's blob.
@@ -8085,23 +8091,14 @@ impl CallStack {
         Self::release_credit(&mut l, path);
     }
 
-    /// A delete or `remove-bytes` removed `path`'s blob: whatever blob the tree committed there, at a frame's landing or at a call,
-    /// stays pinned (ADR-0152 D3) and goes back into `through`.
+    /// A bound delete removed `path`'s blob: one this tree landed at a frame's commit stays pinned (ADR-0152 D3),
+    /// so it goes back into `through`. A conditional write's blob was never pinned and is simply freed.
     fn committed_blob_removed(&self, path: &str) {
         let mut l = self.inflight.lock_safe();
-        if let Some((o, n)) = l.conditional.remove(path) {
-            *l.through.entry(o).or_insert(0) += n;
-        }
         if let Some((o, old)) = l.committed.remove(path) {
             *l.through.entry(o).or_insert(0) += old;
         }
         Self::release_credit(&mut l, path);
-    }
-
-    /// A conditional `set-bytes-at` committed `len` bytes at `path` at the call. The write checks read nothing from
-    /// this, so the rise rule is unchanged; only a later delete of the path puts the bytes back.
-    fn note_conditional_blob(&self, path: &str, owner: String, len: u64) {
-        self.inflight.lock_safe().conditional.insert(path.to_string(), (owner, len));
     }
 
     /// The pre-tree blob at `path` left `held`: a frame still staging it loses its credit for it.

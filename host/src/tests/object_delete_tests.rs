@@ -2069,15 +2069,15 @@ async fn orb_delete_at_of_conditional_blob_reclaims() {
         let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
         fx.deploy_probe(&wasm);
         let owner = unique_owner("c2n");
-        let (p, q) = (fx.p("c2n-p"), fx.p("c2n-q"));
-        for path in [&p, &q] {
+        let (home, p, q) = (fx.p("c2n-home"), fx.p("c2n-p"), fx.p("c2n-q"));
+        for path in [&home, &p, &q] {
             fx.seed_raw(path, &owner, json!({"a":"1"}), OPEN);
         }
         let (first, second) = (blob70('a'), blob70('b'));
         let out = fx.run(
             &owner,
             "wrun",
-            &p,
+            &home,
             &format!("setbat {p} text/plain {first}\ndelat {p}\nsetbat {q} text/plain {second}"),
         );
         assert_eq!((out[0].as_str(), out[1].as_str()), ("ok", "ok"), "[{n}] control: {out:?}");
