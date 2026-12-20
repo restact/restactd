@@ -9,24 +9,17 @@ fn parsed(http: Value) -> VerbDescriptor {
     serde_json::from_value(json!({"name": "recv", "kind": "action", "httpVerb": http})).expect("a verb descriptor")
 }
 
-// The assertions read the parsed value's debug form so this file compiles before the field exists and a
-// missing member fails as a test, not as a build error that hides every other test in the crate.
-fn holds(v: &VerbDescriptor, name: &str) -> bool {
-    format!("{:?}", v.http_verb).contains(&format!("{name:?}"))
-}
-
 #[test]
 fn request_query_names_survive_parsing() {
     let v = parsed(json!({"requestHeaders": [], "produces": ["text/plain"], "redirects": "none",
         "requestQuery": ["alpha_q", "beta_q", "*"]}));
-    for name in ["alpha_q", "beta_q", "*"] {
-        assert!(holds(&v, name), "{name} must be parsed: {:?}", v.http_verb);
-    }
+    assert_eq!(v.http_verb.unwrap().request_query, ["alpha_q", "beta_q", "*"]);
 }
 
 #[test]
 fn a_descriptor_without_the_member_still_parses_and_names_nothing() {
     let v = parsed(json!({"requestHeaders": ["x-a"], "produces": ["text/plain"], "redirects": "none"}));
-    assert!(holds(&v, "x-a"), "the other members are untouched: {:?}", v.http_verb);
-    assert!(!holds(&v, "alpha_q"));
+    let h = v.http_verb.unwrap();
+    assert_eq!(h.request_headers, ["x-a"], "the other members are untouched");
+    assert!(h.request_query.is_empty());
 }
