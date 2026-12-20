@@ -1423,6 +1423,10 @@ impl BridgeServer {
         };
 
         let input = args.input.map(serde_json::Value::Object);
+        let query = match args.query.as_ref() {
+            Some(raw) => tools::query_pairs(http, raw)?,
+            None => Vec::new(),
+        };
         // `idempotency_key` rides an action only: a function is a GET and has nothing to
         // dedupe.
         let options = match kind {
@@ -1440,7 +1444,7 @@ impl BridgeServer {
             }
         }
         let sent_scope = call.write_scope().map(str::to_owned);
-        match call.invoke(&args.route, kind, input.as_ref()).await {
+        match call.invoke_with_query(&args.route, kind, input.as_ref(), &query).await {
             // Identical success/problem shaping to a discovered verb's own tool
             // (`call_tool`'s dynamic path) — same `body_result`, same
             // problem-to-tool-error mapping — so an agent switching between the two
@@ -1582,6 +1586,12 @@ impl BridgeServer {
             (entry.route.clone(), arguments)
         };
 
+        // An HTTP verb's declared query parameters ride in the URL under the reserved `__query` argument.
+        let mut arguments = arguments;
+        let query = match http.and(arguments.as_mut().and_then(|a| a.remove(tools::QUERY_ARG_NAME))) {
+            Some(raw) => tools::query_pairs(http, &raw)?,
+            None => Vec::new(),
+        };
         let input = if entry.wrapped_input {
             // ADR-0137 D8: the body is `arguments.input`; nothing else may ride along.
             let mut args = arguments.unwrap_or_default();
@@ -1616,7 +1626,7 @@ impl BridgeServer {
             }
         }
         let sent_scope = call.write_scope().map(str::to_owned);
-        match call.invoke(&route, entry.kind, input.as_ref()).await {
+        match call.invoke_with_query(&route, entry.kind, input.as_ref(), &query).await {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
             // success shape by media type (see `tools::body_result`),
             // except a declared object outputSchema, which makes a non-object body an error.

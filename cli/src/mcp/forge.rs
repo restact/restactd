@@ -70,6 +70,8 @@ pub struct DeployArgs {
     /// redeploy; `None` keeps what the verb has.
     pub http: Option<bool>,
     pub request_headers: Option<Vec<String>>,
+    /// ADR-0161, feature `verb-http-query`: the query parameters the verb reads; `*` accepts and drops the rest.
+    pub request_query: Option<Vec<String>>,
     pub http_produces: Option<Vec<String>>,
     pub redirects: Option<String>,
     /// ADR-0161 D22: the signature scheme and the secret reference gating the verb; `none` clears it.
@@ -116,6 +118,7 @@ impl Default for DeployArgs {
             output_schema: None,
             http: None,
             request_headers: None,
+            request_query: None,
             http_produces: None,
             redirects: None,
             verify: None,
@@ -158,6 +161,7 @@ pub fn parse_deploy_args(arguments: Option<JsonObject>) -> Result<DeployArgs, Mc
     if args.http == Some(false) {
         for (name, given) in [
             ("request_headers", args.request_headers.is_some()),
+            ("request_query", args.request_query.is_some()),
             ("http_produces", args.http_produces.is_some()),
             ("redirects", args.redirects.is_some()),
         ] {
@@ -268,6 +272,7 @@ pub async fn deploy_impl(
     }
     let names_http = args.http.is_some()
         || args.request_headers.is_some()
+        || args.request_query.is_some()
         || args.http_produces.is_some()
         || args.redirects.is_some();
     if names_http && !doc.service.has_feature(HTTP_VERB_HANDLER) {
@@ -280,12 +285,33 @@ pub async fn deploy_impl(
             false,
         ));
     }
+    if args.request_query.is_some() && !doc.service.has_feature(HTTP_VERB_QUERY) {
+        return Ok((
+            refusal(format!(
+                "'request_query' needs a host that advertises the `{HTTP_VERB_QUERY}` feature, which this host \
+                 does not. Nothing was sent."
+            )),
+            false,
+        ));
+    }
     // The host keys verbs by a normalized route, so compare canonical forms, and from here on
     // address the verb by the route discovery names (never the caller's spelling): an alias
     // of an existing route must not reach the create path, whose POST replaces the verb.
     let wanted = canonical_route(&route);
     let existing = doc.verbs.iter().find(|entry| canonical_route(&entry.route) == wanted);
     let route = existing.map_or(route, |entry| entry.route.clone());
+    if args.request_query.is_some()
+        && args.http != Some(true)
+        && !existing.is_some_and(|entry| entry.verb.http_verb.is_some())
+    {
+        return Ok((
+            refusal(
+                "'request_query' declares an HTTP verb's parameters: give 'http': true with it. Nothing was sent."
+                    .to_string(),
+            ),
+            false,
+        ));
+    }
     let create_only = host.if_none_match_set();
     // Whether the route is an existing verb is decided exactly, never by what `OPTIONS` says
     // alone: `OPTIONS` reports whether a route RESOLVES (an ancestor or a wildcard definition
@@ -397,7 +423,11 @@ pub async fn deploy_impl(
         let language = args.language.clone().unwrap_or_else(|| {
             existing.and_then(|e| e.verb.source_media_type.clone()).unwrap_or_else(default_language)
         });
-        let params = module_params(&route, kind, &language, &args, Some(&descriptor));
+        let mut params = module_params(&route, kind, &language, &args, Some(&descriptor));
+        // A host without the token would refuse a carried-forward declaration.
+        if !doc.service.has_feature(HTTP_VERB_QUERY) {
+            params.retain(|(k, _)| k != "request_query");
+        }
         if let Err(e) = host.check_module_target(&params) {
             return Ok((target_too_long(&e), false));
         }
@@ -585,6 +615,7 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
         || args.output_schema.is_some()
         || args.http.is_some()
         || args.request_headers.is_some()
+        || args.request_query.is_some()
         || args.http_produces.is_some()
         || args.redirects.is_some()
         || args.verify.is_some()
@@ -595,6 +626,7 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
 const HOST_WARNING_LIMIT: usize = 512;
 
 const HTTP_VERB_HANDLER: &str = "verb-http-handler";
+const HTTP_VERB_QUERY: &str = "verb-http-query";
 const WEBHOOK_VERIFICATION: &str = "webhook-verification";
 
 const INTERFACE_PREFIX: &str = "rest-act:plugin/";
@@ -683,7 +715,11 @@ fn module_params(
             // latter is sent back, or the list grows by one on every redeploy and keeps a type the
             // deployer replaced.
             let own = d.get("produces").and_then(Value::as_str).map(restact::http_verb::media_base);
-            for (param, key) in [("request_headers", "requestHeaders"), ("http_produces", "produces")] {
+            for (param, key) in [
+                ("request_headers", "requestHeaders"),
+                ("request_query", "requestQuery"),
+                ("http_produces", "produces"),
+            ] {
                 let names: Vec<&str> = h
                     .get(key)
                     .and_then(Value::as_array)
@@ -757,14 +793,18 @@ fn module_params(
     // `http=false` drops the declaration, so it sends no HTTP parameter at all; a list given
     // empty clears what was carried over.
     if args.http == Some(false) {
-        for key in ["http", "request_headers", "http_produces", "redirects"] {
+        for key in ["http", "request_headers", "request_query", "http_produces", "redirects"] {
             p.remove(key);
         }
     } else {
         if args.http == Some(true) {
             p.insert("http", "true".to_string());
         }
-        for (key, list) in [("request_headers", &args.request_headers), ("http_produces", &args.http_produces)] {
+        for (key, list) in [
+            ("request_headers", &args.request_headers),
+            ("request_query", &args.request_query),
+            ("http_produces", &args.http_produces),
+        ] {
             match list {
                 Some(l) if l.is_empty() => {
                     p.remove(key);
@@ -862,6 +902,7 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
         ("output_schema", args.output_schema.is_some()),
         ("http", args.http.is_some()),
         ("request_headers", args.request_headers.is_some()),
+        ("request_query", args.request_query.is_some()),
         ("http_produces", args.http_produces.is_some()),
         ("redirects", args.redirects.is_some()),
         ("verify", args.verify.is_some()),

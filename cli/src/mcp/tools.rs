@@ -271,6 +271,83 @@ pub(crate) fn verb_if_match_property(what: &str, facet: &str, key: &str) -> Valu
 /// before the remainder is forwarded to the host, so the verb itself never sees it.
 pub(crate) const PATH_PARAM_ARG_NAME: &str = "__path";
 
+/// The reserved argument carrying an HTTP verb's declared query parameters (ADR-0161, feature
+/// `verb-http-query`); a reserved key, so it cannot collide with the verb's own input fields.
+pub(crate) const QUERY_ARG_NAME: &str = "__query";
+
+/// The `__query` property for a verb that declares names; `*` adds nothing since the verb cannot read
+/// what it did not name. `None` when no name is declared.
+fn query_argument_schema(declared: &[String]) -> Option<Value> {
+    let names: Vec<&String> = declared.iter().filter(|n| n.as_str() != "*").collect();
+    if names.is_empty() {
+        return None;
+    }
+    let one_or_many =
+        serde_json::json!({"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]});
+    let props: serde_json::Map<String, Value> = names.into_iter().map(|n| (n.clone(), one_or_many.clone())).collect();
+    Some(serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Query parameters the verb reads, sent in the URL (a repeated parameter as a list).",
+        "properties": props
+    }))
+}
+
+/// Check a caller's query object against the verb's declaration and flatten it to repeated URL
+/// parameters. Nothing is sent when a name is refused: the credential and protocol names are never a
+/// verb's parameter, and an undeclared name is the host's `400` caught early (a `*` verb takes any other).
+pub(crate) fn query_pairs(
+    verb: Option<&restact::discovery::VerbDescriptor>,
+    raw: &Value,
+) -> Result<Vec<(String, String)>, McpError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(McpError::invalid_params(
+            "the query argument must be an object of name to string or list of strings",
+            None,
+        ));
+    };
+    let declared: &[String] =
+        verb.and_then(|v| v.http_verb.as_ref()).map(|h| h.request_query.as_slice()).unwrap_or(&[]);
+    let star = declared.iter().any(|d| d == "*");
+    let mut out = Vec::new();
+    for (name, value) in obj {
+        let shown = restact::output::sanitize_line(name);
+        if name == "access_token" || name.starts_with('_') || name == "input" {
+            return Err(McpError::invalid_params(
+                format!("the query parameter '{shown}' is reserved by the protocol (input goes in the input argument). Nothing was sent."),
+                None,
+            ));
+        }
+        if !star && !declared.iter().any(|d| d == name) {
+            let list = if declared.is_empty() {
+                "none".to_string()
+            } else {
+                restact::output::sanitize_line(&declared.join(", "))
+            };
+            return Err(McpError::invalid_params(
+                format!(
+                    "the verb does not declare the query parameter '{shown}' (declared: {list}). Nothing was sent."
+                ),
+                None,
+            ));
+        }
+        let values: Vec<&Value> = match value {
+            Value::Array(a) => a.iter().collect(),
+            v => vec![v],
+        };
+        for v in values {
+            let Some(s) = v.as_str() else {
+                return Err(McpError::invalid_params(
+                    format!("the query parameter '{shown}' takes a string or a list of strings. Nothing was sent."),
+                    None,
+                ));
+            };
+            out.push((name.clone(), s.to_string()));
+        }
+    }
+    Ok(out)
+}
+
 /// What `reachable` says of a verify-gated verb (ADR-0161 D22).
 pub(crate) const SIGNED_DELIVERIES_ONLY: &str = "signed deliveries only";
 
@@ -571,6 +648,8 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     let ceilings: HashMap<usize, Option<Vec<String>>> =
         docs.iter().map(|hd| (hd.host, hd.doc.service.http_verb_header_ceiling())).collect();
 
+    let query_hosts: std::collections::HashSet<usize> =
+        docs.iter().filter(|hd| hd.doc.service.has_feature(restact::host::VERB_HTTP_QUERY)).map(|hd| hd.host).collect();
     let name_entries: Vec<NameEntry<'_>> = entries
         .iter()
         .map(|e| NameEntry { host_name: e.host_name, route: e.route, listed: !e.verb.is_verify_gated() })
@@ -611,6 +690,20 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
         }
         if let Some(http) = &verb.http_verb {
             description.push_str(HTTP_RESULT_NOTE);
+            if query_hosts.contains(&host) {
+                if let Some(schema) = query_argument_schema(&http.request_query) {
+                    let mut m = (*input_schema).clone();
+                    if let Some(props) = m.entry("properties").or_insert_with(|| serde_json::json!({})).as_object_mut()
+                    {
+                        props.insert(QUERY_ARG_NAME.to_string(), schema);
+                    }
+                    input_schema = Arc::new(m);
+                    description.push_str(
+                        "\n\nThe query parameters this verb reads go in the `__query` argument (a name to a \
+                         string or a list of strings); they are sent in the URL, never in the body.",
+                    );
+                }
+            }
             let ceiling = ceilings.get(&host).and_then(Option::as_ref);
             if let Some(over) = ceiling.and_then(|c| names_outside_ceiling(&http.request_headers, c)) {
                 description.push_str(&format!(
@@ -665,7 +758,14 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
         // advertises the token; the per-call check against the CHOSEN host is the bridge's.
         let verb_conditional =
             docs.iter().any(|hd| hd.doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS));
-        tools.push(deploy_verb_tool(multi_host, &host_names, gates.allow_verb_admin, verb_conditional));
+        let verb_http_query = docs.iter().any(|hd| hd.doc.service.has_feature(restact::host::VERB_HTTP_QUERY));
+        tools.push(deploy_verb_tool(
+            multi_host,
+            &host_names,
+            gates.allow_verb_admin,
+            verb_conditional,
+            verb_http_query,
+        ));
         tools.push(delete_verb_tool(multi_host, &host_names, verb_conditional));
     }
 
@@ -676,7 +776,8 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     // clients the bridge cannot fix from this side: an MCP client that caches
     // `tools/list` at connect time never sees a post-connect dynamic tool, however
     // promptly the bridge emits `notifications/tools/list_changed` (advisory only).
-    tools.push(invoke_verb_tool(multi_host, &host_names));
+    let any_query = !query_hosts.is_empty();
+    tools.push(invoke_verb_tool(multi_host, &host_names, any_query));
 
     // M7 data-plane built-ins: `list_objects`/`get_object` are reads, always present;
     // `put_object`/`delete_object` are gated by `allow_data_writes` (layer one — see
@@ -929,7 +1030,13 @@ fn forge_tool_annotations() -> ToolAnnotations {
 /// `exact_schema`'s doc comment for why this isn't the permissive schema every
 /// discovered verb gets. `multi_host`/`host_names` control the optional `host`
 /// property (see `insert_host_property`); `host_names` is otherwise unused.
-fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: bool, verb_conditional: bool) -> Tool {
+fn deploy_verb_tool(
+    multi_host: bool,
+    host_names: &[&str],
+    allow_verb_admin: bool,
+    verb_conditional: bool,
+    verb_http_query: bool,
+) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "object".to_string(),
@@ -1074,6 +1181,16 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             "description": "The request header names an HTTP verb reads, e.g. [\"accept\"]; the host allows only names inside its own ceiling. [] declares none. Needs `http`."
         }),
     );
+    if verb_http_query {
+        properties.insert(
+            "request_query".to_string(),
+            serde_json::json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "The query parameter names an HTTP verb reads, e.g. [\"limit\"]; \"*\" also accepts and drops any other (the verb cannot read those). Undeclared names are refused 400 by default. [] declares none. Needs `http` and the host's `verb-http-query` feature; not allowed with `verify`."
+            }),
+        );
+    }
     properties.insert(
         "http_produces".to_string(),
         serde_json::json!({
@@ -1237,7 +1354,7 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: boo
 /// in the other direction: there the per-kind annotation loss was a reason to SPLIT
 /// tools; here the split already exists as the dynamic per-verb tools, and this one
 /// tool is the deliberate catch-all for clients whose cached list can't see them).
-fn invoke_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+fn invoke_verb_tool(multi_host: bool, host_names: &[&str], verb_http_query: bool) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "route".to_string(),
@@ -1267,6 +1384,16 @@ fn invoke_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
                 retried call is applied once on a host that honors it. Ignored for a function."
         }),
     );
+    if verb_http_query {
+        properties.insert(
+            "query".to_string(),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+                "description": "Query parameters for an HTTP verb that declares them (its discovery `requestQuery`), a name to a string or a list of strings. Sent in the URL, never in the body; an undeclared or reserved name is refused before anything is sent."
+            }),
+        );
+    }
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -1510,6 +1637,9 @@ pub struct InvokeVerbArgs {
     pub route: String,
     #[serde(default)]
     pub input: Option<JsonObject>,
+    /// An HTTP verb's declared query parameters (checked against discovery by the bridge).
+    #[serde(default)]
+    pub query: Option<Value>,
 }
 
 /// Parse a `list_objects` `tools/call` argument object — see `forge::deserialize_args`.
