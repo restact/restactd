@@ -987,7 +987,8 @@ check_body "and it is invalid-input"             "invalid-input" -X GET "$B/act?
 check_body "discovery advertises object-listing-prefix" "object-listing-prefix" -X GET "$B/.well-known/restact"
 check_body "GET /act?prefix=things/ lists things/1"    '"things/1"' -X GET "$B/act?prefix=things/"
 check_nbody "GET /act?prefix=nothing-here/ omits it"   '"things/1"' -X GET "$B/act?prefix=nothing-here/"
-check_code "GET /act?prefix=/things/ (leading slash) -> 400"  400 -X GET "$B/act?prefix=/things/"
+check_body "GET /act?prefix=/things/ (one leading slash) lists things/1" '"things/1"' -X GET "$B/act?prefix=/things/"
+check_code "GET /act?prefix=//things/ (two leading slashes) -> 400"  400 -X GET "$B/act?prefix=//things/"
 check_code "GET /act?prefix=things (no trailing slash) -> 400" 400 -X GET "$B/act?prefix=things"
 
 # restact#750: an object path with a `.` or `..` segment, literal or percent-encoded, is a 400
