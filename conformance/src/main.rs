@@ -6767,7 +6767,9 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
 
     // The Location field: the vectors of the draft, judged on what the server sent. An accepted value is checked
     // by resolving it against the request URL (RFC 3986 section 5), never by its exact bytes.
-    r.run("OPT/HTTPV-LOCATION", tok, |c| {
+    // A host that advertises verb-relative-location admits a relative reference, which OPT/HTTPV-LOCATION-RELATIVE covers.
+    let relative_admitted = r.features.contains(HTTPV_REL_TOKEN);
+    r.run("OPT/HTTPV-LOCATION", tok, move |c| {
         httpv_deploy(c, "httpv-loc:act", "action", "&redirects=same-origin")?;
         httpv_deploy(c, "httpv-loc:fn", "function", "&redirects=same-origin")?;
         let base = url::Url::parse(&client::join_base(c.base(), "/")).map_err(|e| e.to_string())?;
@@ -6826,6 +6828,9 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             ("an absolute URL under same-origin", "https://partner.example/cb"),
             ("an empty value", ""),
         ] {
+            if relative_admitted && what == "a relative reference" {
+                continue;
+            }
             let r = httpv_act(c, "httpv-loc:act", &redirect(v), &[])?;
             httpv_refused(&r, what)?;
             if let Some(sent) = &r.location {

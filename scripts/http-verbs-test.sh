@@ -541,7 +541,10 @@ relative_location_matrix() { # relative_location_matrix <label> [KEY=VAL...]
   r="$(call POST /act/ar:root -d '{}')"
   expect "[$p] the root frame reads /act" 200 'p=/act;c=' '' "$r"
   case "$(body_of "$r")" in 'p=/act;c='*'/act'*) ok "[$p] the composed frame reads /act";; *) bad "[$p] the composed frame must read /act: $r";; esac
-  r="$(deploy_src ar:plain action '&http=false' 'function invoke(i){ request.apiRoot(); return "RAN_OK"; }')"
+  # deploy_src always sends http=true, and a repeated parameter keeps the first, so this deploy states its own query.
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H 'X-Remote-User: alice' -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ request.apiRoot(); return "RAN_OK"; }' \
+    "$B/act/modules?verb=ar:plain&kind=action&lang=text/javascript&exec=public&wall_ms=30000")"
+  expect "[$p] deploy the verb without http=true" 201 '' '' "$r"
   r="$(call POST /act/ar:plain -d '{}')"
   case "$r" in *RAN_OK*) bad "[$p] a verb without http=true read the API root: $r";; *) ok "[$p] a verb without http=true cannot read the API root";; esac
   stop_host

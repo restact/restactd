@@ -541,7 +541,7 @@ fn llm_dataclass() -> MontyObject {
     MontyObject::class_instance(host_class("Llm", LLM_CLASS), MontyUuid::from_u128(LLM_INSTANCE), [])
 }
 
-/// `request` resolves to this host class instance (ADR-0161 D6): `.method()` and `.header(name)`.
+/// `request` resolves to this host class instance (ADR-0161 D6): `.method()`, `.api_root()` and `.header(name)`.
 fn request_dataclass() -> MontyObject {
     MontyObject::class_instance(host_class("Request", REQUEST_CLASS), MontyUuid::from_u128(REQUEST_INSTANCE), [])
 }
@@ -1060,10 +1060,13 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "subject_kind" if on(CALLER_INSTANCE) => {
             with_strs(function_name, args, [], |[]| ret(MontyObject::string(subject_kind_name())))
         }
-        // request.method() / request.header(name) and response.set_status / set_header /
+        // request.method() / request.api_root() / request.header(name) and response.set_status / set_header /
         // set_content_type (ADR-0161 D6): the host validates each call.
         "method" if on(REQUEST_INSTANCE) => {
             with_strs(function_name, args, [], |[]| ret(MontyObject::string(request::method())))
+        }
+        "api_root" if on(REQUEST_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| ret(MontyObject::string(request::api_root())))
         }
         "header" if on(REQUEST_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| match request::header(&n) {
             Ok(v) => ret(opt_string_to_obj(v)),
@@ -1852,6 +1855,7 @@ mod tests {
         names.sort();
         let mut expected_names: Vec<String> = [
             "actor",
+            "api_root",
             "claim",
             "complete",
             "get",
@@ -1905,6 +1909,7 @@ mod tests {
         pairs.sort();
         let mut expected_pairs: Vec<(String, String)> = [
             ("actor", "on(CALLER_INSTANCE)"),
+            ("api_root", "on(REQUEST_INSTANCE)"),
             ("claim", "on(CALLER_INSTANCE)"),
             ("complete", "on(LLM_INSTANCE)"),
             ("compose", "bare"),
@@ -1956,6 +1961,7 @@ mod tests {
             "set_header",
             "set_content_type",
             "def method",
+            "def api_root",
             "def header",
         ] {
             assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
