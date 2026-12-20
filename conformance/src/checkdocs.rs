@@ -271,6 +271,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/METH-01" Core "HTTP Method Semantics";
     "CORE/METH-02" Core "HTTP Method Semantics";
     "CORE/METH-03" Core "HTTP Method Semantics";
+    "CORE/QUERY-01" Core "HTTP Method Semantics";
+    "CORE/QUERY-02" Core "HTTP Method Semantics";
+    "CORE/QUERY-03" Core "HTTP Method Semantics";
+    "CORE/QUERY-04" Core "HTTP Method Semantics";
     "CORE/METH-04" Core "HTTP Method Semantics";
     "CORE/METH-05" Core "HTTP Method Semantics";
     "CORE/METH-06" Core "HTTP Method Semantics";
@@ -443,6 +447,12 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-REQUEST-FRAMES" HttpVerbs "Request access";
     "OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS" HttpVerbs "The guest contract";
     "OPT/HTTPV-SETTER-STICKY" HttpVerbs "The guest contract";
+    "OPT/HTTPV-QUERY-READ" HttpVerbs "Declared query parameters";
+    "OPT/HTTPV-QUERY-REFUSE" HttpVerbs "Declared query parameters";
+    "OPT/HTTPV-QUERY-STAR" HttpVerbs "Declared query parameters";
+    "OPT/HTTPV-QUERY-DEPLOY" HttpVerbs "Declared query parameters";
+    "OPT/HTTPV-QUERY-FRAMES" HttpVerbs "Declared query parameters";
+    "OPT/HTTPV-QUERY-DISCOVERY" HttpVerbs "Declared query parameters";
     "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
     "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
