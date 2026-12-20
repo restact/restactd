@@ -537,6 +537,9 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/WEBHOOK-STANDARD",
     "OPT/WEBHOOK-STRIPE",
     "OPT/JS-COMPOSE-DENY",
+    "OPT/LEADSLASH-MCP",
+    "OPT/LEADSLASH-TOPIC",
+    "OPT/LEADSLASH-VERB",
     "OPT/JS-OBJECT-DENY",
     "OPT/GRANT-FLAGS",
     "OPT/LIM-03",
@@ -817,11 +820,12 @@ fn document_and_section_mappings() {
 /// The checks whose rule the MCP draft states are labelled with it: the delegated-token cells under
 /// its own "Delegated tokens" section, the sub-token refusal under the "Requests" paragraph of the
 /// facet section. The HTTP-verb MCP cells test http-verbs' own paragraph and stay there.
-const MCP_ROWS: [(&str, &str); 4] = [
+const MCP_ROWS: [(&str, &str); 5] = [
     ("AUTHZ/DELEG-MCP-READONLY", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-REVOKE", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-WRITE", "Delegated tokens"),
     ("AUTHZ/MCP-SUBTOKEN-REFUSED", "Model Context Protocol Facet"),
+    ("OPT/LEADSLASH-MCP", "Model Context Protocol Facet"),
 ];
 
 #[test]

@@ -281,6 +281,9 @@ pub(crate) mod json_ceiling_tests;
 pub(crate) mod json_parse_charge_tests;
 #[cfg(test)]
 pub(crate) mod large_source_warning_tests;
+/// One leading '/' in a route or object path is read as the name without it.
+#[cfg(test)]
+pub(crate) mod leading_slash_tests;
 /// restactd#937: a U+0000 in a read-side parameter answers like Mem and Fs on every store.
 #[cfg(test)]
 pub(crate) mod nul_937_tests;

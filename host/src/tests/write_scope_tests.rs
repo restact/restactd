@@ -119,7 +119,9 @@ fn a_member_is_a_concrete_object_path_as_written_after_act() {
     assert!(WriteScope::parse_value(&format!("\"{long_ok}\"")).is_ok());
     for no in [
         "",
-        "/ws",
+        "//ws",
+        "%2Fws",
+        "/",
         "ws/",
         "ws//x",
         "ws/../x",
@@ -361,7 +363,7 @@ async fn a_malformed_field_on_a_reading_route_is_a_400_that_runs_nothing() {
         r#""a" "b""#,
         r#"none, "a""#,
         r#""a";x=1"#,
-        r#""/lead""#,
+        r#""//lead""#,
         r#""x:act""#,
         r#""x/{id}""#,
         r#""x/../y""#,

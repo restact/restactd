@@ -306,12 +306,13 @@ impl Subject {
 
     /// Verb-policy parse (ADR-0108 D7): [`Subject::parse`] plus the verb-only
     /// `readers:<path>` matcher. The prefix is case-sensitive and exact (no
-    /// surrounding whitespace); the path must be a concrete object path
-    /// (`crate::egress::valid_object_path`) with no wildcard (`*`) or `{…}`
-    /// segment. Anything malformed fails closed (`Never`).
+    /// surrounding whitespace); the path, read without one leading `/`, must be a
+    /// concrete object path (`crate::egress::valid_object_path`) with no wildcard
+    /// (`*`) or `{…}` segment. Anything malformed fails closed (`Never`).
     pub fn parse_verb(s: &str) -> Subject {
         match s.strip_prefix("readers:") {
             Some(path) => {
+                let path = crate::wasm_exec::without_leading_slash(path);
                 if crate::egress::valid_object_path(path) && !path.contains(['*', '{', '}']) {
                     Subject::Readers(path.to_string())
                 } else {
