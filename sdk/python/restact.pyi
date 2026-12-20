@@ -118,6 +118,22 @@ class Obj:
         """Remove a property of another object. Raises not-found when no object is stored at `path`. Otherwise raises if the caller may not remove it; that error is not-found too when the caller may not read the object."""
         ...
 
+    def delete(self) -> None:
+        """Delete the bound object, as a data-plane DELETE by the caller would. Actions only. Raises not-found when no object is stored or the caller may not read it, forbidden when the caller may not delete it, and object-binding when a verb is bound to it under strict binding."""
+        ...
+
+    def delete_at(self, path: str) -> None:
+        """Delete another object by path, as `delete` does. Raises not-found when no object is stored at `path`."""
+        ...
+
+    def remove_bytes(self) -> None:
+        """Remove the bound object's binary value; its properties stay. Succeeds when it has none. Raises not-found when no object is stored or the caller may not read it."""
+        ...
+
+    def remove_bytes_at(self, path: str) -> None:
+        """Remove another object's binary value, as `remove_bytes` does."""
+        ...
+
     def set_at(self, path: str, name: str, value: PropertyValue) -> None:
         """Write a property of another object. Raises if the caller may not write it."""
         ...

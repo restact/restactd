@@ -180,6 +180,27 @@ impl NativeCtx {
         _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string()).map_err(|e| self.trap_ie(e))?
     }
 
+    /// Delete the bound object `this` (`object.delete`).
+    pub fn delete(&mut self) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        _ObjectHost::delete(&mut self.inner)
+    }
+    /// Delete ANOTHER object by path (`object.delete-at`), ACL-gated.
+    pub fn delete_at(&mut self, path: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        _ObjectHost::delete_at(&mut self.inner, path.to_string()).map_err(|e| self.trap_ie(e))?
+    }
+    /// Remove the binary value of the bound object `this` (`object.remove-bytes`).
+    pub fn remove_bytes(&mut self) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        _ObjectHost::remove_bytes(&mut self.inner)
+    }
+    /// Remove the binary value of ANOTHER object by path (`object.remove-bytes-at`), ACL-gated.
+    pub fn remove_bytes_at(&mut self, path: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        _ObjectHost::remove_bytes_at(&mut self.inner, path.to_string()).map_err(|e| self.trap_ie(e))?
+    }
+
     // ---- compose (ADR-0009/0022) -----------------------------------------------
 
     /// Invoke another verb (`compose.invoke`): deny-by-default (declared calls),

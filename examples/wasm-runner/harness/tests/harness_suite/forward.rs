@@ -35,7 +35,7 @@ fn plain() -> Doubles {
 }
 
 /// Every probe command that reaches a function which can fail, with the call it must leave.
-const FALLIBLE: [(&str, &str); 12] = [
+const FALLIBLE: [(&str, &str); 16] = [
     ("compose other:verb x", "compose.invoke("),
     ("publish t n d", "event.publish("),
     ("obj-set k v", "object.set("),
@@ -43,6 +43,10 @@ const FALLIBLE: [(&str, &str); 12] = [
     ("obj-set-at-if /p k - v", "object.set-at-if("),
     ("obj-remove k", "object.remove("),
     ("obj-remove-at /p k", "object.remove-at("),
+    ("obj-delete", "object.delete("),
+    ("obj-delete-at /p", "object.delete-at("),
+    ("obj-remove-bytes", "object.remove-bytes("),
+    ("obj-remove-bytes-at /p", "object.remove-bytes-at("),
     ("obj-set-subject k", "object.set-subject("),
     ("obj-set-subject-at /p k", "object.set-subject-at("),
     ("obj-set-bytes text/plain b", "object.set-bytes("),
@@ -53,8 +57,8 @@ const FALLIBLE: [(&str, &str); 12] = [
 #[test]
 fn forwarded_host_compose_event_llm_and_identity_functions() {
     // host.log, compose.invoke, event.publish, llm.complete
-    // The 30 functions the WIT declares, one test each: host 1, compose 1, event 1, llm 1, identity 9,
-    // object 17.
+    // The 34 functions the WIT declares, one test each: host 1, compose 1, event 1, llm 1, identity 9,
+    // object 21.
     same("log warn héllo wörld ✓", "host.log(", plain);
     same("log info ", "host.log(", plain);
 
@@ -138,6 +142,10 @@ fn forwarded_object_interface_functions() {
 
     same("obj-remove title", "object.remove(", plain);
     same("obj-remove-at /other/obj title", "object.remove-at(", plain);
+    same("obj-delete", "object.delete(", plain);
+    same("obj-delete-at /other/obj", "object.delete-at(", plain);
+    same("obj-remove-bytes", "object.remove-bytes(", plain);
+    same("obj-remove-bytes-at /blob/obj", "object.remove-bytes-at(", plain);
 
     same("obj-shape", "object.shape(", || {
         let mut d = plain();

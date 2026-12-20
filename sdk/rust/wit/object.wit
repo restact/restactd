@@ -164,6 +164,24 @@ interface object {
     /// `shared`-scoped properties.
     remove-at: func(path: string, name: string) -> result<_, invocation-error>;
 
+    /// Delete the bound object `this` (feature `object-delete`), as a data-plane
+    /// `DELETE /act/<this>` by the runs-as-caller principal would: the same
+    /// authorization, the same `onDelete` event and hook. Actions only (a
+    /// `function` gets `forbidden-side-effect`). It never removes a verb: under
+    /// `strict` object binding, a delete a `DELETE` would cascade to a stored
+    /// verb is refused with `object-binding`. Returns `not-found` where no
+    /// object is stored, or the caller may not read it. Like `set`, the host
+    /// commits it only if the whole invocation succeeds.
+    delete: func() -> result<_, invocation-error>;
+
+    /// Delete ANOTHER object by path (feature `object-delete`), under the
+    /// cross-object write-policy intersection of `set-at`: permitted only if the
+    /// caller could have made the same `DELETE /act/<path>`, so a verb is never a
+    /// confused deputy. The answers are those of `delete`. Like `set-at`, it
+    /// commits at the call, and a `delete-at` of the verb's OWN bound object is
+    /// equivalent to `delete`. Rejects the reserved `@` namespace.
+    delete-at: func(path: string) -> result<_, invocation-error>;
+
     /// Set data property `name` of `this` to the text of the runs-as principal's
     /// REAL subject (feature `object-set-subject`). It is a `set` of that value
     /// by the same code: the same grant, purity (`forbidden-side-effect`), ACL,
@@ -251,6 +269,21 @@ interface object {
     /// `set-bytes-at` of the verb's OWN bound object is equivalent to `set-bytes`.
     /// Rejects the reserved `@` namespace.
     set-bytes-at: func(path: string, content-type: string, data: list<u8>) -> result<_, invocation-error>;
+
+    /// Remove the binary representation of the bound object `this` (feature
+    /// `object-binary-write`), the inverse of `set-bytes`. Authorized as
+    /// `set-bytes` is. The object's properties, `$owner` and `$policy` stay.
+    /// Returns `not-found` where no object is stored or the caller may not read
+    /// it; an object holding no binary value succeeds and changes nothing. Like
+    /// `set`, the host persists it only if the whole invocation succeeds.
+    remove-bytes: func() -> result<_, invocation-error>;
+
+    /// Remove the binary representation of ANOTHER object by path (feature
+    /// `object-binary-write`), under the cross-object write-policy intersection of
+    /// `set-bytes-at`. The answers are those of `remove-bytes`. Like `set-at`, it
+    /// commits at the call, and a `remove-bytes-at` of the verb's OWN bound object
+    /// is equivalent to `remove-bytes`. Rejects the reserved `@` namespace.
+    remove-bytes-at: func(path: string) -> result<_, invocation-error>;
 
     /// A keyset continuation cursor for `query`. OPAQUE to the guest: the server
     /// chooses what both members hold, and a verb threads the `cursor` it received

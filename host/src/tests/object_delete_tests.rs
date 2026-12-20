@@ -148,7 +148,9 @@ fn interpreter() -> NativeHandler {
                 "getb" => bytes_line(ctx.get_bytes(ctx.object_path())),
                 "getbat" => bytes_line(ctx.get_bytes(a(1))),
                 "q" => match ctx.query(a(1), None, false, None, 100, None) {
-                    Ok((rows, _)) => format!("q:{}", rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>().join(",")),
+                    Ok((rows, _)) => {
+                        format!("q:{}", rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>().join(","))
+                    }
                     Err(e) => format!("ERR:{}:{}", e.code, e.message),
                 },
                 "setsub" => line_of(ctx.set_subject(a(1))),
@@ -319,7 +321,8 @@ impl Fx {
             exec.register_native_verb(&format!("{pattern}:nogrant"), granted(VerbKind::Action, false), interpreter());
         }
         let exec = Arc::new(exec);
-        let st = crate::tests::http_tests::mk_state_bound(exec.clone(), Some(SECRET.to_vec()), Default::default(), binding);
+        let st =
+            crate::tests::http_tests::mk_state_bound(exec.clone(), Some(SECRET.to_vec()), Default::default(), binding);
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = dynstore;
         st.policy_inheritance = cfg.inherit;
@@ -475,7 +478,8 @@ impl Fx {
         self.try_run_as(&principal(who), verb, path, ops)
     }
     fn try_run_as(&self, pr: &Principal, verb: &str, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
-        let out = self.exec.invoke(&format!("{path}:{verb}"), Some(Self::kind_of(verb)), pr, ops.as_bytes().to_vec())?;
+        let out =
+            self.exec.invoke(&format!("{path}:{verb}"), Some(Self::kind_of(verb)), pr, ops.as_bytes().to_vec())?;
         Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
     }
 
@@ -581,7 +585,11 @@ async fn od_delete_at_owner_deletes() {
         fx.seed(&twin, json!({"a":"1"})).await;
         let out = fx.run("alice", "run", &fx.home(), &format!("delat {target}\ngetat {target} a"));
         assert_eq!(out, ["ok", "<none>"], "[{n}] {out:?}");
-        assert_eq!(fx.get(Some(&fx.alice), &target).await.status, StatusCode::NOT_FOUND, "[{n}] GET after the verb delete");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &target).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] GET after the verb delete"
+        );
         assert!(!fx.exists(&target), "[{n}] nothing stored");
         // Parity: the data plane's DELETE of the twin leaves the same absence.
         assert_eq!(fx.delete(&fx.alice, &twin).await.status, StatusCode::NO_CONTENT, "[{n}] control");
@@ -662,7 +670,10 @@ async fn od_function_calls_are_forbidden_side_effect() {
         for (i, what) in ["del", "delat", "rmb", "rmbat"].iter().enumerate() {
             assert_eq!(code(&out[i]), "forbidden-side-effect", "[{n}] {what}: {out:?}");
         }
-        assert!(out[4].starts_with("bytes:"), "[{n}] nothing was buffered: the function still reads the bytes: {out:?}");
+        assert!(
+            out[4].starts_with("bytes:"),
+            "[{n}] nothing was buffered: the function still reads the bytes: {out:?}"
+        );
         assert!(fx.exists(&o) && fx.exists(&other), "[{n}] nothing was written");
     }
 }
@@ -704,9 +715,7 @@ async fn od_write_scope_refuses_before_existence() {
         assert_eq!(norm(&out[0], &o), norm(&out[1], &free), "[{n}] existing and free answer alike for delat");
         assert_eq!(norm(&out[2], &o), norm(&out[3], &free), "[{n}] and for rmbat");
         assert!(fx.exists(&o), "[{n}] nothing removed");
-        let none = with_invoke_write_scope(scope("none"), || {
-            fx.run("alice", "run", &o, "del\nrmb")
-        });
+        let none = with_invoke_write_scope(scope("none"), || fx.run("alice", "run", &o, "del\nrmb"));
         for line in &none {
             assert_eq!(code(line), "forbidden", "[{n}] a scope of none refuses the bound calls: {none:?}");
             assert!(line.contains(REFUSAL), "[{n}] {none:?}");
@@ -728,7 +737,12 @@ async fn od_anonymous_matches_remove_at() {
             }
             let anon = Principal::anonymous();
             let run = |ops: &str| {
-                let out = fx.exec.invoke(&format!("{}:run", fx.home()), Some(VerbKind::Action), &anon, ops.as_bytes().to_vec());
+                let out = fx.exec.invoke(
+                    &format!("{}:run", fx.home()),
+                    Some(VerbKind::Action),
+                    &anon,
+                    ops.as_bytes().to_vec(),
+                );
                 String::from_utf8_lossy(&out.unwrap_or_else(|e| panic!("invoke: {e:?}"))).to_string()
             };
             let rm = run(&format!("rmat {a} x"));
@@ -747,7 +761,12 @@ async fn od_policy_refusal_detail_names_no_principal() {
         let (readable, hidden, free) = (fx.p("pr-read"), fx.p("pr-hidden"), fx.p("pr-free"));
         fx.seed_with_policy(&readable, json!({"a":"1"}), PUBLIC_READ).await;
         fx.seed_with_policy(&hidden, json!({"a":"1"}), OWNER_ONLY).await;
-        let out = fx.run("bob", "run", &fx.home(), &format!("delat {readable}\ndelat {hidden}\ndelat {free}\ndelat @shared/x\nrmbat {hidden}"));
+        let out = fx.run(
+            "bob",
+            "run",
+            &fx.home(),
+            &format!("delat {readable}\ndelat {hidden}\ndelat {free}\ndelat @shared/x\nrmbat {hidden}"),
+        );
         for line in &out {
             assert!(line.starts_with("ERR:"), "[{n}] {out:?}");
             for who in ["alice", "bob", "sub:"] {
@@ -1136,9 +1155,8 @@ async fn od_verb_propagated_object_binding_keeps_code() {
     let o = fx.p("pb");
     fx.seed(&o, json!({"a":"1"})).await;
     fx.deploy_verb(&format!("{o}:v"), "alice");
-    let err = fx
-        .try_run("alice", "run", &fx.home(), &format!("propdelat {o}"))
-        .expect_err("the verb ends with the refusal");
+    let err =
+        fx.try_run("alice", "run", &fx.home(), &format!("propdelat {o}")).expect_err("the verb ends with the refusal");
     let (status, retry, restact_code, detail) = answer(&fx.home(), err).await;
     assert_eq!((status, restact_code.as_str()), (422, "object-binding"), "{detail}");
     assert_eq!(retry, None, "not retryable");
@@ -1197,10 +1215,18 @@ async fn od_secrets_mount_path_is_forbidden() {
         for line in &out {
             assert_eq!(code(line), "forbidden", "[{n}] delat: {out:?}");
         }
-        assert_eq!(norm(&out[0], held), norm(&out[1], free), "[{n}] existing and free mount paths answer alike: {out:?}");
+        assert_eq!(
+            norm(&out[0], held),
+            norm(&out[1], free),
+            "[{n}] existing and free mount paths answer alike: {out:?}"
+        );
         let (bound_held, bound_free) = (fx.run("alice", "run", held, "del"), fx.run("alice", "run", free, "del"));
         assert_eq!(code(&bound_held[0]), "forbidden", "[{n}] bound del: {bound_held:?}");
-        assert_eq!(norm(&bound_held[0], held), norm(&bound_free[0], free), "[{n}] bound del answers alike: {bound_free:?}");
+        assert_eq!(
+            norm(&bound_held[0], held),
+            norm(&bound_free[0], free),
+            "[{n}] bound del answers alike: {bound_free:?}"
+        );
         assert!(fx.exists(held), "[{n}] the mount object stands");
         assert_eq!(fx.purges.load(std::sync::atomic::Ordering::SeqCst), 0, "[{n}] no backend value was purged");
         assert_eq!(fx.count(held, "onDelete"), 0, "[{n}] nothing published");
@@ -1218,7 +1244,8 @@ async fn od_refused_scope_and_cap_publish_nothing() {
         fx.seed(&bound, json!({"a":"1"})).await;
         let scope = |t: &str| Some(Arc::new(WriteScope::parse_value(t).expect("a valid scope")));
         let inside = format!("\"{}\"", fx.home());
-        let out = with_invoke_write_scope(scope(&inside), || fx.run("alice", "run", &fx.home(), &format!("delat {scoped}")));
+        let out =
+            with_invoke_write_scope(scope(&inside), || fx.run("alice", "run", &fx.home(), &format!("delat {scoped}")));
         assert_eq!(code(&out[0]), "forbidden", "[{n}] a path outside the scope: {out:?}");
         let out = with_invoke_write_scope(scope("none"), || fx.run("alice", "run", &bound, "del"));
         assert_eq!(code(&out[0]), "forbidden", "[{n}] a scope of none refuses the bound del: {out:?}");
@@ -1262,7 +1289,8 @@ async fn od_set_subject_after_delete_conflict() {
         assert_eq!(out, ["ok"], "[{n}] control: the consenting caller may set a subject: {out:?}");
         let out = fx.try_run_as(&pr, "run", &o, "del\nsetsub bob").expect("invoke");
         assert_eq!((out[0].as_str(), code(&out[1])), ("ok", "conflict"), "[{n}] {out:?}");
-        let out = fx.try_run_as(&pr, "run", &fx.home(), &format!("delat {other}\nsetsubat {other} bob")).expect("invoke");
+        let out =
+            fx.try_run_as(&pr, "run", &fx.home(), &format!("delat {other}\nsetsubat {other} bob")).expect("invoke");
         assert_eq!((out[0].as_str(), code(&out[1])), ("ok", "conflict"), "[{n}] {out:?}");
         assert!(!fx.exists(&other), "[{n}] the refused write recreated nothing");
     }
@@ -1307,7 +1335,11 @@ async fn od_governing_anchor_refused() {
         assert_eq!(code(&out[0]), "governing-anchor", "[{n}] {out:?}");
         assert!(!msg(&out[0]).contains("kid"), "[{n}] the refusal names no descendant: {out:?}");
         assert!(fx.exists(&a) && fx.exists(&format!("{a}/kid")), "[{n}] nothing removed");
-        assert_eq!(fx.delete(&fx.alice, &twin).await.status, StatusCode::CONFLICT, "[{n}] the data plane refuses alike");
+        assert_eq!(
+            fx.delete(&fx.alice, &twin).await.status,
+            StatusCode::CONFLICT,
+            "[{n}] the data plane refuses alike"
+        );
         assert_eq!(fx.count(&a, "onDelete"), 0, "[{n}] a refused delete publishes nothing");
     }
 }
@@ -1341,7 +1373,13 @@ async fn od_marked_anchor_delete_writes_tombstone() {
         let (a, plain) = (fx.p("mt-anchor"), fx.p("mt-plain"));
         fx.seed_with_policy(&a, json!({"k":"v"}), ANCHOR).await;
         fx.seed_with_policy(&plain, json!({"k":"v"}), PUBLIC_READ).await;
-        let tomb = |p: &str| fx.st.store.get_attrs(&crate::replay_floor::tombstone_key(p)).expect("read").contains_key(crate::replay_floor::ATTR);
+        let tomb = |p: &str| {
+            fx.st
+                .store
+                .get_attrs(&crate::replay_floor::tombstone_key(p))
+                .expect("read")
+                .contains_key(crate::replay_floor::ATTR)
+        };
         assert_eq!(fx.run("alice", "run", &fx.home(), &format!("delat {a}\ndelat {plain}")), ["ok", "ok"], "[{n}]");
         assert!(!fx.exists(&a), "[{n}] deleted");
         assert!(tomb(&a), "[{n}] ADR-0158 D4: deleting a marked anchor stores @replay-floor/<path>");
@@ -1405,7 +1443,12 @@ async fn od_delete_publishes_one_ondelete_event() {
                 seen.push(ev);
             }
             let deletes: Vec<_> = seen.iter().filter(|e| e.name == "onDelete").collect();
-            assert_eq!(deletes.len(), 1, "[{n}/{label}] exactly one onDelete: {:?}", seen.iter().map(|e| &e.name).collect::<Vec<_>>());
+            assert_eq!(
+                deletes.len(),
+                1,
+                "[{n}/{label}] exactly one onDelete: {:?}",
+                seen.iter().map(|e| &e.name).collect::<Vec<_>>()
+            );
             let ev = deletes[0];
             assert!(
                 crate::registrations::event_read_gate(&*fx.exec, ev, &principal("alice")).is_ok(),
@@ -1754,7 +1797,8 @@ async fn odw_probe_links_and_answers_match_native() {
         fx.repolicy(&hidden, OWNER_ONLY);
         fx.seed(&bound, json!({"a":"1"})).await;
         fx.deploy_verb(&format!("{bound}:v"), "alice");
-        let as_bob = format!("delat {readable}\ndelat {hidden}\ndelat {free}\nrmbat {hidden}\nrmbat {free}\nrmbat {readable}");
+        let as_bob =
+            format!("delat {readable}\ndelat {hidden}\ndelat {free}\nrmbat {hidden}\nrmbat {free}\nrmbat {readable}");
         let as_alice = format!("delat {bound}\ndel");
         for (who, ops, on) in [("bob", as_bob, fx.home()), ("alice", as_alice, bound.clone())] {
             let native = fx.run(who, "run", &on, &ops);
@@ -1782,7 +1826,10 @@ async fn odw_writes_and_reads_after_delete() {
         fx.seed(&other, json!({"a":"1"})).await;
         let out = fx.run("alice", "wrun", &o, "del\ngetb\nshape\nset x 1\nsetb text/plain hi");
         assert_eq!(&out[..2], ["ok", "<none>"], "[{n}] {out:?}");
-        assert!(out[2].starts_with("props=[") && out[2].contains('a') && out[2].contains('b'), "[{n}] shape reads committed state: {out:?}");
+        assert!(
+            out[2].starts_with("props=[") && out[2].contains('a') && out[2].contains('b'),
+            "[{n}] shape reads committed state: {out:?}"
+        );
         assert_eq!(code(&out[3]), "conflict", "[{n}] {out:?}");
         assert_eq!(code(&out[4]), "conflict", "[{n}] {out:?}");
         let out = fx.run(
@@ -1831,7 +1878,10 @@ async fn orb_rmb_releases_the_inflight_ledger() {
         fx.deploy_probe(&wasm);
         let o = fx.p("rb12");
         // The per-owner stored-byte tally is shared across tests on PostgreSQL, so the owner is unique to this run.
-        let owner = format!("alice{}", uniq("rb12").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase());
+        let owner = format!(
+            "alice{}",
+            uniq("rb12").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
+        );
         fx.seed_raw(&o, &owner, json!({"a":"1"}), OPEN);
         let (first, second) = (format!("a{}", "x".repeat(69)), format!("b{}", "y".repeat(69)));
         let out = fx.run(&owner, "wrun", &o, &format!("setb text/plain {first}\nrmb\nsetb text/plain {second}"));
@@ -1897,17 +1947,21 @@ const DELETE_PY: &str = r#"def invoke(i):
 
 impl Fx {
     async fn deploy_script(&self, verb: &str, lang: &str, src: &str) {
-        let q = format!(
-            "verb={}/{{id}}:{verb}&kind=action&exec=public&object=allow&lang={lang}&wall_ms=30000",
-            self.root
-        );
+        let q =
+            format!("verb={}/{{id}}:{verb}&kind=action&exec=public&object=allow&lang={lang}&wall_ms=30000", self.root);
         let r = self.call("POST", &format!("modules?{q}"), Some(&self.bob), Some(lang), src).await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {verb} ({lang}): {}", r.body);
     }
 }
 
 /// The four methods exist on the script tiers' obj and forward to the host: free paths are not-found, the rest succeed.
-async fn script_tier_delete_methods(verb: &str, lang: &str, src: &str, runner_js: Option<&str>, runner_py: Option<&str>) {
+async fn script_tier_delete_methods(
+    verb: &str,
+    lang: &str,
+    src: &str,
+    runner_js: Option<&str>,
+    runner_py: Option<&str>,
+) {
     for b in backends() {
         let n = b.name;
         let fx = Fx::build(b.store.clone(), Cfg::implicit(), runner_js).await;
@@ -1955,7 +2009,10 @@ fn od_binding_for_worker_parses_only_resolved_modes() {
     assert!(matches!(ObjectBinding::for_worker(Some("implicit")), Ok(ObjectBinding::Implicit)));
     assert!(matches!(ObjectBinding::for_worker(Some("strict")), Ok(ObjectBinding::Strict)));
     for bad in [None, Some(""), Some("auto-create"), Some("STRICT"), Some("Implicit"), Some(" strict")] {
-        assert!(ObjectBinding::for_worker(bad).is_err(), "{bad:?} must be refused: a worker never re-resolves the mode");
+        assert!(
+            ObjectBinding::for_worker(bad).is_err(),
+            "{bad:?} must be refused: a worker never re-resolves the mode"
+        );
     }
 }
 
@@ -1977,9 +2034,8 @@ fn od_executor_default_binding_is_strict() {
     o.policy = crate::policy::Policy::default_for("alice");
     o.deployed_by = Some("alice".to_string());
     exec.deploy("dsb/p:v", &crate::tests::link_at_deploy_tests::verb_component(""), o).expect("deploy");
-    let out = exec
-        .invoke("dsb/p:run", Some(VerbKind::Action), &principal("alice"), b"delat dsb/p".to_vec())
-        .expect("invoke");
+    let out =
+        exec.invoke("dsb/p:run", Some(VerbKind::Action), &principal("alice"), b"delat dsb/p".to_vec()).expect("invoke");
     let line = String::from_utf8_lossy(&out).to_string();
     assert_eq!(code(&line), "object-binding", "{line}");
     assert!(store.get_attrs("dsb/p").is_ok_and(|a| !a.is_empty()), "the object stands");

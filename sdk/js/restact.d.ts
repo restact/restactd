@@ -138,6 +138,14 @@ interface RestactObj {
   remove(name: string): void;
   /** Remove a property of another object. Throws not-found when no object is stored at `path`. Otherwise throws if the caller may not remove it; that error is not-found too when the caller may not read the object. */
   removeAt(path: string, name: string): void;
+  /** Delete the bound object, as a data-plane DELETE by the caller would. Actions only. Throws not-found when no object is stored or the caller may not read it, forbidden when the caller may not delete it, and object-binding when a verb is bound to it under strict binding. */
+  delete(): void;
+  /** Delete another object by path, as `delete` does. Throws not-found when no object is stored at `path`. */
+  deleteAt(path: string): void;
+  /** Remove the bound object's binary value; its properties stay. Succeeds when it has none. Throws not-found when no object is stored or the caller may not read it. */
+  removeBytes(): void;
+  /** Remove another object's binary value, as `removeBytes` does. */
+  removeBytesAt(path: string): void;
   /** Write a property of another object. Throws if the caller may not write it. */
   setAt(path: string, name: string, value: RestactValue): void;
   /** Write a property only if its current value is `expected`. Pass null for "not set yet". Throws precondition-failed otherwise. */

@@ -151,6 +151,8 @@ wasmtime::component::bindgen!({
         // A call started past the frame's wall ends the frame as a trap too, so a guest cannot catch the
         // refusal and go on.
         "rest-act:plugin/object.remove-at": trappable,
+        "rest-act:plugin/object.delete-at": trappable,
+        "rest-act:plugin/object.remove-bytes-at": trappable,
         "rest-act:plugin/event.publish": trappable,
         "rest-act:plugin/llm.complete": trappable,
         // A pairwise subject needs the identity key; a frame without one traps rather than
@@ -4508,6 +4510,22 @@ impl rest_act::plugin::object::Host for HostState {
         trap_on_probe_timeout(self.set_bytes_value(Some(strip_leading_slash(path)), content_type, data))
     }
 
+    fn delete(&mut self) -> std::result::Result<(), InvocationError> {
+        Err(ie("internal", "delete: not implemented".into()))
+    }
+
+    fn delete_at(&mut self, _path: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        Ok(Err(ie("internal", "delete-at: not implemented".into())))
+    }
+
+    fn remove_bytes(&mut self) -> std::result::Result<(), InvocationError> {
+        Err(ie("internal", "remove-bytes: not implemented".into()))
+    }
+
+    fn remove_bytes_at(&mut self, _path: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        Ok(Err(ie("internal", "remove-bytes-at: not implemented".into())))
+    }
+
     fn query(
         &mut self,
         prefix: String,
@@ -6952,6 +6970,13 @@ impl WasmtimeExecutor {
     /// Set the ancestor-creation guard (restact#292); `serve()` passes its once-computed value.
     pub fn set_ancestry_guard(&mut self, g: crate::ancestry_guard::AncestryGuard) {
         self.ctx.ancestry_guard = g;
+    }
+
+    /// Set the object-binding mode a verb delete reads (ADR-0030); `serve()` passes its once-resolved value.
+    #[allow(dead_code)] // `serve()` does not call it until the verb delete body reads the mode
+    pub fn set_object_binding(&mut self, binding: crate::policy::ObjectBinding) {
+        // Not yet read: the verb delete body that consumes it is not wired.
+        let _ = binding;
     }
 
     /// The WASI and table caps this executor runs with (what a worker is handed).

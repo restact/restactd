@@ -6185,7 +6185,8 @@ mod tests {
         /// odi_captured_ondelete_carries_read_set_roundtrip: the capture record of an onDelete keeps its encoded
         /// read set where the worker's reply serializes it.
         fn odi_captured_ondelete_carries_read_set_roundtrip() {
-            let store = Arc::new(FsStore::open(crate::store::fs_store_root(tempfile::tempdir().unwrap().path())).unwrap());
+            let store =
+                Arc::new(FsStore::open(crate::store::fs_store_root(tempfile::tempdir().unwrap().path())).unwrap());
             let exec = WasmtimeExecutor::new(store).unwrap();
             let bus = exec.event_bus();
             bus.start_capture();
@@ -6196,7 +6197,11 @@ mod tests {
             let wire = serde_json::to_value(&drained[0]).expect("a captured event serializes");
             let arr = wire.as_array().expect("an array on the wire");
             assert_eq!(arr[1], "onDelete");
-            assert_eq!(arr.get(4).and_then(|v| v.as_str()), Some(set.encode()), "the read set rides the capture: {wire}");
+            assert_eq!(
+                arr.get(4).and_then(|v| v.as_str()),
+                Some(set.encode()),
+                "the read set rides the capture: {wire}"
+            );
         }
         /// odi_parent_accepts_unmarked_worker_ondelete: the host's own onDelete is a lifecycle event like onChange,
         /// and the parent publishes it with the set the worker captured.
@@ -6210,7 +6215,10 @@ mod tests {
             let ev = first_live(&mut rx).expect("a live subscriber receives it");
             let got = ev.pre_delete_read.as_deref().expect("the read set survives the hop");
             assert!(got.admits(&alice()), "the reader named in the set is admitted");
-            assert!(!got.admits(&Principal { subject: Some("bob".into()), ..Default::default() }), "and only that reader");
+            assert!(
+                !got.admits(&Principal { subject: Some("bob".into()), ..Default::default() }),
+                "and only that reader"
+            );
         }
         /// odi_parent_still_refuses_other_unmarked_events: only onCreate, onChange and onDelete pass unmarked; a verb
         /// still cannot publish onDelete (reserved) or any other server name.
@@ -6250,12 +6258,18 @@ mod tests {
             let epoch = pe.inner.event_bus().replay_mark().expect("an in-process bus has a mark").0;
             let key = crate::replay_floor::tombstone_key("wk/tomb");
             let mut attrs = crate::store::Attrs::new();
-            attrs.insert(crate::replay_floor::ATTR.to_string(), format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into());
+            attrs.insert(
+                crate::replay_floor::ATTR.to_string(),
+                format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
+            );
             pe.inner.store().put_attrs(&key, &attrs).unwrap();
             let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
             let after = pe.inner.store().get_attrs(&key).unwrap();
             let mark = after.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).expect("a mark stays");
-            assert!(!crate::replay_floor::is_pending(mark), "the parent replaced the worker's pending tombstone: {mark}");
+            assert!(
+                !crate::replay_floor::is_pending(mark),
+                "the parent replaced the worker's pending tombstone: {mark}"
+            );
         }
         crate::tests::test_support::run_cases!(
             odi_captured_ondelete_carries_read_set_roundtrip,

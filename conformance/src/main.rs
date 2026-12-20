@@ -4076,7 +4076,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let back = c.send("POST", "/act/confdel/1:del", &[], Some(b"atget confdel/readback"))?;
             status(&back, 200)?;
             if back.body.trim().trim_matches('"') != "absent" {
-                return Err(format!("obj.getAt after obj.deleteAt must read absent in the same invocation, got {}", truncate(&back.body)));
+                return Err(format!(
+                    "obj.getAt after obj.deleteAt must read absent in the same invocation, got {}",
+                    truncate(&back.body)
+                ));
             }
             status(&c.send("GET", "/act/confdel/readback", &[], None)?, 404)
                 .map_err(|e| format!("the deleted object must be gone for the data plane too: {e}"))
@@ -4084,11 +4087,19 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // A bound delete reads back as absent in the same invocation, and the data plane agrees once it returns.
         r.run("OPT/OBJDELETE-READ", Optional("object-delete"), |c| {
             dp_deploy(c, "confdelread/%7Bid%7D:del", del_catch)?;
-            stored(&c.send("PUT", "/act/confdelread/1", &[("content-type", "application/json")], Some(br#"{"a":"1"}"#))?)?;
+            stored(&c.send(
+                "PUT",
+                "/act/confdelread/1",
+                &[("content-type", "application/json")],
+                Some(br#"{"a":"1"}"#),
+            )?)?;
             let got = c.send("POST", "/act/confdelread/1:del", &[], Some(b"delget"))?;
             status(&got, 200)?;
             if got.body.trim().trim_matches('"') != "absent" {
-                return Err(format!("obj.get after obj.delete() must read absent in the same invocation, got {}", truncate(&got.body)));
+                return Err(format!(
+                    "obj.get after obj.delete() must read absent in the same invocation, got {}",
+                    truncate(&got.body)
+                ));
             }
             status(&c.send("GET", "/act/confdelread/1", &[], None)?, 404)
                 .map_err(|e| format!("the bound delete must remove the object: {e}"))
