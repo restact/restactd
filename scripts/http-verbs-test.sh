@@ -491,28 +491,33 @@ delete_cells() { # delete_cells <label> <tier: js|py>
   local p="$1" t="$2" mt src r
   if [ "$t" = js ]; then
     mt=text/javascript
-    src='function handle(i){ const [m, p, s] = String(i).split(" "); if (m === "del") obj.deleteAt(p); else obj.removeBytesAt(p); return {status: Number(s), body: "x"}; }'
+    src='function handle(i){ const [m, p, s] = String(i).split(" "); if (m === "del") obj.deleteAt(p); else obj.removeBytesAt(p); return {status: Number(s), body: "handled"}; }'
   else
     mt=text/x-python
-    src=$'def handle(i):\n    m, p, s = i.split(" ")\n    if m == "del":\n        obj.delete_at(p)\n    else:\n        obj.remove_bytes_at(p)\n    return {"status": int(s), "body": "x"}\n'
+    src=$'def handle(i):\n    m, p, s = i.split(" ")\n    if m == "del":\n        obj.delete_at(p)\n    else:\n        obj.remove_bytes_at(p)\n    return {"status": int(s), "body": "handled"}\n'
   fi
   say "[$p] $t handle: delete-at and remove-bytes-at commit with the frame"
   hdep "[$p/$t] deploy the deleting handle" "dl$t:act" "$mt" "$mt" "$src"
   code "[$p/$t] seed dl/$t-a" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/dl/$t-a"
   code "[$p/$t] seed dl/$t-b" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/dl/$t-b"
   r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "del dl/$t-b 409" "$B/act/dl$t:act")"
-  expect "[$p/$t] a 409 handle keeps its status" 409 '' '' "$r"
+  expect "[$p/$t] a 409 handle keeps its status" 409 handled '' "$r"
   code "[$p/$t] the 409 discarded the delete: the object stands" 200 "$B/act/dl/$t-b"
   r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "del dl/$t-a 200" "$B/act/dl$t:act")"
-  expect "[$p/$t] a 200 handle answers 200" 200 '' '' "$r"
+  expect "[$p/$t] a 200 handle answers 200" 200 handled '' "$r"
   code "[$p/$t] the 200 committed the delete" 404 "$B/act/dl/$t-a"
   code "[$p/$t] seed the binary dl/$t-c" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'raw-bytes' "$B/act/dl/$t-c"
   r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "rmb dl/$t-c 409" "$B/act/dl$t:act")"
-  expect "[$p/$t] a 409 remove-bytes handle keeps its status" 409 '' '' "$r"
+  expect "[$p/$t] a 409 remove-bytes handle keeps its status" 409 handled '' "$r"
   [ "$(curl -gs "$B/act/dl/$t-c")" = raw-bytes ] && ok "[$p/$t] the 409 discarded the byte removal" || bad "[$p/$t] the bytes did not survive a 409"
   r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "rmb dl/$t-c 200" "$B/act/dl$t:act")"
-  expect "[$p/$t] a 200 remove-bytes handle answers 200" 200 '' '' "$r"
-  case "$(curl -gs "$B/act/dl/$t-c")" in *raw-bytes*) bad "[$p/$t] the 200 did not remove the bytes";; *) ok "[$p/$t] the 200 committed the byte removal";; esac
+  expect "[$p/$t] a 200 remove-bytes handle answers 200" 200 handled '' "$r"
+  r="$(curl -gs -w '\n%{http_code} %{content_type}' "$B/act/dl/$t-c")"
+  case "$r" in
+    *raw-bytes*) bad "[$p/$t] the 200 did not remove the bytes";;
+    *$'\n'"200 application/json"*) ok "[$p/$t] the 200 committed the byte removal: the object serves JSON again";;
+    *) bad "[$p/$t] after the 200 wanted 200 application/json, got '$r'";;
+  esac
 }
 delete_matrix() { # delete_matrix <label> <iso>
   local p="$1" iso="$2"

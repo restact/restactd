@@ -800,6 +800,15 @@ fn push_bounded(line: &mut String, i: usize, text: &str) {
     }
 }
 
+/// Refuse any argument to a no-argument destructive method: a path meant for the `At` form must never act on the bound object.
+fn no_args(ctx: &Ctx, args: &Rest<Value>, message: &str) -> rquickjs::Result<()> {
+    if args.0.is_empty() {
+        Ok(())
+    } else {
+        Err(throw(ctx, "invalid-input", message))
+    }
+}
+
 /// A logging global: any number of arguments of any type, each formatted by [`log_text`] and joined with a space,
 /// written at `level`. Every argument is formatted, past the line bound too, so one that cannot be still throws.
 fn log_fn<'js>(ctx: &Ctx<'js>, level: LogLevel) -> rquickjs::Result<Function<'js>> {
@@ -973,8 +982,9 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // value only. Same errors as remove.
     obj.set(
         "delete",
-        Function::new(ctx.clone(), |ctx: Ctx| -> rquickjs::Result<()> {
+        Function::new(ctx.clone(), |ctx: Ctx, args: Rest<Value>| -> rquickjs::Result<()> {
             live(&ctx)?;
+            no_args(&ctx, &args, "obj.delete takes no arguments; use obj.deleteAt(path)")?;
             object::delete().map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
@@ -987,8 +997,9 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     obj.set(
         "removeBytes",
-        Function::new(ctx.clone(), |ctx: Ctx| -> rquickjs::Result<()> {
+        Function::new(ctx.clone(), |ctx: Ctx, args: Rest<Value>| -> rquickjs::Result<()> {
             live(&ctx)?;
+            no_args(&ctx, &args, "obj.removeBytes takes no arguments; use obj.removeBytesAt(path)")?;
             object::remove_bytes().map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;

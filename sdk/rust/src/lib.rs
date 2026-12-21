@@ -388,7 +388,8 @@ pub mod object {
     pub fn delete() -> Result<(), Error> {
         raw::delete()
     }
-    /// Delete ANOTHER object by path (feature `object-delete`), under the cross-object intersection of `set_at`.
+    /// Delete ANOTHER object by path (feature `object-delete`), with the authority a data-plane `DELETE` of that object
+    /// needs, as `delete`.
     pub fn delete_at(path: &str) -> Result<(), Error> {
         raw::delete_at(path)
     }

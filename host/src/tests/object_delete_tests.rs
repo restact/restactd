@@ -219,11 +219,21 @@ struct Cfg {
     no_targeted: bool,
     /// An ADR-0087 secrets mount (ws/{ws}/secrets/{name}) with a backend that counts its purges.
     mount: bool,
+    /// A host without `object-delete` (the executor's switch off).
+    no_delete: bool,
 }
 
 impl Cfg {
     fn implicit() -> Cfg {
-        Cfg { atomic: false, strict: false, inherit: false, hooks: true, no_targeted: false, mount: false }
+        Cfg {
+            atomic: false,
+            strict: false,
+            inherit: false,
+            hooks: true,
+            no_targeted: false,
+            mount: false,
+            no_delete: false,
+        }
     }
     fn atomic(self) -> Cfg {
         Cfg { atomic: true, ..self }
@@ -242,6 +252,9 @@ impl Cfg {
     }
     fn mount(self) -> Cfg {
         Cfg { mount: true, ..self }
+    }
+    fn no_delete(self) -> Cfg {
+        Cfg { no_delete: true, ..self }
     }
 }
 
@@ -301,6 +314,9 @@ impl Fx {
         exec.set_policy_inheritance(cfg.inherit);
         exec.set_object_binding(binding);
         exec.set_hooks_enabled(cfg.hooks);
+        if cfg.no_delete {
+            exec.set_object_delete_supported(false);
+        }
         let purges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         if cfg.mount {
             exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
@@ -568,6 +584,16 @@ async fn od_discovery_advertises_object_delete() {
     }
 }
 
+/// A host whose executor lacks the feature does not advertise the token (and keeps every neighbour).
+async fn od_discovery_omits_object_delete_when_unsupported() {
+    for b in backends() {
+        let fx = Fx::new(b.store.clone(), Cfg::implicit().no_delete()).await;
+        let features = fx.features().await;
+        assert!(!features.iter().any(|f| f == "object-delete"), "[{}] features: {features:?}", b.name);
+        assert!(features.iter().any(|f| f == "object-remove"), "[{}] fixture sanity: {features:?}", b.name);
+    }
+}
+
 #[test]
 fn od_schema_declares_object_delete() {
     let schema: Value =
@@ -581,6 +607,7 @@ fn od_discovery_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
         od_discovery_advertises_object_delete,
+        od_discovery_omits_object_delete_when_unsupported,
     );
 }
 
@@ -2481,6 +2508,8 @@ const DELETE_JS: &str = r#"function invoke(i){
         case "delat": obj.deleteAt(w[1]); return;
         case "rmb": obj.removeBytes(); return;
         case "rmbat": obj.removeBytesAt(w[1]); return;
+        case "delarg": obj.delete(w[1]); return;
+        case "rmbarg": obj.removeBytes(w[1]); return;
       }
       throw new Error("unknown " + w[0]);
     }));
@@ -2503,6 +2532,10 @@ const DELETE_PY: &str = r#"def invoke(i):
                 obj.remove_bytes()
             elif w[0] == "rmbat":
                 obj.remove_bytes_at(w[1])
+            elif w[0] == "delarg":
+                obj.delete(w[1])
+            elif w[0] == "rmbarg":
+                obj.remove_bytes(w[1])
             out.append("ok")
         except Exception as e:
             out.append("ERR:" + str(e))
@@ -2535,6 +2568,18 @@ async fn script_tier_delete_methods(
         let (j1, j2, free) = (fx.p("sj1"), fx.p("sj2"), fx.p("sj-free"));
         fx.seed(&j1, json!({"a":"1"})).await;
         fx.seed(&j2, json!({"a":"1"})).await;
+        // The no-argument forms refuse an argument, so a path meant for deleteAt never deletes the bound object.
+        let (other, other_b) = (fx.p("sj-other"), fx.p("sj-other-b"));
+        fx.seed(&other, json!({"a":"1"})).await;
+        fx.seed(&other_b, json!({"a":"1"})).await;
+        let out = fx.run("alice", verb, &j1, &format!("delarg {other}\nrmbarg {other_b}"));
+        for (i, o) in out.iter().enumerate() {
+            assert!(
+                o.starts_with("ERR:") && o.contains("invalid-input"),
+                "[{n}] an argument is refused, row {i}: {out:?}"
+            );
+        }
+        assert!(fx.exists(&j1) && fx.exists(&other) && fx.exists(&other_b), "[{n}] a refused call deletes nothing");
         let ops = format!("rmbat {free}\ndelat {free}\nrmb\ndelat {j2}\ndel");
         let out = fx.run("alice", verb, &j1, &ops);
         assert!(out[0].starts_with("ERR:") && out[0].contains("not-found"), "[{n}] rmbat of a free path: {out:?}");
