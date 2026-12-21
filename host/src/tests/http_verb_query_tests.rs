@@ -2,9 +2,6 @@
 //! the `request_query` deployment parameter, its stored form, discovery and OpenAPI, and the token that rides the
 //! HTTP-handler switch. Cells that rely on a refusal also run a control that must succeed, so a refusal is the
 //! parameter's and not the fixture's.
-//!
-//! The discovery and OpenAPI cells wait on the x-restact schema approval for `verb-http-query` and
-//! `httpVerb.requestQuery`: they read the descriptor only and never validate it against the schema.
 
 use std::sync::Arc;
 
@@ -260,7 +257,7 @@ async fn with_the_switch_off_the_parameter_is_unknown_but_the_core_refusal_holds
     );
 }
 
-// ---- discovery and OpenAPI (wait on the schema approval) -----------------------------------------
+// ---- discovery and OpenAPI -----------------------------------------
 
 fn find_route<'a>(v: &'a Value, route: &str) -> Option<&'a Value> {
     match v {

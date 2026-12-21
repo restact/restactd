@@ -487,8 +487,7 @@ edge_matrix() { # edge_matrix <label> <iso> [KEY=VAL...]
 
 # ---- (4) Declared query parameters (restactd#2206) ----------------------------------------------
 # The core rule: a verb call carries only declared names (plus input on a function); an HTTP verb declares them in
-# request_query and reads them with request.query / queryAll. Rows marked (Q0) wait on the x-restact schema approval.
-qdep() { # qdep <verb> <kind> <extra deploy query> <js source>: an HTTP script verb, public
+# request_query and reads them with request.query / queryAll.qdep() { # qdep <verb> <kind> <extra deploy query> <js source>: an HTTP script verb, public
   deploy_src "$1" "$2" "$3" "$4"
 }
 qndep() { # qndep <verb> <kind> <extra>: a non-HTTP JS verb (no http=true), public
@@ -577,9 +576,9 @@ query_matrix() { # query_matrix <label> [KEY=VAL...]
 
   # Discovery (Q0).
   r="$(call GET /.well-known/restact | tr -d ' \n')"
-  has "[$p] (Q0) discovery advertises verb-http-query" '"verb-http-query"' "$r"
-  has "[$p] (Q0) q:read lists its names" '"requestQuery":["tag","n"]' "$r"
-  has "[$p] (Q0) q:any lists the star last" '"requestQuery":["tag","*"]' "$r"
+  has "[$p] discovery advertises verb-http-query" '"verb-http-query"' "$r"
+  has "[$p] q:read lists its names" '"requestQuery":["tag","n"]' "$r"
+  has "[$p] q:any lists the star last" '"requestQuery":["tag","*"]' "$r"
   stop_host
 }
 
@@ -692,7 +691,7 @@ query_off() { # query_off <label> [KEY=VAL...]: handlers off
   has "[$p] ... naming a verb that declares no query parameters" 'declares no query parameters' "$r"
   r="$(call GET '/act/off:fn?_x=1')"; expect "[$p] a _ name too" 400 'reserved for the protocol' '' "$r"
   r="$(qndep off:two function '&request_query=tag')"; expect "[$p] request_query is an unknown parameter naming its token" 400 'verb-http-query' '' "$r"
-  r="$(call GET /.well-known/restact | tr -d ' \n')"; lacks "[$p] (Q0) discovery does not advertise verb-http-query" '"verb-http-query"' "$r"
+  r="$(call GET /.well-known/restact | tr -d ' \n')"; lacks "[$p] discovery does not advertise verb-http-query" '"verb-http-query"' "$r"
   stop_host
 }
 

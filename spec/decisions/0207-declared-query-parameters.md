@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [24, 25, 36, 161]
 summary: >-
   An HTTP verb declares the query parameters it reads (request_query, feature verb-http-query) and reads them with
@@ -8,9 +8,7 @@ summary: >-
 ---
 # ADR-0207 — Declared query parameters on verb calls; undeclared names are refused (restactd#2206)
 
-**Status.** Proposed 2026-12-20. Accepted 2026-12-17 as to the design (Nathan Byrd's ruling on restact/restact#289, merged as restact/restact#337)
-and 2026-12-19 as to the `wit/` change (Nathan Byrd: exactly `query` and `query-all` on `interface request`). **Open:** the x-restact schema additions of D12 await a maintainer's approval, and D9 to D11 stand on their stated defaults unless a
-maintainer overrules them. This record becomes `accepted` once both are settled. · **Date:** 2026-12-20 · **Amends:** ADR-0161
+**Status.** Accepted 2026-12-20. Nathan Byrd ruled the design on 2026-12-17 (restact/restact#289, merged as restact/restact#337), the `wit/` change on 2026-12-19 (exactly `query` and `query-all` on `interface request`), and the x-restact schema additions of D12 and the defaults of D9 to D11 on 2026-12-20. · **Date:** 2026-12-20 · **Amends:** ADR-0161
 (the HTTP verb's request interface and deployment parameters), ADR-0024 and ADR-0025 (the runners' `request` object), ADR-0036
 (the SDK `http` feature) · **Feature token:** `verb-http-query` (depends on `verb-http-handler`); the core refusal needs none ·
 **Driven by:** restactd#2206, restact/restact#289, restact/restact#337 · **Relates to:** restactd#2255 (the same rule on the
@@ -109,7 +107,7 @@ declaration on every verb tool (a `*`-only verb's tool offers none but takes one
 where the tool offers it, and a verb whose own input schema names `__query` and whose tool offers none gets it as its own input
 (listed with a warning). An empty-name or `=x` pair is refused as undeclared.
 
-**D12. Schema.** Three additions to `openapi/x-restact-extension.schema.json` are needed and **await approval**: `verb-http-query` in
+**D12. Schema.** Three additions to `openapi/x-restact-extension.schema.json`, approved 2026-12-20: `verb-http-query` in
 the feature enum, `httpVerb.requestQuery` (an array of at most 17 strings, 16 names plus `*`), and the rule that the token implies
 `verb-http-handler`.
 
