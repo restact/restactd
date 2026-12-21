@@ -37,13 +37,14 @@ const MARKERS: [&str; 2] = ["readers_resolver", "ReadersResolver"];
 const WINDOW: usize = 25;
 
 /// The exact, pinned inventory: (path under host/src, number of `.allows(` sites).
-const PINNED: [(&str, usize); 6] = [
+const PINNED: [(&str, usize); 7] = [
     ("invoke.rs", 1),
     ("management.rs", 4),
     ("process_exec.rs", 2),
     ("registrations.rs", 1),
     ("wasm_exec.rs", 2),
     ("wasm_exec/data.rs", 3),
+    ("wasm_exec/manage.rs", 1),
 ];
 
 fn src_dir() -> PathBuf {

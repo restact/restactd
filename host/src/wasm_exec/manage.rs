@@ -815,10 +815,10 @@ impl WasmtimeExecutor {
         let (object_path, verb) = split_route(route);
         let resolved = resolve_route_def(&self.ctx.registry, object_path, verb).ok()?;
         let dv = &resolved.0;
-        let readers = crate::request::RequestScopedReaders(&self.ctx);
+        let readers_resolver = crate::request::RequestScopedReaders(&self.ctx);
         if self.ctx.unadvertised_required(&dv.requires).is_some()
             || dv.kind != required
-            || !dv.policy.allows(Action::Execute, principal, &readers)
+            || !dv.policy.allows(Action::Execute, principal, &readers_resolver)
             || self.ctx.quotas.exceeded_account(account).is_some()
         {
             return None;
