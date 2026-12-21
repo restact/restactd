@@ -196,7 +196,7 @@ the debit are the ones `invoke` makes; the account changes the key they use, and
 bucket's and the egress ledger's too. `frame.rs` holds the frame's state.
 
 Under `RESTACT_ISOLATION=process` the parent sends `WireRequest.http_entry`: the method, the entry
-kind, the request target (`WireHttpEntry.target`, a route entry's path and query), the operator's listed redirect origins, the verified webhook mark (`"verified"`, sent only for a root
+kind, the request target (`WireHttpEntry.target`, a route entry's path and query, the query masked byte for byte so no value of it enters a worker), the operator's listed redirect origins, the verified webhook mark (`"verified"`, sent only for a root
 delivery that passed steps 1 to 8; the worker takes it from `WireRequest` alone), the cost account (a typed `CostAccount`, which keys the
 quota ledger, the guest-log bucket, the egress ledger and the in-flight slot) and the pin, the SHA-256 of the whole resolved
 `DeploymentRecord` in canonical JSON, schemas included. The worker takes them from there and never
