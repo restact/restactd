@@ -1612,20 +1612,6 @@ impl ProcessExecutor {
             topics.dedup();
             self.inner.late_verdicts(&topics, spawn_mark, s0)
         };
-        // The host's own `onDelete` carries the read set it was decided under, so the `pending` marks this run
-        // reported do not withhold it; the run's other events keep the stricter verdict above.
-        let reported_pending: std::collections::HashSet<&str> =
-            resp.pending_marks.iter().take(crate::events::MAX_PENDING_MARKS).map(String::as_str).collect();
-        let delete_verdicts = {
-            let mut topics: Vec<String> = worker_events
-                .iter()
-                .filter(|e| !e.3 && e.1 == "onDelete" && crate::is_addressable_object_path(&e.0))
-                .map(|e| e.0.clone())
-                .collect();
-            topics.sort();
-            topics.dedup();
-            self.inner.late_verdicts_ignoring(&topics, spawn_mark, s0, &reported_pending)
-        };
         let mut dropped_deleted = 0usize;
         let mut gapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // Per topic, the seq of the `onDelete` this reply recorded: a later event of the run is measured against
@@ -1639,43 +1625,36 @@ impl ProcessExecutor {
             if !*by_verb && name == "onDelete" && crate::is_addressable_object_path(topic) {
                 let set_len = read_set.as_deref().map_or(0, str::len);
                 lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len() + set_len);
-                // A tombstone left `pending` at this very path that the reply did not report is undated, and the
-                // verdict does not read a path's own tombstone, so it is checked here; an unreadable one withholds.
-                let own_tombstone_undated = !reported_pending.contains(topic.as_str())
-                    && self
-                        .inner
-                        .store()
-                        .get_attrs(&crate::replay_floor::tombstone_key(topic))
-                        .map(|a| {
-                            a.get(crate::replay_floor::ATTR)
-                                .and_then(|v| v.as_str())
-                                .is_some_and(crate::replay_floor::is_pending)
-                        })
-                        .unwrap_or(true);
-                let withheld = own_tombstone_undated
-                    || !matches!(
-                        delete_verdicts.get(topic),
-                        Some(crate::replay_floor::LateVerdict::Deliver | crate::replay_floor::LateVerdict::Deleted)
-                    );
+                // The run's own pending commit holds this event back like any other change (ADR-0158 D11), and a
+                // path's own tombstone governs its descendants, not its own topic (D4).
+                let withheld = !matches!(
+                    verdicts.get(topic),
+                    Some(crate::replay_floor::LateVerdict::Deliver | crate::replay_floor::LateVerdict::Deleted)
+                );
                 let in_budget = data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
                     && lifecycle <= self.lifecycle_limit;
                 // A set that is absent, oversized or undecodable admits no one (ADR-0159); the worker is not
                 // trusted to have bounded or encoded it.
-                let set = read_set
+                let decoded = read_set
                     .as_deref()
                     .filter(|s| s.len() <= crate::events::max_event_data_bytes())
                     .and_then(crate::policy::PreDeleteRead::decode)
-                    .filter(|_| !withheld && in_budget)
-                    .unwrap_or_else(crate::policy::PreDeleteRead::deny_all);
+                    .map(std::sync::Arc::new);
+                let narrowed = withheld || !in_budget || decoded.is_none();
+                let set = match &decoded {
+                    Some(d) if !narrowed => d.clone(),
+                    _ => std::sync::Arc::new(crate::policy::PreDeleteRead::deny_all()),
+                };
                 let payload = if data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len()) {
                     data.clone()
                 } else {
                     serde_json::json!({ "event": "onDelete", "object": topic }).to_string()
                 };
-                let seq = bus.publish_worker_delete(topic, &payload, std::sync::Arc::new(set));
+                let seq = bus.publish_worker_delete(topic, &payload, set);
                 own_delete.insert(topic.as_str(), (seq != 0).then_some(seq));
-                if withheld && gapped.insert(topic.as_str()) {
-                    bus.signal_topic_gap(topic);
+                // The object is gone, so the gap's readers are those the delete's own read set admits.
+                if narrowed && gapped.insert(topic.as_str()) {
+                    bus.signal_topic_gap_to(topic, decoded);
                 }
                 continue;
             }
@@ -6438,8 +6417,10 @@ mod tests {
         }
 
         /// A run that deletes two children and then their marked anchor. `reported`: the worker reports the anchor's
-        /// pending mark (the real scenario); otherwise a pending tombstone sits at the anchor unreported.
-        fn children_then_anchor(reported: bool) -> (Vec<crate::events::Event>, Vec<crate::events::Event>, ProcessExecutor, tempfile::TempDir) {
+        /// pending mark (the real scenario); otherwise the pending tombstone at the anchor goes unreported.
+        fn children_then_anchor(
+            reported: bool,
+        ) -> (Vec<crate::events::Event>, Vec<crate::events::Event>, ProcessExecutor, tempfile::TempDir) {
             let set = the_set("alice");
             let events = serde_json::json!([
                 ["wk/anc/x", "onDelete", "{}", false, set.encode()],
@@ -6453,7 +6434,8 @@ mod tests {
             pe.inner.set_policy_inheritance(true);
             let bus = pe.inner.event_bus();
             bus.publish("wk/anc/x", "onCreate", "{}");
-            if !reported {
+            {
+                // The worker's delete stored the tombstone `pending` in the shared store whether or not it reports it.
                 let epoch = bus.replay_mark().expect("an in-process bus has a mark").0;
                 let mut attrs = crate::store::Attrs::new();
                 attrs.insert(

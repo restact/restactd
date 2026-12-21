@@ -1357,6 +1357,12 @@ impl EventBus {
     /// channel (ADR-0083: a subtree stream gets nothing for a withheld event). The frame carries the
     /// `floor_gap` flag, which a stream sends only to a reader of the topic.
     pub fn signal_topic_gap(&self, topic: &str) {
+        self.signal_topic_gap_to(topic, None);
+    }
+
+    /// [`signal_topic_gap`](Self::signal_topic_gap) for a topic whose object is gone: a stream cannot read the
+    /// object, so the gap carries the read set the deletion was decided under and reaches only those it admits.
+    pub fn signal_topic_gap_to(&self, topic: &str, readers: Option<std::sync::Arc<crate::policy::PreDeleteRead>>) {
         let data = with_host_publisher(serde_json::json!({})).to_string();
         let max = self.live_window_max();
         let mut rings = self.topics.lock_safe();
@@ -1368,6 +1374,7 @@ impl EventBus {
                     name: "gap".to_string(),
                     data,
                     floor_gap: true,
+                    pre_delete_read: readers,
                     ..Default::default()
                 },
                 max,

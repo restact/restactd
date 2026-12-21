@@ -67,8 +67,10 @@ execution. Two implementations exist, and **every observable behavior must hold 
   A verb-side `delete` in a worker captures its `onDelete` with the object's encoded pre-delete read set as a fifth
   element of the event record; the parent republishes it as the host's own lifecycle event on an addressable object
   path, decoding the set fail-closed to an empty one (ADR-0159). It is always recorded, whatever the late verdict or the
-  reply's lifecycle budget: a withheld one admits no one and tells the topic's readers with a gap, and the `pending`
-  marks the run reported do not withhold it. A later event of the run on that topic is measured against the
+  reply's lifecycle budget: one narrowed to admit no one (withheld by the verdict, over the budget, or with a missing, oversized or
+  undecodable read set) tells the topic's readers with one gap; the object is gone, so the gap carries the
+  decoded read set and reaches only those it admits. The run's own `pending` commit withholds it like
+  any other event, and a path's own tombstone governs its descendants, not its own topic. A later event of the run on that topic is measured against the
   `onDelete`'s own seq. The request carries whether the parent's bus keeps history, so a delete under
   `RESTACT_DISABLE_EVENTS` still records its boundary on a durable parent. A marked anchor's tombstone is stored `pending` and reported through
   `pending_marks` like a property floor, and the parent dates it after the run (ADR-0158 D4, D11). The boundary
