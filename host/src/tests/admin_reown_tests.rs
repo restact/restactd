@@ -1285,6 +1285,9 @@ impl Store for FailStore {
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> {
         self.inner.put_attrs_batch(w)
     }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> std::io::Result<()> {
+        self.inner.put_delete_batch(w, d)
+    }
     fn recount_owner_objects(&self) -> std::io::Result<()> {
         self.inner.recount_owner_objects()
     }
@@ -1734,6 +1737,9 @@ impl Store for ProbeStore {
     }
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> {
         self.inner.put_attrs_batch(w)
+    }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> std::io::Result<()> {
+        self.inner.put_delete_batch(w, d)
     }
     fn recount_owner_objects(&self) -> std::io::Result<()> {
         self.inner.recount_owner_objects()
@@ -2229,7 +2235,7 @@ impl Executor for ConflictExec {
         cascade: bool,
         pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(p, who, cascade, pre)
+        self.inner.object_delete(p, who, crate::wasm_exec::CascadeMode::of_coupled(cascade), pre)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         self.inner.quota_exceeded(tenant)

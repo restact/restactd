@@ -321,13 +321,15 @@ strict_leg() {
     env $MCP_ON RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator \
     RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} \
     ${atomic:+RESTACT_CONSISTENCY=atomic-invocation} ./target/debug/restactd
-  for run in core http-verbs read-tier coupled-authz; do
+  for run in core http-verbs read-tier coupled-authz object-delete; do
     out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-strictout.XXXXXX")"
     case "$run" in
       core) conf --profile core >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       http-verbs) RESTACT_CONFORMANCE_ONLY=OPT/HTTPV conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       read-tier) RESTACT_CONFORMANCE_ONLY='OBJ/READ-TIER-GET' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       coupled-authz) RESTACT_CONFORMANCE_ONLY='AUTHZ/HOOK-CODE-OWNER-ONLY,AUTHZ/DELEG-ROLLBACK-RESTAMP' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      # A strict host advertises object-delete, so its OPT/OBJDELETE-* checks must PASS, not skip.
+      object-delete) RESTACT_CONFORMANCE_ONLY='OPT/OBJDELETE,OPT/OBJREMOVEBYTES' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
     esac
     sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
     grep -E '^ +FAIL ' "$out"
@@ -337,6 +339,10 @@ strict_leg() {
       core) [ -z "$atomic" ] || grep -qE '^ +PASS CONS/ATOMIC-DISCARD ' "$out" || { echo "FAIL ($label strict $run): CONS/ATOMIC-DISCARD must PASS"; RC=1; } ;;
       http-verbs) grep -qE '^ +PASS OPT/HTTPV-' "$out" || { echo "FAIL ($label strict $run): no OPT/HTTPV-* check passed (all skipped proves nothing)"; RC=1; } ;;
       read-tier) grep -qE '^ +PASS OBJ/READ-TIER-GET ' "$out" || { echo "FAIL ($label strict $run): OBJ/READ-TIER-GET must PASS"; RC=1; } ;;
+      object-delete)
+        for id in OPT/OBJDELETE-01 OPT/OBJDELETE-READ OPT/OBJDELETE-STRICT OPT/OBJDELETE-PATTERN OPT/OBJDELETE-AUTHORITY OPT/OBJDELETE-NOTFOUND OPT/OBJDELETE-FUNCTION OPT/OBJREMOVEBYTES-01; do
+          grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS (object-delete and object-binary-write are advertised)"; RC=1; }
+        done ;;
       coupled-authz)
         for id in AUTHZ/HOOK-CODE-OWNER-ONLY AUTHZ/DELEG-ROLLBACK-RESTAMP; do
           grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS (a SKIP means its coupled variant did not run)"; RC=1; }

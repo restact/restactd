@@ -427,6 +427,45 @@ fn floor_verdicts(fx: &Fx, fault: &FaultStore, n: &str) {
     fault.heal();
 }
 
+/// A seq-0 floor gap on a deleted topic reaches only those the delete's read set admits; one on a live object is
+/// judged by the object's own read policy.
+fn gap_verdicts(fx: &Fx, n: &str) {
+    use crate::policy::{PreDeleteRead, ReadAtom};
+    let gap = |topic: &str, set: Option<PreDeleteRead>| Event {
+        seq: 0,
+        topic: topic.to_string(),
+        name: "gap".into(),
+        data: "{}".into(),
+        floor_gap: true,
+        pre_delete_read: set.map(Arc::new),
+        ..Default::default()
+    };
+    let gone = fx.p("gd-gone");
+    let only_alice = gap(&gone, Some(PreDeleteRead::from_atoms(vec![ReadAtom::Sub("alice".into())])));
+    assert_eq!(gate(fx, &only_alice, "alice"), Ok(()), "[{n}] a reader the delete's set admits gets the gap");
+    assert_eq!(gate(fx, &only_alice, "bob"), Err("not-readable"), "[{n}] a principal the set refuses does not");
+    let nobody = gap(&gone, Some(PreDeleteRead::deny_all()));
+    for who in ["alice", "bob"] {
+        assert!(gate(fx, &nobody, who).is_err(), "[{n}] a deny-all set admitted {who}");
+    }
+    let unset = gap(&gone, None);
+    for who in ["alice", "bob"] {
+        assert!(gate(fx, &unset, who).is_err(), "[{n}] a gap on a deleted path with no set admitted {who}");
+    }
+    // Regression guard: a plain floor gap on a live object is unchanged.
+    let live = fx.p("gd-live");
+    futures_executor_block(fx.must_put(&fx.alice, &live, &obj(&["owner", "sub:alice"], false)));
+    assert_eq!(gate(fx, &gap(&live, None), "alice"), Ok(()), "[{n}] a live reader still gets a plain floor gap");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t6b_a_gap_on_a_deleted_topic_is_gated_on_the_deletes_read_set() {
+    for b in backends() {
+        let fx = Fx::on(b.store.clone(), true);
+        gap_verdicts(&fx, b.name);
+    }
+}
+
 /// Drive a future from the synchronous helper above (the gate itself is synchronous).
 fn futures_executor_block<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))

@@ -99,6 +99,22 @@
       "js": "obj.removeAt",
       "py": "obj.remove_at"
     },
+    "object.delete": {
+      "js": "obj.delete",
+      "py": "obj.delete"
+    },
+    "object.delete-at": {
+      "js": "obj.deleteAt",
+      "py": "obj.delete_at"
+    },
+    "object.remove-bytes": {
+      "js": "obj.removeBytes",
+      "py": "obj.remove_bytes"
+    },
+    "object.remove-bytes-at": {
+      "js": "obj.removeBytesAt",
+      "py": "obj.remove_bytes_at"
+    },
     "object.shape": {
       "js": "obj.shape",
       "py": "obj.shape"

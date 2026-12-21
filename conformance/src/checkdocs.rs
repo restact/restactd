@@ -473,6 +473,13 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJBIND-IMPLICIT-DELETE" Objects "Object Binding";
     "OPT/OBJBIND-LEADING-WILDCARD" Objects "Object Binding";
     "OPT/OBJBIND-TOKEN" Objects "Object Binding";
+    "OPT/OBJDELETE-01" Objects "Object Data Access";
+    "OPT/OBJDELETE-AUTHORITY" Objects "Object Data Access";
+    "OPT/OBJDELETE-FUNCTION" Objects "Object Data Access";
+    "OPT/OBJDELETE-NOTFOUND" Objects "Object Data Access";
+    "OPT/OBJDELETE-PATTERN" Objects "Object Data Access";
+    "OPT/OBJDELETE-READ" Objects "Object Data Access";
+    "OPT/OBJDELETE-STRICT" Objects "Object Data Access";
     "OPT/OBJLIST-01" Objects "Object collection listing";
     "OPT/OBJLIST-PREFIX-01" Objects "Object collection listing";
     "OPT/OBJLIST-TOKEN-01" Objects "Object collection listing";
@@ -484,6 +491,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJQUERY-ORDER-02" Objects "Object Data Access";
     "OPT/OBJQUERY-PREFIX-01" Objects "Object Data Access";
     "OPT/OBJREMOVE-01" Objects "Object Data Access";
+    "OPT/OBJREMOVEBYTES-01" Objects "Object Data Access";
     "OPT/OBJWRITE-RESERVED-NAME" Objects "Object Data Access";
     "OPT/OPENAPI-01" Core "Discovery";
     "OPT/OPS-LIST-01" Restactd "operations-listing";

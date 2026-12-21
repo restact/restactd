@@ -220,6 +220,22 @@ pub mod object {
         rec("object::remove_at", vec![path.to_string(), name.to_string()]);
         unit()
     }
+    pub fn delete() -> Result<(), InvocationError> {
+        rec("object::delete", vec![]);
+        unit()
+    }
+    pub fn delete_at(path: &str) -> Result<(), InvocationError> {
+        rec("object::delete_at", vec![path.to_string()]);
+        unit()
+    }
+    pub fn remove_bytes() -> Result<(), InvocationError> {
+        rec("object::remove_bytes", vec![]);
+        unit()
+    }
+    pub fn remove_bytes_at(path: &str) -> Result<(), InvocationError> {
+        rec("object::remove_bytes_at", vec![path.to_string()]);
+        unit()
+    }
     pub fn set_subject(name: &str) -> Result<(), InvocationError> {
         rec("object::set_subject", vec![name.to_string()]);
         unit()
@@ -325,6 +341,10 @@ mod pins {
     pin!(fn(&str, &real::object::PropertyValue) -> Result<(), E>; real::object::set, dbl::object::set);
     pin!(fn(&str) -> Result<(), E>; real::object::remove, dbl::object::remove);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::remove_at, dbl::object::remove_at);
+    pin!(fn() -> Result<(), E>; real::object::delete, dbl::object::delete);
+    pin!(fn(&str) -> Result<(), E>; real::object::delete_at, dbl::object::delete_at);
+    pin!(fn() -> Result<(), E>; real::object::remove_bytes, dbl::object::remove_bytes);
+    pin!(fn(&str) -> Result<(), E>; real::object::remove_bytes_at, dbl::object::remove_bytes_at);
     pin!(fn(&str) -> Result<(), E>; real::object::set_subject, dbl::object::set_subject);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::set_subject_at, dbl::object::set_subject_at);
     pin!(fn(&str, &str) -> Option<real::object::PropertyValue>; real::object::get_at, dbl::object::get_at);

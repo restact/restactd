@@ -512,6 +512,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if crate::wasm_exec::consistency_from_env() != "atomic-invocation" {
         features.push("object-cas");
     }
+    // `object.delete` / `object.delete-at`: read from the executor's switch that also gates the upload refusal.
+    if state.exec.object_delete_supported() {
+        features.push("object-delete");
+    }
     // ADR-0087 D7: a secrets mount is in service. Pushed iff `RESTACT_SECRETS_URL`
     // + `RESTACT_SECRETS_MOUNT` are both configured AND the backend passed its
     // boot-time `ping()` (D3 makes those the same condition — a misconfigured or

@@ -99,6 +99,18 @@ impl object::Host for ForwardHost {
     fn remove_at(&mut self, path: String, name: String) -> Reply<()> {
         self.reply(o_object::remove_at(&path, &name))
     }
+    fn delete(&mut self) -> Reply<()> {
+        self.reply(o_object::delete())
+    }
+    fn delete_at(&mut self, path: String) -> Reply<()> {
+        self.reply(o_object::delete_at(&path))
+    }
+    fn remove_bytes(&mut self) -> Reply<()> {
+        self.reply(o_object::remove_bytes())
+    }
+    fn remove_bytes_at(&mut self, path: String) -> Reply<()> {
+        self.reply(o_object::remove_bytes_at(&path))
+    }
     fn set_subject(&mut self, name: String) -> Reply<()> {
         self.reply(o_object::set_subject(&name))
     }

@@ -83,6 +83,10 @@ impl Guest for Probe {
             }
             "obj-remove" => return unit(object::remove(a)),
             "obj-remove-at" => return unit(object::remove_at(a, b)),
+            "obj-delete" => return unit(object::delete()),
+            "obj-delete-at" => return unit(object::delete_at(a)),
+            "obj-remove-bytes" => return unit(object::remove_bytes()),
+            "obj-remove-bytes-at" => return unit(object::remove_bytes_at(a)),
             "obj-set-subject" => return unit(object::set_subject(a)),
             "obj-set-subject-at" => return unit(object::set_subject_at(a, b)),
             "obj-shape" => shape(&object::shape()),

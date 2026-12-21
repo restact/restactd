@@ -171,6 +171,10 @@ An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `
 | Write a property of another object | `obj.setAt(p, n, v)` | `obj.set_at(p, n, v)` | `set_at(p, n, v)` |
 | Remove a property of this object | `obj.remove(n)` | `obj.remove(n)` | `remove(n)` |
 | Remove a property of another object | `obj.removeAt(p, n)` | `obj.remove_at(p, n)` | `remove_at(p, n)` |
+| Delete this object | `obj.delete()` | `obj.delete()` | `delete()` |
+| Delete another object | `obj.deleteAt(p)` | `obj.delete_at(p)` | `delete_at(p)` |
+| Remove this object's binary value | `obj.removeBytes()` | `obj.remove_bytes()` | `remove_bytes()` |
+| Remove another object's binary value | `obj.removeBytesAt(p)` | `obj.remove_bytes_at(p)` | `remove_bytes_at(p)` |
 | Write only if the value is unchanged | `obj.setAtIf(p, n, v, expected)` | `obj.set_at_if(p, n, v, expected)` | `set_at_if(p, n, v, expected)` |
 | List property, child and verb names | `obj.shape()`, `obj.shapeAt(p)` | `obj.shape()`, `obj.shape_at(p)` | `shape()`, `shape_at(p)` |
 | Page of objects under a prefix | `obj.query(opts)` | `obj.query(prefix=…, order_by=…, limit=…, cursor=…)` | `query(…)` |
@@ -271,13 +275,17 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 `remove` and `remove_at` are authorized exactly as `set` and `set_at` of the same name, so a verb never removes what its caller could not. Removing a property that is not set succeeds and changes nothing. A `final` property that is set fails with `property-final`. `remove` on the bound object is held until the verb returns and dropped if it fails, and gives `not-found` when the bound object holds no data; `remove_at` commits at the call, as `set_at` does, and fails with `not-found` when no object is stored at the path, because a removal never creates one. Verbs cannot touch `$` attributes, so a verb cannot remove a policy. A caller who may not read the object gets `not-found` in place of `forbidden`. The host advertises the verb functions as `object-remove`.
 
+### Delete an object
+
+`delete` and `delete_at` (feature `object-delete`) delete an object with exactly the authority a data-plane `DELETE` needs for the principal the verb runs as, and answer as it does (`not-found`, `forbidden`, `409` `governing-anchor`). A verb never removes a verb: under strict object binding, deleting an object that a verb definition is anchored to is refused `object-binding` and nothing is deleted. Inside the invocation, reads of the deleted path see a free path, and a write to it fails with `conflict`. `remove_bytes` and `remove_bytes_at` clear only an object's binary value and succeed where there is none. If an atomic write set that held a delete is discarded, the call answers `409` `conflict`. Details: [Authoring verbs](../authoring-verbs.md) and [ADR-0207](../../spec/decisions/0207-verb-side-object-delete.md).
+
 ### Record the caller
 
 `setSubject(name)` (Python `set_subject`, Rust `object::set_subject`) stores the caller's **real** subject as the text value of `name` on the bound object, and `setSubjectAt(path, name)` does the same on another object. Each is a `set` of that value, but on a host that gives verbs pairwise subjects it is refused with `forbidden` unless the caller's credential carries the `identity:disclose` scope (a delegated credential never counts; see [Authentication](authentication.md#what-a-verb-sees-of-the-caller)). Past that check the same authorization, `final`, quota, hook, event and atomic-invocation rules apply, and the call returns nothing. Use it to fill a property that a `prop:<name>` matcher then names, which is how a verb grants its real caller access when `caller.subject()` is pairwise. Where the frame is on a chain rooted in its verb's owner (a `runs_as=owner` frame, a hook, a schedule or subscription on its registrant's own verb, an owner calling their own verb, or the owner's own verbs composed below those), the value is that owner's own subject and no scope is needed, delegated or not, and an anonymous caller is refused ("the anonymous caller has no subject to write"). Reading the property back with `get` yields the real subject, so a verb granted `object` can learn it that way. Feature `object-set-subject`.
 
 ## Make an invocation atomic
 
-By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called. A verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt` and `removeAt`, commits together when the verb returns, and is discarded if it fails.
+By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called. A verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, `removeAt` and `deleteAt`, commits together when the verb returns, and is discarded if it fails.
 
 This transfer verb writes the source account first and then checks for enough funds:
 

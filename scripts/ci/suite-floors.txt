@@ -14,12 +14,13 @@ component-limits-test.sh 78 3
 conformance-test.sh 15 7
 connection-limit-test.sh 83 1
 egress-test.sh 74 1
-http-verbs-test.sh 224 6
+http-verbs-test.sh 244 7
 isolation-test.sh 131 5
 lent-authority-test.sh 266 2
 lifecycle-test.sh 190 6
 native-test.sh 100 2
 object-binding-test.sh 384 6
+object-delete-test.sh 95 4
 oidc-test.sh 36 0
 pairwise-identity-test.sh 296 1
 parent-dumpable-test.sh 86 4

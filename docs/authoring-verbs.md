@@ -224,6 +224,25 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   set succeeds. A `final` property that is set returns `property-final`, and `remove-at` returns
   `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data. `remove` is held until the verb returns, and
   `remove-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
+- `delete()` and `delete-at(path)` delete the bound object or another object (feature `object-delete`; JavaScript `obj.delete()` and
+  `obj.deleteAt(path)`, Python `obj.delete()` and `obj.delete_at(path)`, the SDK's `object::delete` and `object::delete_at`;
+  actions only, a `function` gets `forbidden-side-effect`). A delete is authorized and refused exactly as a data-plane `DELETE` of that
+  object by the principal the verb runs as: `not-found` where nothing is stored (and for a caller who may not read it), `forbidden`
+  without the `delete` list's authority, over a secrets-mount path or an `@` segment, and `409` `governing-anchor` where a marked
+  anchor still governs a stored object below it. A verb never removes a verb: under strict object binding a delete of an object that a
+  definition is anchored to is refused `object-binding` (`422`), whatever the caller's authority over that verb, and nothing is deleted.
+  Under `implicit` binding the delete leaves verbs as the data plane does. `delete()` is held until the verb returns, but is decided at
+  the call too, so the verb can handle the refusal; a refusal at commit fails the invocation and commits none of its writes.
+  `delete-at` commits at the call, or joins the write set under `atomic-invocation` and in an HTTP verb. After a delete, `get`, `get-at`,
+  `get-bytes` and `get-bytes-at` of that path answer as for a free path in the same invocation (`shape`, `shape-at` and `query` read
+  committed state), a write to it answers `conflict` (`409`) and a second delete or a removal answers `not-found`; the verb cannot
+  re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. When
+  an atomic write set that held a delete is discarded because the invocation failed, the call answers `409` `conflict` (a set of only
+  puts is discarded silently). See [ADR-0207](../spec/decisions/0207-verb-side-object-delete.md).
+- `remove-bytes()` and `remove-bytes-at(path)` remove an object's binary value and nothing else (feature `object-binary-write`; JavaScript
+  `obj.removeBytes()` / `obj.removeBytesAt(path)`, Python `obj.remove_bytes()` / `obj.remove_bytes_at(path)`, the script tiers included).
+  They are authorized as `set-bytes` is, answer `not-found` where no object is stored, and succeed without writing, firing or stamping
+  anything where it holds no binary value. An effective removal fires `onChange` and releases the blob and its storage quota.
 - `shape()` and `shape-at(path)` return an object's shape, `{ properties, children, verbs }`: the
   readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()`
   reflects committed state, so a `set` earlier in the same invocation is not visible yet.
@@ -241,7 +260,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   a quarter of the script heap (6 MiB). A store fault ends the invocation with `503`, and a dangling
   or corrupt blob reference with `500`; neither reads as `None`.
 - `set-bytes(content-type, data)` and `set-bytes-at(path, content-type, data)` write an object's binary
-  value (feature `object-binary-write`; compiled verbs only, the script tiers can read but not write).
+  value (feature `object-binary-write`; compiled verbs only, the script tiers can read and remove but not write).
   Each is authorized as a binary `PUT` of that object by the principal the verb runs as would be.
   The SDK exposes them as `object::set_bytes` and `object::set_bytes_at`.
   As with `set-at`, `set-bytes-at` writes only where that principal could have written directly. A JSON media type or a malformed one

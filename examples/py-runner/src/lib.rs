@@ -28,6 +28,8 @@
 //!   * `obj.path()` → the concrete path of the bound object (or None);
 //!     `obj.set_at_if(path, name, value, expected=None)` → compare-and-swap write;
 //!     `obj.remove(name)` / `obj.remove_at(path, name)` → remove a property;
+//!     `obj.delete()` / `obj.delete_at(path)` → delete an object, `obj.remove_bytes()` /
+//!     `obj.remove_bytes_at(path)` → remove its binary value;
 //!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
 //!     limit=None, cursor=None)` → one ACL-filtered page (`.objects` rows with
 //!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
@@ -1012,6 +1014,18 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "remove_at" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n)))
         }
+        // obj.delete() / obj.delete_at(path): delete the object (feature object-delete); obj.remove_bytes() /
+        // obj.remove_bytes_at(path): remove its binary value only.
+        "delete" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| unit_result(object::delete())),
+        "delete_at" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["path"], |[p]| unit_result(object::delete_at(&p)))
+        }
+        "remove_bytes" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| unit_result(object::remove_bytes()))
+        }
+        "remove_bytes_at" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["path"], |[p]| unit_result(object::remove_bytes_at(&p)))
+        }
         // obj.set_subject(name) / obj.set_subject_at(path, name) (ADR-0173 D7).
         "set_subject" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["name"], |[n]| unit_result(object::set_subject(&n)))
@@ -1855,6 +1869,8 @@ mod tests {
             "actor",
             "claim",
             "complete",
+            "delete",
+            "delete_at",
             "get",
             "get_at",
             "get_bytes",
@@ -1868,6 +1884,8 @@ mod tests {
             "query",
             "remove",
             "remove_at",
+            "remove_bytes",
+            "remove_bytes_at",
             "roles",
             "scopes",
             "set",
@@ -1909,6 +1927,8 @@ mod tests {
             ("claim", "on(CALLER_INSTANCE)"),
             ("complete", "on(LLM_INSTANCE)"),
             ("compose", "bare"),
+            ("delete", "on(OBJ_INSTANCE)"),
+            ("delete_at", "on(OBJ_INSTANCE)"),
             ("get", "on(OBJ_INSTANCE)"),
             ("get_at", "on(OBJ_INSTANCE)"),
             ("get_bytes", "on(OBJ_INSTANCE)"),
@@ -1924,6 +1944,8 @@ mod tests {
             ("query", "on(OBJ_INSTANCE)"),
             ("remove", "on(OBJ_INSTANCE)"),
             ("remove_at", "on(OBJ_INSTANCE)"),
+            ("remove_bytes", "on(OBJ_INSTANCE)"),
+            ("remove_bytes_at", "on(OBJ_INSTANCE)"),
             ("roles", "on(CALLER_INSTANCE)"),
             ("scopes", "on(CALLER_INSTANCE)"),
             ("set", "on(OBJ_INSTANCE)"),
@@ -2215,6 +2237,11 @@ mod tests {
             ("shape_at_int", "obj.shape_at(1)"),
             ("shape_at_two", "obj.shape_at('p', 'x')"),
             ("path_extra", "obj.path(1)"),
+            ("delete_extra", "obj.delete('x')"),
+            ("remove_bytes_extra", "obj.remove_bytes('x')"),
+            ("delete_at_none_args", "obj.delete_at()"),
+            ("delete_at_none", "obj.delete_at(None)"),
+            ("remove_bytes_at_int", "obj.remove_bytes_at(1)"),
             ("path_unknown_kwarg", "obj.path(bogus=1)"),
             ("claim_none_args", "caller.claim()"),
             ("claim_none", "caller.claim(None)"),
@@ -2284,6 +2311,12 @@ mod tests {
             ("remove_kwargs", "obj.remove(name='k')", call("object::remove", &["k"])),
             ("remove_at", "obj.remove_at('p', 'n')", call("object::remove_at", &["p", "n"])),
             ("remove_at_kwargs", "obj.remove_at(path='p', name='n')", call("object::remove_at", &["p", "n"])),
+            ("delete", "obj.delete()", call("object::delete", &[])),
+            ("delete_at", "obj.delete_at('p')", call("object::delete_at", &["p"])),
+            ("delete_at_kwarg", "obj.delete_at(path='p')", call("object::delete_at", &["p"])),
+            ("remove_bytes", "obj.remove_bytes()", call("object::remove_bytes", &[])),
+            ("remove_bytes_at", "obj.remove_bytes_at('p')", call("object::remove_bytes_at", &["p"])),
+            ("remove_bytes_at_kwarg", "obj.remove_bytes_at(path='p')", call("object::remove_bytes_at", &["p"])),
             ("shape", "obj.shape()", call("object::shape", &[])),
             ("shape_at", "obj.shape_at('p')", call("object::shape_at", &["p"])),
             ("path", "obj.path()", call("object::path", &[])),

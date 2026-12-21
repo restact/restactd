@@ -180,6 +180,27 @@ impl NativeCtx {
         _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string()).map_err(|e| self.trap_ie(e))?
     }
 
+    /// Delete the bound object `this` (`object.delete`).
+    pub fn delete(&mut self) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        self.probed(|s| s.delete_value())
+    }
+    /// Delete ANOTHER object by path (`object.delete-at`), ACL-gated.
+    pub fn delete_at(&mut self, path: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        self.probed(|s| s.delete_at_value(super::strip_leading_slash(path.to_string())))
+    }
+    /// Remove the binary value of the bound object `this` (`object.remove-bytes`).
+    pub fn remove_bytes(&mut self) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        self.probed(|s| s.remove_bytes_value(None))
+    }
+    /// Remove the binary value of ANOTHER object by path (`object.remove-bytes-at`), ACL-gated.
+    pub fn remove_bytes_at(&mut self, path: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        self.probed(|s| s.remove_bytes_value(Some(super::strip_leading_slash(path.to_string()))))
+    }
+
     // ---- compose (ADR-0009/0022) -----------------------------------------------
 
     /// Invoke another verb (`compose.invoke`): deny-by-default (declared calls),
@@ -380,10 +401,12 @@ impl NativeCtx {
     /// the bytes (verb output is already binary). `None` if absent / not binary /
     /// read-denied; a store fault is `unavailable` and a dangling or corrupt blob `internal`.
     pub fn get_bytes(&self, path: &str) -> Result<Option<(String, Vec<u8>)>, InvocationError> {
-        self.inner
-            .ctx
-            .object_get_blob_checked(path, &self.inner.principal)
-            .map_err(crate::wasm_exec::invoke_error_to_ie)
+        let path = super::strip_leading_slash(path.to_string());
+        // Through the frame's view: a path it deleted reads as absent, and a value it removed or staged as it stands.
+        self.inner.read_blob(&path).map_err(|e| match e.downcast::<StoreFaultTrap>() {
+            Ok(StoreFaultTrap(fault)) => crate::wasm_exec::invoke_error_to_ie(fault),
+            Err(e) => self.trap_ie(e),
+        })
     }
 
     // ---- async I/O bridge (ADR-0052) -------------------------------------------

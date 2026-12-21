@@ -18,7 +18,9 @@
 #   (3) Idempotency-Key claim fate for HTTP verbs (HS256 auth, clock-probe-sdk + http-probe):
 #       disconnect mid-run -> 409 then replay, error releases claim, keyed 201 replays status/header/body,
 #       other caller own run, keyed 4xx released, SIGKILLed worker keeps 409 (isolation), wall-limit stop
-#       near worker deadline releases key (isolation). Supports optional RESTACT_DATABASE_URL.
+#       near worker deadline releases key (isolation). Supports optional RESTACT_DATABASE_URL;
+#   (4) Object deletes from a JS and a Python HTTP verb under atomic-invocation (delete-at and remove-bytes-at commit
+#       with the frame; a status of 400 or more keeps the object).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -483,6 +485,48 @@ edge_matrix() { # edge_matrix <label> <iso> [KEY=VAL...]
   stop_host
 }
 
+# ---- (4) Object deletes from an HTTP verb's frame ---------------------------------------------------
+# Under atomic-invocation a delete-at and a remove-bytes-at commit with the frame, so a status of 400 or more keeps the object.
+delete_cells() { # delete_cells <label> <tier: js|py>
+  local p="$1" t="$2" mt src r
+  if [ "$t" = js ]; then
+    mt=text/javascript
+    src='function handle(i){ const [m, p, s] = String(i).split(" "); if (m === "del") obj.deleteAt(p); else obj.removeBytesAt(p); return {status: Number(s), body: "handled"}; }'
+  else
+    mt=text/x-python
+    src=$'def handle(i):\n    m, p, s = i.split(" ")\n    if m == "del":\n        obj.delete_at(p)\n    else:\n        obj.remove_bytes_at(p)\n    return {"status": int(s), "body": "handled"}\n'
+  fi
+  say "[$p] $t handle: delete-at and remove-bytes-at commit with the frame"
+  hdep "[$p/$t] deploy the deleting handle" "dl$t:act" "$mt" "$mt" "$src"
+  code "[$p/$t] seed dl/$t-a" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/dl/$t-a"
+  code "[$p/$t] seed dl/$t-b" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/dl/$t-b"
+  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "del dl/$t-b 409" "$B/act/dl$t:act")"
+  expect "[$p/$t] a 409 handle keeps its status" 409 handled '' "$r"
+  code "[$p/$t] the 409 discarded the delete: the object stands" 200 "$B/act/dl/$t-b"
+  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "del dl/$t-a 200" "$B/act/dl$t:act")"
+  expect "[$p/$t] a 200 handle answers 200" 200 handled '' "$r"
+  code "[$p/$t] the 200 committed the delete" 404 "$B/act/dl/$t-a"
+  code "[$p/$t] seed the binary dl/$t-c" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'raw-bytes' "$B/act/dl/$t-c"
+  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "rmb dl/$t-c 409" "$B/act/dl$t:act")"
+  expect "[$p/$t] a 409 remove-bytes handle keeps its status" 409 handled '' "$r"
+  [ "$(curl -gs "$B/act/dl/$t-c")" = raw-bytes ] && ok "[$p/$t] the 409 discarded the byte removal" || bad "[$p/$t] the bytes did not survive a 409"
+  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "rmb dl/$t-c 200" "$B/act/dl$t:act")"
+  expect "[$p/$t] a 200 remove-bytes handle answers 200" 200 handled '' "$r"
+  r="$(curl -gs -w '\n%{http_code} %{content_type}' "$B/act/dl/$t-c")"
+  case "$r" in
+    *raw-bytes*) bad "[$p/$t] the 200 did not remove the bytes";;
+    *$'\n'"200 application/json"*) ok "[$p/$t] the 200 committed the byte removal: the object serves JSON again";;
+    *) bad "[$p/$t] after the 200 wanted 200 application/json, got '$r'";;
+  esac
+}
+delete_matrix() { # delete_matrix <label> <iso>
+  local p="$1" iso="$2"
+  start_host RESTACT_CONSISTENCY=atomic-invocation ${iso:+RESTACT_ISOLATION=process} || return 1
+  [ "$have_js" = 1 ] && delete_cells "$p" js
+  [ "$have_py" = 1 ] && delete_cells "$p" py
+  stop_host
+}
+
 # ---- Run all groups -----------------------------------------------------------------------------
 say "Boot refusal (parent-side, once) and the http-sdk switch-off refusals (both backends)"
 fresh_data
@@ -510,6 +554,11 @@ say "Open-host HTTP verbs matrix: in-process"
 open_matrix inproc ""
 say "Open-host HTTP verbs matrix: process isolation"
 open_matrix process 1
+
+say "Object deletes from an HTTP verb: in-process"
+delete_matrix del-inproc ""
+say "Object deletes from an HTTP verb: process isolation"
+delete_matrix del-process 1
 
 if [ "$have_js" = 1 ]; then
   say "Request header access & ceiling: in-process"

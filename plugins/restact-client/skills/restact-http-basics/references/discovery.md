@@ -67,7 +67,8 @@ owner-only, `403` for others).
 | `object-data-read` | verbs reading object data (`get`, `get-at`; the other reads under their own tokens); restactd advertises it with `object-data-access` |
 | `object-listing` / `object-query` | `GET /act` collection / `?filter=`+`read_mask=` |
 | `object-listing-prefix` | `GET /act?prefix=<path>/` narrows the listing |
-| `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` |
+| `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` and `remove-bytes` |
+| `object-delete` | verb `delete` / `delete-at` |
 | `object-binding` | the coupled verb↔object mode (`strict`) is in effect (see `objectBinding`) |
 | `ancestor-creation-guard` | creating an object (or a verb) above another principal's object or verb is refused `409` `ancestor-claim` |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |

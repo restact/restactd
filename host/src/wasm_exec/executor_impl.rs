@@ -108,6 +108,9 @@ impl Executor for WasmtimeExecutor {
     fn script_languages(&self) -> Vec<String> {
         WasmtimeExecutor::script_languages(self)
     }
+    fn object_delete_supported(&self) -> bool {
+        self.ctx.object_delete_supported
+    }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         WasmtimeExecutor::resolve_kind(self, route)
     }
@@ -423,7 +426,7 @@ impl Executor for WasmtimeExecutor {
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
         self.refuse_unknown_registry()?;
-        WasmtimeExecutor::object_delete(self, object_path, principal, cascade, pre)
+        WasmtimeExecutor::object_delete(self, object_path, principal, super::CascadeMode::of_coupled(cascade), pre)
     }
     fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
         WasmtimeExecutor::verb_creation_gate(self, route, owner)

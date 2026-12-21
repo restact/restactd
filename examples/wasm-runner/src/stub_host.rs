@@ -49,6 +49,18 @@ macro_rules! trap_interfaces {
             fn remove_at(&mut self, _: String, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
                 $crate::stub_host::never()
             }
+            fn delete(&mut self) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
+            fn delete_at(&mut self, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
+            fn remove_bytes(&mut self) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
+            fn remove_bytes_at(&mut self, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
             fn set_subject(&mut self, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
                 $crate::stub_host::never()
             }

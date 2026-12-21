@@ -88,7 +88,7 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
   binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`); for larger values or heavy
   transforms, author the verb in Rust/wasm. Script verbs cannot write a binary value; a compiled verb
-  can (`set-bytes` / `set-bytes-at`, feature `object-binary-write`).
+  can (`set-bytes` / `set-bytes-at`, feature `object-binary-write`); they can remove one (`removeBytes` / `removeBytesAt`).
 - A thrown error that carries the host-error tag by hand is not the host's: a code the host reserves
   (`unauthorized`, `quota`, `cpu-budget`, ...) other than `forbidden`, `not-found`, `conflict` and
   `invalid-input` answers `invalid-input` naming it. Only an error the host raised in this request
@@ -112,6 +112,8 @@ without roles, scopes, groups or claims.
 | `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises at the call on ACL denial (`forbidden`), a set `final` property, or a refused creation (anchor write policy, governed-creation gate, secrets-mount or connector path); an existing object the caller may not read gives what an absent one would: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case) |
 | `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write using the script's effective permissions |
+| `obj.delete()` / `obj.deleteAt(path)` | `obj.delete()` / `obj.delete_at(path)` | `object.delete` / `delete-at` | delete an object (feature `object-delete`), authorized as a data-plane `DELETE` by the runs-as principal; `delete` takes no arguments; `not-found`, `forbidden`, `governing-anchor`; under strict binding `object-binding` when a verb is anchored there (a verb never removes a verb); a later write to the path throws `conflict`; a discarded atomic set holding a delete answers `409` |
+| `obj.removeBytes()` / `obj.removeBytesAt(path)` | `obj.remove_bytes()` / `obj.remove_bytes_at(path)` | `object.remove-bytes` / `remove-bytes-at` | remove the binary value only (feature `object-binary-write`); succeeds where none is stored |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path` |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
 | `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale (always, uncompared, for a caller who may write but not read the property: bound retries) |

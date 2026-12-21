@@ -99,7 +99,9 @@ fn reserve_under_a_state_read_fault_is_unavailable_not_unconfigured() {
 #[test]
 fn reserve_on_a_state_that_is_genuinely_absent_stays_unconfigured() {
     let f = fixture();
-    f.exec.object_delete(STATE, &registrant_principal("alice"), false, None).expect("delete state");
+    f.exec
+        .object_delete(STATE, &registrant_principal("alice"), crate::wasm_exec::CascadeMode::None, None)
+        .expect("delete state");
     let e = reserve(f.exec.ctx(), &f.budget, req(), WALL, 1_000, FOLD_AFTER).expect_err("absent state refuses");
     assert_eq!(code(&e), BUDGET_UNCONFIGURED, "got {e:?}");
 }
@@ -138,7 +140,9 @@ fn reconcile_under_a_state_read_fault_is_unavailable_not_unconfigured() {
 fn reconcile_with_a_genuinely_absent_row_is_ok() {
     let f = fixture();
     let r = reserved(&f);
-    f.exec.object_delete(ROW1, &registrant_principal("alice"), false, None).expect("delete row");
+    f.exec
+        .object_delete(ROW1, &registrant_principal("alice"), crate::wasm_exec::CascadeMode::None, None)
+        .expect("delete row");
     reconcile(f.exec.ctx(), &f.budget, r, ReconcileOutcome::Tier1, WALL, 2_000, FOLD_AFTER)
         .expect("an absent row is not an error");
 }
@@ -177,7 +181,9 @@ fn release_under_a_state_read_fault_is_unavailable_not_unconfigured() {
 fn release_with_a_genuinely_absent_row_is_ok_and_returns_the_reservation() {
     let f = fixture();
     let r = reserved(&f);
-    f.exec.object_delete(ROW1, &registrant_principal("alice"), false, None).expect("delete row");
+    f.exec
+        .object_delete(ROW1, &registrant_principal("alice"), crate::wasm_exec::CascadeMode::None, None)
+        .expect("delete row");
     release(f.exec.ctx(), &f.budget, &r, WALL, 2_000, FOLD_AFTER).expect("an absent row is not an error");
     assert_eq!(reserved_micros(&f), "0", "the reservation was released");
 }

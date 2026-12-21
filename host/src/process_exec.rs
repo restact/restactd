@@ -104,6 +104,10 @@ pub struct WireRequest {
     /// The parent's event epoch, which the worker's `pending` replay-floor marks carry (ADR-0158 D11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_epoch: Option<String>,
+    /// Whether the parent's bus keeps history past the process, so a worker's delete records its boundary even
+    /// with events disabled (ADR-0156). A value on the request, not an environment variable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parent_persists_history: bool,
     /// The parent's resolved connector prefix (ADR-0094): the worker's environment holds no egress setting, and
     /// without the prefix a verb's create under it would skip the born-governed check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,10 +408,11 @@ pub struct WireResponse {
     pub consumed_fuel: u64,
     /// Events the worker published during the invocation, forwarded so the PARENT
     /// can republish them to the real SSE bus (the worker's bus is ephemeral;
-    /// ADR-0030). Each is `(topic, name, data, by_verb)`; the parent assigns the seq. `by_verb` is set by
-    /// the worker's own host code for events a verb published, never read from the guest.
+    /// ADR-0030). Each is `(topic, name, data, by_verb, read_set)`; the parent assigns the seq. `by_verb` is set by
+    /// the worker's own host code for events a verb published, never read from the guest; `read_set` is a
+    /// delete's encoded pre-delete read set.
     #[serde(default)]
-    pub events: Vec<(String, String, String, bool)>,
+    pub events: Vec<crate::events::CapturedEvent>,
     /// The objects the worker's commit stamped `pending` (ADR-0158 D11), at most `MAX_PENDING_MARKS`, for the
     /// parent to replace by compare-and-set. Built by the worker's host code, never from the guest or events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1022,6 +1027,9 @@ impl ProcessExecutor {
             // The ancestor-creation guard: the worker has neither the signing secret nor the resolved
             // binding mode to derive it.
             .env("RESTACT_ANCESTRY_GUARD", self.inner.ancestry_guard().as_env())
+            // A verb's delete reads the binding mode; `AncestryGuard` cannot carry it (it collapses to `off` on an
+            // unauthenticated strict host), so the resolved mode itself is handed over.
+            .env("RESTACT_OBJECT_BINDING", self.inner.object_binding().as_str())
             // The object and storage caps (ADR-0152 D6) are the parent's resolved values (`off` or a number);
             // a worker without them refuses to start.
             .env("RESTACT_QUOTA_OBJECTS", crate::quota::cap_as_env(self.inner.store().object_cap()))
@@ -1088,6 +1096,7 @@ impl ProcessExecutor {
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
             blob_scope: blob_scope.to_string(),
             replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
+            parent_persists_history: self.inner.event_bus().persists_history(),
             egress_connector_prefix,
             secrets_mount_pattern,
             http_entry: http.map(|r| r.wire.clone()),
@@ -1590,7 +1599,21 @@ impl ProcessExecutor {
                 }
             }
         }
-        let worker_events: &[(String, String, String, bool)] = if events_allowed { &resp.events } else { &[] };
+        // A reply whose events are not allowed still carries the host's own `onDelete` boundaries: the worker's
+        // delete may have committed, and a missing boundary lets a re-creation replay the earlier owner's history (ADR-0143 D2).
+        // Those are recorded with an empty read set and one gap; every other event is dropped.
+        let boundaries: Vec<crate::events::CapturedEvent>;
+        let worker_events: &[crate::events::CapturedEvent] = if events_allowed {
+            &resp.events
+        } else {
+            boundaries = resp
+                .events
+                .iter()
+                .filter(|e| !e.3 && e.1 == "onDelete" && crate::is_addressable_object_path(&e.0))
+                .cloned()
+                .collect();
+            &boundaries
+        };
         let bus = self.inner.event_bus();
         let mut forwarded = 0usize;
         let mut lifecycle = 0usize;
@@ -1605,7 +1628,62 @@ impl ProcessExecutor {
         };
         let mut dropped_deleted = 0usize;
         let mut gapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (topic, name, data, by_verb) in worker_events {
+        // The delete's gap goes to the delete's readers only, so it must not stand in for the plain gap a
+        // re-created object's withheld events owe the topic's current readers.
+        let mut delete_gapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        // Per topic, the seq of the `onDelete` this reply recorded: a later event of the run is measured against
+        // it, not the spawn mark, so an object the verb deleted and re-created keeps its `onCreate`.
+        let mut own_delete: std::collections::HashMap<&str, Option<u64>> = std::collections::HashMap::new();
+        for crate::events::CapturedEvent(topic, name, data, by_verb, read_set) in worker_events {
+            // The host's own `onDelete` is the deletion boundary (ADR-0143 D2, ADR-0156 D8): it is always
+            // recorded, because the object is already gone and a missing boundary lets a re-creation replay the
+            // earlier owner's history. A verdict or a budget that would withhold it narrows its read set to
+            // admit no one instead (ADR-0159).
+            if !*by_verb && name == "onDelete" && crate::is_addressable_object_path(topic) {
+                let set_len = read_set.as_deref().map_or(0, str::len);
+                lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len() + set_len);
+                // The run's own pending commit holds this event back like any other change (ADR-0158 D11), and a
+                // path's own tombstone governs its descendants, not its own topic (D4).
+                let withheld = !matches!(
+                    verdicts.get(topic),
+                    Some(crate::replay_floor::LateVerdict::Deliver | crate::replay_floor::LateVerdict::Deleted)
+                );
+                let in_budget = data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
+                    && lifecycle <= self.lifecycle_limit;
+                // A set that is absent, oversized or undecodable admits no one (ADR-0159); the worker is not
+                // trusted to have bounded or encoded it.
+                let decoded = read_set
+                    .as_deref()
+                    .filter(|s| s.len() <= crate::events::max_event_data_bytes())
+                    .and_then(crate::policy::PreDeleteRead::decode)
+                    .map(std::sync::Arc::new)
+                    // A reply the parent does not trust to speak for the run has no say over who is told.
+                    .filter(|_| events_allowed);
+                let narrowed = withheld || !in_budget || decoded.is_none();
+                let set = match &decoded {
+                    Some(d) if !narrowed => d.clone(),
+                    _ => std::sync::Arc::new(crate::policy::PreDeleteRead::deny_all()),
+                };
+                let payload = if data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len()) {
+                    data.clone()
+                } else {
+                    serde_json::json!({ "event": "onDelete", "object": topic }).to_string()
+                };
+                let seq = bus.publish_worker_delete(topic, &payload, set);
+                own_delete.insert(topic.as_str(), (seq != 0).then_some(seq));
+                // The object is gone, so the gap's readers are those the delete's own read set admits.
+                if narrowed && delete_gapped.insert(topic.as_str()) {
+                    bus.signal_topic_gap_to(topic, decoded);
+                }
+                continue;
+            }
+            let mark = match own_delete.get(topic.as_str()).copied() {
+                Some(Some(seq)) => seq,
+                // The run's own boundary on this topic went unrecorded (a transport append that failed), so
+                // nothing after it is published.
+                Some(None) => continue,
+                None => spawn_mark,
+            };
             match verdicts.get(topic) {
                 // A topic deleted while the worker ran: whatever it wrote there may predate the delete.
                 Some(crate::replay_floor::LateVerdict::Deleted) => {
@@ -1640,10 +1718,11 @@ impl ProcessExecutor {
             // caps and the total bound: the in-process path never charges them either. The flag is set
             // by the worker's host code from the call that published, so a guest cannot claim it.
             if !*by_verb {
-                // The only unmarked publishes a worker makes are the object write's `onCreate` and
-                // `onChange`, built by the host: the payload carries the path once, and a reply's
-                // lifecycle events together stay within the across-topic budget.
-                lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len());
+                // The other unmarked publishes a worker makes are the object write's `onCreate` and `onChange`,
+                // built by the host: the payload carries the path once, and a reply's lifecycle events together
+                // stay within the across-topic budget. An `onDelete` was handled above.
+                let set_len = read_set.as_deref().map_or(0, str::len);
+                lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len() + set_len);
                 let ok = matches!(name.as_str(), "onCreate" | "onChange")
                     && data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
                     && lifecycle <= self.lifecycle_limit;
@@ -1655,7 +1734,7 @@ impl ProcessExecutor {
                     );
                     continue;
                 }
-                if !bus.publish_unless_deleted_since(topic, name, data, spawn_mark) {
+                if !bus.publish_unless_deleted_since(topic, name, data, mark) {
                     dropped_deleted += 1;
                 }
                 continue;
@@ -1696,7 +1775,7 @@ impl ProcessExecutor {
                 );
                 continue;
             }
-            if !bus.publish_unless_deleted_since(topic, name, data, spawn_mark) {
+            if !bus.publish_unless_deleted_since(topic, name, data, mark) {
                 dropped_deleted += 1;
             }
         }
@@ -1883,6 +1962,9 @@ impl Executor for ProcessExecutor {
     }
     fn script_languages(&self) -> Vec<String> {
         self.inner.script_languages()
+    }
+    fn object_delete_supported(&self) -> bool {
+        self.inner.object_delete_supported()
     }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         self.inner.resolve_kind(route)
@@ -2243,7 +2325,7 @@ impl Executor for ProcessExecutor {
         cascade: bool,
         pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(object_path, principal, cascade, pre)
+        self.inner.object_delete(object_path, principal, crate::wasm_exec::CascadeMode::of_coupled(cascade), pre)
     }
     fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
         self.inner.verb_creation_gate(route, owner)
@@ -2510,6 +2592,7 @@ mod tests {
                 advertised_features: None,
                 blob_scope: String::new(),
                 replay_epoch: None,
+                parent_persists_history: false,
                 egress_connector_prefix: Some("connectors/".to_string()),
                 secrets_mount_pattern: Some("secrets/{id}".to_string()),
                 http_entry: None,
@@ -6165,6 +6248,510 @@ mod tests {
         );
     }
 
+    // ---- a worker's verb-side delete reaches the parent's bus as a real onDelete ----
+    //
+    // A captured event on the wire is the array [topic, name, data, by_verb, read_set]; read_set is the
+    // PreDeleteRead::encode() string of an onDelete and absent or null for every other event.
+
+    #[cfg(unix)]
+    #[test]
+    fn the_worker_ondelete_cases() {
+        fn the_set(sub: &str) -> crate::policy::PreDeleteRead {
+            crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Sub(sub.to_string())])
+        }
+        fn alice() -> Principal {
+            Principal { subject: Some("alice".into()), ..Default::default() }
+        }
+        fn first_live(rx: &mut crate::events::LiveReceiver) -> Option<crate::events::Event> {
+            rx.try_recv().ok()
+        }
+        /// odi_captured_ondelete_carries_read_set_roundtrip: the capture record of an onDelete keeps its encoded
+        /// read set where the worker's reply serializes it.
+        fn odi_captured_ondelete_carries_read_set_roundtrip() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let exec = WasmtimeExecutor::new(store).unwrap();
+            let bus = exec.event_bus();
+            bus.start_capture();
+            let set = Arc::new(the_set("alice"));
+            assert!(bus.publish_delete_checked("wk/od/cap", "onDelete", "{}", set.clone()).is_ok());
+            let drained = bus.drain_captured();
+            assert_eq!(drained.len(), 1, "{drained:?}");
+            let wire = serde_json::to_value(&drained[0]).expect("a captured event serializes");
+            let arr = wire.as_array().expect("an array on the wire");
+            assert_eq!(arr[1], "onDelete");
+            assert_eq!(
+                arr.get(4).and_then(|v| v.as_str()),
+                Some(set.encode()),
+                "the read set rides the capture: {wire}"
+            );
+        }
+        /// odi_parent_accepts_unmarked_worker_ondelete: the host's own onDelete is a lifecycle event like onChange,
+        /// and the parent publishes it with the set the worker captured.
+        fn odi_parent_accepts_unmarked_worker_ondelete() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([["wk/od/ok", "onDelete", "{}", false, set.encode()]]));
+            let (pe, _dir) = stub_worker(&reply);
+            let (_, mut rx) = pe.inner.event_bus().subscribe("wk/od/ok", 0);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            assert_eq!(replay_names(&pe, "wk/od/ok"), vec!["onDelete"], "the unmarked onDelete was dropped");
+            let ev = first_live(&mut rx).expect("a live subscriber receives it");
+            let got = ev.pre_delete_read.as_deref().expect("the read set survives the hop");
+            assert!(got.admits(&alice()), "the reader named in the set is admitted");
+            assert!(
+                !got.admits(&Principal { subject: Some("bob".into()), ..Default::default() }),
+                "and only that reader"
+            );
+        }
+        /// odi_parent_still_refuses_other_unmarked_events: only onCreate, onChange and onDelete pass unmarked; a verb
+        /// still cannot publish onDelete (reserved) or any other server name.
+        fn odi_parent_still_refuses_other_unmarked_events() {
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/od/say", "say", "{}", false],
+                ["wk/od/gap", "gap", "{}", false],
+                ["wk/od/forged", "onDelete", "{}", true, set.encode()],
+                ["wk/od/ok", "onDelete", "{}", false, set.encode()]
+            ]);
+            let (pe, _dir) = stub_worker(&events_reply(events));
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            for t in ["wk/od/say", "wk/od/gap", "wk/od/forged"] {
+                assert!(replay_names(&pe, t).is_empty(), "{t} was forwarded");
+            }
+            assert_eq!(replay_names(&pe, "wk/od/ok"), vec!["onDelete"], "control: the lifecycle onDelete passes");
+        }
+        /// odi_parent_bad_read_set_fails_closed: a set that does not decode is published as deny_all, never widened.
+        fn odi_parent_bad_read_set_fails_closed() {
+            let events = serde_json::json!([["wk/od/bad", "onDelete", "{}", false, "{not a set"]]);
+            let (pe, _dir) = stub_worker(&events_reply(events));
+            let (_, mut rx) = pe.inner.event_bus().subscribe("wk/od/bad", 0);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let ev = first_live(&mut rx).expect("the event is still published");
+            let got = ev.pre_delete_read.as_deref().expect("with a set");
+            assert!(!got.admits(&alice()) && !got.admits(&Principal::anonymous()), "an undecodable set admits no one");
+        }
+        /// odi_worker_tombstone_reports_pending_and_parent_replaces: a tombstone the worker stored as pending is
+        /// reported in pending_marks and replaced by the parent with a real mark (ADR-0158 D4, D11).
+        fn odi_worker_tombstone_reports_pending_and_parent_replaces() {
+            let reply = serde_json::json!({
+                "ok": true, "output_b64": "", "consumed_fuel": 0, "events": [], "pending_marks": ["wk/tomb"]
+            })
+            .to_string();
+            let (pe, _dir) = stub_worker(&reply);
+            let epoch = pe.inner.event_bus().replay_mark().expect("an in-process bus has a mark").0;
+            let key = crate::replay_floor::tombstone_key("wk/tomb");
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert(
+                crate::replay_floor::ATTR.to_string(),
+                format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
+            );
+            pe.inner.store().put_attrs(&key, &attrs).unwrap();
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let after = pe.inner.store().get_attrs(&key).unwrap();
+            let mark = after.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).expect("a mark stays");
+            assert!(
+                !crate::replay_floor::is_pending(mark),
+                "the parent replaced the worker's pending tombstone: {mark}"
+            );
+        }
+        /// odi_unreported_pending_tombstone_withholds_and_is_not_swept: a worker killed before it reports leaves its
+        /// pending tombstone, which withholds every descendant event of the parent's epoch and no sweep removes
+        /// (ADR-0158 D4, D11); the parent's replacement then dates it.
+        fn odi_unreported_pending_tombstone_withholds_and_is_not_swept() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let mut exec = WasmtimeExecutor::new(store.clone()).unwrap();
+            exec.set_policy_inheritance(true);
+            let bus = exec.event_bus();
+            bus.publish("wk/anc/child", "onChange", "{}");
+            let epoch = bus.replay_mark().expect("an in-process bus has a mark").0;
+            let key = crate::replay_floor::tombstone_key("wk/anc");
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert(
+                crate::replay_floor::ATTR.to_string(),
+                format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
+            );
+            store.put_attrs(&key, &attrs).unwrap();
+            assert_eq!(
+                exec.replay_floor("wk/anc/child").unwrap(),
+                u64::MAX,
+                "a pending tombstone withholds everything"
+            );
+            let coord = crate::coordinator::InProcessCoordinator::new(store.clone()).unwrap();
+            crate::replay_floor::sweep_once(&*store, &bus, &coord);
+            assert!(
+                store.get_attrs(&key).unwrap().contains_key(crate::replay_floor::ATTR),
+                "the sweep must not remove a pending tombstone"
+            );
+            exec.replace_pending_replay_floor("wk/anc");
+            assert!(
+                exec.replay_floor("wk/anc/child").unwrap() < u64::MAX,
+                "the parent's replacement dates the tombstone"
+            );
+        }
+        fn live_events(rx: &mut crate::events::LiveReceiver) -> Vec<crate::events::Event> {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+            out
+        }
+        /// Whether a live subscriber who may read what alice may read is handed an onDelete among `evs`.
+        fn admits_alice(evs: &[crate::events::Event]) -> bool {
+            evs.iter().any(|e| e.name == "onDelete" && e.pre_delete_read.as_deref().is_some_and(|s| s.admits(&alice())))
+        }
+        /// A transport that records what the parent appends, answers `own_seq` for an onDelete (0: the append
+        /// failed) and, when `deleted_after_own`, reports the topic deleted again past that seq.
+        struct Rec {
+            own_seq: u64,
+            deleted_after_own: bool,
+            log: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl crate::events::EventTransport for Rec {
+            fn publish(&self, t: &str, n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                self.log.lock().unwrap().push(format!("{t}:{n}"));
+                if n == "onDelete" {
+                    self.own_seq
+                } else {
+                    9
+                }
+            }
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+                (Vec::new(), false)
+            }
+            fn replay_mark(&self) -> Option<(String, u64)> {
+                Some(("const".to_string(), 3))
+            }
+            fn deleted_since(&self, t: &[String], mark: u64) -> Option<Vec<String>> {
+                Some(if self.deleted_after_own && mark == self.own_seq { t.to_vec() } else { Vec::new() })
+            }
+            fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                false
+            }
+        }
+        fn with_transport(events: serde_json::Value, own_seq: u64, deleted_after_own: bool) -> Vec<String> {
+            let (pe, _dir) = stub_worker(&events_reply(events));
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            pe.inner.event_bus().set_transport(Arc::new(Rec { own_seq, deleted_after_own, log: log.clone() }));
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let got = log.lock().unwrap().clone();
+            got
+        }
+
+        /// A run that deletes two children and then their marked anchor. `reported`: the worker reports the anchor's
+        /// pending mark (the real scenario); otherwise the pending tombstone at the anchor goes unreported.
+        fn children_then_anchor(
+            reported: bool,
+        ) -> (Vec<crate::events::Event>, Vec<crate::events::Event>, ProcessExecutor, tempfile::TempDir) {
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/anc/x", "onDelete", "{}", false, set.encode()],
+                ["wk/anc", "onDelete", "{}", false, set.encode()]
+            ]);
+            let mut reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events });
+            if reported {
+                reply["pending_marks"] = serde_json::json!(["wk/anc"]);
+            }
+            let (mut pe, dir) = stub_worker(&reply.to_string());
+            pe.inner.set_policy_inheritance(true);
+            let bus = pe.inner.event_bus();
+            bus.publish("wk/anc/x", "onCreate", "{}");
+            {
+                // The worker's delete stored the tombstone `pending` in the shared store whether or not it reports it.
+                let epoch = bus.replay_mark().expect("an in-process bus has a mark").0;
+                let mut attrs = crate::store::Attrs::new();
+                attrs.insert(
+                    crate::replay_floor::ATTR.to_string(),
+                    format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
+                );
+                pe.inner.store().put_attrs(&crate::replay_floor::tombstone_key("wk/anc"), &attrs).unwrap();
+            }
+            let (_, mut rx_x) = bus.subscribe("wk/anc/x", 0);
+            let (_, mut rx_a) = bus.subscribe("wk/anc", 0);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let (ex, ea) = (live_events(&mut rx_x), live_events(&mut rx_a));
+            (ex, ea, pe, dir)
+        }
+        fn check_children_then_anchor(reported: bool) {
+            let (ex, ea, pe, _dir) = children_then_anchor(reported);
+            let bus = pe.inner.event_bus();
+            assert!(bus.deletion_floor("wk/anc/x") > 0, "the child's deletion floor did not advance");
+            assert!(bus.deletion_floor("wk/anc") > 0, "the anchor's deletion floor did not advance");
+            assert!(ex.iter().any(|e| e.name == "onDelete"), "the child's onDelete was not recorded live: {ex:?}");
+            assert!(!admits_alice(&ex), "a withheld onDelete admitted a subscriber on the child: {ex:?}");
+            assert!(ex.iter().any(|e| e.floor_gap), "the child's readers were not told: {ex:?}");
+            // The child is gone, so its gap reaches only those the delete's own read set admits.
+            let gap = ex.iter().find(|e| e.floor_gap).expect("the child's gap");
+            let set = gap.pre_delete_read.as_deref().expect("a gap on a deleted topic carries the delete's read set");
+            assert!(set.admits(&alice()), "the gap's read set refuses a reader of the deleted child: {gap:?}");
+            assert!(
+                !set.admits(&Principal { subject: Some("bob".into()), ..Default::default() }),
+                "the gap's read set admits a principal who could not read the deleted child"
+            );
+            assert!(
+                admits_alice(&ea),
+                "the anchor's own onDelete is governed by no tombstone of its own path and must reach its reader: {ea:?}"
+            );
+        }
+        /// odi_children_then_anchor_records_both_boundaries: a run that deletes a child and then its marked anchor
+        /// holds the child's onDelete back behind the run's own pending anchor mark with a gap (ADR-0158 amendment,
+        /// D11), records both boundaries (ADR-0143 D2, ADR-0156 D8), and delivers the anchor's own onDelete, which
+        /// its own tombstone does not govern (ADR-0158 D4).
+        fn odi_children_then_anchor_records_both_boundaries() {
+            check_children_then_anchor(true);
+        }
+        /// odi_children_then_anchor_with_an_unreported_pending_mark: the same outcome when the pending mark at the
+        /// anchor path is not in the worker's report.
+        fn odi_children_then_anchor_with_an_unreported_pending_mark() {
+            check_children_then_anchor(false);
+        }
+        /// odi_ondelete_boundary_survives_another_delete_during_the_run: another delete and re-creation of the path
+        /// while the worker ran does not drop the worker's own boundary, which lands above the other one.
+        fn odi_ondelete_boundary_survives_another_delete_during_the_run() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([["wk/dv", "onDelete", "{}", false, set.encode()]]));
+            let (pe, _dir, started, go) = gated_stub_worker(&reply);
+            let other = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let o = other.clone();
+            invoke_with(&pe, started, go, move |bus| {
+                delete_on(bus, "wk/dv");
+                o.store(bus.deletion_floor("wk/dv"), std::sync::atomic::Ordering::SeqCst);
+            });
+            let other = other.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(other > 0, "control: the other delete was recorded (the intercept fired)");
+            assert!(
+                pe.inner.event_bus().deletion_floor("wk/dv") > other,
+                "the worker's own onDelete was dropped by the Deleted verdict"
+            );
+        }
+        /// odi_ondelete_is_not_dropped_by_the_lifecycle_total: past the reply's lifecycle budget the host's own
+        /// onDelete is still published, with a set that admits no one, never dropped.
+        fn odi_ondelete_is_not_dropped_by_the_lifecycle_total() {
+            let fill = format!(r#"{{"p":"{}"}}"#, "f".repeat(280));
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/ov/fill", "onChange", fill, false],
+                ["wk/ov/del", "onDelete", "{}", false, set.encode()]
+            ]);
+            let (mut pe, _dir) = stub_worker(&events_reply(events));
+            pe.set_lifecycle_limit(320);
+            let (_, mut rx) = pe.inner.event_bus().subscribe("wk/ov/del", 0);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            assert_eq!(replay_names(&pe, "wk/ov/fill"), vec!["onChange"], "control: the first event fit");
+            let evs = live_events(&mut rx);
+            assert!(evs.iter().any(|e| e.name == "onDelete"), "the onDelete was dropped: {evs:?}");
+            assert!(!admits_alice(&evs), "an onDelete past the total must admit no one");
+            assert!(pe.inner.event_bus().deletion_floor("wk/ov/del") > 0, "no boundary was recorded");
+            assert!(evs.iter().any(|e| e.floor_gap), "narrowing to deny-all signalled no gap: {evs:?}");
+        }
+        /// odi_unmarked_ondelete_on_a_non_addressable_topic_is_refused: the host's own onDelete names an object, so
+        /// a topic no object can have is not forwarded even unmarked.
+        fn odi_unmarked_ondelete_on_a_non_addressable_topic_is_refused() {
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/@sys/x", "onDelete", "{}", false, set.encode()],
+                ["wk/od/ctl", "onDelete", "{}", false, set.encode()]
+            ]);
+            let (pe, _dir) = stub_worker(&events_reply(events));
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            assert!(replay_names(&pe, "wk/@sys/x").is_empty(), "a non-addressable onDelete was forwarded");
+            assert_eq!(replay_names(&pe, "wk/od/ctl"), vec!["onDelete"], "control: an addressable one passes");
+        }
+        /// odi_absent_or_oversized_read_set_admits_no_one: a 4-element capture record and a set past the event data
+        /// cap are both published as deny_all.
+        fn odi_absent_or_oversized_read_set_admits_no_one() {
+            let huge = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Sub(
+                "a".repeat(crate::events::max_event_data_bytes() + 1024),
+            )]);
+            assert!(huge.encode().len() > crate::events::max_event_data_bytes(), "control: the set is over the cap");
+            let events = serde_json::json!([
+                ["wk/od/four", "onDelete", "{}", false],
+                ["wk/od/huge", "onDelete", "{}", false, huge.encode()]
+            ]);
+            let (pe, _dir) = stub_worker(&events_reply(events));
+            let bus = pe.inner.event_bus();
+            let (_, mut rx4) = bus.subscribe("wk/od/four", 0);
+            let (_, mut rxh) = bus.subscribe("wk/od/huge", 0);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            for (what, rx) in [("four-element", &mut rx4), ("oversized", &mut rxh)] {
+                let evs = live_events(rx);
+                assert!(evs.iter().any(|e| e.name == "onDelete"), "{what}: the onDelete was not published");
+                assert!(!admits_alice(&evs), "{what}: the read set admitted a subscriber");
+                assert!(
+                    !evs.iter()
+                        .any(|e| e.pre_delete_read.as_deref().is_some_and(|s| s.admits(&Principal::anonymous()))),
+                    "{what}: the read set admitted anonymous"
+                );
+            }
+        }
+        /// odi_read_set_bytes_count_toward_the_lifecycle_total: the same reply holds a later onChange with a small
+        /// read set and drops it with a large one.
+        fn odi_read_set_bytes_count_toward_the_lifecycle_total() {
+            let big = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Sub("a".repeat(2400))]);
+            let small = the_set("alice");
+            assert!(big.encode().len() > 2400 && big.encode().len() < 2800, "control: the set is sized for the budget");
+            let change = format!(r#"{{"p":"{}"}}"#, "c".repeat(700));
+            let run = |set: &crate::policy::PreDeleteRead| {
+                let events = serde_json::json!([
+                    ["wk/rs/d", "onDelete", "{}", false, set.encode()],
+                    ["wk/rs/c", "onChange", change, false]
+                ]);
+                let (mut pe, _dir) = stub_worker(&events_reply(events));
+                pe.set_lifecycle_limit(3000);
+                let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+                replay_names(&pe, "wk/rs/c")
+            };
+            assert_eq!(run(&small), vec!["onChange"], "control: a small set leaves room for the onChange");
+            assert!(run(&big).is_empty(), "the large read set was not counted toward the total");
+        }
+        /// odi_own_delete_keeps_a_later_oncreate: a topic the run deleted and re-created keeps its onCreate, since a
+        /// later event is measured against the run's own boundary and not the spawn mark.
+        fn odi_own_delete_keeps_a_later_oncreate() {
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/own/t", "onDelete", "{}", false, set.encode()],
+                ["wk/own/t", "onCreate", "{}", false]
+            ]);
+            let (pe, _dir) = stub_worker(&events_reply(events));
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            assert_eq!(replay_names(&pe, "wk/own/t"), vec!["onDelete", "onCreate"]);
+        }
+        /// odi_another_delete_after_the_own_one_still_drops_later_events: a delete past the run's own boundary is
+        /// still a delete past the mark its later events are measured against.
+        fn odi_another_delete_after_the_own_one_still_drops_later_events() {
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/own/t", "onDelete", "{}", false, set.encode()],
+                ["wk/own/t", "onCreate", "{}", false]
+            ]);
+            let kept = with_transport(events.clone(), 7, false);
+            assert_eq!(kept, vec!["wk/own/t:onDelete", "wk/own/t:onCreate"], "control: nothing deleted it again");
+            let dropped = with_transport(events, 7, true);
+            assert_eq!(dropped, vec!["wk/own/t:onDelete"], "an event after a later delete was published");
+        }
+        /// odi_an_unrecorded_own_boundary_skips_the_rest_of_the_topic: a boundary the transport did not record
+        /// (seq 0) leaves nothing after it on that topic, while another topic's events still go.
+        fn odi_an_unrecorded_own_boundary_skips_the_rest_of_the_topic() {
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/own/t", "onDelete", "{}", false, set.encode()],
+                ["wk/own/t", "onCreate", "{}", false],
+                ["wk/own/u", "onCreate", "{}", false]
+            ]);
+            let got = with_transport(events, 0, false);
+            assert_eq!(got, vec!["wk/own/t:onDelete", "wk/own/u:onCreate"], "got {got:?}");
+        }
+        /// odi_recreated_topic_still_gets_a_plain_gap: a run that deletes and re-creates a withheld path tells the
+        /// new object's readers, whom the old delete's read set does not name, with a gap of their own.
+        fn odi_recreated_topic_still_gets_a_plain_gap() {
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/anc/x", "onDelete", "{}", false, set.encode()],
+                ["wk/anc/x", "onCreate", "{}", false]
+            ]);
+            let reply = serde_json::json!({
+                "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events, "pending_marks": ["wk/anc"]
+            });
+            let (mut pe, _dir) = stub_worker(&reply.to_string());
+            pe.inner.set_policy_inheritance(true);
+            let bus = pe.inner.event_bus();
+            bus.publish("wk/anc/x", "onCreate", "{}");
+            let epoch = bus.replay_mark().expect("an in-process bus has a mark").0;
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert(
+                crate::replay_floor::ATTR.to_string(),
+                format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
+            );
+            pe.inner.store().put_attrs(&crate::replay_floor::tombstone_key("wk/anc"), &attrs).unwrap();
+            let (_, mut rx) = bus.subscribe("wk/anc/x", 0);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let evs = live_events(&mut rx);
+            assert!(
+                evs.iter().any(|e| e.floor_gap && e.pre_delete_read.is_none()),
+                "the re-created object's withheld events produced no plain gap (the delete's gap deduped it): {evs:?}"
+            );
+        }
+        /// odi_http_breach_still_records_the_delete_boundary: a reply whose events are not allowed (an HTTP answer
+        /// the parent's record refuses) still records the host's own `onDelete`, with a set that admits no one;
+        /// every other event of the reply is dropped.
+        fn odi_http_breach_still_records_the_delete_boundary() {
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/hb/gone", "onDelete", "{}", false, set.encode()],
+                ["wk/hb/gone", "onCreate", "{}", false],
+                ["wk/hb/other", "onChange", "{}", false],
+                ["wk/hb/verb", "say", "{}", true]
+            ]);
+            let (pe, _dir) = stub_worker(&events_reply(events));
+            let bus = pe.inner.event_bus();
+            let (_, mut rx) = bus.subscribe("wk/hb/gone", 0);
+            let mut run = HttpRun {
+                wire: WireHttpEntry {
+                    method: "POST".into(),
+                    kind: "http".into(),
+                    mark: None,
+                    cost_account: None,
+                    pin: None,
+                    redirect_origins: Vec::new(),
+                    fields: Vec::new(),
+                },
+                rules: Some(crate::http_verb::frame::FrameRules {
+                    kind: VerbKind::Action,
+                    verb_name: None,
+                    grant: crate::http_verb::response::RedirectGrant::None,
+                    listed_origins: Vec::new(),
+                    declared_types: Vec::new(),
+                    request_headers: Vec::new(),
+                }),
+                produces: None,
+                refusal: None,
+                answer: None,
+            };
+            // The stub answers with no HTTP response, which the parent's rules refuse as a worker-integrity breach.
+            let _ = pe.run_in_worker(
+                "any:thing",
+                Some(VerbKind::Action),
+                &Principal::anonymous(),
+                Vec::new(),
+                Some(&mut run),
+            );
+            assert!(run.answer.is_none(), "control: the reply was refused, so its events are not allowed");
+            assert_eq!(
+                replay_names(&pe, "wk/hb/gone"),
+                vec!["onDelete"],
+                "the boundary is recorded and nothing after it"
+            );
+            for t in ["wk/hb/other", "wk/hb/verb"] {
+                assert!(replay_names(&pe, t).is_empty(), "{t}: another event of a refused reply was forwarded");
+            }
+            let evs = live_events(&mut rx);
+            let del: Vec<_> = evs.iter().filter(|e| e.name == "onDelete").collect();
+            assert_eq!(del.len(), 1, "{evs:?}");
+            let got = del[0].pre_delete_read.as_deref().expect("with a set");
+            assert!(!got.admits(&alice()), "a refused reply's read set admits no one: {evs:?}");
+        }
+        crate::tests::test_support::run_cases!(
+            odi_http_breach_still_records_the_delete_boundary,
+            odi_recreated_topic_still_gets_a_plain_gap,
+            odi_children_then_anchor_records_both_boundaries,
+            odi_ondelete_boundary_survives_another_delete_during_the_run,
+            odi_ondelete_is_not_dropped_by_the_lifecycle_total,
+            odi_children_then_anchor_with_an_unreported_pending_mark,
+            odi_unmarked_ondelete_on_a_non_addressable_topic_is_refused,
+            odi_absent_or_oversized_read_set_admits_no_one,
+            odi_read_set_bytes_count_toward_the_lifecycle_total,
+            odi_own_delete_keeps_a_later_oncreate,
+            odi_another_delete_after_the_own_one_still_drops_later_events,
+            odi_an_unrecorded_own_boundary_skips_the_rest_of_the_topic,
+            odi_unreported_pending_tombstone_withholds_and_is_not_swept,
+            odi_captured_ondelete_carries_read_set_roundtrip,
+            odi_parent_accepts_unmarked_worker_ondelete,
+            odi_parent_still_refuses_other_unmarked_events,
+            odi_parent_bad_read_set_fails_closed,
+            odi_worker_tombstone_reports_pending_and_parent_replaces,
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_parent_drops_worker_cases() {
@@ -6967,9 +7554,13 @@ mod tests {
                 );
             }
             // Every hand-over `worker_command` makes explicitly.
-            for k in
-                ["RESTACT_DELEGATION", "RESTACT_ANCESTRY_GUARD", "RESTACT_QUOTA_OBJECTS", "RESTACT_QUOTA_STORAGE_BYTES"]
-            {
+            for k in [
+                "RESTACT_DELEGATION",
+                "RESTACT_ANCESTRY_GUARD",
+                "RESTACT_OBJECT_BINDING",
+                "RESTACT_QUOTA_OBJECTS",
+                "RESTACT_QUOTA_STORAGE_BYTES",
+            ] {
                 assert!(
                     seen.contains_key(k),
                     "{k} is handed to the worker explicitly: {:?}",
@@ -7178,6 +7769,7 @@ mod tests {
         "RESTACT_DATA_DIR",
         "RESTACT_DELEGATION",
         "RESTACT_ANCESTRY_GUARD",
+        "RESTACT_OBJECT_BINDING",
         "RESTACT_QUOTA_OBJECTS",
         "RESTACT_QUOTA_STORAGE_BYTES",
         "RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES",
@@ -7247,7 +7839,6 @@ mod tests {
         "RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS",
         "RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL",
         "RESTACT_MCP",
-        "RESTACT_OBJECT_BINDING",
         "RESTACT_OIDC_AUDIENCE",
         "RESTACT_OIDC_ISSUER",
         "RESTACT_OIDC_JWKS_TTL_SECS",
@@ -7562,7 +8153,6 @@ mod tests {
         ("RESTACT_JWT_SECRET", "a credential; only the parent authenticates, and a worker runs as the caller the request names"),
         ("RESTACT_LOADED_COMPONENTS_MAX_BYTES", "the parent resolves the bound at boot; a worker takes it from its request"),
         ("RESTACT_MAX_VERB_WALL_MS", "the wall limit is enforced by the parent and travels in the request; this read is the boot check"),
-        ("RESTACT_OBJECT_BINDING", "the parent resolves the binding mode; a worker is handed the bound object"),
         ("RESTACT_OIDC_AUDIENCE", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_OIDC_ISSUER", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_OIDC_JWKS_TTL_SECS", "authentication settings; only the parent verifies tokens"),

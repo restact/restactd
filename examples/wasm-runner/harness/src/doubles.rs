@@ -325,6 +325,28 @@ impl object::Host for Doubles {
         self.objects.remove(&format!("{path}#{name}"));
         Ok(())
     }
+    fn delete(&mut self) -> Result<(), types::InvocationError> {
+        self.note("object.delete()".into());
+        self.denied()?;
+        Ok(())
+    }
+    fn delete_at(&mut self, path: String) -> Result<(), types::InvocationError> {
+        self.note(format!("object.delete-at({path:?})"));
+        self.denied()?;
+        Ok(())
+    }
+    fn remove_bytes(&mut self) -> Result<(), types::InvocationError> {
+        self.note("object.remove-bytes()".into());
+        self.denied()?;
+        self.blob = None;
+        Ok(())
+    }
+    fn remove_bytes_at(&mut self, path: String) -> Result<(), types::InvocationError> {
+        self.note(format!("object.remove-bytes-at({path:?})"));
+        self.denied()?;
+        self.blob = None;
+        Ok(())
+    }
     fn set_subject(&mut self, name: String) -> Result<(), types::InvocationError> {
         self.note(format!("object.set-subject({name:?})"));
         self.denied()?;

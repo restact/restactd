@@ -81,6 +81,8 @@ fn bound(path: &str, def: &str, stored: &[(&str, &str)], pending: bool) -> ObjDa
         ancestry_checked: None,
         inherited: BTreeMap::new(),
         inherit_checked: HashSet::new(),
+        deleted: false,
+        closed_paths: std::collections::BTreeSet::new(),
     }
 }
 
@@ -407,6 +409,7 @@ fn foreign_buf(wrote: &[&str]) -> ForeignBuf {
         wrote: wrote.iter().map(|s| s.to_string()).collect(),
         pending_create: true,
         ancestry_admitted: false,
+        deleted: false,
     }
 }
 

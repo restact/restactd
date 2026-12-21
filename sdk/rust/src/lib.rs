@@ -382,6 +382,26 @@ pub mod object {
     pub fn remove_at(path: &str, name: &str) -> Result<(), Error> {
         raw::remove_at(path, name)
     }
+    /// Delete the bound object `this` (feature `object-delete`), with the authority a data-plane `DELETE` of it
+    /// needs. A component that calls it links only on a host that advertises `object-delete`, and a
+    /// `function` verb gets `forbidden-side-effect`.
+    pub fn delete() -> Result<(), Error> {
+        raw::delete()
+    }
+    /// Delete ANOTHER object by path (feature `object-delete`), with the authority a data-plane `DELETE` of that object
+    /// needs, as `delete`.
+    pub fn delete_at(path: &str) -> Result<(), Error> {
+        raw::delete_at(path)
+    }
+    /// Remove only the binary value of the bound object `this` (feature `object-binary-write`), the inverse of
+    /// `set_bytes`; its properties, `$owner` and `$policy` stay. An object holding no binary value succeeds.
+    pub fn remove_bytes() -> Result<(), Error> {
+        raw::remove_bytes()
+    }
+    /// `remove_bytes` for ANOTHER object by path, under the cross-object intersection of `set_at`.
+    pub fn remove_bytes_at(path: &str) -> Result<(), Error> {
+        raw::remove_bytes_at(path)
+    }
     /// Write the runs-as caller's real subject to a property of the bound object `this`, returning nothing.
     pub fn set_subject(name: &str) -> Result<(), Error> {
         raw::set_subject(name)

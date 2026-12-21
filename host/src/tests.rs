@@ -141,6 +141,8 @@ pub(crate) mod admin_reown_tests;
 #[cfg(test)]
 pub(crate) mod anchored_definitions_tests;
 #[cfg(test)]
+pub(crate) mod batch_delete_tests;
+#[cfg(test)]
 pub(crate) mod blocking_offload_tests;
 /// restact#1820: a failed blocking task's text never reaches a problem detail.
 #[cfg(test)]
@@ -242,6 +244,9 @@ pub(crate) mod put_null_tests;
 // ADR-0148: the object ETag covers $owner and $policy (restactd#252).
 #[cfg(test)]
 pub(crate) mod etag_policy_tests;
+// restactd#2234: object.delete / delete-at / remove-bytes / remove-bytes-at at the verb tier.
+#[cfg(test)]
+pub(crate) mod object_delete_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;
