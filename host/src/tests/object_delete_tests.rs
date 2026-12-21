@@ -1198,6 +1198,143 @@ mod atomic {
             assert_eq!(fx.count(&p, "onDelete"), 0, "[{n}] no onDelete");
         }
     }
+
+    /// ADR-0199 D2 in an atomic frame: a create the frame buffers under a marked anchor counts as a descendant, so
+    /// deleting the anchor is refused and the whole frame commits nothing (the anchor's policy would otherwise
+    /// stop governing the new child).
+    pub(super) async fn od_atomic_pending_create_under_anchor_refuses_anchor_delete() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic().inherit()).await;
+            let (a, ctl) = (fx.p("c1-a"), fx.p("c1-ctl"));
+            fx.seed_with_policy(&a, json!({"k":"v"}), ANCHOR).await;
+            let err = fx
+                .try_run("alice", "run", &fx.home(), &format!("setat {a}/kid k v\npropdelat {a}"))
+                .expect_err("the anchor delete ends the invocation");
+            let (status, _, restact_code, _) = answer(&a, err).await;
+            assert_eq!((status, restact_code.as_str()), (409, "governing-anchor"), "[{n}]");
+            assert!(fx.exists(&a), "[{n}] the anchor stands");
+            assert!(!fx.exists(&format!("{a}/kid")), "[{n}] and the buffered child was not committed");
+            assert_eq!(fx.count(&a, "onDelete"), 0, "[{n}] nothing published");
+            // Control: a stored child is refused the same way.
+            fx.seed_with_policy(&ctl, json!({"k":"v"}), ANCHOR).await;
+            fx.must_put(&fx.alice, &format!("{ctl}/kid"), r#"{"k":"v"}"#).await;
+            let err = fx.try_run("alice", "run", &fx.home(), &format!("propdelat {ctl}")).expect_err("refused");
+            assert_eq!(answer(&ctl, err).await.2, "governing-anchor", "[{n}] control");
+        }
+    }
+
+    /// The bound-object variant: the frame creates a child under the bound anchor, then deletes the anchor.
+    pub(super) async fn od_atomic_bound_delete_with_pending_create_under_anchor_refused() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic().inherit()).await;
+            let a = fx.p("c1b-a");
+            fx.seed_with_policy(&a, json!({"k":"v"}), ANCHOR).await;
+            let out = fx.run("alice", "run", &a, &format!("setat {a}/kid k v\ndel"));
+            assert_eq!(code(&out[1]), "governing-anchor", "[{n}] {out:?}");
+            assert!(fx.exists(&a), "[{n}] the anchor stands");
+            assert_eq!(fx.count(&a, "onDelete"), 0, "[{n}] nothing published");
+        }
+    }
+
+    /// Deleting a marked anchor and only some of its stored children is refused; nothing is deleted.
+    pub(super) async fn od_atomic_anchor_with_a_surviving_child_is_refused() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic().inherit()).await;
+            let a = fx.p("i2-a");
+            fx.seed_with_policy(&a, json!({"k":"v"}), ANCHOR).await;
+            for k in ["k1", "k2"] {
+                fx.must_put(&fx.alice, &format!("{a}/{k}"), r#"{"k":"v"}"#).await;
+            }
+            let err = fx
+                .try_run("alice", "run", &fx.home(), &format!("delat {a}/k1\npropdelat {a}"))
+                .expect_err("the anchor delete ends the invocation");
+            assert_eq!(answer(&a, err).await.2, "governing-anchor", "[{n}]");
+            for p in [a.clone(), format!("{a}/k1"), format!("{a}/k2")] {
+                assert!(fx.exists(&p), "[{n}] {p} stands");
+            }
+            assert_eq!(fx.count(&a, "onDelete") + fx.count(&format!("{a}/k1"), "onDelete"), 0, "[{n}]");
+        }
+    }
+
+    /// Deleting every stored child and then the anchor in one frame succeeds, one onDelete each.
+    pub(super) async fn od_atomic_children_then_anchor_succeeds() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic().inherit()).await;
+            let a = fx.p("i2s-a");
+            let (k1, k2) = (format!("{a}/k1"), format!("{a}/k2"));
+            fx.seed_with_policy(&a, json!({"k":"v"}), ANCHOR).await;
+            for k in [&k1, &k2] {
+                fx.must_put(&fx.alice, k, r#"{"k":"v"}"#).await;
+            }
+            let out = fx.run("alice", "run", &fx.home(), &format!("delat {k1}\ndelat {k2}\ndelat {a}"));
+            assert_eq!(out, ["ok", "ok", "ok"], "[{n}] {out:?}");
+            for p in [&a, &k1, &k2] {
+                assert!(!fx.exists(p), "[{n}] {p} left");
+                assert_eq!(fx.count(p, "onDelete"), 1, "[{n}] one onDelete for {p}");
+            }
+        }
+    }
+
+    /// A delete whose co-written put is refused at commit does not vanish: the invocation answers 409, and the
+    /// object, the put and the event all stay unapplied.
+    pub(super) async fn od_atomic_delete_with_a_put_refused_at_commit_conflicts() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic()).await;
+            let (home, p, q) = (fx.p("i1-home"), fx.p("i1-p"), fx.p("i1-q"));
+            for o in [&home, &p, &q] {
+                fx.seed(o, json!({"a":"1"})).await;
+            }
+            let ops = format!("delat {p}\nsetat {q} a 2\n{}", fx.gate_line());
+            let res = fx
+                .held("alice", &home, &ops, || async {
+                    // Withdraw alice's write on q between the call and the commit.
+                    let mut at = fx.st.store.get_attrs(&q).expect("read");
+                    at.insert("$policy".into(), r#"{"read":["public"],"write":["sub:bob"],"delete":["owner"]}"#.into());
+                    fx.st.store.put_attrs(&q, &at).expect("narrow");
+                })
+                .await;
+            let err = res.expect_err(&format!("[{n}] the commit refused a put, so the invocation fails"));
+            assert_eq!(answer(&home, err).await.0, 409, "[{n}]");
+            assert!(fx.exists(&p), "[{n}] the delete was not applied");
+            assert_eq!(fx.members(&q).await["a"], "1", "[{n}] nor was the refused put");
+            assert_eq!(fx.count(&p, "onDelete"), 0, "[{n}] no onDelete");
+        }
+    }
+}
+
+#[test]
+fn od_atomic_anchor_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        atomic::od_atomic_pending_create_under_anchor_refuses_anchor_delete,
+        atomic::od_atomic_bound_delete_with_pending_create_under_anchor_refused,
+        atomic::od_atomic_anchor_with_a_surviving_child_is_refused,
+        atomic::od_atomic_children_then_anchor_succeeds,
+        atomic::od_atomic_delete_with_a_put_refused_at_commit_conflicts,
+    );
+}
+
+/// At the conditional level creates commit at the call, so the stored-children check already sees them.
+async fn od_conditional_create_then_anchor_delete_refused() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit().inherit()).await;
+        let a = fx.p("c1c-a");
+        fx.seed_with_policy(&a, json!({"k":"v"}), ANCHOR).await;
+        let out = fx.run("alice", "run", &fx.home(), &format!("setat {a}/kid k v\ndelat {a}"));
+        assert_eq!(code(&out[1]), "governing-anchor", "[{n}] {out:?}");
+        assert!(fx.exists(&a), "[{n}] the anchor stands");
+    }
+}
+
+#[test]
+fn od_conditional_anchor_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(unpaused; od_conditional_create_then_anchor_delete_refused);
 }
 
 #[test]
