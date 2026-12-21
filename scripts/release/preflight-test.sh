@@ -482,10 +482,20 @@ if [ ! -e "$MARK" ]; then ok "pins: neither the VT nor the FF line ran"; else ba
 put_real() { # a missing source must fail loudly, or both cases would pass on the fixture's own empty file
   cp "$HERE/../../plugins/restact-client/mcp/restact-pins.env" "$1/$FX_PINS_REL" || { bad "pins: the committed pins file is where this test expects it"; return 1; }
   ( cd "$1" && git add -A && "${GIT_T[@]}" commit -qm real && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1; }
-R="$(fx_repo "$TMP" pg-real-first 0.1.0 final)"; put_real "$R"
-expect_ok "pins: the real committed pins file passes on the first v* tag" "$R" --tag v0.1.0 -- 0.1.0 false
-R="$(pr_repo pg-real-later v0.0.9)"; put_real "$R"
-expect_refused "pins: the real committed pins file, still empty, is refused once an earlier tag exists" "$R" 'pins.*update-restact-pins' --tag v0.1.0
+REAL_TAG="$(sed -n 's/^RESTACT_MCP_RELEASE_TAG="\([^"]*\)".*$/\1/p' "$HERE/../../plugins/restact-client/mcp/restact-pins.env")"
+if [ -z "$REAL_TAG" ]; then # before the first release the committed file is empty
+  R="$(fx_repo "$TMP" pg-real-first 0.1.0 final)"; put_real "$R"
+  expect_ok "pins: the real committed pins file passes on the first v* tag" "$R" --tag v0.1.0 -- 0.1.0 false
+  R="$(pr_repo pg-real-later v0.0.9)"; put_real "$R"
+  expect_refused "pins: the real committed pins file, still empty, is refused once an earlier tag exists" "$R" 'pins.*update-restact-pins' --tag v0.1.0
+else
+  # The file names a published release whose commit no fixture holds, so only its rev becomes the fixture tag's commit.
+  R="$(pr_repo pg-real-later "$REAL_TAG")"; put_real "$R"
+  pr_edit "$R" "s|^RESTACT_MCP_RELEASE_REV=\"[^\"]*\"|RESTACT_MCP_RELEASE_REV=\"$(pr_commit "$R" "$REAL_TAG")\"|"
+  expect_ok "pins: the real committed pins file passes once the tag it names exists" "$R" --tag v0.1.0 -- 0.1.0 false
+  R="$(fx_repo "$TMP" pg-real-first 0.1.0 final)"; put_real "$R"
+  expect_refused "pins: the real committed pins file, filled, is refused on a first v* tag" "$R" 'pins.*(filled|empty)' --tag v0.1.0
+fi
 # the tag value is restricted before it is used: git allows $ and backticks in tag names
 # shellcheck disable=SC2016 # the dollar sign is the point: git allows it in a tag name
 DTAG='v0.0.9$x'
