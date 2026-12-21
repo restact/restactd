@@ -130,6 +130,47 @@ impl ExecCtx {
         Err(InvokeError::Refused { code: ANCHOR_CODE.into(), detail: anchor_detail(anchor) })
     }
 
+    /// [`Self::refuse_delete_of_governing_anchor`] for the objects an atomic frame has buffered but not stored:
+    /// a create under `anchor` with no surviving marked anchor between would take its policy from `anchor`
+    /// once the commit removes it, so the delete is refused as it is for a stored one (ADR-0199 D2).
+    pub(crate) fn refuse_delete_of_anchor_over_creates(
+        &self,
+        anchor: &str,
+        principal: &Principal,
+        created: &BTreeSet<String>,
+        departing: &BTreeSet<String>,
+    ) -> std::result::Result<(), InvokeError> {
+        let anchor = anchor.trim_matches('/');
+        for c in created {
+            let c = c.trim_matches('/');
+            if departing.contains(c) || !c.strip_prefix(anchor).is_some_and(|r| r.starts_with('/')) {
+                continue;
+            }
+            let mut nearer = false;
+            for a in super::data::ancestor_paths(c).iter().take_while(|a| a.len() > anchor.len()) {
+                if departing.contains(a.as_str()) {
+                    continue;
+                }
+                // An unreadable row is no proof the child is governed elsewhere: fail closed.
+                let attrs = self.store.get_attrs(a).map_err(|e| super::data::store_fault(a, "read", &e))?;
+                if stores_governing_anchor(&attrs) {
+                    nearer = true;
+                    break;
+                }
+            }
+            if !nearer {
+                let x = crate::egress::escape_field(anchor);
+                let who = crate::egress::escape_field(principal.label());
+                tracing::warn!(
+                    target: TARGET_ANCESTRY,
+                    "governing-anchor: refused delete of '{x}' by {who}: the invocation creates an object below it"
+                );
+                return Err(InvokeError::Refused { code: ANCHOR_CODE.into(), detail: anchor_detail(anchor) });
+            }
+        }
+        Ok(())
+    }
+
     /// Walk the stored objects strictly below `anchor` in path order. A row is governed by `anchor`
     /// when it stores no `$policy` and no marked anchor lies between the two. A parent sorts before
     /// its children, so every nearer anchor of a row has been seen when the row is reached. A

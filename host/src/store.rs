@@ -2122,16 +2122,14 @@ pub trait Store: Send + Sync {
     /// under the same guarantees, and a delete moves the owner's object count, stored bytes and the blob
     /// references exactly as [`Self::delete_attrs`] does (ADR-0046, ADR-0184). A path named in both ends
     /// deleted. Without deletions it is `put_attrs_batch`. This default is the exception: it runs the
-    /// writes and then each deletion in turn, best-effort, so a store that keeps it can leave part of the
-    /// set applied when one fails.
+    /// writes and then each deletion in turn, so a store that keeps it can leave part of the set applied
+    /// when one fails; a failed write skips every deletion (fail closed, nothing is removed on a refused set).
     fn put_delete_batch(&self, writes: &[(String, Attrs)], deletes: &[String]) -> io::Result<()> {
-        let mut result = self.put_attrs_batch(writes);
+        self.put_attrs_batch(writes)?;
         for key in deletes {
-            if let Err(e) = self.delete_attrs(key) {
-                result = Err(e);
-            }
+            self.delete_attrs(key)?;
         }
-        result
+        Ok(())
     }
 
     /// Delete an object's stored state and remove it from the object index, so it
@@ -6339,6 +6337,11 @@ fn final_rows<'a>(writes: &[(&'a str, Option<&'a Attrs>)]) -> Vec<(&'a str, Opti
             }
         }
     }
+    // Deletions go last, deepest first, so a crash part-way never leaves a child whose ancestor is already gone.
+    rows.sort_by_key(|(key, attrs)| match attrs {
+        Some(_) => (0, std::cmp::Reverse(0)),
+        None => (1, std::cmp::Reverse(key.matches('/').count())),
+    });
     rows
 }
 

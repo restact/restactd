@@ -972,7 +972,7 @@ impl ExecCtx {
     /// through the cascade: it is logged once (the route is the deployer's own
     /// choice, so it is quoted with `{:?}`) rather than failing a delete that has
     /// otherwise succeeded.
-    fn prune_shared(&self, def_path: &str) {
+    pub(crate) fn prune_shared(&self, def_path: &str) {
         if let Err(e) = self.store.delete_attrs(&format!("@shared/{def_path}")) {
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
@@ -1119,6 +1119,7 @@ impl ExecCtx {
         principal: &Principal,
         mode: CascadeMode,
         departing: &std::collections::BTreeSet<String>,
+        created: &std::collections::BTreeSet<String>,
     ) -> std::result::Result<(), InvokeError> {
         let auth = self.delete_authority(object_path, attrs, principal)?;
         if mode == CascadeMode::RefuseIfAnchored {
@@ -1126,6 +1127,7 @@ impl ExecCtx {
         }
         if auth.anchor {
             self.refuse_delete_of_governing_anchor(object_path, principal, departing)?;
+            self.refuse_delete_of_anchor_over_creates(object_path, principal, created, departing)?;
         }
         Ok(())
     }
@@ -1188,7 +1190,7 @@ impl ExecCtx {
                 self.delete_checks_locked(object_path, principal, mode, pre, pre_check, &Default::default())?;
             carried_read = Some(checked.read_set.clone());
             self.delete_prepare_locked(object_path, principal, &checked, pre_step)?;
-            self.delete_cascade_locked(object_path, mode, &checked)?;
+            self.delete_cascade_locked(mode, &checked)?;
             // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
             // actual store delete (which fires in every mode).
             let op_span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "delete");
@@ -1201,6 +1203,9 @@ impl ExecCtx {
                 result.is_ok(),
                 op_start.elapsed().as_secs_f64(),
             );
+            if result.is_ok() {
+                self.prune_shared(object_path);
+            }
             result
         })?;
         // Always `Some` once `with_locks` returned `Ok`; the fallback admits nobody, so a hook fails closed.
@@ -1275,7 +1280,7 @@ impl ExecCtx {
         if anchor {
             self.refuse_delete_of_governing_anchor(object_path, principal, departing)?;
         }
-        Ok(DeleteChecked { attrs, read_set, routes, span })
+        Ok(DeleteChecked { attrs, read_set, routes, span, anchor })
     }
 
     /// The first effects of a delete the checks admitted: the `onDelete` boundary (restact#983), the tombstone of a
@@ -1295,13 +1300,12 @@ impl ExecCtx {
         pre_step(&checked.attrs)
     }
 
-    /// The cascade of a delete that removes the verbs anchored at the object (and the shared state at its own
-    /// path), after the boundary. The store write happens FIRST and its error propagates (503 `unavailable`, as the
+    /// The cascade of a delete that removes the verbs anchored at the object (and their shared state), after the
+    /// boundary. The store write happens FIRST and its error propagates (503 `unavailable`, as the
     /// deploy-management plane's own handling): the registry entry and the peer notify are only touched after the
     /// store accepts, so a refused delete never desyncs the in-memory cache from disk.
     pub(crate) fn delete_cascade_locked(
         &self,
-        object_path: &str,
         mode: CascadeMode,
         checked: &DeleteChecked,
     ) -> std::result::Result<(), InvokeError> {
@@ -1330,7 +1334,6 @@ impl ExecCtx {
             let def_path = split_route(&store_route).0.to_string();
             self.prune_shared(&def_path);
         }
-        self.prune_shared(object_path);
         Ok(())
     }
 
@@ -5457,9 +5460,15 @@ pub(crate) struct DeleteChecked {
     read_set: Arc<crate::policy::PreDeleteRead>,
     routes: Vec<String>,
     span: Option<tracing::Span>,
+    /// The object is a governing anchor, so the commit also checks what the same invocation creates below it.
+    anchor: bool,
 }
 
 impl DeleteChecked {
+    pub(crate) fn is_anchor(&self) -> bool {
+        self.anchor
+    }
+
     /// The set the delete's `onDelete` carries (ADR-0159).
     pub(crate) fn read_set(&self) -> &Arc<crate::policy::PreDeleteRead> {
         &self.read_set

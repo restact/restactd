@@ -1942,6 +1942,20 @@ fn leaves_set(wrote: &HashSet<String>, overlay: &crate::store::Attrs) -> bool {
     overlay.keys().any(|k| wrote.contains(k))
 }
 
+impl ObjData {
+    /// The paths this frame creates and has not stored: the bound object and the foreign ones it leaves with a set.
+    fn pending_created(&self) -> std::collections::BTreeSet<String> {
+        let bound = (self.pending_create && leaves_set(&self.wrote_instance, &self.instance_attrs))
+            .then(|| self.object_path.clone());
+        let foreign = self
+            .foreign
+            .iter()
+            .filter(|(_, b)| b.pending_create && !b.deleted && leaves_set(&b.wrote, &b.attrs))
+            .map(|(p, _)| p.clone());
+        bound.into_iter().chain(foreign).collect()
+    }
+}
+
 /// One foreign object's buffered state (ADR-0046).
 struct ForeignBuf {
     /// Snapshot + this invocation's writes (read-your-writes for `get-at`).
@@ -2872,12 +2886,26 @@ fn persist_atomic(
             }
             staged.push(Staged { merged, created, effective: true, announce, blob_removed });
         }
+        // An anchor that goes with the set must not leave a child this same set creates below it (ADR-0199 D2).
+        let created: std::collections::BTreeSet<String> = pending
+            .iter()
+            .zip(&staged)
+            .filter(|(_, s)| s.created && s.effective)
+            .filter_map(|(p, _)| p.object_path.map(str::to_string))
+            .collect();
+        for (path, _) in checked.iter().filter(|(_, c)| c.is_anchor()) {
+            if let Err(e) = ctx.refuse_delete_of_anchor_over_creates(path, principal, &created, &departing) {
+                delete_failed.set(true);
+                return Err(e);
+            }
+        }
         // Every put is admitted, so each delete's boundary is recorded and its tombstone written before the batch
-        // (restact#983): a batch that then fails leaves a boundary or floor that only shortens replay.
+        // (restact#983). A batch that then fails leaves them behind: the boundary also sends a live `onDelete` to
+        // the object's readers (limited by its read set; a tombstone fails closed), and both withhold earlier history.
         for (path, c) in &checked {
             let prepared = ctx
                 .delete_prepare_locked(path, principal, c, &mut |_| Ok(()))
-                .and_then(|()| ctx.delete_cascade_locked(path, delete_mode, c));
+                .and_then(|()| ctx.delete_cascade_locked(delete_mode, c));
             if let Err(e) = prepared {
                 delete_failed.set(true);
                 return Err(e);
@@ -2953,6 +2981,10 @@ fn persist_atomic(
             }
             return Err(commit_fault("write", &e));
         }
+        // The batch landed, so the shared state of each deleted object goes (its failure only logs).
+        for (path, _) in &checked {
+            ctx.prune_shared(path);
+        }
         // A delete that landed took a blob the tree may have landed with it (ADR-0152 D3).
         for (path, _) in &checked {
             if *path == d.object_path {
@@ -2997,8 +3029,21 @@ fn persist_atomic(
         Err(e @ InvokeError::Quota(_)) => Err(e),
         Err(e @ InvokeError::Unavailable(_)) => Err(e),
         Err(e @ InvokeError::Timeout) => Err(e),
-        _ => Ok(()),
+        Err(_) => discarded_set_outcome(!doomed.is_empty()),
+        Ok(()) => Ok(()),
     }
+}
+
+/// A discarded atomic set is silent, except one that held a delete, which answers 409 so the caller never takes a
+/// delete that did not happen for one that did (maintainer ruling 2026-12-20; ADR-0046, ADR-0199).
+fn discarded_set_outcome(held_delete: bool) -> std::result::Result<(), InvokeError> {
+    if held_delete {
+        return Err(InvokeError::Refused {
+            code: "conflict".into(),
+            detail: "the invocation's writes were discarded at commit, and its delete did not happen".into(),
+        });
+    }
+    Ok(())
 }
 
 /// The ancestor-creation guard's answer for the bound object's creation, asked once per
@@ -4467,6 +4512,7 @@ impl HostState {
                         &self.principal,
                         self.ctx.verb_delete_mode(),
                         &d.closed_paths,
+                        &d.pending_created(),
                     )
                     .map_err(object_write_error_to_ie)?;
             }
@@ -4520,6 +4566,7 @@ impl HostState {
                 },
             );
         }
+        let created = d.pending_created();
         let Some(buf) = d.foreign.get_mut(path) else {
             return Err(ie("internal", "foreign write buffer missing".into()));
         };
@@ -4529,7 +4576,7 @@ impl HostState {
         }
         // The frame is the creator of a pending object, which has no stored policy to ask.
         if !buf.pending_create {
-            ctx.delete_refusal_at_call(path, &buf.stored, &self.principal, mode, &d.closed_paths)
+            ctx.delete_refusal_at_call(path, &buf.stored, &self.principal, mode, &d.closed_paths, &created)
                 .map_err(object_write_error_to_ie)?;
         }
         self.call_stack.release_hold(&mut d.blob_holds, path);

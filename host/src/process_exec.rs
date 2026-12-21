@@ -1599,8 +1599,8 @@ impl ProcessExecutor {
                 }
             }
         }
-        // A reply whose events are not allowed still carries the host's own `onDelete` boundaries: the object is
-        // already gone, and a missing boundary lets a re-creation replay the earlier owner's history (ADR-0143 D2).
+        // A reply whose events are not allowed still carries the host's own `onDelete` boundaries: the worker's
+        // delete may have committed, and a missing boundary lets a re-creation replay the earlier owner's history (ADR-0143 D2).
         // Those are recorded with an empty read set and one gap; every other event is dropped.
         let boundaries: Vec<crate::events::CapturedEvent>;
         let worker_events: &[crate::events::CapturedEvent] = if events_allowed {

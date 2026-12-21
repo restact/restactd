@@ -223,14 +223,15 @@ pub(crate) mod same_level_precedence_tests;
 pub(crate) mod schedule_delete_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
+pub(crate) mod batch_delete_tests;
+#[cfg(test)]
 pub(crate) mod dropped_write_tests;
 // restactd#1793: a refused batch on the filesystem store leaves none of its rows behind.
-#[cfg(test)]
-pub(crate) mod batch_delete_tests;
 #[cfg(test)]
 pub(crate) mod fs_batch_commit_tests;
 #[cfg(test)]
 pub(crate) mod fs_batch_isolation_tests;
+#[cfg(test)]
 pub(crate) mod fs_batch_rollback_tests;
 // restactd#1793: an isolated worker is never killed part-way through its commit.
 #[cfg(test)]
