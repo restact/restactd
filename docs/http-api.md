@@ -247,7 +247,7 @@ Boundaries:
   name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
 - **An object path is at most 1024 bytes** (after percent-decoding, counted in bytes, so a multi-byte
   character counts as several). A longer path is `400 invalid-input` on every data-plane method, on
-  `:verb` invocation and in a verb's `set-at`, `set-at-if`, `set-bytes-at` and `remove-at`; the detail
+  `:verb` invocation and in a verb's `set-at`, `set-at-if`, `set-bytes-at`, `remove-at`, `delete-at` and `remove-bytes-at`; the detail
   names the cap and never echoes the path, the refusal comes before any `404` or `405`, and nothing is
   stored or published. A verb's `get-at` and `get-bytes-at` on such a path return none and `shape-at`
   an empty shape; a compose target over the cap answers `not-found`, and a schedule or subscription
@@ -321,7 +321,7 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
   the script heap) — the read-time media-transform pattern.
 - A compiled verb can also write a binary value with `set-bytes(content-type, data)` and
   `set-bytes-at(path, content-type, data)` (feature `object-binary-write`); the script tiers can only
-  read. A verb's write is authorized as a binary `PUT` of that object by the principal the verb runs as (its caller, or its owner for a `runs_as=owner` verb) would be:
+  read and remove (`remove-bytes`, `remove-bytes-at`, which clear the binary value as a data-plane delete of the value would). A verb's write is authorized as a binary `PUT` of that object by the principal the verb runs as (its caller, or its owner for a `runs_as=owner` verb) would be:
   the object's `write` policy decides. As with `set-at`, `set-bytes-at` can write only where that
   principal could have written directly, so a verb is never a confused deputy.
   A principal who may not read an existing object gets the answer a free
@@ -914,7 +914,7 @@ is HTTP `400`. On every other route, including a `:verb/<property>` route, the f
 
 **The rule.** Every write made with the scoping caller's authority anywhere in the call tree, including the composed calls
 and the asynchronous operation the request starts, whose target lies outside the scope is `403 forbidden`. The
-writes are `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, `set-bytes`, `set-bytes-at`, `set-subject` and `set-subject-at`, object
+writes are `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, `delete`, `delete-at`, `remove-bytes`, `remove-bytes-at`, `set-bytes`, `set-bytes-at`, `set-subject` and `set-subject-at`, object
 creation, `event.publish` (its target is the topic) and the request's own data-plane write. The target of a `shared` property
 is the object it is declared on. The answer is decided from the path before any stored state at the target is read, so it is
 the same whether or not the object exists, and it carries the fixed detail "outside this request's write scope". The
@@ -965,7 +965,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | the request-body transfer deadline, for a request whose content was still arriving (`restact_code: timeout`) |
-| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, or whose outcome is unknown: under `RESTACT_ISOLATION=process` a worker lost without a reply (detail "lost before it answered"), or a store fault at the commit of an atomic invocation, when the host can't tell what was written, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), a `DELETE` of an anchor that still governs a stored object (`governing-anchor`, when the host advertises `object-policy-inheritance`: the delete also needs the authority to write the anchor's `$policy`, and is refused while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects; delete those objects, give each a `$policy`, or remove the `inherit` marker first), or a concurrent management write |
+| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, or whose outcome is unknown: under `RESTACT_ISOLATION=process` a worker lost without a reply (detail "lost before it answered"), or a store fault at the commit of an atomic invocation, when the host can't tell what was written, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`, which answers `422` on this host; a verb's delete under strict binding that would cascade to a verb reaches the client with it), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), a `DELETE` of an anchor that still governs a stored object (`governing-anchor`, when the host advertises `object-policy-inheritance`: the delete also needs the authority to write the anchor's `$policy`, and is refused while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects; delete those objects, give each a `$policy`, or remove the `inherit` marker first), a verb's write to a path it already deleted in the same invocation, an atomic write set that held a verb's delete and was discarded because the invocation failed (`conflict`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |

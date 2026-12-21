@@ -38,6 +38,9 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 | `obj.setAt(path, name, value)` | write a property of another object at `path`; unlike `obj.set`, this commits IMMEDIATELY, not buffered |
 | `obj.remove(name)` | remove a property of the bound object (buffered like `obj.set`); removing an unset property succeeds; throws `property-final` for a set `final` property |
 | `obj.removeAt(path, name)` | remove a property of another object at `path`; commits IMMEDIATELY like `obj.setAt`; throws `not-found` when no object is stored there |
+| `obj.delete()` | delete `this` object (feature `object-delete`, as a data-plane DELETE by the runs-as principal); takes no arguments; buffered like `obj.set`; under strict binding refused `object-binding` when a verb is anchored at the object; later writes to it throw `conflict` |
+| `obj.deleteAt(path)` | delete another object; commits IMMEDIATELY like `obj.setAt` (buffered under `atomic-invocation`); throws `not-found` when none is stored |
+| `obj.removeBytes()` / `obj.removeBytesAt(path)` | remove the binary value of `this` / another object, nothing else; succeeds where there is none |
 | `obj.shape()` | `{properties, children, verbs}` of `this` object, reflecting only committed state |
 | `obj.shapeAt(path)` | same shape summary for another object at `path` |
 | `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | store the caller's REAL subject in a property of `this` / another object (a `set` of it, same checks); feature `object-set-subject`; refused for an anonymous caller and, on a pairwise host, unless the verb's owner started the work (directly or through a `runs_as=owner` verb, with each verb below it owned by the same principal; a verb of yours called from someone else's verb is not exempt) or the caller's own (not delegated) token carries the `identity:disclose` scope. An older runner lacks these |

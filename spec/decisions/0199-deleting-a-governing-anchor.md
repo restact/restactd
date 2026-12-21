@@ -63,6 +63,10 @@ On a host with `RESTACT_POLICY_INHERITANCE` on, for an object whose stored `$pol
 - **D7. With inheritance off** nothing is an anchor, and the rule does not apply. The tombstone of ADR-0158 D4 is
   still written for a marked policy.
 
+## Amendment (2026-12-20, Nathan Byrd): the verb-side delete, ADR-0207
+
+A verb's `delete`/`delete-at` call the same body (D6 above). In an atomic frame the governing-anchor check counts creates pending in the same frame, so a verb that creates a descendant and then deletes its marked anchor is refused as if the descendant were stored. A discarded atomic write set that held a delete answers `409 conflict`.
+
 ## Amendment to ADR-0158 D4
 
 A deleted marked anchor no longer hands a stored descendant to the default policy, since the delete is refused

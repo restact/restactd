@@ -141,6 +141,8 @@ For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out 
 |---|---|
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.get_at(path, name)`, `obj.set_at(path, name, value)` | Read or write a property of another object, checked against the caller. |
+| `obj.delete()`, `obj.delete_at(path)` | Delete the bound object or another object (feature `object-delete`), checked as a data-plane `DELETE` by the principal the verb runs as. `delete` takes no arguments. Raises `not-found`, `forbidden`, `governing-anchor`, or `object-binding` when strict binding would cascade to a verb; a later write to the path raises `conflict`. See [Authoring verbs](../authoring-verbs.md). |
+| `obj.remove_bytes()`, `obj.remove_bytes_at(path)` | Remove the binary value of the bound object or of another object (feature `object-binary-write`), authorized as `set-bytes` is. Succeeds where there is no binary value. |
 | `obj.remove(name)`, `obj.remove_at(path, name)` | Remove a property of the bound object or of another object, checked against the caller like a write. Removing an unset property succeeds. `remove` raises `not-found` when the bound object holds no data, and `remove_at` raises `not-found` when no object is stored at `path`. |
 | `obj.shape()`, `obj.shape_at(path)` | An object with `.properties`, `.children` and `.verbs` lists. At most the first 10,000 direct children in path order are examined, readable or not, so the bound counts children the caller cannot read. Use `obj.query` to see them all. |
 | `obj.get_bytes()`, `obj.get_bytes_at(path)` | The binary value of the bound or another object as `(content_type, data)`, or `None` when there is none. |
