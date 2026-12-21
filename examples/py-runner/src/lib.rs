@@ -559,7 +559,7 @@ fn int_attr(name: &str, v: u64) -> (MontyObject, MontyObject) {
     (MontyObject::string(name), int_of(v))
 }
 
-/// A completion as a frozen dataclass: `.text`, `.stop_reason`, `.model` and `.usage`
+/// A completion as a frozen dataclass: `.text`, `.dropped_content`, `.stop_reason`, `.model` and `.usage`
 /// (`.input_tokens`, `.output_tokens`, `.cache_read_tokens`, `.estimated_usd_micros` (None
 /// when the connector reports none), `.meter_tier`).
 fn completion_to_monty(c: llm::Completion) -> MontyObject {
@@ -583,6 +583,7 @@ fn completion_to_monty(c: llm::Completion) -> MontyObject {
         MontyUuid::from_u128(COMPLETION_INSTANCE),
         [
             (MontyObject::string("text"), MontyObject::string(c.text)),
+            (MontyObject::string("dropped_content"), MontyObject::bool(c.dropped_content)),
             (MontyObject::string("stop_reason"), MontyObject::string(c.stop_reason)),
             (MontyObject::string("model"), MontyObject::string(c.model)),
             (MontyObject::string("usage"), usage),

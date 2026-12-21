@@ -701,10 +701,13 @@ pub mod rest_act {
             /// on it). `stop-reason` is protocol-normalized (`"end"` | `"max-tokens"` |
             /// `"stop-sequence"` | `"other"`) by the provider adapter — normalization
             /// loses counterparty nuance by design. `model` is the model the
-            /// counterparty reports having actually used.
+            /// counterparty reports having actually used. `dropped-content` is true
+            /// when the server left a non-text block of the provider's response out of
+            /// `text`, false otherwise; it is not a refusal.
             #[derive(Clone)]
             pub struct Completion {
                 pub text: _rt::String,
+                pub dropped_content: bool,
                 pub stop_reason: _rt::String,
                 pub model: _rt::String,
                 pub usage: Usage,
@@ -716,6 +719,7 @@ pub mod rest_act {
                 ) -> ::core::fmt::Result {
                     f.debug_struct("Completion")
                         .field("text", &self.text)
+                        .field("dropped-content", &self.dropped_content)
                         .field("stop-reason", &self.stop_reason)
                         .field("model", &self.model)
                         .field("usage", &self.usage)
@@ -739,10 +743,10 @@ pub mod rest_act {
                     struct RetArea(
                         [::core::mem::MaybeUninit<
                             u8,
-                        >; 56 + 6 * ::core::mem::size_of::<*const u8>()],
+                        >; 64 + 6 * ::core::mem::size_of::<*const u8>()],
                     );
                     let mut ret_area = RetArea(
-                        [::core::mem::MaybeUninit::uninit(); 56
+                        [::core::mem::MaybeUninit::uninit(); 64
                             + 6 * ::core::mem::size_of::<*const u8>()],
                     );
                     let CompletionRequest {
@@ -883,7 +887,7 @@ pub mod rest_act {
                         )
                     };
                     let l14 = i32::from(*ptr12.add(0).cast::<u8>());
-                    let result36 = match l14 {
+                    let result37 = match l14 {
                         0 => {
                             let e = {
                                 let l15 = *ptr12.add(8).cast::<*mut u8>();
@@ -896,71 +900,77 @@ pub mod rest_act {
                                     len17,
                                     len17,
                                 );
-                                let l18 = *ptr12
-                                    .add(8 + 2 * ::core::mem::size_of::<*const u8>())
-                                    .cast::<*mut u8>();
+                                let l18 = i32::from(
+                                    *ptr12
+                                        .add(8 + 2 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<u8>(),
+                                );
                                 let l19 = *ptr12
                                     .add(8 + 3 * ::core::mem::size_of::<*const u8>())
-                                    .cast::<usize>();
-                                let len20 = l19;
-                                let bytes20 = _rt::Vec::from_raw_parts(
-                                    l18.cast(),
-                                    len20,
-                                    len20,
-                                );
-                                let l21 = *ptr12
-                                    .add(8 + 4 * ::core::mem::size_of::<*const u8>())
                                     .cast::<*mut u8>();
+                                let l20 = *ptr12
+                                    .add(8 + 4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len21 = l20;
+                                let bytes21 = _rt::Vec::from_raw_parts(
+                                    l19.cast(),
+                                    len21,
+                                    len21,
+                                );
                                 let l22 = *ptr12
                                     .add(8 + 5 * ::core::mem::size_of::<*const u8>())
-                                    .cast::<usize>();
-                                let len23 = l22;
-                                let bytes23 = _rt::Vec::from_raw_parts(
-                                    l21.cast(),
-                                    len23,
-                                    len23,
-                                );
-                                let l24 = *ptr12
+                                    .cast::<*mut u8>();
+                                let l23 = *ptr12
                                     .add(8 + 6 * ::core::mem::size_of::<*const u8>())
-                                    .cast::<i64>();
+                                    .cast::<usize>();
+                                let len24 = l23;
+                                let bytes24 = _rt::Vec::from_raw_parts(
+                                    l22.cast(),
+                                    len24,
+                                    len24,
+                                );
                                 let l25 = *ptr12
                                     .add(16 + 6 * ::core::mem::size_of::<*const u8>())
                                     .cast::<i64>();
                                 let l26 = *ptr12
                                     .add(24 + 6 * ::core::mem::size_of::<*const u8>())
                                     .cast::<i64>();
-                                let l27 = i32::from(
+                                let l27 = *ptr12
+                                    .add(32 + 6 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<i64>();
+                                let l28 = i32::from(
                                     *ptr12
-                                        .add(32 + 6 * ::core::mem::size_of::<*const u8>())
+                                        .add(40 + 6 * ::core::mem::size_of::<*const u8>())
                                         .cast::<u8>(),
                                 );
-                                let l29 = i32::from(
+                                let l30 = i32::from(
                                     *ptr12
-                                        .add(48 + 6 * ::core::mem::size_of::<*const u8>())
+                                        .add(56 + 6 * ::core::mem::size_of::<*const u8>())
                                         .cast::<u8>(),
                                 );
                                 Completion {
                                     text: _rt::string_lift(bytes17),
-                                    stop_reason: _rt::string_lift(bytes20),
-                                    model: _rt::string_lift(bytes23),
+                                    dropped_content: _rt::bool_lift(l18 as u8),
+                                    stop_reason: _rt::string_lift(bytes21),
+                                    model: _rt::string_lift(bytes24),
                                     usage: Usage {
-                                        input_tokens: l24 as u64,
-                                        output_tokens: l25 as u64,
-                                        cache_read_tokens: l26 as u64,
-                                        estimated_usd_micros: match l27 {
+                                        input_tokens: l25 as u64,
+                                        output_tokens: l26 as u64,
+                                        cache_read_tokens: l27 as u64,
+                                        estimated_usd_micros: match l28 {
                                             0 => None,
                                             1 => {
                                                 let e = {
-                                                    let l28 = *ptr12
-                                                        .add(40 + 6 * ::core::mem::size_of::<*const u8>())
+                                                    let l29 = *ptr12
+                                                        .add(48 + 6 * ::core::mem::size_of::<*const u8>())
                                                         .cast::<i64>();
-                                                    l28 as u64
+                                                    l29 as u64
                                                 };
                                                 Some(e)
                                             }
                                             _ => _rt::invalid_enum_discriminant(),
                                         },
-                                        meter_tier: l29 as u8,
+                                        meter_tier: l30 as u8,
                                     },
                                 }
                             };
@@ -968,31 +978,31 @@ pub mod rest_act {
                         }
                         1 => {
                             let e = {
-                                let l30 = *ptr12.add(8).cast::<*mut u8>();
-                                let l31 = *ptr12
+                                let l31 = *ptr12.add(8).cast::<*mut u8>();
+                                let l32 = *ptr12
                                     .add(8 + 1 * ::core::mem::size_of::<*const u8>())
                                     .cast::<usize>();
-                                let len32 = l31;
-                                let bytes32 = _rt::Vec::from_raw_parts(
-                                    l30.cast(),
-                                    len32,
-                                    len32,
+                                let len33 = l32;
+                                let bytes33 = _rt::Vec::from_raw_parts(
+                                    l31.cast(),
+                                    len33,
+                                    len33,
                                 );
-                                let l33 = *ptr12
+                                let l34 = *ptr12
                                     .add(8 + 2 * ::core::mem::size_of::<*const u8>())
                                     .cast::<*mut u8>();
-                                let l34 = *ptr12
+                                let l35 = *ptr12
                                     .add(8 + 3 * ::core::mem::size_of::<*const u8>())
                                     .cast::<usize>();
-                                let len35 = l34;
-                                let bytes35 = _rt::Vec::from_raw_parts(
-                                    l33.cast(),
-                                    len35,
-                                    len35,
+                                let len36 = l35;
+                                let bytes36 = _rt::Vec::from_raw_parts(
+                                    l34.cast(),
+                                    len36,
+                                    len36,
                                 );
                                 super::super::super::rest_act::plugin::types::InvocationError {
-                                    code: _rt::string_lift(bytes32),
-                                    message: _rt::string_lift(bytes35),
+                                    code: _rt::string_lift(bytes33),
+                                    message: _rt::string_lift(bytes36),
                                 }
                             };
                             Err(e)
@@ -1002,7 +1012,7 @@ pub mod rest_act {
                     if layout7.size() != 0 {
                         _rt::alloc::dealloc(result7.cast(), layout7);
                     }
-                    result36
+                    result37
                 }
             }
         }
@@ -4154,13 +4164,6 @@ mod _rt {
             self as f32
         }
     }
-    pub unsafe fn cabi_dealloc(ptr: *mut u8, size: usize, align: usize) {
-        if size == 0 {
-            return;
-        }
-        let layout = alloc::Layout::from_size_align_unchecked(size, align);
-        alloc::dealloc(ptr, layout);
-    }
     pub unsafe fn bool_lift(val: u8) -> bool {
         if cfg!(debug_assertions) {
             match val {
@@ -4171,6 +4174,13 @@ mod _rt {
         } else {
             val != 0
         }
+    }
+    pub unsafe fn cabi_dealloc(ptr: *mut u8, size: usize, align: usize) {
+        if size == 0 {
+            return;
+        }
+        let layout = alloc::Layout::from_size_align_unchecked(size, align);
+        alloc::dealloc(ptr, layout);
     }
     #[cfg(target_arch = "wasm32")]
     pub fn run_ctors_once() {
@@ -4214,8 +4224,8 @@ pub(crate) use __export_plugin_object_compose_event_llm_http_handler_impl as exp
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2493] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x9a\x12\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2510] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xab\x12\x01A\x02\x01\
 A\x1a\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
@@ -4231,46 +4241,47 @@ message\x03\0\x02\x01ks\x01p\x03\x01ky\x01kv\x01r\x06\x09connectors\x06system\x0
 \x08messages\x05\x05model\x04\x11max-output-tokens\x06\x0btemperature\x07\x04\0\x12\
 completion-request\x03\0\x08\x01kw\x01r\x05\x0cinput-tokensw\x0doutput-tokensw\x11\
 cache-read-tokensw\x14estimated-usd-micros\x0a\x0ameter-tier}\x04\0\x05usage\x03\
-\0\x0b\x01r\x04\x04texts\x0bstop-reasons\x05models\x05usage\x0c\x04\0\x0acomplet\
-ion\x03\0\x0d\x01j\x01\x0e\x01\x01\x01@\x01\x03req\x09\0\x0f\x04\0\x08complete\x01\
-\x10\x03\0\x19rest-act:plugin/llm@0.1.0\x05\x04\x01B\x05\x02\x03\x02\x01\x01\x04\
-\0\x10invocation-error\x03\0\0\x01j\0\x01\x01\x01@\x03\x05topics\x04names\x04dat\
-as\0\x02\x04\0\x07publish\x01\x03\x03\0\x1brest-act:plugin/event@0.1.0\x05\x05\x01\
-B9\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01q\x02\x04text\x01s\0\
-\x04json\x01s\0\x04\0\x0eproperty-value\x03\0\x02\x01ps\x01r\x03\x0aproperties\x04\
-\x08children\x04\x05verbs\x04\x04\0\x0cobject-shape\x03\0\x05\x01r\x02\x0border-\
-values\x04paths\x04\0\x0cquery-cursor\x03\0\x07\x01o\x02s\x03\x01p\x09\x01r\x03\x04\
-paths\x0aproperties\x0a\x0border-value\x03\x04\0\x0cquery-object\x03\0\x0b\x01p\x0c\
-\x01k\x08\x01r\x02\x07objects\x0d\x06cursor\x0e\x04\0\x0aquery-page\x03\0\x0f\x01\
-ks\x01@\0\0\x11\x04\0\x04path\x01\x12\x01k\x03\x01@\x01\x04names\0\x13\x04\0\x03\
-get\x01\x14\x01j\0\x01\x01\x01@\x02\x04names\x05value\x03\0\x15\x04\0\x03set\x01\
-\x16\x01@\x02\x04paths\x04names\0\x13\x04\0\x06get-at\x01\x17\x01@\x03\x04paths\x04\
-names\x05value\x03\0\x15\x04\0\x06set-at\x01\x18\x01@\x04\x04paths\x04names\x05v\
-alue\x03\x08expected\x13\0\x15\x04\0\x09set-at-if\x01\x19\x01@\x01\x04names\0\x15\
-\x04\0\x06remove\x01\x1a\x01@\x02\x04paths\x04names\0\x15\x04\0\x09remove-at\x01\
-\x1b\x04\0\x0bset-subject\x01\x1a\x04\0\x0eset-subject-at\x01\x1b\x01@\0\0\x06\x04\
-\0\x05shape\x01\x1c\x01@\x01\x04paths\0\x06\x04\0\x08shape-at\x01\x1d\x01p}\x01o\
-\x02s\x1e\x01k\x1f\x01@\0\0\x20\x04\0\x09get-bytes\x01!\x01@\x01\x04paths\0\x20\x04\
-\0\x0cget-bytes-at\x01\"\x01@\x02\x0ccontent-types\x04data\x1e\0\x15\x04\0\x09se\
-t-bytes\x01#\x01@\x03\x04paths\x0ccontent-types\x04data\x1e\0\x15\x04\0\x0cset-b\
-ytes-at\x01$\x01o\x02ss\x01k%\x01@\x06\x06prefixs\x08order-by\x11\x0adescending\x7f\
-\x09predicate&\x05limity\x06cursor\x0e\0\x10\x04\0\x05query\x01'\x03\0\x1crest-a\
-ct:plugin/object@0.1.0\x05\x06\x01B\x12\x01m\x02\x04real\x08pairwise\x04\0\x0csu\
-bject-form\x03\0\0\x01ks\x01@\0\0\x02\x04\0\x07subject\x01\x03\x01@\0\0\x7f\x04\0\
-\x0cis-anonymous\x01\x04\x01ps\x01@\0\0\x05\x04\0\x05roles\x01\x06\x04\0\x06scop\
-es\x01\x06\x04\0\x06groups\x01\x06\x01@\x01\x04names\0\x02\x04\0\x05claim\x01\x07\
-\x04\0\x07invoker\x01\x03\x04\0\x05actor\x01\x03\x01@\0\0\x01\x04\0\x0csubject-k\
-ind\x01\x08\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x07\x02\x03\0\0\x07paylo\
-ad\x01B\x07\x02\x03\x02\x01\x08\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\
-\0\x10invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\
-\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x09\
-\x03\0\x07payload\x03\0\x08\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09l\
-og-level\x01B\x04\x02\x03\x02\x01\x0c\x04\0\x09log-level\x03\0\0\x01@\x02\x05lev\
-el\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.\
-0\x05\x0d\x01j\x01\x0a\x01\x0b\x01@\x01\x05input\x0a\0\x0e\x04\0\x06invoke\x01\x0f\
-\x04\0Brest-act:plugin/plugin-object-compose-event-llm-http-handler@0.1.0\x04\0\x0b\
-2\x01\0,plugin-object-compose-event-llm-http-handler\x03\0\0\0G\x09producers\x01\
-\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+\0\x0b\x01r\x05\x04texts\x0fdropped-content\x7f\x0bstop-reasons\x05models\x05usa\
+ge\x0c\x04\0\x0acompletion\x03\0\x0d\x01j\x01\x0e\x01\x01\x01@\x01\x03req\x09\0\x0f\
+\x04\0\x08complete\x01\x10\x03\0\x19rest-act:plugin/llm@0.1.0\x05\x04\x01B\x05\x02\
+\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01j\0\x01\x01\x01@\x03\x05to\
+pics\x04names\x04datas\0\x02\x04\0\x07publish\x01\x03\x03\0\x1brest-act:plugin/e\
+vent@0.1.0\x05\x05\x01B9\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01\
+q\x02\x04text\x01s\0\x04json\x01s\0\x04\0\x0eproperty-value\x03\0\x02\x01ps\x01r\
+\x03\x0aproperties\x04\x08children\x04\x05verbs\x04\x04\0\x0cobject-shape\x03\0\x05\
+\x01r\x02\x0border-values\x04paths\x04\0\x0cquery-cursor\x03\0\x07\x01o\x02s\x03\
+\x01p\x09\x01r\x03\x04paths\x0aproperties\x0a\x0border-value\x03\x04\0\x0cquery-\
+object\x03\0\x0b\x01p\x0c\x01k\x08\x01r\x02\x07objects\x0d\x06cursor\x0e\x04\0\x0a\
+query-page\x03\0\x0f\x01ks\x01@\0\0\x11\x04\0\x04path\x01\x12\x01k\x03\x01@\x01\x04\
+names\0\x13\x04\0\x03get\x01\x14\x01j\0\x01\x01\x01@\x02\x04names\x05value\x03\0\
+\x15\x04\0\x03set\x01\x16\x01@\x02\x04paths\x04names\0\x13\x04\0\x06get-at\x01\x17\
+\x01@\x03\x04paths\x04names\x05value\x03\0\x15\x04\0\x06set-at\x01\x18\x01@\x04\x04\
+paths\x04names\x05value\x03\x08expected\x13\0\x15\x04\0\x09set-at-if\x01\x19\x01\
+@\x01\x04names\0\x15\x04\0\x06remove\x01\x1a\x01@\x02\x04paths\x04names\0\x15\x04\
+\0\x09remove-at\x01\x1b\x04\0\x0bset-subject\x01\x1a\x04\0\x0eset-subject-at\x01\
+\x1b\x01@\0\0\x06\x04\0\x05shape\x01\x1c\x01@\x01\x04paths\0\x06\x04\0\x08shape-\
+at\x01\x1d\x01p}\x01o\x02s\x1e\x01k\x1f\x01@\0\0\x20\x04\0\x09get-bytes\x01!\x01\
+@\x01\x04paths\0\x20\x04\0\x0cget-bytes-at\x01\"\x01@\x02\x0ccontent-types\x04da\
+ta\x1e\0\x15\x04\0\x09set-bytes\x01#\x01@\x03\x04paths\x0ccontent-types\x04data\x1e\
+\0\x15\x04\0\x0cset-bytes-at\x01$\x01o\x02ss\x01k%\x01@\x06\x06prefixs\x08order-\
+by\x11\x0adescending\x7f\x09predicate&\x05limity\x06cursor\x0e\0\x10\x04\0\x05qu\
+ery\x01'\x03\0\x1crest-act:plugin/object@0.1.0\x05\x06\x01B\x12\x01m\x02\x04real\
+\x08pairwise\x04\0\x0csubject-form\x03\0\0\x01ks\x01@\0\0\x02\x04\0\x07subject\x01\
+\x03\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\x04\x01ps\x01@\0\0\x05\x04\0\x05role\
+s\x01\x06\x04\0\x06scopes\x01\x06\x04\0\x06groups\x01\x06\x01@\x01\x04names\0\x02\
+\x04\0\x05claim\x01\x07\x04\0\x07invoker\x01\x03\x04\0\x05actor\x01\x03\x01@\0\0\
+\x01\x04\0\x0csubject-kind\x01\x08\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x07\
+\x02\x03\0\0\x07payload\x01B\x07\x02\x03\x02\x01\x08\x04\0\x07payload\x03\0\0\x02\
+\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01@\x02\
+\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/co\
+mpose@0.1.0\x05\x09\x03\0\x07payload\x03\0\x08\x03\0\x10invocation-error\x03\0\x01\
+\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\x0c\x04\0\x09log-level\x03\0\0\
+\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:\
+plugin/host@0.1.0\x05\x0d\x01j\x01\x0a\x01\x0b\x01@\x01\x05input\x0a\0\x0e\x04\0\
+\x06invoke\x01\x0f\x04\0Brest-act:plugin/plugin-object-compose-event-llm-http-ha\
+ndler@0.1.0\x04\0\x0b2\x01\0,plugin-object-compose-event-llm-http-handler\x03\0\0\
+\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10wit-bind\
+gen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

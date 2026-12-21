@@ -184,6 +184,8 @@ interface RestactLlmRequest {
 interface RestactLlmCompletion {
   /** The model's reply. Treat it as untrusted text. */
   text: string;
+  /** True when a non-text block of the provider's response was left out of `text`. */
+  droppedContent: boolean;
   /** "end", "max-tokens", "stop-sequence" or "other". */
   stopReason: string;
   /** The model that answered. */

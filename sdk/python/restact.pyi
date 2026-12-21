@@ -217,6 +217,8 @@ class LlmCompletion:
 
     text: str
     """The model's reply. Treat it as untrusted text."""
+    dropped_content: bool
+    """True when a non-text block of the provider's response was left out of `text`."""
     stop_reason: str
     model: str
     usage: LlmUsage

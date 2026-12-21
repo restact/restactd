@@ -637,7 +637,7 @@ impl<'js> IntoJs<'js> for JsQueryPage {
 }
 
 /// One completion (ADR-0095 D3) crossing into JS as
-/// `{ text, stopReason, model, usage: { inputTokens, outputTokens,
+/// `{ text, droppedContent, stopReason, model, usage: { inputTokens, outputTokens,
 /// cacheReadTokens, estimatedUsdMicros, meterTier } }` — the D3 illustrative
 /// js-runner binding's exact shape. `estimatedUsdMicros` is `null`, not
 /// `undefined`, when the connector's meter tier reports none
@@ -658,6 +658,7 @@ impl<'js> IntoJs<'js> for JsCompletion {
         usage.set("meterTier", self.0.usage.meter_tier)?;
         let o = Object::new(ctx.clone())?;
         o.set("text", self.0.text)?;
+        o.set("droppedContent", self.0.dropped_content)?;
         o.set("stopReason", self.0.stop_reason)?;
         o.set("model", self.0.model)?;
         o.set("usage", usage)?;
@@ -1061,7 +1062,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     g.set("obj", obj)?;
 
-    // llm.complete(req) → { text, stopReason, model, usage } (ADR-0095 D3):
+    // llm.complete(req) → { text, droppedContent, stopReason, model, usage } (ADR-0095 D3):
     // ONE bounded, synchronous, text-only model completion through a
     // governed connector object, named by `req.connector`. Present in every
     // runner build from the `llm` import on (the runner's world is the SUPERSET

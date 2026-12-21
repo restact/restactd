@@ -146,7 +146,9 @@ fn direct_parity_inputs_and_probe_interface_values() {
     assert_eq!(run("obj-get-bytes").ok(), b"application/x-probe:000102feff");
     assert_eq!(run("obj-shape-at /x").ok(), br#"["p1", "p2"]|["c1"]|["v1", "v2"]"#);
     assert_eq!(run("obj-query /q 10").ok(), b"/q/a[kind=text:doc]@json:3;/q/b[kind=text:doc]@json:2|json:2:/q/b");
-    assert_eq!(run("llm c1 hello").ok(), b"double completion:hello|end|double|1/2/0/Some(7)/2");
+    assert_eq!(run("llm c1 hello").ok(), b"double completion:hello|end|false|double|1/2/0/Some(7)/2");
+    let dropped = d.run(&p, b"llm c1 hello", FUEL, MEM, Doubles { dropped_content: true, ..Doubles::default() });
+    assert_eq!(dropped.ok(), b"double completion:hello|end|true|double|1/2/0/Some(7)/2");
     assert_eq!(run("random 40").ok().len(), 80);
     let set = run("obj-set-bytes text/plain some data");
     assert_eq!(set.ok(), b"ok");

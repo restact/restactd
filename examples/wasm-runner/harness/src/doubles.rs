@@ -57,6 +57,7 @@ pub struct Doubles {
     pub query_objects: Vec<QueryObject>,
     pub completion_text: String,
     pub usd_micros: Option<u64>,
+    pub dropped_content: bool,
     /// When set, every fallible call except the `request`/`response` ones (see `deny_function`) answers this error
     /// (after it is traced).
     pub deny: Option<Failure>,
@@ -96,6 +97,7 @@ impl Default for Doubles {
             ],
             completion_text: "double completion".into(),
             usd_micros: Some(7),
+            dropped_content: false,
             deny: None,
             method: "POST".into(),
             request_headers: BTreeMap::new(),
@@ -252,6 +254,7 @@ impl llm::Host for Doubles {
         Ok(llm::Completion {
             text: format!("{}:{}", self.completion_text, req.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("+")),
             stop_reason: "end".into(),
+            dropped_content: self.dropped_content,
             model: "double".into(),
             usage: llm::Usage {
                 input_tokens: 1,
