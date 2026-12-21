@@ -1614,6 +1614,9 @@ impl ProcessExecutor {
         };
         let mut dropped_deleted = 0usize;
         let mut gapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        // The delete's gap goes to the delete's readers only, so it must not stand in for the plain gap a
+        // re-created object's withheld events owe the topic's current readers.
+        let mut delete_gapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // Per topic, the seq of the `onDelete` this reply recorded: a later event of the run is measured against
         // it, not the spawn mark, so an object the verb deleted and re-created keeps its `onCreate`.
         let mut own_delete: std::collections::HashMap<&str, Option<u64>> = std::collections::HashMap::new();
@@ -1653,7 +1656,7 @@ impl ProcessExecutor {
                 let seq = bus.publish_worker_delete(topic, &payload, set);
                 own_delete.insert(topic.as_str(), (seq != 0).then_some(seq));
                 // The object is gone, so the gap's readers are those the delete's own read set admits.
-                if narrowed && gapped.insert(topic.as_str()) {
+                if narrowed && delete_gapped.insert(topic.as_str()) {
                     bus.signal_topic_gap_to(topic, decoded);
                 }
                 continue;
