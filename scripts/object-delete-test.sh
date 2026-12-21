@@ -210,8 +210,23 @@ delete_matrix() {
   eq "[$p] children then anchor all delete" "ok${NL}ok${NL}ok" "$(probe "$A" "$p/home" "delat $p/cta/k1${NL}delat $p/cta/k2${NL}delat $p/cta")"
   wait "$sse_k1" "$sse_k2" 2>/dev/null
   for k in k1 k2; do
-    eq "[$p] a subscriber on $k sees exactly one onDelete" "1" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-$k.txt")"
+    case "$p" in
+      iso*)
+        # The run's own pending anchor mark holds the child's onDelete back (ADR-0158): readers get a gap, never the event.
+        eq "[$p] a subscriber on $k is handed no live onDelete" "0" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-$k.txt")"
+        eq "[$p] ...and is told with one gap" "1" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-$k.txt")" ;;
+      *)
+        eq "[$p] a subscriber on $k sees exactly one onDelete" "1" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-$k.txt")" ;;
+    esac
   done
+  case "$p" in
+    iso*)
+      put "$A" "$p/cta" '{"k":"again","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' >/dev/null
+      put "$A" "$p/cta/k1" '{"k":"again"}' >/dev/null
+      replay="$(curl -gsN -m 3 -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/$p/cta/k1" 2>/dev/null || true)"
+      hasnt "[$p] a re-creator's replay holds nothing of the deleted incarnation" "event: onDelete" "$replay"
+      ;;
+  esac
 
   if [ "$HAVE_JS" = 1 ]; then
     say "[$p] onDelete hook fires once"

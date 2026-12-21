@@ -6437,42 +6437,61 @@ mod tests {
             got
         }
 
-        /// odi_children_then_anchor_records_both_boundaries: a run that deletes a child and then its marked anchor
-        /// leaves the anchor's pending tombstone, which withholds the child's events; the host's own onDelete is
-        /// still recorded for both topics (the floor advances), admits no live subscriber, and the topic's readers
-        /// are told with a gap (ADR-0143 D2, ADR-0156 D8, ADR-0158 D7).
-        fn odi_children_then_anchor_records_both_boundaries() {
+        /// A run that deletes two children and then their marked anchor. `reported`: the worker reports the anchor's
+        /// pending mark (the real scenario); otherwise a pending tombstone sits at the anchor unreported.
+        fn children_then_anchor(reported: bool) -> (Vec<crate::events::Event>, Vec<crate::events::Event>, ProcessExecutor, tempfile::TempDir) {
             let set = the_set("alice");
             let events = serde_json::json!([
                 ["wk/anc/x", "onDelete", "{}", false, set.encode()],
                 ["wk/anc", "onDelete", "{}", false, set.encode()]
             ]);
-            let (mut pe, _dir) = stub_worker(&events_reply(events));
+            let mut reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events });
+            if reported {
+                reply["pending_marks"] = serde_json::json!(["wk/anc"]);
+            }
+            let (mut pe, dir) = stub_worker(&reply.to_string());
             pe.inner.set_policy_inheritance(true);
             let bus = pe.inner.event_bus();
             bus.publish("wk/anc/x", "onCreate", "{}");
-            let epoch = bus.replay_mark().expect("an in-process bus has a mark").0;
-            let mut attrs = crate::store::Attrs::new();
-            attrs.insert(
-                crate::replay_floor::ATTR.to_string(),
-                format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
-            );
-            pe.inner.store().put_attrs(&crate::replay_floor::tombstone_key("wk/anc"), &attrs).unwrap();
-            assert_eq!(
-                pe.inner.replay_floor("wk/anc/x").unwrap(),
-                u64::MAX,
-                "control: the pending tombstone withholds the child, so the late verdict is Withheld"
-            );
+            if !reported {
+                let epoch = bus.replay_mark().expect("an in-process bus has a mark").0;
+                let mut attrs = crate::store::Attrs::new();
+                attrs.insert(
+                    crate::replay_floor::ATTR.to_string(),
+                    format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
+                );
+                pe.inner.store().put_attrs(&crate::replay_floor::tombstone_key("wk/anc"), &attrs).unwrap();
+            }
             let (_, mut rx_x) = bus.subscribe("wk/anc/x", 0);
             let (_, mut rx_a) = bus.subscribe("wk/anc", 0);
             let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let (ex, ea) = (live_events(&mut rx_x), live_events(&mut rx_a));
+            (ex, ea, pe, dir)
+        }
+        fn check_children_then_anchor(reported: bool) {
+            let (ex, ea, pe, _dir) = children_then_anchor(reported);
+            let bus = pe.inner.event_bus();
             assert!(bus.deletion_floor("wk/anc/x") > 0, "the child's deletion floor did not advance");
             assert!(bus.deletion_floor("wk/anc") > 0, "the anchor's deletion floor did not advance");
-            let (ex, ea) = (live_events(&mut rx_x), live_events(&mut rx_a));
-            assert!(ex.iter().any(|e| e.name == "onDelete"), "the child's onDelete was not published: {ex:?}");
-            assert!(!admits_alice(&ex), "a withheld onDelete admitted a subscriber on the child");
-            assert!(!admits_alice(&ea), "a withheld onDelete admitted a subscriber on the anchor");
+            assert!(ex.iter().any(|e| e.name == "onDelete"), "the child's onDelete was not recorded live: {ex:?}");
+            assert!(!admits_alice(&ex), "a withheld onDelete admitted a subscriber on the child: {ex:?}");
             assert!(ex.iter().any(|e| e.floor_gap), "the child's readers were not told: {ex:?}");
+            assert!(
+                admits_alice(&ea),
+                "the anchor's own onDelete is governed by no tombstone of its own path and must reach its reader: {ea:?}"
+            );
+        }
+        /// odi_children_then_anchor_records_both_boundaries: a run that deletes a child and then its marked anchor
+        /// holds the child's onDelete back behind the run's own pending anchor mark with a gap (ADR-0158 amendment,
+        /// D11), records both boundaries (ADR-0143 D2, ADR-0156 D8), and delivers the anchor's own onDelete, which
+        /// its own tombstone does not govern (ADR-0158 D4).
+        fn odi_children_then_anchor_records_both_boundaries() {
+            check_children_then_anchor(true);
+        }
+        /// odi_children_then_anchor_with_an_unreported_pending_mark: the same outcome when the pending mark at the
+        /// anchor path is not in the worker's report.
+        fn odi_children_then_anchor_with_an_unreported_pending_mark() {
+            check_children_then_anchor(false);
         }
         /// odi_ondelete_boundary_survives_another_delete_during_the_run: another delete and re-creation of the path
         /// while the worker ran does not drop the worker's own boundary, which lands above the other one.
@@ -6511,6 +6530,7 @@ mod tests {
             assert!(evs.iter().any(|e| e.name == "onDelete"), "the onDelete was dropped: {evs:?}");
             assert!(!admits_alice(&evs), "an onDelete past the total must admit no one");
             assert!(pe.inner.event_bus().deletion_floor("wk/ov/del") > 0, "no boundary was recorded");
+            assert!(evs.iter().any(|e| e.floor_gap), "narrowing to deny-all signalled no gap: {evs:?}");
         }
         /// odi_unmarked_ondelete_on_a_non_addressable_topic_is_refused: the host's own onDelete names an object, so
         /// a topic no object can have is not forwarded even unmarked.
@@ -6613,6 +6633,7 @@ mod tests {
             odi_children_then_anchor_records_both_boundaries,
             odi_ondelete_boundary_survives_another_delete_during_the_run,
             odi_ondelete_is_not_dropped_by_the_lifecycle_total,
+            odi_children_then_anchor_with_an_unreported_pending_mark,
             odi_unmarked_ondelete_on_a_non_addressable_topic_is_refused,
             odi_absent_or_oversized_read_set_admits_no_one,
             odi_read_set_bytes_count_toward_the_lifecycle_total,

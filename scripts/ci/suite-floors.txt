@@ -20,7 +20,7 @@ lent-authority-test.sh 266 2
 lifecycle-test.sh 190 6
 native-test.sh 100 2
 object-binding-test.sh 384 6
-object-delete-test.sh 87 3
+object-delete-test.sh 90 3
 oidc-test.sh 36 0
 pairwise-identity-test.sh 296 1
 parent-dumpable-test.sh 86 4
