@@ -10,6 +10,7 @@
 use super::*;
 use crate::store::Query;
 use crate::telemetry::facade::TARGET_ANCESTRY;
+use std::collections::BTreeSet;
 
 /// The `restact_code` of the refusal.
 pub(crate) const ANCHOR_CODE: &str = "governing-anchor";
@@ -58,7 +59,7 @@ impl WasmtimeExecutor {
         principal: &Principal,
         bound: usize,
     ) -> std::result::Result<(), InvokeError> {
-        self.ctx.refuse_delete_of_governing_anchor_within(anchor, principal, bound)
+        self.ctx.refuse_delete_of_governing_anchor_within(anchor, principal, bound, &Default::default())
     }
 }
 
@@ -87,12 +88,16 @@ impl ExecCtx {
     /// Refuse the delete of governing anchor `anchor` while it governs a stored object, or the walk
     /// reaches its bound. Called under the anchor's write lock, after every other refusal a caller
     /// can cause and before anything is published or removed.
+    ///
+    /// `departing` holds the paths the same commit deletes with the anchor (an atomic invocation's write set, or
+    /// the frame's earlier deletes judged at a call): they are gone when the anchor goes, so they govern nothing.
     pub(crate) fn refuse_delete_of_governing_anchor(
         &self,
         anchor: &str,
         principal: &Principal,
+        departing: &BTreeSet<String>,
     ) -> std::result::Result<(), InvokeError> {
-        self.refuse_delete_of_governing_anchor_within(anchor, principal, GOVERNED_DESCENDANT_BOUND)
+        self.refuse_delete_of_governing_anchor_within(anchor, principal, GOVERNED_DESCENDANT_BOUND, departing)
     }
 
     /// [`Self::refuse_delete_of_governing_anchor`] with the bound given, so a test can reach it.
@@ -101,8 +106,9 @@ impl ExecCtx {
         anchor: &str,
         principal: &Principal,
         bound: usize,
+        departing: &BTreeSet<String>,
     ) -> std::result::Result<(), InvokeError> {
-        let found = self.first_governed_below(anchor, bound)?;
+        let found = self.first_governed_below(anchor, bound, departing)?;
         let x = crate::egress::escape_field(anchor);
         let who = crate::egress::escape_field(principal.label());
         match found {
@@ -129,7 +135,12 @@ impl ExecCtx {
     /// its children, so every nearer anchor of a row has been seen when the row is reached. A
     /// descendant whose `$policy` does not parse stores one and is not counted; it is no anchor
     /// either, so what lies below it still is.
-    fn first_governed_below(&self, anchor: &str, bound: usize) -> std::result::Result<Governed, InvokeError> {
+    fn first_governed_below(
+        &self,
+        anchor: &str,
+        bound: usize,
+        departing: &BTreeSet<String>,
+    ) -> std::result::Result<Governed, InvokeError> {
         let anchor = anchor.trim_matches('/');
         let deadline = lazy_deadline();
         let mut nearer: HashSet<String> = HashSet::new();
@@ -156,6 +167,9 @@ impl ExecCtx {
                 }
             })?;
             for row in rows {
+                if departing.contains(row.path.trim_matches('/')) {
+                    continue;
+                }
                 if visited >= bound {
                     return Ok(Governed::Bound);
                 }

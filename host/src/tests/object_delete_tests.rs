@@ -1064,6 +1064,113 @@ mod atomic {
         }
     }
 
+    /// The bound object and a foreign one leave together, or neither does.
+    pub(super) async fn od_atomic_bound_and_foreign_deletes_commit_together() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic()).await;
+            let (o, f, o2, f2) = (fx.p("bf-o"), fx.p("bf-f"), fx.p("bf-o2"), fx.p("bf-f2"));
+            for p in [&o, &f, &o2, &f2] {
+                fx.seed(p, json!({"a":"1"})).await;
+            }
+            assert!(fx.try_run("alice", "run", &o2, &format!("del\ndelat {f2}\nfail")).is_err(), "[{n}]");
+            assert!(fx.exists(&o2) && fx.exists(&f2), "[{n}] a failing frame deleted neither");
+            assert_eq!(fx.count(&o2, "onDelete") + fx.count(&f2, "onDelete"), 0, "[{n}] and published nothing");
+            let out = fx.run("alice", "run", &o, &format!("del\ndelat {f}"));
+            assert_eq!(out, ["ok", "ok"], "[{n}] {out:?}");
+            assert!(!fx.exists(&o) && !fx.exists(&f), "[{n}] both left");
+            assert_eq!((fx.count(&o, "onDelete"), fx.count(&f, "onDelete")), (1, 1), "[{n}] one boundary each");
+        }
+    }
+
+    /// An object the frame creates and deletes was never there: nothing is stored, published or fired.
+    pub(super) async fn od_atomic_create_then_delete_stores_nothing() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic()).await;
+            let (home, free) = (fx.p("cd-home"), fx.p("cd-free"));
+            fx.seed(&home, json!({"a":"1"})).await;
+            let out = fx.run("alice", "run", &home, &format!("setat {free} a 1\ndelat {free}"));
+            assert_eq!(out, ["ok", "ok"], "[{n}] {out:?}");
+            assert!(!fx.exists(&free), "[{n}] nothing was stored");
+            assert_eq!(fx.count(&free, "onCreate") + fx.count(&free, "onDelete"), 0, "[{n}] nothing was published");
+        }
+    }
+
+    /// A path with nothing in the frame's view, or already deleted by it, finds nothing at the call.
+    pub(super) async fn od_atomic_delete_of_an_absent_or_closed_path_is_not_found() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic()).await;
+            let (home, p, free) = (fx.p("nf-home"), fx.p("nf-p"), fx.p("nf-free"));
+            fx.seed(&home, json!({"a":"1"})).await;
+            fx.seed(&p, json!({"a":"1"})).await;
+            let out = fx.run("alice", "run", &home, &format!("delat {free}\ndelat {p}\ndelat {p}\nsetat {p} a 2"));
+            assert_eq!(code(&out[0]), "not-found", "[{n}] absent: {out:?}");
+            assert_eq!(out[1], "ok", "[{n}] {out:?}");
+            assert_eq!(code(&out[2]), "not-found", "[{n}] already deleted by this frame: {out:?}");
+            assert_eq!(code(&out[3]), "conflict", "[{n}] a write after the delete: {out:?}");
+            assert!(!fx.exists(&p) && !fx.exists(&free), "[{n}] the one delete committed and nothing was recreated");
+        }
+    }
+
+    /// The `onDelete` hook runs for a delete that committed, and for no other.
+    pub(super) async fn od_atomic_hook_fires_only_for_a_committed_delete() {
+        let Some(runner) = have_runner() else { return };
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::with_runner(b.store.clone(), Cfg::implicit().atomic(), &runner).await;
+            fx.hooks().await;
+            let (home, lost, kept) = (fx.p("hk-home"), fx.p("hk-lost"), fx.p("hk-kept"));
+            for p in [&home, &lost, &kept] {
+                fx.seed(p, json!({"a":"1"})).await;
+            }
+            assert!(fx.try_run("alice", "run", &home, &format!("delat {lost}\nfail")).is_err(), "[{n}]");
+            assert_eq!(fx.hook_runs("d_", &lost).await, 0, "[{n}] a discarded delete fires no hook");
+            let out = fx.run("alice", "run", &home, &format!("delat {kept}"));
+            assert_eq!(out, ["ok"], "[{n}] {out:?}");
+            assert_eq!(fx.hook_runs("d_", &kept).await, 1, "[{n}] a committed one fires it once");
+        }
+    }
+
+    /// Under strict binding a verb anchored at the object refuses the delete at the call, as at the conditional level.
+    pub(super) async fn od_atomic_strict_anchored_object_refuses_at_the_call() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic().strict()).await;
+            let (home, o) = (fx.p("sa-home"), fx.p("sa-o"));
+            fx.seed(&home, json!({"a":"1"})).await;
+            fx.seed(&o, json!({"a":"1"})).await;
+            let route = format!("{o}:v");
+            fx.deploy_verb(&route, "alice");
+            let out = fx.run("alice", "run", &home, &format!("delat {o}"));
+            assert_eq!(code(&out[0]), "object-binding", "[{n}] {out:?}");
+            assert!(fx.exists(&o) && fx.deployed(&route), "[{n}] the object and the verb remain");
+            assert_eq!(fx.count(&o, "onDelete"), 0, "[{n}] nothing published");
+        }
+    }
+
+    /// A delete is a foreign path in the frame's buffer: the 33rd distinct one is refused like a 33rd write.
+    pub(super) async fn od_atomic_deletes_count_toward_the_foreign_path_cap() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic()).await;
+            let home = fx.p("cap-home");
+            fx.seed(&home, json!({"a":"1"})).await;
+            let mut paths = Vec::new();
+            for i in 0..33 {
+                let p = fx.p(&format!("cap-{i}"));
+                fx.seed(&p, json!({"a":"1"})).await;
+                paths.push(p);
+            }
+            let ops: Vec<String> = paths.iter().map(|p| format!("delat {p}")).collect();
+            let out = fx.run("alice", "run", &home, &ops.join("\n"));
+            assert!(out[..32].iter().all(|l| l == "ok"), "[{n}] the first 32 buffer: {out:?}");
+            assert_eq!(code(&out[32]), "object-too-large", "[{n}] the 33rd is refused: {out:?}");
+            assert_eq!(paths.iter().filter(|p| fx.exists(p)).count(), 1, "[{n}] the 32 left, the refused one stays");
+        }
+    }
+
     /// A refusal at commit time (a verb deployed at the path between the call and the commit, strict binding)
     /// fails the whole invocation: the delete, the write beside it and the event are all dropped.
     pub(super) async fn od_atomic_commit_time_refusal_commits_nothing() {
@@ -1099,6 +1206,19 @@ fn od_atomic_cases() {
         unpaused;
         atomic::od_atomic_frame_delete_joins_write_set,
         atomic::od_atomic_commit_time_refusal_commits_nothing,
+    );
+}
+
+#[test]
+fn od_atomic_join_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        atomic::od_atomic_bound_and_foreign_deletes_commit_together,
+        atomic::od_atomic_create_then_delete_stores_nothing,
+        atomic::od_atomic_delete_of_an_absent_or_closed_path_is_not_found,
+        atomic::od_atomic_hook_fires_only_for_a_committed_delete,
+        atomic::od_atomic_strict_anchored_object_refuses_at_the_call,
+        atomic::od_atomic_deletes_count_toward_the_foreign_path_cap,
     );
 }
 

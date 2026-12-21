@@ -8,6 +8,7 @@
 # Legs (each boots its own HS256 host, with policy inheritance on):
 #   in-process, implicit binding, conditional | in-process, strict binding, conditional |
 #   in-process, implicit binding, atomic-invocation | RESTACT_ISOLATION=process, implicit | process, strict |
+#   process, implicit, atomic-invocation |
 #   PostgreSQL (when RESTACT_DATABASE_URL, an admin URL, is set; each leg gets a fresh database).
 # Sections per leg: discovery; delete-at and bound delete (success, 404, 403); trap-after-delete per
 # consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; governing
@@ -327,6 +328,7 @@ run_leg "inproc-strict"    conditional        strict
 run_leg "inproc-atomic"    atomic-invocation  implicit
 run_leg "iso-implicit"     conditional        implicit RESTACT_ISOLATION=process
 run_leg "iso-strict"       conditional        strict   RESTACT_ISOLATION=process
+run_leg "iso-atomic"       atomic-invocation  implicit RESTACT_ISOLATION=process
 kill_switch_verb_checks "kill-inproc"
 kill_switch_verb_checks "kill-iso" RESTACT_ISOLATION=process
 if [ -n "$PG_ADMIN_URL" ]; then

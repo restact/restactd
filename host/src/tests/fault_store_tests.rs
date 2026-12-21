@@ -552,6 +552,14 @@ impl Store for FaultStore {
         }
         self.inner.put_attrs_batch(w)
     }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> io::Result<()> {
+        if w.iter().any(|(p, _)| self.fail_put_attrs.lock().unwrap().contains(p)) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected put_delete_batch failure"));
+        }
+        self.inner.put_delete_batch(w, d)
+    }
     fn delete_attrs(&self, p: &str) -> io::Result<()> {
         self.inner.delete_attrs(p)
     }

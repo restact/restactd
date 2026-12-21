@@ -1599,7 +1599,21 @@ impl ProcessExecutor {
                 }
             }
         }
-        let worker_events: &[crate::events::CapturedEvent] = if events_allowed { &resp.events } else { &[] };
+        // A reply whose events are not allowed still carries the host's own `onDelete` boundaries: the object is
+        // already gone, and a missing boundary lets a re-creation replay the earlier owner's history (ADR-0143 D2).
+        // Those are recorded with an empty read set and one gap; every other event is dropped.
+        let boundaries: Vec<crate::events::CapturedEvent>;
+        let worker_events: &[crate::events::CapturedEvent] = if events_allowed {
+            &resp.events
+        } else {
+            boundaries = resp
+                .events
+                .iter()
+                .filter(|e| !e.3 && e.1 == "onDelete" && crate::is_addressable_object_path(&e.0))
+                .cloned()
+                .collect();
+            &boundaries
+        };
         let bus = self.inner.event_bus();
         let mut forwarded = 0usize;
         let mut lifecycle = 0usize;
@@ -1642,7 +1656,9 @@ impl ProcessExecutor {
                     .as_deref()
                     .filter(|s| s.len() <= crate::events::max_event_data_bytes())
                     .and_then(crate::policy::PreDeleteRead::decode)
-                    .map(std::sync::Arc::new);
+                    .map(std::sync::Arc::new)
+                    // A reply the parent does not trust to speak for the run has no say over who is told.
+                    .filter(|_| events_allowed);
                 let narrowed = withheld || !in_budget || decoded.is_none();
                 let set = match &decoded {
                     Some(d) if !narrowed => d.clone(),
@@ -6652,7 +6668,67 @@ mod tests {
                 "the re-created object's withheld events produced no plain gap (the delete's gap deduped it): {evs:?}"
             );
         }
+        /// odi_http_breach_still_records_the_delete_boundary: a reply whose events are not allowed (an HTTP answer
+        /// the parent's record refuses) still records the host's own `onDelete`, with a set that admits no one;
+        /// every other event of the reply is dropped.
+        fn odi_http_breach_still_records_the_delete_boundary() {
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/hb/gone", "onDelete", "{}", false, set.encode()],
+                ["wk/hb/gone", "onCreate", "{}", false],
+                ["wk/hb/other", "onChange", "{}", false],
+                ["wk/hb/verb", "say", "{}", true]
+            ]);
+            let (pe, _dir) = stub_worker(&events_reply(events));
+            let bus = pe.inner.event_bus();
+            let (_, mut rx) = bus.subscribe("wk/hb/gone", 0);
+            let mut run = HttpRun {
+                wire: WireHttpEntry {
+                    method: "POST".into(),
+                    kind: "http".into(),
+                    mark: None,
+                    cost_account: None,
+                    pin: None,
+                    redirect_origins: Vec::new(),
+                    fields: Vec::new(),
+                },
+                rules: Some(crate::http_verb::frame::FrameRules {
+                    kind: VerbKind::Action,
+                    verb_name: None,
+                    grant: crate::http_verb::response::RedirectGrant::None,
+                    listed_origins: Vec::new(),
+                    declared_types: Vec::new(),
+                    request_headers: Vec::new(),
+                }),
+                produces: None,
+                refusal: None,
+                answer: None,
+            };
+            // The stub answers with no HTTP response, which the parent's rules refuse as a worker-integrity breach.
+            let _ = pe.run_in_worker(
+                "any:thing",
+                Some(VerbKind::Action),
+                &Principal::anonymous(),
+                Vec::new(),
+                Some(&mut run),
+            );
+            assert!(run.answer.is_none(), "control: the reply was refused, so its events are not allowed");
+            assert_eq!(
+                replay_names(&pe, "wk/hb/gone"),
+                vec!["onDelete"],
+                "the boundary is recorded and nothing after it"
+            );
+            for t in ["wk/hb/other", "wk/hb/verb"] {
+                assert!(replay_names(&pe, t).is_empty(), "{t}: another event of a refused reply was forwarded");
+            }
+            let evs = live_events(&mut rx);
+            let del: Vec<_> = evs.iter().filter(|e| e.name == "onDelete").collect();
+            assert_eq!(del.len(), 1, "{evs:?}");
+            let got = del[0].pre_delete_read.as_deref().expect("with a set");
+            assert!(!got.admits(&alice()), "a refused reply's read set admits no one: {evs:?}");
+        }
         crate::tests::test_support::run_cases!(
+            odi_http_breach_still_records_the_delete_boundary,
             odi_recreated_topic_still_gets_a_plain_gap,
             odi_children_then_anchor_records_both_boundaries,
             odi_ondelete_boundary_survives_another_delete_during_the_run,

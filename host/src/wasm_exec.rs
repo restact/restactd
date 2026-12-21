@@ -1956,6 +1956,9 @@ struct ForeignBuf {
     pending_create: bool,
     /// The ancestor-creation guard admitted this buffer's creation at an earlier call.
     ancestry_admitted: bool,
+    /// This frame deleted the object: it commits as a deletion in the write set, or as nothing when the frame
+    /// was the object's pending creator.
+    deleted: bool,
 }
 
 /// Max DISTINCT foreign paths one invocation may buffer writes to under
@@ -1987,7 +1990,7 @@ fn recheck_write_scope(
         check(&d.def_path)?;
     }
     for (path, buf) in &d.foreign {
-        if !buf.wrote.is_empty() {
+        if !buf.wrote.is_empty() || buf.deleted {
             check(path)?;
         }
     }
@@ -2064,11 +2067,7 @@ fn persist_object_data_tracked(
     refuse_reserved_tombstones(d)?;
     // Atomic-invocation (ADR-0046): the whole write set commits together.
     if atomic {
-        // The call refused a delete in this frame; a flag set anyway is refused rather than dropped.
-        if d.deleted {
-            return Err(InvokeError::Refused { code: ATOMIC_DELETE_CODE.into(), detail: ATOMIC_DELETE_DETAIL.into() });
-        }
-        return persist_atomic(ctx, d, principal, blob_removed);
+        return persist_atomic(ctx, d, principal, delete_committed, blob_removed);
     }
     // A bound delete is decided first and alone: a refusal fails the invocation and commits none of the frame's
     // writes, shared state included.
@@ -2598,6 +2597,7 @@ fn persist_atomic(
     ctx: &ExecCtx,
     d: &ObjData,
     principal: &Principal,
+    delete_committed: &std::cell::Cell<bool>,
     blob_removed: &std::cell::RefCell<Vec<String>>,
 ) -> std::result::Result<(), InvokeError> {
     /// One key's candidate row; `effective` is whether it is written, `announce` whether its change is published,
@@ -2641,11 +2641,26 @@ fn persist_atomic(
             pending.push(Pending { key: path.clone(), written: &buf.wrote, src: &buf.attrs, object_path: Some(path) });
         }
     }
-    if pending.is_empty() {
+    // The paths this frame deleted. One it was itself creating cancels with the create and has nothing to delete.
+    let mut doomed: Vec<&str> = Vec::new();
+    if d.deleted && !d.pending_create {
+        doomed.push(&d.object_path);
+    }
+    doomed.extend(d.foreign.iter().filter(|(_, b)| b.deleted && !b.pending_create).map(|(p, _)| p.as_str()));
+    doomed.sort_unstable();
+    if pending.is_empty() && doomed.is_empty() {
         return Ok(());
     }
     pending.sort_by(|a, b| a.key.cmp(&b.key));
-    let keys: Vec<&str> = pending.iter().map(|p| p.key.as_str()).collect();
+    let mut keys: Vec<&str> = pending.iter().map(|p| p.key.as_str()).chain(doomed.iter().copied()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let delete_mode = ctx.verb_delete_mode();
+    // Set once a delete's own step fails, so its refusal reaches the caller: a refused put is discarded silently.
+    let delete_failed = std::cell::Cell::new(false);
+    let mut checked: Vec<(&str, data::DeleteChecked)> = Vec::with_capacity(doomed.len());
+    // What the commit deletes together: an anchor goes with the objects below it that go in the same set.
+    let departing: std::collections::BTreeSet<String> = doomed.iter().map(|p| (*p).to_string()).collect();
     // The whole write set commits under ALL its keys' write locks, held together in
     // sorted order (ADR-0050: per-process today, cross-node `pg_advisory_lock`s on the
     // PostgreSQL backend). `staged` is filled under the locks and read after for the
@@ -2653,9 +2668,23 @@ fn persist_atomic(
     let mut staged: Vec<Staged> = Vec::with_capacity(pending.len());
     let committed = commit_locked(ctx, &keys, &mut || {
         staged.clear();
+        checked.clear();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
         // failure returns Err → the locks release and NOTHING is written (Phase B has
-        // not run yet): the whole set is discarded (all-or-nothing).
+        // not run yet): the whole set is discarded (all-or-nothing). Every delete is
+        // re-judged first, by the body the data plane's DELETE runs, against the row stored now.
+        for path in &doomed {
+            match ctx.delete_checks_locked(path, principal, delete_mode, None, &mut |_| Ok(()), &departing) {
+                Ok(c) => checked.push((path, c)),
+                Err(e) => {
+                    delete_failed.set(true);
+                    return Err(match e {
+                        InvokeError::NotFound => commit_time_not_found(),
+                        other => other,
+                    });
+                }
+            }
+        }
         for p in &pending {
             let fresh = match ctx.store.get_attrs(&p.key) {
                 Ok(m) => m,
@@ -2843,6 +2872,18 @@ fn persist_atomic(
             }
             staged.push(Staged { merged, created, effective: true, announce, blob_removed });
         }
+        // Every put is admitted, so each delete's boundary is recorded and its tombstone written before the batch
+        // (restact#983): a batch that then fails leaves a boundary or floor that only shortens replay.
+        for (path, c) in &checked {
+            let prepared = ctx
+                .delete_prepare_locked(path, principal, c, &mut |_| Ok(()))
+                .and_then(|()| ctx.delete_cascade_locked(path, delete_mode, c));
+            if let Err(e) = prepared {
+                delete_failed.set(true);
+                return Err(e);
+            }
+        }
+        let deletes: Vec<String> = checked.iter().map(|(p, _)| (*p).to_string()).collect();
         // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0184): the store
         // puts every row back on any error the call returns, and a cross-node reader never
         // sees a torn subset. Only PostgreSQL (one transaction) is also atomic across a crash.
@@ -2860,21 +2901,26 @@ fn persist_atomic(
         // nothing was staged (`batch` empty): no span for a commit with no writes.
         // An isolation worker asks its parent first, so the kill deadline cannot land inside the write within the
         // cap (ADR-0185); a refusal or a dead channel discards the set, nothing written. A no-op elsewhere.
-        if !batch.is_empty() {
+        let writes_anything = !batch.is_empty() || !deletes.is_empty();
+        if writes_anything {
             if let Err(e) = crate::frames::request_commit() {
                 tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: atomic-invocation commit DISCARDED (the parent gave no leave to write: {e})");
                 return Err(commit_fault("write", &std::io::Error::other(e.to_string())));
             }
         }
         let batch_start = std::time::Instant::now();
-        let _op_span_entered = if !batch.is_empty() {
+        let _op_span_entered = if writes_anything {
             let span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
             Some(span.entered())
         } else {
             None
         };
-        let batch_result = ctx.store.put_attrs_batch(&batch);
-        if !batch.is_empty() {
+        let batch_result = if deletes.is_empty() {
+            ctx.store.put_attrs_batch(&batch)
+        } else {
+            ctx.store.put_delete_batch(&batch, &deletes)
+        };
+        if writes_anything {
             crate::telemetry::facade::record_store_op_duration(
                 ctx.store.backend_tag(),
                 "put",
@@ -2907,6 +2953,14 @@ fn persist_atomic(
             }
             return Err(commit_fault("write", &e));
         }
+        // A delete that landed took a blob the tree may have landed with it (ADR-0152 D3).
+        for (path, _) in &checked {
+            if *path == d.object_path {
+                delete_committed.set(true);
+            } else {
+                blob_removed.borrow_mut().push((*path).to_string());
+            }
+        }
         // The events are recorded under the sorted locks, with the set (ADR-0156).
         for (p, s) in pending.iter().zip(&staged) {
             if let (Some(op), true) = (p.object_path, s.effective && s.announce) {
@@ -2929,8 +2983,14 @@ fn persist_atomic(
                 fire_write_hook(ctx, op, s.created, principal);
             }
         }
+        // The boundary is recorded; each deleted object's hook fires under registrant authority (ADR-0035/0039).
+        for (path, c) in &checked {
+            let _key = LoadKeyScope::enter(load_key_of(principal));
+            on_object_delete(ctx, path, principal.subject.as_deref(), c.read_set().clone());
+        }
     }
     match committed {
+        Err(e) if delete_failed.get() => Err(e),
         Err(e @ InvokeError::Refused { .. }) if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) => {
             Err(e)
         }
@@ -3943,6 +4003,7 @@ impl HostState {
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
                     ancestry_admitted: false,
+                    deleted: false,
                     stored: attrs.clone(),
                     attrs,
                     wrote: HashSet::new(),
@@ -4073,6 +4134,7 @@ impl HostState {
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
                     ancestry_admitted: false,
+                    deleted: false,
                     stored: attrs.clone(),
                     attrs,
                     wrote: HashSet::new(),
@@ -4229,6 +4291,7 @@ impl HostState {
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
                     ancestry_admitted: false,
+                    deleted: false,
                     stored: attrs.clone(),
                     attrs,
                     wrote: HashSet::new(),
@@ -4316,16 +4379,6 @@ fn mount_delete_refusal() -> InvocationError {
     ie("forbidden", "an object in the secrets mount is not deleted by a verb".into())
 }
 
-/// A delete in an atomic frame is refused until it can join the atomic write set. The call and the atomic commit
-/// refuse it with the same code and detail.
-const ATOMIC_DELETE_CODE: &str = "unsupported-consistency";
-const ATOMIC_DELETE_DETAIL: &str = "delete and delete-at are not yet admitted where an invocation's writes commit \
-     together (the atomic-invocation level, or an HTTP verb's call tree)";
-
-fn atomic_delete_refusal() -> InvocationError {
-    ie(ATOMIC_DELETE_CODE, ATOMIC_DELETE_DETAIL.to_string())
-}
-
 /// A bound delete the commit refuses fails the invocation, and the frame's other bound writes are not committed.
 /// A target that is gone by then (deleted by another writer, or no longer readable) is a conflict, not a verb `not-found`.
 fn commit_time_not_found() -> InvokeError {
@@ -4370,11 +4423,7 @@ impl HostState {
     /// The refusals every delete makes first, none of which reads stored state.
     fn delete_prelude(&self) -> std::result::Result<(), InvocationError> {
         self.write_refusal()?;
-        self.refuse_past_wall()?;
-        if self.atomic() {
-            return Err(atomic_delete_refusal());
-        }
-        Ok(())
+        self.refuse_past_wall()
     }
 
     /// The refusals decided from the path alone: a reserved delegation path (the data plane answers it as absent and
@@ -4412,7 +4461,13 @@ impl HostState {
             // The frame is the creator of a pending object, which has no stored policy to ask.
             if !d.pending_create {
                 self.ctx
-                    .delete_refusal_at_call(&path, &d.stored_instance, &self.principal, self.ctx.verb_delete_mode())
+                    .delete_refusal_at_call(
+                        &path,
+                        &d.stored_instance,
+                        &self.principal,
+                        self.ctx.verb_delete_mode(),
+                        &d.closed_paths,
+                    )
                     .map_err(object_write_error_to_ie)?;
             }
         }
@@ -4429,8 +4484,64 @@ impl HostState {
         Ok(())
     }
 
+    /// Buffer a FOREIGN `delete-at` where the frame's writes commit together: the snapshot and 32-path cap of
+    /// [`Self::buffer_foreign_remove`] and the refusals the commit will run, decided now against the snapshot so
+    /// the guest sees one at the call. The path leaves with the write set, or not at all.
+    fn buffer_foreign_delete(&mut self, path: &str) -> std::result::Result<(), InvocationError> {
+        let ctx = self.ctx.clone();
+        let mode = ctx.verb_delete_mode();
+        let Some(d) = self.data.as_mut() else {
+            return Err(ie("forbidden", "object-data state unavailable".into()));
+        };
+        if !d.foreign.contains_key(path) {
+            if d.foreign.len() >= MAX_FOREIGN_PATHS {
+                return Err(ie(
+                    "object-too-large",
+                    format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
+                ));
+            }
+            let attrs = {
+                let lock = ctx.lock_for(path);
+                let _held = lock.lock_safe();
+                match ctx.store.get_attrs(path) {
+                    Ok(m) => m,
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(path, "read", &e))),
+                }
+            };
+            d.foreign.insert(
+                path.to_string(),
+                ForeignBuf {
+                    pending_create: attrs.is_empty(),
+                    ancestry_admitted: false,
+                    deleted: false,
+                    stored: attrs.clone(),
+                    attrs,
+                    wrote: HashSet::new(),
+                },
+            );
+        }
+        let Some(buf) = d.foreign.get_mut(path) else {
+            return Err(ie("internal", "foreign write buffer missing".into()));
+        };
+        // Nothing stored and nothing pending: there is no object in this frame's view.
+        if buf.stored.is_empty() && !leaves_set(&buf.wrote, &buf.attrs) {
+            return Err(ie("not-found", "object not found".into()));
+        }
+        // The frame is the creator of a pending object, which has no stored policy to ask.
+        if !buf.pending_create {
+            ctx.delete_refusal_at_call(path, &buf.stored, &self.principal, mode, &d.closed_paths)
+                .map_err(object_write_error_to_ie)?;
+        }
+        self.call_stack.release_hold(&mut d.blob_holds, path);
+        buf.deleted = true;
+        buf.attrs.clear();
+        buf.wrote.clear();
+        Ok(())
+    }
+
     /// `delete-at`: another object is deleted at the call, as a foreign `set-at` commits at the call, by the shared
-    /// delete body under the object's lock (the hook fires after it). The bound path is `delete`.
+    /// delete body under the object's lock (the hook fires after it); where the frame's writes commit together it
+    /// is buffered with them instead. The bound path is `delete`.
     fn delete_at_value(&mut self, path: String) -> std::result::Result<(), InvocationError> {
         self.delete_prelude()?;
         refuse_unstorable(Some(&path), "", &[])?;
@@ -4445,9 +4556,13 @@ impl HostState {
         if self.path_closed(&path) {
             return Err(removal_after_delete_refusal());
         }
-        let mode = self.ctx.verb_delete_mode();
-        self.ctx.object_delete_as(&path, &self.principal, mode, None).map_err(object_write_error_to_ie)?;
-        self.call_stack.committed_blob_removed(&path);
+        if self.atomic() {
+            self.buffer_foreign_delete(&path)?;
+        } else {
+            let mode = self.ctx.verb_delete_mode();
+            self.ctx.object_delete_as(&path, &self.principal, mode, None).map_err(object_write_error_to_ie)?;
+            self.call_stack.committed_blob_removed(&path);
+        }
         if let Some(d) = self.data.as_mut() {
             // A deleted holder no longer gives the bound object its inherited values: resolve them afresh.
             let gone: Vec<String> =
@@ -4575,6 +4690,7 @@ impl HostState {
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
                     ancestry_admitted: false,
+                    deleted: false,
                     stored: attrs.clone(),
                     attrs,
                     wrote: HashSet::new(),
