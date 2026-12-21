@@ -62,7 +62,7 @@ neither document answers.
 > line. Point it at a server with `--url <base-url>` or `RESTACT_URL`, and give
 > it a token in `RESTACT_TOKEN` (never on the command line). If `restact` is not
 > on `PATH`, install it with
-> `cargo install --locked --git https://github.com/restact/restactd restact`.
+> `cargo install --locked --rev efeb6a871acc9c0c8c0b7218d3e29370553ae6bf --git https://github.com/restact/restactd restact`.
 > The plugin's MCP bootstrap caches the same build under `~/.cache/restact/restact/`.
 
 > An agent should run on a grant context, not a stored full token. The user creates the grant in their own
