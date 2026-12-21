@@ -85,6 +85,7 @@ At that first final tag, and not at a candidate, do the freeze steps. The same s
 2. Switch the docs to the post-adoption wording.
 3. Change the prerelease `WIT_STATUS` in `scripts/release/notes.sh` to `frozen.`, and update its test in `scripts/release/notes-test.sh` in the same change. After the freeze, a later release candidate such as `v0.1.1-rc.1` would otherwise say the package is not frozen.
 4. Record the WIT digest from the freezing tag's notes next to the adoption date. For an earlier declared freeze, record the digest the recipe above gives at the declared commit.
+5. Record the package text in the spec's registry. At the freezing tag, compute the SHA-256 of each `wit/*.wit` file over its bytes with `(cd wit && export LC_ALL=C && sha256sum *.wit)`. These are not the comment-stripped digests in `wit/.contract-baseline`, and piping this listing to `sha256sum` must give the WIT digest in the tag's notes. Open a pull request on `restact/restact` that adds a row with the tag and digest for each of those files to the table in `registries/capability-interfaces.md` §The text of the package, and rewrites that section's paragraph that says the package is not frozen. For an earlier declared freeze, first cut a release tag that carries the frozen files; if the repository is republished as a fresh snapshot ([#628](https://github.com/restact/restactd/issues/628)), cut it after that, so the tag survives.
 
 ## Local dry runs
 
