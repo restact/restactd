@@ -226,7 +226,8 @@ def check_http_fixture(validator: Draft202012Validator) -> bool:
     for name, mutate, token in HTTP_REFUSALS:
         doc = copy.deepcopy(base)
         mutate(doc)
-        msgs = [e.message[:160] for e in validator.iter_errors(doc)]
+        # Match the whole message: a "contains" error lists every feature token before the text it is checked for.
+        msgs = [e.message for e in validator.iter_errors(doc)]
         if not base_ok:
             # Refused only because the baseline already is; proves nothing.
             print(f"FAIL refused: {name}")
@@ -236,7 +237,7 @@ def check_http_fixture(validator: Draft202012Validator) -> bool:
             print(f"OK   refused: {name}")
         else:
             print(f"FAIL refused: {name}")
-            fail(f"no error names '{token}'; errors: {msgs[:3] or 'none (accepted)'}")
+            fail(f"no error names '{token}'; errors: {[m[:160] for m in msgs[:3]] or 'none (accepted)'}")
             ok = False
     return ok
 

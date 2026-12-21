@@ -428,6 +428,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-READ-GATE" Events "Events, Triggers, and Scheduling";
     "OPT/HTTPV-ABSENT" HttpVerbs "Feature tokens and absent servers";
+    "OPT/HTTPV-API-ROOT" HttpVerbs "Request access";
     "OPT/HTTPV-ASYNC" HttpVerbs "Other entries";
     "OPT/HTTPV-CACHING" HttpVerbs "Caching and validators";
     "OPT/HTTPV-COMMIT" HttpVerbs "The commit predicate";
@@ -441,6 +442,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-IDEMPOTENCY" HttpVerbs "Other entries";
     "OPT/HTTPV-LOCATION" HttpVerbs "The Location field";
     "OPT/HTTPV-LOCATION-GRANT" HttpVerbs "The Location field";
+    "OPT/HTTPV-LOCATION-RELATIVE" HttpVerbs "The Location field";
     "OPT/HTTPV-MCP-BINARY" HttpVerbs "Other entries";
     "OPT/HTTPV-MCP-RESPONSE" HttpVerbs "Other entries";
     "OPT/HTTPV-REQUEST-ACCESS" HttpVerbs "Request access";

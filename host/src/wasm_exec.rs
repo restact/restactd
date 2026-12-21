@@ -163,6 +163,7 @@ wasmtime::component::bindgen!({
         // A source-language verb deployed without `http=true` ends the invocation on any call of these.
         "rest-act:plugin/request.method": trappable,
         "rest-act:plugin/request.header": trappable,
+        "rest-act:plugin/request.api-root": trappable,
         "rest-act:plugin/request.query": trappable,
         "rest-act:plugin/request.query-all": trappable,
         "rest-act:plugin/response.set-status": trappable,
@@ -5400,6 +5401,10 @@ impl rest_act::plugin::request::Host for HostState {
         self.script_http_guard(crate::http_verb::frame::HttpCall::RequestQueryAll)?;
         Ok(self.http_frame().call_query_all(&name).map_err(|d| ie("invalid-input", d)))
     }
+    fn api_root(&mut self) -> wasmtime::Result<String> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::ApiRoot)?;
+        Ok(self.http_frame().api_root().to_string())
+    }
 }
 
 impl HostState {
@@ -6601,6 +6606,9 @@ fn invoke_core_resolved(
     }
     .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, &route_pattern, h)))
     .with_spelling(spelling_for(&dv));
+    if dv.http.is_some() {
+        http_frame = http_frame.with_route(&crate::http_verb::frame::route_target(route));
+    }
 
     // Function purity (C2, draft §HTTP Method Semantics: "a function MUST NOT
     // invoke an action"): a `function` caller may compose only other functions, so
@@ -8196,6 +8204,7 @@ impl WasmtimeExecutor {
             status,
             headers,
             content_type: ctx.response_content_type(),
+            location: ctx.location_text(),
         });
         (result, fuel, produces, http)
     }

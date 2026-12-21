@@ -159,6 +159,9 @@ pub struct WireHttpEntry {
     /// The operator's listed redirect origins, which the worker's frame checks a `Location` against.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirect_origins: Vec<String>,
+    /// The request's path and query for a route entry, which a relative `Location` resolves against in the worker.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
     /// The header field pairs the parent extracted for a route entry (ADR-0161 D12, D13). The worker
     /// does not filter them again: the pin guarantees it runs the record the parent resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -169,6 +172,16 @@ pub struct WireHttpEntry {
     pub query: Vec<(String, String)>,
 }
 
+/// The request target as a worker gets it: the query is masked byte for byte, so no undeclared value enters a
+/// worker (ADR-0207) and the header size checks still count its length. The parent resolves the served
+/// `Location` against its own unmasked target.
+fn masked_query(target: &str) -> String {
+    let Some((path, query)) = target.split_once('?') else { return target.to_string() };
+    // A byte the URL parser would percent-encode is masked by one it also encodes.
+    let mask = |b: u8| if b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'\'') { 'x' } else { '"' };
+    format!("{path}?{}", query.bytes().map(mask).collect::<String>())
+}
+
 /// The response a worker's root frame assembled, which the parent checks again against its own record
 /// (ADR-0161 D13).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,6 +190,10 @@ pub struct WireHttp {
     pub headers: Vec<(String, String)>,
     #[serde(default)]
     pub content_type: Option<String>,
+    /// The verb's own `Location` text. The parent resolves and checks it itself, so the worker's resolved value
+    /// is never what is served (ADR-0161 D11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 /// The detail of a pin mismatch; the parent serves its own copy, never one a worker sends.
@@ -246,6 +263,8 @@ pub(crate) struct HttpRun {
     pub produces: Option<String>,
     /// The `400` or `501` extraction refused with, answered once the quota check has passed.
     refusal: Option<InvokeError>,
+    /// The path and query a relative `Location` resolves against, the one the worker's root frame holds.
+    target: String,
     pub answer: Option<WireHttp>,
 }
 
@@ -297,7 +316,9 @@ impl HttpRun {
                 redirect_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
                 fields: entry.fields().to_vec(),
                 query: entry.query().to_vec(),
+                target: masked_query(entry.target()),
             },
+            target: if rules.is_some() { entry.frame_target(route) } else { String::new() },
             rules,
             produces,
             refusal,
@@ -310,7 +331,7 @@ impl HttpRun {
     fn accept(&self, http: Option<&WireHttp>, body_len: usize) -> Result<WireHttp, String> {
         let Some(rules) = &self.rules else {
             // A verb deployed without `http=true` has no response to assemble: the status is the default.
-            return Ok(WireHttp { status: 200, headers: Vec::new(), content_type: None });
+            return Ok(WireHttp { status: 200, headers: Vec::new(), content_type: None, location: None });
         };
         let Some(h) = http else { return Err("the worker returned no response for an HTTP verb".to_string()) };
         let declared: Vec<&str> = rules.declared_types.iter().map(String::as_str).collect();
@@ -328,8 +349,23 @@ impl HttpRun {
             listed_origins: &listed,
             declared_types: &declared,
         };
-        match crate::http_verb::response::check_response(&r, &resp) {
-            Ok(sent) => Ok(WireHttp { status: h.status, headers: sent, content_type: h.content_type.clone() }),
+        // The parent resolves the verb's own `Location` text against its own target and serves its own result, so a
+        // worker's resolved value decides nothing.
+        let mut fields = h.headers.clone();
+        if let Some(text) = &h.location {
+            for (_, v) in fields.iter_mut().filter(|(n, _)| n.eq_ignore_ascii_case("location")) {
+                *v = text.clone();
+            }
+        }
+        let resp = crate::http_verb::response::AssembledResponse { headers: &fields, ..resp };
+        match crate::http_verb::response::check_response_with(
+            &r,
+            &resp,
+            crate::http_verb::response::LocationBase::Target(&self.target),
+        ) {
+            Ok(sent) => {
+                Ok(WireHttp { status: h.status, headers: sent, content_type: h.content_type.clone(), location: None })
+            }
             Err(e) => Err(e.detail),
         }
     }
@@ -2374,7 +2410,12 @@ impl Executor for ProcessExecutor {
         let mut run = HttpRun::new(&self.inner, route, &entry, required, principal)?;
         let body = self.invoke_keyed(route, required, principal, input, &account, Some(&mut run))?;
         // The response is what the parent checked, never what the worker's reply claims.
-        let a = run.answer.take().unwrap_or(WireHttp { status: 200, headers: Vec::new(), content_type: None });
+        let a = run.answer.take().unwrap_or(WireHttp {
+            status: 200,
+            headers: Vec::new(),
+            content_type: None,
+            location: None,
+        });
         Ok(crate::http_verb::frame::HttpOutcome {
             status: a.status,
             headers: a.headers,
@@ -2572,6 +2613,73 @@ mod tests {
     use crate::wasm_exec::Limits;
     use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
+
+    /// An HTTP run for an action verb with no redirect grant, whose root frame answered a request to `target`.
+    fn http_run(target: &str) -> HttpRun {
+        HttpRun {
+            wire: WireHttpEntry {
+                method: "POST".to_string(),
+                kind: "http".to_string(),
+                mark: None,
+                cost_account: None,
+                pin: None,
+                redirect_origins: Vec::new(),
+                target: target.to_string(),
+                fields: Vec::new(),
+                query: Vec::new(),
+            },
+            rules: Some(crate::http_verb::frame::FrameRules {
+                kind: VerbKind::Action,
+                verb_name: Some("place".to_string()),
+                grant: crate::http_verb::response::RedirectGrant::None,
+                listed_origins: Vec::new(),
+                declared_types: Vec::new(),
+                request_headers: Vec::new(),
+                request_query: Vec::new(),
+            }),
+            produces: None,
+            refusal: None,
+            target: target.to_string(),
+            answer: None,
+        }
+    }
+
+    fn created(resolved: &str, text: Option<String>) -> WireHttp {
+        WireHttp {
+            status: 201,
+            headers: vec![("location".to_string(), resolved.to_string())],
+            content_type: None,
+            location: text,
+        }
+    }
+
+    #[test]
+    fn the_parent_serves_its_own_resolution_of_a_workers_location_text() {
+        let run = http_run("/act/a/c:place");
+        let served = run.accept(Some(&created("/evil", Some("x".to_string()))), 0).unwrap();
+        assert_eq!(served.headers, vec![("location".to_string(), "/act/a/x".to_string())]);
+        assert_eq!(served.location, None, "the served response never carries the worker's text");
+    }
+
+    #[test]
+    fn a_worker_location_that_resolves_to_a_double_slash_path_is_a_breach() {
+        let run = http_run("/act/c:place");
+        // From /act/c:place, `..//x` resolves to `//x`, a network-path reference the parent must not send.
+        let e = run.accept(Some(&created("/ok", Some("..//x".to_string()))), 0).unwrap_err();
+        assert!(e.contains("//"), "{e}");
+        // A resolved value sent without its text is judged as text, so a forged one is refused too.
+        assert!(run.accept(Some(&created("//evil.example/", None)), 0).is_err());
+    }
+
+    #[test]
+    fn a_worker_location_text_over_the_bound_is_a_breach() {
+        let run = http_run("/act/c:place");
+        let at = format!("a{}", "b".repeat(2047));
+        assert!(run.accept(Some(&created("/ok", Some(at))), 0).is_ok());
+        let over = "b".repeat(2049);
+        let e = run.accept(Some(&created("/ok", Some(over))), 0).unwrap_err();
+        assert!(e.contains("2048"), "{e}");
+    }
 
     #[test]
     fn wire_request_round_trips_cases() {
@@ -6706,6 +6814,7 @@ mod tests {
                     cost_account: None,
                     pin: None,
                     redirect_origins: Vec::new(),
+                    target: String::new(),
                     fields: Vec::new(),
                     query: Vec::new(),
                 },
@@ -6720,6 +6829,7 @@ mod tests {
                 }),
                 produces: None,
                 refusal: None,
+                target: String::new(),
                 answer: None,
             };
             // The stub answers with no HTTP response, which the parent's rules refuse as a worker-integrity breach.

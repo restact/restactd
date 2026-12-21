@@ -222,6 +222,11 @@ pub mod http {
         pub fn method() -> String {
             raw::method()
         }
+        /// The path of the API root as a client reaches it: the path prefix of the server's base URL,
+        /// then `/act`. The same in every frame. Needs feature `request-api-root`.
+        pub fn api_root() -> String {
+            raw::api_root()
+        }
         /// The value of a request header the verb declared in `request_headers` (case-insensitive),
         /// or `None` when the request does not carry it. An undeclared name is `invalid-input`.
         pub fn header(name: &str) -> Result<Option<String>, Error> {

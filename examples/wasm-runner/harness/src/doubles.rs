@@ -424,6 +424,10 @@ impl request::Host for Doubles {
         self.note("request.method()".into());
         self.method.clone()
     }
+    fn api_root(&mut self) -> String {
+        self.note("request.api-root()".into());
+        "/act".to_string()
+    }
     fn header(&mut self, name: String) -> Result<Option<String>, types::InvocationError> {
         self.note(format!("request.header({name})"));
         self.denied_function("header")?;

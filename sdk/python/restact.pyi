@@ -272,6 +272,13 @@ class Request:
         In a verb not deployed with `http=true`, the call ends the invocation as a 500 `trap`."""
         ...
 
+    def api_root(self) -> str:
+        """The path of the API root as a client reaches it: the path prefix of the server's base URL, then
+        `/act`, for example `/restact/act`. The same in every call, whatever started it. Needs the
+        `request-api-root` feature. In a verb not deployed with `http=true`, the call ends the invocation
+        as a 500 `trap`."""
+        ...
+
     def header(self, name: str) -> Optional[str]:
         """A request header the verb declared in `request_headers`, matched case-insensitively, or None
         when the request lacks it. An undeclared name raises. In a verb not deployed with

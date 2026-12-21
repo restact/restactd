@@ -27,7 +27,7 @@
 //! `obj.removeBytes()`/`obj.removeBytesAt(path)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
-//! frame, `request.method()`/`request.header(name)`/`request.query(name)`/`request.queryAll(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
+//! frame, `request.method()`/`request.apiRoot()`/`request.header(name)`/`request.query(name)`/`request.queryAll(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
 //! `setContentType(v)` (ADR-0161 D6) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
 //! graph) is still
@@ -1191,6 +1191,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // in a verb deployed without `http=true` any call, `method()` and `header()` included, ends 500 `trap`.
     let request_obj = Object::new(ctx.clone())?;
     request_obj.set("method", Function::new(ctx.clone(), request::method)?)?;
+    request_obj.set("apiRoot", Function::new(ctx.clone(), request::api_root)?)?;
     request_obj.set(
         "header",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
@@ -2543,9 +2544,9 @@ mod http_mode_tests {
         );
 
         let probe =
-            "function invoke(i){ return [typeof request.method, typeof request.header, typeof response.setStatus, \
+            "function invoke(i){ return [typeof request.method, typeof request.apiRoot, typeof request.header, typeof response.setStatus, \
                      typeof response.setHeader, typeof response.setContentType].join(','); }";
-        let want = b"function,function,function,function,function";
+        let want = b"function,function,function,function,function,function";
         assert_eq!(call(super::FRAME_RUN, probe).unwrap(), want);
         assert_eq!(call(HTTP, probe).unwrap(), want);
 

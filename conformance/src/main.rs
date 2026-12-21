@@ -6034,6 +6034,21 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
 // refusals the draft leaves open) are not asserted.
 
 const HTTPV_TOKEN: &str = "verb-http-handler";
+const HTTPV_REL_TOKEN: &str = "verb-relative-location";
+
+/// A relative `Location` the value alone admits (HTTP Verbs, The Location field): non-empty, not beginning with a
+/// slash, no backslash, space or control character, no encoded slash or backslash, at most 2048 bytes, and no
+/// colon in the first segment.
+fn httpv_relative_value_ok(v: &str) -> bool {
+    let lower = v.to_ascii_lowercase();
+    !v.is_empty()
+        && v.len() <= 2048
+        && !v.starts_with('/')
+        && !v.bytes().any(|b| b == b'\\' || b == b' ' || b < 0x20 || b == 0x7f)
+        && !lower.contains("%2f")
+        && !lower.contains("%5c")
+        && !v.split(['/', '?', '#']).next().is_some_and(|s| s.contains(':'))
+}
 
 /// `POST /act/modules` of the probe fixture with `params` (each starting with `&`) and no `http` declaration added.
 fn httpv_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Resp, String> {
@@ -6547,6 +6562,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     let has_token = r.features.contains(HTTPV_TOKEN);
     let has_mcp = r.features.contains("mcp-facet");
     let has_composition = r.features.contains("composition");
+    let has_js = r.features.contains("source-languages") && disc.body.contains("text/javascript");
     let has_webhooks = r.features.contains("webhook-verification");
     let ceiling = httpv_ceiling(&disc.body);
 
@@ -7036,7 +7052,9 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
 
     // The Location field: the vectors of the draft, judged on what the server sent. An accepted value is checked
     // by resolving it against the request URL (RFC 3986 section 5), never by its exact bytes.
-    r.run("OPT/HTTPV-LOCATION", tok, |c| {
+    // A host that advertises verb-relative-location admits a relative reference, which OPT/HTTPV-LOCATION-RELATIVE covers.
+    let relative_admitted = r.features.contains(HTTPV_REL_TOKEN);
+    r.run("OPT/HTTPV-LOCATION", tok, move |c| {
         httpv_deploy(c, "httpv-loc:act", "action", "&redirects=same-origin")?;
         httpv_deploy(c, "httpv-loc:fn", "function", "&redirects=same-origin")?;
         let base = url::Url::parse(&client::join_base(c.base(), "/")).map_err(|e| e.to_string())?;
@@ -7095,6 +7113,9 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             ("an absolute URL under same-origin", "https://partner.example/cb"),
             ("an empty value", ""),
         ] {
+            if relative_admitted && what == "a relative reference" {
+                continue;
+            }
             let r = httpv_act(c, "httpv-loc:act", &redirect(v), &[])?;
             httpv_refused(&r, what)?;
             if let Some(sent) = &r.location {
@@ -7137,6 +7158,114 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+
+    // The relative Location (form 3): resolved against the request URL as the client sent it, the way a client
+    // resolves it. Which values are admitted is judged from the value alone, then from where it resolves: on the
+    // origin, and a path that does not begin with two slashes. The prefix of the base URL moves the answer for the
+    // dot-segment vectors, so the expectation is computed from the base URL and never fixed.
+    let rel_tok = Optional(HTTPV_REL_TOKEN);
+    r.run("OPT/HTTPV-LOCATION-RELATIVE", rel_tok, |c| {
+        httpv_deploy(c, "httpv-rl:act", "action", "")?;
+        let request_url = client::join_base(c.base(), "/act/httpv-rl:act");
+        let base = url::Url::parse(&request_url).map_err(|e| e.to_string())?;
+        let created =
+            |loc: &str| serde_json::json!([{"op": "set-status", "value": 201}, httpv_set_header("Location", loc)]);
+        let mut accepted = 0;
+        for value in [
+            "orders/17",
+            "17?x=1#y",
+            "./orders:view",
+            "orders:view",
+            "evil.example/x",
+            "../../x",
+            "..//evil.example/",
+            "../..//evil.example/",
+            ".\\evil.example/",
+            "%2F%2Fevil.example/",
+            "a%2fb",
+            "a%5Cb",
+            "a b",
+            "",
+        ] {
+            let abs = url::Url::parse(&client::resolve_ref(&request_url, value)).ok();
+            let want_ok = httpv_relative_value_ok(value)
+                && abs.as_ref().is_some_and(|u| u.origin() == base.origin() && !u.path().starts_with("//"));
+            let r = httpv_act(c, "httpv-rl:act", &created(value), &[])?;
+            if !want_ok {
+                httpv_refused(&r, &format!("the relative Location {value:?}"))?;
+                if let Some(sent) = &r.location {
+                    return Err(format!("{value:?}: the refused value was sent as a Location: {sent:?}"));
+                }
+                continue;
+            }
+            httpv_status(&r, 201, &format!("the relative Location {value:?}"))?;
+            let sent = r.location.clone().ok_or_else(|| format!("{value:?}: no Location in the response"))?;
+            let got =
+                url::Url::parse(&client::resolve_ref(&request_url, &sent)).map_err(|e| format!("{value:?}: {e}"))?;
+            if Some(&got) != abs.as_ref() {
+                return Err(format!("{value:?}: the Location sent ({sent:?}) names {got}, the value names {abs:?}"));
+            }
+            if sent.starts_with("//") || sent.starts_with("/\\") {
+                return Err(format!("{value:?}: the Location sent begins with two slashes: {sent:?}"));
+            }
+            accepted += 1;
+        }
+        // The control that keeps the loop above from passing on refusals alone.
+        if accepted < 4 {
+            return Err(format!("only {accepted} relative values were admitted; the plain ones must be"));
+        }
+        // The colon refusal says how to write the reference.
+        let r = httpv_act(c, "httpv-rl:act", &created("orders:view"), &[])?;
+        httpv_refused(&r, "a first segment holding a colon")?;
+        contains(&problem_detail(&r), "./").map_err(|e| format!("the detail must say to begin with ./: {e}"))?;
+        // Admitted wherever a path is: a redirect needs its grant, relative or not.
+        httpv_deploy(c, "httpv-rl-none:act", "action", "")?;
+        httpv_refused(
+            &httpv_act(
+                c,
+                "httpv-rl-none:act",
+                &serde_json::json!([{"op": "set-status", "value": 303}, httpv_set_header("Location", "x")]),
+                &[],
+            )?,
+            "a 303 with a relative Location and no redirect grant",
+        )?;
+        httpv_deploy(c, "httpv-rl-same:act", "action", "&redirects=same-origin")?;
+        let r = httpv_act(
+            c,
+            "httpv-rl-same:act",
+            &serde_json::json!([{"op": "set-status", "value": 303}, httpv_set_header("Location", "x")]),
+            &[],
+        )?;
+        httpv_status(&r, 303, "a 303 with a relative Location under same-origin")?;
+        if r.location.is_none() {
+            return Err("a 303's relative Location was not sent".into());
+        }
+        Ok(())
+    });
+
+    // The API root: `api-root()` is the base URL's path prefix and `/act`, in the root frame. A script verb
+    // reads it, so the check needs a JavaScript tier; the expectation comes from the base URL given to the run.
+    let api_tok = "request-api-root";
+    if js_gate(r, has_js, "OPT/HTTPV-API-ROOT", api_tok) {
+        r.run("OPT/HTTPV-API-ROOT", Optional(api_tok), |c| {
+            let prefix = base_prefix(c.base());
+            let want = if prefix.is_empty() { "/act".to_string() } else { format!("/{prefix}/act") };
+            let src = b"function handle(i){ return {body: request.apiRoot()}; }";
+            let up = c.send(
+                "POST",
+                "/act/modules?verb=httpv-ar:act&kind=action&http=true&lang=text/javascript&wall_ms=30000",
+                &[("content-type", "text/javascript")],
+                Some(src),
+            )?;
+            status(&up, 201)?;
+            let r = httpv_act(c, "httpv-ar:act", &serde_json::json!({}), &[])?;
+            httpv_status(&r, 200, "a verb returning api-root()")?;
+            if r.body != want {
+                return Err(format!("api-root() returned {:?}, the base URL's path and /act is {want:?}", r.body));
+            }
+            Ok(())
+        });
+    }
 
     // Content type and body: a type the verb sets is one it declared, and exactly one media type.
     r.run("OPT/HTTPV-CONTENT-TYPE", tok, |c| {

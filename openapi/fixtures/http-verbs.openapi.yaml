@@ -13,6 +13,8 @@ info:
       - verb-http-handler
       - verb-http-query
       - webhook-verification
+      - verb-relative-location
+      - request-api-root
     httpVerbs:
       requestHeaders:
         - accept

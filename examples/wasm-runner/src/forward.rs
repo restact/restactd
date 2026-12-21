@@ -232,6 +232,9 @@ impl request::Host for ForwardHost {
     fn method(&mut self) -> wasmtime::Result<String> {
         Ok(o_request::method())
     }
+    fn api_root(&mut self) -> wasmtime::Result<String> {
+        Ok(o_request::api_root())
+    }
     fn header(&mut self, name: String) -> Reply<Option<String>> {
         self.reply(o_request::header(&name))
     }

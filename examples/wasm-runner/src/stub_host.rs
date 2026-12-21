@@ -162,6 +162,9 @@ impl request::Host for StubHost {
     fn method(&mut self) -> wasmtime::Result<String> {
         never()
     }
+    fn api_root(&mut self) -> wasmtime::Result<String> {
+        never()
+    }
     fn header(&mut self, _: String) -> wasmtime::Result<Result<Option<String>, types::InvocationError>> {
         never()
     }

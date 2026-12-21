@@ -53,7 +53,7 @@ A verb's world is its deny-by-default capability manifest, and a Cargo feature p
 | `compose,event` | everything |
 | `http` (with any of the above) | adds `request` and `response`, the verb's HTTP request and response; the world is the smallest HTTP world that includes the rest |
 
-With `http`, `restact_sdk::http` wraps `request::{method, header, query, query_all}` and `response::{set_status, set_header, set_content_type}`. The verb must be deployed with `http=true` on a host that advertises `verb-http-handler`; the host validates every setter.
+With `http`, `restact_sdk::http` wraps `request::{method, api_root, header, query, query_all}` and `response::{set_status, set_header, set_content_type}`. The verb must be deployed with `http=true` on a host that advertises `verb-http-handler`; the host validates every setter.
 
 With `object`, `restact_sdk::object` wraps the `object` capability (`path`, `get`, `set`, `get_at`,
 `set_at`, `set_at_if`, `remove`, `remove_at`, `delete`, `delete_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `remove_bytes`, `remove_bytes_at`, `set_subject`, `set_subject_at` and the paginated `query`), and

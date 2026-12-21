@@ -1104,7 +1104,8 @@ fn the_worker_is_handed_only_the_declared_query_pairs() {
     let star = world(&r, Some(HttpDecl { request_query: vec!["tag".into()], request_query_any: true, ..decl() }), &[]);
     let strict = world(&r, Some(HttpDecl { request_query: vec!["tag".into()], ..decl() }), &[]);
     let wire = |route: &str, e: HttpEntry, required: Option<VerbKind>, p: &Principal| {
-        let run = HttpRun::new(&wasm, route, &e.with_query(q.clone()), required, p).expect("a run");
+        let e = e.with_query(q.clone()).with_target("/act/a:b?tag=a&zz=secret-b&tag=c");
+        let run = HttpRun::new(&wasm, route, &e, required, p).expect("a run");
         let json = serde_json::to_string(&run.wire).unwrap();
         assert!(!json.contains("zz") && !json.contains("secret-b"), "the raw query reached the hand-over: {json}");
         run.wire.query

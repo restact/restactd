@@ -163,6 +163,11 @@ pub mod request {
         rec("request::method", vec![]);
         text().unwrap_or_else(|| "GET".to_string())
     }
+    /// The API root the double reports; `/act` unless a test sets one.
+    pub fn api_root() -> String {
+        rec("request::api_root", vec![]);
+        text().unwrap_or_else(|| "/act".to_string())
+    }
     pub fn header(name: &str) -> Result<Option<String>, InvocationError> {
         rec("request::header", vec![name.to_string()]);
         failure().map_or_else(|| Ok(text()), Err)
@@ -340,6 +345,7 @@ mod pins {
     pin!(fn() -> Option<String>; real::identity::actor, dbl::identity::actor);
     pin!(fn() -> real::identity::SubjectForm; real::identity::subject_kind, dbl::identity::subject_kind);
     pin!(fn() -> String; real::request::method, dbl::request::method);
+    pin!(fn() -> String; real::request::api_root, dbl::request::api_root);
     pin!(fn(&str) -> Result<Option<String>, E>; real::request::header, dbl::request::header);
     pin!(fn(&str) -> Result<Option<String>, E>; real::request::query, dbl::request::query);
     pin!(fn(&str) -> Result<Vec<String>, E>; real::request::query_all, dbl::request::query_all);

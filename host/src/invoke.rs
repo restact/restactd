@@ -829,9 +829,11 @@ pub(crate) fn is_http_route(state: &AppState, route: &str) -> bool {
 pub(crate) fn route_entry(
     state: &AppState,
     method: &str,
+    uri: &axum::http::Uri,
     headers: &axum::http::HeaderMap,
 ) -> crate::http_verb::frame::HttpEntry {
-    let entry = crate::http_verb::frame::HttpEntry::new(method);
+    let target = uri.path_and_query().map_or("/", |p| p.as_str());
+    let entry = crate::http_verb::frame::HttpEntry::new(method).with_target(target);
     match &state.http_verbs {
         Some(cfg) => entry.with_request(headers, cfg),
         None => entry,

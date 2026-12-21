@@ -57,7 +57,8 @@ A verb deployed with `http=true` answers with a status, header fields and conten
   declared in `request_headers`, and only the query parameters it declared in `request_query` (`verb-http-query`).
 - **Query on any verb call.** A name other than `input` that the verb did not declare is `400` and the verb does not run; `access_token`, a `_` name and `?input=` on an action are `400` too; an HTTP verb's `*` in `request_query` accepts and drops the rest. The refusal comes after the execute, kind and quota checks.
 - **`Location`.** Only with `201`, `302`, `303` (the last two require it); a path, or an absolute `https` URL
-  to an origin the operator listed. Resolve it against the request URL; a client never auto-follows.
+  to an origin the operator listed, or with `verb-relative-location` a relative reference (the host sends it
+  resolved to a path). Resolve it against the request URL; a client never auto-follows.
 - **Caching.** A function answers `Cache-Control: private, no-cache` and `Vary: Authorization` plus its declared
   header names; a function's `ETag`/`If-None-Match`/`If-Match` apply to a `200` only. An action answers `no-store`;
   `Prefer: respond-async` is ignored. With an `Idempotency-Key` the whole stored response replays, below `400`

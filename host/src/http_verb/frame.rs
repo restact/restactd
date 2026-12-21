@@ -59,6 +59,8 @@ pub(crate) struct HttpEntry {
     query: Vec<(String, String)>,
     /// Set by the parent after a delivery passed every verify step (ADR-0161 D18); consumed at the root.
     verified: bool,
+    /// The path and query of the request URL, which a route entry's relative `Location` resolves against.
+    target: String,
 }
 
 impl HttpEntry {
@@ -72,6 +74,28 @@ impl HttpEntry {
             raw_query: None,
             query: Vec::new(),
             verified: false,
+            target: String::new(),
+        }
+    }
+
+    /// The request's path and query as the client sent them (this host's base-URL prefix is empty, ADR-0163).
+    pub(crate) fn with_target(mut self, target: &str) -> Self {
+        self.target = target.to_string();
+        self
+    }
+
+    /// The path and query a route entry's request arrived with; empty for any other kind.
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// The path and query a relative `Location` resolves against in the entry's root frame: the request's own for a
+    /// route entry, else the URL a request to `route` would have. The isolation parent resolves with the same value.
+    pub(crate) fn frame_target(&self, route: &str) -> String {
+        if self.kind == EntryKind::Route {
+            self.target.clone()
+        } else {
+            route_target(route)
         }
     }
 
@@ -189,6 +213,7 @@ impl HttpEntry {
             raw_query: None,
             query: if self.raw_query.is_some() { Vec::new() } else { self.query.clone() },
             verified: self.verified,
+            target: self.target.clone(),
         }
     }
 
@@ -301,6 +326,7 @@ pub(crate) enum HttpCall {
     RequestHeader,
     RequestQuery,
     RequestQueryAll,
+    ApiRoot,
 }
 
 impl Spelling {
@@ -324,6 +350,9 @@ impl Spelling {
             (Self::JavaScript, RequestQueryAll) => "request.queryAll",
             (Self::Python, RequestQuery) => "request.query",
             (Self::Python, RequestQueryAll) => "request.query_all",
+            (Self::Component, ApiRoot) => "request.api-root",
+            (Self::JavaScript, ApiRoot) => "request.apiRoot",
+            (Self::Python, ApiRoot) => "request.api_root",
         }
     }
 }
@@ -366,6 +395,11 @@ pub(crate) struct HttpFrame {
     events: Vec<BufferedEvent>,
     /// Taken at frame start for a frame that may publish; `None` for one that cannot.
     marks: Option<FrameMarks>,
+    /// The path and query a relative `Location` resolves against: the request's own at a route entry's root,
+    /// else the URL a request to the frame's own route would have, with no query.
+    target: String,
+    /// Whether the frame sees the request (a route entry's root), so its target is the request's.
+    sees_request: bool,
 }
 
 impl HttpFrame {
@@ -374,7 +408,23 @@ impl HttpFrame {
         let headers = if entry.kind == EntryKind::Route { entry.fields.clone() } else { Vec::new() };
         let query =
             if matches!(entry.kind, EntryKind::Route | EntryKind::Accessor) { entry.query.clone() } else { Vec::new() };
-        Self { root: true, method: entry.method.clone(), headers, query, ..Self::blank() }
+        let sees_request = entry.kind == EntryKind::Route;
+        let target = if sees_request { entry.target.clone() } else { String::new() };
+        Self { root: true, method: entry.method.clone(), headers, query, target, sees_request, ..Self::blank() }
+    }
+
+    /// The URL path a request to the frame's own route would have (`/act/<route>`), for a frame that sees
+    /// the synthetic request; a route entry's root keeps the request's own target.
+    pub(crate) fn with_route(mut self, route_path: &str) -> Self {
+        if !self.sees_request {
+            self.target = route_path.to_string();
+        }
+        self
+    }
+
+    /// The path of the API root: this host's base URL has no prefix (ADR-0163), so `/act` in every frame.
+    pub(crate) fn api_root(&self) -> &'static str {
+        "/act"
     }
 
     /// Any other frame: the kind's method.
@@ -397,6 +447,8 @@ impl HttpFrame {
             sent_headers: Vec::new(),
             events: Vec::new(),
             marks: None,
+            target: String::new(),
+            sees_request: false,
         }
     }
 
@@ -547,7 +599,8 @@ impl HttpFrame {
         let call = self.spelling.call(HttpCall::SetHeader);
         let Some(r) = self.rules.as_ref() else { return Err(self.reject_plain(call)) };
         let (listed, declared) = (strs(&r.listed_origins), strs(&r.declared_types));
-        match response::validate_header(&r.as_rules(&listed, &declared), name, value) {
+        let base = response::LocationBase::Target(&self.target);
+        match response::validate_header_with(&r.as_rules(&listed, &declared), name, value, base) {
             Ok(_) => {
                 let lower = name.to_ascii_lowercase();
                 match self.response_headers.iter_mut().find(|(n, _)| *n == lower) {
@@ -595,7 +648,11 @@ impl HttpFrame {
             content_type: self.content_type.as_deref(),
             body_len,
         };
-        match response::check_response(&r.as_rules(&listed, &declared), &resp) {
+        match response::check_response_with(
+            &r.as_rules(&listed, &declared),
+            &resp,
+            response::LocationBase::Target(&self.target),
+        ) {
             Ok(sent) => self.sent_headers = sent,
             Err(e) => self.refuse(&e.detail),
         }
@@ -616,7 +673,19 @@ impl HttpFrame {
             ctx.set_content_type(ct.clone());
         }
         ctx.set_http_response(self.status.unwrap_or(200), self.sent_headers.clone());
+        let raw = self.response_headers.iter().find(|(n, _)| n == "location").map(|(_, v)| v.clone());
+        ctx.set_location_text(raw);
     }
+}
+
+/// The path of the URL a request to `route` (decoded, as the registry holds it) would have. An object path may hold
+/// any character but an `@` segment, so `?`, `#`, `%` and `\` are escaped: left raw they would start a query, a
+/// fragment or an escape, and a relative `Location` would resolve against another URL than the client's.
+pub(crate) fn route_target(route: &str) -> String {
+    // The MCP resource-uri set plus what the WHATWG parser reads as a separator or rewrites.
+    const SET: &percent_encoding::AsciiSet =
+        &crate::mcp_facet::PATH_SET.add(b'\\').add(b'|').add(b'[').add(b']').add(b'^');
+    format!("/act/{}", percent_encoding::utf8_percent_encode(route, SET))
 }
 
 fn strs(v: &[String]) -> Vec<&str> {

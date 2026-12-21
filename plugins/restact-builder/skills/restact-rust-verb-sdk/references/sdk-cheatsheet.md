@@ -75,10 +75,11 @@ publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is 
 use restact_sdk::http;
 http::request::method()                  -> String                   // the method of the request that started this frame
 http::request::header("accept-language") -> Result<Option<String>, Error>   // only names declared in `request_headers`; undeclared = invalid-input
+http::request::api_root()                -> String                   // the API root's path, `/act` on restactd, same in every frame (feature `request-api-root`)
 http::request::query("tag")           -> Result<Option<String>, Error>   // first value; only names declared in `request_query` (`verb-http-query`); undeclared = invalid-input
 http::request::query_all("tag")       -> Result<Vec<String>, Error>      // every value in order
 http::response::set_status(201)?;                                    // checked now and again at return; outside the verb's table = 500 invalid-verb-response
-http::response::set_header("Location", "/act/notes/7")?;             // Content-Disposition, Cache-Control, Content-Language, Location only
+http::response::set_header("Location", "/act/notes/7")?;             // Content-Disposition, Cache-Control, Content-Language, Location only; a relative `notes/7` resolves against the request URL (feature `verb-relative-location`; a first segment with `:` needs `./`)
 http::response::set_content_type("text/plain")?;                    // must be the verb's `produces` or one of its `http_produces`
 // then return the body as usual: Ok(b"created".to_vec())
 ```
