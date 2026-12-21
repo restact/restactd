@@ -569,9 +569,7 @@ async fn od_discovery_advertises_object_delete() {
 }
 
 #[test]
-#[ignore = "held: the object-delete token needs a maintainer-approved x-restact featureToken entry (restactd#2234)"]
 fn od_schema_declares_object_delete() {
-    // Red until the schema carries the token, which a maintainer must approve.
     let schema: Value =
         serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
     let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
@@ -579,7 +577,6 @@ fn od_schema_declares_object_delete() {
 }
 
 #[test]
-#[ignore = "held: the object-delete token needs a maintainer-approved x-restact featureToken entry (restactd#2234)"]
 fn od_discovery_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
@@ -1305,6 +1302,59 @@ mod atomic {
             assert_eq!(fx.count(&p, "onDelete"), 0, "[{n}] no onDelete");
         }
     }
+
+    /// Shared body: the invocation ends 409 governing-anchor and nothing of the frame is applied.
+    async fn refused_over_new_child(n: &str, fx: &Fx, ops: &str, anchor: &str, kid: &str) {
+        let err = fx.try_run("alice", "run", &fx.home(), ops).expect_err("the anchor delete ends the invocation");
+        let (status, _, restact_code, _) = answer(anchor, err).await;
+        assert_eq!((status, restact_code.as_str()), (409, "governing-anchor"), "[{n}]");
+        assert!(fx.exists(anchor), "[{n}] the anchor stands");
+        assert!(!fx.exists(kid), "[{n}] the child was not committed");
+        assert_eq!(fx.count(anchor, "onDelete"), 0, "[{n}] nothing published");
+    }
+
+    /// The commit-time anchor check also sees a child the frame writes after the delete.
+    pub(super) async fn od_atomic_delete_then_create_under_anchor_refused() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic().inherit()).await;
+            let a = fx.p("c2-a");
+            fx.seed_with_policy(&a, json!({"k":"v"}), ANCHOR).await;
+            let kid = format!("{a}/kid");
+            refused_over_new_child(n, &fx, &format!("delat {a}\nsetat {kid} k v"), &a, &kid).await;
+        }
+    }
+
+    /// A marked anchor that also goes in the set does not hide a create below it: the nested anchor's own child
+    /// still refuses the outer delete.
+    pub(super) async fn od_atomic_nested_anchor_delete_then_create_refused() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic().inherit()).await;
+            let (a, b2) = (fx.p("c4-a"), fx.p("c4-a/b"));
+            fx.seed_with_policy(&a, json!({"k":"v"}), ANCHOR).await;
+            fx.seed_with_policy(&b2, json!({"k":"v"}), ANCHOR).await;
+            let kid = format!("{b2}/kid");
+            refused_over_new_child(n, &fx, &format!("delat {a}\ndelat {b2}\nsetat {kid} k v"), &a, &kid).await;
+            assert!(fx.exists(&b2), "[{n}] the nested anchor stands");
+        }
+    }
+
+    /// An anchor that stays keeps governing its child: deleting the unmarked object above it is allowed.
+    pub(super) async fn od_atomic_create_under_staying_anchor_then_delete_parent_succeeds() {
+        for b in backends() {
+            let n = b.name;
+            let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic().inherit()).await;
+            let (a, b2) = (fx.p("c5-a"), fx.p("c5-a/b"));
+            fx.seed(&a, json!({"k":"v"})).await;
+            fx.seed_with_policy(&b2, json!({"k":"v"}), ANCHOR).await;
+            let kid = format!("{b2}/kid");
+            let out = fx.run("alice", "run", &fx.home(), &format!("setat {kid} k v\ndelat {a}"));
+            assert_eq!(out, ["ok", "ok"], "[{n}] {out:?}");
+            assert!(!fx.exists(&a), "[{n}] the parent is gone");
+            assert!(fx.exists(&b2) && fx.exists(&kid), "[{n}] the staying anchor and its new child stand");
+        }
+    }
 }
 
 #[test]
@@ -1316,6 +1366,9 @@ fn od_atomic_anchor_cases() {
         atomic::od_atomic_anchor_with_a_surviving_child_is_refused,
         atomic::od_atomic_children_then_anchor_succeeds,
         atomic::od_atomic_delete_with_a_put_refused_at_commit_conflicts,
+        atomic::od_atomic_delete_then_create_under_anchor_refused,
+        atomic::od_atomic_nested_anchor_delete_then_create_refused,
+        atomic::od_atomic_create_under_staying_anchor_then_delete_parent_succeeds,
     );
 }
 
@@ -2375,12 +2428,34 @@ async fn orb_bound_delete_of_committed_blob_stays_pinned() {
     }
 }
 
+/// A blob child written after the anchor's delete refuses it too: the commit-time check counts set-bytes-at.
+async fn odw_atomic_delete_then_bytes_under_anchor_refused() {
+    let Some(wasm) = have_probe() else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic().inherit()).await;
+        fx.deploy_probe(&wasm);
+        let (a, o) = (fx.p("c3-a"), fx.p("c3-o"));
+        fx.seed_with_policy(&a, json!({"k":"v"}), ANCHOR).await;
+        fx.seed(&o, json!({"k":"v"})).await;
+        let kid = format!("{a}/kid");
+        let err = fx
+            .try_run("alice", "wrun", &o, &format!("delat {a}\nsetbat {kid} text/plain hi"))
+            .expect_err("the anchor delete ends the invocation");
+        let (status, _, restact_code, _) = answer(&a, err).await;
+        assert_eq!((status, restact_code.as_str()), (409, "governing-anchor"), "[{n}]");
+        assert!(fx.exists(&a) && !fx.exists(&kid), "[{n}] the anchor stands and no child was committed");
+        assert_eq!(fx.count(&a, "onDelete"), 0, "[{n}] nothing published");
+    }
+}
+
 #[test]
 fn odw_probe_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
         odw_probe_links_and_answers_match_native,
         odw_writes_and_reads_after_delete,
+        odw_atomic_delete_then_bytes_under_anchor_refused,
         orb_setb_then_rmb_same_frame,
         orb_rmb_keeps_staged_bytes_pinned_until_the_tree_ends,
         orb_delete_keeps_staged_bytes_pinned,

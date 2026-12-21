@@ -110,12 +110,7 @@ delete_matrix() {
   A="$(mint alice)"; B2="$(mint bob)"
   local AH=(-H "Authorization: Bearer $A") BH=(-H "Authorization: Bearer $B2")
   say "[$p] discovery and setup"
-  # Advertisement is held pending the x-restact schema ruling (restactd#2234 Q1); OD_REQUIRE_ADVERT=1 asserts it.
-  if [ "${OD_REQUIRE_ADVERT:-0}" = 1 ]; then
-    body "[$p] discovery advertises object-delete" '"object-delete"' "$B/.well-known/restact"
-  else
-    skip "[$p] discovery advertises object-delete (held, restactd#2234 Q1)"
-  fi
+  body "[$p] discovery advertises object-delete" '"object-delete"' "$B/.well-known/restact"
   body "[$p] discovery advertises object-binary-write" '"object-binary-write"' "$B/.well-known/restact"
   code "[$p] seed the pattern's root $p" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/$p"
   code "[$p] deploy the probe as $p/{id}:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
