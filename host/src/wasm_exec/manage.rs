@@ -796,6 +796,38 @@ impl WasmtimeExecutor {
         self.ctx.registry.resolve(object_path, verb).map(|dv| dv.kind)
     }
 
+    /// The refusal of `q` for a `required` call of the verb `route` resolves to, or `None` when the call is to
+    /// go on and get its ordinary answer: no definition, a caller its execute policy does not admit, a kind that
+    /// differs, a held verb (it requires a feature no longer advertised), or an `account` over its quota. So a
+    /// caller who may not run the verb gets the answer it would get without the parameter (restactd#2206). It
+    /// reads the policy, so call it off the reactor.
+    pub fn query_refusal(
+        &self,
+        route: &str,
+        required: VerbKind,
+        principal: &Principal,
+        account: &CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<InvokeError> {
+        if q.is_trivial_for(required) {
+            return None;
+        }
+        let (object_path, verb) = split_route(route);
+        let resolved = resolve_route_def(&self.ctx.registry, object_path, verb).ok()?;
+        let dv = &resolved.0;
+        let readers = crate::request::RequestScopedReaders(&self.ctx);
+        if self.ctx.unadvertised_required(&dv.requires).is_some()
+            || dv.kind != required
+            || !dv.policy.allows(Action::Execute, principal, &readers)
+            || self.ctx.quotas.exceeded_account(account).is_some()
+        {
+            return None;
+        }
+        crate::query_params::admit(dv.kind, dv.http.as_ref(), q)
+            .err()
+            .map(|r| InvokeError::BadParameter { parameter: r.parameter, detail: r.detail })
+    }
+
     /// The route the verb is actually DEFINED on after ancestry resolution — it
     /// differs from `route` when the verb is inherited from an ancestor (MIN-10).
     /// Used to surface the defining object on a `GET :verb/code` of an inherited verb.

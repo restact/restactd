@@ -78,9 +78,16 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
     };
     // The retry hint rides the error, not the status, so no other 503 gains the header (ADR-0161 D13).
     let retry_hint = matches!(&e, InvokeError::Superseded(_));
+    let parameter = match &e {
+        InvokeError::BadParameter { parameter, .. } => Some(parameter.clone()),
+        _ => None,
+    };
     let (status, code, detail) = invoke_error_parts(e);
     let absent = code == "verb-not-deployed";
-    let mut resp = problem(status, &code, detail, verb);
+    let mut resp = match parameter {
+        Some(p) => problem_with_parameter(status, &code, detail, verb, &p),
+        None => problem(status, &code, detail, verb),
+    };
     if retry_hint {
         resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
@@ -136,7 +143,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         Quota(hit) => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), hit.detail()),
         TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
         FunctionSideEffect(m) => (StatusCode::FORBIDDEN, "forbidden-side-effect".into(), m),
-        BadRequest(m) => (StatusCode::BAD_REQUEST, "invalid-input".into(), m),
+        BadRequest(m) | BadParameter { detail: m, .. } => (StatusCode::BAD_REQUEST, "invalid-input".into(), m),
         // A worker's reply takes the table's status for its code, never the wire's own number (ADR-0147).
         Remote { code, detail, .. } => (restact_status(&code), code, detail),
         Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
@@ -375,10 +382,26 @@ pub(crate) fn problem_value(status: StatusCode, code: &str, detail: String, verb
     })
 }
 
+/// A `400 invalid-input` for a query parameter the call may not carry, naming it as the problem's source.
+pub(crate) fn query_param_problem(verb: &str, r: &crate::query_params::QueryRefusal) -> Response {
+    problem_with_parameter(StatusCode::BAD_REQUEST, "invalid-input", r.detail.clone(), verb, &r.parameter)
+}
+
+/// [`problem`] with an `errors[]` member whose `source.parameter` is `parameter` (core, "Query parameters").
+fn problem_with_parameter(status: StatusCode, code: &str, detail: String, verb: &str, parameter: &str) -> Response {
+    let mut body = problem_value(status, code, detail, verb);
+    body["errors"] = serde_json::json!([{ "source": { "parameter": parameter } }]);
+    problem_response(status, &body)
+}
+
 /// RFC 9457 Problem Details response with a `restact_code`.
 pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Response {
-    let body = problem_value(status, code, detail, verb);
-    let mut resp = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
+    problem_response(status, &problem_value(status, code, detail, verb))
+}
+
+/// The Problem Details response for `body`, with the headers its status carries.
+fn problem_response(status: StatusCode, body: &serde_json::Value) -> Response {
+    let mut resp = Response::new(Body::from(serde_json::to_vec(body).unwrap_or_default()));
     *resp.status_mut() = status;
     resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
     // MOD-E2: a `401` MUST carry a `WWW-Authenticate` challenge (RFC 9110 §11 / RFC

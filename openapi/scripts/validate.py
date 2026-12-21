@@ -157,6 +157,31 @@ def _webhook_without_http_handler(doc: dict) -> None:
     doc["info"]["x-restact"]["features"].remove("verb-http-handler")
 
 
+def _query_underscore(doc: dict) -> None:
+    _verb(doc, "page")["httpVerb"]["requestQuery"] = ["_x"]
+
+
+def _query_input(doc: dict) -> None:
+    _verb(doc, "page")["httpVerb"]["requestQuery"] = ["input"]
+
+
+def _query_access_token(doc: dict) -> None:
+    _verb(doc, "page")["httpVerb"]["requestQuery"] = ["access_token"]
+
+
+def _query_too_many(doc: dict) -> None:
+    _verb(doc, "page")["httpVerb"]["requestQuery"] = [f"p{i}" for i in range(18)]
+
+
+def _query_duplicate(doc: dict) -> None:
+    _verb(doc, "page")["httpVerb"]["requestQuery"] = ["tag", "tag"]
+
+
+def _query_without_http_handler(doc: dict) -> None:
+    doc["info"]["x-restact"]["features"].remove("verb-http-handler")
+    doc["info"]["x-restact"]["features"].remove("webhook-verification")
+
+
 # (name, mutation, token the refusal message must name). Naming the mutated
 # token keeps a case from passing for an unrelated reason, such as the schema
 # not knowing `httpVerb` at all.
@@ -178,6 +203,12 @@ HTTP_REFUSALS = (
     ("scheme outside the registry grammar", _bad_scheme, "'GitHub' does not match"),
     ("webhook-verification without secrets-management", _webhook_without_secrets, "does not contain items matching the given schema"),
     ("webhook-verification without verb-http-handler", _webhook_without_http_handler, "does not contain items matching the given schema"),
+    ("requestQuery name starting with _", _query_underscore, "'_x' does not match"),
+    ("requestQuery name input", _query_input, "'input' does not match"),
+    ("requestQuery name access_token", _query_access_token, "'access_token' does not match"),
+    ("requestQuery with 18 entries", _query_too_many, "is too long"),
+    ("duplicate requestQuery name", _query_duplicate, "has non-unique elements"),
+    ("verb-http-query without verb-http-handler", _query_without_http_handler, "'verb-http-query'"),
 )
 
 

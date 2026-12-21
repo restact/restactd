@@ -11,6 +11,8 @@ use crate::sync::LockExt as _;
 use axum::http::HeaderName;
 
 use crate::claim_limiter::Admission;
+use crate::http_verb::webhook::account::CostAccount;
+use crate::query_params::ParsedQuery;
 use crate::shared_state::{IdemOutcome, OpCreate, OperationView};
 
 /// A 128-bit unguessable token (URL-safe base64) — the unpredictable suffix of an
@@ -224,6 +226,8 @@ pub(crate) async fn invoke_op(
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
+    // The request's decoded query: admitted against the verb after the execute, kind and quota checks.
+    query: Arc<crate::query_params::ParsedQuery>,
 ) -> Response {
     let input = body.to_vec();
     let st = state.clone();
@@ -246,7 +250,12 @@ pub(crate) async fn invoke_op(
     };
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
+        let account = CostAccount::principal(principal.label());
         crate::request::with_request(reqctx2, || {
+            // Inside the request scope: the check and the run's execute gate share one `readers:` lookup (ADR-0108 D7).
+            if let Some(e) = st.exec.query_refusal(&route2, required, &principal, &account, &query) {
+                return Err(e);
+            }
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
                     crate::write_scope::with_invoke_write_scope(write_scope, || {
@@ -468,13 +477,35 @@ async fn idem_gate(
     principal: &Principal,
     key: &str,
     http: bool,
+    check: Option<QueryCheck>,
 ) -> Result<IdemClaim, Box<Response>> {
     let adm = state.claim_limiter.begin(state, principal).await.map_err(|r| Box::new(r.response(route)))?;
-    idem_gate_in(state, route, principal, adm, key, http).await.map(|(claim, _adm)| claim)
+    idem_gate_in(state, route, principal, adm, key, http, check).await.map(|(claim, _adm)| claim)
+}
+
+/// A call's query and the kind it is made as, for a gate that answers without running the verb (a keyed replay).
+#[derive(Clone)]
+struct QueryCheck {
+    kind: VerbKind,
+    query: Arc<ParsedQuery>,
+}
+
+impl QueryCheck {
+    /// `None` for a query with nothing to admit, so the common call carries no check.
+    fn of(kind: VerbKind, query: &Arc<ParsedQuery>) -> Option<Self> {
+        (!query.is_trivial_for(kind)).then(|| Self { kind, query: query.clone() })
+    }
+}
+
+/// What stopped a claim hop: the query's refusal, or the claim's own outcome.
+enum ClaimStop {
+    Refused(InvokeError),
+    Outcome(IdemOutcome),
 }
 
 /// [`idem_gate`] inside an admission the caller keeps: the claim hop takes one permit, and the admission
-/// comes back with the claim so a start's second hop runs under the same slot and deadline.
+/// comes back with the claim so a start's second hop runs under the same slot and deadline. A `check` is
+/// judged in the claim hop before the claim, so a replay is never served to a call whose query is refused.
 async fn idem_gate_in(
     state: &Arc<AppState>,
     route: &str,
@@ -482,17 +513,28 @@ async fn idem_gate_in(
     adm: Admission,
     key: &str,
     http: bool,
+    check: Option<QueryCheck>,
 ) -> Result<(IdemClaim, Admission), Box<Response>> {
     let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
     let (st, ck2) = (state.clone(), ck);
-    let hop = starting_hop(adm, move || match st.shared.idem_claim(&ck2) {
-        IdemOutcome::Claimed => Ok(IdemClaim { state: st, ck: ck2, committed: false }),
-        other => Err(other),
+    let (route2, principal2) = (route.to_string(), principal.clone());
+    let hop = starting_hop(adm, move || {
+        if let Some(c) = &check {
+            let account = CostAccount::principal(principal2.label());
+            if let Some(e) = st.exec.query_refusal(&route2, c.kind, &principal2, &account, &c.query) {
+                return Err(ClaimStop::Refused(e));
+            }
+        }
+        match st.shared.idem_claim(&ck2) {
+            IdemOutcome::Claimed => Ok(IdemClaim { state: st, ck: ck2, committed: false }),
+            other => Err(ClaimStop::Outcome(other)),
+        }
     })
     .await;
     let outcome = match hop {
         Ok((Ok(claim), adm)) => return Ok((claim, adm)),
-        Ok((Err(outcome), _adm)) => outcome,
+        Ok((Err(ClaimStop::Refused(e)), _adm)) => return Err(Box::new(invoke_error_to_problem(route, e))),
+        Ok((Err(ClaimStop::Outcome(outcome)), _adm)) => outcome,
         Err(StartingHopError::Refused(r)) => return Err(Box::new(r.response(route))),
         Err(StartingHopError::Join(join)) => {
             // The panic text can carry store detail, so the client gets a fixed one.
@@ -637,6 +679,7 @@ pub(crate) async fn invoke_action(
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     deadline: Option<std::time::Instant>,
+    query: Arc<ParsedQuery>,
 ) -> Response {
     // M3: idempotency replay needs a STABLE identity, which an anonymous caller
     // does not have — every unauthenticated request shares the label "anonymous", so
@@ -654,12 +697,14 @@ pub(crate) async fn invoke_action(
             actor,
             write_scope,
             deadline,
+            query,
         )
         .await;
     };
     // The claim moves into the blocking closure, so it outlives a dropped request for as long as the
     // verb runs.
-    let mut claim = match idem_gate(state, route, &principal, &key, false).await {
+    let check = QueryCheck::of(VerbKind::Action, &query);
+    let mut claim = match idem_gate(state, route, &principal, &key, false, check).await {
         Ok(c) => c,
         Err(resp) => return *resp,
     };
@@ -1153,7 +1198,17 @@ pub(crate) async fn invoke_http_action(
         }
     }
     let claim = match idem.filter(|_| !principal.is_anonymous()) {
-        Some(key) => match idem_gate(state, route, &principal, &key, true).await {
+        Some(key) => match idem_gate(
+            state,
+            route,
+            &principal,
+            &key,
+            true,
+            // An accessor entry's undeclared names are the data plane's to refuse; a keyed write is not checked.
+            entry.raw_query().filter(|_| !entry.is_accessor()).and_then(|q| QueryCheck::of(VerbKind::Action, q)),
+        )
+        .await
+        {
             Ok(c) => Some(c),
             Err(resp) => return *resp,
         },
@@ -1351,6 +1406,27 @@ async fn webhook_pipeline(
     let key = v::resolve_key(cache, tag, &decl.secret, scheme).await.map_err(refuse)?;
     let mac =
         v::check_signature(&cfg.mac, cache, tag, &decl.secret, scheme, &parsed, body, key).await.map_err(refuse)?;
+    // A query the verb does not declare (a verify-gated verb declares none) is refused here, after the signature
+    // and before the replay identity is claimed, so a re-sent delivery with an added parameter is refused, not
+    // acknowledged as a replay.
+    if let Some(q) = entry.raw_query().filter(|q| !q.is_trivial_for(VerbKind::Action)) {
+        let (st, route2, principal2, q2) = (state.clone(), route.to_string(), principal.clone(), q.clone());
+        let account = crate::http_verb::webhook::account::CostAccount::webhook(owner);
+        let refused =
+            run_store_blocking(move || st.exec.query_refusal(&route2, VerbKind::Action, &principal2, &account, &q2))
+                .await;
+        match refused {
+            Ok(Some(e)) => {
+                audit("none", None);
+                return Err(Box::new(invoke_error_to_problem(route, e)));
+            }
+            Ok(None) => {}
+            Err(j) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "query check failed: {j}");
+                return Err(refuse(v::unavailable("secret-unavailable")));
+            }
+        }
+    }
     // Step 7: the identity is the verb's defining route, never the request's spelling.
     let id = v::replay_identity(defining.as_deref().unwrap_or(route), &decl.secret, &mac);
     // On PostgreSQL the claim is a round trip, so it runs in a blocking hop holding a claim-limiter permit under
@@ -1415,6 +1491,8 @@ struct AsyncStart {
     /// ADR-0187: the scope the start was made under; the continuation runs under it and a replay of the start names it.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     input: Vec<u8>,
+    /// The request's decoded query, admitted before an operation exists.
+    query: Arc<ParsedQuery>,
     claim: Option<IdemClaim>,
     /// ADR-0165 D4: the input stays charged to the body budget until the operation ends.
     charge: Option<Arc<crate::body_budget::Charge>>,
@@ -1427,7 +1505,7 @@ impl AsyncStart {
     /// spawned and the key committed in this same closure, so a request dropped mid-hop strands neither the
     /// operation nor the key. A refusal after a keyed claim releases it directly before the answer (D5).
     fn register(self) -> Response {
-        let Self { state, route, principal, actor, write_scope, input, mut claim, charge, rt } = self;
+        let Self { state, route, principal, actor, write_scope, input, query, mut claim, charge, rt } = self;
         let refuse = |claim: &mut Option<IdemClaim>, resp: Response| {
             if let Some(c) = claim.as_mut() {
                 c.release_inline();
@@ -1439,6 +1517,11 @@ impl AsyncStart {
         // is debited by the executor.
         if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
             return refuse(&mut claim, invoke_error_to_problem(&route, InvokeError::Quota(hit)));
+        }
+        // A refusal here is synchronous: no operation exists and no 202 is sent.
+        let account = CostAccount::principal(principal.label());
+        if let Some(e) = state.exec.query_refusal(&route, VerbKind::Action, &principal, &account, &query) {
+            return refuse(&mut claim, invoke_error_to_problem(&route, e));
         }
         let slot = match state.principal_inflight.try_acquire(&state, &principal, &route) {
             Ok(s) => s,
@@ -1550,6 +1633,7 @@ async fn continue_operation(
 
 /// Start an asynchronous action (F-4, AIP-151): register an operation, run the
 /// verb in the background, and respond 202 + Location + the accepted body.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_async(
     state: &Arc<AppState>,
     route: &str,
@@ -1560,6 +1644,7 @@ pub(crate) async fn start_async(
     // ADR-0187: the request's write scope; the operation keeps it for its whole run.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     idem: Option<String>,
+    query: Arc<ParsedQuery>,
 ) -> Response {
     // The share slot and one deadline cover every starting hop; the slot drops when they return, before the
     // run (ADR-0183 D3, D7).
@@ -1570,10 +1655,14 @@ pub(crate) async fn start_async(
     // The key is claimed before anything is registered, and the guard releases it on every refusal
     // below, so a retry after a quota or saturation refusal is not stuck behind a pending claim.
     let (claim, adm) = match idem.filter(|_| !principal.is_anonymous()) {
-        Some(key) => match idem_gate_in(state, route, &principal, adm, &key, false).await {
-            Ok((c, adm)) => (Some(c), adm),
-            Err(resp) => return *resp,
-        },
+        Some(key) => {
+            match idem_gate_in(state, route, &principal, adm, &key, false, QueryCheck::of(VerbKind::Action, &query))
+                .await
+            {
+                Ok((c, adm)) => (Some(c), adm),
+                Err(resp) => return *resp,
+            }
+        }
         None => (None, adm),
     };
     // A refusal here is after the claim, so the claim is released and awaited before the answer.
@@ -1592,6 +1681,7 @@ pub(crate) async fn start_async(
         actor,
         write_scope,
         input: body.to_vec(),
+        query,
         claim,
         charge: crate::body_budget::current_charge(),
         rt: tokio::runtime::Handle::current(),

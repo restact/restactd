@@ -1,5 +1,5 @@
 //! The op interpreter both probe fixtures share: `examples/http-probe` (what the HTTP Verbs checks deploy) and
-//! `examples/http-probe-gated` include this file. Its input is a JSON array of ops, run in order, or
+//! `examples/http-probe-gated` and `examples/http-probe-query` include this file. Its input is a JSON array of ops, run in order, or
 //! `{"ops": [...]}` for a caller that can only send an object (the MCP facet's `invoke_verb`); the payload it
 //! returns is the text the `body` and `compose` ops append.
 //!
@@ -25,6 +25,12 @@
 //!   {"op":"remove","name":..}                          -> object.remove
 //!   {"op":"remove-at","path":..,"name":..}             -> object.remove-at
 //!   {"op":"set-bytes-at","path":..,"content_type":..,"data":<string>} -> object.set-bytes-at(path, content_type, data bytes)
+//!
+//! The query ops compile only under the `query` feature and only `http-probe-query` has them: a server without
+//! `verb-http-query` refuses a component that imports them, so no other probe may.
+//!
+//!   {"op":"query","name":..}                           -> append request.query(name) (nothing when absent), or ERR:<code>:<message>;
+//!   {"op":"query-all","name":..}                       -> append "[" + request.query-all(name) joined by "|" + "]", or ERR:<code>:<message>;
 //!
 //! A setter, write or compose that fails does not stop the script: `ERR:<code>:<message>;` is
 //! appended and the run goes on.
@@ -150,6 +156,17 @@ pub fn run(input: Payload) -> Result<Payload, InvocationError> {
             "header" => match request::header(text(op, "name")?) {
                 Ok(Some(v)) => out.extend_from_slice(v.as_bytes()),
                 Ok(None) => {}
+                Err(e) => note(&mut out, &e.code, &e.message),
+            },
+            #[cfg(feature = "query")]
+            "query" => match request::query(text(op, "name")?) {
+                Ok(Some(v)) => out.extend_from_slice(v.as_bytes()),
+                Ok(None) => {}
+                Err(e) => note(&mut out, &e.code, &e.message),
+            },
+            #[cfg(feature = "query")]
+            "query-all" => match request::query_all(text(op, "name")?) {
+                Ok(v) => out.extend_from_slice(format!("[{}]", v.join("|")).as_bytes()),
                 Err(e) => note(&mut out, &e.code, &e.message),
             },
             "trap" => unreachable!("http-probe was asked to trap"),

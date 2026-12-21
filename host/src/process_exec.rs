@@ -163,6 +163,10 @@ pub struct WireHttpEntry {
     /// does not filter them again: the pin guarantees it runs the record the parent resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<(String, String)>,
+    /// The query pairs the verb declared, as the parent admitted them, for a route or accessor entry. Never the
+    /// raw query: an undeclared value does not enter the worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query: Vec<(String, String)>,
 }
 
 /// The response a worker's root frame assembled, which the parent checks again against its own record
@@ -265,16 +269,13 @@ impl HttpRun {
         let may_execute = pinned.as_ref().is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &readers));
         let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
             Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => {
-                entry.extracted(decl)
+                entry.extracted(decl, VerbKind::from_str(&p.rec.kind))
             }
-            _ => entry.extracted(&crate::http_verb::HttpDecl::default()),
+            _ => Ok(entry.unextracted()),
         };
         let (entry, refusal) = match selected {
             Ok(e) => (e, None),
-            Err(r) => (
-                entry.extracted(&crate::http_verb::HttpDecl::default()).map_err(InvokeError::from)?,
-                Some(InvokeError::from(r)),
-            ),
+            Err(r) => (entry.unextracted(), Some(r)),
         };
         let rules = pinned.as_ref().and_then(|p| {
             let h = p.rec.http.as_ref()?;
@@ -295,6 +296,7 @@ impl HttpRun {
                 pin: pinned.map(|p| p.digest),
                 redirect_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
                 fields: entry.fields().to_vec(),
+                query: entry.query().to_vec(),
             },
             rules,
             produces,
@@ -1971,6 +1973,17 @@ impl Executor for ProcessExecutor {
     }
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
         self.inner.resolve_defining_route(route)
+    }
+    // The parent holds the registry and the quota ledger, so no worker round trip is made.
+    fn query_refusal(
+        &self,
+        route: &str,
+        required: VerbKind,
+        principal: &Principal,
+        account: &CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<InvokeError> {
+        self.inner.query_refusal(route, required, principal, account, q)
     }
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         self.inner.verb_policy(route)
@@ -6694,6 +6707,7 @@ mod tests {
                     pin: None,
                     redirect_origins: Vec::new(),
                     fields: Vec::new(),
+                    query: Vec::new(),
                 },
                 rules: Some(crate::http_verb::frame::FrameRules {
                     kind: VerbKind::Action,
@@ -6702,6 +6716,7 @@ mod tests {
                     listed_origins: Vec::new(),
                     declared_types: Vec::new(),
                     request_headers: Vec::new(),
+                    request_query: Vec::new(),
                 }),
                 produces: None,
                 refusal: None,

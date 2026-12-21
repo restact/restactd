@@ -54,7 +54,7 @@ The descriptor identifies the verb by `name`, `kind`, `binding` and `sourceMedia
 - `callGraph` lists the declared calls with the kind recorded when the calling verb was saved. `requiresFeatures` lists any features it requires.
 - `capabilities` gives the world, interfaces, `networkAccess` and limits. For scripts the interfaces reflect the grants made at deployment. Native verbs have a time limit (`maxDurationSeconds`). Uploaded verbs also have `maxComputeUnits` and `maxMemoryBytes`.
 - `runsAs: "owner"` signals a change of authority. The `invoker` flag indicates a grant to read the original caller’s identifier. See [Identity and authority](identity-and-authority.md).
-- When present, `inputSchema`, `outputSchema` and `produces` describe inputs and outputs. An HTTP verb’s `httpVerb` lists its own `requestHeaders`, response types and redirect policy. A verified webhook exposes only `verify.scheme` for verification.
+- When present, `inputSchema`, `outputSchema` and `produces` describe inputs and outputs. An HTTP verb’s `httpVerb` lists its own `requestHeaders`, `requestQuery`, response types and redirect policy. A verified webhook exposes only `verify.scheme` for verification.
 
 Discovery omits each declared data property's default value and access lists.
 

@@ -383,6 +383,9 @@ pub(crate) mod http_verb_entries_tests;
 // Discovery and OpenAPI for HTTP-shaped verbs: `service.httpVerbs`, `httpVerb`, the worlds and the statuses.
 #[cfg(test)]
 pub(crate) mod http_verb_discovery_tests;
+pub(crate) mod http_verb_query_tests;
+// Compiles only once host/src/query_params.rs exists.
+pub(crate) mod query_params_tests;
 
 // Webhook verification at deployment.
 #[cfg(test)]

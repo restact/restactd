@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::http_probe::{gated_probe_bytes, probe_bytes};
+use super::http_probe::{gated_probe_bytes, probe_bytes, query_probe_bytes};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -134,6 +134,21 @@ fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
         ("compose", &["invoke"]),
     ]);
     assert_eq!(got, all, "examples/http-probe-gated lost or gained an import");
+}
+
+/// The query conformance fixture adds `request.query` and `query-all` (`verb-http-query`) to the base probe and imports
+/// nothing behind any other token, so a server that advertises `verb-http-query` alone accepts it.
+#[test]
+fn the_query_probe_imports_only_the_query_reads_beyond_the_base_probe() {
+    let got = plugin_imports(&query_probe_bytes());
+    let allowed = want(&[
+        ("types", &[]),
+        ("request", &["method", "header", "query", "query-all"]),
+        ("response", &["set-status", "set-header", "set-content-type"]),
+        ("object", &["set", "set-at"]),
+        ("compose", &["invoke"]),
+    ]);
+    assert_eq!(got, allowed, "examples/http-probe-query lost or gained an import");
 }
 
 /// The write-scope conformance fixture: `object` only, no `event`, no gated object function.

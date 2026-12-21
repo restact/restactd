@@ -188,6 +188,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
             "The guest contract",
             "Deployment parameters",
             "Request access",
+            "Declared query parameters",
             "Response control",
             "Status",
             "Response header fields",
@@ -395,6 +396,10 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/OBJBIND-TOKEN",
     "CORE/QINPUT-01",
     "CORE/QINPUT-02",
+    "CORE/QUERY-01",
+    "CORE/QUERY-02",
+    "CORE/QUERY-03",
+    "CORE/QUERY-04",
     "CORE/RES-01",
     "CORE/RES-02",
     "CORE/RES-03",
@@ -527,6 +532,12 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-MCP-BINARY",
     "OPT/HTTPV-MCP-RESPONSE",
     "OPT/HTTPV-REQUEST-ACCESS",
+    "OPT/HTTPV-QUERY-DEPLOY",
+    "OPT/HTTPV-QUERY-DISCOVERY",
+    "OPT/HTTPV-QUERY-FRAMES",
+    "OPT/HTTPV-QUERY-READ",
+    "OPT/HTTPV-QUERY-REFUSE",
+    "OPT/HTTPV-QUERY-STAR",
     "OPT/HTTPV-REQUEST-FRAMES",
     "OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS",
     "OPT/HTTPV-SETTER-STICKY",
@@ -972,7 +983,7 @@ fn restactd_defined_rows_allowlist_and_profile_exclusion() {
 }
 
 /// The HTTP Verbs extension's checks, each with the section of `draft-byrd-restact-http-verbs-00`.
-const HTTP_VERB_ROWS: [(&str, &str); 22] = [
+const HTTP_VERB_ROWS: [(&str, &str); 28] = [
     ("OPT/HTTPV-ABSENT", "Feature tokens and absent servers"),
     ("OPT/HTTPV-ASYNC", "Other entries"),
     ("OPT/HTTPV-CACHING", "Caching and validators"),
@@ -991,6 +1002,12 @@ const HTTP_VERB_ROWS: [(&str, &str); 22] = [
     ("OPT/HTTPV-MCP-RESPONSE", "Other entries"),
     ("OPT/HTTPV-REQUEST-ACCESS", "Request access"),
     ("OPT/HTTPV-REQUEST-FRAMES", "Request access"),
+    ("OPT/HTTPV-QUERY-DEPLOY", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-DISCOVERY", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-FRAMES", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-READ", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-REFUSE", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-STAR", "Declared query parameters"),
     ("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", "The guest contract"),
     ("OPT/HTTPV-SETTER-STICKY", "The guest contract"),
     ("OPT/HTTPV-STATUS-BASELINE", "Status"),
@@ -1060,7 +1077,9 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
 }
 
 /// An op of the probe fixture that needs more than `verb-http-handler`, with the token that grants it.
-const HTTPV_GATED_OPS: [(&str, &str); 5] = [
+const HTTPV_GATED_OPS: [(&str, &str); 7] = [
+    ("query", "verb-http-query"),
+    ("query-all", "verb-http-query"),
     ("publish", "event-subscriptions"),
     ("set-bytes-at", "object-binary-write"),
     ("set-at-if", "object-cas"),

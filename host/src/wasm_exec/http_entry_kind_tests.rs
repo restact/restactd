@@ -109,6 +109,16 @@ impl Executor for RecordExec {
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
         self.inner.resolve_defining_route(route)
     }
+    fn query_refusal(
+        &self,
+        route: &str,
+        required: crate::wasm_exec::VerbKind,
+        principal: &crate::auth::Principal,
+        account: &crate::http_verb::webhook::account::CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<crate::wasm_exec::InvokeError> {
+        self.inner.query_refusal(route, required, principal, account, q)
+    }
     fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> {
         self.inner.verb_policy(route)
     }
@@ -376,6 +386,10 @@ impl Executor for RecordExec {
 }
 
 fn plant(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind) {
+    plant_requiring(exec, object, verb, kind, Vec::new());
+}
+
+fn plant_requiring(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, requires: Vec<String>) {
     exec.ctx.registry.insert(
         object,
         verb,
@@ -399,8 +413,10 @@ fn plant(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind) {
             source_sha256: None,
             produces: None,
             description: None,
-            requires: Vec::new(),
+            requires,
             http: Some(HttpDecl {
+                request_query: Vec::new(),
+                request_query_any: false,
                 request_headers: vec!["x-github-event".to_string()],
                 produces: Vec::new(),
                 redirects: Redirects::None,
@@ -489,4 +505,32 @@ async fn an_http_get_accessor_is_dispatched_with_an_accessor_entry_and_none_of_t
     assert_eq!(s.kind, EntryKind::Accessor);
     assert_eq!(s.fields, 0);
     assert_eq!(s.ctx_header, None, "the GET accessor's request context holds no x-github-event");
+}
+
+/// A verb the server holds (it requires a feature the host no longer advertises) answers 501 at the run, with or
+/// without an added query parameter, so the parameter check defers to it. The control, with the token advertised,
+/// shows the parameter is otherwise refused.
+/// Kills: a query refusal that answers 400 for a held verb.
+#[test]
+fn a_held_verb_is_not_refused_a_query_parameter() {
+    use crate::auth::Principal;
+    use crate::http_verb::webhook::account::CostAccount;
+    use crate::query_params::ParsedQuery;
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
+    let object = format!("{}/m", uniq("t2cs2"));
+    plant_requiring(&exec, &object, "act", VerbKind::Action, vec!["verb-http-query".to_string()]);
+    let route = format!("{object}:act");
+    let alice = Principal { subject: Some("alice".into()), ..Default::default() };
+    let account = CostAccount::principal(alice.label());
+    let q = ParsedQuery::parse("zz=1");
+    exec.set_advertised_features(Arc::new(std::collections::BTreeSet::from(["verb-http-query".to_string()])));
+    assert!(
+        exec.query_refusal(&route, VerbKind::Action, &alice, &account, &q).is_some(),
+        "control: refused when advertised"
+    );
+    exec.set_advertised_features(Arc::new(std::collections::BTreeSet::new()));
+    assert!(
+        exec.query_refusal(&route, VerbKind::Action, &alice, &account, &q).is_none(),
+        "a held verb is left to the 501"
+    );
 }

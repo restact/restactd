@@ -543,7 +543,8 @@ fn llm_dataclass() -> MontyObject {
     MontyObject::class_instance(host_class("Llm", LLM_CLASS), MontyUuid::from_u128(LLM_INSTANCE), [])
 }
 
-/// `request` resolves to this host class instance (ADR-0161 D6): `.method()` and `.header(name)`.
+/// `request` resolves to this host class instance (ADR-0161 D6): `.method()`, `.header(name)`, `.query(name)`
+/// and `.query_all(name)`.
 fn request_dataclass() -> MontyObject {
     MontyObject::class_instance(host_class("Request", REQUEST_CLASS), MontyUuid::from_u128(REQUEST_INSTANCE), [])
 }
@@ -1084,6 +1085,17 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
             Ok(v) => ret(opt_string_to_obj(v)),
             Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
         }),
+        // request.query(name) / request.query_all(name): the host checks the name against the verb's request_query.
+        "query" if on(REQUEST_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| match request::query(&n) {
+            Ok(v) => ret(opt_string_to_obj(v)),
+            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+        }),
+        "query_all" if on(REQUEST_INSTANCE) => {
+            with_strs(function_name, args, ["name"], |[n]| match request::query_all(&n) {
+                Ok(v) => ret(string_list(v)),
+                Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+            })
+        }
         "set_status" if on(RESPONSE_INSTANCE) => set_status_call(args),
         "set_header" if on(RESPONSE_INSTANCE) => {
             with_strs(function_name, args, ["name", "value"], |[n, v]| unit_result(response::set_header(&n, &v)))
@@ -1882,6 +1894,8 @@ mod tests {
             "method",
             "path",
             "query",
+            "query",
+            "query_all",
             "remove",
             "remove_at",
             "remove_bytes",
@@ -1942,6 +1956,8 @@ mod tests {
             ("path", "on(OBJ_INSTANCE)"),
             ("publish", "bare"),
             ("query", "on(OBJ_INSTANCE)"),
+            ("query", "on(REQUEST_INSTANCE)"),
+            ("query_all", "on(REQUEST_INSTANCE)"),
             ("remove", "on(OBJ_INSTANCE)"),
             ("remove_at", "on(OBJ_INSTANCE)"),
             ("remove_bytes", "on(OBJ_INSTANCE)"),

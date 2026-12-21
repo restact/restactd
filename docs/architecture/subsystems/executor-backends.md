@@ -3,6 +3,7 @@ slug: executor-backends
 name: 'Executor and store backends: in-process vs process isolation; Mem/Fs/Postgres'
 sources:
   - path: host/src/executors.rs
+  - path: host/src/query_params.rs
   - path: host/src/process_exec.rs
   - path: host/src/lib.rs
   - path: host/src/worker.rs
@@ -146,6 +147,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   charge rule bounds what one request's tree keeps loaded. The parent itself retains only the pinned runners and the
   data-plane hook trees (the writer's key), because `set_warm_on_deploy(false)` stops its deploy from loading an
   upload it will not run; every invocation and capability-write hook runs in a worker (ADR-0168, `wasm_exec/pre_cache.rs`).
+
+`Executor::query_refusal` (ADR-0207) keeps the undeclared-query refusal in step: the in-process executor answers it from its registry and quota ledger, and `ProcessExecutor` delegates to its parent-side `inner`, so no worker round trip is made and both backends answer alike.
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the

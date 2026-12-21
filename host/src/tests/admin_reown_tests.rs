@@ -1995,6 +1995,16 @@ impl Executor for ConflictExec {
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
         self.inner.resolve_defining_route(route)
     }
+    fn query_refusal(
+        &self,
+        route: &str,
+        required: crate::wasm_exec::VerbKind,
+        principal: &crate::auth::Principal,
+        account: &crate::http_verb::webhook::account::CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<crate::wasm_exec::InvokeError> {
+        self.inner.query_refusal(route, required, principal, account, q)
+    }
     fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> {
         self.inner.verb_policy(route)
     }

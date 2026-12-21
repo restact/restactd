@@ -163,6 +163,8 @@ wasmtime::component::bindgen!({
         // A source-language verb deployed without `http=true` ends the invocation on any call of these.
         "rest-act:plugin/request.method": trappable,
         "rest-act:plugin/request.header": trappable,
+        "rest-act:plugin/request.query": trappable,
+        "rest-act:plugin/request.query-all": trappable,
         "rest-act:plugin/response.set-status": trappable,
         "rest-act:plugin/response.set-header": trappable,
         "rest-act:plugin/response.set-content-type": trappable,
@@ -5390,6 +5392,14 @@ impl rest_act::plugin::request::Host for HostState {
         self.script_http_guard(crate::http_verb::frame::HttpCall::RequestHeader)?;
         Ok(self.http_frame().call_header(&name).map_err(|d| ie("invalid-input", d)))
     }
+    fn query(&mut self, name: String) -> wasmtime::Result<std::result::Result<Option<String>, InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::RequestQuery)?;
+        Ok(self.http_frame().call_query(&name).map_err(|d| ie("invalid-input", d)))
+    }
+    fn query_all(&mut self, name: String) -> wasmtime::Result<std::result::Result<Vec<String>, InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::RequestQueryAll)?;
+        Ok(self.http_frame().call_query_all(&name).map_err(|d| ie("invalid-input", d)))
+    }
 }
 
 impl HostState {
@@ -5497,6 +5507,7 @@ pub(crate) fn record_frame_rules(
         listed_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
         declared_types: produces.into_iter().chain(h.produces.iter()).cloned().collect(),
         request_headers: h.request_headers.clone(),
+        request_query: h.request_query.clone(),
     }
 }
 
@@ -5761,6 +5772,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // must be exhaustive.
         InvokeError::Remote { code, detail, .. } => ie(&code, detail),
         InvokeError::BadRequest(m) => ie("invalid-input", m),
+        InvokeError::BadParameter { detail, .. } => ie("invalid-input", detail),
         InvokeError::Trap(m) => ie("trap", m),
         // A store fault or unresolvable governing policy (restact#205) reaches a
         // guest through the synchronous `set-at` and `require_resolved` in
@@ -8084,13 +8096,13 @@ impl WasmtimeExecutor {
         // refusal never tells another caller what a verb declares (ADR-0161 D12). The raw map goes no further.
         let extracted;
         let entry = match (entry, dv.http.as_ref()) {
-            (Some(e), Some(decl)) if may_execute => match e.extracted(decl) {
+            (Some(e), Some(decl)) if may_execute => match e.extracted(decl, dv.kind) {
                 Ok(x) => {
                     extracted = x;
                     Some(&extracted)
                 }
                 Err(r) => {
-                    let result = Err(InvokeError::from(r));
+                    let result = Err(r);
                     record_outcome(&result);
                     return result;
                 }

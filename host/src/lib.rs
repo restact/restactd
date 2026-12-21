@@ -127,6 +127,7 @@ mod openapi_doc;
 mod pg;
 mod policy;
 mod process_exec;
+mod query_params;
 mod quota;
 mod registrations;
 mod registry;

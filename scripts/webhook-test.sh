@@ -197,6 +197,28 @@ main_cells() { # main_cells <label> <iso>
   replay_hdr && ok "[$p] ... is the replay" || bad "[$p] ... must carry the replay header: $RH"
   chk "[$p] exactly one write persists" "$(count fl)" 1
 
+  say "[$p] a verify-gated route takes no query parameter (restactd#2206)"
+  route qv github "$RUN" || return 1
+  nb; local qvbody="$BF" okcode
+  ghdl "qv:recv?x=1" "$qvbody"; expect_status "[$p] a correctly signed delivery carrying an undeclared parameter is 400" 400
+  has "[$p] ... naming the parameter" "'x'" "$RB"
+  ghdl qv:recv "$qvbody"; expect_status "[$p] the refused delivery claimed nothing: the same delivery without the parameter runs" 200
+  has "[$p] ... and the verb ran once" 'ran:1' "$RB"
+  ghdl "qv:recv?x=1" "$qvbody"; expect_status "[$p] a re-sent accepted delivery with an added parameter is 400, not the replay" 400
+  replay_hdr && bad "[$p] the 400 must not carry the replay header: $RH" || ok "[$p] ... and it is not the replay"
+  chk "[$p] the verb did not run again" "$(count qv)" 1
+  nb; qvbody="$BF"
+  dl /act/qv:recv "$qvbody" -H "x-hub-signature-256: sha256=$(printf '%064d' 0)" -H 'x-github-event: push'; okcode="$RS"
+  dl "/act/qv:recv?x=1" "$qvbody" -H "x-hub-signature-256: sha256=$(printf '%064d' 0)" -H 'x-github-event: push'
+  [ "$okcode" != 400 ] && chk "[$p] a bad signature is answered the same with or without a parameter (the signature comes first)" "$RS" "$okcode" || bad "[$p] control: a bad signature must not be 400 ($okcode)"
+  for rq in tag '*'; do
+    local dq; dq="$(curl -gs --max-time 30 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RUN" \
+      "$B/act/modules?verb=qv:other&kind=action&exec=public&http=true&verify=github&verify_secret=ws/1/secrets/qv&lang=text/javascript&runs_as=owner&wall_ms=30000&request_query=$rq")"
+    chk "[$p] verify with request_query=$rq is refused at deploy (400)" "$(status_of "$dq")" 400
+    has "[$p] ... naming request_query" 'request_query' "$dq"
+    has "[$p] ... and verify" 'verify' "$dq"
+  done
+
   say "[$p] a 422 from the verb releases the claim"
   route rl github "$GATED" || return 1
   nb; ghdl rl:recv "$BF"; expect_status "[$p] the first delivery, the verb answering 422" 422

@@ -467,7 +467,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                                                 &h.method, &h.kind, &h.fields,
                                             ) {
                                                 Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false, false),
-                                                Ok(mut entry) => {
+                                                Ok(entry) => {
+                                                    let mut entry = entry.with_declared_query(&h.query);
                                                     if let Some(a) = &h.cost_account {
                                                         entry = entry.with_account(a.clone());
                                                     }

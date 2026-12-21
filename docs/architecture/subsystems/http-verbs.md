@@ -6,6 +6,7 @@ sources:
   - path: host/src/http_verb/response.rs
   - path: host/src/http_verb/frame.rs
   - path: host/src/http_verb/request.rs
+  - path: host/src/query_params.rs
   - path: host/src/invoke.rs
   - path: host/src/server/dispatch.rs
   - path: host/src/wasm_exec.rs
@@ -275,6 +276,8 @@ and `HttpEntry::from_wire` refuses an unknown kind. The root frame holds the pai
 `HttpFrame::call_header` answers a declared name from them and any other name with an `invalid-input` that names
 the call and `request_headers`. At boot `warn_lowered_ceiling` logs a `warning:` per stored verb whose names the
 ceiling no longer holds.
+
+Declared query parameters (ADR-0207) follow the same pattern with one more layer. `query_params.rs` parses the raw query once (`ParsedQuery`, repeats kept in order) and `admit` decides: `input` on a function, a declared name kept, `*` drops the rest, anything else (and `access_token`, a `_` name, `input` on an action) refused as `InvokeError::BadParameter` (`400`, `errors[0].source.parameter`). The request-only names are refused at the top of the invocation arm in `dispatch.rs`; every verb-dependent refusal runs after execute, kind and quota through `Executor::query_refusal` in the blocking hop of each path that can answer without running the verb (plain call, the keyed claim hop before the claim and replay, the async start, the verify-gated pipeline before the replay claim), and `HttpEntry::extracted` admits again against the pinned record. A route or accessor entry carries the declared pairs only (`WireHttpEntry.query`); the worker never sees the raw query. `HttpFrame::call_query`/`call_query_all` answer from `FrameRules.request_query`, and only the root frame holds pairs. A bare-path accessor entry selects its declared names and drops the rest until restactd#2255.
 
 The `/mcp` facet's `invoke_verb` is the second caller: it builds an `HttpEntry` of the facet kind, with no request
 header fields, and `http_verb_response` marks the response `HttpVerbResponse` (crate-private) so `mcp_facet.rs`

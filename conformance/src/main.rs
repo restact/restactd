@@ -14,9 +14,9 @@
 //! Config (env): `RESTACT_BASE_URL` (default http://127.0.0.1:8080),
 //! `RESTACT_CONFORMANCE_TOKEN` (bearer), `RESTACT_CONFORMANCE_NO_SETUP=1` to skip
 //! deploying fixtures (assume they exist), and fixture component paths
-//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_HTTP` / `RESTACT_FIX_OBJPROBE` / `RESTACT_FIX_OBJPROBE_EVENT` /
+//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_HTTP` / `RESTACT_FIX_HTTP_QUERY` / `RESTACT_FIX_OBJPROBE` / `RESTACT_FIX_OBJPROBE_EVENT` /
 //! `RESTACT_FIX_BYTES` / `RESTACT_FIX_COUNTER`; unset, each falls back to `<exe dir>/../share/restact-conformance/fixtures/` (`demo.wasm`,
-//! `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `obj_probe_wscope_sdk.wasm`, `obj_probe_sdk.wasm`, `bytes_sdk.wasm`, `counter.js`).
+//! `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `http_probe_query.wasm`, `obj_probe_wscope_sdk.wasm`, `obj_probe_sdk.wasm`, `bytes_sdk.wasm`, `counter.js`).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -464,6 +464,7 @@ fn fix_path(var: &str) -> Option<std::path::PathBuf> {
         "RESTACT_FIX_NET" => "netizen.wasm",
         "RESTACT_FIX_COUNTER" => "counter.js",
         "RESTACT_FIX_HTTP" => "http_probe.wasm",
+        "RESTACT_FIX_HTTP_QUERY" => "http_probe_query.wasm",
         "RESTACT_FIX_OBJPROBE" => "obj_probe_wscope_sdk.wasm",
         "RESTACT_FIX_OBJPROBE_EVENT" => "obj_probe_sdk.wasm",
         "RESTACT_FIX_BYTES" => "bytes_sdk.wasm",
@@ -1789,6 +1790,64 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/METH-02", Must, |c| status(&c.send("POST", "/act/conf:wc", &[], Some(b"a b"))?, 405));
     r.run("CORE/METH-03", Must, |c| status(&c.send("GET", "/act/conf:run", &[], None)?, 405));
+    // Query parameters: a verb takes only the names the draft admits, and a refused request does not run it. A name
+    // that depends on the verb is not refused for a route that does not exist.
+    r.run("CORE/QUERY-01", Must, |c| {
+        let base = qin("/act/conf:wc", "alpha beta");
+        status(&c.send("GET", &base, &[], None)?, 200)
+            .map_err(|e| format!("control, a function with only input: {e}"))?;
+        let f = c.send("GET", &format!("{base}&zz=1"), &[], None)?;
+        vnd_problem(&f, 400, "invalid-input").map_err(|e| format!("a function with an undeclared name: {e}"))?;
+        detail_names(&f, "zz")?;
+        if f.body.contains("\"2\"") && !f.body.contains("restact_code") {
+            return Err("the verb ran: the refusal carries its answer".into());
+        }
+        status(&c.send("POST", "/act/conf:run", &[], Some(b"echo hi"))?, 200)
+            .map_err(|e| format!("control, an action with no query: {e}"))?;
+        let a = c.send("POST", "/act/conf:run?zz=1", &[], Some(b"echo hi"))?;
+        vnd_problem(&a, 400, "invalid-input").map_err(|e| format!("an action with an undeclared name: {e}"))?;
+        detail_names(&a, "zz")?;
+        if a.body.contains("hi") && !a.body.contains("restact_code") {
+            return Err("the verb ran: the refusal carries its answer".into());
+        }
+        // A declared-looking name beside input is no excuse, and the first offender is named.
+        let both = c.send("GET", &format!("{base}&yy=1&zz=2"), &[], None)?;
+        vnd_problem(&both, 400, "invalid-input")?;
+        detail_names(&both, "yy")
+    });
+    r.run("CORE/QUERY-02", Must, |c| {
+        let base = qin("/act/conf:wc", "alpha beta");
+        for (q, name) in [
+            ("access_token=conf-secret-value", "access_token"),
+            ("_x=1", "_x"),
+            ("%5Fx=1", "_x"),
+            ("access%5Ftoken=conf-secret-value", "access_token"),
+        ] {
+            for (method, path, body) in
+                [("GET", format!("{base}&{q}"), None), ("POST", format!("/act/conf:run?{q}"), Some(&b"echo hi"[..]))]
+            {
+                let r = c.send(method, &path, &[], body)?;
+                vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{method} ?{q}: {e}"))?;
+                detail_names(&r, name).map_err(|e| format!("{method} ?{q}: {e}"))?;
+                if r.body.contains("conf-secret-value") {
+                    return Err(format!("{method} ?{q}: the refusal echoes the credential: {}", truncate(&r.body)));
+                }
+            }
+        }
+        Ok(())
+    });
+    r.run("CORE/QUERY-03", Must, |c| {
+        let r = c.send("POST", "/act/conf:run?input=hi", &[], Some(b"echo hi"))?;
+        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("input on an action: {e}"))?;
+        detail_names(&r, "input")
+    });
+    r.run("CORE/QUERY-04", Must, |c| {
+        // The refusal that depends on the verb comes after resolution: an unrouted path answers as it would without the name.
+        status(&c.send("GET", "/act/no:such?zz=1", &[], None)?, 404).map_err(|e| format!("GET: {e}"))?;
+        status(&c.send("POST", "/act/no:such?zz=1", &[], Some(b"x"))?, 404).map_err(|e| format!("POST: {e}"))?;
+        // The kind check comes before it too: a POST to a function is 405 whatever the query holds.
+        status(&c.send("POST", "/act/conf:wc?zz=1", &[], Some(b"a b"))?, 405)
+    });
     // RFC 9110 15.5.6: a 405 MUST carry an Allow header listing the permitted
     // methods; OPTIONS on the same path reports the same set.
     r.run("CORE/METH-08", Should, |c| {
@@ -5987,6 +6046,23 @@ fn httpv_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Res
     )
 }
 
+/// `httpv_upload` of the fixture that also imports `request.query` and `query-all` (`RESTACT_FIX_HTTP_QUERY`); only a check that reads a parameter needs it.
+fn httpq_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Resp, String> {
+    let wasm = fixture("RESTACT_FIX_HTTP_QUERY")?;
+    c.send(
+        "POST",
+        &format!("/act/modules?verb={route}&kind={kind}{params}"),
+        &[("content-type", "application/wasm")],
+        Some(&wasm),
+    )
+}
+
+/// `httpv_deploy` of the query fixture.
+fn httpq_deploy(c: &Client, route: &str, kind: &str, params: &str) -> Result<(), String> {
+    let r = httpq_upload(c, route, kind, &format!("&http=true{params}"))?;
+    status(&r, 201).map_err(|e| format!("deploying {route}: {e}"))
+}
+
 /// Deploys the probe as an HTTP verb; `params` adds to `http=true`.
 fn httpv_deploy(c: &Client, route: &str, kind: &str, params: &str) -> Result<(), String> {
     let r = httpv_upload(c, route, kind, &format!("&http=true{params}"))?;
@@ -6458,6 +6534,11 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, 
         }
         Ok(())
     })
+}
+
+/// Runs a function probe with more query after `?input=`; `extra` starts with `&` and is sent as written.
+fn httpv_fn_q(c: &Client, route: &str, ops: &serde_json::Value, extra: &str) -> Result<Resp, String> {
+    c.send("GET", &format!("/act/{route}?input={}{extra}", form_enc(&ops.to_string())), &[], None)
 }
 
 fn http_verb_checks(r: &mut Runner, disc: &Resp) {
@@ -7371,6 +7452,185 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         });
     } else {
         r.absent("OPT/HTTPV-REQUEST-FRAMES", "composition");
+    }
+
+    // Declared query parameters (feature `verb-http-query`): a verb declares the names it reads in `request_query`; the probe's
+    // `query` op appends request.query(name) (nothing when absent, or ERR:<code>:<message>;) and `query-all`
+    // appends every value, in order, as "[" + values joined by "|" + "]".
+    let has_query = r.features.contains("verb-http-query");
+    // The query ops need `request.query`, which a server without the token refuses at upload, so they ride a second
+    // fixture (`RESTACT_FIX_HTTP_QUERY`; a check SKIPs when it is unset) and the base probe stays deployable everywhere.
+    if has_query {
+        r.run("OPT/HTTPV-QUERY-READ", tok, |c| {
+            httpq_deploy(c, "httpv-qr:fn", "function", "&request_query=tag,n")?;
+            httpq_deploy(c, "httpv-qr:act", "action", "&request_query=tag,n")?;
+            let ops = serde_json::json!([
+                {"op": "query", "name": "tag"}, {"op": "body", "value": "|"}, {"op": "query-all", "name": "tag"}
+            ]);
+            let want = [("&tag=a&tag=b", "a|[a|b]"), ("", "|[]"), ("&tag=a+b%20c", "a b c|[a b c]"), ("&tag", "|[]")];
+            for (q, body) in want {
+                let r = httpv_fn_q(c, "httpv-qr:fn", &ops, q)?;
+                httpv_status(&r, 200, &format!("a function with {q:?}"))?;
+                if r.body != body {
+                    return Err(format!("{q:?}: want {body:?}, got {:?}", r.body));
+                }
+            }
+            let h = [("content-type", "application/json")];
+            let r = c.send("POST", "/act/httpv-qr:act?tag=x&n=1", &h, Some(ops.to_string().as_bytes()))?;
+            httpv_status(&r, 200, "an action")?;
+            if r.body != "x|[x]" {
+                return Err(format!("an action reads its declared parameter: {:?}", r.body));
+            }
+            // A function keeps input beside a declared name.
+            let r =
+                c.send("GET", &format!("/act/httpv-qr:fn?input={}&tag=z", form_enc(&ops.to_string())), &[], None)?;
+            httpv_status(&r, 200, "input beside a declared name")?;
+            if r.body != "z|[z]" {
+                return Err(format!("input beside a declared name: {:?}", r.body));
+            }
+            Ok(())
+        });
+        r.run("OPT/HTTPV-QUERY-REFUSE", tok, |c| {
+            httpv_deploy(c, "httpv-qx:fn", "function", "&request_query=tag")?;
+            httpv_deploy(c, "httpv-qx:act", "action", "&request_query=tag")?;
+            let ops = serde_json::json!([{"op": "body", "value": "httpv-q-ran-marker"}]);
+            let refused = |r: &Resp, name: &str, what: &str| -> Result<(), String> {
+                vnd_problem(r, 400, "invalid-input").map_err(|e| format!("{what}: {e}"))?;
+                detail_names(r, name).map_err(|e| format!("{what}: {e}"))?;
+                if r.body.contains("httpv-q-ran-marker") {
+                    return Err(format!("{what}: the verb ran"));
+                }
+                Ok(())
+            };
+            refused(
+                &httpv_fn_q(c, "httpv-qx:fn", &ops, "&tag=a&zz=1")?,
+                "zz",
+                "a declared name beside an undeclared one",
+            )?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&Tag=a")?, "Tag", "names are case-sensitive")?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&_x=1")?, "_x", "a _ name")?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&access_token=t")?, "access_token", "access_token")?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&tag=%FF")?, "tag", "a declared value that is not UTF-8")?;
+            let post = |q: &str| {
+                c.send(
+                    "POST",
+                    &format!("/act/httpv-qx:act{q}"),
+                    &[("content-type", "application/json")],
+                    Some(ops.to_string().as_bytes()),
+                )
+            };
+            refused(&post("?zz=1")?, "zz", "an action with an undeclared name")?;
+            refused(&post("?input=x")?, "input", "input on an action")?;
+            httpv_status(&post("?tag=a")?, 200, "control: a declared name on an action")
+        });
+        r.run("OPT/HTTPV-QUERY-STAR", tok, |c| {
+            httpq_deploy(c, "httpv-qs:act", "action", "&request_query=tag,*")?;
+            let ops = serde_json::json!([{"op": "query", "name": "tag"}]);
+            let post = |q: &str, ops: &serde_json::Value| {
+                c.send(
+                    "POST",
+                    &format!("/act/httpv-qs:act{q}"),
+                    &[("content-type", "application/json")],
+                    Some(ops.to_string().as_bytes()),
+                )
+            };
+            let r = post("?tag=a&zz=1&yy=%FF", &ops)?;
+            httpv_status(&r, 200, "* accepts and drops undeclared names")?;
+            if r.body != "a" {
+                return Err(format!("the declared value is read beside dropped ones: {:?}", r.body));
+            }
+            // The verb cannot read what the server dropped.
+            let r = post("?zz=1", &serde_json::json!([{"op": "query", "name": "zz"}]))?;
+            httpv_status(&r, 200, "a read of a dropped name")?;
+            for want in ["ERR:invalid-input:", "request_query"] {
+                contains(&r.body, want).map_err(|e| format!("a dropped name is an error naming request_query: {e}"))?;
+            }
+            // '*' admits neither a _ name nor access_token nor input on an action.
+            for (q, name) in [("?_x=1", "_x"), ("?access_token=t", "access_token"), ("?input=x", "input")] {
+                let r = post(q, &ops)?;
+                vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{q}: {e}"))?;
+                detail_names(&r, name).map_err(|e| format!("{q}: {e}"))?;
+            }
+            // The star is not a parameter name: a request that sends "*" under * is dropped, and one without it is refused.
+            httpq_deploy(c, "httpv-qs:plain", "action", "&request_query=tag")?;
+            let r = c.send(
+                "POST",
+                "/act/httpv-qs:plain?*=1",
+                &[("content-type", "application/json")],
+                Some(ops.to_string().as_bytes()),
+            )?;
+            vnd_problem(&r, 400, "invalid-input")
+                .map_err(|e| format!("a parameter named * without the star declared: {e}"))
+        });
+        r.run("OPT/HTTPV-QUERY-DEPLOY", tok, |c| {
+            httpv_deploy(c, "httpv-qd:ok", "action", "&request_query=tag")?;
+            let seventeen = (1..=17).map(|i| format!("p{i}")).collect::<Vec<_>>().join(",");
+            let vectors: Vec<(String, &str)> = vec![
+                ("&http=true&request_query=input".into(), "request_query"),
+                ("&http=true&request_query=access_token".into(), "request_query"),
+                ("&http=true&request_query=_x".into(), "request_query"),
+                ("&http=true&request_query=a,,b".into(), "request_query"),
+                ("&http=true&request_query=a%20b".into(), "request_query"),
+                (format!("&http=true&request_query={seventeen}"), "request_query"),
+                ("&request_query=tag".into(), "request_query"),
+            ];
+            for (q, name) in vectors {
+                let r = httpv_upload(c, "httpv-qd:bad", "action", &q)?;
+                vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{q}: {e}"))?;
+                detail_names(&r, name).map_err(|e| format!("{q}: {e}"))?;
+            }
+            Ok(())
+        });
+        if has_composition {
+            r.run("OPT/HTTPV-QUERY-FRAMES", tok, |c| {
+                httpq_deploy(c, "httpv-qf:child", "function", "&request_query=tag")?;
+                httpq_deploy(c, "httpv-qf:parent", "function", "&request_query=tag&calls=httpv-qf:child")?;
+                let child = serde_json::json!([{"op": "query", "name": "tag"}, {"op": "body", "value": "|m="}, {"op": "method"}]);
+                let ops = serde_json::json!([
+                    {"op": "query", "name": "tag"}, {"op": "body", "value": "|"},
+                    {"op": "compose", "route": "httpv-qf:child", "input": child.to_string()}
+                ]);
+                let r = httpv_fn_q(c, "httpv-qf:parent", &ops, "&tag=root-value")?;
+                httpv_status(&r, 200, "the parent")?;
+                if r.body != "root-value||m=GET" {
+                    return Err(format!("the root frame reads the parameter and a composed frame none: {:?}", r.body));
+                }
+                Ok(())
+            });
+        } else {
+            r.absent("OPT/HTTPV-QUERY-FRAMES", "composition");
+        }
+        r.run("OPT/HTTPV-QUERY-DISCOVERY", tok, |c| {
+            httpv_deploy(c, "httpv-qdisc:fn", "function", "&request_query=tag,n,*")?;
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let found = v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"].as_str() == Some("httpv-qdisc:fn")))
+                .map(|e| &e["verb"])
+                .ok_or("the verb is not in discovery")?;
+            let names: Vec<&str> = found["httpVerb"]["requestQuery"]
+                .as_array()
+                .ok_or_else(|| format!("httpVerb.requestQuery is not a list: {}", found["httpVerb"]))?
+                .iter()
+                .filter_map(|n| n.as_str())
+                .collect();
+            if names != ["tag", "n", "*"] {
+                return Err(format!("requestQuery must list the declared names then *: {names:?}"));
+            }
+            Ok(())
+        });
+    } else {
+        for id in [
+            "OPT/HTTPV-QUERY-READ",
+            "OPT/HTTPV-QUERY-REFUSE",
+            "OPT/HTTPV-QUERY-STAR",
+            "OPT/HTTPV-QUERY-DEPLOY",
+            "OPT/HTTPV-QUERY-FRAMES",
+            "OPT/HTTPV-QUERY-DISCOVERY",
+        ] {
+            r.absent(id, "verb-http-query");
+        }
     }
 
     // Discovery: `service.httpVerbs` carries the ceiling, lowercase, and never a name on the fixed deny.

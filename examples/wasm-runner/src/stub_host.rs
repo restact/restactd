@@ -165,6 +165,12 @@ impl request::Host for StubHost {
     fn header(&mut self, _: String) -> wasmtime::Result<Result<Option<String>, types::InvocationError>> {
         never()
     }
+    fn query(&mut self, _: String) -> wasmtime::Result<Result<Option<String>, types::InvocationError>> {
+        never()
+    }
+    fn query_all(&mut self, _: String) -> wasmtime::Result<Result<Vec<String>, types::InvocationError>> {
+        never()
+    }
 }
 
 impl response::Host for StubHost {

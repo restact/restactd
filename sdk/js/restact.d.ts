@@ -261,6 +261,10 @@ declare const request: {
   method(): string;
   /** The value of a request header the verb declared in request_headers, or null when the request lacks it. Throws for a name the verb did not declare. */
   header(name: string): string | null;
+  /** The first value of a query parameter the verb declared in request_query, or null when the request lacks it. Throws for a name the verb did not declare. */
+  query(name: string): string | null;
+  /** Every value of a query parameter the verb declared in request_query, in the order sent; an empty array when the request lacks it. Throws for a name the verb did not declare. */
+  queryAll(name: string): string[];
 };
 
 /** The verb's own HTTP response. Only a verb deployed with http=true may set it (any call otherwise ends the call as a 500 trap); a setter the host refuses throws and fails the call. */

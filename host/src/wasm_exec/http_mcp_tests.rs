@@ -79,6 +79,8 @@ fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
                 description: None,
                 requires: Vec::new(),
                 http: http.then(|| HttpDecl {
+                    request_query: Vec::new(),
+                    request_query_any: false,
                     request_headers: vec!["accept".to_string()],
                     produces: ["application/json", "text/plain", "image/png", "audio/mpeg", "application/octet-stream"]
                         .map(String::from)

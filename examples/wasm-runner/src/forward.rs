@@ -235,6 +235,12 @@ impl request::Host for ForwardHost {
     fn header(&mut self, name: String) -> Reply<Option<String>> {
         self.reply(o_request::header(&name))
     }
+    fn query(&mut self, name: String) -> Reply<Option<String>> {
+        self.reply(o_request::query(&name))
+    }
+    fn query_all(&mut self, name: String) -> Reply<Vec<String>> {
+        self.reply(o_request::query_all(&name))
+    }
 }
 
 impl response::Host for ForwardHost {

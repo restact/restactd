@@ -227,6 +227,16 @@ pub mod http {
         pub fn header(name: &str) -> Result<Option<String>, Error> {
             raw::header(name)
         }
+        /// The first value of a query parameter the verb declared in `request_query`, or `None` when the
+        /// request lacks it. An undeclared name is `invalid-input`.
+        pub fn query(name: &str) -> Result<Option<String>, Error> {
+            raw::query(name)
+        }
+        /// Every value of a declared query parameter, in the order sent; empty when the request lacks it. An
+        /// undeclared name is `invalid-input`.
+        pub fn query_all(name: &str) -> Result<Vec<String>, Error> {
+            raw::query_all(name)
+        }
     }
 
     /// The response side.

@@ -87,6 +87,31 @@ curl -X GET 'localhost:8080/act/text:wc?input=count%20a%20b'                   #
 `?input=` is part of the request target, which is limited to 64 KiB (path and query together, as sent),
 so larger input goes in the body. See [Request line and header limits](#request-line-and-header-limits).
 
+#### Query parameters on a verb call
+
+A verb call takes `input` and nothing else unless the verb declared more. Any other name is refused `400`
+`invalid-input` before the verb runs, with `errors[0].source.parameter` naming the offender (the first of the
+request-only refusals, `access_token` and `_` names, else the first undeclared name in request order). This is a rule of the core, on every host, with no
+feature token and no switch ([ADR-0207](../spec/decisions/0207-declared-query-parameters.md)).
+
+| Name | Answer |
+|---|---|
+| `access_token` | refused whenever sent: send the credential in `Authorization` |
+| a name starting with `_` | refused: the prefix is reserved for the protocol and none is defined |
+| `input` on an action | refused: an action's input is its request content |
+| a name an HTTP verb declared in `request_query` | accepted, and a repeat is accepted too; the verb reads it |
+| any other name | refused, unless the HTTP verb's `request_query` holds `*`, which accepts and drops it |
+| a verb that is not an HTTP verb | takes only `input` |
+
+Names are compared after decoding (`+` is a space, `%5Fx` is `_x`), case-sensitively. A declared parameter whose
+decoded value is not UTF-8 is `400`. The order matters: `access_token` and `_` names are refused as soon as the
+request is authenticated; every other refusal comes after the execute, kind and per-tenant quota checks, so a
+caller who may not run the verb gets the `403`, `404`, `405` or `429` it would get without the parameter, and learns
+nothing of what the verb declares. The refusal also comes before a keyed replay, an async `202` and a signed
+delivery's replay claim, so a re-sent request with an added parameter is `400`, not the stored answer. The bare
+object path (`GET /act/<obj>`) still drops an unlisted name until restactd#2255; a dispatched HTTP accessor reads
+the names it declared.
+
 ### Run an action
 
 ```sh
@@ -116,7 +141,8 @@ shows how to write one. What a client sees:
 - **Header fields.** The verb may set only `Content-Disposition` (rebuilt by the host), `Cache-Control` (a function:
   `no-store` and `must-revalidate` only), `Content-Language` and `Location`, at most 8192 bytes together. It reads
   only the request header fields it declared in `request_headers`, inside the ceiling in
-  `service.httpVerbs.requestHeaders`.
+  `service.httpVerbs.requestHeaders`, and only the query parameters it declared in `request_query` (feature
+  `verb-http-query`; see [Query parameters on a verb call](#query-parameters-on-a-verb-call)).
 - **`Location`.** Sent only with `201`, `302` or `303`, and required by the last two. A path, or with
   `redirects=listed-origins` an absolute `https` URL to an origin the operator listed. The host sends the
   serialization it checked.
@@ -126,9 +152,9 @@ shows how to write one. What a client sees:
 - **Failure.** A status of `400` or more discards the verb's writes, hooks and events; its body is still served.
   A composed HTTP verb that answers `400` or more fails the caller with the `invalid-input`, `forbidden`,
   `not-found` or `conflict` code its status names.
-- **Discovery and OpenAPI.** The verb's descriptor carries `httpVerb` (`requestHeaders`, `produces`, `redirects`),
+- **Discovery and OpenAPI.** The verb's descriptor carries `httpVerb` (`requestHeaders`, `requestQuery`, `produces`, `redirects`),
   and `/openapi.json` lists the statuses its kind and grant admit, its declared request header fields as header
-  parameters (not `Accept`, `Content-Type` or `Authorization`) and a `Location` response header on `302` and `303`.
+  parameters (not `Accept`, `Content-Type` or `Authorization`), its declared query names as query parameters and a `Location` response header on `302` and `303`.
 - **MCP facet.** `invoke_verb` answers with `structuredContent` `{status, location?, body?}` at every status; `400`
   and above is a tool error that opens "the verb answered NNN". A body that is not UTF-8 has no `body` member and
   follows as one base64 content item.
@@ -460,7 +486,7 @@ others read thereby discloses its deployed route to them. See [Configuration →
 ### Deploy a verb
 
 ```text
-POST /act/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=allow|deny][&compose=allow|deny][&event=allow|deny][&llm=allow|deny][&webhook=allow|deny][&http=true][&request_headers=<name,...>][&http_produces=<media-type,...>][&redirects=none|same-origin|listed-origins][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
+POST /act/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=allow|deny][&compose=allow|deny][&event=allow|deny][&llm=allow|deny][&webhook=allow|deny][&http=true][&request_headers=<name,...>][&request_query=<name,...|*>][&http_produces=<media-type,...>][&redirects=none|same-origin|listed-origins][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
 [If-None-Match: *]                     (create-only; feature verb-conditional-requests)
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
@@ -696,7 +722,7 @@ curl -X POST -H 'Content-Type: text/x-python' --data-binary @verb.py \
 ```
 
 `http=true` declares an HTTP verb (feature `verb-http-handler`, offered when discovery lists the token). The
-other three parameters are refused without it: `request_headers` names the request header fields the verb reads
+other four parameters are refused without it: `request_query` names the query parameters the verb reads (feature `verb-http-query`; at most 16 names of 1 to 64 unreserved characters, never `input`, `access_token` or a name starting with `_`; `*` makes the verb accept and drop the others; refused with `verify`; an accessor may not name `meta`, `raw`, `scope` or `after`), `request_headers` names the request header fields the verb reads
 (at most 16, each in the ceiling listed in discovery as `service.httpVerbs.requestHeaders` and off the host's deny list), `http_produces` the media types it may set besides `produces` (at most 16, none
 that only the server writes), and `redirects` the redirect grant (`none` by default; `none` only on an accessor).
 On a host that does not offer the token these are unknown parameters (`400`). The server adds `verb-http-handler` to

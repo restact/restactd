@@ -1935,16 +1935,21 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
   answered, and may have written) and leaves out `body`, so the result still validates.
 - **Error bodies.** The host's error body is read up to 64 KiB; a longer one is cut and the result says
   so (`(truncated at 64 KiB)`, `_meta["restact/http-response"].truncated`).
-- **`deploy_verb`.** `http`, `request_headers`, `http_produces` and `redirects` are sent to
+- **`deploy_verb`.** `http`, `request_headers`, `http_produces`, `redirects` and `request_query` are sent to
   `POST /act/modules` as the host names them, and refused with a message naming `verb-http-handler`, with
   nothing sent, when the host does not advertise it. They count as options (D23). An options redeploy
-  carries all four over from the descriptor's `httpVerb`; a named argument overrides its own, an empty
+  carries all five over from the descriptor's `httpVerb`; a named argument overrides its own, an empty
   list clears one, and `http: false` is the only way to drop the declaration and sends none of the
-  four. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`; `llm` stays `deny`
+  five. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`; `llm` stays `deny`
   only. The host's `warnings` array and `Restact-Warning` members and the bridge's own warnings are
   merged (strings only, one line each, bounded), as text blocks and in `structuredContent.warnings`.
   A redeploy sends only the part of `httpVerb.produces` after the verb's own `produces` type, which
   discovery lists first.
+- **`__query` (ADR-0207).** An HTTP verb's tool on a host advertising `verb-http-query` takes a reserved `__query` object argument, and
+  `invoke_verb` a `query` object; both become the call's query pairs, checked against `httpVerb.requestQuery` when discovery lists the
+  route and left to the host for an unlisted one (only `access_token` and `_` names are refused locally). `__query` is checked against the
+  verb's declaration on every verb tool (a plain verb's tool refuses it; a `*`-only verb's takes it), except that a verb whose own input schema names `__query` and whose tool offers none
+  keeps it as its own input, in the body, with a listing warning.
 - **Header ceiling.** A tool whose declared request-header names are not all within the host's
   `service.httpVerbs.requestHeaders` is listed with "always 501 on this host" in its description. A host
   that advertises no ceiling gets no annotation.

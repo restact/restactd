@@ -314,7 +314,14 @@ fn edge_ctx(origins: &[&str]) -> Arc<crate::request::RequestContext> {
 }
 
 fn decl() -> HttpDecl {
-    HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }
+    HttpDecl {
+        request_query: Vec::new(),
+        request_query_any: false,
+        request_headers: Vec::new(),
+        produces: Vec::new(),
+        redirects: Redirects::None,
+        verify: None,
+    }
 }
 
 fn backends() -> [Be; 2] {
@@ -1080,6 +1087,45 @@ fn an_over_quota_caller_gets_429_before_a_400_under_isolation() {
     let _ = send(b"push");
     let (st, code, detail, _) = served(send(b"a\x80b").expect_err("refused"));
     assert_eq!((st, code.as_str()), (429, "quota"), "{detail}");
+}
+
+/// The parent hands a worker only the query pairs the pinned record declares, and only to a caller its execute
+/// policy admits on a matching kind; a worker never holds a name the verb did not declare, so a guest can never
+/// show a regression here. A refused or undeclared name is not in the serialised hand-over either.
+/// Kills: a hand-over that carries the raw query, or selects it before the execute and kind gates.
+#[test]
+fn the_worker_is_handed_only_the_declared_query_pairs() {
+    use crate::http_verb::frame::HttpEntry;
+    use crate::process_exec::HttpRun;
+    use crate::query_params::ParsedQuery;
+    let r = Rig::new(Be::InProc, "conditional");
+    let wasm = r.wasm.clone().expect("in-process executor");
+    let q = Arc::new(ParsedQuery::parse("tag=a&zz=secret-b&tag=c"));
+    let star = world(&r, Some(HttpDecl { request_query: vec!["tag".into()], request_query_any: true, ..decl() }), &[]);
+    let strict = world(&r, Some(HttpDecl { request_query: vec!["tag".into()], ..decl() }), &[]);
+    let wire = |route: &str, e: HttpEntry, required: Option<VerbKind>, p: &Principal| {
+        let run = HttpRun::new(&wasm, route, &e.with_query(q.clone()), required, p).expect("a run");
+        let json = serde_json::to_string(&run.wire).unwrap();
+        assert!(!json.contains("zz") && !json.contains("secret-b"), "the raw query reached the hand-over: {json}");
+        run.wire.query
+    };
+    let want = vec![("tag".to_string(), "a".to_string()), ("tag".to_string(), "c".to_string())];
+    let none: Vec<(String, String)> = Vec::new();
+    assert_eq!(wire(&star.route, entry("POST"), Some(VerbKind::Action), &who("alice")), want, "route, owner");
+    assert_eq!(wire(&star.route, entry("POST"), None, &who("alice")), want, "route, any kind");
+    assert_eq!(wire(&star.route, HttpEntry::accessor("PUT"), Some(VerbKind::Action), &who("alice")), want, "accessor");
+    assert_eq!(wire(&star.route, entry("POST"), Some(VerbKind::Action), &who("bob")), none, "a caller refused execute");
+    assert_eq!(wire(&star.route, entry("POST"), Some(VerbKind::Function), &who("alice")), none, "a kind mismatch");
+    assert_eq!(
+        wire(&strict.route, entry("POST"), Some(VerbKind::Action), &who("alice")),
+        none,
+        "a refused route query"
+    );
+    assert_eq!(
+        wire(&strict.route, HttpEntry::accessor("PUT"), Some(VerbKind::Action), &who("alice")),
+        want,
+        "an accessor drops what it did not declare and refuses nothing"
+    );
 }
 
 mod webhook_account;

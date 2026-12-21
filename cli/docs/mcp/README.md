@@ -76,7 +76,19 @@ and `structuredContent` is that envelope. A cross-origin `Location` is marked "(
 `invoke_verb` on such a route returns the envelope too.
 The verb's own `400`, `403`, `404`, `409`, `410`, `415` or `422` in one of its declared types is a tool
 error carrying the envelope; any other failure is the problem as for a plain verb. `deploy_verb` takes
-`http`, `request_headers`, `http_produces` and `redirects` for such a verb.
+`http`, `request_headers`, `request_query`, `http_produces` and `redirects` for such a verb.
+
+A verb that declares query parameters (discovery's `httpVerb.requestQuery`, feature `verb-http-query`) gets a reserved
+`__query` argument on its tool: an object keyed by the declared names, each a string or an array of strings for a repeated
+parameter, with no other key (a `*` adds nothing, since the verb cannot read the extra names). A verb that declares none has
+no `__query`, and a plain verb's tool never does. `__query` is the bridge's only where the tool offers it; a verb whose own
+input schema names `__query` and whose tool offers none gets it as its own input, in the body (listed with a warning). On
+every other tool `__query` is checked against the verb's declaration: refused unless the verb lists the name or `*` (a `*`-only
+verb's tool offers no `__query` but takes one and sends it in the URL).
+`invoke_verb` takes the same object as `query`, checked against discovery when it lists the route. Both refuse locally, with
+nothing sent, `access_token`, a name that starts with `_`, `input` and a name the verb did not declare (unless it
+lists `*`); the host refuses them `400` too ([HTTP API](../../../docs/http-api.md#query-parameters-on-a-verb-call)). `deploy_verb`'s
+`request_query` is offered only when the host advertises `verb-http-query` and needs `http`.
 
 A verb gated by a signature (`httpVerb.verify` in discovery) is reachable only by a signed delivery: it
 is no tool, `invoke_verb` refuses it, and `get_verb` and the deploy result say
