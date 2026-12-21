@@ -108,6 +108,9 @@ impl Executor for WasmtimeExecutor {
     fn script_languages(&self) -> Vec<String> {
         WasmtimeExecutor::script_languages(self)
     }
+    fn object_delete_supported(&self) -> bool {
+        self.ctx.object_delete_supported
+    }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         WasmtimeExecutor::resolve_kind(self, route)
     }

@@ -1963,6 +1963,9 @@ impl Executor for ProcessExecutor {
     fn script_languages(&self) -> Vec<String> {
         self.inner.script_languages()
     }
+    fn object_delete_supported(&self) -> bool {
+        self.inner.object_delete_supported()
+    }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         self.inner.resolve_kind(route)
     }

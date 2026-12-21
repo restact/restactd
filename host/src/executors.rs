@@ -214,6 +214,12 @@ pub(crate) trait Executor: Send + Sync {
         None
     }
 
+    /// Does this executor offer `object.delete` and `object.delete-at` (feature `object-delete`)? The one
+    /// switch discovery's token and the upload refusal both read.
+    fn object_delete_supported(&self) -> bool {
+        false
+    }
+
     /// Verb descriptors for the discovery document.
     fn descriptors(&self) -> Vec<VerbInfo>;
 
