@@ -15,7 +15,7 @@ sandboxed WebAssembly **verbs** over HTTP: `GET /act/obj:fn` (function, safe/cac
 `POST /act/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
 compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023,
 extended by ADR-0033 with `set-at`/`shape`/`shape-at`, ADR-0061 with `set-at-if`, ADR-0071 with
-`query`, ADR-0080 with `path`, ADR-0127 with `remove`/`remove-at`, feature `object-remove`, and ADR-0207 with `delete`/`delete-at`, feature `object-delete`, plus `remove-bytes`/`remove-bytes-at` under `object-binary-write`) —
+`query`, ADR-0080 with `path`, ADR-0127 with `remove`/`remove-at`, feature `object-remove`, and ADR-0208 with `delete`/`delete-at`, feature `object-delete`, plus `remove-bytes`/`remove-bytes-at` under `object-binary-write`) —
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`/`set-at`/`shape`, ACL- and
 scope-aware) and **read a whole ACL-filtered, cursor-paginated PAGE of objects under a path prefix**
 (`query`, feature `verb-object-query` — the same `Executor::query_objects` primitive `GET /act` uses,

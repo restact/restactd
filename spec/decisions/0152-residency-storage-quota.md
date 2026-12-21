@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0152 — Per-owner storage residency quota (restactd#183)
 
-Amended by [ADR-0207](0207-verb-side-object-delete.md) (2026-12-20): a verb's `delete`/`delete-at` and `remove-bytes`/`remove-bytes-at` follow D3 unchanged; no change of rule.
+Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): a verb's `delete`/`delete-at` and `remove-bytes`/`remove-bytes-at` follow D3 unchanged; no change of rule.
 
 Proposed 2026-11-07, from the design for restactd#183. Chris Byrd decided its four open questions
 (Q1 to Q4) on restactd#183 on 2026-11-05; the design they were answered against was lost, so the

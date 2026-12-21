@@ -7,7 +7,7 @@ summary: >-
   runs-as principal, through the same delete body. Under strict binding a delete that would cascade to a verb is refused 409
   object-binding.
 ---
-# ADR-0207 — A verb deletes an object and removes its binary value (restactd#2234)
+# ADR-0208 — A verb deletes an object and removes its binary value (restactd#2234)
 
 **Status.** Accepted 2026-12-20 by Nathan Byrd, with his rulings on the open questions recorded below · **Date:** 2026-12-19 · **Feature token:**
 - `object-delete` (new): `delete`, `delete-at`;
@@ -236,5 +236,3 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   ADR-0187 (related).
 - Plan: `.superpowers/sdd/2234-object-delete/plan.md` (not committed).
 - restactd#2278 (object-binding 422 vs 409), restactd#2262.
-
-

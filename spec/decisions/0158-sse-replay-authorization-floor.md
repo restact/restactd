@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0158 — Event replay stops at an authorization change (restactd#1278)
 
-Amended by [ADR-0207](0207-verb-side-object-delete.md) (2026-12-20): under process isolation the host's own worker `onDelete` is never dropped: withheld, over budget or with a bad read set it is recorded with a deny-all read set and one gap, and a gap on a deleted topic reaches only principals the delete's read set admits. A run's own `pending` mark still withholds its events (D11), so children-then-anchor under isolation tells readers with a gap.
+Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): under process isolation the host's own worker `onDelete` is never dropped: withheld, over budget or with a bad read set it is recorded with a deny-all read set and one gap, and a gap on a deleted topic reaches only principals the delete's read set admits. A run's own `pending` mark still withholds its events (D11), so children-then-anchor under isolation tells readers with a gap.
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): its floor applies to an HTTP frame's events, which wait for the commit.
 
