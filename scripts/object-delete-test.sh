@@ -198,6 +198,21 @@ delete_matrix() {
   wait "$sse" 2>/dev/null
   eq "[$p] a subscriber sees exactly one onDelete" "1" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p.txt")"
 
+  say "[$p] children then their marked anchor, in one run"
+  put "$A" "$p/cta" '{"k":"v",'"$ANCHOR"'}' >/dev/null
+  put "$A" "$p/cta/k1" '{"k":"v"}' >/dev/null
+  put "$A" "$p/cta/k2" '{"k":"v"}' >/dev/null
+  curl -gsN -H "Authorization: Bearer $A" -H 'Accept: text/event-stream' --max-time 6 "$B/act/$p/cta/k1" >"$RUN_DIR/sse-$p-k1.txt" 2>/dev/null &
+  sse_k1=$!
+  curl -gsN -H "Authorization: Bearer $A" -H 'Accept: text/event-stream' --max-time 6 "$B/act/$p/cta/k2" >"$RUN_DIR/sse-$p-k2.txt" 2>/dev/null &
+  sse_k2=$!
+  sleep 1
+  eq "[$p] children then anchor all delete" "ok${NL}ok${NL}ok" "$(probe "$A" "$p/home" "delat $p/cta/k1${NL}delat $p/cta/k2${NL}delat $p/cta")"
+  wait "$sse_k1" "$sse_k2" 2>/dev/null
+  for k in k1 k2; do
+    eq "[$p] a subscriber on $k sees exactly one onDelete" "1" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-$k.txt")"
+  done
+
   if [ "$HAVE_JS" = 1 ]; then
     say "[$p] onDelete hook fires once"
     put "$A" "$p/hits" '{"n":"0","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' >/dev/null
@@ -230,6 +245,44 @@ delete_matrix() {
   eq "[$p] rmbat answers a non-reader as it does a free path" "${abs//$p\/free-bin/<P>}" "${hid//$p\/hid-bin/<P>}"
 }
 
+# restart_keep ENV...: a host over the SAME data dir (start_host wipes it), so the durable event log survives.
+restart_keep() {
+  stop_host
+  env RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >>"$LOG" 2>&1 &
+  HOST=$!
+  test_host_adopt "$HOST" "$RESTACT_TEST_PORT" 2>/dev/null || true
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to restart (see $LOG)"; return 1
+}
+
+# kill_switch_verb_checks LABEL ENV...: a verb's delete made while RESTACT_DISABLE_EVENTS is set still records its
+# boundary when the parent's event log is durable (ADR-0156), in process and under isolation alike, so a later
+# owner's replay holds nothing of the earlier one's.
+kill_switch_verb_checks() {
+  local p="$1" A M out; shift
+  A="$(mint alice)"; M="$(mint mallory)"
+  local AH=(-H "Authorization: Bearer $A") MH=(-H "Authorization: Bearer $M")
+  local PUBW='"$policy":{"read":["public"],"write":["public"],"delete":["owner"]}'
+  local BASE=(RESTACT_CONSISTENCY=conditional RESTACT_OBJECT_BINDING=implicit RESTACT_DURABLE_EVENTS=1)
+  say "[$p] a verb delete under RESTACT_DISABLE_EVENTS still records its boundary (durable log)"
+  start_host "${BASE[@]}" "$@" || return 1
+  code "[$p] seed root ksw" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$PUBW"'}' "$B/act/ksw"
+  code "[$p] deploy the probe" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+    "$B/act/modules?verb=ksw/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"
+  code "[$p] seed ksw/home" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$PUBW"'}' "$B/act/ksw/home"
+  code "[$p] alice creates ksw/x (events on)" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"k":"v",'"$OWNONLY"'}' "$B/act/ksw/x"
+  restart_keep "${BASE[@]}" RESTACT_DISABLE_EVENTS=1 "$@" || return 1
+  eq "[$p] alice's verb deletes ksw/x (events disabled)" "ok" "$(probe "$A" ksw/home "delat ksw/x")"
+  code "[$p] mallory re-creates ksw/x (events disabled)" 201 "${MH[@]}" -X PUT -H "$JA" -d '{"k":"mine"}' "$B/act/ksw/x"
+  restart_keep "${BASE[@]}" "$@" || return 1
+  code "[$p] mallory updates ksw/x (events on)" 204 "${MH[@]}" -X PUT -H "$JA" -d '{"k":"mine2"}' "$B/act/ksw/x"
+  out="$(curl -gsN -m 3 "${MH[@]}" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/ksw/x" 2>/dev/null || true)"
+  has "[$p] control: mallory's replay shows her own onChange" "event: onChange" "$out"
+  hasnt "[$p] nothing of alice's reached mallory's replay" "alice" "$out"
+  hasnt "[$p] alice's onDelete is not in mallory's replay" "event: onDelete" "$out"
+  stop_host
+}
+
 run_leg() { # run_leg LABEL LEVEL BINDING ENV...
   local label="$1" level="$2" binding="$3"; shift 3
   say "=== leg: $label ==="
@@ -243,6 +296,8 @@ run_leg "inproc-strict"    conditional        strict
 run_leg "inproc-atomic"    atomic-invocation  implicit
 run_leg "iso-implicit"     conditional        implicit RESTACT_ISOLATION=process
 run_leg "iso-strict"       conditional        strict   RESTACT_ISOLATION=process
+kill_switch_verb_checks "kill-inproc"
+kill_switch_verb_checks "kill-iso" RESTACT_ISOLATION=process
 if [ -n "$PG_ADMIN_URL" ]; then
   pg_fresh_db || { echo "create database failed"; exit 2; }
   # The server may offer no TLS: the loopback opt-out is the host's own switch for that.
