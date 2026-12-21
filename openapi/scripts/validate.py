@@ -208,7 +208,7 @@ HTTP_REFUSALS = (
     ("requestQuery name access_token", _query_access_token, "'access_token' does not match"),
     ("requestQuery with 18 entries", _query_too_many, "is too long"),
     ("duplicate requestQuery name", _query_duplicate, "has non-unique elements"),
-    ("verb-http-query without verb-http-handler", _query_without_http_handler, "does not contain"),
+    ("verb-http-query without verb-http-handler", _query_without_http_handler, "'verb-http-query'"),
 )
 
 

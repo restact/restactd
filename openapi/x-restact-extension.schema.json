@@ -150,7 +150,7 @@
           "uniqueItems": true
         },
         "requestQuery": {
-          "description": "The query parameter names the verb declared with `request_query` (feature `verb-http-query`), in declaration order, `*` last when the verb opted in to every name. A call that names a parameter outside this list, and is not `input`, is refused 400 `invalid-input`. Absent when the verb declared none or the server does not advertise the token. A name is 1 to 64 characters of `A-Za-z0-9._~-`, never starting with `_` and never `input` or `access_token`.",
+          "description": "The query parameter names the verb declared with `request_query` (feature `verb-http-query`), in declaration order, then `*` when the verb accepts and drops undeclared names (it still cannot read them). A call naming any other parameter is refused 400 `invalid-input`, except `input` on a function. Empty when the verb declared none; absent when the server does not advertise the token. A name is 1 to 64 characters of `A-Za-z0-9._~-`, never starting with `_` and never `input` or `access_token`.",
           "type": "array",
           "maxItems": 17,
           "items": { "type": "string", "pattern": "^(\\*|(?!_)(?!input$)(?!access_token$)[A-Za-z0-9._~-]{1,64})$" },

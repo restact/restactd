@@ -487,7 +487,8 @@ edge_matrix() { # edge_matrix <label> <iso> [KEY=VAL...]
 
 # ---- (4) Declared query parameters (restactd#2206) ----------------------------------------------
 # The core rule: a verb call carries only declared names (plus input on a function); an HTTP verb declares them in
-# request_query and reads them with request.query / queryAll.qdep() { # qdep <verb> <kind> <extra deploy query> <js source>: an HTTP script verb, public
+# request_query and reads them with request.query / queryAll.
+qdep() { # qdep <verb> <kind> <extra deploy query> <js source>: an HTTP script verb, public
   deploy_src "$1" "$2" "$3" "$4"
 }
 qndep() { # qndep <verb> <kind> <extra>: a non-HTTP JS verb (no http=true), public
@@ -574,7 +575,7 @@ query_matrix() { # query_matrix <label> [KEY=VAL...]
   r="$(qdep q:h2 function '&produces=text/html&request_query=tag,*' 'function handle(i){ return {body: "x"}; } function invoke(i){ return "x"; }')"
   expect "[$p] ... and with * it carries no advisory" 201 '' "request_query holds no" "$r"
 
-  # Discovery (Q0).
+  # Discovery.
   r="$(call GET /.well-known/restact | tr -d ' \n')"
   has "[$p] discovery advertises verb-http-query" '"verb-http-query"' "$r"
   has "[$p] q:read lists its names" '"requestQuery":["tag","n"]' "$r"
