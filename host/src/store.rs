@@ -6324,7 +6324,8 @@ fn refused_before_write(e: io::Error) -> io::Error {
     )
 }
 
-/// The last attributes written to each path of a batch (`None`: deleted), in the order the paths first appear.
+/// The last attributes written to each path of a batch (`None`: deleted): writes in the order their paths first
+/// appear, then deletions, deepest path first.
 fn final_rows<'a>(writes: &[(&'a str, Option<&'a Attrs>)]) -> Vec<(&'a str, Option<&'a Attrs>)> {
     let mut at: HashMap<&str, usize> = HashMap::new();
     let mut rows: Vec<(&str, Option<&Attrs>)> = Vec::with_capacity(writes.len());

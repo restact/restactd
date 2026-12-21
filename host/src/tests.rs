@@ -141,6 +141,8 @@ pub(crate) mod admin_reown_tests;
 #[cfg(test)]
 pub(crate) mod anchored_definitions_tests;
 #[cfg(test)]
+pub(crate) mod batch_delete_tests;
+#[cfg(test)]
 pub(crate) mod blocking_offload_tests;
 /// restact#1820: a failed blocking task's text never reaches a problem detail.
 #[cfg(test)]
@@ -222,8 +224,6 @@ pub(crate) mod same_level_precedence_tests;
 #[cfg(test)]
 pub(crate) mod schedule_delete_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
-#[cfg(test)]
-pub(crate) mod batch_delete_tests;
 #[cfg(test)]
 pub(crate) mod dropped_write_tests;
 // restactd#1793: a refused batch on the filesystem store leaves none of its rows behind.
