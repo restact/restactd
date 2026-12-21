@@ -6458,6 +6458,14 @@ mod tests {
             assert!(ex.iter().any(|e| e.name == "onDelete"), "the child's onDelete was not recorded live: {ex:?}");
             assert!(!admits_alice(&ex), "a withheld onDelete admitted a subscriber on the child: {ex:?}");
             assert!(ex.iter().any(|e| e.floor_gap), "the child's readers were not told: {ex:?}");
+            // The child is gone, so its gap reaches only those the delete's own read set admits.
+            let gap = ex.iter().find(|e| e.floor_gap).expect("the child's gap");
+            let set = gap.pre_delete_read.as_deref().expect("a gap on a deleted topic carries the delete's read set");
+            assert!(set.admits(&alice()), "the gap's read set refuses a reader of the deleted child: {gap:?}");
+            assert!(
+                !set.admits(&Principal { subject: Some("bob".into()), ..Default::default() }),
+                "the gap's read set admits a principal who could not read the deleted child"
+            );
             assert!(
                 admits_alice(&ea),
                 "the anchor's own onDelete is governed by no tombstone of its own path and must reach its reader: {ea:?}"
@@ -6611,7 +6619,38 @@ mod tests {
             let got = with_transport(events, 0, false);
             assert_eq!(got, vec!["wk/own/t:onDelete", "wk/own/u:onCreate"], "got {got:?}");
         }
+        /// odi_recreated_topic_still_gets_a_plain_gap: a run that deletes and re-creates a withheld path tells the
+        /// new object's readers, whom the old delete's read set does not name, with a gap of their own.
+        fn odi_recreated_topic_still_gets_a_plain_gap() {
+            let set = the_set("alice");
+            let events = serde_json::json!([
+                ["wk/anc/x", "onDelete", "{}", false, set.encode()],
+                ["wk/anc/x", "onCreate", "{}", false]
+            ]);
+            let reply = serde_json::json!({
+                "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events, "pending_marks": ["wk/anc"]
+            });
+            let (mut pe, _dir) = stub_worker(&reply.to_string());
+            pe.inner.set_policy_inheritance(true);
+            let bus = pe.inner.event_bus();
+            bus.publish("wk/anc/x", "onCreate", "{}");
+            let epoch = bus.replay_mark().expect("an in-process bus has a mark").0;
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert(
+                crate::replay_floor::ATTR.to_string(),
+                format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
+            );
+            pe.inner.store().put_attrs(&crate::replay_floor::tombstone_key("wk/anc"), &attrs).unwrap();
+            let (_, mut rx) = bus.subscribe("wk/anc/x", 0);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let evs = live_events(&mut rx);
+            assert!(
+                evs.iter().any(|e| e.floor_gap && e.pre_delete_read.is_none()),
+                "the re-created object's withheld events produced no plain gap (the delete's gap deduped it): {evs:?}"
+            );
+        }
         crate::tests::test_support::run_cases!(
+            odi_recreated_topic_still_gets_a_plain_gap,
             odi_children_then_anchor_records_both_boundaries,
             odi_ondelete_boundary_survives_another_delete_during_the_run,
             odi_ondelete_is_not_dropped_by_the_lifecycle_total,

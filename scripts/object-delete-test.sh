@@ -225,6 +225,22 @@ delete_matrix() {
       put "$A" "$p/cta/k1" '{"k":"again"}' >/dev/null
       replay="$(curl -gsN -m 3 -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/$p/cta/k1" 2>/dev/null || true)"
       hasnt "[$p] a re-creator's replay holds nothing of the deleted incarnation" "event: onDelete" "$replay"
+
+      # The gap on a deleted child reaches only those its delete's read set admits: bob lost read before the delete.
+      say "[$p] a gap on a deleted child skips a reader who lost access"
+      put "$A" "$p/gcta" '{"k":"v",'"$ANCHOR"'}' >/dev/null
+      put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' >/dev/null
+      curl -gsN -H "Authorization: Bearer $A" -H 'Accept: text/event-stream' --max-time 6 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-ga.txt" 2>/dev/null &
+      sse_ga=$!
+      curl -gsN -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' --max-time 6 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-gb.txt" 2>/dev/null &
+      sse_gb=$!
+      sleep 1
+      put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' >/dev/null
+      eq "[$p] child then anchor delete" "ok${NL}ok" "$(probe "$A" "$p/home" "delat $p/gcta/k3${NL}delat $p/gcta")"
+      wait "$sse_ga" "$sse_gb" 2>/dev/null
+      eq "[$p] the intercept fired: the owner's stream is told with one gap" "1" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-ga.txt")"
+      eq "[$p] a reader who lost access gets no gap" "0" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-gb.txt")"
+      eq "[$p] ...and no onDelete" "0" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-gb.txt")"
       ;;
   esac
 
