@@ -104,6 +104,10 @@ pub struct WireRequest {
     /// The parent's event epoch, which the worker's `pending` replay-floor marks carry (ADR-0158 D11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_epoch: Option<String>,
+    /// Whether the parent's bus keeps history past the process, so a worker's delete records its boundary even
+    /// with events disabled (ADR-0156). A value on the request, not an environment variable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parent_persists_history: bool,
     /// The parent's resolved connector prefix (ADR-0094): the worker's environment holds no egress setting, and
     /// without the prefix a verb's create under it would skip the born-governed check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1092,6 +1096,7 @@ impl ProcessExecutor {
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
             blob_scope: blob_scope.to_string(),
             replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
+            parent_persists_history: self.inner.event_bus().persists_history(),
             egress_connector_prefix,
             secrets_mount_pattern,
             http_entry: http.map(|r| r.wire.clone()),
@@ -1607,12 +1612,73 @@ impl ProcessExecutor {
             topics.dedup();
             self.inner.late_verdicts(&topics, spawn_mark, s0)
         };
+        // The host's own `onDelete` carries the read set it was decided under, so the `pending` marks this run
+        // reported do not withhold it; the run's other events keep the stricter verdict above.
+        let reported_pending: std::collections::HashSet<&str> =
+            resp.pending_marks.iter().take(crate::events::MAX_PENDING_MARKS).map(String::as_str).collect();
+        let delete_verdicts = {
+            let mut topics: Vec<String> = worker_events
+                .iter()
+                .filter(|e| !e.3 && e.1 == "onDelete" && crate::is_addressable_object_path(&e.0))
+                .map(|e| e.0.clone())
+                .collect();
+            topics.sort();
+            topics.dedup();
+            self.inner.late_verdicts_ignoring(&topics, spawn_mark, s0, &reported_pending)
+        };
         let mut dropped_deleted = 0usize;
         let mut gapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // Per topic, the seq of the `onDelete` this reply recorded: a later event of the run is measured against
         // it, not the spawn mark, so an object the verb deleted and re-created keeps its `onCreate`.
         let mut own_delete: std::collections::HashMap<&str, Option<u64>> = std::collections::HashMap::new();
         for crate::events::CapturedEvent(topic, name, data, by_verb, read_set) in worker_events {
+            // The host's own `onDelete` is the deletion boundary (ADR-0143 D2, ADR-0156 D8): it is always
+            // recorded, because the object is already gone and a missing boundary lets a re-creation replay the
+            // earlier owner's history. A verdict or a budget that would withhold it narrows its read set to
+            // admit no one instead (ADR-0159).
+            if !*by_verb && name == "onDelete" && crate::is_addressable_object_path(topic) {
+                let set_len = read_set.as_deref().map_or(0, str::len);
+                lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len() + set_len);
+                // A tombstone left `pending` at this very path that the reply did not report is undated, and the
+                // verdict does not read a path's own tombstone, so it is checked here; an unreadable one withholds.
+                let own_tombstone_undated = !reported_pending.contains(topic.as_str())
+                    && self
+                        .inner
+                        .store()
+                        .get_attrs(&crate::replay_floor::tombstone_key(topic))
+                        .map(|a| {
+                            a.get(crate::replay_floor::ATTR)
+                                .and_then(|v| v.as_str())
+                                .is_some_and(crate::replay_floor::is_pending)
+                        })
+                        .unwrap_or(true);
+                let withheld = own_tombstone_undated
+                    || !matches!(
+                        delete_verdicts.get(topic),
+                        Some(crate::replay_floor::LateVerdict::Deliver | crate::replay_floor::LateVerdict::Deleted)
+                    );
+                let in_budget = data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
+                    && lifecycle <= self.lifecycle_limit;
+                // A set that is absent, oversized or undecodable admits no one (ADR-0159); the worker is not
+                // trusted to have bounded or encoded it.
+                let set = read_set
+                    .as_deref()
+                    .filter(|s| s.len() <= crate::events::max_event_data_bytes())
+                    .and_then(crate::policy::PreDeleteRead::decode)
+                    .filter(|_| !withheld && in_budget)
+                    .unwrap_or_else(crate::policy::PreDeleteRead::deny_all);
+                let payload = if data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len()) {
+                    data.clone()
+                } else {
+                    serde_json::json!({ "event": "onDelete", "object": topic }).to_string()
+                };
+                let seq = bus.publish_worker_delete(topic, &payload, std::sync::Arc::new(set));
+                own_delete.insert(topic.as_str(), (seq != 0).then_some(seq));
+                if withheld && gapped.insert(topic.as_str()) {
+                    bus.signal_topic_gap(topic);
+                }
+                continue;
+            }
             let mark = match own_delete.get(topic.as_str()).copied() {
                 Some(Some(seq)) => seq,
                 // The run's own boundary on this topic went unrecorded (a transport append that failed), so
@@ -1654,13 +1720,12 @@ impl ProcessExecutor {
             // caps and the total bound: the in-process path never charges them either. The flag is set
             // by the worker's host code from the call that published, so a guest cannot claim it.
             if !*by_verb {
-                // The only unmarked publishes a worker makes are the object write's `onCreate` and
-                // `onChange` and a delete's `onDelete`, built by the host: the payload carries the path once,
-                // and a reply's lifecycle events together stay within the across-topic budget.
+                // The other unmarked publishes a worker makes are the object write's `onCreate` and `onChange`,
+                // built by the host: the payload carries the path once, and a reply's lifecycle events together
+                // stay within the across-topic budget. An `onDelete` was handled above.
                 let set_len = read_set.as_deref().map_or(0, str::len);
                 lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len() + set_len);
-                let delete = name == "onDelete" && crate::is_addressable_object_path(topic);
-                let ok = (delete || matches!(name.as_str(), "onCreate" | "onChange"))
+                let ok = matches!(name.as_str(), "onCreate" | "onChange")
                     && data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
                     && lifecycle <= self.lifecycle_limit;
                 if !ok {
@@ -1671,18 +1736,7 @@ impl ProcessExecutor {
                     );
                     continue;
                 }
-                if delete {
-                    // A set that is absent, oversized or undecodable admits no one (ADR-0159); the worker is
-                    // not trusted to have bounded or encoded it.
-                    let set = read_set
-                        .as_deref()
-                        .filter(|s| s.len() <= crate::events::max_event_data_bytes())
-                        .and_then(crate::policy::PreDeleteRead::decode)
-                        .unwrap_or_else(crate::policy::PreDeleteRead::deny_all);
-                    // The delete is done, so its boundary is recorded whatever else was deleted meanwhile.
-                    let seq = bus.publish_worker_delete(topic, data, std::sync::Arc::new(set));
-                    own_delete.insert(topic.as_str(), (seq != 0).then_some(seq));
-                } else if !bus.publish_unless_deleted_since(topic, name, data, mark) {
+                if !bus.publish_unless_deleted_since(topic, name, data, mark) {
                     dropped_deleted += 1;
                 }
                 continue;
@@ -2537,6 +2591,7 @@ mod tests {
                 advertised_features: None,
                 blob_scope: String::new(),
                 replay_epoch: None,
+                parent_persists_history: false,
                 egress_connector_prefix: Some("connectors/".to_string()),
                 secrets_mount_pattern: Some("secrets/{id}".to_string()),
                 http_entry: None,
@@ -6373,11 +6428,7 @@ mod tests {
                 false
             }
         }
-        fn with_transport(
-            events: serde_json::Value,
-            own_seq: u64,
-            deleted_after_own: bool,
-        ) -> Vec<String> {
+        fn with_transport(events: serde_json::Value, own_seq: u64, deleted_after_own: bool) -> Vec<String> {
             let (pe, _dir) = stub_worker(&events_reply(events));
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
             pe.inner.event_bus().set_transport(Arc::new(Rec { own_seq, deleted_after_own, log: log.clone() }));
@@ -6495,7 +6546,8 @@ mod tests {
                 assert!(evs.iter().any(|e| e.name == "onDelete"), "{what}: the onDelete was not published");
                 assert!(!admits_alice(&evs), "{what}: the read set admitted a subscriber");
                 assert!(
-                    !evs.iter().any(|e| e.pre_delete_read.as_deref().is_some_and(|s| s.admits(&Principal::anonymous()))),
+                    !evs.iter()
+                        .any(|e| e.pre_delete_read.as_deref().is_some_and(|s| s.admits(&Principal::anonymous()))),
                     "{what}: the read set admitted anonymous"
                 );
             }

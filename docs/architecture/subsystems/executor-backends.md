@@ -66,11 +66,14 @@ execution. Two implementations exist, and **every observable behavior must hold 
   that object and on the objects whose floor it governs (ADR-0158 D7, D10).
   A verb-side `delete` in a worker captures its `onDelete` with the object's encoded pre-delete read set as a fifth
   element of the event record; the parent republishes it as the host's own lifecycle event on an addressable object
-  path, decoding the set fail-closed to an empty one (ADR-0159), and a later event of the run on that topic is measured
-  against the `onDelete`'s own seq. A marked anchor's tombstone is stored `pending` and reported through
+  path, decoding the set fail-closed to an empty one (ADR-0159). It is always recorded, whatever the late verdict or the
+  reply's lifecycle budget: a withheld one admits no one and tells the topic's readers with a gap, and the `pending`
+  marks the run reported do not withhold it. A later event of the run on that topic is measured against the
+  `onDelete`'s own seq. The request carries whether the parent's bus keeps history, so a delete under
+  `RESTACT_DISABLE_EVENTS` still records its boundary on a durable parent. A marked anchor's tombstone is stored `pending` and reported through
   `pending_marks` like a property floor, and the parent dates it after the run (ADR-0158 D4, D11). The boundary
-  reaches the bus only after the store delete, so a worker killed in between loses the event, while the `pending`
-  tombstone keeps replay closed.
+  reaches the bus only after the store delete, so a worker killed in between loses the event; the `pending` tombstone
+  keeps replay closed only for a marked anchor's descendants.
   On PostgreSQL a subscription claim decides the topic's deletion under the claim's own lock, after taking the log
   tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
   A stream opened when the log head cannot be read is refused `503`.

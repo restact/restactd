@@ -463,7 +463,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses"
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
-        r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
+        r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses"
         r_wasm_exec_request = restactd.host.wasm_exec -> restactd.host.request "uses" "" "Minor"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
@@ -621,6 +621,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.quota
             include restactd.host.registrations
             include restactd.host.registry
+            include restactd.host.replay_floor
             include restactd.host.secrets
             include restactd.host.server
             include restactd.host.shared_state
@@ -687,7 +688,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_replay_floor_store
             exclude r_wasm_exec_app_state
             exclude r_wasm_exec_management
-            exclude r_wasm_exec_replay_floor
             autoLayout tb
         }
         component restactd.host "HostExecutionEngine" {
@@ -706,6 +706,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.quota
             include restactd.host.registrations
             include restactd.host.registry
+            include restactd.host.replay_floor
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
@@ -742,6 +743,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registrations_auth
             exclude r_registrations_telemetry
             exclude r_registry_policy
+            exclude r_replay_floor_store
             exclude r_telemetry_auth
             exclude r_telemetry_egress
             exclude r_telemetry_wasm_exec

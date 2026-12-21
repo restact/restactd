@@ -7292,6 +7292,18 @@ impl ExecCtx {
         deletion_mark: u64,
         dated: u64,
     ) -> std::collections::HashMap<String, crate::replay_floor::LateVerdict> {
+        self.late_verdicts_ignoring(topics, deletion_mark, dated, &HashSet::new())
+    }
+
+    /// [`late_verdicts`](Self::late_verdicts) for a host's own `onDelete`, which carries the read set it was
+    /// decided under: the `pending` marks the run left on `ignore` do not withhold it.
+    fn late_verdicts_ignoring(
+        &self,
+        topics: &[String],
+        deletion_mark: u64,
+        dated: u64,
+        ignore: &HashSet<&str>,
+    ) -> std::collections::HashMap<String, crate::replay_floor::LateVerdict> {
         use crate::replay_floor::{withheld_by_floor, LateVerdict};
         let deleted = self.event_bus.topics_deleted_since(topics, deletion_mark);
         topics
@@ -7299,7 +7311,7 @@ impl ExecCtx {
             .map(|t| {
                 let v = if deleted.contains(t) {
                     LateVerdict::Deleted
-                } else if withheld_by_floor(self.replay_floor_marked(t).map_err(drop), dated) {
+                } else if withheld_by_floor(self.replay_floor_marked_ignoring(t, ignore).map_err(drop), dated) {
                     LateVerdict::Withheld
                 } else {
                     LateVerdict::Deliver
@@ -7372,6 +7384,17 @@ impl WasmtimeExecutor {
         dated: u64,
     ) -> std::collections::HashMap<String, crate::replay_floor::LateVerdict> {
         self.ctx.late_verdicts(topics, deletion_mark, dated)
+    }
+
+    /// [`late_verdicts`](Self::late_verdicts) for a host's own `onDelete` (see `ExecCtx::late_verdicts_ignoring`).
+    pub(crate) fn late_verdicts_ignoring(
+        &self,
+        topics: &[String],
+        deletion_mark: u64,
+        dated: u64,
+        ignore: &std::collections::HashSet<&str>,
+    ) -> std::collections::HashMap<String, crate::replay_floor::LateVerdict> {
+        self.ctx.late_verdicts_ignoring(topics, deletion_mark, dated, ignore)
     }
 
     /// Replace a worker's `pending` replay-floor mark on `object_path` with a real one (ADR-0158 D11).

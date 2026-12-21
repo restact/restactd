@@ -407,6 +407,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let bus = exec.event_bus();
         bus.start_capture();
         bus.set_parent_epoch(req.replay_epoch.clone());
+        bus.set_parent_persists_history(req.parent_persists_history);
         let principal = Principal {
             subject: req.principal,
             scopes: req.scopes,

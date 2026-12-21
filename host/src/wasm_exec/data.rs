@@ -4379,6 +4379,17 @@ impl ExecCtx {
     /// [`replay_floor`](Self::replay_floor), but `None` when no authorization mark governs `topic` at all, so a
     /// caller can tell an unmarked topic from one marked at seq 0.
     pub(crate) fn replay_floor_marked(&self, topic: &str) -> std::result::Result<Option<u64>, InvokeError> {
+        self.replay_floor_marked_ignoring(topic, &std::collections::HashSet::new())
+    }
+
+    /// [`replay_floor_marked`](Self::replay_floor_marked) without the `pending` marks a worker run stamped on
+    /// the paths in `ignore`. That is for the run's own `onDelete`, whose read set was frozen at the delete, so
+    /// the run's own later commits cannot have changed who may read it; a mark of anyone else still counts.
+    pub(crate) fn replay_floor_marked_ignoring(
+        &self,
+        topic: &str,
+        ignore: &std::collections::HashSet<&str>,
+    ) -> std::result::Result<Option<u64>, InvokeError> {
         if !is_addressable_object_path(topic) {
             return Ok(None);
         }
@@ -4389,21 +4400,31 @@ impl ExecCtx {
             None => return Err(InvokeError::Unavailable("the event sequence could not be read".to_string())),
         };
         let own = self.store.get_attrs(topic).map_err(|e| store_fault(topic, "read", &e))?;
-        let mut marked = own.contains_key(crate::replay_floor::ATTR);
-        let mut floor = crate::replay_floor::mark_seq(&own, &epoch, boot_seq);
+        // A mark the run itself left `pending` on an ignored path is as good as none.
+        let counts = |path: &str, a: &crate::store::Attrs| {
+            !(ignore.contains(path)
+                && a.get(crate::replay_floor::ATTR)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(crate::replay_floor::is_pending))
+        };
+        let mut marked = own.contains_key(crate::replay_floor::ATTR) && counts(topic, &own);
+        let mut floor = if counts(topic, &own) { crate::replay_floor::mark_seq(&own, &epoch, boot_seq) } else { 0 };
         if !own.contains_key("$policy") {
             // A deleted marked anchor leaves a tombstone at its path (ADR-0158 D4), read at every path the
             // walk crosses, present or not, so a re-created anchor cannot lift it.
             let mut fault: Option<std::io::Error> = None;
             self.walk_governing_ancestors(topic, &mut |anc, a| {
-                marked |= a.contains_key(crate::replay_floor::ATTR);
-                floor = floor.max(crate::replay_floor::mark_seq(a, &epoch, boot_seq));
+                if counts(anc, a) {
+                    marked |= a.contains_key(crate::replay_floor::ATTR);
+                    floor = floor.max(crate::replay_floor::mark_seq(a, &epoch, boot_seq));
+                }
                 if fault.is_none() {
                     match self.store.get_attrs(&crate::replay_floor::tombstone_key(anc)) {
-                        Ok(t) => {
+                        Ok(t) if counts(anc, &t) => {
                             marked |= t.contains_key(crate::replay_floor::ATTR);
                             floor = floor.max(crate::replay_floor::mark_seq(&t, &epoch, boot_seq));
                         }
+                        Ok(_) => {}
                         Err(e) => fault = Some(e),
                     }
                 }
