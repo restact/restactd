@@ -132,6 +132,8 @@
         "verb-owned-by-caller",
         "verb-http-handler",
         "webhook-verification",
+        "verb-relative-location",
+        "request-api-root",
         "invocation-write-scope"
       ]
     },

@@ -12,6 +12,8 @@ info:
       - secrets-management
       - verb-http-handler
       - webhook-verification
+      - verb-relative-location
+      - request-api-root
     httpVerbs:
       requestHeaders:
         - accept
